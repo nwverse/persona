@@ -30,7 +30,8 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "inbox-twin", "routines", "watches", "park-watch-auto-approve", "quiet-tasks", "background-folded", "follow-up-behavior", "relay-replies",
     "recent-task-chats", "next-suggestions", "dashboards", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention",
     "agents", "wait-until", "inbox-todo-forward", "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
-    "supervision-digest", "delivery-gate", "orchestration-policy", "claude-interactive", "main-auto-rotate", "auto-fresh-segment", "triage", "triage-decide",
+    "supervision-digest", "delivery-gate", "orchestration-policy", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim",
+    "claude-interactive", "main-auto-rotate", "auto-fresh-segment", "triage", "triage-decide",
     "triage-auto-continue", "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
     "stale-todo-enabled", "stale-todo-after-minutes", "stale-todo-brief-after-minutes", "stale-todo-owner-after-minutes",
   ]],
@@ -38,8 +39,6 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["persona", { category: "safety" }, [
     "default-permissions", "readonly-mode", "approval-mirror-main", "owner-reply-approval", "standing-authorizations",
   ]],
-  ["persona", { category: "modules" }, ["manager-modules"]],
-  ["persona", { category: "modules", subpage: "voice-meetings" }, ["meetings", "meeting-reminders", "voice-dictation", "recordings"]],
   ["persona", { category: "memory" }, ["knows", "memory-dreaming", "standing-memory", "direction-notes", "task-lessons"]],
   ["persona", { category: "repositories" }, ["repositories", "repository-mirror-defaults"]],
   ["persona", { category: "skills" }, ["skills"]],
@@ -79,6 +78,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["devices", { category: "devices" }, ["devices", "browser-extension"]],
   ["integrations", { category: "integrations" }, [
     "", "mirrors", "mail", "lark-display", "sent", "inbox-sources", "inbox-todo-forward", "integrations",
+    "meetings", "meeting-reminders", "recordings", "voice-dictation",
     "configuration-channel-routing-feishu-thread_mode", "configuration-channel-routing-feishu-thread_idle_hours",
   ]],
 ];
@@ -98,9 +98,8 @@ function verifyResult(group: SearchGroup, route: SettingsV2Route, hasInboxSource
   expect(searchV2Settings(group.group, hasInboxSources, true, taskWorkspace).items, keyOf(group)).toContainEqual(
     expect.objectContaining({
       category: route.category,
-      subpage: route.category === "modules" ? route.subpage : undefined,
       anchor: group.anchor,
-      integrationSub: group.sub,
+      integrationSub: group.sub ?? route.integrationSub,
       title: group.group,
     }),
   );
@@ -118,12 +117,25 @@ describe("Settings v2 search destinations", () => {
     }
   });
 
+  it.each([
+    ["settings-assistantsettings.dictation_engine", "voice", "voice-dictation"],
+    ["settings-assistantsettings.meeting_attendance", "recording", "meetings"],
+    ["settings-assistantsettings.meeting_transcription_title", "recording", "meetings"],
+    ["settings-assistantsettings.meeting_quiet_reminder", "recording", "meeting-reminders"],
+    ["settings-assistantsettings.recordings_title", "recording", "recordings"],
+  ])("opens %s in its capability detail", (key, module, anchor) => {
+    expect(searchV2Settings(t(key)).items).toContainEqual(expect.objectContaining({
+      category: "integrations", integrationSub: `builtin_module:${module}`, anchor, title: t(key),
+    }));
+  });
+
   it("holds every v2-only index entry to the page with its group or row", () => {
     const extraOwners: Record<string, SettingsV2Route["category"]> = {
-      // AppearanceCustomization + AppearancePage
-      "ui-customization": "appearance", "safe-ui-escape": "appearance", "scroll-mode": "appearance",
+      // AppearanceCustomization + AppearancePage (and its Show in sidebar & More group)
+      "ui-customization": "appearance", "safe-ui-escape": "appearance", "scroll-mode": "appearance", "sidebar-visibility": "appearance",
+      "interface-layout": "interface-layout",
       // MemoryPage, RepositoriesPage, SkillsPage, AutomationPage (Admission subpage)
-      knows: "memory", repositories: "repositories", "cli-skills": "skills", "saved-prompts": "skills", admission: "automation",
+      knows: "memory", repositories: "repositories", "main-tool-surface": "skills", "tools-mcp": "skills", "cli-skills": "skills", "saved-prompts": "skills", admission: "automation",
     };
     expect(new Set(V2_EXTRA_SEARCH.map(({ anchor }) => anchor))).toEqual(new Set(Object.keys(extraOwners)));
     for (const { anchor, labelKey } of V2_EXTRA_SEARCH) {
@@ -138,7 +150,7 @@ describe("Settings v2 search destinations", () => {
     verifyResult(shell, { category: "appearance" });
 
     const directions = SEARCH_INDEX.find(({ anchor }) => anchor === "direction-notes")!;
-    verifyResult(directions, { category: "modules", subpage: "task-workspace" }, false, true);
+    verifyResult(directions, { category: "integrations", integrationSub: "builtin_module:task-workspace" }, false, true);
 
     for (const anchor of ["workspace-preference", "workspace-cleanup-retention", "workspace-naming"]) {
       const entry = SEARCH_INDEX.find((item) => item.anchor === anchor)!;
@@ -146,14 +158,11 @@ describe("Settings v2 search destinations", () => {
       verifyResult(entry, { category: "automation" }, false, true);
     }
 
-    const switches = MODULES.length
-      ? [["modules", t("settings-features.features_group")], ...MODULES.map((module) => [module.id, module.title()])]
-      : [];
-    for (const [id, group] of switches) {
-      const anchor = `configuration-features-${id}`;
-      const entry = searchSettings(group).groups.find((item) => item.anchor === anchor);
-      expect(entry, anchor).toBeDefined();
-      verifyResult(entry!, { category: "modules" });
+    for (const module of MODULES) {
+      const sub = `builtin_module:${module.id}`;
+      const entry = searchSettings(module.title()).groups.find((item) => item.sub === sub);
+      expect(entry, sub).toBeDefined();
+      verifyResult(entry!, { category: "integrations" });
     }
 
     for (const entry of MODULES.flatMap((module) => module.settingsSearch ?? [])) {

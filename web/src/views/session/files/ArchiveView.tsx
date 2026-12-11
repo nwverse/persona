@@ -2,6 +2,7 @@
 // Loaded lazily from FileView / FileBrowserPanel only when an archive is opened and the hub advertises `file_archive`.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, isAbort } from "../../../lib/api";
+import { downloadHubFile, fetchWithAuth, useSignedURL } from "../../../lib/url-sign";
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
 import {
   columns,
@@ -16,10 +17,17 @@ import {
 import { extendStates, languageOf, lexLine, type Lang, type LexState } from "../../../lib/files-syntax";
 import { bytes } from "../../../lib/format";
 import { parseNotebook } from "../../../lib/notebook";
-import { Button, cx, IconButton, Loading } from "../../../ui/atoms";
+import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
+import { NARROW, useMedia } from "../../../lib/viewport";
+import { Button, cx, IconButton, Loading, Menu, useMenu } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { Markdown } from "../../../ui/Markdown";
 import { currentLanguage, formatNumber, t } from "../../../i18n";
+import {
+  FILE_ARCHIVE_ENTRY_DOWNLOAD,
+  FILE_ARCHIVE_FILTER,
+  projectFilePreviewToolbar,
+} from "./file-preview-toolbar-placements";
 import {
   allFolderPaths,
   ARCHIVE_TEXT_PREVIEW_MAX,
@@ -66,19 +74,23 @@ type ListState =
   | { kind: "ready"; listing: ArchiveListing };
 
 function triggerBrowserDownload(url: string, filename: string) {
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+  void downloadHubFile(url, filename).catch(() => {});
 }
 
 export function ArchiveView({ mid, cwd, file, onDownload, fallback }: ArchiveViewProps) {
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const toolbarPlacement = useMemo(
+    () => projectFilePreviewToolbar(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
+  const archiveFilterVis = toolbarPlacement.archiveFilter;
+  const archiveDownloadVis = toolbarPlacement.archiveEntryDownload;
   const [state, setState] = useState<ListState>({ kind: "loading" });
   const [reloadTick, setReloadTick] = useState(0);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [filter, setFilter] = useState("");
+  const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState<ArchiveTreeNode | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
 
@@ -144,10 +156,12 @@ export function ArchiveView({ mid, cwd, file, onDownload, fallback }: ArchiveVie
         action={
           <div className="flex flex-wrap items-center justify-center gap-2">
             {copy.retryable && (
+              // ui-placement-ok: retries failed archive listing
               <Button icon="retry" onClick={() => setReloadTick((n) => n + 1)}>
                 {copy.reload ? t("session-files-archiveview.reload") : t("session-files-archiveview.retry")}
               </Button>
             )}
+            {/* ui-placement-ok: fallback download of archive file */}
             <Button icon="arrowDown" onClick={onDownload}>
               {t("session-files-archiveview.download_archive")}
             </Button>
@@ -172,6 +186,7 @@ export function ArchiveView({ mid, cwd, file, onDownload, fallback }: ArchiveVie
           setReloadTick((n) => n + 1);
         }}
         onDownloadArchive={onDownload}
+        downloadVisibility={archiveDownloadVis}
       />
     );
   }
@@ -188,6 +203,7 @@ export function ArchiveView({ mid, cwd, file, onDownload, fallback }: ArchiveVie
             : t("session-files-archiveview.empty_detail")
         }
         action={
+          // ui-placement-ok: fallback download for empty archive
           <Button icon="arrowDown" onClick={onDownload}>
             {t("session-files-archiveview.download_archive")}
           </Button>
@@ -198,7 +214,7 @@ export function ArchiveView({ mid, cwd, file, onDownload, fallback }: ArchiveVie
 
   const allFolders = counts.folders > 0 ? allFolderPaths(roots) : null;
   const allOpen = allFolders ? expanded.size >= allFolders.size : false;
-  const showFilter = (listing.entries?.length ?? 0) > 15 || filter.length > 0;
+  const showFilter = ((listing.entries?.length ?? 0) > 15 || filter.length > 0) && archiveFilterVis !== "hidden";
 
   const rows: React.ReactNode[] = [];
   for (let i = winStart; i < winEnd; i++) {
@@ -229,6 +245,7 @@ export function ArchiveView({ mid, cwd, file, onDownload, fallback }: ArchiveVie
         style={{ height: ROW_H }}
         className="group/arow flex items-center border-b border-line/50 px-3 text-tree-row text-ink transition-colors hover:bg-hover"
       >
+        {/* ui-placement-ok: archive tree directory toggle or entry preview activation */}
         <button
           type="button"
           onClick={() => {
@@ -287,16 +304,19 @@ export function ArchiveView({ mid, cwd, file, onDownload, fallback }: ArchiveVie
           {formatArchiveTime(node.mtime, locale)}
         </span>
         <span className="ml-2 flex w-7 shrink-0 items-center justify-end">
-          {readable && (
-            <IconButton
-              icon="arrowDown"
-              label={t("session-files-archiveview.download_entry")}
-              onClick={(e) => {
-                e.stopPropagation();
-                triggerBrowserDownload(downloadUrl, node.name);
-              }}
-              iconSize={14}
-            />
+          {readable && archiveDownloadVis === "pinned" && (
+            <span data-ui-placement={FILE_ARCHIVE_ENTRY_DOWNLOAD} className="inline-flex shrink-0 items-center">
+              {/* ui-placement-ok: projected core/files.archive-entry-download row action */}
+              <IconButton
+                icon="arrowDown"
+                label={t("session-files-archiveview.download_entry")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  triggerBrowserDownload(downloadUrl, node.name);
+                }}
+                iconSize={14}
+              />
+            </span>
           )}
         </span>
       </div>,
@@ -328,17 +348,24 @@ export function ArchiveView({ mid, cwd, file, onDownload, fallback }: ArchiveVie
           </span>
         )}
         <div className="ml-auto flex items-center gap-1.5">
-          {showFilter && (
+          {showFilter && (archiveFilterVis === "pinned" || filterOpen || filter.length > 0 ? (
             <input
               type="search"
+              data-ui-placement={FILE_ARCHIVE_FILTER}
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               placeholder={t("session-files-archiveview.filter_placeholder")}
               aria-label={t("session-files-archiveview.filter_placeholder")}
               className="h-7 w-40 rounded-control border border-line bg-field px-2 text-label text-ink placeholder:text-ink-3 focus:border-accent focus:outline-none"
             />
-          )}
+          ) : (
+            <span data-ui-placement={FILE_ARCHIVE_FILTER} className="inline-flex shrink-0 items-center">
+              {/* ui-placement-ok: reveals tucked core/files.archive-filter search field */}
+              <IconButton icon="search" label={t("session-files-archiveview.filter_placeholder")} onClick={() => setFilterOpen(true)} size={26} iconSize={13} />
+            </span>
+          ))}
           {allFolders && allFolders.size > 0 && !filter.trim() && (
+            // ui-placement-ok: expands or collapses archive folders
             <Button
               onClick={() => setExpanded(allOpen ? new Set() : new Set(allFolders))}
             >
@@ -361,6 +388,7 @@ export function ArchiveView({ mid, cwd, file, onDownload, fallback }: ArchiveVie
           title={t("session-files-archiveview.no_matches")}
           detail={t("session-files-archiveview.no_matches_detail")}
           action={
+            // ui-placement-ok: clears empty search filter state
             <Button onClick={() => setFilter("")}>
               {t("session-files-archiveview.clear_filter")}
             </Button>
@@ -458,6 +486,7 @@ function ArchiveEntryPreview({
   onBack,
   onReloadArchive,
   onDownloadArchive,
+  downloadVisibility,
 }: {
   mid: string;
   cwd?: string;
@@ -466,7 +495,9 @@ function ArchiveEntryPreview({
   onBack: () => void;
   onReloadArchive: () => void;
   onDownloadArchive: () => void;
+  downloadVisibility: "pinned" | "more" | "hidden";
 }) {
+  const entryMoreMenu = useMenu();
   const kind = useMemo(() => archiveEntryKind(entry.name, entry.mime), [entry.name, entry.mime]);
   const downloadUrl = useMemo(
     () => archiveEntryURL(mid, listing.path, entry.path, cwd, { revision: listing.revision }),
@@ -476,6 +507,7 @@ function ArchiveEntryPreview({
     () => archiveEntryURL(mid, listing.path, entry.path, cwd, { revision: listing.revision, inline: true }),
     [mid, listing.path, listing.revision, entry.path, cwd],
   );
+  const signedInlineUrl = useSignedURL(kind === "pdf" || kind === "video" || kind === "audio" ? inlineUrl : undefined);
   const [load, setLoad] = useState<EntryLoadState>({ kind: "loading" });
   const [mode, setMode] = useState<"rendered" | "source">("rendered");
   const [retryTick, setRetryTick] = useState(0);
@@ -491,7 +523,7 @@ function ArchiveEntryPreview({
     }
     const ac = new AbortController();
     setLoad({ kind: "loading" });
-    fetch(downloadUrl, { signal: ac.signal })
+    fetchWithAuth(downloadUrl, { signal: ac.signal })
       .then(async (res) => {
         if (!res.ok) throw await parseFetchApiError(res);
         const mime = res.headers.get("Content-Type")?.split(";")[0].trim() || entry.mime || "application/octet-stream";
@@ -560,6 +592,7 @@ function ArchiveEntryPreview({
           : `${entryFile.mime || t("session-files-fileview.binary_file")}${entry.sizeKnown ? ` · ${bytes(entry.size)}` : ""} · ${t("session-files-archiveview.binary_entry_detail")}`
       }
       action={
+        // ui-placement-ok: fallback download for binary archive entry with no preview
         <Button icon="arrowDown" onClick={downloadEntry}>
           {t("session-files-archiveview.download_entry")}
         </Button>
@@ -578,6 +611,7 @@ function ArchiveEntryPreview({
         action={
           <div className="flex flex-wrap items-center justify-center gap-2">
             {copy.retryable && (
+              // ui-placement-ok: retries failed archive entry read
               <Button
                 icon="retry"
                 onClick={() => (copy.reload ? onReloadArchive() : setRetryTick((n) => n + 1))}
@@ -585,6 +619,7 @@ function ArchiveEntryPreview({
                 {copy.reload ? t("session-files-archiveview.reload") : t("session-files-archiveview.retry")}
               </Button>
             )}
+            {/* ui-placement-ok: fallback download of parent archive */}
             <Button icon="arrowDown" onClick={onDownloadArchive}>
               {t("session-files-archiveview.download_archive")}
             </Button>
@@ -604,11 +639,17 @@ function ArchiveEntryPreview({
       <ImageView file={entryFile} src={src} />
     );
   } else if (kind === "pdf") {
-    body = <iframe src={inlineUrl} title={entry.name} className="min-h-0 w-full flex-1 border-0 bg-inset" />;
+    body = signedInlineUrl ? (
+      <iframe src={signedInlineUrl} title={entry.name} className="min-h-0 w-full flex-1 border-0 bg-inset" />
+    ) : (
+      <div className="flex flex-1 items-center justify-center">
+        <Loading label={t("session-files-archiveview.reading_entry")} />
+      </div>
+    );
   } else if (kind === "video") {
     body = (
-      <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-black/90 p-6">
-        <video controls src={inlineUrl} className="max-h-full max-w-full" />
+      <div className="selection-inverted flex min-h-0 flex-1 items-center justify-center overflow-auto bg-black/90 p-6">
+        {signedInlineUrl ? <video controls src={signedInlineUrl} className="max-h-full max-w-full" /> : <Loading label={t("session-files-archiveview.reading_entry")} />}
       </div>
     );
   } else if (kind === "audio") {
@@ -619,7 +660,7 @@ function ArchiveEntryPreview({
             <Icon name="play" size={26} />
           </span>
           <div className="max-w-full truncate text-meta font-medium text-ink">{entry.name}</div>
-          <audio controls src={inlineUrl} className="w-full" />
+          {signedInlineUrl && <audio controls src={signedInlineUrl} className="w-full" />}
         </div>
       </div>
     );
@@ -653,6 +694,7 @@ function ArchiveEntryPreview({
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="archive-entry-preview">
       <div className="flex min-h-10 shrink-0 items-center gap-2 border-b border-line bg-surface px-3 py-1.5">
+        {/* ui-placement-ok: returns from archive entry preview to archive tree */}
         <Button icon="chevronLeft" onClick={onBack}>
           {t("session-files-archiveview.back_to_archive")}
         </Button>
@@ -712,11 +754,34 @@ function ArchiveEntryPreview({
             options={[["rendered", t("session-files-fileview.mode_image")], ["source", t("session-files-fileview.mode_source")]]}
           />
         )}
-        <IconButton
-          icon="arrowDown"
-          label={t("session-files-archiveview.download_entry")}
-          onClick={downloadEntry}
-        />
+        {downloadVisibility === "pinned" && (
+          <span data-ui-placement={FILE_ARCHIVE_ENTRY_DOWNLOAD} className="inline-flex shrink-0 items-center">
+            {/* ui-placement-ok: projected core/files.archive-entry-download header action */}
+            <IconButton
+              icon="arrowDown"
+              label={t("session-files-archiveview.download_entry")}
+              onClick={downloadEntry}
+            />
+          </span>
+        )}
+        {downloadVisibility === "more" && (
+          <span data-ui-placement={FILE_ARCHIVE_ENTRY_DOWNLOAD} className="inline-flex shrink-0 items-center">
+            {/* ui-placement-ok: overflow trigger for tucked core/files.archive-entry-download */}
+            <IconButton icon="more" label={t("session-files-fileview.more_actions")} onClick={entryMoreMenu.open} active={Boolean(entryMoreMenu.anchor)} />
+            {entryMoreMenu.anchor && (
+              // ui-placement-ok: overflow menu for tucked core/files.archive-entry-download
+              <Menu
+                anchor={entryMoreMenu.anchor}
+                onClose={entryMoreMenu.close}
+                align="right"
+                items={[
+                  // ui-placement-ok: projected core/files.archive-entry-download overflow row
+                  { key: "download-entry", label: t("session-files-archiveview.download_entry"), icon: "arrowDown", onSelect: downloadEntry },
+                ]}
+              />
+            )}
+          </span>
+        )}
       </div>
       <div className="flex min-h-0 flex-1 flex-col">{body}</div>
     </div>
@@ -820,6 +885,7 @@ function ArchiveCodeBody({ name, size, text }: { name: string; size: number; tex
             <span className="whitespace-nowrap">{lang.id}</span>
           </>
         )}
+        {/* ui-placement-ok: local code-line wrap toggle inside archive entry viewer */}
         <button
           type="button"
           aria-label={t("ui-markdown.toggle_wrap")}
@@ -828,7 +894,7 @@ function ArchiveCodeBody({ name, size, text }: { name: string; size: number; tex
           data-code-wrap
           onClick={() => setWrapped((w) => !w)}
           className={cx(
-            "touch-hit ml-auto inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 text-submeta transition-colors duration-150",
+            "touch-hit ml-auto inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-chip px-1.5 text-submeta transition-colors duration-150",
             wrapped ? "bg-hover-2 text-ink" : "text-ink-3 hover:bg-hover-2 hover:text-ink focus-visible:text-ink",
           )}
         >

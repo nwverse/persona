@@ -27,7 +27,6 @@ const (
 	orchestrationPolicyKey  = settings.OrchestrationPolicyKey
 	maxReworkRoundsKey      = "assistant.max_rework_rounds"
 	orchestrationGuided     = settings.OrchestrationGuided
-	orchestrationModelLed   = settings.OrchestrationModelLed
 	orchestrationAutonomous = settings.OrchestrationAutonomous
 
 	supervisorBacklogLimit = 5
@@ -62,6 +61,40 @@ func (v Settings) modelLedOn() bool {
 
 func (v Settings) autonomousOn() bool {
 	return settings.IsAutonomousOrchestration(v.OrchestrationPolicy)
+}
+
+// retireModelLedPolicy moves a stored model_led to guided once on start (settings.RetireStoredModelLed, audited when
+// the store keeps the decision history), under the settings write lock so no change is lost. Reads never depend on it:
+// a model_led it could not rewrite already reads as guided.
+func (s *Service) retireModelLedPolicy(ctx context.Context) {
+	st := s.store()
+	if st == nil {
+		return
+	}
+	b := &s.prefs
+	b.change.Lock()
+	defer b.change.Unlock()
+	moved, err := settings.RetireStoredModelLed(ctx, st, settingsKey, func() string { return "ix_" + randomHex(6) }, s.logf)
+	if err != nil {
+		s.logf("assistant: settings: retiring model_led: %v", err)
+	}
+	if !moved || err != nil {
+		return
+	}
+	b.mu.Lock()
+	b.at = time.Time{} // read them again
+	b.gen++
+	b.mu.Unlock()
+	b.modelLedRetired.Store(true)
+	s.logf("assistant: settings: orchestration_policy model_led was retired; it is guided now")
+}
+
+// modelLedRetiredNotice is settings.NoticeModelLedRetired once this manager has moved a stored model_led to guided.
+func (s *Service) modelLedRetiredNotice() string {
+	if s.prefs.modelLedRetired.Load() {
+		return settings.NoticeModelLedRetired
+	}
+	return ""
 }
 
 func (s *Service) modelLedOrchestration(ctx context.Context) bool {
@@ -425,26 +458,33 @@ func (s *Service) autonomyRollbackHooks() autonomy.RollbackHooks {
 	)
 }
 
+// setOrchestrationPolicy is assistant.orchestration_policy's persona_settings write. A write of the retired model_led
+// is not an error: it is stored as guided, and its card and result say so (settings.ModelLedRetiredToolNote).
 func (s *Service) setOrchestrationPolicy(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 	policy, err := settings.ValidateOrchestrationPolicyToolWrite(raw)
 	if err != nil {
 		return nil, err
 	}
+	note, cardNote := "", func(i18n.Lang) string { return "" }
+	if settings.OrchestrationPolicyNotice(raw) != "" {
+		note = settings.ModelLedRetiredToolNote
+		cardNote = func(l i18n.Lang) string { return i18n.T(l, "assistant-settings_tool.model_led_retired_note") }
+	}
 	before := orchestrationPolicyOf(s.settings(ctx))
 	if policy == before {
-		return &ownChange{summary: orchestrationPolicyKey + " is unchanged"}, nil
+		return &ownChange{summary: orchestrationPolicyKey + " is unchanged" + note}, nil
 	}
 	if s.store() == nil {
 		return nil, fmt.Errorf("no database on this manager")
 	}
 	return &ownChange{
-		cardText: func(l i18n.Lang) string { return settings.OrchestrationPolicyCardText(l, before, policy) },
+		cardText: func(l i18n.Lang) string { return settings.OrchestrationPolicyCardText(l, before, policy) + cardNote(l) },
 		apply: func(ctx context.Context) (string, error) {
 			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.OrchestrationPolicy = policy; return nil }); err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)
-			return settings.OrchestrationPolicyAppliedSummary(policy), nil
+			return settings.OrchestrationPolicyAppliedSummary(policy) + note, nil
 		},
 	}, nil
 }
@@ -493,7 +533,17 @@ func (s *Service) setMaxReworkRounds(ctx context.Context, raw json.RawMessage) (
 	}, nil
 }
 
-func todoPriorityRank(priority string) int { return autonomy.TodoPriorityRank(priority) }
+func prioritizeOwnerRequestsOf(v Settings) bool {
+	return v.PrioritizeOwnerRequests != nil && *v.PrioritizeOwnerRequests
+}
+
+func (s *Service) verifiedOwnerRequestTurn(ctx context.Context, machine, session string) bool {
+	if machine == "" || session == "" || ctx.Value(asideCallerKey{}) != nil || isOutwardReader(ctx) ||
+		s.handedOver(session) || s.autopullReplenishTurnActive(machine, session) {
+		return false
+	}
+	return s.schedule().VerifiedOwnerTurn(ctx, machine, session)
+}
 
 func (s *Service) backlogHintTime() time.Time {
 	if s.backlogHintNow != nil {
@@ -574,16 +624,19 @@ func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTod
 	if len(ready) == 0 {
 		return nil, 0, 0
 	}
+	boostOn := prioritizeOwnerRequestsOf(s.settings(ctx))
 	slices.SortFunc(ready, func(a, b Todo) int {
-		return cmp.Or(todoPriorityRank(a.Priority)-todoPriorityRank(b.Priority), a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.ID, b.ID))
+		return autonomy.CompareBacklogPriority(boostOn, a.OwnerRequested, a.OwnerPriorityOverride, a.Priority, a.CreatedAt, a.ID,
+			b.OwnerRequested, b.OwnerPriorityOverride, b.Priority, b.CreatedAt, b.ID)
 	})
 	return ready, s.directionInFlight(ctx, self), s.directionCap(ctx, self, taskProject, s.admissionSettings(ctx))
 }
 
-func backlogItemsOf(ready []Todo) []autonomy.BacklogItem {
+func backlogItemsOf(ready []Todo, boostOn bool) []autonomy.BacklogItem {
 	items := make([]autonomy.BacklogItem, len(ready))
 	for i, todo := range ready {
-		items[i] = autonomy.NewBacklogItem(todo.ID, todo.Title, todo.Priority)
+		items[i] = autonomy.NewBacklogItem(todo.ID, todo.Title, todo.Priority).
+			WithOwnerRequested(autonomy.OwnerRequestBoosted(boostOn, todo.OwnerRequested, todo.OwnerPriorityOverride))
 	}
 	return items
 }
@@ -597,7 +650,7 @@ func (s *Service) supervisorBacklogHint(ctx context.Context, self, closedTodoID 
 	if len(ready) == 0 {
 		return ""
 	}
-	return autonomy.FormatSupervisorBacklogHint(backlogItemsOf(ready), supervisorBacklogLimit, active, capLimit, "")
+	return autonomy.FormatSupervisorBacklogHint(backlogItemsOf(ready, prioritizeOwnerRequestsOf(s.settings(ctx))), supervisorBacklogLimit, active, capLimit, "")
 }
 
 func (s *Service) supervisorBacklogHintOnWait(ctx context.Context, self, todoID, verdict string) string {
@@ -605,10 +658,11 @@ func (s *Service) supervisorBacklogHintOnWait(ctx context.Context, self, todoID,
 		return ""
 	}
 	ready, active, capLimit := s.collectSupervisorBacklog(ctx, self, todoID)
-	if len(ready) == 0 || capLimit > 0 && active >= capLimit || !s.allowWaitBacklogHint(self, todoID, verdict, autonomy.BacklogHintDigest(backlogItemsOf(ready), supervisorBacklogLimit), active) {
+	items := backlogItemsOf(ready, prioritizeOwnerRequestsOf(s.settings(ctx)))
+	if len(ready) == 0 || capLimit > 0 && active >= capLimit || !s.allowWaitBacklogHint(self, todoID, verdict, autonomy.BacklogHintDigest(items, supervisorBacklogLimit), active) {
 		return ""
 	}
-	return autonomy.FormatSupervisorBacklogHint(backlogItemsOf(ready), supervisorBacklogLimit, active, capLimit, verdict)
+	return autonomy.FormatSupervisorBacklogHint(items, supervisorBacklogLimit, active, capLimit, verdict)
 }
 
 func todoMatchesSupervisorDirection(t Todo, self, closedDir string, leaders []string) bool {

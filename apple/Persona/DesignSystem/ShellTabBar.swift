@@ -1,9 +1,26 @@
 import SwiftUI
+#if os(iOS)
+import PersonaModuleAPI
+#endif
+import PersonaWire
 
 /// The phone's places in the Tab Bar layout (#24480, `NavigationLayout.tabs`): Assistant, Agents, Messages when it is
 /// on, the pinned pages, then More. The system draws them (`ShellSystemTabs`, #26754): one list here, because the
 /// drawer shows the same places over its chats and the two must not drift.
 enum ShellTabBar {
+    static func messagesPlacement(on model: AppModel) -> UIPlacementVisibility? {
+        #if os(iOS)
+        guard HubLink.placementScope == .iPhone else { return nil }
+        return model.hub?.uiPlacementProjection(in: PhoneTabPlacement.region.id)?.deviceVisibility(of: PhoneTabPlacement.messages)
+        #else
+        return nil
+        #endif
+    }
+
+    static func showsMessages(on model: AppModel) -> Bool {
+        messagesPlacement(on: model).map { $0 == .pinned } ?? MessagesPreference.shared.shows
+    }
+
     enum Item: Hashable, CaseIterable {
         case agents, assistant, messages, more
 
@@ -66,29 +83,29 @@ enum ShellTabChoice: Hashable {
 
 /// The Tab Bar layout on an iPhone (#26754, the owner's decision of 2026-12-09): the system `TabView` and its tab bar —
 /// Liquid Glass floating over the content on iOS 26 and later, minimised as a list scrolls down, the overflow the
-/// system's — as the open iPhone Duo keeps it (#10362). The chats show no bar: the Assistant conversation hides it on
-/// its tab, and an Agent's chat pushed over Agents takes it away with the push (`hidesTabBarWhenShown`), so the composer
-/// stands alone at the foot. From a chat the drawer (the avatar, the screen's left edge) is the way to another place.
+/// system's — as the open iPhone Duo keeps it (#10362). The Assistant page is the app's front door, not just a chat, so
+/// it keeps the bar with its floating composer standing over it (#27743, the owner, 2026-12-10): the places stay in
+/// sight where the app opens, the bar shrinks while older messages are read, and the keyboard covers it while typing.
+/// An Agent's chat pushed over Agents takes the bar away with the push (`hidesTabBarWhenShown`), so its composer stands
+/// alone at the foot.
 struct ShellSystemTabs: View {
     let shell: ShellState
+    let showsMessages: Bool
     @Environment(AppModel.self) private var model
 
     var body: some View {
         let pins = TabPins.shown(model: model)
         TabView(selection: Binding(get: { ShellTabChoice(shell) }, set: { $0.apply(to: shell) })) {
             Tab(ShellTabBar.title(.assistant), systemImage: ShellTabBar.symbol(.assistant), value: ShellTabChoice.page(0)) {
+                // The front door: the bar stays under its composer (#27743).
                 AssistantView()
-                    // A chat: only its composer at the foot (#26754). The tab is a root, never pushed, so the bar is
-                    // simply away while it is chosen and never toggled under a drag (`test_apple_compiler_traps.py`
-                    // bans `toolbarVisibility` for the tab bar for that reason).
-                    .toolbar(.hidden, for: .tabBar)
             }
             .badge(model.badges.assistant ?? 0)
             Tab(ShellTabBar.title(.agents), systemImage: ShellTabBar.symbol(.agents), value: ShellTabChoice.page(1)) {
                 ChatsView()
             }
             .badge(model.agentsWaiting ?? 0)
-            if MessagesPreference.shared.shows {
+            if showsMessages {
                 Tab(ShellTabBar.title(.messages), systemImage: ShellTabBar.symbol(.messages), value: ShellTabChoice.page(2)) {
                     MessagesView()
                 }
@@ -118,10 +135,14 @@ struct ShellSystemTabs: View {
 /// The bar minimises as a list scrolls down (iOS 26 and later, the system's behaviour); earlier it stays as it is.
 private struct MinimizesOnScroll: ViewModifier {
     func body(content: Content) -> some View {
+        #if os(iOS)
         if #available(iOS 26.0, *) {
             content.tabBarMinimizeBehavior(.onScrollDown)
         } else {
             content
         }
+        #else
+        content
+        #endif
     }
 }

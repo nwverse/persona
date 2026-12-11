@@ -104,6 +104,10 @@ type Supervision struct {
 	// OwnerWork keeps the latest authenticated owner instruction and Persona assignment per linked Agent session.
 	// The instruction excerpts stay private to the ledger.
 	OwnerWork []ownerSessionWork `json:"-"`
+	// Transient validated bytes for this process's next ledger write; never marshaled. row()
+	// attaches them only while the latest review is still the one they were prepared for.
+	decisionAskKey string
+	decisionImages []db.DecisionImageInput
 }
 
 // assigned records a current ownership decision, rather than a pre-policy legacy ledger.
@@ -255,6 +259,7 @@ func (v *Supervision) clone() *Supervision {
 		return nil
 	}
 	out := *v
+	out.decisionAskKey, out.decisionImages = "", nil
 	out.AcceptanceRecheck = nil
 	if p := pendingDeliveryRecheck(v); p != nil {
 		out.AcceptanceRecheck = &acceptanceRecheckStatus{Reason: p.Reason, RequestedAt: p.At, Queued: p.QueuedAt != nil}
@@ -507,10 +512,17 @@ func (v *Supervision) row(todoID string) db.TodoSupervisionRow {
 	if v.Investigation != nil {
 		investigation, _ = json.Marshal(v.Investigation)
 	}
-	return db.TodoSupervisionRow{TodoID: todoID, InvestigationFindings: investigation, Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, DoneWhen: v.DoneWhen, Criteria: v.Criteria, ExpectMinutes: v.ExpectMinutes,
+	row := db.TodoSupervisionRow{TodoID: todoID, InvestigationFindings: investigation, Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, DoneWhen: v.DoneWhen, Criteria: v.Criteria, ExpectMinutes: v.ExpectMinutes,
 		State: v.State, Round: v.Round, Reviews: raw, AutoReview: auto, Waits: waits, OwnerWork: ownerWork,
 		PendingSince: v.PendingSince, CardlessToldAt: v.CardlessToldAt, FollowedUpAt: v.FollowedUpAt, UpdatedAt: v.UpdatedAt,
 		StateGuard: db.TodoSupervisionGuard{PriorAt: &v.UpdatedAt}}
+	if len(v.Reviews) > 0 && v.decisionAskKey != "" {
+		last := v.Reviews[len(v.Reviews)-1]
+		if last.Verdict == reviewNeedsUser {
+			row.DecisionAskKey, row.DecisionImages = v.decisionAskKey, v.decisionImages
+		}
+	}
+	return row
 }
 
 func cleanDoneWhen(list []string) []string { return taskapp.CleanDoneWhen(list) }

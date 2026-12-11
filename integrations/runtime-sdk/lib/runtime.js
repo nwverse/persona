@@ -1,5 +1,16 @@
 import { commandInput, hasLiveWaits, publicSessionResult, withoutInputFields } from './command-input.js'
-import{defaultListenPathMatches,wirePackageName}from"./compat.js";import{randomUUID}from"node:crypto";import{existsSync,statSync}from"node:fs";import{createServer}from"node:http";import{createConnection}from"node:net";import"node:os";import{join}from"node:path";import{envValue,socketDir}from"./identity.js";import{upgrade}from"./listen.js";import{Peer,RpcError}from"./wire.js";import{historyPage,historyParams,historyResult}from"./history.js";const PROTOCOL=1,PHONE_DRIVEN_FOR=360*60*1e3,RESUME_WAIT=120*1e3,APPEND_WINDOW=80,STREAM_EVERY=120,RETRY_PRESENT=1e3,TOUCHED=50,SEND_TTL=10*60*1e3,RETRY_MAX=3e4,NEW_NODE_EVERY=5e3,NEW_NODE_MAX=10*6e4,CONFLICT_RETRY=3e4,DEFAULT_LISTEN_PATH="/persona/runtime";function defaultSocketPath(){return envValue("PERSONA_RUNTIME_SOCKET")||join(socketDir(),"runtime.sock")}function createRuntime(driver,options){if(options?.package&&(options={...options,package:{...options.package,name:wirePackageName(options.package.name)}}),!options?.runtime)throw new Error("createRuntime: options.runtime (the runtime id) is required");const listen=options.listen?options.listen===!0?{}:options.listen:void 0,token=options.token??listen?.token;if(listen&&!token)throw new Error("createRuntime: a listening runtime needs a token (options.listen.token)");if(options.remoteAgent===!0&&options.assistantEnvironment===!0)throw new Error("createRuntime: remoteAgent and assistantEnvironment cannot be combined (a remote agent has no local environment)");if(options.remoteAgent===!0&&listen)throw new Error("createRuntime: a listening runtime cannot be a remote agent (daemons never get remote_agent)");const dialing=!listen,socketPath=options.socketPath??defaultSocketPath(),answerFirst=options.answerFirst??"auto",pushDelay=options.pushDelayMs??300,baseRetry=options.retryMs??1e3,resumeWait=options.resumeWaitMs??RESUME_WAIT,log=options.log??(()=>{}),connect=options.connect??(path=>createConnection(path)),instance=typeof options.instance=="string"&&options.instance!==""?options.instance:randomUUID();let warnedConflict=!1,launchers=Array.isArray(options.launchers)?options.launchers:void 0,workspaces,pools;const keepsWorkspaces=typeof driver.createWorkspace=="function"&&typeof driver.prepareWorkspace=="function";let peer,stopped=!1,run=0,retryTimer,retryMs=baseRetry,refreshTimer,server,pushTimer,pushDue=1/0,pushing,pushAgain=!1,lastSessionsLine;const listed=new Set;let unlisted;const watched=new Map,streams=new Map,pending=new Map,cancellations=new Map,phoneDriven=new Map,sends=new Map,MAX_KEPT=512,drivenBy=id=>{for(phoneDriven.delete(id),phoneDriven.set(id,Date.now());phoneDriven.size>200;)phoneDriven.delete(phoneDriven.keys().next().value)};let hubConnected=!0,hubBacks=0,nodeFeatures=[],keptSessions=new Set;const setKept=list=>{const next=new Set;if(Array.isArray(list))for(const x of list)if(typeof x=="string"&&x&&(next.add(x),next.size>=MAX_KEPT))break;const changed=next.size!==keptSessions.size||[...next].some(x=>!keptSessions.has(x));return keptSessions=next,changed};
+import{defaultListenPathMatches,wirePackageName}from"./compat.js";import{randomUUID}from"node:crypto";import{existsSync,statSync,readFileSync}from"node:fs";import{createServer}from"node:http";import{createConnection}from"node:net";import"node:os";import{join}from"node:path";import{envValue,socketDir}from"./identity.js";import{upgrade}from"./listen.js";import{Peer,RpcError}from"./wire.js";import{historyPage,historyParams,historyResult}from"./history.js";const PROTOCOL=1,PHONE_DRIVEN_FOR=360*60*1e3,RESUME_WAIT=120*1e3,APPEND_WINDOW=80,STREAM_EVERY=120,RETRY_PRESENT=1e3,TOUCHED=50,SEND_TTL=10*60*1e3,RETRY_MAX=3e4,NEW_NODE_EVERY=5e3,NEW_NODE_MAX=10*6e4,CONFLICT_RETRY=3e4,DEFAULT_LISTEN_PATH="/persona/runtime";function defaultSocketPath() {
+  const override = envValue('PERSONA_RUNTIME_SOCKET')
+  if (override) return override
+  if (process.platform === 'win32') {
+    try {
+      const name = readFileSync(join(socketDir(), 'runtime.pipe'), 'utf8')
+      if (/^\\\\\.\\pipe\\persona-runtime-[0-9a-f]{16,64}$/.test(name) && !/[\r\n]/.test(name)) return name
+    } catch {}
+  }
+  return join(socketDir(), 'runtime.sock')
+}
+function createRuntime(driver,options){if(options?.package&&(options={...options,package:{...options.package,name:wirePackageName(options.package.name)}}),!options?.runtime)throw new Error("createRuntime: options.runtime (the runtime id) is required");const listen=options.listen?options.listen===!0?{}:options.listen:void 0,token=options.token??listen?.token;if(listen&&!token)throw new Error("createRuntime: a listening runtime needs a token (options.listen.token)");if(options.remoteAgent===!0&&options.assistantEnvironment===!0)throw new Error("createRuntime: remoteAgent and assistantEnvironment cannot be combined (a remote agent has no local environment)");if(options.remoteAgent===!0&&listen)throw new Error("createRuntime: a listening runtime cannot be a remote agent (daemons never get remote_agent)");const dialing=!listen;let socketPath=options.socketPath??defaultSocketPath();const answerFirst=options.answerFirst??"auto",pushDelay=options.pushDelayMs??300,baseRetry=options.retryMs??1e3,resumeWait=options.resumeWaitMs??RESUME_WAIT,log=options.log??(()=>{}),connect=options.connect??(path=>createConnection(path)),instance=typeof options.instance=="string"&&options.instance!==""?options.instance:randomUUID();let warnedConflict=!1,launchers=Array.isArray(options.launchers)?options.launchers:void 0,workspaces,pools;const keepsWorkspaces=typeof driver.createWorkspace=="function"&&typeof driver.prepareWorkspace=="function";let peer,stopped=!1,run=0,retryTimer,retryMs=baseRetry,refreshTimer,server,pushTimer,pushDue=1/0,pushing,pushAgain=!1,lastSessionsLine;const listed=new Set;let unlisted;const watched=new Map,streams=new Map,pending=new Map,cancellations=new Map,phoneDriven=new Map,sends=new Map,MAX_KEPT=512,drivenBy=id=>{for(phoneDriven.delete(id),phoneDriven.set(id,Date.now());phoneDriven.size>200;)phoneDriven.delete(phoneDriven.keys().next().value)};let hubConnected=!0,hubBacks=0,nodeFeatures=[],keptSessions=new Set;const setKept=list=>{const next=new Set;if(Array.isArray(list))for(const x of list)if(typeof x=="string"&&x&&(next.add(x),next.size>=MAX_KEPT))break;const changed=next.size!==keptSessions.size||[...next].some(x=>!keptSessions.has(x));return keptSessions=next,changed};
 // Bindings survive a transport reconnect. The local node verifies its issued value
 // before dispatching input. Only the waits advertised on this connection are reachable.
 const OMITTED_BINDING_TTL = 24 * 60 * 60 * 1000
@@ -30,7 +41,45 @@ const liveSent = new Set()
 const requires=Array.isArray(options.requires)?options.requires:[];let warnedRequires=!1;function awaitNewNode(){const mine=run,id=()=>{try{const st=statSync(socketPath);return`${st.ino}:${st.mtimeMs}`}catch{return""}},was=id(),since=Date.now(),look=()=>{if(!(stopped||run!==mine)){if(id()!==was||Date.now()-since>=NEW_NODE_MAX)return open();retryTimer=setTimeout(look,NEW_NODE_EVERY),retryTimer.unref?.()}};clearTimeout(retryTimer),retryTimer=setTimeout(look,NEW_NODE_EVERY),retryTimer.unref?.()}function scheduleConnect(delay){stopped||(clearTimeout(retryTimer),retryTimer=setTimeout(open,delay),retryTimer.unref?.())}function backoff(){if(socketPresent())return retryMs=baseRetry,Math.min(baseRetry,RETRY_PRESENT);const d=retryMs;return retryMs=Math.min(retryMs*2,RETRY_MAX),d}function socketPresent(){try{return existsSync(socketPath)}catch{return!1}}function claimCodex(h){let list;try{list=typeof options.codexClaims=="function"?options.codexClaims():options.codexClaims}catch(err){log(`persona: codexClaims: ${err.message}`)}const text=v=>typeof v=="string"&&v?v:void 0,claims=Array.isArray(list)?list.map(c=>({home:text(c?.home),endpoint:text(c?.endpoint)})).filter(c=>c.home||c.endpoint):[];claims.length>0&&(h.codex_claims=claims)}function hello(){const caps={start:typeof driver.start=="function",send:typeof driver.send=="function",interrupt:typeof driver.interrupt=="function",queue_edit:typeof driver.editQueue=="function",queue_send_now:typeof driver.sendNow=="function",rename:typeof driver.rename=="function",close:typeof driver.close=="function",assistant:options.assistant===!0&&typeof driver.start=="function"&&typeof driver.send=="function"};if (dialing && typeof driver.input === "function") caps.input = true
   if (dialing && typeof driver.verifySession === "function") caps.verify_session = true
   if (dialing && typeof driver.resolveCall === "function") caps.resolve_call = true
-  typeof driver.modes=="function"&&(caps.modes=!0),typeof driver.modes=="function"&&options.modelSwitch===!0&&(caps.model=!0),typeof driver.models=="function"&&(caps.models=!0),typeof driver.check=="function"&&(caps.check=!0),typeof driver.rewind=="function"&&(caps.rewind=!0),typeof driver.fork=="function"&&(caps.fork=!0),typeof driver.seen=="function"&&(caps.seen=!0),typeof driver.archive=="function"&&typeof driver.unarchive=="function"&&(caps.archive=!0),typeof driver.listHistory=="function"&&(caps.history=!0),typeof driver.updateBinary=="function"&&(caps.binary_update=!0),keepsWorkspaces&&(caps.workspaces=!0),options.resume===!0&&caps.start&&(caps.resume=!0),options.keepAlways===!0&&(caps.keep_always=!0),options.readonly===!0&&caps.start&&(caps.readonly=!0),options.sameKind===!0&&caps.start&&(caps.same_kind=!0),options.supervisionPolicy===!0&&caps.assistant&&(caps.supervision_policy=!0),options.inboxPolicy===!0&&caps.assistant&&(caps.inbox_policy=!0),options.guestIsolation===!0&&caps.assistant&&(caps.guest_isolation=!0),options.assistantEnvironment===!0&&caps.assistant&&(caps.assistant_environment=!0),options.remoteAgent===!0&&caps.assistant&&(caps.remote_agent=!0);const h={runtime:options.runtime,name:options.name??options.runtime,version:options.version??"",instance,caps};if (dialing && currentHostPids.length > 0) h.host_pids = [...currentHostPids];for(const [key,value]of [["companion_source",options.companionSource],["companion_hash",options.companionHash],["companion_version",options.companionVersion]])if(typeof value==="string")h[key]=value;return options.package?.name&&options.package?.hash&&(h.package={name:options.package.name,hash:options.package.hash}),options.agent&&(h.agent=options.agent),options.launcher&&caps.start&&(h.launcher=options.launcher,options.launcherModel&&(h.launcher_model=options.launcherModel)),Array.isArray(launchers)&&caps.start&&(h.launchers=launchers),claimCodex(h),h}function open(){if(stopped)return;let socket;try{socket=connect(socketPath)}catch{scheduleConnect(backoff());return}const state={adopted:false,run};socket.once("error",()=>{}),socket.once("connect",()=>{state.adopted=true;adopt(socket,state)}),socket.once("close",()=>{state.run===run&&!state.adopted&&scheduleConnect(backoff())})}async function adopt(socket,state={}){if(dialing&&(stopped||state.run!==run)){socket.destroy();return}if(peer){const old=peer;peer=readyPeer=void 0,old.close(new Error("replaced by a newer connection from the node"))}const handshake = Promise.withResolvers()
+  typeof driver.modes=="function"&&(caps.modes=!0),typeof driver.modes=="function"&&options.modelSwitch===!0&&(caps.model=!0),typeof driver.models=="function"&&(caps.models=!0),typeof driver.check=="function"&&(caps.check=!0),typeof driver.rewind=="function"&&(caps.rewind=!0),typeof driver.fork=="function"&&(caps.fork=!0),typeof driver.seen=="function"&&(caps.seen=!0),typeof driver.archive=="function"&&typeof driver.unarchive=="function"&&(caps.archive=!0),typeof driver.listHistory=="function"&&(caps.history=!0),typeof driver.updateBinary=="function"&&(caps.binary_update=!0),keepsWorkspaces&&(caps.workspaces=!0),options.resume===!0&&caps.start&&(caps.resume=!0),options.keepAlways===!0&&(caps.keep_always=!0),options.readonly===!0&&caps.start&&(caps.readonly=!0),options.sameKind===!0&&caps.start&&(caps.same_kind=!0),options.supervisionPolicy===!0&&caps.assistant&&(caps.supervision_policy=!0),options.inboxPolicy===!0&&caps.assistant&&(caps.inbox_policy=!0),options.guestIsolation===!0&&caps.assistant&&(caps.guest_isolation=!0),options.assistantEnvironment===!0&&caps.assistant&&(caps.assistant_environment=!0),options.assistantWriteBoundary===!0&&caps.assistant_environment&&(caps.assistant_write_boundary=!0),options.assistantWriteProfiles===!0&&caps.assistant_write_boundary&&(caps.assistant_write_profiles=!0),options.remoteAgent===!0&&caps.assistant&&(caps.remote_agent=!0);const h={runtime:options.runtime,name:options.name??options.runtime,version:options.version??"",instance,caps};if (dialing && currentHostPids.length > 0) h.host_pids = [...currentHostPids];for(const [key,value]of [["companion_source",options.companionSource],["companion_hash",options.companionHash],["companion_version",options.companionVersion],["data_dir",options.dataDir]])if(typeof value==="string")h[key]=value;return options.package?.name&&options.package?.hash&&(h.package={name:options.package.name,hash:options.package.hash}),options.agent&&(h.agent=options.agent),options.launcher&&caps.start&&(h.launcher=options.launcher,options.launcherModel&&(h.launcher_model=options.launcherModel)),Array.isArray(launchers)&&caps.start&&(h.launchers=launchers),claimCodex(h),h}
+
+// Keep one failure window across retries, including endpoint changes after a Windows node restart.
+const DIAL_LOG_EVERY = 60_000
+let lastDialFailure = -Infinity
+function logDialFailure(err) {
+  const now = performance.now()
+  if (now - lastDialFailure < DIAL_LOG_EVERY) return
+  lastDialFailure = now
+  const reason = [err?.code, err?.errno].filter(value => value != null).join(', ')
+  const hint = process.platform === 'win32'
+    ? `; endpoint file: ${join(socketDir(), 'runtime.pipe')}; start the node as this user, or override with --socket / PERSONA_RUNTIME_SOCKET` : ''
+  log(`persona: dial ${socketPath} failed: ${reason || err?.message || String(err)}${hint}`)
+}
+
+function open() {
+  if (stopped) return
+  if (process.platform === 'win32' && options.socketPath == null) socketPath = defaultSocketPath()
+  let socket
+  try {
+    socket = connect(socketPath)
+  } catch (err) {
+    logDialFailure(err)
+    scheduleConnect(backoff())
+    return
+  }
+  const state = { adopted: false, run }
+  socket.once('error', (err) => {
+    if (state.run === run && !state.adopted) logDialFailure(err)
+  })
+  socket.once('connect', () => {
+    state.adopted = true
+    adopt(socket, state)
+  })
+  socket.once('close', () => {
+    if (state.run === run && !state.adopted) scheduleConnect(backoff())
+  })
+}
+async function adopt(socket,state={}){if(dialing&&(stopped||state.run!==run)){socket.destroy();return}if(peer){const old=peer;peer=readyPeer=void 0,old.close(new Error("replaced by a newer connection from the node"))}const handshake = Promise.withResolvers()
   async function onRequest(method, params, signal) {
     // The node registers the launcher before its hello reply reaches this socket.
     if (method === 'session.start' && (params?.input_binding || params?.origin === 'inbox' || params?.guest_policy)) {
@@ -72,7 +121,9 @@ const requires=Array.isArray(options.requires)?options.requires:[];let warnedReq
     setKept(res?.keep_sessions)
     if (localHello.caps.input && nodeFeatures.includes("input")) inputPeer = p
     else inputBindings.clear()
-    warnedRequires=!1,warnedConflict=!1;const offer=res?.update;typeof options.onHello=="function"&&setImmediate(()=>{try{options.onHello(res)}catch(err){log(`persona: onHello: ${err.message}`)}});typeof options.onUpdate=="function"&&options.package&&offer?.name===options.package.name&&typeof offer.hash=="string"&&offer.hash!==options.package.hash&&setImmediate(()=>{try{options.onUpdate({name:offer.name,hash:offer.hash,version:typeof offer.version=="string"?offer.version:""})}catch(err){log(`persona: onUpdate: ${err.message}`)}})}catch(err){if(peer!==p)return;peer=void 0;if(err instanceof RpcError&&err.code==="runtime_conflict"){warnedConflict||log(`persona: ${err.message}; give this one another runtime id (trying again every ${CONFLICT_RETRY/1e3}s)`),warnedConflict=!0,p.close(err),dialing&&state.run===run&&scheduleConnect(CONFLICT_RETRY);return}log(`persona: hello failed: ${err.message}`),p.close(err),dialing&&state.run===run&&scheduleConnect(backoff());return}finally{handshake.resolve()}readyPeer=p,retryMs=baseRetry,log("persona: connected to the node"),hostPidsSet&&!samePids(sentHostPids,currentHostPids)&&reportHostPids(),workspaces&&keepsWorkspaces&&p.notify("runtime.workspaces",{workspaces}),pools&&nodeFeatures.includes("runtime_pools")&&p.notify("runtime.pools",{pools}),schedulePush(0),hubChanged(),flushCancels();const why=await p.done;if(peer!==p)return;peer=readyPeer=inputPeer=void 0;log(`persona: node connection closed${why?.message?`: ${why.message}`:""}`),dialing&&state.run===run&&scheduleConnect(baseRetry)}function accept(req,socket,head){if(!listen)throw new Error("accept: this runtime dials runtime.sock (no options.listen)");if(stopped)return socket.destroy(),!1;let expected;try{expected=typeof token=="function"?token():token}catch{expected=void 0}const conn=upgrade(req,socket,head,{token:expected});return conn?(adopt(conn),!0):(log("persona: refused a connection (wrong token, or not the runtime protocol)"),!1)}function serve(){const path=listen.path??DEFAULT_LISTEN_PATH;return server=createServer((req,res)=>{res.writeHead(404,{"content-type":"text/plain"}),res.end("Not Found")}),server.on("upgrade",(req,socket,head)=>{let pathname="";try{pathname=new URL(req.url??"/","http://localhost").pathname}catch{}if(!defaultListenPathMatches(pathname,path,DEFAULT_LISTEN_PATH)){socket.end(`HTTP/1.1 404 Not Found\r
+    warnedRequires=!1,warnedConflict=!1;const offer=res?.update;typeof options.onHello=="function"&&setImmediate(()=>{try{options.onHello(res)}catch(err){log(`persona: onHello: ${err.message}`)}});typeof options.onUpdate=="function"&&options.package&&offer?.name===options.package.name&&typeof offer.hash=="string"&&offer.hash!==options.package.hash&&setImmediate(()=>{try{options.onUpdate({name:offer.name,hash:offer.hash,version:typeof offer.version=="string"?offer.version:""})}catch(err){log(`persona: onUpdate: ${err.message}`)}})}catch(err){if(peer!==p)return;peer=void 0;if(err instanceof RpcError&&err.code==="runtime_conflict"){warnedConflict||log(`persona: ${err.message}; give this one another runtime id (trying again every ${CONFLICT_RETRY/1e3}s)`),warnedConflict=!0,p.close(err),dialing&&state.run===run&&scheduleConnect(CONFLICT_RETRY);return}log(`persona: hello failed: ${err.message}`),p.close(err),dialing&&state.run===run&&scheduleConnect(backoff());return}finally{handshake.resolve()}
+  if (dialing) lastDialFailure = -Infinity
+  readyPeer=p,retryMs=baseRetry,log("persona: connected to the node"),hostPidsSet&&!samePids(sentHostPids,currentHostPids)&&reportHostPids(),workspaces&&keepsWorkspaces&&p.notify("runtime.workspaces",{workspaces}),pools&&nodeFeatures.includes("runtime_pools")&&p.notify("runtime.pools",{pools}),schedulePush(0),hubChanged(),flushCancels();const why=await p.done;if(peer!==p)return;peer=readyPeer=inputPeer=void 0;log(`persona: node connection closed${why?.message?`: ${why.message}`:""}`),dialing&&state.run===run&&scheduleConnect(baseRetry)}function accept(req,socket,head){if(!listen)throw new Error("accept: this runtime dials runtime.sock (no options.listen)");if(stopped)return socket.destroy(),!1;let expected;try{expected=typeof token=="function"?token():token}catch{expected=void 0}const conn=upgrade(req,socket,head,{token:expected});return conn?(adopt(conn),!0):(log("persona: refused a connection (wrong token, or not the runtime protocol)"),!1)}function serve(){const path=listen.path??DEFAULT_LISTEN_PATH;return server=createServer((req,res)=>{res.writeHead(404,{"content-type":"text/plain"}),res.end("Not Found")}),server.on("upgrade",(req,socket,head)=>{let pathname="";try{pathname=new URL(req.url??"/","http://localhost").pathname}catch{}if(!defaultListenPathMatches(pathname,path,DEFAULT_LISTEN_PATH)){socket.end(`HTTP/1.1 404 Not Found\r
 Connection: close\r
 Content-Length: 0\r
 \r
@@ -158,9 +209,91 @@ async function push(destination) {
     log(`persona: list sessions: ${err.message}`)
   }
 }
-async function cursorOf(sessionId,ctx){const at=typeof driver.cursor=="function"?await driver.cursor(sessionId,ctx):await driver.items({session_id:sessionId,turns:1},ctx);return typeof at=="number"?{seq:at}:{seq:at?.to_seq??0,history:at?.history}}async function watch(params,signal){const id=params.session_id,since=typeof params.since_seq=="number"?params.since_seq:0,prev=watched.get(id),readCtx={signal,priority:"high"};if(prev&&clearTimeout(prev.timer),params.transcript===!0)return watched.set(id,{last:0,catchingUp:!1,held:[],batch:void 0,timer:void 0,transcript:!0}),watchChanged(id,!0,{transcript:!0}),{ok:!0};const w={last:since,history:params.history||prev?.history,catchingUp:!0,held:[],batch:void 0,timer:void 0};watched.set(id,w),watchChanged(id,!0,{transcript:!1});try{if(since>0){let after=since;for(let i=0;i<8;i++){let page=await driver.items({session_id:id,after_seq:after},readCtx);if(watched.get(id)!==w)return{ok:!0};
-const historyChanged = !!page.history && w.history !== void 0 && page.history !== w.history;
-if((page.items?.length??0)>0||page.to_seq!==w.last||historyChanged||page.from_seq===0){const moreAfter=i===7&&page.more_after===!0;peer?.notify("session.items",{session_id:id,items:page.items??[],history:page.history,from_seq:page.from_seq??after,to_seq:page.to_seq,...moreAfter?{more_after:!0}:{}}),w.last=page.to_seq}if(page.history!==void 0&&(w.history=page.history),!page.more_after)break;after=page.to_seq}}else{const at=await cursorOf(id,readCtx);w.last=at.seq,w.history=at.history}}catch(err){log(`persona: catch up ${id}: ${err.message}`)}finally{w.catchingUp=!1;const held=w.held;w.held=[];for(const a of held)queue(id,w,a);if(w.pendingStream){const s=w.pendingStream;w.pendingStream=void 0,sendStream(id,s)}}return{ok:!0}}function unwatch(params){const w=watched.get(params.session_id);return w&&clearTimeout(w.timer),watched.delete(params.session_id),liveSent.delete(params.session_id),w&&watchChanged(params.session_id,!1),{ok:!0}}function unwatchAll(){for(const[id,w]of watched)clearTimeout(w.timer),watchChanged(id,!1);watched.clear(),liveSent.clear()}function watchChanged(id,watching,o){if(typeof driver.watchChanged=="function")try{driver.watchChanged(id,watching,o)}catch(err){log(`persona: watchChanged ${id}: ${err.message}`)}}function append(sessionId,{items,fromSeq,toSeq,history,update=!1,reset=!1}={}){if(typeof toSeq!="number")throw new Error("append needs toSeq");const w=watched.get(sessionId);if(!w){listed.has(sessionId)&&schedulePush(2e3);return!1}if(w.transcript||!peer||peer.closed)return!1;const a={items:Array.isArray(items)?items:[],fromSeq:typeof fromSeq=="number"?fromSeq:void 0,toSeq,history,update:update===!0,reset:reset===!0};if(w.catchingUp)return w.held.push(a),!0;return queue(sessionId,w,a)}function mergeBatchItems(dst,src){for(const it of src){const idx=it?.id!==void 0?dst.findIndex(old=>old?.id===it.id):-1;idx>=0?dst[idx]=it:dst.push(it)}}function rewrites(w,a){const current=w.batch?w.batch.history:w.history;return a.history!==void 0&&current!==void 0&&a.history!==current}function queue(id, w, a) {
+async function cursorOf(sessionId,ctx){const at=typeof driver.cursor=="function"?await driver.cursor(sessionId,ctx):await driver.items({session_id:sessionId,turns:1},ctx);return typeof at=="number"?{seq:at}:{seq:at?.to_seq??0,history:at?.history}}
+const STREAM_END = Symbol("stream end")
+async function watch(params, signal) {
+  const id = params.session_id
+  const since = typeof params.since_seq === "number" ? params.since_seq : 0
+  const prev = watched.get(id)
+  const readCtx = { signal, priority: "high" }
+  // A watch request changes the cursor, not the delivery of an already accepted batch.
+  if (prev?.batch) flush(id, prev)
+  if (params.transcript === true) {
+    if (prev?.held.includes(STREAM_END)) sendStreamEnd(id)
+    watched.set(id, { last: 0, catchingUp: false, held: [], transcript: true })
+    watchChanged(id, true, { transcript: true })
+    return { ok: true }
+  }
+  const w = {
+    last: since,
+    history: params.history || prev?.history,
+    catchingUp: true,
+    held: prev?.held ?? [],
+    pendingStream: prev?.pendingStream,
+  }
+  watched.set(id, w)
+  watchChanged(id, true, { transcript: false })
+  try {
+    if (since > 0) {
+      let after = since
+      for (let i = 0; i < 8; i++) {
+        const page = await driver.items({ session_id: id, after_seq: after }, readCtx)
+        if (watched.get(id) !== w) return { ok: true }
+        const historyChanged = !!page.history && w.history !== undefined && page.history !== w.history
+        if ((page.items?.length ?? 0) > 0 || page.to_seq !== w.last || historyChanged || page.from_seq === 0) {
+          const moreAfter = i === 7 && page.more_after === true
+          peer?.notify("session.items", {
+            session_id: id, items: page.items ?? [], history: page.history,
+            from_seq: page.from_seq ?? after, to_seq: page.to_seq, ...(moreAfter ? { more_after: true } : {}),
+          })
+          w.last = page.to_seq
+        }
+        if (page.history !== undefined) w.history = page.history
+        if (!page.more_after) break
+        after = page.to_seq
+      }
+    } else {
+      const at = await cursorOf(id, readCtx)
+      // The cursor may already include an append accepted during this read. It only
+      // reports the tip, so the held append still has to reach the subscriber.
+      const first = w.held.find(entry => entry !== STREAM_END)
+      w.last = at.seq
+      if (first) {
+        const from = first.fromSeq ?? Math.max(0, (first.items[0]?.seq ?? first.toSeq) - 1)
+        w.last = Math.min(w.last, from)
+      }
+      w.history = at.history
+    }
+  } catch (err) {
+    log(`persona: catch up ${id}: ${err.message}`)
+  } finally {
+    if (watched.get(id) === w) {
+      w.catchingUp = false
+      const held = w.held
+      w.held = []
+      for (const entry of held) {
+        if (entry === STREAM_END) sendStreamEnd(id, w)
+        else queue(id, w, entry)
+      }
+      if (w.pendingStream) sendStream(id, w.pendingStream)
+      w.pendingStream = undefined
+    }
+  }
+  return { ok: true }
+}
+function unwatch(params) {
+  const id = params.session_id
+  const w = watched.get(id)
+  if (w) {
+    clearTimeout(w.timer)
+    if (w.held.includes(STREAM_END)) sendStreamEnd(id)
+  }
+  watched.delete(id)
+  liveSent.delete(id)
+  if (w) watchChanged(id, false)
+  return { ok: true }
+}
+function unwatchAll(){for(const[id,w]of watched)clearTimeout(w.timer),watchChanged(id,!1);watched.clear(),liveSent.clear()}function watchChanged(id,watching,o){if(typeof driver.watchChanged=="function")try{driver.watchChanged(id,watching,o)}catch(err){log(`persona: watchChanged ${id}: ${err.message}`)}}function append(sessionId,{items,fromSeq,toSeq,history,update=!1,reset=!1}={}){if(typeof toSeq!="number")throw new Error("append needs toSeq");const w=watched.get(sessionId);if(!w){listed.has(sessionId)&&schedulePush(2e3);return!1}if(w.transcript||!peer||peer.closed)return!1;const a={items:Array.isArray(items)?items:[],fromSeq:typeof fromSeq=="number"?fromSeq:void 0,toSeq,history,update:update===!0,reset:reset===!0};if(w.catchingUp)return w.held.push(a),!0;return queue(sessionId,w,a)}function mergeBatchItems(dst,src){for(const it of src){const idx=it?.id!==void 0?dst.findIndex(old=>old?.id===it.id):-1;idx>=0?dst[idx]=it:dst.push(it)}}function rewrites(w,a){const current=w.batch?w.batch.history:w.history;return a.history!==void 0&&current!==void 0&&a.history!==current}function queue(id, w, a) {
   const rewritten = a.fromSeq === 0 || a.reset || rewrites(w, a)
   const inPlace = !rewritten && a.update && a.items.length > 0
   if (!rewritten && !inPlace && a.toSeq <= w.last && w.batch === undefined) return false
@@ -182,7 +315,26 @@ if((page.items?.length??0)>0||page.to_seq!==w.last||historyChanged||page.from_se
   }
   return true
 }
-function flush(id,w){clearTimeout(w.timer),w.timer=void 0;const b=w.batch;if(w.batch=void 0,!b||watched.get(id)!==w||!peer)return;const msg={session_id:id,items:b.items,to_seq:b.toSeq};b.fromSeq!==void 0&&(msg.from_seq=b.fromSeq),b.history!==void 0&&(msg.history=b.history),b.update&&(msg.update=!0),peer.notify("session.items",msg),w.last=b.rewritten?b.toSeq:Math.max(w.last,b.toSeq),b.history!==void 0&&(w.history=b.history)}function sendStream(id,s){const w=watched.get(id);if(!w||streams.get(id)!==s||!peer)return;if(w.catchingUp){w.pendingStream=s;return}w.batch&&flush(id,w),s.sentAt=Date.now(),peer.notify("session.delta",{session_id:id,text:s.text})}function stream(sessionId,text){if(!watched.has(sessionId)||!peer)return;let s=streams.get(sessionId);if(s||(s={text:"",timer:void 0,sentAt:0},streams.set(sessionId,s)),s.text=text,s.timer)return;const wait=Math.max(0,s.sentAt+STREAM_EVERY-Date.now());s.timer=setTimeout(()=>{s.timer=void 0,sendStream(sessionId,s)},wait),s.timer.unref?.()}function streamEnd(sessionId){const s=streams.get(sessionId),w=watched.get(sessionId);s&&clearTimeout(s.timer),streams.delete(sessionId),w&&(w.pendingStream=void 0),(s||w)&&(w&&!w.catchingUp&&w.batch&&flush(sessionId,w),peer?.notify("session.delta",{session_id:sessionId,text:""}))}function compactionSettled(sessionId,error){return typeof sessionId=="string"&&sessionId?!!peer?.notify("session.compaction.settled",error?{session_id:sessionId,error:String(error)}:{session_id:sessionId}):!1}function modeSet(sessionId,from,to,actor){return typeof sessionId=="string"&&sessionId&&typeof to=="string"&&to?!!peer?.notify("session.mode_set",{session_id:sessionId,...from?{from}:{},to,...actor?{actor}:{}}):!1}
+function flush(id,w){clearTimeout(w.timer),w.timer=void 0;const b=w.batch;if(w.batch=void 0,!b||watched.get(id)!==w||!peer)return;const msg={session_id:id,items:b.items,to_seq:b.toSeq};b.fromSeq!==void 0&&(msg.from_seq=b.fromSeq),b.history!==void 0&&(msg.history=b.history),b.update&&(msg.update=!0),peer.notify("session.items",msg),w.last=b.rewritten?b.toSeq:Math.max(w.last,b.toSeq),b.history!==void 0&&(w.history=b.history)}function sendStream(id,s){const w=watched.get(id);if(!w||streams.get(id)!==s||!peer)return;if(w.catchingUp){w.pendingStream=s;return}w.batch&&flush(id,w),s.sentAt=Date.now(),peer.notify("session.delta",{session_id:id,text:s.text})}function stream(sessionId,text){if(!watched.has(sessionId)||!peer)return;let s=streams.get(sessionId);if(s||(s={text:"",timer:void 0,sentAt:0},streams.set(sessionId,s)),s.text=text,s.timer)return;const wait=Math.max(0,s.sentAt+STREAM_EVERY-Date.now());s.timer=setTimeout(()=>{s.timer=void 0,sendStream(sessionId,s)},wait),s.timer.unref?.()}
+function sendStreamEnd(id, w) {
+  if (w?.batch) flush(id, w)
+  peer?.notify("session.delta", { session_id: id, text: "" })
+}
+function streamEnd(id) {
+  const s = streams.get(id)
+  const w = watched.get(id)
+  if (s) clearTimeout(s.timer)
+  streams.delete(id)
+  if (w) {
+    w.pendingStream = undefined
+    if (w.catchingUp && w.held.length > 0) {
+      w.held.push(STREAM_END)
+      return
+    }
+  }
+  if (s || w) sendStreamEnd(id, w)
+}
+function compactionSettled(sessionId,error){return typeof sessionId=="string"&&sessionId?!!peer?.notify("session.compaction.settled",error?{session_id:sessionId,error:String(error)}:{session_id:sessionId}):!1}function modeSet(sessionId,from,to,actor){return typeof sessionId=="string"&&sessionId&&typeof to=="string"&&to?!!peer?.notify("session.mode_set",{session_id:sessionId,...from?{from}:{},to,...actor?{actor}:{}}):!1}
 function live(sessionId, state) {
   if (typeof sessionId !== 'string' || !sessionId || !peer || peer.closed || !hubConnected || !nodeFeatures.includes('session_live')) return false
   if (state == null) {
@@ -231,11 +383,12 @@ function usage(report) {
   return peer.notify('usage.report', { session_id, ts, model, ...(request_id === undefined ? {} : { request_id }), input, output, cache_read, cache_write, reasoning })
 }
 function usageWindows(report) {
-  const { provider, name, plan, account_key: accountKey, sampled_at: sampledAt, windows } = report ?? {}
+  const { provider, name, plan, account_label: accountLabel, account_key: accountKey, sampled_at: sampledAt, windows } = report ?? {}
   const timestamp = (value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value))
   const text = (value, max) => typeof value === 'string' && value.length > 0 && Buffer.byteLength(value) <= max
   if (!text(provider, 64) || !text(name, 128) || !timestamp(sampledAt) || !Array.isArray(windows) || windows.length > 32 ||
       plan !== undefined && (typeof plan !== 'string' || Buffer.byteLength(plan) > 128) ||
+      accountLabel !== undefined && !text(accountLabel, 128) ||
       accountKey !== undefined && !text(accountKey, 128)) {
     throw new TypeError('usageWindows needs provider, name, sampled_at and at most 32 windows')
   }
@@ -250,9 +403,20 @@ function usageWindows(report) {
       ...(resetsAt === undefined ? {} : { resets_at: resetsAt }), ...(model ? { model } : {}) }
   })
   if (!peer || !nodeFeatures.includes('usage_windows')) return false
-  return peer.notify('usage.windows', { provider, name, ...(plan ? { plan } : {}), ...(accountKey ? { account_key: accountKey } : {}), sampled_at: sampledAt, windows: normalized })
+  return peer.notify('usage.windows', { provider, name, ...(plan ? { plan } : {}), ...(accountLabel ? { account_label: accountLabel } : {}), ...(accountKey ? { account_key: accountKey } : {}), sampled_at: sampledAt, windows: normalized })
 }
-function setHub(connected){return connected===hubConnected?!1:(hubConnected=connected,connected&&(hubBacks++,lastSessionsLine=void 0),log(`persona: the node's hub ${connected?"is back":"is gone"}`),!0)}function hubChanged(){if(hubConnected)reportAssistantPids();if(typeof options.onHub=="function")try{options.onHub(peer!==void 0&&hubConnected)}catch(err){log(`persona: onHub: ${err.message}`)}}function phoneFirst(sessionId){if(!peer||!hubConnected)return!1;if(answerFirst==="phone")return!0;if(answerFirst==="local")return!1;const at=phoneDriven.get(sessionId);return at!==void 0&&Date.now()-at<PHONE_DRIVEN_FOR?!0:listed.has(sessionId)?typeof driver.hasLocalClient=="function"&&driver.hasLocalClient(sessionId)===!1:!1}function waitingOnUser(sessionId){pending.set(sessionId,(pending.get(sessionId)??0)+1),schedulePush(50);let released=!1;return()=>{released||(released=!0,pending.set(sessionId,Math.max(0,(pending.get(sessionId)??1)-1)),schedulePush(50))}}function flushCancels(){if(!peer||!hubConnected)return;for(const id of cancellations.keys()){if(!peer.notify("interaction.cancel",{id}))break;cancellations.delete(id)}}function cancelInteraction(id){if(!id)return;for(cancellations.set(id,!0);cancellations.size>200;)cancellations.delete(cancellations.keys().next().value);flushCancels()}async function ask(interaction,{signal,timeoutSeconds}={}){const sessionId=interaction.session_id;pending.set(sessionId,(pending.get(sessionId)??0)+1),schedulePush(50);try{let lost;const resumable=()=>((!lost||lost.backs!==hubBacks)&&(lost={at:Date.now(),backs:hubBacks}),Date.now()-lost.at<resumeWait);for(;;){if(signal?.aborted)throw signal.reason??new Error("aborted");const p=peer;if(!p){if(!resumable())return{dismiss:!0};await sleep(1e3,signal);continue}try{listed.has(sessionId)||await listNow();const params={interaction};return timeoutSeconds&&(params.timeout_seconds=timeoutSeconds),await p.call("interaction.create",params,{timeoutMs:0,signal})}catch(err){if(signal?.aborted)throw err;if(err instanceof RpcError&&(err.code==="node_gone"||err.code==="closed")&&resumable()){await sleep(1e3,signal);continue}return log(`persona: ask the phone: ${err.message}`),{dismiss:!0}}}}catch(err){throw signal?.aborted&&cancelInteraction(interaction.id),err}finally{pending.set(sessionId,Math.max(0,(pending.get(sessionId)??1)-1)),schedulePush(50)}}async function request(source, method, params, signal) {
+function setHub(connected){return connected===hubConnected?!1:(hubConnected=connected,connected&&(hubBacks++,lastSessionsLine=void 0),log(`persona: the node's hub ${connected?"is back":"is gone"}`),!0)}function hubChanged(){if(hubConnected)reportAssistantPids();if(typeof options.onHub=="function")try{options.onHub(peer!==void 0&&hubConnected)}catch(err){log(`persona: onHub: ${err.message}`)}}function phoneFirst(sessionId){if(!peer||!hubConnected)return!1;if(answerFirst==="phone")return!0;if(answerFirst==="local")return!1;const at=phoneDriven.get(sessionId);return at!==void 0&&Date.now()-at<PHONE_DRIVEN_FOR?!0:listed.has(sessionId)?typeof driver.hasLocalClient=="function"&&driver.hasLocalClient(sessionId)===!1:!1}function waitingOnUser(sessionId){pending.set(sessionId,(pending.get(sessionId)??0)+1),schedulePush(50);let released=!1;return()=>{released||(released=!0,pending.set(sessionId,Math.max(0,(pending.get(sessionId)??1)-1)),schedulePush(50))}}function flushCancels(){if(!peer||!hubConnected)return;for(const id of cancellations.keys()){if(!peer.notify("interaction.cancel",{id}))break;cancellations.delete(id)}}function cancelInteraction(id){if(!id)return;for(cancellations.set(id,!0);cancellations.size>200;)cancellations.delete(cancellations.keys().next().value);flushCancels()}
+
+// An ask that could not reach the node/hub is not the same as a person handing the card back. The marker lets an ACP
+// bridge answer with a transport error instead of a cancellation, which agents otherwise report as a user denial.
+const ASK_RETRY_CODES = new Set(['node_gone', 'closed'])
+const ASK_UNAVAILABLE_CODES = new Set(['runtime_conflict', 'runtime_unavailable', 'unavailable', 'hub_away', 'hub_stopping', 'state_loading'])
+function askUnavailable(code) {
+  return { dismiss: true, unavailable: true, error_code: code || 'unavailable' }
+}
+async function ask(interaction,{signal,timeoutSeconds}={}){const sessionId=interaction.session_id;pending.set(sessionId,(pending.get(sessionId)??0)+1),schedulePush(50);try{let lost;const resumable=()=>((!lost||lost.backs!==hubBacks)&&(lost={at:Date.now(),backs:hubBacks}),Date.now()-lost.at<resumeWait);for(;;){if(signal?.aborted)throw signal.reason??new Error("aborted");const p=peer;if(!p){if(resumable()){await sleep(1e3,signal);continue}return askUnavailable("node_gone")}try{listed.has(sessionId)||await listNow();const params={interaction};timeoutSeconds&&(params.timeout_seconds=timeoutSeconds);return await p.call("interaction.create",params,{timeoutMs:0,signal})}catch(err){if(signal?.aborted)throw err;const code=err instanceof RpcError?err.code:"";if(ASK_RETRY_CODES.has(code)&&resumable()){await sleep(1e3,signal);continue}log(`persona: ask the phone: ${err.message}`);if(ASK_RETRY_CODES.has(code)||ASK_UNAVAILABLE_CODES.has(code))return askUnavailable(code);return{dismiss:!0}}}}catch(err){throw signal?.aborted&&cancelInteraction(interaction.id),err}finally{pending.set(sessionId,Math.max(0,(pending.get(sessionId)??1)-1)),schedulePush(50)}}
+
+async function request(source, method, params, signal) {
   let binding
   if (Object.hasOwn(params, 'input_binding')) {
     const { input_binding, ...driverParams } = params

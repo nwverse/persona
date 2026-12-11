@@ -182,6 +182,10 @@ export class ApiError extends Error {
   }
 }
 
+/** The reasons of a computer's history not_found that the hub words in a plain sentence of its own, in the reader's
+ *  language (server apierr notFoundKeys: proto.NotFoundNoTranscript, NotFoundUnknownSession, NotFoundSessionUnreadable). */
+const HUB_WORDED_HISTORY_REASONS = new Set(["no_transcript", "unknown_session", "session_unreadable"]);
+
 /** A computer's 404 not_found about a session's history (#11450): it carries the computer's `reason`, or its words in
  * `detail`. The hub's own 404 (an unknown computer, a missing route) carries neither, and may answer otherwise later. */
 export function sessionHistoryNotFound(e: unknown): e is ApiError {
@@ -204,7 +208,7 @@ export function notifyUnauthorized(): void {
 
 /**
  * The pong timeout (seconds) this page asks the hub for in client_hello. The hub's default of 15 s is tight on a
- * high-latency link whose outbound path can change: a ping or its pong lost across a switch can close the socket
+ * high-latency link: a ping or its pong lost during a brief interruption can close the socket
  * (pong_timeout). 45 s rides through a switch yet stays under the page's own 70 s quiet
  * limit, so a dead link is still dropped. Only the timeout is asked for: the 20 s interval stays the hub's.
  */
@@ -626,12 +630,12 @@ export function attachSession(mid: string, sid: string): Promise<unknown> {
   return api(`${sessionPath(mid, sid)}/attach`, { method: "POST" });
 }
 
-// An <img> can't send a header: the hub also takes the token as a query parameter (it never logs queries).
+// Tokenless session image URL: callers that fetch send Authorization headers; <img> elements sign via lib/url-sign.ts.
 export function imageURL(mid: string, sid: string, itemID: string, options?: { preview: number; version?: string }) {
-  const original = `${BASE}/api/v1${sessionPath(mid, sid)}/items/${enc(itemID)}/image?token=${enc(getToken())}`;
+  const original = `${BASE}/api/v1${sessionPath(mid, sid)}/items/${enc(itemID)}/image`;
   if (!options) return original;
   const version = options.version ? `&v=${enc(options.version)}` : "";
-  return `${original}&preview=${options.preview}${version}`;
+  return `${original}?preview=${options.preview}${version}`;
 }
 
 /** An item whole, when the page carries it cut (Item.full_size): `GET …/items/{id}/full`. */
@@ -646,20 +650,16 @@ export async function visualizationHTML(mid: string, sid: string, itemID: string
   return blob.text();
 }
 
-/** A machine file's bytes by Range (docs/protocol/protocol.md "File preview"): `<video>` / `<audio>` seek through it, a viewer
- * fetches it whole. `inline` lets the browser show it in place (images, media, PDF only; anything else downloads). */
+/** Tokenless machine file download route (docs/protocol/protocol.md "File preview"): fetch callers send Authorization
+ * headers, while browser links/media use short-lived single-file signed URLs (`lib/url-sign.ts`). */
 export function fileDownloadURL(mid: string, path: string, cwd?: string, opts: { inline?: boolean } = {}) {
-  return `${BASE}/api/v1/machines/${enc(mid)}/file/download?path=${enc(path)}&cwd=${enc(cwd ?? "")}${opts.inline ? "&inline=1" : ""}&token=${enc(getToken())}`;
+  return `${BASE}/api/v1/machines/${enc(mid)}/file/download?path=${enc(path)}&cwd=${enc(cwd ?? "")}${opts.inline ? "&inline=1" : ""}`;
 }
 
-/** A machine file's thumbnail, at most `size` px on its long side, or 404 `no_thumbnail`.
- * A caller that adds the file's version can reuse the URL across reloads with `thumb=v2-<node_version>`.
- * This bypasses legacy cache entries and changes after a node upgrade. Bump the prefix if web processing changes.
- * A path-only caller or an unknown node version uses a page-load epoch. A stored version can be corrected once by
- * the machine list. An epoch chosen from this page's list or from the page-load fallback stays fixed for the page.
- * A local node rebuild with the same version relies on the processing version in the ETag after the one-day cache expires. */
+/** Tokenless machine file thumbnail route, at most `size` px on its long side, or 404 `no_thumbnail`.
+ * Media elements sign this URL via `lib/url-sign.ts` instead of embedding the long-lived device token. */
 export function fileThumbURL(mid: string, path: string, cwd?: string, size = 256, opts?: { versioned?: boolean }) {
-  return `${BASE}/api/v1/machines/${enc(mid)}/file/thumb?path=${enc(path)}&cwd=${enc(cwd ?? "")}&size=${size}&token=${enc(getToken())}&thumb=${enc(thumbEpoch(mid, !!opts?.versioned))}`;
+  return `${BASE}/api/v1/machines/${enc(mid)}/file/thumb?path=${enc(path)}&cwd=${enc(cwd ?? "")}&size=${size}&thumb=${enc(thumbEpoch(mid, !!opts?.versioned))}`;
 }
 
 export function isAbort(e: unknown): e is DOMException {
@@ -729,6 +729,10 @@ export function errorText(e: unknown): string {
     const status = `HTTP ${e.status}`;
     const detail = e.code === "internal" && e.status >= 500 ? status
       : e.message && e.message !== status ? `${status}: ${e.message}` : status;
+    // A computer that can't find a session's history says why, worded by the hub in the reader's language (#11388): that
+    // sentence, not "it may be missing or unsupported here, refresh or update" (#28383). Only for the reasons the hub
+    // has its own plain sentence for (apierr notFoundKeys); any other reason keeps the line below.
+    if (sessionHistoryNotFound(e) && HUB_WORDED_HISTORY_REASONS.has(String(e.body.reason)) && e.message.trim()) return e.message.trim();
     if (e.status === 404 || e.code === "not_found" || /^not[ _]found$/i.test(e.message.trim())) {
       return t("lib-api.not_found", { detail });
     }

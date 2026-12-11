@@ -111,6 +111,15 @@ class AppStyleStore(context: Context) {
         preferences.edit().putBoolean(KEY_NATIVE_INBOX_CHATS, enabled).apply()
         currentNativeInboxChats.value = enabled
     }
+
+    /** Settings › Labs: the experimental terminal renderer, off by default on each device. */
+    private val currentTerminalNativeVt = MutableStateFlow(preferences.getBoolean(KEY_TERMINAL_NATIVE_VT, false))
+    val terminalNativeVt: StateFlow<Boolean> = currentTerminalNativeVt.asStateFlow()
+    fun setTerminalNativeVt(enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_TERMINAL_NATIVE_VT, enabled).apply()
+        currentTerminalNativeVt.value = enabled
+    }
+
     /** Settings › Connectors › Lark: the optional Messages place on this device, independent of the current hub. */
     private val currentLarkHomeMessages = MutableStateFlow(preferences.getBoolean(KEY_LARK_HOME_MESSAGES, false))
     val larkHomeMessages: StateFlow<Boolean> = currentLarkHomeMessages.asStateFlow()
@@ -189,6 +198,17 @@ class AppStyleStore(context: Context) {
         SidebarIconMode.fromKey(preferences.getString(KEY_SIDEBAR_ICON_MODE, null))
     } catch (_: ClassCastException) {
         SidebarIconMode.Default
+    }
+
+    /** Settings › Appearance: show conversation task trees on this device, off by default. */
+    private val currentSidebarConversationTree = MutableStateFlow(preferences.getBoolean(KEY_SIDEBAR_CONVERSATION_TREE, false))
+    val sidebarConversationTreeEnabled: StateFlow<Boolean> = currentSidebarConversationTree.asStateFlow()
+
+    fun setSidebarConversationTreeEnabled(enabled: Boolean) {
+        preferences.edit().apply {
+            if (enabled) putBoolean(KEY_SIDEBAR_CONVERSATION_TREE, true) else remove(KEY_SIDEBAR_CONVERSATION_TREE)
+        }.apply()
+        currentSidebarConversationTree.value = enabled
     }
 
     private val currentTheme = MutableStateFlow(preferences.getString(KEY_THEME, null))
@@ -334,12 +354,14 @@ class AppStyleStore(context: Context) {
         const val KEY_COLOR = "color"
         const val KEY_DENSITY = "layout-density"
         const val KEY_NATIVE_INBOX_CHATS = "native-inbox-chats"
+        const val KEY_TERMINAL_NATIVE_VT = "terminal-native-vt"
         const val KEY_LARK_HOME_MESSAGES = "integrations.lark.enabled"
         const val KEY_NEEDS_YOU_AUTO_OPEN = "needs_you_auto_open"
         const val KEY_RETURN_KEY_SENDS = "return_key_sends"
         const val KEY_AGENT_ICON_BACKDROP = "agent_icon_backdrop"
         const val KEY_AGENT_ENGINE_BADGE = "agent_engine_badge"
         const val KEY_SIDEBAR_ICON_MODE = "sidebar_icons"
+        const val KEY_SIDEBAR_CONVERSATION_TREE = "sidebar_conversation_tree"
     }
 }
 

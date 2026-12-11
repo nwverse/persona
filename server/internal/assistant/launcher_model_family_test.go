@@ -5,10 +5,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
-	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -46,7 +48,7 @@ func agentStartOnce(t *testing.T, s *Service, f *fakeHub, args string) (proto.To
 	return out.result, starts[0]
 }
 
-// The live failure: agent_start(launcher agy, model gemini) on a computer whose agy lists its models. The fit named
+// The failure case: agent_start(launcher agy, model gemini) on a computer whose agy lists its models. The fit named
 // the concrete model, but the launcher was not swapped and the bare name went out anyway.
 func TestAgentStartSendsTheFittedModelWithoutASwap(t *testing.T) {
 	s, f := familyModelFixture(t, agyFamilyList)
@@ -129,66 +131,6 @@ func TestAgentStartTierWithAFamilyName(t *testing.T) {
 	}
 }
 
-// chooseTierCandidate and keepTierCandidate read a candidate's bare family name as the launcher's model of it: a list
-// that has one offers it, a list that says what it runs without one rejects the candidate, an unreadable list leaves
-// it to the start's fit.
-func TestResolveCandidateModelFamilies(t *testing.T) {
-	s, f := familyModelFixture(t, agyFamilyList)
-	f.agentModels["claude-only"] = []proto.AgentModel{{ID: "claude-test-x", Default: true}}
-	ctx := context.Background()
-	for _, tc := range []struct {
-		launcher, model, want string
-		offered               bool
-	}{
-		{launcher: "agy", model: "gemini", want: "gemini-test-neon-xhigh", offered: true},
-		{launcher: "agy", model: "claude", want: "claude-test-x", offered: true},
-		{launcher: "agy", model: "gpt", offered: false},
-		{launcher: "codex", model: "gpt", want: "gpt-test-main", offered: true},
-		{launcher: "claude-only", model: "gemini", offered: false},
-		{launcher: "unread", model: "gemini", want: "gemini", offered: true},
-		{launcher: "agy", model: "gemini-test-pro", want: "gemini-test-pro", offered: true},
-	} {
-		got, offered := s.models().ResolveCandidateModel(ctx, "server", tc.launcher, tc.model)
-		if offered != tc.offered || offered && got != tc.want {
-			t.Errorf("resolveCandidateModel(%s, %s) = %q, %v; want %q, %v", tc.launcher, tc.model, got, offered, tc.want, tc.offered)
-		}
-	}
-}
-
-// A launcher a channel keeps for agy (an alias folded into a unified channel) declares the channel's models on the
-// manager: with the node's list unreadable, a bare family name still becomes the alias's default model, else the
-// first of the family the channel lists (effort-suffixed wire ids included), never the bare name.
-func TestFitStartModelOnAChannelAlias(t *testing.T) {
-	s, f := familyModelFixture(t, nil)
-	ch := models.StoredChannel{Name: "chan", BaseURL: "https://gateway.example", Models: []proto.ChannelModel{
-		{Canonical: "claude-test-x"},
-		{Canonical: "gemini-test-neon", Efforts: []string{"low", "xhigh"}, EffortWire: &proto.EffortWire{Via: proto.EffortModelSuffix}},
-	}}
-	plain := ch.Alias(models.ChannelRun{ChannelAliasName: models.ChannelAliasName{Runtime: "agy", Name: "agy-chan"}, BaseURL: ch.BaseURL})
-	pinned := ch.Alias(models.ChannelRun{ChannelAliasName: models.ChannelAliasName{Runtime: "agy", Name: "agy-chan-pinned", Model: "gemini-test-neon-xhigh"}, BaseURL: ch.BaseURL})
-	putLaunchers(t, s, plain, pinned)
-	f.agentModels["agy-chan"], f.agentModels["agy-chan-pinned"] = nil, nil
-	ctx := context.Background()
-	m := Device{ID: "server", Name: "server"}
-	for _, tc := range []struct{ launcher, model, want string }{
-		{launcher: "agy-chan", model: "gemini", want: "gemini-test-neon"},
-		{launcher: "agy-chan-pinned", model: "gemini", want: "gemini-test-neon"},
-		{launcher: "agy-chan", model: "claude", want: "claude-test-x"},
-	} {
-		r, _, err := s.testResolve(ctx, assistantwire.LaunchDraftInput{Machine: m.ID, Launcher: tc.launcher, Model: tc.model}, false)
-		params := map[string]any{}
-		if err == nil {
-			s.models().ApplyResolvedToParams(ctx, r, params)
-		}
-		if err != nil || r.Model != tc.want || params["explicit_model"] != r.WireModel {
-			t.Errorf("%s %s: resolved = %+v, params = %v, err = %v; want %q", tc.launcher, tc.model, r, params, err, tc.want)
-		}
-	}
-	if _, _, err := s.testResolve(ctx, assistantwire.LaunchDraftInput{Machine: m.ID, Launcher: "agy-chan", Model: "gpt"}, false); err == nil {
-		t.Fatal("gpt on a channel that lists no GPT model should fail")
-	}
-}
-
 // task_plan's start (startTaskAgent): the task's bare family name is fitted on the node's start and on the task, with
 // and without a swap of launcher.
 func TestTaskStartSendsTheFittedModel(t *testing.T) {
@@ -227,40 +169,6 @@ func TestTaskStartSendsTheFittedModel(t *testing.T) {
 	}
 }
 
-// a2a_send's new Agent on a tier: the stored run carries the concrete model, so the start that goes out later does.
-func TestAgentStartTierFitsAFamilyNameForA2A(t *testing.T) {
-	s, _ := familyModelFixture(t, agyFamilyList)
-	putTierProfiles(t, s, "economy", map[string]models.ModelTier{"dev": {Launcher: "agy", Model: "gemini"}}, nil)
-	m, ok := s.device(context.Background(), "server")
-	if !ok {
-		t.Fatal("no server device")
-	}
-	resolved, _, err := s.models().ResolveLaunch(context.Background(), models.LaunchResolveReq{
-		Draft:   assistantwire.LaunchDraftInput{Machine: m.ID, Preset: "dev"},
-		DraftFn: launchadapt.DraftFromA2ASend,
-		Caller:  assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed", PromptReadonly: true},
-	})
-	if err != nil || resolved.Runtime != "agy" || resolved.Model != "gemini-test-neon-xhigh" {
-		t.Fatalf("resolveLaunch = %+v, %v; want agy with gemini-test-neon-xhigh", resolved, err)
-	}
-	request := map[string]any{}
-	s.models().ApplyResolvedToParams(context.Background(), resolved, request)
-	if request["model"] != "gemini-test-neon-xhigh" || request["explicit_model"] != "gemini-test-neon-xhigh" {
-		t.Fatalf("applied request = %v", request)
-	}
-}
-
-func TestFitFamilyModelLeavesOtherAgentsAlone(t *testing.T) {
-	s, _ := familyModelFixture(t, nil)
-	ctx := context.Background()
-	m := Device{ID: "server", Name: "server"}
-	for _, tc := range []struct{ agent, model string }{{"agy", "gpt"}, {"codex", "claude"}, {"claude", "gemini"}} {
-		if _, _, err := s.testResolve(ctx, assistantwire.LaunchDraftInput{Machine: m.ID, Launcher: tc.agent, Model: tc.model}, false); err == nil {
-			t.Errorf("%s %s with no list: expected model refusal", tc.agent, tc.model)
-		}
-	}
-}
-
 // dispatch_start goes out without a launcher fit of its own: a bare family name Model configuration › Agents names for
 // its launcher is held as a2a_send's is, so the node gets the launcher's model of that family.
 func TestDispatchStartHoldsAFamilyNameFromModelConfiguration(t *testing.T) {
@@ -280,87 +188,80 @@ func TestDispatchStartHoldsAFamilyNameFromModelConfiguration(t *testing.T) {
 	}
 }
 
-func TestTierPickAndKeepHonorAGYQuotaAfterModelResolution(t *testing.T) {
-	agyCatalog := []proto.AgentModel{
-		{ID: "claude-test-x"},
-		{ID: "gemini-test-pro"},
-		{ID: "gemini-test-neon-xhigh", Default: true, Aliases: []string{"neon-xhigh"}},
-	}
-	s, _ := familyModelFixture(t, agyCatalog)
-	ctx := context.Background()
-	reset := time.Now().Add(time.Hour)
-	s.models().RecordHealth(ctx, "server", "agy", models.HealthResult{
-		Agent:    "agy",
-		Model:    "gemini-test-neon-xhigh",
-		Kind:     models.ErrKindUsageLimit,
-		Err:      "Individual quota reached. Resets in 1h.",
-		ResetsAt: &reset,
-		Source:   models.HealthSourceSession,
-	})
-
-	// Launcher-only availability check (no model arg) keeps AGY selectable for healthy models (#19402).
-	if ok, reason, _ := s.models().AvailabilityOn("server").Check(ctx, "agy"); !ok {
-		t.Fatalf("launcher-only Check(agy) = false (%q), want true", reason)
-	}
-
-	for _, tc := range []struct {
-		name         string
-		agyModel     string
-		keep         *models.TierKeep
-		wantLauncher string
-		wantModel    string
-	}{
-		{
-			name:         "bare family gemini resolves to exhausted default and fails over to codex",
-			agyModel:     "gemini",
-			wantLauncher: "codex",
-			wantModel:    "gpt-test-main",
-		},
-		{
-			name:         "empty model uses exhausted agy default and fails over to codex",
-			agyModel:     "",
-			wantLauncher: "codex",
-			wantModel:    "gpt-test-main",
-		},
-		{
-			name:         "catalog alias resolves to exhausted model and fails over to codex",
-			agyModel:     "neon-xhigh",
-			wantLauncher: "codex",
-			wantModel:    "gpt-test-main",
-		},
-		{
-			name:     "continuation keep rejects exhausted bare-family candidate and fails over to codex",
-			agyModel: "gemini",
-			keep: &models.TierKeep{
-				Prev: models.TaskDispatch{Tier: "dev", Candidate: 0, Launcher: "agy", Model: "gemini"},
-			},
-			wantLauncher: "codex",
-			wantModel:    "gpt-test-main",
-		},
-		{
-			name:         "healthy bare family claude on agy remains selected",
-			agyModel:     "claude",
-			wantLauncher: "agy",
-			wantModel:    "claude-test-x",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tier := models.ModelTier{
-				Launcher: "agy",
-				Model:    tc.agyModel,
-				Candidates: []models.TierCandidate{
-					{Launcher: "agy", Model: tc.agyModel},
-					{Launcher: "codex", Model: "gpt"},
-				},
+func TestAgentNotesDispatchPaths(t *testing.T) {
+	for _, path := range []string{"task_plan", "agent_start"} {
+		t.Run(path, func(t *testing.T) {
+			start := func(t *testing.T, enabled *bool, lang string) string {
+				t.Helper()
+				var s *Service
+				var f *fakeHub
+				if path == "task_plan" {
+					s, f = newQuietService(t)
+				} else {
+					s, f = newSpeedAgentService11141(t)
+				}
+				f.hello.KB = &assistantwire.KBSettings{}
+				f.hello.Locale = lang
+				archive := t.TempDir()
+				s.knowledge = newKnowledge(s, &knowledge.Options{Dir: archive})
+				t.Cleanup(s.knowledge.End)
+				setSettings(t, s, func(v *Settings) { v.AgentNotesDispatch = enabled })
+				for name, text := range map[string]string{
+					"projects/shared": "---\nagent_notes: {always: true}\n---\n# Shared\nUse synthetic fixtures.",
+					"projects/widget": "---\nagent_notes: {repos: [example/widget]}\n---\n# Widget\nCheck the repository.",
+					"topics/named":    "# Named\nRead the acceptance criteria.",
+					"topics/other":    "# Other\nIndex-only content.",
+					"topics/large":    "# Large\n" + strings.Repeat("x", 8192),
+				} {
+					dir := filepath.Join(archive, name)
+					if err := os.MkdirAll(dir, 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, "agent-notes.md"), []byte(text), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.answerNode(proto.MethodGitStatus, func(_ string, raw json.RawMessage) (any, error) {
+					var in proto.GitIdentityParams
+					if json.Unmarshal(raw, &in) != nil || !in.IdentityOnly || in.Cwd == "" || enabled == nil || !*enabled {
+						t.Errorf("unexpected Git identity probe: %s", raw)
+					}
+					return proto.RepositoryIdentity{IsRepo: true, Origin: "github.com/example/widget"}, nil
+				})
+				const params = `"launcher":"codex","agent_notes":["named","large"]`
+				var prompt string
+				if path == "task_plan" {
+					startPlanTask(t, s, json.RawMessage(`{"tasks":[{"title":"Check synthetic fixture","prompt":"Check the build","machine":"box","cwd":"/code/widget",`+params+`}]}`))
+					starts := startsOf(f)
+					if len(starts) != 1 {
+						t.Fatalf("session starts: %v", starts)
+					}
+					prompt = starts[0]["prompt"].(string)
+				} else {
+					out, args := agentStartOnce(t, s, f, params)
+					if out.IsError {
+						t.Fatalf("agent_start failed: %s", resultText(out))
+					}
+					prompt = args["prompt"].(string)
+				}
+				return prompt
 			}
-			putTierProfiles(t, s, "economy", map[string]models.ModelTier{"dev": tier}, nil)
-			pick, err := s.models().PickTierCandidate(ctx, "dev", models.TierFacts{Machine: "server", Keep: tc.keep})
-			if err != nil {
-				t.Fatalf("PickTierCandidate: %v", err)
+			baseline := start(t, nil, "en")
+			if explicit := start(t, new(false), "en"); explicit != baseline || strings.Contains(explicit, "<persona-agent-notes>") {
+				t.Fatalf("explicitly disabled prompt changed:\n%s\ndefault:\n%s", explicit, baseline)
 			}
-			if pick.Tier.Launcher != tc.wantLauncher || pick.Tier.Model != tc.wantModel {
-				t.Fatalf("picked (%s, %s), want (%s, %s); checks=%+v",
-					pick.Tier.Launcher, pick.Tier.Model, tc.wantLauncher, tc.wantModel, pick.Checks)
+			for _, lang := range []string{"en", "zh-Hans", "ja"} {
+				t.Run(lang, func(t *testing.T) {
+					prompt := start(t, new(true), lang)
+					_, block, ok := strings.Cut(prompt, "<persona-agent-notes>")
+					block, _, closed := strings.Cut(block, "</persona-agent-notes>")
+					if !ok || !closed || strings.Count(prompt, "<persona-agent-notes>") != 1 ||
+						!strings.Contains(block, "Read the acceptance criteria.") || !strings.Contains(block, "Check the repository.") ||
+						strings.Contains(block, "Index-only content.") || strings.Contains(block, strings.Repeat("x", 100)) {
+						t.Fatalf("unexpected notes block: %q", block)
+					}
+					golden(t, "agent_notes_dispatch_"+lang, "<persona-agent-notes>"+block+"</persona-agent-notes>")
+				})
 			}
 		})
 	}

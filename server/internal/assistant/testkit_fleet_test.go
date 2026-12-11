@@ -21,11 +21,13 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/chatsearch"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -50,7 +52,7 @@ type fleetDevs struct {
 	machines     map[string]*fleetNode
 	order        []string
 	usage        assistantwire.UsageSummary
-	capacity     proto.CapacitySnapshot // what CapacitySnapshot answers (capacity_test.go)
+	capacity     proto.CapacitySnapshot // what CapacitySnapshot answers (candidate_routing_trial_test.go)
 	accounts     []proto.UsageAccount   // what UsageAccounts answers (candidate_headroom_test.go)
 	gatewayRetry func(source, provider string, now time.Time) time.Time
 	gateways     proto.GatewayAccounts
@@ -1821,7 +1823,7 @@ func cardAwaited(s *Service, id string) bool {
 func waitAgentTabNaming(t *testing.T, s *Service) {
 	t.Helper()
 	done := make(chan struct{})
-	go func() { s.agentNames.runs.Wait(); close(done) }()
+	go func() { s.agentNaming().NamingPasses().Wait(); close(done) }()
 	recvWithin(t, done, 5*time.Second, "background tab naming did not finish")
 }
 
@@ -2160,6 +2162,7 @@ const (
 	sessionReviewMachine  = "mac"
 	sessionReviewSource   = "source"
 	sessionReviewSourceWD = "/code/app"
+	sessionReviewPrefix   = sessionreview.ReviewIDPrefix // the review cards' ids start with it
 )
 
 type sessionReviewFixture struct {
@@ -2285,9 +2288,7 @@ func (fx *sessionReviewFixture) finish(t *testing.T, reviewer, raw, displayed st
 	waitFor(t, "the finished session-review card", func() bool {
 		for _, ix := range sessionReviewCards(fx.ft.s) {
 			if strings.Contains(ix.ReviewReport, displayed) {
-				fx.ft.s.sessionReviews.mu.Lock()
-				defer fx.ft.s.sessionReviews.mu.Unlock()
-				return len(fx.ft.s.sessionReviews.taking) == 0 // sessionReviewTurnEnded took this run before its card
+				return fx.ft.s.sessionReviewComp().TakingCountForTest() == 0 // sessionReviewTurnEnded took this run before its card
 			}
 		}
 		return false
@@ -2778,11 +2779,11 @@ func answerFleet(t *testing.T) (*fleetTest, proto.Interaction, chan proto.Resolu
 	return ft, ix, done
 }
 
-// startAttention runs s's liveLoop until the test ends: its devices keep every summary it hands over.
+// startAttention runs s's live loop until the test ends: its devices keep every summary it hands over.
 func startAttention(t *testing.T, s *Service) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	go s.liveLoop(ctx)
+	go s.fleetLive().Loop(ctx)
 }
 
 // Screens with a dialog the manager can read (screen.ParseDialog). Raw node UI
@@ -4841,9 +4842,9 @@ func (d *listCountingDevs) Sessions(id string) ([]proto.Session, bool) {
 
 func (d *listCountingDevs) lists() int { return int(d.n.Load()) }
 
-// settle waits until no background pass has copied a machine's whole list for a quiet window (longer than liveLoop's
-// 100 ms coalescing): a pass the fixture started counts too, so the count after it belongs to the call under test
-// alone, not to whenever the background work happened to land.
+// settle waits until no background pass has copied a machine's whole list for a quiet window (longer than the live
+// loop's 100 ms coalescing): a pass the fixture started counts too, so the count after it belongs to the call under
+// test alone, not to whenever the background work happened to land.
 func (d *listCountingDevs) settle() {
 	poll := time.NewTicker(200 * time.Millisecond)
 	defer poll.Stop()
@@ -4942,10 +4943,8 @@ func a2aAssistantWakeFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore,
 	return s, h, st, cfg, a2aSessionCaller(caller), target
 }
 
-func agentNameRecordOf(s *Service, machine, sid string) agentNameRecord {
-	s.agentNames.mu.Lock()
-	defer s.agentNames.mu.Unlock()
-	return s.agentNames.records[agentNameKey(machine, sid)]
+func agentNameRecordOf(s *Service, machine, sid string) agentnaming.Record {
+	return s.agentNaming().LedgerRecord(agentnaming.Key(machine, sid))
 }
 
 func namingFixture(t *testing.T, answer func(http.ResponseWriter, *http.Request)) (*Service, *fakeHub, *atomic.Int32) {
@@ -5229,4 +5228,29 @@ func taskLedger(t *testing.T, s *Service, convs ...string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// failTodoLoadStore: its todo book (to-dos and their agents, #22980) cannot be read; the rest delegates to memory.
+type failTodoLoadStore struct {
+	*profileTaskStore
+	todoStore
+	block <-chan struct{}
+}
+
+func newFailTodoLoadStore() *failTodoLoadStore {
+	return &failTodoLoadStore{profileTaskStore: &profileTaskStore{
+		memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
+}
+func (st *failTodoLoadStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {
+	return nil, errors.New("the todo book is unavailable")
+}
+func (st *failTodoLoadStore) ListTodos(ctx context.Context) ([]db.TodoRow, error) {
+	if st.block != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-st.block:
+		}
+	}
+	return nil, errors.New("the todo book is unavailable")
 }

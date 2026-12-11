@@ -69,15 +69,17 @@ var (
 )
 
 // Scene byte budgets for the fixed core sets (the #23568 design). The budget test measures the real compact
-// definitions with prompts.Tool and fails if a core grows past its cap. Caps are in bytes (KiB). The AgentLeader
-// cap was re-baselined to 28 KiB at merge base 5773b594: its six contract-fixed tools (== assistantwire.AgentOwnTools)
-// measure 25,575 en compact bytes there (the design's 20,357 was measured at the older f674b2ed base; the growth
-// is upstream task_plan/task_review schema content, not a change to the core list). The cap still blocks growth.
+// definitions with prompts.Tool and fails if a core grows past its cap. The Main, Ordinary and Space caps are
+// pinned to the measured totals for the eager task tools (#28419) plus 1,132 B for conversation_send (#28851).
+// The AgentLeader cap was re-baselined to
+// 28 KiB at merge base 5773b594: its six contract-fixed tools (== assistantwire.AgentOwnTools)
+// fit within that baseline; the difference from the earlier estimate is upstream task_plan/task_review schema
+// content, not a change to the core list. The cap still blocks growth.
 const (
-	MainCoreBudget     = 40 * 1024
+	MainCoreBudget     = 43_424
 	LeaderCoreBudget   = 60 * 1024
-	OrdinaryCoreBudget = 18 * 1024
-	SpaceCoreBudget    = 18 * 1024
+	OrdinaryCoreBudget = 30_054
+	SpaceCoreBudget    = 31_292
 	// agent_communication joins the card-free Agent core (#22464). Its real definition measures 12,859 B at this
 	// head; the 13 KiB Agent cap is the explicitly approved one-off exception for this addition, not a raise for
 	// the other scenes. The matching Agent and AgentLeader review-bound exceptions are pinned in core_budget_test.go.
@@ -106,7 +108,7 @@ func SceneBudget(scene Scene) int {
 	}
 }
 
-// foldingScene reports whether the ST1 folding policy owns the scene's core set. Background and Aside keep their
+// foldingScene reports whether the folding policy owns the scene's core set. Background and Aside keep their
 // existing narrow-list semantics and Guest is never folded (design #23568).
 func foldingScene(scene Scene) bool {
 	return SceneBudget(scene) > 0

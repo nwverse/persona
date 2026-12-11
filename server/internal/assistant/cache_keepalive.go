@@ -9,17 +9,7 @@ import (
 )
 
 func cacheKeepaliveOf(v Settings) assistantwire.CacheKeepalive {
-	p := assistantwire.CacheKeepalive{Enabled: v.CacheKeepalive != nil && *v.CacheKeepalive, IntervalMinutes: 55, MaxRequests: 24}
-	if v.CacheKeepaliveMinutes != nil {
-		p.IntervalMinutes = *v.CacheKeepaliveMinutes
-	}
-	if v.CacheKeepaliveMax != nil {
-		p.MaxRequests = *v.CacheKeepaliveMax
-	}
-	if !p.Valid() {
-		p.IntervalMinutes, p.MaxRequests = 55, 24
-	}
-	return p
+	return assistantwire.NewCacheKeepalive(v.CacheKeepalive, v.CacheKeepaliveMinutes, v.CacheKeepaliveMax, v.CacheKeepaliveCloudCode)
 }
 
 // putCacheKeepalive attests the exact registry role, never the broader supervision
@@ -48,7 +38,7 @@ func (s *Service) putCacheKeepalive(ctx context.Context, machine, id string, mai
 
 // inventoryAssistant reads the assistant mark the way the apps get it. A node never sets Session.Assistant in its
 // own list (only the hub's decorated rows carry it), so the raw inventory row is judged by its directory as
-// tryAgentName does. Reading the bare flag revoked every main and lead, and no start mounted the refresh proxy.
+// the naming's TryName does. Reading the bare flag revoked every main and lead, and no start mounted the refresh proxy.
 func (s *Service) inventoryAssistant(machine string, c proto.Session) bool {
 	if c.Assistant {
 		return true

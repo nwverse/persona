@@ -22,6 +22,7 @@ const PAGES = [
   "./TerminalModeSetting.tsx",
   "./SidebarPages.tsx",
   "./AssistantSettings.tsx",
+  "./PromptSlimSwitches.tsx",
   "./WorkspaceCleanupRetention.tsx",
   "./InboxTwinSettings.tsx",
   "./AgentAutoNaming.tsx",
@@ -77,7 +78,15 @@ function rowLabelKeys(source: string): string[] {
   return keys;
 }
 
-const labels = [...new Set(PAGES.flatMap((p) => rowLabelKeys(read(p))))].filter((k) => !(k in NOT_SETTINGS));
+// TriageSettings draws its follow-up rows from a list (#28349): each field's row is labelled by its catalog key and
+// anchored by its name. Its fields as the page lists them, while the page still draws them that way.
+const triage = read("./TriageSettings.tsx");
+const triageFields = triage.includes("const label = t(`settings-triagesettings.${field}`);") &&
+  triage.includes('<Row anchor={`triage-${field.replaceAll("_", "-")}`} label={label}')
+  ? Array.from(/const FOLLOW_UP = \[([^\]]*)\]/.exec(triage)?.[1].matchAll(/"([^"]+)"/g) ?? [], (m) => m[1])
+  : [];
+const labels = [...new Set([...PAGES.flatMap((p) => rowLabelKeys(read(p))), ...triageFields.map((f) => `settings-triagesettings.${f}`)])]
+  .filter((k) => !(k in NOT_SETTINGS));
 const views = new URL("../", import.meta.url);
 const sources = (readdirSync(views, { recursive: true }) as string[])
   .filter((f) => f.endsWith(".tsx") && !f.includes(".test."))
@@ -198,18 +207,17 @@ describe("the settings search's index", () => {
     }
   });
 
-  it.each(languages)("finds registered feature switches and their group in General in $lang", ({ t, searchSettings, registerModule, resetModulesForTest }) => {
+  it.each(languages)("finds browser visibility preferences in integration details in $lang", ({ t, searchSettings, registerModule, resetModulesForTest }) => {
     const group = t("settings-features.features_group");
-    const features = t("settings-features.area_features");
     const title = t("sidebar.nav_health");
-    const matches = (query: string) => searchSettings(query).groups.filter((g) => g.anchor.startsWith("configuration-features-"));
-    expect(matches(group)).toEqual([]);
+    expect(searchSettings(group).groups).toContainEqual(expect.objectContaining({ tab: "integrations", anchor: "integrations" }));
     registerModule({ id: "sample", title: () => title, description: () => "A synthetic module", load: async () => ({}) });
     try {
-      const destination = { tab: "general", anchor: "configuration-features-modules" };
-      expect(matches(group)).toEqual([expect.objectContaining(destination)]);
-      expect(searchSettings(features)).toEqual({ tabs: [], groups: [expect.objectContaining(destination)] });
-      expect(matches(title)).toEqual([expect.objectContaining({ tab: "general", anchor: "configuration-features-sample" })]);
+      for (const query of [title, t("settings-integrations.hide_in_browser_title")]) {
+        expect(searchSettings(query).groups).toContainEqual(expect.objectContaining({
+          tab: "integrations", sub: "builtin_module:sample", group: title,
+        }));
+      }
     } finally {
       resetModulesForTest();
     }
@@ -318,7 +326,7 @@ describe("the settings search's index", () => {
 
   it.each(languages)("routes Personal To-dos and Task Attention searches to formal settings without retired Labs anchors in $lang", ({ t, searchSettings }) => {
     const modules = searchSettings(t("settings-labs.personal_todos_module_title")).groups;
-    expect(modules).toContainEqual(expect.objectContaining({ tab: "persona", anchor: "manager-modules" }));
+    expect(modules).toContainEqual(expect.objectContaining({ tab: "integrations", sub: "builtin_module:personal-todos" }));
     expect(modules.some((g) => g.anchor === "configuration-assistant-tasks-kernel-tasks_kernel")).toBe(false);
 
     const attention = searchSettings(t("settings-labs.todos_v2_prefs_title")).groups;
@@ -391,6 +399,8 @@ describe("the settings search's index", () => {
       [/^knowledge-(.+)$/, "anchor={`knowledge-${kind}`}", (kind) => kind === "messages" || kind === "docs"],
       [/^settings-(.+)$/, "tab: (id: AgentTab) => `settings-${id}`", (id) => ["claude", "codex", "agy", "omp", "grok"].includes(id)],
       [/^stale-todo-(after|brief-after|owner-after)-minutes$/, 'anchor={field.replaceAll("_", "-")}', () => true],
+      [/^prompt-(runtime-slim|context-dedup|worker-slim)$/, "anchor={ANCHORS[field]}", () => true],
+      [/^triage-(.+)$/, 'anchor={`triage-${field.replaceAll("_", "-")}`}', (name) => triageFields.some((f) => f.replaceAll("_", "-") === name)],
       [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => id === `${TERMINAL_LABS_ID}-renderer` || `configuration-${id}` === terminalLocalOutputAnchor || id === "sidebar-derived-nav-derived_nav" || /^channel-routing-feishu-thread_(mode|idle_hours)$/.test(id) || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-collaboration-roles-collaboration_roles" || id === "assistant-agents-highlights-agents_highlights" || id === "assistant-worktree-build-cache-worktree_build_cache"],
     ];
     const drawn = (anchor: string) =>

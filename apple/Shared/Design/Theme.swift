@@ -954,6 +954,8 @@ nonisolated enum Theme {
 
     enum Motion {
         static let state = Animation.snappy(duration: 0.25)
+        /// A soft button compresses promptly on contact and releases with `state`.
+        static let pressDown = Animation.easeOut(duration: 0.08)
         static let layout = Animation.smooth(duration: 0.3)
         /// Opening and closing things (a work card, a menu, a section): a state change, 0.25 s (it was the system's
         /// default snappy, 0.5 s, which trailed behind the finger).
@@ -1049,7 +1051,6 @@ nonisolated enum Theme {
         static let composerAccessoryOut = Animation.easeInOut(duration: 0.2)
         /// Holding the mic: the circle under the finger springs up from a small one; the strip and the lock come with it.
         static let holdAppear = Animation.spring(duration: 0.5, bounce: 0.3)
-        static let holdAppearScale: CGFloat = 0.2
         static let holdLeave = Animation.easeOut(duration: 0.18)
         /// The 「+」 panel (`AttachSheet`, a system sheet): switching tabs, the old page fades out over the new.
         static let attachTabFade = Animation.easeInOut(duration: 0.23)
@@ -1194,10 +1195,9 @@ nonisolated enum Theme {
         static let labelDeadZone: CGFloat = 8
         static let labelFollow: CGFloat = 0.5
         static let labelFade: CGFloat = 10
-        /// The circle under the finger, and how small it gets as the finger slides toward cancel.
-        static let circle: CGFloat = 96
-        static let circleSlide: CGFloat = 300
-        static let circleSmallest: CGFloat = 0.4
+        /// What is heard wraps above the status row up to this height (about four lines of body text at the default
+        /// size, scaled with it), then scrolls, the newest line in view.
+        static let transcriptMaxHeight: CGFloat = 92
     }
 
     /// Categories with no meaning beyond telling them apart (memory types).

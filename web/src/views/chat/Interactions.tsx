@@ -25,7 +25,7 @@ import type { TurnAsk } from "../../lib/turn-asks";
 import { answerLines } from "../../lib/answered";
 import { answerBlock, safeWebURL, sessionCan } from "../../lib/format";
 import { modeTitle, PERMISSION_MODE_IDS } from "../../lib/session-actions";
-import { interactionAsk } from "../../lib/inbox";
+import { interactionAskLine } from "../../lib/inbox";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { cardToolName } from "../../lib/turns";
 import { isCommandInput, isSecretHandoff, isSecretRun, optionDisplay } from "../../lib/tool-detail";
@@ -1516,11 +1516,13 @@ function PlainScreenCard({ ix, closeBelow }: { ix: Interaction; closeBelow: bool
   );
 }
 
-/** What an answered card was about, in one line of plain text: what it asked (interactionAsk), a plan's first line;
- *  empty when it says nothing of its own (never its kind's title, "Plan awaits your approval", which would read as still waiting). */
+/** What an answered card was about, in one line of plain text: what it asked (interactionAskLine: a command allowed reads
+ *  as the card showed it), a plan's first line; empty when it says nothing of its own (never its kind's title, "Plan
+ *  awaits your approval", which would read as still waiting). */
 export function receiptAbout(ix: Interaction): string {
-  const raw = ix.kind === "plan" ? ((ix.plan ?? "").split("\n").find((l) => l.trim()) ?? "").replace(/^\s*#+\s*/, "") || ix.summary || "" : interactionAsk(ix);
-  return plainMarkdown(raw).replace(/\s+/g, " ").trim();
+  if (ix.kind !== "plan") return interactionAskLine(ix);
+  const first = ((ix.plan ?? "").split("\n").find((l) => l.trim()) ?? "").replace(/^\s*#+\s*/, "") || ix.summary || "";
+  return plainMarkdown(first).replace(/\s+/g, " ").trim();
 }
 
 /** A card this page answered: what was asked and the picks, read-only, for a moment (lib/store.ts endInteraction). */
@@ -1734,7 +1736,7 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   // so it says it here
   const from = ix.folded_under && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)) ? permissionFrom(ix) : "";
   // what it asks in one line, as the folded cards' line says it (the command of a tool approval, a question)
-  const about = plainMarkdown(cardLine(ix)).replace(/\s+/g, " ").trim();
+  const about = cardLine(ix);
   const disabled = pending || (!canApprove && !managerWork);
   // drawn by a module (the last branch above): no Card, so no header or ⋯ to carry the pager's controls
   const moduleDrawn = Boolean(renderer) && !held && !isSessionReview(ix) && !["question", "plan", "permission", "elicitation"].includes(ix.kind) && !isSecretRun(ix) && !isSecretHandoff(ix);
@@ -1822,7 +1824,7 @@ export function revealPendingCard(bar: HTMLElement, id: string, keepBar: boolean
  * screen (#1996) they sit in a box that scrolls on its own; while the keyboard is up, one line for all of them (tapping
  * it puts the keyboard away), and on a phone on its side one line until tapped.
  */
-export function PendingCards({ interactions, answered, delegated = [], offerNext, narrow, short = false, keyboard, onDismissKeyboard, reveal }: {
+export function PendingCards({ interactions, answered, delegated = [], offerNext, narrow, short = false, keyboard, onDismissKeyboard, reveal, onOpenChange }: {
   interactions: Interaction[];
   answered: Answered[];
   /** The questions the assistant answered for the user (#544): shown with the answered ones, until put away. */
@@ -1836,6 +1838,8 @@ export function PendingCards({ interactions, answered, delegated = [], offerNext
   onDismissKeyboard: () => void;
   /** Open the short-screen fold when the composer points to an existing card. */
   reveal?: boolean;
+  /** Reports whether at least one pending card is currently expanded on screen (not folded into a single summary line). */
+  onOpenChange?: (open: boolean) => void;
 }) {
   const [open, setOpen] = useState(false);
   const count = interactions.length;
@@ -1859,6 +1863,11 @@ export function PendingCards({ interactions, answered, delegated = [], offerNext
   const run = useRun(ids);
   const slot = useSlotFocus(interactions[0]?.id);
   const { full, summary } = cardFold(count, { narrow, keyboard, open: open || (short && reveal === true), short });
+  const cardShown = full > 0;
+  useEffect(() => {
+    onOpenChange?.(cardShown);
+    return () => onOpenChange?.(false);
+  }, [cardShown, onOpenChange]);
   if (!count && !answered.length && !delegated.length) return null;
   const shown = showsAnswered({ narrow, keyboard, open, short });
   const done = shown
@@ -1987,7 +1996,7 @@ function NextWaitingRow({ mid, sid }: { mid: string; sid: string }) {
   const { ix, count } = next;
   // named as "Overview"'s "Needs you" row names it, worded as the folded cards' line (cardLine)
   const title = displayInteractionTitle(ix, fallbackTitle, t("home.session"));
-  const ask = plainMarkdown(cardLine(ix)).replace(/\s+/g, " ").trim();
+  const ask = cardLine(ix);
   const to: Route = { name: "session", mid: ix.machine_id, sid: ix.session_id };
   return (
     <a

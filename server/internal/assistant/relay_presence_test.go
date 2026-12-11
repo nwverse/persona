@@ -15,46 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The ranks: the owner's late answer, what waits on a decision, an outcome to report, then the rest.
-func TestRelayRanks(t *testing.T) {
-	for _, tc := range []struct {
-		msg      relayMsg
-		rank     int
-		decision bool
-	}{
-		{relayMsg{Tool: askAnswerTool}, relayRankAnswer, true},
-		{relayMsg{Tool: superviseTool, Urgent: true}, relayRankDecision, true},
-		{relayMsg{Tool: noticeTool, State: "needs"}, relayRankDecision, true},
-		{relayMsg{Tool: noticeTool, State: "interrupted"}, relayRankDecision, true},
-		{relayMsg{Tool: noticeTool, State: "failed"}, relayRankDecision, true},
-		{relayMsg{Tool: noticeTool, State: "done"}, relayRankReport, false},
-		{relayMsg{Tool: superviseTool}, relayRankOther, false},
-		{relayMsg{Tool: "conversation_send"}, relayRankOther, false},
-		{relayMsg{Tool: spawnNoticeTool}, relayRankOther, false},
-		{relayMsg{Tool: taskEndTool}, relayRankOther, false},
-	} {
-		if got := tc.msg.rank(); got != tc.rank || tc.msg.decisionWaiting() != tc.decision {
-			t.Errorf("%s %q urgent=%v: rank %d decision %v, want %d %v", tc.msg.Tool, tc.msg.State, tc.msg.Urgent, got,
-				tc.msg.decisionWaiting(), tc.rank, tc.decision)
-		}
-		if got := tc.msg.rankIn(true); got != tc.rank {
-			t.Errorf("%s %q urgent=%v in a lead's queue: rank %d, want %d", tc.msg.Tool, tc.msg.State, tc.msg.Urgent, got, tc.rank)
-		}
-	}
-	// A hand-over of the owner's words (#11699): in a direction's lead's queue it goes after a late answer, a message
-	// that waits on a decision and a done notice, and before a routine supervision message and an ordinary message from
-	// another conversation; in any other queue it ranks as such a message.
-	handover := relayMsg{Tool: "conversation_send", Handover: "handover_1"}
-	if got := handover.rankIn(true); got != relayRankHandover {
-		t.Errorf("a hand-over in a lead's queue: rank %d, want %d", got, relayRankHandover)
-	}
-	if got := handover.rank(); got != relayRankOther {
-		t.Errorf("a hand-over in another queue: rank %d, want %d", got, relayRankOther)
-	}
-	if !(relayRankAnswer < relayRankDecision && relayRankDecision < relayRankReport && relayRankReport < relayRankHandover &&
-		relayRankHandover < relayRankOther) {
-		t.Error("the ranks are out of order")
-	}
+func TestSupervisionSignalWaitsOnDecision(t *testing.T) {
 	// A signal waits on a decision when somebody waits on its answer: not every signal that is told soon (urgent).
 	for _, tc := range []struct {
 		g    superviseSignal
@@ -789,20 +750,41 @@ func TestConversationSendUrgentPriorityAndInterject(t *testing.T) {
 			t.Fatalf("expected refusal for %s", raw)
 		}
 	}
-	// Default off: urgent still waits for the 2-minute owner quiet window.
-	s.relays.mu.Lock()
-	s.relays.st.Spoke = map[string]time.Time{"conv2": time.Now().UTC()}
-	s.relays.mu.Unlock()
+	// Default off: urgent has no standing of its own. The owner's turn in conv2 holds it like any other relay (no
+	// relay waits for owner silence after the turn since #27788, but the turn itself is still protected).
+	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv2"})
 	if out, err := s.toolConversationSend(ctx, "conv1", json.RawMessage(`{"id":"conv2","text":"off-urgent","priority":"urgent"}`)); err != nil || !strings.Contains(out, "queued") || f.sentTo("conv2") != 0 {
-		t.Fatalf("default-off urgent should wait: out=%q err=%v sent=%d", out, err, f.sentTo("conv2"))
+		t.Fatalf("default-off urgent should wait for the owner's turn: out=%q err=%v sent=%d", out, err, f.sentTo("conv2"))
 	}
-	// Opt-in: urgent jumps the queue and skips the quiet window.
+	// Opt-in: urgent jumps the queue, but without the owner's quote it does not cut into the owner's turn.
 	setSettings(t, s, func(v *Settings) { v.UrgentRelay = true })
 	if out, err := s.toolConversationSend(ctx, "conv1", json.RawMessage(`{"id":"conv2","text":"on-p0","priority":"p0"}`)); err != nil || !strings.Contains(out, "queued") {
 		t.Fatalf("on-p0 send: out=%q err=%v", out, err)
 	}
-	waitFor(t, "p0 jumps ahead of normal queued message", func() bool { return f.sentTo("conv2") == 1 && s.queuedFor("conv2") == 1 })
-	if got, _ := f.lastSend(t)["text"].(string); !strings.Contains(got, "on-p0") || !strings.Contains(got, "p0") {
+	if sent := f.sentTo("conv2"); sent != 0 {
+		t.Fatalf("an unquoted p0 went into the owner's turn: sent=%d", sent)
+	}
+	// The owner's round runs and ends: the p0 goes in first, ahead of the older default-off message.
+	ownerRound := func(status string) {
+		sessions := []proto.Session{
+			{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+			{SessionID: "conv2", MachineID: "server", Assistant: true, Status: status, Title: "Worker"},
+		}
+		f.setSessions("server", sessions...)
+		s.setSessions("server", sessions)
+	}
+	ownerRound(proto.StatusWorking)
+	waitFor(t, "the owner's round seen working", func() bool {
+		s.relays.mu.Lock()
+		defer s.relays.mu.Unlock()
+		return s.relays.ownerTurns["conv2"].working
+	})
+	if sent := f.sentTo("conv2"); sent != 0 {
+		t.Fatalf("delivered during the owner's round: sent=%d", sent)
+	}
+	ownerRound(proto.StatusIdle)
+	waitFor(t, "p0 delivered once the owner's round ends", func() bool { return f.sentTo("conv2") >= 1 })
+	if got := f.sentTexts("conv2")[0]; !strings.Contains(got, "on-p0") || !strings.Contains(got, "p0") {
 		t.Fatalf("first delivered = %q, want on-p0 with priority banner", got)
 	}
 	// Opt-in interrupt from main reuses native preemption on a busy target.

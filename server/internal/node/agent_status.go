@@ -35,7 +35,7 @@ func (n *Node) liveStatus(id string, a host.Agent, now time.Time) string {
 	case agyAgent:
 		return n.agyStatus(id, a, now)
 	case cursorAgent:
-		return n.workAgentStatus(a, now)
+		return n.cursorStatus(id, a, now)
 	}
 	return a.AgentStatus
 }
@@ -295,7 +295,7 @@ func restingClaude(a host.Agent, status string) bool {
 	return status == proto.StatusDone || status == proto.StatusIdle || status == proto.StatusUnknown
 }
 
-// restingCodexPane identifies herdr Codex panes that can show an unreported hook review.
+// restingCodexPane identifies herdr Codex panes that can show an unreported hook review or model suggestion.
 func restingCodexPane(a host.Agent, status string) bool {
 	if a.Agent != "codex" {
 		return false

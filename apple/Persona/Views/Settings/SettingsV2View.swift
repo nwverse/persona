@@ -328,29 +328,15 @@ struct SettingsV2CategoryView: View {
         .accessibilityIdentifier("settings-v2-category-list-" + category.id)
         .themedPage()
         .detailTitle(category.title(in: model))
+        // Devices & Persona Server, the longest category name, was cut short as a large title in English and Japanese on
+        // an iPhone; the standard title fits it whole.
+        .navigationBarTitleDisplayMode(category == .devices ? .inline : .automatic)
     }
 }
 
-/// Keep the assistant roster and avatar reachable even when the current assistant is offline.
+/// Settings and the assistant's avatar use the same profile and its existing navigation stack.
 struct SettingsV2AssistantPage: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        if let offline = model.assistantManagerOffline {
-            SettingsForm {
-                Section { ManagerOfflineNote(manager: offline) }
-                Section {
-                    ForEach(SettingsV2Registry.links(to: [.persona, .managers], for: model)) { entry in
-                        SettingsEntryRow(entry: entry)
-                    }
-                }
-            }
-            .themedGroupedPage()
-            .detailTitle(SettingsV2Registry.Category.assistant.title)
-        } else {
-            AssistantProfileView(inSettingsV2: true)
-        }
-    }
+    var body: some View { AssistantProfileView(inSettingsV2: true) }
 }
 
 /// Hub category row reading hub update & connection status narrowly (P5) so hub state updates redraw only this row.

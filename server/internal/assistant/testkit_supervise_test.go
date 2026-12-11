@@ -1488,22 +1488,28 @@ func ownerDeliveryTaskWithDevs(t *testing.T, st Store, devs Devices) (*Service, 
 
 func startOwnerDeliveryTask(t *testing.T, s *Service, task PlanTask) Todo {
 	t.Helper()
+	task.Readonly, task.UserRequested = true, true
+	return startReviewPlanTask(t, s, "conv1", task)
+}
+
+func startReviewPlanTask(t *testing.T, s *Service, self string, task PlanTask) Todo {
+	t.Helper()
 	ctx := t.Context()
-	task.Machine, task.Readonly, task.UserRequested = "box", true, true
+	task.Machine = "box"
 	raw, err := json.Marshal(map[string][]PlanTask{"tasks": {task}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.toolTaskPlan(ctx, "conv1", raw); err != nil {
+	if _, err := s.toolTaskPlan(ctx, self, raw); err != nil {
 		t.Fatal(err)
 	}
-	plans, err := s.conversationPlans(ctx, "conv1")
+	plans, err := s.conversationPlans(ctx, self)
 	if err != nil {
 		t.Fatal(err)
 	}
 	index := slices.IndexFunc(plans, func(p *TaskPlan) bool { return len(p.Tasks) == 1 && p.Tasks[0].Title == task.Title })
 	if index < 0 {
-		t.Fatal("missing investigation plan")
+		t.Fatal("missing task plan")
 	}
 	plan := plans[index]
 	if plan.State == planOpen {
@@ -1678,11 +1684,7 @@ func drainQueuedDigest(t *testing.T, s *Service, f *fakeHub) {
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	f.setSessions("server", idle)
 	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "drain completed", func() bool {
-		s.relays.mu.Lock()
-		defer s.relays.mu.Unlock()
-		return !s.relays.draining["conv1"]
-	})
+	waitFor(t, "drain completed", func() bool { return !drainingNow(s, "conv1") })
 }
 
 // deliveryReviewService is a supervised task with a GitHub PR, the hub running oldHub and the forge as given, with

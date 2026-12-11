@@ -104,6 +104,13 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	if err := s.listDecisionReviews(ctx, list); err != nil {
 		return nil, err
 	}
+	if reader, ok := s.store().(overviewdigest.LifecycleReader); ok {
+		sinks := make(map[string]overviewdigest.LifecycleSink, len(list))
+		for i := range list {
+			sinks[list[i].ID] = &list[i].TodoLifecycle
+		}
+		overviewdigest.ApplyLifecycleRows(ctx, reader, sinks)
+	}
 	var links briefLinks
 	if briefs {
 		links = s.briefLinksNow() // every lineage below is read from these, not from all the links each time
@@ -463,7 +470,6 @@ func (s *Service) todoViewRoutes() {
 }
 
 func (s *Service) todoReconcileRoutes() {
-	store, _ := s.store().(reconcile.Store)
 	record := func(ctx context.Context, decision db.TodoDecisionRow) error {
 		todoStore, _ := s.store().(todoStore)
 		if todoStore == nil {
@@ -472,8 +478,7 @@ func (s *Service) todoReconcileRoutes() {
 		_, err := s.saveTodoDecision(ctx, todoStore, decision)
 		return err
 	}
-	s.handle(assistantwire.RouteTodoReconcileConfirm, reconcile.ConfirmHandler(store, fullRole, record, s.ownerDoneTodo))
-	s.handle(assistantwire.RouteTodoReconcileDismiss, reconcile.DismissHandler(store, fullRole))
+	reconcile.RegisterRoutes(s.handle, s.reconciler(), fullRole, record, s.ownerDoneTodo)
 }
 
 // overviewDigestRoutes registers the Overview's manager-owned read pair. Scoring/clustering and
@@ -497,10 +502,6 @@ func (s *Service) OverviewDigestInput(ctx context.Context) (assistantwire.Overvi
 		for _, c := range cats.Categories {
 			categoryNames[string(c.ID)] = c.Name
 		}
-	}
-	life := map[string]overviewdigest.LifecycleSignals{}
-	if reader, ok := s.store().(overviewdigest.LifecycleReader); ok {
-		life = overviewdigest.LifecycleRows(ctx, reader)
 	}
 	in := assistantwire.OverviewDigestInput{
 		Now:            s.todoViewNow().UTC(),
@@ -529,11 +530,7 @@ func (s *Service) OverviewDigestInput(ctx context.Context) (assistantwire.Overvi
 			ConversationID: wireids.ConversationID(t.ConversationID),
 			Origin:         t.Origin, MergedInto: assistantwire.OverviewDigestID(t.MergedInto), ReopenedAt: overviewdigest.TimeValue(t.ReopenedAt),
 		}
-		if lr, ok := life[t.ID]; ok {
-			item.LifecycleState = assistantwire.OverviewLifecycleState(lr.State())
-			item.ExpiresAt = overviewdigest.TimeValue(lr.ExpiresAt())
-			item.ReviewAt = overviewdigest.TimeValue(lr.ReviewAt())
-		}
+		item.LifecycleState, item.ExpiresAt, item.ReviewAt = assistantwire.OverviewLifecycleState(t.LifecycleState), t.ExpiresAt, t.ReviewAt
 		if t.Ask != nil {
 			overviewdigest.ApplyAskHydration(&item, t.ID, t.Ask.TodoDecisionAsk)
 		} else if strings.HasPrefix(t.ID, "todo_od_") && s.outsideBackingPending(t.ID) {

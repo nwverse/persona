@@ -238,7 +238,7 @@ func TestTodosV2ConsistencyPackPersonaSettings(t *testing.T) {
 
 	// 1. All 4 keys must be registered in ownSettings() with get + set actions.
 	byKey := map[string]ownSetting{}
-	for _, st := range s.ownSettings() {
+	for _, st := range s.ownSettings(t.Context()) {
 		byKey[st.Key] = st
 	}
 	for _, key := range wantKeys {
@@ -325,7 +325,7 @@ func TestTodosV2ConsistencyPackPersonaSettings(t *testing.T) {
 
 	// Verify that the attention preferences persist alongside the saved Labs opt-out.
 	cfg := s.settings(ctx)
-	if cfg.TodosV2 == nil || *cfg.TodosV2 || !cfg.todosV2On() {
+	if cfg.TodosV2 == nil || *cfg.TodosV2 || !s.viewWithSettings(ctx, cfg, false).TodosV2 {
 		t.Fatal("attention settings must preserve the saved opt-out and effective GA view")
 	}
 	if cfg.todosV2AutoSeenMode() != todosV2AutoSeenSubtasks ||

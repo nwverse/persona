@@ -213,6 +213,7 @@ func (s *Recordings) roomStart(ctx context.Context, e *kb.Engine, id string, now
 	}
 	s.roomSet(e, id, func(rm *recordingwire.MeetingRoom) {
 		rm.State, rm.Problem, rm.Pending, rm.MachineID, rm.SessionID, rm.Started = recordingwire.RoomReady, "", false, machine, got, true
+		rm.Told = r.AttendanceRole() // the role its first message named (roomHeader)
 	})
 	s.meetingKick(id) // the meeting so far, and the asks that waited for it
 	return time.Time{}
@@ -225,7 +226,7 @@ func (s *Recordings) roomStart(ctx context.Context, e *kb.Engine, id string, now
 func (s *Recordings) roomCreate(ctx context.Context, machine, sid string, r recordingwire.Recording) (string, string, error) {
 	lang := cmp.Or(strings.TrimSpace(r.Language), string(s.lang(ctx)))
 	lean := r.Conv != nil && r.Conv.Room != nil && r.Conv.Room.Batching >= recordingwire.RoomBatchingLean // an older room keeps its own
-	md := prompts.RenderMeetingRoomClaudeMD(prompts.MeetingRoomClaudeMD{Owner: s.owner(ctx), Language: lang, Lean: lean})
+	md := prompts.RenderMeetingRoomClaudeMD(prompts.MeetingRoomClaudeMD{Owner: s.owner(ctx), Assistant: s.hello(ctx).AssistantName, Language: lang, Lean: lean})
 	var prep struct {
 		Cwd      string `json:"cwd"`
 		Kind     string `json:"kind"`
@@ -384,6 +385,10 @@ func (s *Recordings) roomFeed(ctx context.Context, e *kb.Engine, id string, l re
 		}
 		defer func() { next = feedEarliest(next, compact) }()
 		rd = &read
+	}
+	// A role changed since the room was last told goes first: the photos and the batch after its turn (#28665).
+	if at, held := s.roomRole(ctx, e, id, r, now, rd); held {
+		return at
 	}
 	photos, held := s.roomPhotos(ctx, e, id, r, now, queued, withdraw, rd)
 	if held {

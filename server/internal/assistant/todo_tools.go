@@ -61,10 +61,6 @@ func (s *Service) toolTodo(ctx context.Context, machine, self, name string, args
 
 // ---- reading ----
 
-func (s *Service) toolTodoList(ctx context.Context, args json.RawMessage) (string, error) {
-	return s.toolTodoListFor(ctx, "", args)
-}
-
 func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		Status         string `json:"status"`
@@ -166,7 +162,7 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 		}
 		return q != "" && !strings.Contains(strings.ToLower(t.Title+"\n"+t.Notes), q)
 	})
-	sortTodosByDue(list, loc)
+	sortTodosByDue(list, loc, prioritizeOwnerRequestsOf(s.settings(ctx)))
 
 	if len(list) == 0 {
 		return "No to-dos match.", nil
@@ -219,6 +215,9 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		}
 	}
 	fmt.Fprintf(&b, "created %s, updated %s\n", t.CreatedAt.In(loc).Format(toolTimeLayout), t.UpdatedAt.In(loc).Format(toolTimeLayout))
+	if t.Audience != "" {
+		fmt.Fprintf(&b, "audience: %s\n", t.Audience)
+	}
 	if brief, ok := s.briefOfTodo(t.ID); ok {
 		fmt.Fprintf(&b, "scope_revision: %s\n", brief.scopeRevision().Format(time.RFC3339Nano))
 	}
@@ -455,7 +454,11 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_create", "", title, args); err != nil || !ok {
 			return todoNotAllowed(outcome, err)
 		}
-		return s.larkModule().DecideTopicTodo(ctx, run, title, strings.TrimSpace(a.Notes))
+		id, err := s.larkModule().DecideTopicTodo(ctx, run, title, strings.TrimSpace(a.Notes))
+		if t, ok := s.todoNow(id); err == nil && ok {
+			return tododir.AppendReceiptLink(id, t.Title, todoLink(s.webBase(ctx), id)), nil
+		}
+		return id, err
 	}
 
 	if err := repository.CheckToolRows(a.RepositoryBindings, "repository_bindings."); err != nil {
@@ -476,8 +479,9 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		return "", errConcernMain
 	}
 	now, loc := time.Now(), s.location(ctx)
-	saved := func(t Todo) string {
-		return todoLine(t, now, loc) + tododir.SavedReceipt(s.savedStatus(ctx, t.ID), tododir.UnknownArgs(args, a))
+	saved := func(t Todo, hint string) string {
+		base := todoLine(t, now, loc) + tododir.SavedReceipt(s.savedStatus(ctx, t.ID), tododir.UnknownArgs(args, a)) + hint
+		return tododir.AppendReceiptLink(base, t.Title, todoLink(s.webBase(ctx), t.ID))
 	}
 	var plan db.TodoEdit
 	if err := setToolDue(&plan, a.Due, now, loc); err != nil {
@@ -542,7 +546,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		if err := checkTodoCreateRetry(ctx, s.listTodoBlockers, t, row, bindings, blockers); err != nil {
 			return "", err
 		}
-		return "Already there, not created again: " + saved(t), nil
+		return "Already there, not created again: " + saved(t, ""), nil
 	}
 	leader, piece, replenishTurn := false, false, false
 	if kind == db.KindConcern {
@@ -565,15 +569,19 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 			row.Notes = appendAutopullReplenishMarker(row.Notes)
 		}
 	}
+	if !replenishTurn && s.verifiedOwnerRequestTurn(ctx, machine, self) {
+		row.OwnerRequested = true
+		row.OwnerPriorityOverride = row.Priority == db.PriorityLow
+	}
 	t, duplicate, err := s.insertToolTodo(ctx, row, plan, bindings, blockers)
 	if err != nil {
 		return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
 	}
 	switch {
 	case duplicate:
-		return "Already there, not created again: " + saved(t), nil
+		return "Already there, not created again: " + saved(t, ""), nil
 	case kind == db.KindConcern:
-		return "Concern recorded (it stays open until you report its outcome with concern_report): " + saved(t), nil
+		return "Concern recorded (it stays open until you report its outcome with concern_report): " + saved(t, ""), nil
 	case leader:
 		t, err = s.assignNewDirectionTodo(ctx, t)
 		if err != nil {
@@ -583,12 +591,12 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 			s.recordAutopullReplenishTodoCreated(ctx, self, t.ID)
 		}
 		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
-			"): " + saved(t) + reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
+			"): " + saved(t, reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3))), nil
 	case piece:
 		return "Created as a piece of " + t.PartOf + " (to have an Agent do it when its turn comes, use task_plan with todo_id " + t.ID +
-			"): " + saved(t), nil
+			"): " + saved(t, ""), nil
 	default:
-		return "Created: " + saved(t) + reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
+		return "Created: " + saved(t, reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3))), nil
 	}
 }
 
@@ -705,6 +713,10 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	}
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_update", "", t.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
+	}
+	if e.Priority != nil && t.OwnerRequested && tododir.PriorityDemoted(*e.Priority) && s.verifiedOwnerRequestTurn(ctx, machine, self) {
+		override := true
+		e.OwnerPriorityOverride = &override
 	}
 	out := t
 	if changed {
@@ -983,11 +995,13 @@ func (s *Service) todoCompleteNeedsConfirm(ctx context.Context, t Todo, self str
 	return todoCompleteCrossSession(t, self) || externalRunActive(t.ExternalRun) || s.todoHasActiveAgents(ctx, t)
 }
 
-func sortTodosByDue(list []Todo, loc *time.Location) {
+func sortTodosByDue(list []Todo, loc *time.Location, boost ...bool) {
+	on := len(boost) > 0 && boost[0]
 	slices.SortStableFunc(list, func(a, b Todo) int {
 		ad, aok := a.dueBy(loc)
 		bd, bok := b.dueBy(loc)
-		return tododir.CompareByDue(a.DoneAt != nil, b.DoneAt != nil, ad, bd, aok, bok, a.Priority, b.Priority, a.CreatedAt, b.CreatedAt)
+		return tododir.CompareByDueWithOwnerPriority(on, a.DoneAt != nil, b.DoneAt != nil, ad, bd, aok, bok,
+			a.OwnerRequested, a.OwnerPriorityOverride, a.Priority, b.OwnerRequested, b.OwnerPriorityOverride, b.Priority, a.CreatedAt, b.CreatedAt)
 	})
 }
 

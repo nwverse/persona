@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -29,37 +30,40 @@ const (
 // A placement is one logical start. A transport compatibility retry uses the
 // same decision. A later start (including a dequeue or resume) gets a new one.
 type placement struct {
-	ID                   string               `json:"id"`
-	At                   time.Time            `json:"at"`
-	PolicyVersion        int                  `json:"policy_version"`
-	Mode                 string               `json:"mode"`
-	Status               string               `json:"status,omitempty"`
-	Requested            string               `json:"requested"`
-	Target               string               `json:"target,omitempty"`
-	Candidates           []placementCandidate `json:"candidates"`
-	Choice               string               `json:"choice,omitempty"`
-	Recommendation       string               `json:"recommendation,omitempty"`
-	ReasonKey            string               `json:"reason_key"`
-	Reason               string               `json:"reason,omitempty"`
-	Error                string               `json:"error,omitempty"`
-	WaitAt               time.Time            `json:"wait_at,omitzero"`
-	Reroute              *PlanReroute         `json:"reroute,omitempty"`
-	TaskID               string               `json:"task_id,omitempty"`
-	SessionID            string               `json:"session_id,omitempty"`
-	SchedulerAction      string               `json:"scheduler_action,omitempty"`
-	SchedulerLevel       string               `json:"scheduler_level,omitempty"`
-	SchedulerReason      string               `json:"scheduler_reason,omitempty"`
-	SchedulerForceReason string               `json:"scheduler_force_reason,omitempty"`
-	SchedulerAt          time.Time            `json:"scheduler_at,omitzero"`
+	ID                   string                                  `json:"id"`
+	At                   time.Time                               `json:"at"`
+	PolicyVersion        int                                     `json:"policy_version"`
+	Mode                 string                                  `json:"mode"`
+	Status               string                                  `json:"status,omitempty"`
+	Requested            string                                  `json:"requested"`
+	Target               string                                  `json:"target,omitempty"`
+	Candidates           []placementCandidate                    `json:"candidates"`
+	Choice               string                                  `json:"choice,omitempty"`
+	Recommendation       string                                  `json:"recommendation,omitempty"`
+	ReasonKey            string                                  `json:"reason_key"`
+	Reason               string                                  `json:"reason,omitempty"`
+	Headroom             *assistantwire.MachinePlacementHeadroom `json:"headroom,omitempty"`
+	Error                string                                  `json:"error,omitempty"`
+	WaitAt               time.Time                               `json:"wait_at,omitzero"`
+	Reroute              *PlanReroute                            `json:"reroute,omitempty"`
+	TaskID               string                                  `json:"task_id,omitempty"`
+	SessionID            string                                  `json:"session_id,omitempty"`
+	SchedulerAction      string                                  `json:"scheduler_action,omitempty"`
+	SchedulerLevel       string                                  `json:"scheduler_level,omitempty"`
+	SchedulerReason      string                                  `json:"scheduler_reason,omitempty"`
+	SchedulerForceReason string                                  `json:"scheduler_force_reason,omitempty"`
+	SchedulerAt          time.Time                               `json:"scheduler_at,omitzero"`
 }
 
 type placementCandidate struct {
-	Machine     string         `json:"machine"`
-	Hits        []placementHit `json:"filters,omitempty"`
-	LoadPerCore *float64       `json:"load_per_core,omitempty"`
-	FreeBytes   *int64         `json:"free_bytes,omitempty"`
-	SlotRatio   *float64       `json:"slot_ratio,omitempty"`
-	HealthRank  *int           `json:"health_rank,omitempty"`
+	Machine       string         `json:"machine"`
+	Hits          []placementHit `json:"filters,omitempty"`
+	LoadPerCore   *float64       `json:"load_per_core,omitempty"`
+	FreeBytes     *int64         `json:"free_bytes,omitempty"`
+	DiskFreeBytes *int64         `json:"disk_free_bytes,omitempty"`
+	WorkingAgents *int           `json:"working_agents,omitempty"`
+	SlotRatio     *float64       `json:"slot_ratio,omitempty"`
+	HealthRank    *int           `json:"health_rank,omitempty"`
 }
 
 type placementHit struct {
@@ -254,65 +258,56 @@ func (p *placement) violation(machine string, why *i18n.Message) {
 	}
 }
 
-type placementConfirmStore interface {
-	ConfirmPendingPlacement(ctx context.Context, taskID, machine, sessionID string) (bool, error)
-}
-
 func (s *Service) savePlacement(ctx context.Context, p *placement) {
-	store := s.store()
-	if store == nil || p == nil {
+	if p == nil {
 		return
 	}
 	p.normalizeForSave()
-	raw, err := json.Marshal(p)
-	if err == nil {
-		write, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		rowMachine := p.Choice
-		if rowMachine == "" && p.SchedulerAction != "" {
-			rowMachine = p.Target
-		}
-		err = store.PutPlacement(write, db.PlacementRow{ID: p.ID, TaskID: p.TaskID, Machine: rowMachine, SessionID: p.SessionID, At: p.At, Decision: raw})
+	rowMachine := p.Choice
+	if rowMachine == "" && p.SchedulerAction != "" {
+		rowMachine = p.Target
 	}
-	if err != nil {
-		s.logf("placement %s: save: %v", p.ID, err)
-	}
+	row := db.PlacementRow{ID: p.ID, TaskID: p.TaskID, Machine: rowMachine, SessionID: p.SessionID, At: p.At}
+	s.todos.confirmedPlacements.SaveRecord(ctx, s.store(), p.isPending(), row, p, s.logf)
 }
 
-// confirmPendingPlacement promotes an unconfirmed placement once a session_id is
-// observed asynchronously (for example when creation_id auto-links an unanswered start).
+// confirmPendingPlacement promotes an unconfirmed placement once a session_id is observed asynchronously.
 func (s *Service) confirmPendingPlacement(ctx context.Context, todoID, machine, sessionID string) {
-	if todoID == "" || machine == "" || sessionID == "" {
-		return
-	}
-	write, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
-	var confirmedPlan *placement
-	if todo, ok := s.todoNow(todoID); ok && todo.PlanID != "" {
-		if p, i, err := s.currentPlanAssignment(write, todo); err == nil {
-			if err := s.patchPlanTask(write, p.ID, i, func(pt *PlanTask) {
-				if pt.TodoID != todoID || pt.Placement == nil || !pt.Placement.isPending() {
-					return
-				}
-				cp := *pt.Placement
-				cp.Candidates = pt.Placement.cloneCandidates()
-				cp.markChosen(machine, sessionID)
-				pt.Placement = &cp
-				confirmedPlan = pt.Placement
-			}); err != nil {
-				s.logf("placement confirm plan %s/%s: %v", p.ID, todoID, err)
+	s.todos.confirmedPlacements.Confirm(ctx, todoID, machine, sessionID, func(write context.Context) (bool, error) {
+		todo, ok := s.todoNow(todoID)
+		if !ok || todo.PlanID == "" {
+			return false, nil
+		}
+		p, i, err := s.currentPlanAssignment(write, todo)
+		if err != nil {
+			if errors.Is(err, errPlanNotFound) {
+				return false, nil
 			}
+			return false, err
 		}
-	}
-	if confirmedPlan != nil {
-		s.savePlacement(write, confirmedPlan)
-		return
-	}
-	if store, ok := s.store().(placementConfirmStore); ok {
-		if _, err := store.ConfirmPendingPlacement(write, todoID, machine, sessionID); err != nil {
-			s.logf("placement confirm %s: %v", todoID, err)
+		if pt := p.Tasks[i]; pt.TodoID != todoID || pt.Placement == nil || !pt.Placement.isPending() {
+			return false, nil
 		}
-	}
+		var confirmedPlan *placement
+		err = s.patchPlanTask(write, p.ID, i, func(pt *PlanTask) {
+			if pt.TodoID != todoID || pt.Placement == nil || !pt.Placement.isPending() {
+				return
+			}
+			cp := *pt.Placement
+			cp.Candidates = pt.Placement.cloneCandidates()
+			cp.markChosen(machine, sessionID)
+			pt.Placement, confirmedPlan = &cp, &cp
+		})
+		if err != nil {
+			s.logf("placement confirm plan %s/%s: %v", p.ID, todoID, err)
+			return false, err
+		}
+		if confirmedPlan != nil {
+			s.savePlacement(write, confirmedPlan)
+			return true, nil
+		}
+		return false, nil
+	}, s.store(), s.logf)
 }
 
 // beginPlacementBind is shared by manager-owned calls and the hub's devices.call.

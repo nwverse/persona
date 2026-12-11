@@ -3,29 +3,48 @@ import {
   canDeleteCollaborationRole,
   CollaborationRole,
   CollaborationRoleDraft,
+  CollaborationRoleKind,
   collaborationRoleDraft,
   collaborationRoleProblem,
+  isDispatchRole,
   MAX_ROLE_CANDIDATES,
-  modelRoleSummary,
-  roleHandle
+  roleHandle,
+  SUPERVISE_ROLE
 } from '../core/CollaborationRoles';
+import { otherEngineName } from '../core/AssistantModelSwitchLogic';
+import {
+  groupRoleSources,
+  launcherId,
+  modelProviderAgent,
+  modelProviderInfos,
+  roleLauncherSources,
+  roleSourceLabels
+} from '../core/ModelProviderLabels';
 import { ModelProfileTierCandidate, ModelProviderInfo, profileEffortOptions, TIER_SPEEDS } from '../core/ModelProfiles';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
-import { PersonaSectionLabel, PersonaSheetHeader } from '../design/NormalizedPrimitives';
+import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneSectionTitle, PhoneStyle } from '../design/PhoneStyle';
 import { tr, trError } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { ClientModel } from '../models/ClientModel';
 import { toastCenter } from '../models/ToastCenter';
-import { Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+
+type RoleBindingField = 'agent' | 'source';
+type RoleToggleField = 'default' | 'inherit';
+
+interface RolePickerOption {
+  readonly id: string;
+  readonly label: string;
+}
 
 @ObservedV2
 class RoleCandidateEditor {
   readonly key: number;
   private readonly original: ModelProfileTierCandidate;
+  private bindingChanged: boolean = false;
   @Trace launcher: string;
   @Trace model: string;
   @Trace effort: string;
@@ -42,6 +61,7 @@ class RoleCandidateEditor {
 
   changeLauncher(launcher: string): void {
     if (launcher === this.launcher) return;
+    this.bindingChanged = true;
     this.launcher = launcher;
     this.model = '';
     this.effort = '';
@@ -49,16 +69,16 @@ class RoleCandidateEditor {
   }
 
   toCandidate(): ModelProfileTierCandidate {
-    const sameLauncher = this.launcher === this.original.launcher;
+    const previous = this.bindingChanged ? undefined : this.original;
     return {
       launcher: this.launcher,
       model: this.model,
       effort: this.effort,
       speed: this.speed,
-      permission_mode: sameLauncher ? this.original.permission_mode : undefined,
-      runtime: sameLauncher ? this.original.runtime : undefined,
-      channel: sameLauncher ? this.original.channel : undefined,
-      orchestrator: sameLauncher && this.model === (this.original.model || '') ? this.original.orchestrator : undefined
+      permission_mode: previous?.permission_mode,
+      runtime: previous?.runtime,
+      channel: previous?.channel,
+      orchestrator: this.model === (previous?.model || '') ? previous?.orchestrator : undefined
     };
   }
 }
@@ -79,6 +99,8 @@ export struct CollaborationRolesSection {
   @Local private description: string = '';
   @Local private prompt: string = '';
   @Local private inherit: boolean = false;
+  @Local private configuredDefault: boolean | undefined = undefined;
+  @Local private makeDefault: boolean = false;
   @Local private candidates: RoleCandidateEditor[] = [];
   @Local private fallbacksOpen: boolean = false;
   @Local private attemptedWrite: boolean = false;
@@ -86,6 +108,7 @@ export struct CollaborationRolesSection {
   private nextCandidateKey: number = 0;
   private editorScope: string = '';
   private editorGeneration: number = -1;
+  private editorSequence: number = 0;
 
   aboutToAppear(): void {
     if (this.active) void this.model.loadCollaborationRoles();
@@ -104,11 +127,18 @@ export struct CollaborationRolesSection {
       this.model.owns(this.editorGeneration, this.editorScope);
   }
 
-  private open(role?: CollaborationRole): void {
+  private editorAvailable(): boolean {
+    return this.active && this.model.collaborationRolesEnabledFor('') && !this.model.collaborationRoleWriting &&
+      !(this.model.collaborationRoleLoading && this.model.collaborationRoleError === 'collaboration_role_conflict');
+  }
+
+  private open(roleId: string = ''): void {
     const catalog = this.model.collaborationRoleCatalog;
-    if (!this.active || !this.model.collaborationRolesEnabledFor('') || this.model.collaborationRoleWriting ||
-      !catalog || (!role && !canAddCollaborationRole(catalog))) return;
+    if (!catalog || !this.editorAvailable()) return;
+    const role = catalog.roles.find((row: CollaborationRole): boolean => row.id === roleId);
+    if (roleId ? (!role || role.kind === 'unknown') : !canAddCollaborationRole(catalog)) return;
     const draft = collaborationRoleDraft(role);
+    this.editorSequence++;
     this.editorScope = this.model.scope();
     this.editorGeneration = this.model.connectionGeneration();
     this.role = role;
@@ -118,6 +148,8 @@ export struct CollaborationRolesSection {
     this.description = draft.description;
     this.prompt = draft.prompt;
     this.inherit = draft.inherit;
+    this.configuredDefault = this.model.collaborationRoleDispatchSupported() ? catalog.defaultRole === roleId : undefined;
+    this.makeDefault = this.configuredDefault === true;
     this.candidates = draft.candidates.map((candidate: ModelProfileTierCandidate): RoleCandidateEditor =>
       new RoleCandidateEditor(++this.nextCandidateKey, candidate));
     this.fallbacksOpen = false;
@@ -133,6 +165,21 @@ export struct CollaborationRolesSection {
     this.fallbacksOpen = true;
   }
 
+  private moveFallback(item: RoleCandidateEditor, offset: number): void {
+    if (!this.currentEditor() || this.model.collaborationRoleWriting) return;
+    const from = this.candidates.indexOf(item);
+    const to = from + offset;
+    if (from < 1 || to < 1 || to >= this.candidates.length) return;
+    const next = this.candidates.slice();
+    next[from] = this.candidates[to];
+    next[to] = item;
+    this.candidates = next;
+  }
+
+  private canRename(): boolean {
+    return !this.role || canDeleteCollaborationRole(this.role);
+  }
+
   private roleEditorDraft(): CollaborationRoleDraft {
     return {
       handle: this.handle,
@@ -144,6 +191,11 @@ export struct CollaborationRolesSection {
     };
   }
 
+  private canSetDefault(): boolean {
+    return this.configuredDefault !== undefined && this.model.collaborationRoleDispatchSupported() &&
+      (!this.role || isDispatchRole(this.role) && !this.role.builtIn) && roleHandle(this.handle) !== SUPERVISE_ROLE;
+  }
+
   private async save(): Promise<void> {
     const catalog = this.model.collaborationRoleCatalog;
     if (!catalog || !this.currentEditor() || this.model.collaborationRoleWriting) return;
@@ -152,59 +204,135 @@ export struct CollaborationRolesSection {
     this.validation = collaborationRoleProblem(draft, catalog, previousId);
     if (this.validation) return;
     this.attemptedWrite = true;
+    const sequence = this.editorSequence;
+    const makeDefault = this.canSetDefault() && this.makeDefault !== this.configuredDefault ? this.makeDefault : undefined;
     const saved = await this.model.saveCollaborationRole(roleHandle(draft.handle), {
       revision: this.revision, previousId: previousId, displayName: draft.displayName,
-      description: draft.description, prompt: draft.prompt, inherit: draft.inherit, candidates: draft.candidates
+      description: draft.description, prompt: draft.prompt, inherit: draft.inherit, candidates: draft.candidates,
+      makeDefault: makeDefault
     });
-    this.finishWrite(saved, 'collaboration_role_saved');
+    this.finishWrite(sequence, saved, 'collaboration_role_saved');
   }
 
   private confirmDelete(): void {
     const role = this.role;
     if (!role || !canDeleteCollaborationRole(role) || !this.currentEditor() || this.model.collaborationRoleWriting) return;
     const revision = this.revision;
-    const scope = this.editorScope;
-    const generation = this.editorGeneration;
+    const sequence = this.editorSequence;
     this.getUIContext().showAlertDialog({
       title: tr('collaboration_role_delete_title'),
       message: tr('collaboration_role_delete_body').replace('{handle}', '@' + role.id),
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('delete'), fontColor: Colors.danger, action: () => {
-        if (!this.currentEditor() || this.editorScope !== scope || this.editorGeneration !== generation ||
-          this.role !== role || this.revision !== revision || this.model.collaborationRoleWriting) return;
+        if (!this.currentEditor() || this.editorSequence !== sequence || this.model.collaborationRoleWriting) return;
         this.validation = '';
         this.attemptedWrite = true;
         this.model.deleteCollaborationRole(role.id, revision).then((deleted: boolean): void => {
-          this.finishWrite(deleted, 'collaboration_role_deleted');
+          this.finishWrite(sequence, deleted, 'collaboration_role_deleted');
         });
       } }
     });
   }
 
-  private finishWrite(done: boolean, message: string): void {
-    if (!done || !this.currentEditor()) return;
+  private finishWrite(sequence: number, done: boolean, message: string): void {
+    if (!done || this.editorSequence !== sequence || !this.currentEditor()) return;
     this.editorOpen = false;
     Haptics.success();
     toastCenter.success(tr(message));
     this.onChanged();
   }
 
-  private providerOptions(): ModelProviderInfo[] {
-    return this.providers.map((row: Record<string, Object>): ModelProviderInfo => ({
-      id: Wire.text(row, 'id'), name: Wire.text(row, 'name', Wire.text(row, 'id')),
-      kind: Wire.text(row, 'kind'), hidden: Wire.bool(row, 'hidden'), agent: Wire.text(row, 'agent') || undefined
-    })).filter((item: ModelProviderInfo): boolean => item.kind === 'launcher' && item.id.startsWith('launcher.'));
+  @Computed private get roleProviders(): ModelProviderInfo[] {
+    return modelProviderInfos(this.providers);
   }
 
-  private runtimeOptions(current: string): ModelProviderInfo[] {
-    const selectedId = current ? 'launcher.' + current : '';
-    const options = this.providerOptions().filter((item: ModelProviderInfo): boolean => !item.hidden || item.id === selectedId);
-    if (selectedId && !options.some((item: ModelProviderInfo): boolean => item.id === selectedId)) {
-      options.push({ id: selectedId, name: current });
-    }
-    const placeholder: ModelProviderInfo = { id: '', name: tr('collaboration_role_choose_runtime') };
-    options.unshift(placeholder);
-    return options;
+  private selectedProviderId(item: RoleCandidateEditor): string {
+    return item.launcher ? 'launcher.' + item.launcher : '';
+  }
+
+  private agentGroups(item: RoleCandidateEditor): Map<string, ModelProviderInfo[]> {
+    return groupRoleSources(roleLauncherSources(this.roleProviders, this.selectedProviderId(item)));
+  }
+
+  private selectedAgent(item: RoleCandidateEditor): string {
+    const id = this.selectedProviderId(item);
+    const provider = roleLauncherSources(this.roleProviders, id).find((row: ModelProviderInfo): boolean => row.id === id);
+    return provider ? modelProviderAgent(provider) : '';
+  }
+
+  private agentOptions(item: RoleCandidateEditor): RolePickerOption[] {
+    return Array.from(this.agentGroups(item).keys()).map((agent: string): RolePickerOption => ({
+      id: agent, label: otherEngineName(agent)
+    }));
+  }
+
+  private sourceOptions(item: RoleCandidateEditor): RolePickerOption[] {
+    const sources = this.agentGroups(item).get(this.selectedAgent(item)) || [];
+    const labels = roleSourceLabels(sources, tr('collaboration_role_native_source'));
+    return sources.map((provider: ModelProviderInfo): RolePickerOption => ({
+      id: provider.id, label: labels.get(provider.id) || provider.name
+    }));
+  }
+
+  private bindingOptions(item: RoleCandidateEditor, field: RoleBindingField): RolePickerOption[] {
+    return field === 'agent' ? this.agentOptions(item) : this.sourceOptions(item);
+  }
+
+  private bindingSelection(item: RoleCandidateEditor, field: RoleBindingField): string {
+    return field === 'agent' ? this.selectedAgent(item) : this.selectedProviderId(item);
+  }
+
+  private bindingPlaceholder(field: RoleBindingField): string {
+    return tr(field === 'agent' ? 'collaboration_role_choose_agent' : 'collaboration_role_choose_source');
+  }
+
+  private bindingSelectOptions(item: RoleCandidateEditor, field: RoleBindingField): SelectOption[] {
+    const choices = this.bindingOptions(item, field);
+    return choices.length ? choices.map((option: RolePickerOption): SelectOption => ({ value: option.label })) :
+      [{ value: this.bindingPlaceholder(field) }];
+  }
+
+  private bindingIndex(item: RoleCandidateEditor, field: RoleBindingField): number {
+    const id = this.bindingSelection(item, field);
+    return this.bindingOptions(item, field).findIndex((option: RolePickerOption): boolean => option.id === id);
+  }
+
+  private bindingValue(item: RoleCandidateEditor, field: RoleBindingField): string {
+    const id = this.bindingSelection(item, field);
+    return this.bindingOptions(item, field).find((option: RolePickerOption): boolean => option.id === id)?.label ||
+      this.bindingPlaceholder(field);
+  }
+
+  private selectBinding(item: RoleCandidateEditor, field: RoleBindingField, index: number, label: string): void {
+    if (!this.currentEditor() || this.model.collaborationRoleWriting || !this.candidates.includes(item)) return;
+    const choice = this.bindingOptions(item, field)[index];
+    if (!choice || choice.label !== label || choice.id === this.bindingSelection(item, field)) return;
+    const sourceId = field === 'source' ? choice.id : this.agentGroups(item).get(choice.id)?.[0]?.id;
+    if (sourceId) item.changeLauncher(launcherId(sourceId));
+  }
+
+  private roleSummary(role: CollaborationRole): string {
+    if (role.inherited) return tr('collaboration_role_inherited_setup');
+    return this.bindingSummary(role.candidates?.[0] ?? role, role) || tr('phone_model_unset');
+  }
+
+  private fallbackSummary(role: CollaborationRole): string {
+    if (role.inherited || !role.candidates || role.candidates.length < 2) return '';
+    const chain = role.candidates.slice(1).map((candidate: ModelProfileTierCandidate): string =>
+      this.bindingSummary(candidate) || tr('phone_model_unset')).join(' → ');
+    return tr('collaboration_role_fallback_summary').replace('{chain}', () => chain);
+  }
+
+  private bindingSummary(primary: ModelProfileTierCandidate, role?: CollaborationRole): string {
+    const id = role?.resolvedProviderId || (primary.launcher ? 'launcher.' + primary.launcher : '');
+    const sources = roleLauncherSources(this.roleProviders, id, role?.resolvedProvider || launcherId(id));
+    const provider = sources.find((entry: ModelProviderInfo): boolean => entry.id === id);
+    const agent = provider ? modelProviderAgent(provider) : primary.runtime || '';
+    const peers = groupRoleSources(sources).get(agent) || [];
+    const source = provider ? roleSourceLabels(peers, tr('collaboration_role_native_source')).get(id) : undefined;
+    const model = role?.resolvedModel || primary.model || provider?.model;
+    return [agent ? otherEngineName(agent) : '', source || role?.resolvedProvider || primary.channel || primary.launcher, model]
+      .filter((value: string | undefined): boolean => Boolean(value)).join(' · ');
   }
 
   private speedName(speed: string): string {
@@ -230,65 +358,117 @@ export struct CollaborationRolesSection {
       .onChange(change)
   }
 
-  @Builder candidateEditor(item: RoleCandidateEditor) {
-    Select(this.runtimeOptions(item.launcher).map((provider: ModelProviderInfo): SelectOption => ({ value: provider.name })))
-      .attributeModifier(SelectStyles.inline)
-      .selected(Math.max(0, this.runtimeOptions(item.launcher).findIndex((entry: ModelProviderInfo): boolean =>
-        entry.id === 'launcher.' + item.launcher)))
-      .accessibilityText(tr('collaboration_role_runtime'))
-      .enabled(!this.model.collaborationRoleWriting)
-      .onSelect((index: number): void => {
-        const id = this.runtimeOptions(item.launcher)[index]?.id || '';
-        item.changeLauncher(id.slice('launcher.'.length));
-      })
+  @Builder bindingPicker(item: RoleCandidateEditor, field: RoleBindingField, identity: string) {
+    Column() {
+      PersonaSectionLabel({ text: tr(field) })
+      Select(this.bindingSelectOptions(item, field))
+        .attributeModifier(SelectStyles.inline)
+        .width('100%').constraintSize({ minHeight: Tokens.controlTouch })
+        .responseRegion({ width: '100%', height: '100%' })
+        .optionWidth(OptionWidthMode.FIT_TRIGGER)
+        .selected(this.bindingIndex(item, field))
+        .value(this.bindingValue(item, field))
+        .accessibilityText(tr(field))
+        .enabled(!this.model.collaborationRoleWriting && this.bindingOptions(item, field).length > 0)
+        .onSelect((index: number, label: string): void => { this.selectBinding(item, field, index, label); })
+        .id(identity + '-' + field)
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder candidateEditor(item: RoleCandidateEditor, identity: string) {
+    this.bindingPicker(item, 'agent', identity)
+    this.bindingPicker(item, 'source', identity)
     this.input(tr('mp_tier_model'), item.model, true, (value: string): void => { item.model = value; })
-    Select([tr('mp_follow_default')].concat(profileEffortOptions('launcher.' + item.launcher, this.providerOptions(), item.effort))
+    Select([tr('mp_follow_default')].concat(profileEffortOptions(this.selectedProviderId(item), this.roleProviders, item.effort))
       .map((effort: string): SelectOption => ({ value: tr(effort) })))
       .attributeModifier(SelectStyles.inline)
+      .width('100%').constraintSize({ minHeight: Tokens.controlTouch })
+      .responseRegion({ width: '100%', height: '100%' })
       .value(item.effort ? tr(item.effort) : tr('mp_follow_default'))
       .accessibilityText(tr('mp_tier_effort'))
       .enabled(!this.model.collaborationRoleWriting)
       .onSelect((index: number): void => {
-        item.effort = profileEffortOptions('launcher.' + item.launcher, this.providerOptions(), item.effort)[index - 1] || '';
+        item.effort = profileEffortOptions(this.selectedProviderId(item), this.roleProviders, item.effort)[index - 1] || '';
       })
     Select(TIER_SPEEDS.map((speed: string): SelectOption => ({ value: this.speedName(speed) })))
       .attributeModifier(SelectStyles.inline)
+      .width('100%').constraintSize({ minHeight: Tokens.controlTouch })
+      .responseRegion({ width: '100%', height: '100%' })
       .value(this.speedName(item.speed))
       .accessibilityText(tr('mp_tier_speed'))
       .enabled(!this.model.collaborationRoleWriting)
       .onSelect((index: number): void => { item.speed = TIER_SPEEDS[index] || ''; })
   }
 
+  private toggleValue(field: RoleToggleField): boolean {
+    return field === 'default' ? this.makeDefault : this.inherit;
+  }
+
+  private changeToggle(field: RoleToggleField): void {
+    if (!this.currentEditor() || this.model.collaborationRoleWriting) return;
+    if (field === 'default') {
+      if (this.canSetDefault()) this.makeDefault = !this.makeDefault;
+    } else if (this.role?.id === SUPERVISE_ROLE) {
+      this.inherit = !this.inherit;
+    }
+  }
+
+  @Builder toggleRow(field: RoleToggleField, label: string) {
+    Row({ space: Tokens.spaceS }) {
+      Text(label)
+        .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .fontColor(Colors.ink)
+        .layoutWeight(1)
+      Toggle({ type: ToggleType.Switch, isOn: this.toggleValue(field) })
+        .selectedColor(Colors.positive)
+        .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
+    }
+    .width('100%').constraintSize({ minHeight: Tokens.controlTouch })
+    .accessibilityGroup(true).accessibilityRole(AccessibilityRoleType.SWITCH)
+    .accessibilityText(label).accessibilityChecked(this.toggleValue(field))
+    .enabled(!this.model.collaborationRoleWriting)
+    .focusable(true)
+    .onClick((): void => { this.changeToggle(field); })
+    .id('collaboration-role-' + field)
+  }
+
   @Builder execution() {
     PersonaSectionLabel({ text: tr('collaboration_role_execution') })
-    if (this.role?.builtIn) {
-      Row({ space: Tokens.spaceS }) {
-        Text(tr('collaboration_role_inherit'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .fontColor(Colors.ink)
-          .layoutWeight(1)
-        Toggle({ type: ToggleType.Switch, isOn: this.inherit })
-          .accessibilityText(tr('collaboration_role_inherit'))
-          .enabled(!this.model.collaborationRoleWriting)
-          .onChange((on: boolean): void => { this.inherit = on; })
-      }
-      .width('100%').constraintSize({ minHeight: Tokens.controlTouch })
+    if (this.role?.id === SUPERVISE_ROLE) {
+      this.toggleRow('inherit', tr('collaboration_role_inherit'))
     }
     if (!this.inherit && this.candidates.length) {
-      this.candidateEditor(this.candidates[0])
       if (this.candidates.length > 1) {
+        PersonaSectionLabel({ text: tr('collaboration_role_primary_setup') })
+      }
+      this.candidateEditor(this.candidates[0], 'collaboration-role-primary')
+      if (this.candidates.length > 1) {
+        this.secondaryText(tr('collaboration_role_fallback_hint_ordered'))
         Button(tr(this.fallbacksOpen ? 'collaboration_role_hide_fallbacks' : 'collaboration_role_show_fallbacks'),
           { buttonStyle: ButtonStyleMode.TEXTUAL })
           .attributeModifier(ButtonStyles.quiet)
+          .accessibilityDescription(tr(this.fallbacksOpen ? 'control_expanded' : 'control_collapsed'))
           .onClick((): void => { this.fallbacksOpen = !this.fallbacksOpen; })
       }
       if (this.fallbacksOpen) {
         ForEach(this.candidates.slice(1), (item: RoleCandidateEditor, index: number) => {
           Column({ space: Tokens.spaceS }) {
             PersonaSectionLabel({ text: tr('collaboration_role_fallback').replace('{index}', String(index + 1)) })
-            this.candidateEditor(item)
+            this.candidateEditor(item, 'collaboration-role-fallback-' + String(index + 1))
+            if (index > 0) {
+              Button(tr('collaboration_role_move_up'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                .attributeModifier(ButtonStyles.quiet)
+                .enabled(!this.model.collaborationRoleWriting)
+                .onClick((): void => { this.moveFallback(item, -1); })
+            }
+            if (index < this.candidates.length - 2) {
+              Button(tr('collaboration_role_move_down'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                .attributeModifier(ButtonStyles.quiet)
+                .enabled(!this.model.collaborationRoleWriting)
+                .onClick((): void => { this.moveFallback(item, 1); })
+            }
             Button(tr('remove'), { buttonStyle: ButtonStyleMode.TEXTUAL })
               .attributeModifier(ButtonStyles.quiet)
               .enabled(!this.model.collaborationRoleWriting)
@@ -297,7 +477,7 @@ export struct CollaborationRolesSection {
               })
           }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.spaceS)
             .backgroundColor(Colors.card(false)).borderRadius(Tokens.radiusControl)
-        }, (item: RoleCandidateEditor): string => String(item.key))
+        }, (item: RoleCandidateEditor, index: number): string => String(item.key) + ':' + String(index))
       }
       Button(tr('collaboration_role_add_fallback'), { buttonStyle: ButtonStyleMode.TEXTUAL })
         .attributeModifier(ButtonStyles.quiet)
@@ -314,8 +494,11 @@ export struct CollaborationRolesSection {
       })
       Scroll() {
         Column({ space: Tokens.spaceS }) {
+          if (this.role?.kind === 'system') {
+            this.secondaryText(tr('collaboration_role_system_notice'))
+          }
           PersonaSectionLabel({ text: tr('collaboration_role_identity') })
-          this.input(tr('collaboration_role_handle'), this.handle, this.role?.builtIn !== true,
+          this.input(tr('collaboration_role_handle'), this.handle, this.canRename(),
             (value: string): void => { this.handle = value; })
           this.input(tr('collaboration_role_display_name'), this.displayName, true,
             (value: string): void => { this.displayName = value; })
@@ -323,6 +506,10 @@ export struct CollaborationRolesSection {
           PersonaSectionLabel({ text: tr('collaboration_role_description') })
           this.input(tr('collaboration_role_description'), this.description, true,
             (value: string): void => { this.description = value; })
+
+          if (this.canSetDefault()) {
+            this.toggleRow('default', tr('collaboration_role_make_default'))
+          }
 
           this.execution()
 
@@ -375,6 +562,11 @@ export struct CollaborationRolesSection {
       .fontColor(Colors.danger)
   }
 
+  private isEffectiveDefault(role: CollaborationRole): boolean {
+    return isDispatchRole(role) && this.model.collaborationRoleDispatchSupported() &&
+      this.model.collaborationRoleCatalog?.effectiveDefaultRole === role.id;
+  }
+
   @Builder roleRow(role: CollaborationRole) {
     Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
       Column({ space: Tokens.spaceXs }) {
@@ -384,6 +576,20 @@ export struct CollaborationRolesSection {
           .maxFontScale(Tokens.typeMaxScale('cardTitle'))
           .fontColor(Colors.link)
           .fontWeight(FontWeight.Medium)
+        if (role.kind === 'system') {
+          PersonaStatusPill({
+            tone: 'neutral',
+            label: tr('collaboration_role_system_badge'),
+            identity: 'collaboration-role-system-' + role.id
+          })
+        }
+        if (this.isEffectiveDefault(role)) {
+          PersonaStatusPill({
+            tone: 'neutral',
+            label: tr('collaboration_role_default_badge'),
+            identity: 'collaboration-role-effective-default-' + role.id
+          })
+        }
         if (role.description) {
           Text(role.description)
             .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
@@ -393,42 +599,66 @@ export struct CollaborationRolesSection {
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-        if (modelRoleSummary(role)) {
-          Text(modelRoleSummary(role))
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.secondary)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        this.secondaryText(this.roleSummary(role))
+        if (this.fallbackSummary(role)) {
+          this.secondaryText(this.fallbackSummary(role))
         }
       }.alignItems(HorizontalAlign.Start).width('100%').padding(Tokens.spaceS)
     }
     .width('100%').constraintSize({ minHeight: Tokens.controlTouch })
     .backgroundColor(Color.Transparent)
-    .onClick((): void => { this.open(role); })
+    .enabled(role.kind !== 'unknown' && this.editorAvailable())
+    .onClick((): void => { this.open(role.id); })
     .id('collaboration-role-' + role.id)
+  }
+
+  private rolesOfKind(kind: CollaborationRoleKind): CollaborationRole[] {
+    return (this.model.collaborationRoleCatalog?.roles || []).filter((role: CollaborationRole): boolean => role.kind === kind);
+  }
+
+  @Builder secondaryText(text: string) {
+    Text(text)
+      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('caption'))
+      .maxFontScale(Tokens.typeMaxScale('caption'))
+      .fontColor(Colors.secondary)
+      .wordBreak(WordBreak.BREAK_WORD)
+  }
+
+  @Builder roleGroup(kind: CollaborationRoleKind) {
+    Column({ space: Tokens.spaceXs }) {
+      PersonaSectionLabel({ text: tr('collaboration_role_' + kind + '_heading') })
+      if (kind !== 'unknown') {
+        this.secondaryText(tr('collaboration_role_' + kind + '_description'))
+      }
+      ForEach(this.rolesOfKind(kind), (role: CollaborationRole) => {
+        this.roleRow(role)
+      }, (role: CollaborationRole): string => role.id + ':' + String(this.model.collaborationRoleCatalog?.revision || 0))
+      if (kind === 'worker' && this.model.collaborationRoleCatalog) {
+        Button(tr('collaboration_role_add'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .attributeModifier(ButtonStyles.quiet)
+          .enabled(canAddCollaborationRole(this.model.collaborationRoleCatalog) && this.editorAvailable())
+          .onClick((): void => { this.open(); })
+          .id('collaboration-role-add')
+        if (!canAddCollaborationRole(this.model.collaborationRoleCatalog)) {
+          this.secondaryText(tr('collaboration_role_limit'))
+        }
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.spaceXs)
+      .id('collaboration-role-group-' + kind)
   }
 
   build() {
     Column({ space: Tokens.spaceS }) {
       PhoneSectionTitle({ text: tr('collaboration_roles_title') })
       Column({ space: Tokens.spaceXs }) {
-        ForEach(this.model.collaborationRoleCatalog?.roles || [], (role: CollaborationRole) => {
-          this.roleRow(role)
-        }, (role: CollaborationRole): string => role.id + ':' + String(this.model.collaborationRoleCatalog?.revision || 0))
         if (this.model.collaborationRoleCatalog) {
-          Button(tr('collaboration_role_add'), { buttonStyle: ButtonStyleMode.TEXTUAL })
-            .attributeModifier(ButtonStyles.quiet)
-            .enabled(canAddCollaborationRole(this.model.collaborationRoleCatalog) && !this.model.collaborationRoleWriting)
-            .onClick((): void => { this.open(); })
-            .id('collaboration-role-add')
-          if (!canAddCollaborationRole(this.model.collaborationRoleCatalog)) {
-            Text(tr('collaboration_role_limit'))
-              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.secondary)
+          this.roleGroup('worker')
+          Divider().color(Colors.divider)
+          this.roleGroup('system')
+          if (this.rolesOfKind('unknown').length) {
+            Divider().color(Colors.divider)
+            this.roleGroup('unknown')
           }
         }
         if (this.model.collaborationRoleLoading) {

@@ -24,15 +24,30 @@ private const val MAX_DESCRIPTION = 500
 private const val MAX_PROMPT = 2_000
 private val roleHandle = Regex("^[a-z0-9_-]{1,24}$")
 
-internal data class RoleEditorSession(val revision: Long, val id: String? = null, val role: ModelRole? = null) {
-    val builtIn: Boolean get() = id == SUPERVISE_ROLE || role?.builtIn == true
-    val canDelete: Boolean get() = id != null && !builtIn
+internal data class RoleEditorSession(
+    val revision: Long,
+    val id: String? = null,
+    val role: ModelRole? = null,
+    val configuredDefault: Boolean? = null,
+) {
+    val system: Boolean get() = id != null && role?.isSystem(id) == true
+    val fixedHandle: Boolean get() = system || id == SUPERVISE_ROLE || role?.builtIn == true
+    // Only the reserved role's save endpoint currently supports inheritance.
+    val canInherit: Boolean get() = id == SUPERVISE_ROLE
+    val canDelete: Boolean get() = id != null && !fixedHandle
     val savedCandidates: List<ModelProfileTierCandidate> get() =
         role?.tier?.let { it.candidates.ifEmpty { listOf(it.firstCandidate()) } }.orEmpty()
 }
 
+internal fun ModelRolesView.openEditor(id: String? = null): RoleEditorSession = RoleEditorSession(
+    revision,
+    id,
+    id?.let(roles::get),
+    configuredDefault = effectiveDefaultRole?.let { id != null && defaultRole == id },
+)
+
 internal fun ModelRolesView.canAddRole(): Boolean =
-    roles.count { (id, role) -> id != SUPERVISE_ROLE && !role.builtIn } < MODEL_ROLE_LIMIT
+    roles.count { (id, role) -> !role.isSystem(id) } < MODEL_ROLE_LIMIT
 
 internal data class RoleDraft(
     val handle: String,
@@ -41,20 +56,24 @@ internal data class RoleDraft(
     val prompt: String,
     val inherit: Boolean,
     val candidates: List<ModelProfileTierCandidate>,
+    val makeDefault: Boolean,
 ) {
     val id: String get() = handle.trim().removePrefix("@")
+
+    fun canSetDefault(editor: RoleEditorSession): Boolean =
+        editor.configuredDefault != null && !editor.fixedHandle && id != SUPERVISE_ROLE
 
     fun validation(view: ModelRolesView, editor: RoleEditorSession): ResText? = when {
         !roleHandle.matches(id) -> ResText.of(R.string.settings_roles_invalid_handle)
         id != editor.id && (id == SUPERVISE_ROLE || id in view.roles) -> ResText.of(R.string.settings_roles_duplicate_handle)
-        editor.builtIn && id != editor.id -> ResText.of(R.string.settings_roles_duplicate_handle)
+        editor.fixedHandle && id != editor.id -> ResText.of(R.string.settings_roles_duplicate_handle)
         editor.id == null && !view.canAddRole() -> ResText.of(R.string.settings_roles_limit, MODEL_ROLE_LIMIT)
         name.trim().runeCount() > MAX_DISPLAY_NAME -> ResText.of(R.string.settings_roles_text_limit, MAX_DISPLAY_NAME)
         description.any { it == '\n' || it == '\r' } -> ResText.of(R.string.settings_roles_description_line)
         description.trim().runeCount() > MAX_DESCRIPTION -> ResText.of(R.string.settings_roles_text_limit, MAX_DESCRIPTION)
         prompt.trim().runeCount() > MAX_PROMPT -> ResText.of(R.string.settings_roles_text_limit, MAX_PROMPT)
         !inherit && candidates.any { it.launcher.isBlank() && it.runtime.isNullOrBlank() && it.channel.isNullOrBlank() } ->
-            ResText.of(R.string.settings_roles_choose_runtime)
+            ResText.of(R.string.settings_roles_choose_agent)
         !inherit && candidates.withIndex().any { (index, candidate) ->
             val model = candidate.model
             !model.isNullOrBlank() && model != editor.savedCandidates.getOrNull(index)?.model && ModelPanel.typedModelId(model) == null
@@ -88,6 +107,7 @@ internal data class RoleDraft(
             ),
             previousId = editor.id?.takeIf { it != id },
             inherit = inherit,
+            default = makeDefault.takeIf { canSetDefault(editor) && it != editor.configuredDefault },
         )
     }
 
@@ -100,6 +120,7 @@ internal data class RoleDraft(
                 description = tier.description.orEmpty(),
                 prompt = tier.prompt.orEmpty(),
                 inherit = editor.role?.inherit == true,
+                makeDefault = editor.configuredDefault == true,
                 candidates = editor.savedCandidates.ifEmpty { listOf(tier.firstCandidate()) },
             )
         }
@@ -149,7 +170,7 @@ internal class CollaborationRolesModel(private val api: AssistantManagement) {
     suspend fun delete(editor: RoleEditorSession): Boolean {
         val id = editor.id ?: return false
         val saved = state.value.view?.roles?.get(id) ?: return false
-        if (!editor.canDelete || saved.builtIn) return false
+        if (!editor.canDelete || saved.builtIn || saved.isSystem(id)) return false
         return edit(editor) { api.deleteModelRole(id, editor.revision) }
     }
 

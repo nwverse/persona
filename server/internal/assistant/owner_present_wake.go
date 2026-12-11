@@ -87,16 +87,8 @@ func (s *Service) noteOwnerActionCardExpired(ix proto.Interaction) {
 		return
 	}
 	key := ownerCardMatterKey(todoID, ix.SessionID, ix.ToolName)
-	w := ownerActionWait{
-		MatterKey:  key,
-		TodoID:     todoID,
-		Supervisor: supervisor,
-		MachineID:  ix.MachineID,
-		SessionID:  ix.SessionID,
-		ToolName:   ix.ToolName,
-		Summary:    clip(oneLine(ix.Summary), 160),
-		ExpiredAt:  time.Now().UTC(),
-	}
+	w := ownerActionWait{MatterKey: key, TodoID: todoID, Supervisor: supervisor, MachineID: ix.MachineID, SessionID: ix.SessionID,
+		ToolName: ix.ToolName, Summary: clip(oneLine(ix.Summary), 160), ExpiredAt: time.Now().UTC()}
 	s.ownerWaits.mu.Lock()
 	s.ownerWaits.initLocked()
 	s.ownerWaits.cards[key] = w
@@ -162,7 +154,7 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 	if ctx.Err() != nil {
 		return
 	}
-	s.modules.OwnerWordsProgress().Presence(time.Now().UTC(), modapi.OwnerPresence(source)) // ownerwords/progress
+	s.moduleKernel(ctx).OwnerWordsProgress().Presence(time.Now().UTC(), modapi.OwnerPresence(source)) // ownerwords/progress
 	now := time.Now().UTC()
 
 	// 1. Expired owner-only cards waiting to be re-issued.
@@ -198,13 +190,7 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 		}
 		detail := ownerPresentCardDetail(w)
 		if w.TodoID != "" && todoPtr != nil && todoPtr.Supervision != nil {
-			s.signal(superviseSignal{
-				Todo:   w.TodoID,
-				Kind:   sigOwnerPresent,
-				Key:    w.MatterKey,
-				Detail: detail,
-				At:     now,
-			})
+			s.signal(superviseSignal{Todo: w.TodoID, Kind: sigOwnerPresent, Key: w.MatterKey, Detail: detail, At: now})
 			continue
 		}
 		if !s.nudgeSupervisorOwnerPresent(ctx, w, now) {
@@ -232,13 +218,7 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 		if !s.ownerWaits.claimNotify(key, now) {
 			continue
 		}
-		s.signal(superviseSignal{
-			Todo:   t.ID,
-			Kind:   sigOwnerPresent,
-			Key:    key,
-			Detail: detail,
-			At:     now,
-		})
+		s.signal(superviseSignal{Todo: t.ID, Kind: sigOwnerPresent, Key: key, Detail: detail, At: now})
 	}
 }
 

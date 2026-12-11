@@ -57,16 +57,22 @@ type AssistantClaudeMD struct {
 	NonClaude          bool
 	CollaborationRoles bool
 
-	WorkGuide    bool
-	ModelLed     bool
-	Autonomous   bool
-	Owner        string // "" is "user"
-	Machines     []AssistantMachine
-	Notes        string // Settings › Assistant › About me, trimmed
-	ExtraDirs    []string
-	StateDir     string
-	KnowledgeDir string
-	OnHub        bool
+	WorkGuide       bool
+	SOTAToolSurface bool
+	ModelLed        bool
+	Autonomous      bool
+	Owner           string // "" is "user"
+	Assistant       string // what the owner calls the assistant (Hello.AssistantName); "" is Persona
+	Machines        []AssistantMachine
+	Notes           string // Settings › Assistant › About me, trimmed
+	ExtraDirs       []string
+	StateDir        string
+	KnowledgeDir    string
+	OnHub           bool
+
+	// WriteBoundary adds the delegation rule for a protected main conversation.
+	WriteBoundary bool
+
 	// LarkCLI: hub.json configures lark-cli (docs/plans/plan-lark-cli.md), on the assistant's PATH.
 	LarkCLI bool
 	// Language is the language the user reads, by its own name ("English", or Japanese written in Japanese); "" is Chinese, as before i18n.
@@ -132,9 +138,10 @@ func RenderAssistantClaudeMD(d AssistantClaudeMD) string { return render("assist
 
 // AssistantHealthClaudeMD is the health space's CLAUDE.md (docs/assistant/health.md).
 type AssistantHealthClaudeMD struct {
-	Owner    string // "" is "user"
-	Notes    string // Settings › Assistant › About me, trimmed
-	StateDir string
+	Owner     string // "" is "user"
+	Assistant string // what the owner calls the assistant; "" is Persona
+	Notes     string // Settings › Assistant › About me, trimmed
+	StateDir  string
 	// HealthDir is the health space's directory name in StateDir: "" is the built-in manager's "health", another's
 	// "health-<id>" (identity.HealthDirName).
 	HealthDir      string
@@ -151,8 +158,9 @@ func RenderAssistantHealthClaudeMD(d AssistantHealthClaudeMD) string {
 
 // AssistantGuestClaudeMD is a guest conversation's CLAUDE.md (docs/assistant/assistant.md ("Guest conversations")).
 type AssistantGuestClaudeMD struct {
-	Owner    string // An empty name uses the generic user label.
-	Language string
+	Owner     string // An empty name uses the generic user label.
+	Assistant string // what the owner calls the assistant; "" is Persona
+	Language  string
 }
 
 func RenderAssistantGuestClaudeMD(d AssistantGuestClaudeMD) string {
@@ -281,6 +289,7 @@ type SnapshotMiss struct {
 // SnapshotTask is a task opened from an assistant conversation: a todo and its agents (docs/assistant/unified-entry.md).
 type SnapshotTask struct {
 	ID, Title, State string
+	Unstarted        bool   // the projected state is not_started
 	Machine, Session string // its latest agent, when it has one
 	Last             string // what that agent said last, in a line
 	PlacementWait    string // additional placement detail when another state takes precedence
@@ -319,7 +328,7 @@ type SnapshotTask struct {
 
 // SnapshotOwner is whose a task in the snapshot is, never rendered: the conversation that handed it out (its todo's
 // origin, "" for the user's own to-do) and the one that supervises it, so a conversation other than the main one gets
-// only its own tasks (assistant/context.go scopeSnapshot).
+// only its own tasks (assistant/livesnapshot.Scope).
 type SnapshotOwner struct {
 	Origin, Supervisor string
 }
@@ -369,14 +378,16 @@ type SnapshotProfile struct {
 // launcher's), how many other candidates follow it (the hub picks among them at dispatch), the older names it answers
 // to, and when to use it.
 type SnapshotTier struct {
-	Name, Launcher, Model, Effort, Speed, PermissionMode, Description string
-	More                                                              int
-	Aliases                                                           []string
+	Name, Launcher, Runtime, Model, Effort, Speed, PermissionMode, Description string
+	More                                                                       int
+	FallbackModels                                                             []string
+	Aliases                                                                    []string
 }
 
 // Snapshot is the live context a starting assistant gets in its system prompt.
 type Snapshot struct {
 	Language           string
+	CollaborationRoles bool
 	Roles              []SnapshotRole
 	DefaultRole        string // effective role for dispatch without a tier
 	SourceSyncHeading  string
@@ -417,6 +428,7 @@ type Snapshot struct {
 	OpenTodos       []SnapshotOpenTodo // compact index of open todos, including personal todos
 	OpenTodosTotal  int                // all open todos; OpenTodos is bounded for very large lists
 	OpenTodosLoaded bool               // false when the store could not be read; do not report that as zero
+	UnstartedHidden int                // unstarted tasks in this scope without a displayed row
 	Plans           []SnapshotPlan     // plan cards in the main conversation waiting for "Start", newest first (at most five)
 	PlansTotal      int
 
@@ -443,9 +455,9 @@ type Snapshot struct {
 	// Scoped: the snapshot of a conversation other than the main one and its stand-ins: Tasks, Unaccepted and Approvals
 	// hold only the tasks it handed out or supervises, and OpenTodos only its open ones Tasks does not show; other
 	// conversations' tasks and the user's own to-dos are left to todo_list (OpenTodosTotal still counts every open
-	// to-do; assistant/context.go scopeSnapshot).
+	// to-do; assistant/livesnapshot.Scope).
 	Scoped bool
-	// Omit: the sections left out to keep the block within its budget (assistant/context.go fitSnapshot).
+	// Omit: the sections left out to keep the block within its budget (assistant/livesnapshot.Fit).
 	Omit SnapshotOmit
 }
 
@@ -539,6 +551,12 @@ type AssistantContext struct {
 	// BackgroundStarted: for the main conversation, once: that legacy supervisor's id, when it began following old tasks.
 	Background        bool
 	BackgroundStarted string
+	// ToneCard: the conversation's tone card (RenderToneCard), "" for none. A section of its own under a fixed heading,
+	// so the node's section diff sends it again only when it changes: Claude keeps a resumed conversation's system
+	// prompt until it is compacted, and this makes a saved card apply from the next message. Language is the owner's
+	// (answerLanguage: "" Chinese, "English", "日本語") and names only that heading.
+	ToneCard string
+	Language string
 }
 
 // ContextDirection is one current leader as the main conversation is told of it: its conversation id and name.
@@ -860,6 +878,7 @@ type Supervise struct {
 // started, escalated, ask, inbox…).
 type SuperviseEntry struct {
 	ID, Title, Kind string
+	Audience        string
 	AgentReply      *DecisionAgentReply // decision_reply: a pending decision's owner message, not an inferred choice
 	Detail          string              // why: the judge's reason, the step it is stuck on, the model service's error, why it did not start
 	Minutes         int                 // how long it has waited (needs_you), not moved (stalled) or not progressed (no_progress)

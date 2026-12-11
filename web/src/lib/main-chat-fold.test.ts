@@ -1,15 +1,21 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { chatLines } from "./turns";
 import { splitBackgroundActivity } from "./quiet-activity";
 import { backgroundFoldCategory, foldsMainChatBackground } from "./main-chat-fold";
 import { hasOwnerRequestContext } from "./message-source";
-import cardAnswer from "../../../server/internal/assistant/testdata/prompts/ask_later.answered.golden?raw";
-import partialCardAnswer from "../../../server/internal/assistant/testdata/prompts/ask_later.answered_in_part.golden?raw";
-import closedCard from "../../../server/internal/assistant/testdata/prompts/ask_later.closed.golden?raw";
-import expiredCard from "../../../server/internal/assistant/testdata/prompts/ask_later.expired.golden?raw";
-import expiredAfterUserSpoke from "../../../server/internal/assistant/testdata/prompts/ask_later.expired_after_user_wrote.golden?raw";
 import type { FeedItem } from "./feed";
 import type { Item, MessageSource } from "./types";
+
+// The hub's own ask-later texts, read at test time as views/chat/supervision-prompt.test.ts reads its goldens: an
+// import would make the image's web stage need the server's test data (scripts/test/test_docker_context.py).
+const hubGolden = (name: string) =>
+  readFileSync(new URL(`../../../server/internal/assistant/testdata/prompts/${name}.golden`, import.meta.url), "utf8");
+const cardAnswer = hubGolden("ask_later.answered");
+const partialCardAnswer = hubGolden("ask_later.answered_in_part");
+const closedCard = hubGolden("ask_later.closed");
+const expiredCard = hubGolden("ask_later.expired");
+const expiredAfterUserSpoke = hubGolden("ask_later.expired_after_user_wrote");
 
 // Full-caliber background folding in the main conversation (lib/main-chat-fold.ts, #7711). Every fixture is fictional:
 // synthetic provenance, synthetic words, no real machine or person's name.
@@ -212,6 +218,34 @@ describe("backgroundFoldCategory", () => {
     const [use, receipt] = quietReceipt(2);
     expect(roundOf([scheduled(1, "patrol"), use, receipt, answer(4)], { kind: "patrol", title: "Morning brief" })).toBe("patrol");
   });
+
+  it("uses the inner tool and arguments for full background folding", () => {
+    const patrol = scheduled(1, "patrol");
+    const quiet = call(2, "persona_tool_call", { name: "schedule_run_quiet", arguments: { summary: "Nothing new." } });
+    expect(category(chatLines([patrol, quiet, result(3, quiet, '{"quiet":true}'), answer(4)], on))).toBe("patrol");
+    expect(roundOf([patrol, quiet, result(3, quiet, '{"quiet":true}', true)], patrol.source)).toBeUndefined();
+
+    const relay = relayed(1);
+    const notify = call(2, "persona_call", { name: "notify_user", arguments: { push_level: "P1" } });
+    expect(category(chatLines([relay, notify, result(3, notify)], on))).toBe("conversation");
+    const quoted = { ...notify, tool_input: { name: "notify_user", arguments: { push_level: "P1", owner_quote: "Check this." } } };
+    expect(kinds(chatLines([relay, quoted, result(3, quoted)], on))).toEqual(["segment"]);
+  });
+
+  it.each(["notice", "conversation", "patrol", "followup", "extension"])(
+    "compacts a promoted %s input unless the owner asked to see that source",
+    (kind) => {
+      const source = { kind, title: "Release desk" };
+      const input = item(1, "user", "text", { text: "Fictional model-facing details.", source });
+      const review = call(2, "task_review", { verdict: "accepted" });
+      const reply = answer(4);
+      const [promoted] = chatLines([input, review, result(3, review), reply], on);
+      expect(promoted).toMatchObject({ kind: "segment", seg: { user: { promotedRelay: true }, answer: reply } });
+
+      const [ownerVisible] = chatLines([{ ...input, source: { ...source, owner_subscribed: true } }, review, result(3, review), reply], on);
+      expect(ownerVisible.kind === "segment" && ownerVisible.seg.user?.promotedRelay).toBeUndefined();
+    },
+  );
 
   it("folds an external scheduled task, the extension's info events, and done task notices", () => {
     expect(roundOf([scheduled(1, "scheduled_task"), answer(2)], { kind: "scheduled_task", title: "codex heartbeat" })).toBe("scheduled_task");

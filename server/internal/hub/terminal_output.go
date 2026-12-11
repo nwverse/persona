@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -17,7 +18,8 @@ import (
 const featureTerminalReplay = "terminal_replay"
 
 func terminalLocalOutputEnabled() bool {
-	return os.Getenv("PERSONA_TERMINAL_LOCAL_OUTPUT") == "1"
+	value := strings.TrimSpace(os.Getenv("PERSONA_TERMINAL_LOCAL_OUTPUT"))
+	return value != "0" && !strings.EqualFold(value, "false")
 }
 
 // terminalOutputTarget identifies both hops. The Manager fences the second hop
@@ -39,7 +41,7 @@ func (h *Hub) terminalOutputTarget(m *Machine) terminalOutputTarget {
 		return terminalOutputTarget{}
 	}
 	if owner == "" {
-		owner = devicesOwner
+		owner = h.devicesOwner()
 	}
 	manager := h.busWithCapability(owner, devicewire.CapabilityTerminalOutput)
 	if manager == nil || h.machineOwner(m.cfg.ID) != owner || !h.devicesUpFor(owner) {
@@ -113,23 +115,22 @@ func (h *Hub) stopAllTerminalOutputs(ctx context.Context) {
 	}
 }
 
-type terminalOutputStatus string
-
+// Status values for terminalOutputReply.Status on the wire.
 const (
-	terminalOutputUnavailable terminalOutputStatus = "unavailable"
-	terminalOutputAdmitted    terminalOutputStatus = "admitted"
+	terminalOutputUnavailable = "unavailable"
+	terminalOutputAdmitted    = "admitted"
 )
 
 type terminalOutputReply struct {
-	Type               string               `json:"type"`
-	MachineID          string               `json:"machine_id"`
-	SessionID          string               `json:"session_id"`
-	Nonce              string               `json:"nonce"`
-	Status             terminalOutputStatus `json:"status"`
-	CanonicalMachineID string               `json:"canonical_machine_id,omitempty"`
-	Commitment         string               `json:"commitment,omitempty"`
-	LeaseMS            int64                `json:"lease_ms,omitempty"`
-	RenewalMS          int64                `json:"renewal_ms,omitempty"`
+	Type               string `json:"type"`
+	MachineID          string `json:"machine_id"`
+	SessionID          string `json:"session_id"`
+	Nonce              string `json:"nonce"`
+	Status             string `json:"status"`
+	CanonicalMachineID string `json:"canonical_machine_id,omitempty"`
+	Commitment         string `json:"commitment,omitempty"`
+	LeaseMS            int64  `json:"lease_ms,omitempty"`
+	RenewalMS          int64  `json:"renewal_ms,omitempty"`
 }
 
 func (h *Hub) terminalSocketActive(c *client) bool {

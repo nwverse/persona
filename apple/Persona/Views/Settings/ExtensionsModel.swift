@@ -206,6 +206,12 @@ nonisolated struct ExtensionField: Codable, Hashable, Sendable, Identifiable {
     var confirm: String?
     /// format machine: only machines of these systems (x-os); nil, any.
     var os: [String]?
+    /// format model: the sibling field (format launcher) whose launcher's models it lists (x-launcher-field, #26266).
+    var launcherField: String?
+    /// format model: the optional sibling field (format machine) whose computer's list it reads (x-machine-field).
+    var machineField: String?
+    /// format effort: the sibling field (format model) whose model's thinking efforts it lists (x-model-field).
+    var modelField: String?
 
     var id: String { name }
     var label: String { title?.isEmpty == false ? title! : name }
@@ -215,11 +221,18 @@ nonisolated struct ExtensionField: Codable, Hashable, Sendable, Identifiable {
     var picksLauncher: Bool { type == "string" && format == "launcher" && (self.enum ?? []).isEmpty }
     /// A top-level list of flat entries, each owning its own write-only secret (#9504).
     var isEntryList: Bool { type == "array" && items?.type == "object" && secret != nil && !(items?.fields ?? []).isEmpty }
+    /// A top-level list of flat rows with no secret (a plain object list, #26266): a card per row, edited in the form.
+    var isObjectList: Bool { type == "array" && items?.type == "object" && secret == nil && !(items?.fields ?? []).isEmpty }
+    /// One of its launcher sibling's models (format model, #26266): a picker of them; without the sibling, typed.
+    var picksModel: Bool { type == "string" && format == "model" && (self.enum ?? []).isEmpty && launcherField?.isEmpty == false }
+    /// One of its model sibling's thinking efforts (format effort, #26266): a picker of them; without the sibling, typed.
+    var picksEffort: Bool { type == "string" && format == "effort" && (self.enum ?? []).isEmpty && modelField?.isEmpty == false }
 
     enum CodingKeys: String, CodingKey {
         case name, type, title, description, `default`, required, `enum`, format, pattern, minimum, maximum, step, items, fields, secret, confirm, os
         case minLength = "min_length", maxLength = "max_length", minItems = "min_items", maxItems = "max_items"
         case uniqueItems = "unique_items", clearsSecret = "clears_secret"
+        case launcherField = "launcher_field", machineField = "machine_field", modelField = "model_field"
     }
 }
 
@@ -465,10 +478,12 @@ nonisolated struct HubExtensionList: Decodable, Sendable {
 }
 
 extension APIClient {
-    /// Every detail-returning extension settings request opts into entry lists so responses never hide the entry editor.
-    static let entryListsQuery = ["entry_lists": "1"]
-    /// Immediate fixed-field writes preserve the hub's current entry lists while still returning the opted-in detail.
-    static let preserveEntriesQuery = ["entry_lists": "1", "preserve_entries": "1"]
+    /// Every detail-returning extension settings request opts into entry lists and plain object lists (#26266) so
+    /// responses never hide their editors.
+    static let entryListsQuery = ["entry_lists": "1", "object_lists": "1"]
+    /// Immediate fixed-field writes preserve the hub's current entry lists and object lists while still returning the
+    /// opted-in detail.
+    static let preserveEntriesQuery = ["entry_lists": "1", "object_lists": "1", "preserve_entries": "1"]
 
     func plugins() async throws -> [HubExtension] { try await pluginList().plugins }
 
@@ -608,9 +623,38 @@ enum ExtensionText {
         return from + " · " + title
     }
 
+    /// What the header's "Still needs" line opens (#8853, #28972), from what the hub says in fields rather than words.
+    /// Nil when nothing is needed or the page can set none of it (a dependency, a configuration an upgrade no longer
+    /// takes, manager.json's): the line stays plain text.
+    /// 1. `setup`: what the extension itself says it lacks, in the order to fill it in (the voice extension's
+    ///    `GET …/info` `setup`). A code is the name of a top-level settings field or of a secret, or several joined by
+    ///    `_and_` (`url_and_key`); the first of them that is empty, or not set, is the target.
+    /// 2. The first secret not set that is required, then the first required top-level field without a value.
+    /// 3. A secret the line names by its title, for a hub that says no more (`setupSecret`, the web's rule).
+    static func setupTarget(_ d: HubExtensionDetail, setup: [String] = []) -> ExtensionSetupTarget? {
+        guard !d.readOnly, let needs = d.plugin.needsSetup, !needs.isEmpty else { return nil }
+        let fields = d.form.filter { $0.type != "object" && !$0.isEntryList && !$0.isObjectList }
+        func unset(_ field: String) -> Bool {
+            switch d.config[field] {
+            case nil, .null?: true
+            case .string(let s)?: s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .array(let a)?: a.isEmpty
+            default: false
+            }
+        }
+        for name in setup.flatMap({ $0.components(separatedBy: "_and_") }) {
+            if fields.contains(where: { $0.name == name }), unset(name) { return .field(name) }
+            if let s = d.secrets.first(where: { !$0.isEntrySecret && $0.name == name }), !s.set { return .secret(s) }
+        }
+        if let s = d.secrets.first(where: { !$0.set && $0.required == true }) { return .secret(s) }
+        if let f = fields.first(where: { $0.required == true && unset($0.name) }) { return .field(f.name) }
+        return setupSecret(needs: needs, secrets: d.secrets).map(ExtensionSetupTarget.secret)
+    }
+
     /// The secret the header's "Still needs" line opens (#8853): the first one not set that is required or that the line
     /// names (the hub writes a missing secret's own title into `needs_setup`). Nil when nothing it names is a secret to set
     /// here (a dependency, a configuration an upgrade no longer takes): the line stays plain text. Web: `setupSecret`.
+    /// `setupTarget` asks it last, after what the hub says in fields.
     static func setupSecret(needs: [String]?, secrets: [ExtensionSecret]) -> ExtensionSecret? {
         guard let needs, !needs.isEmpty else { return nil }
         return secrets.first { s in
@@ -626,12 +670,13 @@ enum ExtensionText {
         return String(localized: "Set · ends in \(hint)", comment: "A secret that is set, with its last four characters")
     }
 
-    /// An entry card's display title: its `name`, else its first nonempty declared text field, else a localized numbered label.
+    /// An entry or object-list row's display title, as the web's: its `prefix` or `name` (whichever is declared first
+    /// and set), else its first nonempty declared text field, else a localized numbered label.
     static func entryTitle(list: ExtensionField, entry: [String: JSONValue], index: Int) -> String {
         let fields = list.items?.fields ?? []
         for preferred in [true, false] {
             for field in fields {
-                if preferred && field.name != "name" { continue }
+                if preferred && field.name != "prefix" && field.name != "name" { continue }
                 if case .string(let raw) = entry[field.name] {
                     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty { return trimmed }
@@ -639,6 +684,16 @@ enum ExtensionText {
             }
         }
         return String(localized: "Entry \(index + 1)")
+    }
+
+    /// A plain object list row's line under its title, as the web's: its chat, launcher, model and thinking effort.
+    static func objectRowSummary(_ row: [String: JSONValue]) -> String {
+        let text = { (key: String) -> String? in if case .string(let s)? = row[key] { s } else { nil } }
+        let effort = text("effort").flatMap { $0.isEmpty ? nil : ExtensionModelFields.effortTitle($0) }
+        return [text("target"), text("launcher"), text("model"), effort]
+            .compactMap { $0 }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: " · ")
     }
 
     /// The secret sheet's title: both entry and secret for a dynamic entry secret, or the secret's own label.
@@ -977,6 +1032,13 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
     case failed
 }
 
+/// What the header's "Still needs" line opens (`ExtensionText.setupTarget`): a secret's sheet, or a top-level settings
+/// field by name, which the form scrolls to and gives the keyboard.
+nonisolated enum ExtensionSetupTarget: Equatable, Sendable {
+    case secret(ExtensionSecret)
+    case field(String)
+}
+
 /// Settings › Extensions › one: its switch, its form (a draft saved as a whole), its secrets.
 @Observable final class ExtensionModel {
     struct Deps {
@@ -1012,6 +1074,11 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
     private(set) var fieldErrors: [String: String] = [:]
     /// The extension's own word on the settings it refused when they were saved (#5906), under the form; nothing was saved.
     private(set) var formError: String?
+    /// What the extension itself says it still lacks while it needs setup (`loadSetup`), for the "Still needs" line.
+    private(set) var setupCodes: [String] = []
+    /// The settings field (dotted path) the "Still needs" line asked for: the page scrolls to it and its row takes the
+    /// keyboard, then clears it.
+    var askedField: String?
     /// The configuration being edited; saved as a whole (PUT replaces it).
     var draft: [String: JSONValue] = [:] { didSet { keepDraft() } }
     /// UI-only stable keys for each entry list's rows (saved entries use `_id`, unsaved ones a local key); never enters JSON.
@@ -1022,11 +1089,15 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
     /// or when they could not be read (the field is typed then).
     private(set) var launchers: [LauncherView]?
     private(set) var loadingLaunchers = false
+    /// The model lists the form's model and effort pickers read (#26266), by launcher and computer.
+    let modelCatalogs = ExtensionModelCatalogs()
     @ObservationIgnored private let deps: Deps
     @ObservationIgnored private var draftKey: ExtensionDrafts.Key?
     @ObservationIgnored private var nextEntryKey = 0
 
     nonisolated static let defaultMaxEntries = 32
+    /// A plain object list without `max_items` holds at most this many rows (the hub's limit, #26266).
+    nonisolated static let defaultMaxObjectRows = 64
 
     init(id: String, manager: String? = nil, deps: Deps = .live) {
         self.id = id
@@ -1041,10 +1112,18 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         Set((detail?.form ?? []).filter { $0.isEntryList && $0.required == true }.map(\.name))
     }
 
+    /// The lists whose explicit `[]` is a value the hub must get: required entry lists, and plain object lists that are
+    /// required or have default rows (an empty list there turns the defaults off, #26266).
+    var keptEmptyLists: Set<String> {
+        requiredEntryLists.union((detail?.form ?? []).filter { f in
+            f.isObjectList && (f.required == true || !(f.default?.array ?? []).isEmpty)
+        }.map(\.name))
+    }
+
     var dirty: Bool {
         guard let detail else { return !numberProblems.isEmpty }
-        let required = requiredEntryLists
-        return Self.compact(draft, requiredEntryLists: required) != Self.compact(detail.config, requiredEntryLists: required)
+        let kept = keptEmptyLists
+        return Self.compact(draft, requiredEntryLists: kept) != Self.compact(detail.config, requiredEntryLists: kept)
             || !numberProblems.isEmpty
     }
 
@@ -1079,11 +1158,11 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
     /// (the current assistant's in Settings, Models › Providers and Keys), whose extension picks one: asked of it, as the
     /// page's other requests.
     func loadLaunchersIfNeeded() async {
+        // A model field reads its launcher sibling's list and says when that launcher is gone, so it needs them too.
+        let needs = { (f: ExtensionField) in f.picksLauncher || f.picksModel }
         guard launchers == nil, !loadingLaunchers, let form = detail?.form,
               form.contains(where: {
-                  $0.picksLauncher
-                      || ($0.fields ?? []).contains(where: \.picksLauncher)
-                      || ($0.items?.fields ?? []).contains(where: \.picksLauncher)
+                  needs($0) || ($0.fields ?? []).contains(where: needs) || ($0.items?.fields ?? []).contains(where: needs)
               }),
               let api else { return }
         loadingLaunchers = true
@@ -1175,7 +1254,7 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         defer { saving = false }
         fieldErrors = [:]
         formError = nil
-        let payload = Self.compact(draft, requiredEntryLists: requiredEntryLists)
+        let payload = Self.compact(draft, requiredEntryLists: keptEmptyLists)
         let ok = await run(refused: { self.formError = $0 }) { api in try await api.setExtension(self.id, config: payload) }
         if ok { numberText = [:] }
         return ok
@@ -1188,7 +1267,7 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         let wasDirty = dirty
         let editing = draft
         let editingKeys = entryKeys
-        let requiredLists = requiredEntryLists
+        let requiredLists = keptEmptyLists
         set(value, at: path) // shows at once
         saving = true
         defer { saving = false }
@@ -1238,7 +1317,25 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         entryKeys[listName] = remainingKeys
         let prefix = "\(listName)["
         fieldErrors = fieldErrors.filter { $0.key != listName && !$0.key.hasPrefix(prefix) }
+        numberText = Self.shiftedNumberText(numberText, list: listName, removing: index)
         draft = Self.setting(draft, [listName][...], nextValue)
+    }
+
+    /// Number text typed into a list's rows follows them when one goes: the removed row's is dropped and later rows'
+    /// move up one (`accounts[2].port` → `accounts[1].port`), so nothing stale blocks Save or shows on another row.
+    nonisolated static func shiftedNumberText(_ text: [String: String], list: String, removing index: Int) -> [String: String] {
+        let prefix = "\(list)["
+        var out: [String: String] = [:]
+        for (key, value) in text {
+            guard key.hasPrefix(prefix), let close = key.firstIndex(of: "]"),
+                  let row = Int(key[key.index(key.startIndex, offsetBy: prefix.count)..<close]) else {
+                out[key] = value
+                continue
+            }
+            if row == index { continue }
+            out[row > index ? "\(prefix)\(row - 1)\(key[close...])" : key] = value
+        }
+        return out
     }
 
     func entryKey(for listName: String, at index: Int, entry: [String: JSONValue]) -> String {
@@ -1256,6 +1353,9 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         for field in detail.form where field.isEntryList {
             out[field.name] = Self.entryItems(in: config, at: [field.name]).map { Self.entryID(of: $0) ?? nextLocalEntryKey() }
         }
+        for field in detail.form where field.isObjectList {
+            out[field.name] = Self.objectListItems(in: config, field: field).map { _ in nextLocalEntryKey() }
+        }
         return out
     }
 
@@ -1269,12 +1369,26 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         }
     }
 
+    /// What the extension itself says it still lacks, for the "Still needs" line (`ExtensionText.setupTarget`, #28972):
+    /// a voice extension's `GET …/info` `setup` codes (`url_and_key`, `url`, `key`), read while it needs setup. Empty
+    /// for any other extension, once it needs nothing, and when they cannot be read (the line then goes by the detail).
+    func loadSetup() async {
+        guard let plugin = detail?.plugin, plugin.kind == "voice", plugin.enabled ?? true,
+              !(plugin.needsSetup ?? []).isEmpty, let api else {
+            setupCodes = []
+            return
+        }
+        if case .info(let info) = await api.voiceInfo(id) { setupCodes = info.setup } else { setupCodes = [] }
+    }
+
     /// Saves a secret. The value is only sent: never kept here, put in an error or logged.
     func setSecret(_ name: String, value: String) async -> ExtensionSecretSave {
         let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return .failed }
         var refusal: String?
-        let ok = await run(preservingDraft: true, refused: { refusal = $0 }) { api in try await api.setExtension(self.id, secret: name, value: value) }
+        let ok = await run(preservingDraft: true, refused: { refusal = $0 }, refusalOf: Self.secretRefusal) { api in
+            try await api.setExtension(self.id, secret: name, value: value)
+        }
         return ok ? .saved : refusal.map(ExtensionSecretSave.refused) ?? .failed
     }
 
@@ -1283,7 +1397,9 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         let reference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !reference.isEmpty else { return .failed }
         var refusal: String?
-        let ok = await run(preservingDraft: true, refused: { refusal = $0 }) { api in try await api.setExtension(self.id, secret: name, reference: reference) }
+        let ok = await run(preservingDraft: true, refused: { refusal = $0 }, refusalOf: Self.secretRefusal) { api in
+            try await api.setExtension(self.id, secret: name, reference: reference)
+        }
         return ok ? .saved : refusal.map(ExtensionSecretSave.refused) ?? .failed
     }
 
@@ -1324,9 +1440,10 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
     }
 
     /// Takes the new configuration on save; reloading and non-configuration actions keep the unsaved draft.
-    /// `refused` takes the extension's own word when its check stopped the change (`refusal`); without it that is the
-    /// page's error.
+    /// `refused` takes the extension's own word when its check stopped the change (`refusal`, or for a secret
+    /// `secretRefusal`); without it that is the page's error.
     @discardableResult private func run(preservingDraft: Bool = false, refused: ((String) -> Void)? = nil,
+                                        refusalOf: (Error) -> String? = ExtensionModel.refusal,
                                         _ call: @escaping (APIClient) async throws -> HubExtensionDetail) async -> Bool {
         do {
             guard let api else { throw APIError(status: 0, message: String(localized: "Not connected to the hub yet")) }
@@ -1346,7 +1463,7 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
             error = nil
             return false
         } catch {
-            if let refused, let words = Self.refusal(error) {
+            if let refused, let words = refusalOf(error) {
                 refused(words)
                 self.error = nil
             } else {
@@ -1362,6 +1479,18 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
     nonisolated static func refusal(_ error: Error) -> String? {
         guard let e = error as? APIError, let code = e.code,
               ["check_failed", "check_rate_limited", "settings_moved"].contains(code) else { return nil }
+        let words = e.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return words.isEmpty ? String(localized: "The extension didn't accept this change") : words
+    }
+
+    /// The words a secret's sheet shows, under what was typed, when the hub did not save it: an extension's
+    /// `refusal`, or the hub's own answer about this secret. `needs_url`: a key that is only ever sent to an address
+    /// still empty in the settings (the realtime voice extension's Key and TTS Key before their addresses, a direct
+    /// usage source's key); `invalid_secret`: a value or reference it does not take. They were the page's error under
+    /// the sheet, so Save seemed to do nothing. nil for any other error, which stays the page's.
+    nonisolated static func secretRefusal(_ error: Error) -> String? {
+        if let words = refusal(error) { return words }
+        guard let e = error as? APIError, let code = e.code, ["needs_url", "invalid_secret"].contains(code) else { return nil }
         let words = e.message.trimmingCharacters(in: .whitespacesAndNewlines)
         return words.isEmpty ? String(localized: "The extension didn't accept this change") : words
     }
@@ -1413,6 +1542,12 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
                     out.insert("\(field.name)[\(index)]._id")
                     for sub in subFields { out.insert("\(field.name)[\(index)].\(sub.name)") }
                 }
+            } else if field.isObjectList {
+                out.insert(field.name)
+                let subFields = field.items?.fields ?? []
+                for index in objectListItems(in: draft, field: field).indices {
+                    for sub in subFields { out.insert("\(field.name)[\(index)].\(sub.name)") }
+                }
             } else {
                 out.insert(field.name)
             }
@@ -1420,7 +1555,13 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         return out
     }
 
-    func value(_ path: [String]) -> JSONValue? { Self.value(in: draft, path) }
+    /// The draft's value at path; inside a plain object list that has no saved rows, its default rows' (#26266).
+    func value(_ path: [String]) -> JSONValue? {
+        if path.count > 1, draft[path[0]] == nil, let list = objectListField(path[0]), let rows = list.default {
+            return Self.value(in: [path[0]: rows], path)
+        }
+        return Self.value(in: draft, path)
+    }
 
     nonisolated static func value(in obj: [String: JSONValue], _ path: [String]) -> JSONValue? {
         var cur: JSONValue = .object(obj)
@@ -1439,10 +1580,165 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         return cur == .null ? nil : cur
     }
 
-    /// Sets (nil: removes) the value at path; an emptied group goes too. Numeric segments address entry rows.
+    /// Sets (nil: removes) the value at path; an emptied group goes too. Numeric segments address entry rows. A row of
+    /// a plain object list still on its default rows makes them the saved list first, so the list stays whole.
     func set(_ value: JSONValue?, at path: [String]) {
         fieldErrors.removeValue(forKey: Self.fieldPath(path))
-        draft = Self.setting(draft, path[...], value)
+        draft = Self.setting(materializingDefaultRows(draft, for: path), path[...], value)
+    }
+
+    /// Sets several fields of one object or list row (`scope`: its path; [] the top level) in one change of the draft.
+    func set(_ updates: [String: JSONValue?], in scope: [String]) {
+        var next = materializingDefaultRows(draft, for: scope + [""])
+        for (key, value) in updates {
+            let path = scope + [key]
+            fieldErrors.removeValue(forKey: Self.fieldPath(path))
+            next = Self.setting(next, path[...], value)
+        }
+        draft = next
+    }
+
+    private func materializingDefaultRows(_ config: [String: JSONValue], for path: [String]) -> [String: JSONValue] {
+        guard path.count > 1, config[path[0]]?.array == nil, let list = objectListField(path[0]) else { return config }
+        var out = config
+        out[path[0]] = .array(Self.objectListItems(in: config, field: list).map(JSONValue.object))
+        return out
+    }
+
+    /// The object a field at path sits in, with its siblings: the top level, a group, or a list row (a default row of
+    /// a plain object list with none saved).
+    func scope(of path: [String]) -> [String: JSONValue] {
+        let parent = Array(path.dropLast())
+        if parent.isEmpty { return draft }
+        return value(parent)?.object ?? [:]
+    }
+
+    // MARK: Plain object lists (#26266)
+
+    private func objectListField(_ name: String) -> ExtensionField? {
+        detail?.form.first { $0.name == name && $0.isObjectList }
+    }
+
+    /// A plain object list's rows: the saved (or edited) array, an explicit [] included, else the schema's default rows.
+    nonisolated static func objectListItems(in config: [String: JSONValue], field: ExtensionField) -> [[String: JSONValue]] {
+        (config[field.name]?.array ?? field.default?.array ?? []).compactMap(\.object)
+    }
+
+    func objectListRows(_ field: ExtensionField) -> [[String: JSONValue]] { Self.objectListItems(in: draft, field: field) }
+
+    /// Every default row was removed: the list is an explicit [] that turns the defaults off, and Restore defaults shows.
+    func objectListClearedToEmpty(_ field: ExtensionField) -> Bool {
+        !(field.default?.array ?? []).isEmpty && draft[field.name]?.array?.isEmpty == true
+    }
+
+    /// The rows go in whole; no rows is nothing (the defaults apply) unless the list is required or has defaults.
+    private func storeObjectList(_ field: ExtensionField, _ rows: [[String: JSONValue]]) {
+        let keepsEmpty = field.required == true || !(field.default?.array ?? []).isEmpty
+        draft = Self.setting(draft, [field.name][...], rows.isEmpty && !keepsEmpty ? nil : .array(rows.map(JSONValue.object)))
+    }
+
+    func addObjectListRow(to listName: String) {
+        guard let field = objectListField(listName) else { return }
+        let rows = objectListRows(field)
+        guard rows.count < (field.maxItems ?? Self.defaultMaxObjectRows) else { return }
+        let keys = entryKeys[listName] ?? rows.map { _ in nextLocalEntryKey() }
+        entryKeys[listName] = keys + [nextLocalEntryKey()]
+        fieldErrors.removeValue(forKey: listName)
+        storeObjectList(field, rows + [[:]])
+    }
+
+    /// Removes a row by its UI key, in the draft only (persisted on Save); a row holds no secret, so nothing asks first.
+    func removeObjectListRow(from listName: String, key: String) {
+        guard let field = objectListField(listName) else { return }
+        var rows = objectListRows(field)
+        if field.required == true && rows.count <= (field.minItems ?? 0) { return }
+        var keys = entryKeys[listName] ?? rows.indices.map { entryKey(for: listName, at: $0, entry: rows[$0]) }
+        guard let index = keys.firstIndex(of: key), rows.indices.contains(index) else { return }
+        rows.remove(at: index)
+        keys.remove(at: index)
+        entryKeys[listName] = keys
+        let prefix = "\(listName)["
+        fieldErrors = fieldErrors.filter { $0.key != listName && !$0.key.hasPrefix(prefix) }
+        numberText = Self.shiftedNumberText(numberText, list: listName, removing: index)
+        storeObjectList(field, rows)
+    }
+
+    /// Takes the list out of the settings, so the schema's default rows apply again.
+    func restoreObjectListDefaults(_ listName: String) {
+        guard let field = objectListField(listName) else { return }
+        entryKeys[listName] = (field.default?.array ?? []).map { _ in nextLocalEntryKey() }
+        fieldErrors = fieldErrors.filter { $0.key != listName && !$0.key.hasPrefix("\(listName)[") }
+        numberText = numberText.filter { !$0.key.hasPrefix("\(listName)[") }
+        draft = Self.setting(draft, [listName][...], nil)
+    }
+
+    // MARK: Linked model and effort fields (#26266)
+
+    /// Reads a list: the computer's launcher's when the form names a computer, else the launcher provider's.
+    nonisolated static func readModelCatalog(_ api: APIClient, _ ref: ExtensionModelCatalogRef) async throws -> LauncherModels? {
+        if ref.machine.isEmpty { return try await api.providerModels("launcher.\(ref.launcher)") }
+        return try await api.launcherModels(machine: ref.machine, launcher: ref.launcher)
+    }
+
+    private var modelCatalogLoader: ExtensionModelCatalogs.Loader? {
+        guard let api else { return nil }
+        return { ref in try await ExtensionModel.readModelCatalog(api, ref) }
+    }
+
+    /// The lists the form's model fields read now: the page reads them again when this changes.
+    var modelCatalogRefs: [ExtensionModelCatalogRef] {
+        ExtensionModelFields.referencedCatalogs(fields: detail?.form ?? [], config: draft)
+    }
+
+    func loadModelCatalogs() async {
+        guard let load = modelCatalogLoader else { return }
+        await modelCatalogs.ensureAll(modelCatalogRefs, load: load)
+    }
+
+    /// Picks a model (nil: the launcher's default); the effort fields that follow it lose a level it doesn't take.
+    func pickModel(_ model: String?, at path: [String], scopeFields: [ExtensionField]) {
+        guard let name = path.last, let field = scopeFields.first(where: { $0.name == name }) else {
+            set(model.map(JSONValue.string), at: path)
+            return
+        }
+        let row = scope(of: path)
+        let ref = ExtensionModelFields.catalogRef(model: field, in: row, fields: scopeFields)
+        var updates: [String: JSONValue?] = [name: model.map(JSONValue.string)]
+        for clear in ExtensionModelFields.clearsAfterModelChange(fields: scopeFields, row: row, modelField: name, launcher: ref?.launcher ?? "",
+                                                                 newModel: model ?? "", catalog: modelCatalogs.entry(ref)?.catalog) {
+            updates.updateValue(nil, forKey: clear)
+        }
+        set(updates, in: Array(path.dropLast()))
+    }
+
+    /// The clear a launcher edit left waiting for that launcher's list (the latest one), for tests to await.
+    @ObservationIgnored private(set) var launcherCascade: Task<Void, Never>?
+
+    /// Every launcher edit, picked from the hub's list or typed while that list is not in (nil: none), sets the launcher
+    /// now and clears what follows it and no longer applies (`ExtensionModelFields.launcherEdit`): at once when its list
+    /// is in or no launcher is left, else once the list has been read, if the row still names that launcher then.
+    @discardableResult
+    func editLauncher(_ launcher: String?, at path: [String], scopeFields: [ExtensionField]) -> Task<Void, Never>? {
+        guard let name = path.last else { return nil }
+        let parent = Array(path.dropLast())
+        let edit = ExtensionModelFields.launcherEdit(launcher, field: name, row: scope(of: path), fields: scopeFields) {
+            self.modelCatalogs.entry($0)?.catalog
+        }
+        guard !edit.updates.isEmpty else { return nil }
+        set(edit.updates, in: parent)
+        guard let ref = edit.pending, let load = modelCatalogLoader else { return nil }
+        let cascade = Task { [weak self] in
+            guard let self else { return }
+            await self.modelCatalogs.ensure(ref, load: load)
+            let row = self.scope(of: path)
+            guard ExtensionModelFields.text(row, name) == ref.launcher, let catalog = self.modelCatalogs.entry(ref)?.catalog else { return }
+            let clears = ExtensionModelFields.clearsAfterLauncherChange(fields: scopeFields, row: row, launcherField: name,
+                                                                        newLauncher: ref.launcher, catalog: catalog)
+            guard !clears.isEmpty else { return }
+            self.set(Dictionary(uniqueKeysWithValues: clears.map { ($0, JSONValue?.none) }), in: parent)
+        }
+        launcherCascade = cascade
+        return cascade
     }
 
     private nonisolated static func setting(_ obj: [String: JSONValue], _ path: ArraySlice<String>, _ value: JSONValue?) -> [String: JSONValue] {
@@ -1472,8 +1768,9 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
         return .object(dict)
     }
 
-    /// Without empty strings and lists the user cleared: "not set" (the schema's default applies). A required entry list
-    /// named in `requiredEntryLists` is the exception: its explicit `[]` is a present, valid value the hub must receive.
+    /// Without empty strings and lists the user cleared: "not set" (the schema's default applies), inside groups and
+    /// list rows too (the web's `compact`). A list named in `requiredEntryLists` (`keptEmptyLists`) is the exception:
+    /// its explicit `[]` is a present, valid value the hub must receive.
     nonisolated static func compact(_ obj: [String: JSONValue], requiredEntryLists: Set<String> = []) -> [String: JSONValue] {
         var out: [String: JSONValue] = [:]
         for (key, value) in obj {
@@ -1484,6 +1781,10 @@ nonisolated enum ExtensionSecretSave: Equatable, Sendable {
                 continue
             case .array(let a) where a.isEmpty && !requiredEntryLists.contains(key):
                 continue
+            case .array(let a):
+                // A list's rows go without their unset members too, as the web sends them (an empty linked field
+                // would be refused by the hub's format check).
+                out[key] = .array(a.map { item in item.object.map { .object(compact($0)) } ?? item })
             case .object(let o):
                 let inner = compact(o)
                 if !inner.isEmpty { out[key] = .object(inner) }

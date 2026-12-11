@@ -7,12 +7,14 @@ import { spaceNavKey } from "../lib/persona-nav";
 import { href, type Route } from "../lib/router";
 import { sidebarSpaces, spaceIcon, useTracks, type Track } from "../lib/tracks";
 import { useFolded } from "../lib/use-folded";
-import { Collapse, cx, sidebarFoldMotion } from "../ui/atoms";
+import { Collapse, cx, SidebarFoldChevron } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { conversationTitle } from "./assistant/conversations";
 import { CURRENT_ROW, GroupCount, Section, type GoFn, type RegFn } from "./SidebarParts";
 import { NavRow, SessionRow } from "./SidebarRows";
 import { useSpaceConversations } from "./spaces/conversations";
+
+import { NAV_SIDEBAR_SPACES } from "./sidebar-placements";
 
 const SpaceMdEditor = lazy(() => import("./spaces/SpaceMdEditor").then((m) => ({ default: m.SpaceMdEditor })));
 
@@ -33,7 +35,7 @@ export function SidebarSpaces({ route, reg, hover, activeKey, go }: { route: Rou
 
   const newSpaceRoute: Route = { name: "track-new" };
   return (
-    <>
+    <div data-ui-placement={NAV_SIDEBAR_SPACES}>
       <Section
         top
         title={t("sidebar.spaces")}
@@ -75,7 +77,7 @@ export function SidebarSpaces({ route, reg, hover, activeKey, go }: { route: Rou
           <SpaceMdEditor open slug={editingSlug} onClose={() => setEditingSlug(null)} />
         </Suspense>
       )}
-    </>
+    </div>
   );
 }
 
@@ -118,13 +120,7 @@ function SidebarSpaceItem({ space, route, reg, hover, go, defaultFolded, onEditM
           title={space.description || title}
           className="flex min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap py-1 text-left [@media(pointer:coarse)]:min-h-11"
         >
-          <Icon
-            name="chevron"
-            size={10}
-            stroke={2.4}
-            className="shrink-0 text-ink-3 transition-transform"
-            style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }}
-          />
+          <SidebarFoldChevron open={!folded} className="shrink-0 text-ink-3 transition-transform" />
           <Icon name={spaceIcon(space)} size={13} className="shrink-0 text-ink-3" />
           <span className="min-w-0 flex-1 truncate text-meta font-medium text-ink">{title}</span>
         </button>

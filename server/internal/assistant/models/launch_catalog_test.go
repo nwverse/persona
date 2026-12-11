@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
@@ -36,8 +37,121 @@ func TestReadonlyCodexUnplacedPreflight(t *testing.T) {
 	c.models.Zshrc = map[string][]proto.Launcher{"box": {{Name: "codex", Agent: "codex", ReadonlyUnsupported: true}}}
 	in := assistantwire.LaunchDraftInput{Launcher: "codex", ReadonlyWork: true}
 	var refusal *rpc.Error
-	if err := c.PreflightUnplacedTask(t.Context(), in, i18n.En); !errors.As(err, &refusal) || refusal.Code != "readonly_unsupported" {
+	if err := c.PreflightTaskDraft(t.Context(), LaunchResolveReq{Draft: in, Lang: i18n.En}); !errors.As(err, &refusal) || refusal.Code != "readonly_unsupported" {
 		t.Fatalf("unplaced preflight should refuse the known conflict, got %v", err)
+	}
+}
+
+func TestTaskLaunchModelEffortPreflight(t *testing.T) {
+	c, h := newRoleLaunchComponent(t)
+	c.models.Rows = map[string][]proto.AgentModel{
+		"box\x00codex":  {{ID: "example-model", Efforts: []string{"low", "medium"}}},
+		"box\x00claude": {{ID: "example-model", Efforts: []string{"low", "medium", "high"}}},
+	}
+	now := time.Now()
+	c.models.RowsAt = map[string]time.Time{"box\x00codex": now, "box\x00claude": now}
+	tiers := map[string]ModelTier{
+		"review": {Launcher: "codex", Model: "example-model", Effort: "max"},
+		"dev":    {Launcher: "claude", Model: "example-model", Effort: "high"},
+	}
+	profiles := ModelProfiles{Profiles: []ModelProfile{{ID: "economy", Name: "Economy", Tiers: tiers}}}
+	if err := h.MemStore().PutSetting(t.Context(), ModelProfilesKey, profiles); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, launcher, preset, effort, inherited string
+		refused, wantChannel, wantEffort          string
+	}{
+		{name: "explicit high", launcher: "codex", effort: "high", refused: "high"},
+		{name: "inherits space default max", launcher: "codex", inherited: "max", refused: "max"},
+		{name: "inherits profile preset max", preset: "review", refused: "max"},
+		{name: "explicit effort overrides profile", preset: "review", effort: "medium", wantChannel: "native:codex", wantEffort: "medium"},
+		{name: "Claude Code profile supports high", preset: "dev", wantChannel: "native:claude", wantEffort: "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			draft := assistantwire.LaunchDraftInput{Machine: "box", Launcher: tc.launcher, Preset: tc.preset, Effort: tc.effort, ReadonlyWork: true}
+			if tc.launcher != "" {
+				draft.Model = "example-model"
+			}
+			resolved, _, err := c.ResolveLaunch(t.Context(), LaunchResolveReq{
+				Draft: draft, DraftFn: launchadapt.DraftFromTaskPlan, TaskDispatch: true, FailClosedReadonly: true,
+				SpaceDefaults: &assistantwire.LaunchDefaultsInput{Effort: tc.inherited},
+			})
+			if tc.refused != "" {
+				var refusal *assistantwire.LaunchRefusalError
+				if !errors.As(err, &refusal) || refusal.Code != assistantwire.LaunchFailEffortUnsupported {
+					t.Fatalf("resolved %s/%s with effort %q, error = %v, want refusal", resolved.Channel, resolved.EffectiveModel(), resolved.Effort, err)
+				}
+				for _, part := range []string{tc.refused, "native:codex", "example-model", "low, medium"} {
+					if !strings.Contains(refusal.Message, part) {
+						t.Errorf("refusal %q doesn't include %q", refusal.Message, part)
+					}
+				}
+				return
+			}
+			if err != nil || resolved.Machine != "box" || resolved.Channel != tc.wantChannel ||
+				resolved.EffectiveModel() != "example-model" || resolved.WireEffort != tc.wantEffort || resolved.Capability != "readonly" {
+				t.Fatalf("read-only launch = %+v, error = %v", resolved, err)
+			}
+		})
+	}
+}
+
+func TestDispatchEffortPreflightReadsTargetCatalog(t *testing.T) {
+	c, h := newRoleLaunchComponent(t)
+	putRoleLaunchProfile(t, h, map[string]ModelTier{"dev": {Launcher: "claude", Model: "preset-model"}})
+	h.HandleCalls(func(_ context.Context, machine, method string, params any) (any, error) {
+		switch method {
+		case assistantwire.DeviceLaunchersList:
+			return map[string]any{"launchers": c.models.Zshrc[machine]}, nil
+		case assistantwire.DeviceLaunchersModels:
+			if machine != "box" || params.(map[string]any)["name"] != "codex" {
+				t.Errorf("model catalog requested on %s with %v", machine, params)
+			}
+			return proto.LauncherModels{Agent: "codex", Models: []proto.AgentModel{
+				{ID: "example-model", Efforts: []string{"low", "medium"}},
+			}}, nil
+		default:
+			return nil, assistantwire.ErrNoDevice
+		}
+	})
+	req := LaunchResolveReq{
+		Draft:   assistantwire.LaunchDraftInput{Machine: "box", Runtime: "codex", Channel: "native:codex", Model: "example-model"},
+		DraftFn: launchadapt.DraftFromDispatchStart, RequireCompatibleEffort: true,
+		SpaceDefaults: &assistantwire.LaunchDefaultsInput{Effort: "max"},
+	}
+	if _, _, err := c.ResolveLaunch(t.Context(), req); !IsEffortRefusal(err) {
+		t.Fatalf("dispatch preflight = %v, want refusal with the target launcher catalog", err)
+	}
+	req.SpaceDefaults.Effort = "medium"
+	resolved, pick, err := c.ResolveLaunch(t.Context(), req)
+	if err != nil || pick == nil || !pick.Bypass || resolved.Preset != "dev" ||
+		resolved.Channel != "native:codex" || resolved.EffectiveModel() != "example-model" || resolved.WireEffort != "medium" {
+		t.Fatalf("dispatch lost the role or explicit channel after loading the catalog: %+v, pick %+v, error %v", resolved, pick, err)
+	}
+}
+
+func TestUnplacedTaskEffortPreflightChecksOtherComputers(t *testing.T) {
+	c, h := newRoleLaunchComponent(t)
+	putRoleLaunchProfile(t, h, map[string]ModelTier{"dev": {Launcher: "codex", Model: "example-model"}})
+	h.SetDevices(assistantwire.Device{ID: "box", Online: true}, assistantwire.Device{ID: "other", Online: true})
+	c.models.Zshrc["other"] = c.models.Zshrc["box"]
+	c.models.Rows = map[string][]proto.AgentModel{
+		"box\x00codex":   {{ID: "example-model", Efforts: []string{"low", "medium"}}},
+		"other\x00codex": {{ID: "example-model", Efforts: []string{"medium", "max"}}},
+	}
+	now := time.Now()
+	c.models.RowsAt = map[string]time.Time{"box\x00codex": now, "other\x00codex": now}
+	req := LaunchResolveReq{
+		Draft:         assistantwire.LaunchDraftInput{Launcher: "codex", Model: "example-model"},
+		SpaceDefaults: &assistantwire.LaunchDefaultsInput{Effort: "max"},
+	}
+	if err := c.PreflightTaskDraft(t.Context(), req); err != nil {
+		t.Fatalf("preflight refused with another compatible computer: %v", err)
+	}
+	c.models.Rows["other\x00codex"] = c.models.Rows["box\x00codex"]
+	if err := c.PreflightTaskDraft(t.Context(), req); !IsEffortRefusal(err) {
+		t.Fatalf("preflight = %v, want refusal when every computer rules out the inherited effort", err)
 	}
 }
 
@@ -195,7 +309,7 @@ func TestResolveLaunchCollaborationRoleFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	tiers := map[string]ModelTier{
-		"dev":    {Launcher: "claude", Model: "development-model", DisplayName: "Development"},
+		"dev":    {Launcher: "claude", Model: "development-model", DisplayName: "Development", Prompt: "Verify the result."},
 		"review": {Launcher: "codex", Model: "review-model", DisplayName: "Review"},
 	}
 	if err := h.MemStore().PutSetting(ctx, ModelProfilesKey, ModelProfiles{Profiles: []ModelProfile{{ID: "economy", Name: "Economy", Tiers: tiers}}}); err != nil {
@@ -211,15 +325,15 @@ func TestResolveLaunchCollaborationRoleFallback(t *testing.T) {
 		{name: "implicit dev", preset: "dev", display: "Development", launcher: "claude", model: "development-model"},
 		{name: "explicit model on implicit role", draft: assistantwire.LaunchDraftInput{Model: "chosen-model"}, preset: "dev", display: "Development", launcher: "claude", model: "chosen-model"},
 		{name: "explicit preset", draft: assistantwire.LaunchDraftInput{Preset: "review"}, preset: "review", display: "Review", launcher: "codex", model: "review-model"},
-		{name: "explicit launcher", draft: assistantwire.LaunchDraftInput{Launcher: "codex"}, launcher: "codex"},
-		{name: "launcher bypasses named preset", draft: assistantwire.LaunchDraftInput{Preset: "dev", Launcher: "codex"}, launcher: "codex"},
-		{name: "explicit runtime", draft: assistantwire.LaunchDraftInput{Runtime: "codex"}, launcher: "codex"},
-		{name: "runtime bypasses a different preset", draft: assistantwire.LaunchDraftInput{Preset: "dev", Runtime: "codex"}, launcher: "codex"},
-		{name: "explicit channel", draft: assistantwire.LaunchDraftInput{Channel: proto.NativeChannel("codex")}, launcher: "codex"},
-		{name: "channel bypasses a different preset", draft: assistantwire.LaunchDraftInput{Preset: "dev", Channel: proto.NativeChannel("codex")}, launcher: "codex"},
-		{name: "space launcher", space: &assistantwire.LaunchDefaultsInput{Launcher: "codex"}, launcher: "codex"},
-		{name: "space runtime", space: &assistantwire.LaunchDefaultsInput{Runtime: "codex"}, launcher: "codex"},
-		{name: "space channel", space: &assistantwire.LaunchDefaultsInput{Channel: proto.NativeChannel("codex")}, launcher: "codex"},
+		{name: "explicit launcher", draft: assistantwire.LaunchDraftInput{Launcher: "codex"}, preset: "dev", display: "Development", launcher: "codex"},
+		{name: "launcher bypasses named preset", draft: assistantwire.LaunchDraftInput{Preset: "dev", Launcher: "codex"}, preset: "dev", display: "Development", launcher: "codex"},
+		{name: "explicit runtime", draft: assistantwire.LaunchDraftInput{Runtime: "codex"}, preset: "dev", display: "Development", launcher: "codex"},
+		{name: "runtime bypasses a different preset", draft: assistantwire.LaunchDraftInput{Preset: "dev", Runtime: "codex"}, preset: "dev", display: "Development", launcher: "codex"},
+		{name: "explicit channel", draft: assistantwire.LaunchDraftInput{Channel: proto.NativeChannel("codex")}, preset: "dev", display: "Development", launcher: "codex"},
+		{name: "channel bypasses a different preset", draft: assistantwire.LaunchDraftInput{Preset: "dev", Channel: proto.NativeChannel("codex")}, preset: "dev", display: "Development", launcher: "codex"},
+		{name: "space launcher", space: &assistantwire.LaunchDefaultsInput{Launcher: "codex"}, preset: "dev", display: "Development", launcher: "codex"},
+		{name: "space runtime", space: &assistantwire.LaunchDefaultsInput{Runtime: "codex"}, preset: "dev", display: "Development", launcher: "codex"},
+		{name: "space channel", space: &assistantwire.LaunchDefaultsInput{Channel: proto.NativeChannel("codex")}, preset: "dev", display: "Development", launcher: "codex"},
 		{name: "explicit preset before space launcher", draft: assistantwire.LaunchDraftInput{Preset: "dev"}, space: &assistantwire.LaunchDefaultsInput{Launcher: "codex"}, preset: "dev", display: "Development", launcher: "claude", model: "development-model"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -232,6 +346,9 @@ func TestResolveLaunchCollaborationRoleFallback(t *testing.T) {
 			if err != nil || got.Preset != test.preset || got.RequestedPreset != requested || got.PresetDisplayName != test.display ||
 				got.LegacyLauncher != test.launcher || got.EffectiveModel() != test.model || got.ConfiguredLegacyMode() == "plan" || (pick != nil) != (test.preset != "") {
 				t.Fatalf("resolved %s: %+v, pick %+v, error %v", test.name, got, pick, err)
+			}
+			if test.preset == "dev" && test.launcher == "codex" && (!pick.Bypass || pick.Tier.Prompt != "Verify the result." || pick.TaskDispatch(nil, false).Tier != "dev") {
+				t.Fatalf("execution override lost the role: %+v", pick)
 			}
 		})
 	}
@@ -353,18 +470,57 @@ func TestTierCandidatesFilterInOrder(t *testing.T) {
 		t.Fatalf("none usable: %+v", pick)
 	}
 	// The ranker (#14701) may take another usable one, never an unusable or unlisted one.
-	c.SetTierRank(func(_ context.Context, in TierRankInput) (int, string, bool) { return 0, "score", true })
+	c.tierRank = func(_ context.Context, in TierRankInput) (int, string, bool) { return 0, "score", true }
 	if pick, _ = c.PickTierCandidate(ctx, "dev", TierFacts{Machine: "box"}); pick.Candidate != 2 {
 		t.Fatalf("the ranker took an unusable candidate: %+v", pick)
 	}
-	c.SetTierRank(func(_ context.Context, in TierRankInput) (int, string, bool) { return 2, "score", true })
+	c.tierRank = func(_ context.Context, in TierRankInput) (int, string, bool) { return 2, "score", true }
 	c.RecordStartSuccess(ctx, "box", "fast")
 	if pick, _ = c.PickTierCandidate(ctx, "dev", TierFacts{Machine: "box"}); pick.Candidate != 2 || pick.Reason != "score" {
 		t.Fatalf("the ranker's pick: %+v", pick)
 	}
-	c.SetTierRank(nil)
+	c.tierRank = nil
 	_, tiers := c.PickerTiers(ctx, "box", []assistantwire.ConfiguredLauncher{{Launcher: proto.Launcher{Name: "claude"}}, {Launcher: proto.Launcher{Name: "fast"}}})
 	if len(tiers) != 1 || tiers[0].Name != "dev" || tiers[0].Launcher != "fast" || tiers[0].Candidate != 1 || tiers[0].Candidates != nil {
 		t.Fatalf("picker tiers: %+v", tiers)
+	}
+}
+
+func TestResolveLaunchRoleMatchesAnExplicitFallback(t *testing.T) {
+	c, h := newRoleLaunchComponent(t)
+	putRoleLaunchProfile(t, h, map[string]ModelTier{"dev": {
+		DisplayName: "Development", Prompt: "Verify the result.", CandidatePolicy: CandidatePolicyOrdered,
+		Candidates: []TierCandidate{{Launcher: "claude"}, {Launcher: "codex", Model: "review-model"}},
+	}})
+	for _, draft := range []assistantwire.LaunchDraftInput{
+		{Preset: "@dev", Launcher: "codex"}, {Runtime: "codex"}, {Channel: proto.NativeChannel("codex")},
+	} {
+		draft.Machine, draft.Workdir = "box", "/code/app"
+		resolved, pick, err := c.ResolveLaunch(t.Context(), LaunchResolveReq{Draft: draft, DraftFn: launchadapt.DraftFromTaskPlan, TaskDispatch: true})
+		if err != nil || pick == nil || pick.Bypass || pick.Candidate != 1 || resolved.Preset != "dev" || resolved.LegacyLauncher != "codex" || resolved.EffectiveModel() != "review-model" {
+			t.Fatalf("explicit execution did not select the compatible fallback: %+v, %+v, %v", resolved, pick, err)
+		}
+	}
+}
+
+func TestSystemRoleRefusesWorkerDispatchOnly(t *testing.T) {
+	c, _ := newRoleLaunchComponent(t)
+	p := &ModelProfile{Tiers: map[string]ModelTier{
+		SuperviseRole: {Launcher: "claude"},
+		"dev":         {Launcher: "codex"},
+		"review":      {Launcher: "claude"},
+	}}
+	for _, role := range []string{SuperviseRole, "@" + SuperviseRole} {
+		_, err := c.PickTierCandidate(t.Context(), role, TierFacts{Profile: p, TaskDispatch: true})
+		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+			text := i18n.Localize(err, lang)
+			if err == nil || !strings.Contains(text, "@supervise") || !strings.Contains(text, "@dev, @review") {
+				t.Fatalf("system role dispatch returned %v (%s)", err, lang)
+			}
+		}
+	}
+	pick, err := c.PickTierCandidate(t.Context(), SuperviseRole, TierFacts{Profile: p})
+	if err != nil || pick.Name != SuperviseRole {
+		t.Fatalf("system execution should still resolve: %+v, %v", pick, err)
 	}
 }

@@ -46,7 +46,7 @@ const (
 	sigDecide        = "decide"         // a task leader's worker needs a decision its leader cannot make: told the conversation above the leader (task_leader.go)
 	sigDecisionReply = "decision_reply" // the owner wrote in a task's Agent chat; its pending decision needs confirmation
 	// sigStuck: the stuck watch found it stuck (did not start, stopped, or no progress for long) and wakes its own
-	// supervisor; sigStuckEscalated: that supervisor did not act within stuckEscalateAfter, told the main one (stuck_watch.go).
+	// supervisor; sigStuckEscalated tells main when the incident remains open past stuckEscalateAfter.
 	sigStuck          = "stuck"
 	sigStuckEscalated = "stuck_escalated"
 	// sigAgentSendReplies: all targets of a conversation's non-handoff agent_send batch have settled.
@@ -133,12 +133,17 @@ type agentSendWakeTarget struct {
 // superviseSignal is one thing about one task the supervisor should know. Key names the stretch of state it is about:
 // the same signal with the same key is told once.
 type superviseSignal struct {
-	WorkerSet       string `json:"worker_set,omitempty"` // accepted child generation of an orphaned leader
+	WakeDelivery    *stuckWakeDelivery `json:"wake_delivery,omitempty"`
+	WorkerSet       string             `json:"worker_set,omitempty"` // accepted child generation of an orphaned leader
 	Todo, Kind, Key string
 	TaskResultID    string `json:"task_result_id,omitempty"`
 	// Handoff is an idle-shaped report that an owner's decision or review rework did not reach the agent.
 	// It is not a turn-end stop, so a native wakeup must not defer it.
 	Handoff bool
+	// ParkWake marks a sigReview that a park watch raised after its condition fired: a distinct external event
+	// opened a new review round even when the worker's last answer is unchanged. Its round Key must participate
+	// in the semantic fingerprint, or the previous round's identical-answer receipt swallows the wake (#26188).
+	ParkWake bool `json:"park_wake,omitempty"`
 	// P0 is an explicitly supplied top-priority marker from a structured source. It is never inferred from prose.
 	// A P0 notice takes the immediate Decision path and releases its recipient's whole held digest.
 	P0 bool `json:"p0,omitempty"`
@@ -309,7 +314,7 @@ func (g superviseSignal) id() string {
 	if g.Kind == sigForegroundStalled {
 		return g.Todo + "|" + g.Kind + "@" + g.Machine + "/" + g.Session
 	}
-	if g.Kind == sigReport && strings.HasPrefix(g.Key, "promise:") {
+	if g.Kind == sigReport && (strings.HasPrefix(g.Key, "promise:") || strings.HasPrefix(g.Key, "wait-until-dialog@")) {
 		return g.Todo + "|" + g.Key
 	}
 	if g.Kind == sigMergeTrainTurn && g.MergeTrainTurn != nil {
@@ -324,7 +329,7 @@ func (g superviseSignal) id() string {
 	if g.Kind == sigPRConflict && g.PRURL != "" {
 		return g.Todo + "|" + g.Kind + "@" + g.PRURL
 	}
-	if g.Kind == sigRecovered && hasTodoDelivery(g) {
+	if g.Kind == sigRecovered && hasTodoDelivery(g) || g.Kind == sigOwnerWords {
 		return g.Todo + "|" + g.Kind + "@" + g.Key
 	}
 	if g.Kind == sigPRMerged {
@@ -398,7 +403,7 @@ func (g superviseSignal) custodyClass() custody.Class {
 	case sigNeedsYou, sigAsk, sigEscalated, sigDecide, sigDecisionReply, sigParkDecided, sigOwnerCannot, sigRecheck,
 		sigUndecidable, sigDeliveryHold, sigAdmissionWait, sigCardlessWait, sigStuck, sigStuckEscalated, sigParkedDue,
 		sigParkContactDue, sigParkPRReviewDue, sigTodoReady, sigNeedsUserExternalInfo, sigOutageRecovery, sigOwnerPresent,
-		sigTopicFollowup, sigPRConflict, sigEstimateDue:
+		sigTopicFollowup, sigPRConflict, sigEstimateDue, sigOwnerWords:
 		return custody.ClassDecision()
 	}
 	switch {
@@ -1395,6 +1400,7 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 			g.Recipient = cur.Recipient
 		}
 		g = preserveIdleHandoff(cur, g)
+		g.ParkWake = g.ParkWake || cur.ParkWake
 		if g.Kind == sigInbox {
 			if cur.Key != g.Key {
 				g = joinInbox(cur, g) // more messages before the message went: the newest, with how many came
@@ -1699,7 +1705,7 @@ func (s *Service) superviseLoop(ctx context.Context) {
 		s.handOverFormerMainTasks(ctx) // what a replaced main conversation still holds goes to the main one (main_handover.go)
 		s.backgroundStranded(ctx)      // what waits for a background supervisor that is gone is told again (supervise_background.go)
 		s.superviseWatch(ctx, time.Now())
-		s.drainHeldRelays(ctx, time.Now()) // nothing held for the owner is left behind (relay_presence.go)
+		s.drainHeldRelays(ctx, time.Now()) // nothing held for the owner is left behind (relay_drain.go)
 		s.sweepKeptRelays(ctx, time.Now()) // kept messages unread past their look-by, or gone unread, are told (keptwatch)
 	}
 }
@@ -1712,6 +1718,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.sweepAcceptanceRechecks(ctx)
 	s.watchOutboundCommitments(ctx, now)
 	s.checkInboxReplyApprovals(ctx, now)
+	checkInboxAutoAgents(ctx, s, now)
 	s.autoReviewTick(ctx, now)
 	s.sessionReviewTick(ctx, now)
 	s.pruneCodeReviewBudgets(ctx)

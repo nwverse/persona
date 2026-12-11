@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/chatsearch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -63,7 +63,7 @@ func keepConv1Later(t *testing.T, s *Service, text string) {
 
 func keepUndeliveredConv1(t *testing.T, s *Service, text, id, code string, triedAt time.Time) {
 	t.Helper()
-	if _, err := s.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{
+	if _, err := s.keptMessages().KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{
 		MachineID: "server", SessionID: "conv1", Params: map[string]any{"text": text, "client_msg_id": id},
 		Human: true, Code: code, TriedAt: triedAt,
 	}); err != nil {

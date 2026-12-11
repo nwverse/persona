@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -325,27 +326,27 @@ func TestRoutineDoneIsRecordedWithTheDeliveryResult(t *testing.T) {
 		s := ft.s
 		setup(ft.f)
 		now := time.Now().UTC().Truncate(time.Second)
-		ft.sessions("mac", proto.Session{MachineID: "mac", SessionID: "sess-r", Title: "Morning brief", Assistant: true,
-			Status: proto.StatusDone, LastText: "Brief is ready", UpdatedAt: now})
 		task := schedule.Task{ID: "job-r", Title: "Morning brief", RunMachineID: "mac", RunSessionID: "sess-r"}
-		s.fleetTakeSnapshot(Snapshot{Tasks: []assistantwire.TaskView{{ID: task.ID, Label: task.Title, RunMachineID: "mac", RunSessionID: "sess-r"}}})
 		sc, err := s.schedule().LockedSchedule(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
 		sc.Tasks = []schedule.Task{task}
 		sc.Mu.Unlock()
+		s.publish(context.Background()) // as the origin backfill does: a list set by hand raced it (#28324)
+		ft.sessions("mac", proto.Session{MachineID: "mac", SessionID: "sess-r", Title: "Morning brief", Assistant: true,
+			Status: proto.StatusDone, LastText: "Brief is ready", UpdatedAt: now})
 		tb := s.turnsBook()
 		tb.working("mac/sess-r", now.Add(-time.Minute))
 		gen := tb.ended("mac/sess-r", now.Add(-time.Second), false)
 		s.notifyFinishedNow("mac", "sess-r", gen, s.notifyTimings(), supervisionEnd{})
 		var rec assistantwire.NotificationRecord
 		waitFor(t, "the routine's record", func() bool {
-			v := s.notifs.view.Load()
-			if v == nil {
+			v, ok := s.notifyLog().View()
+			if !ok {
 				return false
 			}
-			for _, it := range v.items {
+			for _, it := range v {
 				if it.Source == "routine_done" {
 					rec = it
 					return true
@@ -383,7 +384,7 @@ func TestRoutineDoneIsRecordedWithTheDeliveryResult(t *testing.T) {
 		if got, _, _ := s.snapshotNotified(context.Background(), time.Now()); len(got) != 1 {
 			t.Fatalf("before the failure: %+v", got)
 		}
-		s.PushDeliveryFailed(context.Background(), assistantwire.PushDeliveryFailed{NotificationID: rec.ID, PushID: "push_late", Outcome: assistantwire.PushDeliveryOutcomeRefused, Reason: "no device took it"})
+		s.notifyLog().PushDeliveryFailed(context.Background(), assistantwire.PushDeliveryFailed{NotificationID: rec.ID, PushID: "push_late", Outcome: assistantwire.PushDeliveryOutcomeRefused, Reason: "no device took it"})
 		s.waitPushDeliveryFailed()
 		if got, total, ok := s.snapshotNotified(context.Background(), time.Now()); !ok || len(got) != 0 || total != 0 {
 			t.Fatalf("after the failure event it is still listed: %+v", got)
@@ -392,7 +393,7 @@ func TestRoutineDoneIsRecordedWithTheDeliveryResult(t *testing.T) {
 	t.Run("the failure event arrives before the record", func(t *testing.T) {
 		s := newTestService(t, newFakeHub())
 		ctx := context.Background()
-		s.PushDeliveryFailed(ctx, assistantwire.PushDeliveryFailed{NotificationID: "ntf_early", PushID: "push_early", Outcome: assistantwire.PushDeliveryOutcomeUnknown, Reason: "timeout"})
+		s.notifyLog().PushDeliveryFailed(ctx, assistantwire.PushDeliveryFailed{NotificationID: "ntf_early", PushID: "push_early", Outcome: assistantwire.PushDeliveryOutcomeUnknown, Reason: "timeout"})
 		s.recordNotification(ctx, notificationEntry{id: "ntf_early", kind: assistantwire.NotificationKindRoutinePush, source: "routine_done", title: "Early", spaceKnown: true, at: time.Now()})
 		s.waitPushDeliveryFailed()
 		if got, total, ok := s.snapshotNotified(ctx, time.Now()); !ok || len(got) != 0 || total != 0 {
@@ -422,8 +423,8 @@ func TestBriefFallbackIsRecordedWithTheDeliveryResult(t *testing.T) {
 	if got, total, ok := s.snapshotNotified(ctx, time.Now()); !ok || len(got) != 0 || total != 0 {
 		t.Fatalf("listed %+v", got)
 	}
-	v := s.notifs.view.Load()
-	if v == nil || len(v.items) != 1 || !v.items[0].DeliveryFailed {
+	v, ok := s.notifyLog().View()
+	if !ok || len(v) != 1 || !v[0].DeliveryFailed {
 		t.Fatalf("the failed push is not in the log: %+v", v)
 	}
 }
@@ -437,7 +438,7 @@ type slowNotifStore struct {
 }
 
 func (s *slowNotifStore) PutSetting(ctx context.Context, key string, value any) error {
-	if key == notificationsKey {
+	if key == notifylog.LogSettingKey {
 		s.mu.Lock()
 		hold := s.hold
 		s.mu.Unlock()
@@ -598,11 +599,6 @@ func TestContextRevisionsOnlyGrow(t *testing.T) {
 // The recently notified line is the first thing left out over the budget, and nothing waiting for the owner goes
 // before it.
 func TestFitSnapshotLeavesRecentlyNotifiedOutFirst(t *testing.T) {
-	var first prompts.SnapshotOmit
-	snapshotOmits[0](&first)
-	if !first.Notified || first != (prompts.SnapshotOmit{Notified: true}) {
-		t.Fatalf("the first omission = %+v, want Notified alone", first)
-	}
 	notified := []prompts.SnapshotNotified{{At: notifiedNow, Level: "P1", Title: strings.Repeat("a", 60)}, {At: notifiedNow, Level: "P0", Title: strings.Repeat("b", 60)}}
 	s := prompts.Snapshot{Now: notifiedNow, Zone: "UTC",
 		Needs: []prompts.SnapshotAgent{{Label: "等你批准发布", Machine: "build-1", Session: "need-1", Line: "可以合并吗"}},
@@ -647,7 +643,7 @@ func TestRecentlyNotifiedOmissionAtTheBudgetEdge(t *testing.T) {
 	full := withKB(0)
 	full.Notified, full.NotifiedTotal = oneChar, 1
 	omitted := full
-	snapshotOmits[0](&omitted.Omit)
+	omitted.Omit.Notified = true
 	if f, o := runes(prompts.RenderSnapshot(full)), runes(prompts.RenderSnapshot(omitted)); o >= f {
 		t.Fatalf("the omitted form (%d characters) is not shorter than the line it stands for (%d)", o, f)
 	}
@@ -655,7 +651,7 @@ func TestRecentlyNotifiedOmissionAtTheBudgetEdge(t *testing.T) {
 		l := full
 		l.Notified, l.NotifiedTotal = []prompts.SnapshotNotified{n}, 1
 		o := l
-		snapshotOmits[0](&o.Omit)
+		o.Omit.Notified = true
 		if runes(prompts.RenderSnapshot(o)) >= runes(prompts.RenderSnapshot(l)) {
 			t.Errorf("the omitted form is not shorter for %+v", n)
 		}

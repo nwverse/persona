@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -661,25 +662,51 @@ func TestParkWatchWithoutAnyReviewerKeepsTheOwnerCard(t *testing.T) {
 	}
 }
 
-// Only a plain query is the reviewer's: a program that runs other code or writes files, a quoted program, an option
-// that writes or sends, or a query word that is not the operation keeps the command the owner's.
-func TestParkWatchReviewableIsOnlyAPlainQuery(t *testing.T) {
-	for _, command := range []string{"gh pr checks 42 --repo example/project", "gh run view 7 --json status,conclusion",
-		"kubectl get pods -n app", "kubectl get pods -o=json", "git status --porcelain", "git show --stat HEAD",
-		"systemctl status app --no-pager", "docker ps -a"} {
-		if !parkWatchReviewable(command) {
-			t.Errorf("%q is a read-only query", command)
+// wakeParkWatch (a watch hit) and applyParkWakeOn (a named external reply waking a someone_else park) tag the review
+// they raise as a park wake before gathering, persistence and dedup see it, so an unchanged worker answer cannot
+// swallow the new round (#26188).
+func TestParkWakesTagTheirReview(t *testing.T) {
+	parkAt := time.Now().UTC()
+	wakeOn := &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Since: parkAt.Add(-time.Hour)}
+	replies := &schedule.TaskWakeReplies{At: time.Now(), IDs: []string{"m1"}, Text: "done"}
+	for _, tc := range []struct {
+		park TaskReview
+		wake func(s *Service, id string)
+	}{
+		{TaskReview{At: parkAt, Verdict: reviewParked, Until: parkAt.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch",
+			Watch: &parkWatch{Machine: "box", Command: "x", Trigger: "changed"}}}, func(s *Service, id string) {
+			s.wakeParkWatch(t.Context(), db.ParkWatchRow{TodoID: id, ParkAt: parkAt}, parkWatchObservation{Hit: true})
+		}},
+		{TaskReview{At: parkAt, Verdict: reviewParked, WaitingOn: parkSomeoneElse, Evidence: &ParkEvidence{Kind: "wake_on",
+			WakeOn: wakeOn}}, func(s *Service, id string) { s.applyParkWakeOn(t.Context(), id, parkAt, wakeOn, replies, time.Now()) }},
+	} {
+		s, _, task := newSupervisedService(t)
+		holdDigest(s)
+		if _, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+			v.State, v.Reviews = reviewParked, append(v.Reviews, tc.park)
+			return true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tc.wake(s, task.ID)
+		if g, ok := reviewSignal(s, task.ID); !ok || !g.ParkWake {
+			t.Fatalf("%s park: review %+v (gathered %v) lacks the ParkWake marker", tc.park.Evidence.Kind, g, ok)
 		}
 	}
-	for _, command := range []string{"custom-cli jobs get 42", "touch status", "mkdir logs", `python3 -c "import os; os.system('x')" status`,
-		"git diff --output=README.md", "find . -name logs -execdir touch x +", "gh pr checks 42 | head -n 5",
-		"git checkout status", "git restore status", "git tag list", "git branch logs", "git clean -fdx status",
-		"curl -XPOST https://hooks.example.com/deploy status", "curl -dstate=closed https://api.example.com/issues/1 list",
-		"wget status", "tar -xf a.tar status", "unlink status", "pkill status", "kubectl get pods -oREADME.md",
-		"kubectl delete pods app", "gh pr merge 42", "gh pr checks 42 --watch", "git log -5", "docker logs -f app",
-		"systemctl restart app", "env git status", "systemctl show app -p Environment", "docker inspect db"} {
-		if parkWatchReviewable(command) {
-			t.Errorf("%q must stay the owner's", command)
-		}
+}
+
+// The ParkWake marker survives digest merging (a wake coalesced with a sibling keeps its new-round identity) and the
+// durable relay and outbox JSON; a row an older hub wrote has none (rolling upgrade).
+func TestParkWakeMarkerSurvivesMergeAndJSON(t *testing.T) {
+	marked := superviseSignal{Todo: "todo_watch", Kind: sigReview, Key: "review@old", ParkWake: true}
+	if got := mergeTwoSignals(marked, superviseSignal{Todo: "todo_watch", Kind: sigReview, Key: "review@new"}); !got.ParkWake {
+		t.Fatal("merge dropped the ParkWake marker")
+	}
+	var got, legacy superviseSignal
+	if raw, err := json.Marshal(marked); err != nil || json.Unmarshal(raw, &got) != nil || !got.ParkWake {
+		t.Fatalf("park wake round trip: %s -> %+v, %v", raw, got, err)
+	}
+	if err := json.Unmarshal([]byte(`{"Todo":"t","Kind":"review","Key":"k"}`), &legacy); err != nil || legacy.ParkWake {
+		t.Fatalf("legacy signal must default ParkWake false: %+v err=%v", legacy, err)
 	}
 }

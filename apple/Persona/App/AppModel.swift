@@ -102,6 +102,8 @@ final class AppModel {
                 machineStore = newValue
             } else {
                 withMutation(keyPath: \.machines) { machineStore = newValue }
+                let names = ManagerComputerNames.grouped(newValue)
+                if names != managerComputerNamesByGroup { managerComputerNamesByGroup = names }
             }
             machinesNow = machineStore
             linkSwitches.reconcile(machineStore)
@@ -111,6 +113,12 @@ final class AppModel {
         }
     }
     @ObservationIgnored private var machineStore: [Machine] = []
+    private var managerComputerNamesByGroup: [String: ManagerComputerNames] = [:]
+    /// Assistant views use the paired names from their hub and update when a computer is renamed.
+    var managerComputerNames: ManagerComputerNames {
+        guard let group = hub?.group else { return .init() }
+        return managerComputerNamesByGroup[group] ?? .init()
+    }
     /// Moves on each heartbeat: what `lastSeen(_:)` observes instead of `machines`.
     private var machineHeartbeat = 0
 
@@ -1896,6 +1904,11 @@ final class AppModel {
             InboxHandOffMemory.forget(group: group)
             ForwardMemory.forget(group: group) // and where forwards went (#3807)
             AgentsDisplayStore.forget(group: group, in: stateFolder)
+            // And the lists saved for it (#28380): the next hub paired takes the first group again, and Demo Mode is in it
+            // too; either would show the forgotten hub's machines, Agents and cards at its next launch. In write order
+            // (#28517): a save already queued goes first (`saveSnapshot`), and one still waiting in its throttle finds
+            // the app unpaired and writes nothing.
+            StateCache.removeInWriteOrder(Self.snapshotName(group), in: stateFolder)
         }
         LarkDrafts.shared.forget()
         pairingEngineMachine = nil
@@ -2549,6 +2562,9 @@ final class AppModel {
 
     /// Change only the main conversation's relay policy. Apply it to the transcript after this hub confirms the write.
     func setRoutineRelayReplies(_ on: Bool) async {
+        #if os(iOS)
+        guard mainBackgroundFolded else { return }
+        #endif
         guard let api, let current = assistantConfig?.foldRoutineRelayReplies, current != on else { return }
         do {
             let state = try await api.setAssistant(APIClient.AssistantConfigBody(foldRoutineRelayReplies: on))
@@ -4697,6 +4713,9 @@ final class AppModel {
             #endif
             let previousSurfaceCapabilities = extensionSurfaceCapabilities
             link(group)?.received(hello)
+            #if os(iOS)
+            if isHub { refreshSavedPromptPlacements(reconnect: true) }
+            #endif
             countsHello(hello, group: group)
             if let link = link(group), !link.isDemo { Task { await link.agentsDisplay.refresh() } }
             // The hub may turn modules off, or on again (#13849, docs/apple/ios.md "Modules"); kept per hub.
@@ -4736,6 +4755,7 @@ final class AppModel {
             if isHub {
                 MeetingConversation.shared.reconnected()
                 MeetingArtifacts.shared.reconnected()
+                HubMeetingAttendance.shared.reconnected()
             }
             // The meeting flags a start without the app in front reads follow every hello, not only the Recordings page.
             if isHub, !hello.features.isEmpty {
@@ -4855,7 +4875,19 @@ final class AppModel {
             }
         case .savedPrompts(let manager):
             // another device changed the list: only the shown assistant's is read again (#9436)
-            if isHub, SavedPromptStore.concerns(eventManager: manager, shownManager: api?.shownManager) { SavedPromptStore.shared.reload() }
+            guard isHub else { break }
+            #if os(iOS)
+            if let active = promptPlacementManager {
+                if active == (manager ?? ManagerRoster.assistant) {
+                    SavedPromptStore.shared.reload()
+                    SavedPromptStore.shared.placements.recommendationChanged()
+                }
+                break
+            }
+            #endif
+            if SavedPromptStore.concerns(eventManager: manager, shownManager: api?.shownManager) {
+                SavedPromptStore.shared.reload()
+            }
         case .starredMessages(let manager):
             #if os(iOS)
             if isHub { StarredStore.shared.invalidate(manager: manager) }
@@ -4916,6 +4948,16 @@ final class AppModel {
             #else
             _ = data
             #endif
+        case .uiPlacementsChanged(let event):
+            #if os(iOS)
+            // This belongs to the connection's public owner, independently of the shown assistant.
+            link(group)?.uiPlacements.invalidate(event)
+            if isHub, event.owner.managerId.rawValue == promptPlacementManager {
+                SavedPromptStore.shared.placements.invalidate(event)
+            }
+            #else
+            _ = event
+            #endif
         case .healthStrength:
             if isHub { healthIntakeRevision += 1 }
             ExtensionUIRegistry.shared.invalidate(extension: HealthIntakeUI.id, ui: nil, group: group)
@@ -4972,6 +5014,7 @@ final class AppModel {
             if isHub {
                 MeetingConversation.shared.event(recordingID: recordingID, changed: changed, revs: revs)
                 MeetingArtifacts.shared.handleLiveEvent(recordingID: recordingID, changed: changed, revs: revs)
+                HubMeetingAttendance.shared.handleLiveEvent(recordingID: recordingID, changed: changed, revs: revs)
             }
         #else
         case .meetingLive:
@@ -5176,6 +5219,7 @@ final class AppModel {
         case .healthIntake: "health_intake"
         case .assistantPages: "assistant_pages"
         case .navigation: "navigation"
+        case .uiPlacementsChanged: UIPlacementHello.invalidationType
         case .assistantFeed: "assistant_feed"
         case .assistantView: "assistant_view"
         case .assistantViewAction: "assistant_view_action"
@@ -6095,7 +6139,10 @@ final class AppModel {
             landPendingSessions()
             patchSession(key) { row in
                 if let permissionMode { SessionModes.applyOptimistic(&row, permissionMode: permissionMode) }
-                if let claudeModel { row.model = claudeModel } // the node lists the pick until the transcript moves on
+                if let claudeModel {
+                    row.model = claudeModel // the node lists the pick until the transcript moves on
+                    if row.requestedModel != nil { row.requestedModel = claudeModel } // and names it as the one asked for
+                }
                 if let effort {
                     if let pending {
                         if row.pendingEffort != pending, row.pendingEffort != nil || row.effort != pending {
@@ -6623,7 +6670,8 @@ final class AppModel {
         do {
             try await api.putConversationModel(machine: key.machineID, conversation: key.sessionID,
                                                 body: APIClient.ConversationModelBody(launcher: pick.launcher, model: pick.model,
-                                                                                      effort: pick.effort, machineID: key.machineID))
+                                                                                      effort: pick.effort, machineID: key.machineID,
+                                                                                      runtime: pick.runtime, channel: pick.channel))
             Haptics.success()
             return true
         } catch {
@@ -6901,13 +6949,16 @@ final class AppModel {
             for g in self.groupIDs {
                 let assistant = g == hubGroup && self.assistantManagerID == nil ? self.assistantConfig : self.assistantByGroup[g]
                 let pick = self.assistantPick(in: g)
-                StateCache.save(Self.snapshotName(g), DevSnapshot(
+                let name = Self.snapshotName(g), folder = self.stateFolder
+                let snapshot = DevSnapshot(
                     machines: self.machines.filter { $0.group == g },
                     sessions: self.sessionsByMachine.filter { $0.key.group == g }.values.flatMap { $0 },
                     interactions: Array(self.interactions.values.filter { $0.group == g }), assistant: assistant,
                     managers: self.managerRosters[g]?.managers, defaultManager: self.managerRosters[g]?.defaultID,
-                    picked: pick.flatMap { self.assistantByManager[Self.managerKey(g, $0)] }, pickedManager: pick),
-                    in: self.stateFolder)
+                    picked: pick.flatMap { self.assistantByManager[Self.managerKey(g, $0)] }, pickedManager: pick)
+                // In write order with the other disk caches (#28517): Disconnect's delete of these lists comes after
+                // any write queued before it, and leaving for the background drains the queue (`CacheWrites.drain`).
+                CacheWrites.enqueue { StateCache.saveNow(name, snapshot, in: folder) }
             }
         }
     }
@@ -6980,6 +7031,9 @@ final class AppModel {
         TodoStore.shared.forget()
         TodoStore.shared.reload()
         SavedPromptStore.shared.forget()
+        #if os(iOS)
+        refreshSavedPromptPlacements()
+        #endif
         SavedPromptStore.shared.reload()
         ConversationTopicsStore.shared.forget()
         WebPublishingAvailability.shared.reset()
@@ -7052,6 +7106,9 @@ final class AppModel {
             releaseAllSeen(keeping: shownThisVisit)
             // the "/" list offers the new assistant's saved prompts, never the one before's (#9436)
             SavedPromptStore.shared.forget()
+            #if os(iOS)
+            refreshSavedPromptPlacements()
+            #endif
             SavedPromptStore.shared.reload()
             ConversationTopicsStore.shared.forget()
         }

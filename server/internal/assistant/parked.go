@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -198,6 +200,14 @@ func parkedAnswer(id string, p Parked, loc *time.Location) string {
 	return parkedAnswerForPolicy(id, p, loc, false)
 }
 
+func watchRecheckAnswer(id string, until time.Time, state assistantwire.WaitRecheckState, instruction string) string {
+	result, _ := json.Marshal(assistantwire.WaitRecheckReceipt{
+		OK: true, TodoID: assistantwire.TaskID(id), Until: until.UTC(),
+		State: state, WatchFallback: assistantwire.WatchFallbackApprovalRequired, Instruction: instruction,
+	})
+	return string(result)
+}
+
 // parkedAnswerForPolicy is what task_review answers a park of task id under the active orchestration policy.
 func parkedAnswerForPolicy(id string, p Parked, loc *time.Location, modelLed bool) string {
 	owner := ""
@@ -219,7 +229,7 @@ func parkedAnswerForPolicy(id string, p Parked, loc *time.Location, modelLed boo
 		activity = "Agent replies do not satisfy the watched condition; the command watch continues until its condition, stop, deadline or a new review."
 	}
 	watchHint := ""
-	if p.WaitingOn == parkExternalEvent && (p.Evidence == nil || p.Evidence.Watch == nil) {
+	if p.WaitingOn == parkExternalEvent && !p.Evidence.isScheduledRecheck() && (p.Evidence == nil || p.Evidence.Watch == nil) {
 		watchHint = " If the status is queryable, add evidence.watch to wake you as soon as a change is detected."
 	} else if p.Evidence != nil && p.Evidence.WakeOn != nil {
 		watchHint = schedule.WakeOnParkAnswer(p.Evidence.WakeOn)

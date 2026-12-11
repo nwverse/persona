@@ -1,10 +1,10 @@
 // One folded execution summary while running or completed; manual expansion reveals its complete trace (#2602): with
 // intermediate narration and flat action groups, with one rail and one latest-text slot (#10247).
-import { lazy, memo, type RefObject, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, memo, type ReactNode, type RefObject, Suspense, useContext, useEffect, useMemo, useState } from "react";
 import { childMachineOf, childSessionOf, isChildSessionStep } from "../../lib/child-cards";
 import { useSessionLive } from "../../lib/live";
 import type { Item } from "../../lib/types";
-import { actionSummary, groupTitle, isThinkingOnlyGroup, thinkingOnlyTitle, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isCollaborationStep, isPlanStep, isRowStep, isWorkflowStep, planTodos, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
+import { actionSummary, groupTitle, isThinkingOnlyGroup, thinkingOnlyTitle, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isCollaborationStep, isPlanStep, isRowStep, isWorkflowStep, stepPlan, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
 import type { WorkflowCalls } from "../../lib/workflows";
 import type { Step } from "../../lib/turns";
 import { Collapse, cx, Spinner } from "../../ui/atoms";
@@ -15,6 +15,12 @@ import { inOpenedFold, openFoldRange, useExpanded, useLiveOverride } from "./exp
 import { useReveal } from "./search-reveal";
 import { stepWeight, useStepBudget, withinBudget } from "./work-budget";
 import { nodeItemIds } from "../../lib/chat-search";
+import { useStore } from "../../lib/store";
+import { assignAwaitingSteps, candidatesFromToolSteps } from "../../lib/approval-wait";
+import { AwaitingMapContext } from "../../lib/awaiting-context";
+
+/** Re-exported for callers/tests that resolve the shared map from the chat view module. */
+export { AwaitingMapContext };
 import { Answer } from "./SegmentView";
 import { NoticeRow, Thumb } from "./Steps";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
@@ -57,6 +63,7 @@ export interface WorkProps {
   /** How its work lines open (work-groups.ts workLineOpen): "assistant" in a Persona conversation; "agents" when unset. */
   lineStyle?: WorkLineStyle;
   collaborationRoles?: boolean;
+  manager?: string;
   /** The exchange these steps are of is still running. */
   turnLive?: boolean;
   /** The step that draws the exchange's plan card (work-groups.ts planCardStep; "" for none): its other plan updates are
@@ -73,7 +80,8 @@ const workflowCard = (s: ToolStep, p: WorkProps) => isWorkflowStep(s) && Boolean
 
 /** A step drawn as an action row, sitting with the rows next to it. */
 const drawnAsRow = (s: Step, p: WorkProps): s is ToolStep =>
-  (p.trace && s.kind === "tool") || (isRowStep(s) && !(p.collaborationRoles && isCollaborationStep(s))) || (isWorkflowStep(s) && !workflowCard(s, p)) || (isPlanStep(s) && p.plan !== undefined && s.id !== p.plan);
+  !(p.collaborationRoles && isCollaborationStep(s)) &&
+  ((p.trace && s.kind === "tool") || isRowStep(s) || (isWorkflowStep(s) && !workflowCard(s, p)) || (isPlanStep(s) && p.plan !== undefined && s.id !== p.plan));
 
 /** A step drawn as a task the agent started (TaskCard): a subagent, a child session or a workflow run. Those next to
  *  each other are rows of one card (#24666, P6 Q3), in the order they were started. */
@@ -87,7 +95,7 @@ const SEARCH_TOOLS = new Set(["Grep", "Glob", "WebSearch", "WebFetch"]);
 const SUBAGENT_TOOLS = new Set(["Agent", "Task"]);
 
 /** Collect every tool call inside a list of work nodes or steps (including nested groups). */
-function collectToolSteps(items: readonly (WorkNode | Step)[]): ToolStep[] {
+export function collectToolSteps(items: readonly (WorkNode | Step)[]): ToolStep[] {
   const out: ToolStep[] = [];
   for (const item of items) {
     if (item.kind === "group") out.push(...collectToolSteps(item.children));
@@ -393,6 +401,18 @@ type TaskRun = { kind: "tasks"; steps: ToolStep[] };
  *  now (an open group's budget, work-budget.ts); absent, all of them. */
 export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { nodes: WorkNode[]; p: WorkProps; live?: boolean; fade?: boolean; limit?: number; liveAnswerTarget?: RefObject<HTMLDivElement | null> }) {
   const { shown, limits } = withinBudget(nodes, limit);
+  const interactions = useStore((s) => s.interactions);
+  const inheritedAwaiting = useContext(AwaitingMapContext);
+  // Resolve command-only approval cards once against every tool step in this subtree, one-to-one, so two identical
+  // in-flight calls do not both read as waiting for the same card (review r2/r3). When a parent already resolved the
+  // whole session/segment, share that map instead of reassigning.
+  const localAwaiting = useMemo(() => {
+    if (inheritedAwaiting) return inheritedAwaiting;
+    const steps = collectToolSteps(nodes);
+    const candidates = candidatesFromToolSteps(steps);
+    return assignAwaitingSteps(interactions, candidates, { mid: p.mid, sid: p.sid });
+  }, [interactions, nodes, p.sid, p.mid, inheritedAwaiting]);
+  const awaitingKeys = inheritedAwaiting ?? localAwaiting;
   const runs: (WorkNode | ToolStep[] | TaskRun)[] = [];
   for (const n of shown) {
     const last = runs[runs.length - 1];
@@ -407,12 +427,13 @@ export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { n
     }
   }
   return (
-    <>
+    <AwaitingMapContext.Provider value={awaitingKeys}>
+      <>
       {runs.map((run) =>
         Array.isArray(run) ? (
           <div key={run[0].id} className="flex min-w-0 flex-col">
             {run.map((s) => (
-              <ActionRow key={s.id} step={s} running={live && !s.result} mid={p.mid} sid={p.sid} trace={p.trace} inlineDiff={Boolean(p.nested && p.currentRun && p.rowsLive)} />
+              <ActionRow key={s.id} step={s} running={live && !s.result} mid={p.mid} sid={p.sid} trace={p.trace} inlineDiff={Boolean(p.nested && p.currentRun && p.rowsLive)} awaitingApproval={awaitingKeys.has(s.id)} />
             ))}
           </div>
         ) : run.kind === "tasks" ? (
@@ -422,11 +443,24 @@ export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { n
         ) : run.kind === "group" ? (
           <WorkGroup key={run.id} g={run} p={p} limit={limits?.get(run)} liveAnswerTarget={run.live ? liveAnswerTarget : undefined} />
         ) : (
-          <StepView key={run.step.id} step={run.step} p={p} live={live} fade={fade} />
+          <StepView key={run.step.id} step={run.step} p={p} live={live} fade={fade} awaitingApproval={awaitingKeys.has(run.step.id)} />
         ),
       )}
-    </>
+      </>
+    </AwaitingMapContext.Provider>
   );
+}
+
+/** Session/segment-wide provider that resolves command-only cards once over every tool step and shares the resulting
+ *  set through {@link AwaitingMapContext}, so nested groups and adjacent segments/WorkNodes never re-claim a card. */
+export function SessionAwaitingProvider({ mid, sid, steps, children }: { mid: string; sid: string; steps: readonly Step[]; children: ReactNode }) {
+  const interactions = useStore((s) => s.interactions);
+  const value = useMemo(() => {
+    const toolSteps = steps.filter((s): s is ToolStep => s.kind === "tool");
+    const candidates = candidatesFromToolSteps(toolSteps);
+    return assignAwaitingSteps(interactions, candidates, { mid, sid });
+  }, [interactions, steps, mid, sid]);
+  return <AwaitingMapContext.Provider value={value}>{children}</AwaitingMapContext.Provider>;
 }
 
 /** Words that fade in if they just came in: each reads its own id in fresh-words.ts, so a new reply renders its own
@@ -438,15 +472,21 @@ const FreshAnswer = memo(function FreshAnswer({ item, mid, sid }: { item: Item; 
 
 /** A step on its own: in the open, or inside an open group. Memo: its props stay the same objects while the reply
  *  streams (SegmentView memoizes steps and p on the segment), so a delta skips every step of the turn. */
-export const StepView = memo(function StepView({ step, p, live, fade }: { step: Step; p: WorkProps; live?: boolean; fade?: boolean }) {
+export const StepView = memo(function StepView({ step, p, live, fade, awaitingApproval }: { step: Step; p: WorkProps; live?: boolean; fade?: boolean; awaitingApproval?: boolean }) {
   switch (step.kind) {
     case "tool":
-      if (p.trace) return <ActionRow step={step} running={live && !step.result} mid={p.mid} sid={p.sid} trace />;
+      if (p.collaborationRoles && isCollaborationStep(step)) return <Suspense fallback={null}><SubagentCard step={step} status={p.agentStatus(step)} mid={p.mid} sid={p.sid} scope={p.scope} collaborationRoles manager={p.manager} quiet={p.nested || p.trace} /></Suspense>;
+      if (p.trace) return <ActionRow step={step} running={live && !step.result} mid={p.mid} sid={p.sid} trace awaitingApproval={awaitingApproval} />;
       if (isChildSessionStep(step)) return <Suspense fallback={null}><ChildSessionCard mid={childMachineOf(step, p.mid)} sid={childSessionOf(step)} parentMid={p.mid} parentSid={p.sid} scope={p.scope} /></Suspense>;
-      if (isAgentStep(step) || (p.collaborationRoles && isCollaborationStep(step))) return <Suspense fallback={null}><SubagentCard step={step} status={p.agentStatus(step)} mid={p.mid} sid={p.sid} scope={p.scope} collaborationRoles={p.collaborationRoles} /></Suspense>;
-      if (isPlanStep(step)) return <Suspense fallback={null}><PlanCard id={step.id} todos={planTodos(step)} live={live} /></Suspense>;
+      if (isAgentStep(step)) return <Suspense fallback={null}><SubagentCard step={step} status={p.agentStatus(step)} mid={p.mid} sid={p.sid} scope={p.scope} /></Suspense>;
+      if (isPlanStep(step)) {
+        // the plan as the call left it, the hub's (work-groups.ts stepPlan); a call with none (a task call from an older
+        // hub, one that changed nothing) is a row
+        const plan = stepPlan(step);
+        if (plan?.todos.length) return <Suspense fallback={null}><PlanCard id={step.id} todos={plan.todos} done={plan.done} total={plan.total} live={live} /></Suspense>;
+      }
       if (workflowCard(step, p)) return <WorkflowCallCard step={step} mid={p.mid} sid={p.sid} scope={p.scope} />;
-      return <ActionRow step={step} running={live && !step.result} mid={p.mid} sid={p.sid} />;
+      return <ActionRow step={step} running={live && !step.result} mid={p.mid} sid={p.sid} awaitingApproval={awaitingApproval} />;
     case "thinking":
       return <Suspense fallback={null}><ThinkingRow item={step.item} scope={p.scope} mid={p.mid} sid={p.sid} /></Suspense>;
     case "text":

@@ -51,7 +51,7 @@ import { type IntegrationTarget } from "./model";
 import { DangerZone, DisclosureRow, SectionHeading } from "./primitives";
 import { withChannelAccess, type IntegrationDetailModel } from "./detailModel";
 import { useDetailConnectors } from "./useDetailConnectors";
-import { useScopedAssistant } from "./useScopedAssistant";
+import { useScopedAssistant } from "../../../lib/useScopedAssistant";
 
 const SOURCE_REPORT_DELAYS = [0, 1, 2, 5, 10, 15, 30, 60];
 
@@ -744,7 +744,7 @@ export function FeishuBotDetail({
               <div className="mt-1 font-mono text-2xl font-semibold tracking-widest text-ink tabular-nums select-all">{pairing.code}</div>
               <div className="mt-0.5 text-submeta text-ink-3 tabular-nums">{pairingLeft(pairing.expires_at, now)}</div>
             </div>
-            <Button icon="copy" onClick={() => void copyText(pairing.code).then(() => toast(t("settings-feishubot.code_copied"), "ok"))}>
+            <Button icon="copy" onClick={() => void copyText(pairing.code, { done: t("settings-feishubot.code_copied") })}>
               {t("settings-feishubot.copy_code")}
             </Button>
           </div>

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -147,7 +147,7 @@ rl.on('line', (line) => {
   assert.deepEqual(cp.compact, { pre_tokens: 250000 })
 })
 
-async function setupCompactRuntime(t, { summaryStepCount = 2, promptHandler }) {
+async function setupCompactRuntime(t, { summaryStepCount = 2, promptHandler, runtimeOptions }) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-compact-settle-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const agyDir = join(dir, 'agy')
@@ -221,13 +221,14 @@ rl.on('line', (line) => {
     exportPollMs: 20,
     transient401RetryDelayMs: 20,
     retryMs: 50,
+    ...runtimeOptions,
   })
   runtime.start()
   t.after(async () => { await runtime.stop() })
   await node.ready
   const row = () => node.last('runtime.sessions')?.sessions?.find((s) => s.session_id === SESSION)
   await until('runtime registered', () => !!row())
-  return { node, runtime, row, release: () => writeFileSync(transcriptPath + '.release', '') }
+  return { node, runtime, row, transcriptPath, release: () => writeFileSync(transcriptPath + '.release', '') }
 }
 
 test('/compact emits session.compaction.settled on resolve even when summary_behind keeps status unknown', async (t) => {
@@ -294,6 +295,148 @@ test('non-compact prompts do not emit session.compaction.settled on resolve or r
   assert.deepEqual(node.all('session.compaction.settled'), [])
 })
 
+// #28400: agy can keep working inside a /compact prompt after it wrote the checkpoint (a restart notice woke the model,
+// which then left a background command running), so the prompt stays open. The fake writes the /compact input, then the
+// checkpoint once `<transcript>.checkpoint` exists, then that work once `<transcript>.work` exists, and answers the
+// /compact prompt only once `<transcript>.release` exists (or right at the checkpoint, with `<transcript>.answer-at-checkpoint`).
+// Every later prompt is logged to `<transcript>.prompts` with whether the /compact prompt was still open, and answered at once.
+function compactThenKeepWorking({ msg, idx, text, send, ctx }) {
+  const at = () => new Date().toISOString()
+  const step = (s) => ctx.appendFileSync(ctx.transcriptPath, JSON.stringify({ created_at: at(), ...s }) + '\n')
+  const once = (flag, then) => {
+    const check = setInterval(() => {
+      if (!existsSync(ctx.transcriptPath + flag)) return
+      clearInterval(check)
+      then()
+    }, 20)
+  }
+  if (idx === 0) {
+    globalThis.nextStep = 2
+    step({ step_index: globalThis.nextStep++, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` })
+    once('.checkpoint', () => {
+      step({ step_index: globalThis.nextStep++, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', content: '# Resuming from compaction', input_tokens: 3000, cache_read_tokens: 2000, output_tokens: 500 })
+      const answer = () => {
+        globalThis.compactAnswered = true
+        ctx.appendFileSync(ctx.transcriptPath + '.answered', '')
+        send({ id: msg.id, result: { stopReason: 'end_turn' } })
+      }
+      if (existsSync(ctx.transcriptPath + '.answer-at-checkpoint')) return answer()
+      once('.work', () => {
+        step({ step_index: globalThis.nextStep++, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', content: 'All your background tasks have been stopped due to server restart.' })
+        const call = globalThis.nextStep++
+        step({ step_index: call, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: '', tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 1000' } }] })
+        step({ step_index: globalThis.nextStep++, type: 'GENERIC', source: 'MODEL', status: 'RUNNING', content: `Tool is running as a background task with task id: ${ctx.rawId}/task-${call + 1}` })
+      })
+      once('.release', answer)
+    })
+    return
+  }
+  ctx.appendFileSync(ctx.transcriptPath + '.prompts', JSON.stringify({ text, compactOpen: !globalThis.compactAnswered }) + '\n')
+  step({ step_index: globalThis.nextStep++, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` })
+  step({ step_index: globalThis.nextStep++, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: 'Noted.' })
+  send({ id: msg.id, result: { stopReason: 'end_turn' } })
+}
+
+function compactFlags({ transcriptPath: transcript }) {
+  const prompts = () => {
+    try {
+      return readFileSync(transcript + '.prompts', 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+    } catch {
+      return []
+    }
+  }
+  // The runtime handles the answer within a few polls; wait a little past it for anything its `finally` would emit.
+  const answered = async () => {
+    await until('the /compact prompt answered', () => existsSync(transcript + '.answered'))
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
+  return { flag: (name) => writeFileSync(transcript + name, ''), prompts, answered }
+}
+
+test('a /compact turn settles its compaction at the checkpoint while agy keeps the prompt open (#28400)', async (t) => {
+  const setup = await setupCompactRuntime(t, { promptHandler: compactThenKeepWorking })
+  const { node, row } = setup
+  const { flag, answered } = compactFlags(setup)
+  await node.peer.call('session.send', { session_id: SESSION, text: '/compact keep the open questions' })
+  await until('compaction running', () => row()?.compaction?.state === 'running')
+  assert.deepEqual(node.all('session.compaction.settled'), [])
+
+  flag('.checkpoint')
+  await until('compaction settled at the checkpoint', () => node.all('session.compaction.settled').length === 1)
+  assert.deepEqual(node.all('session.compaction.settled'), [{ session_id: SESSION }])
+  await until('row stops reporting the compaction', () => !row()?.compaction)
+
+  flag('.work')
+  flag('.release')
+  await answered()
+  assert.equal(node.all('session.compaction.settled').length, 1, 'the finally path must not settle a second time')
+})
+
+test("the owner's messages go into a /compact turn agy keeps working in after its checkpoint (#28400)", async (t) => {
+  const setup = await setupCompactRuntime(t, {
+    promptHandler: compactThenKeepWorking,
+    runtimeOptions: { promptInactivityMs: 0, quietSettleMs: 80 },
+  })
+  const { node, row } = setup
+  const { flag, prompts, answered } = compactFlags(setup)
+  await node.peer.call('session.send', { session_id: SESSION, text: '/compact' })
+  await until('compaction running', () => row()?.compaction?.state === 'running')
+
+  const queued = await node.peer.call('session.send', {
+    session_id: SESSION, text: 'sent during the compaction', client_msg_id: 'during-compact',
+  })
+  assert.equal(queued.queued, true)
+  await until('message queued behind the compaction', () => row()?.queued?.length === 1)
+
+  flag('.checkpoint')
+  await until('compaction settled', () => node.all('session.compaction.settled').length === 1)
+  // Settling alone does not move the queue: a /compact that answers now runs it as its own turn (next test).
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.deepEqual(row()?.queued, ['sent during the compaction'])
+  assert.deepEqual(prompts(), [])
+
+  flag('.work')
+  await until('queued message steered into the open prompt', () => prompts().length === 1)
+  assert.deepEqual(prompts()[0], { text: 'sent during the compaction', compactOpen: true })
+  await until('queue emptied', () => !row()?.queued?.length)
+
+  const later = await node.peer.call('session.send', { session_id: SESSION, text: 'sent while agy keeps working' })
+  assert.notEqual(later.queued, true)
+  await until('later message steered too', () => prompts().length === 2)
+  assert.deepEqual(prompts()[1], { text: 'sent while agy keeps working', compactOpen: true })
+  assert.equal(row()?.queued, undefined)
+
+  await until('the later foreground settles while the compaction response is held', () => row()?.status === 'done')
+  const page = await node.peer.call('session.items', { session_id: SESSION, limit: 20 })
+  const delivered = page.items.find(item => item.client_msg_id === 'during-compact')
+  assert.equal(delivered?.text, 'sent during the compaction')
+  assert.equal(delivered?.queued, true)
+
+  flag('.release')
+  await answered()
+  assert.equal(node.all('session.compaction.settled').length, 1)
+})
+
+test('a /compact that answers at its checkpoint still runs a queued message as its own turn (#28400)', async (t) => {
+  const setup = await setupCompactRuntime(t, { promptHandler: compactThenKeepWorking })
+  const { node, row } = setup
+  const { flag, prompts } = compactFlags(setup)
+  flag('.answer-at-checkpoint')
+  await node.peer.call('session.send', { session_id: SESSION, text: '/compact' })
+  await until('compaction running', () => row()?.compaction?.state === 'running')
+  const queued = await node.peer.call('session.send', { session_id: SESSION, text: 'next turn', client_msg_id: 'after-compact' })
+  assert.equal(queued.queued, true)
+
+  flag('.checkpoint')
+  await until('queued message ran', () => prompts().length === 1)
+  assert.deepEqual(prompts()[0], { text: 'next turn', compactOpen: false })
+  assert.deepEqual(node.all('session.compaction.settled'), [{ session_id: SESSION }])
+  const page = await node.peer.call('session.items', { session_id: SESSION, limit: 20 })
+  const delivered = page.items.find(item => item.client_msg_id === 'after-compact')
+  assert.equal(delivered?.text, 'next turn')
+  assert.equal(delivered?.queued, undefined)
+})
+
 // #14686: silent and live /compact through the rewind fake, and agy's phantom /compact tail.
 const FAKE = fileURLToPath(new URL('./fake-acp-rewind.mjs', import.meta.url))
 
@@ -306,7 +449,7 @@ const initialSteps = [
   },
 ]
 
-async function rewindFixture(t, promptPlan) {
+async function rewindFixture(t, promptPlan, verifyPersonaMcp = false) {
   const home = mkdtempSync(join(tmpdir(), 'agy-compact-'))
   const config = join(home, 'config')
   const assistantDir = join(home, '.persona', 'assistant')
@@ -321,6 +464,7 @@ async function rewindFixture(t, promptPlan) {
     status: 'CASCADE_RUN_STATUS_IDLE',
     trajectory: { cascadeId: RAW, steps: [] },
     promptPlan,
+    confirmFirstMcp: verifyPersonaMcp,
   }))
   const db = new DatabaseSync(join(config, 'conversation_summaries.db'))
   db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
@@ -329,7 +473,7 @@ async function rewindFixture(t, promptPlan) {
   const node = await startFakeNode(t)
   const runtime = createAgyRuntime({
     home, agyDir: config, agyBin: process.execPath, agyArgs: [FAKE, home, 'acp'],
-    personadBin: process.execPath, socketPath: node.path, log: () => {},
+    personadBin: process.execPath, socketPath: node.path, verifyPersonaMcp, log: () => {},
     transient401RetryDelayMs: 10, exportPollMs: 20,
   })
   t.after(async () => { await runtime.stop(); db.close(); rmSync(home, { recursive: true, force: true }) })
@@ -361,6 +505,20 @@ test('/compact with CHECKPOINT export through the rewind fake resets context_tok
     ...page.items.at(-1), kind: 'notice', role: 'system', text: '上下文已压缩',
   })
   assert.equal(page.items.some((item) => /no response returned/i.test(item.text || '')), false)
+})
+
+test('the next turn after compaction confirms Persona MCP again even on the same worker', async (t) => {
+  const { node, row, calls, idle } = await rewindFixture(t, [{ export: true, skipInput: true, checkpoint: true }], true)
+  await node.peer.call('session.send', { session_id: SESSION, text: '/compact', assistant: true })
+  await until('compaction settled', () => idle() && row()?.context_tokens === undefined)
+
+  await assert.rejects(node.peer.call('session.send', { session_id: SESSION, text: 'Continue', assistant: true }), {
+    code: 'agy_mcp_unavailable',
+  })
+  const resumes = calls().filter(({ method }) => method === 'session/resume')
+  assert.equal(resumes.length, 4)
+  assert.equal(new Set(resumes.map(({ worker }) => worker)).size, 1)
+  assert.equal(calls().filter(({ method }) => method === 'session/prompt').length, 1)
 })
 
 test('silent /compact does not retry, emits no empty-response error, and picks up a delayed CHECKPOINT', async (t) => {

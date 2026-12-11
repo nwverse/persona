@@ -2,9 +2,8 @@ import { lazy, Suspense } from "react";
 import type { ReplyTranslation } from "../../lib/reply-translation";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { loadTranslationView } from "./reply-translation-view";
 
-/** The translation's views (ReplyTranslationView.tsx): asked for with the translation code, so both arrive together. */
-export const loadTranslationView = () => import("./ReplyTranslationView");
 // How a shown translation draws (Bilingual or Translation only), beside the button while it shows.
 const ModeMenu = lazy(() => loadTranslationView().then((m) => ({ default: m.ReplyTranslationModeMenu })));
 
@@ -12,6 +11,7 @@ export function ReplyTranslationButton({ translation, touch }: { translation: Re
   const on = translation.shown;
   return (
     <>
+      {/* ui-placement-ok: renders the reply translation placement */}
       <button
         type="button"
         data-testid="reply-translate"

@@ -15,12 +15,15 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
+	"github.com/nwverse/persona/server/internal/assistant/fleetview"
+	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -92,7 +95,7 @@ type pending struct {
 	// decides on it, nor when it is only put back on the apps (show) by a way back that cannot tell whether it rang
 	// before (a restart, a hook asking again for a card only the history has, a Codex card listed again): those count
 	// once tell rings them. A hook claiming its card again in the same manager resumes this pending, and keeps it.
-	// Persona Link's summary notifies by it (fleet_attention.go).
+	// Persona Link's summary notifies by it (internal/assistant/fleetlive).
 	told bool
 	// pushed: a phone push (NotifyInput) was actually sent for this pending card; follow-up reminders fire only then.
 	pushed bool
@@ -392,7 +395,7 @@ func (s *Service) tellApps(ix proto.Interaction) proto.Interaction {
 	s.markTold(ix)
 	s.tellCard(ix)
 	s.publishSessions(ix.MachineID)
-	s.liveChanged(false) // whether it is told counts for Persona Link's summary, not for the list
+	s.fleetLive().LiveChanged(false) // whether it is told counts for Persona Link's summary, not for the list
 	s.cardStateChanged(ix)
 	return ix
 }
@@ -410,9 +413,9 @@ func (s *Service) tellUser(ix proto.Interaction, push bool) {
 	s.recordConfirmationNotification(ix)
 	if push && !s.muted(ix.MachineID, ix.SessionID) && s.takeOwnerQuestionPush(ix) {
 		if esc, ok := s.escalatedCardOf(context.Background(), ix); ok && esc.explicit {
-			s.notifyInteractionWithEscalation(ix, s.machineName(ix.MachineID), s.linkCovers(ix), true, esc.level, esc.key, esc.whyOwner)
+			s.notifyInteractionWithEscalation(ix, s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix), true, esc.level, esc.key, esc.whyOwner)
 		} else {
-			s.notifyInteraction(ix, s.machineName(ix.MachineID), s.linkCovers(ix))
+			s.notifyInteraction(ix, s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix))
 		}
 		s.armPendingReminder(ix)
 		go s.threadAgentAsks(ix) // and the topic of the todo this agent works on, if it has one
@@ -471,11 +474,11 @@ func (s *Service) firePendingReminder(id string, p *pending) {
 			return
 		}
 		if esc.explicit {
-			s.notifyInteractionWithEscalation(ix, s.machineName(ix.MachineID), s.linkCovers(ix), true, esc.level, esc.key, esc.whyOwner)
+			s.notifyInteractionWithEscalation(ix, s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix), true, esc.level, esc.key, esc.whyOwner)
 			return
 		}
 	}
-	s.notifyInteraction(ix, s.machineName(ix.MachineID), s.linkCovers(ix))
+	s.notifyInteraction(ix, s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix))
 }
 
 // show puts a card on every app without a push: one they were told about already (a way back), or one that is not the
@@ -486,7 +489,7 @@ func (s *Service) show(ix proto.Interaction) {
 	shown := s.withTask(ix)
 	s.tellCard(shown)
 	s.publishSessions(ix.MachineID)
-	s.liveChanged(false) // the card, and whether the assistant decides on it, count for Persona Link's summary
+	s.fleetLive().LiveChanged(false) // the card, and whether the assistant decides on it, count for Persona Link's summary
 	s.cardStateChanged(shown)
 }
 
@@ -571,6 +574,9 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	if ix.Kind == proto.IxQuestion && proto.HasDuplicateQuestionText(ix.Questions) {
 		return proto.Resolution{}, i18n.Err("hub-hub.duplicate_question")
 	}
+	if r, closed := inboxClosedSessionInteraction(s, ix); closed {
+		return r, nil
+	}
 	// Step 1 of a card's route (card_route.go): the level of the session that raised it decides first. Within it a
 	// report, a read, a web read and a strictly read-only inspection command run without a card; past a read-only
 	// level a write or leaving plan mode is refused with the reason. Neither registers a card or grants permissions;
@@ -583,14 +589,14 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	if inboxWholeBash {
 		ix.AlwaysKeys = nil
 	}
-	outboundvoice.PrepareNodeInteraction(&ix, s.lang(ctx))
+	outboundvoice.PrepareNodeInteraction(outboundVoiceGateMode(s, ctx), &ix, s.lang(ctx))
 	confirms := s.ixPolicy(ctx, ix).ConfirmOutbound || inboxWholeBash || ix.HasVoiceLintHardBlocks() ||
 		(strings.EqualFold(ix.ToolName, "Bash") && len(ix.AlwaysKeys) == 0 && s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false))
 	ix = nodeCard(ix, s.fleetStore() != nil, confirms, inAssistant)
 	if ix.Kind == proto.IxPermission {
 		l := s.lang(ctx)
-		ix.ToolTitle = personaToolTitle(l, ix.ToolName, ix.ToolInput)
-		if name := personaToolTitle(l, ix.ToolName, nil); name != ix.ToolTitle {
+		ix.ToolTitle = fleetview.PersonaToolTitle(l, ix.ToolName, ix.ToolInput)
+		if name := fleetview.PersonaToolTitle(l, ix.ToolName, nil); name != ix.ToolTitle {
 			ix.ToolNameTitle = name // the tool alone, for what Always covers: no report's kind
 		}
 		ix.DecisionClass, ix.ReadOnlyCommand = permissionClass(ix), readOnlyCommand(ix)
@@ -941,7 +947,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		}
 	}
 	if !again && prepared != nil && prepared.op.Durable != nil {
-		if durable, ok := s.persistPreparedApproval(ctx, ix, prepared.op); ok {
+		if durable, ok := s.approvalDurable().Persist(ctx, ix, prepared.op); ok {
 			prepared.durable = durable
 			ix.Resumable = true
 		}
@@ -1483,7 +1489,7 @@ func editedAnswerAllowed(ix proto.Interaction, r proto.Resolution) bool {
 	if r.SelectedSender != "" && len(ix.SenderOptions) == 0 {
 		return false
 	}
-	if ix.ToolName == "message_send" && len(r.EditedText) > maxOutboundMessageBytes {
+	if ix.ToolName == "message_send" && len(r.EditedText) > outboundtext.MaxMessageBytes {
 		return false
 	}
 	return true
@@ -1575,7 +1581,7 @@ func (s *Service) resolveApproved(ctx context.Context, id string, r proto.Resolu
 }
 
 func (s *Service) resolveApprovedAt(ctx context.Context, id string, r proto.Resolution, approver *assistantwire.HandoffApprover, expected *time.Time) error {
-	if strings.HasPrefix(id, outboundSettingsCardPrefix) {
+	if ownerSettingsCardID(id) {
 		return s.resolveOutboundSettingsCard(ctx, id, r)
 	}
 	if mine, err := s.sessionReviewResolve(ctx, id, r, approver); mine {
@@ -1624,7 +1630,7 @@ func (s *Service) resolveAnswer(ctx context.Context, id string, r proto.Resoluti
 
 func (s *Service) resolveAnswerAt(ctx context.Context, id string, r proto.Resolution, remember bool, authorization *standingResolution,
 	approver *assistantwire.HandoffApprover, expected *interactionExpectation) error {
-	if strings.HasPrefix(id, outboundSettingsCardPrefix) {
+	if ownerSettingsCardID(id) {
 		return errOutboundOwnerAnswer
 	}
 	return s.logicalInteractionAnswer(ctx, id, r, func() error {
@@ -1920,7 +1926,7 @@ func redacted(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 		}
 		vals := make(map[string]string, len(r.Values))
 		for k, v := range r.Values {
-			if secret[k] || secretName.MatchString(k) {
+			if secret[k] || cardanswer.SecretName(k) {
 				v = redactedValue
 			}
 			vals[k] = v
@@ -1940,7 +1946,7 @@ func redacted(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 		content := make(map[string]any, len(r.Content))
 		for k, v := range r.Content {
 			p := schema.Properties[k]
-			if p.Format == "password" || p.WriteOnly || secretName.MatchString(k) {
+			if p.Format == "password" || p.WriteOnly || cardanswer.SecretName(k) {
 				v = redactedValue
 			}
 			content[k] = v
@@ -2067,7 +2073,7 @@ func (s *Service) finished(p *pending) {
 	resyncScreen := p.expired && p.local == nil && !ix.NoHandBack &&
 		(ix.Kind == proto.IxPermission || ix.Kind == proto.IxQuestion && ix.ToolName == "AskUserQuestion")
 	s.fleet.mu.Unlock()
-	go s.urgentCardDone(ix.ID) // a call about it stops ringing (urgent_call_loop.go)
+	go s.urgentcall().CardDone(ix.ID) // a call about it stops ringing (urgentcall/urgent_call_loop.go)
 	if how != nil && s.askLaterSpokeOf(ix.ID) {
 		// Asked without waiting, and the owner wrote in the conversation meanwhile: it makes no to-do (ask_later.go).
 		how.Reason = proto.DismissedInChat
@@ -2418,7 +2424,7 @@ var errReservedCard = errors.New("the tool names " + proto.SecretRunTool + ", " 
 func reservedCard(ix proto.Interaction) bool {
 	return ix.ToolName == proto.SecretRunTool || ix.ToolName == proto.SecretHandoffTool || ix.ToolName == proto.CommandInputTool ||
 		strings.HasPrefix(ix.ID, proto.ApprovalMirrorIDPrefix) ||
-		strings.HasPrefix(ix.ID, outboundSettingsCardPrefix)
+		ownerSettingsCardID(ix.ID)
 }
 
 // askHub is fleet.ask: a card one of the hub's own features asks (a mail send, Cua's apps, persona_settings),
@@ -2479,10 +2485,10 @@ const maxAlwaysKeys = 32
 // card for one of Persona's own MCP tools (personaToolTitle).
 func nodeCard(ix proto.Interaction, remembers, confirms, assistant bool) proto.Interaction {
 	ix.AlwaysHonored, ix.ToolTitle, ix.ToolNameTitle = nil, "", ""
-	if ix.Kind != proto.IxPermission || ix.SessionID == "" || (len(ix.AlwaysKeys) == 0 && !confirms && !assistant) {
+	if ix.Kind != proto.IxPermission || ix.SessionID == "" || (len(ix.AlwaysKeys) == 0 && len(ix.FamilyKeys) == 0 && !confirms && !assistant) {
 		return ix
 	}
-	kept := remembers && !confirms && alwaysCard(ix)
+	kept := remembers && !confirms && larkfamily.Rememberable(ix, alwaysCard(ix))
 	ix.AlwaysHonored = &kept
 	return ix
 }
@@ -2542,7 +2548,7 @@ func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Inter
 	kept := strings.TrimSpace(ix.AlwaysLabel) != ""
 	ix.AlwaysHonored = &kept
 	if ix.ToolTitle == "" {
-		ix.ToolTitle = toolTitle(s.lang(ctx), ix.ToolName)
+		ix.ToolTitle = fleetview.ToolTitle(s.lang(ctx), ix.ToolName)
 	}
 	return ix
 }
@@ -2591,7 +2597,7 @@ func interactivePermissionRuntimeHost(instanceID string) bool {
 // headlessPermissionRuntimeInstance reports runtime instance IDs whose own permission bridge is headless ACP.
 func headlessPermissionRuntimeInstance(instanceID string) bool {
 	switch instanceID {
-	case "agy", "grok", "grok-chat", "opencode":
+	case "agy", "grok", "grok-chat", "opencode", "cursor-acp":
 		return true
 	}
 	return false
@@ -2600,51 +2606,6 @@ func headlessPermissionRuntimeInstance(instanceID string) bool {
 // headlessPermissionAgent reports agents whose non-hosted permission cards come from a headless ACP companion.
 func headlessPermissionAgent(agent string) bool {
 	return agent == "agy" || agent == "grok"
-}
-
-// toolTitle is one of the manager's own tools by its name for people ("iPhone control"), "" for any other.
-func toolTitle(l i18n.Lang, tool string) string {
-	key := "assistant-tool_titles." + strings.ReplaceAll(tool, ".", "_")
-	if tool == "" || !i18n.Has(key) {
-		return ""
-	}
-	return i18n.T(l, key)
-}
-
-// personaToolTitle is one of Persona's own MCP tools, called by its full name (mcp__persona__…, the compatibility
-// namespace too), by its name for people in l for the title of a node's card (#4966): the catalog's name
-// (assistant-tool_titles), a report to the supervisor with what it reports ("Report to supervisor · Done"), the
-// phone's and mail tools by their family and the rest of the name as the chat's tool rows say them ("iPhone · contacts
-// search"), any other "Persona · agent read". "" for every other tool: the apps name those themselves. Without input,
-// the tool alone ("Report to supervisor"; Interaction.ToolNameTitle).
-func personaToolTitle(l i18n.Lang, name string, input json.RawMessage) string {
-	name = compat.CanonicalMCPToolName(name)
-	rest, ok := strings.CutPrefix(name, "mcp__")
-	i := strings.LastIndex(rest, "__")
-	if !ok || i <= 0 || !compat.IsMCPServer(strings.TrimPrefix(rest[:i], "plugin_")) || rest[i+2:] == "" {
-		return ""
-	}
-	tool := rest[i+2:]
-	if tool == "report_to_supervisor" {
-		var a struct {
-			Kind string `json:"kind"`
-		}
-		_ = json.Unmarshal(input, &a)
-		key := "assistant-tool_titles.report_to_supervisor_" + a.Kind
-		if a.Kind != "" && !strings.ContainsAny(a.Kind, ". ") && i18n.Has(key) {
-			return i18n.T(l, "assistant-tool_titles.report_to_supervisor") + " · " + i18n.T(l, key)
-		}
-	}
-	if t := toolTitle(l, tool); t != "" {
-		return t
-	}
-	words := func(s string) string { return strings.ReplaceAll(s, "_", " ") }
-	for _, family := range []string{"phone", "mail"} {
-		if what, ok := strings.CutPrefix(tool, family+"_"); ok && what != "" {
-			return i18n.T(l, "assistant-tool_titles.family_"+family) + " · " + words(what)
-		}
-	}
-	return "Persona · " + words(tool)
 }
 
 func alwaysCard(ix proto.Interaction) bool {
@@ -2706,31 +2667,30 @@ func (s *Service) isInboxWholeBashAlways(ctx context.Context, ix proto.Interacti
 		s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, true)
 }
 
-// alwaysAllowed: every key ix names was granted with "Always allow in this session" in its conversation.
+// alwaysAllowed answers a permission card from the session Always scope or the global command-family scope; the
+// Lark send backstop and both-store resolution live in larkfamily (#28424).
 func (s *Service) alwaysAllowed(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool) {
-	st := s.fleetStore()
-	if st == nil || !alwaysCard(ix) || s.isInboxWholeBashAlways(ctx, ix) {
+	if s.isInboxWholeBashAlways(ctx, ix) {
 		return proto.Resolution{}, false
 	}
-	ok, err := st.AlwaysAllowed(ctx, ix.SessionID, ix.AlwaysKeys)
+	scope, err := larkfamily.Resolve(ctx, s.fleetStore(), larkfamily.FamilyStoreOf(s.store()), ix, alwaysCard(ix))
 	if err != nil {
-		s.logf("[%s] 本会话总是允许: %v", ix.MachineID, err)
+		s.logf("[%s] always allowed: %v", ix.MachineID, err)
 		return proto.Resolution{}, false
 	}
-	if !ok {
+	if scope == "" {
 		return proto.Resolution{}, false
 	}
-	s.logf("[%s] %s allowed: 本会话总是允许 in this conversation", ix.MachineID, ix.ToolName)
+	s.logf("[%s] %s allowed: %s", ix.MachineID, ix.ToolName, scope)
 	yes := true
 	return proto.Resolution{Allow: &yes, Always: true, Remembered: true}, true
 }
 
-// keepAlways keeps what a card answered with "Always allow in this session" grants, then answers the conversation's other cards
+// keepAlways keeps what a card answered with "Always allow" grants, then answers the conversation's other cards
 // waiting meanwhile that it covers now (parallel tool calls ask at once). It runs before the hook hears the answer,
 // so each database call is bounded by historyTimeout: a grant that cannot be kept is only logged.
 func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
-	st := s.fleetStore()
-	if st == nil || !alwaysCard(ix) || r.Allow == nil || !*r.Allow || !r.Always {
+	if r.Allow == nil || !*r.Allow || !r.Always || !larkfamily.Rememberable(ix, alwaysCard(ix)) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), historyTimeout)
@@ -2738,17 +2698,15 @@ func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
 		cancel()
 		return
 	}
-	err := st.AllowAlways(ctx, ix.SessionID, ix.ToolName, ix.AlwaysKeys)
-	cancel()
-	if err != nil {
-		s.logf("[%s] keep 本会话总是允许: %v", ix.MachineID, err)
-		return
+	if err := larkfamily.PersistKeep(ctx, s.fleetStore(), larkfamily.FamilyStoreOf(s.store()), ix, alwaysCard(ix)); err != nil {
+		s.logf("[%s] keep always: %v", ix.MachineID, err)
 	}
+	cancel()
 	s.fleet.mu.Lock()
 	var waiting []proto.Interaction
 	for _, p := range s.fleet.interactions {
 		if p.ix.ID != ix.ID && p.ix.SessionID == ix.SessionID && p.ix.MachineID == ix.MachineID &&
-			p.local == nil && !p.codex && !p.claimed && alwaysCard(p.ix) && (p.ix.AlwaysHonored == nil || *p.ix.AlwaysHonored) {
+			p.local == nil && !p.codex && !p.claimed && larkfamily.Rememberable(p.ix, alwaysCard(p.ix)) && (p.ix.AlwaysHonored == nil || *p.ix.AlwaysHonored) {
 			waiting = append(waiting, p.ix)
 		}
 	}
@@ -2868,7 +2826,7 @@ func (s *Service) restoreStoredInteractions(ctx context.Context, st staleInterac
 	store := s.store()
 	// Fail-close any durable prepared approvals interrupted mid-execution before
 	// ExpireStaleInteractions can mislabel an expired-while-executing card as cancelled.
-	s.reconcileInterruptedPreparedApprovals(ctx)
+	s.approvalDurable().ReconcileInterrupted(ctx)
 	resumable, cancelled, err := func() (out []proto.Interaction, cancelled []proto.Interaction, err error) {
 		defer guard(&err) // a test's store may not keep the table
 		return st.ExpireStaleInteractions(ctx)
@@ -2887,7 +2845,7 @@ func (s *Service) restoreStoredInteractions(ctx context.Context, st staleInterac
 		}
 	}
 	for _, ix := range cancelled {
-		s.finishExpiredDurableIfPresent(ctx, ix)
+		s.approvalDurable().FinishExpired(ctx, ix)
 		if !s.logicalInteractionStillPending(ix.ID, nil) {
 			s.finishLogicalInteractionRoute(ix.ID)
 		}
@@ -2997,7 +2955,7 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 				continue
 			}
 		}
-		durableSnap, durableErr := s.readDurableApprovalForRestore(ctx, store, ix)
+		durableSnap, durableErr := s.approvalDurable().ReadForRestore(ctx, store, ix)
 		if durableErr != nil {
 			retry = append(retry, ix)
 			s.logf("read restored durable approval %s: %v", ix.ID, durableErr)
@@ -3054,7 +3012,7 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 				cleanupIx := rec.Interaction
 				s.fleet.mu.Unlock()
 				releaseAdmission()
-				s.finalizeUnrestoredDurable(ctx, cleanupIx, durableSnap, cleanupState)
+				s.approvalDurable().FinalizeUnrestored(ctx, cleanupIx, durableSnap, cleanupState)
 				continue
 			}
 			promoteDeadline = promote
@@ -3068,7 +3026,7 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 		}
 		s.fleet.mu.Unlock()
 		releaseAdmission()
-		if restoredP != nil && durableSnap.found && !durableSnap.hasJournal {
+		if restoredP != nil && durableSnap.Found() && !durableSnap.HasJournal() {
 			if !promoteDeadline.IsZero() {
 				_ = s.updateInteractionDeadline(ctx, restoredP.ix.ID, restoredP.ix.CreatedAt, promoteDeadline)
 				_ = s.updatePreparedApprovalExpiry(ctx, restoredP, promoteDeadline)

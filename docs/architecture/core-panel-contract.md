@@ -208,8 +208,8 @@ carries a top-level `manager`; the built-in assistant's broadcasts omit it (`ser
 | Bind a chat thread | `PUT /api/v1/todos/{id}/thread` | Binds `{channel,chat_id,thread_id,title?}` and returns `{todo}`. | `server/internal/assistant/todo_thread.go` |
 | Unbind a chat thread | `DELETE /api/v1/todos/{id}/thread` | Removes the thread binding and returns `{todo}`; this is the thread operation exposed by the current default web. | `server/internal/assistant/todo_thread.go`, `web/src/lib/todo-thread.ts` |
 | Mark restored | `PUT /api/v1/todos/{id}/restored` | Changes the restored mark. This registered Core mutation is not called by the current default web. | `server/internal/assistant/todo_marks.go` |
-| Move to someday | `PUT /api/v1/todos/{id}/someday` | Sets the someday mark; called by the default web from the to-do detail menu. | `server/internal/assistant/todo_marks.go`, `web/src/features/todos/detail/TodoDetail.tsx` |
-| Clear someday | `DELETE /api/v1/todos/{id}/someday` | Clears the someday mark; called by the default web from the to-do detail menu. | `server/internal/assistant/todo_marks.go`, `web/src/features/todos/detail/TodoDetail.tsx` |
+| Move to someday | `PUT /api/v1/todos/{id}/someday` | Sets the someday mark for legacy clients. | `server/internal/assistant/todo_marks.go` |
+| Clear someday | `DELETE /api/v1/todos/{id}/someday` | Clears the someday mark for legacy clients. | `server/internal/assistant/todo_marks.go` |
 | Retitle a batch | `POST /api/v1/todos/retitle` | Applies the batch retitle operation. This registered Core mutation is not called by the current default web. | `server/internal/assistant/todo_titles.go` |
 | Import reminders | `POST /api/v1/todos/import/reminders` | Runs the reminders import. This registered Core mutation is not called by the current default web. | `server/internal/assistant/todo_imports.go` |
 
@@ -228,12 +228,9 @@ is returned whole with `oversized:true`. See `server/internal/assistant/todo_pag
 Pages are never merged across managers. The caller selects one with `X-Persona-Manager` or `?manager=`, except when
 exactly one installed manager exists. Otherwise the hub returns `400 todos_pagination_manager_required`; an older
 manager returns `501 todos_pagination_unsupported` (`server/internal/hub/ownership_lists.go`).
-For the main `/todos` list, the default web still reads a merged, non-paginated list in
-`web/src/lib/store.ts` with `closed_limit:"20"` (all open to-dos plus up to 20 closed to-dos per manager, without `limit` or
-`cursor`), and `web/src/features/todos/list/useTodoList.ts` does not wire that main list to the page cursor. The
-only keyset consumer is the closed-history browser added for #15683: `web/src/features/tasks/closed-history.ts`
-pages older closed rows with `limit:"50"` and per-manager cursors in `closedCursors` (`web/src/lib/store.ts`),
-loaded from `useTodoList.ts` through `loadOlderClosed`.
+Web's read-only legacy link adapter uses a complete-mode read scoped to the target Manager (`web/src/views/TodosLinkPages.tsx`).
+The closed-history helper (`web/src/features/tasks/closed-history.ts`) still pages older closed rows with `limit:"50"`
+and per-Manager cursors for the derived chats popover (`web/src/views/assistant/DerivedChatsPopover.tsx`).
 
 ### Repository, issue, and pull-request associations
 
@@ -326,7 +323,7 @@ means the opt-in operation protocol above, not an unconditional guarantee for ca
 | Read earlier screen content | `POST /api/v1/sessions/{mid}/{sid}/screen/before` | Requests read-only scrollback; it changes no session state and has no receipt. | `server/internal/hub/session_routes.go` |
 | Archive | `POST /api/v1/sessions/{mid}/{sid}/archive` | Persists archived visibility without deleting the transcript. `close=1` also requests close; `force=1` handles an eligible stuck confirmation without approving it. Archive/close completion is generation-fenced so an older close cannot overwrite a newer restore. | `server/internal/assistant/agent_archives.go` |
 | Restore an archived session | `POST /api/v1/sessions/{mid}/{sid}/unarchive` | Restores normal-list visibility without recreating source files. Repeated archive and restore requests preserve the requested visibility. | `server/internal/assistant/agent_archives.go` |
-| Request an automatic name | `POST /api/v1/sessions/{mid}/{sid}/autoname` | Concurrent requests for one session share a model call and result. A hand-written rename racing that call returns `409 renamed_meanwhile`. | `server/internal/assistant/agent_naming_request.go` |
+| Request an automatic name | `POST /api/v1/sessions/{mid}/{sid}/autoname` | Concurrent requests for one session share a model call and result. A hand-written rename racing that call returns `409 renamed_meanwhile`. | `server/internal/assistant/agentnaming/agent_naming_request.go` |
 
 ## Realtime events
 

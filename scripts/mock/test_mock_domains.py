@@ -181,6 +181,24 @@ class RegistryTests(unittest.TestCase):
         self.assertIn("| 根分区设备 | `/dev/vda1` | 挂载点 / |", hub.ITEMS[dev.DEV_DEVICE][1]["text"])
         self.assertEqual({hub.ITEMS[sid][0]["text"] for sid in (dev.G16_OLD, dev.G16_NEW)}, {"[体验测试] 渲染测试：Markdown 全元素页面"})
 
+    def test_requested_model_mock_agent(self):
+        """MOCK_REQUESTED_MODEL (#27911): two Agents with requested_model and no model or reply yet."""
+        import types
+        import requested_model_mock as requested
+        hub = types.SimpleNamespace(SESSIONS=[], ITEMS={},
+                                    sess=lambda mid, sid, title, *rest, **kw: dict(machine_id=mid, session_id=sid, title=title,
+                                                                                 model="opus", last_text=rest[-1], **kw),
+                                    it=lambda role, kind, ts_min, **kw: dict(role=role, kind=kind, ts_min=ts_min, **kw))
+        requested.add(hub)
+        requested.add(hub)  # a reset that kept them adds nothing
+        self.assertEqual([(s["machine_id"], s["session_id"]) for s in hub.SESSIONS],
+                         [("macbook", requested.AGENT), ("studio", requested.LISTED)])
+        for agent in hub.SESSIONS:
+            self.assertEqual(agent["requested_model"], "claude-fable-5-2")
+            self.assertNotIn("model", agent)
+            self.assertNotIn("last_text", agent)
+            self.assertEqual([i["role"] for i in hub.ITEMS[agent["session_id"]]], ["user"])
+
     def test_assistant_archived_mock_sessions(self):
         """MOCK_ASSISTANT_ARCHIVED=<n> (#25970): n archived chats with the ids, titles and ages mock_hub.py gave them."""
         import types
@@ -537,6 +555,10 @@ class RegistryTests(unittest.TestCase):
 # goldens): mock_hub.py then has the domain a second time, the module's routes answer first, the old copy's state goes
 # its own way, and nothing fails. A domain that moves out of mock_hub.py lists its names here.
 MOVED = {
+    "task_plans_mock": ("#29669", ("TASKPLANS", "mock_task_plans")),  # MOCK_TASK_PLANS
+    "machine_resources_mock": ("#29746", ("machine_resources",)),  # MOCK_RESOURCES
+    "voice_extension_mock": ("#29133", ("VOICE_EXTENSION", "MOCK_VOICE_EXTENSION", "_VOICE_FORM", "_VOICE_SECRETS",
+                                      "_VOICE_KEY_URL", "_voice_extension_setup", "_voice_extension_needs")),
     "dev_device_mock": ("#26553", ("DEV_DEVICE", "G16_OLD", "G16_NEW")),  # MOCK_DEV_DEVICE
     "link_press_mock": ("#26211", ()),  # MOCK_LINK_PRESS: its help line stays out of mock_hub.py
     "assistant_archived_mock": ("#25970", ()),  # MOCK_ASSISTANT_ARCHIVED: its help line stays out of mock_hub.py

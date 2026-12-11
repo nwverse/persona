@@ -43,16 +43,16 @@ describe("市场的规矩", () => {
     expect(itemState(item({ problem: "没有这台 hub 能用的包" }))).toMatchObject({ kind: "problem", label: "无法安装" });
     expect(itemState(item({ installed: "1.0.0", installed_source: "installed", upgradable: true }))).toMatchObject({ kind: "upgrade", label: "可升级到 1.1.0" });
     expect(itemState(item({ installed: "1.1.0", installed_source: "installed" }))).toMatchObject({ kind: "installed", label: "已安装 1.1.0" });
-    expect(itemState(item({ installed: "1.0.0", installed_source: "builtin" }))).toMatchObject({ kind: "elsewhere", label: "hub 内置" });
+    expect(itemState(item({ installed: "1.0.0", installed_source: "builtin" }))).toMatchObject({ kind: "elsewhere", label: "Persona 服务器内置" });
     expect(itemState(item({ installed: "1.0.0", installed_source: "hub.json" }))).toMatchObject({ kind: "elsewhere" });
-    expect(itemState(item({ installed: "1.0.0", installed_source: "installed", upgradable: true, problem: "要更新的 hub" }))).toMatchObject({ kind: "problem" });
+    expect(itemState(item({ installed: "1.0.0", installed_source: "installed", upgradable: true, problem: "要更新版本的 Persona 服务器" }))).toMatchObject({ kind: "problem" });
     expect(newerIncompatibleHint(item())).toBeNull();
-    expect(newerIncompatibleHint(item({ latest_incompatible_version: "3.0.0", latest_incompatible_reason: "需要更新版本的 hub" }))).toEqual({
+    expect(newerIncompatibleHint(item({ latest_incompatible_version: "3.0.0", latest_incompatible_reason: "需要更新版本的 Persona 服务器" }))).toEqual({
       version: "3.0.0",
-      reason: "需要更新版本的 hub",
+      reason: "需要更新版本的 Persona 服务器",
     });
     expect(newerIncompatibleHint(item({ latest_incompatible_version: "3.0.0" }))).toEqual({ version: "3.0.0", reason: "" });
-    expect(newerIncompatibleHint(item({ problem: "需要更新版本的 hub", latest_incompatible_version: "3.0.0", latest_incompatible_reason: "需要更新版本的 hub" }))).toBeNull();
+    expect(newerIncompatibleHint(item({ problem: "需要更新版本的 Persona 服务器", latest_incompatible_version: "3.0.0", latest_incompatible_reason: "需要更新版本的 Persona 服务器" }))).toBeNull();
   });
   it("uninstalls only what this market installed", () => {
     expect(canUninstall(item({ installed: "1.0.0", from_this_market: true }))).toBe(true);

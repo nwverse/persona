@@ -38,13 +38,40 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
     if (!p || !popup || !anchor) return;
     // New-chat composers can sit midway down the page. Size against the actual anchor
     // and visible keyboard viewport, including when an ancestor scrolls.
+    const clipEdges = (node: Element): { top: number; bottom: number } | null => {
+      const cs = getComputedStyle(node);
+      const clips = cs.overflowX !== "visible" || cs.overflowY !== "visible"
+        || cs.clipPath !== "none" || cs.contain.includes("paint");
+      if (!clips) return null;
+      const rect = node.getBoundingClientRect();
+      // overflow clips at the padding box, so exclude the border widths.
+      return {
+        top: rect.top + Number.parseFloat(cs.borderTopWidth || "0"),
+        bottom: rect.bottom - Number.parseFloat(cs.borderBottomWidth || "0"),
+      };
+    };
     const fit = () => {
       const box = anchor.getBoundingClientRect();
       const view = window.visualViewport;
       const top = view?.offsetTop ?? 0;
       const bottom = top + (view?.height ?? innerHeight);
-      const above = (mode === "plus" ? box.bottom : box.top - EDGE) - top - EDGE;
-      const below = bottom - box.bottom - 2 * EDGE;
+      // An overflow/clip ancestor (the new-chat Starter's centered scroll region) can
+      // sit well inside the visual viewport and hard-clip the popup. Size the panel
+      // against the tightest such edges, not just the viewport, or its header search
+      // box is cut in half at the top (and a flipped panel at the bottom).
+      let ceiling = top;
+      let floor = bottom;
+      let node: Element | null = popup;
+      while (node && node !== document.documentElement) {
+        const edges = clipEdges(node);
+        if (edges) {
+          ceiling = Math.max(ceiling, edges.top);
+          floor = Math.min(floor, edges.bottom);
+        }
+        node = node.parentElement;
+      }
+      const above = (mode === "plus" ? box.bottom : box.top - EDGE) - ceiling - EDGE;
+      const below = floor - box.bottom - 2 * EDGE;
       const flip = mode !== "plus" && above < 144 && below > above;
       popup.style.bottom = flip ? "auto" : "";
       popup.style.top = flip ? "calc(100% + 8px)" : "";
@@ -55,6 +82,13 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
     fit();
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(fit);
     observer?.observe(anchor);
+    // A reflow of a clipping ancestor (sidebar toggle, header wrap, text scale) moves its
+    // clip edge without resizing the anchor; observe those edges too.
+    let clipNode: Element | null = popup;
+    while (clipNode && clipNode !== document.documentElement) {
+      if (clipEdges(clipNode)) observer?.observe(clipNode);
+      clipNode = clipNode.parentElement;
+    }
     window.addEventListener("resize", fit);
     window.visualViewport?.addEventListener("resize", fit);
     window.addEventListener("scroll", scroll, true);
@@ -77,7 +111,7 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
     const l = list.current, row = active.current;
     const fromPointer = activeKey !== undefined && hovered.current === activeKey;
     if (!fromPointer) hovered.current = undefined;
-    if (glide.current) glide.current.style.transition = fromPointer ? "none" : `top 160ms ${EASE}, height 160ms ${EASE}`;
+    if (glide.current) glide.current.style.transitionProperty = fromPointer ? "none" : "";
     // A hovered row is already under the pointer, even if part of it is clipped at the scroll edge.
     if (!l || !row || fromPointer) return;
     if (row.offsetTop < l.scrollTop) l.scrollTop = row.offsetTop;
@@ -86,7 +120,7 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
 
   useLayoutEffect(() => {
     const p = panel.current, row = active.current, g = glide.current;
-    if (g) Object.assign(g.style, { top: `${row?.offsetTop ?? 0}px`, height: `${row?.offsetHeight ?? 0}px`, opacity: row ? 1 : 0 });
+    if (g) Object.assign(g.style, { transform: `translateY(${row?.offsetTop ?? 0}px)`, height: `${row?.offsetHeight ?? 0}px` });
     if (!p || !hasDetails) return;
     const { side, top, height } = placePickerCard(p, list.current, row, card.current, { width, cardWidth: CARD_WIDTH, edge: EDGE });
     const label = side === "inside" ? row?.querySelector<HTMLElement>("[data-picker-title]") : undefined;
@@ -106,7 +140,8 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
         {header}
         {items.length > 0 && (
           <div ref={list} role="listbox" aria-label={label} onScroll={detail && !inside ? measure : undefined} className="relative min-h-0 overflow-y-auto overscroll-contain">
-            <span ref={glide} aria-hidden className="pointer-events-none absolute inset-x-0 rounded-control bg-hover" />
+            <span ref={glide} aria-hidden className="pointer-events-none absolute inset-x-0 top-0 rounded-control bg-hover transition-transform motion-reduce:transition-none"
+              style={{ transitionDuration: "160ms", transitionTimingFunction: EASE }} />
             {items.map((item, i) => {
               const heading = group?.(item);
               const key = itemKey(item);

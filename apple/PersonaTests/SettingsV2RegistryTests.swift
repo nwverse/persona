@@ -175,7 +175,6 @@ struct SettingsV2RegistryTests {
 
         state.mainTasksQuiet = true
         state.kbTopics = true
-        state.settingsV2 = true
         state.defaultPermissionMode = "default"
         state.meetingAttendanceDefault = "off"
         #expect(Registry.modifiedCategories(state: state).isEmpty)
@@ -185,9 +184,28 @@ struct SettingsV2RegistryTests {
         state.kbTopics = false
         state.startRequestedTasks = false
         state.defaultPermissionMode = "plan"
-        state.settingsV2 = false
         #expect(Registry.modifiedCategories(state: state, device: .init(language: .ja, colorScheme: .dark)) ==
-                [.general, .appearance, .assistant, .automation, .labs])
+                [.general, .appearance, .assistant, .automation])
+    }
+
+    /// Two tiers (#29028): only Full Autonomy counts as modified; Guided and an older hub's retired model_led do not.
+    @Test func onlyFullAutonomyMarksTheOrchestrationTierModified() {
+        var state = APIClient.AssistantState(machineID: "node", launcher: "claude", cwd: "/work", conversations: [])
+        for policy in ["guided", "model_led"] {
+            state.orchestrationPolicy = policy
+            #expect(Registry.modifiedCategories(state: state).isEmpty, "\(policy)")
+        }
+        state.orchestrationPolicy = "autonomous"
+        #expect(Registry.modifiedCategories(state: state) == [.automation])
+    }
+
+    @Test func labsModifiedFilterIgnoresTheRetiredLayoutPreference() {
+        var state = APIClient.AssistantState(machineID: "node", launcher: "claude", cwd: "/work", conversations: [])
+        state.settingsV2 = false
+        #expect(Registry.modifiedCategories(state: state).isEmpty)
+
+        state.agentsHighlights = true
+        #expect(Registry.modifiedCategories(state: state) == [.labs])
     }
 
     @Test func singleEntryCategoriesJumpDirectlyAndMultiEntryOpenCategoryPage() throws {

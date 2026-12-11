@@ -1044,26 +1044,17 @@ private struct AgentsList: View {
     @Environment(AgentsHeader.self) private var header
     /// Laid out for searching (`AgentsHeader.compact`).
     private var compactTop: Bool { ownsTop && header.compact }
-    @StoredValue("dev.machineFilter") private var machineFilter = ""
-    @StoredValue("dev.harnessFilter") private var harnessFilter = ""
-    @StoredValue("dev.projectFilter") private var projectFilter = ""
-    @StoredValue("dev.modelFilter") private var modelFilter = ""
-    @StoredValue("dev.pinnedOnly") private var pinnedOnly = false
+    // What the list keeps is read by the keys and rules Forward To reads it by too (`AgentListSettings`, #28723); the
+    // machine menu and Search In are read here as well, for the controls that show them.
+    @StoredValue(AgentListSettings.machineKey) private var machineFilter = ""
     /// What the search reads (#7443; the ⋯ menu's Search In), applied only while something is searched.
     @StoredValue(AgentSearchScope.key) private var searchScope: AgentSearchScope = .all
-    @StoredValue("dev.searchAsCode") private var searchAsCode = false
-    /// Several groups of hubs: "" all of them, else the list is narrowed to one (`HubFilter`).
-    @StoredValue(HubFilter.key) private var storedHubFilter = ""
     /// The group the list shows when narrowed: the current hub's (`HubFilter.shown`, #11657).
-    private var hubFilter: String { HubFilter.shown(storedHubFilter, current: model.hub?.group) }
-    @StoredValue("dev.grouping") private var storedGrouping: DevGrouping = .standard // by repository first (#2108)
-    /// The grouping in use (`DevGrouping.resolved`).
-    private var grouping: DevGrouping { agentConsole ? .machine : DevGrouping.resolvedNow(storedGrouping) }
-    @StoredValue("dev.sort") private var storedSort: AgentSort = .state
+    private var hubFilter: String { AgentListSettings.hubFilter(model) }
+    /// The grouping in use (`DevGrouping.resolved`), by repository first (#2108).
+    private var grouping: DevGrouping { AgentListSettings.grouping(console: agentConsole) }
     /// The order in use: the hub's where it keeps one (#21953), else this device's (`AgentSort`).
-    private var sort: AgentSort { model.isDemo ? storedSort : model.hub?.agentsDisplay.sort ?? storedSort }
-    /// Opt-in By Repository toggle (#14607): off by default, aligned with Android and Web.
-    @StoredValue("dev.showEmptyWorkspaces") private var showEmptyWorkspaces = false
+    private var sort: AgentSort { AgentListSettings.sort(model) }
     /// Compact List: one line per agent.
     @StoredValue("dev.compact") private var compact = false
     /// How a row with the agent's latest words is drawn otherwise (#2530, Settings › Appearance › Layout).
@@ -1092,21 +1083,15 @@ private struct AgentsList: View {
                                      agentConsole: agentConsole)
     }
 
-    private var selectedHub: String? {
-        if !machineFilter.isEmpty { return MachineRef(path: machineFilter).group }
-        return hubFilter.isEmpty ? nil : String(hubFilter.dropFirst())
+    private var selectedHub: String? { AgentListSettings.selectedHub(model) }
+
+    /// What this open list holds on top of what it keeps (`AgentListSettings.Live`).
+    private var live: AgentListSettings.Live {
+        .init(console: agentConsole, quick: quick, query: query, scope: appliedScope, kept: kept, includeHidden: showHiddenDirectories,
+              revealAgentIntroducedUnread: showHiddenAgentIntroduced)
     }
 
-    private var listQuery: SessionListQuery {
-        var q = SessionListQuery(state: quick.state?.rawValue ?? "", text: query)
-        q.includeHidden = showHiddenDirectories
-        if !machineFilter.isEmpty { q.machine = MachineRef(path: machineFilter).id }
-        let links = model.links.filter { selectedHub == nil || $0.group == selectedHub }
-        let pins = links.contains { !$0.pins.pins.sessions.isEmpty || !$0.pins.pins.spaces.isEmpty }
-        let mutes = links.contains { !$0.pins.mutes.sessions.isEmpty || !$0.pins.mutes.spaces.isEmpty }
-        q.legacy = AgentListLoadingPolicy.runtime(grouping: grouping, filter: quick, query: query, hasPins: pins, hasMutes: mutes)
-        return q
-    }
+    private var listQuery: SessionListQuery { AgentListSettings.listQuery(model, live: live) }
     /// Under a quick filter, the agents it showed stay until it is chosen again: one opened from Unread is seen now
     /// but keeps its place, so the next one is still right below it.
     @State private var kept = Set<SessionKey>()
@@ -1221,20 +1206,7 @@ private struct AgentsList: View {
     }
 
     /// Small value inputs, not a fingerprint of the inventory. Paging counts and preferences remain partitioned.
-    private func projectionSettings() -> AgentListProjection.Settings {
-        var preferences: [String: AgentListProjection.Preferences] = [:]
-        for link in model.links { preferences[link.group] = .init(pins: link.pins.pins, mutes: link.pins.mutes) }
-        return .init(grouping: grouping.rawValue, sort: sort.rawValue, filter: quick, runningTerminalOnly: agentConsole, query: query,
-                     searchScope: appliedScope,
-                     searchAsCode: searchAsCode,
-                     machine: machineFilter, harness: harnessFilter, project: projectFilter, model: modelFilter,
-                     pinnedOnly: pinnedOnly, showEmptyWorkspaces: showEmptyWorkspaces, hub: hubFilter, multiHub: model.isMultiHub, kept: kept,
-                     held: model.heldInList, heldJustFinished: model.heldJustFinished, heldSeen: heldSeen, preferences: preferences,
-                     pagedGroups: Set(model.sessionLists.lists.filter { $0.value.paged }.keys),
-                     listQuery: listQuery, sideFold: model.sideFoldGroups, spaceOrders: model.sessionLists.spaceOrders,
-                     hideAgentIntroducedUnreadGroups: model.hideAgentIntroducedUnreadGroups,
-                     revealAgentIntroducedUnread: showHiddenAgentIntroduced)
-    }
+    private func projectionSettings() -> AgentListProjection.Settings { AgentListSettings.projection(model, live: live) }
 
     private func listProjection() -> AgentListProjection {
         let settings = projectionSettings()
@@ -1841,7 +1813,7 @@ private struct AgentsList: View {
         // What this visit showed as Unread or Just finished: each keeps that place once seen, here or elsewhere (#12514);
         // noted again when rows that are read stay is chosen once more (the list's rows have not changed since).
         let noted: [SessionKey: AgentListOrder.Held] = model.seenRows == .stay ? needsSeen : [:]
-        let queryObserved = AnyView(AnyView(sheets)
+        let queryTasks = AnyView(sheets)
         .task(id: listQuery) {
             paginationArmed = false
             if !query.isEmpty { try? await Task.sleep(for: .milliseconds(250)) }
@@ -1849,12 +1821,14 @@ private struct AgentsList: View {
             await model.sessionLists.select(listQuery, hub: selectedHub, model: model)
         }
         .task(id: hubFilter) { await model.sessionLists.select(listQuery, hub: selectedHub, model: model) }
+        let matchingObserved = queryTasks
         .onChange(of: matching) { _, now in
             // Mark All as Seen lets its rows go while the hub acknowledges them one at a time (#22027).
             kept = AgentListProjection.keptAfterMatchingChange(kept, matching: now, batchSeenPending: model.batchSeenPending)
         }
         .onChange(of: showHiddenAgentIntroduced) { _, _ in if quick == .unread { kept = matching } }
         .onChange(of: model.hideAgentIntroducedUnreadGroups) { _, _ in if quick == .unread { kept = matching } }
+        let queryObserved = AnyView(matchingObserved
         .onChange(of: noted, initial: true) { _, now in model.noteShownUnseen(now) }
         .onChange(of: query.isEmpty, initial: true) { _, empty in feed.searching = !empty }
         .onChange(of: grouping, initial: true) { _, mode in feed.recent = mode == .recent }
@@ -2069,6 +2043,7 @@ private struct AgentsList: View {
                     }
                     if canCap {
                         AgentHighlightsShowMoreRow(expanded: highlightsFocusedExpanded, hiddenCount: preview.hiddenCount,
+                                                   total: preview.items.count + preview.hiddenCount,
                                                    compact: compact, floating: floating) {
                             withAnimation(Theme.Motion.standard) { highlightsFocusedExpanded.toggle() }
                         }
@@ -3191,16 +3166,10 @@ private struct AgentsList: View {
                        heldJustFinished: model.heldJustFinished, heldSeen: heldSeen)
     }
     /// The rows seen during this visit that keep their place (#12514): none when seen rows leave with their chat.
-    private var heldSeen: [SessionKey: AgentListOrder.Held] { model.seenRows == .stay ? model.seenThisVisit : [:] }
+    private var heldSeen: [SessionKey: AgentListOrder.Held] { AgentListSettings.heldSeen(model) }
     /// By Machine's machines: those with live agents, in their own order; under Recently Updated the one with the latest agent first.
     /// The list and ↑ / ↓ (`rowsInOrder`) both go by it.
-    private func machineOrder(_ live: [Session]) -> [Machine] {
-        let shown = machines.filter { m in live.contains { $0.machineRef == m.ref } }
-        guard sort == .updated else { return shown }
-        return AgentListOrder.latestFirst(shown, date: { m in
-            live.filter { $0.machineRef == m.ref }.map(\.sortDate).max() ?? .distantPast
-        }, id: \.ref.path)
-    }
+    private func machineOrder(_ live: [Session]) -> [Machine] { AgentListOrder.machines(machines, live: live, latestFirst: sort == .updated) }
 
     private func latestFirst(_ groups: [SpaceGroup]) -> [SpaceGroup] {
         AgentListOrder.latestFirst(groups, date: \.sortDate, id: \.id)
@@ -4476,9 +4445,9 @@ nonisolated struct AgentsListShown: Encodable, Equatable {
         if recent {
             byTime = AgentListOrder.recent(list).map(\.id)
         } else {
-            byTime = list.map { (id: $0.id, at: $0.sortDate) }
-                .sorted { $0.at != $1.at ? $0.at > $1.at : $0.id < $1.id }
-                .map(\.id)
+            let dated: [(id: String, at: Date)] = list.map { (id: $0.id, at: $0.sortDate) }
+            let ordered = dated.sorted { $0.at != $1.at ? $0.at > $1.at : $0.id < $1.id }
+            byTime = ordered.map(\.id)
         }
         return Shape(sessions: list.map { s in
             var x = s
@@ -4490,6 +4459,7 @@ nonisolated struct AgentsListShown: Encodable, Equatable {
             x.permissionMode = nil
             x.effort = nil
             x.model = nil
+            x.requestedModel = nil
             x.seenAt = nil
             if !searching { x.lastText = nil; x.asks = nil } // an Awaiting Reply row's question: only rows show it
             x.updatedAt = nil

@@ -158,7 +158,10 @@ const modelConfigPayload = {
   ],
 };
 
-function installApiMock(onPut?: (url: string, body: Record<string, unknown>) => unknown) {
+function installApiMock(
+  onPut?: (url: string, body: Record<string, unknown>) => unknown,
+  { inboxTwinEnabled = true, profile = fullAssistantProfile } = {},
+) {
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const raw = String(input);
     const path = raw.split("?")[0];
@@ -166,9 +169,9 @@ function installApiMock(onPut?: (url: string, body: Record<string, unknown>) => 
     if (method === "PUT" && path.endsWith("/assistant")) {
       const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       const override = onPut?.(path, parsed);
-      return json(override ?? { ...fullAssistantProfile, ...parsed });
+      return json(override ?? { ...profile, ...parsed });
     }
-    if (path.endsWith("/assistant")) return json(fullAssistantProfile);
+    if (path.endsWith("/assistant")) return json(profile);
     if (path.endsWith("/assistant/tasks")) {
       return json({
         tasks: [
@@ -176,7 +179,10 @@ function installApiMock(onPut?: (url: string, body: Record<string, unknown>) => 
         ],
       });
     }
-    if (path.endsWith("/settings/inbox-twin")) return json({ enabled: true, writable: true });
+    if (path.endsWith("/settings/inbox-twin")) {
+      if (method === "PUT") inboxTwinEnabled = JSON.parse(String(init?.body)).enabled;
+      return json({ enabled: inboxTwinEnabled, writable: true });
+    }
     if (path.endsWith("/agents/triage")) {
       return json({ enabled: true, auto_continue: false, wake: false, decide: true, reply_reminder: true });
     }
@@ -307,6 +313,137 @@ describe("Settings v2 lazy chunk boundaries", () => {
     expect(categorySrc).toContain("<PermissionsPage");
     expect(categorySrc).not.toContain("function AutomationV2");
     expect(categorySrc).not.toContain("function SafetyV2");
+  });
+});
+
+describe("Settings v2 prerequisites", () => {
+  async function open(tab: "automation" | "safety" = "automation") {
+    history.replaceState(null, "", `/settings?tab=${tab}`);
+    await act(async () => root.render(<SettingsV2Shell onToggleSidebar={() => {}} />));
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+  }
+
+  const row = (anchor: string) => host.querySelector<HTMLElement>(`[data-settings-row="${anchor}"]`)!;
+  const toggle = (anchor: string) => row(anchor).querySelector<HTMLButtonElement>('[role="switch"]')!;
+  const namedToggle = (key: string) => host.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="${t(key)}"]`)!;
+  const description = (control: HTMLElement) => document.getElementById(control.getAttribute("aria-describedby") ?? "");
+  const change = (select: HTMLSelectElement, value: string) => act(async () => {
+    select.value = value;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+
+  it.each([false, true])("allows ordinary and explicit hints to wrap (narrow: %s)", async (narrow) => {
+    mediaState.phone = narrow;
+    installApiMock();
+    await open();
+
+    for (const anchor of ["watches", "background-folded"]) {
+      const hint = row(anchor).querySelector("[data-row-hint]")!;
+      expect(hint.classList.contains("whitespace-normal")).toBe(true);
+      expect(hint.classList.contains("truncate")).toBe(false);
+      expect(hint.hasAttribute("data-compact-hint")).toBe(false);
+    }
+    expect(row("background-folded").textContent).toContain(t("settings-assistantsettings.background_folded_footer"));
+  });
+
+  it("indents routine replies next to their parent and keeps the saved choice when folding is off", async () => {
+    installApiMock();
+    await open();
+    const child = toggle("relay-replies");
+    expect(row("background-folded").nextElementSibling).toBe(row("relay-replies"));
+    expect(row("relay-replies").classList.contains("pl-7")).toBe(true);
+
+    await act(async () => toggle("background-folded").click());
+    expect(child.disabled).toBe(false);
+    expect(child.getAttribute("aria-checked")).toBe("true");
+    expect(child.classList.contains("opacity-60")).toBe(true);
+    expect(description(child)?.textContent).toBe(t("settings-assistantsettings.relay_replies_inactive_hint"));
+
+    await act(async () => toggle("background-folded").click());
+    expect(child.classList.contains("opacity-60")).toBe(false);
+    expect(child.getAttribute("aria-checked")).toBe("true");
+    expect(description(child)?.textContent).toBe(t("settings-assistantsettings.relay_replies_footer"));
+  });
+
+  it("updates the Inbox sync hint when AI twin changes without changing the sync choice", async () => {
+    const writes: Record<string, unknown>[] = [];
+    installApiMock((_path, patch) => { writes.push(patch); }, { inboxTwinEnabled: false });
+    await open();
+    const child = namedToggle("settings-assistantsettings.inbox_signals");
+    expect(child.disabled).toBe(false);
+    expect(child.getAttribute("aria-checked")).toBe("true");
+    expect(child.classList.contains("opacity-60")).toBe(true);
+    expect(description(child)?.textContent).toBe(t("settings-assistantsettings.inbox_signals_inactive_hint"));
+
+    await act(async () => toggle("inbox-twin").click());
+    expect(child.classList.contains("opacity-60")).toBe(false);
+    expect(description(child)?.textContent).toBe(t("settings-assistantsettings.inbox_signals_hint"));
+    expect(child.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => toggle("inbox-twin").click());
+    expect(child.classList.contains("opacity-60")).toBe(true);
+    await act(async () => child.click());
+    expect(writes).toEqual([{ inbox_signals: false }]);
+  });
+
+  it.each(["idle-auto-compact", "agy-idle-auto-compact"])("softens the two fields below %s while keeping release available", async (anchor) => {
+    installApiMock();
+    await open();
+    const minutes = row(anchor).nextElementSibling!;
+    const threshold = minutes.nextElementSibling!;
+    const release = row("idle-release").querySelector("input")!;
+
+    await act(async () => toggle(anchor).click());
+    for (const field of [minutes, threshold]) {
+      expect(field.querySelector("input")?.disabled).toBe(true);
+      expect(field.querySelector("[data-row-label]")?.classList.contains("text-ink-2")).toBe(true);
+    }
+    expect(release.disabled).toBe(false);
+    expect(description(release)?.textContent).toContain(t("settings-autocompact.release_hint"));
+    const savedThreshold = threshold.querySelector("input")!.value;
+
+    await act(async () => toggle(anchor).click());
+    expect(minutes.querySelector("input")?.disabled).toBe(false);
+    expect(threshold.querySelector("input")?.disabled).toBe(false);
+    expect(threshold.querySelector("input")?.value).toBe(savedThreshold);
+  });
+
+  it("explains why routine briefings and batching are inactive outside All without clearing either choice", async () => {
+    installApiMock(undefined, { profile: { ...fullAssistantProfile, supervision_triage: true, supervision_digest_enabled: true } });
+    await open();
+    const mode = row("auto-supervision-mode").querySelector("select")!;
+    const switches = [toggle("supervision-triage"), toggle("supervision-digest")];
+    for (const value of ["outcomes", "off", "all"]) {
+      await change(mode, value);
+      for (const control of switches) {
+        expect(control.disabled).toBe(false);
+        expect(control.getAttribute("aria-checked")).toBe("true");
+        expect(control.classList.contains("opacity-60")).toBe(value !== "all");
+        expect(description(control)?.textContent === t("settings-assistantsettings.supervision_routine_inactive_hint")).toBe(value !== "all");
+      }
+    }
+  });
+
+  it("keeps approval phrases editable and unanswered proposals independent while exact replies are off", async () => {
+    const writes: Record<string, unknown>[] = [];
+    installApiMock((_path, patch) => { writes.push(patch); });
+    await open("safety");
+    const phrases = host.querySelector<HTMLTextAreaElement>("#v2-owner-approval-phrases")!;
+    const persistent = namedToggle("settings-assistantsettings.owner_approval_persistent");
+    expect(phrases.disabled).toBe(false);
+    expect(phrases.classList.contains("opacity-60")).toBe(true);
+    expect(description(phrases)?.textContent).toContain(t("settings-assistantsettings.owner_approval_phrases_inactive_hint"));
+
+    await act(async () => persistent.click());
+    expect(writes).toEqual([{ persistent_owner_action_cards: true }]);
+    expect(persistent.getAttribute("aria-checked")).toBe("true");
+    expect(phrases.classList.contains("opacity-60")).toBe(true);
+
+    await act(async () => namedToggle("settings-assistantsettings.owner_approval_switch").click());
+    expect(phrases.classList.contains("opacity-60")).toBe(false);
+    expect(phrases.value).toBe("approve\nconfirm");
+    expect(persistent.getAttribute("aria-checked")).toBe("true");
   });
 });
 
@@ -444,13 +581,16 @@ describe("Settings v2 AutomationPage", () => {
     expect(puts.some((body) => body.stale_todo_brief_after_minutes === 0)).toBe(false);
   });
 
-  it("switches orchestration policy across three tiers with explicit autonomous confirmation and one-click downgrade", async () => {
+  it("switches orchestration policy between the two tiers with explicit autonomous confirmation and one-click downgrade", async () => {
     const puts: Record<string, unknown>[] = [];
     let currentPolicy = "guided";
+    const stored: Record<string, boolean> = { prompt_runtime_slim: false, prompt_context_dedup: false, prompt_worker_slim: true };
     installApiMock((_url, body) => {
       puts.push(body);
       if (typeof body.orchestration_policy === "string") currentPolicy = body.orchestration_policy;
-      return { ...fullAssistantProfile, ...body, orchestration_policy: currentPolicy };
+      for (const key of Object.keys(stored)) if (typeof body[key] === "boolean") stored[key] = body[key] as boolean;
+      const effective = Object.fromEntries(Object.entries(stored).map(([key, on]) => [key, on || currentPolicy === "autonomous"]));
+      return { ...fullAssistantProfile, ...body, orchestration_policy: currentPolicy, ...effective };
     });
 
     history.replaceState(null, "", "/settings?tab=automation");
@@ -467,6 +607,11 @@ describe("Settings v2 AutomationPage", () => {
     const seg = host.querySelector('[data-testid="orchestration-policy-segmented"]');
     expect(seg).not.toBeNull();
     expect(host.querySelector('[data-testid="orchestration-policy-guided"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(host.querySelector('[data-testid="orchestration-policy-model_led"]')).toBeNull();
+
+    // The first read comes from a hub without the prompt options, so they stay hidden until a reply reports them.
+    const slim = (field: string) => host.querySelector<HTMLButtonElement>(`[data-prompt-slim="${field}"] [role="switch"]`);
+    expect(slim("prompt_runtime_slim")).toBeNull();
 
     // Clicking Autonomous opens confirmation dialog without writing yet.
     await act(async () => {
@@ -485,15 +630,29 @@ describe("Settings v2 AutomationPage", () => {
     expect(puts).toEqual([{ orchestration_policy: "autonomous", confirm_autonomous: true }]);
     expect(host.querySelector('[data-testid="orchestration-policy-autonomous"]')?.getAttribute("aria-checked")).toBe("true");
 
-    // Downgrading Autonomous -> Balanced works in one click with no confirmation dialog or bundle popup.
+    // Under Autonomous the three prompt options read on, are disabled, say why, and never write.
+    for (const field of ["prompt_runtime_slim", "prompt_context_dedup", "prompt_worker_slim"]) {
+      expect(slim(field)?.getAttribute("aria-checked")).toBe("true");
+      expect(slim(field)?.disabled).toBe(true);
+      expect(host.querySelector(`[data-prompt-slim="${field}"]`)?.textContent).toContain("On with Full autonomy");
+    }
+
+    // Downgrading Autonomous -> Default works in one click with no confirmation dialog.
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="orchestration-policy-model_led"]')!.click();
+      host.querySelector<HTMLButtonElement>('[data-testid="orchestration-policy-guided"]')!.click();
     });
     await flush();
     expect(document.body.querySelector("[data-autonomous-confirm-dialog]")).toBeNull();
-    expect(document.body.querySelector("[data-model-led-bundle-dialog]")).toBeNull();
-    expect(puts.at(-1)).toEqual({ orchestration_policy: "model_led" });
-    expect(host.querySelector('[data-testid="orchestration-policy-model_led"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(puts.at(-1)).toEqual({ orchestration_policy: "guided" });
+    expect(host.querySelector('[data-testid="orchestration-policy-guided"]')?.getAttribute("aria-checked")).toBe("true");
+
+    // Back under Default each option shows what is stored and toggles alone.
+    expect(["prompt_runtime_slim", "prompt_context_dedup", "prompt_worker_slim"].map((f) => slim(f)?.getAttribute("aria-checked"))).toEqual(["false", "false", "true"]);
+    await act(async () => slim("prompt_context_dedup")!.click());
+    await flush();
+    expect(puts.at(-1)).toEqual({ prompt_context_dedup: true });
+    expect(slim("prompt_context_dedup")?.getAttribute("aria-checked")).toBe("true");
+    expect(host.textContent).not.toContain("On with Full autonomy");
   });
 
   it.each([false, true])("always renders workspace preference and WorkspaceNaming in Core AutomationPage when task-workspace is %s", async (moduleActive) => {
@@ -513,7 +672,7 @@ describe("Settings v2 AutomationPage", () => {
       assistant: { manager: "assistant", tasks_kernel: true },
     });
 
-    history.replaceState(null, "", "/settings?tab=task-workspace#workspace-naming");
+    history.replaceState(null, "", "/settings?tab=automation#workspace-naming");
     await act(async () => {
       root.render(
         <Suspense fallback={null}>
@@ -811,16 +970,15 @@ describe("Settings v2 AutomationPage", () => {
     await act(async () => vi.dynamicImportSettled());
     await flush();
 
-    // Tasks Kernel OFF + module ON -> shows Modules enablement CTA, hides moved link
+    // Task Workspace setup opens its capability detail.
     expect(host.querySelector('[data-settings-row="task-workspace-moved"]')).toBeNull();
     const enableRow = host.querySelector<HTMLButtonElement>('[data-settings-row="task-workspace-enable"]');
     expect(enableRow).not.toBeNull();
     expect(enableRow?.textContent).toContain(t("settings-assistantsettings.task_workspace_enable_label"));
 
-    // Clicking navigates directly to Settings v2 › Modules (#manager-modules)
     await act(async () => enableRow!.click());
     await flush();
-    expect(location.search + location.hash).toBe("?tab=modules#manager-modules");
+    expect(location.search + location.hash).toBe("?tab=integrations&manager=assistant&integration=builtin_module%3Atask-workspace%40assistant");
 
     // Switching the task-workspace module off in this browser gracefully hides both entries
     setModuleSwitchedOff("task-workspace", true);

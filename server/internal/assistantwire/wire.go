@@ -17,12 +17,15 @@ import (
 // Hello is manager.hello's answer, and manager.updated's params (the answer again when it changed): what the hub
 // knows that the manager needs (its machines, the cards' switches, the push timings, the user's language). The
 // manager's own sections (Owner, OwnerNotes, Agents, KB, the models but Launchers, a card's wait) are not sent by a hub
-// that knows config.own: the manager lays its manager.json over the hello (assistant/ownconfig.go); an older hub still
+// that knows config.own: the manager lays its manager.json over the hello (assistant/ownconfig); an older hub still
 // sends its hub.json's, which a manager.json section replaces. Its own settings are its own (Profile).
 type Hello struct {
 	Owner string `json:"owner"`
 	// OwnerNotes is manager.json's assistant.notes: what the assistant knows about the user until "About me" is edited.
 	OwnerNotes string `json:"owner_notes"`
+	// AssistantName is what the owner calls this assistant (a custom name, else the chosen look's), which its prompts
+	// use where they name the assistant itself; "" while it is the default, Persona (and from an older hub).
+	AssistantName string `json:"assistant_name,omitempty"`
 	// Assistant is where the hub would run the assistant's conversations by default.
 	Assistant Placement `json:"assistant"`
 	// DoneDelayMS is how long a finished turn stays still before it counts as the end (hub.json notify): a task's
@@ -166,8 +169,9 @@ type Placement struct {
 	// WorkMachines is retired; kept only for wire compatibility with older hubs and ignored.
 	WorkMachines []string `json:"work_machines,omitempty"`
 	// Standby: this hub is a member of a mesh group, whose center runs the scheduled tasks (docs/server/mesh.md).
-	Standby        bool `json:"standby,omitempty"`
-	MemoryDreaming bool `json:"memory_dreaming,omitempty"`
+	Standby           bool                        `json:"standby,omitempty"`
+	MemoryDreaming    bool                        `json:"memory_dreaming,omitempty"`
+	OutboundVoiceGate proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
 	// CompleteAgentlessTodos lets a supervising conversation complete its own agentless memo without another card.
 	CompleteAgentlessTodos bool `json:"complete_agentless_todos,omitempty"`
 	// AutoApproveReversibleSettings skips confirmation cards only for the exact, restorable Assistant settings allowlist.
@@ -176,8 +180,8 @@ type Placement struct {
 	// InternalFleetAutonomy enables audited cardless execution for strictly internal, reversible operations across
 	// the owner's confirmed paired fleet (allowlisted settings, guarded model profile/config edits, confirmed-fleet
 	// task plans, idle agent archive-close, and non-unattended internal schedules/watches without run_if).
-	// It is set only by manager.json (read by ownconfig.go and toggled via the owner-only settings route), never by
-	// hub hello payloads or persona_settings; absent is off.
+	// It is set only by manager.json (read by assistant/ownconfig and toggled via the owner-only settings route), never
+	// by hub hello payloads or persona_settings; absent is off.
 	InternalFleetAutonomy bool `json:"internal_fleet_autonomy,omitempty"`
 	// SupervisionBatchMinutes is manager.json's administrator-pinned routine supervision interval. Nil leaves the
 	// assistant's saved setting in effect; an explicit zero pins immediate delivery through the legacy cadence.
@@ -389,12 +393,13 @@ type NotifyRequest struct {
 // manager's own: its outbox kept the push while the hub is away (never on the wire). The assistant's notify_user tool
 // tells the model what happened from it, so the model never assumes the user was alerted when nobody was.
 type NotifyResult struct {
-	OK      bool   `json:"ok"`
-	Held    bool   `json:"held,omitempty"`
-	Reason  string `json:"reason,omitempty"`
-	Devices *int   `json:"devices,omitempty"`
-	Kept    int    `json:"kept,omitempty"`
-	Queued  bool   `json:"-"`
+	OK           bool   `json:"ok"`
+	Held         bool   `json:"held,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	GradingBasis string `json:"grading_basis,omitempty"`
+	Devices      *int   `json:"devices,omitempty"`
+	Kept         int    `json:"kept,omitempty"`
+	Queued       bool   `json:"-"`
 }
 
 // Notification is one notification intent: a push (kind assistant) to every device whose settings take it, like an
@@ -409,7 +414,8 @@ type Notification struct {
 	SessionID string `json:"session_id,omitempty"`
 	// Asked: the conversation asked for this push itself (notify_user): the conversation's own finished push is left
 	// out. (The assistant sends it to the Feishu bot and the channels with pushes on itself.)
-	Asked bool `json:"asked,omitempty"`
+	Asked             bool `json:"asked,omitempty"`
+	ScheduledBriefing bool `json:"scheduled_briefing,omitempty"`
 	// Interaction is a NotifyInput push's card.
 	Interaction *proto.Interaction `json:"interaction,omitempty"`
 	// TookMS and LongMS are a NotifyDone push's turn: how long it took, and from how long a turn counts as long (the
@@ -453,6 +459,8 @@ type Notification struct {
 	// or an owner attention mode is active.
 	GateClass PushGateClass `json:"gate_class,omitempty"`
 }
+
+const GradingBasisScheduledBriefing = "scheduled_briefing"
 
 // Push levels a Notification may carry (hub low-distraction mode, docs/server/server.md "Push policy").
 const (
@@ -520,6 +528,7 @@ type Snapshot struct {
 
 // TaskView is one scheduled task in the snapshot.
 type TaskView struct {
+	Tags               []string  `json:"tags,omitempty"`
 	ExecutionMachineID string    `json:"execution_machine_id,omitempty"`
 	ID                 string    `json:"id"`
 	Label              string    `json:"label"`  // its title, or what stands for one

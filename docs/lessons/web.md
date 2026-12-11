@@ -1,5 +1,29 @@
 # Lessons: web UI and interactions
 
+## Live totals can precede the first snapshot (#26180)
+
+A settings push can arrive while the initial assistant request is pending, before there is an assistant object to
+update. Keep the manager-scoped push revision independently and apply it over any response whose read started
+earlier; clear it with account state. Testing only a mounted sidebar misses this ordering. Older responses can omit
+`manager`, so use the established built-in manager identity rather than a new fallback.
+
+## A suffix Range on an empty file is a malformed 206, not a failure (#28980)
+
+The hub serves files through Go's `http.ServeContent`. For a 0-byte file and `Range: bytes=-N` it answers `206` with
+`Content-Range: bytes 0--1/0`, `Content-Length: 0` and no body. Background tasks read a command's output that way and
+showed "Couldn't load output" for every command that had printed nothing yet. Accept exactly that answer, with no
+body, as empty output; a server that ignores Range and every other malformed range still fail. The mock hub
+answered such a file with `416`, so screenshots and UI tests could not show the bug: make a mock answer what the hub
+answers, not what a range handler ought to.
+
+## Resolve source references before sending file paths to a node (#28699)
+
+Markdown encodes Windows backslashes as `%5C` before the URL transform runs. Test the rendered link, not only the
+path helper. Decode a supported Windows file URI into a drive path, remove a literal `:line[:column]` before URL
+decoding, and carry the line separately through the file panel and its nested Markdown links. An encoded colon in
+a filename is not a source suffix. Keep `file:` acceptance scoped to a known machine or file viewer, and reject
+remote URI authorities; a file on a remote node must never launch an editor on the browser's computer.
+
 ## Prove a command read-only on the server, not with a page tokenizer (#27351)
 
 The approval card's read-only title and one-click Allow came from a regular-expression tokenizer in
@@ -424,9 +448,10 @@ and listings the page reads (`noteHomeRows`, `noteHomeListing`) and say which gr
   a valid value: the "1" of a day "15" is already the 1st. A field that saves on `onChange` and disables itself while
   saving stores the half-typed day and takes the focus away before the next digit. Save typed changes on blur or Enter
   and a change with no key before it (the browser's picker) at once, and never disable a field mid-edit
-  (`PlanField` in `web/src/views/Todos.tsx`). A half-typed field reads `""` with `validity.badInput`: go back to the
+  (as in the former To-dos page's `PlanField`). A half-typed field reads `""` with `validity.badInput`: go back to the
   saved value, do not clear it. Chrome's first Tab out of the last segment stops on the picker button. Playwright's
-  `fill` sends no keys, so a test needs real `keyboard.type` (`web/e2e/todos-keyboard-layout.mjs`).
+  `fill` sends no keys, so a test needs real `keyboard.type`. See the original
+  keyboard regression (`todos-keyboard-layout.mjs`, removed in #27863).
 - A list hidden with `display: none` under a phone-width detail takes the focused row with it: the focus falls to
   `<body>`. Move it to the detail's Back when a row opens it, and back to that row on the way back (Back, Esc, the
   browser's Back). Chrome keeps a hidden scroller's offset but reads `scrollTop` as 0 while hidden and fires a scroll
@@ -839,6 +864,10 @@ A background wake can reopen an exchange before its recap. Find the live exchang
 ## Optional sidebar entries need both setup and list results (#2934)
 
 A paged list can publish rows before its independent source-status request completes. Gate the optional Personal agents section on both results, not merely a loaded count, and keep its subscription mounted while hidden. An `agents` event that says the list changed (`session_ids: []`, which the hub sends when a source is added or removed, when its listing starts or stops failing, and for an extension's keyless `agentsrc.updated`) must reread source status as well as sessions in bounded mode; otherwise enabling a source leaves the entry hidden until a reload. An event naming sessions rereads only the sessions, and the status with them once it is a minute old (#7681): the status read asks every source's extension in turn, and a session's new message does not change it. Cold failures with no conversations stay hidden, while refresh errors for existing conversations retain their retry UI. Regress both result orders and live empty/setup transitions under StrictMode.
+
+## Edit the saved sidebar arrangement by group ID (#28869)
+
+An assistant switch changes the visible groups. Merge its group edits into the saved order by ID so other assistants' groups keep their titles, positions, and assignments. Legacy navigation replaces the whole `pages` object on a write. Carry along unedited fields, including another client's `more: false`, even when the Web sidebar does not use them to render.
 
 ## Report evidence is separate from report prose (#2554)
 
@@ -1578,6 +1607,13 @@ Nothing may float under a page's header assuming its height: the connection-stat
 
 A narrow shell can unmount its sidebar list and mount the same list in the Agents page in one React commit. A hook-local snapshot and cooldown make every handoff download the whole inventory again. Share the credential-scoped snapshot, in-flight request and refresh deadline; a one-second last-consumer grace permits handoff but does not keep the full inventory indefinitely. Reset must synchronously abort and invalidate even when the same credentials reload in one commit. Test simultaneous consumers, StrictMode, expiry, late responses and local-edit overlays. An 8,356-row synthetic fixture with 20 handoffs went from 21 GETs (159,636,834 response bytes) to one (7,601,754 bytes); those are uncompressed test response bytes, not production transfer bytes.
 
+## Route public layout invalidations by their own source (#28869)
+
+The public layout carrier may differ from the assistant on screen. Match placement invalidations against the
+Hub scope and public owner from the authenticated socket hello, before page-event routing checks the displayed
+assistant. Keep the credential fence in that placement dispatch so other hello handlers can still refresh for the
+current sign-in. Test with a different assistant selected and let a retired read finish after switching credentials.
+
 ## Cache the main page without trusting old identity (#5025)
 
 - The saved device-token id can outlive the credential it described: pasting a device token and falling back to an old hub do not replace that id. Bind cache identity to a credential fingerprint as well as the device id, and include the proxy prefix in hub identity. Clear cached pages on sign-out/account change and fence asynchronous writes across logout followed by the same login.
@@ -2091,6 +2127,17 @@ branded type (`lib/ids-wire.ts`). After editing any `*.test.ts(x)`, run `npm run
 with their constructors (`todoID("a")`) and type the fixture as the wire type, so the compiler checks it where it is
 written.
 
+## A signed URL on screen may only move forward; one failed face load is not final (#29512)
+
+`useSignedURL` used to return the shared cache's URL while it was fresh and otherwise the first URL the hook had signed.
+A picture that stays on screen for minutes (the assistant's face in the sidebar and on the main conversation's row)
+showed the newer URL another copy of the same file had just signed, and on a later render went back to its own first
+one, expired by then. Signed answers are `private, no-store`, so the browser fetched it again, the hub answered 401,
+and the face fell back to the dumpling until the page reloaded. A hook that hands out signed URLs keeps the newest one
+it has shown, and a component that falls back on a load error signs the file again (`signURL(url, { fresh: true })`)
+and tries once more first. The mock signs like the hub with `MOCK_URL_SIGN=1` (and `MOCK_URL_SIGN_TTL=<seconds>` for
+short lives in a shot run); without it, the web takes the blob path and never meets this.
+
 ## A verdict on the session row reaches only the latest turn (#27007)
 
 The hub classifies a failed turn on the session row (`turn_error_kind`, `turn_error_resets_at`), and the chat draws that
@@ -2099,3 +2146,65 @@ refusal is such an item (`API Error: Individual quota reached. … Resets in 91h
 · resets …" while the one before it read the generic "Model request failed". When the hub reads a meaning from an
 error's text, the client reads the item's text with the same rule (`assistantwire.AgyQuotaText` and `agyQuotaLimit` in
 `web/src/lib/api-errors.ts`), and a relative reset counts from the item's own time, not from now.
+
+## Words someone typed are not Markdown; a stylesheet two pages share is one namespace (#27787)
+
+The public share page rendered the owner's messages through its Markdown renderer, and the Share dialog did the same in
+its snippets: `find … -not -path '*/.*'` lost both stars to emphasis, and `1) … 2) …` became a list that swallowed the
+next line, while the chat bubble showed them as typed. The answered-card receipt ran `plainMarkdown()` over a Bash
+approval's ask, which is the command itself. Render the owner's own messages as plain text (`white-space: pre-wrap`)
+wherever they are shown, and take a card's one-line ask from `interactionAskLine` (lib/inbox.ts): a tool approval's or a
+terminal prompt's text stays verbatim, only a question's or a plan's Markdown is stripped. A snippet the hub prepares for
+Markdown must keep its line breaks (devices `shareRecentSnippet`): run onto one line, a table is just pipes.
+
+The public viewer imports `src/ui/share-tokens.css`, so the dialog's `.share-footer` / `.share-footer-note` rules laid out
+the viewer's own footer (a stray dot pushed to the far end). Give an isolated page's elements class names the shared
+stylesheet does not use (`public-share/render.test.ts` checks the footer's against it).
+
+## A selection that sets no text color shows the highlight's under it; shipped faces load after `fonts.ready` (#28581)
+
+`::selection` paints above every CSS custom highlight, and a highlight layer without `color` takes the text color of the
+layer below it. The global `::selection` sets only a background, so the open comment draft, painted with the flash's
+`--accent-ink` fill and `--page` words, came out as white words on the selection's pale `--accent-tint` while the bar was
+open (dark on dark in the dark theme). WebKit draws the selection fill translucently instead, which gives a muddy
+mid-tone. A highlight that can lie under the live selection must read under the selection's fill too: the draft now
+matches the selection that picked it (`::highlight(persona-comment-draft)`, and the quote's own colors in quotes), and a
+jump clears a selection lying on the words it flashes (`clearSelectionOver` in `lib/comment-highlights.ts`).
+`ui/theme-contrast.test.ts` paints every state alone and under the selection with this layer rule.
+
+`--accent-tint` is the accent mixed over the white `--surface`, so on the gray `--page` of a light tone it can be as
+light as the page itself (1.03:1 for coral on graphite): a fill meant to mark words there is mixed over `--page`
+(`--comment-pending`). A darker fill eats the margin of every text color tuned to just 4.5:1 on the page (links,
+status colors), so it also sets the text color, and the dark mix is at its edge (`--ink` at 4.79:1).
+
+A Playwright spec that measures words before dragging across them must wait for the shipped faces
+(`ui/font-startup.ts` imports `font-assets/faces.css` after the first paint). `document.fonts.ready` resolves before
+those faces are registered, Inter then widens the words by a few pixels, and the drag ends a letter short; on a busy
+machine this failed 2 of 12 runs on `main`. Wait until an `Inter` face in `document.fonts` reports `loaded`.
+
+## Module links resolve against the assistant's catalog (#28451)
+
+Settings search can name a built-in module before its detail has loaded. Resolve that module ID against the target
+assistant's capability catalog before making the detail request. A registered provider may have a different ID from
+the module. An older assistant's integration projection omits standalone modules, so tests should exercise both the
+catalog entry and the older module switch receipt for the same assistant. Review notifications still open the saved
+review on `/reviews/<id>` when the weekly review module is off.
+
+## A smaller lazy chunk does not make a cold deep link faster (2026-12-12, #29794)
+
+Splitting Settings into a page per chunk cut its shell from ~560 KB to ~50 KB and made opening Settings from a loaded
+app about three times faster, yet a cold `/settings` under 4x CPU throttling drew 0.3-0.5 s later. During a cold start
+the main thread is busy from first paint until the sidebar settles, and the browser runs a loaded module only when it
+gets a turn: the smaller shell arrived earlier but ran later, after the sidebar's renders instead of before them.
+Two things helped the warm path and are worth keeping in mind: React holds a suspended `React.lazy` retry back until
+300 ms after its fallback showed, which a chunk that arrives quickly then waits out (`lazyPage` draws on arrival); and
+a chunk asked for by another lazy chunk's code starts only once that code has run, so start the page a route shows
+from the shell's own module. Measure a split under CPU throttling, cold and warm; the two can move in opposite
+directions.
+
+## Tailwind scans `web/public` unless told not to (2026-12-12, #29794)
+
+Tailwind v4 writes a rule for every class-like word in the files it scans, and `web/public/` is under the project. A
+vendored `tailwindcss.min.js` there names every utility, which added about 290 unused rules to every page's blocking
+CSS. `styles.css` excludes `../public` with `@source not`; anything vendored into the web tree belongs there or under
+an excluded path.

@@ -432,9 +432,9 @@ func (h *fakeHost) ConfirmOutboundOrErr(_ context.Context, _, _, _, _, _, _, _ s
 func (h *fakeHost) ReadViewHTML(_ context.Context, _, _, _ string, _ int64) (string, string, error) {
 	return h.viewHTML, h.viewTitle, h.viewErr
 }
-func (h *fakeHost) Devices(context.Context) []assistantwire.Device { return h.devices }
-func (h *fakeHost) PhysicalDevices() filetransfer.Physical         { return nil }
-func (h *fakeHost) MachineTrust(context.Context, string) error     { return h.machineTrustErr }
+func (h *fakeHost) DeviceList(context.Context) []assistantwire.Device { return h.devices }
+func (h *fakeHost) PhysicalDevices() filetransfer.Physical            { return nil }
+func (h *fakeHost) MachineTrust(context.Context, string) error        { return h.machineTrustErr }
 func (h *fakeHost) Call(_ context.Context, device, method string, params, out any) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1032,7 +1032,7 @@ func TestWebPublishUnboundManagerLocalizedErrors(t *testing.T) {
 		wantPath  string
 		wantAdmin string
 	}{
-		{i18n.En, "Hub Admin › Sharing › Sharing owners › Assistants", "administrator"},
+		{i18n.En, "Server admin › Sharing › Sharing owners › Assistants", "administrator"},
 		{i18n.ZhHans, "管理后台「会话分享 › 分享所有者 › 助手归属」", "管理员"},
 		{i18n.Ja, "管理画面「会話共有 › 共有所有者 › アシスタントの帰属」", "管理者"},
 	}

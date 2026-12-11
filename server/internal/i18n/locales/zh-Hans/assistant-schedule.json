@@ -1,4 +1,6 @@
 {
+  "tag_too_long": "每个标签最多 64 个字符。",
+  "too_many_tags": "每个任务最多 16 个标签。",
   "skip_next_changed": "下次执行时间已变化。请刷新后重试。",
   "skip_next_forbidden": "只有所有者可以跳过一次定时执行。",
   "skip_next_invalid": "请输入有效的执行时间。",
@@ -25,6 +27,7 @@
   "bad_permission_mode": "不认识的权限模式 {mode}",
   "bad_effort": "不认识的思考强度 {effort}",
   "missed": "Persona 停机，错过了时间",
+  "empty_answer_paused": "模型连续 {n} 次返回了空内容，已暂停自动运行。手动运行一次，或修改指令、模型后恢复。",
   "busy_skipped": "上一轮还在运行，这次跳过",
   "previous_round_task_running": "上一轮的任务「{title}」还在进行，这次跳过",
   "busy_wait": "上一轮还在运行，等它跑完再试",

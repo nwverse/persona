@@ -122,7 +122,7 @@ func TestArchivedAntigravityFullItemHonorsFrozenSegment(t *testing.T) {
 		memHistoryStore: hist,
 	}
 	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return store }, Logf: testLogf(t)}))
-	raw, err := s.logicalFullItem(t.Context(), conv, "session.item", historyParams{ItemID: "reply"})
+	raw, err := s.logicalHistory().FullItem(t.Context(), conv, "session.item", historyParams{ItemID: "reply"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestArchivedHistoryRepairFencesSourcePages(t *testing.T) {
 			return nil, errors.New("unexpected cursor")
 		}
 	})
-	if err := s.retainArchivedHistory(t.Context(), st, h, "new"); !errors.Is(err, db.ErrConversationHistoryChanged) {
+	if err := s.durableHistory().RetainArchived(t.Context(), st, h, "new"); !errors.Is(err, db.ErrConversationHistoryChanged) {
 		t.Fatalf("repair error=%v", err)
 	}
 	h, err = st.ConversationHistory(t.Context(), "server", sid)

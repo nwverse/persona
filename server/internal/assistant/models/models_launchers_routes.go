@@ -45,6 +45,9 @@ func (c *Component) LauncherRoutes() {
 			apierr.WriteJSON(w, map[string]any{"launchers": launchersForExtension(views)})
 			return
 		}
+		if views == nil {
+			views = []LauncherView{} // No launchers is an empty list, never null (#28600).
+		}
 		apierr.WriteJSON(w, map[string]any{"launchers": views, "sync": launcherSyncList(zshrc)})
 	})
 	c.host.Handle("GET /api/v1/launchers/{name}", func(w http.ResponseWriter, r *http.Request) {
@@ -233,6 +236,23 @@ func (c *Component) LauncherRoutes() {
 		}
 		if old != nil && in.Agent == "" && in.Kind != "api" {
 			in.Agent = old.Agent
+		}
+		if old == nil && in.DefaultPermissionMode != nil && c.isCursorLauncher(r.Context(), in.Name) {
+			mode, err := c.SetCursorDefaultPermissionMode(r.Context(), *in.DefaultPermissionMode)
+			if err != nil {
+				apierr.Write(w, http.StatusBadRequest, err)
+				return
+			}
+			views := c.LauncherViewsFrom(r.Context(), c.ZshrcLaunchers(r.Context(), false), stored)
+			for _, v := range views {
+				if v.Name == in.Name {
+					v.DefaultPermissionMode = mode
+					apierr.WriteJSON(w, map[string]any{"launcher": v})
+					return
+				}
+			}
+			apierr.WriteJSON(w, map[string]any{"launcher": LauncherView{Name: in.Name, Agent: "cursor", DefaultPermissionMode: mode}})
+			return
 		}
 		if err := in.Check(); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -439,8 +459,11 @@ var ErrUnknownMachine = errors.New("unknown machine")
 // shown on that candidate (the first one it has, in the tier's order; Candidate is its position, 0 the first).
 type PickerTier struct {
 	ModelTier
-	Name      string `json:"name"`
-	Candidate int    `json:"candidate,omitempty"`
+	Name           string   `json:"name"`
+	Candidate      int      `json:"candidate,omitempty"`
+	ResolvedModel  string   `json:"resolved_model,omitempty"`
+	ResolvedEffort string   `json:"resolved_effort,omitempty"`
+	FallbackModels []string `json:"fallback_models,omitempty"`
 }
 
 // PickerTiers are the live roles the New Agent form offers on a machine with these launchers, by name. Under an explicit ordered policy (or single-candidate tier) each is shown on its first candidate the
@@ -453,6 +476,7 @@ func (s *Component) PickerTiers(ctx context.Context, machine string, launchers [
 		return nil, nil
 	}
 	hidden := s.HiddenLaunchers(ctx)
+	stored := s.StoredLaunchers(ctx)
 	agentByLauncher := make(map[string]string, len(launchers))
 	for _, l := range launchers {
 		if l.Name != "" && agentByLauncher[l.Name] == "" {
@@ -500,7 +524,25 @@ func (s *Component) PickerTiers(ctx context.Context, machine string, launchers [
 			}, IsRunbookOpsTier(name, t.Description))
 			chosen = ordered[0]
 		}
-		out = append(out, PickerTier{ModelTier: t.On(chosen.cand), Name: name, Candidate: chosen.index})
+		resolvedModel, resolvedEffort := s.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(chosen.cand), true, stored)
+		var fallbacks []string
+		for i, c := range list {
+			if i == chosen.index {
+				continue
+			}
+			fbModel, fbEffort := s.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(c), true, stored)
+			if label := formatResolvedCandidateSummary(c, fbModel, fbEffort); label != "" {
+				fallbacks = append(fallbacks, label)
+			}
+		}
+		out = append(out, PickerTier{
+			ModelTier:      t.On(chosen.cand),
+			Name:           name,
+			Candidate:      chosen.index,
+			ResolvedModel:  cmp.Or(resolvedModel, chosen.cand.Model),
+			ResolvedEffort: cmp.Or(resolvedEffort, chosen.cand.Effort),
+			FallbackModels: fallbacks,
+		})
 	}
 	return p, out
 }
@@ -707,7 +749,7 @@ func (c *Component) MachineLauncherRoutes() {
 // pickMachine is the machine to ask about a launcher the machines in has have: want when it has it, else the
 // assistant's, the hub's own, then the others; the first of them online. false when none is.
 func (c *Component) pickMachine(ctx context.Context, has []string, want string) (string, bool) {
-	devices := c.host.Devices(ctx)
+	devices := c.host.DeviceList(ctx)
 	local := ""
 	for _, d := range devices {
 		if d.Kind == "local" {
@@ -754,7 +796,7 @@ func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 		found = true
 		if compat.Source(v.Source) == "persona" { // personad launch runs on every computer in the provider's scope
 			if l, ok := c.ManagedNamed(ctx, name); ok {
-				for _, d := range c.host.Devices(ctx) {
+				for _, d := range c.host.DeviceList(ctx) {
 					if c.ScopeReason(l, d.ID) == "" {
 						has = append(has, d.ID)
 					}
@@ -776,7 +818,7 @@ func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 	}
 	if everywhere {
 		has = has[:0]
-		for _, d := range c.host.Devices(ctx) {
+		for _, d := range c.host.DeviceList(ctx) {
 			has = append(has, d.ID)
 		}
 	}
@@ -922,6 +964,8 @@ func (c *Component) populateDefaultPermissionModes(ctx context.Context, mid stri
 		switch agent {
 		case "agy":
 			shown[i].DefaultPermissionMode = proto.ModeBypass
+		case "cursor":
+			shown[i].DefaultPermissionMode = c.CursorDefaultPermissionMode(ctx)
 		case "codex", "traex":
 			shown[i].DefaultPermissionMode = proto.ModeDefault
 		}

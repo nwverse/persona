@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -104,9 +105,13 @@ func NotSaved(unknown []string) string {
 	return "Not saved (this tool has no such field): " + strings.Join(unknown, ", ") + ". "
 }
 
-// SavedReceipt is what a to-do tool's receipt ends with: the status the owner now sees for the to-do, worked out as
-// the task pages work it out ("Waiting externally · the deploy"), and the arguments it did not save. A reply can then
-// say only what was saved. status is "" when the to-do could not be read back.
+// StatusUnavailable is the canonical English receipt value when the post-write readback could not read the task back.
+// It is a signal for the assistant to make one bounded read, not a claim that the write was not saved.
+const StatusUnavailable = "unavailable"
+
+// SavedReceipt is what a to-do tool's receipt ends with: the status the owner now sees for the to-do, and the
+// arguments it did not save. status is the page-aligned status (or StatusUnavailable when the readback failed); an
+// empty status omits the line entirely. A reply can then say only what was saved.
 func SavedReceipt(status string, unknown []string) string {
 	out := ""
 	if status != "" {
@@ -116,6 +121,30 @@ func SavedReceipt(status string, unknown []string) string {
 		out += "\n" + note
 	}
 	return out
+}
+
+// ReceiptMarkdownLink gives the assistant a safely formatted link it can use in a reply.
+func ReceiptMarkdownLink(title, url string) string {
+	if target, ok := botcard.NormalizeVisualURL(url); ok {
+		return "[" + botcard.EscapeMarkdownSafe(title) + "](" + target + ")"
+	}
+	return ""
+}
+
+// AppendReceiptLink adds a link after the existing creation receipt.
+func AppendReceiptLink(receipt, title, url string) string {
+	if link := ReceiptMarkdownLink(title, url); link != "" {
+		return receipt + "\nLink: " + link
+	}
+	return receipt
+}
+
+// PlanReceiptLinks adds a separate list so the plan's existing task rows can still be parsed.
+func PlanReceiptLinks(links []string) string {
+	if len(links) == 0 {
+		return ""
+	}
+	return "\nTo-do links:\n- " + strings.Join(links, "\n- ")
 }
 
 // TaskReply is a task tool's reply: the task as written and the status the owner now sees for it (SavedReceipt's).

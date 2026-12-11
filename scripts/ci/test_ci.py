@@ -17,6 +17,9 @@ import paths
 import required
 import run
 
+# scripts/test/go_trimpath.sh --test's addition for the steps that only build and run test binaries (#26136).
+DWARF_OFF = "-gcflags=github.com/nwverse/persona/server/internal/assistant=-dwarf=false -ldflags=-w"
+
 
 class TrustedSourceRootTests(unittest.TestCase):
     def test_ci_implementation_can_target_an_explicit_source_checkout(self):
@@ -270,6 +273,8 @@ class ManualWorkflowTests(unittest.TestCase):
             'release.yml': {'push': {'tags': ['v*']}},
             'release-publish.yml': {'workflow_run': {'workflows': ['release-pr'], 'types': ['completed']}},
             'release-schedule.yml': {'schedule': [{'cron': '0 4 * * *'}, {'cron': '0 */2 * * *'}]},
+            # #28097: once a day, the full CI run with the server test shards that release selection requires.
+            'ci-server-tests.yml': {'schedule': [{'cron': '15 1 * * *'}]},
             # #26618/#26617: the Dist budget preflight also runs on PRs touching the budget inputs.
             'budget-check.yml': {'pull_request': {'paths': [
                 'integrations/**',
@@ -615,16 +620,16 @@ class AppleWorkflowTests(unittest.TestCase):
     def test_reusable_lane_uses_quoted_environment_not_script_interpolation(self):
         root = Path(__file__).resolve().parents[2]
         workflow = (root / '.github/workflows/apple-test.yml').read_text()
-        self.assertIn('options: [ios, ios18, ios-build, ios-core-only, packages, ios-focused, ios-regressions, ios-model-picker, ios-ipad-diagnostic, vision]', workflow)
-        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.lane == 'ios18'", workflow)
+        self.assertIn('options: [ios, ios18, ios-terminal, ios-build, ios-core-only, packages, ios-focused, ios-regressions, ios-model-picker, ios-ipad-diagnostic, vision]', workflow)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && (inputs.lane == 'ios18' || inputs.lane == 'ios-terminal')", workflow)
         # The PersonaVision smoke (#19557) runs only when its lane is picked: never in the main job, nor for CI's ios lane.
-        self.assertIn("\n  apple:\n    if: inputs.lane != 'ios18' && inputs.lane != 'ios-build' && inputs.lane != 'ios-core-only' && inputs.lane != 'vision'\n", workflow)
+        self.assertIn("\n  apple:\n    if: inputs.lane != 'ios18' && inputs.lane != 'ios-terminal' && inputs.lane != 'ios-build' && inputs.lane != 'ios-core-only' && inputs.lane != 'vision'\n", workflow)
         vision = workflow.split('\n  vision:\n', 1)[1].split('\n  ios-core-only:\n', 1)[0]
         self.assertIn("    if: inputs.lane == 'vision'\n", vision)
         self.assertIn('run: scripts/ci/apple.sh vision', vision)
         floor = workflow.split('\n  ios18:\n', 1)[1]
         for required in ('runs-on: macos-15', '/Applications/Xcode_26.3.app/Contents/Developer',
-                         'run: scripts/ci/apple.sh ios18', 'timeout-minutes: 150'):
+                         'run: scripts/ci/apple.sh ios18', 'run: scripts/ci/apple.sh ios-terminal', 'timeout-minutes: 150'):
             self.assertIn(required, floor)
         self.assertIn('APPLE_CI_LANE: ${{ inputs.lane }}', workflow)
         self.assertIn('run: scripts/ci/apple.sh "$APPLE_CI_LANE"', workflow)
@@ -693,7 +698,7 @@ if [ "$1" = run ]; then exit "$FIXTURE_RUN_STATUS"; fi
 
 class ServerShardBudgetTests(unittest.TestCase):
     def test_isolated_lanes_initialize_ordinary_and_core_budgets(self):
-        cases = [(lane, lane.removeprefix("core-"), "1800" if "managers" in lane else "600", lane.startswith("core-"))
+        cases = [(lane, lane.removeprefix("core-"), "3300" if "managers" in lane else "600", lane.startswith("core-"))
                  for lane in ("node", "managers", "other", "core-node", "core-managers", "core-other")]
         for lane, shard, seconds, core in cases:
             with self.subTest(lane=lane), tempfile.TemporaryDirectory() as directory:
@@ -712,12 +717,13 @@ class ServerShardBudgetTests(unittest.TestCase):
                 docker.chmod(0o755)
                 environment = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
                                    TMPDIR=str(fixtures), FIXTURE_STEPS=str(log), GOFLAGS="-mod=readonly")
+                environment.pop("PERSONA_GO_TEST_DWARF", None)
                 result = subprocess.run(["bash", str(root / "server.sh"), lane], cwd=root,
                                         env=environment, capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 label = f"Server {shard} tests with Postgres" + (", core only" if core else "")
                 steps = [line.split("|", 2) for line in log.read_text().splitlines()]
-                flags = "-mod=readonly -trimpath" + (" -tags=persona_core_only" if core else "")
+                flags = "-mod=readonly -trimpath " + DWARF_OFF + (" -tags=persona_core_only" if core else "")
                 self.assertEqual([step for step in steps if step[0] == label], [[label, seconds, flags]])
 
 
@@ -752,6 +758,88 @@ ci_run_step() {
                 with self.subTest(step=label):
                     self.assertEqual(goflags, "-mod=readonly -trimpath")
                     self.assertNotIn("GOFLAGS=", command)
+
+
+class ServerTestGoFlagsTests(unittest.TestCase):
+    """The shards and the tag steps that test the assistant root package leave DWARF out of their test binaries
+    (#26136); every other step keeps GOFLAGS."""
+
+    TAG_STEPS = {"Core-only and module-less builds", "Builds without the recording module",
+                 "Builds without the speech modules", "Builds without the Lark module",
+                 "Builds without the connector modules"}
+    SHARD_STEPS = {f"Server {shard} tests with Postgres" for shard in ("node", "managers", "other")}
+    CORE_SHARD_STEPS = {label + ", core only" for label in SHARD_STEPS}
+    # The patterns that reach the assistant root package: ./internal/assistant, ./internal/assistant/ and
+    # ./internal/assistant/... (it includes the root; only ./internal/assistant/<sub>/... leaves it out), the import
+    # path, and, run in server/, ./internal/... and ./....
+    ASSISTANT_ROOT = re.compile(r"(?:\.|github\.com/nwverse/persona/server)/internal/assistant(?:/(?:\.\.\.)?)?"
+                                r"(?=[\s'\"]|$)")
+    SERVER_WIDE = re.compile(r"(?<!\S)\./(?:internal/)?\.\.\.(?=[\s'\"]|$)")
+
+    def reaches_the_assistant_root(self, command):
+        """Whether one of the command's go test runs builds the assistant root package's test binary."""
+        in_server = "cd server && " in command
+        return any("go test" in run and (self.ASSISTANT_ROOT.search(run) or in_server and self.SERVER_WIDE.search(run))
+                   for run in re.split(r"&&|\|\||;", command))
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="server-test-goflags-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        shutil.copyfile(Path(__file__).with_name("server.sh"), self.root / "server.sh")
+        copy_go_trimpath(self.root)
+        self.steps = self.root / "steps"
+        (self.root / "common.sh").write_text("""ci_run() {
+  printf '%s|%s|%s\\n' "$1" "$GOFLAGS" "${*:3}" >> "$FIXTURE_STEPS"
+}
+""")
+        docker = self.root / "docker"
+        docker.write_text("#!/bin/sh\nexit 0\n")
+        docker.chmod(0o755)
+        fixtures = self.root / "fixtures"
+        fixtures.mkdir()
+        # The module directories the optional steps look for.
+        for module in ("office", "recording", "volc", "voice", "lark", "github", "imessage", "briefing", "mail"):
+            (self.root / "server/internal/modules" / module).mkdir(parents=True)
+        self.environment = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
+                                TMPDIR=str(fixtures), FIXTURE_STEPS=str(self.steps), GOFLAGS="-mod=readonly")
+        self.environment.pop("PERSONA_GO_TEST_DWARF", None)
+
+    def trace(self, **env):
+        self.steps.write_text("")
+        result = subprocess.run(["bash", str(self.root / "server.sh"), "all"], cwd=self.root,
+                                env=dict(self.environment, **env), capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [line.split("|", 2) for line in self.steps.read_text().splitlines()]
+
+    def test_only_the_test_binary_steps_leave_dwarf_out(self):
+        rows = self.trace()
+        flagged = {label for label, goflags, _ in rows if DWARF_OFF in goflags}
+        self.assertEqual(flagged, self.TAG_STEPS | self.SHARD_STEPS | self.CORE_SHARD_STEPS)
+        self.assertEqual({label for label, _, command in rows if self.reaches_the_assistant_root(command)},
+                         self.TAG_STEPS)
+        for label, goflags, command in rows:
+            with self.subTest(step=label):
+                if label in self.CORE_SHARD_STEPS:
+                    self.assertEqual(goflags, "-mod=readonly -trimpath " + DWARF_OFF + " -tags=persona_core_only")
+                elif label in flagged:
+                    self.assertEqual(goflags, "-mod=readonly -trimpath " + DWARF_OFF)
+                else:
+                    # Vet, build, the build lane, the release-like program builds, the test steps that do not build
+                    # the assistant root package and the fixture steps keep GOFLAGS.
+                    self.assertEqual(goflags, "-mod=readonly -trimpath")
+                if self.reaches_the_assistant_root(command):
+                    self.assertIn(label, flagged, "a step that tests the assistant root package keeps DWARF")
+                if label in flagged:
+                    self.assertNotIn("go build", command)
+                    self.assertNotIn("go vet", command)
+                self.assertNotIn("GOFLAGS=", command)
+
+    def test_the_switch_keeps_dwarf_in_every_step(self):
+        for label, goflags, _ in self.trace(PERSONA_GO_TEST_DWARF="1"):
+            with self.subTest(step=label):
+                core = label.endswith(", core only")
+                self.assertEqual(goflags, "-mod=readonly -trimpath" + (" -tags=persona_core_only" if core else ""))
 
 
 class ServerCompileLaneTests(unittest.TestCase):

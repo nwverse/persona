@@ -2,9 +2,11 @@ package cardpolicy
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -95,7 +97,8 @@ func AnswerRaw(ix proto.Interaction, legacy, structured json.RawMessage) (json.R
 }
 
 // ScreenPick is the option of terminal dialog ix that answers (the dialog's question → a label or a number) or allow
-// name: only an option to pick (not a free-text row, not "Chat about this"), one only.
+// name: only an option to pick (not a free-text row, not "Chat about this", not the usage-limit question's usage
+// credits, which spend the user's money: screen.LimitQuestionSpends), one only.
 func ScreenPick(ix proto.Interaction, answers json.RawMessage, allow *bool) (screen.Option, error) {
 	d := ix.Dialog
 	var choices []string
@@ -143,6 +146,11 @@ func ScreenPick(ix proto.Interaction, answers json.RawMessage, allow *bool) (scr
 			continue
 		}
 		if want == o.Label || want == o.Key || want == o.Key+". "+o.Label || strings.EqualFold(want, o.Label) {
+			if screen.LimitQuestionSpends(d, o) {
+				// Claude Code's usage-limit question stays with the supervisor for its choices that wait; this one
+				// spends the user's money, so it is theirs alone.
+				return screen.Option{}, fmt.Errorf("%q spends the user's money (usage credits): only the user picks it; pick a choice that waits, or hand it to them with ask_escalate", o.Label)
+			}
 			return o, nil
 		}
 	}
@@ -216,26 +224,90 @@ func Answers(ix proto.Interaction, args json.RawMessage) (map[string]string, err
 	return answers, nil
 }
 
+// splitOptionLabels partitions answer into one or more offered option labels separated by ", ".
+// Exact matches against options are checked first and longer labels precede shorter prefixes so
+// option labels that contain ", " are preserved instead of split apart.
+func splitOptionLabels(options []proto.QuestionOption, answer string) ([]string, bool) {
+	if answer == "" {
+		for _, o := range options {
+			if o.Label == "" {
+				return []string{""}, true
+			}
+		}
+		return nil, false
+	}
+	for _, o := range options {
+		if o.Label == answer {
+			return []string{answer}, true
+		}
+	}
+	labels := make([]string, 0, len(options))
+	seen := make(map[string]bool, len(options))
+	for _, o := range options {
+		if o.Label == "" || seen[o.Label] {
+			continue
+		}
+		seen[o.Label] = true
+		labels = append(labels, o.Label)
+	}
+	slices.SortFunc(labels, func(a, b string) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	dead := make([]bool, len(answer)+1)
+	var picked []string
+	var match func(pos int) bool
+	match = func(pos int) bool {
+		if dead[pos] {
+			return false
+		}
+		for _, label := range labels {
+			if !strings.HasPrefix(answer[pos:], label) {
+				continue
+			}
+			next := pos + len(label)
+			if next == len(answer) {
+				picked = append(picked, label)
+				return true
+			}
+			if strings.HasPrefix(answer[next:], ", ") && match(next+2) {
+				picked = append(picked, label)
+				return true
+			}
+		}
+		dead[pos] = true
+		return false
+	}
+	if !match(0) {
+		return nil, false
+	}
+	slices.Reverse(picked)
+	return picked, true
+}
+
 // CheckOptions refuses an answer whose labels are not the question's options, listing them.
 func CheckOptions(q proto.Question, answer string) error {
+	if picked, ok := splitOptionLabels(q.Options, answer); ok {
+		if !q.MultiSelect && len(picked) > 1 {
+			return fmt.Errorf("%q takes one option; pick one of: %s", q.Question, OptionLabels(q))
+		}
+		return nil
+	}
+	if !q.MultiSelect {
+		return fmt.Errorf("%q is not one of %q's options: %s", answer, q.Question, OptionLabels(q))
+	}
 	offered := map[string]bool{}
 	for _, o := range q.Options {
 		offered[o.Label] = true
 	}
-	picked := 0
 	for _, label := range strings.Split(answer, ", ") {
 		if !offered[label] {
 			return fmt.Errorf("%q is not one of %q's options: %s", label, q.Question, OptionLabels(q))
 		}
-		picked++
 	}
-	if picked == 0 {
-		return fmt.Errorf("%q needs an option: %s", q.Question, OptionLabels(q))
-	}
-	if !q.MultiSelect && picked > 1 {
-		return fmt.Errorf("%q takes one option; pick one of: %s", q.Question, OptionLabels(q))
-	}
-	return nil
+	return fmt.Errorf("%q is not one of %q's options: %s", answer, q.Question, OptionLabels(q))
 }
 
 // optionLabel is the label of the option answer names: answer itself when it is a label. The delegation input lists

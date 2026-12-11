@@ -183,6 +183,8 @@ class ModelConfigurationScreenTest {
 
         rule.runOnIdle { snapshot.value = AssistantSnapshot(managerId = "work", collaborationRoles = true) }
         card.assertIsDisplayed()
+        rule.onNodeWithTag("collaboration-dispatch-roles").assertIsDisplayed()
+        rule.onNodeWithTag("collaboration-system-roles").assertIsDisplayed()
         val overview = rule.onNodeWithTag("model-effective-overview").fetchSemanticsNode().boundsInRoot
         val roleBounds = card.fetchSemanticsNode().boundsInRoot
         val profiles = rule.onNodeWithText(label(R.string.settings_model_profiles_title)).fetchSemanticsNode().boundsInRoot
@@ -198,6 +200,7 @@ class ModelConfigurationScreenTest {
 
         rule.onNodeWithTag("collaboration-role-supervise").performClick()
         rule.onNodeWithTag("collaboration-role-editor").assertIsDisplayed()
+        rule.onNodeWithText(label(R.string.settings_roles_system_notice)).assertIsDisplayed()
         rule.onNodeWithTag("collaboration-role-handle").assertHasNoClickAction()
         rule.onNode(hasSetTextAction() and hasAnyAncestor(hasTestTag("collaboration-role-handle"))).assertDoesNotExist()
         rule.onNodeWithTag("collaboration-role-delete").assertDoesNotExist()
@@ -215,6 +218,70 @@ class ModelConfigurationScreenTest {
         assertEquals(3, roles.reads)
     }
 
+    @Test fun configuredDefaultCanBeSetAndClearedWhileEffectiveDefaultComesFromTheHub() {
+        val snapshot = MutableStateFlow(AssistantSnapshot(managerId = "work", collaborationRoles = true))
+        val assistant = object : AssistantRepository {
+            override val assistant = snapshot
+            override suspend fun refresh() = Unit
+        }
+        val binding = ModelRole(ModelProfileTier(launcher = "local", model = "example-model"))
+        val initial = ModelRolesView(18, mapOf("review" to binding, SUPERVISE_ROLE to binding))
+        val roles = RoleCatalogFixture(initial)
+        val events = MutableSharedFlow<ServerEvent>(extraBufferCapacity = 2)
+        rule.setContent {
+            CompositionLocalProvider(LocalManagerRoster provides roster) {
+                PersonaTheme(reduceMotion = true) {
+                    ModelConfigurationPage(models, onBack = {}, onPurpose = { _, _ -> }, assistant = assistant,
+                        assistantManagement = roles, events = events)
+                }
+            }
+        }
+        val legacyDispatch = rule.onNodeWithTag("overview-slot-new_agent")
+        val review = rule.onNodeWithTag("collaboration-role-review")
+        val toggle = rule.onNodeWithTag("collaboration-role-set-default")
+        val badge = rule.onNodeWithTag("collaboration-role-effective-default", useUnmergedTree = true)
+
+        legacyDispatch.assertIsDisplayed()
+        badge.assertDoesNotExist()
+        review.performClick()
+        toggle.assertDoesNotExist()
+        rule.onNodeWithTag("collaboration-role-cancel").performClick()
+
+        rule.runOnIdle {
+            roles.view = initial.copy(effectiveDefaultRole = "review")
+            check(events.tryEmit(ModelProfileChangedEvent("work")))
+        }
+        legacyDispatch.assertDoesNotExist()
+        badge.assertIsDisplayed().assertTextEquals(label(R.string.settings_roles_default_badge))
+
+        rule.onNodeWithTag("collaboration-role-supervise").performClick()
+        toggle.assertDoesNotExist()
+        rule.onNodeWithTag("collaboration-role-cancel").performClick()
+
+        review.performClick()
+        val height = toggle.assertIsDisplayed().assertHasClickAction().fetchSemanticsNode().boundsInRoot.height
+        assertTrue(height / rule.activity.resources.displayMetrics.density >= 48f)
+        toggle.performClick()
+        rule.onNodeWithTag("collaboration-role-save").performClick()
+        assertEquals(true, roles.saves.single().second.default)
+        assertEquals(18L, roles.saves.single().second.revision)
+        assertEquals("review", roles.view.defaultRole)
+
+        review.performClick()
+        toggle.performClick()
+        rule.onNodeWithTag("collaboration-role-save").performClick()
+        assertEquals(false, roles.saves.last().second.default)
+        assertEquals(19L, roles.saves.last().second.revision)
+        assertNull(roles.view.defaultRole)
+        assertEquals(binding.tier.firstCandidate(), roles.view.roles.getValue("review").tier.firstCandidate())
+        badge.assertIsDisplayed()
+
+        rule.runOnIdle { snapshot.value = snapshot.value.copy(collaborationRoles = false) }
+        legacyDispatch.assertIsDisplayed()
+        badge.assertDoesNotExist()
+        assertEquals(binding.tier.firstCandidate(), roles.view.roles.getValue("review").tier.firstCandidate())
+    }
+
     @Test fun collaborationRolesAndEditorRenderAcrossThemesAndTextSizes() {
         val launcher = ModelProvider("launcher.local", "Local runtime")
         val config = object : ModelConfiguration by models {
@@ -227,9 +294,14 @@ class ModelConfigurationScreenTest {
             override suspend fun refresh() = Unit
         }
         val role = ModelRole(ModelProfileTier(launcher = "local", displayName = "Trip planner",
-            description = "Compare routes and put the choices into a short itinerary.", model = "example-model", speed = "fast"))
+            description = "Compare routes and put the choices into a short itinerary.", model = "example-model", speed = "fast",
+            candidates = listOf(
+                ModelProfileTierCandidate(launcher = "local", model = "example-model"),
+                ModelProfileTierCandidate(runtime = "codex", model = "gpt-5"),
+                ModelProfileTierCandidate(runtime = "claude", model = "sonnet"),
+            )), roleKind = "worker")
         val roles = RoleCatalogFixture(ModelRolesView(17, mapOf("travel" to role,
-            SUPERVISE_ROLE to ModelRole(tier = ModelProfileTier(launcher = "local", description = "Check the result"), builtIn = true))))
+            SUPERVISE_ROLE to ModelRole(tier = ModelProfileTier(launcher = "local", description = "Check the result"), roleKind = "system"))))
         var dark by mutableStateOf(false)
         var style by mutableStateOf(AppStyle.Glass)
         var fontScale by mutableStateOf(1f)
@@ -246,8 +318,10 @@ class ModelConfigurationScreenTest {
         for (look in AppStyle.entries) for (night in listOf(false, true)) for (scale in listOf(1f, 2f)) {
             rule.runOnIdle { style = look; dark = night; fontScale = scale }
             val suffix = "${look.name.lowercase()}-${if (night) "dark" else "light"}-${if (scale == 1f) "default" else "large"}"
+            rule.onNodeWithText("gpt-5 → Claude Code", substring = true).assertExists()
             captureRoleShot("collaboration-models-shot", "roles-$suffix")
             rule.onNodeWithTag("collaboration-role-travel").performClick()
+            rule.onNodeWithText(label(R.string.settings_roles_primary_setup)).assertExists()
             captureRoleShot("collaboration-role-editor", "editor-$suffix")
             rule.onNodeWithTag("collaboration-role-cancel").performClick()
             rule.onNodeWithTag("collaboration-role-editor").assertDoesNotExist()

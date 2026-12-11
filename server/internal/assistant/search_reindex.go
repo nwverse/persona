@@ -14,7 +14,7 @@ import (
 )
 
 // SearchReindexCommand is `personad assistant search-reindex` (#6340): the built-in manager's chat search index
-// (search_index.go) emptied in the database it runs on, so that it reads its chats again from the start.
+// (internal/assistant/searchindex) emptied in the database it runs on, so that it reads its chats again from the start.
 func SearchReindexCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("assistant search-reindex", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -41,7 +41,7 @@ func BuiltinDatabaseURL() (string, error) {
 }
 
 // builtinDatabaseNow is the database the built-in manager runs on, as its manager.json and hub.json say, making and
-// moving nothing (builtinDatabase does that at its start): its own once its data moved there, else the hub's.
+// moving nothing (owndb.BuiltinDatabase does that at its start): its own once its data moved there, else the hub's.
 func builtinDatabaseNow(home, shared string) (string, error) {
 	own := managerconf.ReadOwnDatabase(home)
 	switch {
@@ -58,8 +58,8 @@ func builtinDatabaseNow(home, shared string) (string, error) {
 }
 
 // SearchReindex empties the chat search index in a manager's database at url (db.ResetSearch), and says so on out.
-// who names the manager. A manager that runs reads its chats again from the start at its next sweep (searchLoad),
-// one that is stopped when it starts.
+// who names the manager. A manager that runs reads its chats again from the start at its next sweep
+// (searchindex's searchLoad), one that is stopped when it starts.
 func SearchReindex(ctx context.Context, url, who string, out io.Writer) error {
 	d, err := db.Attach(ctx, url, db.ManagerSet)
 	if err != nil {

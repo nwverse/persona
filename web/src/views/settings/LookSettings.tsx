@@ -1,7 +1,7 @@
 // Settings › Advanced › Appearance's "Theme color", "Font" and "Sidebar icons" (#13398), and General's "Text size"
 // (ui/look.ts; the app's ThemeColorPicker and StyleSettingsPage's "Text size"), plus General's "Recent chats in the
 // sidebar" (lib/sidebar-recent.ts). Moving the rows changed no component and no browser storage key.
-import { useState, useSyncExternalStore } from "react";
+import { useId, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
 import { t } from "../../i18n";
 import { Button, cx } from "../../ui/atoms";
 import { pageToken } from "../../ui/extension-theme";
@@ -15,9 +15,10 @@ import {
   TRAY_HEIGHTS, setTrayHeight, useTrayHeight, type TrayHeight,
 } from "../../ui/look";
 import { RECENT_COUNTS, setRecentCount, useRecentCount } from "../../lib/sidebar-recent";
+import { useSidebarConversationTreeEnabled, writeSidebarConversationTreeEnabled } from "../../lib/sidebar-conversation-tree";
 import { USAGE_ALERT_MAX, USAGE_ALERT_MIN, useSidebarUsageMode, useUsageAlertAt, type SidebarUsageMode } from "../../lib/sidebar-usage";
 import { setSidebarUsageMode, setUsageAlertAt, SIDEBAR_USAGE_MODES, USAGE_ALERT_STEP } from "../../lib/sidebar-usage-settings";
-import { setSidebarIconMode, SIDEBAR_ICON_MODES, useSidebarIconMode, type SidebarIconMode } from "../../lib/sidebar-icons";
+import { setSidebarIconMode, useSidebarIconMode } from "../../lib/sidebar-icons";
 import {
   AGENT_ICON_BACKDROPS,
   setAgentEngineBadgeShown,
@@ -26,7 +27,7 @@ import {
   useAgentIconBackdrop,
   type AgentIconBackdrop,
 } from "../../lib/agent-avatar-style";
-import { PHONE_NAV_MODES, setPhoneNavMode, usePhoneNavMode, type PhoneNavMode } from "../../lib/phone-nav";
+import { setPhoneNavMode, usePhoneNavMode } from "../../lib/phone-nav";
 import { NAV_RAIL_SIDES, setNavRailSide, useNavRailSide, type NavRailSide } from "../../lib/nav-rail-side";
 import {
   setTurnLoadingIcon,
@@ -44,7 +45,8 @@ import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { SegmentedTrack } from "../../ui/Segmented";
 import { Slider } from "../../ui/Slider";
-import { Row, settingsFieldClass, Switch } from "./SettingsParts";
+import { AgentIconPreview, PhoneNavPreviews, SidebarConversationTreePreview, SidebarIconPreviews, TrayHeightPreview, WindowMaterialPreview } from "./AppearanceVisualPreviews";
+import { CompactRowHints, Row, settingsFieldClass, Switch } from "./SettingsParts";
 import { FONT_FALLBACKS, FONT_PRESETS, FONT_SERIF, fontFamily, quoteFont, setBrowserFonts, useFontSettings, validFontFamily, type FontChoice, type FontKind, type FontPreference } from "../../ui/font-preference";
 import { useFontAvailability } from "../../ui/font-availability";
 import { refreshSharedFonts, saveFontChoice, useFontSync } from "../../ui/font-sync";
@@ -129,9 +131,12 @@ export function TrayHeightRow() {
   const label = t("ui-look.tray_height");
   const height = useTrayHeight();
   return (
-    <Row label={label} stackOnNarrow anchor="tray-height">
-      <Segmented<TrayHeight> label={label} value={height} options={TRAY_HEIGHTS.map((v) => ({ v, label: `${v}%` }))} onChange={setTrayHeight} />
-    </Row>
+    <CompactRowHints.Provider value={false}>
+      <Row label={label} hint={t("ui-look.tray_height_hint")} wrapHint wrapLabel stackOnNarrow anchor="tray-height">
+        <Segmented<TrayHeight> label={label} value={height} options={TRAY_HEIGHTS.map((v) => ({ v, label: `${v}%` }))} onChange={setTrayHeight} />
+      </Row>
+      <TrayHeightPreview value={height} />
+    </CompactRowHints.Provider>
   );
 }
 
@@ -143,6 +148,20 @@ export function RecentChatsRow() {
     <Row label={t("ui-look.recent_chats")} hint={t("ui-look.recent_chats_hint")} wrapHint stackOnNarrow anchor="recent-chats">
       <Segmented label={t("ui-look.recent_chats")} value={String(count)} options={RECENT_COUNTS.map((n) => ({ v: String(n), label: String(n) }))} onChange={(v) => setRecentCount(Number(v))} />
     </Row>
+  );
+}
+
+export function SidebarConversationTreeRow() {
+  const enabled = useSidebarConversationTreeEnabled();
+  const label = t("ui-look.sidebar_conversation_tree");
+  const hintId = useId();
+  return (
+    <div>
+      <Row label={label} hint={t("ui-look.sidebar_conversation_tree_hint")} hintId={hintId} wrapHint wrapLabel anchor="sidebar-conversation-tree">
+        <Switch on={enabled} onChange={writeSidebarConversationTreeEnabled} label={label} describedBy={hintId} />
+      </Row>
+      <SidebarConversationTreePreview enabled={enabled} />
+    </div>
   );
 }
 
@@ -279,25 +298,14 @@ function FontPreview({ fonts }: { fonts: FontPreference }) {
   </div>;
 }
 
-/** "Sidebar icons": Monochrome (the default, the neutral ink) or Colored, a color for each page's icon (#10822).
- *  Stacked on a phone like Recent chats, so the name is not cut beside the choices. */
 export function SidebarIconsRow() {
   const mode = useSidebarIconMode();
-  return (
-    <Row label={t("ui-look.sidebar_icons")} hint={t("ui-look.sidebar_icons_hint")} wrapHint stackOnNarrow anchor="sidebar-icons">
-      <Segmented<SidebarIconMode> label={t("ui-look.sidebar_icons")} value={mode} options={SIDEBAR_ICON_MODES.map((v) => ({ v, label: t(`ui-look.sidebar_icons_${v}`) }))} onChange={setSidebarIconMode} />
-    </Row>
-  );
+  return <SidebarIconPreviews value={mode} onChange={setSidebarIconMode} />;
 }
 
-/** "Phone navigation" (lib/phone-nav.ts): the top bar's switch, the default, or a tab bar along the bottom. */
 export function PhoneNavRow() {
   const mode = usePhoneNavMode();
-  return (
-    <Row label={t("ui-look.phone_nav")} hint={t("ui-look.phone_nav_hint")} wrapHint stackOnNarrow anchor="phone-nav">
-      <Segmented<PhoneNavMode> label={t("ui-look.phone_nav")} value={mode} options={PHONE_NAV_MODES.map((v) => ({ v, label: t(`ui-look.phone_nav_${v}`) }))} onChange={setPhoneNavMode} />
-    </Row>
-  );
+  return <PhoneNavPreviews value={mode} onChange={setPhoneNavMode} />;
 }
 
 /**
@@ -405,34 +413,67 @@ function TonePreview({ scheme, tone, accent, selected }: { scheme: Scheme; tone:
   );
 }
 
+function AppearanceSliderRow({ anchor, hint, inactiveHint, label, ...slider }: {
+  anchor: string;
+  hint: string;
+  inactiveHint?: string;
+} & Omit<ComponentProps<typeof Slider>, "className" | "disabled">) {
+  const descriptionId = useId();
+  const description = inactiveHint ? <>{hint} <span className="mt-1 block text-ink-2">{inactiveHint}</span></> : hint;
+  return (
+    <Row
+      anchor={anchor}
+      label={label}
+      hint={description}
+      hintId={descriptionId}
+      indented
+      muted={Boolean(inactiveHint)}
+      wrapHint
+      wrapLabel
+      stackOnNarrow
+    >
+      <div
+        className="flex items-center gap-3"
+        role="group"
+        aria-label={label}
+        aria-describedby={inactiveHint ? descriptionId : undefined}
+        style={inactiveHint ? { "--accent": "var(--ink-3)" } as CSSProperties : undefined}
+      >
+        <Slider {...slider} label={label} className="w-36 sm:w-44 pointer-coarse:min-h-11" />
+        <span aria-hidden="true" className="w-9 text-right text-label font-medium tabular-nums text-ink-2">{slider.value}%</span>
+      </div>
+    </Row>
+  );
+}
+
 /** "Window style" (#16607): Default (opaque surfaces) or Liquid Glass (translucent frosted material + macOS vibrancy). */
 export function SurfaceStyleRow() {
   const style = useSurfaceStyle();
   const translucency = useGlassTranslucency();
-  const label = (v: SurfaceStyle) => (v === "liquid-glass" ? t("ui-look.surface_liquid_glass") : t("ui-look.surface_default"));
+  const label = t("ui-look.surface_style");
+  const options = SURFACE_STYLES.map((v) => ({
+    v,
+    label: t(v === "liquid-glass" ? "ui-look.surface_liquid_glass" : "ui-look.surface_default"),
+  }));
   return (
     <>
-      <Row label={t("ui-look.surface_style")} hint={t("ui-look.surface_style_hint")} wrapHint stackOnNarrow anchor="surface-style">
-        <Segmented<SurfaceStyle> label={t("ui-look.surface_style")} value={style} options={SURFACE_STYLES.map((v) => ({ v, label: label(v) }))} onChange={setSurfaceStyle} />
+      <Row label={label} hint={t("ui-look.surface_style_hint")} wrapHint wrapLabel stackOnNarrow anchor="surface-style">
+        <Segmented<SurfaceStyle> label={label} value={style} options={options} onChange={setSurfaceStyle} />
       </Row>
-      {style === "liquid-glass" && (
-        <Row label={t("ui-look.glass_translucency")} hint={t("ui-look.glass_translucency_hint")} wrapHint stackOnNarrow anchor="glass-translucency">
-          <div className="flex items-center gap-3">
-            <Slider
-              value={translucency}
-              min={0}
-              max={100}
-              step={5}
-              label={t("ui-look.glass_translucency")}
-              valueText={`${translucency}%`}
-              onInput={setGlassTranslucency}
-              onCommit={setGlassTranslucency}
-              className="w-36 sm:w-44"
-            />
-            <span className="w-9 text-right text-label font-medium tabular-nums text-ink-2">{translucency}%</span>
-          </div>
-        </Row>
-      )}
+      <AppearanceSliderRow
+        anchor="glass-translucency"
+        label={t("ui-look.glass_translucency")}
+        hint={t("ui-look.glass_translucency_hint")}
+        inactiveHint={style === "default" ? t("ui-look.glass_translucency_inactive") : undefined}
+        value={translucency}
+        min={0}
+        max={100}
+        step={5}
+        valueText={`${translucency}%`}
+        onInput={setGlassTranslucency}
+        onCommit={setGlassTranslucency}
+      />
+      <WindowMaterialPreview value={style} translucency={translucency} options={options} />
     </>
   );
 }
@@ -446,47 +487,48 @@ export function SidebarUsageRow() {
     v === "off" ? t("ui-look.sidebar_usage_off") : v === "always" ? t("ui-look.sidebar_usage_always") : t("ui-look.sidebar_usage_attention");
   return (
     <>
-      <Row label={t("ui-look.sidebar_usage")} hint={t("ui-look.sidebar_usage_hint")} wrapHint stackOnNarrow anchor="sidebar-usage">
+      <Row label={t("ui-look.sidebar_usage")} hint={t("ui-look.sidebar_usage_hint")} wrapHint wrapLabel stackOnNarrow anchor="sidebar-usage">
         <Segmented<SidebarUsageMode> label={t("ui-look.sidebar_usage")} value={mode} options={SIDEBAR_USAGE_MODES.map((v) => ({ v, label: label(v) }))} onChange={setSidebarUsageMode} />
       </Row>
-      <Row label={t("ui-look.sidebar_usage_alert")} hint={t("ui-look.sidebar_usage_alert_hint")} wrapHint stackOnNarrow anchor="sidebar-usage-alert">
-        <div className="flex items-center gap-3">
-          <Slider
-            value={alertAt}
-            min={USAGE_ALERT_MIN}
-            max={USAGE_ALERT_MAX}
-            step={USAGE_ALERT_STEP}
-            label={t("ui-look.sidebar_usage_alert")}
-            valueText={t("ui-look.sidebar_usage_alert_value", { percent: alertAt })}
-            onInput={setUsageAlertAt}
-            onCommit={() => undefined /* stored as it moves: a late commit would undo another tab's newer choice */}
-            className="w-36 sm:w-44"
-          />
-          <span className="w-9 text-right text-label font-medium tabular-nums text-ink-2">{alertAt}%</span>
-        </div>
-      </Row>
+      <AppearanceSliderRow
+        anchor="sidebar-usage-alert"
+        label={t("ui-look.sidebar_usage_alert")}
+        hint={t("ui-look.sidebar_usage_alert_hint")}
+        inactiveHint={mode === "off" ? t("ui-look.sidebar_usage_alert_inactive") : undefined}
+        value={alertAt}
+        min={USAGE_ALERT_MIN}
+        max={USAGE_ALERT_MAX}
+        step={USAGE_ALERT_STEP}
+        valueText={t("ui-look.sidebar_usage_alert_value", { percent: alertAt })}
+        onInput={setUsageAlertAt}
+        onCommit={() => undefined /* stored as it moves: a late commit would undo another tab's newer choice */}
+      />
     </>
   );
 }
 
-/** Agent icon presentation options: optional circular disc backdrop (default bare) and hosting-engine corner badge (default shown). */
 export function AgentIconStyleRows() {
   const backdrop = useAgentIconBackdrop();
   const badgeShown = useAgentEngineBadgeShown();
+  const styleLabel = t("ui-look.agent_icon_backdrop");
+  const badgeLabel = t("ui-look.agent_engine_badge");
   return (
-    <>
-      <Row label={t("ui-look.agent_icon_backdrop")} hint={t("ui-look.agent_icon_backdrop_hint")} wrapHint stackOnNarrow anchor="agent-icon-backdrop">
-        <Segmented<AgentIconBackdrop>
-          label={t("ui-look.agent_icon_backdrop")}
-          value={backdrop}
-          options={AGENT_ICON_BACKDROPS.map((v) => ({ v, label: t(`ui-look.agent_icon_backdrop_${v}`) }))}
-          onChange={setAgentIconBackdrop}
-        />
-      </Row>
-      <Row label={t("ui-look.agent_engine_badge")} hint={t("ui-look.agent_engine_badge_hint")} wrapHint anchor="agent-engine-badge">
-        <Switch on={badgeShown} onChange={setAgentEngineBadgeShown} label={t("ui-look.agent_engine_badge")} />
-      </Row>
-    </>
+    <div>
+      <CompactRowHints.Provider value={false}>
+        <Row label={styleLabel} hint={t("ui-look.agent_icon_backdrop_hint")} wrapHint wrapLabel stackOnNarrow anchor="agent-icon-backdrop">
+          <Segmented<AgentIconBackdrop>
+            label={styleLabel}
+            value={backdrop}
+            options={AGENT_ICON_BACKDROPS.map((v) => ({ v, label: t(`ui-look.agent_icon_backdrop_${v}`) }))}
+            onChange={setAgentIconBackdrop}
+          />
+        </Row>
+        <Row label={badgeLabel} hint={t("ui-look.agent_engine_badge_hint")} wrapHint wrapLabel anchor="agent-engine-badge">
+          <Switch on={badgeShown} onChange={setAgentEngineBadgeShown} label={badgeLabel} />
+        </Row>
+      </CompactRowHints.Provider>
+      <AgentIconPreview />
+    </div>
   );
 }
 
@@ -639,6 +681,7 @@ export function ConversationTopicsBarRow() {
       label={t("ui-look.conversation_topics_bar")}
       hint={t("ui-look.conversation_topics_bar_hint")}
       wrapHint
+      wrapLabel
       anchor="conversation-topics-bar"
     >
       <Switch on={shown} onChange={setConversationTopicsBarShown} label={t("ui-look.conversation_topics_bar")} />
@@ -650,7 +693,7 @@ export function ConversationTopicsBarRow() {
 export function NavRailSideRow() {
   const side = useNavRailSide();
   return (
-    <Row label={t("ui-look.nav_rail_side")} hint={t("ui-look.nav_rail_side_hint")} wrapHint stackOnNarrow anchor="nav-rail-side">
+    <Row label={t("ui-look.nav_rail_side")} hint={t("ui-look.nav_rail_side_hint")} wrapHint wrapLabel stackOnNarrow anchor="nav-rail-side">
       <Segmented<NavRailSide>
         label={t("ui-look.nav_rail_side")}
         value={side}

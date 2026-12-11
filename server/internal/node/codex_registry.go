@@ -778,7 +778,7 @@ func (n *Node) codexSharedReadOnlyReason(home, endpoint string) string {
 // stat per part of the path, a readlink per link), stat'ed its rollout up to three times, looked for the Codex App's
 // socket and rebuilt the assistant's project name with a regexp: about 19 stat calls per rollout per pass. Every Claude
 // row's decoration (ultracodeRow) also resolved the data directory and rebuilt that name. The lookup results live for
-// one pass, with a node cache for existence checks when polling. A nil pass looks everything up each time.
+// one pass, with node caches for existence checks and directory names when polling. A nil pass looks everything up each time.
 type codexListPass struct {
 	unavailable      map[string]bool             // previously observed rows whose filesystem is unavailable on this pass
 	unavailableHomes map[string]bool             // Codex homes whose index or filesystem reads were unavailable on this pass
@@ -788,12 +788,15 @@ type codexListPass struct {
 	liveRows         map[string]proto.Session // healthy live Codex pane rows observed on this pass, for stall fallback
 	real             map[string]string        // path → realPath
 	links            map[string]listPathLinks
+	storedNames      map[storedNameKey]storedName // (on-disk parent, typed component) → first result for this pass, including misses (workspaceDiskCaseIn)
 	evalPath         func(string) (string, error)
 	stats            map[string]codexStat // exact path → file metadata or lookup error for this pass
 	statPath         func(string) (os.FileInfo, error)
 	lstatPath        func(string) (os.FileInfo, error)
 	pollExists       *pollExistsCache
 	pollExistsAt     time.Time
+	pollDirNames     *pollDirNamesCache
+	readDirNames     func(string) ([]string, error)
 	desktop          map[string]bool   // Codex home → codexDesktopBusAvailable
 	desktopQueue     map[string]string // Codex home → queue CLI, including a missing route
 	desktopRun       map[string]bool   // Codex home → desktop App process or bus running
@@ -831,6 +834,12 @@ type codexListPass struct {
 	// storm per rebuild (#27051).
 	claudeProjectDirsSet bool
 	claudeProjectDirs    []string
+	// claudeTranscriptIndex maps a session id (<id>.jsonl base) to every main
+	// transcript path carrying that id across the projects roots, built once per
+	// rebuild from cached directory entries. Per-row literal globs otherwise
+	// Lstat every projects root for every row (#27051). Nil until built; an empty
+	// non-nil map means the pass enumerated the roots and found nothing.
+	claudeTranscriptIndex map[string][]string
 }
 
 func (p *codexListPass) markHomeUnavailable(home string, failure codexHomeFailure) {
@@ -1119,7 +1128,7 @@ func (p *codexListPass) ownPersona(n *Node) ownPersona {
 	}
 	if p.persona == nil {
 		homeReal := n.listHomeAlias.resolve(n.home, time.Now(), realHome)
-		o := ownPersonaWithHome(n.home, homeReal, p, n.dir, identity.DataDir(n.home))
+		o := ownPersonaWithHome(n.home, homeReal, p, guestPathCaseFold(), n.dir, identity.DataDir(n.home))
 		p.persona = &o
 	}
 	return *p.persona
@@ -1286,10 +1295,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		if readPath != "" {
 			if st, err := pass.stat(readPath); err == nil {
 				m = n.meta(readPath, st)
-				if !n.sessionScopeAllows(m.cwd) {
-					continue
-				}
-				if identity.IsAssistantDir(m.cwd) {
+				if !n.codexAgentEligible(id, src.path, m.cwd, n.keptSessions()) {
 					continue
 				}
 				s.Cwd, s.Model, s.LastText, s.UpdatedAt, s.Rev = m.cwd, m.model, snippet(m.lastText), lastUsed(m, st), st.Size()
@@ -1322,7 +1328,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			}
 		} else if t, ok := codexAppThreadOfIn(src, pass); ok {
 			// A Codex App chat whose rollout is gone: its row in the App's database (codex_appdb.go).
-			if !n.sessionScopeAllows(t.Cwd) || identity.IsAssistantDir(t.Cwd) {
+			if !n.codexAgentEligible(id, src.path, t.Cwd, n.keptSessions()) {
 				continue
 			}
 			s.Cwd, s.Title, s.UpdatedAt, s.Rev = t.Cwd, t.Title, t.updated(), t.UpdatedAtMs

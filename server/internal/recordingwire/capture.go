@@ -54,6 +54,10 @@ func (v CaptureChatID) String() string { return string(v) }
 // store pagination state, live card message identity, and recover active captures across restarts.
 // Apps do not read it, so its changes raise no live-view revision.
 type MeetingCapture struct {
+	// Participants is who the meeting platform says joined, by name: meeting rooms, the bot and people only called
+	// are left out; empty when it said nothing. The minutes list them as the attendees (#28751).
+	Participants []string `json:"participants,omitempty"`
+
 	Kind          CaptureKind      `json:"kind"`
 	MeetingID     CaptureMeetingID `json:"meeting_id,omitempty"`
 	MeetingNo     string           `json:"meeting_no,omitempty"`
@@ -62,6 +66,9 @@ type MeetingCapture struct {
 	JoinedAt      time.Time        `json:"joined_at,omitzero"`
 	CardMessageID CaptureCardID    `json:"card_message_id,omitempty"`
 	CardChatID    CaptureChatID    `json:"card_chat_id,omitempty"`
+	// OwnerAskedAt is when the owner was sent the card that authorizes hearing this meeting as them (meetingbot
+	// owner_identity.go): one card a meeting, also across a restart.
+	OwnerAskedAt time.Time `json:"owner_asked_at,omitzero"`
 }
 
 // CaptureLiveSnapshot is a read-only snapshot of an online meeting's live notes, shared material,
@@ -121,6 +128,25 @@ const (
 func (s CaptureStopState) Valid() bool {
 	return s == CaptureStopStopping || s == CaptureStopEnded
 }
+
+// SpeakUnavailable says why a live meeting's capture source cannot speak in it (#28501): the live view's
+// speak_unavailable beside the attendance switch, and the live meeting card's note. The empty value is no reason (the
+// source can speak, or says nothing). Clients treat it as an open set and read an unknown value as "Persona can only
+// listen in this meeting".
+type SpeakUnavailable string
+
+// SpeakRealtimeRefused: the meeting service refused the bot the meeting's live audio (Feishu's realtime endpoint
+// answered no permission), so it can neither hear nor speak there, and the meeting is transcribed from the service's
+// captions.
+const SpeakRealtimeRefused SpeakUnavailable = "realtime_refused"
+
+// SpeakVoiceOutdated: the hub's voice extension is too old to talk in a meeting (#28665): its call announced no
+// continuous meeting mode (feature meeting_duplex), so the bot hears the meeting and transcribes it but cannot answer
+// aloud until the extension is updated. The live audio keeps coming.
+const SpeakVoiceOutdated SpeakUnavailable = "voice_outdated"
+
+// Valid reports whether u is a reason this build knows.
+func (u SpeakUnavailable) Valid() bool { return u == SpeakRealtimeRefused || u == SpeakVoiceOutdated }
 
 // CaptureReady is the payload of the audio feed's "ready" event.
 type CaptureReady struct {
@@ -200,6 +226,10 @@ var (
 // CaptureFeed is the in-process equivalent of a meeting's audio WebSocket (GET /api/v1/recordings/{id}/audio).
 // Call Start once (optionally with a timeline), then send 16 kHz mono signed 16-bit LE PCM frames via Audio,
 // Seek, Role and Speaking, and finish with End (or Close to detach without ending the meeting).
+//
+// SetCanSpeak says whether the source can speak in the meeting now; SetSpeakUnavailable says why it cannot ("" once
+// the reason no longer holds). SpeakRealtimeRefused also means no live audio is coming: the hub fills the live log
+// from the source's uploaded text (its captions) at once rather than after the fallback's wait.
 type CaptureFeed interface {
 	Start(timeline *Timeline) error
 	Audio(pcm []byte) error
@@ -207,6 +237,7 @@ type CaptureFeed interface {
 	Role(at float64, attendance string) error
 	Speaking(on bool, at float64, text string) error
 	SetCanSpeak(canSpeak bool)
+	SetSpeakUnavailable(why SpeakUnavailable)
 	End(at float64) error
 	Close() error
 	Done() <-chan struct{}

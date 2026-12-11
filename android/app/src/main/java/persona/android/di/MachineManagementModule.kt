@@ -156,6 +156,8 @@ object MachineManagementModule {
         override suspend fun saveChannel(config: ChannelConfig, revision: Long?) = api().saveChannel(config, revision)
         override suspend fun deleteChannel(name: String, revision: Long?) = api().deleteChannel(name, revision)
         override suspend fun rollbackChannels(revision: Long?) = api().rollbackChannels(revision)
+        override suspend fun discovered(machine: String?) = api().discovered(machine)
+        override suspend fun saveDiscovered(update: persona.core.contracts.api.DiscoveredOptInUpdate) = api().saveDiscovered(update)
     }
 
     // The setup checklist's main-conversation steps: the selected group's hub, while its hello says assistant_readiness.
@@ -223,6 +225,7 @@ object MachineManagementModule {
         override suspend fun check(name: String, machine: String?) = api().check(name, machine)
         override suspend fun importPreview(machine: String, alias: String?) = api().importPreview(machine, alias)
         override suspend fun import(machine: String, providers: List<String>, alias: String?) = api().import(machine, providers, alias)
+        override suspend fun setDefaultPermissionMode(name: String, mode: String) = api().setDefaultPermissionMode(name, mode)
         override suspend fun parse(text: String) = api().parse(text)
     }
 
@@ -455,10 +458,15 @@ object MachineManagementModule {
 
     // Settings › Managers (docs/assistant/managers.md): the selected group's hub, reading the list again on its `managers` pushes.
     @OptIn(ExperimentalCoroutinesApi::class)
-    @Provides @Singleton fun managers(runtime: ConnectionRuntime, application: Application): HubManagers = object : HubManagers {
-        override val changes: Flow<Unit> = (application as PersonaApp).hub
-            .flatMapLatest { hub -> hub?.connection?.events ?: emptyFlow() }.filterIsInstance<ManagersEvent>().map { }
-        private fun api() = HttpHubManagers(runtime.connection())
+    @Provides @Singleton fun managers(runtime: ConnectionRuntime, application: Application): HubManagers =
+        selectedGroupManagers(
+            changes = (application as PersonaApp).hub
+                .flatMapLatest { hub -> hub?.connection?.events ?: emptyFlow() }.filterIsInstance<ManagersEvent>().map { },
+            api = { HttpHubManagers(runtime.connection()) },
+        )
+
+    internal fun selectedGroupManagers(changes: Flow<Unit>, api: () -> HubManagers): HubManagers = object : HubManagers {
+        override val changes: Flow<Unit> = changes
         override suspend fun roster() = api().roster()
         override suspend fun create(name: String) = api().create(name)
         override suspend fun newCode(id: String) = api().newCode(id)
@@ -466,6 +474,7 @@ object MachineManagementModule {
         override suspend fun makeDefault(id: String) = api().makeDefault(id)
         override suspend fun setHide(id: String, hide: Boolean) = api().setHide(id, hide)
         override suspend fun delete(id: String) = api().delete(id)
+        override suspend fun restart(id: String) = api().restart(id)
     }
 
     // Settings › Sent as you (docs/extensions/connectors.md "Sent as the user"): the selected group's hub, its rows' machine ids in the group's form.

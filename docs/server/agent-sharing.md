@@ -243,6 +243,10 @@ naming the device), shown as automatic enrollment in Hub Admin. To require appro
 for every new device, an administrator adds a second owner subject; owner subjects are
 never deleted, so the hub stays multi-owner from then on.
 
+Owner artifact endpoints (Published pages) enroll the same way on a single-owner hub through
+`AutoEnrollArtifactOwnerDevice`, which shares this transaction, its locks and its audit, binds only live
+interactive owner devices and never creates an owner (`docs/server/web-publishing.md`, "Owner devices (#27892)").
+
 Owner subjects can be created and renamed (with `expected_revision` and an audit
 reason), but **retirement and merging of owner subjects are intentionally not
 supported**. Every subject UUID is an immutable audit and BOLA isolation anchor
@@ -725,6 +729,11 @@ Creation uses that exact policy:
 {"client_request_id":"<UUID>","machine":"<opaque>","session_id":"<opaque>","snapshot_id":"<opaque>","snapshot_version":"<opaque>","selection":{"mode":"all"},"include_future":false,"show_tools":false,"expires_in_days":3,"acknowledgement":{"sensitive_content":true,"policy_version":1,"preview_id":"<opaque>","insecure_transport":true}}
 ```
 
+An optional `"title"` (sanitized to one line of at most 200 characters) is the page's
+heading: clients send the chat's name as they show it (the name Persona gave an Agent,
+the user's rename), since the session the hub's node lists may carry the runtime's own
+title (#27787). Without it the hub uses that listed title.
+
 Future and tools default off; lifetime defaults to 3 days. Only 1, 3, 7 and 30 days
 are accepted. Every later expiry is capped at creation plus 30 days. The capability
 is canonical base64url of a 16-byte opaque roster routing handle plus a CSPRNG
@@ -833,6 +842,13 @@ Unknown/unavailable authority, invalid token, revoked or expired shares return t
 same generic 404 before cursor details. Stale revision/content cursors return 409
 `share_changed`. Cursor handles expire in five minutes, are reused for equivalent
 positions, and have bounded retention.
+
+The owner's messages (`role:"user"`) are shown as plain text, line breaks kept and
+never read as Markdown, as the apps' chat bubbles show them: a command's `'*/.*'` or a
+`1) … 2) …` list stays as typed (#27787). Replies are rendered from Markdown.
+The catalog's `recent_messages` (the Share dialog's "Latest messages") carry each
+message's first lines as written, cut at a line break near 240 characters, so a reply's
+table or list still renders as one there.
 
 The viewer uses escaped plain text and a separate emitted dependency graph without
 authenticated bootstrap, PWA, telemetry or credential storage. Requests use

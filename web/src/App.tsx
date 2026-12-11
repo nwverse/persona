@@ -136,6 +136,7 @@ const MessagesPage = lazyPage(() => import("./views/messages/Messages").then((m)
 const StarredMessages = lazyPage(() => import("./views/StarredMessages").then((m) => m.StarredMessages), { routes: ["starred"] });
 const PublishedPages = lazyPage(() => import("./views/artifacts/PublishedPages").then((m) => m.PublishedPages), { routes: ["published"] });
 const ArtifactSignIn = lazyPage(() => import("./views/artifacts/ArtifactSignIn").then((m) => m.ArtifactSignIn));
+const FileOpenPage = lazyPage(() => import("./views/FileOpenPage").then((m) => m.FileOpenPage));
 const Knowledge = lazyPage(() => import("./views/knowledge/Knowledge").then((m) => m.Knowledge), { routes: ["kb"] });
 const TasksBasicPage = lazyPage(() => import("./views/tasks/TasksBasicPage").then((m) => m.TasksBasicPage), { routes: ["tasks"] });
 const ScopedTasksPage = lazyPage(() => import("./views/TodosLinkPages").then((m) => m.ScopedTasksPage), { listed: false });
@@ -215,10 +216,8 @@ function openWorkspaceInTree(target: WorkspaceTarget) {
   navigate({ name: "agent-list" });
 }
 
-// Developing Persona's To-dos view shadow (features/todos/model/view-shadow.ts) reads today's triage through this
-// module: its recorder can load before App, so importing lib/todo-triage.ts there would split it out of the first
-// screen's chunk (docs/lessons/web.md #10226). The cost is development only: under `npm run dev` an edit to
-// lib/todo-triage.ts changes App's exports, so the page reloads where it used to refresh in place.
+// The recorder in features/tasks/todo-view-shadow.ts can load before App. It reads triage here to keep
+// lib/todo-triage.ts in the first screen's chunk (docs/lessons/web.md #10226).
 export { openMergePRs, supersededFailedStarts, triage } from "./lib/todo-triage";
 
 // What the desktop app's tray can start (#21379): its own chunk, loaded only in an app that has the bridge's setLive.
@@ -227,6 +226,7 @@ if (typeof window !== "undefined" && window.personaDesktop?.setLive) void import
 export function App() {
   const route = useRoute();
   const isArtifactSignIn = route.name === "artifact-sign-in";
+  const isFileOpen = route.name === "file-open";
   const [authed, setAuthed] = useState(() => !linked?.token && Boolean(getToken()));
   const [joining, setJoining] = useState(() => Boolean(linked?.token));
   const [linkError, setLinkError] = useState("");
@@ -302,12 +302,12 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!authed || isArtifactSignIn) return;
+    if (!authed || isArtifactSignIn || isFileOpen) return;
     connect();
     // the managers' roster from the start (docs/assistant/managers.md "Clients"): what goes by the default waits for it
     watchRoster();
     return () => disconnect();
-  }, [authed, isArtifactSignIn]);
+  }, [authed, isArtifactSignIn, isFileOpen]);
 
   return (
     <>
@@ -318,6 +318,12 @@ export function App() {
           <PageBoundary page="artifact-sign-in">
             <Suspense fallback={<PageLoading />}>
               <ArtifactSignIn returnTo={route.returnTo} onSignIn={exitReadOnlyView} />
+            </Suspense>
+          </PageBoundary>
+        ) : isFileOpen ? (
+          <PageBoundary page="file-open">
+            <Suspense fallback={<PageLoading />}>
+              <FileOpenPage route={route} />
             </Suspense>
           </PageBoundary>
         ) : (

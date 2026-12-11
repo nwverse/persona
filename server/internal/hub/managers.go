@@ -17,10 +17,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/updatelayers"
 )
 
 // Managers (docs/assistant/managers.md): every bus identity of role manager is one, all equal, each a whole assistant. The
@@ -77,17 +79,19 @@ type managerInfo struct {
 	// {"hide"}). Hidden: that is in effect, and the apps leave it out of the switcher. Not while it is the default, owns
 	// a machine or has something in its inbox that needs the user: a machine that falls back to it (its manager
 	// removed) shows it again by itself (#9055).
-	Hide           bool       `json:"hide,omitempty"`
-	Hidden         bool       `json:"hidden,omitempty"`
-	Host           string     `json:"host,omitempty"`
-	MachineUID     string     `json:"machine_uid,omitempty"`
-	OS             string     `json:"os,omitempty"`
-	Arch           string     `json:"arch,omitempty"`
-	Deploy         string     `json:"deploy,omitempty"`
-	Version        string     `json:"version,omitempty"`
-	PendingRestart bool       `json:"pending_restart,omitempty"`
-	Since          *time.Time `json:"since,omitempty"`     // connected since (online only)
-	LastSeen       *time.Time `json:"last_seen,omitempty"` // last connected (offline: "last synced")
+	Hide           bool   `json:"hide,omitempty"`
+	Hidden         bool   `json:"hidden,omitempty"`
+	Host           string `json:"host,omitempty"`
+	MachineUID     string `json:"machine_uid,omitempty"`
+	OS             string `json:"os,omitempty"`
+	Arch           string `json:"arch,omitempty"`
+	Deploy         string `json:"deploy,omitempty"`
+	Version        string `json:"version,omitempty"`
+	PendingRestart bool   `json:"pending_restart,omitempty"`
+	// Switch is the manager's switch object (manager-handover.md §11), redacted: codes and counts only.
+	Switch   *assistantwire.RedactedSwitchStatus `json:"switch,omitempty"`
+	Since    *time.Time                          `json:"since,omitempty"`     // connected since (online only)
+	LastSeen *time.Time                          `json:"last_seen,omitempty"` // last connected (offline: "last synced")
 	// Installing: made with POST /api/v1/managers, its code not traded yet; until when the code is good (a time past:
 	// it expired, and POST …/code gives a new one). Dropped db.ManagerInstallKept after it expired.
 	Installing *time.Time `json:"installing,omitempty"`
@@ -109,7 +113,10 @@ type managerInfo struct {
 	CountsView bool `json:"counts_view,omitempty"`
 	// IntegrationsProjectionV1 is the connected assistant's read-only settings projection.
 	IntegrationsProjectionV1 bool `json:"integrations_projection_v1,omitempty"`
+	CapabilitiesCatalogV1    bool `json:"capabilities_catalog_v1,omitempty"`
 	FeedTail                 bool `json:"feed_tail,omitempty"`
+	// UIPlacementsV1 is this manager's private placement read/write support on its current connection.
+	UIPlacementsV1 bool `json:"ui_placements_v1,omitempty"`
 	// TasksContractsV1 is this manager's active Core Task contract.
 	TasksContractsV1 bool `json:"tasks_contracts_v1,omitempty"`
 	// TasksWriteRoutesV1 is this manager's active Core Task command surface.
@@ -122,6 +129,10 @@ type managerInfo struct {
 	ExtensionInfoAccessScoped bool `json:"extension_info_access_scoped,omitempty"`
 	// ModuleFeatures lists the connected assistant's "modules" marker and active "module.<id>" flags.
 	ModuleFeatures []string `json:"module_features,omitempty"`
+	// SessionsContentSearch: it is online and named devicewire.ContentSearchCapability in its hello, so
+	// GET /api/v1/sessions/content-search sent to this manager (named, or as the default) fans sessions.search out
+	// to its own computers (#757 step 2 PR D). Absent while it is offline or from before this PR.
+	SessionsContentSearch bool `json:"sessions_content_search,omitempty"`
 }
 
 // defaultManager is the manager the entries that belong to none go to (Siri, the shortcuts, the assistant page as
@@ -188,11 +199,16 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.Online, m.Since = true, &since
 			m.Host, m.MachineUID, m.OS, m.Arch, m.Deploy, m.Version = p.Host, p.MachineUID, p.OS, p.Arch, p.Deploy, p.Version
 			m.PendingRestart = p.PendingRestart
+			if p.Switch != nil {
+				sw := updatelayers.RedactSwitch(*p.Switch)
+				m.Switch = &sw
+			}
 			m.NeedsUpdate = !slices.Contains(p.Capabilities, assistantwire.CapabilityConfigOwn)
 			m.InboxNeedsYou = needsYou[b.ID]
 			m.Main, m.MainMachineID = h.rosterMainConversation(b.ID)
 			m.CountsView = slices.Contains(p.Capabilities, assistantwire.CapabilityCountsView)
 			m.IntegrationsProjectionV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityIntegrationsProjection)
+			m.CapabilitiesCatalogV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityCatalogV1)
 			m.FeedTail = slices.Contains(p.Capabilities, assistantwire.CapabilityFeedTail)
 			m.TasksContractsV1 = p.offersTaskContracts()
 			m.TasksWriteRoutesV1 = p.offersTaskWrites()
@@ -200,7 +216,9 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.TasksDecisionLaterV1 = p.offersTaskDecisionLater()
 			m.TasksSearchV1 = p.offersTaskSearch()
 			m.ExtensionInfoAccessScoped = slices.Contains(p.Capabilities, assistantwire.CapabilityExtensionInfoAccessScoped)
+			m.UIPlacementsV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityUIPlacementsV1)
 			m.ModuleFeatures = h.managerModuleFeatures(p)
+			m.SessionsContentSearch = slices.Contains(p.Capabilities, devicewire.ContentSearchCapability)
 		}
 		if m.Builtin {
 			// Not hidden while it is used: the default, a computer of its own, or something in its inbox that needs
@@ -244,6 +262,40 @@ func (h *Hub) builtinHide(ctx context.Context) bool {
 	var hide bool
 	ok, err := s.Setting(ctx, managerBuiltinHideKey, &hide)
 	return err == nil && ok && hide
+}
+
+// devicesOwner is the manager that carries the unassigned machines.
+func (h *Hub) devicesOwner() string {
+	if h != nil && h.cfg != nil && h.cfg.DevicesOwner != "" {
+		return h.cfg.DevicesOwner
+	}
+	return assistantwire.AssistantID
+}
+
+func (h *Hub) validateDevicesOwner(ctx context.Context) error {
+	return h.validateFixedManager(ctx, "devices_owner", h.cfg.DevicesOwner)
+}
+
+// validateFixedManager checks the persisted role. An identity can be enrolled after the Hub starts.
+func (h *Hub) validateFixedManager(ctx context.Context, field, id string) error {
+	if id == "" {
+		return nil
+	}
+	if !busManagerID.MatchString(id) {
+		return fmt.Errorf("%s %q is not a valid manager ID", field, clip(id, 64))
+	}
+	s := h.managerStore()
+	if s == nil {
+		return fmt.Errorf("%s cannot be checked without the manager store", field)
+	}
+	ident, err := s.BusIdentityByID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("check %s %q: %w", field, id, err)
+	}
+	if ident != nil && ident.Role != bus.RoleManager {
+		return fmt.Errorf("%s %q requires a manager identity", field, id)
+	}
+	return nil
 }
 
 // managerOwnsMachine: a machine of hub.json's, or one the apps see (a member hub's), is manager id's (machineOwner).
@@ -324,14 +376,44 @@ func init() {
 		if json.Unmarshal(params, &p) != nil || c.ident.Role != bus.RoleManager {
 			return
 		}
-		h.bus.mu.Lock()
-		changed := c.presence.PendingRestart != p.PendingRestart
-		c.presence.PendingRestart = p.PendingRestart
-		h.bus.mu.Unlock()
-		if changed {
+		if h.updateManagerStatus(c, p) {
 			h.tellManagers()
 		}
 	})
+}
+
+// updateManagerStatus commits the update only if this connection still represents the manager.
+func (h *Hub) updateManagerStatus(c *busConn, status assistantwire.ManagerStatus) bool {
+	capabilities, _ := capabilityList(status.Capabilities)
+	modules, _ := capabilityList(status.ModuleFeatures)
+	h.bus.mu.Lock()
+	if h.bus.current[c.ident.ID] != c {
+		h.bus.mu.Unlock()
+		return false
+	}
+	current := c.presence
+	next := current
+	next.PendingRestart = status.PendingRestart
+	next.Switch = status.Switch
+	if status.Capabilities != nil {
+		next.Capabilities = capabilities
+	}
+	if status.ModuleFeatures != nil {
+		next.Features = replaceModuleFeatures(current.Features, modules)
+	}
+	if current.sameStatus(next) {
+		h.bus.mu.Unlock()
+		return false
+	}
+	c.presence.PendingRestart = next.PendingRestart
+	c.presence.Switch = next.Switch
+	c.presence.Capabilities = next.Capabilities
+	c.presence.Features = next.Features
+	h.bus.mu.Unlock()
+	if !slices.Equal(disabledNodeModules(current.Features), disabledNodeModules(next.Features)) {
+		go h.pushNodeFeatures(c.ident.ID)
+	}
+	return true
 }
 
 // inboxNeedsYouPushDelay is how long after a manager's inbox count changed the apps are told: the changes within it
@@ -654,10 +736,14 @@ func (h *Hub) managerRoutes(api *http.ServeMux) {
 				}
 			}
 		}
+		previous := "" // the default before this request: its prompts stop naming the sign-in identity
 		if req.Default != nil {
 			if !*req.Default {
 				writeErr(w, http.StatusBadRequest, errors.New("make another manager the default instead"))
 				return
+			}
+			if previous = h.defaultOwner(r.Context()); previous == id {
+				previous = ""
 			}
 			if err := s.PutSetting(r.Context(), managerDefaultKey, id); err != nil {
 				writeErr(w, http.StatusInternalServerError, err)
@@ -671,6 +757,15 @@ func (h *Hub) managerRoutes(api *http.ServeMux) {
 			}
 		}
 		h.managersChanged()
+		if req.Default != nil {
+			go h.pushNodeFeatures("")
+		}
+		if req.Name != nil || req.Default != nil {
+			h.managerUpdated(id) // its prompts name the assistant (Hello.AssistantName)
+		}
+		if previous != "" {
+			h.managerUpdated(previous)
+		}
 		info, _ = h.managerByID(r.Context(), id)
 		writeJSON(w, map[string]any{"manager": info})
 	})
@@ -750,8 +845,7 @@ func (h *Hub) managerRoutes(api *http.ServeMux) {
 			writeJSON(w, map[string]any{"source": src, "manager": id, "from": from})
 		}
 	})
-	// Revoke: its token stops working and its connection is hung up; a pending install is called off. Not the
-	// default (make another one the default first) and not the one the hub runs itself.
+	// Revoke a manager's token and connection, or call off a pending install.
 	api.HandleFunc("DELETE /api/v1/managers/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		info, ok := h.findManager(w, r, id)
@@ -764,6 +858,12 @@ func (h *Hub) managerRoutes(api *http.ServeMux) {
 			return
 		case info.Default:
 			writeErrCode(w, http.StatusConflict, "default_manager", errors.New("make another manager the default first"))
+			return
+		case id == h.devicesOwner():
+			writeErrCode(w, http.StatusConflict, "devices_owner", i18n.Err("hub-admin_machines.devices_owner"))
+			return
+		case id == h.uiPlacementsOwner():
+			writeErrCode(w, http.StatusConflict, "ui_placements_owner", i18n.Err("hub-admin_machines.ui_placements_owner"))
 			return
 		}
 		// Installed or not, its codes and then its identity go in one transaction (DeleteBusIdentity): a join that

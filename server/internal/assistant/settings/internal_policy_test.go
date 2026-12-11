@@ -73,6 +73,7 @@ func TestInternalFleetAllowlistAndHardLocks(t *testing.T) {
 		"assistant.weekly_review",
 		"assistant.progress_away_hours",
 		"assistant.owner_words_triage_enabled",
+		"assistant.owner_words_triage_every_minutes",
 		"assistant.notes",
 		"direction.lead1.prompt",
 		"direction.lead1.auto_review_policy",
@@ -103,6 +104,7 @@ func TestInternalFleetAllowlistAndHardLocks(t *testing.T) {
 		InternalFleetAutonomyKey,
 		"assistant.outbound_identity",
 		"assistant.outbound_privacy",
+		"assistant.outbound_voice_gate",
 		"assistant.chat_reply_relay",
 		"assistant.chat_reply_relay_muted_chats",
 		"mail.accounts",
@@ -135,6 +137,16 @@ func TestInternalFleetAllowlistAndHardLocks(t *testing.T) {
 		"assistant.autopull_idle_directions",
 		"assistant.autopull_replenish_idle_directions",
 		"inbox.agent.enabled",
+		"inbox.agent.auto_start_agent",
+		"inbox.agent.auto_start_delay_minutes",
+		"inbox.agent.auto_start_delay_seconds",
+		"inbox.agent.auto_start_off_hours_only",
+		"inbox.agent.auto_start_off_hours_delay_minutes",
+		"inbox.agent.concurrency",
+		"inbox.agent.group_debounce_seconds",
+		"inbox.agent.dm_debounce_seconds",
+		"inbox.agent.active_chat_cooldown_seconds",
+		"inbox.agent.session_reuse_window_minutes",
 	}
 	for _, key := range hardLocked {
 		if InternalFleetAutoApproved(key) {

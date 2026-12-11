@@ -22,10 +22,12 @@ let gate: Promise<void>;
 vi.mock("../../lib/first-screen-gate", () => ({ afterFirstMessages: vi.fn(() => gate) }));
 vi.mock("../../lib/api", async (orig) => {
   const real = await orig<typeof import("../../lib/api")>();
+  const { mockUrlSignResponse } = await import("../../test/url-sign-fixture");
   return {
     ...real,
-    getToken: () => "",
+    getToken: () => "tok",
     api: vi.fn((path: string, init?: { method?: string; json?: { id: string; if_unset?: boolean } }) => {
+      if (path === "/auth/url-sign") return Promise.resolve(mockUrlSignResponse(init));
       if (path === "/looks") {
         hub.reads++;
         if (hub.old) return Promise.reject(new real.ApiError(404, "not found", {}));
@@ -353,7 +355,13 @@ describe("the look the hub keeps", () => {
     const p = await load();
     await p.refreshPersonas();
     const node = await draw(p);
-    await act(async () => node.querySelectorAll("img").forEach((img) => img.dispatchEvent(new Event("error"))));
+    const failAll = async () => {
+      await act(async () => node.querySelectorAll("img").forEach((img) => img.dispatchEvent(new Event("error"))));
+      for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
+    };
+    await failAll(); // signed again and tried once more first (#29512)
+    expect(node.querySelectorAll("img")).toHaveLength(2);
+    await failAll();
     expect(node.querySelectorAll("svg")).toHaveLength(2);
     expect(node.querySelector("img")).toBeNull();
   });

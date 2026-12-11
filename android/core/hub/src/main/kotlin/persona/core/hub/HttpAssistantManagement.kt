@@ -161,6 +161,7 @@ class HttpAssistantManagement private constructor(
         require(id.isNotBlank() && input.revision >= 0)
         require(input.previousId != SUPERVISE_ROLE || id == SUPERVISE_ROLE)
         require(id == SUPERVISE_ROLE || !input.inherit)
+        require(id != SUPERVISE_ROLE || input.default != true)
         return writeModelRole { roleRequest("PUT", id, body = input.toJson()) }
     }
 
@@ -199,13 +200,6 @@ class HttpAssistantManagement private constructor(
         if (failure.status == 409) ModelRoleSave.Conflict else throw failure
     }
 
-    override suspend fun modelLedBundlePreview(): ModelLedBundlePreview? = try {
-        JsonCodec.decodeFromJsonElement(assistant("GET", "settings", "model-led-bundle"))
-    } catch (failure: HubFailure) {
-        if (failure.status == 404) null else throw failure
-    }
-    override suspend fun applyModelLedBundle(request: ModelLedBundleApplyRequest): ModelLedBundleApplyResult =
-        JsonCodec.decodeFromJsonElement(assistant("POST", "settings", "model-led-bundle", body = JsonCodec.encodeToJsonElement(request)))
     override suspend fun launchers(machineId: String): List<AgentLauncher> {
         require(machineId.isNotBlank())
         return request("GET", listOf("api", "v1", "machines", machineId, "launchers")).list("launchers")

@@ -20,12 +20,15 @@ struct ChatLines {
 
     /// Group only adjacent provenance rows after feed/date insertion. A reply, work line, genuine user input or
     /// date separator starts a new run even when the next relay has the same title.
-    static func sourceRuns(_ lines: [ChatLine]) -> [ChatLine] {
+    static func sourceRuns(_ lines: [ChatLine], compactBackgroundSources: Bool = false) -> [ChatLine] {
         var previous: String?
         return lines.map { original in
             var line = original
             let source: MessageSource?
-            if case .row(.user(let item)) = line.content { source = MessageSource.of(item) } else { source = nil }
+            if case .row(.user(let item)) = line.content {
+                source = MessageSource.of(item)
+                if compactBackgroundSources, !line.inFoldedRound { line.compactSourceLabel = source?.compactLabel(item) }
+            } else { source = nil }
             line.showsSource = source == nil || source?.identity != previous
             previous = source?.identity
             return line
@@ -217,6 +220,8 @@ struct ChatLines {
     var openSupervision: Set<String> = []
     var openAllSupervision = false
     var active = false
+    /// Compact iPhone Assistant chats hold back narration until the exchange settles.
+    var minimalReplies = false
 
     /// Whether a chat folds background rounds: an assistant chat that is the main conversation or one of the hub's
     /// leader conversations, with the switch on.
@@ -304,6 +309,16 @@ struct ChatLines {
             } else {
                 var line = ChatLine.supervision(id: "sv-" + first.id, lines: trace, live: running, source: source)
                 if !running { line.backgroundSummary = Self.backgroundSummary(evidence, results: results, source: source) }
+                if collaborationRoles, source == nil, let input = trace.lazy.compactMap(\.supervisionActivity).first {
+                    let stopped = evidence.last(where: { $0.role == "assistant" || isTurnInterrupt($0) }).map {
+                        isTurnInterrupt($0) || APIErrorInfo.parse($0.text) != nil
+                    } ?? false
+                    line.supervisionActivity = SupervisionActivity(
+                        round: input, status: running ? .processing : stopped ? .stopped : .handled,
+                        modelName: Fmt.model(evidence.last(where: { $0.model != nil })?.model).map(replyModelName),
+                        summary: line.backgroundSummary
+                    )
+                }
                 out.append(line)
             }
         }
@@ -315,7 +330,9 @@ struct ChatLines {
             if case .turn(let turn) = block { isLive = turn.id == liveID }
             if case .turn(let turn) = block, turn.ordered.contains(where: \.isUserInput) {
                 flush()
-                if items.contains(where: { Injected.of($0)?.isSupervision == true }) {
+                if items.contains(where: {
+                    Injected.of($0)?.isSupervision == true || (collaborationRoles && MessageSource.of($0)?.isCollaborationRole == true)
+                }) {
                     round = []
                 } else if foldBackground {
                     // A turn can hold several inputs (a message queued while it ran joins it): each input decides
@@ -364,18 +381,19 @@ struct ChatLines {
 
         var review: String?
         for use in items.reversed() where use.kind == .toolUse {
+            guard let call = Supervision.call(use.toolName, input: use.toolInput) else { continue }
             let result = use.toolUseID.flatMap { results[$0] }
             guard result?.isError != true else { continue }
             let receipt = Supervision.receipt(result)
-            switch Supervision.tool(use.toolName) {
+            switch call.name {
             case "supervision_finish":
-                if let summary = prose(receipt?["summary"]?.string) ?? prose(use.toolInput?["summary"]?.string) {
+                if let summary = prose(receipt?["summary"]?.string) ?? prose(call.input?["summary"]?.string) {
                     return summary
                 }
             case "task_review":
-                if review == nil, result != nil, let verdict = use.toolInput?["verdict"]?.string,
-                   let title = prose(receipt?["task_title"]?.string ?? receipt?["title"]?.string ?? use.toolInput?["task_title"]?.string) {
-                    let round = receipt?["round"]?.int ?? use.toolInput?["round"]?.int
+                if review == nil, result != nil, let verdict = call.input?["verdict"]?.string,
+                   let title = prose(receipt?["task_title"]?.string ?? receipt?["title"]?.string ?? call.input?["task_title"]?.string) {
+                    let round = receipt?["round"]?.int ?? call.input?["round"]?.int
                     let label = verdict == "rework" && (round ?? 0) < 1
                         ? String(localized: "Changes requested")
                         : ReviewText.verdict(verdict, round: round)
@@ -457,7 +475,7 @@ struct ChatLines {
             case .row(let r):
                 if botmuxSession, botmuxMode == .decoded, case .assistant(let item) = r,
                    BotmuxDisplay.hidesSentinel(item.text, role: item.role, mode: botmuxMode) { continue }
-                if !SubagentDelivery.isWake(r) { out.append(.row(r)) }
+                if !SubagentDelivery.isWake(r) { out.append(inputActivity(r, live: false)) }
             case .turn(var t):
                 // Work a background task woke the agent for opens with that notice, where a message would be (a
                 // subagent's report that woke it is drawn under its call, so that one opens with the work).
@@ -496,12 +514,20 @@ struct ChatLines {
                         line.startsExchange = seg.user == nil
                         out.append(line)
                     }
-                    if let u = seg.user { out.append(.row(u)) }
+                    if let u = seg.user {
+                        out.append(inputActivity(u, live: live, replies: seg.rows,
+                                                 trailing: k == segments.count - 1 ? t.trailing : [],
+                                                 following: blocks.dropFirst(blockIndex + 1).first ?? following))
+                    }
                     let anchor = seg.user?.id ?? opening ?? seg.rows.first?.id ?? t.id
-                    let last = live && streaming ? nil : seg.rows.lastIndex { if case .assistant = $0 { true } else { false } }
+                    let needsAttention = latestReplyNeedsAttention && k == segments.count - 1
+                        && blockIndex == blocks.count - 1 && following == nil
+                    let holdsNarration = minimalReplies && live && !needsAttention
+                    let last = live && (streaming || holdsNarration) ? nil
+                        : seg.rows.lastIndex { if case .assistant = $0 { true } else { false } }
                     var tail = last
-                    // Opening a live or interrupted exchange puts its preview back between the surrounding steps.
-                    if let index = last, openAll || !openWork.isEmpty, isOpen("w-" + anchor, live: live) {
+                    // An interrupted minimal reply keeps its narration in the trace too.
+                    if let index = last, (minimalReplies && !needsAttention) || isOpen("w-" + anchor, live: live) {
                         let later = seg.rows.dropFirst(index + 1)
                         if later.contains(where: isWorkAfterNarration),
                            live || (k == segments.count - 1 && Self.interrupted(
@@ -526,6 +552,7 @@ struct ChatLines {
                     let activity = activityLines(allItems)
                     let items = activity.work
                     let workIndex = out.count + (activity.workOffset ?? 0)
+                    var workBelowReply: ChatLine?
                     out += activity.collaboration
                     if !live, !items.isEmpty, items.allSatisfy(Self.isCompaction) {
                         // Only compactions (/compact): dividers across the chat, no work line to open.
@@ -535,9 +562,15 @@ struct ChatLines {
                         // The answer and an interrupt end the exchange too; an idle compaction after it does not.
                         let ending = seg.rows.indices.filter { !after.contains($0) }.map { seg.rows[$0] }
                             + (k == segments.count - 1 ? t.trailing : [])
-                        out.insert(.work(id: "w-" + anchor, items: items, live: live,
-                                         start: seg.user?.firstTS ?? (k == 0 ? wokeAt : nil) ?? seg.rows.first?.firstTS ?? t.startedAt,
-                                         end: Self.workEnd(ending) ?? seg.rows.last?.lastTS), at: workIndex)
+                        let line = ChatLine.work(id: "w-" + anchor, items: items, live: live,
+                                                 start: seg.user?.firstTS ?? (k == 0 ? wokeAt : nil) ?? seg.rows.first?.firstTS ?? t.startedAt,
+                                                 end: Self.workEnd(ending) ?? seg.rows.last?.lastTS)
+                        if minimalReplies, !live, !needsAttention,
+                           let tail, APIErrorInfo.parse(seg.rows[tail].errorCandidate?.text) == nil {
+                            workBelowReply = line
+                        } else {
+                            out.insert(line, at: workIndex)
+                        }
                     }
                     // Between the work and the answer: what the work looked at and out-of-band tool UI views. Its id
                     // stays as items arrive so the row updates in place while the turn runs.
@@ -563,6 +596,7 @@ struct ChatLines {
                             out.append(.turnChanges(id: id, changes: changes))
                         }
                     }
+                    if let workBelowReply { out.append(workBelowReply) }
                     // Match the web: the model's final words precede the messages actually sent to Lark.
                     out += replies.filter { !BotmuxDisplay.hidesSentinel($0.text, role: $0.role, mode: botmuxMode) }
                         .map { .row(.assistant($0)) }
@@ -668,6 +702,19 @@ struct ChatLines {
         return out
     }
 
+    private func inputActivity(_ row: ChatRow, live: Bool, replies: [ChatRow] = [], trailing: [ChatRow] = [],
+                               following: ChatBlock? = nil) -> ChatLine {
+        var line = ChatLine.row(row)
+        guard collaborationRoles, case .user(let item) = row,
+              let source = MessageSource.of(item), source.isCollaborationRole else { return line }
+        let stopped = !live && (Self.interrupted(replies, trailing: trailing, following: following)
+            || APIErrorInfo.parse(replies.last(where: { $0.errorCandidate != nil })?.errorCandidate?.text) != nil)
+        let model = replies.reversed().lazy.flatMap(Self.transcriptItems).first { $0.model != nil }?.model
+        line.supervisionActivity = SupervisionActivity(item: item, status: live ? .processing : stopped ? .stopped : .handled,
+                                                       modelName: Fmt.model(model).map(replyModelName), sourceConversation: source.conversationID)
+        return line
+    }
+
     static func isRetry(_ line: ChatLine) -> Bool {
         guard case .row(.user(let i)) = line.content else { return false }
         let t = (i.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -685,7 +732,8 @@ struct ChatLines {
             if case .supervision(let id, let trace, _, let source) = line.content {
                 if openSupervision.contains(id) != openAllSupervision {
                     // A supervision round shows its raw input; a background round its source block (`hidesPrompt`).
-                    let raw = trace.map { child -> ChatLine in
+                    let raw = trace.compactMap { child -> ChatLine? in
+                        if let input = line.supervisionActivity, child.id == input.item.id { return nil }
                         if source == nil, case .row(.user(let item)) = child.content {
                             return .supervisionInput(item)
                         }
@@ -1066,8 +1114,10 @@ extension ChatLines {
     /// `earliest`: while older transcript pages are still unloaded (`hasMore`), the time of the oldest loaded item
     /// (`loadedFrom`); older historical feed cards wait for the page that covers them instead of piling up above the
     /// newest window.
-    static func mergeFeed(_ lines: [ChatLine], _ feed: [FeedItem], earliest: Date? = nil) -> [ChatLine] {
-        let shown = earliest.map { cutoff in feed.filter { $0.at >= cutoff } } ?? feed
+    static func mergeFeed(_ lines: [ChatLine], _ feed: [FeedItem], earliest: Date? = nil,
+                          compactBackgroundSources: Bool = false) -> [ChatLine] {
+        let window = earliest.map { cutoff in feed.filter { $0.at >= cutoff } } ?? feed
+        let shown = compactBackgroundSources ? withoutDuplicateInboxForwards(window, in: lines) : window
         guard !shown.isEmpty else { return lines }
         var out: [ChatLine] = []
         out.reserveCapacity(lines.count + shown.count)
@@ -1086,6 +1136,19 @@ extension ChatLines {
             next += 1
         }
         return out
+    }
+
+    private static func withoutDuplicateInboxForwards(_ feed: [FeedItem], in lines: [ChatLine]) -> [FeedItem] {
+        let receipts = Dictionary(grouping: feed.filter { $0.inboxForwardStatus == "fallback" }, by: \.ref)
+        guard !receipts.isEmpty else { return feed }
+        var duplicates = Set<String>()
+        for line in lines {
+            guard !line.inFoldedRound, case .row(.user(let item)) = line.content,
+                  let fallback = MessageSource.of(item)?.inboxForwardFallback(item),
+                  let id = fallback.inboxItemID, let candidates = receipts[fallback.taskID] else { continue }
+            duplicates.formUnion(candidates.lazy.filter { $0.inboxForwardItemID == id }.map(\.id))
+        }
+        return duplicates.isEmpty ? feed : feed.filter { !duplicates.contains($0.id) }
     }
 
     /// The hidden rounds and their feed cards in transcript order. A quiet header has no top-level user input for
@@ -1261,10 +1324,11 @@ extension ChatLines {
     static func stackRows(
         lines: [ChatLine],
         placed: (before: [String: [PendingMessage]], rest: [PendingMessage]),
-        kept: [UndeliveredMessage]
+        kept: [UndeliveredMessage],
+        leading: [ChatStackRow] = []
     ) -> [ChatStackRow] {
-        var out: [ChatStackRow] = []
-        out.reserveCapacity(placed.rest.count + kept.count + lines.count)
+        var out = leading
+        out.reserveCapacity(leading.count + placed.rest.count + kept.count + lines.count)
         for msg in placed.rest.reversed() {
             out.append(.pending(msg))
         }
@@ -1291,7 +1355,7 @@ extension ChatLines {
         let previous = rows[newestIndex - 1]
         switch previous {
         case .pending, .undelivered: return previous.id
-        case .line: return nil
+        case .live, .sendFeedback, .startingTurn, .line: return nil
         }
     }
 
@@ -1431,12 +1495,18 @@ extension ChatLines {
 /// scroll-target IDs avoids sibling-`ForEach` index shifts, nested empty `ForEach` containers, and UUID-vs-String
 /// identity mismatches under `.scrollTargetLayout()`.
 enum ChatStackRow: Identifiable {
+    case live
+    case sendFeedback(ChatSendFeedback.Phase)
+    case startingTurn
     case pending(PendingMessage)
     case undelivered(UndeliveredMessage)
     case line(ChatLine)
 
     var id: String {
         switch self {
+        case .live: "live"
+        case .sendFeedback: "send-feedback"
+        case .startingTurn: "starting-turn"
         case .pending(let msg): msg.id.uuidString
         case .undelivered(let m): "undelivered-" + m.id
         case .line(let line): line.id
@@ -1448,6 +1518,8 @@ enum ChatStackRow: Identifiable {
     /// false-positives.
     func expectsVisibleBox(assistantStyle: Bool) -> Bool {
         switch self {
+        case .live, .sendFeedback, .startingTurn:
+            return false
         case .pending, .undelivered:
             return true
         case .line(let line):

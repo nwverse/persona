@@ -222,8 +222,13 @@ HAVE_PY=0; have python3 && HAVE_PY=1
 HAVE_BUN=0; have bun && HAVE_BUN=1
 # Go's build cache key holds each package's directory unless -trimpath is set: add it, so worktrees share compiled
 # packages (#10614). The helper keeps a user-set GOFLAGS; without the helper GOFLAGS stays as it was.
+# job_go and job_go_guards run go test with GO_TEST_GOFLAGS: the same plus the helper's --test flags, so the test
+# binaries they build carry no DWARF debug information (#26136); go build, go vet and sdk/go's tests keep GOFLAGS.
+# docs/operations/testing.md, "Test binaries without debug information".
+GO_TEST_GOFLAGS=${GOFLAGS-}
 if [ "$HAVE_GO" -eq 1 ] && GO_TRIMPATH_FLAGS=$(sh scripts/test/go_trimpath.sh 2>/dev/null); then
   export GOFLAGS="$GO_TRIMPATH_FLAGS"
+  GO_TEST_GOFLAGS=$(sh scripts/test/go_trimpath.sh --test 2>/dev/null) || GO_TEST_GOFLAGS=$GOFLAGS
 fi
 # A job that sets JOB_SLOT (go, web) runs its steps in a machine-wide slot of that kind (#10714); with the slots off
 # (PERSONA_HEAVY_SLOTS=0), or without the helper or python3, they run directly, as before.
@@ -552,6 +557,7 @@ GO_RUNNER=../scripts/test/go_test_partitioned.py  # from server/
 job_go() {  # $1 = a package dir (internal/foo, cmd/bar, plugins/baz) or ALL for ./...
   [ "$HAVE_GO" -eq 1 ] || skip "go not found"
   JOB_SLOT=go
+  local -x GOFLAGS="$GO_TEST_GOFLAGS"
   local _pattern _label _inner _go=(go)
   if [ "$1" = ALL ]; then _pattern=./...; _label="go test ./..."; else _pattern="./$1/..."; _label="go test ./$1/..."; fi
   _inner=$((TIMEOUT_GO_TEST - 10)); [ "$_inner" -lt 5 ] && _inner=5
@@ -564,7 +570,8 @@ job_go() {  # $1 = a package dir (internal/foo, cmd/bar, plugins/baz) or ALL for
 # touched packages passes (#1936 broke the lazyre guard on main that way). A server change tests only its own group's
 # subtree (./internal/<x>/...), so these run for every one of them (#12842, #10615):
 #   - lazyre, archguard, tzguard and plugins, and the hub's and the assistant's architecture tests, which read source,
-#     go list output, the migrations or sdk/go;
+#     go list output, the migrations or sdk/go; archguard also holds the start paths contract (every start of an Agent
+#     is supervised or opted out), which #28601 moved there from the assistant root package;
 #   - internal/i18n (its tests walk the whole module for hard-coded text and for keys its call sites use) and
 #     internal/prompts (its tests walk the other packages for the code that offers each MCP tool, and read
 #     docs/assistant/prompts.md);
@@ -572,13 +579,14 @@ job_go() {  # $1 = a package dir (internal/foo, cmd/bar, plugins/baz) or ALL for
 #     (cmd/persona-hub, cmd/persona-manager, cmd/persona-node: go list -deps on every platform they ship for);
 #   - the hub's and the assistant's cross-package contract tests: the prompt and MCP tool goldens (TestGolden.*), the
 #     wire samples, the route scopes and extension route bounds, the prompt and instruction size budgets, and the
-#     contracts of the model purposes, repository guidance and start paths. Their packages render, route or start what
-#     other packages define, so a change there fails them.
+#     contracts of the model purposes and repository guidance. Their packages render or route what other packages
+#     define, so a change there fails them.
 # The list is curated, not every *guard*_test.go: internal/node's pathguard and writeguard tests and internal/hub's
 # ownership_guard_test.go test their own package's behaviour. GO_GUARD_PKGS run whole; GO_GUARD_TESTS names the tests of
 # GO_GUARD_TEST_PKGS that run, since their other tests are slow or need Postgres. go test -run silently matches nothing
 # once a listed test is renamed, so scripts/test/test_check_fast_guards.py fails when an entry names no func Test... of
-# those packages, or a listed package directory is gone. Every test runs with -count=1, as the other go steps do.
+# those packages, or a listed package directory is gone. A guard that moves into a GO_GUARD_PKGS package leaves
+# GO_GUARD_TESTS, since its package runs whole. Every test runs with -count=1, as the other go steps do.
 GO_GUARD_PKGS=(./internal/lazyre ./internal/archguard ./internal/tzguard ./plugins ./internal/i18n ./internal/prompts)
 GO_GUARD_TEST_PKGS=(./internal/hub ./internal/assistant ./internal/assistant/models ./internal/update ./cmd/persona-hub
   ./cmd/persona-manager ./cmd/persona-node)
@@ -588,8 +596,7 @@ GO_GUARD_TESTS='^(TestHubAnswersOnlyItsOwnRoutes|TestHubDoesNotImportTheManager|
 '|TestOneBuild|TestPersonaHubDoesNotLinkTheManager|TestPersonaManagerDoesNotLinkTheHub'\
 '|TestPersonaNodeDoesNotLinkTheHubOrTheManager'\
 '|TestGolden.*|TestNoWholeListMCPToolGoldens|TestWireSamples|TestRouteScopes|TestEveryExtensionRouteIsBounded'\
-'|TestPromptSizeRatchet|TestSupervisionPolicySizeBudget|TestModelPurposesDescribeThemselves'\
-'|TestRepositoryRetrievalGuidanceContract|TestEveryStartPathIsSupervisedOrOptedOut)$'
+'|TestPromptSizeRatchet|TestSupervisionPolicySizeBudget|TestModelPurposesDescribeThemselves)$'
 
 # job_go_guards runs both guard commands, the second one also when the first failed, so one run names every failure.
 # In diff mode the first runs with CI_BASE_SHA set to the merge-base check-fast resolved, so archguard's
@@ -600,6 +607,7 @@ GO_GUARD_TESTS='^(TestHubAnswersOnlyItsOwnRoutes|TestHubDoesNotImportTheManager|
 job_go_guards() {
   [ "$HAVE_GO" -eq 1 ] || skip "go not found"
   JOB_SLOT=go
+  local -x GOFLAGS="$GO_TEST_GOFLAGS"
   local _inner=$((TIMEOUT_GO_TEST - 10)) _rc=0 _base="" _pkgs=() _p
   [ "$_inner" -lt 5 ] && _inner=5
   [ "$ALL" -eq 1 ] || _base=$MB

@@ -40,7 +40,7 @@ extension Interaction {
                 : String(localized: "Publish Web Page [Web Publishing]")
         }
         if isSessionReview { return String(localized: "Independent Review") }
-        if toolName == "ask_user" { return String(localized: "Persona Has a Question") }
+        if Supervision.tool(toolName, input: toolInput) == "ask_user" { return String(localized: "Persona Has a Question") }
         if isSecretRun { return secretRunTitle }
         if isSecretHandoff {
             let request = SecretHandoffRequest(toolInput)
@@ -92,7 +92,9 @@ extension Interaction {
         return kind == .elicitation && elicitation?.isURL == true ? Theme.Icon.link : kind.symbol
     }
 
-    /// Describe the actual remembered rule, not just the command or file in this request.
+    /// Describe the actual remembered rule, not just the command or file in this request. A shell grant is the whole
+    /// tool (`tool:Bash`) for the conversation with no read-only narrowing, so its caption says it reaches every later
+    /// command, ones that change or delete files included (#28030, matching the web's `always_scope_commands`).
     var alwaysScopeDetail: String? {
         if let alwaysLabel, !alwaysLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return alwaysLabel }
         let keys = alwaysKeys ?? []
@@ -104,7 +106,9 @@ extension Interaction {
             return String(localized: "All file edits in this directory in this conversation")
         }
         if keys.isEmpty || keys.allSatisfy({ $0 == "tool:" + (toolName ?? "") }) {
-            if toolName == "Bash" { return String(localized: "All commands in this conversation") }
+            if toolName == "Bash" {
+                return String(localized: "Every shell command in this conversation, not only this one — including later commands that change or delete files")
+            }
             return String(localized: "All uses of this tool in this conversation")
         }
         return String(localized: "The approved scope remains allowed in this conversation")
@@ -856,12 +860,19 @@ struct HandBackButton: View {
 
 /// A question's Skip for its card's title row (#12306): the form owns what Skip does (its sending state, the field's
 /// focus), the panel draws it in its header. Before, Skip stood alone on a row under the options, about 60 pt for one word.
+/// `occurrence`: the card's `created_at` as the hub sent it. The hub can ask the same card again (after a restart, in a
+/// reconnect's snapshot), and the app then shows that later occurrence. Two values the same but for it are still
+/// different, so the title row takes the new `action`. Before, the row kept the earlier one, whose Skip went to the
+/// card no longer shown and was dropped without a word (#24527).
 struct HeaderSkip: Equatable {
     var id: String
+    var occurrence: String?
     var sending: Bool
     var skipping: Bool
     var action: @MainActor () -> Void
-    static func == (a: Self, b: Self) -> Bool { a.id == b.id && a.sending == b.sending && a.skipping == b.skipping }
+    static func == (a: Self, b: Self) -> Bool {
+        a.id == b.id && a.occurrence == b.occurrence && a.sending == b.sending && a.skipping == b.skipping
+    }
 }
 
 struct HeaderSkipKey: PreferenceKey {
@@ -963,7 +974,8 @@ struct QuestionForm: View {
         }
         .preference(key: QuestionsLeft.self, value: questions.filter { answer($0) == nil }.count)
         .preference(key: HeaderSkipKey.self,
-                    value: skipInHeader ? HeaderSkip(id: interaction.uid, sending: isSending, skipping: skipping) { skip() } : nil)
+                    value: skipInHeader ? HeaderSkip(id: interaction.uid, occurrence: interaction.createdAtWire ?? interaction.createdAt?.description,
+                                                     sending: isSending, skipping: skipping) { skip() } : nil)
     }
 
     private var showsFooter: Bool { (needsFooter || (canSkip && !skipInHeader)) && !(stepped && reviewing) }
@@ -1648,7 +1660,9 @@ struct PermissionForm: View {
                 ThemedIcon(ToolPresentation.symbol(interaction.toolName ?? "")).foregroundStyle(Theme.accent)
                 Text(tool).font(Theme.Font.secondaryStrong)
             }
-            if let diff = PermissionDiff(interaction) {
+            if let settings = interaction.settingsApprovalDiff {
+                SettingsApprovalDiffView(diff: settings)
+            } else if let diff = PermissionDiff(interaction) {
                 PermissionDiffView(diff: diff, key: interaction.id)
             } else if interaction.format == "markdown" {
                 // a connector's write the hub marks as Markdown (a GitHub comment, #24196): drawn as it will read, strictly
@@ -1737,7 +1751,9 @@ struct AgentPermissionForm: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let diff = PermissionDiff(interaction) {
+            if let settings = interaction.settingsApprovalDiff {
+                SettingsApprovalDiffView(diff: settings)
+            } else if let diff = PermissionDiff(interaction) {
                 PermissionDiffView(diff: diff, key: interaction.id)
             } else if interaction.format == "markdown" {
                 CardMarkdown(text: interaction.permissionSubject ?? "", title: tool)
@@ -2903,7 +2919,13 @@ struct BUIPermissionForm: View {
 
     /// A file tool's change as the chat draws it (`PermissionDiffView`); any other tool's command or path in a box.
     @ViewBuilder private var command: some View {
-        if let diff = PermissionDiff(interaction) { PermissionDiffView(diff: diff, key: interaction.id) } else { subject }
+        if let settings = interaction.settingsApprovalDiff {
+            SettingsApprovalDiffView(diff: settings)
+        } else if let diff = PermissionDiff(interaction) {
+            PermissionDiffView(diff: diff, key: interaction.id)
+        } else {
+            subject
+        }
     }
 
     /// A script ask's Markdown question, or the command/path with its tool's icon in a code box as before (#10857).

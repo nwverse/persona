@@ -166,8 +166,7 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View>: View {
     var backdrop: Color = Color(.secondarySystemBackground)
     /// The shell's Assistant | Agents strip: a drag sideways may page between them instead (`DrawerPan`).
     var pager: ShellPager? = nil
-    /// The Tab Bar layout (#24480): the drawer opens from the screen's left edge only, because the middle of the page
-    /// pages between the places (`DrawerPan.edgeOpens`).
+    /// The Tab Bar layout (#24480): the drawer opens from the screen's left edge only (`DrawerPan.edgeOpens`).
     var edgeOpens = false
     /// The Sidebar layout on a phone (#6332): what the sidebar opens is the page stack's first page, with no back, and a
     /// drag on it opens the drawer as on the root (`DrawerPan.firstPages`).
@@ -464,11 +463,8 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
     /// In the shell: the Assistant | Agents strip. On Assistant a drag to the left pages to Agents (to the right is still the
     /// drawer); on Agents a drag to the right pages back to Assistant (the drawer opens from ☰ there).
     var pager: ShellPager? = nil
-    /// The Tab Bar layout (#24480): the places lie side by side in the bar's order, so the page under the finger has
-    /// somewhere to go on both sides and a drag to the right across it can no longer be the drawer's. The drawer opens
-    /// from the screen's left edge there (`band`), and nothing else does; the leftmost place, which has no page to its
-    /// left, simply stays put on a drag to the right across its middle (the owner's call, 2026-12-07). A page pushed
-    /// over a place keeps the system's own back edge, which is refused before this.
+    /// The Tab Bar layout opens the closed drawer with a rightward drag from the screen's left edge (`band`).
+    /// A page pushed over a place keeps the system's back swipe.
     var edgeOpens = false
     /// The Sidebar layout on a phone (#6332): a stack's first page is the sidebar's pick, not a page to go back from, so
     /// only a second page under the finger keeps the drag for its back swipe.
@@ -479,9 +475,12 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
     /// do not swipe (#1244).
     static let edge: CGFloat = Theme.Space.xxl
 
-    /// How far in from the screen's left edge a drag still opens the drawer where only the edge does (`edgeOpens`):
-    /// the band the system's own back gesture reads, so the two are told apart the same way everywhere.
-    static let band: CGFloat = Theme.Space.xxl
+    /// How far in from the screen's left edge a drag still opens the drawer in Tab Bar layout (#26355).
+    static let band: CGFloat = Theme.Size.tapTarget
+
+    static func opensFromEdge(x: CGFloat, dx: CGFloat) -> Bool {
+        dx > 0 && x < band
+    }
 
     /// What a drag moves, decided when it starts.
     enum Mode { case drawer, pager }
@@ -524,9 +523,7 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
                 #endif
                 return refused("pushed")
             }
-            // The edge is asked before the strip: on a middle place the strip has a page on either side, so a drag
-            // from the edge would page instead of opening the drawer.
-            if edgeOpens, dx > 0, start.x < DrawerPan.band {
+            if edgeOpens, DrawerPan.opensFromEdge(x: start.x, dx: dx) {
                 mode = .drawer
                 return Self.sidewaysScroller(at: start, in: view, towardsRight: false) ? refused("sideways scroller") : true
             }
@@ -542,9 +539,7 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
                 mode = .pager
                 return true
             }
-            // Where only the edge opens the drawer, a drag across the middle is the strip's or it is nothing: on the
-            // leftmost place, which has no page to its left, a drag to the right stays put rather than opening the
-            // drawer, so one sentence says where the drawer comes from (the owner's call, 2026-12-07).
+            // In Tab Bar layout, the middle keeps its own gestures.
             guard !edgeOpens else { return refused("the drawer is the screen's edge here") }
             // The drawer: only to the right while closed, and not where the strip has a page to the left.
             guard dx > 0, pager.map({ $0.page == 0 }) ?? true else { return refused("direction") }
@@ -854,6 +849,13 @@ struct AssistantSidebar: View {
     /// chats, and the drawer itself only the assistant's chats — every page is a card under More, so the drawer no
     /// longer lists the places to go. Only the whole drawer, never a column of the Sidebar layout.
     private var tabDrawer: Bool { shell?.tabBar == true && part == .whole && drawer != nil }
+    private var usesDrawerFooter: Bool {
+        #if os(iOS)
+        part.usesDrawerFooter(onPhone: UIDevice.current.userInterfaceIdiom == .phone, hasDrawer: drawer != nil)
+        #else
+        false
+        #endif
+    }
     /// Which part this draws (#6332): the whole sidebar, or one piece of the Sidebar layout's column, which lays the
     /// rows inside the Agents list and puts the head, the main conversation and the foot around it
     /// (`UnifiedSidebarColumn`).
@@ -875,6 +877,8 @@ struct AssistantSidebar: View {
     private var ui: AssistantSidebarUI { shared ?? own }
     /// Whether Recent is folded, kept on this device (#6228): default open, the choice survives relaunches.
     @StoredValue("assistant.sidebar.recent.folded") private var recentFolded = false
+    /// Whether the chats past `AssistantSidebarGroups.attentionLimit` show (#28606): a tap on the fold row, this launch only.
+    @State private var attentionOpen = false
     private let taskChats = AssistantTaskChatsStore.shared
     @FocusState private var searching: Bool
 
@@ -888,7 +892,7 @@ struct AssistantSidebar: View {
         case .header: unifiedHeader
         case .main: unifiedMain
         case .rows: unifiedRows
-        case .footer: shellFooter
+        case .footer: if usesDrawerFooter { phoneDrawerFooter } else { shellFooter }
         #else
         case .header, .main, .rows, .footer: whole // the Sidebar layout is the iPhone's and the iPad's (#6332)
         #endif
@@ -936,6 +940,9 @@ struct AssistantSidebar: View {
                         spacesSection
                         VStack { Divider() }.padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s) // a row lays a bare Divider out upright
                         conversations(all, archived: archived)
+                        if usesDrawerFooter, !isShell {
+                            AssistantProfileFooter(machineID: machineID, openProfile: openProfile, openSettings: nil)
+                        }
                     } else {
                         results(searchRows(all))
                     }
@@ -949,7 +956,11 @@ struct AssistantSidebar: View {
             .environment(\.defaultMinListRowHeight, 0)
             .contentMargins(.bottom, Theme.Space.l, for: .scrollContent)
             .scrollDismissesKeyboard(.interactively)
-            footer
+            if usesDrawerFooter {
+                phoneDrawerFooter
+            } else {
+                footer
+            }
         }
         #if os(iOS)
         // A column (the iPad's split, the open iPhone Duo) keeps out of the keyboard only while its own search field is
@@ -967,8 +978,7 @@ struct AssistantSidebar: View {
         .background {
             if let drawer {
                 SidebarClosed(drawer: drawer) {
-                    ui.query = ""
-                    ui.searchOpen = false
+                    ui.resetSearch()
                     searching = false
                 }
             }
@@ -1112,6 +1122,10 @@ enum AssistantSidebarPart {
     /// The Sidebar layout's pieces (`UnifiedSidebarColumn`): its head, the main conversation held over the list, the
     /// rows inside the Agents list, and the foot (New Chat, Settings).
     case header, main, rows, footer
+
+    func usesDrawerFooter(onPhone: Bool, hasDrawer: Bool) -> Bool {
+        onPhone && hasDrawer && (self == .whole || self == .footer)
+    }
 }
 
 /// What an `AssistantSidebar`'s parts share: the search's words, and what its rows opened (End…, Rename…, Pin, All Chats,
@@ -1121,6 +1135,11 @@ enum AssistantSidebarPart {
 @MainActor @Observable final class AssistantSidebarUI {
     var query = ""
     var searchOpen = false
+
+    func resetSearch() {
+        query = ""
+        searchOpen = false
+    }
     #if os(iOS)
     /// The search over the whole window: the Sidebar layout's one search from its foot (#4206).
     var fullSearch = false
@@ -1289,13 +1308,12 @@ extension AssistantSidebar {
     // MARK: Top: the name, search
 
     @ViewBuilder private var topBar: some View {
-        if ui.searchOpen {
+        if !usesDrawerFooter, ui.searchOpen {
             HStack(spacing: Theme.Space.m) {
                 searchField
                 Button("Cancel") {
                     withAnimation(Theme.Motion.state) {
-                        ui.query = ""
-                        ui.searchOpen = false
+                        ui.resetSearch()
                         searching = false
                     }
                 }
@@ -1333,7 +1351,7 @@ extension AssistantSidebar {
                     // The same button as the top bar's beside it (2026-11-04: on iPhone Duo open, this one stood lower
                     // and larger than Chat History / New Chat in the next column).
                     AssistantTopBar.circle(Theme.Icon.search, label: String(localized: "Search Chats [Assistant Sidebar 55c9e4]"), id: "assistant-sidebar-search", action: openSearch)
-                } else {
+                } else if !usesDrawerFooter {
                     Button(action: openSearch) {
                         ThemedIcon(Theme.Icon.search)
                             .font(Theme.Font.heading)
@@ -1381,10 +1399,7 @@ extension AssistantSidebar {
         } else {
             HStack(spacing: Theme.Space.s) {
                 ThemedIcon(Theme.Icon.search).font(Theme.Font.secondaryMedium).foregroundStyle(.secondary)
-                TextField(String(localized: "Search Chats [Assistant Sidebar 55c9e4]"), text: Bindable(ui).query)
-                    .focused($searching)
-                    .submitLabel(.search)
-                    .autocorrectionDisabled()
+                searchInput
                 if !ui.query.isEmpty {
                     Button { ui.query = "" } label: { ThemedIcon(Theme.Icon.clear).foregroundStyle(.tertiary) }
                         .buttonStyle(.plain)
@@ -1395,6 +1410,13 @@ extension AssistantSidebar {
             .scaledFrame(height: Theme.Size.avatar)
             .background(Theme.Fill.chip, in: .capsule)
         }
+    }
+
+    private var searchInput: some View {
+        TextField(String(localized: "Search Chats [Assistant Sidebar 55c9e4]"), text: Bindable(ui).query)
+            .focused($searching)
+            .submitLabel(.search)
+            .autocorrectionDisabled()
     }
 
     // MARK: Spaces (#13500)
@@ -1486,6 +1508,14 @@ extension AssistantSidebar {
                 if let openHealth, hasHealth { action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", place: .health, run: openHealth) }
                 action(String(localized: "Resources"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
                 terminalRow
+                #if os(iOS)
+                WorkspaceAvailability(link: model.hub) { group in
+                    action(String(localized: "Workspace"), Theme.Icon.workspaceHost, id: "sidebar-workspace") {
+                        drawer?.close()
+                        WorkspaceStore.shared.open(group)
+                    }
+                }
+                #endif
                 extensionRows
             }
             #endif
@@ -1581,7 +1611,9 @@ extension AssistantSidebar {
 
     private var phoneActions: some View {
         VStack(alignment: .leading, spacing: 0) {
-            action(String(localized: "New Chat [Quick Actions ea4b29]"), Theme.Icon.conversation, id: "sidebar-new", run: newConversation)
+            if !usesDrawerFooter {
+                action(String(localized: "New Chat [Quick Actions ea4b29]"), Theme.Icon.conversation, id: "sidebar-new", run: newConversation)
+            }
             meetingRow
             publishedPagesRow
             starredRow
@@ -1690,7 +1722,7 @@ extension AssistantSidebar {
     /// the open conversation's row is.
     @ViewBuilder private var tabPlaceRows: some View {
         if let shell {
-            let places = ShellTabBar.Item.places(messages: MessagesPreference.shared.shows)
+            let places = ShellTabBar.Item.places(messages: ShellTabBar.showsMessages(on: model))
             ForEach(places.filter { $0 != .more }, id: \.self) { item in
                 placeRow(item, shell: shell)
             }
@@ -1965,12 +1997,12 @@ extension AssistantSidebar {
     // MARK: Conversations
 
     @ViewBuilder private func conversations(_ all: [Session], archived: Int) -> some View {
-        let main = model.assistantMain
         // The leader conversations are the Directions group, in the hub's order, under each direction's name
         // (docs/assistant/unified-entry.md "Leader conversations"); then Recent, the newest few of the other chats,
-        // whoever opened them (#4873, #5195); everything else is one tap away in All Chats (#4331).
-        let directions = AssistantSidebarGroups.directions(
-            all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections)
+        // whoever opened them (#4873, #5195), under Waiting for You (#28606); everything else is one tap away in All Chats
+        // (#4331). One function lists them, which Forward To lists Persona's chats by too (#28723).
+        let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api), open: attentionOpen)
+        let directions = chats.directions
         if !directions.isEmpty {
             let directionIDs = directions.map(\.id)
             let canReorderDirections = directions.count > 1
@@ -1996,12 +2028,12 @@ extension AssistantSidebar {
             }
             .onMove { model.moveLeader(in: directionIDs, from: $0, to: $1) }
         }
-        let recent = AssistantSidebarGroups.recent(all, leaders: model.assistantLeaders, main: main,
-                                                   background: model.assistantConfig?.backgroundSupervisor,
-                                                   tasks: taskChats.known(on: model.api), withTasks: model.recentTaskChats,
-                                                   order: model.conversationOrder)
-        if !recent.isEmpty {
-            recentHeading(recent)
+        let sections = chats.sections
+        // A segment of its own (#28975): unoptimized, every slot of the list's chain above holds a copy of what is here,
+        // and this section put the sidebar and the shell over their stack ceilings (`MainPagesStackTests`).
+        waitingSection(sections).stackSegment()
+        if !sections.recent.isEmpty || sections.foldAt == .recent {
+            recentHeading(sections.recent, fold: sections.foldAt == .recent ? sections.folded : nil)
         }
         // The Tab Bar layout's drawer ends the chats with View All Chats, as the web's sidebar does (#25970), and the
         // archived ones are All Chats' Archived filter there, as on the web; the other layouts keep their All Chats row
@@ -2152,11 +2184,25 @@ extension AssistantSidebar {
         .padding(.bottom, Theme.Space.xs)
     }
 
+    /// Waiting for You above Recent (#28606, as the web's sidebar has it): every chat waiting on you, none taking one of
+    /// Recent's places; the running and unread ones stay in Recent. Where a waiting row is drawn follows its state, so its
+    /// menu does not move it up or down (no `among`). The limit's fold row ends it when the limit reaches into it.
+    @ViewBuilder private func waitingSection(_ sections: AssistantSidebarGroups.Sections) -> some View {
+        if !sections.waiting.isEmpty {
+            heading(AssistantSidebarGroups.Attention.waitingTitle) { EmptyView() }
+            ForEach(sections.waiting) { row($0) }
+            if sections.foldAt == .waiting {
+                AttentionFoldRow(folded: sections.folded, open: $attentionOpen)
+            }
+        }
+    }
+
     /// The Recent heading and its rows (#6228): the heading folds them, like the web's and Android's, and the choice is
     /// kept on this device. The open conversation's row still shows while folded, so folding never hides where a
     /// message lands. A row pressed and held lifts and moves to another place in Recent (#23285): the system's reorder,
     /// which a long press shares with the row's menu (the menu comes up; a finger that moves on drags the row instead).
-    @ViewBuilder private func recentHeading(_ recent: [Session]) -> some View {
+    /// `fold`: what the limit folds away, when its row ends Recent (#28606).
+    @ViewBuilder private func recentHeading(_ recent: [Session], fold: [AssistantSidebarGroups.Attention: Int]? = nil) -> some View {
         let holdsCurrent = current.map { key in recent.contains { $0.key == key } } ?? false
         let open = !recentFolded || holdsCurrent
         Button {
@@ -2190,6 +2236,9 @@ extension AssistantSidebar {
             let shown = recent.map(\.sessionID)
             ForEach(recent) { row($0, among: shown) }
                 .onMove { model.moveConversation(in: shown, from: $0, to: $1) }
+            if let fold {
+                AttentionFoldRow(folded: fold, open: $attentionOpen)
+            }
         }
     }
 
@@ -2411,6 +2460,71 @@ extension AssistantSidebar {
 
     private var machineID: String { model.assistantConfig?.machineID ?? model.hubMachineID }
 
+    /// Fixed outside the list so the drawer's keyboard inset lifts the field and leaves the results above it.
+    private var phoneDrawerFooter: some View {
+        HStack(spacing: Theme.Space.xs) {
+            if let openSettings {
+                footButton(Theme.Icon.settings, label: String(localized: "Settings"), id: "sidebar-settings") {
+                    searching = false
+                    openSettings()
+                }
+                .overlay(alignment: .topTrailing) { if onOpenExtension == nil { ExtensionSettingsBadge() } }
+            }
+            drawerSearch
+            footButton(Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"),
+                       id: "sidebar-new", ink: Theme.accent, action: newConversation)
+        }
+        .padding(Theme.Space.xs)
+        .surface(in: .capsule)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("assistant-sidebar-footer")
+        .padding(.horizontal, Theme.Space.m)
+        .padding(.vertical, Theme.Space.s)
+    }
+
+    private var drawerSearch: some View {
+        Group {
+            if part == .footer {
+                // The unified sidebar searches both Chats and Agents in the existing full-window field.
+                Button(action: openFullSearch) {
+                    HStack(spacing: Theme.Space.xs) {
+                        ThemedIcon(Theme.Icon.search).accessibilityHidden(true)
+                        Text("Search").lineLimit(1)
+                        Spacer(minLength: Theme.Space.xs)
+                    }
+                    .tapTargetHeight()
+                    .contentShape(.capsule)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("sidebar-search")
+            } else {
+                HStack(spacing: Theme.Space.xs) {
+                    ThemedIcon(Theme.Icon.search)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    searchInput
+                        .tapTargetHeight()
+                        .onSubmit { searching = false }
+                        .accessibilityIdentifier("assistant-sidebar-search")
+                    if !ui.query.isEmpty {
+                        Button { ui.query = "" } label: {
+                            ThemedIcon(Theme.Icon.clear)
+                                .foregroundStyle(.secondary)
+                                .tapTargetFrame()
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear Search")
+                    }
+                }
+            }
+        }
+        .font(Theme.Font.secondary)
+        .padding(.leading, Theme.Space.s)
+        .background(Theme.Fill.well, in: .capsule)
+    }
+
     /// Persona's face and name with where it runs (a tap: its profile), Settings on the right (the tab bar is hidden while
     /// the drawer is out).
     @ViewBuilder private var footer: some View {
@@ -2440,12 +2554,12 @@ extension AssistantSidebar {
     }
 
     /// A round button of the Sidebar layout's foot, in the capsule they share.
-    private func footButton(_ symbol: String, label: String, id: String, action: @escaping () -> Void) -> some View {
+    private func footButton(_ symbol: String, label: String, id: String, ink: Color = .primary, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             ThemedIcon(symbol)
                 .font(Theme.Font.heading)
-                .foregroundStyle(Color.primary)
-                .scaledFrame(width: Theme.Size.avatarL, height: Theme.Size.avatarL)
+                .foregroundStyle(ink)
+                .tapTargetFrame(drawn: Theme.Size.avatarL)
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
@@ -2583,7 +2697,71 @@ struct ConversationMark: View {
     }
 }
 
+/// The attention limit's row (#28606): how many it folds away and of which kinds; open, Show Less in the same place. It
+/// looks like View All Chats (`viewAllChatsRow`): the words, then the disclosure chevron, turned around while the rest
+/// shows; the whole row is the button, at least `Theme.Sidebar.row` (44 pt) tall. A view of its own (#28975): in the
+/// sidebar's list chain it holds only its two values, where its modifiers made every slot of the chain larger.
+private struct AttentionFoldRow: View {
+    let folded: [AssistantSidebarGroups.Attention: Int]
+    @Binding var open: Bool
+
+    var body: some View {
+        Button {
+            withAnimation(Theme.Motion.state) { open.toggle() }
+            Haptics.tap()
+        } label: {
+            HStack(spacing: Theme.Space.xxs) {
+                Text(open ? String(localized: "Show Less") : AssistantSidebarGroups.Attention.foldedText(folded))
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                ThemedIcon(Theme.Icon.disclosure)
+                    .font(Theme.Font.captionStrong)
+                    .foregroundStyle(Color.secondary)
+                    .rotationEffect(.degrees(open ? 180 : 0))
+                    .accessibilityHidden(true)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.vertical, Theme.Sidebar.rowPadding)
+            .scaledFrame(minHeight: Theme.Sidebar.row)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(open ? String(localized: "Expanded") : String(localized: "Collapsed [Assistant Sidebar e64447]"))
+        .accessibilityIdentifier("sidebar-attention-fold")
+    }
+}
+
 /// The sidebar's conversations by day, newest first: Today, Yesterday, Previous 7 Days, Earlier (and those without a time).
+nonisolated extension AssistantSidebarGroups.Attention {
+    /// Waiting for You's heading (the running and unread chats have none: they stay in Recent).
+    static var waitingTitle: String { String(localized: "Waiting for You [Assistant Sidebar dd81ed]") }
+
+    /// The fold row's words (#28606): "3 more running" for one kind, "5 more: 2 running, 3 unread" for several.
+    static func foldedText(_ folded: [Self: Int]) -> String {
+        let kinds = allCases.filter { (folded[$0] ?? 0) > 0 }
+        let total = kinds.reduce(0) { $0 + (folded[$1] ?? 0) }
+        if kinds.count == 1, let kind = kinds.first {
+            switch kind {
+            case .waiting: return String(localized: "\(total) more waiting for you [Assistant Sidebar 75a65b]")
+            case .running: return String(localized: "\(total) more running [Assistant Sidebar f54ff7]")
+            case .unread: return String(localized: "\(total) more unread [Assistant Sidebar 058f30]")
+            }
+        }
+        let parts = kinds.map { kind -> String in
+            let n = folded[kind] ?? 0
+            switch kind {
+            case .waiting: return String(localized: "\(n) waiting for you [Assistant Sidebar f33b5b]")
+            case .running: return String(localized: "\(n) running [Assistant Sidebar cc10db]")
+            case .unread: return String(localized: "\(n) unread [Assistant Sidebar dc1b1a]")
+            }
+        }.joined(separator: String(localized: ", [List Separator]"))
+        return String(localized: "\(total) more: \(parts) [Assistant Sidebar 4b11bf]")
+    }
+}
+
 nonisolated enum AssistantSidebarGroups {
     static let older = String(localized: "Earlier")
 
@@ -2633,6 +2811,66 @@ nonisolated enum AssistantSidebarGroups {
     /// How many conversations the sidebar's Recent lists (#4873); the rest are in All Chats.
     static let recentLimit = 5
 
+    /// How many chats waiting on you, running or unread show together before a row folds the rest (#28606). Not measured
+    /// from anyone's chats: 8 was picked first, then set to the most that still leaves Recent's first other chat on the
+    /// drawer's first screen of the smallest iPhone (iPhone SE, 3rd generation, default text size) in any mix; with 6,
+    /// more waiting chats than that and the fold row under them pushed it under the bottom bar.
+    /// Fixed here: no setting changes it, on iPhone or iPad.
+    static let attentionLimit = 5
+
+    /// What takes none of Recent's places (#28606): a chat waiting on you (a question or an approval, or a reply that
+    /// asked you something), one at work, one holding a reply nobody has read. Just Finished stays an ordinary chat.
+    enum Attention: CaseIterable, Sendable { case waiting, running, unread }
+
+    static func attention(of s: Session) -> Attention? {
+        // the order matters: a chat waiting on you is that before anything else
+        if s.state == .needsYou { return .waiting }
+        if case .asks = s.agentView.reason { return .waiting }
+        if s.state == .working { return .running }
+        if s.state == .unread { return .unread }
+        return nil
+    }
+
+    /// The sidebar's chats under its directions (#28606), as on the web: Waiting for You, then Recent, which keeps its
+    /// running and unread chats in its own order and adds the first `recentLimit` of the others. The waiting, running
+    /// and unread ones take none of those places and show at most `attentionLimit` together, the places going to the
+    /// waiting ones first, then in Recent's order.
+    struct Sections: Equatable {
+        var waiting: [Session] = []
+        var recent: [Session] = []
+        /// How many of each kind the limit folds away; the same while they are shown (the row then offers Show Less).
+        var folded: [Attention: Int] = [:]
+        /// Where the fold row goes: under Waiting for You when the limit reaches into it, else at the end of Recent;
+        /// nil with nothing to fold.
+        var foldAt: FoldPlace?
+
+        enum FoldPlace: Equatable { case waiting, recent }
+    }
+
+    /// `open`: the rows past the limit are shown too (a tap on the fold row).
+    static func sections(_ sessions: [Session], leaders: [String], main: SessionKey?, background: String?,
+                         tasks: AssistantTaskChats = .none, withTasks: Bool = false, order: [String] = [],
+                         limit: Int = attentionLimit, open: Bool = false) -> Sections {
+        let listed = ordered(sessions, leaders: leaders, main: main, background: background, tasks: tasks,
+                             withTasks: withTasks, order: order)
+        let waiting = listed.filter { attention(of: $0) == .waiting }
+        let rest = listed.filter { attention(of: $0) != .waiting }
+        let over = Array((waiting + rest.filter { attention(of: $0) != nil }).dropFirst(limit))
+        var out = Sections()
+        for s in over { if let kind = attention(of: s) { out.folded[kind, default: 0] += 1 } }
+        let hidden = open ? Set<String>() : Set(over.map(\.sessionID))
+        out.waiting = waiting.filter { !hidden.contains($0.sessionID) }
+        var ordinary = 0
+        out.recent = rest.filter { s in
+            if hidden.contains(s.sessionID) { return false }
+            if attention(of: s) != nil { return true }
+            ordinary += 1
+            return ordinary <= recentLimit
+        }
+        if !over.isEmpty { out.foldAt = waiting.count > limit ? .waiting : .recent }
+        return out
+    }
+
     /// The sidebar's Recent (#4873, #5195): the newest `recentLimit` conversations by last activity, whoever opened them
     /// (the user, Lark /agent, the Inbox…; a row says which with its source's mark), except the main one, the
     /// directions (listed above it), the hub's built-in background supervisor (#4927, listed with the scheduled tasks'
@@ -2641,15 +2879,45 @@ nonisolated enum AssistantSidebarGroups {
     /// open ones (no archived). `leaders`: the directions' session ids; `background`: the background supervisor's.
     /// `withTasks`: the user's Show Scheduled Task Chats (#8324) brings those last two back, by time with the rest.
     /// `order`: the user's own order (#23285, `ConversationOrder`): the conversations it names first, in it, then the rest
-    /// by time; Recent is the first `recentLimit` of that, as on the web.
+    /// by time; Recent is the first `recentLimit` of that that neither waits on you, works nor is unread (#28606: those
+    /// are `sections`' own), as on the web.
     static func recent(_ sessions: [Session], leaders: [String], main: SessionKey?, background: String?, tasks: AssistantTaskChats = .none,
                        withTasks: Bool = false, order: [String] = []) -> [Session] {
+        sections(sessions, leaders: leaders, main: main, background: background, tasks: tasks, withTasks: withTasks, order: order).recent
+    }
+
+    /// Recent's list before any limit: the chats `recent` describes, in the user's order, then by time.
+    static func ordered(_ sessions: [Session], leaders: [String], main: SessionKey?, background: String?, tasks: AssistantTaskChats = .none,
+                        withTasks: Bool = false, order: [String] = []) -> [Session] {
         let lead = Set(leaders)
         let rest = sessions.filter {
             $0.key != main && !lead.contains($0.sessionID)
                 && (withTasks || ($0.sessionID != background && AutoConversations.source(of: $0, tasks: tasks) != .task))
         }
-        return Array(ConversationOrder.sorted(newestFirst(rest), by: order).prefix(recentLimit))
+        return ConversationOrder.sorted(newestFirst(rest), by: order)
+    }
+
+    /// The sidebar's Persona chats as it lists them (#28723): Directions, then Waiting for You and Recent (`sections`),
+    /// then the rest of Recent's list (`ordered`, All Chats' only). The sidebar draws Directions, Waiting for You and
+    /// Recent from it, and Forward To lists Persona's chats by it.
+    struct Chats {
+        var directions: [DirectionEntry]
+        var sections: Sections
+        var rest: [Session]
+    }
+
+    /// `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats it knows (`AssistantTaskChatsStore`);
+    /// `open`: the rows past the attention limit are shown too (Forward To lists them in their place).
+    @MainActor static func chats(_ all: [Session], model: AppModel, tasks: AssistantTaskChats, open: Bool) -> Chats {
+        let main = model.assistantMain
+        let background = model.assistantConfig?.backgroundSupervisor
+        let drawn = Self.sections(all, leaders: model.assistantLeaders, main: main, background: background, tasks: tasks,
+                                  withTasks: model.recentTaskChats, order: model.conversationOrder, open: open)
+        let shown = Set((drawn.waiting + drawn.recent).map(\.sessionID))
+        let list = ordered(all, leaders: model.assistantLeaders, main: main, background: background, tasks: tasks,
+                           withTasks: model.recentTaskChats, order: model.conversationOrder)
+        return Chats(directions: directions(all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections),
+                     sections: drawn, rest: list.filter { !shown.contains($0.sessionID) })
     }
 
     /// Newest first, a fixed order for equal times (the sidebar's Recent).

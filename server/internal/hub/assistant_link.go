@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -65,6 +66,19 @@ var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() 
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
 		switch pattern {
+		case assistantwire.RouteUIPlacementsGet, assistantwire.RouteUIPlacementsPatch,
+			assistantwire.RoutePrivatePlacementsGet, assistantwire.RoutePrivatePlacementsPatch:
+			api.HandleFunc(pattern, h.forwardUIPlacements)
+			continue
+		case assistantwire.RouteCapabilityInspect:
+			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+				if !isFullCredential(principalOf(r.Context())) {
+					writeErr(w, http.StatusForbidden, i18n.Err("assistant-capabilities.owner_only"))
+					return
+				}
+				h.forwardOwned(w, r, h.byRequest)
+			})
+			continue
 		case assistantwire.RouteMachineGitStorage, assistantwire.RouteMachineReclaim:
 			api.HandleFunc(pattern, h.forwardMachineGitStorage())
 			continue
@@ -652,6 +666,7 @@ func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
 	}
 	devices := out.devices
 	res.Devices = &devices
+	res.GradingBasis = out.gradingBasis
 	if out.kept > 0 {
 		res.Kept = out.kept
 	}
@@ -691,7 +706,32 @@ func busCodedError(err error) error {
 func (h *Hub) managerHelloFor(ctx context.Context, id string) assistantwire.Hello {
 	hello := h.placedFor(assistantLink{h}.helloBase(), id)
 	hello.QuietPush, hello.PushGradingCards, hello.PushGrading = h.pushGradingForHello(ctx, id)
+	hello.AssistantName = h.assistantNameFor(ctx, id)
 	return hello
+}
+
+// assistantNameFor is what manager id's prompts call the assistant (Hello.AssistantName): the default manager's is
+// the sign-in identity's (the owner's custom name, else the chosen look's in the owner's language), another manager's
+// its own custom name. "" while that is Persona, so a hub with the default branding sends the hello it always did.
+func (h *Hub) assistantNameFor(ctx context.Context, id string) string {
+	name := h.customManagerName(ctx, id)
+	if id == h.defaultOwner(ctx) {
+		name = h.resolveSignInIdentity(ctx, h.userLang(), "").identity.AssistantName
+	}
+	// A look package's name is someone else's text: one line, no tags, at most 64 characters, before any prompt says it.
+	name = strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '<' || r == '>' {
+			return ' '
+		}
+		return r
+	}, name)), " ")
+	if r := []rune(name); len(r) > 64 {
+		name = strings.TrimSpace(string(r[:64]))
+	}
+	if name == defaultBrandName {
+		return ""
+	}
+	return name
 }
 
 // assistantHelloFor is manager.hello's answer for manager id, kept as what it last got.
@@ -711,7 +751,7 @@ func (h *Hub) assistantHelloFor(ctx context.Context, id string) assistantwire.He
 // placedFor is hello's placement for manager id, which acts only on the machines it owns (#5760, ownership.go): the
 // machines it owns, the hub's default machine when it owns that one (else its first own one, a local one first; ""
 // with none), and the launchers of its own machines only. Its manager.json's assistant.machine goes over that only
-// when it names one of them (assistant/ownconfig.go).
+// when it names one of them (assistant/ownconfig).
 func (h *Hub) placedFor(hello assistantwire.Hello, id string) assistantwire.Hello {
 	own := []string{}
 	for _, mid := range hello.Assistant.Machines {
@@ -933,7 +973,7 @@ func (a assistantRemote) Action(ctx context.Context, act assistantwire.Action) (
 }
 
 func (a assistantRemote) UserSpoke(ctx context.Context, r assistantwire.SessionRef) {
-	a.userSpoke(ctx, assistantwire.UserSpokeParams{SessionRef: r})
+	a.userSpoke(ctx, assistantwire.UserSpokeParams{SessionRef: r, Sender: assistantwire.UserSpokeSenderPerson})
 }
 
 func (a assistantRemote) userSpoke(_ context.Context, p assistantwire.UserSpokeParams) {

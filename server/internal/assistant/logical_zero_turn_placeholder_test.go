@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
@@ -283,11 +284,11 @@ func TestZeroTurnPlaceholderSwitchRecoversWithoutDeadlock(t *testing.T) {
 			code, raw := conversationSwitchTestCall(t, rig.s, http.MethodPost, "/api/v1/assistant/conversation-switches", "", `{"conversation_ids":["side-chat"],"launcher":"claude","model":"recovered-model","effort":"high"}`)
 			started := conversationSwitchTestDecode(t, code, raw)
 			item := conversationSwitchTestItemFor(t, started, "side-chat")
-			if item.Outcome != conversationSwitchSwitching {
+			if item.Outcome != convswitch.Switching {
 				t.Fatalf("switch did not start from 0-turn placeholder: %+v", started)
 			}
 
-			conversationSwitchTestDrive(t, rig.s, started.BatchID, map[string]string{"side-chat": conversationSwitchSwitched})
+			conversationSwitchTestDrive(t, rig.s, started.BatchID, map[string]string{"side-chat": convswitch.Switched})
 
 			c, err := rig.d.LogicalConversation(ctx, "server", "side-chat")
 			if err != nil || c == nil {
@@ -328,7 +329,7 @@ func TestZeroTurnPlaceholderHistoryReadsIntactEarlierOrEmpty(t *testing.T) {
 					t.Fatalf("load logical conversation: %+v %v", c, err)
 				}
 
-				page, err := rig.s.logicalHistoryPage(ctx, rig.d, c, historyParams{Turns: 10, LazyImages: true})
+				page, err := rig.s.logicalHistory().Page(ctx, rig.d, c, historyParams{Turns: 10, LazyImages: true})
 				if err != nil {
 					t.Fatalf("backward history page failed on 0-turn placeholder: %v", err)
 				}
@@ -337,7 +338,7 @@ func TestZeroTurnPlaceholderHistoryReadsIntactEarlierOrEmpty(t *testing.T) {
 				}
 
 				after := 0
-				fwd, err := rig.s.logicalHistoryPage(ctx, rig.d, c, historyParams{After: &after, LazyImages: true})
+				fwd, err := rig.s.logicalHistory().Page(ctx, rig.d, c, historyParams{After: &after, LazyImages: true})
 				if err != nil {
 					t.Fatalf("forward history page failed on 0-turn placeholder: %v", err)
 				}
@@ -371,7 +372,7 @@ func TestZeroTurnPlaceholderHistoryReadsIntactEarlierOrEmpty(t *testing.T) {
 		if err != nil || c == nil {
 			t.Fatalf("load logical conversation: %+v %v", c, err)
 		}
-		page, err := rig.s.logicalHistoryPage(ctx, rig.d, c, historyParams{Turns: 10, LazyImages: true})
+		page, err := rig.s.logicalHistory().Page(ctx, rig.d, c, historyParams{Turns: 10, LazyImages: true})
 		if err != nil {
 			t.Fatalf("empty 0-turn placeholder history errored: %v", err)
 		}
@@ -390,8 +391,8 @@ func TestZeroTurnPlaceholderSendSelfHealsAndDeliversFirstTurn(t *testing.T) {
 		if err != nil {
 			t.Fatalf("conversation_send refused 0-turn placeholder: %v", err)
 		}
-		if !strings.Contains(reply, "side-chat") {
-			t.Fatalf("unexpected conversation_send reply: %q", reply)
+		if q := queuedRelays(rig.s, "side-chat"); len(q) != 1 || !q[0].DeliveryQueued || !strings.Contains(reply, conversationName(proto.Session{SessionID: "side-chat"}, "main-chat")) {
+			t.Fatalf("conversation_send should report and keep a receiver-queued receipt for side-chat: reply %q, relay queue %+v", reply, q)
 		}
 
 		waitFor(t, "zero-turn placeholder self-heal delivery", func() bool {
@@ -649,7 +650,7 @@ func TestMissingTranscriptWithRealHistoryRemainsProtected(t *testing.T) {
 			origSegments := len(c.Segments)
 
 			// 1. History read must NOT swallow missing real history.
-			if _, err := rig.s.logicalHistoryPage(ctx, rig.d, c, historyParams{Turns: 10, LazyImages: true}); err == nil {
+			if _, err := rig.s.logicalHistory().Page(ctx, rig.d, c, historyParams{Turns: 10, LazyImages: true}); err == nil {
 				t.Fatal("logicalHistoryPage silently hid missing real-history segment")
 			}
 
