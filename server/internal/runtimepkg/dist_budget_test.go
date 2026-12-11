@@ -501,7 +501,9 @@ func TestDistBudget(t *testing.T) {
 	// the requested explicit mode across a real drift in `integrations/antigravity/lib/runtime.js` (regression of
 	// #29431) adds 101 B packed on clean main 99e83f91dc (454,826 B -> 454,927 B, Go 1.27.1). The previous ceiling
 	// had 81 B of headroom, so raise it by the measured 20 B rather than weakening the check.
-	const budget = 454_927
+	// Profile-scoped Antigravity OAuth recovery and conversation indexes add 3,556 B
+	// (454,923 B -> 458,479 B, measured with Go 1.27.1).
+	const budget = 458_479
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
