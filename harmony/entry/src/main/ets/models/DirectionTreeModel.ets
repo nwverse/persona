@@ -35,9 +35,10 @@ export class DirectionTreeModel {
     return directionNodeForHome(this.directionTree, home, id);
   }
 
-  runningConversationIds(): Set<string> {
+  runningConversationIds(): Set<string> | undefined {
+    if (!this.sidebarConversationTreesEnabled()) return undefined;
     const ids = new Set<string>();
-    if (this.sidebarConversationTreesEnabled() && this.directionTreeConversationHomes) {
+    if (this.directionTreeConversationHomes) {
       for (const node of this.directionTree.conversations) if (node.running) ids.add(node.id);
     }
     return ids;

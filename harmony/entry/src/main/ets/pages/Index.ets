@@ -2092,7 +2092,7 @@ struct Index {
             this.directionsSheetShown = false;
             this.openPickedChat(row);
           },
-          onOpenTask: (taskId: string, title: string) => this.openSidebarTreeTarget(new ResourceRow(taskId, title, 'todo')),
+          onOpenTask: (taskId: string, title: string) => { void this.openLinkedResource(new ResourceRow(taskId, title, 'todo')); },
           onClose: () => { this.directionsSheetShown = false; }
         })
       }
