@@ -954,6 +954,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                     val chatWiring by chatWiringSource().current.collectAsStateWithLifecycle()
                     val sidebarManagement = chatWiring?.takeIf { it.scope.path == session.identity }?.assistantManagement
                     AssistantSidebarContent(assistant, session.assistant, sidebar.active, sidebarOperations, session.demo != null,
+                        pendingRequests = pending.filter { counts.owned(it) && counts.directoryVisible(it) },
                         onOpen = { key ->
                             dismissSidebar()
                             val route = ChatRoute(key.machineId, key.sessionId, ConversationKind.Assistant)

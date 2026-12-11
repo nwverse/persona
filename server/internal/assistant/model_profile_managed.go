@@ -180,6 +180,7 @@ func (s *Service) modelProfileOwnChange(ctx context.Context, p *modelProfileProp
 	ch.decisionClass = proto.DecisionDirection
 	reversibleOK := true
 	if !p.capture {
+		ch.cardDiff = p.bindingsCardDiff
 		verdict := settings.EvaluateProfileBindingsGuard(p.before, p.after,
 			func(id string) bool { return s.models().IsAPIProvider(ctx, id) },
 			func(name string) bool { return s.models().IsAPILauncher(ctx, name) },
