@@ -2210,7 +2210,7 @@ internal fun AssistantDrawer(
             showMainShortcut = !groups.conversationTreeEnabled,
         )
         val mainRow: @Composable () -> Unit = {
-            DirectionLeadRows(groups.secretary, stringResource(R.string.assistant_main_conversation),
+            DirectionLeadRows(groups.secretary, stringResource(R.string.assistant_main_chat),
                 GroupPosition.Single, onOpenTodo, onOpenAgent, shadedPlace,
                 compact = narrowDrawer, mode = SidebarTreeMode.Main, onOpenConversation = onOpen) { _, disclosure ->
                 MainConversationRow(groups.main,
@@ -2839,7 +2839,7 @@ private fun MainConversationRow(main: Session?, selected: Boolean, hasMain: Bool
     var menu by remember { mutableStateOf(false) }
     val status = main?.conversationStatus()
     val pending = activity?.pending ?: main?.pendingInteractions ?: 0
-    val title = stringResource(R.string.assistant_main_conversation)
+    val title = stringResource(if (activity == null) R.string.assistant_main_conversation else R.string.assistant_main_chat)
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (compact && disclosure != null) {

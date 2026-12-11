@@ -128,7 +128,7 @@ class SidebarConversationTreesTest {
         compose.onNodeWithTag("sidebar-header-main").assertDoesNotExist()
         compose.onNodeWithTag("sidebar-main-progress", useUnmergedTree = true).assertExists()
         compose.onNodeWithContentDescription("1 need you", useUnmergedTree = true).assertExists()
-        compose.onNodeWithContentDescription("To-dos of Main conversation").performClick()
+        compose.onNodeWithContentDescription("To-dos of Main chat").performClick()
         compose.onNodeWithText("Prepare the brief").assertExists()
         compose.onNodeWithContentDescription("To-dos of Weekend planning").performClick()
         compose.onNodeWithText("Research Agent").performClick()
