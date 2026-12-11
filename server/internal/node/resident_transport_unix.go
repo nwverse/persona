@@ -180,6 +180,25 @@ func inheritedResidentTransport(config LocalConfig) (*ResidentTransport, bool, e
 	return t, true, nil
 }
 
+func (o *socketOwner) repairAttachLocked(path, stage string) (*socketBinding, error) {
+	attachEndpoint := o.endpoints[path]
+	attachBinding := attachEndpoint.binding
+	if attachBinding != nil && attachBinding.matchesPath() {
+		return attachBinding, nil
+	}
+	repairCtx, cancel := context.WithTimeout(context.Background(), socketLockWait)
+	reason, err := o.listenReasonLocked(repairCtx, path, false, nil)
+	cancel()
+	if err != nil {
+		return nil, fmt.Errorf("repair attach socket %s %s: %w", path, stage, err)
+	}
+	if reason != "" {
+		o.logfLocked("socket %s %s, re-creating", path, reason)
+		o.logfLocked("listening on %s", path)
+	}
+	return attachEndpoint.binding, nil
+}
+
 // PrepareExec duplicates the attach listener and run lock, and each requested
 // kept listener whose binding still matches the path. The write gate holds the
 // same listener generation through the identity check and descriptor copy.
@@ -187,16 +206,9 @@ func (t *ResidentTransport) PrepareExec(check nodeupdate.Check) (*ResidentFiles,
 	o := t.sockets
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	attachEndpoint := o.endpoints[t.config.AttachPath]
-	attachBinding := attachEndpoint.binding
-	if attachBinding == nil || !attachBinding.matchesPath() {
-		repairCtx, cancel := context.WithTimeout(context.Background(), socketLockWait)
-		err := o.listenLocked(repairCtx, t.config.AttachPath, false, nil)
-		cancel()
-		if err != nil {
-			return nil, fmt.Errorf("repair attach socket %s before exec: %w", t.config.AttachPath, err)
-		}
-		attachBinding = attachEndpoint.binding
+	attachBinding, err := o.repairAttachLocked(t.config.AttachPath, "before exec")
+	if err != nil {
+		return nil, err
 	}
 	listener, err := attachBinding.ln.File()
 	if err != nil {
@@ -285,16 +297,9 @@ func (o *socketOwner) quiesce() func() {
 func (f *ResidentFiles) Exec(path string, args, env []string) error {
 	f.owner.mu.Lock()
 	defer f.owner.mu.Unlock()
-	attachEndpoint := f.owner.endpoints[f.attachPath]
-	attachBinding := attachEndpoint.binding
-	if attachBinding == nil || !attachBinding.matchesPath() {
-		repairCtx, cancel := context.WithTimeout(context.Background(), socketLockWait)
-		err := f.owner.listenLocked(repairCtx, f.attachPath, false, nil)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("repair attach socket %s at exec: %w", f.attachPath, err)
-		}
-		attachBinding = attachEndpoint.binding
+	attachBinding, err := f.owner.repairAttachLocked(f.attachPath, "at exec")
+	if err != nil {
+		return err
 	}
 	attachFile := f.listener
 	if attachBinding != f.attachBinding {

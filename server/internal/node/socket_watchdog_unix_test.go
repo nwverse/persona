@@ -40,6 +40,12 @@ func (b *syncLogBuffer) count(substr string) int {
 	return strings.Count(b.buf.String(), substr)
 }
 
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
 func (b *syncLogBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -406,9 +412,9 @@ func TestSocketWatchdogLogsRepairAndPersistentFailureOnce(t *testing.T) {
 }
 
 // TestSocketWatchdogRealRuntimeSDKReconnects runs the real JavaScript runtime SDK
-// (integrations/runtime-sdk/lib/runtime.js) against a live resident node, replaces runtime.sock
-// with a dead socket, drops the old connection, and verifies the SDK reconnects automatically
-// without restarting the node and answers RPCs on the rebuilt socket.
+// (integrations/runtime-sdk/lib/runtime.js) against a live resident node after replacing
+// runtime.sock with a dead socket, and verifies the SDK connects automatically once the watchdog
+// repairs runtime.sock without restarting the node and answers RPCs on the rebuilt socket.
 func TestSocketWatchdogRealRuntimeSDKReconnects(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
@@ -459,13 +465,13 @@ const rt = createRuntime({
   log: (msg) => console.error(msg),
 });
 rt.start();
-process.on('SIGTERM', () => { rt.stop().finally(() => process.exit(0)); });
+process.on('SIGTERM', () => { rt.stop(); process.exit(0); });
 setInterval(() => {}, 1 << 30);
 `, sdkPath, config.RuntimePath)
 
 	cmd := exec.CommandContext(ctx, nodeBin, "--input-type=module", "-e", script)
 	var sdkStderr syncLogBuffer
-	cmd.Stderr = &sdkStderrWriter{buf: &sdkStderr}
+	cmd.Stderr = &sdkStderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +487,7 @@ setInterval(() => {}, 1 << 30);
 		t.Fatal("runtime.sock was not replaced by a new listener inode")
 	}
 
-	// Verify the reconnected SDK answers a real runtime RPC on the repaired socket.
+	// Verify the connected SDK answers a real runtime RPC on the repaired socket.
 	rpcCtx, rpcCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer rpcCancel()
 	var res struct {
@@ -490,7 +496,7 @@ setInterval(() => {}, 1 << 30);
 		} `json:"models"`
 	}
 	if err := lookupTestRuntime(rh.reg, "agy").peer.Call(rpcCtx, "launchers.models", map[string]any{}, &res); err != nil {
-		t.Fatalf("launchers.models after reconnect failed: %v\nsdk stderr:\n%s", err, sdkStderr.String())
+		t.Fatalf("launchers.models after runtime.sock repair failed: %v\nsdk stderr:\n%s", err, sdkStderr.String())
 	}
 	if len(res.Models) != 1 || res.Models[0].ID != "reconnected-model" {
 		t.Fatalf("unexpected models reply: %+v", res)
@@ -513,12 +519,4 @@ func TestSetupFakeAgyWarmIsolatesFromPersonaHome(t *testing.T) {
 	if !strings.HasPrefix(RuntimeSocketPath(), fx.home) {
 		t.Fatalf("RuntimeSocketPath() = %q, want under fixture home %q", RuntimeSocketPath(), fx.home)
 	}
-}
-
-type sdkStderrWriter struct{ buf *syncLogBuffer }
-
-func (w *sdkStderrWriter) Write(p []byte) (int, error) {
-	w.buf.mu.Lock()
-	defer w.buf.mu.Unlock()
-	return w.buf.buf.Write(p)
 }

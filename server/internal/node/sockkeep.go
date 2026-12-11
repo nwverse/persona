@@ -28,8 +28,26 @@ type socketOwner struct {
 	mu        sync.Mutex
 	lockPath  string
 	lock      *os.File
+	logf      func(string, ...any)
 	closed    bool
 	endpoints map[string]*socketEndpoint
+}
+
+func (o *socketOwner) setLogf(logf func(string, ...any)) {
+	if logf == nil {
+		return
+	}
+	o.mu.Lock()
+	o.logf = logf
+	o.mu.Unlock()
+}
+
+func (o *socketOwner) logfLocked(format string, args ...any) {
+	if o.logf != nil {
+		o.logf(format, args...)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "node: "+format+"\n", args...)
 }
 
 // Each endpoint keeps its first accept loop through directory-entry repair.

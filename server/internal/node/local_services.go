@@ -16,6 +16,7 @@ type localServices struct {
 }
 
 func (o *socketOwner) startLocal(ctx context.Context, config LocalConfig, rh *RuntimeHost, offline *standby, logf func(string, ...any)) (*localServices, func()) {
+	o.setLogf(logf)
 	ctx, cancel := context.WithCancel(ctx)
 	wake := make(chan struct{}, 1)
 	lastErr := make(map[string]string)
