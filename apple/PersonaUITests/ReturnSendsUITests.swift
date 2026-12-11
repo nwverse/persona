@@ -95,9 +95,8 @@ final class ReturnSendsUITests: XCTestCase {
         app.terminate()
         app.launchArguments = ["-AppleLanguages", "(\(language))", "-ui.returnSends", "YES", "-ui.scheme", appearance, "-tab", "settings"]
         app.launchPinned()
-        XCTAssertTrue(app.openSettingsAdvancedPage(), "no Settings › Advanced:\n\(app.debugDescription)")
-        let row = app.settingsAdvancedRow("settings-appearance")
-        XCTAssertTrue(row.waitForExistence(timeout: 20), "no Appearance row:\n\(app.debugDescription)")
+        let row = app.settingsEntry("settings-appearance")
+        XCTAssertTrue(row.waitForExistence(timeout: 20), "no Appearance & Navigation on the Settings home:\n\(app.debugDescription)")
         row.tap()
         let toggle = element("settings-return-sends")
         XCTAssertTrue(toggle.waitForExistence(timeout: 10), "no Return Key Sends switch:\n\(app.debugDescription)")
