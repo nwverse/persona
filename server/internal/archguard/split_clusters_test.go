@@ -118,8 +118,9 @@ var movedClusters = []struct {
 	// The conversation switch book (#7891): the conversations_switch tool and routes, the durable batches of logical
 	// switches, restore and cancel, the wake, and the marks the automatic batches carry. convswitch_wire.go is the
 	// root's side of that boundary, and the automatic batches that stay in the root (limit_fallback.go,
-	// machine_fallback.go, models_lark_agent_existing.go; the idle rotation is assistant/autofresh's) match no prefix;
-	// the root's conversations_switch_*_test.go integration tests are tests, which this check does not read.
+	// machine_fallback.go; the idle rotation is assistant/autofresh's, an existing Lark /agent conversation's runtime
+	// change assistant/larkagentmodel's) match no prefix; the root's conversations_switch_*_test.go integration tests
+	// are tests, which this check does not read.
 	{"assistant", "assistant/convswitch", []string{"conversations_switch"}, nil},
 	// The chat search index (#7891): the index, its sweep and reads, the dropped conversations' rows and the search
 	// route. The root keeps search_reindex.go (emptying the index from the command line) and
@@ -330,6 +331,22 @@ var movedClusters = []struct {
 	// leaf package with no Host that main.go calls. owndb_wire.go (drop-shared-tables' command, which reads hub.json)
 	// matches no prefix; the root's owndb_test.go keeps the database kit its tests share.
 	{"assistant", "assistant/owndb", []string{"owndb.go", "drop_shared", "freespace_"}, nil},
+	// The calls going on now on the owner's devices (#7891, #21320): the registry, its routes, the review meeting's call
+	// the urgent calls register and the sweep. livecalls_wire.go (the Host with the apps' live_calls message, the alias
+	// of the registry the Service keeps, and the forwarders service.go and urgentcall_wire.go call) matches no prefix;
+	// the root's integration tests keep their file's name.
+	{"assistant", "assistant/livecalls", []string{"live_calls"}, nil},
+	// The saved places (#7891, #1598): the places the user names with their coordinates and reminder radius, the routes
+	// the app keeps them with and the list_places and save_place tools. savedplaces_wire.go (the accessor, the Host, the
+	// alias of the book the Service keeps and the forwarders service.go and tools.go call) matches no prefix; the
+	// root's integration tests keep their file's name.
+	{"assistant", "assistant/savedplaces", []string{"places"}, nil},
+	// An existing Lark /agent conversation following its purpose's model (#7891): the purpose's binding applied to a
+	// new input on the same execution, or one automatic switch onto the purpose's launcher queued in the conversation
+	// switch book. larkagentmodel_wire.go (the Host, the two origin reads it asks for and the names start.go and
+	// logical_calls.go call) matches no prefix; the root's models_lark_agent_existing_test.go is a test, which this
+	// check does not read.
+	{"assistant", "assistant/larkagentmodel", []string{"models_lark_agent_existing"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

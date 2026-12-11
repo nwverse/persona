@@ -272,8 +272,8 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
         data-user-bubble data-from-card={fromCard.view} data-items={[msg.id, ...msg.images.map((i) => i.id)].join(" ")}>
         {msg.images.length > 0 && <MessagePictures items={msg.images} mid={mid} sid={sid} />}
         {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
-        {contexts.length > 0 && <ContextGroup contexts={contexts} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
+        {contexts.length > 0 && <ContextGroup contexts={contexts} />}
         <CardReplyNote reply={{ ...fromCard, text: whole }} attached={attached} loaded={Boolean(cardPlace?.loaded)} mid={mid} sid={sid} />
         {full.more}
         {delivery}
@@ -295,8 +295,9 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
           </MessageActions>
         ) : imageStrip}
         {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
-        {remaining.length > 0 && <ContextGroup contexts={remaining} />}
+        {/* the composer's order (#29430): pictures, files, context chips, then forwards, quotes and comments in the bubble */}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
+        {remaining.length > 0 && <ContextGroup contexts={remaining} />}
         {editNode ?? ((displayText || forwards.length > 0) && (
           <MessageActions text={displayText} loadFull={loadFullText} editText={displayTrailer
             ? `${displayContexts.map((c) => contextXML({ ...c, kind: c.kind as ContextRef["kind"], title: c.title ?? "", url: c.url ?? "" })).join("\n")}\n\n${displayText}${displayTrailer}`

@@ -377,9 +377,9 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   // Show more row repeating what that row says. Pinned-tag chats render in their groups while ungrouped chats stay
   // capped to recentCount, so header counts only see rows actually drawn in the sidebar.
   const chatOrder = useMemo(
-    () => personaChatOrder({ assistant, conversations: allConversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, treeRunningIds }),
+    () => personaChatOrder({ assistant, conversations: allConversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, treeRunningIds, sections: convPlacement }),
     // directionNames and baseCounts re-run when direction tree / leaders metadata refreshes directionExternal.
-    [assistant, allConversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, directionNames, baseCounts, treeRunningIds],
+    [assistant, allConversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, directionNames, baseCounts, treeRunningIds, convPlacement],
   );
   const { directions, own: ownChats, chats: shownChats, groupList, tagGroups: pinnedTagGroups, ungrouped: ungroupedChats, plan } = chatOrder;
   const [groupEditor, setGroupEditor] = useState<{ anchor: HTMLElement; chat?: Session; tag?: string } | null>(null);
@@ -708,7 +708,8 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
               </>
             }
           >
-            {/* A flat list starts at the title's edge. Pinned directions, tags and Recent sit a level in; 等你回复 alone moves nothing in. */}
+            {/* A flat list starts at the title's edge. Pinned directions, tags and Recent sit a level in; 等你回复 alone moves nothing in.
+                Keep {...arrange} on the shared container so hold-arrange drag-and-drop works across tag groups and Recent (#25940). */}
             <div className={indented ? "sidebar-indent" : undefined} {...arrange}>
               {convPlacement.sectionOrder.map((sectionId) => {
                 if (sectionId === NAV_CONVERSATION_PINNED_SECTION) {
