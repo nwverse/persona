@@ -1,11 +1,11 @@
 // Token usage (#10042, the iPhone's TokenUsagePage; docs/web/web.md): the Resources page's token section (#21789,
 // machines/TokenSection.tsx; the token calendar's line opens it). Each day: the calendar with the last 7 and 30 days'
 // tokens over it and the picked day in depth beside it (today's total is the summary card's above). Then one breakdown
-// card with one range picker (TokenProjects.tsx UsageBreakdown, #29410): by project, model, computer or agent, with the
-// range's tokens by kind and its days by the hour beside them; a picked project replaces the page until Back. Read
+// card with one range picker (TokenProjects.tsx UsageBreakdown, #29410): by project, model, computer and agent, with the
+// range's tokens by kind and its days by the hour beside them; a picked project opens in a dialog over the page. Read
 // when it opens and when the tab comes back to the front, never on a timer. Its own styles are token-usage.css; its
 // strings are the calendar's namespace.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { t } from "../../i18n";
 import { dayTotal, fetchUsageDays, fetchUsageHours, type UsageDays, type UsageHours } from "../../lib/usage-history";
 import { fetchUsageProjects, type UsageProject, type UsageProjects } from "../../lib/usage-projects";
@@ -14,7 +14,7 @@ import { TokenSkeleton } from "../machines/TokenSkeleton";
 import { UsageFailed } from "./TokenFailed";
 import TokenCalendar from "./TokenCalendar";
 import { Legend } from "./TokenHours";
-import { ProjectDetail, UsageBreakdown } from "./TokenProjects";
+import { ProjectDialog, UsageBreakdown } from "./TokenProjects";
 import "./token-usage.css";
 
 /** What the page reads: a year of days (as many weeks as the page shows), and the last 7 days by the hour. */
@@ -78,40 +78,22 @@ function Section({ title, area, children }: { title: string; area: string; child
   );
 }
 
-/** project: the project to show instead of the page (By project's breakdown, the dialog's title going back), picked
- *  with onProject. Its range (today, 3 or 7 days) is the list's: the one picked stays. */
+/** project: the project open in its dialog over the page (By project's breakdown, TokenProjects.tsx ProjectDialog),
+ *  picked with onProject (null closes it; without onProject there is no By project). Its range (today, 3 or 7 days) is
+ *  the page's: the one picked stays. */
 export default function TokenUsage({ project, onProject }: { project?: UsageProject | null; onProject?: (p: UsageProject | null) => void } = {}) {
   const { days, hours, projects, failed, retry } = useUsage();
   const [range, setRange] = useState(2); // the last 7 days, as the page's other sections
-  const top = useRef<HTMLDivElement>(null);
-  const shown = useRef(project?.key);
-  useEffect(() => { // into a project or back: from its top (the dialog keeps its scroll otherwise)
-    if (shown.current === project?.key) return;
-    shown.current = project?.key;
-    top.current?.scrollIntoView?.({ block: "start" });
-  }, [project?.key]);
-  if (project) {
-    return (
-      <div ref={top} data-token-usage-page>
-        <ProjectDetail project={project} range={range} onRange={setRange} />
-      </div>
-    );
-  }
   return (
-    <div ref={top} data-token-usage-page>
-          {days && (
-            <>
-              <Section title={t("tokencalendar.each_day")} area="days">
-                {days.days.some((d) => dayTotal(d) > 0) ? (
-                  <TokenCalendar days={days} hours={hours} page footer={<Legend />} />
-                ) : (
-                  <NoDays />
-                )}
-              </Section>
-            </>
-          )}
-          {(projects || hours) && <UsageBreakdown data={projects} hours={hours} range={range} onRange={setRange} onOpen={onProject} />}
-          {!days && !hours && (failed ? <UsageFailed onRetry={retry} /> : <TokenSkeleton />)}
+    <div data-token-usage-page>
+      {days && (
+        <Section title={t("tokencalendar.each_day")} area="days">
+          {days.days.some((d) => dayTotal(d) > 0) ? <TokenCalendar days={days} hours={hours} page footer={<Legend />} /> : <NoDays />}
+        </Section>
+      )}
+      {(projects || hours) && <UsageBreakdown data={projects} hours={hours} range={range} onRange={setRange} onOpen={onProject} />}
+      {!days && !hours && (failed ? <UsageFailed onRetry={retry} /> : <TokenSkeleton />)}
+      {projects && onProject && <ProjectDialog data={projects} project={project ?? null} range={range} onRange={setRange} onPick={onProject} />}
     </div>
   );
 }

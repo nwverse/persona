@@ -33,7 +33,7 @@ import { dayTotal, type UsageHours } from "../../lib/usage-history";
 import { modelLabel } from "../../lib/session-models";
 import { useMedia } from "../../lib/viewport";
 import { AgentMark } from "../../ui/AgentMark";
-import { cx, Loading } from "../../ui/atoms";
+import { cx, Dialog, IconButton, Loading } from "../../ui/atoms";
 import { InfoTip } from "../../ui/InfoTip";
 import { Icon, type IconName } from "../../ui/icons";
 import { SHEET_QUERY } from "../../ui/overlay";
@@ -581,11 +581,12 @@ export function UsageBreakdown({ data, hours, range, onRange, onOpen }: {
 
 // ---- one project ----
 
+/** A part of a project's breakdown: in its dialog, flat on the dialog's surface, a hairline above (no card in a card). */
 function Card({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <section className="mt-5 min-w-0">
-      <h2 className="mb-1.5 px-1 text-label font-medium text-ink-3">{title}</h2>
-      <div className="rounded-card bg-surface px-4 py-3 shadow-card">{children}</div>
+    <section className="tu-dsec">
+      <h2>{title}</h2>
+      {children}
     </section>
   );
 }
@@ -833,7 +834,7 @@ export function ProjectDetail({ project, range, onRange }: { project: UsageProje
   const placeTop = Math.max(1, ...b.places.map((pl) => projectTotal(pl.tokens)));
   return (
     <div data-token-project={p.key}>
-      <div className="rounded-card bg-surface px-4 py-3 shadow-card">
+      <div className="tu-dhead">
         <div className="flex items-center gap-2">
           <span className="shrink-0" style={{ color: groupColor(p.group) }}>
             <Icon name={KIND_ICON[p.kind]} size={17} />
@@ -914,19 +915,51 @@ export function ProjectDetail({ project, range, onRange }: { project: UsageProje
           </div>
         </Card>
       )}
-      <div className={phone ? "" : "grid grid-cols-2 gap-x-3"}>{breakdown}</div>
+      <div className={phone ? "" : "tu-dgrid"}>{breakdown}</div>
     </div>
   );
 }
 
-/** The dialog's title while a project is open: back to the list, and the project's name. */
-export function ProjectTitle({ project, onBack }: { project: UsageProject; onBack: () => void }) {
-  return (
-    <span className="flex min-w-0 items-center gap-1.5">
-      <button type="button" onClick={onBack} aria-label={t("tokencalendar.project_back")} title={t("tokencalendar.project_back")} className="flex shrink-0 text-ink-3">
-        <Icon name="chevronLeft" size={16} />
-      </button>
-      <span className="truncate">{projectName(project)}</span>
+/** A project in depth (#29410): its breakdown (ProjectDetail) in the app's drill-down dialog, over the page, which
+ *  stays where it was (a centred card on a desktop, a sheet on a phone; Escape, the close button or Back closes it).
+ *  Its title names the project and steps to the one before or after it in the list's order for the range; the range
+ *  is the page's, so changing it here changes it there. data: GET /usage/projects; project: the one open (null:
+ *  closed); onPick: open another one, or null to close. */
+export function ProjectDialog({ data, project, range, onRange, onPick }: {
+  data: UsageProjects;
+  project: UsageProject | null;
+  range: number;
+  onRange: (i: number) => void;
+  onPick: (p: UsageProject | null) => void;
+}) {
+  const r = data.ranges[range] ?? data.ranges[data.ranges.length - 1];
+  const order = useMemo(() => {
+    const g = projectGroups(r);
+    return [...g.development, ...g.other, ...g.unknown];
+  }, [r]);
+  // what it showed while open: the dialog keeps drawing it as it leaves
+  const kept = useRef(project);
+  if (project) kept.current = project;
+  const shown = project ?? kept.current;
+  const at = shown ? order.findIndex((p) => p.key === shown.key) : -1;
+  const prev = at > 0 ? order[at - 1] : undefined;
+  const next = at >= 0 && at < order.length - 1 ? order[at + 1] : undefined;
+  const title = shown && (
+    <span className="flex min-w-0 items-center gap-2" data-token-project-title>
+      <span className="flex shrink-0" style={{ color: groupColor(shown.group) }}>
+        <Icon name={KIND_ICON[shown.kind]} size={16} />
+      </span>
+      <span className="min-w-0 truncate">{projectName(shown)}</span>
+      {at >= 0 && <span className="tu-dcount">{`${at + 1}\u2009/\u2009${order.length}`}</span>}
+      <span className="flex shrink-0 items-center gap-0.5">
+        <IconButton icon="chevronLeft" label={t("tokencalendar.project_prev")} size={26} iconSize={14} disabled={!prev} onClick={() => prev && onPick(prev)} />
+        <IconButton icon="chevronRight" label={t("tokencalendar.project_next")} size={26} iconSize={14} disabled={!next} onClick={() => next && onPick(next)} />
+      </span>
     </span>
+  );
+  return (
+    <Dialog open={!!project} onClose={() => onPick(null)} title={title} width={760} closeOnBack>
+      {shown && <ProjectDetail key={shown.key} project={shown} range={range} onRange={onRange} />}
+    </Dialog>
   );
 }

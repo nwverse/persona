@@ -95,8 +95,6 @@
 
 /* Token usage on the page (TokenSection.tsx, TokenUsagePage.tsx): each day, then the breakdown, both across. */
 .rs-tokens { container-type: inline-size; }
-.rs-back { display: inline-flex; align-items: center; gap: 4px; margin-bottom: 4px; font-size: var(--text-label); color: var(--ink-2); border-radius: 4px; }
-.rs-back:hover { color: var(--ink); }
 
 /* the token section loading (TokenSkeleton.tsx): its finished shapes, the cards as the sections' */
 .rs-skel span { display: block; }

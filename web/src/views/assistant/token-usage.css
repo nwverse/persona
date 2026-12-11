@@ -82,3 +82,11 @@
    text's edges */
 .tu-row { width: calc(100% + 16px); margin-inline: -8px; padding-inline: 8px; border-radius: var(--radius-control); }
 .tu-row:hover { background: var(--hover); }
+
+/* a project in its dialog (TokenProjects.tsx ProjectDialog / ProjectDetail): the parts flat on the dialog's surface,
+   a hairline between them, the computers / Agents / models / launchers two across on a wide dialog */
+.tu-dhead { padding-bottom: 4px; }
+.tu-dsec { min-width: 0; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.tu-dsec > h2 { margin-bottom: 8px; font-size: var(--text-label); font-weight: 500; color: var(--ink-3); }
+.tu-dgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 28px; }
+.tu-dcount { flex: none; margin-left: 4px; font-size: var(--text-label); font-weight: 400; color: var(--ink-3); font-variant-numeric: tabular-nums; }

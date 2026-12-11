@@ -408,10 +408,14 @@ describe("By project (#16530)", () => {
     expect(host.textContent).not.toContain("按项目");
   });
 
-  it("shows a project's breakdown: totals, by day, its worktrees and folders, computers, Agents, models, launchers", async () => {
+  it("shows a project's breakdown in a dialog: totals, by day, its worktrees and folders, computers, Agents, models, launchers", async () => {
     await show(<TokenUsage project={repo(500, 0.5) as never} onProject={() => {}} />);
+    await act(async () => {});
     expect(hub.calls).toContain("/usage/projects/detail?key=git%3Agithub.com%2Facme%2Fapp");
-    const page = host.querySelector("[data-token-project]")!;
+    // over the page, which stays: the dialog is the document's, not the section's
+    expect(host.querySelector("[data-tu=breakdown]")).not.toBeNull();
+    expect(host.querySelector("[data-token-project]")).toBeNull();
+    const page = document.querySelector("[role=dialog] [data-token-project]")!;
     const text = page.textContent ?? "";
     for (const s of ["占全部", "请求", "42", "缓存命中", "93%", "每天", "目录与 worktree", "~/code/app", "~/code/app-wt/feature", "按电脑", "Studio", "已移除的电脑", "按 Agent", "Claude Code", "按模型", "按启动器"]) {
       expect(text).toContain(s);
@@ -439,7 +443,7 @@ describe("By project (#16530)", () => {
     // today: by the hour
     const today = [...page.querySelectorAll<HTMLButtonElement>("[role=radio]")].find((b) => b.textContent === "今天")!;
     await act(async () => today.click());
-    expect(page.textContent).toContain("每小时");
+    expect(document.querySelector("[role=dialog] [data-token-project]")?.textContent).toContain("每小时");
   });
 });
 
@@ -522,17 +526,26 @@ describe("By model (#23284)", () => {
 });
 
 describe("a project on the Resources page", () => {
-  it("replaces the token section until its title goes back to the list", async () => {
+  it("opens over the page, steps to the next and back, and closes leaving the page where it was", async () => {
     await show(<TokenSection />);
     const section = () => host.querySelector<HTMLElement>("[data-resources-tokens]")!;
+    const dialog = () => document.querySelector<HTMLElement>("[role=dialog]");
     const row = [...section().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("acme/app"))!;
     await act(async () => row.click());
     await act(async () => {});
-    expect(section().querySelector("[data-token-project]")).not.toBeNull();
-    const back = section().querySelector<HTMLButtonElement>('[aria-label="返回「按项目」"]')!;
-    expect(back).not.toBeNull();
-    await act(async () => back.click());
-    expect(section().querySelector("[data-token-project]")).toBeNull();
+    expect(dialog()?.querySelector("[data-token-project]")?.getAttribute("data-token-project")).toBe("git:github.com/acme/app");
+    expect(section().querySelector("[data-tu=breakdown]")).not.toBeNull(); // the list stays under it
+    const button = (label: string) => dialog()!.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+    expect(button("上一个项目").disabled).toBe(true); // the first of the list
+    await act(async () => button("下一个项目").click());
+    await act(async () => {});
+    expect(dialog()?.querySelector("[data-token-project-title]")?.textContent).not.toContain("acme/app");
+    await act(async () => button("上一个项目").click());
+    await act(async () => {});
+    expect(dialog()?.querySelector("[data-token-project-title]")?.textContent).toContain("acme/app");
+    await act(async () => button("关闭").click());
+    await act(async () => new Promise((r) => setTimeout(r, 400)));
+    expect(dialog()).toBeNull();
     expect(section().textContent).toContain("按项目");
   });
 });
