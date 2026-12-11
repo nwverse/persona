@@ -726,8 +726,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.MainCompactWindow = in.MainCompactWindow
 		}
 		settings.ApplyOptionalBools(
-			settings.BoolPtrPair{Dst: &v.AgentNotesDispatch, Src: in.AgentNotesDispatch},
-			settings.BoolPtrPair{Dst: &v.AgentBackgroundSearch, Src: in.AgentBackgroundSearch},
+			settings.CopyBool(&v.AgentNotesDispatch, in.AgentNotesDispatch),
+			settings.CopyBool(&v.AgentBackgroundSearch, in.AgentBackgroundSearch),
 		)
 		if in.AgentNotesDispatchBytes != nil {
 			v.AgentNotesDispatchBytes = in.AgentNotesDispatchBytes
