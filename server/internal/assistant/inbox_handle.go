@@ -827,8 +827,7 @@ func (b *inboxBook) richContextSnapshotLocked(it *InboxItem, chatID string) inbo
 func inboxAgentRichContext(
 	ctx context.Context,
 	s *Service,
-	snap inboxcontext.ItemSnapshot,
-	sent inboxcontext.AgentSends,
+	snap inboxcontext.ItemSnapshot, sent inboxcontext.AgentSends,
 	kbc *prompts.KBContext,
 	owner, language string,
 	loc *time.Location,

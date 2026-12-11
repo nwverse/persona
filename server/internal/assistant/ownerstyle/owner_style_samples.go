@@ -851,10 +851,10 @@ func fetchOwnerStyleLedgerBatch(ctx context.Context, ledger ownerStyleSentStore,
 	return all, true
 }
 
-// AgentSentTexts is what an Agent or the assistant sent as the owner into target's conversation between since and
-// until: the sent-as-user rows matched to its chats the way style samples drop them. ok is false when the chats or
-// the ledger could not be read in time; a store without a ledger has nothing to report.
-func (c *Component) AgentSentTexts(ctx context.Context, target Target, since, until time.Time) (texts []string, ok bool) {
+// AgentSentTexts is what an Agent or the assistant sent as the owner into target's conversation from since up to now
+// (with the send slack): the sent-as-user rows matched to its chats the way style samples drop them. ok is false when
+// the chats or the ledger could not be read in time; a store without a ledger has nothing to report.
+func (c *Component) AgentSentTexts(ctx context.Context, target Target, since, now time.Time) (texts []string, ok bool) {
 	if c == nil || target.Empty() {
 		return nil, true
 	}
@@ -874,7 +874,7 @@ func (c *Component) AgentSentTexts(ctx context.Context, target Target, since, un
 	}
 	chatTargets := TargetIDs(target, chats)
 	for _, conn := range ownerStyleLedgerConnectors(chats) {
-		rows, err := ledger.SentAsUsersForArchive(lookupCtx, conn, since, until)
+		rows, err := ledger.SentAsUsersForArchive(lookupCtx, conn, since, now.Add(ownerStyleSentSlack))
 		if err != nil {
 			return nil, false
 		}
