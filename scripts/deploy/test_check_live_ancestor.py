@@ -526,6 +526,7 @@ class CheckLiveAncestorTests(unittest.TestCase):
         clone = self.base / "ambiguous-clone"
         self._git(self.base, "clone", "-q", bare.as_uri(), str(clone))
 
+        # Both tags local: two distinct present commits -> ambiguity, even with --no-fetch.
         res = self._run_cli(
             "--target", "box-a",
             "--repo-dir", str(clone),
@@ -536,28 +537,123 @@ class CheckLiveAncestorTests(unittest.TestCase):
         self.assertIn("multiple release tags", res.stderr)
         self.assertIn("unknown:box-a", res.stderr)
 
-        # Only the exact literal tag exists: it is the divergent commit and must be refused normally.
-        self._git(clone, "tag", "-d", "v0.1.0")
-        exact_only = self._run_cli(
-            "--target", "box-a",
-            "--repo-dir", str(clone),
-            "--live-version", "0.1.0-202612100100",
-            "--no-fetch",
-        )
-        self.assertEqual(exact_only.returncode, 2)
-        self.assertIn("not an ancestor of HEAD", exact_only.stderr)
-        self.assertIn(divergent[:12], exact_only.stderr)
-
-        # Only the stripped base tag exists: the build-suffix interpretation is the ancestor.
+        # Probe path (deploy.sh) with only the base tag local and the exact tag on origin: the
+        # strict evaluate pass must fetch/check the exact candidate instead of trusting parse_probe's
+        # local base hint and exiting 0.
         self._git(clone, "tag", "-d", "v0.1.0-202612100100")
-        self._git(clone, "tag", "v0.1.0", c1)
-        stripped_only = self._run_cli(
+        probe = (
+            "PERSONA_LIVE_STATUS=present\n"
+            "PERSONA_LIVE_BIN_VERSION=0.1.0-202612100100\n"
+            "PERSONA_LIVE_PROBE_OK=1\n"
+        )
+        probe_res = self._run_cli(
+            "--target", "box-a", "--repo-dir", str(clone), "--probe-stdin", stdin_text=probe
+        )
+        self.assertEqual(probe_res.returncode, 2, probe_res.stderr)
+        self.assertIn("multiple release tags", probe_res.stderr)
+        self.assertIn(divergent[:12], probe_res.stderr)
+
+        # --no-fetch with only the base local cannot rule the exact tag out -> unknown, not accept.
+        # The probe run above re-fetched the exact tag, so remove it locally again.
+        self._git(clone, "tag", "-d", "v0.1.0-202612100100")
+        nofetch = self._run_cli(
             "--target", "box-a",
             "--repo-dir", str(clone),
             "--live-version", "0.1.0-202612100100",
             "--no-fetch",
         )
-        self.assertEqual(stripped_only.returncode, 0, stripped_only.stderr)
+        self.assertEqual(nofetch.returncode, 2)
+        self.assertIn("unknown:box-a", nofetch.stderr)
+
+        # Offline (fetch enabled but origin unreachable) is likewise unconfirmable -> unknown.
+        self._git(clone, "remote", "set-url", "origin", str(self.base / "does-not-exist.git"))
+        offline = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(clone),
+            "--live-version", "0.1.0-202612100100",
+        )
+        self.assertEqual(offline.returncode, 2)
+        self.assertIn("unknown:box-a", offline.stderr)
+
+    def test_bare_build_suffix_confirmed_absence_accepts_base(self):
+        # When the exact candidate is positively absent on a reachable origin, the stripped base
+        # tag (an ancestor) is accepted.
+        exact = "v0.1.0-202612100100"
+        bare, _c0, _c1, _div = self._linear_remote("ambiguityabsent")
+        self._git(bare, "tag", "-d", exact)
+        clone = self.base / "amb-absent-clone"
+        self._git(self.base, "clone", "-q", bare.as_uri(), str(clone))
+        res = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(clone),
+            "--live-version", "0.1.0-202612100100",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_bare_build_suffix_exact_only_is_definite_non_ancestor(self):
+        # With the base tag gone from origin, the exact literal tag is the divergent commit and is
+        # refused as a definite non-ancestor (not "cannot determine").
+        bare, _c0, _c1, divergent = self._linear_remote("ambiguityexact")
+        self._git(bare, "tag", "-d", "v0.1.0")
+        clone = self.base / "amb-exact-clone"
+        self._git(self.base, "clone", "-q", bare.as_uri(), str(clone))
+        res = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(clone),
+            "--live-version", "0.1.0-202612100100",
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("not an ancestor of HEAD", res.stderr)
+        self.assertIn(divergent[:12], res.stderr)
+        self.assertNotIn("cannot be determined", res.stderr)
+
+    def test_non_release_bare_strings_produce_no_tag_candidates(self):
+        # SHOULD-FIX 2: dev/garbage/short versions must not become arbitrary v<token> tags.
+        self.assertEqual(cla.version_tag_candidates("dev"), [])
+        self.assertEqual(cla.version_tag_candidates("garbage"), [])
+        self.assertEqual(cla.version_tag_candidates("0.14"), [])
+        # A leading-v custom tag still follows the legacy rule only when v is followed by a digit.
+        self.assertEqual(cla.version_tag_candidates("v1-202612100100"), ["v1"])
+        self.assertEqual(cla.version_tag_candidates("vdev-202612100100"), [])
+        # A local vdev tag must not make --live-version dev resolve.
+        self._git(self.repo, "tag", "vdev", self.c_base)
+        res = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(self.repo),
+            "--live-version", "dev",
+            "--no-fetch",
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("unknown:box-a", res.stderr)
+
+    def test_bare_always_describe_hash_resolves(self):
+        # SHOULD-FIX 3: deploy.sh's git describe --always fallback prints "<hash>-<build>" with no
+        # -g prefix; it must resolve as a commit rather than be rejected as unknown.
+        ver = f"{self.c_base[:10]}-202612100100"
+        out = cla.resolve_version(ver, str(self.repo), allow_fetch=False)
+        self.assertEqual(out["status"], "hash")
+        self.assertEqual(out["sha"], self.c_base[:10])
+        res = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(self.repo),
+            "--live-version", ver,
+            "--no-fetch",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_shallow_recent_live_commit_does_not_unshallow(self):
+        # NIT 4: a positive containment answer must avoid the bounded unshallow fetch.
+        bare, _c0, _c1, _div = self._linear_remote("recenthead")
+        clone = self._clone_shallow(bare, self.base / "recent-head-clone", 1)
+        head = self._git(clone, "rev-parse", "HEAD")
+        self.assertTrue(cla.is_shallow_repository(str(clone)))
+        res = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(clone),
+            "--live-rev", head,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(cla.is_shallow_repository(str(clone)), "positive path must not unshallow")
 
     def test_bare_dirty_version_requires_token_even_with_rev(self):
         # NIT 4: --live-rev plus a bare --live-version 0.1.0-dirty must require dirty:<target>.

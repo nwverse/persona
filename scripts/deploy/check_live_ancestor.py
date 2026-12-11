@@ -235,10 +235,13 @@ def _tag_from_version_token(token: str) -> Optional[str]:
 def version_tag_candidates(version: str) -> List[str]:
     """Ordered unique tags that could name the commit a version string was built from.
 
-    For a bare official form that ends in "-<12 digits>", that suffix is ambiguous between a build
+    Only strings matching the release grammar or the legacy "v...<build>" rule produce candidates;
+    bare tokens such as "dev", "garbage" or "0.14" must never map to "vdev"/"vgarbage"/"v0.14".
+
+    For a bare official form ending in "-<12 digits>", that suffix is ambiguous between a build
     number and a legal numeric prerelease segment, so both the exact whole-string tag
-    ("v0.1.0-202612100100") and the stripped base tag ("v0.1.0") are candidates. A leading "v"
-    keeps the historical build-suffix rule only, plus the legacy non-semver fallback.
+    ("v0.1.0-202612100100") and the stripped base tag ("v0.1.0") are candidates. A leading "v" keeps
+    the historical build-suffix rule only, plus the legacy non-semver fallback.
     """
     ver = (version or "").strip()
     if not ver or DESCRIBE_SHAPE_RE.search(ver):
@@ -251,57 +254,162 @@ def version_tag_candidates(version: str) -> List[str]:
         if tag and tag not in candidates:
             candidates.append(tag)
 
-    if not ver.startswith("v"):
-        # Bare official string: the whole token may itself be a real prerelease tag.
-        add(cleaned)
     core = cleaned
     build = BUILD_SUFFIX_RE.search(core)
     if build:
         core = core[: build.start()]
-    add(core)
+
+    if not ver.startswith("v"):
+        # Bare official string: the whole token is a candidate only when it is itself a valid
+        # release core (this admits the numeric-prerelease ambiguity but rejects "dev"/"0.14").
+        if RELEASE_CORE_RE.match(cleaned):
+            add(cleaned)
+        if RELEASE_CORE_RE.match(core):
+            add(core)
+    else:
+        # Leading "v": preserve the historical strip-build rule for semver and custom tags.
+        if RELEASE_CORE_RE.match(core):
+            add(core)
     legacy = LEGACY_TAG_VERSION_RE.match(ver)
     if legacy:
         add(legacy.group(1))
     return candidates
 
 
+def remote_tag_shas(repo_dir: str, tags: List[str]) -> Optional[Dict[str, str]]:
+    """Query origin for the given exact tag refs in one ls-remote call.
+
+    Returns {tag: remote-object-sha} for refs present on a reachable remote (empty values omitted),
+    an empty dict when the remote is reachable but none of the tags exist, or None when the remote
+    could not be queried (transport/timeout): the caller treats those tags as unconfirmable.
+    """
+    if not tags:
+        return {}
+    patterns = [f"refs/tags/{tag}" for tag in tags]
+    try:
+        res = git_run(
+            repo_dir, ["ls-remote", "--tags", "origin", *patterns], timeout=FETCH_TIMEOUT_SECONDS
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    found = {}  # type: Dict[str, str]
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[1].endswith("^{}"):
+            continue
+        ref = parts[1]
+        prefix = "refs/tags/"
+        if ref.startswith(prefix):
+            found[ref[len(prefix):]] = parts[0]
+    return found
+
+
+def resolve_version(version: str, repo_dir: str, allow_fetch: bool = False) -> Dict[str, object]:
+    """Resolve a version string with explicit certainty about every candidate tag.
+
+    Returns a dict: status ("hash" | "resolved" | "ambiguous" | "unknown"), sha (the usable commit
+    when one is known), dirty, source and ambiguity (non-empty when the caller must fail closed
+    because two interpretations differ or another candidate's existence could not be ruled out).
+
+    A candidate missing locally is "absent" only when a reachable remote query confirms it; a
+    failed query or --no-fetch leaves it "unknown", so an ambiguous bare build string cannot be
+    accepted on the strength of one local tag.
+    """
+    result = {
+        "status": "unknown", "sha": "", "dirty": False, "source": "", "ambiguity": "",
+    }  # type: Dict[str, object]
+    ver = (version or "").strip()
+    if not ver:
+        return result
+
+    dirty = bool(DIRTY_VERSION_RE.search(ver))
+    result["dirty"] = dirty
+
+    # A git describe hash (the "-g<hash>-<build>" form or a bare git describe --always hash such
+    # as "6522d97bbe-202612100100") names the commit directly.
+    m = DESCRIBE_HASH_RE.search(ver)
+    if m:
+        result.update(status="hash", sha=m.group(1).lower(), source="binary-version")
+        result["dirty"] = dirty or bool(m.group(2))
+        return result
+
+    candidates = version_tag_candidates(ver)
+    if not candidates:
+        return result
+
+    present = {}  # type: Dict[str, str]
+    unresolved = []  # type: List[str]
+    for tag in candidates:
+        commit = resolve_tag_commit(repo_dir, tag)
+        if commit:
+            present[tag] = commit
+        else:
+            unresolved.append(tag)
+
+    unconfirmable = []  # type: List[str]
+    if unresolved:
+        if allow_fetch:
+            remote = remote_tag_shas(repo_dir, unresolved)
+            if remote is None:
+                unconfirmable = list(unresolved)
+            else:
+                for tag in unresolved:
+                    if tag not in remote:
+                        continue  # positively absent on a reachable origin
+                    fetch_tag(repo_dir, tag)
+                    commit = resolve_tag_commit(repo_dir, tag)
+                    if commit:
+                        present[tag] = commit
+                    else:
+                        unconfirmable.append(tag)
+        else:
+            unconfirmable = list(unresolved)
+
+    distinct = set(present.values())
+    if len(distinct) > 1:
+        detail = ", ".join(f"{tag}={commit[:12]}" for tag, commit in present.items())
+        result.update(
+            status="ambiguous",
+            ambiguity=(
+                f"version {ver!r} matches multiple release tags pointing at different commits "
+                f"({detail}); cannot determine which build is installed."
+            ),
+        )
+        return result
+
+    sole_sha = next(iter(distinct), "")
+    if present and unconfirmable:
+        other = ", ".join(unconfirmable)
+        result.update(
+            status="ambiguous",
+            sha=sole_sha,
+            source="binary-version-tag",
+            ambiguity=(
+                f"version {ver!r} could also name tag(s) {other}, whose existence could not be "
+                f"confirmed (offline or fetch disabled); refusing to choose {next(iter(present))} "
+                f"without ruling the other tag out."
+            ),
+        )
+        return result
+
+    if present:
+        result.update(status="resolved", sha=sole_sha, source="binary-version-tag")
+        return result
+
+    # No tag resolved; if some candidate was unconfirmable the revision is genuinely unknown.
+    return result
+
+
 def resolve_from_version(
     version: str, repo_dir: str, allow_fetch: bool = False
 ) -> Tuple[str, bool, str, str]:
-    """Resolve a version string to one commit.
-
-    Returns (sha, dirty, source, ambiguity). ambiguity is a non-empty message when the version names
-    multiple existing tags pointing at different commits; the caller must fail closed rather than
-    guess. A describe hash is returned directly as source "binary-version".
-    """
-    ver = (version or "").strip()
-    if not ver:
-        return "", False, "", ""
-    m = DESCRIBE_HASH_RE.search(ver)
-    if m and "-g" in ver:
-        return m.group(1).lower(), bool(m.group(2)), "binary-version", ""
-
-    _, dirty = _strip_dirty_marker(ver)
-    resolved = []  # type: List[Tuple[str, str]]
-    for tag in version_tag_candidates(ver):
-        commit = resolve_tag_commit(repo_dir, tag)
-        if not commit and allow_fetch:
-            fetch_tag(repo_dir, tag)
-            commit = resolve_tag_commit(repo_dir, tag)
-        if commit:
-            resolved.append((tag, commit))
-
-    if not resolved:
-        return "", dirty, "", ""
-    commits = {commit for _, commit in resolved}
-    if len(commits) > 1:
-        detail = ", ".join(f"{tag}={commit[:12]}" for tag, commit in resolved)
-        ambiguity = (
-            f"version {ver!r} matches multiple release tags pointing at different commits "
-            f"({detail}); cannot determine which build is installed."
-        )
-        return "", dirty, "", ambiguity
-    return resolved[0][1], dirty, "binary-version-tag", ""
+    """Backward-compatible 4-tuple wrapper around resolve_version."""
+    out = resolve_version(version, repo_dir, allow_fetch=allow_fetch)
+    return (
+        str(out["sha"]), bool(out["dirty"]), str(out["source"]), str(out["ambiguity"]),
+    )
 
 
 def parse_probe(text: str, repo_dir: str) -> Dict[str, str]:
@@ -414,6 +522,7 @@ def evaluate(
     live_version: str = "",
     allow_drop_raw: str = "",
     no_fetch: bool = False,
+    live_source: str = "",
 ) -> Tuple[int, List[str]]:
     messages = []  # type: List[str]
     target_key = target.strip().lower()
@@ -444,11 +553,18 @@ def evaluate(
     if release_info is not None:
         ver_dirty = ver_dirty or release_info[1]
     version_ambiguity = ""
-    if not norm_rev and not raw_rev and live_version:
-        norm_rev, resolved_dirty, _, version_ambiguity = resolve_from_version(
-            live_version, repo_dir, allow_fetch=not no_fetch
-        )
-        ver_dirty = ver_dirty or resolved_dirty
+    # The probe's local parse may have filled live_rev from a tag without checking remote
+    # candidates. Re-run the strict, fetch-aware resolution whenever the revision came from the
+    # version string (or there is no revision yet). Authoritative go/API/manifest commits and an
+    # explicit CLI --live-rev are trusted and are not re-derived from the version.
+    rev_from_version = live_source in ("binary-version", "binary-version-tag")
+    if live_version and (not raw_rev or rev_from_version):
+        outcome = resolve_version(live_version, repo_dir, allow_fetch=not no_fetch)
+        ver_dirty = ver_dirty or bool(outcome["dirty"])
+        if outcome["sha"]:
+            norm_rev, _ = normalize_sha(str(outcome["sha"]))
+        if outcome["ambiguity"]:
+            version_ambiguity = str(outcome["ambiguity"])
 
     is_dirty = (live_modified or "").strip().lower() == "true" or rev_dirty or ver_dirty
     reasons = []  # type: List[str]
@@ -495,16 +611,18 @@ def evaluate(
             fetch_commit(repo_dir, norm_rev)
             resolved_live = resolve_commit(repo_dir, norm_rev)
 
-        # A shallow clone can hide the merge base and turn a true ancestor into a false
-        # non-ancestor. Deepen best-effort before asserting containment; a still-shallow clone
-        # with a negative answer is "cannot determine", never a definite drop.
-        history_complete = (
-            ensure_history_complete(repo_dir, allow_fetch=not no_fetch)
-            if resolved_live is not None
-            else True
-        )
+        # Try containment first: a recent/HEAD commit is already provable in a shallow clone and
+        # must not pay for an unshallow fetch. Only a negative/inconclusive answer triggers
+        # deepening; a still-shallow clone with a negative answer is "cannot determine", never a
+        # definite drop.
+        is_inside = resolved_live is not None and is_ancestor(repo_dir, resolved_live, head_sha)
+        history_complete = True
+        if not is_inside and resolved_live is not None:
+            history_complete = ensure_history_complete(repo_dir, allow_fetch=not no_fetch)
+            if history_complete:
+                is_inside = is_ancestor(repo_dir, resolved_live, head_sha)
 
-        if resolved_live is not None and is_ancestor(repo_dir, resolved_live, head_sha):
+        if is_inside:
             pass
         else:
             match_rev = resolved_live or norm_rev
@@ -590,6 +708,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-fetch", action="store_true", help="Skip fetching a missing live commit from origin.")
     args = parser.parse_args(argv)
 
+    live_source = ""
     if args.probe_stdin:
         parsed = parse_probe(sys.stdin.read(), args.repo_dir)
         status = parsed["status"]
@@ -597,6 +716,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         live_modified = parsed["live_modified"]
         # Keep the raw version so evaluate can fetch a release tag parse_probe could not see locally.
         live_version = parsed.get("live_version", "")
+        live_source = parsed.get("source", "")
     elif args.absent:
         status = "absent"
         live_rev = ""
@@ -618,6 +738,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         live_version=live_version,
         allow_drop_raw=args.allow_drop,
         no_fetch=args.no_fetch,
+        live_source=live_source,
     )
     for line in messages:
         print(line, file=sys.stderr)
