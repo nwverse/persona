@@ -185,6 +185,7 @@ import { ChatActionsContext, liveValue, registerChatActions, type ChatActions } 
 import { preloadQueuePanel, QueueStrip } from "./QueueStrip";
 import { agentQueuesFollowUp, followUpDeliveryMode, type FollowUpDeliveryMode } from "./follow-up-delivery";
 import type { QueueCandidate, QueueSnapshot } from "./queue-entries";
+import type { KeptWork } from "./UndeliveredBubbles";
 import { acceptQueuedIds, ownQueuedSlice, partitionPendingForRender, promoteDequeuedToHandoff, removeWithdrawnQueuedIds, setQueuedRemoving } from "./queue-handoff";
 import type { LoadOutcome } from "./ChatSearch";
 import { forgetReveals, undoReveals } from "./search-reveal";
@@ -2641,6 +2642,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const canStopForeground = foreground && canInterrupt;
   const canStopBackgroundRound = working && backgroundRound && !backgroundEnded && !offlineLine && canInterrupt;
   const canStopWithEscape = canStopBackgroundRound || (foregroundWorking && canStopForeground);
+  // what a kept message waiting for this turn says it waits for, and its Send now: this turn's Interrupt (#29556)
+  const keptWork = useMemo<KeptWork>(() => ({
+    interrupt: foregroundWorking && canStopForeground && !offlineLine ? interrupt : undefined,
+    activity: session?.activity_summary,
+    activityAt: session?.activity_at,
+  }), [foregroundWorking, canStopForeground, offlineLine, interrupt, session?.activity_summary, session?.activity_at]);
 
   // The turn can also settle on its own while a stop is in flight.
   useEffect(() => {
@@ -4663,7 +4670,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               ...keptUndelivered.map((m) => ({ at: Date.parse(m.at) || 0, el: (
                 <PageBoundary key={`undelivered:${m.id}`} page="undelivered">
                   <Suspense fallback={<UserBubble msg={keptBubble(m)} mid={mid} sid={sid} sendState="failed" />}>
-                    <UndeliveredBubble mid={mid} sid={sid} m={m} compacting={compacting} />
+                    <UndeliveredBubble mid={mid} sid={sid} m={m} compacting={compacting} work={keptWork} />
                   </Suspense>
                 </PageBoundary>
               ) }))]
@@ -5773,10 +5780,14 @@ export const Header = memo(function Header({
   const panelItems = chrome?.items ?? [];
   // The menu opens once its archive actions and layout arrive. Persona follows the phone's order and sections.
   const laidOut = isAgentMenu || Boolean(assistant && session);
+  // a task panel's Agent lists every item in the same sections, the panel's commands among them (the user, 2026-12-11)
+  const taskAgentMenu = Boolean(session && !session.assistant && !assistant && !main && chrome?.kind === "task");
   const sessionItems = !menuLayout ? own : isAgentMenu ? menuLayout.groupAgentMenu(own) : laidOut ? menuLayout.groupAssistantMenu(own) : own;
-  const items = panelItems.length && sessionItems.length
-    ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
-    : [...panelItems, ...sessionItems];
+  const items = menuLayout && taskAgentMenu
+    ? menuLayout.listAgentMenu(own, panelItems)
+    : panelItems.length && sessionItems.length
+      ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
+      : [...panelItems, ...sessionItems];
   // ⋯ sits at the right end of the header toolbar; on the main assistant page desktop uses the title pill on the left,
   // so ⋯ only appears on narrow screens when the shell switch hides the title.
   const assistantTitleMenu = Boolean(assistant && main);

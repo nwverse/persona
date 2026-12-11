@@ -307,7 +307,11 @@ Chat page:
   other websites `WebViewPool`: preload first 3 links in each appearing reply, at most 6 resident WKWebViews (LRU), sharing default disk website data (cache, login),
   requests `returnCacheDataElseLoad`, opening takes the preloaded view. A view serves one opening (#4074): when its sheet closes the pool drops it, with the
   page the user browsed to and its back/forward history, and starts a fresh one on the link, so every tap opens the link's own page with no history from
-  earlier openings (a machine's dev server loads again only when opened). Inside the sheet an edge swipe goes back and forward. Selected web text gets AI edit (enter request, immediately send to Agent) and
+  earlier openings (a machine's dev server loads again only when opened). Inside the sheet an edge swipe goes back and forward.
+  On iOS, tapping a webpage link to another app hands it to the system, including links that request a new window.
+  Other main-frame requests to open another app ask for confirmation. Preloaded pages and automatic subframe requests
+  never hand off to another app through this handler. The sheet keeps its page when the user switches back.
+  Selected web text gets AI edit (enter request, immediately send to Agent) and
   Add as context (quote strip above input, sent with next message); native Lark docs use title-bar Add as context for the whole document. Message context is
   `<persona-context kind="context|edit" title="…" url="…">selected text</persona-context>`, raw tags hidden.
 - This-hub links (#2696, `Shared/HubPageLink.swift`, `App/HubPageRouting.swift`; the route table every client follows: `docs/protocol/deep-links.md`): assistant links to this hub's web pages (#2194) open native App pages, not website cards:
@@ -844,6 +848,7 @@ Requested 2026-11-01: rearrange the iPhone shell like ChatGPT's iOS App: "chat i
 The pages are Assistant and Agents (requested 2026-11-01, formerly Chat and Work); new chats use `AssistantWelcome` (restored at the user's request 2026-11-02; previously no to-dos meant a blank page). The shell is the only navigation at compact iPhone width; it needs no appearance setting or launch argument. Regular-width iPad keeps its sidebar, and Mac / Vision retain shared root tabs.
 #392: enabling Show messages on home in Lark settings adds a third Messages page at the top, otherwise two; the regular-width iPad adds a corresponding tab. It only browses chats and reuses existing chat pages; boundaries in [Lark migration](../extensions/lark-migration.md).
 #1530: the private extension provides Lark gateway integration; entry points depending on `/api/v1/lark/…` appear only with hub feature `lark` (`LarkFeatures`, `App/LarkFeatures.swift`): Messages page and its switch / tab (stored toggle preserved, restored when the extension is installed), Settings › Connectors › Lark, Lark chats in Translation, native Lark document reader; native Moments reader additionally requires `lark_moments`. Without them, Lark document and Moments links open as ordinary websites; Inbox items with `lark` / `doc` / `moment` blocks only come from the extension and render normally. Empty features (before hello, demo mode), or only `lark_attachments` without `lark` (hubs that integrated Lark themselves before the extension), retain all existing UI. Mock `MOCK_NO_LARK=1` simulates no extension.
+With `lark_docs` alone (#22873, simulated by `MOCK_LARK_DOCS_ONLY=1`), iOS opens Feishu docx and wiki links in the native reader by requesting only the JSON tree (document details, comments and media require the extension).
 Only at iPhone compact width; iPad, open iPhone Duo, Mac and watch remain unchanged (iPad and open Duo use drawer ordering in Persona's sidebar, see iPad), except the open Duo's new conversation, which is `ShellHome` (#3680). Code in `Persona/Views/Shell/`, components in
 `DesignSystem/ShellComponents.swift`, `ShellComposerBar.swift`, colors and sizes in `Theme.Shell` (the same neutral palette across styles).
 
