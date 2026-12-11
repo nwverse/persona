@@ -50,10 +50,6 @@ type InboxPolicy struct {
 
 var policyTagRank = []string{connector.TagSender, connector.TagChat, connector.TagRepo}
 
-func validPolicyTier(t string) bool      { return inboxautoagent.ValidPolicyTier(t) }
-func validPolicyTwin(t string) bool      { return inboxautoagent.ValidPolicyTwin(t) }
-func validPolicyAutoAgent(v string) bool { return inboxautoagent.ValidPolicyAutoAgent(v) }
-
 func (b *inboxBook) policyOf(it *InboxItem) *InboxPolicy {
 	return inboxautoagent.SelectPolicy(b.policies, mutesOf(it), policyTagRank, it.Source,
 		func(p *InboxPolicy) (string, string, string) { return p.Source, p.Tag, p.Value },
