@@ -8,9 +8,10 @@ package kbhistory
 //
 // A page save writes only the years whose small cursor/period state changed and the anchor merges from that page.
 // When the delta area reaches historyAnchorCompactAfter, the next save atomically replaces the file with one fresh
-// snapshot. A process or machine failure can leave a partial final line; loading stops at the last complete line and
-// removes the torn tail. The previous whole-file JSON (Format 0) is read as-is and rewritten once as a snapshot by the
-// first save; there is no second write path afterwards.
+// snapshot. A process or machine failure can leave a partial final line; loading ignores the unreadable tail without
+// touching the file and asks the next writer to compact, because loading also happens before the import lock is held.
+// The previous whole-file JSON (Format 0) is read as-is and rewritten once as a snapshot by the first save; there is
+// no second write path afterwards.
 
 import (
 	"bytes"
@@ -142,19 +143,16 @@ func readHistoryAnchorLog(path string, raw []byte, firstEnd int, c historyAnchor
 	}
 
 	if valid < len(raw) {
-		// Remove the torn line so the next append starts on a clean line boundary.
-		if err := os.Truncate(path, int64(valid)); err != nil {
-			return nil, err
-		}
+		// Never truncate here: this read also happens before the run lock is taken, while another process may be
+		// appending. The next save holds the writer lock and atomically compacts the accepted state instead.
+		c.needsCompact = true
 	} else if len(raw) > 0 && raw[len(raw)-1] != '\n' {
-		// A complete final JSON record without its newline is usable; terminate it before appending later.
-		if err := appendSynced(path, []byte{'\n'}); err != nil {
-			return nil, err
-		}
-		valid++
+		// The final JSON record was complete but has no newline. Accept its state, but do not append the terminator
+		// without the lock; the next save compacts rather than appending behind an unterminated line.
+		c.needsCompact = true
 	}
 	c.deltaBytes = int64(max(0, valid-baseEnd))
-	c.needsCompact = c.deltaBytes >= c.compactThreshold()
+	c.needsCompact = c.needsCompact || c.deltaBytes >= c.compactThreshold()
 	return &c, nil
 }
 
@@ -304,6 +302,7 @@ func compactHistoryAnchors(path string, c *historyAnchorsCache) error {
 	}
 	n := int64(len(raw))
 	c.writeBytes += n
+	c.fullBytes += n
 	c.fullWrites++
 	c.deltaBytes = 0
 	c.needsCompact = false

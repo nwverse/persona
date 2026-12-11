@@ -106,6 +106,7 @@ type historyAnchorsCache struct {
 	// Write accounting for the scaling test and operational diagnostics.
 	writeBytes     int64
 	appendBytes    int64
+	fullBytes      int64
 	maxAppendBytes int64
 	fullWrites     int
 }

@@ -145,6 +145,34 @@ func TestHistoryAnchorsCompactionPreservesState(t *testing.T) {
 	}
 }
 
+func TestHistoryAnchorsAutoCompactionAtThreshold(t *testing.T) {
+	data := t.TempDir()
+	c := anchorJournalTestCache()
+	c.compactAfter = 1 // any non-empty delta reaches the threshold; no manual needsCompact flag is set
+	saveAnchorJournalTestCache(t, data, c, 0)
+	if c.fullWrites != 1 {
+		t.Fatalf("initial snapshot writes = %d, want 1", c.fullWrites)
+	}
+
+	for i := 1; i <= 2; i++ {
+		c.Years[0].Periods[0].Cursor = fmt.Sprintf("auto-%d", i)
+		saveAnchorJournalTestCache(t, data, c, i)
+	}
+	if c.fullWrites != 2 || c.deltaBytes != 0 {
+		t.Fatalf("threshold did not trigger one compaction: full=%d delta=%d", c.fullWrites, c.deltaBytes)
+	}
+	got, err := loadHistoryAnchors(data, testSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := got.Years[0].Periods[0]; p.Cursor != "auto-2" {
+		t.Fatalf("cursor after automatic compaction = %q, want auto-2", p.Cursor)
+	}
+	if len(got.Anchors) != 1 {
+		t.Fatalf("anchors after automatic compaction = %d, want 1", len(got.Anchors))
+	}
+}
+
 func TestHistoryAnchorsTruncatedTailRecovers(t *testing.T) {
 	t.Run("partial JSON line is removed", func(t *testing.T) {
 		data := t.TempDir()
@@ -168,6 +196,14 @@ func TestHistoryAnchorsTruncatedTailRecovers(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		tornInfo, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tornInfo.Size() <= info.Size() {
+			t.Fatalf("torn append did not grow the file: before=%d after=%d", info.Size(), tornInfo.Size())
+		}
+
 		got, err := loadHistoryAnchors(data, testSource)
 		if err != nil {
 			t.Fatalf("a torn tail must be ignored: %v", err)
@@ -175,16 +211,22 @@ func TestHistoryAnchorsTruncatedTailRecovers(t *testing.T) {
 		if p := got.Years[0].Periods[0]; p.Cursor != "complete-cursor" {
 			t.Fatalf("cursor after torn tail = %q, want complete-cursor", p.Cursor)
 		}
-		fixed, err := os.Stat(path)
+		if !got.needsCompact {
+			t.Fatal("a torn tail must ask the next writer to compact")
+		}
+		unchanged, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if fixed.Size() != info.Size() {
-			t.Fatalf("repaired log size = %d, want complete prefix %d", fixed.Size(), info.Size())
+		if unchanged.Size() != tornInfo.Size() {
+			t.Fatalf("read-only load changed the file: before=%d after=%d", tornInfo.Size(), unchanged.Size())
 		}
 
 		got.Years[0].Periods[0].Cursor = "after-recovery"
 		saveAnchorJournalTestCache(t, data, got, 2)
+		if got.fullWrites != 1 || got.deltaBytes != 0 {
+			t.Fatalf("first locked save after torn tail did not compact: full=%d delta=%d", got.fullWrites, got.deltaBytes)
+		}
 		reloaded, err := loadHistoryAnchors(data, testSource)
 		if err != nil {
 			t.Fatal(err)
@@ -208,6 +250,7 @@ func TestHistoryAnchorsTruncatedTailRecovers(t *testing.T) {
 		if err := os.Truncate(path, info.Size()-1); err != nil {
 			t.Fatal(err)
 		}
+		unterminatedSize := info.Size() - 1
 		got, err := loadHistoryAnchors(data, testSource)
 		if err != nil {
 			t.Fatal(err)
@@ -215,8 +258,21 @@ func TestHistoryAnchorsTruncatedTailRecovers(t *testing.T) {
 		if p := got.Years[0].Periods[0]; p.Cursor != "no-newline" {
 			t.Fatalf("cursor = %q, want no-newline", p.Cursor)
 		}
+		if !got.needsCompact {
+			t.Fatal("a missing final newline must ask the next writer to compact")
+		}
+		unchanged, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unchanged.Size() != unterminatedSize {
+			t.Fatalf("read-only load repaired the newline: before=%d after=%d", unterminatedSize, unchanged.Size())
+		}
 		got.Years[0].Periods[0].Cursor = "next-batch"
 		saveAnchorJournalTestCache(t, data, got, 2)
+		if got.fullWrites != 1 || got.deltaBytes != 0 {
+			t.Fatalf("first locked save after an unterminated record did not compact: full=%d delta=%d", got.fullWrites, got.deltaBytes)
+		}
 		reloaded, err := loadHistoryAnchors(data, testSource)
 		if err != nil {
 			t.Fatal(err)
@@ -342,6 +398,14 @@ func TestHistoryAnchorsFiftyPageWritesStayProportionalToNewData(t *testing.T) {
 			}
 			if loaded.fullWrites != 1 {
 				t.Fatalf("full snapshot writes = %d, want exactly the one migration write", loaded.fullWrites)
+			}
+			finalInfo, err := os.Stat(historyAnchorsPath(data, testSource))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := loaded.fullBytes + loaded.appendBytes; finalInfo.Size() != want {
+				t.Fatalf("final file size = %d, snapshot %d + appends %d = %d",
+					finalInfo.Size(), loaded.fullBytes, loaded.appendBytes, want)
 			}
 			if loaded.maxAppendBytes > 64<<10 {
 				t.Fatalf("largest page delta = %d bytes, want <= 64KiB independent of the %d-byte store", loaded.maxAppendBytes, baseSize)
