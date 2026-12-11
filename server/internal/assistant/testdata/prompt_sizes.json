@@ -139,7 +139,7 @@
   "mcp_tools.assistant#todo_complete": 577,
   "mcp_tools.assistant#todo_create": 2711,
   "mcp_tools.assistant#todo_delete": 523,
-  "mcp_tools.assistant#todo_evidence_add": 591,
+  "mcp_tools.assistant#todo_evidence_add": 479,
   "mcp_tools.assistant#todo_external_run": 1154,
   "mcp_tools.assistant#todo_get": 474,
   "mcp_tools.assistant#todo_list": 1271,

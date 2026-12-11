@@ -1,4 +1,4 @@
-Copy one explicit image into this task's private decision evidence. Requires task review permission. Use only a path inside the task agent bound Cwd, configured artifact root or manager scratch; no directory listing or cross-task read. Returns evidence_id for visual_evidence.screenshots[].evidence_id in task_review(needs_user).{{template "shared/mcp_language" .}}
+Import one image as private task evidence. Requires review permission. Path must be in the task workspace, artifact root or manager scratch. Returns evidence_id for task_review(needs_user) visual_evidence.screenshots.{{template "shared/mcp_language" .}}
 
 ```json
 {

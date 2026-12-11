@@ -5794,7 +5794,7 @@
   },
   {
     "name": "todo_evidence_add",
-    "description": "Copy one explicit image into this task's private decision evidence. Requires task review permission. Use only a path inside the task agent bound Cwd, configured artifact root or manager scratch; no directory listing or cross-task read. Returns evidence_id for visual_evidence.screenshots[].evidence_id in task_review(needs_user).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Import one image as private task evidence. Requires review permission. Path must be in the task workspace, artifact root or manager scratch. Returns evidence_id for task_review(needs_user) visual_evidence.screenshots.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
