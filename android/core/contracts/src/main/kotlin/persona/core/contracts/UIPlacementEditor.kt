@@ -25,7 +25,17 @@ enum class UIPlacementEditResult { Saved, Conflict, Unavailable, Failed }
 interface UIPlacementEditor {
     val state: StateFlow<UIPlacementEditorState>
     fun refresh()
-    suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementVisibilityEdit): UIPlacementEditResult
+    suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult
+}
+
+sealed interface UIPlacementEdit {
+    fun patch(preview: UIPlacementSnapshot): UIPlacementPatch
+}
+
+/** Operations that belong to one confirmed edit, sent under the same preview revision. */
+data class UIPlacementBatchEdit(private val operations: List<UIPlacementOp>) : UIPlacementEdit {
+    override fun patch(preview: UIPlacementSnapshot): UIPlacementPatch =
+        UIPlacementPatch(preview.layout.owner, preview.layout.revision, operations)
 }
 
 /** One visibility choice, or a reset when [visibility] is null. A choice may also confirm a new native binding. */
@@ -33,12 +43,12 @@ data class UIPlacementVisibilityEdit(
     val target: UIPlacementTarget,
     val visibility: UIPlacementVisibility?,
     val adoptBinding: Boolean = false,
-) {
+) : UIPlacementEdit {
     init {
         require(visibility !is UIPlacementVisibility.Unknown)
     }
 
-    fun patch(preview: UIPlacementSnapshot): UIPlacementPatch {
+    override fun patch(preview: UIPlacementSnapshot): UIPlacementPatch {
         val operations: List<UIPlacementOp> = if (visibility == null) {
             listOf(UIPlacementClearOverride(target = target, leaf = UIPlacementLeaf.Visibility))
         } else {
