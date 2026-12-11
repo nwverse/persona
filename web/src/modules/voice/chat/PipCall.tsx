@@ -187,7 +187,7 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
               <VoiceOrb call={o.call} phase={status.orb} variant="stage" onInterrupt={() => o.call.interruptSpeech()} decorative={!orbShown} />
             </div>
           </div>
-          {posterURL && <AvatarPoster url={posterURL} hidden={showing} testID="voice-pip-avatar-poster" />}
+          {posterURL && <AvatarPoster url={posterURL} hidden={showing} testID="voice-pip-avatar-poster" onBroken={(u) => o.call.avatarPosterBroken?.(u)} />}
           <canvas
             ref={setCanvasEl}
             role="img"
@@ -237,7 +237,7 @@ export function PipCall({ o, win }: { o: Outside; win?: Window }) {
                 <VoiceOrb call={o.call} phase={status.orb} variant="stage" onInterrupt={() => o.call.interruptSpeech()} decorative={!orbShown} />
               </div>
             </div>
-            {posterURL && <AvatarPoster url={posterURL} hidden={showing} testID="voice-pip-avatar-poster" />}
+            {posterURL && <AvatarPoster url={posterURL} hidden={showing} testID="voice-pip-avatar-poster" onBroken={(u) => o.call.avatarPosterBroken?.(u)} />}
             <canvas
               ref={setCanvasEl}
               role="img"

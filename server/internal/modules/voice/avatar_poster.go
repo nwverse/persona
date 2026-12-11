@@ -64,6 +64,8 @@ type avatarPosters struct {
 	client   *http.Client
 	logf     func(string, ...any)
 	changed  func() // after the poster's version changed, never with mu held
+	// base is the context a request lives in (the extension's own: it ends when the extension stops).
+	base func() context.Context
 
 	mu       sync.Mutex
 	cur      *avatarPoster
@@ -77,7 +79,7 @@ func newAvatarPosters(ep AvatarEndpoint, client *http.Client, logf func(string, 
 		return nil
 	}
 	return &avatarPosters{url: strings.TrimRight(ep.url, "/") + "/poster", avatarID: ep.avatarID, key: ep.key,
-		client: client, logf: logf, changed: changed}
+		client: client, logf: logf, changed: changed, base: context.Background}
 }
 
 // version is the current poster's version, "" when there is none.
@@ -123,7 +125,7 @@ const (
 
 // ask makes one request and takes its answer (refresh's goroutine; p.asking is set).
 func (p *avatarPosters) ask() {
-	ctx, cancel := context.WithTimeout(context.Background(), avatarPosterWait)
+	ctx, cancel := context.WithTimeout(p.base(), avatarPosterWait)
 	defer cancel()
 	p.mu.Lock()
 	etag := ""
@@ -191,6 +193,10 @@ func (p *avatarPosters) fetch(ctx context.Context, etag string) (what int, img *
 		return posterKeep, nil, avatarRequestError(err).Error()
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		// What a refusal says is not read, but a little of it is, so the connection can serve the next request.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	}
 	status := fmt.Sprintf("HTTP %d", resp.StatusCode)
 	switch {
 	case resp.StatusCode == http.StatusNotModified && etag != "":
@@ -235,7 +241,7 @@ func posterSize(ctype string, body []byte) (w, h int, err error) {
 		return 0, 0, fmt.Errorf("not a picture of its type (%s)", strings.TrimPrefix(ctype, "image/"))
 	}
 	if cfg.Width < 1 || cfg.Height < 1 || cfg.Width > avatarPosterSide || cfg.Height > avatarPosterSide {
-		return 0, 0, fmt.Errorf("%dx%d, over %d pixels a side", cfg.Width, cfg.Height, avatarPosterSide)
+		return 0, 0, fmt.Errorf("%dx%d, outside 1..%d pixels a side", cfg.Width, cfg.Height, avatarPosterSide)
 	}
 	return cfg.Width, cfg.Height, nil
 }
@@ -273,6 +279,7 @@ func (pl *Plugin) serveAvatarPoster(w http.ResponseWriter, r *http.Request) {
 	h.Set("ETag", `"`+img.version+`"`)
 	h.Set("Cache-Control", "private, no-cache")
 	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", "default-src 'none'") // a picture: nothing in it may run or load
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(img.body))
 }
 

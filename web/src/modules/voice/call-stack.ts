@@ -5,7 +5,7 @@
 import { getToken } from "../../lib/api";
 import { BASE } from "../../lib/base";
 import { extRoot } from "../../lib/extension-api";
-import { itemHeaders } from "../../lib/manager-choice";
+import { itemHeaders, withManager } from "../../lib/manager-choice";
 import { getSession } from "../../lib/store";
 import { openSignedSocket } from "../../lib/url-sign";
 import { BrowserVoiceAudio } from "./audio";
@@ -60,10 +60,10 @@ export function browserDeps(mid: string, sid: string, extensionID: string, conte
     avatarNow: () => performance.now(),
     fetchAvatarPoster: async () => {
       // fetch, not api(): a 401 here is no poster, not a sign-out of the whole page. The browser's cache revalidates
-      // it with its ETag (the hub answers 304 for the same picture).
-      const r = await fetch(`${BASE}/api/v1${extRoot()}/${encodeURIComponent(extensionID)}/${AVATAR_POSTER_PATH}`, {
-        headers: { Authorization: `Bearer ${getToken()}`, ...itemHeaders(manager) },
-      });
+      // it with its ETag (the hub answers 304 for the same picture); `?manager=` (docs/assistant/voice.md 5.13) keys it
+      // per manager.
+      const url = withManager(`${BASE}/api/v1${extRoot()}/${encodeURIComponent(extensionID)}/${AVATAR_POSTER_PATH}`, manager);
+      const r = await fetch(url, { headers: { Authorization: `Bearer ${getToken()}` } });
       if (!r.ok) return null;
       const etag = r.headers.get("ETag");
       return { blob: await r.blob(), version: etag ? etag.replace(/^W\//, "").replaceAll('"', "") || null : null };

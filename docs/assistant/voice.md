@@ -1457,7 +1457,8 @@ and nobody uploads a picture. A service without it gives no poster, and every ca
   any extension route (`/avatar/ws` above). Full devices only: another extension calling the voice extension gets 403
   `forbidden`, and the hub refuses answer-only devices as on every extension route. It answers what the extension
   keeps and never asks the service. `200` with the picture, `Content-Type` its type, `ETag: "<version>"`,
-  `Cache-Control: private, no-cache` and `X-Content-Type-Options: nosniff`; `If-None-Match` naming the current ETag,
+  `Cache-Control: private, no-cache`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'`;
+  `If-None-Match` naming the current ETag,
   `304`; no poster, `404 {"code":"avatar_poster_none"}`. An app may add `?v=<version>` to key its own cache: it is
   ignored, the answer is the current poster, and its ETag says which. Each extension keeps and serves its own; the
   hub's route reaches only the extension its id names.
@@ -1467,7 +1468,8 @@ and nobody uploads a picture. A service without it gives no poster, and every ca
   Motion, Low Power Mode). It is fitted as the video is (aspect-fit in the same square, centred), so video and poster
   change by a cross-fade in place, nothing moving. While its version is known but its picture is still loading the
   frame shows its plain backdrop, not the app's own avatar; a picture that does not load, or no poster, is the app's
-  own avatar as before. The user's switch that hides the avatar still hides the whole frame.
+  own avatar as before. An app may keep the last poster for its next call, but forgets it when a call names none or
+  its version does not load. The user's switch that hides the avatar still hides the whole frame.
 
 **The session** (`avatar_stage.go`, `avatar_link.go`, `avatar_dialects.go`):
 

@@ -63,6 +63,9 @@ func New(cfg Config, hubURL, hubToken string, logger *log.Logger) *Plugin {
 	pl.link.endCalls = pl.endLiveCalls
 	pl.cat.logf = pl.logf
 	pl.posters = newAvatarPosters(c.Avatar(), avatarPosterHTTP, pl.logf, pl.posterChanged)
+	if pl.posters != nil {
+		pl.posters.base = func() context.Context { return pl.stop } // Run sets stop: a request ends with the extension
+	}
 	return pl
 }
 

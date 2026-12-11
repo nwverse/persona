@@ -267,7 +267,9 @@ export function VoiceAvatarStage({ call, phase, statusText }: {
               </div>
             </div>
             {/* The avatar's poster, fitted as the video is: the video fades in over it and out to it, nothing moving. */}
-            {posterURL && <AvatarPoster url={posterURL} hidden={showing} testID="voice-avatar-poster" />}
+            {posterURL && (
+              <AvatarPoster url={posterURL} hidden={showing} testID="voice-avatar-poster" onBroken={(u) => call.avatarPosterBroken?.(u)} />
+            )}
             {/* Live 512x512 H.264 canvas drawn aspect-fit; fades cleanly over the orb once frames arrive. */}
             <canvas
               ref={setCanvasEl}

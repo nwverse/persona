@@ -226,7 +226,8 @@ func TestAvatarPosterFetchServeAndRevalidate(t *testing.T) {
 		w := getPoster(t, pl, q, "full", nil)
 		h := w.Header()
 		if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), first) || h.Get("Content-Type") != "image/png" ||
-			h.Get("ETag") != `"`+v+`"` || h.Get("Cache-Control") != "private, no-cache" || h.Get("X-Content-Type-Options") != "nosniff" {
+			h.Get("ETag") != `"`+v+`"` || h.Get("Cache-Control") != "private, no-cache" || h.Get("X-Content-Type-Options") != "nosniff" ||
+			h.Get("Content-Security-Policy") != "default-src 'none'" {
 			t.Fatalf("GET /avatar/poster%s: %d %v (%d bytes)", q, w.Code, h, w.Body.Len())
 		}
 	}
@@ -304,7 +305,7 @@ func TestAvatarPosterWithoutKeyOrID(t *testing.T) {
 // a redirect (never followed: the key goes nowhere else), another status, or a 200 that is not a PNG, JPEG or WebP of
 // its declared type within 4 MiB and 4096 pixels a side, leave none; a WebP is taken.
 func TestAvatarPosterAnswers(t *testing.T) {
-	defer func(most, wait time.Duration) { avatarPosterMost, avatarPosterWait = int(most), wait }(time.Duration(avatarPosterMost), avatarPosterWait)
+	defer func(most int, wait time.Duration) { avatarPosterMost, avatarPosterWait = most, wait }(avatarPosterMost, avatarPosterWait)
 	avatarPosterWait = 300 * time.Millisecond
 	elsewhere := newFakePosterService(t, posterAnswer{ctype: "image/png", body: pngOf(t, 8, 8, 2)})
 	good := posterAnswer{ctype: "image/png", body: pngOf(t, 32, 32, 9)}

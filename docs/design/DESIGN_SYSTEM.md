@@ -6385,14 +6385,15 @@ unsupported browsers stay visually identical.
   eased curve (`.avatar-tile-fade` in `web/src/styles.css`, a mask, so it meets the page colour in either theme whatever
   the portrait ends in; the picture itself is never recoloured), and its backdrop is the picture's own edge colour, read
   from the poster once and from the video every 2 s, which also fills any letterbox so a non-square picture shows no
-  bars. A soft top fade (`from-page via-page/80 to-transparent`) underneath the stage softens scrolled message edges.
+  bars (unknown: the poster's colour, else the tile's background; never see-through over the poster). A soft top fade (`from-page via-page/80 to-transparent`) underneath the stage softens scrolled message edges.
   A collapse control anchored beside the frame's top-right corner (`aria-expanded`) folds it to a slim single-line bar
   and closes the video socket (`avatar_view{on: false}`); expanding reopens it. On narrow screens only while an open
   waiting card needs an answer on screen or the on-screen keyboard (`:root[data-kb]`) is up, the stage smoothly shrinks
   to a compact square (`min(112px, 22dvh)`) without hiding or stopping video, and restores afterwards while syncing the
   transcript scroll every frame so the waiting card and latest message stay readable without dipping or scrolling.
 - **Poster, then zero-layout-jump fallback** (`docs/assistant/voice.md` 5.13 "Poster", `web/src/modules/voice/avatar-poster.ts`,
-  `chat/AvatarPoster.tsx`): with a poster the avatar's portrait (`<img>`, `object-contain`, fading in once painted)
+  `chat/AvatarPoster.tsx`): with a poster the avatar's portrait (`<img>`, `object-contain`, fading in once when first
+  painted; a new portrait mid-call replaces it in place, no fade)
   sits under the live `<canvas role="img">` in the same square; without one (or when it does not load) a centered
   stage-sized decorative `VoiceOrb` composition (`variant="stage"`, scaled proportionally inside an ambient `--ai`
   radial backdrop, the orb's tile keeping `shadow-raised`) does, as before. The canvas fades over them by opacity

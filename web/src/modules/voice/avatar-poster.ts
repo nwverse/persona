@@ -1,9 +1,10 @@
 // The avatar's poster on the web call page (docs/assistant/voice.md 5.13 "Poster"): the portrait the avatar service
 // renders now, shown in the square frame wherever the call has no video. `ready.avatar` and `avatar` frames name its
 // version; this fetches the picture once per version through the hub (GET …/avatar/poster), decodes it before it is
-// shown, reads the colour of its edge (the avatar's flat backdrop, which the frame and its glow take so the square
-// blends into the page), and keeps the last one per extension for the next call, so a call that starts again shows it at
-// once. No version (an older extension, a service without the endpoint) is no poster, and the page is as it was.
+// shown, reads the colour of its edge (the avatar's flat backdrop, which the frame takes behind the picture so a picture
+// that is not square shows no bars), and keeps the last one per extension for the next call, so a call that starts
+// again shows it at once. No version (an older extension, a service without the endpoint) is no poster, and the page is
+// as it was; a call told there is no poster (any more) forgets the kept one too.
 
 /** What a poster fetch brings: the picture and the version its ETag names (null when it names none). */
 export interface AvatarPosterFetch {
@@ -102,9 +103,10 @@ export class AvatarPosterLoader {
   private wanted: string | null = null;
   private loaded: Loaded | null = null;
   private failed: string | null = null;
+  /** Numbers the fetches: only the newest one's answer is taken; an older one's picture is let go at once. */
+  private seq = 0;
+  /** The version the newest fetch under way asks for (null: none under way). */
   private inflight: string | null = null;
-  /** The version already asked for again after the hub answered another: never a second time (no loop). */
-  private retried: string | null = null;
 
   constructor(private readonly deps: AvatarPosterDeps) {
     const kept = deps.cacheKey !== undefined ? lastPosters.get(deps.cacheKey) : undefined;
@@ -122,17 +124,51 @@ export class AvatarPosterLoader {
     return { avatarPosterState: state, avatarPoster: shown?.url ?? null, avatarPosterBackdrop: shown?.backdrop ?? null };
   }
 
-  /** The call named poster `version` (null: none) in `ready.avatar` or an `avatar` frame. */
+  /** The poster's edge colour while one is shown (null otherwise). */
+  backdrop(): string | null {
+    return this.wanted !== null ? (this.loaded?.backdrop ?? null) : null;
+  }
+
+  /** The call named poster `version` in `ready.avatar` or an `avatar` frame; null or none: the extension has no poster
+   *  (any more), so the kept one is forgotten, here and for the next call, and a fetch under way is let go. */
   want(version: string | null | undefined): void {
     const v = version ?? null;
     if (!this.deps.fetchPoster) return;
     const before = this.wanted;
     this.wanted = v;
-    if (v !== null && this.loaded?.version !== v && this.failed !== v && this.inflight !== v) void this.fetch(v);
+    if (v === null) {
+      this.stopFetch();
+      this.evict();
+    } else if (this.loaded?.version !== v && this.failed !== v && this.inflight !== v) {
+      void this.fetch(v);
+    }
     if (before !== v) this.deps.onChange();
   }
 
+  /** The call ended: nothing is wanted any more. The kept poster stays for the next call. */
+  end(): void {
+    this.stopFetch();
+    if (this.wanted === null) return;
+    this.wanted = null;
+    this.deps.onChange();
+  }
+
+  /** The page could not show the poster at `url` (its <img> failed): the call's own fallback instead. */
+  broken(url: string): void {
+    if (!this.loaded || this.loaded.url !== url) return;
+    const version = this.loaded.version;
+    this.evict();
+    if (this.wanted === version) this.failed = version;
+    this.deps.onChange();
+  }
+
+  private stopFetch(): void {
+    this.seq++;
+    this.inflight = null;
+  }
+
   private async fetch(version: string): Promise<void> {
+    const seq = ++this.seq;
     this.inflight = version;
     let got: AvatarPosterFetch | null = null;
     try {
@@ -140,46 +176,67 @@ export class AvatarPosterLoader {
     } catch {
       got = null;
     }
-    if (this.inflight === version) this.inflight = null;
-    if (!got) return this.fail(version);
-    const actual = got.version ?? version;
+    if (seq !== this.seq) return; // a newer fetch, or the call moved on: this answer is not wanted
+    if (!got) {
+      this.inflight = null;
+      return this.fail(version);
+    }
     let decoded: { url: string; backdrop: string | null; release(): void };
     try {
       decoded = await (this.deps.decode ?? browserDecode)(got.blob);
     } catch {
+      if (seq !== this.seq) return;
+      this.inflight = null;
       return this.fail(version);
     }
-    // Kept even when the call ended while it loaded: still the extension's poster for the next call.
-    this.keep({ version: actual, ...decoded });
-    this.deps.onChange();
-    // The hub answered a newer poster than the call was told of, or the call moved on meanwhile.
-    const wanted = this.wanted;
-    if (wanted !== null && wanted !== actual && this.inflight !== wanted && this.failed !== wanted && this.retried !== wanted) {
-      this.retried = wanted;
-      void this.fetch(wanted);
+    if (seq !== this.seq) {
+      decoded.release();
+      return;
     }
+    this.inflight = null;
+    // The hub answers the poster it has now, which may be newer than the one the call was told of: that one is kept,
+    // and the call's next avatar frame names it (no second fetch).
+    this.keep({ version: got.version ?? version, ...decoded });
+    this.deps.onChange();
   }
 
   private keep(next: Loaded): void {
     const prev = this.loaded;
     this.loaded = next;
     this.failed = null;
+    const kept = this.deps.cacheKey !== undefined ? lastPosters.get(this.deps.cacheKey) : undefined;
+    if (this.deps.cacheKey !== undefined) lastPosters.set(this.deps.cacheKey, next);
+    letGo(kept, next);
+    if (prev !== kept) letGo(prev, next);
+  }
+
+  /** Forgets the poster shown and the one kept for the next call, and lets their pictures go. */
+  private evict(): void {
+    const prev = this.loaded;
+    this.loaded = null;
+    let kept: Loaded | undefined;
     if (this.deps.cacheKey !== undefined) {
-      const kept = lastPosters.get(this.deps.cacheKey);
-      lastPosters.set(this.deps.cacheKey, next);
-      // The page may still show the one before for a frame: let it go a moment later.
-      if (kept && kept !== next) setTimeout(() => kept.release(), 1000);
-      if (prev && prev !== kept && prev !== next) setTimeout(() => prev.release(), 1000);
-    } else if (prev && prev !== next) {
-      setTimeout(() => prev.release(), 1000);
+      kept = lastPosters.get(this.deps.cacheKey);
+      lastPosters.delete(this.deps.cacheKey);
     }
+    letGo(kept, null);
+    if (prev !== kept) letGo(prev, null);
   }
 
   private fail(version: string): void {
     if (this.wanted !== version) return;
     this.failed = version;
-    // A poster that does not load is the call's own fallback; one kept from before stays only if it is this version.
-    if (this.loaded && this.loaded.version !== version) this.loaded = null;
+    // The version the call names does not load (the hub has no poster, or not this one): the call's own fallback, and
+    // a poster of another version, shown or kept, is not the avatar's portrait any more.
+    if (this.loaded && this.loaded.version !== version) this.evict();
     this.deps.onChange();
   }
 }
+
+/** Lets a poster's picture go a moment later (the page may still show it for a frame), unless it is `still`. */
+function letGo(p: Loaded | null | undefined, still: Loaded | null): void {
+  if (p && p !== still) setTimeout(() => p.release(), RELEASE_AFTER_MS);
+}
+
+/** How long a replaced poster's object URL lives on: the page may still draw it for a frame. */
+export const RELEASE_AFTER_MS = 1000;

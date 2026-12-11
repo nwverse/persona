@@ -710,6 +710,8 @@ function makeConversation(opts: {
   initialEnabled?: boolean;
   fetchPoster?: VoiceDeps["fetchAvatarPoster"];
   decodePoster?: VoiceDeps["decodeAvatarPoster"];
+  /** The decoded pictures' size (default 512×512). */
+  pictureSize?: [number, number];
 } = {}) {
   const clock = new Clock();
   const mainSockets: FakeSocket[] = [];
@@ -748,7 +750,7 @@ function makeConversation(opts: {
     }),
     makeVideoDecoder: (onFrame) => ({
       decode: (unit) => {
-        const pic = new FakePicture(`g${unit.stamp.gen}@${unit.stamp.ptsUs}`);
+        const pic = new FakePicture(`g${unit.stamp.gen}@${unit.stamp.ptsUs}`, ...(opts.pictureSize ?? [512, 512]));
         decodedPics.push(pic);
         onFrame(unit.stamp, pic);
       },
@@ -1059,24 +1061,12 @@ describe("VoiceConversation avatar negotiation, sync, clear, stall fallback, and
     expect(snap.avatarPoster).toBe("blob:p22");
     expect(snap.avatarBackdrop).toBe("rgb(0 3 0)");
 
-    // A state change naming the same poster fetches nothing; a frame without one is no poster (the orb again).
+    // A state change naming the same poster fetches nothing.
     ws.json({ type: "avatar", state: "live", poster: "p22" });
     expect(fetched).toEqual(["p1", "p22"]);
-    ws.json({ type: "avatar", state: "off", reason: "lost" });
-    expect(env.call.getSnapshot().avatarPosterState).toBe("none");
-    expect(env.call.getSnapshot().avatarPoster).toBeNull();
-
-    // A poster the hub no longer has fails to the orb.
-    serving = null;
-    ws.json({ type: "avatar", state: "off", reason: "lost", poster: "p333" });
-    await flush();
-    await flush();
-    expect(env.call.getSnapshot().avatarPosterState).toBe("failed");
-    expect(env.call.getSnapshot().avatarPoster).toBeNull();
     env.call.end({ kind: "user" });
 
     // The next call of the same extension shows the kept poster at once when its ready names it.
-    serving = "p22";
     const next = makeConversation({ canAvatar: true, fetchPoster, decodePoster });
     await next.call.begin();
     const ws2 = next.mainSocket();
@@ -1087,8 +1077,37 @@ describe("VoiceConversation avatar negotiation, sync, clear, stall fallback, and
     });
     expect(next.call.getSnapshot().avatarPosterState).toBe("ready");
     expect(next.call.getSnapshot().avatarPoster).toBe("blob:p22");
-    expect(fetched).toEqual(["p1", "p22", "none"]);
+    expect(fetched).toEqual(["p1", "p22"]);
+
+    // A frame without a poster: none (the orb again), and the kept one is forgotten; a version the hub no longer has
+    // fails to the orb.
+    ws2.json({ type: "avatar", state: "off", reason: "lost" });
+    expect(next.call.getSnapshot().avatarPosterState).toBe("none");
+    expect(next.call.getSnapshot().avatarPoster).toBeNull();
+    serving = null;
+    ws2.json({ type: "avatar", state: "off", reason: "lost", poster: "p333" });
+    await flush();
+    await flush();
+    expect(next.call.getSnapshot().avatarPosterState).toBe("failed");
+    expect(next.call.getSnapshot().avatarPoster).toBeNull();
     next.call.end({ kind: "user" });
+
+    // So a third call naming the old version loads it afresh instead of showing a removed portrait.
+    serving = "p22";
+    const third = makeConversation({ canAvatar: true, fetchPoster, decodePoster });
+    await third.call.begin();
+    const ws4 = third.mainSocket();
+    ws4.open();
+    ws4.json({
+      type: "ready", protocol: 2, features: ["target", AVATAR_FEATURE], input_rate: 16000, output_rate: 24000,
+      avatar: { state: "starting", token: "third", poster: "p22" },
+    });
+    expect(third.call.getSnapshot().avatarPosterState).toBe("loading");
+    await flush();
+    await flush();
+    expect(third.call.getSnapshot().avatarPoster).toBe("blob:p22");
+    expect(fetched).toEqual(["p1", "p22", "none", "p22"]);
+    third.call.end({ kind: "user" });
 
     // An older extension (no poster in ready) and a page without the fetch: no poster at all.
     const old = makeConversation({ canAvatar: true });
@@ -1143,9 +1162,49 @@ describe("VoiceConversation avatar negotiation, sync, clear, stall fallback, and
     ops.length = 0;
     drawPictureAspectFit(canvas, new FakePicture("wide", 640, 360), null, "rgb(1 2 3)");
     expect(ops).toEqual(["clear", "fill rgb(1 2 3)", "draw"]);
+    // No colour known: the tile's own background, never see-through bars over what is under the canvas.
+    ops.length = 0;
+    const tile = { parentElement: null };
+    const inTile = { ...canvas, getContext: () => ctx, getBoundingClientRect: () => ({ width: 100, height: 100 }), width: 200, height: 200, parentElement: tile } as unknown as HTMLCanvasElement;
+    const win = { devicePixelRatio: 2, getComputedStyle: (el: unknown) => ({ backgroundColor: el === tile ? "rgb(4, 5, 6)" : "rgba(0, 0, 0, 0)" }) } as unknown as Window;
+    drawPictureAspectFit(inTile, new FakePicture("wide", 640, 360), win, null);
+    expect(ops).toEqual(["clear", "fill rgb(4, 5, 6)", "draw"]);
     ops.length = 0;
     drawPictureAspectFit(canvas, new FakePicture("square", 512, 512), null, "rgb(1 2 3)");
     expect(ops).toEqual(["clear", "draw"]);
+  });
+
+  it("fills a non-square video's bars with the poster's colour when the video's own edge cannot be read", async () => {
+    resetAvatarPosterCache();
+    const env = makeConversation({
+      canAvatar: true,
+      pictureSize: [640, 360],
+      fetchPoster: async () => ({ blob: new Blob(["p1"]), version: "p1" }),
+      decodePoster: async () => ({ url: "blob:p1", backdrop: "rgb(9, 9, 9)", release: () => {} }),
+    });
+    await env.call.begin();
+    const ws = env.mainSocket();
+    ws.open();
+    ws.json({
+      type: "ready", protocol: 2, features: ["target", "reply", AVATAR_FEATURE], input_rate: 16000, output_rate: 24000,
+      avatar: { state: "live", token: "wide", poster: "p1" },
+    });
+    await flush();
+    await flush();
+    expect(env.call.getSnapshot().avatarPosterState).toBe("ready");
+    const ops: string[] = [];
+    const ctx = { fillStyle: "", clearRect: () => ops.push("clear"), fillRect: () => ops.push(`fill ${ctx.fillStyle}`), drawImage: () => ops.push("draw") };
+    const canvas = { width: 0, height: 0, getContext: () => ctx, getBoundingClientRect: () => ({ width: 100, height: 100 }) } as unknown as HTMLCanvasElement;
+    env.call.setAvatarSurface("main", true, canvas, null);
+    const vws = env.videoSockets[0]!;
+    vws.open();
+    vws.bin(makeVideoFrame(AVATAR_VIDEO_KEYFRAME_FLAG, 0, 100_000, SYNTHETIC_KEY_AU));
+    env.clock.advance(80);
+    env.call.tickAvatar();
+    expect(env.call.getSnapshot().avatarShowing).toBe(true);
+    expect(ops).toEqual(["clear", "fill rgb(9, 9, 9)", "draw"]);
+    env.call.end({ kind: "user" });
+    resetAvatarPosterCache();
   });
 
   it("logs clear->idle promptly when an idle frame arrives before 300 ms", async () => {

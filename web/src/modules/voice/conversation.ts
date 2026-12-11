@@ -109,7 +109,7 @@ export interface VoiceSnapshot {
   avatarPosterState: AvatarPosterState;
   avatarPoster: string | null;
   avatarPosterBackdrop: string | null;
-  /** The avatar's flat backdrop colour (the video's edge, else the poster's), for the frame and its glow. */
+  /** The avatar's flat backdrop colour (the video's edge, else the poster's), behind the picture in its tile. */
   avatarBackdrop: string | null;
 }
 
@@ -419,6 +419,11 @@ export class VoiceConversation {
     this.audio?.clear();
     this.avatar.onClear(undefined);
     this.lastActivity = this.deps.now();
+  }
+
+  /** The page could not show the avatar's poster at `url`: the call's own avatar instead. */
+  avatarPosterBroken(url: string): void {
+    this.avatar.posterBroken(url);
   }
 
   /** Persisted Show avatar switch ("显示数字人"). */

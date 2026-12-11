@@ -228,7 +228,7 @@ describe("VoiceAvatarStage", () => {
     expect(q("voice-avatar-frame")!.className).toContain("rounded-stage");
     expect(q("voice-avatar-frame")!.className).not.toContain("border-line");
 
-    // Ready: the poster fills the frame, the tile and its glow take the avatar's backdrop colour.
+    // Ready: the poster fills the frame, and the tile takes the avatar's backdrop colour behind it.
     snap.value = { ...base, avatarPosterState: "ready", avatarPoster: "blob:p1", avatarBackdrop: "rgb(0, 160, 170)" };
     render();
     const poster = q("voice-avatar-poster") as HTMLImageElement;
