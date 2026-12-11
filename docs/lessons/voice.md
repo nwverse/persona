@@ -661,3 +661,47 @@ page, updated 2026-12-04, and its "must read" page), without a key: its tests re
   audio`) and what confirmed it; a held stretch logs one line. A held line with no cut after it is echo or noise. Before
   this the per-reply `tts audio` lines were the only clue: the reply's first audio reached the app at the line's time
   minus its span, and a cut with no `cut off` line came after the bridge had finished (or before any audio).
+
+## Avatar
+
+#29340, 2026-12-11: the avatar stage after TTS (`docs/assistant/voice.md` 5.13). What the phase 0 validation on a GPU
+box and building the stage taught:
+
+- **LiveKit's Go SDK paces byte streams by acknowledgements (F1).** `LocalParticipant.StreamBytes` waits before each
+  chunk until the reliable data channel's `BufferedAmount()` is at or below `BufferedAmountLowThreshold()`, polling every
+  10 ms, and server-sdk-go v2.20.1 never sets that threshold: each chunk waits for the last one's SCTP acknowledgement,
+  which is delayed. 20 ms PCM writes reached the avatar at about 0.1x real time (300 frames over a loopback pion pair:
+  61.7 s with the wait, 3.7 ms without). `PublishDataPacket` takes any value with `ToProto()` and sends reliable packets
+  exactly as the stream writer does, without the wait, so the extension writes the header, chunks and trailer itself.
+  A newer SDK that sets the threshold would let the stock writer back in; check `streams.go` before switching.
+- **A room of agents closes itself (F4).** livekit-server counts participants of kind agent as dependent: a room that
+  holds only the extension and the avatar is "empty" and closes once its `empty_timeout` passes (300 s by default), mid
+  call. Create the room with RoomService `CreateRoom` and timeouts longer than a call. A crashed extension then leaves
+  its room (and a billed avatar) until that timeout: keep it bounded (4 h here) and delete the room on every end.
+- **`lk.playback_started` and `lk.playback_finished` run ahead of the media.** LiveKit's `AvatarRunner` sends started
+  right after the reply's first audio frame enters its AV synchronizer and finished when the last one did; the media
+  reaches the hub about 100–160 ms later (its 100 ms queue, the encoder, the SFU). A reply's end therefore waits a short
+  drain after finished, or its last words are cut. The stock runner's clear leaves up to about 150 ms of the old reply in
+  its queues (F5): the hub's watermark drops that audio, and video frames carry the cut generation until the avatar's
+  `finished{interrupted}` so the app hides them.
+- **A frame the app hides must still be decoded.** H.264 deltas refer to the frames before them: skipping one breaks the
+  picture until the next IDR. The hub never skips a frame inside a run; it ends a run (overflow, a lost packet, the app
+  hiding the video) and starts the next at a keyframe it asks for (PLI), and the app hides frames by generation without
+  dropping them from its decoder.
+- **Rate-limiting keyframe requests must not starve a new run.** A request answered a moment ago (its keyframe went to
+  the old socket) leaves a new socket waiting seconds for the encoder's next periodic one; only hold a request back while
+  the one before it has not been answered.
+- **`PerformRpc` waits at least 8 s.** The SDK raises any response timeout below 8000 ms to it, and sends the request
+  before it waits. `lk.clear_buffer` runs on the session's one ordered sender so it reaches the avatar before the next
+  reply's stream; the clear's real acknowledgement is `lk.playback_finished{interrupted: true}`, not the RPC's answer.
+- **The SDK logs to stderr by default** (a `stdr` logger at every level), with addresses: give the room and the SDK a
+  discard logger and keep the call log's own numbers-only lines.
+- **Reaching a LiveKit server through a TCP port forward.** WebRTC media does not follow a forwarded signalling port:
+  the server's ICE candidates name its own addresses. Phase 0 needed active ICE/TCP with loopback candidates on the Go
+  client (an SDK patch: pion's `SettingEngine` is not reachable through server-sdk-go's options). Without patching, the
+  hub can go through LiveKit's built-in TURN on a TCP or TLS port forwarded beside the signalling port, with the client
+  relay-only (`lksdk.WithICETransportPolicy(webrtc.ICETransportPolicyRelay)`): the join response hands the client the
+  TURN server. Through an SSH tunnel across continents every reply also crosses the path twice: the per-reply target was
+  missed there (phase 0: about 0.8 s against 0.6 s), while the hub next to the LiveKit server met every target.
+- **Binary size.** The SDK brings pion's WebRTC stack and LiveKit's protobufs with their validation (`cel-go`): `personad`
+  grew by about 18 MB (9 %). A build without the voice module (`persona_without_voice`) has none of it.

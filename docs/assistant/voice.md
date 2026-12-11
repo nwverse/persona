@@ -1318,7 +1318,8 @@ extension and its calls run as before.
 - The app's `start` asks for it: `"avatar": {"video": ["h264"], "audio": ["opus"]}`. The extension takes it when the
   lists name `h264` and `opus` and the avatar is on; otherwise the field is ignored.
 - Taken, `ready.features` adds `"avatar"` and `ready` carries `"avatar": {"state": "starting", "token": "<32 hex>"}`
-  (`state` as the `avatar` frame below; the token names this call's video socket). Not taken, `ready` is byte for byte
+  (`state` and `reason` as the `avatar` frame below, as they are when `ready` goes: usually `starting`, `off` with its
+  reason if the session already failed; the token names this call's video socket). Not taken, `ready` is byte for byte
   as before, and so is everything after it.
 - Everything below applies only to a call whose `ready.features` lists `avatar`, for the whole call, whatever the
   avatar's state.
@@ -1349,9 +1350,12 @@ being played, from the reply's first relayed audio until its end; between replie
 After a `clear` of generation N, video frames that still come before the avatar has stopped the cut reply (its
 `lk.playback_finished{interrupted: true}`, at most 2 s) carry N, so the app hides that tail; after that, 0 again. The
 extension itself relays no Opus of a generation ≤ N after the clear (its watermark); the app's rule is the second guard.
+A reply the avatar did not answer in time (below) is cleared at the avatar without a `clear` to the app: its
+generation is used up and nothing of it is relayed, and video frames go on with 0.
 
 **Replies.** On an avatar reply `reply{start}` goes when the extension relays the reply's first audio (at the avatar's
-`lk.playback_started`, or at the first audio after the reply's push when the service does not send it) and
+`lk.playback_started`; from a service that has not sent one this session, at its first audio that is not silence after
+the reply's push) and
 `reply{end}` once its audio is over: about 300 ms after `lk.playback_finished`, which the avatar sends as the last
 audio enters its own queue, before that audio reaches the hub. A cut sends `clear` and then `reply{end}` as before.
 Starts and ends stay paired, and Opus frames go only between them: no idle or comfort-noise audio between replies.
@@ -1379,7 +1383,8 @@ before the upgrade.
   the SPS and PPS right before it, in the same access unit. It never sends a remembered IDR followed by live deltas.
   The app shows its own avatar until its first decodable frame.
 - **No gaps inside a run.** Within a run every access unit is sent, in order. A frame the app hides by `gen` must still
-  go to its decoder (decoded, not displayed): later frames refer to it.
+  go to its decoder (decoded, not displayed): later frames refer to it. A packet lost on the way from the avatar ends
+  the run there: nothing more is sent until the next keyframe (asked for at once), which starts the next run.
 - **Bounded queue.** About 300 ms of video waits for the socket at most. Past that the queue is emptied and a new run
   starts (PLI, the next IDR, flags `0x01`). Audio never waits for video: it is on the other socket, in its own queue.
 - **Timeline.** `pts_us` (microseconds) on Opus and video frames is one timeline per avatar session: both tracks are
@@ -1404,14 +1409,37 @@ before the upgrade.
   rate, `num_channels` = `1`) of PCM16LE, written as it is generated and closed at the reply's end. An interrupt calls
   the RPC `lk.clear_buffer` on the avatar and waits at most 2 s for `lk.playback_finished{interrupted: true}`.
 - **Falling back to voice.** `create` slower than 10 s or failing, a join that fails, or no video frame 5 s after the
-  join: `avatar{off}`, the session is ended, and the call goes on with PCM. A reply with no audio back 1.5 s after its
-  first push is cleared at the avatar and played as PCM from its start; the next reply tries the avatar again. On a
-  pause or a hold (`link{paused}`) the session ends (`avatar{off, reason: paused}`) and a wake builds a new one.
+  join: `avatar{off}`, the session is ended, and the call goes on with PCM. A reply with no audio back 1.5 s after it
+  could start (its first push, or the end of the reply before it at the avatar) is cleared at the avatar and played as
+  PCM from its start, with the replies pushed after it; the next reply tries the avatar again. The app shows its own
+  avatar while a reply comes as PCM (`0x01`). The avatar leaving the room is `avatar{off, reason: lost}`: the replies
+  it had not begun to play are played as PCM. On a pause or a hold (`link{paused}`) the session ends
+  (`avatar{off, reason: paused}`) and a wake builds a new one, in parallel with the upstream's.
 - **Accounting.** While the avatar speaks a reply, its PCM goes only to the avatar; what the call counts as played
   (the insertion gate's `playEnd`, the echo tail, the start of the speech for the barge-in rule's settle window) is
   counted as the avatar's audio is relayed to the app (`speakOut`, the one place every speech source counts).
-- **Log**: one numbers-only line per avatar reply, never text, addresses or keys:
-  `avatar turn N: pushed Xms in Yms, playback_started +Ams, first audio relayed +Bms, first video +Cms, frames F, dropped D, interrupt→finished Wms`.
+- **Log** (numbers only, never text, addresses or keys): per session `avatar: session N joined in …` and `first video …
+  after its join`, or why it did not start (`create_failed`, `create_timeout`, `join_failed`, with an HTTP status or
+  `timed out` / `could not connect`); one line per avatar reply, times from its first push:
+  `avatar turn N: first audio pushed 0, playback_started +Ams, first video +Cms, first audio relayed +Bms, frames F, dropped D audio/V video so far, pushed Xms in Yms, lasted Lms, over|cut|voice instead|…`,
+  where `pushed Xms in Yms` is how long the reply's stream took to write (F1 below); and after an interrupt
+  `avatar: clear → finished{interrupted} in Wms`. The LiveKit SDK's own log is not kept (its lines carry addresses).
+- **F1, the SDK's stream writer.** LiveKit's Go SDK (server-sdk-go v2.20.1, the latest release) writes a byte stream
+  chunk by chunk and waits before each until the reliable data channel's buffered amount is at or below its low
+  threshold, which it never sets (0): every chunk waits for the one before it to be acknowledged, and a reply reached
+  the avatar at about 0.1x real time. The extension writes the same header, chunk and trailer packets itself through
+  the SDK's public `LocalParticipant.PublishDataPacket`, which sends a reliable packet as the stream writer does
+  without that wait (`avatar_livekit.go`, `lkStream`; no fork or replace of the SDK). `TestAvatarStreamPushesFasterThanRealTime`
+  sends a 6 s reply over a real SCTP data channel and needs it whole in under 1 s (about 25 ms here).
+- **Where it runs.** The extension reaches the LiveKit server over WebRTC (UDP, or ICE/TCP), and the avatar service
+  reaches it too: a remote service needs it reachable from the internet (UDP open, or TURN). A LiveKit server reached
+  only through a TCP port forward needs its TURN server on a TCP or TLS port forwarded beside its signalling port and
+  the client set to relay-only, or active ICE/TCP with loopback candidates, which the SDK does not expose
+  (`docs/lessons/voice.md`, "Avatar"). The avatar runs only where the extension's process is not confined to the
+  egress proxy (the built-in never is; a sandboxed package cannot reach the room).
+- **Not in v1**: hosted services' dialects (bitHuman, Beyond Presence, Anam, Simli, Tavus, D-ID), the web and Android
+  clients, `playback_position` sent on to an upstream that truncates, and the official package (5.12) until it is
+  ported from this revision. A crashed extension leaves its room until the room's 4-hour timeout.
 
 ## 6. iOS design
 

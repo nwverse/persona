@@ -6368,6 +6368,13 @@ can set addresses, keys and switches; admin has a switch too:
 | `tts_sample_rate` | Optional fallback PCM sample rate (`8000`–`48000` Hz) when the TTS response omits a rate header. Also accepted in manager.json |
 | Secret `key` | API key sent as `Authorization: Bearer`; encrypted with `secret.key` in `plugin_secrets`, write-only, endpoint reports only "set" |
 | Secret `tts_key` | Optional Bearer key sent to the form's `tts_url`; write-only secret in `plugin_secrets` (never manager.json). Kept when `tts_url` changes or is cleared, as `key` is when `url` is (#17843, #28946) |
+| `avatar_url` | Optional talking-head avatar service's start endpoint (`http://` or `https://`, no userinfo, query or fragment; #29340, `docs/assistant/voice.md` 5.13). Empty: no avatar. Form only |
+| `avatar_dialect` | How the session starts and ends at the service: `generic` (default, the only one in v1); another value warns `avatar_dialect` and leaves the avatar off |
+| `avatar_id` | Optional avatar id at the service (`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`, else warns `avatar_id` and is not sent) |
+| `avatar_room_url` | The LiveKit server (`ws://` or `wss://`) where calls meet the avatar; its RoomService is called on the same host over `http(s)://` |
+| `avatar_video` | `<max side>@<fps>` asked of the service, default `720@25` (128–1920, 1–60; else warns `avatar_video`) |
+| Secret `avatar_key` | Optional key sent only to `avatar_url` (`generic`: `Authorization: Bearer`) |
+| Secrets `avatar_room_api_key`, `avatar_room_api_secret` | The LiveKit server's API key and secret: they sign each call's room tokens on the hub's machine and are never sent. Without both (or without `avatar_room_url`) the avatar is off with warning `avatar_room_keys` |
 
 `ssh`, `key_file`, `key_command`, an explicit `tools` and additional upstreams are manager.json-only (`key_command` executes on the hub machine). Additional upstreams do not fit the deliberately restricted entry-list shape or its current web-only editing support, so the form still exposes the one upstream above.
 The form's upstream has no `tools` switch, so it is auto: it declares the function tools and drops them only if the service refuses them (#1420). To keep them off, configure that upstream in manager.json with `"tools": false` instead.

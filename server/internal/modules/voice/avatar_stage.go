@@ -92,7 +92,9 @@ type avatarStage struct {
 	relaying bool
 	view     bool            // the app shows the video (avatar_view)
 	out      *avatarVideoOut // the app's video socket
-	lastKey  time.Time
+	// lastKey is when a keyframe was last asked for; keyOwed: none came since.
+	lastKey time.Time
+	keyOwed bool
 }
 
 // avatarTurn is one reply pushed to the avatar.
@@ -699,6 +701,9 @@ func (c *conversation) avatarVideo(s int, au []byte, key bool, pts time.Duration
 		c.avatarState(avatarLive, "")
 		c.avatarRun(now)
 	}
+	if key {
+		a.keyOwed = false
+	}
 	var gen uint32
 	switch {
 	case a.cur != nil:
@@ -729,13 +734,14 @@ func (c *conversation) avatarRun(now time.Time) {
 	c.avatarKeyframe(now)
 }
 
-// avatarKeyframe asks the avatar's video for a keyframe (mu held), at most every avatarKeyEvery.
+// avatarKeyframe asks the avatar's video for a keyframe (mu held): not again within avatarKeyEvery while the one
+// asked for has not come (it serves every run waiting for it).
 func (c *conversation) avatarKeyframe(now time.Time) {
 	a := c.av
-	if a.link == nil || now.Sub(a.lastKey) < avatarKeyEvery {
+	if a.link == nil || (a.keyOwed && now.Sub(a.lastKey) < avatarKeyEvery) {
 		return
 	}
-	a.lastKey = now
+	a.lastKey, a.keyOwed = now, true
 	go a.link.requestKeyframe()
 }
 
