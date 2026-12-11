@@ -41,8 +41,17 @@ type busyScheduleHost struct {
 	calls  []busyCallRecord
 	sendFn func(rec busyCallRecord) error
 	pushes []assistantwire.Notification
+	// pushRunArgs records the runID/runStatus each PushRoutine carried, in push order.
+	pushRunArgs []busyPushRunArg
 
 	startConvCalls atomic.Int32
+}
+
+// busyPushRunArg is the run linkage of one PushRoutine call.
+type busyPushRunArg struct {
+	runID     string
+	runStatus assistantwire.NotificationRunStatus
+	taskID    string
 }
 
 // busyModelsHost answers the narrow models.Host surface taskRunSnapshot reaches for a task purpose.
@@ -60,7 +69,7 @@ func (h *busyModelsHost) Settings(context.Context) models.SettingsView { return 
 func (h *busyModelsHost) TaskViews(context.Context) []assistantwire.TaskView {
 	return []assistantwire.TaskView{{ID: h.taskID, Label: "Busy task", Repeat: "once", Enabled: true, MachineID: "mac"}}
 }
-func (h *busyModelsHost) TaskModelBaseline(context.Context, string) (assistantwire.ModelBinding, error) {
+func (h *busyModelsHost) TaskModelOn(context.Context, string, assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
 	return assistantwire.ModelBinding{Provider: "launcher.claude"}, nil
 }
 
@@ -150,11 +159,18 @@ func (h *busyScheduleHost) ErrNotReady() error                           { retur
 func (h *busyScheduleHost) ScheduleFailureTarget(context.Context, Task) (string, bool) {
 	return "", false
 }
-func (h *busyScheduleHost) PushRoutine(_ context.Context, _ string, n assistantwire.Notification, _, _, _ string, _ assistantwire.NotificationRunStatus, _ string, _ bool) error {
+func (h *busyScheduleHost) PushRoutine(_ context.Context, _ string, n assistantwire.Notification, taskID, _, runID string, runStatus assistantwire.NotificationRunStatus, _ string, _ bool) error {
 	h.mu.Lock()
 	h.pushes = append(h.pushes, n)
+	h.pushRunArgs = append(h.pushRunArgs, busyPushRunArg{runID: runID, runStatus: runStatus, taskID: taskID})
 	h.mu.Unlock()
 	return nil
+}
+
+func (h *busyScheduleHost) pushRunArgAt(i int) busyPushRunArg {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.pushRunArgs[i]
 }
 func (h *busyScheduleHost) StartTaskConversation(context.Context, Task, string, TaskExecution, string) (proto.Session, error) {
 	h.startConvCalls.Add(1)
@@ -670,10 +686,29 @@ func TestRecurringOwnSessionStillSkipsOnOwnRun(t *testing.T) {
 	if h.pushes[0].ID == "" || h.pushes[0].Title == "" {
 		t.Fatalf("waiting-skip push incomplete: %+v", h.pushes[0])
 	}
+	// The notice must attach to this exact skipped run (not be left empty for session/time inference), carry the
+	// skipped status, and use the deterministic per-run notification id.
+	wantNotifID := waitingSkipNotifID("run-own-1")
+	if got := string(h.pushes[0].ID); got != wantNotifID {
+		t.Fatalf("skip notification id = %q, want deterministic %q", got, wantNotifID)
+	}
+	if got := h.pushRunArgAt(0); got.runID != "run-own-1" || got.runStatus != assistantwire.NotificationRunStatusSkipped {
+		t.Fatalf("skip push run linkage = %+v, want run-own-1/skipped", got)
+	}
+	if got := waitingSkipNotifID("run-own-1"); got != wantNotifID {
+		t.Fatalf("skip id not deterministic: %q vs %q", got, wantNotifID)
+	}
+	if got := waitingSkipNotifID("run-own-2"); got == wantNotifID {
+		t.Fatal("different skipped runs must get different notification ids")
+	}
+	if got := waitingSkipNotifID(""); got == "" || got == wantNotifID {
+		t.Fatalf("empty run id must keep a fresh random ntf id, got %q", got)
+	}
 
 	// Manual "Run now" takes the same skip record but does not push the owner notice.
 	h.mu.Lock()
 	h.pushes = nil
+	h.pushRunArgs = nil
 	h.mu.Unlock()
 	run2 := ScheduleRun{ID: "run-own-2", Kind: task.Kind(), RefID: task.ID, Title: task.Label(), At: time.Now(), Status: RunOK, Manual: true}
 	if _, err := c.skipOwnSessionBusy(t.Context(), task, run2, assistantwire.Device{ID: "mac", Name: "mac"}, true); err == nil {
@@ -681,6 +716,98 @@ func TestRecurringOwnSessionStillSkipsOnOwnRun(t *testing.T) {
 	}
 	if h.pushCount() != 0 {
 		t.Fatalf("manual run must not send TellWaitingSkip push, got %d", h.pushCount())
+	}
+}
+
+// The production runTaskOnce shape leaves ScheduleRun.ID empty; SkipRunID/RecordRun assigns the id, and the
+// waiting-skip notice must carry that exact recorded id (not an empty string that record-time inference would resolve
+// to the previous run).
+func TestSkipOwnSessionBusyThreadsAssignedRunID(t *testing.T) {
+	task := Task{
+		ID: "rt-own-gen", Title: "Own-session routine", Prompt: "routine", Repeat: RepeatInterval, EveryMinutes: 30,
+		Enabled: true, MachineID: "mac", RunMachineID: "mac", RunSessionID: "own-gen",
+	}
+	needsYou := proto.Session{MachineID: "mac", SessionID: "own-gen", Status: proto.StatusDone, State: proto.StateNeedsYou, PendingInteractions: 1}
+	c, h, _ := newBusyScheduleHarness(t, task.ID, needsYou)
+	c.sched.Tasks = []Task{task}
+
+	run := ScheduleRun{Kind: task.Kind(), RefID: task.ID, Title: task.Label(), At: time.Now(), Status: RunOK} // no ID, as runTaskOnce builds it
+	if _, err := c.skipOwnSessionBusy(t.Context(), task, run, assistantwire.Device{ID: "mac", Name: "mac"}, false); err == nil {
+		t.Fatal("skipOwnSessionBusy must return ErrTaskBusy")
+	}
+	var recordedID string
+	for i := range c.sched.Runs {
+		if c.sched.Runs[i].RefID == task.ID && c.sched.Runs[i].Status == RunSkipped {
+			recordedID = c.sched.Runs[i].ID
+		}
+	}
+	if recordedID == "" {
+		t.Fatal("recorded skip run has no id")
+	}
+	if h.pushCount() != 1 {
+		t.Fatalf("push count = %d, want 1", h.pushCount())
+	}
+	if got := h.pushRunArgAt(0).runID; got != recordedID {
+		t.Fatalf("push runID = %q, want the recorded skip run %q", got, recordedID)
+	}
+	if got := h.pushRunArgAt(0).runStatus; got != assistantwire.NotificationRunStatusSkipped {
+		t.Fatalf("push runStatus = %q, want skipped", got)
+	}
+	if got := string(h.pushes[0].ID); got != waitingSkipNotifID(recordedID) {
+		t.Fatalf("notification id = %q, want deterministic %q for run %q", got, waitingSkipNotifID(recordedID), recordedID)
+	}
+}
+
+// The durable busy-defer budget-exhausted recurring path records a RunSkipped whose id is "run_<waitID>"; its
+// TellWaitingSkip must thread that same id and the deterministic notice id.
+func TestBusyBudgetExhaustedRecurringThreadsRunID(t *testing.T) {
+	task := Task{
+		ID: "rt-exhaust-skip", Title: "Exhausted routine", Prompt: "routine", Repeat: RepeatInterval, EveryMinutes: 30,
+		Enabled: true, MachineID: "mac", SessionID: "chat-ex", RunMachineID: "mac", RunSessionID: "chat-ex",
+	}
+	needsYou := proto.Session{MachineID: "mac", SessionID: "chat-ex", Status: proto.StatusDone, State: proto.StateNeedsYou, PendingInteractions: 1}
+	c, h, _ := newBusyScheduleHarness(t, task.ID, needsYou)
+	c.sched.Tasks = []Task{task}
+
+	started := time.Now().Add(-31 * time.Minute)
+	w := DelayedWait{
+		ID: "wait-exhaust-rec", Kind: DelayedScheduledDispatch, Claim: "token-ex", At: time.Now().Add(time.Hour),
+		Dispatch: &ScheduledRunDispatch{
+			TaskID: task.ID, Kind: task.Kind(), Repeat: task.Repeat, Title: task.Title,
+			Due: started.Add(-time.Minute), StartedAt: started, MachineID: "mac", SessionID: "chat-ex",
+			BusySince: time.Now().Add(-31 * time.Minute), BusyAttempts: 3,
+		},
+	}
+	if err := c.UpdateDelayedWaits(t.Context(), func(doc *DelayedWaitDoc) (bool, error) {
+		doc.Waits = append(doc.Waits, w)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c.settleBusyBudgetExhausted(t.Context(), task, w, "token-ex", errors.New("runner_still_running"), time.Now().UTC())
+
+	wantRunID := "run_" + w.ID
+	var found bool
+	for i := range c.sched.Runs {
+		if r := &c.sched.Runs[i]; r.RefID == task.ID && r.Status == RunSkipped {
+			found = true
+			if r.ID != wantRunID {
+				t.Fatalf("exhausted skip run id = %q, want %q", r.ID, wantRunID)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("budget-exhausted recurring path did not record RunSkipped")
+	}
+	if h.pushCount() != 1 {
+		t.Fatalf("push count = %d, want 1", h.pushCount())
+	}
+	if got := h.pushRunArgAt(0); got.runID != wantRunID || got.runStatus != assistantwire.NotificationRunStatusSkipped {
+		t.Fatalf("exhausted push linkage = %+v, want %s/skipped", got, wantRunID)
+	}
+	if got := string(h.pushes[0].ID); got != waitingSkipNotifID(wantRunID) {
+		t.Fatalf("exhausted notification id = %q, want %q", got, waitingSkipNotifID(wantRunID))
 	}
 }
 

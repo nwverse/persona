@@ -127,5 +127,13 @@
   "nav_rail_side": "消息刻度条位置",
   "nav_rail_side_hint": "点聊天边缘的短线可跳到你发过的消息。短线默认在右侧，也可放到左侧。仅影响当前浏览器。",
   "nav_rail_side_right": "右侧",
-  "nav_rail_side_left": "左侧"
+  "nav_rail_side_left": "左侧",
+  "sidebar_conversation_tree": "侧栏展开对话任务与 Agent",
+  "sidebar_conversation_tree_hint": "开启后，主对话与未置顶对话也会在侧栏显示进度环、支持原位展开内部任务与 Agent，并在悬停时预览进展。默认关闭，仅保存在当前浏览器。",
+  "sidebar_conversation_tree_preview": "侧栏预览",
+  "sidebar_conversation_tree_preview_pinned": "社区花园",
+  "sidebar_conversation_tree_preview_recent": "周末徒步计划",
+  "sidebar_conversation_tree_preview_plain": "参观图书馆",
+  "sidebar_conversation_tree_preview_task": "选个集合时间",
+  "sidebar_conversation_tree_preview_agent": "查天气预报"
 }

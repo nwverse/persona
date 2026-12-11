@@ -358,6 +358,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		rememberRejectedReplyDraft(it, g.Text)
 	}
 	it.Suggestion = nil
+	clearTurnRetry(it.Agent, true)
 	if in.Action == suggestConfirm || in.Action == suggestReject {
 		it.ReplyInstruction = nil
 		if it.Agent.AutoAgentNotify != nil && it.Agent.AutoAgentNotify.AgentStopped {
@@ -539,7 +540,7 @@ func executeInboxAgentConfirm(ctx context.Context, s *Service, it *InboxItem, g 
 	} else {
 		b.mu.Lock()
 		if auto {
-			allowed, pauseReason := inboxautoagent.AllowsAutoStartAt(freshCfg.Agent, b.policyAutoAgent(it), time.Now(), loc)
+			allowed, pauseReason := inboxautoagent.AllowsAutoStartForTierAt(freshCfg.Agent, b.policyAutoAgent(it), it.ResponseTier, time.Now(), loc)
 			abortedNow, saveNow := inboxautoagent.CheckAutoConfirmGuard(b.items[it.ID] == it, it.open(), freshCfg.Agent.Enabled, allowed, pauseReason,
 				func() {
 					if it.Agent != nil {
@@ -708,7 +709,7 @@ func reconcileInboxAutoStarts(ctx context.Context, s *Service) {
 		if it == nil || it.Suggestion == nil || it.Suggestion.Kind != SuggestAgent || it.Suggestion.Handback || it.Suggestion.Conversation != nil {
 			return nil, false
 		}
-		allowed, pause := inboxautoagent.AllowsAutoStartAt(cfg.Agent, b.policyAutoAgent(it), now, loc)
+		allowed, pause := inboxautoagent.AllowsAutoStartForTierAt(cfg.Agent, b.policyAutoAgent(it), it.ResponseTier, now, loc)
 		clearDeadline, nextPaused, changed := inboxautoagent.ReconcileSuggestionAutoStart(
 			allowed, b.policyTwin(it) == TwinNever, pause, it.Suggestion.AutoStartAt != nil, it.Suggestion.AutoStartPaused)
 		if !changed {
@@ -768,6 +769,20 @@ func syncInboxAutoStartWake(s *Service, cfg InboxAgentConfig, now time.Time) {
 			}
 			return time.Time{}, false
 		}, now, func() { checkInboxAutoAgents(s.runCtx(), s, time.Now(), false) })
+}
+
+func syncInboxDeliveryWake(s *Service, cfg InboxAgentConfig, now time.Time) {
+	b := &s.inbox
+	inboxautoagent.SyncOpenItemWake(b.loaded.Load(), cfg.Enabled && !s.stopping.Load(), &b.deliveryWake, b.items, b.mu.Lock, b.mu.Unlock, func(it *InboxItem) (time.Time, bool) {
+		if it != nil && it.open() && !it.VisibilityExcluded && it.Agent != nil && it.Agent.SessionID != "" && it.Agent.Wake && it.Agent.hasReadyPending() {
+			return it.Agent.deliveryAfter, !it.Agent.deliveryAfter.IsZero()
+		}
+		return time.Time{}, false
+	}, now, func() {
+		if !s.stopping.Load() {
+			s.handInbox(s.runCtx())
+		}
+	})
 }
 
 type autoAgentCandidate struct {
@@ -830,7 +845,7 @@ func checkInboxAutoAgents(ctx context.Context, s *Service, now time.Time, wakeDe
 					if g == nil || g.Version != cand.version || g.Kind != SuggestAgent || g.Handback || g.Conversation != nil || g.AutoStartAt == nil || g.AutoStartAt.After(now) {
 						return nil, nil, false, false
 					}
-					allowed, pauseReason := inboxautoagent.AllowsAutoStartAt(stepCfg.Agent, b.policyAutoAgent(live), now, loc)
+					allowed, pauseReason := inboxautoagent.AllowsAutoStartForTierAt(stepCfg.Agent, b.policyAutoAgent(live), live.ResponseTier, now, loc)
 					lastAuto := ""
 					if live.Agent != nil {
 						lastAuto = live.Agent.AutoStartOf

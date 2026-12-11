@@ -120,7 +120,7 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 		{ID: "core/web-and-document-preview.open-tab", Visibility: more},
 	}
 
-	// Web entries reuse the Interface Layout registry IDs and preserve the order of existing entries.
+	// Keep existing placement IDs and their relative order.
 	return recommendation([]assistantwire.UIPlacementBucket{
 		{
 			Scope: "global", RegionID: ConversationHeader, Limit: new(4),
@@ -149,6 +149,34 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 				web("core/conversation.review-changes", more),
 				web("core/conversation.copy-session-id", more),
 				web("core/conversation.delete", more),
+				web("core/conversation.move-direction", pinned),
+				web("core/conversation.background-activity", pinned),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/conversation.chrome",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.nav-rail", pinned),
+				web("core/conversation.relation-bar", pinned),
+				web("core/conversation.topics-bar", pinned),
+				web("core/conversation.pinned-anchor-bar", pinned),
+				web("core/conversation.goal-bar", pinned),
+				web("core/conversation.running-status-bar", pinned),
+				web("core/conversation.queue-strip", pinned),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/conversation.task-tray",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.task-tray-bar", pinned),
+				web("core/conversation.task-tray-needs", pinned),
+				web("core/conversation.task-tray-running", pinned),
+				web("core/conversation.task-tray-verify", pinned),
+				web("core/conversation.task-tray-parked", pinned),
+				web("core/conversation.task-tray-review", pinned),
+				web("core/conversation.task-tray-finished", pinned),
+				web("core/conversation.task-tray-wrapup", pinned),
+				web("core/conversation.task-tray-summary", pinned),
 			},
 		},
 		{
@@ -174,6 +202,15 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 			},
 		},
 		{
+			Scope: "global", RegionID: "core/message.process-blocks",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/message.thinking-block", pinned),
+				web("core/message.work-steps", pinned),
+				web("core/message.turn-sources", pinned),
+				web("core/message.turn-changes", pinned),
+			},
+		},
+		{
 			Scope: "global", RegionID: "core/message.selection-toolbar",
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/message.selection-copy", pinned),
@@ -196,6 +233,15 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 				hostedPlacement("core/composer.reference-file", more, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/composer.reference-session", more, "web", "android", "harmony", "ios"),
 				web("core/composer.reference-skill", more),
+				web("core/composer.permission-mode", pinned),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/composer.status-bar",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/composer.status-source", pinned),
+				web("core/composer.status-workspace", pinned),
+				web("core/composer.status-quota", pinned),
 			},
 		},
 		{
@@ -226,6 +272,33 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/navigation.conversation-display", pinned),
 				web("core/navigation.conversation-create", pinned),
+				web("core/navigation.conversation-status-counts", pinned),
+				web("core/navigation.conversation-hover-card", pinned),
+				web("core/navigation.conversation-view-all", pinned),
+				web("core/navigation.conversation-pinned-section", pinned),
+				web("core/navigation.conversation-tag-groups", pinned),
+				web("core/navigation.conversation-waiting-section", pinned),
+				web("core/navigation.conversation-recent-section", pinned),
+				web("core/navigation.conversation-direction-todos", pinned),
+				web("core/navigation.conversation-direction-details", pinned),
+				web("core/navigation.conversation-row-todo-tag", pinned),
+				web("core/navigation.conversation-row-machine", pinned),
+				web("core/navigation.conversation-row-origin", pinned),
+				web("core/navigation.conversation-row-timestamp", pinned),
+				web("core/navigation.conversation-row-secondary-hints", pinned),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/navigation.sidebar-hover-card",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/navigation.hover-preview", pinned),
+				web("core/navigation.hover-chips", pinned),
+				web("core/navigation.hover-activity", pinned),
+				web("core/navigation.hover-machine", pinned),
+				web("core/navigation.hover-workspace", pinned),
+				web("core/navigation.hover-branch", pinned),
+				web("core/navigation.hover-source", pinned),
+				web("core/navigation.hover-todo", pinned),
 			},
 		},
 		{
@@ -241,6 +314,36 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 				web("core/navigation.conversation-archive", more),
 				web("core/navigation.conversation-copy-id", more),
 				web("core/navigation.conversation-delete", more),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/navigation.sidebar-agents",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/navigation.sidebar-agents-section", pinned),
+				web("core/navigation.sidebar-agents-counts", pinned),
+				web("core/navigation.sidebar-agents-pinned-chip", pinned),
+				web("core/navigation.sidebar-agents-display", pinned),
+				web("core/navigation.sidebar-agents-add", pinned),
+				web("core/navigation.sidebar-history", pinned),
+				web("core/navigation.sidebar-terminal", pinned),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/navigation.sidebar-footer",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/navigation.sidebar-spaces", pinned),
+				web("core/navigation.sidebar-usage", pinned),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/usage.popover",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/usage.refresh", pinned),
+				web("core/usage.view-toggle", pinned),
+				web("core/usage.scale-toggle", pinned),
+				web("core/usage.pinned-bar", pinned),
+				web("core/usage.reset-timeline", pinned),
+				web("core/usage.unconnected", pinned),
 			},
 		},
 		{

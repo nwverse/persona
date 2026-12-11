@@ -684,6 +684,10 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
 - User-started claude (launchers, profile directories) lacks Persona hooks; AskUserQuestion can only be answered through screen-reading cards. These must recognize 2.1.316 multiple selection: `[ ]` / `[✔]` are state, not text. Digits toggle but don't submit; move to Submit, press enter, then press 1 on the confirmation page. A digit on the free-answer row types text; a digit on Submit does nothing. Sending several keys together loses some; send one at a time (`docs/integrations/claude-integration.md` ("Screen cards for multiselect questions")).
 - With preview-bearing AskUserQuestion options, digits only move the cursor; enter is needed to select. A digit-only screen card appears answered but has no effect. After keys, check the screen to confirm the question actually advanced (`docs/integrations/claude-integration.md` ("Questions with previews")).
 - When a screen card is withdrawn because the Agent is no longer blocked, also mark it ended (cancelled) in the database, or history stays pending until hub restarts.
+- A blocked session whose screen has no dialog becomes a raw-screen card, and `ownercard.ScreenClass` makes every such card the owner's
+  in-person decision (P0). A blocked status that asks nothing must therefore be recognized and get no card. Claude Code's usage-limit wait
+  (`Usage limit reached · … Continuing automatically at <time>` / `Continuing shortly`, below the input box) rang phones at every
+  5-hour reset until `screen.LimitAutoContinue` recognized it (#29724).
 - A Codex thread can have a live pane and an app-server write lease (#21618). After checking the lease epoch, send
   terminal keys and close to the session's verified pane. If a screen answer returns `codex_read_only`, record the
   failed delivery and suppress the same dialog as a hand-back to the computer.
@@ -1882,6 +1886,12 @@ so both the immediate recovery and the next request must check all loaded sessio
 
 A retired prompt can return a session error after another foreground has started on the same ACP worker (#25841).
 Keep that response scoped to its request. Use the written input's ordinal and message ID to reconcile the export.
+
+An automatically backgrounded shell can be silent after the final reply. Its running record can protect the ACP
+worker while the foreground releases on verified export evidence or at the sixteen-minute limit. Start that limit
+from attributable foreground progress. Log growth, transport activity, and a steer write leave it in place. An
+unconfirmed result needs reconciliation before replay. Classifying it as a transient error would send an automatic
+Continue through Assistant recovery (#25841).
 
 ## Active Antigravity turns can exhaust the transcript cache (#21350)
 

@@ -1513,8 +1513,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   to-dos, the readiness and the round overlap, and a run's facts (`routine_contributions.go`, the briefing's). The
   root's one device-call path (`callDevice`) stays there too; the component only waits out a task execution's
   compatibility refusals (`WaitTaskExecution`). The briefing (`briefing.go`, `briefing_waits.go`, `later.go`,
-  `today.go`), the north-star readout (`north_star.go`, now moved) and the health files (`health.go`, `health_tell.go`,
-  now moved, `workouts.go`) stay in the root for moves of their own: each is a cluster of its own that reads the
+  `today.go`), the north-star readout (`north_star.go`, now moved) and the health files (`health.go`; `health_tell.go`
+  and `workouts.go`, now moved) stay in the root for moves of their own: each is a cluster of its own that reads the
   schedule or answers its `Host`, and moving it with the schedule would widen the `Host` (`schedule.map` lists them with
   the numbers); the availability metrics, which name nothing of the schedule, moved next (below). The root's integration
   tests seed and read the schedule's state through its `hooks.go`; its tests that need no root production code are
@@ -2160,6 +2160,82 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (`todo_categories_test.go`) run the categories through the to-do routes and the stores and reach the classifier and
   the queue through `hooks.go`; the rule precedence test and the component's own tests, on a
   `platformtest.FakeBase`, are the component's.
+- **manager.json's reader** is the leaf `assistant/ownconfig` (#7891): the sections of the manager's `manager.json`
+  that the hub's hello used to carry (whose assistant it is and where it runs, the Agents business's limits, the
+  knowledge base, the models, the hook timeout and the project review), read and checked, and laid over the hello
+  section by section. `ownconfig.go` moved with the codemod (`server/scripts/assistant_extract/ownconfig.map` has the
+  replay command and the hand edits), after the project review's section, its check and its reference pattern joined
+  it from `project_review.go`. It uses no `Service` member, so it has no `Host`, no wire adapter and no `Service`
+  field; it declares `application` because it reads the file and imports `commandgate` and `segmentrotate`. The bound
+  of `assistant.supervision_batch_minutes` stays the root's (`supervise_batch.go`) and is handed to `Read`, so it is
+  not copied. The root keeps its names in `managerjson_wire.go`: `readOwnConfig` and `readCommandGatePolicy` are
+  one-line forwarders and `ownConfig` is an alias of `ownconfig.Config`, so `main.go`, `service.go` and most callers
+  compile unchanged; `bus.go` and the root's tests call `Over` where they called `over`. `project_review.go`'s
+  `projectReviewConfig` is an alias of `ownconfig.ProjectReviewConfig`, and it checks its references with
+  `ownconfig.IsProjectReviewRef`, over the package's one pattern, which stays unexported so that no importer can swap
+  it. The pure tests are the package's own; those that go through `BusHub` or the `Service` stay in the root.
+- **The transcription for extensions** is `assistant/exttranscribe` (#7891): an extension granted the transcription
+  scope hands its own audio, a piece at a time, to the transcription the owner chose for meetings, on the
+  contribution's replay mode, and gets the sentences back (#8485, `docs/extensions/extensions.md` "Transcription for
+  extensions"); with it, the job dial that a meeting's passes (through the recording module's host) and dictation use
+  too. `extension_transcribe.go`, `meeting_transcribe_ext.go` and `meeting_transcribe_job.go` moved with the codemod
+  (`server/scripts/assistant_extract/exttranscribe.map` has the replay command and the hand edits). It holds no state:
+  the jobs running now stay the `Service`'s `extTr`, which its `Host` hands over, and the `Service`'s `extTr` and
+  `trans` keep their names, their types being the root's aliases of the component's `Jobs` and `Transcribers`, so the
+  `Service` gains no field and `service.go` is not edited. The root makes it at each use through `s.extTranscribe()`
+  (`exttranscribe_wire.go`, with its `Host` over `platform.Base`). The `Host` asks in its own words: the jobs, the
+  contributions, and the contribution a job dials now (the meetings' choice's reference, so `Settings` stays out of
+  it). The info probe's timeout is handed to `New` from `meeting_transcription_settings.go`, and the strict params
+  decode is a copy of `conversations_rpc.go`'s in `shared.go`. `bus.go`, `dictation_socket.go` and
+  `recording_host.go` compile unchanged through one-line forwarders in the wire file; archguard's bus guard reads the
+  component's `Request` as one more function `BusHub.request` hands the method to. The root's integration tests run
+  the jobs through a whole `Service` on a fake contribution and reach a job's times and the jobs held through
+  `hooks.go`; the calls' validation and the log's label are the component's own tests, on a `platformtest.FakeBase`.
+- **The workout uploads** are `assistant/workouts` (#7891): the phone's report of a finished workout
+  (`POST /api/v1/assistant/health/workouts`), its checks, the one-off report task in the Health space with the receipt
+  that keeps a retried or deleted report from coming back, a strength workout's window handed to the Health module
+  before the upload is acknowledged, and the strength report's prompt assembled again when the task runs.
+  `workouts.go` moved with the codemod (`server/scripts/assistant_extract/workouts.map` has the replay command and the
+  hand edits). It holds no state, so the `Service` gains no field: the root makes it at each use through
+  `s.workouts()` (`healthworkouts_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`; its name keeps
+  clear of the `workouts` prefix movedClusters holds out of the root). Its `Host` asks for the Health module's
+  strength calls (`HealthWorkoutReceived`, `HealthWorkoutReport`) and the schedule's lock and write (`LockedSchedule`,
+  `SaveLocked`), rather than for the schedule component. `service.go` calls the route through a one-line forwarder in
+  the wire file, and the schedule's adapter has the component keep a task's receipt and assemble its prompt. The
+  Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run an upload through a
+  whole `Service` and reach its write through `hooks.go`; the validation tests, and those of the upload on a
+  `platformtest.FakeBase`, are the component's.
+- **The secret cards** are `assistant/secrets` (#7891): the password card (`secret_run`), whose commands the target
+  computer's node runs with the password the user typed into it, and the 1Password store (`secret_store`), one write
+  of sealed fields the user approved on a card, prepared and then committed by the Agent's CLI
+  (`docs/assistant/assistant.md` "Password card"). `secret_run.go` and `secret_store.go` moved with the codemod
+  (`server/scripts/assistant_extract/secrets.map` has the replay command, which runs after the commit that prepared the
+  root's side, and the hand edits). Its one state is the approved writes: the `Service`'s `storeApprovals` keeps its
+  name, its type being the root's alias of the component's `Approvals`, which `New` is handed, so the `Service` gains
+  no field and `service.go` is not edited. The root makes it at each use through `s.secretCards()`
+  (`secrets_wire.go`, with its `Host` over `platform.Base`). The `Host` asks in its own words: the ask on the manager's
+  own secret or form card (the card's source stays tagged in the root, where `card_layers_test.go` reads it), the
+  device the hub vouched for on a hand-off card's claim (the claim stays in the root), the three card waits the root's
+  tests shorten, the machines, the sessions and the provider values. `secretRunCardWait` stays in the wire file, where
+  `owner_card_expiry.go` reads it, and so does `errSecretRunEnv`, which only `fleet_ix.go` and `fleet_routes.go` read.
+  `tools.go`, `fleet_tools.go`, `fleet_ix.go` and `fleet_routes.go` compile unchanged, `tools.go` and `fleet_tools.go`
+  through one-line forwarders in the wire file. The root's integration tests run the cards through a whole `Service`
+  (the fleet rig, the hand-off rig) and reach the outcome's shape, its statuses and the store's arguments through
+  `hooks.go`; the checks before the card, the card's summary, its endings and the approved writes kept across the
+  component's uses are the component's own tests, on a `platformtest.FakeBase`.
+- **The built-in manager's own database** is the leaf `assistant/owndb` (#7891): where the built-in manager runs (its
+  own database once its data moved there, else the hub's), the provisioning of that database (a second database in the
+  hub's Postgres server or a container of its own), the one move of its data with its free-space check, the share a
+  manager on the hub's database holds, and `drop-shared-tables`' drop of the stale copy (`docs/server/server.md` "The
+  default manager's own database"). `owndb.go`, `drop_shared.go`'s drop and the OS-split free-space check
+  (`freespace_unix.go`, `freespace_other.go`, with their build constraints) moved with the codemod
+  (`server/scripts/assistant_extract/owndb.map` has the replay command and the hand edits). It uses no `Service`
+  member, so it has no `Host`, no wire adapter and no `Service` field; it declares `application` because it reads the
+  environment and opens databases. `main.go` calls it itself. The root keeps `owndb_wire.go`: `DropSharedCommand`,
+  which `internal/managercli` calls and which reads `hub.json` through `main.go`'s `readHubConfig`. The package's tests,
+  the database ones included, are its own, on a fixture with the parts of the root's database kit they use; the root's
+  `owndb_test.go` keeps that kit, which its other tests share, and the second database's name test, which reads
+  `ownDatabaseName` through `hooks.go` because the legacy name it checks is registered for that path only.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

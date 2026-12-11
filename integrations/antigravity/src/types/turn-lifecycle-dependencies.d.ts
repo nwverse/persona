@@ -15,6 +15,5 @@ declare module "*/runtime-sdk/lib/compat.js" {
 }
 
 declare module "*/background.js" {
-  type TurnStep = import("../turn-lifecycle.js").TurnStep;
-  export function isBackgroundReport(step: TurnStep, rawId: string): boolean;
+  export const nonDaemonShell: unique symbol;
 }
