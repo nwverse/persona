@@ -151,7 +151,7 @@ export interface HubUpdateRecord {
 export interface Skill {
   name: string;
   description?: string;
-  source: string; // user | builtin
+  source: string; // user | builtin | plugin
 }
 
 export const hubUpdate = (options?: { signal?: AbortSignal; dedupe?: boolean }) => api<HubUpdateStatus>("/hub/update", options);

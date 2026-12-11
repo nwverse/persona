@@ -34,6 +34,7 @@ import (
 // DryStore is what a dry run reads of the manager's database, read-only.
 type DryStore interface {
 	TriageTasks(ctx context.Context, span db.TriageTaskSpan, limit int) ([]db.TriageTask, error)
+	Setting(ctx context.Context, key string, out any) (bool, error) // the directions (#29256)
 	SearchTurnReply(ctx context.Context, machine, session, item string, before, replies int) ([]db.SearchItemRow, []db.SearchItemRow, error)
 	SearchLaterTurns(ctx context.Context, machine, session, item string, exchanges int) ([]db.SearchItemRow, error)
 	OwnerUtteranceCorrections(ctx context.Context, limit int) ([]db.OwnerUtteranceRow, error)
@@ -236,10 +237,16 @@ type dryGround struct {
 
 // openTasks are the tasks the run would have opened, the latest first, then the database's tasks open while the
 // batch's lines were written, as a window run's (windowGround.openTasks).
-func (g *dryGround) openTasks(ctx context.Context, from, to time.Time) ([]db.TriageTask, error) {
-	stored, err := g.st.TriageTasks(ctx, db.TriageTaskSpan{From: from, To: to.Add(taskMadeAfter)}, taskOffer)
+func (g *dryGround) openTasks(ctx context.Context, from, to time.Time, direction string) ([]db.TriageTask, error) {
+	stored, err := g.st.TriageTasks(ctx, db.TriageTaskSpan{From: from, To: to.Add(taskMadeAfter), Direction: direction}, offerOf(direction))
 	if err != nil {
 		return nil, err
+	}
+	if direction != "" { // a direction's: the tasks the run would open belong to none
+		for _, t := range stored {
+			g.titles[t.ID] = t.Title
+		}
+		return stored, nil
 	}
 	out := slices.Clone(g.tasks)
 	slices.Reverse(out)
@@ -248,6 +255,10 @@ func (g *dryGround) openTasks(ctx context.Context, from, to time.Time) ([]db.Tri
 		out = append(out, t)
 	}
 	return out[:min(len(out), taskOffer)], nil
+}
+
+func (g *dryGround) directions(ctx context.Context) (directionBook, error) {
+	return readDirections(ctx, g.st)
 }
 
 func (g *dryGround) latest(_ context.Context, tasks []string) ([]db.TaskWordsLine, error) {

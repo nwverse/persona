@@ -1,5 +1,19 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- Sidebar totals must not turn every assistant snapshot into an inventory read (#29223). Read the local Fleet
+  inventory only for list publication, and replay an observed total for resync. Early reads populate device and
+  deletion caches before the relevant change; they also reach unrelated decoration dependencies. Deduplicate
+  authoritative conversation copies before excluding archived rows, or an old remote copy reappears.
+
+- Stateful lazy components must stay shared by routes, background loops and recovery, even on a zero-value
+  `Service` (#29102). Group related component pointers without changing their atomic initialization; preserve
+  in-flight tracking and check both the Service-field limit and root source/test line deltas before merging.
+
+- An inherited Antigravity variant model still obeys an explicit segment effort (#29106). When the effort selects
+  another variant, assert the resulting model ID and absence of the separate effort key, not the original configured
+  ID paired with a conflicting effort. Keep non-variant and non-Antigravity coverage in the models subpackage so
+  strengthening the regression does not grow the assistant root package.
+
 - A short model-led review note is not proof that an explicit acceptance gap disappeared (#21611). Check the
   current final work report's Missing field and review checks before closing; keep deferred or declined checks unmet
   in the review history. Link an open follow-up or record `No follow-up: <exact gap>` with the decision's reason.
@@ -244,7 +258,7 @@
   A transport's already-delivered ID proves only a prior send, not delivery of a
   new attempted text; audit that outcome separately and never report a fresh send.
 
-- Never use a held Postgres transaction or pooled connection as a lock across RPCs, human waits, or same-pool queries (#18578). `WithConversationEpoch`, `WithTodoRecoverySweep`, and `WithExternalInboxSweep` each held a transaction (row `FOR SHARE` or `pg_try_advisory_xact_lock`) without passing `tx` to their callback, causing callbacks to re-enter the same `MaxConns=8` pool and deadlock permanently under concurrent load; `Peer.Serve` synchronous DB writes, `AutoDoneTodo`/`ReviewTodo` transaction guards calling `logicalIndex()` / `ListTodoDecisions`, `SetTodoDecisionSupersedes` keeping a pooled `*pgxpool.Conn` across `ListTodoDecisions`, `LockKeyRotation`/`LockManagerMove` borrowing pooled slots, and `InboxItems` invoking callbacks over open `pgx.Rows` shared the same failure class. Replace callback lock wrappers with short-transaction durable leases (`conversation_execution_leases`, `manager_background_leases`) + compile-time I/O gates (`PhysicalCtx`) + node-side monotonic epoch fences (`RetiredAtEpoch`), isolate manager pools (`:fg`/`:bg`/`:ctl`) with bounded acquires and per-pool `idle_in_transaction_session_timeout`/`lock_timeout`, decouple `Peer.Serve` events via a per-machine ordered async queue with a `state.load` flush barrier, enforce R1/R2 in `internal/archguard`, keep `/api/v1/health` pure in-memory 200 (separate from `/api/v1/ready` and `/api/v1/health/deep`), and test every new path under `MaxConns=1` + `WithStrictReentrant()` + `TestPoolFreeAtIOBoundary`.
+- Never use a held Postgres transaction or pooled connection as a lock across RPCs, human waits, or same-pool queries (#18578). `WithConversationEpoch`, `WithTodoRecoverySweep`, and `WithExternalInboxSweep` each held a transaction (row `FOR SHARE` or `pg_try_advisory_xact_lock`) without passing `tx` to their callback, causing callbacks to re-enter the same `MaxConns=8` pool and deadlock permanently under concurrent load; `Peer.Serve` synchronous DB writes, `AutoDoneTodo`/`ReviewTodo` transaction guards calling `logicalIndex()` / `ListTodoDecisions`, `SetTodoDecisionSupersedes` keeping a pooled `*pgxpool.Conn` across `ListTodoDecisions`, `LockKeyRotation`/`LockManagerMove` borrowing pooled slots, and `InboxItems` invoking callbacks over open `pgx.Rows` shared the same failure class. Replace callback lock wrappers with short-transaction durable leases (`conversation_execution_leases`, `manager_background_leases`) + compile-time I/O gates (`PhysicalCtx`) + node-side monotonic epoch fences (`RetiredAtEpoch`), isolate manager pools (`:fg`/`:bg`/`:ctl`) with bounded acquires and per-pool `idle_in_transaction_session_timeout`/`lock_timeout`, decouple `Peer.Serve` events via a per-machine ordered async queue with a `state.load` flush barrier, enforce those rules in `internal/archguard`, keep `/api/v1/health` pure in-memory 200 (separate from `/api/v1/ready` and `/api/v1/health/deep`), and test every new path under `MaxConns=1` + `WithStrictReentrant()` + `TestPoolFreeAtIOBoundary`.
 
   Session `statement_timeout`, `lock_timeout`, and `idle_in_transaction_session_timeout` are recovery backstops, never proof that a transaction boundary is correct. Pair their pool-recovery tests with a cancellation test that proves a preparing switch rolls back, its logical row lock is released, and its source stays active. Observe current lock waits through a separate control pool and count SQLSTATE `55P03`, so both waiting `FOR UPDATE` and immediate `FOR UPDATE NOWAIT` failures remain visible.
 

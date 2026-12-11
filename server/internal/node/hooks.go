@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
 // hookPeerPID lets tests model SO_PEERCRED returning zero across sibling PID namespaces.
@@ -55,6 +56,16 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 	}
 	var req sockRequest
 	if json.Unmarshal(line, &req) != nil {
+		return
+	}
+	if req.ReadonlyReportToken != "" || req.ToolSet == assistantwire.ReadonlyReportsToolSet {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			_, _ = r.ReadByte()
+			cancel()
+		}()
+		_ = json.NewEncoder(c).Encode(n.readonlyReportRPC(ctx, req))
 		return
 	}
 	if req.Kind == "hook" && req.AgentPID > 0 {
@@ -113,6 +124,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		}
 	case nodeclient.AgyHookKind: // an Antigravity CLI hook's report of the pane's conversation (agyhooks.go)
 		resp = n.agyHookKind(req)
+	case nodeclient.CodexBoundaryKind:
+		resp = n.handleCodexBoundaryHook(ctx, sent)
 	case nodeclient.CodexHookKind:
 		resp = map[string]any{"ok": n.handleCodexHook(req)}
 	case "hook.decided": // another PermissionRequest hook answered a call (hookdecided.go)
@@ -321,6 +334,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			mcpSID = n.guestMCPSessionID(session)
 		}
 		params := mcpToolsParams(req.Input, mcpSID, assistant, guest)
+		params.WithSOTASurface = req.WithSOTASurface
+		params.SOTAClient = req.SOTAClient
 		params.CallerCwd = callerCwd
 		// A supervision round's process asks for its narrower set (assistant_round.go); a manager that does not know
 		// it gives the whole list.
@@ -487,7 +502,10 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		}
 		params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
 			"assistant": assistant, "guest": guest, "op_id": mcpOpID(req.OpID)}
-		if req.Via == assistantwire.MCPCallViaFold {
+		if req.CompactScheduleOnce && req.Name == "schedule_followup" && assistant && !guest {
+			params["compact_schedule_once"] = true
+		}
+		if req.Via.Valid() {
 			params["via"] = req.Via
 		}
 		if req.Name == assistantwire.ExpandEventTool {
@@ -781,8 +799,21 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		}
 		return nil, nil
 
-	case in.HookEventName == "PreToolUse" && in.ToolName == "PowerShell":
-		return map[string]any{"continue": true}, nil
+	case in.HookEventName == "PreToolUse" && (writeboundary.ToolKind(in.ToolName) == "file" || in.ToolName == "PowerShell"):
+		decision := n.fileBoundaryDecision(ctx, in.SessionID, in.Cwd, in.ToolName, in.ToolInput, nil)
+		if res, handled, _ := n.resolveWriteBoundary(ctx, ix, decision); handled {
+			if res.Allow != nil && *res.Allow && in.PermissionMode != proto.ModePlan {
+				return preToolDecision("allow", ""), nil
+			}
+			return preToolDecision("deny", res.Message), nil
+		}
+		if decision.Action() == writeboundary.Allow && in.PermissionMode != proto.ModePlan {
+			return preToolDecision("allow", ""), nil
+		}
+		if in.ToolName == "PowerShell" {
+			return map[string]any{"continue": true}, nil
+		}
+		return nil, nil
 
 	case in.HookEventName == "PreToolUse" && in.ToolName == "Bash":
 		var c struct {
@@ -916,7 +947,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
 
 	case in.HookEventName == "PermissionRequest":
-		// ST3b (#23568 §4.4): a folded meta-call arrives as persona_tool_call (or the
+		// Folded-call display (#23568): a folded meta-call arrives as persona_tool_call (or the
 		// historical persona_call alias) with an {name, arguments} envelope. Unpack
 		// the real inner tool for the card title, summary and risk classification so
 		// the user sees the actual action; the hook's allow decision still returns the
@@ -979,7 +1010,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		if n.decided.grace(ctx, answered) {
 			return nil, nil
 		}
-		// ST3b: an Agent session that already chose "Always" for this exact inner
+		// An Agent session that already chose "Always" for this exact inner
 		// original tool gets the meta-call allowed without another card. The grant
 		// is the node's in-memory session × name table (fold_grants.go); it never
 		// becomes a Claude addRules rule for the meta-tool. Assistant sessions keep
@@ -1012,7 +1043,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		d := map[string]any{"behavior": "allow", "updatedInput": input}
 		switch {
 		case foldMeta && !assistant && !isGuest:
-			// ST3b: "Always" on a folded meta-card grants only the unpacked original
+			// "Always" on a folded meta-card grants only the unpacked original
 			// tool for this session in node memory. Never addRules the meta-tool
 			// name: a rule on persona_tool_call would wildcard every folded tool.
 			// A malformed envelope (foldOK=false) grants nothing; the MCP server

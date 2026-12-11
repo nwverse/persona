@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -83,6 +84,31 @@ func TestAssistantModulesOverBus(t *testing.T) {
 	request(http.MethodPut, "", enable, http.StatusBadRequest)
 	if got := request(http.MethodGet, "", "", http.StatusOK); len(got.Disabled) != 0 || len(got.Enabled) != 0 {
 		t.Fatalf("default manager switch = %+v", got)
+	}
+	for _, id := range []string{"engines-extra", githubwire.ID} {
+		if !slices.ContainsFunc(kernel.Builtin(), func(m modapi.Module) bool { return m.Info().ID == id }) {
+			continue
+		}
+		feature := "module." + id
+		for _, state := range []string{"disabled", "enabled"} {
+			on := state == "enabled"
+			body := `{"module":"` + id + `","state":"` + state + `"}`
+			if got := request(http.MethodPut, manager, body, http.StatusOK); got.RestartRequired ||
+				slices.Contains(got.Loaded, id) != on || !slices.Contains(got.HotReload, id) {
+				t.Fatalf("selected manager %s switch = %+v, want loaded=%t", id, got, on)
+			}
+			eventually(t, 5*time.Second, "the selected manager publishes its new "+id+" state", func() bool {
+				for _, p := range h.busRoster() {
+					if p.ID == manager {
+						return slices.Contains(p.Features, feature) == on
+					}
+				}
+				return false
+			})
+			if !slices.Contains(h.features(), feature) {
+				t.Fatalf("the selected manager changed the default manager's %s flag", id)
+			}
+		}
 	}
 	compiled := slices.ContainsFunc(kernel.Builtin(), func(m modapi.Module) bool { return m.Info().ID == "task-workspace" })
 	if got := request(http.MethodPut, manager, enable, http.StatusOK); got.RestartRequired ||

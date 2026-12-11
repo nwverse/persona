@@ -199,10 +199,18 @@ internal object ExtensionViewText {
         }
     }
 
-    /** Which `open_url` a button may bring back: https, this page's own settings, and the reserved pages' links. */
+    /**
+     * The phone's own settings (Settings › Connectors › This Phone), which any extension page may open: the hub allows
+     * exactly this link (`extension.PhoneSettingsURL`, #24954), so a trailing slash, query, fragment or case change is not it.
+     */
+    const val PHONE_SETTINGS_URL = "persona://settings/connectors/phone"
+
+    fun isPhoneSettings(url: String?): Boolean = url == PHONE_SETTINGS_URL
+
+    /** Which `open_url` a button may bring back: https, this page's own settings, the phone's settings and the reserved pages' links. */
     fun opens(extension: String, url: String?): Boolean =
-        isHttps(url) || settings(extension, url) != null || askFrom(extension, url) != null || composeFrom(extension, url) != null ||
-            extension == "space-conversations" && spaceConversation(url) != null
+        isHttps(url) || settings(extension, url) != null || isPhoneSettings(url) || askFrom(extension, url) != null ||
+            composeFrom(extension, url) != null || extension == "space-conversations" && spaceConversation(url) != null
 
     /** A query component, with `+` kept (the pages percent-encode; they do not use form encoding). */
     private fun decodeQuery(raw: String): String? =

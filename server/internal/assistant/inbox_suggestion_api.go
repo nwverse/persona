@@ -13,13 +13,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ---- POST /api/v1/inbox/{id}/suggestion ----
@@ -41,6 +43,8 @@ type suggestionReq struct {
 	// Due is a to-do suggestion's due time as the user left it (a day or a moment, "" none); absent keeps the suggestion's.
 	Due            *string         `json:"due"`
 	Section        *string         `json:"section,omitempty"`
+	StartNew       *bool           `json:"start_new,omitempty"`
+	Readonly       *bool           `json:"readonly,omitempty"`
 	ClientID       string          `json:"client_id"`
 	SelectedSender proto.SenderKey `json:"selected_sender,omitempty"`
 }
@@ -61,15 +65,8 @@ func (s *Service) inboxSuggestionRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		switch in.Action {
-		case suggestConfirm, suggestReject:
-		case suggestInstruct:
-			if in.Text == nil || strings.TrimSpace(*in.Text) == "" {
-				apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.text_required"))
-				return
-			}
-		default:
-			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.suggestion_action"))
+		if key := inboxreconcile.ValidateSuggestionAction(in.Action, in.Text); key != "" {
+			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish(key))
 			return
 		}
 		if in.SelectedSender != "" && !ownFullDevice(r) {
@@ -109,13 +106,7 @@ func (s *Service) inboxSuggestionRoutes() {
 		case err != nil && s.writeInboxSendError(w, r, "suggestion", r.PathValue("id"), err, it):
 			// in doubt (delivered unknown), or why nothing was sent (#9125)
 		case err != nil:
-			switch {
-			case errors.Is(err, db.ErrConversationDeleted):
-				err = &rpc.Error{Code: "conversation_deleted", Message: err.Error(), Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
-			case errors.Is(err, ErrNoDevice):
-				err = &rpc.Error{Code: assistantwire.CodeNoDevice, Message: err.Error(), Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}
-			}
-			status, body := apierr.NodeSendError(w, err)
+			status, body := apierr.NodeSendError(w, inboxreconcile.NormalizeSuggestionSendErr(err, db.ErrConversationDeleted, ErrNoDevice))
 			if it.ID != "" {
 				body["item"] = it
 			}
@@ -327,6 +318,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		}
 	}
 	if g != nil && g.Kind == SuggestReply && in.Action == suggestConfirm && !g.Handback {
+		if it.Agent != nil && it.Agent.AutoAgentNotify != nil && it.Agent.AutoAgentNotify.AgentStopped {
+			it.Agent.AutoAgentNotify = nil
+		}
 		return s.confirmSuggestionReplyLocked(ctx, it, g, in, inboxCfg.ReplyPolicy, policy, preVeto, vetoErr)
 	}
 	if in.SelectedSender != "" {
@@ -374,6 +368,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 	it.Suggestion = nil
 	if in.Action == suggestConfirm || in.Action == suggestReject {
 		it.ReplyInstruction = nil
+		if it.Agent.AutoAgentNotify != nil && it.Agent.AutoAgentNotify.AgentStopped {
+			it.Agent.AutoAgentNotify = nil
+		}
 	}
 	if it.Agent.State == AgentDrafted {
 		it.Agent.State = AgentSkipped
@@ -429,13 +426,16 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		if enabled && it.Agent != nil && len(it.Agent.Pending) > 0 {
 			s.tellSoon(ctx, it)
 		}
+		if execute && g.Kind == SuggestConclusion {
+			settleInboxSpawnedTodos(ctx, s, it.ID, inboxcontext.TriggerArchived)
+		}
 		b.mu.Lock()
 		out := it.listed()
 		b.mu.Unlock()
 		return out, nil
 	}
 	if g.Kind == SuggestAgent {
-		return s.confirmAgent(ctx, it, g, text, edited)
+		return s.confirmAgent(ctx, it, g, text, edited, in.StartNew, in.Readonly)
 	}
 	if g.Kind == SuggestHandoff {
 		return s.confirmHandoff(ctx, it, g, text, edited, in.ClientID)
@@ -465,20 +465,12 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 }
 
 func confirmedEntry(l i18n.Lang, text string, edited bool, now time.Time) InboxChainEntry {
-	key := "assistant-inbox_chain.confirmed"
-	if edited {
-		key = "assistant-inbox_chain.confirmed_edited"
-	}
-	return InboxChainEntry{Kind: ChainConfirmed, At: now.UTC(), Text: i18n.T(l, key), Detail: text, Edited: edited}
+	return InboxChainEntry{Kind: ChainConfirmed, At: now.UTC(), Text: inboxreconcile.ConfirmedChainText(l, edited), Detail: text, Edited: edited}
 }
 
 func rememberRejectedReplyDraft(it *InboxItem, text string) {
-	if it == nil || text == "" {
-		return
-	}
-	it.RejectedReplyDraft = text
-	if !slices.Contains(it.RejectedReplyDrafts, text) {
-		it.RejectedReplyDrafts = append(it.RejectedReplyDrafts, text)
+	if it != nil {
+		it.RejectedReplyDraft, it.RejectedReplyDrafts = inboxreconcile.RememberRejectedDraft(it.RejectedReplyDraft, it.RejectedReplyDrafts, text)
 	}
 }
 
@@ -524,32 +516,74 @@ func (s *Service) confirmReply(ctx context.Context, it *InboxItem, g *InboxSugge
 	s.saveInbox(ctx, []*InboxItem{it})
 	if err == nil {
 		s.tellSoon(ctx, it)
+		settleInboxSpawnedTodos(ctx, s, it.ID, inboxcontext.TriggerReplied)
 	}
 	return out, err
 }
 
-// confirmAgent starts the Agent with the confirmed instruction, as the event's conversation would (agent_start from
-// it: the chain links the sub-session; when it stops, its last words or failure wake the conversation for the next suggestion).
-func (s *Service) confirmAgent(ctx context.Context, it *InboxItem, g *InboxSuggestion, text string, edited bool) (InboxItem, error) {
-	b := &s.inbox
-	b.mu.Lock()
-	self := it.Agent.SessionID
-	b.mu.Unlock()
+func executeInboxAgentConfirm(ctx context.Context, s *Service, it *InboxItem, g *InboxSuggestion, text, callerSession string,
+	startNewOverride, readonlyOverride *bool, auto bool, queryFresh func(context.Context) (assistantwire.InboxConfig, error), hs *handoffStart) (continued bool, machine, session string, turnFloor *time.Time, aborted bool, abortedOut InboxItem, err error) {
 	hubMachine := s.settings(ctx).MachineID
-	machine, cwd := cmp.Or(g.MachineID, hubMachine), cmp.Or(g.Cwd, "~")
-	args, _ := json.Marshal(map[string]string{"machine": machine, "cwd": cwd, "prompt": text})
-	// Settings resolution can block. Reauthorize the live item and exact suggestion immediately before agent_start.
-	freshCfg, err := s.queryInboxConfig(ctx)
-	if err != nil {
+	continueSession, effectiveReadonly := inboxreconcile.ResolveAgentConfirmOverrides(g.SessionID != "", g.Readonly, startNewOverride, readonlyOverride)
+	launchPrompt := text
+	if auto {
+		launchPrompt = inboxautoagent.WrapPrompt(text)
+	}
+	b := &s.inbox
+	var priorStopTurnAt *time.Time
+	linked, cwd := false, ""
+	if continueSession {
+		machine, session = g.MachineID, g.SessionID
+		b.mu.Lock()
+		linked = inboxItemLinksAgent(it, machine, session)
+		priorStopTurnAt = inboxreconcile.LatestTurnAt(it.Chain, func(e InboxChainEntry) (*time.Time, bool) {
+			return e.TurnAt, e.Kind == ChainAgentStopped && inboxChainSession(e, machine, session)
+		})
+		b.mu.Unlock()
+	} else {
+		machine, cwd = cmp.Or(g.MachineID, hubMachine), cmp.Or(g.Cwd, "~")
+	}
+	loc := s.location(ctx)
+	// Settings resolution can block. Reauthorize the live item and exact suggestion immediately before launch/send.
+	freshCfg, cfgErr := queryFresh(ctx)
+	if cfgErr != nil {
 		err = errReplyPolicyBlocked
 	} else {
 		b.mu.Lock()
+		if auto {
+			if b.items[it.ID] != it || !it.open() {
+				if it.Agent != nil {
+					it.Agent.AutoAgentNotify = nil
+				}
+				b.mu.Unlock()
+				return continueSession, machine, session, nil, true, InboxItem{}, nil
+			}
+			allowed, pauseReason := inboxautoagent.AllowsAutoStartAt(freshCfg.Agent, b.policyAutoAgent(it), time.Now(), loc)
+			if !freshCfg.Agent.Enabled || !allowed {
+				if it.Agent != nil {
+					it.Agent.AutoAgentNotify = nil
+				}
+				if freshCfg.Agent.Enabled && it.Suggestion == nil && it.SuggestSeq == g.Version {
+					restored := *g
+					restored.AutoStartAt, restored.AutoStartPaused = nil, pauseReason
+					it.Suggestion = &restored
+				} else if !freshCfg.Agent.Enabled {
+					b.releaseInboxAgent(it, HandlingFailed, i18n.T(b.userLang(), "assistant-inbox_agent.disabled"), time.Now(), false)
+				}
+				out := it.listed()
+				b.mu.Unlock()
+				s.saveInbox(ctx, []*InboxItem{it})
+				return continueSession, machine, session, nil, true, out, nil
+			}
+		}
 		var legacyErr error
 		if legacyReplyPolicyConfig(freshCfg.ReplyPolicy) {
 			legacyErr = replyPolicyActionGate(it, g, freshCfg.ReplyPolicy)
 		}
 		switch {
 		case inboxVisibilityWithMembersExcludedLocked(b, it, freshCfg.Visibility):
+			err = errCannotReply
+		case auto && b.policyTwin(it) == TwinNever:
 			err = errCannotReply
 		case legacyErr != nil:
 			err = legacyErr
@@ -558,29 +592,81 @@ func (s *Service) confirmAgent(ctx context.Context, it *InboxItem, g *InboxSugge
 		}
 		b.mu.Unlock()
 	}
-	res := ""
-	if err == nil {
-		res, err = s.runTool(ownerConfirmed(ctx), hubMachine, self, "agent_start", args)
+	if err != nil {
+		return continueSession, machine, session, nil, false, InboxItem{}, err
+	}
+	if continueSession {
+		deleted := linked && inboxSessionDeleted(ctx, s, machine, session)
+		var sess proto.Session
+		var found, reachable bool
+		if linked && !deleted {
+			sess, found, reachable = s.inboxAgentSession(ctx, machine, session)
+		}
+		var args json.RawMessage
+		if turnFloor, args, err = inboxreconcile.PrepareAgentContinueDispatch(machine, session, launchPrompt, linked, deleted, found, reachable, sess, priorStopTurnAt); err != nil {
+			return true, machine, session, nil, false, InboxItem{}, err
+		}
+		_, err = s.runTool(withInboxAgentResume(ownerConfirmed(ctx)), hubMachine, callerSession, "agent_send", args)
+		return true, machine, session, turnFloor, false, InboxItem{}, err
+	}
+	args := inboxreconcile.BuildAgentStartArgs(machine, cwd, launchPrompt, g.Tier, g.Model, effectiveReadonly)
+	runCtx := ownerConfirmed(ctx)
+	if hs != nil {
+		runCtx = context.WithValue(runCtx, handoffStartKey{}, hs)
+	}
+	_, err = s.runTool(runCtx, hubMachine, callerSession, "agent_start", args)
+	return false, machine, "", nil, false, InboxItem{}, err
+}
+
+// confirmAgent starts or continues the Agent with the confirmed instruction: new starts use agent_start with
+// optional tier/model/readonly routing, while verified ChainAgent continuations use agent_send (with resume).
+func (s *Service) confirmAgent(ctx context.Context, it *InboxItem, g *InboxSuggestion, text string, edited bool, startNewOverride, readonlyOverride *bool) (InboxItem, error) {
+	return startConfirmedInboxAgent(ctx, s, it, g, text, edited, false, startNewOverride, readonlyOverride)
+}
+
+func startConfirmedInboxAgent(ctx context.Context, s *Service, it *InboxItem, g *InboxSuggestion, text string, edited, auto bool, startNewOverride, readonlyOverride *bool) (InboxItem, error) {
+	b := &s.inbox
+	b.mu.Lock()
+	self := it.Agent.SessionID
+	b.mu.Unlock()
+	continued, machine, session, turnFloor, aborted, abortedOut, err := executeInboxAgentConfirm(ctx, s, it, g, text, self, startNewOverride, readonlyOverride, auto, s.queryInboxConfig, nil)
+	if aborted {
+		return abortedOut, nil
 	}
 	enabled := s.inboxConfig(ctx).Agent.Enabled
 	now := time.Now()
+	var failNotify *assistantwire.Notification
 	b.mu.Lock()
 	if err != nil {
-		b.failHandling(it, i18n.T(b.userLang(), "assistant-inbox_chain.failed_agent"), now)
+		reason := i18n.T(b.userLang(), inboxreconcile.AgentConfirmFailKey(continued))
+		if auto && it.Agent != nil && it.Agent.AutoAgentNotify != nil {
+			n := inboxautoagent.BuildFailedNotification(b.userLang(), it.ID, it.Title, reason,
+				cmp.Or(it.Agent.MachineID, machine), it.Agent.SessionID, it.Agent.AutoAgentNotify.TriggerVersion)
+			failNotify = &n
+			it.Agent.AutoAgentNotify = nil
+		}
+		b.failHandling(it, reason, now)
 	} else {
-		session := ""
-		for _, e := range it.Chain {
-			if e.Kind == ChainAgent && e.Link != nil {
-				session = e.Link.SessionID
+		if continued {
+			b.chainAdd(it, InboxChainEntry{Kind: ChainAgent, At: now.UTC(), TurnAt: turnFloor,
+				Text: inboxreconcile.AgentConfirmText(b.userLang(), true, text), Detail: text, Link: &InboxChainLink{Type: LinkSession, MachineID: machine, SessionID: session}})
+			t := now.UTC()
+			it.Agent.StartedAt = &t
+		} else {
+			if latest := inboxLatestAgentLink(it); latest != nil {
+				machine, session = cmp.Or(latest.MachineID, machine), latest.SessionID
+			}
+			if self == "" { // no conversation recorded the start: the chain still links it
+				b.chainAdd(it, InboxChainEntry{Kind: ChainAgent, At: now.UTC(), Text: inboxreconcile.AgentConfirmText(b.userLang(), false, text)})
 			}
 		}
-		if self == "" { // no conversation recorded the start: the chain still links it
-			b.chainAdd(it, InboxChainEntry{Kind: ChainAgent, At: now.UTC(), Text: i18n.T(b.userLang(), "assistant-inbox_chain.agent",
-				i18n.Args{"title": clip(oneLine(text), 40)})})
+		if auto && it.Agent != nil && it.Agent.AutoAgentNotify != nil {
+			it.Agent.AutoAgentNotify.MachineID, it.Agent.AutoAgentNotify.SessionID = cmp.Or(machine, it.Agent.AutoAgentNotify.MachineID), session
+		} else if !auto && it.Agent != nil {
+			it.Agent.AutoAgentNotify = nil
 		}
 		b.setHandling(it, HandlingAgent, "", now)
-		b.tell(it, inboxNote{Name: prompts.NoteAgentStarted, Text: text, Edited: edited, Machine: machine, Session: session}, false, now)
-		_ = res
+		b.tell(it, inboxNote{Name: prompts.NoteAgentStarted, Text: text, Edited: edited, AutoStarted: auto, Machine: machine, Session: session, Continued: continued}, false, now)
 	}
 	if !enabled {
 		b.releaseInboxAgent(it, HandlingFailed, i18n.T(b.userLang(), "assistant-inbox_agent.disabled"), now, false)
@@ -588,8 +674,243 @@ func (s *Service) confirmAgent(ctx context.Context, it *InboxItem, g *InboxSugge
 	out := it.listed()
 	b.mu.Unlock()
 	s.saveInbox(ctx, []*InboxItem{it})
+	if failNotify != nil {
+		sendInboxAutoAgentNotification(ctx, s, *failNotify)
+	}
 	if err == nil {
 		s.tellSoon(ctx, it)
 	}
 	return out, err
+}
+
+func reconcileInboxAutoStarts(ctx context.Context, s *Service) {
+	b := &s.inbox
+	if !b.loaded.Load() {
+		return
+	}
+	cfg, err := s.inboxConfigFresh(ctx)
+	if err != nil {
+		cfg = s.inboxConfig(ctx)
+	}
+	loc, now := s.location(ctx), time.Now()
+	b.mu.Lock()
+	var writes []*inboxWrite
+	for _, it := range b.items {
+		if it == nil || it.Suggestion == nil || it.Suggestion.Kind != SuggestAgent || it.Suggestion.Handback || it.Suggestion.Conversation != nil {
+			continue
+		}
+		allowed, pause := inboxautoagent.AllowsAutoStartAt(cfg.Agent, b.policyAutoAgent(it), now, loc)
+		clearDeadline, nextPaused, changed := inboxautoagent.ReconcileSuggestionAutoStart(
+			allowed, b.policyTwin(it) == TwinNever, pause, it.Suggestion.AutoStartAt != nil, it.Suggestion.AutoStartPaused)
+		if changed {
+			w := beginWrite(it)
+			if clearDeadline {
+				it.Suggestion.AutoStartAt = nil
+			}
+			it.Suggestion.AutoStartPaused = nextPaused
+			b.settle(w)
+			writes = append(writes, w)
+		}
+	}
+	b.mu.Unlock()
+	s.saveWrites(ctx, writes, "reconciled auto-start deadlines")
+}
+
+func clearInboxDebouncesAt(ctx context.Context, s *Service, now time.Time, all bool, only ...inboxMove) {
+	b := &s.inbox
+	if all {
+		b.debounceWake.Stop()
+	}
+	b.mu.Lock()
+	var writes []*inboxWrite
+	for _, it := range b.items {
+		if it == nil || it.Agent == nil || it.Agent.DebounceUntil.IsZero() || (!all && it.Agent.DebounceUntil.After(now)) ||
+			(len(only) > 0 && !slices.Contains(only, inboxMove{it.ID, it.Last})) {
+			continue
+		}
+		w := beginWrite(it)
+		it.Agent.DebounceUntil = time.Time{}
+		b.settle(w)
+		writes = append(writes, w)
+	}
+	b.mu.Unlock()
+	s.saveWrites(ctx, writes, "cleared group debounce deadlines")
+}
+
+func syncInboxDebounceWake(s *Service, cfg InboxAgentConfig, now time.Time) {
+	b := &s.inbox
+	if !b.loaded.Load() || !cfg.Enabled || inboxautoagent.EffectiveGroupDebounce(cfg) <= 0 {
+		b.debounceWake.Stop()
+		return
+	}
+	b.mu.Lock()
+	var deadlines []time.Time
+	for _, it := range b.items {
+		if it != nil && it.open() && it.Agent != nil && !it.Agent.DebounceUntil.IsZero() {
+			deadlines = append(deadlines, it.Agent.DebounceUntil)
+		}
+	}
+	b.mu.Unlock()
+	inboxautoagent.SyncFutureDebounceWake(&b.debounceWake, deadlines, now, func() { s.handInbox(s.runCtx()) })
+}
+
+type autoAgentCandidate struct {
+	id      string
+	version int
+	at      time.Time
+}
+
+func checkInboxAutoAgents(ctx context.Context, s *Service, now time.Time, wakeDebounced ...bool) {
+	b := &s.inbox
+	if !b.loaded.Load() {
+		return
+	}
+	b.mu.Lock()
+	var cands []autoAgentCandidate
+	var debounceDeadlines []time.Time
+	running := 0
+	for _, it := range b.items {
+		if it == nil || !it.open() {
+			continue
+		}
+		if b.autoStarting[it.ID] || (it.Handling != nil && it.Handling.State == HandlingAgent && it.Agent != nil && it.Agent.AutoAgentNotify != nil) {
+			running++
+		}
+		if g := it.Suggestion; g != nil && g.Kind == SuggestAgent && !g.Handback && g.Conversation == nil && g.AutoStartAt != nil {
+			cands = append(cands, autoAgentCandidate{id: it.ID, version: g.Version, at: *g.AutoStartAt})
+		}
+		if it.Agent != nil && !it.Agent.DebounceUntil.IsZero() {
+			debounceDeadlines = append(debounceDeadlines, it.Agent.DebounceUntil)
+		}
+	}
+	b.mu.Unlock()
+	if (len(wakeDebounced) == 0 || wakeDebounced[0]) && len(debounceDeadlines) > 0 {
+		inboxautoagent.CollectDebounceWake(&b.debounceWake, debounceDeadlines, now, func() { s.handInbox(s.runCtx()) })
+	}
+	if len(cands) == 0 {
+		return
+	}
+	freshCfg, err := s.inboxConfigFresh(ctx)
+	if err != nil {
+		return
+	}
+	if !freshCfg.Agent.Enabled {
+		reconcileInboxAutoStarts(ctx, s)
+		return
+	}
+	loc := s.location(ctx)
+	due := inboxautoagent.DueCandidates(cands, func(c autoAgentCandidate) time.Time { return c.at },
+		func(c autoAgentCandidate) string { return c.id }, now, running, inboxautoagent.AutoAgentConcurrency(freshCfg.Agent), inboxautoagent.MaxPerSweep)
+	for i, cand := range due {
+		stepCfg := freshCfg
+		if i > 0 {
+			if stepCfg, err = s.inboxConfigFresh(ctx); err != nil {
+				return
+			}
+			if !stepCfg.Agent.Enabled {
+				reconcileInboxAutoStarts(ctx, s)
+				return
+			}
+		}
+		policy := compileReplyPolicy(stepCfg.ReplyPolicy)
+		var it *InboxItem
+		var gCopy InboxSuggestion
+		var w, clearWrite *inboxWrite
+		b.mu.Lock()
+		live := b.items[cand.id]
+		if live != nil && live.open() && !b.autoStarting[cand.id] && (live.Handling == nil || live.Handling.State != HandlingAgent) {
+			if g := live.Suggestion; g != nil && g.Version == cand.version && g.Kind == SuggestAgent && !g.Handback && g.Conversation == nil && g.AutoStartAt != nil && !g.AutoStartAt.After(now) {
+				allowed, pauseReason := inboxautoagent.AllowsAutoStartAt(stepCfg.Agent, b.policyAutoAgent(live), now, loc)
+				twinNever := b.policyTwin(live) == TwinNever
+				blocked := !allowed || twinNever || inboxVisibilityWithMembersExcludedLocked(b, live, stepCfg.Visibility) ||
+					(legacyReplyPolicyConfig(stepCfg.ReplyPolicy) && replyPolicyActionGate(live, g, stepCfg.ReplyPolicy) != nil) ||
+					verifyReplyPolicySuggestionLocked(live, g, nil, policy) != nil || (live.Last != "" && live.Agent != nil && live.Agent.AutoStartOf == live.Last)
+				if blocked {
+					clearWrite = beginWrite(live)
+					g.AutoStartAt, g.AutoStartPaused = nil, ""
+					if !allowed && !twinNever {
+						g.AutoStartPaused = pauseReason
+					}
+					b.settle(clearWrite)
+				} else {
+					w = beginWrite(live)
+					resetInboxFollowChecks(live)
+					if live.Agent == nil {
+						live.Agent = &InboxAgent{State: AgentSkipped}
+					}
+					gCopy = *g
+					live.Suggestion, live.ReplyInstruction = nil, nil
+					if live.Agent.State == AgentDrafted {
+						live.Agent.State = AgentSkipped
+					}
+					live.Agent.AutoStartOf, live.Agent.AutoAgentNotify = live.Last, &inboxAutoAgentNotify{TriggerVersion: gCopy.Version}
+					b.chainAdd(live, InboxChainEntry{Kind: ChainConfirmed, At: now.UTC(), Via: ViaAssistant,
+						Text: i18n.T(b.userLang(), "assistant-inbox_chain.auto_started_agent"), Detail: gCopy.Text})
+					b.settle(w)
+					if b.autoStarting == nil {
+						b.autoStarting = map[string]bool{}
+					}
+					b.autoStarting[cand.id], it = true, live
+				}
+			}
+		}
+		b.mu.Unlock()
+		if clearWrite != nil {
+			s.saveWrites(ctx, []*inboxWrite{clearWrite}, "clearing blocked auto-start")
+			continue
+		}
+		if w == nil {
+			continue
+		}
+		if failed := s.saveWrites(ctx, []*inboxWrite{w}, "auto-starting its Agent"); failed[cand.id] || w.undone {
+			b.mu.Lock()
+			delete(b.autoStarting, cand.id)
+			b.mu.Unlock()
+			continue
+		}
+		_, _ = startConfirmedInboxAgent(ctx, s, it, &gCopy, gCopy.Text, false, true, nil, nil)
+		b.mu.Lock()
+		delete(b.autoStarting, cand.id)
+		b.mu.Unlock()
+	}
+}
+
+func notifyAutoAgentReady(ctx context.Context, s *Service, id string, version, triggerSeq int) {
+	b := &s.inbox
+	var n assistantwire.Notification
+	var it *InboxItem
+	b.mu.Lock()
+	live := b.items[id]
+	if live != nil && live.open() && live.Suggestion != nil && live.Suggestion.Version == version &&
+		live.Agent != nil && live.Agent.AutoAgentNotify != nil && live.Agent.AutoAgentNotify.AgentStopped &&
+		live.Agent.AutoAgentNotify.TriggerVersion == triggerSeq {
+		n = inboxautoagent.BuildReadyNotification(b.userLang(), live.ID, live.Title, live.Suggestion.Text, live.Suggestion.Note,
+			cmp.Or(live.Agent.MachineID, live.Agent.AutoAgentNotify.MachineID),
+			cmp.Or(live.Agent.SessionID, live.Agent.AutoAgentNotify.SessionID), version)
+		it = live
+	}
+	b.mu.Unlock()
+	if it == nil {
+		return
+	}
+	sendInboxAutoAgentNotification(ctx, s, n)
+	cleared := false
+	b.mu.Lock()
+	if b.items[id] == it && it.Agent != nil && it.Agent.AutoAgentNotify != nil && it.Agent.AutoAgentNotify.TriggerVersion == triggerSeq {
+		it.Agent.AutoAgentNotify = nil
+		cleared = true
+	}
+	b.mu.Unlock()
+	if cleared {
+		s.saveInbox(ctx, []*InboxItem{it})
+	}
+}
+
+func sendInboxAutoAgentNotification(ctx context.Context, s *Service, n assistantwire.Notification) {
+	if s.hub == nil {
+		return
+	}
+	if _, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n}); err != nil {
+		s.logf("inbox auto-agent notification %s: %v", n.ID, err)
+	}
 }

@@ -322,6 +322,11 @@ func (s *Service) allOwnSettings() []ownSetting {
 		{Setting: settings.ManagerEntry(settings.CapabilityUsageKey, []string{"get"}), get: func(ctx context.Context) (string, error) {
 			return s.fleet.telemetry.WeeklyUsageForSettings(ctx, func() tooltelemetry.Catalog { return s.capabilityCatalog(ctx) }, s.capabilitySensitivity)
 		}},
+		{Setting: settings.ManagerEntry(settings.ToolSurfaceKey, getSet), get: func(ctx context.Context) (string, error) {
+			return string(reversibleSettingJSON(s.ToolSurfaceStatus(ctx))), nil
+		}, set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+			return adaptSettingsChange(settings.SetToolSurface(ctx, raw, s))
+		}, cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-capabilities.tool_surface_title") }},
 		{Setting: settings.ManagerEntry(settings.ModelLedBundleKey, []string{"get"}),
 			get: func(ctx context.Context) (string, error) {
 				snap, err := s.readModelLedBundleSnapshot(ctx)
@@ -1805,7 +1810,7 @@ func setOutboundVoiceGate(s *Service, ctx context.Context, v json.RawMessage) (*
 	}, nil
 }
 
-// setMemoryEntityNonMain opens entity-mentioned memory outside the main chat (H6).
+// setMemoryEntityNonMain opens entity-mentioned memory outside the main chat.
 func (s *Service) setMemoryEntityNonMain(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return s.setBoolSetting(ctx, v, s.memoryEntityNonMainOn, memoryEntityNonMainSettingKey+" is unchanged", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_memory_entity_non_main", i18n.Args{"before": before, "after": after})

@@ -36,31 +36,32 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var in struct {
 		Settings
-		AutoFreshSegmentPatch        json.RawMessage         `json:"auto_fresh_segment"`
-		ConversationTagFilters       json.RawMessage         `json:"conversation_tag_filters"`
-		LeaderOrder                  *[]string               `json:"leader_order"`
-		ExpectedWorkGuide            *bool                   `json:"expected_work_guide"`
-		ExpectedTodosV2              *bool                   `json:"expected_todos_v2"`
-		TasksKernel                  *bool                   `json:"tasks_kernel"`
-		ExpectedTasksKernel          *bool                   `json:"expected_tasks_kernel"`
-		ExpectedIntegrationsV2       *bool                   `json:"expected_integrations_v2"`
-		ExpectedAgentsHighlights     *bool                   `json:"expected_agents_highlights"`
-		ExpectedTimelineHighlights   *bool                   `json:"expected_timeline_highlights"`
-		ExpectedCollaborationRoles   *bool                   `json:"expected_collaboration_roles"`
-		ExpectedVisualAnswersDensity *string                 `json:"expected_visual_answers_density"`
-		ExpectedIntelligentUIV1      *bool                   `json:"expected_intelligent_ui_v1"`
-		ExpectedVisualAnswersLane2B  *bool                   `json:"expected_visual_answers_lane2b"`
-		WorktreeBuildCache           *bool                   `json:"worktree_build_cache"`
-		ExpectedWorktreeBuildCache   *bool                   `json:"expected_worktree_build_cache"`
-		VisualAnswersDensityRaw      json.RawMessage         `json:"visual_answers_density"`
-		WorkspaceRulesPatch          json.RawMessage         `json:"workspace_rules"`
-		WorkspaceCleanupRetention    taskworkspace.Retention `json:"workspace_cleanup_retention"`
-		Permission                   json.RawMessage         `json:"default_permission_mode"`
-		Readonly                     json.RawMessage         `json:"readonly_mode"`
-		ExtensionInstructionsMode    *string                 `json:"extension_instructions_mode"`
-		OrchestrationPolicyRaw       json.RawMessage         `json:"orchestration_policy"`
-		ConfirmAutonomous            *bool                   `json:"confirm_autonomous"`
-		OwnerWordsTriagePatch        json.RawMessage         `json:"owner_words_triage_enabled"`
+		CacheKeepaliveCloudCode      *assistantwire.CloudCodeKeepalive `json:"cache_keepalive_cloud_code"`
+		AutoFreshSegmentPatch        json.RawMessage                   `json:"auto_fresh_segment"`
+		ConversationTagFilters       json.RawMessage                   `json:"conversation_tag_filters"`
+		LeaderOrder                  *[]string                         `json:"leader_order"`
+		ExpectedWorkGuide            *bool                             `json:"expected_work_guide"`
+		ExpectedTodosV2              *bool                             `json:"expected_todos_v2"`
+		TasksKernel                  *bool                             `json:"tasks_kernel"`
+		ExpectedTasksKernel          *bool                             `json:"expected_tasks_kernel"`
+		ExpectedIntegrationsV2       *bool                             `json:"expected_integrations_v2"`
+		ExpectedAgentsHighlights     *bool                             `json:"expected_agents_highlights"`
+		ExpectedTimelineHighlights   *bool                             `json:"expected_timeline_highlights"`
+		ExpectedCollaborationRoles   *bool                             `json:"expected_collaboration_roles"`
+		ExpectedVisualAnswersDensity *string                           `json:"expected_visual_answers_density"`
+		ExpectedIntelligentUIV1      *bool                             `json:"expected_intelligent_ui_v1"`
+		ExpectedVisualAnswersLane2B  *bool                             `json:"expected_visual_answers_lane2b"`
+		WorktreeBuildCache           *bool                             `json:"worktree_build_cache"`
+		ExpectedWorktreeBuildCache   *bool                             `json:"expected_worktree_build_cache"`
+		VisualAnswersDensityRaw      json.RawMessage                   `json:"visual_answers_density"`
+		WorkspaceRulesPatch          json.RawMessage                   `json:"workspace_rules"`
+		WorkspaceCleanupRetention    taskworkspace.Retention           `json:"workspace_cleanup_retention"`
+		Permission                   json.RawMessage                   `json:"default_permission_mode"`
+		Readonly                     json.RawMessage                   `json:"readonly_mode"`
+		ExtensionInstructionsMode    *string                           `json:"extension_instructions_mode"`
+		OrchestrationPolicyRaw       json.RawMessage                   `json:"orchestration_policy"`
+		ConfirmAutonomous            *bool                             `json:"confirm_autonomous"`
+		OwnerWordsTriagePatch        json.RawMessage                   `json:"owner_words_triage_enabled"`
 		// Supervision prompts are saved only after the persona_settings approval. Keep ignoring these keys here.
 		LeaderAcceptancePromptIgnored json.RawMessage `json:"leader_acceptance_prompt"`
 		AutoReviewFocusPromptIgnored  json.RawMessage `json:"auto_review_focus_prompt"`
@@ -314,7 +315,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if in.CacheKeepaliveMinutes != nil && (*in.CacheKeepaliveMinutes < 1 || *in.CacheKeepaliveMinutes > 55) || in.CacheKeepaliveMax != nil && (*in.CacheKeepaliveMax < 1 || *in.CacheKeepaliveMax > 144) {
+	if in.CacheKeepaliveCloudCode != nil && !in.CacheKeepaliveCloudCode.Valid() || in.CacheKeepaliveMinutes != nil && (*in.CacheKeepaliveMinutes < 1 || *in.CacheKeepaliveMinutes > 55) || in.CacheKeepaliveMax != nil && (*in.CacheKeepaliveMax < 1 || *in.CacheKeepaliveMax > 144) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_cache_keepalive"))
 		return
 	}
@@ -326,7 +327,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	var autoFreshPatch autoFreshSegmentPatch
+	var autoFreshPatch assistantwire.AutoFreshSegmentPatch
 	if in.AutoFreshSegmentPatch != nil {
 		if !s.explicitSettingsTarget(w, r) {
 			return
@@ -615,6 +616,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.CacheKeepaliveMax != nil {
 			v.CacheKeepaliveMax = in.CacheKeepaliveMax
+		}
+		if in.CacheKeepaliveCloudCode != nil {
+			v.CacheKeepaliveCloudCode = *in.CacheKeepaliveCloudCode
 		}
 		if in.IdleAutoCompact != nil {
 			v.IdleAutoCompact = in.IdleAutoCompact
@@ -1044,7 +1048,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	// Revoke already captured requests as part of a policy edit. Forwarding stays
 	// available; only a subsequent genuine request can rearm the snapshot.
 	cacheBefore, cacheAfter := cacheKeepaliveOf(before), cacheKeepaliveOf(saved)
-	if (in.CacheKeepalive != nil || in.CacheKeepaliveMinutes != nil || in.CacheKeepaliveMax != nil) && cacheBefore != cacheAfter {
+	if (in.CacheKeepalive != nil || in.CacheKeepaliveMinutes != nil || in.CacheKeepaliveMax != nil || in.CacheKeepaliveCloudCode != nil) && cacheBefore != cacheAfter {
 		clearCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		for _, ref := range s.cacheKeepaliveRefs(ctx, before) {

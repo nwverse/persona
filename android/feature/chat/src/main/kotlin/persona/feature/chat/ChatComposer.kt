@@ -27,6 +27,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Dp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import persona.core.contracts.ImageLimits
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatComposerService
@@ -36,6 +37,7 @@ import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.dismissKeyboard
 import persona.core.designsystem.icons.PhIcons
+import persona.core.moduleapi.UIPlacementFormFactor
 import persona.feature.chat.media.MediaShare
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -118,6 +120,7 @@ fun ChatComposer(
     dictate: DictationControl? = rememberComposerDictation(session, state, visible && enabled, onNotice),
     /** The hub's picture limits for this session's agent (docs/protocol/protocol.md "Pictures in a message"). */
     imageLimits: ImageLimits = LocalHubImageLimits.current.forAgent(null),
+    covered: Boolean = false,
 ) {
     val context = LocalContext.current
     val currentImageLimits by rememberUpdatedState(imageLimits)
@@ -399,7 +402,18 @@ fun ChatComposer(
     // Both the "/" list and the + sheet offer only what an Assistant conversation runs, never an Agent's quick messages.
     val useMainCommands = assistantChat || mainClear != null
     val slashDraft = state.value.text.takeIf { enabled && !state.hasPickedSavedPrompt }.orEmpty()
-    val saved = matchingSavedPrompts(LocalSavedPrompts.current, slashDraft)
+    val draftOwner = LocalSavedPromptDraftOwner.current
+    val promptSource = LocalSavedPromptPlacements.current?.takeIf { draftOwner != null && it.owner == draftOwner }
+    val form = if (LocalWindowLayout.current.regular) UIPlacementFormFactor.Regular else UIPlacementFormFactor.Compact
+    val library = LocalSavedPrompts.current
+    val placements = key(promptSource) {
+        promptSource?.let { it.snapshot(it.editor.state.collectAsStateWithLifecycle().value) }
+    }
+    val promptLayout = remember(placements, form, library) {
+        placements?.let { SavedPromptPlacement(it, form, library) }
+    }
+    val saved = matchingSavedPrompts(library, slashDraft)
+        .filter { promptLayout?.choice(it.id) != persona.core.contracts.generated.UIPlacementVisibility.Hidden }
     val suggestions = if (useMainCommands) {
         SlashCommand.mainSuggestions(slashDraft, clear = mainClear != null, resources = resources,
             permissions = onPermissions != null)
@@ -596,6 +610,10 @@ fun ChatComposer(
             )
         },
         accessory = {
+            if (promptSource != null && promptLayout != null && enabled && !sending && !covered &&
+                !composerCovered && !editOpening && state.draftLoaded && dictate?.active != true) {
+                PinnedSavedPromptShortcuts(promptSource, form, session, state, promptLayout.pinned) { dictate?.active == true }
+            }
             ChatComposerAccessory(
                 dictation = dictate,
                 state = state,
