@@ -256,7 +256,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 			harmony:        "workspace-browser=more workspace-git=more git-refresh=more git-history=pinned",
 			harmonyRegular: new("workspace-browser=pinned workspace-git=pinned git-refresh=more git-history=pinned"),
 			ios: `
-				workspace-browser=pinned workspace-git=pinned workspace-review=pinned git-history=pinned
+				workspace-browser=more workspace-git=more workspace-review=pinned git-history=pinned
 				diff-scope=pinned review-commit=pinned`,
 		},
 		{

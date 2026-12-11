@@ -82,6 +82,10 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 	androidFileBrowserDefaults := []assistantwire.UIPlacementEntry{
 		{ID: "core/files.copy-path", Visibility: more},
 	}
+	iosWorkspaceMenuDefaults := []assistantwire.UIPlacementEntry{
+		{ID: "core/files.workspace-browser", Visibility: more},
+		{ID: "core/files.workspace-git", Visibility: more},
+	}
 	harmonyTerminalDefaults := []assistantwire.UIPlacementEntry{
 		{ID: "core/terminal.rename-tab", Visibility: pinned},
 		{ID: "core/terminal.close-tab", Visibility: pinned},
@@ -536,6 +540,8 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 			Scope: "harmony:regular", RegionID: "core/files.workspace-tabs",
 			Entries: []assistantwire.UIPlacementEntry{{ID: "core/files.git-refresh", Visibility: more}},
 		},
+		{Scope: "ios:compact", RegionID: "core/files.workspace-tabs", Entries: iosWorkspaceMenuDefaults},
+		{Scope: "ios:regular", RegionID: "core/files.workspace-tabs", Entries: iosWorkspaceMenuDefaults},
 		{Scope: "harmony:compact", RegionID: "core/terminal.history-and-pane-actions", Entries: harmonyTerminalDefaults},
 		{Scope: "harmony:regular", RegionID: "core/terminal.history-and-pane-actions", Entries: harmonyTerminalDefaults},
 		{Scope: "ios:compact", RegionID: "core/terminal.history-and-pane-actions", Entries: iosTerminalDefaults},
