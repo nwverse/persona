@@ -303,8 +303,8 @@ func (b *inboxBook) closeHandling(it *InboxItem, why string, now time.Time) bool
 	}
 	active := it.handled() && !(it.Suggestion != nil && it.Suggestion.Kind == SuggestConclusion && it.Handling.State == HandlingDone)
 	it.Suggestion = nil
-	a.Wake, a.Pending, a.Lost, a.RecoveryAttempts = false, nil, nil, 0
-	a.DeferredAt, a.WakeSlot = nil, false
+	a.Wake, a.Back, a.Pending, a.Lost, a.RecoveryAttempts = false, "", nil, nil, 0
+	a.StartedAt, a.DeferredAt, a.WakeSlot = nil, nil, false
 	a.AutoAgentNotify, a.DebounceUntil = nil, time.Time{}
 	a.deliveryFails, a.deliveryAfter = 0, time.Time{}
 	b.setHandling(it, HandlingDone, "", now)
@@ -331,10 +331,10 @@ func (b *inboxBook) escalate(since, now time.Time) []*inboxWrite {
 }
 
 func (b *inboxBook) escalateWithPolicy(since, now time.Time, policy replyPolicySpec, only ...inboxMove) []*inboxWrite {
-	return b.escalateWithPolicyAndDebounce(since, now, policy, InboxAgentConfig{}, only...)
+	return b.escalateWithPolicyAndDebounce(since, now, policy, nil, InboxAgentConfig{}, only...)
 }
 
-func (b *inboxBook) escalateWithPolicyAndDebounce(since, now time.Time, policy replyPolicySpec, cfg InboxAgentConfig, only ...inboxMove) []*inboxWrite {
+func (b *inboxBook) escalateWithPolicyAndDebounce(since, now time.Time, policy replyPolicySpec, rawPolicy *assistantwire.InboxReplyPolicyConfig, cfg InboxAgentConfig, only ...inboxMove) []*inboxWrite {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var changed []*inboxWrite
@@ -351,6 +351,11 @@ func (b *inboxBook) escalateWithPolicyAndDebounce(since, now time.Time, policy r
 			continue
 		}
 		twin := b.policyTwin(it) // the user's policy (inbox_policies.go): first takes what is not Needs you too
+		if a != nil && inboxreconcile.IsUnstartedLooking(true, it.Handling != nil && it.Handling.State == HandlingLooking,
+			a.SessionID, a.Of, it.Last, a.StartedAt != nil, a.Wake, a.hasReadyPending(), a.savingRetry) &&
+			(twin == TwinNever || replyPolicyQueueBlocked(it, rawPolicy) || replyPolicyQueuePending(it, rawPolicy)) {
+			continue
+		}
 		if !it.handlesNewMessages() &&
 			(!it.tiered() || twin == TwinNever || !it.handled() && it.Tier != TierAction && twin != TwinFirst) {
 			continue
