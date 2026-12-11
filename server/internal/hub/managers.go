@@ -88,9 +88,9 @@ type managerInfo struct {
 	Version        string `json:"version,omitempty"`
 	PendingRestart bool   `json:"pending_restart,omitempty"`
 	// Switch is the manager's switch object (manager-handover.md §11), redacted: codes and counts only.
-	Switch   *updatelayers.RedactedSwitch `json:"switch,omitempty"`
-	Since    *time.Time                   `json:"since,omitempty"`     // connected since (online only)
-	LastSeen *time.Time                   `json:"last_seen,omitempty"` // last connected (offline: "last synced")
+	Switch   *assistantwire.RedactedSwitchStatus `json:"switch,omitempty"`
+	Since    *time.Time                          `json:"since,omitempty"`     // connected since (online only)
+	LastSeen *time.Time                          `json:"last_seen,omitempty"` // last connected (offline: "last synced")
 	// Installing: made with POST /api/v1/managers, its code not traded yet; until when the code is good (a time past:
 	// it expired, and POST …/code gives a new one). Dropped db.ManagerInstallKept after it expired.
 	Installing *time.Time `json:"installing,omitempty"`
