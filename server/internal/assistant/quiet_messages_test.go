@@ -33,15 +33,9 @@ func postQuietHTTP(s *Service, id, body string, headers map[string]string) *http
 	return rec
 }
 
-// quietMessagesTestNow anchors the injected quiet-message clock to the real
-// present instead of a fixed calendar date. Kept messages expire after
-// relayLaterKeep (7 days), but the prune paths in relay_later.go read the real
-// clock with time.Now, so a pinned date starts failing once it is more than 7
-// days in the past (#29507). Truncating to the hour keeps the injected clock
-// slightly behind the real clock while staying far inside the retention window.
-func quietMessagesTestNow() time.Time {
-	return time.Now().UTC().Truncate(time.Hour)
-}
+// quietMessagesTestNow starts the injected clock at the current hour: the prune paths in relay_later.go read the
+// real clock, so a fixed date fails once it is more than relayLaterKeep in the past (#29507).
+func quietMessagesTestNow() time.Time { return time.Now().UTC().Truncate(time.Hour) }
 
 func TestQuietMessagesHTTPBasicMainAliasAndOwnerDrain(t *testing.T) {
 	st := newCountingRelayStore()
