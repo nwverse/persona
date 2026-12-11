@@ -33,8 +33,7 @@ func (c *Component) inheritanceReset(ctx context.Context, p ModelPurpose, evalua
 	switch p.Kind {
 	case "plugin":
 		if provider.Model != "" {
-			compatible := true
-			reset.Compatible = &compatible
+			reset.Compatible = assistantwire.ModelResetCompatibilityTrue
 		} else {
 			reason = assistantwire.ModelResetReasonPluginDefaultUnknown
 		}
@@ -42,21 +41,19 @@ func (c *Component) inheritanceReset(ctx context.Context, p ModelPurpose, evalua
 		api, err := c.apiConfig(ctx, p.Effective, false)
 		switch {
 		case err != nil:
-			compatible := false
-			reset.Compatible, reason = &compatible, assistantwire.ModelResetReasonConnectionIncompatible
+			reset.Compatible, reason = assistantwire.ModelResetCompatibilityFalse, assistantwire.ModelResetReasonConnectionIncompatible
 		case api.RunLauncher != "":
 			reset.Compatible, reason = c.resetLauncherCompatibility(ctx, &p, stored)
 		default:
 			p.Effective.Model = api.Model
 			hasKey, err := c.hasSavedAPIKey(ctx, provider, api.ViaMachine)
-			if err != nil {
+			switch {
+			case err != nil:
 				reason = assistantwire.ModelResetReasonCapabilityUnknown
-			} else {
-				compatible := api.BaseURL != "" && api.Model != "" && hasKey
-				reset.Compatible = &compatible
-				if !compatible {
-					reason = assistantwire.ModelResetReasonConnectionUnconfigured
-				}
+			case api.BaseURL != "" && api.Model != "" && hasKey:
+				reset.Compatible = assistantwire.ModelResetCompatibilityTrue
+			default:
+				reset.Compatible, reason = assistantwire.ModelResetCompatibilityFalse, assistantwire.ModelResetReasonConnectionUnconfigured
 			}
 		}
 	default:
@@ -64,10 +61,10 @@ func (c *Component) inheritanceReset(ctx context.Context, p ModelPurpose, evalua
 	}
 
 	if evaluated.from == modelDesktopFallback {
-		switch {
-		case reset.Compatible == nil:
+		switch reset.Compatible {
+		case assistantwire.ModelResetCompatibilityDefault:
 			reason = assistantwire.ModelResetReasonDesktopFallbackUnknown
-		case *reset.Compatible:
+		case assistantwire.ModelResetCompatibilityTrue:
 			reason = assistantwire.ModelResetReasonDesktopFallback
 		}
 	}
@@ -104,45 +101,41 @@ func (c *Component) hasSavedAPIKey(ctx context.Context, p ModelProvider, via str
 	return launcherkey.Sealed("", name, via, keys[name], c.host.SameMachine) != "", nil
 }
 
-func (c *Component) resetLauncherCompatibility(ctx context.Context, p *ModelPurpose, stored []StoredLauncher) (*bool, assistantwire.ModelResetReason) {
+func (c *Component) resetLauncherCompatibility(ctx context.Context, p *ModelPurpose, stored []StoredLauncher) (assistantwire.ModelResetCompatibility, assistantwire.ModelResetReason) {
 	name, launcher := strings.CutPrefix(p.Effective.Provider, "launcher.")
 	if p.Effective.Provider == "" || p.MachineID == "" {
-		return nil, assistantwire.ModelResetReasonCapabilityUnknown
+		return assistantwire.ModelResetCompatibilityDefault, assistantwire.ModelResetReasonCapabilityUnknown
 	}
 	if !launcher {
-		compatible := false
-		return &compatible, unsupportedResetLauncher(*p)
+		return assistantwire.ModelResetCompatibilityFalse, unsupportedResetLauncher(*p)
 	}
 	if managed, ok := c.ManagedNamed(ctx, name); ok {
 		if !c.usableOnAsking(ctx, managed, p.MachineID, false) {
-			compatible := false
-			return &compatible, assistantwire.ModelResetReasonLauncherOutOfScope
+			return assistantwire.ModelResetCompatibilityFalse, assistantwire.ModelResetReasonLauncherOutOfScope
 		}
 		if managed.Kind != "api" && managed.AgentType() == "agy" {
 			snapshot, _ := inheritanceSnapshotFrom(ctx)
 			if !slices.ContainsFunc(snapshot.on(p.MachineID), func(l proto.Launcher) bool {
 				return l.Name == name || l.Agent == "agy"
 			}) {
-				return nil, assistantwire.ModelResetReasonCapabilityUnknown
+				return assistantwire.ModelResetCompatibilityDefault, assistantwire.ModelResetReasonCapabilityUnknown
 			}
 		}
 	}
 	// Use the target computer's merged snapshot, including its configured wrappers and managed provider precedence.
 	l, found := c.TargetMachineLauncher(ctx, p.MachineID, name)
 	if !found {
-		return nil, assistantwire.ModelResetReasonCapabilityUnknown
+		return assistantwire.ModelResetCompatibilityDefault, assistantwire.ModelResetReasonCapabilityUnknown
 	}
 	p.Effective.Model = cmp.Or(p.Effective.Model, l.Model)
 	agent := cmp.Or(l.AgentType, l.Agent)
-	compatible := c.ModelLauncherCompatible(*p, l, stored) && (p.ID != PurposeLarkAgent || larkAgentLauncherAllowed(l, true, agent))
-	if !compatible {
-		return &compatible, unsupportedResetLauncher(*p)
+	if !c.ModelLauncherCompatible(*p, l, stored) || (p.ID == PurposeLarkAgent && !larkAgentLauncherAllowed(l, true, agent)) {
+		return assistantwire.ModelResetCompatibilityFalse, unsupportedResetLauncher(*p)
 	}
 	if !PermissionModeSupportedForPurpose(p.ID, agent, l.PermissionModes, p.Override.PermissionMode) {
-		compatible = false
-		return &compatible, assistantwire.ModelResetReasonPermissionModeUnsupported
+		return assistantwire.ModelResetCompatibilityFalse, assistantwire.ModelResetReasonPermissionModeUnsupported
 	}
-	return &compatible, ""
+	return assistantwire.ModelResetCompatibilityTrue, ""
 }
 
 func unsupportedResetLauncher(p ModelPurpose) assistantwire.ModelResetReason {

@@ -242,55 +242,59 @@ func TestModelInheritanceResetChecksTheTargetComputer(t *testing.T) {
 		}
 		return reset
 	}
-	check := func(id, provider string, compatible *bool, reason assistantwire.ModelResetReason) {
+	check := func(id, provider string, compatible assistantwire.ModelResetCompatibility, reason assistantwire.ModelResetReason) {
 		t.Helper()
 		r := read(id)
-		if r.EffectiveResolved.Provider != provider || !reflect.DeepEqual(r.Compatible, compatible) || r.ReasonCode != reason ||
+		if r.EffectiveResolved.Provider != provider || r.Compatible != compatible || r.ReasonCode != reason ||
 			(reason != "" && (r.Reason == "" || r.Reason == "assistant-models.reset_"+string(reason))) {
 			t.Errorf("%s reset: %+v, want %s %v %s", id, r, provider, compatible, reason)
 		}
 	}
-	yes, no := true, false
-	check(kb.PurposeMeetingRoom, "launcher.shared", &no, "meeting_guest_isolation_required")
-	check(PurposeLarkAgent, "launcher.shared", &no, "lark_launcher_unsupported")
-	check(PurposeAgent, "launcher.unseen", nil, "capability_unknown")
+	const (
+		yes     = assistantwire.ModelResetCompatibilityTrue
+		no      = assistantwire.ModelResetCompatibilityFalse
+		unknown = assistantwire.ModelResetCompatibilityDefault
+	)
+	check(kb.PurposeMeetingRoom, "launcher.shared", no, "meeting_guest_isolation_required")
+	check(PurposeLarkAgent, "launcher.shared", no, "lark_launcher_unsupported")
+	check(PurposeAgent, "launcher.unseen", unknown, "capability_unknown")
 	setModel(t, c, "agent.new", assistantwire.ModelBinding{Provider: "launcher.shared"})
-	check(PurposeAgent, "launcher.shared", &yes, "")
+	check(PurposeAgent, "launcher.shared", yes, "")
 	withoutInboxPolicy := h.zshrc["inbox"][0]
 	withoutInboxPolicy.InboxPolicy = false
 	c.models.ZshrcMu.Lock()
 	c.models.Zshrc["inbox"] = []proto.Launcher{withoutInboxPolicy}
 	c.models.ZshrcMu.Unlock()
-	check(PurposeAgent, "launcher.shared", &no, "inbox_launcher_unsupported")
+	check(PurposeAgent, "launcher.shared", no, "inbox_launcher_unsupported")
 	guestWithoutAssistant := h.zshrc["inbox"][0]
 	guestWithoutAssistant.Assistant = false
 	c.models.ZshrcMu.Lock()
 	c.models.Zshrc["server"] = []proto.Launcher{guestWithoutAssistant}
 	c.models.ZshrcMu.Unlock()
-	check(kb.PurposeMeetingRoom, "launcher.shared", &no, "meeting_guest_isolation_required")
+	check(kb.PurposeMeetingRoom, "launcher.shared", no, "meeting_guest_isolation_required")
 	// The same alias is now known to have the right caps on the assistant's computer, too.
 	c.models.ZshrcMu.Lock()
 	c.models.Zshrc["server"] = slices.Clone(h.zshrc["inbox"])
 	c.models.ZshrcMu.Unlock()
-	check(kb.PurposeMeetingRoom, "launcher.shared", &yes, "")
-	check(PurposeLarkAgent, "launcher.shared", &yes, "")
+	check(kb.PurposeMeetingRoom, "launcher.shared", yes, "")
+	check(PurposeLarkAgent, "launcher.shared", yes, "")
 	setModel(t, c, "assistant", assistantwire.ModelBinding{Provider: "launcher.claude"})
-	check(kb.PurposeMeetingRoom, "launcher.claude", &yes, "")
+	check(kb.PurposeMeetingRoom, "launcher.claude", yes, "")
 	// In-room chat also accepts direct Messages.
 	setModel(t, c, "assistant", assistantwire.ModelBinding{Provider: "launcher.screening"})
-	check(kb.PurposeMeetingRoom, "launcher.screening", &yes, "")
+	check(kb.PurposeMeetingRoom, "launcher.screening", yes, "")
 	setModel(t, c, "agent.new", assistantwire.ModelBinding{Provider: "launcher.claude-desktop"})
-	check(PurposeAgent, "launcher.claude", nil, "desktop_fallback_unknown")
+	check(PurposeAgent, "launcher.claude", unknown, "desktop_fallback_unknown")
 	h.devices[1].ClaudeVersion = "2.1.0"
-	check(PurposeAgent, "launcher.claude", &yes, "desktop_fallback")
+	check(PurposeAgent, "launcher.claude", yes, "desktop_fallback")
 	// A known unsupported approval mode blocks a reset even when the launcher can start.
 	setModel(t, c, PurposeAgent, assistantwire.ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModePlan})
-	check(PurposeAgent, "launcher.claude", &no, "permission_mode_unsupported")
+	check(PurposeAgent, "launcher.claude", no, "permission_mode_unsupported")
 	putInheritanceSetting(t, st, ModelRecordKey(PurposeSupervise), ModelRecord{
 		Revision: 4, Binding: assistantwire.ModelBinding{Model: "claude-supervision"},
 		Role: &supervisionRole{DisplayName: "Supervision", Speed: "fast", Fallbacks: []TierCandidate{{Launcher: "claude"}}},
 	})
-	check(PurposeSupervise, "launcher.screening", &yes, "supervision_defaults")
+	check(PurposeSupervise, "launcher.screening", yes, "supervision_defaults")
 	if len(h.calls) != 0 {
 		t.Fatalf("reset previews made node calls: %v", h.calls)
 	}
@@ -359,7 +363,7 @@ func TestModelInheritanceResetUsesSavedRoutedCredential(t *testing.T) {
 	putInheritanceSetting(t, st, LaunchersMachineKeysKey, []MachineKey{{Launcher: "screening", Machine: "inbox", KeySealed: sealed}})
 	row := inheritanceTestRow(t, inheritanceTestCatalog(t, h, "en"), PurposeTranslate)
 	reset := row.Inheritance.Reset
-	if reset == nil || reset.Compatible == nil || !*reset.Compatible || reset.EffectiveResolved.Model != "claude-haiku-custom" || len(h.calls) != 0 {
+	if reset == nil || reset.Compatible != assistantwire.ModelResetCompatibilityTrue || reset.EffectiveResolved.Model != "claude-haiku-custom" || len(h.calls) != 0 {
 		t.Fatalf("routed reset must use saved configuration: %+v, node calls: %v", reset, h.calls)
 	}
 }

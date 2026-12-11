@@ -53,6 +53,11 @@
       }
     },
     "ModelResetTargetKind": {"type": "string", "enum": ["purpose", "plugin_default"], "x-enum": "closed"},
+    "ModelResetCompatibility": {
+      "type": "boolean",
+      "x-tristate": "ModelResetCompatibility",
+      "description": "Whether the reset target satisfies the purpose's configuration requirements. The default means the available facts cannot confirm it."
+    },
     "ModelResetReason": {
       "type": "string",
       "x-enum": "closed",
@@ -71,7 +76,7 @@
         "target_id": {"$ref": "#/$defs/ModelPurposeID"},
         "effective_resolved": {"$ref": "#/$defs/ModelResetResolved"},
         "compatible": {
-          "anyOf": [{"type": "boolean"}, {"type": "null"}],
+          "anyOf": [{"$ref": "#/$defs/ModelResetCompatibility"}, {"type": "null"}],
           "description": "Whether the reset target satisfies the purpose's configuration requirements. Null means the available facts cannot confirm it."
         },
         "reason_code": {"$ref": "#/$defs/ModelResetReason"},

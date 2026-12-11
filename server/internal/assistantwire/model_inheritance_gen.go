@@ -3,6 +3,11 @@
 
 package assistantwire
 
+import (
+	"encoding/json"
+	"errors"
+)
+
 type ModelInheritanceCatalog struct {
 	LayoutVersion int `json:"layout_version"`
 	// Opaque revision for this Manager's catalog membership, record revisions and the defaults the rows depend on.
@@ -147,6 +152,66 @@ func (v ModelResetTargetKind) Valid() bool {
 	return false
 }
 
+// ModelResetCompatibility: whether the reset target satisfies the purpose's configuration requirements. The default
+// means the available facts cannot confirm it.
+// It has three values: ModelResetCompatibilityDefault (null when the field is required), ModelResetCompatibilityTrue
+// and ModelResetCompatibilityFalse.
+type ModelResetCompatibility uint8
+
+const (
+	// ModelResetCompatibilityDefault: no boolean value.
+	ModelResetCompatibilityDefault ModelResetCompatibility = iota
+	// ModelResetCompatibilityTrue: true.
+	ModelResetCompatibilityTrue
+	// ModelResetCompatibilityFalse: false.
+	ModelResetCompatibilityFalse
+)
+
+// IsZero reports ModelResetCompatibilityDefault, which omitzero leaves out of the JSON.
+func (v ModelResetCompatibility) IsZero() bool { return v == ModelResetCompatibilityDefault }
+
+// Or is the boolean v says, or absent when v is the default.
+func (v ModelResetCompatibility) Or(absent bool) bool {
+	switch v {
+	case ModelResetCompatibilityTrue:
+		return true
+	case ModelResetCompatibilityFalse:
+		return false
+	}
+	return absent
+}
+
+// MarshalJSON writes true or false; ModelResetCompatibilityDefault is null (a field tagged omitzero leaves it out
+// instead).
+func (v ModelResetCompatibility) MarshalJSON() ([]byte, error) {
+	switch v {
+	case ModelResetCompatibilityDefault:
+		return []byte("null"), nil
+	case ModelResetCompatibilityTrue:
+		return []byte("true"), nil
+	case ModelResetCompatibilityFalse:
+		return []byte("false"), nil
+	}
+	return nil, errors.New("ModelResetCompatibility: not one of its three values")
+}
+
+// UnmarshalJSON reads true or false, and null as the default; anything else fails.
+func (v *ModelResetCompatibility) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*v = ModelResetCompatibilityDefault
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*v = ModelResetCompatibilityFalse
+	if b {
+		*v = ModelResetCompatibilityTrue
+	}
+	return nil
+}
+
 // ModelResetReason is a closed set of values.
 // A value this side does not know keeps its raw string and is not Valid.
 type ModelResetReason string
@@ -185,8 +250,8 @@ type ModelInheritanceReset struct {
 	EffectiveResolved ModelResetResolved   `json:"effective_resolved"`
 	// Whether the reset target satisfies the purpose's configuration requirements. Null means the available facts cannot
 	// confirm it.
-	Compatible *bool            `json:"compatible"`
-	ReasonCode ModelResetReason `json:"reason_code,omitempty"`
+	Compatible ModelResetCompatibility `json:"compatible"`
+	ReasonCode ModelResetReason        `json:"reason_code,omitempty"`
 	// A reason in the request's language.
 	Reason string `json:"reason,omitempty"`
 }

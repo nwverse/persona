@@ -70,10 +70,14 @@ def run(cmd, cwd, env=None):
 class Model(unittest.TestCase):
     def test_required_nullable_boolean_is_distinct_from_an_optional_boolean(self):
         defs = definitions({
+            "Compatibility": {"type": "boolean", "x-tristate": "Compatibility"},
             "Preview": {"type": "object", "required": ["compatible"], "x-decode": "strict",
-                        "properties": {"compatible": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}}}
+                        "properties": {"compatible": {"anyOf": [{"$ref": "#/$defs/Compatibility"}, {"type": "null"}]},
+                                       "previous": {"$ref": "#/$defs/Compatibility"}}}
         })
-        self.assertRegex(generate("go", defs), r'Compatible\s+\*bool\s+`json:"compatible"`')
+        go = generate("go", defs)
+        self.assertRegex(go, r'Compatible\s+Compatibility\s+`json:"compatible"`')
+        self.assertRegex(go, r'Previous\s+Compatibility\s+`json:"previous,omitzero"`')
         self.assertIn("compatible: boolean | null;", generate("ts", defs))
         self.assertIn("compatible: boolean | null;", generate("arkts", defs))
         swift = generate("swift", defs)
