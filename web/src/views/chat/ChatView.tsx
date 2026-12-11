@@ -141,6 +141,8 @@ import { ASSISTANT_ASIDE_FEATURE, askOnTheSide, btwQuestion, canAskOnTheSide, is
 import { statusWords } from "./running-status-words";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
 import { latestPlan, usePlanClosed, usePlanOutOfView } from "./latest-plan";
+import { TaskPlansContext } from "./task-plans-context";
+import { NO_TASK_PLANS, stableTaskPlans, taskPlans, type TaskPlans } from "../../lib/task-plan";
 import { ApprovalHostChat, ChatContext, collaborationRolesEnabled, LiveClockContext, type ChatContextValue } from "./chat-context";
 import { addFreshWords, resetFreshWords } from "./fresh-words";
 import { activeBackgroundCommands, backgroundCount, backgroundLine, backgroundWaitLine, heldBackgroundCommands, workflowAgentFor, workflowCalls, workflowCallsKey } from "../../lib/workflows";
@@ -3578,8 +3580,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [mid, sid, tr.loading, tr.firstRead, landAt, beginNavigation, landTarget, isDirectionLeader, live.clearFloorSeq]);
   const rounds = useMemo(() => segs.filter((x) => x.user).length, [segs]);
 
+  // Claude Code's task calls folded into the list each one left (lib/task-plan.ts, #29276), drawn like a TodoWrite's:
+  // the same object while no list changes, so the exchanges reading it (TaskPlansContext) redraw only when one does
+  const lastTaskLists = useRef<TaskPlans>(NO_TASK_PLANS);
+  const taskLists = useMemo(() => stableTaskPlans(lastTaskLists.current, taskPlans(segs)), [segs]);
+  lastTaskLists.current = taskLists;
   // the newest plan of the chat (PlanCard.tsx planCardStep draws its card): while that card is out of view, a pill above the composer
-  const plan = useMemo(() => latestPlan(segs), [segs]);
+  const plan = useMemo(() => latestPlan(segs, taskLists), [segs, taskLists]);
   const planOut = usePlanOutOfView(scroller, plan?.id);
   // Close Plan in the pill's flyout hides it until the plan changes (cindy's PinnedPlanPanel)
   const [planClosed, closePlan] = usePlanClosed(`${mid}/${sid}`, plan);
@@ -4530,6 +4537,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               <CardConversation.Provider value={assistant ? sid : ""}>
               <CardReplyPlaces.Provider value={cardPlaces}>
               <CodeTerminal.Provider value={codeTerminal}>
+              <TaskPlansContext.Provider value={taskLists}>
               {earlier.host && <Suspense fallback={null}><EarlierStretches {...earlier.host} offscreen={offscreen} /></Suspense>}
               <SessionAwaitingProvider mid={mid} sid={sid} steps={sessionSteps}>
               {assistant
@@ -4603,6 +4611,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                 />
               )])}
               </SessionAwaitingProvider>
+              </TaskPlansContext.Provider>
               </CodeTerminal.Provider>
               </CardReplyPlaces.Provider>
               </CardConversation.Provider>
