@@ -39,6 +39,7 @@ type ownerReadState struct {
 	done          bool
 	err           error
 	pageTooLarge  bool // this session stopped at a response that could not be decoded into an older position
+	reading       bool // its current page is still being consumed, so later items can still need evidence
 	largeItems    int  // candidate rows skipped individually for being over ownerReadMaxItemBytes
 }
 
@@ -144,7 +145,9 @@ func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until ti
 					continue
 				}
 				s.pages++
+				s.reading = true
 				s.consume(sc, results[j], from, until, maxItem, retain, prune)
+				s.reading = false
 				results[j] = ownerPage{}
 			}
 		}
@@ -200,7 +203,7 @@ func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time
 			}
 			continue
 		}
-		if it.Role != "user" || !it.TS.Before(from) {
+		if it.Role != "user" || it.TS.Before(from) {
 			continue
 		}
 		line := ownerLine{item: it, machine: t.machine, session: t.session, pane: t.pane, persona: t.persona, typedTurn: typed[it.Seq]}
@@ -388,7 +391,7 @@ func (e *ownerEvidence) prune(lines []ownerScanned, states []ownerReadState, use
 			if s.target.machine == c.machine && s.target.session == c.session {
 				continue // a session does not prove its own lines
 			}
-			closed := s.done || s.err != nil || s.pageTooLarge || used[s.target.machine] >= pageLimit
+			closed := s.done || s.err != nil || s.pageTooLarge || (used[s.target.machine] >= pageLimit && !s.reading)
 			if !closed && (s.oldestTS.IsZero() || !s.oldestTS.Before(c.at)) {
 				needed = true
 				break
