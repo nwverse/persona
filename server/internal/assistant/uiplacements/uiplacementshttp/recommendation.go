@@ -39,8 +39,7 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 		return hostedPlacement(id, visibility, "web")
 	}
 
-	// The editable Web entries follow the Interface Layout catalog's IDs and order.
-	// The conversation header also includes actions with existing native entry points.
+	// Web entries reuse the Interface Layout registry IDs and preserve the order of existing entries.
 	return recommendation([]assistantwire.UIPlacementBucket{
 		{
 			Scope: "global", RegionID: ConversationHeader, Limit: new(4),
@@ -58,7 +57,17 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 				hostedPlacement("core/conversation.export", more, "web", "harmony"),
 				web("core/conversation.archive", more),
 				hostedPlacement(conversationTopics, more, "android", "harmony"),
-				hostedPlacement(conversationTerminal, more, "android", "ios", "macos"),
+				// Web places this menu entry alongside its independent terminal switch.
+				hostedPlacement(conversationTerminal, more, "web", "android", "ios", "macos"),
+				web("core/conversation.compact", more),
+				web("core/conversation.clear", more),
+				web("core/conversation.new-main", more),
+				web("core/conversation.pin", more),
+				web("core/conversation.mute", more),
+				web("core/conversation.git", more),
+				web("core/conversation.review-changes", more),
+				web("core/conversation.copy-session-id", more),
+				web("core/conversation.delete", more),
 			},
 		},
 		{
@@ -74,6 +83,13 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 				web("core/message.share-image", more),
 				web("core/message.star", more),
 				web("core/message.save-as-prompt", more),
+				web("core/message.edit", pinned),
+				web("core/message.select-text", more),
+				web("core/message.scroll-to-top", pinned),
+				web("core/message.use-as-context", more),
+				web("core/message.rewind-conversation", more),
+				web("core/message.rewind-code", more),
+				web("core/message.delete", more),
 			},
 		},
 		{
@@ -125,6 +141,21 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/navigation.conversation-display", pinned),
 				web("core/navigation.conversation-create", pinned),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/navigation.sidebar-conversation-menu",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/navigation.conversation-group", more),
+				web("core/navigation.conversation-mark-read", more),
+				web("core/navigation.conversation-compact", more),
+				web("core/navigation.conversation-clear", more),
+				web("core/navigation.conversation-new-main", more),
+				web("core/navigation.conversation-move-direction", more),
+				web("core/navigation.conversation-rename", more),
+				web("core/navigation.conversation-archive", more),
+				web("core/navigation.conversation-copy-id", more),
+				web("core/navigation.conversation-delete", more),
 			},
 		},
 		{

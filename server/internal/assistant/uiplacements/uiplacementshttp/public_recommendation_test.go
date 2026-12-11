@@ -41,10 +41,15 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/conversation.tasks=pinned core/conversation.locate-in-sidebar=pinned core/conversation.session-overview=pinned
 			core/conversation.files=pinned core/conversation.new-chat=pinned core/conversation.share=more core/conversation.find=more
 			core/conversation.knowledge=more core/conversation.ask-on-side=more core/conversation.rename=more
-			core/conversation.export=more core/conversation.archive=more`},
+			core/conversation.export=more core/conversation.archive=more core/conversation.terminal=more
+			core/conversation.compact=more core/conversation.clear=more core/conversation.new-main=more core/conversation.pin=more
+			core/conversation.mute=more core/conversation.git=more core/conversation.review-changes=more
+			core/conversation.copy-session-id=more core/conversation.delete=more`},
 		{"core/message.footer", `
 			core/message.copy=pinned core/message.fork=pinned core/message.quote=pinned core/message.translate=pinned core/message.turn-usage=pinned
-			core/message.pin=more core/message.forward=more core/message.share-image=more core/message.star=more core/message.save-as-prompt=more`},
+			core/message.pin=more core/message.forward=more core/message.share-image=more core/message.star=more core/message.save-as-prompt=more
+			core/message.edit=pinned core/message.select-text=more core/message.scroll-to-top=pinned core/message.use-as-context=more
+			core/message.rewind-conversation=more core/message.rewind-code=more core/message.delete=more`},
 		{"core/message.selection-toolbar", `
 			core/message.selection-copy=pinned core/message.selection-share=pinned core/message.selection-translate=pinned
 			core/message.selection-ask-on-side=pinned core/message.selection-add-image=pinned`},
@@ -58,6 +63,11 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 		{"core/navigation.sidebar-header", `
 			core/navigation.search-chats=pinned core/navigation.open-split=pinned core/navigation.theme=pinned core/navigation.fullscreen=hidden`},
 		{"core/navigation.sidebar-conversations", "core/navigation.conversation-display=pinned core/navigation.conversation-create=pinned"},
+		{"core/navigation.sidebar-conversation-menu", `
+			core/navigation.conversation-group=more core/navigation.conversation-mark-read=more core/navigation.conversation-compact=more
+			core/navigation.conversation-clear=more core/navigation.conversation-new-main=more core/navigation.conversation-move-direction=more
+			core/navigation.conversation-rename=more core/navigation.conversation-archive=more core/navigation.conversation-copy-id=more
+			core/navigation.conversation-delete=more`},
 		{"core/navigation.mobile-tab-bar", "core/navigation.phone-messages=hidden core/navigation.phone-external-chats=pinned"},
 		{"core/inbox.list-toolbar", "core/inbox.filters=pinned core/inbox.search=pinned core/inbox.folders=pinned core/inbox.source-scopes=pinned"},
 	} {
@@ -135,7 +145,7 @@ func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
 	const hub = "example-hub"
 	const footer assistantwire.UIPlacementRegionID = "core/message.footer"
 	const scope assistantwire.UIPlacementScope = "web:regular"
-	// This owner had already accepted the previous recommendation, including Android Find and Apple Terminal.
+	// Freeze previously accepted header bindings and a Web footer entry across the catalog upgrade.
 	legacy := assistantwire.UIPlacementLayout{
 		Owner:    assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: hub, ManagerID: "carrier"},
 		Revision: "accepted-before-upgrade",
@@ -145,6 +155,9 @@ func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
 				{ID: conversationTopics, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"harmony"}}, Visibility: "more"},
 				{ID: conversationFind, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"android"}}, Visibility: "more"},
 				{ID: conversationTerminal, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"ios", "macos"}}, Visibility: "more"},
+			}},
+			{Scope: "global", RegionID: footer, Entries: []assistantwire.UIPlacementEntry{
+				hostedPlacement("core/message.copy", "pinned", "web"),
 			}},
 			{Scope: "compact", RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{{ID: ConversationTasks, Visibility: "more"}}},
 			{Scope: "macos:regular", RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{{ID: conversationTerminal, Visibility: "pinned"}}},
@@ -168,6 +181,9 @@ func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
 	if before.Recommendation.Digest == oldRecommendation.Digest {
 		t.Fatal("the recommendation digest did not change")
 	}
+	if got := get().Recommendation.Digest; got != before.Recommendation.Digest {
+		t.Fatalf("recommendation digest changed between reads: %s, then %s", before.Recommendation.Digest, got)
+	}
 	for _, tc := range []struct {
 		scope assistantwire.UIPlacementScope
 		host  string
@@ -184,16 +200,15 @@ func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := placementsOn(newView, tc.scope, ConversationHeader, tc.host), placementsOn(oldView, tc.scope, ConversationHeader, tc.host); !slices.Equal(got, want) {
-			t.Errorf("%s changed across the upgrade: %v, want %v", tc.scope, got, want)
+		for _, region := range []assistantwire.UIPlacementRegionID{ConversationHeader, footer} {
+			if got, want := placementsOn(newView, tc.scope, region, tc.host), placementsOn(oldView, tc.scope, region, tc.host); !slices.Equal(got, want) {
+				t.Errorf("%s %s changed across the upgrade: %v, want %v", tc.scope, region, got, want)
+			}
 		}
 	}
-	if got := placementsOn(before.Effective, scope, footer, "web"); len(got) != 0 {
-		t.Fatalf("new footer became effective before adoption: %v", got)
-	}
 
-	copyMessage := assistantwire.UIPlacementTarget{Scope: scope, RegionID: footer, ID: "core/message.copy"}
-	quoteMessage := assistantwire.UIPlacementTarget{Scope: scope, RegionID: footer, ID: "core/message.quote"}
+	editMessage := assistantwire.UIPlacementTarget{Scope: scope, RegionID: footer, ID: "core/message.edit"}
+	selectText := assistantwire.UIPlacementTarget{Scope: scope, RegionID: footer, ID: "core/message.select-text"}
 	patch := func(revision assistantwire.UIPlacementRevision, status int, ops ...assistantwire.UIPlacementOp) {
 		t.Helper()
 		req := assistantwire.UIPlacementPatch{Owner: legacy.Owner, Revision: revision, Operations: ops}
@@ -202,32 +217,40 @@ func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
 			t.Fatalf("PATCH returned %d, want %d: %s", recorded.Code, status, recorded.Body)
 		}
 	}
-	hide := assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpSetVisibility, Target: &quoteMessage, Visibility: "hidden"}
+	hide := assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpSetVisibility, Target: &selectText, Visibility: "hidden"}
 	patch(before.Layout.Revision, http.StatusBadRequest, hide)
-	patch(before.Layout.Revision, http.StatusOK, assistantwire.UIPlacementOp{
-		Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: before.Layout.Revision, RecommendationDigest: before.Recommendation.Digest,
+	adopt := assistantwire.UIPlacementOp{
+		Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: before.Layout.Revision, RecommendationDigest: oldRecommendation.Digest,
 		Confirmed: []assistantwire.UIPlacementConfirmation{
-			{Target: copyMessage, Leaf: assistantwire.UIPlacementLeafBinding},
-			{Target: quoteMessage, Leaf: assistantwire.UIPlacementLeafBinding},
+			{Target: editMessage, Leaf: assistantwire.UIPlacementLeafBinding},
+			{Target: selectText, Leaf: assistantwire.UIPlacementLeafBinding},
 		},
-	})
+	}
+	patch(before.Layout.Revision, http.StatusConflict, adopt)
+	adopt.RecommendationDigest = before.Recommendation.Digest
+	patch(before.Layout.Revision, http.StatusOK, adopt)
 	requireFooter := func(want ...string) assistantwire.UIPlacementRevision {
 		t.Helper()
 		state := get()
 		if got := placementsOn(state.Effective, scope, footer, "web"); !slices.Equal(got, want) {
 			t.Fatalf("footer = %v, want %v", got, want)
 		}
-		if got := placementsOn(state.Effective, "web:compact", footer, "web"); len(got) != 0 {
-			t.Fatalf("web:regular adoption reached web:compact: %v", got)
+		raw, _ := store.Raw(key)
+		compactView, err := uiplacementsadapt.Project(uiplacementsadapt.Record{Stored: raw}, state.Recommendation, "web:compact")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := placementsOn(compactView, "web:compact", footer, "web"); !slices.Equal(got, []string{"core/message.copy=pinned"}) {
+			t.Fatalf("web:regular adoption changed web:compact: %v", got)
 		}
 		return state.Layout.Revision
 	}
-	revision := requireFooter("core/message.copy=pinned", "core/message.quote=pinned")
+	revision := requireFooter("core/message.copy=pinned", "core/message.edit=pinned", "core/message.select-text=more")
 	patch(revision, http.StatusOK, hide,
-		assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpMoveBefore, Target: &quoteMessage, BeforeID: copyMessage.ID})
-	revision = requireFooter("core/message.quote=hidden", "core/message.copy=pinned")
+		assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpMoveBefore, Target: &selectText, BeforeID: editMessage.ID})
+	revision = requireFooter("core/message.copy=pinned", "core/message.select-text=hidden", "core/message.edit=pinned")
 	patch(revision, http.StatusOK,
-		assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpClearOverride, Target: &quoteMessage, Leaf: assistantwire.UIPlacementLeafVisibility},
-		assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpClearOverride, Target: &quoteMessage, Leaf: assistantwire.UIPlacementLeafOrder})
-	requireFooter("core/message.copy=pinned", "core/message.quote=pinned")
+		assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpClearOverride, Target: &selectText, Leaf: assistantwire.UIPlacementLeafVisibility},
+		assistantwire.UIPlacementOp{Op: assistantwire.UIPlacementOpClearOverride, Target: &selectText, Leaf: assistantwire.UIPlacementLeafOrder})
+	requireFooter("core/message.copy=pinned", "core/message.edit=pinned", "core/message.select-text=more")
 }
