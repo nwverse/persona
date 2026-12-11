@@ -244,7 +244,14 @@ var movedClusters = []struct {
 	// folding, the direction groups, the sidebar tree and counts, the project groups and a to-do's effective direction.
 	// todo_board_rows.go (the listed rows as the projection reads them, and the one-line functions the rest of the root
 	// calls) and todo_board_contract.go stay in the root and match no prefix.
-	{"assistant", "assistant/task/workspace", []string{"todo_board_projection"}, nil},
+	// Its read views (the second part of step 2): a to-do's causal trace and journey with the adaptive visual's route,
+	// and the merge train's queue view. taskworkspace_wire.go (the Host, a to-do and the merge train's to-dos as the
+	// views read them, the merge train's observation times and entries, and the forwarders todos.go,
+	// todo_view_routes.go, modules_task_workspace_orchestration.go and conversation_topics_todo_worker.go call) is the
+	// root's side and matches no prefix; the root's integration tests keep their files' names. The rest of step 2's
+	// second part (the topology writes and ops, the write conflicts, the decision batches, the reorganize and the
+	// module's governance and orchestration ports) stays in the root.
+	{"assistant", "assistant/task/workspace", []string{"todo_board_projection", "todo_causal_trace", "todo_mergetrain_wiring"}, nil},
 	// The execution gates' rules that read no to-do (#7891; step 3 of the move plan on #19908): the shared blockers, a
 	// PR reference's normal form, the blocked_by_pr list, the order of resolutions and the delivery gate over a task's
 	// target repositories. gates_wire.go (projectRepoGate, the gate states' root names and the forwarders the files of

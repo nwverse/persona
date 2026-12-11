@@ -2026,6 +2026,25 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the board's pending decisions (`todo_board_contract.go`), the to-do book's index (`todo_read_neighborhood.go`), the
   view's mapping to the root's triage, the push attention gate and the module's port (`modules_task_workspace.go`). The
   root's board tests build the root's listed rows and stay in the root; the package's own tests run on fake rows.
+  Its read views joined it in the second part of step 2: a to-do's causal trace (the legacy `/trace` route) and journey
+  with the adaptive visual's route, and the merge train's queue view with its route. `todo_causal_trace.go` and
+  `todo_mergetrain_wiring.go` moved with the codemod (`server/scripts/assistant_extract/taskworkspace.map` has the
+  replay command, which runs after the commit that prepared the root's side, and the hand edits, so an open branch of
+  #19908 can replay the move). They are a `workspace.Component` on a `Host` over `platform.Base` and `platform.Routes`;
+  it holds no state, so the root makes it at each use through `taskWorkspaceOf(s)` (`taskworkspace_wire.go`) and the
+  `Service` gains no field. The views read a to-do as a `workspace.TraceTask` and the merge train's to-dos as
+  `workspace.MergeTrainTask` rows, which the root answers for a `Todo`, and the trace route answers
+  `assistantwire.TodoCausalTraceResponse`, so no root type is in the package's signatures. The root's side keeps what
+  reads the to-do book or its rows: the merge train's observation times on a to-do's stage and its entries from the
+  to-do's PR facts, the open to-dos with a PR and their PR exclusions, a to-do's places in the started plans' queues,
+  whether it waits on the owner and its one-hop neighbours. `todos.go`, `todo_view_routes.go` and
+  `modules_task_workspace_orchestration.go` compile unchanged through one-line forwarders in the wire file. The rest of
+  step 2's second part stays in the root for now: the topology writes and ops hold the to-do book's write lock and edit
+  `Todo` rows, the write conflicts read the plans and carry the supervise signal, the decision batches answer the asks
+  through acceptance's locked paths, the reorganize has an open pull request, and the module's governance and
+  orchestration ports are methods of the root's module port over all of these. The root's trace and merge train tests
+  run the views through a whole `Service` and stay in the root; the package's own run on a `platformtest.FakeBase` with
+  a fake `Host`.
 - **The execution gates' rules** are `assistant/task/gates` (#7891; step 3 of the move plan on #19908): the rules of the
   Core Task's gates that read no to-do, which are the blockers several to-dos wait on together, the normal form of a PR
   a blocker waits for, the `blocked_by_pr` URL list, which resolution of a to-do's blockers came last, and the
