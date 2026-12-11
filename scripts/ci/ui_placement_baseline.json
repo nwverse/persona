@@ -28,8 +28,5 @@
   "web/src/views/SidebarParts.tsx": {
     "top/PERSONAL_TODOS_PAGE/true": 1,
     "top/tasks/true": 1
-  },
-  "web/src/views/chat/ChatHeaderActions.tsx": {
-    "raw/<IconButton>": 1
   }
 }
