@@ -88,14 +88,20 @@ tap or type while a task runs. It is off by default and needs the app's accessib
 - Each relay call runs with the hub's deadline (`timeout` past it) and a relay cancel ends it (`cancelled`). Ops are
   `device_state`, `observe`, `action`, `session` and `otp_consume`; `control/PhoneControlExecutor` runs them on the
   default display only (foreground mode).
+- `tap` with a ref clicks a native element through accessibility (`ACTION_CLICK` on it or its nearest clickable
+  ancestor). An element of a web page (under an `android.webkit.WebView` node: Chrome, app WebViews) gets a tap gesture
+  at the center of its visible part instead: Chrome reports `ACTION_CLICK` on page content as done without the page
+  seeing any event (`tapRoute` in `control/AndroidScreenController`).
 - A running task holds a keep-alive lease: the app keeps the hub connection's foreground service while it runs. When the
   hub goes away the task is paused at once, and ended on the phone if the hub stays away for 40 s.
 - While a task runs, `control/TaskStatusOverlay` shows a small capsule at the right edge (a window of the accessibility
   service, so it needs no extra permission and is never part of the screen the task reads): status and step, and when
   opened the latest summary with Pause / Resume, Take over and Stop. It opens by itself when the task needs the person
   (`waiting_on_phone`), offering Hand back and Stop, can be dragged up and down, and fades out after the task ends. It is
-  hidden for each screenshot and lets dispatched gestures through. A `waiting_on_phone` request is also posted as a
-  notification with Take over and Stop (`control/PhoneControlNotifications`).
+  hidden for each screenshot and lets dispatched gestures through. Android can remove the window without telling the app
+  (a UI automation client connecting unbinds and reconnects the accessibility service); while the task runs, the capsule
+  is attached again when the service reconnects or unbinds, or the window list stops showing it. A `waiting_on_phone`
+  request is also posted as a notification with Take over and Stop (`control/PhoneControlNotifications`).
 - Handover: a `waiting_on_phone` request opens the capsule with Take over and Stop (`handover_phase`
   `pending_attention`). Taking over hands the phone to the person in place (`inline`): the capsule offers Hand back,
   Full screen and Stop, and nothing else moves. Only hardware and system limits (a locked screen, a fingerprint or face

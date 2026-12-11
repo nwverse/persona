@@ -679,16 +679,17 @@ export struct ProjectsPage {
   }
   private projectActions(key: string, groupPosition: 'pinned' | 'more'): SecondaryAction[] {
     const items: SecondaryAction[] = [];
-    const group = this.directoryPlacement.visibility.get('core/agents.directory-group-actions') === groupPosition;
-    if (group) items.push(secondaryAction('core/agents.directory-group-actions', tr('project_open'), true, key));
+    if (this.directoryPlacement.visibility.get('core/agents.directory-group-actions') === groupPosition) {
+      items.push(secondaryAction('core/agents.directory-group-actions', tr('project_open'), true, key));
+    }
     for (const tree of this.projectMenuRoots(key)) {
-      if (group && this.worktreePlacement.visibility.get('core/agents.worktree-open') !== 'hidden') {
+      if (this.worktreePlacement.visibility.get('core/agents.worktree-open') === groupPosition) {
         items.push(secondaryAction('core/agents.worktree-open', tr('project_view_worktree'), true, tree.key));
       }
       if (tree.canStart && this.directoryPlacement.visibility.get('core/agents.directory-new-in-group') === groupPosition) {
         items.push(secondaryAction('core/agents.directory-new-in-group', tr('project_start_here'), true, tree.key));
       }
-      if (group && tree.permits('create') && this.worktreePlacement.visibility.get('core/agents.worktree-new-child') !== 'hidden') {
+      if (tree.permits('create') && this.worktreePlacement.visibility.get('core/agents.worktree-new-child') === groupPosition) {
         items.push(secondaryAction('core/agents.worktree-new-child', tr('tree_create'), true, tree.key));
       }
     }
