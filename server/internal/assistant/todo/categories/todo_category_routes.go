@@ -145,17 +145,17 @@ func (c *Component) correctTodoCategory(ctx context.Context, id string, category
 	return out, nil
 }
 
-func (s *Component) learnTodoCategory(ctx context.Context, id string, categoryID assistantwire.TodoCategoryID, rule assistantwire.TodoCategoryRule) (assistantwire.TodoCategorySettings, error) {
-	if err := s.host.EnsureTodosLoaded(ctx); err != nil {
+func (c *Component) learnTodoCategory(ctx context.Context, id string, categoryID assistantwire.TodoCategoryID, rule assistantwire.TodoCategoryRule) (assistantwire.TodoCategorySettings, error) {
+	if err := c.host.EnsureTodosLoaded(ctx); err != nil {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoriesUnavailable
 	}
-	s.categories.mu.Lock()
-	defer s.categories.mu.Unlock()
-	cfg, err := s.todoCategorySettingsLocked(ctx)
+	c.categories.mu.Lock()
+	defer c.categories.mu.Unlock()
+	cfg, err := c.todoCategorySettingsLocked(ctx)
 	if err != nil {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoriesUnavailable
 	}
-	todo, ok := s.host.TodoNow(id)
+	todo, ok := c.host.TodoNow(id)
 	if !ok || todo.Concern() {
 		return assistantwire.TodoCategorySettings{}, db.ErrTodoNotFound
 	}
@@ -163,7 +163,7 @@ func (s *Component) learnTodoCategory(ctx context.Context, id string, categoryID
 	if !ok || category.Paused {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoryUnknown
 	}
-	rows, err := s.todoCategoryRowsLocked(ctx, []string{id})
+	rows, err := c.todoCategoryRowsLocked(ctx, []string{id})
 	if err != nil {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoriesUnavailable
 	}
@@ -181,19 +181,19 @@ func (s *Component) learnTodoCategory(ctx context.Context, id string, categoryID
 	next.Categories = slices.Clone(next.Categories)
 	changed := false
 	for i := range next.Categories {
-		c := &next.Categories[i]
-		has := slices.Contains(c.Rules, rule)
+		entry := &next.Categories[i]
+		has := slices.Contains(entry.Rules, rule)
 		switch {
-		case c.ID == categoryID && !has:
-			c.Rules = append(slices.Clone(c.Rules), rule)
+		case entry.ID == categoryID && !has:
+			entry.Rules = append(slices.Clone(entry.Rules), rule)
 			changed = true
-		case c.ID != categoryID && has:
-			c.Rules = slices.DeleteFunc(slices.Clone(c.Rules), func(r assistantwire.TodoCategoryRule) bool { return r == rule })
+		case entry.ID != categoryID && has:
+			entry.Rules = slices.DeleteFunc(slices.Clone(entry.Rules), func(r assistantwire.TodoCategoryRule) bool { return r == rule })
 			changed = true
 		}
 	}
 	if !changed {
 		return cfg.Catalog(), nil
 	}
-	return s.saveTodoCategorySettingsLocked(ctx, next)
+	return c.saveTodoCategorySettingsLocked(ctx, next)
 }
