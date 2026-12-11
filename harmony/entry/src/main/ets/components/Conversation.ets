@@ -1760,6 +1760,7 @@ export struct Conversation {
   }
   private composerPinned(id: string): boolean { return this.composerPlacements.visibility.get(id) === 'pinned'; }
   private composerMore(id: string): boolean { return this.composerPlacements.visibility.get(id) === 'more'; }
+  private canShowDictation(): boolean { return !this.voiceHost.talkMode || this.expandedComposer() || !this.composerAvailable(); }
   @Computed get orderedComposerTools(): string[] {
     const native = ['core/composer.open-attachments', 'core/composer.model', 'module/voice/dictation', 'core/composer.expand'];
     const ids = native.concat(['core/composer.attach-local', 'core/composer.reference-file', 'core/composer.reference-session'])
@@ -1779,7 +1780,7 @@ export struct Conversation {
     this.chooserItems = session.kind === 'attachments' ?
       composerAttachmentChoices(session, surface, this.composerPlacements,
         this.composerMore('core/composer.model') && this.composerModelAvailable(),
-        this.composerMore('core/composer.expand') && this.offersDraftEditor()) :
+        this.composerMore('core/composer.expand') && this.offersDraftEditor(), this.canShowDictation()) :
       this.actionItems.map((item: SheetInfo, index: number) => new ComposerChoice(session, String(index), item.title, undefined, item.action));
     if (session.kind === 'attachments' && surface === 'tools' && this.showContextMenu) {
       this.chooserItems = this.chooserItems.concat([new ComposerChoice(session, 'actions', tr('more'), Symbols.apps)]);
@@ -1877,6 +1878,7 @@ export struct Conversation {
     else { this.contextKind = choice.key; this.attachmentSheet = true; }
   }
   private itemEnabled(choice: ComposerChoice): boolean {
+    if (choice.key === 'module/voice/dictation' && !this.canShowDictation()) return false;
     const local = ['photos', 'files', 'ocr', 'doc_scan', 'mention', 'demo_annotate', 'ask_side', 'open-attachments',
       'core/composer.model', 'core/composer.expand', 'module/voice/dictation'].includes(choice.key);
     return this.composerAvailable() && choice.session.owner === this.model &&
@@ -6346,7 +6348,7 @@ export struct Conversation {
   @Builder orderedComposerToolRow() {
     ComposerPinnedTools({
       ordered: this.orderedComposerTools, size: this.composerActionSize(), ink: this.toolInk(), showExtraTools: !this.model.demo,
-      modelAvailable: this.composerModelAvailable(), expandAvailable: this.offersDraftEditor(),
+      modelAvailable: this.composerModelAvailable(), expandAvailable: this.offersDraftEditor(), dictationAvailable: this.canShowDictation(),
       attachmentsEnabled: this.composerAvailable() && !this.sending && !this.attachments.busy && !this.model.draftLoading,
       referencesEnabled: this.composerAvailable() && this.model.connected && !this.sending && !this.model.draftLoading,
       attachments: () => { this.composerAttachmentLauncher(); }, model: () => { this.composerModeControl(true); },
@@ -6618,7 +6620,7 @@ export struct Conversation {
                 .margin({ right: Tokens.fine, top: Tokens.fine }).zIndex(2)
             }
             if (!this.composerPinned('core/composer.model')) this.composerModeControl(false)
-            if (this.composerMore('module/voice/dictation')) this.composerDictationControl(false)
+            if (this.composerMore('module/voice/dictation') && this.canShowDictation()) this.composerDictationControl(false)
           }.layoutWeight(1).constraintSize({minHeight:this.expandedComposer() ? this.restingSize.target : this.composerActionSize()}).bindSheet($$this.draftEditorOpen,this.draftPage(),
             {height:this.pageSheetHeight(),showClose:false,dragBar:false,backgroundColor:Colors.surface,keyboardAvoidMode:SheetKeyboardAvoidMode.RESIZE_ONLY,
               onAppear:() => { this.measurePageSheet(); this.focusDraftPage(); },onWillDismiss:(action:DismissSheetAction) => { this.finishPageInput(); action.dismiss(); },
@@ -6655,7 +6657,7 @@ export struct Conversation {
         if (this.sendColumns() > 0 || this.verticalActions()) GridCol({ span: this.verticalActions() ? this.composerColumns() : this.sendColumns(), order: this.expandedComposer() ? this.verticalActions() ? 1 : 4 : 2 }) {
           Row({space:this.expandedComposer() ? Tokens.fine : 0}) {
           if (this.verticalActions() && !this.orderedComposerTools.length && this.composerPinned('core/composer.model')) this.composerModeControl(true)
-          if (this.hasInlineDictation() && (!this.voiceHost.talkMode || this.expandedComposer() || !this.composerAvailable())) {
+          if (this.hasInlineDictation() && this.canShowDictation()) {
             this.composerDictationControl(true)
           }
           if (this.hasComposerAction()) Button({ type: ButtonType.Circle }) {

@@ -33,7 +33,7 @@ export function separateReferenceChoices(layout: NativePlacementActions): boolea
 }
 
 export function composerAttachmentChoices(session: ComposerOverlaySession, surface: ComposerAttachmentSurface,
-  layout: NativePlacementActions, modelAvailable: boolean, expandAvailable: boolean): ComposerChoice[] {
+  layout: NativePlacementActions, modelAvailable: boolean, expandAvailable: boolean, dictationAvailable: boolean): ComposerChoice[] {
   const model = session.owner;
   if (model.demo) {
     return [new ComposerChoice(session, 'demo_annotate', tr('image_editor_demo_entry'), $r('sys.symbol.paintbrush_pointed'))];
@@ -81,7 +81,7 @@ export function composerAttachmentChoices(session: ComposerOverlaySession, surfa
     if (inMore(layout, 'core/composer.model') && modelAvailable) {
       groups.set('core/composer.model', [new ComposerChoice(session, 'core/composer.model', tr('model'), Symbols.agents)]);
     }
-    if (inMore(layout, 'module/voice/dictation')) {
+    if (dictationAvailable && inMore(layout, 'module/voice/dictation')) {
       groups.set('module/voice/dictation', [new ComposerChoice(session, 'module/voice/dictation', tr('phone_chat_dictation'), $r('sys.symbol.mic'))]);
     }
     if (inMore(layout, 'core/composer.expand') && expandAvailable) {
@@ -139,6 +139,7 @@ export struct ComposerPinnedTools {
   @Require @Param ink: ResourceColor;
   @Param modelAvailable: boolean = false;
   @Param expandAvailable: boolean = false;
+  @Param dictationAvailable: boolean = false;
   @Param attachmentsEnabled: boolean = false;
   @Param referencesEnabled: boolean = false;
   @Param showExtraTools: boolean = true;
@@ -164,7 +165,7 @@ export struct ComposerPinnedTools {
         if (id === 'core/composer.open-attachments') this.attachments()
         else if (id === 'core/composer.model' && this.modelAvailable) {
           Row() { this.model() }.constraintSize({ maxWidth: '50%' })
-        } else if (id === 'module/voice/dictation') this.dictation()
+        } else if (id === 'module/voice/dictation' && this.dictationAvailable) this.dictation()
         else if (id === 'core/composer.expand' && this.expandAvailable) this.expand()
         else if (id === 'core/composer.attach-local' && this.showExtraTools)
           this.shortcut(id, 'conversation_layout_attach_local', Symbols.document)

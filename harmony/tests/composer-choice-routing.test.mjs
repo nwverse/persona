@@ -29,14 +29,14 @@ const {ComposerOverlayWorkspace}=await import('../entry/src/main/ets/models/Comp
 const createWorkspace = testFixture(ComposerOverlayWorkspace, workspace => workspace.close());
 const source=readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets',import.meta.url),'utf8');
 function block(pattern){const match=pattern.exec(source);assert.ok(match);const start=match.index,body=source.indexOf('{',start);let depth=1,quote='',escape=false,i=body+1;for(;i<source.length&&depth;i++){const c=source[i];if(quote){if(escape)escape=false;else if(c==='\\')escape=true;else if(c===quote)quote='';}else if(c==='"'||c==="'"||c==='`')quote=c;else if(c==='{')depth++;else if(c==='}')depth--;}return source.slice(start,i);}
-const methods=['preserveInput','composerMore','assignChooser',
+const methods=['preserveInput','composerMore','canShowDictation','assignChooser',
   'openAttachmentChooser','openComposerChooser','composerOwnerKey','composerAvailable','requestComposerActions','openFallbackActions','syncChooser','closeChooser','finishChooser','chooseItem','itemEnabled','nativeChooser','recordChooserHeight'];
 const native = 'const SourceType = { TouchScreen: 2 }; const Tokens = { input: 56 }; const tr = key => key; const Symbols = {};';
 const routeCode = stripTypeScriptTypes(block(/class ComposerActionIntent /)) + stripTypeScriptTypes(
   'class Route {' + methods.map(name => block(new RegExp('  private ' + name + '\\('))).join('\n') + '}');
 const Route = new Function('ComposerChoice', 'composerAttachmentChoices', 'separateReferenceChoices',
   native + routeCode + '; return Route;')(ComposerChoice, composerAttachmentChoices, separateReferenceChoices);
-function fixture(){const p=new Route(),repo={},effects=[];let allowed=true,generation=1;const model={connected:true,draftLoading:false,selected:{kind:'conversation'},scope:()=> 'hub/manager',connectionGeneration:()=>generation,target:()=> 'chat',owns:(g,s)=>g===generation&&s==='hub/manager',isChat:()=>true,canCompose:()=>allowed,repo(){if(!this.connected)throw Error('offline');return repo;}};Object.assign(p,{model,composerPlacements:conversationActionLayout(undefined, 'compact', 'composer'),active:true,showContextMenu:true,fieldFocused:true,chooser:createWorkspace(),chooserItems:[],chooserHeights:[],environment:{fontScale:1},actionsVisible:false,actionsRequest:0,actionItems:[],attachments:{busy:false,choosePhotos:()=>effects.push('photos'),chooseFiles:()=>effects.push('files')},onHideActions:request=>{if(request===p.actionsRequest)p.actionsVisible=false;},onShowActions:()=>{p.actionsRequest++;p.actionsVisible=true;p.actionItems=[{title:'History',action:()=>effects.push('history')}];}});return{p,model,effects,capability:value=>allowed=value,bump:()=>generation++};}
+function fixture(){const p=new Route(),repo={},effects=[];let allowed=true,generation=1;const model={connected:true,draftLoading:false,selected:{kind:'conversation'},scope:()=> 'hub/manager',connectionGeneration:()=>generation,target:()=> 'chat',owns:(g,s)=>g===generation&&s==='hub/manager',isChat:()=>true,canCompose:()=>allowed,repo(){if(!this.connected)throw Error('offline');return repo;}};Object.assign(p,{model,composerPlacements:conversationActionLayout(undefined, 'compact', 'composer'),voiceHost:{talkMode:false},expandedComposer:()=>false,active:true,showContextMenu:true,fieldFocused:true,chooser:createWorkspace(),chooserItems:[],chooserHeights:[],environment:{fontScale:1},actionsVisible:false,actionsRequest:0,actionItems:[],attachments:{busy:false,choosePhotos:()=>effects.push('photos'),chooseFiles:()=>effects.push('files')},onHideActions:request=>{if(request===p.actionsRequest)p.actionsVisible=false;},onShowActions:()=>{p.actionsRequest++;p.actionsVisible=true;p.actionItems=[{title:'History',action:()=>effects.push('history')}];}});return{p,model,effects,capability:value=>allowed=value,bump:()=>generation++};}
 test('only an explicitly touch-activated focused editor uses a non-focusable chooser',()=>{const {p}=fixture();for(const source of [0,1,4,5])assert.equal(p.preserveInput({source}),false);assert.equal(p.preserveInput({source:2}),true);p.fieldFocused=false;assert.equal(p.preserveInput({source:2}),false);});
 test('an Agent with a current pending request retains its composer action menu',()=>{
  const {p}=fixture();p.model.selected.kind='session';p.model.decision={id:'approval'};p.model.decisionBlocksMessage=()=>false;
@@ -138,4 +138,21 @@ test('More orders individual composer entries and excludes a hidden reference wi
   p.triggerMentionInput = groups => { chosen = groups; };
   p.chooseItem(p.chooserItems.find(choice => choice.key === references));
   assert.deepEqual(chosen, ['sessions']);
+});
+
+test('talk mode suppresses a resting dictation choice even when a chooser is already open', () => {
+  const { p } = fixture();
+  const dictation = 'module/voice/dictation';
+  p.dictationRequest = 0;
+  p.composerPlacements.visibility.set(dictation, 'more');
+  p.openAttachmentChooser({ source: 4 });
+  const shown = p.chooserItems.find(choice => choice.key === dictation);
+  assert.ok(shown);
+  p.voiceHost.talkMode = true;
+  assert.equal(p.itemEnabled(shown), false);
+  p.chooseItem(shown);
+  assert.equal(p.dictationRequest, 0);
+  p.finishChooser(p.chooser.session);
+  p.openAttachmentChooser({ source: 4 });
+  assert.ok(!p.chooserItems.some(choice => choice.key === dictation));
 });
