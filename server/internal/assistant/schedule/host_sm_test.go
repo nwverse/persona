@@ -38,6 +38,9 @@ type hubSM struct {
 type launcherListCallSM struct {
 	device string
 	params map[string]any
+	// listed: the call reached the root fake's own answers (a machine it has, no answer of the test's), where it notes
+	// the params (launcherListParams); it counts every call (calls) before that.
+	listed bool
 }
 
 // newFakeHubSM is the root's newFakeHub: no machine, nothing answered.
@@ -49,9 +52,14 @@ func (f *hubSM) withMachine() *hubSM {
 	return f
 }
 
-// call is the root fake's DeviceCall: it notes each launchers.list call, as the root fake's calls and
-// launcherListParams, and hubST answers.
+// call is the root fake's DeviceCall. It notes each launchers.list call, as the root fake's calls and
+// launcherListParams. Like the root fake, it checks the machine and a test's own answer (both hubST's) before its own
+// answers below; the rest is hubST's.
 func (f *hubSM) call(ctx context.Context, device, method string, params any) (any, error) {
+	f.mu.Lock()
+	_, known := f.sessions[device]
+	own := known && f.nodes[method] == nil
+	f.mu.Unlock()
 	if method == assistantwire.DeviceLaunchersList {
 		raw, err := json.Marshal(params)
 		if err != nil {
@@ -60,8 +68,11 @@ func (f *hubSM) call(ctx context.Context, device, method string, params any) (an
 		var a map[string]any
 		_ = json.Unmarshal(raw, &a)
 		f.mu.Lock()
-		f.listCalls = append(f.listCalls, launcherListCallSM{device: device, params: a})
+		f.listCalls = append(f.listCalls, launcherListCallSM{device: device, params: a, listed: own})
 		f.mu.Unlock()
+	}
+	if !own {
+		return f.hubST.call(ctx, device, method, params)
 	}
 	switch method {
 	case assistantwire.DeviceClaudeSettings:
@@ -102,7 +113,9 @@ func launcherListCallsSM(f *hubSM) []map[string]any {
 	defer f.mu.Unlock()
 	var out []map[string]any
 	for _, c := range f.listCalls {
-		out = append(out, c.params)
+		if c.listed {
+			out = append(out, c.params)
+		}
 	}
 	return out
 }
@@ -133,8 +146,8 @@ func (h *modelsHostSM) TaskViews(ctx context.Context) []assistantwire.TaskView {
 // HistoryTimeout is the root's historyTimeout (fleet_ix.go), which its TestMain does not shorten.
 func (h *modelsHostSM) HistoryTimeout() time.Duration { return 5 * time.Second }
 
-// SecretRefs is the root's Service.refs: the provider extensions' launcher secrets, none here (the root's tests' Service
-// is given no extensions, SetExtensions).
+// SecretRefs is the root's Service.refs: the provider extensions' launcher secrets, none here (the root's tests'
+// Service is given no extensions, SetExtensions).
 func (h *modelsHostSM) SecretRefs() models.LauncherSecrets { return nil }
 
 // NodeSessionsWhere is the root's nodeSessionsWhere with no device layer (Service.devs nil, as the root's tests'
