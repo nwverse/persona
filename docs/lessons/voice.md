@@ -691,9 +691,23 @@ box and building the stage taught:
 - **Rate-limiting keyframe requests must not starve a new run.** A request answered a moment ago (its keyframe went to
   the old socket) leaves a new socket waiting seconds for the encoder's next periodic one; only hold a request back while
   the one before it has not been answered.
-- **`PerformRpc` waits at least 8 s.** The SDK raises any response timeout below 8000 ms to it, and sends the request
-  before it waits. `lk.clear_buffer` runs on the session's one ordered sender so it reaches the avatar before the next
-  reply's stream; the clear's real acknowledgement is `lk.playback_finished{interrupted: true}`, not the RPC's answer.
+- **`PerformRpc` waits at least 8 s.** The SDK raises any response timeout below 8000 ms to it, and the session's one
+  ordered sender would wait with it, holding back the next reply and the room's deletion. The extension publishes the
+  RPC request packet itself (`PublishDataPacket`), in order with the streams, and never waits for the answer: the
+  clear's real acknowledgement is `lk.playback_finished{interrupted: true}`. The SDK then logs the avatar's ack and
+  answer as unexpected, into the discarded logger.
+- **LiveKit's sample builder says little about loss.** Its `WithPacketDroppedHandler` fires only when it throws away
+  an incomplete frame; a frame lost whole is skipped silently once later packets move its window (and
+  `media.Sample.PrevDroppedPackets` is never set). Check the sequence between consecutive popped samples too. Its
+  samples are partitions, not access units: with pion's H.264 depacketizer every single-NAL packet starts one, so an SPS,
+  a PPS and an IDR sent as three packets come out as three samples; put them back together up to the RTP marker.
+  Read a frame's pts after reordering, from its first packet: the synchronizer is stateful and expects order.
+- **Real-time audio is never "ahead".** PCM is sent faster than real time, so "the app had nothing left to play" marks a
+  new start of speech; the avatar's Opus arrives at real time, so that is true at nearly every packet (jitter, DTX).
+  Restarting #29002's settle window there held every real barge-in. Only a reply's first relayed packet starts it.
+- **A clear has echoes.** The avatar's `lk.playback_started` and `finished` for the cut reply can still be on their way
+  when the next reply is pushed; taken at face value they open the next reply's window over the cut reply's tail.
+  Ignore them until the clear's acknowledgement (or its 2 s).
 - **The SDK logs to stderr by default** (a `stdr` logger at every level), with addresses: give the room and the SDK a
   discard logger and keep the call log's own numbers-only lines.
 - **Reaching a LiveKit server through a TCP port forward.** WebRTC media does not follow a forwarded signalling port:
