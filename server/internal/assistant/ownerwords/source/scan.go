@@ -48,6 +48,7 @@ type ownerReadState struct {
 	pending       bool      // a page of it is scheduled in this round and not consumed yet, even if its computer's budget is spent
 	reading       bool      // its current page is being consumed: items later in that page may be newer than oldestTS,
 	pageNewest    time.Time // but none is newer than the newest item of that page
+	targetKept    bool      // its target, shared by all of its kept lines, is charged to the retained bytes
 }
 
 // ownerRetain accounts the retained scan incrementally. evidence is the part that online pruning can release;
@@ -222,13 +223,18 @@ func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time
 			continue
 		}
 		line := ownerLine{item: it, machine: t.machine, session: t.session, pane: t.pane, persona: t.persona, typedTurn: typed[it.Seq]}
-		kept, ok := newOwnerScanned(line, &t, maxWords)
+		kept, ok := newOwnerScanned(line, &s.target, maxWords)
 		if !ok {
 			continue // tool results and other non-rows are not retained and get no gap
 		}
-		if !sc.keep(retain, 2*ownerSize(kept, retain.limit), false, prune) {
+		n := ownerLineBytes(kept, retain.limit)
+		if !s.targetKept {
+			n += ownerSize(s.target, retain.limit)
+		}
+		if !sc.keep(retain, n, false, prune) {
 			return
 		}
+		s.targetKept = true
 		sc.lines = append(sc.lines, kept)
 	}
 	s.done = reached || !page.HasMore || len(page.Items) == 0 || first <= 1 || (s.before > 0 && first >= s.before)
@@ -271,8 +277,15 @@ func newOwnerScanned(line ownerLine, target *ownerTarget, maxWords int) (ownerSc
 	if large {
 		v.words = strings.ToValidUTF8(v.words[:min(len(v.words), ownerEvidenceMax)], "")
 	}
-	// Cloned so that no retained string pins the page's decoded text.
-	v.text, v.words, v.why, v.ownText = strings.Clone(v.text), strings.Clone(v.words), strings.Clone(v.why), strings.Clone(v.ownText)
+	// Cloned so that no retained string pins the page's decoded text; a short line's row text is its words, kept once.
+	// why is a constant or a string built for it.
+	words := strings.Clone(v.words)
+	if v.text == v.words {
+		v.text = words
+	} else {
+		v.text = strings.Clone(v.text)
+	}
+	v.words, v.ownText = words, strings.Clone(v.ownText)
 	v.spoken = slices.Clone(v.spoken)
 	for i, s := range v.spoken {
 		if large {
@@ -284,6 +297,13 @@ func newOwnerScanned(line ownerLine, target *ownerTarget, maxWords int) (ownerSc
 	it := line.item
 	l.line.item = proto.Item{ID: it.ID, Seq: it.Seq, TS: it.TS, Role: it.Role, Kind: it.Kind}
 	return l, true
+}
+
+// ownerLineBytes is what one kept line is charged: its own storage and one more element for the slice it grows. Its
+// target is shared by every line of its session and charged once with the first of them.
+func ownerLineBytes(l ownerScanned, limit int) int {
+	l.target = nil
+	return ownerSize(l, limit) + int(reflect.TypeFor[ownerScanned]().Size())
 }
 
 // readGaps names every session the read did not finish, with the one reason that stopped it, in unread (nothing read)

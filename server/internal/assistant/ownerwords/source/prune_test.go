@@ -301,6 +301,10 @@ func TestOwnerPruneWorkGrowsLinearly(t *testing.T) {
 		if sc.limited || len(sc.unread)+len(sc.incomplete) != 0 || len(sc.lines) != f.n()*pages {
 			t.Fatalf("pages %d: limited=%v lines=%d gaps=%v / %v", pages, sc.limited, len(sc.lines), sc.unread, sc.incomplete)
 		}
+		if pages == 150 {
+			t.Logf("one line is charged %d retained bytes, its session's target once %d more",
+				ownerLineBytes(sc.lines[0], ownerRetainBytes), ownerSize(*sc.lines[0].target, ownerRetainBytes))
+		}
 		return sc.evidence.work, f.n() * pages * (f.fillers + 1), len(sc.lines), took
 	}
 	w1, c1, l1, t1 := run(75)
