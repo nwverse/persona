@@ -24,6 +24,9 @@ const (
 	AgentNotesDispatchKey      = "assistant.agent_notes_dispatch"
 	AgentNotesDispatchBytesKey = "assistant.agent_notes_dispatch_bytes"
 	AgentBackgroundSearchKey   = "assistant.agent_background_search"
+	// CrossSpaceBorrowKey lets the main conversation read a private space (spaceborrow.Key). Its on or off value shows on
+	// the approval card, and under Autonomous the card still waits for the owner (autonomy's settings gate).
+	CrossSpaceBorrowKey = "assistant.cross_space_borrow_enabled"
 )
 
 // promptSlimTierNote ends the catalog entry of each prompt-slimming switch (autonomy.PromptSlimSetting).
