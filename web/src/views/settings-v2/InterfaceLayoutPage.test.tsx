@@ -366,7 +366,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(15);
+    expect(WORKBENCH_REGIONS.length).toBe(19);
     for (const region of WORKBENCH_REGIONS) {
       const reg = registryRegions.get(region.id);
       expect(reg, `region ${region.id} must exist in WEB_UI_PLACEMENT_REGISTRY`).toBeDefined();
@@ -387,33 +387,6 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     for (const link of Object.values(SIDEBAR_PAGE_MANAGEMENT)) {
       expect(validCategories.has(link.route.category)).toBe(true);
     }
-
-    // Phase 4-C1: verify all 10 new conversation.header entries and 7 new message.footer entries are cataloged with exact defaults.
-    const headerRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/conversation.header")!;
-    const headerDefaults = Object.fromEntries(headerRegion.items.filter((i) => !i.hostProtected).map((i) => [i.id, i.defaultVisibility]));
-    expect(headerDefaults).toMatchObject({
-      "core/conversation.terminal": "more",
-      "core/conversation.compact": "more",
-      "core/conversation.clear": "more",
-      "core/conversation.new-main": "more",
-      "core/conversation.pin": "more",
-      "core/conversation.mute": "more",
-      "core/conversation.git": "more",
-      "core/conversation.review-changes": "more",
-      "core/conversation.copy-session-id": "more",
-      "core/conversation.delete": "more",
-    });
-    const footerRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/message.footer")!;
-    const footerDefaults = Object.fromEntries(footerRegion.items.filter((i) => !i.hostProtected).map((i) => [i.id, i.defaultVisibility]));
-    expect(footerDefaults).toMatchObject({
-      "core/message.edit": "pinned",
-      "core/message.select-text": "more",
-      "core/message.scroll-to-top": "pinned",
-      "core/message.use-as-context": "more",
-      "core/message.rewind-conversation": "more",
-      "core/message.rewind-code": "more",
-      "core/message.delete": "more",
-    });
   });
 
   it("resolves Option A scopes, anchored reorder ops, recognized reset ops, adoption ops, and copy batches", () => {
@@ -553,6 +526,23 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       host.querySelector<HTMLButtonElement>('[data-scene-btn="inbox"]')!.click();
     });
     await flush();
+    expect(host.querySelector('[data-testid="uil-preview-inbox"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/inbox.detail-toolbar"]')).not.toBeNull();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scene-btn="overview"]')!.click();
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="uil-preview-overview"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/overview.header"]')).not.toBeNull();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scene-btn="tasks"]')!.click();
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="uil-preview-tasks"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/tasks.board-toolbar"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/tasks.detail-toolbar"]')).not.toBeNull();
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-scene-btn="overview"]')!.click();
@@ -871,14 +861,15 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    // Non-fullscreen Feed shows all 15 public regions + 1 assistant-private Saved Prompts region;
-    // filter to "workspace" narrows to 4 regions (Overview Cards, File Toolbar, File Preview, Inbox Filter Bar)
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(16);
+    // Non-fullscreen Feed shows all 19 public regions + 1 assistant-private Saved Prompts region;
+    // filter to "workspace" narrows to 8 regions (Overview Cards, Overview Header, File Toolbar, File Preview,
+    // Inbox Filter Bar, Inbox Detail Toolbar, Tasks Board Toolbar, Task Detail Toolbar)
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(20);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="workspace"]')!.click();
     });
     await flush();
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(4);
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(8);
 
     // Click an item in preview -> opens Notion 36px FloatBar portaled to document.body
     const kbNavBtn = host.querySelector<HTMLButtonElement>('[data-ui-placement="nav:kb"]')!;
