@@ -240,7 +240,7 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 	lineStartIdx := 0
 
 	// hardCut is where a piece that outgrew its bound without a pause ends at the rune s[i:next]. It is
-	// never inside a word or number (glued ones such as "foo_bar", "2026/12/11" or "a@b.com" included),
+	// never inside a word or number (glued ones such as "foo_bar", "2026/12/11" or "me@example.com" included),
 	// never between a word and the symbols stuck to it (an opening bracket or quote, "$" or "#" before
 	// it; a closing bracket or quote or "%" after it) and never inside an emoji sequence. A word in
 	// progress ends the piece before it; else the piece ends before the rune with before set (it then
@@ -544,7 +544,7 @@ func isASCIILetterOrDigit(r rune) bool {
 func isWordRune(r rune) bool { return (unicode.IsLetter(r) || unicode.IsDigit(r)) && !isCJK(r) }
 
 // gluedWordStart is where the word starting at start begins when the words before it are glued to
-// it with no space ("foo_bar", "2026/12/11", "a@b.com", "v1.2"), so a hard cut keeps them together.
+// it with no space ("foo_bar", "2026/12/11", "me@example.com", "v1.2"), so a hard cut keeps them together.
 func gluedWordStart(s string, start int) int {
 	for start > 0 {
 		gr, gsz := utf8.DecodeLastRuneInString(s[:start])

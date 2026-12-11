@@ -598,7 +598,7 @@ func TestTTSChunkerHardCutKeepsWhatIsStuckToAWord(t *testing.T) {
 		{`一二三四五六七八九十"你好"后续内容`, true, []string{"一二三四五六七八九十", `"你好"后续内容`}},
 		{"一二三四五六七八foo_bar后续内容", true, []string{"一二三四五六七八", "foo_bar后续内容"}},
 		{"一二三四五六七八2026/12/11后续内容", true, []string{"一二三四五六七八", "2026/12/11后续内容"}},
-		{"一二三四五六七八a@b.com后续内容", true, []string{"一二三四五六七八", "a@b.com后续内容"}},
+		{"一二三四五六七八me@example.com后续内容", true, []string{"一二三四五六七八", "me@example.com后续内容"}},
 		// A streaming voice's first piece is cut after the character that passes 24 units: what closes it comes along.
 		{strings.Repeat("一二三四五六七八", 3) + "（甲）后续内容", false, []string{strings.Repeat("一二三四五六七八", 3) + "（甲）", "后续内容"}},
 		{strings.Repeat("一二三四五六七八", 3) + "九十%后续内容", false, []string{strings.Repeat("一二三四五六七八", 3) + "九", "十%后续内容"}},
