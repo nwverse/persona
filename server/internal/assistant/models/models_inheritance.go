@@ -69,6 +69,8 @@ func (c *Component) readInheritanceCatalog(ctx context.Context) (inheritanceCata
 	if err != nil {
 		return inheritanceCatalog{}, err
 	}
+	_, canWrite := c.host.Store().(overrideStore)
+	catalog.OverrideWrites = canWrite && c.models.secret != nil && c.host.Hello(ctx).ModelOverrideWrites
 	c.addModelUsage(ctx, catalog.Purposes)
 	return catalog, nil
 }

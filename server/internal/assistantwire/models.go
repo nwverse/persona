@@ -181,18 +181,21 @@ const CodeNoLauncher = "no_launcher"
 const CodeNoGateway = "no_gateway"
 
 const (
-	ModelOverrideResetPath      = "/api/v1/model-config/overrides/reset"
-	ModelOverrideRestorePath    = "/api/v1/model-config/overrides/restore"
-	RouteModelOverrideReset     = "POST " + ModelOverrideResetPath
-	RouteModelOverrideRestore   = "POST " + ModelOverrideRestorePath
-	ModelOverrideResetBodyMax   = 4096
-	ModelOverrideRestoreBodyMax = 4 << 20
+	ModelOverrideResetPath        = "/api/v1/model-config/overrides/reset"
+	ModelOverrideRestorePath      = "/api/v1/model-config/overrides/restore"
+	RouteModelOverrideReset       = "POST " + ModelOverrideResetPath
+	RouteModelOverrideRestore     = "POST " + ModelOverrideRestorePath
+	ModelOverrideResetBodyMax     = 4096
+	ModelOverrideRestoreBodyMax   = 4 << 20
+	CapabilityModelOverrideWrites = "model_override_writes_v1"
 )
 
 // modelRoutes are the model configuration's routes the assistant answers (models_routes.go,
 // models_launchers_routes.go there).
 var modelRoutes = []string{
 	"GET /api/v1/model-config",
+	RouteModelOverrideReset,
+	RouteModelOverrideRestore,
 	"GET /api/v1/model-config/health",
 	"PUT /api/v1/model-config/purpose-fallbacks",
 	"GET /api/v1/model-config/purposes/{id}",

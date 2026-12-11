@@ -577,4 +577,6 @@ func (c *Component) ModelConfigRoutes() {
 	}
 	c.host.Handle("PATCH /api/v1/model-config/purposes/{id}", update)
 	c.host.Handle("PUT /api/v1/model-config/purposes/{id}", update)
+	c.host.Handle(assistantwire.RouteModelOverrideReset, c.serveOverrideReset)
+	c.host.Handle(assistantwire.RouteModelOverrideRestore, c.serveOverrideRestore)
 }
