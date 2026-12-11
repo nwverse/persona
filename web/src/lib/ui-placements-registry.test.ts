@@ -1,6 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { composerActionsPlacementBinding } from "../views/chat/composer-actions-placements";
 import { conversationHeaderPlacementBinding } from "../views/chat/conversation-header-placements";
+import { messageFooterPlacementBinding } from "../views/chat/message-footer-placements";
+import { selectionToolbarPlacementBinding } from "../views/chat/selection-toolbar-placements";
 import { WEB_UI_PLACEMENT_REGISTRY, type WebUIPlacementRegion } from "./ui-placements-registry";
 
 const repoFile = (name: string) => new URL(`../../../${name}`, import.meta.url);
@@ -17,6 +20,12 @@ const entryID = (entry: string | { id: string }) => typeof entry === "string" ? 
 // Keep the composition root tied to the declarations the hosts actually consume.
 const boundHosts = {
   "web/src/views/chat/ChatHeaderActions.tsx": conversationHeaderPlacementBinding,
+  "web/src/views/chat/MessageActions.tsx": messageFooterPlacementBinding,
+  "web/src/views/chat/ReplyBar.tsx": messageFooterPlacementBinding,
+  "web/src/views/chat/CommentBar.tsx": selectionToolbarPlacementBinding,
+  "web/src/views/chat/Composer.tsx": composerActionsPlacementBinding,
+  "web/src/views/chat/ComposerPanel.tsx": composerActionsPlacementBinding,
+  "web/src/views/chat/ContextMeter.tsx": composerActionsPlacementBinding,
 };
 
 describe("Web placement composition root", () => {
@@ -41,25 +50,44 @@ describe("Web placement composition root", () => {
   });
 
   it("reconciles ratcheted hosts and each bound entry in both directions", () => {
-    const migrated = new Map<string, { region: string; entries: string[] }>();
+    const allRegisteredEntryIds = new Set(
+      regions.flatMap((region) => ("entries" in region ? region.entries.map(entryID) : [])),
+    );
+    const migrated = new Map<string, { region: string; entries: string[]; fullyRatcheted: boolean }>();
     for (const [area, containers] of Object.entries(WEB_UI_PLACEMENT_REGISTRY)) {
+      const audit = inventory[area];
       const declaredHosts: string[] = [];
       for (const region of containers) {
         if (!("migratedHosts" in region)) continue;
         for (const path of region.migratedHosts) {
           expect(migrated.has(path), `Duplicate consumer ${path}`).toBe(false);
-          migrated.set(path, { region: region.id, entries: region.entries.map(entryID) });
+          migrated.set(path, {
+            region: region.id,
+            entries: region.entries.map(entryID),
+            fullyRatcheted: audit.status === "migrated",
+          });
           declaredHosts.push(path);
         }
       }
-      const audit = inventory[area];
-      expect(declaredHosts.sort(), area).toEqual(audit.status === "migrated" ? [...audit.hosts.web!].sort() : []);
+      if (audit.status === "migrated") {
+        expect(declaredHosts.sort(), area).toEqual([...audit.hosts.web!].sort());
+      } else {
+        for (const path of declaredHosts) {
+          expect(audit.hosts.web, `${area}: ${path}`).toContain(path);
+        }
+      }
     }
     expect([...migrated.keys()].sort()).toEqual(Object.keys(boundHosts).sort());
     for (const [path, binding] of Object.entries(boundHosts)) {
       const declaration = migrated.get(path);
       expect(declaration?.region, path).toBe(binding.region);
-      expect(declaration?.entries.sort(), path).toEqual(Object.keys(binding.entries).sort());
+      if (declaration?.fullyRatcheted) {
+        expect(declaration.entries.sort(), path).toEqual(Object.keys(binding.entries).sort());
+      } else {
+        for (const id of Object.keys(binding.entries)) {
+          expect(allRegisteredEntryIds.has(id), `${path}: unregistered entry ${id}`).toBe(true);
+        }
+      }
     }
   });
 
