@@ -508,17 +508,24 @@ def evaluate(
             pass
         else:
             match_rev = resolved_live or norm_rev
+            short_live = match_rev[:12]
+            short_head = head_sha[:12]
+            unknown_token = f"unknown:{target_key}"
             matched = sha_matches_allow(match_rev, allow_tokens)
             if matched is not None:
                 acks.append(
-                    f"deploy: {target}: allowing overwrite of uncontained live commit {match_rev[:12]} "
+                    f"deploy: {target}: allowing overwrite of uncontained live commit {short_live} "
                     f"(matched {matched})."
                 )
-            else:
-                short_live = match_rev[:12]
-                short_head = head_sha[:12]
-                if resolved_live is not None and not history_complete:
-                    unknown_token = f"unknown:{target_key}"
+            elif resolved_live is not None and not history_complete:
+                # Ancestry is unprovable in the remaining shallow clone. The explicit
+                # unknown:<target> token is the human's acknowledgment; a SHA prefix above also works.
+                if unknown_token in allow_tokens:
+                    acks.append(
+                        f"deploy: {target}: allowing overwrite despite undetermined shallow ancestry "
+                        f"({unknown_token})."
+                    )
+                else:
                     reasons.append(
                         f"installed personad runs commit {short_live}, but this checkout is a shallow "
                         f"clone whose history may not reach HEAD ({short_head}); ancestry cannot be "
@@ -526,23 +533,24 @@ def evaluate(
                         f"re-run, or acknowledge the unknown revision with {unknown_token}."
                     )
                     needed.append(unknown_token)
-                elif resolved_live is not None:
-                    lines, truncated = uncontained_commits(repo_dir, head_sha, resolved_live)
-                    summary = [
-                        f"installed personad runs commit {short_live}, which is not an ancestor of HEAD ({short_head}).",
-                    ]
-                    if lines:
-                        summary.append("  Commits on the target that would be dropped:")
-                        for entry in lines:
-                            summary.append(f"    {entry}")
-                        if truncated:
-                            summary.append(f"    ... (showing first {MAX_LOG_COMMITS} commits)")
-                    reasons.append("\n".join(summary))
-                else:
-                    reasons.append(
-                        f"installed personad runs commit {short_live}, which is not present in this clone or on origin "
-                        f"(likely an unpushed branch commit) and cannot be verified as an ancestor of HEAD ({short_head})."
-                    )
+            elif resolved_live is not None:
+                lines, truncated = uncontained_commits(repo_dir, head_sha, resolved_live)
+                summary = [
+                    f"installed personad runs commit {short_live}, which is not an ancestor of HEAD ({short_head}).",
+                ]
+                if lines:
+                    summary.append("  Commits on the target that would be dropped:")
+                    for entry in lines:
+                        summary.append(f"    {entry}")
+                    if truncated:
+                        summary.append(f"    ... (showing first {MAX_LOG_COMMITS} commits)")
+                reasons.append("\n".join(summary))
+                needed.append(short_live)
+            else:
+                reasons.append(
+                    f"installed personad runs commit {short_live}, which is not present in this clone or on origin "
+                    f"(likely an unpushed branch commit) and cannot be verified as an ancestor of HEAD ({short_head})."
+                )
                 needed.append(short_live)
 
     if reasons:

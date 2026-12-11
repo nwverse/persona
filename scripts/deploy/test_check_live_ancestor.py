@@ -509,6 +509,15 @@ class CheckLiveAncestorTests(unittest.TestCase):
         self.assertIn("cannot be determined", res.stderr)
         self.assertNotIn("would be dropped", res.stderr)
         self.assertIn("unknown:box-a", res.stderr)
+        # The advertised unknown token is a real acknowledgment even with a readable SHA.
+        acknowledged = self._run_cli(
+            "--target", "box-a",
+            "--repo-dir", str(clone),
+            "--live-rev", c1,
+            "--no-fetch",
+            "--allow-drop", "unknown:box-a",
+        )
+        self.assertEqual(acknowledged.returncode, 0, acknowledged.stderr)
 
     def test_bare_build_suffix_two_tags_different_commits_fails_closed(self):
         # SHOULD-FIX 3 reviewer repro: bare 0.1.0-<12digits> is both a build-suffixed v0.1.0 and a
