@@ -12471,6 +12471,41 @@
         }
       }
     },
+    "%lld more, type to filter [Mention Menu]": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%1$lld more, type to filter"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%1$lld more, type to filter"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほか%1$lld件、入力して絞り込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还有 %1$lld 个，输入筛选"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "%lld more comments": {
       "localizations": {
         "en": {

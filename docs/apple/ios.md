@@ -551,7 +551,11 @@ Chat page:
   new conversation, `StarterComposer`), an `@word` before the caret, at the start or after whitespace (an e-mail address opens nothing) and not while the keyboard still
   has marked text (Pinyin; `TypedText.composingFocused`), shows `ComposerMentionMenu` above the input where `SlashMenu` sits: the files this chat's tools read or wrote
   (at most 12, newest first, read once per opening), the session folder's entries (at most 12, folders first; `listDir`, the web's `/fs`, cached while the list is open),
-  then Persona's workspaces (at most 8), then other agents' sessions (at most 8, most recently active first), 40 rows at most, scrolling past 5½. Typing filters: names that start with it first, hidden
+  then Persona's workspaces (at most 8), then other agents' sessions (at most 8, most recently active first), 40 rows at most, scrolling past 5½ and never
+  taller than 40% of the page above the keyboard (`MentionMenu`, `EnvironmentValues.mentionRoom`). In Persona's conversations the conversation's tasks lead the list
+  (`MentionRows.taskRows`, docs/design/DESIGN_SYSTEM.md "Where a message goes"), with a last row counting those left out. Escape or a swipe down at the list's
+  top puts it away until the @word changes; ↑ ↓ and Return move and pick with a hardware keyboard (`MentionMenuKeys`, handed the field's keys through
+  `composerListKeys`), and Return Key Sends waits while the list is up. Typing filters: names that start with it first, hidden
   entries only for a query starting with ".". A query with a slash browses that folder on the session's computer (`@src/`; absolute and `~/` paths too), with no workspace or session rows.
   A file types `@path ` (relative to the session's folder) with the caret after it; a folder types `@dir/` and keeps browsing; a workspace or session takes the token out and adds its
   context over the box. A workspace goes as `<persona-context kind="workspace" machine="…" cwd="…" branch="…">` (`branch` when known), a session as a `<persona-context>` quote like any quote.

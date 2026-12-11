@@ -3706,14 +3706,18 @@ struct ChatView: View {
             .task(id: CardSourceInputs(cards: own.map(\.id), count: store.items.count, last: store.items.last?.id)) {
                 if !own.isEmpty { findCardSources() }
             }
-        DraftReader(key: key) { typed in
-            if let range = TaskMentionList.mention(in: typed) {
-                TaskMentionList(conversation: conversation) { todo in
-                    withAnimation(Theme.Motion.state) {
-                        var draft = model.drafts[key] ?? ""
-                        draft.removeSubrange(range)
-                        model.drafts[key] = draft
-                        tasks.routes[conversation] = todo.id
+        // The shell's composer has its @ list right over it and the tasks lead it (`ComposerMentionMenu`); a composer with no
+        // list of its own (visionOS's) keeps this one, the same compact list.
+        if !usesShellComposer {
+            DraftReader(key: key) { typed in
+                if let range = TaskMentionList.mention(in: typed) {
+                    TaskMentionList(conversation: conversation, query: String(typed[range].dropFirst())) { todo in
+                        withAnimation(Theme.Motion.state) {
+                            var draft = model.drafts[key] ?? ""
+                            draft.removeSubrange(range)
+                            model.drafts[key] = draft
+                            tasks.routes[conversation] = todo.id
+                        }
                     }
                 }
             }
@@ -3997,6 +4001,8 @@ struct ChatView: View {
                  covered: link != nil, assistantChrome: style == .assistant && viewing == nil,
                  onCleared: { switchTo($0) }, onOpenSession: { switchTo($0) }, onFocus: { composerTyping = $0 }, pickMode: { requestMode($0) },
                  openAssistantModel: openAssistantModel)
+            // The page's height for the @ list, which takes at most 40% of it (the object, read only by the open list).
+            .environment(\.mentionRoom, footerRoom)
             // The shell's expanding field stays in the page's layout graph; so does BeautifulUI's prompt bar,
             // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
             .layoutIsland(enabled: !usesShellComposer && !AppStyle.current.usesBeautifulUI))
@@ -7535,6 +7541,8 @@ struct Composer: View, Equatable {
     @State private var attachPanel = AttachPanel()
     @State private var mentionFilter: MentionSource.Filter?
     #endif
+    /// The @ list's hardware keys, and the @word it was put away for (Escape, a swipe down; `MentionMenuKeys`).
+    @State private var mentionKeys = MentionMenuKeys()
     @State private var selection: TextSelection?
     @State private var declarations = ExtensionTextContributions()
     @State private var confirmClear = false
@@ -7855,6 +7863,17 @@ struct Composer: View, Equatable {
         return MentionToken.at(text, selection: selection)
     }
 
+    /// The @word whose list is up: the keyboard's, unless Escape or a swipe down put its list away. Hiding the keyboard,
+    /// deleting the @, sending and another conversation close it with the @word itself.
+    private var mentionShown: MentionToken? {
+        mentionToken.flatMap { mentionKeys.shows($0) ? $0 : nil }
+    }
+
+    /// The field's ↑ ↓ Return and Escape while the @ list is up (`MentionMenuKeys`).
+    private var mentionListKeys: ComposerListKeys? {
+        mentionShown.map { ComposerListKeys(keys: mentionKeys, token: $0) }
+    }
+
     /// What the @ list offers here: this chat's files and its session's folder, then Persona's workspaces and the other
     /// sessions. The frozen Mac and visionOS composers keep their existing resources.
     private var mentionSource: MentionSource {
@@ -7873,7 +7892,9 @@ struct Composer: View, Equatable {
         return MentionSource(machine: key.machineRef, cwd: session?.cwd,
                              files: { MentionRows.usedPaths(model.chat(key).items) }, except: key,
                              workspaces: filter == nil && offersWorkspaceMentions, roles: filter == nil && offersRoleMentions,
-                             rolesOnly: !usesShellComposer, directions: directions, filter: filter)
+                             rolesOnly: !usesShellComposer, directions: directions, filter: filter,
+                             // Persona's conversation: its tasks lead the list (they had a panel of their own above it).
+                             tasks: filter == nil && assistantChrome && usesShellComposer ? key.sessionID : nil)
     }
 
     private var offersRoleMentions: Bool { model.collaborationRolesEnabled(for: key) }
@@ -8189,8 +8210,9 @@ struct Composer: View, Equatable {
                     SlashMenu(rows: slash) { pickSlash($0, promptEpoch: epoch) }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                if let token = mentionToken {
-                    ComposerMentionMenu(token: token, text: textBinding, selection: $selection, source: mentionSource, quote: quoteMention)
+                if let token = mentionShown {
+                    ComposerMentionMenu(token: token, text: textBinding, selection: $selection, source: mentionSource, keys: mentionKeys,
+                                        quote: quoteMention)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
@@ -8273,6 +8295,7 @@ struct Composer: View, Equatable {
                 #if os(iOS)
                 .environment(\.composerPlacement, composerPlacement)
                 #endif
+                .environment(\.composerListKeys, mentionListKeys)
             } else if AppStyle.current.usesBeautifulUI {
                 // The BeautifulUI style's prompt bar; every other style keeps the original input line. Its direct
                 // model action opens the main chat's Change Model sheet, including on macOS (#6542).
@@ -8448,7 +8471,10 @@ struct Composer: View, Equatable {
         #endif
         .animation(Theme.Motion.standard, value: suggestion)
         .animation(Theme.Motion.standard, value: slashRows.isEmpty)
-        .animation(Theme.Motion.standard, value: mentionToken == nil)
+        .animation(Theme.Motion.standard, value: mentionShown == nil)
+        // Another @word, or none (deleted, sent, the keyboard gone): a list put away for the last one opens again.
+        .onChange(of: mentionToken?.start) { _, start in mentionKeys.follow(start) }
+        .onChange(of: key) { _, _ in mentionKeys.follow(nil) }
         .onChange(of: focused) { _, f in onFocus?(f) }
         .onDisappear { if focused { onFocus?(false) } } // gone with the keyboard (a subagent opened, another pane)
         .modifier(CompactionTracking(key: key))
