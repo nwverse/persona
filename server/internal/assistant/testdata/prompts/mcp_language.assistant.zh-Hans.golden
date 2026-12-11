@@ -1149,6 +1149,13 @@
         "prompt": {
           "type": "string"
         },
+        "agent_notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Project or topic slugs of published rules to include in the first message when dispatching working rules is enabled."
+        },
         "skip_project_memory": {
           "type": "boolean",
           "description": "default false; true skips project/direction memory in prompt"
@@ -3311,6 +3318,13 @@
               "prompt": {
                 "type": "string",
                 "description": "goal, bounds, facts"
+              },
+              "agent_notes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Project or topic slugs of published rules to include in the first message when dispatching working rules is enabled."
               },
               "skip_project_memory": {
                 "type": "boolean",

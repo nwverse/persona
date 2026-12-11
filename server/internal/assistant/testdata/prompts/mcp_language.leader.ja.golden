@@ -31,6 +31,13 @@
                 "type": "string",
                 "description": "the worker's first message: everything it needs to do the work without asking you"
               },
+              "agent_notes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "公開ルールのプロジェクトまたはトピックのスラッグ。ルールの送信がオンの場合、指定したルールを最初の依頼に含められます。"
+              },
               "role": {
                 "type": "string",
                 "enum": [
