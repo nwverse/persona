@@ -141,6 +141,35 @@ func (r *reading) canonicalPlace() placement {
 			section, ledger = "waiting", f.ledgerWait()
 		}
 	}
+	var stepCount *assistantwire.TodoStepCount
+	if len(f.Steps) > 0 {
+		stepCount = &assistantwire.TodoStepCount{Total: len(f.Steps)}
+		for i := range f.Steps {
+			if f.Steps[i].closed() {
+				stepCount.Done++
+			}
+		}
+	}
+	// Personal verification is finished work to inspect calmly, not Persona still working. The generic
+	// pending_review translation is for supervisor review; preserve live later work and the ordinary
+	// pending-review path, but let user_check use the same finished placement as the legacy projection.
+	if section == "pending_review" && reviewState(f) == reviewUserCheck && !r.canonicalLocalRunActive() && !externalRunActive(f) {
+		if p, ok := r.finishedRecent(); ok {
+			p.boardSection = section
+			p.Steps = stepCount
+			if p.Reason == assistantwire.TodoReasonFinishedRecent {
+				p.NextChangeAt = utc(f.SeenAt.Add(justFinishedFor))
+			}
+			r.canonicalStepRollup(&p, false) // a working or waiting step still leads a parent row
+			return p
+		}
+		if p, ok := r.finishedSeen(); ok {
+			p.boardSection = "todo"
+			p.Steps = stepCount
+			r.canonicalStepRollup(&p, true)
+			return p
+		}
+	}
 	display := canonicalListSections[section]
 	if (externalDone || stopped || userCheck) && section == "pending_review" {
 		display.phase, display.section, display.reason = assistantwire.TodoPhaseReady,
@@ -153,14 +182,7 @@ func (r *reading) canonicalPlace() placement {
 		p.CanWait = true
 		p.boardSection = "needs_you"
 	}
-	if len(f.Steps) > 0 {
-		p.Steps = &assistantwire.TodoStepCount{Total: len(f.Steps)}
-		for i := range f.Steps {
-			if f.Steps[i].closed() {
-				p.Steps.Done++
-			}
-		}
-	}
+	p.Steps = stepCount
 	if state.ExecutionState == "start_failed" && (f.Superseded || f.cancelledStart()) && section != "cancelled" {
 		at := r.completionTime()
 		p.Phase = assistantwire.TodoPhaseDone

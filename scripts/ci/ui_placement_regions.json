@@ -1,15 +1,16 @@
 {
   "agents.directory-actions": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/AgentsPage.tsx",
-        "web/src/views/agents/AgentsView.tsx",
-        "web/src/views/agents/AgentsDirectory.tsx",
-        "web/src/views/agents/AgentsAdd.tsx",
         "web/src/views/agents/AgentChatListControls.tsx",
         "web/src/views/agents/AgentFilterMenu.tsx",
-        "web/src/views/agents/GroupedSessions.tsx"
+        "web/src/views/agents/AgentsAdd.tsx",
+        "web/src/views/agents/AgentsDirectory.tsx",
+        "web/src/views/agents/AgentsView.tsx",
+        "web/src/views/agents/GroupedSessions.tsx",
+        "web/src/views/agents/LocalAgentsTab.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Chats/AgentListRows.swift",
@@ -25,13 +26,12 @@
     }
   },
   "agents.history-archived-and-comparison": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
-        "web/src/views/agents/HistoryBrowser.tsx",
-        "web/src/views/agents/AgentArchives.tsx",
         "web/src/views/CompareRuns.tsx",
-        "web/src/views/HiddenAgentSessions.tsx"
+        "web/src/views/agents/AgentArchives.tsx",
+        "web/src/views/agents/HistoryBrowser.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Chats/ArchivedAgentsView.swift"
@@ -45,17 +45,11 @@
     }
   },
   "agents.launch-and-worktree-actions": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
-        "web/src/views/NewAgent.tsx",
-        "web/src/views/NewAgentDesktop.tsx",
-        "web/src/views/NewAgentWorkspaces.tsx",
-        "web/src/views/NewWorktree.tsx",
         "web/src/views/WorktreeActions.tsx",
-        "web/src/views/WorktreeActionsMenu.tsx",
-        "web/src/views/StartSessionButton.tsx",
-        "web/src/core/NewAgentSlots.tsx"
+        "web/src/views/WorktreeActionsMenu.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Chats/WorktreeSidebarMenu.swift"
@@ -71,11 +65,11 @@
     }
   },
   "agents.row-menu": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
-        "web/src/views/AgentRowMenu.tsx",
         "web/src/views/AgentMenus.tsx",
+        "web/src/views/AgentRowMenu.tsx",
         "web/src/views/agents/LocalAgentsTab.tsx"
       ],
       "ios": [
@@ -91,12 +85,11 @@
     }
   },
   "agents.workspace-board": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/WorkspaceBoard.tsx",
-        "web/src/views/workspace-board/BulkControls.tsx",
-        "web/src/views/workspace-board/Activity.tsx"
+        "web/src/views/workspace-board/BulkControls.tsx"
       ],
       "android": [
         "android/app/src/main/java/persona/android/ui/ShellWorkspaceBoard.kt",
@@ -477,15 +470,13 @@
     }
   },
   "devices.actions-and-status": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/Machines.tsx",
         "web/src/views/machines/AddComputer.tsx",
         "web/src/views/machines/AddComputerEntry.tsx",
         "web/src/views/settings/Devices.tsx",
-        "web/src/views/settings-v2/SystemIntegrationsPages.tsx",
-        "web/src/views/NodeMenu.tsx",
         "web/src/views/ConnectionPill.tsx"
       ],
       "ios": [
@@ -776,13 +767,11 @@
     }
   },
   "messages.workspace-toolbar": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/messages/Messages.tsx",
-        "web/src/views/messages/MessagingThread.tsx",
-        "web/src/views/messages/CollabThread.tsx",
-        "web/src/views/StarredMessages.tsx"
+        "web/src/views/messages/CollabThread.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Messages/MessagesViews.swift"
@@ -954,15 +943,12 @@
     }
   },
   "projects-and-spaces.actions": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/SpacePage.tsx",
         "web/src/views/spaces/Space.tsx",
-        "web/src/views/spaces/entries/SpaceEntriesSection.tsx",
-        "web/src/views/spaces/ConversationCategories.tsx",
-        "web/src/views/SpaceMenu.tsx",
-        "web/src/views/knowledge/ProjectTree.tsx"
+        "web/src/views/SpaceMenu.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Assistant/AssistantSidebar.swift",
@@ -995,12 +981,11 @@
     }
   },
   "schedules.automation-toolbar": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/assistant/Routines.tsx",
         "web/src/views/assistant/ExternalWatches.tsx",
-        "web/src/views/settings-v2/AutomationPage.tsx",
         "web/src/views/subscriptions/SubscriptionsPage.tsx",
         "web/src/views/subscriptions/SourcesGraph.tsx"
       ],
@@ -1286,14 +1271,10 @@
     }
   },
   "web-and-document-preview.toolbar": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
-        "web/src/views/link/LinkPanel.tsx",
-        "web/src/views/link/DocContent.tsx",
-        "web/src/views/link/DocComments.tsx",
-        "web/src/modules/office/OfficeView.tsx",
-        "web/src/modules/office/OfficePreview.tsx"
+        "web/src/views/link/LinkPanel.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Link/Preview.swift",

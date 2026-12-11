@@ -282,6 +282,8 @@ type Settings struct {
 	VisualAnswersLane2B  *bool  `json:"visual_answers_lane2b,omitempty"`
 	// WorktreeBuildCache opts into reusing warm Cargo target/ build caches across Git worktrees (#26264). nil is off (the default).
 	WorktreeBuildCache *bool `json:"worktree_build_cache,omitempty"`
+	// SidebarDerivedNav enables the 3-tab Assistant sidebar and derived work navigation across clients (#25221). nil is off (the default).
+	SidebarDerivedNav *bool `json:"sidebar_derived_nav,omitempty"`
 	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
 	// standing channel carries when the extension states no budget, and the most it may state above 8192
 	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
@@ -702,23 +704,11 @@ func (v Settings) hasTaskWorkspaceSettings() bool {
 		v.todosV2DigestWindowMinutes() != todosV2DefaultDigestWindowMinutes || v.todosV2QuietHours() != ""
 }
 
-func (v Settings) promptContextDedupOn() bool {
-	return v.PromptContextDedup != nil && *v.PromptContextDedup
-}
-
-func (v Settings) restartAutoResumeOn() bool {
-	return v.RestartAutoResume != nil && *v.RestartAutoResume
-}
-func (v Settings) agentsHighlightsOn() bool {
-	return v.AgentsHighlights != nil && *v.AgentsHighlights
-}
-func (v Settings) timelineHighlightsOn() bool {
-	return v.TimelineHighlights != nil && *v.TimelineHighlights
-}
-
-func (v Settings) collaborationRolesOn() bool {
-	return settings.BoolOn(v.CollaborationRoles)
-}
+func (v Settings) promptContextDedupOn() bool { return settings.BoolOn(v.PromptContextDedup) }
+func (v Settings) restartAutoResumeOn() bool  { return settings.BoolOn(v.RestartAutoResume) }
+func (v Settings) agentsHighlightsOn() bool   { return settings.BoolOn(v.AgentsHighlights) }
+func (v Settings) timelineHighlightsOn() bool { return settings.BoolOn(v.TimelineHighlights) }
+func (v Settings) collaborationRolesOn() bool { return settings.BoolOn(v.CollaborationRoles) }
 
 func (s *Service) collaborationRolesEnabled(ctx context.Context) bool {
 	v, _ := s.settingsLastGood(ctx)
@@ -1354,6 +1344,7 @@ type assistantView struct {
 	IntelligentUIV1              bool     `json:"intelligent_ui_v1"`
 	VisualAnswersLane2B          bool     `json:"visual_answers_lane2b"`
 	WorktreeBuildCache           bool     `json:"worktree_build_cache"`
+	SidebarDerivedNav            bool     `json:"sidebar_derived_nav"`
 	LabsSeen                     []string `json:"labs_seen"`
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192, 16384 or 32768.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
@@ -1536,6 +1527,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IntelligentUIV1:                 settings.BoolOn(v.IntelligentUIV1),
 		VisualAnswersLane2B:             settings.BoolOn(v.VisualAnswersLane2B),
 		WorktreeBuildCache:              settings.BoolOn(v.WorktreeBuildCache),
+		SidebarDerivedNav:               settings.BoolOn(v.SidebarDerivedNav),
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
 		MemoryEntityNonMain:             s.memoryEntityNonMainOn(ctx),
 		MemoryApplicability:             s.memoryApplicabilityOn(ctx),
