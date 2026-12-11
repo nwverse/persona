@@ -215,6 +215,17 @@ describe("subscription quotas", () => {
     expect(rows[0].querySelector(".rs-window-name")?.textContent).toBe("5 小时Claude and GPT models"); // the span shown, the pool for a screen reader
   });
 
+  it("shows a usage extension's headline and notice, and an account with only a notice", async () => {
+    hub.accounts = [
+      { ...account("pool", [{ label: "5h", window_minutes: 300, used_percent: 40 }]), provider: "codex", headline: "Highest 40% · mean 22%" },
+      { ...account("down", []), provider: "codex", notice: "Unavailable: the gateway is updating" },
+    ];
+    await show([], []);
+    expect(host.querySelector("[data-rs-account=pool] [data-rs-headline]")?.textContent).toBe("Highest 40% · mean 22%");
+    expect(host.querySelector("[data-rs-account=down] [data-rs-notice]")?.textContent).toBe("Unavailable: the gateway is updating");
+    expect(host.querySelectorAll("[data-rs-account=down] .rs-window")).toHaveLength(0);
+  });
+
   it("has no card without an account, and no computers card without a computer", async () => {
     await show([], []);
     expect(host.querySelector(".rs-quotas")).toBeNull();

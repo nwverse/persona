@@ -69,7 +69,9 @@
    percentages end on one line through the whole card */
 .rs-group, .rs-account, .rs-window { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; row-gap: 6px; align-items: center; }
 .rs-group + .rs-group { margin-top: 8px; }
-.rs-group-head, .rs-account-name, .rs-window-note { grid-column: 1 / -1; }
+.rs-group-head, .rs-account-name, .rs-window-note, .rs-account-note { grid-column: 1 / -1; }
+.rs-account-note { min-width: 0; margin-top: -2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-submeta); color: var(--ink-2); }
+.rs-account-notice { color: var(--ink-3); }
 .rs-group-head { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--text-label); font-weight: 600; color: var(--ink); }
 .rs-group-head > .rs-meta { margin-left: 0; font-weight: 400; }
 .rs-account-name { display: flex; align-items: baseline; gap: 6px; min-width: 0; margin-top: 2px; font-size: var(--text-label); font-weight: 500; color: var(--ink-2); }

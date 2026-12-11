@@ -417,7 +417,8 @@ function ComputersCard({ machines, metrics, onSection, onMachine }: { machines: 
 
 // ---------- Subscription quotas ----------
 
-/** The accounts with windows or a balance, as the quota popover has them, the tightest first. */
+/** The accounts with windows, a balance, or a line from a usage extension (a headline, a notice saying why there is
+ *  nothing to draw), as the quota popover has them, the tightest first. */
 function useQuotaAccounts(): UsageAccount[] {
   const stored = useUsageWindows();
   const [now, setNow] = useState(() => Date.now());
@@ -428,7 +429,7 @@ function useQuotaAccounts(): UsageAccount[] {
   return useMemo(
     () =>
       liveAccounts(stored, now)
-        .filter((a) => a.windows.length > 0 || isBalanceAccount(a))
+        .filter((a) => a.windows.length > 0 || isBalanceAccount(a) || Boolean(a.headline?.trim() || a.notice?.trim()))
         .sort((a, b) => tightestRemaining(a).headroom - tightestRemaining(b).headroom),
     [stored, now],
   );
@@ -497,6 +498,13 @@ function QuotaCard({ accounts, onSection }: { accounts: UsageAccount[]; onSectio
   // the account's own identity (an email, a login) beside its name, which for some providers is the plan (#29085)
   const label = (a: UsageAccount) =>
     a.account_label ? <span className="rs-account-label" data-rs-account-label title={a.account_label}>{a.account_label}</span> : null;
+  // a usage extension's own lines for the account (#12402): its summary, and why there is nothing to draw
+  const notes = (a: UsageAccount) => (
+    <>
+      {a.headline?.trim() && <div className="rs-account-note" data-rs-headline title={a.headline.trim()}>{a.headline.trim()}</div>}
+      {a.notice?.trim() && <div className="rs-account-note rs-account-notice" data-rs-notice title={a.notice.trim()}>{a.notice.trim()}</div>}
+    </>
+  );
   return (
     <section className="rs-card rs-quotas" aria-labelledby="rs-quotas-title">
       <CardTitle title={t("machines.res_quotas")} section="quotas" onSection={onSection} end={<span className="rs-meta">{t("machines.res_left")}</span>} />
@@ -521,6 +529,7 @@ function QuotaCard({ accounts, onSection }: { accounts: UsageAccount[]; onSectio
                       {age(a)}
                     </div>
                   )}
+                  {notes(a)}
                   {a.windows.length === 0 && a.balance && (
                     <div className="rs-window">
                       <span />
