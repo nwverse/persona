@@ -50,7 +50,7 @@ func SearchReindexCommand(ctx context.Context, args []string, stdout, stderr io.
 	if err != nil {
 		return err
 	}
-	return resetChatSearch(ctx, url, "the built-in manager", stdout)
+	return owndb.ResetChatSearch(ctx, url, "the built-in manager", stdout)
 }
 
 // BuiltinDatabaseURL is the database the built-in manager runs on, as hub.json and its manager.json say now.
@@ -59,11 +59,11 @@ func BuiltinDatabaseURL() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return builtinDatabaseNow(identity.HomeDir(), cfg.DatabaseURL)
+	return owndb.BuiltinDatabaseNow(identity.HomeDir(), cfg.DatabaseURL)
 }
 
 // SearchReindex empties the chat search index in a manager's database at url and says so on out (who names the
 // manager): the work of `personad manager search-reindex` (internal/manager).
 func SearchReindex(ctx context.Context, url, who string, out io.Writer) error {
-	return resetChatSearch(ctx, url, who, out)
+	return owndb.ResetChatSearch(ctx, url, who, out)
 }

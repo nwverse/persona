@@ -1,4 +1,4 @@
-package assistant
+package owndb
 
 import (
 	"context"
@@ -11,9 +11,10 @@ import (
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
-// builtinDatabaseNow is the database the built-in manager runs on, as its manager.json and hub.json say, making and
-// moving nothing (owndb.BuiltinDatabase does that at its start): its own once its data moved there, else the hub's.
-func builtinDatabaseNow(home, shared string) (string, error) {
+// BuiltinDatabaseNow is the database the built-in manager runs on, as its manager.json and hub.json (shared) say,
+// making and moving nothing (BuiltinDatabase does that at its start): its own once its data moved there, else the
+// hub's.
+func BuiltinDatabaseNow(home, shared string) (string, error) {
 	own := managerconf.ReadOwnDatabase(home)
 	switch {
 	case !own.Moved.IsZero() && own.URL != "": // a container's, with its own password
@@ -28,10 +29,10 @@ func builtinDatabaseNow(home, shared string) (string, error) {
 	return shared, nil // not moved (yet): its tables are in the hub's database
 }
 
-// resetChatSearch empties the chat search index in a manager's database at url (db.ResetSearch), and says so on out.
+// ResetChatSearch empties the chat search index in a manager's database at url (db.ResetSearch), and says so on out.
 // who names the manager. A manager that runs reads its chats again from the start at its next sweep
 // (searchindex's searchLoad), one that is stopped when it starts.
-func resetChatSearch(ctx context.Context, url, who string, out io.Writer) error {
+func ResetChatSearch(ctx context.Context, url, who string, out io.Writer) error {
 	d, err := db.Attach(ctx, url, db.ManagerSet)
 	if err != nil {
 		return fmt.Errorf("%s's database %s: %w", who, db.DatabaseName(url), err)
