@@ -1447,7 +1447,7 @@ and nobody uploads a picture. A service without it gives no poster, and every ca
 - **What it keeps**: the picture, its type and the service's ETag, in memory only (a restart asks again). Its version
   is the first 16 hex digits of the picture's SHA-256, so the same picture keeps its version whatever the ETag says.
   The log says what changed, never the address or the key: `avatar: poster <version> (png, N bytes, WxH)`,
-  `avatar: no poster (HTTP 404)`, `avatar: poster kept (timed out)`.
+  `avatar: no poster (HTTP 404)`, `avatar: poster kept (timed out)` (`no poster yet` when it had none).
 - **To a call**: `ready.avatar.poster` and every `avatar` frame carry `"poster": "<version>"` while the extension has
   one (absent: none). When the poster changes while a call is on (its start's request brought another picture, or
   none), the call gets an `avatar` frame with its state and reason as they are and the new `poster` (absent when it is

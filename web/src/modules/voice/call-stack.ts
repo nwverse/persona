@@ -11,6 +11,7 @@ import { openSignedSocket } from "../../lib/url-sign";
 import { BrowserVoiceAudio } from "./audio";
 import type { VoiceContexts } from "./audio-contexts";
 import { probeAvatarCodecs } from "./avatar-probe";
+import { AVATAR_POSTER_PATH } from "./avatar-wire";
 import type { VoiceDeps } from "./conversation";
 import { chosenVoice, resolveModel } from "./support";
 import { avatarVideoSocketURL, voiceSocketURL } from "./frames";
@@ -57,5 +58,15 @@ export function browserDeps(mid: string, sid: string, extensionID: string, conte
     },
     openAvatarSocket: (url) => openSignedSocket(url) as unknown as ReturnType<NonNullable<VoiceDeps["openAvatarSocket"]>>,
     avatarNow: () => performance.now(),
+    fetchAvatarPoster: async () => {
+      // fetch, not api(): a 401 here is no poster, not a sign-out of the whole page. The browser's cache revalidates
+      // it with its ETag (the hub answers 304 for the same picture).
+      const r = await fetch(`${BASE}/api/v1${extRoot()}/${encodeURIComponent(extensionID)}/${AVATAR_POSTER_PATH}`, {
+        headers: { Authorization: `Bearer ${getToken()}`, ...itemHeaders(manager) },
+      });
+      if (!r.ok) return null;
+      const etag = r.headers.get("ETag");
+      return { blob: await r.blob(), version: etag ? etag.replace(/^W\//, "").replaceAll('"', "") || null : null };
+    },
   };
 }

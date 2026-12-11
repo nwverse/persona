@@ -51,6 +51,8 @@ type Plugin struct {
 	// avatarDial opens an avatar session (avatar_livekit.go; tests put a fake in its place).
 	avatarCalls sync.Map // string -> *conversation
 	avatarDial  avatarDialer
+	// posters is the avatar's poster (avatar_poster.go; nil without an avatar).
+	posters *avatarPosters
 }
 
 func New(cfg Config, hubURL, hubToken string, logger *log.Logger) *Plugin {
@@ -60,6 +62,7 @@ func New(cfg Config, hubURL, hubToken string, logger *log.Logger) *Plugin {
 	pl.link = newHubLink(pl.hub, pl.logf)
 	pl.link.endCalls = pl.endLiveCalls
 	pl.cat.logf = pl.logf
+	pl.posters = newAvatarPosters(c.Avatar(), avatarPosterHTTP, pl.logf, pl.posterChanged)
 	return pl
 }
 
@@ -96,7 +99,7 @@ func (pl *Plugin) forgoTools(id string) bool {
 }
 
 // Handler is the plugin's API (docs/extensions/extensions.md "Voice"): /health, /info, /models, /voices, /speak, /ws,
-// /avatar/ws.
+// /avatar/ws, /avatar/poster.
 func (pl *Plugin) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -152,8 +155,9 @@ func (pl *Plugin) Handler() http.Handler {
 		lang := i18n.Resolve(r.Header.Get(extwire.HeaderLang))
 		pl.converse(context.WithoutCancel(r.Context()), c, role, lang, r.Header.Get(extwire.HeaderDevice))
 	})
-	mux.HandleFunc("GET /avatar/ws", pl.serveAvatarVideo) // a call's avatar video (avatar_stage.go)
-	pl.transcriptionRoutes(mux)                           // meeting transcription (transcribe.go)
+	mux.HandleFunc("GET /avatar/ws", pl.serveAvatarVideo)      // a call's avatar video (avatar_stage.go)
+	mux.HandleFunc("GET /avatar/poster", pl.serveAvatarPoster) // the avatar's poster (avatar_poster.go)
+	pl.transcriptionRoutes(mux)                                // meeting transcription (transcribe.go)
 	return mux
 }
 
@@ -252,6 +256,7 @@ func Run(ctx context.Context) error {
 	}
 	if av := cfg.Avatar(); av.Configured() {
 		logger.Printf("avatar: enabled (%s dialect, %d@%d, key set: %t)", av.dialect, av.maxSide, av.fps, av.key != "")
+		pl.posters.refresh() // its poster, asked again from nothing each start: a settings change restarts the extension
 	}
 	if cfg.ArchiveMachine != "" {
 		logger.Printf("archive: every call's lines go to %s:%s when it ends", cfg.ArchiveMachine, firstNonEmpty(cfg.ArchiveDir, DefaultArchiveDir))
