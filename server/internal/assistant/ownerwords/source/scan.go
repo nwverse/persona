@@ -160,7 +160,7 @@ func ownerScanBounded(ctx context.Context, targets []ownerTarget, from, until ti
 					}
 					continue
 				}
-				n := ownerSize(results[j], inFlight)
+				n := ownerSize(results[j], inFlight+1)
 				if n > inFlight {
 					// A decoded page over the transient share is likewise skipped for this session, not the fleet.
 					s.pageTooLarge, s.done = true, true
