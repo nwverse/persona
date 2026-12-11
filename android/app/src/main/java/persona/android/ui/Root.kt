@@ -1318,6 +1318,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         val sideRoom = sideLeft > 0 || sideRight > 0
         val stackEvidence = assistantStackEvidence(visible, selected)
         CompositionLocalProvider(LocalAmbience provides ambience, LocalWindowLayout provides windowLayout, LocalLargeWindowInput provides regular,
+            persona.core.moduleapi.LocalUIPlacementState provides services.uiPlacements?.state,
             LocalInboxItemPages provides inboxItemPages,
             LocalInboxTriageSetup provides triageSetup, LocalAssistantSidebarHost provides sidebar,
             LocalSidebarUsage provides sidebarUsage.takeIf { merged && session.machines != null }) {
