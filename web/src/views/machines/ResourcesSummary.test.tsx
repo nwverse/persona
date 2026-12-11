@@ -190,6 +190,28 @@ describe("subscription quotas", () => {
     expect(host.querySelector("[data-rs-account=calm]")?.textContent).not.toMatch(/重置/);
   });
 
+  it("groups the accounts by provider under its mark, the tightest group first, and marks each model pool's windows", async () => {
+    const pool = (label: string, minutes: number, used: number, model: string) => ({ label, window_minutes: minutes, used_percent: used, model });
+    hub.accounts = [
+      { ...account("ultra", [pool("5h", 300, 0, "Claude and GPT models"), pool("5h", 300, 9, "Gemini Models"), pool("7d", 10080, 50, "Claude and GPT models")]), provider: "agy" },
+      { ...account("codex-pro", [{ label: "7d", window_minutes: 10080, used_percent: 3 }]), provider: "codex" },
+      { ...account("ultra-2", [pool("7d", 10080, 86, "Gemini Models")]), provider: "agy" },
+    ];
+    await show([], []);
+    const groups = [...host.querySelectorAll<HTMLElement>("[data-rs-provider]")];
+    expect(groups.map((g) => g.dataset.rsProvider)).toEqual(["antigravity", "codex"]);
+    // several accounts: the provider's name and their count over their names; one: its own name beside the mark
+    expect(groups[0].querySelector(".rs-group-head")?.textContent).toBe("Antigravity2 个账号");
+    expect([...groups[0].querySelectorAll("[data-rs-account]")].map((a) => a.getAttribute("data-rs-account"))).toEqual(["ultra-2", "ultra"]);
+    expect(groups[1].querySelector(".rs-group-head")?.textContent).toBe("codex-pro");
+    expect(groups[0].querySelector(".rs-group-head [data-agent-mark]")).not.toBeNull();
+    // a pool's windows together, each with the pool's mark and its span; the pool's whole name on hover
+    const rows = [...host.querySelectorAll<HTMLElement>("[data-rs-account=ultra] .rs-window")];
+    expect(rows.map((r) => r.title)).toEqual(["5 小时 · Claude and GPT models", "7 天 · Claude and GPT models", "5 小时 · Gemini Models"]);
+    expect(rows.every((r) => r.querySelector("[data-agent-mark]"))).toBe(true);
+    expect(rows[0].querySelector(".rs-window-name")?.textContent).toBe("5 小时Claude and GPT models"); // the span shown, the pool for a screen reader
+  });
+
   it("has no card without an account, and no computers card without a computer", async () => {
     await show([], []);
     expect(host.querySelector(".rs-quotas")).toBeNull();

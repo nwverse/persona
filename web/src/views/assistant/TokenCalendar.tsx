@@ -4,15 +4,17 @@
 // arrow keys on the grid) shows that day's tokens and four kinds. Read when the page opens and when the tab comes back
 // to the front, never on a timer. Not on the first screen: a lazy import, its strings the namespace `tokencalendar`.
 // The line opens the Resources page at its token usage (#21789; it was a dialog, #10042), where Token usage
-// (TokenUsagePage.tsx) draws the calendar again (`page`): its squares sized to fill the card's width (12 to 18 px), every
-// weekday named when the rows have room, the last 7 and 30 days' tokens over it on the left, and on the right the day
-// under the pointer or picked (a click, the arrow keys) with its four kinds.
+// (TokenUsagePage.tsx) draws the calendar again (`page`): its squares sized to fill their room (12 to 18 px), every
+// weekday named when the rows have room, the last 7 and 30 days' tokens over them, a day's tokens over the square under
+// the pointer, and the picked day (a click, the arrow keys; the last day until one is) in depth beside them
+// (TokenDayPanel.tsx).
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatDate, t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
 import { navigate } from "../../lib/router";
 import { formatTokens } from "../../lib/tokens";
-import { calendarLayout, dayTotal, fetchUsageDays, lastDays, weeksThatFit, type UsageDay, type UsageDays } from "../../lib/usage-history";
+import { calendarLayout, dayTotal, fetchUsageDays, lastDays, weeksThatFit, type UsageDay, type UsageDays, type UsageHours } from "../../lib/usage-history";
+import { TokenDayPanel } from "./TokenDayPanel";
 
 // The squares' size and spacing (the iPhone's Theme.Heat, a little smaller for a page's 13 px text), and the theme
 // color's strength at each step above none: inline, so no class is added to the first screen's styles.
@@ -61,12 +63,14 @@ export function useUsageDays(enabled = true): UsageDays | null {
   return data;
 }
 
-export default function TokenCalendar({ days, page }: { days?: UsageDays | null; page?: boolean } = {}) {
+/** page: the Resources page's calendar (its squares sized to the card, the totals over them and the picked day's panel
+ *  beside them); hours: the page's last 7 days by the hour, for that panel; footer: under the squares (the legend). */
+export default function TokenCalendar({ days, page, hours, footer }: { days?: UsageDays | null; page?: boolean; hours?: UsageHours | null; footer?: React.ReactNode } = {}) {
   const own = useUsageDays(days === undefined); // the page reads them for its totals and hands them in
   const data = days !== undefined ? days : own;
   const [width, setWidth] = useState(0);
   const [picked, setPicked] = useState<string | null>(null);
-  const [hovered, setHovered] = useState<string | null>(null);
+  const [hovered, setHovered] = useState<{ date: string; c: number; r: number } | null>(null);
   // The squares' room, measured where they are drawn: a narrower window shows fewer weeks.
   const measure = useCallback((el: HTMLDivElement | null) => {
     if (!el) return;
@@ -91,79 +95,32 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
   if (!data || !data.days.some((d) => dayTotal(d) > 0)) return null; // an older hub, or no usage yet
   const day: UsageDay | undefined = picked ? byDate.get(picked) : undefined;
   const step = size + GAP;
-  const shownDate = page ? hovered ?? picked : picked;
-  const shownDay: UsageDay | undefined = shownDate ? byDate.get(shownDate) ?? { date: shownDate } : undefined;
   const move = (by: number) => {
     const at = picked ? shown.indexOf(picked) : shown.length - 1;
     setHovered(null);
     setPicked(shown[Math.min(shown.length - 1, Math.max(0, at + by))] ?? null);
   };
 
-  return (
-    <div className={page ? "tc-page text-left" : "mt-4 rounded-[10px] px-3 py-3 text-left shadow-hairline"} data-token-calendar>
-      {page ? (
-        <div className="tc-top">
-          <div className="tc-stats">
-            {(
-              [
-                ["last_7", 7],
-                ["last_30", 30],
-              ] as const
-            ).map(([key, n]) => (
-              <div key={key} className="tc-stat" data-tc-stat={key}>
-                <div className="tc-stat-label">{t(`tokencalendar.${key}`)}</div>
-                <div className="tc-stat-value">{formatTokens(lastDays(data.days, n))}</div>
-              </div>
-            ))}
-          </div>
-          <div className="tc-day" aria-live="polite" data-tc-day={shownDate ?? undefined}>
-            {shownDate && shownDay && (
-              <>
-                <div className="tc-day-head">
-                  <span className="tc-day-name">{dayName(shownDate)}</span>
-                  <span className="tc-day-total">{formatTokens(dayTotal(shownDay))}</span>
-                </div>
-                <div className="tc-day-kinds">
-                  {t("tokencalendar.kinds", { input: formatTokens(shownDay.in ?? 0), output: formatTokens(shownDay.out ?? 0), write: formatTokens(shownDay.cache_write ?? 0), read: formatTokens(shownDay.cache_read ?? 0) })}
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-      ) : (
-      <div className="text-meta text-ink-2" aria-live="polite">
-        {day && picked ? (
-          <>
-            <div>{tRich("tokencalendar.day_line", { day: <b className="font-semibold text-ink">{dayName(picked)}</b>, tokens: <b className="font-semibold text-ink">{formatTokens(dayTotal(day))}</b> })}</div>
-            <div className="mt-0.5 text-submeta">
-              {t("tokencalendar.kinds", { input: formatTokens(day.in ?? 0), output: formatTokens(day.out ?? 0), write: formatTokens(day.cache_write ?? 0), read: formatTokens(day.cache_read ?? 0) })}
-            </div>
-          </>
-        ) : (
-          <button type="button" onClick={() => navigate({ name: "machines" }, false, { resourcesSection: "tokens" })} title={t("tokencalendar.open_page")} className="text-left hover:underline" data-token-calendar-line>
-            {tRich("tokencalendar.line", {
-              today: <b className="font-semibold text-ink">{formatTokens(lastDays(data.days, 1))}</b>,
-              month: <b className="font-semibold text-ink">{formatTokens(lastDays(data.days, 30))}</b>,
-            })}
-          </button>
-        )}
+  const lastDate = data.days[data.days.length - 1].date;
+  const panelDate = picked ?? lastDate;
+  const tipAt = page && hovered ? { ...hovered, total: dayTotal(byDate.get(hovered.date) ?? { date: hovered.date }) } : null;
+  const body = (
+    <div className={page ? "tc-body flex gap-1.5 text-submeta text-ink-3" : "mt-2 flex gap-1 text-submeta text-ink-3"}>
+      <div aria-hidden style={{ display: "grid", gridTemplateRows: `${CELL + 13}px repeat(7, ${size}px)`, rowGap: GAP }}>
+        <span />
+        {Array.from({ length: 7 }, (_, r) => (
+          <span key={r} style={{ lineHeight: `${size}px` }}>{weekdays.find((w) => w.r === r)?.name ?? ""}</span>
+        ))}
       </div>
-      )}
-      <div className={page ? "tc-body flex gap-1.5 text-submeta text-ink-3" : "mt-2 flex gap-1 text-submeta text-ink-3"}>
-        <div aria-hidden style={{ display: "grid", gridTemplateRows: `${CELL + 13}px repeat(7, ${size}px)`, rowGap: GAP }}>
-          <span />
-          {Array.from({ length: 7 }, (_, r) => (
-            <span key={r} style={{ lineHeight: `${size}px` }}>{weekdays.find((w) => w.r === r)?.name ?? ""}</span>
+      <div ref={measure} className="min-w-0 flex-1">
+        <div aria-hidden style={{ position: "relative", height: CELL + 13 }}>
+          {layout.months.map((m) => (
+            <span key={m.column} style={{ position: "absolute", left: m.column * step, whiteSpace: "nowrap" }}>
+              {formatDate(utc(m.first), { month: "short", timeZone: "UTC" })}
+            </span>
           ))}
         </div>
-        <div ref={measure} className="min-w-0 flex-1">
-          <div aria-hidden style={{ position: "relative", height: CELL + 13 }}>
-            {layout.months.map((m) => (
-              <span key={m.column} style={{ position: "absolute", left: m.column * step, whiteSpace: "nowrap" }}>
-                {formatDate(utc(m.first), { month: "short", timeZone: "UTC" })}
-              </span>
-            ))}
-          </div>
+        <div style={{ position: "relative" }}>
           <div
             role="img"
             tabIndex={0}
@@ -189,14 +146,14 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
                     title={page ? undefined : `${dayName(cell.date)} · ${formatTokens(dayTotal(byDate.get(cell.date) ?? { date: cell.date }))}`}
                     data-day={cell.date}
                     onClick={() => setPicked(picked === cell.date ? null : cell.date)}
-                    onMouseEnter={page ? () => setHovered(cell.date) : undefined}
+                    onMouseEnter={page ? () => setHovered({ date: cell.date!, c, r }) : undefined}
                     style={{
                       background: fill(cell.level),
                       borderRadius: RADIUS,
                       cursor: "pointer",
                       boxShadow: cell.date === picked
                         ? "0 0 0 2px var(--ink)"
-                        : page && cell.date === hovered
+                        : page && cell.date === hovered?.date
                           ? "0 0 0 1.5px var(--ink-2)"
                           : layout.today && layout.today[0] === c && layout.today[1] === r ? "inset 0 0 0 1.5px var(--ink)" : undefined,
                     }}
@@ -205,8 +162,70 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
               ),
             )}
           </div>
+          {tipAt && (
+            <span
+              className="tc-tip"
+              data-tc-tip={tipAt.date}
+              data-align={tipAt.c < 3 ? "start" : tipAt.c > layout.columns.length - 4 ? "end" : "middle"}
+              style={{ left: tipAt.c * step + size / 2, top: tipAt.r * step - 6 }}
+            >
+              <b>{formatTokens(tipAt.total)}</b>
+              {dayName(tipAt.date)}
+            </span>
+          )}
         </div>
       </div>
+    </div>
+  );
+
+  if (page) {
+    return (
+      <div className="tc-page text-left" data-token-calendar>
+        <div className="tc-layout">
+          <div className="tc-main">
+            <div className="tc-top">
+              <div className="tc-stats">
+                {(
+                  [
+                    ["last_7", 7],
+                    ["last_30", 30],
+                  ] as const
+                ).map(([key, n]) => (
+                  <div key={key} className="tc-stat" data-tc-stat={key}>
+                    <div className="tc-stat-label">{t(`tokencalendar.${key}`)}</div>
+                    <div className="tc-stat-value">{formatTokens(lastDays(data.days, n))}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+            {body}
+            {footer}
+          </div>
+          <TokenDayPanel date={panelDate} day={byDate.get(panelDate) ?? { date: panelDate }} hours={hours} today={panelDate === lastDate} />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="mt-4 rounded-[10px] px-3 py-3 text-left shadow-hairline" data-token-calendar>
+      <div className="text-meta text-ink-2" aria-live="polite">
+        {day && picked ? (
+          <>
+            <div>{tRich("tokencalendar.day_line", { day: <b className="font-semibold text-ink">{dayName(picked)}</b>, tokens: <b className="font-semibold text-ink">{formatTokens(dayTotal(day))}</b> })}</div>
+            <div className="mt-0.5 text-submeta">
+              {t("tokencalendar.kinds", { input: formatTokens(day.in ?? 0), output: formatTokens(day.out ?? 0), write: formatTokens(day.cache_write ?? 0), read: formatTokens(day.cache_read ?? 0) })}
+            </div>
+          </>
+        ) : (
+          <button type="button" onClick={() => navigate({ name: "machines" }, false, { resourcesSection: "tokens" })} title={t("tokencalendar.open_page")} className="text-left hover:underline" data-token-calendar-line>
+            {tRich("tokencalendar.line", {
+              today: <b className="font-semibold text-ink">{formatTokens(lastDays(data.days, 1))}</b>,
+              month: <b className="font-semibold text-ink">{formatTokens(lastDays(data.days, 30))}</b>,
+            })}
+          </button>
+        )}
+      </div>
+      {body}
     </div>
   );
 }

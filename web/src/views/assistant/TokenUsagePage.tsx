@@ -293,10 +293,7 @@ export default function TokenUsage({ project, onProject }: { project?: UsageProj
             <>
               <Section title={t("tokencalendar.each_day")} area="days">
                 {days.days.some((d) => dayTotal(d) > 0) ? (
-                  <>
-                    <TokenCalendar days={days} page />
-                    <Legend />
-                  </>
+                  <TokenCalendar days={days} hours={hours} page footer={<Legend />} />
                 ) : (
                   <NoDays />
                 )}

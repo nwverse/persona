@@ -9,21 +9,56 @@
 .tu-grid:focus-visible, .tc-grid:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .tc-grid { border-radius: 3px; }
 
-/* the calendar on the page: the totals on the left, the day under the pointer (or picked) on the right */
-.tc-top { display: flex; align-items: flex-start; gap: 24px; min-height: 42px; margin-bottom: 10px; }
+/* the calendar on the page: the totals over the squares, the picked day in depth beside them on a wide card (from
+   1160 px a year of 12 px squares still fits beside the panel) and under them on a narrower one */
+.tc-page { container-type: inline-size; }
+.tc-layout { display: grid; grid-template-columns: minmax(0, 1fr); row-gap: 16px; }
+.tc-main { min-width: 0; }
+.tc-top { display: flex; align-items: flex-start; gap: 24px; margin-bottom: 10px; }
 .tc-stats { display: flex; gap: 28px; flex: none; }
 .tc-stat-label { font-size: var(--text-label); color: var(--ink-3); white-space: nowrap; }
 .tc-stat-value { margin-top: 1px; font-size: var(--text-card-title); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.tc-day { min-width: 0; margin-left: auto; text-align: right; }
-.tc-day-head { display: flex; align-items: baseline; justify-content: flex-end; gap: 8px; white-space: nowrap; }
-.tc-day-name { font-size: var(--text-label); color: var(--ink-2); }
-.tc-day-total { font-size: var(--text-card-title); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
-.tc-day-kinds { margin-top: 1px; font-size: var(--text-submeta); color: var(--ink-3); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-@container (max-width: 560px) {
-  .tc-top { flex-direction: column; gap: 8px; }
-  .tc-day { margin-left: 0; text-align: left; min-height: 34px; }
-  .tc-day-head { justify-content: flex-start; }
+.tc-tip { position: absolute; z-index: 2; transform: translate(-50%, -100%); display: flex; align-items: baseline; gap: 6px; padding: 4px 8px; border-radius: var(--radius-control); border: 1px solid var(--tooltip-border); background: var(--tooltip-bg); color: var(--tooltip-fg); box-shadow: var(--shadow-overlay); font-size: var(--text-label); white-space: nowrap; font-variant-numeric: tabular-nums; pointer-events: none; }
+.tc-tip[data-align="start"] { transform: translate(-12px, -100%); }
+.tc-tip[data-align="end"] { transform: translate(calc(-100% + 12px), -100%); }
+.tc-tip > b { font-weight: 600; }
+
+/* under the squares: the day's sum on the left, its hours and parts beside it; beside the squares: all in one column */
+.tc-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px 32px; min-width: 0; padding-top: 14px; border-top: 1px solid var(--line); font-size: var(--text-label); color: var(--ink-2); }
+.tc-panel-parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px 32px; align-content: start; }
+@container (min-width: 600px) { .tc-panel { grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); } }
+@container (min-width: 1160px) {
+  .tc-layout { grid-template-columns: minmax(0, 1fr) 300px; column-gap: 28px; }
+  .tc-panel { grid-template-columns: minmax(0, 1fr); align-content: start; padding: 0 0 0 24px; border-top: 0; border-left: 1px solid var(--line); }
+  .tc-panel-parts { grid-template-columns: minmax(0, 1fr); gap: 14px; }
 }
+.tc-panel-tabs { display: flex; gap: 12px; margin-bottom: 6px; font-size: var(--text-submeta); font-weight: 500; }
+.tc-panel-tabs > button { color: var(--ink-3); }
+.tc-panel-tabs > button:hover { color: var(--ink-2); }
+.tc-panel-tabs > button[aria-pressed="true"] { color: var(--ink); }
+.tc-panel .tc-day-name { font-size: var(--text-label); color: var(--ink-2); }
+.tc-panel-total { margin-top: 2px; font-size: 1.5rem; line-height: 1.15; font-weight: 650; letter-spacing: -0.02em; color: var(--ink); font-variant-numeric: tabular-nums; }
+.tc-panel-meta { min-height: 1.3em; margin-top: 2px; font-size: var(--text-submeta); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.tc-panel-kinds { margin-top: 10px; }
+.tc-kinds-bar { display: flex; height: 6px; overflow: hidden; border-radius: 999px; background: var(--inset); }
+.tc-kinds { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 14px; margin-top: 8px; font-size: var(--text-submeta); color: var(--ink-3); }
+.tc-kinds > span { display: flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap; }
+.tc-kinds i { flex: none; width: 7px; height: 7px; border-radius: 999px; }
+.tc-kinds b { margin-left: auto; font-weight: 500; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.tc-panel-parts h3 { margin-bottom: 6px; font-size: var(--text-submeta); font-weight: 500; color: var(--ink-3); }
+.tc-panel-line { min-height: 1.3em; margin-bottom: 4px; font-size: var(--text-submeta); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.tc-hours { display: flex; align-items: flex-end; gap: 2px; height: 44px; }
+.tc-hour { flex: 1; min-width: 0; border-radius: 2px 2px 1px 1px; background: var(--accent); }
+.tc-hour-none { height: 2px; background: var(--field); }
+.tc-hours-axis { position: relative; height: 14px; margin-top: 3px; font-size: var(--text-submeta); color: var(--ink-3); }
+.tc-hours-axis > span { position: absolute; white-space: nowrap; }
+.tc-part-rows { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(36px, 1fr) auto; align-items: center; gap: 6px 10px; }
+.tc-part-bar { height: 4px; overflow: hidden; border-radius: 999px; background: var(--inset); }
+.tc-part-bar > i { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
+.tc-part-value { text-align: right; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.tc-panel-wait > span { display: block; height: 10px; margin-top: 10px; border-radius: 4px; background: var(--field); }
+.tc-panel-failed { font-size: var(--text-submeta); color: var(--ink-3); }
+.tc-panel-failed > button { font-weight: 500; color: var(--accent-ink); }
 
 /* By project / By model rows (TokenProjects.tsx): a button across the card, lit under the pointer a little past the
    text's edges */

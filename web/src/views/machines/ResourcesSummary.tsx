@@ -6,7 +6,7 @@
 // offline; a press opens that computer). Subscription quotas: each account's windows left, in their tones, a reset time
 // only on the ones running low (below the alert level). Each card's title goes to its section below. In the Machines page's chunk; its styles are
 // in ResourcesSummary.css (utility classes new to the app would land on every first screen).
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { formatNumber, t } from "../../i18n";
 import { level, memPercent, usedOfTotal, type Level } from "../../lib/machine-detail";
 import { useUsageAlertAt } from "../../lib/sidebar-usage";
@@ -14,6 +14,7 @@ import { addTokens, formatTokens, hitRate, totalTokens, type UsageTokens } from 
 import type { Machine, MachineMetrics } from "../../lib/types";
 import { fetchUsageHours, type UsageHours } from "../../lib/usage-history";
 import {
+  canonicalUsageProvider,
   isBalanceAccount,
   liveAccounts,
   protectReserve,
@@ -29,6 +30,8 @@ import {
 } from "../../lib/usage-windows";
 import { useWidth } from "../../lib/use-width";
 import { documentPage, visiblePoll } from "../../lib/visible-poll";
+import { providerTitle, sortedWindows } from "../../lib/usage-popover";
+import { AgentMark } from "../../ui/AgentMark";
 import { GaugeFace } from "../../ui/GaugeFace";
 import { Icon } from "../../ui/icons";
 import "./ResourcesSummary.css";
@@ -173,8 +176,16 @@ function along(pts: [number, number][], h: number): number | undefined {
 function TodayChart({ hours, today, used }: { hours: UsageHours; today: UsageHours["hours"]; used: number }) {
   const [ref, width] = useWidth<HTMLDivElement>();
   const [at, setAt] = useState<number | null>(null);
+  // as tall as the card leaves it (the row is as tall as its tallest card), 112 to 240 px (ResourcesSummary.css)
+  const [height, setHeight] = useState(112);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([e]) => setHeight(Math.max(112, Math.round(e.contentRect.height))));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref]);
   const pace = hours.pace;
-  const height = 112;
   const last = today.at(-1);
   // where now is in the day: the hour under way and how much of it has passed (this device's clock against its start)
   const now = last ? Math.min(last.hour + 1, last.hour + Math.max(0, Date.now() / 1000 - last.t) / 3600) : 0;
@@ -229,7 +240,6 @@ function TodayChart({ hours, today, used }: { hours: UsageHours; today: UsageHou
       role="group"
       tabIndex={0}
       aria-label={t("machines.res_chart_label")}
-      style={{ height }}
       onPointerMove={(e) => pick(e.clientX, e.currentTarget.getBoundingClientRect())}
       onPointerLeave={() => setAt(null)}
       onBlur={() => setAt(null)}
@@ -434,43 +444,93 @@ export function windowName(w: UsageWindow): string {
 
 const TONE: Record<string, string> = { green: "var(--green)", orange: "var(--orange)", red: "var(--red)" };
 
+/** A model pool's mark (a window's `model`, "Claude and GPT models", "Gemini Models"): the brand it names first, none
+ *  for a pool that names no brand we draw. */
+function poolMark(model: string | undefined): string | undefined {
+  const m = model?.trim().toLowerCase();
+  if (!m) return undefined;
+  if (m.includes("gemini")) return "gemini";
+  if (m.includes("claude")) return "claude";
+  if (m.includes("codex") || m.includes("gpt")) return "codex";
+  return undefined;
+}
+
+/** The accounts shown, by provider: the group with the tightest account first (the accounts come tightest first). */
+function quotaGroups(accounts: UsageAccount[]): { provider: string; accounts: UsageAccount[] }[] {
+  const by = new Map<string, UsageAccount[]>();
+  for (const a of accounts) {
+    const p = canonicalUsageProvider(a.provider);
+    by.set(p, [...(by.get(p) ?? []), a]);
+  }
+  return [...by].map(([provider, list]) => ({ provider, accounts: list }));
+}
+
+/** One window's row: its span with the model pool's mark (the pool's whole name on hover), the bar left in its tone,
+ *  the percentage; a reset time under it only when it runs low. A window an extension titled, or a pool with no mark,
+ *  keeps its name in words. */
+function QuotaWindow({ w, okAt, now }: { w: UsageWindow; okAt: number; now: number }) {
+  const left = remainingPercent(w.used_percent);
+  const tone = remainingTone(left, protectReserve(w.protect_percent) ?? 0, okAt);
+  const mark = w.title ? undefined : poolMark(w.model);
+  const full = windowName(w);
+  return (
+    <>
+      <div className="rs-window" data-rs-tone={tone} title={mark ? full : undefined}>
+        <span className="rs-window-name">
+          {mark && <AgentMark agent={mark} size={12} decorative />}
+          <span className="truncate">{mark ? windowName({ ...w, model: undefined }) : full}</span>
+          {mark && <span className="sr-only">{w.model}</span>}
+        </span>
+        <span className="rs-bar"><i style={{ width: `${left}%`, background: TONE[tone] }} /></span>
+        <span className="rs-window-value" style={tone !== "green" ? { color: TONE[tone] } : undefined}>{`${Math.round(left)}%`}</span>
+      </div>
+      {tone !== "green" && w.resets_at && <div className="rs-window-note" style={{ color: TONE[tone] }}>{resetLabel(w.resets_at, now)}</div>}
+    </>
+  );
+}
+
 function QuotaCard({ accounts, onSection }: { accounts: UsageAccount[]; onSection: (s: ResourcesSection) => void }) {
   const okAt = useUsageAlertAt();
   const now = Date.now();
   const shown = accounts.slice(0, QUOTA_ACCOUNTS);
+  const age = (a: UsageAccount) => (a.stale ? <span className="rs-meta">· {sampleAge(a.sampled_at, now)}</span> : null);
   return (
     <section className="rs-card rs-quotas" aria-labelledby="rs-quotas-title">
       <CardTitle title={t("machines.res_quotas")} section="quotas" onSection={onSection} end={<span className="rs-meta">{t("machines.res_left")}</span>} />
       <div className="rs-accounts">
-        {shown.map((a) => (
-          <div key={a.id} className="rs-account" data-rs-account={a.id}>
-            <div className="rs-account-name">
-              <span className="truncate">{a.name}</span>
-              {a.stale && <span className="rs-meta">· {sampleAge(a.sampled_at, now)}</span>}
-            </div>
-            {a.windows.length === 0 && a.balance && (
-              <div className="rs-window">
-                <span />
-                <span />
-                <span className="rs-window-value">{`${a.balance.amount} ${a.balance.currency}`}</span>
+        {quotaGroups(shown).map((g) => {
+          // one account: the provider's mark beside its own name; several: the provider's name over theirs
+          const single = g.accounts.length === 1 ? g.accounts[0] : undefined;
+          return (
+            <div key={g.provider} className="rs-group" data-rs-provider={g.provider}>
+              <div className="rs-group-head">
+                <AgentMark agent={g.provider} label={providerTitle(g.provider)} size={14} decorative />
+                <span className="truncate">{single ? single.name : providerTitle(g.provider)}</span>
+                {single ? age(single) : <span className="rs-meta">{t("usage.provider_accounts", { count: g.accounts.length })}</span>}
               </div>
-            )}
-            {a.windows.map((w) => {
-              const left = remainingPercent(w.used_percent);
-              const tone = remainingTone(left, protectReserve(w.protect_percent) ?? 0, okAt);
-              return (
-                <div key={`${w.label}-${w.model ?? ""}-${w.title ?? ""}`}>
-                  <div className="rs-window" data-rs-tone={tone}>
-                    <span className="truncate">{windowName(w)}</span>
-                    <span className="rs-bar"><i style={{ width: `${left}%`, background: TONE[tone] }} /></span>
-                    <span className="rs-window-value" style={tone !== "green" ? { color: TONE[tone] } : undefined}>{`${Math.round(left)}%`}</span>
-                  </div>
-                  {tone !== "green" && w.resets_at && <div className="rs-window-note" style={{ color: TONE[tone] }}>{resetLabel(w.resets_at, now)}</div>}
+              {g.accounts.map((a) => (
+                <div key={a.id} className="rs-account" data-rs-account={a.id}>
+                  {!single && (
+                    <div className="rs-account-name">
+                      <span className="truncate">{a.name}</span>
+                      {age(a)}
+                    </div>
+                  )}
+                  {a.windows.length === 0 && a.balance && (
+                    <div className="rs-window">
+                      <span />
+                      <span />
+                      <span className="rs-window-value">{`${a.balance.amount} ${a.balance.currency}`}</span>
+                    </div>
+                  )}
+                  {sortedWindows(a).map((w) => (
+                    <QuotaWindow key={`${w.label}-${w.model ?? ""}-${w.title ?? ""}`} w={w} okAt={okAt} now={now} />
+                  ))}
                 </div>
-              );
-            })}
-          </div>
-        ))}
+              ))}
+            </div>
+          );
+        })}
         {accounts.length > shown.length && (
           <button type="button" className="rs-link rs-more" onClick={() => onSection("quotas")}>{t("machines.res_more_accounts", { count: accounts.length - shown.length })} ›</button>
         )}

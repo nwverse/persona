@@ -6,7 +6,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const hub = vi.hoisted(() => ({ calls: [] as string[], agents: true, projects: true, models: true, down: false, idle: false }));
+const hub = vi.hoisted(() => ({ calls: [] as string[], agents: true, projects: true, models: true, down: false, idle: false, dayParts: true }));
 vi.mock("../../lib/api", async (orig) => {
   const real = await orig<typeof import("../../lib/api")>();
   return {
@@ -20,6 +20,14 @@ vi.mock("../../lib/api", async (orig) => {
         return Promise.resolve({ usage: { zone: "UTC", stored: true, ranges: PROJECT_RANGES_FIXTURE, model_days: MODEL_DAYS_FIXTURE, model_hours: MODEL_HOURS_FIXTURE } });
       }
       if (path.startsWith("/usage/projects/detail")) return Promise.resolve({ usage: PROJECT_DETAIL_FIXTURE });
+      if (path.startsWith("/usage/day?")) {
+        if (!hub.dayParts) return Promise.reject(new real.ApiError(404, "not found", {}));
+        const date = new URLSearchParams(path.split("?")[1]).get("date")!;
+        const tokens = { cache_read: 900_000_000 };
+        return Promise.resolve({
+          usage: { date, zone: "UTC", stored: true, total: tokens, machines: [{ key: "a", name: "Studio", tokens }], models: [{ key: "claude-opus-5-5", tokens }] },
+        });
+      }
       if (path === "/launchers") return Promise.resolve({ launchers: [{ name: "claude-max", display_name: "Anthropic 订阅" }, { name: "kimi" }] });
       if (path.startsWith("/usage/days")) {
         const days = hub.idle
@@ -140,6 +148,7 @@ beforeEach(() => {
   hub.models = true;
   hub.down = false;
   hub.idle = false;
+  hub.dayParts = true;
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -163,7 +172,8 @@ async function show(node: React.ReactNode) {
 describe("TokenUsagePage", () => {
   it("reads a year of days and the week by the hour, and shows every section", async () => {
     await show(<TokenUsage />);
-    expect(hub.calls.sort()).toEqual(["/usage/days?days=371", "/usage/hours?days=7", "/usage/projects"]);
+    // the year, the week by the hour, the projects, and the last day's computers and models (the day panel)
+    expect(hub.calls.sort()).toEqual(["/usage/day?date=2026-11-17", "/usage/days?days=371", "/usage/hours?days=7", "/usage/projects"]);
     const page = host.querySelector("[data-token-usage-page]")!;
     const text = page.textContent ?? "";
     // the tests run in Chinese; today's total is the summary card's above, not a tile here again
@@ -254,19 +264,43 @@ describe("the calendar on the page", () => {
     expect(pageCell(2400)).toBe(18);
   });
 
-  it("shows the day under the pointer beside the totals, and keeps a clicked one", async () => {
+  it("names the day under the pointer over its square", async () => {
     await show(<TokenUsage />);
-    const day = host.querySelector<HTMLElement>("[data-token-calendar] [data-day]")!;
-    const panel = () => host.querySelector(".tc-day");
-    expect(panel()?.getAttribute("data-tc-day")).toBeNull();
+    const day = host.querySelector<HTMLElement>('[data-token-calendar] [data-day="2026-11-16"]')!;
     act(() => day.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
-    expect(panel()?.getAttribute("data-tc-day")).toBe(day.dataset.day);
-    expect(panel()?.textContent).toMatch(/输入 .* · 输出 .* · 缓存写 .* · 缓存读 /);
+    const tip = host.querySelector(".tc-tip");
+    expect(tip?.getAttribute("data-tc-tip")).toBe("2026-11-16");
+    expect(tip?.textContent).toContain("5.83B");
     act(() => day.closest("[role=img]")!.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: host })));
-    expect(panel()?.getAttribute("data-tc-day")).toBeNull();
-    act(() => day.click());
-    act(() => day.closest("[role=img]")!.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: host })));
-    expect(panel()?.getAttribute("data-tc-day")).toBe(day.dataset.day);
+    expect(host.querySelector(".tc-tip")).toBeNull();
+  });
+
+  it("shows the last day in depth beside the squares, and a clicked one instead: its kinds, hours, computers and models", async () => {
+    await show(<TokenUsage />);
+    const panel = () => host.querySelector<HTMLElement>("[data-tc-panel]")!;
+    expect(panel().getAttribute("data-tc-panel")).toBe("2026-11-17");
+    expect(panel().textContent).toContain("今天");
+    expect(hub.calls).toContain("/usage/day?date=2026-11-17");
+    // the picked day: read from the hub, by computer first, by model behind the switch
+    await act(async () => host.querySelector<HTMLElement>('[data-token-calendar] [data-day="2026-11-16"]')!.click());
+    await act(async () => {});
+    expect(panel().getAttribute("data-tc-panel")).toBe("2026-11-16");
+    expect(hub.calls).toContain("/usage/day?date=2026-11-16");
+    expect(panel().textContent).toContain("5.83B");
+    expect(panel().textContent).toContain("缓存读取");
+    expect(panel().querySelector("[data-day-hour='9']")).not.toBeNull(); // one of the page's 7 days by the hour
+    expect(panel().querySelector("[data-tc-panel-parts]")?.textContent).toContain("Studio");
+    act(() => [...panel().querySelectorAll("button")].find((b) => b.textContent === "按模型")!.click());
+    expect(panel().querySelector("[data-tc-panel-parts]")?.getAttribute("data-tc-panel-parts")).toBe("models");
+    expect(panel().querySelector("[data-tc-panel-parts]")?.textContent).toContain("Opus 5.5");
+  });
+
+  it("leaves out computers and models from a hub without the day's parts, with no error", async () => {
+    hub.dayParts = false;
+    await show(<TokenUsage />);
+    const panel = host.querySelector<HTMLElement>("[data-tc-panel]")!;
+    expect(panel.querySelector("[data-tc-panel-parts]")).toBeNull();
+    expect(panel.querySelector(".tc-panel-failed")).toBeNull();
   });
 });
 
