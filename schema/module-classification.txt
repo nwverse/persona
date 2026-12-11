@@ -224,6 +224,7 @@ go server/internal/assistant/integrationcatalog core
 go server/internal/assistant/integrationcatalog/integration core
 go server/internal/assistant/lifecycle core
 go server/internal/assistant/linkroles core
+go server/internal/assistant/livecalls core
 go server/internal/assistant/livesnapshot core
 go server/internal/assistant/localimage core
 go server/internal/assistant/logicalhistory core
@@ -297,6 +298,7 @@ go server/internal/assistant/rulebooks core
 go server/internal/assistant/runtimebusy core
 go server/internal/assistant/safetyrefusal core
 go server/internal/assistant/saved core
+go server/internal/assistant/savedplaces core
 go server/internal/assistant/schedule core
 go server/internal/assistant/schedulebackoff core
 go server/internal/assistant/scheduledrun core

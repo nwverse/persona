@@ -65,6 +65,11 @@ var componentHooks = []struct {
 	// bound and the store's arguments (#7891)
 	{"internal/assistant/secrets/hooks.go", 8},
 	{"internal/assistant/owndb/hooks.go", 1}, // the root's second database name test, kept in its registered path (#7891)
+	// the root's review call test: how long a review call is listed at the longest, when the next call is over, and
+	// the sweep's stop (#7891)
+	{"internal/assistant/livecalls/hooks.go", 3},
+	// the root's place tests: the bound on the places the limit test fills up to, and the book a use takes (#7891)
+	{"internal/assistant/savedplaces/hooks.go", 2},
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +
