@@ -5023,7 +5023,7 @@ export struct Conversation {
     }
     return nativeActionOrder(ids, this.messagePlacements).filter((id: string) => {
       if (id === 'core/message.translate') {
-        return this.offersInlineTranslateButton(message) && (this.messagePinned(id) || !!(translation?.running || translation?.shown));
+        return this.messagePinned(id) && this.offersInlineTranslateButton(message);
       }
       if (id === 'translation-mode') return translation?.shown === true && translation.switchable;
       if (id === 'translation-read') return translation?.shown === true && translation.hasSpeakableText;
