@@ -13,6 +13,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     private let sidebarItem: NSSplitViewItem
     private let detail = NSViewController()
     private var sidebar: HostedScreen?
+    private var conversationSidebar: Value?
     private var current: HostedScreen?
     private(set) var currentRoute: AppRoute = .persona
     private var appearanceObservation: NSKeyValueObservation?
@@ -54,7 +55,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
             sidebar = screen
             embed(screen.view, in: side.view)
             screen.view.onEmit = { [weak self] name, args in
-                if name == "navigate", let route = args.first?.asString { self?.controller.navigate(routeName: route) }
+                guard let target = args.first?.asString else { return }
+                if name == "navigate" { self?.controller.navigate(routeName: target) }
+                if name == "openPath" { self?.controller.open(path: target) }
             }
         }
         appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
@@ -101,6 +104,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     func showSetup(link: String = "") {
         sidebarItem.isCollapsed = true
+        updateSidebarVisibility()
         guard let screen = HostedScreen.make("setup", controller: controller, state: link.isEmpty ? [:] : ["link": .string(link)]) else { return }
         replace(with: screen)
         currentRoute = AppRoute(name: "setup", path: "/")
@@ -109,6 +113,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
     func show(route: AppRoute) {
         sidebarItem.isCollapsed = false
         var state = ["params": HostedScreen.params(route.params)]
+        if route.name == "persona", let id = route.params["sid"], let chat = controller.sidebarConversation(id) {
+            state["requestedChat"] = chat
+        }
         if route.name == "session" { state["terminalPlacement"] = .string(controller.sessionTerminalPlacement.rawValue) }
         if route.name == "settings" {
             state["placements"] = controller.placementEditorValue()
@@ -122,6 +129,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
         currentRoute = route
         let sidebarName = AppController.paths.keys.contains(route.name) ? route.name : (route.name == "session" ? "agent-list" : route.name)
         sidebar?.set("current", .string(sidebarName))
+        sidebar?.set("currentChat", .string(route.name == "persona" ? route.params["sid"] ?? "" : ""))
+        controller.updateConversationSidebar()
+        updateSidebarVisibility()
         screen.view.onEmit = { [weak self] name, args in
             if name == "open", args.count >= 2, let mid = args[0].asString, let sid = args[1].asString {
                 self?.controller.open(path: AppRoute.sessionPath(machineID: mid, sessionID: sid))
@@ -215,11 +225,29 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     func needsYouChanged(_ n: Int) { sidebar?.set("needsYou", .int(n)) }
 
+    func conversationsChanged(_ projection: Value) {
+        guard projection != conversationSidebar else { return }
+        conversationSidebar = projection
+        sidebar?.set("conversations", projection)
+    }
+
+    func resetConversationSidebar() { sidebar?.set("openWork", .list([])) }
+
     func reload() { current?.appear() }
 
     func focusSearch() { _ = current?.view.handle("search") }
 
-    func toggleSidebar() { sidebarItem.animator().isCollapsed.toggle() }
+    func toggleSidebar() {
+        let collapsed = !sidebarItem.isCollapsed
+        sidebarItem.animator().isCollapsed = collapsed
+        sidebar?.set("sidebarVisible", .bool(window.occlusionState.contains(.visible) && !collapsed))
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) { updateSidebarVisibility() }
+
+    private func updateSidebarVisibility() {
+        sidebar?.set("sidebarVisible", .bool(window.occlusionState.contains(.visible) && !sidebarItem.isCollapsed))
+    }
 
     // Closing keeps Persona in the menu bar when the user asked for it, releasing the hidden screen to reclaim memory.
     func windowShouldClose(_ sender: NSWindow) -> Bool {

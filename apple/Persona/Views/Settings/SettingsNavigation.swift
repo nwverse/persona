@@ -252,9 +252,14 @@ enum SettingsCatalog {
 
 struct AppearanceSettingsPage: View {
     var body: some View {
-        SettingsForm { AppearanceSection() }
-            .themedGroupedPage()
-            .detailTitle(String(localized: "Appearance & Display"))
+        SettingsForm {
+            #if os(iOS) || os(macOS)
+            SidebarConversationTreeSettingsSection()
+            #endif
+            AppearanceSection()
+        }
+        .themedGroupedPage()
+        .detailTitle(String(localized: "Appearance & Display"))
     }
 }
 

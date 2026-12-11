@@ -5,6 +5,75 @@ import UIKit
 import PersonaWire
 
 struct AssistantTopBarTests {
+    @Test func conversationWorkRemainsInRecentBeyondBothLimits() throws {
+        func chat(_ id: String, order: Int, state: String = "idle") throws -> Session {
+            var row = try JSON.decoder.decode(Session.self, from: JSONSerialization.data(withJSONObject: [
+                "session_id": id, "machine_id": "hub", "status": state == "working" ? "working" : "idle", "state": state,
+                "title": id, "assistant": true, "origin": "user"
+            ]))
+            row.updatedAt = Date(timeIntervalSince1970: 1_800_000_000 - Double(order))
+            return row
+        }
+        let main = try chat("main", order: 0)
+        let active = try chat("old-chat", order: 20)
+        let pinned = try chat("pinned", order: 21)
+        let waiting = try chat("waiting", order: 2, state: "needs_you")
+        let rows = try (3...12).map { try chat("ordinary-\($0)", order: $0) } + [main, active, pinned, waiting]
+        let classic = AssistantSidebarGroups.sections(rows, leaders: [pinned.sessionID], main: main.key, background: nil, limit: 1)
+        let expanded = AssistantSidebarGroups.sections(rows, leaders: [pinned.sessionID], main: main.key, background: nil,
+                                                       limit: 1, runningConversationHomes: [active.sessionID, pinned.sessionID, waiting.sessionID])
+        #expect(expanded.recent.map(\.key) == classic.recent.map(\.key) + [active.key])
+        #expect(expanded.waiting.map(\.key) == [waiting.key])
+        #expect(classic.recent.count == AssistantSidebarGroups.recentLimit)
+    }
+
+    @Test func conversationHomeKeepsOneShortcutAndOmitsRepeatedAgents() {
+        let agent = DirectionTree.AgentNode(machineID: "machine", sessionID: "agent")
+        let child = DirectionTree.AgentNode(machineID: "machine", sessionID: "child")
+        let parent = DirectionTree.AgentNode(machineID: "machine", sessionID: "parent", children: [child])
+        let lone = DirectionTree.TaskNode(id: "a", agents: [agent])
+        let nested = DirectionTree.TaskNode(id: "b", agents: [parent])
+        #expect(SidebarConversationTaskPresentation.singleAgent(lone) == agent)
+        #expect(SidebarConversationTaskPresentation.singleAgent(nested) == nil)
+        #expect(SidebarConversationTaskPresentation.singleAgent(.init(id: "c", agents: [agent, child])) == nil)
+        #expect(SidebarConversationTaskPresentation.singleAgent(.init(id: "d", agents: [.init(machineID: "", sessionID: "agent")])) == nil)
+        let loose = DirectionTree.FiledSession(machineID: "machine", sessionID: "loose", state: "needs_you")
+        let home = DirectionTree.Direction(id: "chat", tasks: [lone, nested], sessions: [
+            .init(machineID: "machine", sessionID: "agent", state: "needs_you"),
+            .init(machineID: "machine", sessionID: "child"), loose, loose
+        ])
+        #expect(SidebarConversationTaskPresentation.looseAgents(home).map(\.sessionID) == ["loose"])
+        #expect(SidebarConversationTaskPresentation.countsWithLooseRequests(home).needsYou == 1)
+        #expect(SidebarConversationTaskPresentation.hasChildren(home))
+        #expect(!SidebarConversationTaskPresentation.hasChildren(.init(id: "empty")))
+    }
+
+    @Test func mainAttentionUnionsRequestsWithTaskHomesAndSeparatesReviewSubset() {
+        let mainAgent = DirectionTree.AgentNode(machineID: "machine", sessionID: "main-agent")
+        let otherAgent = DirectionTree.AgentNode(machineID: "machine", sessionID: "other-agent")
+        let main = DirectionTree.Direction(id: "main", secretary: true,
+            counts: .init(needsYou: 1, stuck: 2, review: 3, userCheck: 2),
+            tasks: [.init(id: "1", state: .needsYou, agents: [mainAgent])])
+        let other = DirectionTree.Direction(id: "other", tasks: [.init(id: "2", state: .needsYou, agents: [otherAgent])])
+        func ask(_ id: String, session: String, manager: String = "one", mirror: String? = nil) -> Interaction {
+            var request = Interaction(id: id, machineID: "machine", sessionID: session, kind: .question)
+            request.manager = manager
+            request.mirrorOf = mirror
+            return request
+        }
+        let counts = SidebarConversationTaskPresentation.mainCounts(main, conversations: [other], requests: [
+            ask("main-request", session: mainAgent.sessionID), ask("copy-covered", session: "main", mirror: "main-request"),
+            ask("other-request", session: otherAgent.sessionID), ask("main-own", session: "main"),
+            ask("copy-own", session: "main", mirror: "main-own"), ask("main-own", session: "main", manager: "two")
+        ], pending: 99)
+        #expect(counts.needsYou == 3)
+        #expect(counts.stuck == 2)
+        #expect(counts.userCheck == 2)
+        #expect(SidebarConversationTaskPresentation.reviewing(counts) == 1)
+        #expect(SidebarConversationTaskPresentation.mainCounts(main, conversations: [other], requests: [], pending: 1).needsYou == 1)
+        #expect(SidebarConversationTaskPresentation.mainCounts(main, conversations: [other], requests: [], pending: 4).needsYou == 4)
+    }
+
     @MainActor @Test func workingSubtitleRequiresAnOnlineWorkingConversation() {
         #expect(AssistantTopBar.showsWorkingSubtitle(state: .working, connection: .online))
         #expect(!AssistantTopBar.showsWorkingSubtitle(state: nil, connection: .online))
