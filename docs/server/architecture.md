@@ -2102,6 +2102,24 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   reach `Decorate` as a func value from the root. `fleet_sessions.go` and `service.go` compile unchanged through
   one-line forwarders in the wire file. The root's integration tests run the suggestion through a whole `Service` and
   reach it through `hooks.go`; the pure tests, and those of the book on a `platformtest.FakeBase`, are the component's.
+- **The supervision's routine digest policy** is `assistant/task/supervision` (#7891, #24025; the first part of step 5
+  of the move plan on #19908): the policy the saved settings make, the small model's fail-open verdict on whether a
+  notice can wait, the wake a to-do's P0 priority forces, and when the pending notices are due under the enabled digest.
+  `supervise_digest_policy.go` moved with the codemod (`server/scripts/assistant_extract/supervision.map` has the
+  replay command, which runs after the commit that prepared the root's side, and the hand edits, so an open branch of
+  #19908 can replay the move). It holds no state, so the root makes it at each use through `taskSupervisionOf(s)`
+  (`supervision_wire.go`, with its `Host` over `platform.Base`), and the `Service` gains no field. It reads a
+  supervision signal only as a `supervision.Notice`, which the root's `digestSignal` answers for a `superviseSignal`
+  (recording the policy's verdict on the signal itself), and its `Host` asks only for a to-do's title and priority and
+  the small model, so no root type is in its signatures. The policy in effect stays the root's record
+  (`supervisionDigestPolicy`), filled from `PolicyOf`'s values, so the component exports no record. The digest, its
+  gate, the signals, the dedup and the settings compile unchanged through one-line forwarders in the wire file. The rest of step 5 stays in the root for now: the
+  gate and the batch hold and release the supervise book's signals under its lock, the signals declare
+  `superviseSignal` and the supervise book that the root's other supervise, task and to-do files use directly, the
+  dedup and the queue reserve and requeue those signals in the relay book, the duplicate hints read the to-do book and
+  the plan, and the review delivery is held by `supervise_review.go`, which waits for #24898. The root's integration
+  tests run the policy through a whole `Service` and stay in the root; the component's own tests run on a
+  `platformtest.FakeBase` with fake notices.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
