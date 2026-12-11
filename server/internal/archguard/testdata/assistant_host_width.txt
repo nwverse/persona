@@ -39,6 +39,7 @@ secrets               13   # embeds platform.Base
 task/recovery         13   # embeds platform.Base
 task/workspace        13   # embeds platform.Base, platform.Routes
 agentnaming           12   # embeds platform.Base, platform.Routes, platform.SessionLookup
+larkagentmodel        12   # embeds platform.Base
 notifygate            11   # embeds platform.Base
 readiness             11   # embeds platform.Base, platform.Routes
 healthtell            10   # embeds platform.Base, platform.Routes

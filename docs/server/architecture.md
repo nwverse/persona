@@ -2262,6 +2262,21 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   root's integration tests run the tools through `tools.go`'s dispatch, and reach the bound on the places and the book
   each use takes through `hooks.go`; the routes' tests, and the book each change holds, are the component's own tests,
   on a `platformtest.FakeBase`.
+- **An existing Lark /agent conversation following its purpose's model** is `assistant/larkagentmodel` (#7891): before
+  each new input to such a conversation it applies the Lark /agent purpose's binding when the conversation's execution
+  stays the same, and otherwise queues one automatic first-turn switch onto the purpose's launcher in the conversation
+  switch book, behind which the input waits. `models_lark_agent_existing.go` moved with the codemod
+  (`server/scripts/assistant_extract/larkagentmodel.map` has the replay command, which runs after the commit that
+  prepared the root's side, and the hand edits). It holds no state, so the root makes it at each use through
+  `s.larkAgentModel()` (`larkagentmodel_wire.go`, with its `Host` over `platform.Base`) and the `Service` gains no
+  field. Its `Host` asks in narrow words: whether a conversation is a Lark /agent one and whether its origin is the
+  unified larkx channel's (two reads of the origin book under its lock, which stay in the wire file), the execution
+  identity the node resolves for a launcher and whether it prepares a segment (rather than the logical switch's
+  target), what a conversation runs on now and the agent a session row runs (`logical_switch.go`'s, not copied), and
+  the models, the switch book and the logical send's model step. `start.go` and `logical_calls.go` compile unchanged,
+  through one-line forwarders and a constant in the wire file. The root's three tests send through a whole `Service`
+  (the model and conversation switch rigs), one of them queuing the switch through `hooks.go`; the component's own
+  tests hold its decisions to a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

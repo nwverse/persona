@@ -70,6 +70,8 @@ var componentHooks = []struct {
 	{"internal/assistant/livecalls/hooks.go", 3},
 	// the root's place tests: the bound on the places the limit test fills up to, and the book a use takes (#7891)
 	{"internal/assistant/savedplaces/hooks.go", 2},
+	// the root's busy Lark /agent conversation test: the one switch it queues (#7891)
+	{"internal/assistant/larkagentmodel/hooks.go", 1},
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +
