@@ -2387,6 +2387,7 @@ export async function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boo
 
 let todoRefreshCalls = 0;
 const todoEnsureTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const legacySecondRead = new Set<string>();
 
 /**
  * A plan/feed named a to-do the held list does not have. Unlike a push-triggered read this skips the settle and the
@@ -2412,13 +2413,16 @@ export function ensureTodo(id: string, writeSeq?: number): Promise<void> {
         for (const [missing, seq] of ids) {
           if (!read || state.todos.some((todo) => todo.id === missing)) continue;
           set({ todoRefetchDone: { ...state.todoRefetchDone, [missing]: Date.now() } });
-          if (!seq && !todoEnsureTimers.has(missing)) scheduleLegacyEnsure(missing, seq);
+          if (!seq && !todoEnsureTimers.has(missing) && !legacySecondRead.has(missing)) {
+            legacySecondRead.add(missing);
+            scheduleLegacyEnsure(missing, seq);
+          }
         }
       }
       ensureLoop = undefined;
     });
   }
-  return ensureLoop;
+  return ensureLoop ?? Promise.resolve();
 }
 
 function scheduleLegacyEnsure(id: string, writeSeq?: number) {
@@ -2436,6 +2440,8 @@ function scheduleLegacyEnsure(id: string, writeSeq?: number) {
 function clearTodoEnsureTimers() {
   for (const timer of todoEnsureTimers.values()) clearTimeout(timer);
   todoEnsureTimers.clear();
+  legacySecondRead.clear();
+  pendingEnsure.clear();
 }
 
 /** A setting of the assistant's changed from this page (#8324): the copy in `assistant` shows it before the hub answers. */

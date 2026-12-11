@@ -153,8 +153,8 @@ type HandoffPlan = Pick<Handoff, "key" | "title" | "preset" | "presetDisplayName
 /** A task's cards: one per Agent the hand-off went to (handoffAgents), or one for the task while it has none: starting,
  *  why it did not start, covered by another task, or gone (removed since). `planned` is the feed's task before the
  *  to-do arrives (or after it was removed). A superseded plan with no Agent of its own shows the to-do's latest.
- *  `loaded` distinguishes a removed to-do from one still on its way. `since` is the card's feed time, with `slack`
- *  allowing Agents linked just before a standalone task line. */
+ *  `sync` carries the list watermark and in-flight state: only a caught-up read may call a missing task gone. `since`
+ *  is the card's feed time, with `slack` allowing Agents linked just before a standalone task line. */
 export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | undefined, wake: HandoffWake, plans: Record<string, TaskPlan>, sync: MissingTodoSync, since?: string, slack = 0): Handoff[] {
   // a task made of a running Agent, or resumed: its Agent may be linked before the line; one a plan started never is
   const linked = (todo?.agents ?? []).filter((agent) => !planned?.excludeSpawned || agent.source !== "spawned");
@@ -182,6 +182,9 @@ export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | unde
     }];
   }
   const failure = ((todo ? whyNotStarted(todo, plans) : undefined) ?? planned?.error)?.trim();
+  const firstSeenElapsed = planned?.firstSeenAt ? Date.now() - planned.firstSeenAt : 0;
+  const cardAt = since ? Date.parse(since) : NaN;
+  const legacyElapsed = Number.isFinite(cardAt) ? Math.max(firstSeenElapsed, Date.now() - cardAt) : firstSeenElapsed;
   const missing = !todo && planned?.todoId ? missingTodoState({
     todoId: planned.todoId,
     entryWriteSeq: planned.todoWriteSeq,
@@ -189,7 +192,7 @@ export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | unde
     sync: {
       ...sync,
       legacyRefetchDone: planned.refetchDone,
-      legacyElapsedMs: planned.firstSeenAt ? Date.now() - planned.firstSeenAt : 0,
+      legacyElapsedMs: legacyElapsed,
     },
   }) : undefined;
   const gone = missing === "gone";

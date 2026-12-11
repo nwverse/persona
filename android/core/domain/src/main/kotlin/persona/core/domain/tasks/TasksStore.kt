@@ -415,8 +415,8 @@ class TasksStore(
                 if (_todos.value.any { it.id == id }) return@launch
                 val secondBefore = todoReadVersion.value
                 reloadTodos()
-                withTimeoutOrNull(15_000) { todoReadVersion.first { it > secondBefore } }
-                if (_todos.value.none { it.id == id }) markLegacyRefetch(id)
+                val answeredSecond = withTimeoutOrNull(15_000) { todoReadVersion.first { it > secondBefore } } != null
+                if (answeredSecond && _todos.value.none { it.id == id }) markLegacyRefetch(id)
             } finally {
                 missingEnsureJobs.remove(id)
             }

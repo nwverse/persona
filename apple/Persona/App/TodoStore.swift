@@ -558,8 +558,9 @@ final class TodoStore {
         if missingFirstSeen[id] == nil { missingFirstSeen[id] = Date() }
         missingEnsures[id] = Task { [self] in
             defer { missingEnsures[id] = nil }
+            let readBefore = readAt
             await refresh()
-            guard !Task.isCancelled, byID[id] == nil else { return }
+            guard readAt != readBefore, !Task.isCancelled, byID[id] == nil else { return }
             legacyRefetchDone.insert(id)
             legacyRefetchVersion &+= 1
             guard writeSeq == nil else { return }
@@ -567,8 +568,9 @@ final class TodoStore {
             if waited < DispatchedTasks.todoLegacyGrace {
                 try? await Task.sleep(for: .seconds(DispatchedTasks.todoLegacyGrace - waited))
                 guard !Task.isCancelled, byID[id] == nil else { return }
+                let secondBefore = readAt
                 await refresh()
-                if byID[id] == nil {
+                if readAt != secondBefore, byID[id] == nil {
                     legacyRefetchDone.insert(id)
                     legacyRefetchVersion &+= 1
                 }

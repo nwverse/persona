@@ -742,7 +742,7 @@ data class AssistantSurfaceStreamEvent(
 
 object PlanTaskSerializer : WireSerializer<PlanTask>(PlanTask.generatedSerializer()) {
     override fun serialize(encoder: Encoder, value: PlanTask) =
-        super.serialize(encoder, value.copy(brief = null, queue = null, resolved = null, dispatch = null))
+        super.serialize(encoder, value.copy(brief = null, queue = null, resolved = null, dispatch = null, todoWriteSeq = null))
 }
 object TaskPlanSerializer : WireSerializer<TaskPlan>(TaskPlan.generatedSerializer())
 object FeedItemSerializer : WireSerializer<FeedItem>(FeedItem.generatedSerializer())
