@@ -52,7 +52,7 @@ Then read the code around the change, and the platform doc it names (`docs/web/w
 
 ## Verify before you report
 
-- Web: `cd web && npm test && npm run build` (or the narrower `npx vitest run <files>` first), plus `npx tsc -b`.
+- Web: `cd web && npm test && npm run build` (or the narrower `npx vitest run <files>` first), plus `npm run typecheck` (not bare `npx tsc -b`, which checks the whole tree in one process and can run out of memory; see `docs/web/web.md`).
 - Apple: the tests named in `DESIGN_SYSTEM.md` section 1.3 for what you touched; Android: `scripts/app/android.sh test`.
 - Screenshots of every changed screen, light and dark (web: a local build with the mock hub and Playwright; iOS:
   `scripts/app/sim.sh` and `xcrun simctl io <udid> screenshot`; Android: `scripts/app/android.sh shots -s emulator-<port> --out <directory>` on a booted dedicated emulator (the script exits 2 without `-s emulator-*`)). For motion,
