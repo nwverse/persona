@@ -17,6 +17,9 @@ const placementsState = vi.hoisted(() => ({
   value: undefined as PublicPlacements | undefined,
   narrow: false,
   assistant: undefined as Record<string, unknown> | undefined,
+  features: [] as string[],
+  pins: undefined as { sessions: string[]; spaces: string[]; directories: string[] } | undefined,
+  sessions: undefined as Record<string, unknown[]> | undefined,
 }));
 
 vi.hoisted(() => {
@@ -35,6 +38,7 @@ vi.hoisted(() => {
 vi.mock("../lib/ui-placements-client", async (original) => ({
   ...(await original<typeof import("../lib/ui-placements-client")>()),
   usePublicUIPlacements: () => placementsState.value,
+  publicPlacementsSnapshot: () => placementsState.value,
 }));
 
 vi.mock("../lib/viewport", async (original) => ({
@@ -54,6 +58,9 @@ vi.mock("../lib/store", async (original) => {
           ...s,
           loaded: true,
           machines: MOCK_MACHINES,
+          features: placementsState.features,
+          pins: (placementsState.pins ?? s.pins) as never,
+          sessions: (placementsState.sessions ?? s.sessions) as never,
           assistant: (placementsState.assistant ?? s.assistant) as never,
         }),
       ),
@@ -61,19 +68,39 @@ vi.mock("../lib/store", async (original) => {
 });
 
 import { initI18n, t } from "../i18n";
+import { applyLeadersEvent, resetDirectionNames } from "../lib/direction-names";
 import { setRecentCount } from "../lib/sidebar-recent";
+import { HOME_FEATURE, setShellEntry } from "../lib/shell-entry";
 import { AssistantSwitcherMenu } from "./AssistantSwitcherMenu";
 import { Sidebar, SidebarRail } from "./Sidebar";
+import { SidebarRowHoverHost } from "./SidebarRowHover";
+import { UsageBars } from "./UsageBars";
 import {
   NAV_CONVERSATION_CREATE,
   NAV_CONVERSATION_DISPLAY,
+  NAV_CONVERSATION_HOVER_CARD,
+  NAV_CONVERSATION_STATUS_COUNTS,
+  NAV_CONVERSATION_VIEW_ALL,
   NAV_FULLSCREEN,
   NAV_OPEN_SPLIT,
   NAV_SEARCH_CHATS,
+  NAV_SIDEBAR_AGENTS_ADD,
+  NAV_SIDEBAR_AGENTS_COUNTS,
+  NAV_SIDEBAR_AGENTS_DISPLAY,
+  NAV_SIDEBAR_AGENTS_PINNED_CHIP,
+  NAV_SIDEBAR_AGENTS_SECTION,
+  NAV_SIDEBAR_HISTORY,
+  NAV_SIDEBAR_SPACES,
+  NAV_SIDEBAR_TERMINAL,
+  NAV_SIDEBAR_USAGE,
   NAV_THEME,
+  SIDEBAR_AGENTS_REGION,
   SIDEBAR_CONVERSATIONS_REGION,
+  SIDEBAR_FOOTER_REGION,
   SIDEBAR_HEADER_REGION,
+  projectSidebarAgents,
   projectSidebarConversations,
+  projectSidebarFooter,
   projectSidebarHeader,
 } from "./sidebar-placements";
 
@@ -112,17 +139,67 @@ const defaultConvBucket: UIPlacementBucket = {
   ],
 };
 
-function makeSnapshot(overrides: UIPlacementBucket[] = []): PublicPlacements {
+const defaultAgentsBucket: UIPlacementBucket = {
+  scope: uIPlacementScope("global"),
+  region_id: uIPlacementRegionID(SIDEBAR_AGENTS_REGION),
+  entries: [
+    webEntry(NAV_SIDEBAR_AGENTS_SECTION, "pinned"),
+    webEntry(NAV_SIDEBAR_AGENTS_COUNTS, "pinned"),
+    webEntry(NAV_SIDEBAR_AGENTS_PINNED_CHIP, "pinned"),
+    webEntry(NAV_SIDEBAR_AGENTS_DISPLAY, "pinned"),
+    webEntry(NAV_SIDEBAR_AGENTS_ADD, "pinned"),
+    webEntry(NAV_SIDEBAR_HISTORY, "pinned"),
+    webEntry(NAV_SIDEBAR_TERMINAL, "pinned"),
+  ],
+};
+
+const defaultFooterBucket: UIPlacementBucket = {
+  scope: uIPlacementScope("global"),
+  region_id: uIPlacementRegionID(SIDEBAR_FOOTER_REGION),
+  entries: [
+    webEntry(NAV_SIDEBAR_SPACES, "pinned"),
+    webEntry(NAV_SIDEBAR_USAGE, "pinned"),
+  ],
+};
+
+function makeSnapshot(overrides: UIPlacementBucket[] = [], opts?: { includePhase7?: boolean }): PublicPlacements {
+  const convBucket: UIPlacementBucket = opts?.includePhase7
+    ? {
+        ...defaultConvBucket,
+        entries: [
+          ...(defaultConvBucket.entries ?? []),
+          webEntry(NAV_CONVERSATION_STATUS_COUNTS, "pinned"),
+          webEntry(NAV_CONVERSATION_HOVER_CARD, "pinned"),
+          webEntry(NAV_CONVERSATION_VIEW_ALL, "pinned"),
+        ],
+      }
+    : defaultConvBucket;
+  const baseline = opts?.includePhase7
+    ? [defaultHeaderBucket, convBucket, defaultAgentsBucket, defaultFooterBucket]
+    : [defaultHeaderBucket, defaultConvBucket];
   return {
     layout: {
       owner,
       revision: uIPlacementRevision("rev-1"),
-      baseline: [defaultHeaderBucket, defaultConvBucket],
+      baseline,
       overrides,
     },
     recommendation: {
       digest: "digest-1",
-      baseline: [defaultHeaderBucket, defaultConvBucket],
+      baseline: [
+        defaultHeaderBucket,
+        {
+          ...defaultConvBucket,
+          entries: [
+            ...(defaultConvBucket.entries ?? []),
+            webEntry(NAV_CONVERSATION_STATUS_COUNTS, "pinned"),
+            webEntry(NAV_CONVERSATION_HOVER_CARD, "pinned"),
+            webEntry(NAV_CONVERSATION_VIEW_ALL, "pinned"),
+          ],
+        },
+        defaultAgentsBucket,
+        defaultFooterBucket,
+      ],
     },
   };
 }
@@ -192,6 +269,91 @@ describe("sidebar placement pure projections", () => {
     ]);
     expect(projectSidebarConversations(unlimited, "regular", 5).recentLimit).toBe(Number.MAX_SAFE_INTEGER);
   });
+
+  it("falls back to pinned for unadopted Phase 7-0 entries and honors per-scope hidden overrides across all 12 controls", () => {
+    // Unadopted pre-Phase-7 baseline (sidebar-conversations lacks the 3 new entries; sidebar-agents and sidebar-footer buckets absent).
+    const prePhase7 = makeSnapshot();
+    const convUnadopted = projectSidebarConversations(prePhase7, "regular", 5);
+    expect(convUnadopted.showStatusCounts).toBe(true);
+    expect(convUnadopted.showHoverCard).toBe(true);
+    expect(convUnadopted.showViewAll).toBe(true);
+    expect(projectSidebarAgents(prePhase7, "regular")).toEqual({
+      showSection: true,
+      showCounts: true,
+      showPinnedChip: true,
+      showDisplay: true,
+      showAdd: true,
+      showHistory: true,
+      showTerminal: true,
+    });
+    expect(projectSidebarFooter(prePhase7, "regular")).toEqual({
+      showSpaces: true,
+      showUsage: true,
+    });
+
+    // Adopted snapshot with web:regular overrides hiding all 12 Phase 7-0 controls while web:compact stays pinned.
+    const hiddenRegular = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          entries: [
+            { id: uIPlacementID(NAV_CONVERSATION_STATUS_COUNTS), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_HOVER_CARD), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_VIEW_ALL), visibility: "hidden" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_AGENTS_REGION),
+          entries: [
+            { id: uIPlacementID(NAV_SIDEBAR_AGENTS_SECTION), visibility: "hidden" },
+            { id: uIPlacementID(NAV_SIDEBAR_AGENTS_COUNTS), visibility: "hidden" },
+            { id: uIPlacementID(NAV_SIDEBAR_AGENTS_PINNED_CHIP), visibility: "hidden" },
+            { id: uIPlacementID(NAV_SIDEBAR_AGENTS_DISPLAY), visibility: "hidden" },
+            { id: uIPlacementID(NAV_SIDEBAR_AGENTS_ADD), visibility: "hidden" },
+            { id: uIPlacementID(NAV_SIDEBAR_HISTORY), visibility: "hidden" },
+            { id: uIPlacementID(NAV_SIDEBAR_TERMINAL), visibility: "hidden" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_FOOTER_REGION),
+          entries: [
+            { id: uIPlacementID(NAV_SIDEBAR_SPACES), visibility: "hidden" },
+            { id: uIPlacementID(NAV_SIDEBAR_USAGE), visibility: "hidden" },
+          ],
+        },
+      ],
+      { includePhase7: true },
+    );
+
+    const convReg = projectSidebarConversations(hiddenRegular, "regular", 5);
+    expect(convReg.showStatusCounts).toBe(false);
+    expect(convReg.showHoverCard).toBe(false);
+    expect(convReg.showViewAll).toBe(false);
+    expect(projectSidebarAgents(hiddenRegular, "regular")).toEqual({
+      showSection: false,
+      showCounts: false,
+      showPinnedChip: false,
+      showDisplay: false,
+      showAdd: false,
+      showHistory: false,
+      showTerminal: false,
+    });
+    expect(projectSidebarFooter(hiddenRegular, "regular")).toEqual({
+      showSpaces: false,
+      showUsage: false,
+    });
+
+    // Compact scope remains unaffected (pinned).
+    const convCompact = projectSidebarConversations(hiddenRegular, "compact", 5);
+    expect(convCompact.showStatusCounts).toBe(true);
+    expect(convCompact.showHoverCard).toBe(true);
+    expect(convCompact.showViewAll).toBe(true);
+    expect(projectSidebarAgents(hiddenRegular, "compact").showSection).toBe(true);
+    expect(projectSidebarFooter(hiddenRegular, "compact")).toEqual({ showSpaces: true, showUsage: true });
+  });
 });
 
 describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
@@ -234,6 +396,11 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     document.body.innerHTML = "";
     placementsState.value = undefined;
     placementsState.narrow = false;
+    placementsState.features = [];
+    placementsState.pins = undefined;
+    placementsState.sessions = undefined;
+    resetDirectionNames();
+    setShellEntry(true);
     setRecentCount(5);
     Reflect.deleteProperty(document, "fullscreenEnabled");
     Reflect.deleteProperty(document, "exitFullscreen");
@@ -380,5 +547,168 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(host.querySelector(`a[aria-label="${t("sidebar.new_chat")}"]`)).toBeNull();
     // Main chat stays host-protected.
     expect(host.querySelector(`a[aria-label="${t("sidebar.main_chat")}"]`)).not.toBeNull();
+  });
+
+  it("wires Phase 7-0 conversation-status-counts, conversation-view-all, conversation-hover-card, sidebar-agents, history, terminal, spaces, and usage runtime controls", async () => {
+    placementsState.features = [HOME_FEATURE];
+    setShellEntry(true);
+    placementsState.assistant = {
+      machine_id: "m1",
+      main: "main-chat",
+      leaders: ["leader-1"],
+      conversations: [
+        { machine_id: "m1", session_id: "main-chat", title: "Persona", cwd: "/work", status: "idle", state: "idle", assistant: true },
+        { machine_id: "m1", session_id: "leader-1", title: "Project Alpha", cwd: "/work", status: "idle", state: "idle", assistant: true },
+        ...chats,
+      ],
+    };
+    applyLeadersEvent([
+      { id: "leader-1", name: "Project Alpha", counts: { working: 1, needs_you: 2, user_check: 3 }, running: true } as never,
+    ]);
+    placementsState.pins = {
+      sessions: ["m1/agent-1"],
+      spaces: [],
+      directories: [],
+    };
+    placementsState.sessions = {
+      m1: [
+        { machine_id: "m1", session_id: "agent-1", title: "Worker 1", cwd: "/work", status: "needs_you", state: "needs_you", kind: "agent" },
+      ],
+    };
+
+    // 1. Default / unadopted snapshot keeps status counts, View all chats, hover card, Agents section, pinned chip, options menu, add button, History, and Terminal visible.
+    placementsState.value = makeSnapshot();
+    await act(async () => {
+      root.render(
+        <>
+          <Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />
+          <SidebarRowHoverHost />
+        </>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_STATUS_COUNTS}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_VIEW_ALL}"]`)).not.toBeNull();
+    expect(host.querySelector<HTMLElement>("[data-sidebar-root]")?.dataset.sidebarHoverCard).toBeUndefined();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_SECTION}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_PINNED_CHIP}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_DISPLAY}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_ADD}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_HISTORY}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_TERMINAL}"]`)).not.toBeNull();
+    // CollapseButton stays host-protected.
+    expect(host.querySelector("[data-sidebar-collapse]")).not.toBeNull();
+
+    // Folding Agents reveals the Agents header status counts (sidebar-agents-counts).
+    const agentsFoldBtn = host.querySelector<HTMLButtonElement>(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_SECTION}"] button[aria-expanded]`);
+    expect(agentsFoldBtn).not.toBeNull();
+    act(() => agentsFoldBtn!.click());
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_COUNTS}"]`)).not.toBeNull();
+
+    // 2. Hiding status-counts, view-all, hover-card, agents counts/pinned-chip/display/add/history/terminal updates the live Sidebar DOM.
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          entries: [
+            { id: uIPlacementID(NAV_CONVERSATION_STATUS_COUNTS), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_VIEW_ALL), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_HOVER_CARD), visibility: "hidden" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_AGENTS_REGION),
+          entries: [
+            { id: uIPlacementID(NAV_SIDEBAR_AGENTS_COUNTS), visibility: "hidden" },
+            { id: uIPlacementID(NAV_SIDEBAR_AGENTS_PINNED_CHIP), visibility: "hidden" },
+            { id: uIPlacementID(NAV_SIDEBAR_AGENTS_DISPLAY), visibility: "hidden" },
+            { id: uIPlacementID(NAV_SIDEBAR_AGENTS_ADD), visibility: "hidden" },
+            { id: uIPlacementID(NAV_SIDEBAR_HISTORY), visibility: "hidden" },
+            { id: uIPlacementID(NAV_SIDEBAR_TERMINAL), visibility: "hidden" },
+          ],
+        },
+      ],
+      { includePhase7: true },
+    );
+    await act(async () => {
+      root.render(
+        <>
+          <Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />
+          <SidebarRowHoverHost />
+        </>,
+      );
+      await Promise.resolve();
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_STATUS_COUNTS}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_VIEW_ALL}"]`)).toBeNull();
+    expect(host.querySelector<HTMLElement>("[data-sidebar-root]")?.dataset.sidebarHoverCard).toBe("off");
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_SECTION}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_COUNTS}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_DISPLAY}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_ADD}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_HISTORY}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_TERMINAL}"]`)).toBeNull();
+    // Unfold Agents and verify pinned chip stays hidden too.
+    act(() => host.querySelector<HTMLButtonElement>(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_SECTION}"] button[aria-expanded]`)?.click());
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_PINNED_CHIP}"]`)).toBeNull();
+
+    // 3. Hiding sidebar-agents-section removes AgentsBlock while keeping independent History & Terminal visible when pinned.
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_AGENTS_REGION),
+          entries: [{ id: uIPlacementID(NAV_SIDEBAR_AGENTS_SECTION), visibility: "hidden" }],
+        },
+      ],
+      { includePhase7: true },
+    );
+    act(() => {
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_AGENTS_SECTION}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_HISTORY}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_TERMINAL}"]`)).not.toBeNull();
+    // Main chat, AssistantSwitcher, and CollapseButton stay host-protected.
+    expect(host.querySelector('[data-ui-placement="core/navigation.switch-assistant"][data-ui-protected="true"]')).not.toBeNull();
+    expect(host.querySelector("[data-main-chat-row]")).not.toBeNull();
+    expect(host.querySelector("[data-sidebar-collapse]")).not.toBeNull();
+
+    // 4. Hiding sidebar-agents-add removes the new-agent button in SidebarRail.
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_AGENTS_REGION),
+          entries: [{ id: uIPlacementID(NAV_SIDEBAR_AGENTS_ADD), visibility: "hidden" }],
+        },
+      ],
+      { includePhase7: true },
+    );
+    act(() => {
+      root.render(<SidebarRail route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    expect(host.querySelector(`button[aria-label="${t("sidebar.new_agent")}"]`)).toBeNull();
+
+    // 5. UsageBars carries core/navigation.sidebar-usage placement marker.
+    act(() => {
+      root.render(
+        <UsageBars
+          accounts={[
+            {
+              id: "acc-1",
+              provider: "codex",
+              name: "Codex",
+              source: "api",
+              windows: [{ label: "7d", remaining_percent: 50, used_percent: 50, resets_at: new Date(Date.now() + 86_400_000).toISOString() }],
+            } as never,
+          ]}
+        />,
+      );
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_SIDEBAR_USAGE}"]`)).not.toBeNull();
   });
 });

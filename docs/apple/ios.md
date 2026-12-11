@@ -3096,7 +3096,8 @@ hub sends (`GET /api/v1/assistant`, the value in effect). Who it is for: people 
 | --- | --- | --- | --- |
 | Starting tasks | Start What I Ask Right Away | `start_requested_tasks` (on) | switch |
 | | New Tasks Prefer | `task_workspace_preference` (`prefer-existing`) | menu: Existing / New Workspaces |
-| Task orchestration | Task Orchestration | `orchestration_policy` (`guided`) | menu: Guided (default), Model-led, Full Autonomy |
+| Task orchestration | Task Orchestration | `orchestration_policy` (`guided`) | menu: Guided (default), Full Autonomy |
+| | Shorter Assistant Instructions, Fewer Repeated Context, Shorter Task Worker Instructions | `prompt_runtime_slim`, `prompt_context_dedup`, `prompt_worker_slim` (effective values) | switch each; read-only while on under Full Autonomy |
 | Follow-up | Main Chat Supervises Its Own Tasks | `main_supervises_own_tasks` (off) | switch |
 | | Follow Up Every Agent Persona Starts | `agent_tasks` (off) | switch |
 | Tidying up | Stop Idle Agents After | `idle_close_hours` (12; 0 never; at most 8760) | menu: Never, 1, 2, 4, 8, 12, 24, 48 hours, 1 week, Custom… |
@@ -3118,7 +3119,15 @@ hub sends (`GET /api/v1/assistant`, the value in effect). Who it is for: people 
   own write is out.
 - **Full Autonomy** (#26391): choosing it sends nothing yet; an alert says what then runs without a card and what still
   asks. Cancel keeps the policy; Turn On sends the one write that carries `confirm_autonomous: true` (the hub refuses
-  `autonomous` without it). Stepping down to Model-led or Guided is one tap with no alert and no bundle sheet.
+  `autonomous` without it). Stepping down to Guided is one tap with no alert.
+- **Two tiers** (RFC #29028): `model_led` is retired. An older hub that still reports it shows Guided in the menu, and
+  choosing Guided there writes `guided`; `model_led` is never offered or written, and the former bundle sheet and its
+  `/api/v1/assistant/settings/model-led-bundle` calls are gone. When the hub's answer carries
+  `orchestration_policy_notice: "model_led_retired"`, the section shows a one-time notice; Got It hides it on this
+  device (`@AppStorage`), and nothing is written to the hub. The notice never fails a write.
+- **Prompt-slimming switches** (#29028): each row shows the value the hub reports and saves only its own field. Under
+  Full Autonomy a switch the hub reports on is read-only and says so; a hub from before the series that lets a saved
+  `false` win there keeps that switch editable. A hub without the fields shows no rows.
 - **Not here**: `inbox_signals` (Tell supervisors about new messages) moves to the Inbox's own settings (#4524).
 - **Mock hub**: the default mock sends every field with the hub's defaults and checks a `PUT` as the hub does;
   `MOCK_LEGACY_HUB=1` has none of them. Debug launch: `-openAssistantPage agentFollowUp`.

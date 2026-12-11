@@ -146,6 +146,7 @@
   "decision_visual_screenshot_default": "Screenshot {n}",
   "decision_visual_screenshot_fallback_link": "Image preview unavailable in card — open link: {link}",
   "decision_visual_screenshot_unavailable": "Image preview unavailable (open task to inspect)",
+  "decision_visual_screenshot_unavailable_badge": "Image unavailable",
   "decision_visual_links_heading": "**Previews & recordings**",
   "decision_visual_link_kind_preview": "Preview",
   "decision_visual_link_kind_recording": "Recording",
