@@ -7129,7 +7129,7 @@ Since 2026-11-04 computers are connected by the manager that carries them (curre
   - Call `devices.ssh_probe {ssh_host}` → `{outcome}` on the built-in manager if it advertises `devices.ssh_probe`. The manager runs a cancellable SSH test and returns a stable outcome (`ok` on success). Raw SSH diagnostics stay in the manager process.
   - Calls `devices.machines.put {entry}` → `{}`, `devices.machines.remove {machine_id}` → `{removed}`, `devices.machines.get {machine_id}` → `{entry}`: the hub's edits of a manager's own list of computers (its `manager.json` `machines`), and an entry as the manager has it (its secrets too: a move hands it to the new manager). Only for a manager the hub handed `machines_own` in `devices` (one that named the capability `machines.own`): the first such hand-over's `machines` is taken over as its own, and from then on its own list is the list, which later hand-overs don't change. A manager not handed `machines_own`, or whose list was not taken over as its own, refuses them `not_own_list`; `get` of a machine it does not have, `no_device` ([managers.md](../assistant/managers.md) ("Each manager's computers")).
   - Calls `devices.engine.get {machine_id}` → `{machine_id, choice?}`, `devices.engine.put {machine_id, choice: {hosts, default}}` → `{}`: a computer's engine choice as the manager keeps it in its own settings (`choice` absent: never chosen). A move reads it from the manager the computer leaves and puts it in the one it goes to before handing the computer over (#3611).
-  - Call `devices.usage_gateway_accounts {}` → `{sources, accounts}`: the account list of account-pool gateways among the quota sources, as last read by the manager (it doesn't query the gateway; no keys or addresses; #4576, `docs/server/usage-windows.md` ("The gateway's account list")).
+  - Call `devices.usage_gateway_accounts {}` → `{sources, accounts}`: the account list of account-pool gateways among the quota sources, as last read by the manager (it doesn't query the gateway; no keys or addresses; #4576, `docs/server/usage-windows.md` ("The gateway's account list")). An account may additionally carry optional `model_availability` answers; an absent or empty list preserves account-level consumers.
     The extensions' `usage.gateway_accounts` (permission `usage_gateways`, `docs/extensions/extensions.md` ("Quota")) is asked of it in-process by the extension manager inside the manager; the hub doesn't call it.
   - Routes the manager answers itself (`devicewire.Routes`) are forwarded via `http.request`: `POST /api/v1/machines/{mid}/reconnect`, `PUT …/engine`, `GET/PUT …/herdr`, `POST …/herdr/start`, `GET …/herdr/sessions`, `PUT …/herdr/sessions/blocked`, `GET/PUT …/botmux`, `POST …/deploy`, `GET …/diagnosis`, `POST …/cleanup`, `GET …/storage/usage`, `POST …/storage/trash`, `POST …/storage/trash/undo`, `POST …/storage/trash/purge`, `GET …/claude-dirs`, `PUT …/claude-dirs/blocked`, `GET/PUT …/claude-live-replies`, `GET/PUT …/clipboard`, `GET/PUT …/clipboard/settings`, `GET …/files/operations/{oid}`, `POST …/link-switch`.
 - **Relay channel** `GET /api/v1/bus/relay` (WebSocket, the manager's bus token, same authentication as `/api/v1/bus`; only the manager that carries computers can open it): `?id=` takes over a connection the hub holds; `?hub=<hub_id>&machine=<id>` asks for a node stream to that hub's computer through that hub (if the hub can't open it, it returns 502 before upgrading, with `error` as the reason).
@@ -8419,12 +8419,15 @@ the current Manager cannot serve the contract.
   projectable client scopes named in the layout or recommendation. Unrecognized scopes remain in the stored layout.
   The public recommendation includes Web conversation and message actions, the sidebar conversation menu, and built-in
   controls for Agents, file browsing and preview, Git workspaces, Terminal, Inbox, Overview, Tasks, routines and
-  subscriptions, Devices, Spaces, Messages and link previews. The secondary-page entries use Web registry IDs and
-  Web-only host bindings. Independent module controls stay with their modules.
+  subscriptions, Devices, Spaces, Messages and link previews. The catalog reuses Web registry IDs and binds existing
+  native controls in Inbox, Tasks, Agents, Terminal, Files and generic Web and document previews. Independent module
+  controls stay with their modules.
   The catalog also describes native conversation header, message footer, composer and mobile tab controls where clients
-  implement them. Defaults follow each host's existing toolbar, menu or hidden placement. The Web compact scope moves
-  New agent in the Agents directory and the Inbox detail task and to-do actions into their phone menus. Clients apply
-  their own availability rules for individual conversations, messages and window layouts.
+  implement them. A host binding records that the client implements the control in that region. Clients apply the
+  control's existing contextual availability rules and preserve their native presentation.
+  Defaults inherit from global to form factor to client and form factor. Client buckets override only the differing
+  defaults or bindings. For example, HarmonyOS shows Agents search in More at compact widths and directly at regular
+  widths. Web compact puts New agent and the Inbox detail task and to-do actions in More.
   New entries and host bindings appear in the recommendation. An existing owner's accepted baseline gains them
   only through a confirmed `adopt_recommendation` operation.
 - PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named

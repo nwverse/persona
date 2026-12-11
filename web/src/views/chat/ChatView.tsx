@@ -110,16 +110,26 @@ import { ChatHeaderActions } from "./ChatHeaderActions";
 import {
   CONVERSATION_ARCHIVE,
   CONVERSATION_ASK_ON_SIDE,
+  CONVERSATION_CLEAR,
+  CONVERSATION_COMPACT,
+  CONVERSATION_COPY_SESSION_ID,
+  CONVERSATION_DELETE,
   CONVERSATION_EXPORT,
   CONVERSATION_FILES,
   CONVERSATION_FIND,
+  CONVERSATION_GIT,
   CONVERSATION_KNOWLEDGE,
   CONVERSATION_LOCATE_IN_SIDEBAR,
+  CONVERSATION_MUTE,
   CONVERSATION_NEW_CHAT,
+  CONVERSATION_NEW_MAIN,
+  CONVERSATION_PIN,
+  CONVERSATION_REVIEW_CHANGES,
   CONVERSATION_RENAME,
   CONVERSATION_SESSION_OVERVIEW,
   CONVERSATION_SHARE,
   CONVERSATION_TASKS,
+  CONVERSATION_TERMINAL,
   projectConversationHeaderPlacements,
   resolveConversationHeaderPlacements,
   type ChatHeaderOfferedAction,
@@ -171,7 +181,7 @@ import { stoppedClaudeModes } from "../../lib/model-switch";
 import { permissionsCommand } from "../../lib/permissions-command";
 import { agentMenuLayout, isSpatialUi, openAgentSpatial } from "../AgentMenus";
 import { ChatSidebarButton } from "../ShellSwitch";
-import { appArchiveDeps, archiveAgent, archiveOffers, useArchived } from "../../lib/agent-archives";
+import { appArchiveDeps, archiveAgent, archiveOffers, offerSessionDelete, useArchived } from "../../lib/agent-archives";
 import { isUltracodeQueued, lostShown, ultracodeQueueDone } from "../../lib/ultracode";
 import { ChatActionsContext, liveValue, registerChatActions, type ChatActions } from "./chat-actions";
 import { preloadQueuePanel, QueueStrip } from "./QueueStrip";
@@ -5351,7 +5361,12 @@ export const Header = memo(function Header({
   const { items: assistantItems, dialogs: assistantDialogs } = useAssistantMenu(assistant ? session : undefined);
   const assistantKnowledgeItem = assistantItems.find((item) => item.key === "kb");
   const assistantArchiveItem = assistantItems.find((item) => item.key === "archive");
-  const otherAssistantItems = assistantItems.filter((item) => item.key !== "kb" && item.key !== "archive");
+  const assistantCompactItem = assistantItems.find((item) => item.key === "compact");
+  const assistantClearItem = assistantItems.find((item) => item.key === "clear");
+  const assistantNewMainItem = assistantItems.find((item) => item.key === "newmain");
+  const otherAssistantItems = assistantItems.filter(
+    (item) => item.key !== "kb" && item.key !== "archive" && item.key !== "compact" && item.key !== "clear" && item.key !== "newmain",
+  );
   const feishu = externalLink(session);
   const linkedTodo = session?.todo ?? session?.completed_todo;
   const resolvedLocateTarget = !chrome
@@ -5364,6 +5379,34 @@ export const Header = memo(function Header({
     (e: unknown) => toast(errorText(e), "error"),
   );
   const locateLabel = t("chat-chatview.locate_in_sidebar");
+  const compactHeaderWidth = logicalWidth > 0 && logicalWidth < 640;
+  const gitProjectedPinned = Boolean(
+    projectedPlacements?.[compactHeaderWidth ? "compact" : "regular"].entries.some(
+      (entry) => entry.id === CONVERSATION_GIT && entry.visibility === "pinned",
+    ),
+  );
+  const clearAction = assistantClearItem
+    ? {
+        label: assistantClearItem.label,
+        icon: assistantClearItem.icon ?? ("retry" as const),
+        disabled: assistantClearItem.disabled,
+        onSelect: assistantClearItem.onSelect,
+      }
+    : directionClear
+      ? {
+          label: t("assistant-assistantchat.clear"),
+          icon: "retry" as const,
+          disabled: directionClear.busy,
+          onSelect: () => { void directionClear.clear(); },
+        }
+      : sessionClear
+        ? {
+            label: t("assistant-assistantchat.clear"),
+            icon: "retry" as const,
+            disabled: sessionClear.busy,
+            onSelect: () => { void sessionClear.clear(); },
+          }
+        : undefined;
   const offeredHeaderActions: ChatHeaderOfferedAction[] = [];
   if (placement) {
     offeredHeaderActions.push({
@@ -5474,20 +5517,135 @@ export const Header = memo(function Header({
       onSelect: () => { if (agentArchiveOffer !== "busy") void archiveAgent(session, false, appArchiveDeps); },
     });
   }
-  const { compact, toolbar, overflow, overflowIds } = resolveConversationHeaderPlacements(
+  if (showTerminal && phone && !(isAgentMenu && !chrome && terminalVisible)) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_TERMINAL,
+      menuKey: "terminal",
+      label: t("lib-terminals.terminal"),
+      icon: "terminal",
+      checked: view === "term",
+      attentionDot: (view === "term" ? viewDot : termDot)
+        ? { title: t("chat-chatview.terminal_waits_you"), terminalWaits: view === "chat" }
+        : undefined,
+      onSelect: flipView,
+    });
+  } else if (openPanelTerminal && phone) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_TERMINAL,
+      menuKey: "terminal",
+      label: t("lib-terminals.terminal"),
+      icon: "terminal",
+      attentionDot: termDot ? { title: t("chat-chatview.terminal_waits_you"), terminalWaits: true } : undefined,
+      onSelect: openPanelTerminal,
+    });
+  }
+  if (assistantCompactItem) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_COMPACT,
+      menuKey: "compact",
+      label: assistantCompactItem.label,
+      icon: assistantCompactItem.icon ?? "layers",
+      disabled: assistantCompactItem.disabled,
+      onSelect: assistantCompactItem.onSelect,
+    });
+  }
+  if (clearAction) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_CLEAR,
+      menuKey: "clear",
+      label: clearAction.label,
+      icon: clearAction.icon,
+      disabled: clearAction.disabled,
+      onSelect: clearAction.onSelect,
+    });
+  }
+  if (assistantNewMainItem) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_NEW_MAIN,
+      menuKey: "newmain",
+      label: assistantNewMainItem.label,
+      icon: assistantNewMainItem.icon ?? "compose",
+      disabled: assistantNewMainItem.disabled,
+      onSelect: assistantNewMainItem.onSelect,
+    });
+  }
+  if (session && !assistant) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_PIN,
+      menuKey: "pin",
+      label: pinned ? t("chat-chatview.unpin") : t("chat-chatview.pin"),
+      icon: "pin",
+      pressed: pinned,
+      onSelect: () => { void flipPin(session); },
+    });
+    offeredHeaderActions.push({
+      id: CONVERSATION_MUTE,
+      menuKey: "mute",
+      label: muted ? t("chat-chatview.unmute") : t("chat-chatview.mute"),
+      icon: muted ? "bell" : "bellOff",
+      pressed: muted,
+      onSelect: () => { void flipMute(); },
+    });
+  }
+  if (showFiles && (compactHeaderWidth || gitProjectedPinned)) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_GIT,
+      menuKey: "git",
+      label: "Git",
+      icon: "git",
+      active: here("git"),
+      checked: here("git"),
+      onSelect: openGit,
+    });
+  }
+  if (showFiles && reviews) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_REVIEW_CHANGES,
+      menuKey: "review",
+      label: t("chat-chatview.review_changes"),
+      icon: "pullRequest",
+      active: here("review"),
+      checked: here("review"),
+      onSelect: openReview,
+    });
+  }
+  if (session) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_COPY_SESSION_ID,
+      menuKey: "sid",
+      label: t("chat-chatview.copy_session_id"),
+      icon: "copy",
+      onSelect: () => { void copyText(session.session_id); },
+    });
+  }
+  if (session && !archived && offerSessionDelete(session, features)) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_DELETE,
+      menuKey: "delete",
+      label: t("chat-chatview.delete_chat"),
+      icon: "trash",
+      danger: true,
+      onSelect: () => setDialog("delete"),
+    });
+  }
+  const { toolbar, overflow, overflowIds } = resolveConversationHeaderPlacements(
     logicalWidth,
     offeredHeaderActions,
     projectedPlacements,
   );
+  const toolbarHasTerminal = toolbar.some((action) => action.key === CONVERSATION_TERMINAL);
   const overflowMenuItems: MenuItem[] = overflow.flatMap((action) => {
     // Agent sessions keep their rich archive row (busy detail + hairline) inside chatArchiveItems when placed in More.
     if (action.key === CONVERSATION_ARCHIVE && !assistant && session) return [];
+    // Session delete keeps its danger row inside chatArchiveItems when placed in More.
+    if (action.key === CONVERSATION_DELETE && session) return [];
     return [{
       key: action.menuKey ?? action.key,
       label: action.menuLabel ?? action.label,
       icon: action.menuIcon ?? action.icon,
       checked: action.checked,
       disabled: action.disabled,
+      danger: action.danger,
       detail: action.detail,
       onSelect: action.onSelect,
     }];
@@ -5496,7 +5654,10 @@ export const Header = memo(function Header({
   const menuLayout = agentMenuLayout.useModule(Boolean(session && menu.anchor));
   const archiveMenuItems = session && menuLayout
     ? menuLayout.chatArchiveItems(session, features, archived, () => setDialog("delete"))
-        .filter((item) => item.key !== "archive" || overflowIds.has(CONVERSATION_ARCHIVE))
+        .filter((item) =>
+          (item.key !== "archive" || overflowIds.has(CONVERSATION_ARCHIVE)) &&
+          (item.key !== "delete" || overflowIds.has(CONVERSATION_DELETE)),
+        )
     : [];
   const own: MenuItem[] = session
     ? [
@@ -5512,10 +5673,6 @@ export const Header = memo(function Header({
         // not twice: an agent's ⋯ has its Mark as seen above, which is the same action
         ...(unread && !(isAgentMenu && canMarkAgentSeen(session, muted)) ? [{ key: "mark-read", label: t("mark-read.action"), icon: "check" as const, onSelect: readNow }] : []),
         ...otherAssistantItems,
-        ...(directionClear ? [{ key: "clear", label: t("assistant-assistantchat.clear"), icon: "retry" as const,
-          disabled: directionClear.busy, onSelect: () => void directionClear.clear() }] : []),
-        ...(sessionClear ? [{ key: "clear", label: t("assistant-assistantchat.clear"), icon: "retry" as const,
-          disabled: sessionClear.busy, onSelect: () => void sessionClear.clear() }] : []),
         ...(onManageReviews ? [{ key: "review-shares", label: t("review-sharing.manage_action"), icon: "external" as const, onSelect: onManageReviews }] : []),
         ...(linkedTodo
           ? [
@@ -5570,8 +5727,6 @@ export const Header = memo(function Header({
         ...(allowed.includes("attach") ? [{ key: "attach", label: t("chat-chatview.attach"), icon: "link" as const, onSelect: () => void attach() }] : []),
         // Panel entries already visible as right-toolbar buttons on desktop stay in ⋯ only on phone viewports.
         ...(sides && phone ? [{ key: "sides", label: t("chat-chatview.side_sessions_count", { count: sides.count }), icon: "sideSessions" as const, checked: sides.open, onSelect: sides.onToggle }] : []),
-        ...(showTerminal && phone && !(isAgentMenu && !chrome && terminalVisible) ? [{ key: "terminal", label: t("lib-terminals.terminal"), icon: "terminal" as const, checked: view === "term", onSelect: flipView }] : []),
-        ...(openPanelTerminal && phone ? [{ key: "terminal", label: t("lib-terminals.terminal"), icon: "terminal" as const, onSelect: openPanelTerminal }] : []),
         ...(resumeOffer !== "hidden"
           ? [{ key: "resume-terminal", label: t("chat-chatview.resume_in_terminal"), icon: "play" as const, disabled: resumeOffer === "no_engine", detail: resumeOffer === "no_engine" ? t("chat-chatview.resume_no_engine", { computer: machineName }) : undefined, onSelect: resumeHere }]
           : []),
@@ -5581,10 +5736,6 @@ export const Header = memo(function Header({
         ...(onContinueTakeover && takeoverLabels
           ? [{ key: "takeover-continue", label: takeoverLabels.continueNew, icon: "compose" as const, disabled: takeoverBusy, onSelect: onContinueTakeover }]
           : []),
-        ...(showFiles && compact ? [
-          { key: "git", label: "Git", icon: "git" as const, checked: here("git"), onSelect: openGit },
-        ] : []),
-        ...(showFiles && reviews ? [{ key: "review", label: t("chat-chatview.review_changes"), icon: "pullRequest" as const, checked: here("review"), onSelect: openReview }] : []),
         ...overflowMenuItems,
         ...sessionReviewItems,
         // a run of a comparison (#8916): back to its runs' page
@@ -5597,9 +5748,6 @@ export const Header = memo(function Header({
         { key: "info", label: t("chat-chatview.session_info"), icon: "info", onSelect: () => setDialog("info") },
         // an Orca native chat's space is its Orca worktree, renamed there like a terminal's (#17053)
         ...(!assistant && session.space_id && !homeSession(session) && (!session.source_kind || orcaChatRenamesSpace(session)) ? [{ key: "space", label: t("chat-chatview.rename_space"), icon: "folder" as const, onSelect: () => setDialog("space") }] : []),
-        ...(!assistant ? [{ key: "mute", label: muted ? t("chat-chatview.unmute") : t("chat-chatview.mute"), icon: muted ? ("bell" as const) : ("bellOff" as const), onSelect: () => void flipMute() }] : []),
-        ...(!assistant ? [{ key: "pin", label: pinned ? t("chat-chatview.unpin") : t("chat-chatview.pin"), icon: "pin" as const, onSelect: () => void flipPin(session) }] : []),
-        { key: "sid", label: t("chat-chatview.copy_session_id"), icon: "copy", onSelect: () => copyText(session.session_id) },
         ...(session.cwd ? [{ key: "cwd", label: t("chat-chatview.copy_folder"), icon: "folder" as const, onSelect: () => copyText(session.cwd) }] : []),
         ...(allowed.includes("resume") ? [{ key: "resume", label: t("chat-chatview.copy_resume_command"), icon: "terminal" as const, onSelect: () => copyText(resumeCommand(session)) }] : []),
         ...archiveMenuItems,
@@ -5728,13 +5876,13 @@ export const Header = memo(function Header({
       {/* at every width, a press away (the owner, 2026-12-04): on a phone too, beside the ⋯ rather than in it */}
       {screenOffered && <IconButton icon="monitor" label={t("chat-chatview.screen")} onClick={openScreen} active={screenOpen} />}
       {/* the terminal: one button to the other view at every width (cindy's terminal is one of its right sidebar's tabs) */}
-      {view && onView && (
+      {view && onView && !toolbarHasTerminal && (
         <span className="relative flex shrink-0" title={(view === "term" ? viewDot : termDot) ? t("chat-chatview.terminal_waits_you") : undefined}>
           <IconButton icon={view === "chat" ? "terminal" : "chat"} label={t(view === "chat" ? "lib-terminals.terminal" : "chat-chatview.chat")} onClick={flipView} />
           {(view === "term" ? viewDot : termDot) && <span aria-hidden data-terminal-waits={view === "chat" || undefined} className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs" />}
         </span>
       )}
-      {openPanelTerminal && (
+      {openPanelTerminal && !toolbarHasTerminal && (
         <span className="relative flex shrink-0" title={termDot ? t("chat-chatview.terminal_waits_you") : undefined}>
           <IconButton icon="terminal" label={t("lib-terminals.terminal")} onClick={openPanelTerminal} />
           {termDot && <span aria-hidden data-terminal-waits className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs" />}

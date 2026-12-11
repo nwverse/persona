@@ -153,6 +153,7 @@ not signed in or session expired is 401 `login_required`, a wrong CSRF token is 
 | `POST logout` | Sign out; if the session in the database could not be deleted, it still clears the cookie but returns 500 `logout_failed` (a copy of the cookie can still sign in until it expires) |
 | `POST password` `{"current", "new"}` | Change the password; all other sessions are invalidated |
 | `GET overview` | `hub` (`hub_id`, `name`, `name_set`, `default_name`, `version`, `started_at`, `os`, `arch`, `container`, `can_restart`), `listen`, `public_url`, `tls` (`listen`, `port`, `fp`; null when off), `endpoints`, `machines` (`total`, `online`), `devices`, `restart` |
+| `GET managers` | Read-only assistant roster with `managers` (an array, empty as `[]`) and `default` (the default assistant ID). Each entry has `id`, `name`, `online`, and optional `default`, `builtin`, `host`, `version`, `last_seen`. Without a manager store, the roster shows connected assistants and the built-in assistant when enabled. |
 | `PUT hub` `{"name"}` | Change the hub name (empty string = use the default name), effective immediately |
 | `POST doctor` | Run `hub doctor`'s checks once: `{"items": [{"level": "ok｜problem｜info", "item", "detail"}], "next": ["…"], "ran_at"}`, worded in the request's language (`Accept-Language`, else the user's), not the terminal's; `detail`'s later lines belong to the item (addresses, devices, firewall rules) |
 | `POST restart` | Restart the hub (only when `can_restart`); 409 `not_supervised` |
