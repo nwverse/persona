@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -84,25 +85,8 @@ type waitUntilArgs struct {
 	DeployContains *parkDeployment `json:"deploy_contains,omitempty"`
 }
 
-const (
-	waitWatchChangedExample = `{"reason":"CI status changes","watch":{"command":"gh run list --limit 1 --json status","trigger":"changed"}}`
-	waitWatchAnyExample     = `{"reason":"CI finishes","watch":{"command":"gh run list --limit 1 --json conclusion","trigger":"match_any","match_any":["success","failure","cancelled"]}}`
-	waitPRExample           = `{"reason":"PR reaches a terminal state","url":"https://github.com/example/project/pull/42","pr_event":"terminal"}`
-	waitDeployExample       = `{"reason":"Hub serves the new commit","deploy_contains":{"environment":"local_hub","repository":"nwverse/persona","commit":"0123456789abcdef0123456789abcdef01234567"}}`
-)
-
 func waitUntilArgumentError(a waitUntilArgs, err error) error {
-	example := waitWatchChangedExample + "\n" + waitWatchAnyExample
-	switch {
-	case a.Watch != nil:
-	case a.URL != "" || a.PREvent != "":
-		example = waitPRExample
-	case a.DeployContains != nil:
-		example = waitDeployExample
-	default:
-		example += "\n" + waitPRExample + "\n" + waitDeployExample
-	}
-	return fmt.Errorf("%w\nExample arguments (adapt identifiers to your task):\n%s", err, example)
+	return callerror.WaitUntilArguments(err, a.Watch != nil, a.URL != "" || a.PREvent != "", a.DeployContains != nil)
 }
 
 func (s *Service) waitUntilOn(ctx context.Context) bool {

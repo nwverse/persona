@@ -1554,8 +1554,6 @@ var agentStartListTimeout = 15 * time.Second
 // agentStartAdoptRetry is the one wait before a second adoption list: the hub's held list can lag the node.
 var agentStartAdoptRetry = 200 * time.Millisecond
 
-// failAgentStartTodo records a definite no-start on its own bounded context. The caller may already be cancelled even
-// though the detached start has returned a definite refusal; only unknown outcomes take startedWithoutAnswer instead.
 // resolveAgentStartTodo resolves explicit association or the unambiguous prompt fallback. Inferred IDs that are
 // unknown or outside this conversation's task scope are ignored; an explicit one is an authorization/state error.
 func (s *Service) resolveAgentStartTodo(ctx context.Context, self, explicit, prompt string) (Todo, error) {
@@ -1571,15 +1569,7 @@ func (s *Service) resolveAgentStartTodo(ctx context.Context, self, explicit, pro
 		return t, nil
 	}
 	var candidates []Todo
-	seen := map[string]bool{}
 	for _, id := range dispatchguard.PromptTodoIDs(prompt) {
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		if _, ok := s.todoNow(id); !ok {
-			continue
-		}
 		if t, err := s.taskTodoForConversation(ctx, self, id); err == nil && !t.closedForGood() {
 			candidates = append(candidates, t)
 		}
@@ -1597,6 +1587,7 @@ func (s *Service) resolveAgentStartTodo(ctx context.Context, self, explicit, pro
 	return Todo{}, nil
 }
 
+// failAgentStartTodo records a definite no-start even if the caller's context was cancelled.
 func (s *Service) failAgentStartTodo(ctx context.Context, id, reason string, run *db.TodoRun) error {
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()

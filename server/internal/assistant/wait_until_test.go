@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -134,12 +135,12 @@ func TestWaitUntilDefaultsTimeoutAndExplainsRegistrationErrors(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	enableWaitUntilForTest(t, s)
 	for _, tc := range []struct{ raw, example string }{
-		{`{"watch":{"command":"gh run list","trigger":"changed"}}`, waitWatchChangedExample},
-		{`{"reason":"CI","watch":{"trigger":"changed"}}`, waitWatchChangedExample},
-		{`{"reason":"CI","watch":{"command":"gh run list","trigger":"match","match":"succeeded|failed"}}`, waitWatchAnyExample},
-		{`{"reason":"CI","watch":{"command":"gh run list","trigger":"changed"},"pr_event":"merged"}`, waitWatchAnyExample},
-		{`{"reason":"PR","pr_event":"merged"}`, waitPRExample},
-		{`{"reason":"deploy","deploy_contains":{"environment":"local_hub"}}`, waitDeployExample},
+		{`{"watch":{"command":"gh run list","trigger":"changed"}}`, callerror.WaitWatchChangedExample},
+		{`{"reason":"CI","watch":{"trigger":"changed"}}`, callerror.WaitWatchChangedExample},
+		{`{"reason":"CI","watch":{"command":"gh run list","trigger":"match","match":"succeeded|failed"}}`, callerror.WaitWatchAnyExample},
+		{`{"reason":"CI","watch":{"command":"gh run list","trigger":"changed"},"pr_event":"merged"}`, callerror.WaitWatchAnyExample},
+		{`{"reason":"PR","pr_event":"merged"}`, callerror.WaitPRExample},
+		{`{"reason":"deploy","deploy_contains":{"environment":"local_hub"}}`, callerror.WaitDeployExample},
 	} {
 		res := s.agentTool(t.Context(), "box", "s1", "wait_until", json.RawMessage(tc.raw))
 		if !res.IsError || !strings.Contains(resultText(res), tc.example) || !json.Valid([]byte(tc.example)) {
@@ -147,7 +148,7 @@ func TestWaitUntilDefaultsTimeoutAndExplainsRegistrationErrors(t *testing.T) {
 		}
 	}
 	before := time.Now()
-	res := s.agentTool(t.Context(), "box", "s1", "wait_until", json.RawMessage(waitPRExample))
+	res := s.agentTool(t.Context(), "box", "s1", "wait_until", json.RawMessage(callerror.WaitPRExample))
 	if res.IsError {
 		t.Fatal(resultText(res))
 	}

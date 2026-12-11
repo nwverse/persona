@@ -16,12 +16,35 @@ package callerror
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+const (
+	WaitWatchChangedExample = `{"reason":"CI status changes","watch":{"command":"gh run list --limit 1 --json status","trigger":"changed"}}`
+	WaitWatchAnyExample     = `{"reason":"CI finishes","watch":{"command":"gh run list --limit 1 --json conclusion","trigger":"match_any","match_any":["success","failure","cancelled"]}}`
+	WaitPRExample           = `{"reason":"PR reaches a terminal state","url":"https://github.com/example/project/pull/42","pr_event":"terminal"}`
+	WaitDeployExample       = `{"reason":"Hub serves the new commit","deploy_contains":{"environment":"local_hub","repository":"nwverse/persona","commit":"0123456789abcdef0123456789abcdef01234567"}}`
+)
+
+// WaitUntilArguments adds example arguments for the condition the caller attempted to supply.
+func WaitUntilArguments(err error, hasWatch, hasPR, hasDeploy bool) error {
+	example := WaitWatchChangedExample + "\n" + WaitWatchAnyExample
+	switch {
+	case hasWatch:
+	case hasPR:
+		example = WaitPRExample
+	case hasDeploy:
+		example = WaitDeployExample
+	default:
+		example += "\n" + WaitPRExample + "\n" + WaitDeployExample
+	}
+	return fmt.Errorf("%w\nExample arguments (adapt identifiers to your task):\n%s", err, example)
+}
 
 // Delivered is what err says the node did with a write ("none", "unknown", "yes"), "" when it says nothing.
 func Delivered(err error) string {
