@@ -24,12 +24,12 @@ func diskCondition() assistantwire.TodoCondition {
 
 func TestDiskConditionExactMountBoundariesAndFreshness(t *testing.T) {
 	now := time.Unix(2000000000, 0)
-	for _, op := range []string{"lt", "lte", "gt", "gte"} {
+	for _, op := range []assistantwire.TodoConditionComparison{assistantwire.TodoConditionComparisonLT, assistantwire.TodoConditionComparisonLTE, assistantwire.TodoConditionComparisonGT, assistantwire.TodoConditionComparisonGTE} {
 		for _, free := range []int64{99, 100, 101} {
 			c := diskCondition()
 			c.Comparison = op
 			sample := &proto.MetricSample{T: now.Unix(), Disks: []proto.DiskSpace{{Mount: "/", Free: 0, Total: 1000}, {Mount: "/data", Free: free, Total: 1000}}}
-			want := "cleared"
+			want := assistantwire.TodoConditionStateCleared
 			if compareCondition(free, int64(100), op) {
 				want = "active"
 			}
@@ -46,7 +46,7 @@ func TestDiskConditionExactMountBoundariesAndFreshness(t *testing.T) {
 	for _, free := range []int64{99, 100, 101} {
 		sample := &proto.MetricSample{T: now.Unix(), Disks: []proto.DiskSpace{{Mount: "/data", Free: free, Total: 1000}}}
 		got, _ := evaluateCondition(c, sample, now)
-		want := "active"
+		want := assistantwire.TodoConditionStateActive
 		if free > 100 {
 			want = "cleared"
 		}

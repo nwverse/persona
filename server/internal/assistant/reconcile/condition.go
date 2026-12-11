@@ -28,10 +28,10 @@ func validateCondition(c assistantwire.TodoCondition) error {
 	validText := func(s string, limit int) bool {
 		return s != "" && len(s) <= limit && strings.TrimSpace(s) == s && !strings.ContainsFunc(s, unicode.IsControl)
 	}
-	if c.Kind != "machine_disk" || !validText(string(c.MachineID), 200) || !validText(c.Mount, 512) {
+	if !c.Kind.Valid() || !validText(string(c.MachineID), 200) || !validText(c.Mount, 512) {
 		return errors.New("machine_disk requires machine_id and an exact mount")
 	}
-	if c.Comparison != "lt" && c.Comparison != "lte" && c.Comparison != "gt" && c.Comparison != "gte" {
+	if !c.Comparison.Valid() {
 		return errors.New("comparison must be lt, lte, gt or gte")
 	}
 	if (c.FreeBytes == nil) == (c.UsedPercent == nil) {
@@ -46,40 +46,40 @@ func validateCondition(c assistantwire.TodoCondition) error {
 	return nil
 }
 
-func compareCondition[T int64 | float64](value, threshold T, op string) bool {
+func compareCondition[T int64 | float64](value, threshold T, op assistantwire.TodoConditionComparison) bool {
 	switch op {
-	case "lt":
+	case assistantwire.TodoConditionComparisonLT:
 		return value < threshold
-	case "lte":
+	case assistantwire.TodoConditionComparisonLTE:
 		return value <= threshold
-	case "gt":
+	case assistantwire.TodoConditionComparisonGT:
 		return value > threshold
-	case "gte":
+	case assistantwire.TodoConditionComparisonGTE:
 		return value >= threshold
 	}
 	return false
 }
 
 // Missing, ambiguous, future and older-than-three-samples metrics never prove that the premise cleared.
-func evaluateCondition(c assistantwire.TodoCondition, sample *proto.MetricSample, now time.Time) (string, string) {
+func evaluateCondition(c assistantwire.TodoCondition, sample *proto.MetricSample, now time.Time) (assistantwire.TodoConditionState, string) {
 	if validateCondition(c) != nil || sample == nil {
-		return "inconclusive", ""
+		return assistantwire.TodoConditionStateInconclusive, ""
 	}
 	age := now.Sub(time.Unix(sample.T, 0))
 	if sample.T <= 0 || age < 0 || age > 30*time.Second {
-		return "inconclusive", ""
+		return assistantwire.TodoConditionStateInconclusive, ""
 	}
 	var disk *proto.DiskSpace
 	for i := range sample.Disks {
 		if sample.Disks[i].Mount == c.Mount {
 			if disk != nil {
-				return "inconclusive", ""
+				return assistantwire.TodoConditionStateInconclusive, ""
 			}
 			disk = &sample.Disks[i]
 		}
 	}
 	if disk == nil || disk.Total <= 0 || disk.Free < 0 || disk.Free > disk.Total {
-		return "inconclusive", ""
+		return assistantwire.TodoConditionStateInconclusive, ""
 	}
 	var active bool
 	var summary string
@@ -92,15 +92,15 @@ func evaluateCondition(c assistantwire.TodoCondition, sample *proto.MetricSample
 		summary = fmt.Sprintf("%s %s: used_percent=%.2f; premise used_percent %s %g", c.MachineID, c.Mount, used, c.Comparison, *c.UsedPercent)
 	}
 	if active {
-		return "active", summary
+		return assistantwire.TodoConditionStateActive, summary
 	}
-	return "cleared", summary
+	return assistantwire.TodoConditionStateCleared, summary
 }
 
-func advanceCondition(before assistantwire.TodoConditionBinding, state string, sampleAt, now time.Time) (assistantwire.TodoConditionBinding, bool) {
+func advanceCondition(before assistantwire.TodoConditionBinding, state assistantwire.TodoConditionState, sampleAt, now time.Time) (assistantwire.TodoConditionBinding, bool) {
 	after := before
 	after.CheckedAt = now.UTC()
-	if state == "inconclusive" {
+	if state == assistantwire.TodoConditionStateInconclusive {
 		after.State = state
 		return after, false
 	}
@@ -109,12 +109,12 @@ func advanceCondition(before assistantwire.TodoConditionBinding, state string, s
 	}
 	after.SampleAt = sampleAt.UTC()
 	after.State = state
-	crossing := state == "cleared" && before.Armed
-	if state == "active" {
+	crossing := state == assistantwire.TodoConditionStateCleared && before.Armed
+	if state == assistantwire.TodoConditionStateActive {
 		after.Armed = true
 		after.ProposalID = ""
 	}
-	if state == "cleared" {
+	if state == assistantwire.TodoConditionStateCleared {
 		after.Armed = false
 	}
 	if crossing {
@@ -155,7 +155,7 @@ func (r *Reconciler) EvaluateCondition(ctx context.Context, todoID string) (*ass
 			sampleAt = time.Unix(sample.T, 0).UTC()
 		}
 		if sampleAt.Before(row.CreatedAt) || row.ReopenedAt != nil && !sampleAt.After(*row.ReopenedAt) {
-			state = "inconclusive"
+			state = assistantwire.TodoConditionStateInconclusive
 		}
 		previous := *before
 		if row.ReopenedAt != nil && !previous.SampleAt.After(*row.ReopenedAt) {
