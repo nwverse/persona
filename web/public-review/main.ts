@@ -41,6 +41,28 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, t
   return node;
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+/** The few marks this page draws (the app's icon set's shapes, 24-unit strokes), built as DOM so the page needs no
+ *  markup strings. */
+const ICONS: Record<"lock" | "clock" | "ban" | "alert" | "link" | "x", [string, Record<string, string>][]> = {
+  lock: [["rect", { x: "4", y: "11", width: "16", height: "10", rx: "2" }], ["path", { d: "M8 11V7a4 4 0 0 1 8 0v4" }]],
+  clock: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 7v5l3 2" }]],
+  ban: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M5.6 5.6l12.8 12.8" }]],
+  alert: [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 8v4.5M12 16h.01" }]],
+  link: [["path", { d: "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1" }], ["path", { d: "M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" }]],
+  x: [["path", { d: "M6 6l12 12M18 6L6 18" }]],
+};
+function icon(name: keyof typeof ICONS, className = "review-icon"): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  for (const [k, v] of Object.entries({ viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "1.9", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true", class: className })) svg.setAttribute(k, v);
+  for (const [tag, attrs] of ICONS[name]) {
+    const shape = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) shape.setAttribute(k, v);
+    svg.append(shape);
+  }
+  return svg;
+}
+
 const root = document.querySelector<HTMLElement>("#viewer");
 const match = /^\/r\/([A-Za-z0-9_-]{22,128})$/.exec(location.pathname);
 const token = match?.[1] ?? "";
@@ -133,13 +155,15 @@ function render(state: ReviewViewerState) {
   if (state.phase === "ready" && state.review) {
     const rev = state.review;
     document.title = `${rev.title} · Persona`;
-    masthead.append(el("h1", "review-title", rev.title), el("p", "review-intro", t("public-review.intro")));
+    masthead.append(el("h1", "review-title", rev.title));
 
     const metaRow = el("div", "review-meta-row");
     const meta = el("div", "review-meta");
     meta.append(el("span", "review-badge", t("public-review.frozen")));
     if (rev.locked) {
-      meta.append(el("span", "review-badge review-badge-locked", t("public-review.locked_badge")));
+      const locked = el("span", "review-badge review-badge-locked");
+      locked.append(icon("lock"), t("public-review.locked_badge"));
+      meta.append(locked);
     }
     meta.append(
       el("span", undefined, rev.expires_at ? t("public-review.expires", { date: formatDate(rev.expires_at) }) : t("public-review.no_expiry")),
@@ -182,7 +206,10 @@ function render(state: ReviewViewerState) {
     activeDocEl = docCol;
     if (rev.locked) {
       hideSelectionBar();
-      docCol.append(el("div", "review-locked-banner", t("public-review.locked_banner")));
+      const banner = el("div", "review-locked-banner");
+      banner.setAttribute("role", "note");
+      banner.append(icon("lock"), el("span", undefined, t("public-review.locked_banner")));
+      docCol.append(banner);
     } else {
       docCol.addEventListener("mouseup", syncSelectionBar);
       docCol.addEventListener("keyup", syncSelectionBar);
@@ -269,11 +296,14 @@ function render(state: ReviewViewerState) {
   document.title = `${t("public-review.title")} · Persona`;
   masthead.append(el("h1", "review-title", t("public-review.title")));
 
-  const box = el("section", "review-state review-drawer");
+  const box = el("section", "review-state");
+  const mark = el("span", "review-state-mark");
+  box.append(mark);
   if (state.phase === "passcode") {
-    box.append(el("h2", "review-drawer-title", t("public-review.passcode_title")));
+    mark.append(icon("lock"));
+    box.append(el("h2", "review-state-title", t("public-review.passcode_title")));
     box.append(el("p", "review-hint", t("public-review.passcode_help")));
-    const form = el("form", "review-form");
+    const form = el("form", "review-form review-passcode-form");
     const input = el("input", "review-input");
     input.type = "password";
     input.placeholder = t("public-review.passcode_placeholder");
@@ -285,17 +315,26 @@ function render(state: ReviewViewerState) {
       e.preventDefault();
       void controller.unlock(input.value);
     });
+    const row = el("div", "review-passcode-row");
+    row.append(input, submit);
+    form.append(row);
     if (state.errorCode === "invalid_passcode" || state.errorCode === "rate_limited") {
+      input.setAttribute("aria-invalid", "true");
       form.append(el("p", "review-error", t(`public-review.${state.errorCode}`)));
     }
-    form.append(input, submit);
     box.append(form);
   } else {
     box.setAttribute("role", "status");
     const phaseKey = state.phase === "expired" || state.phase === "revoked" || state.phase === "error" || state.phase === "loading"
       ? state.phase
       : "unavailable";
-    box.append(el("h2", "review-drawer-title", t(`public-review.${phaseKey}`)));
+    if (phaseKey === "loading") {
+      mark.className = "review-state-mark review-state-loading";
+    } else {
+      mark.append(icon(phaseKey === "expired" ? "clock" : phaseKey === "revoked" ? "ban" : phaseKey === "error" ? "alert" : "link"));
+      if (phaseKey === "error") mark.classList.add("review-state-mark-error");
+    }
+    box.append(el("h2", "review-state-title", t(`public-review.${phaseKey}`)));
     if (phaseKey !== "loading") {
       box.append(el("p", "review-hint", t(`public-review.${phaseKey}_help`)));
     }
@@ -329,8 +368,11 @@ function renderDrawer(state: ReviewViewerState): HTMLElement {
   const aside = el("aside", "review-drawer");
   const head = el("div", "review-drawer-head");
   head.append(el("h2", "review-drawer-title", t("public-review.comments_heading")));
-  const close = el("button", "review-btn review-btn-quiet", t("public-review.close_panel"));
+  const close = el("button", "review-icon-btn");
   close.type = "button";
+  close.setAttribute("aria-label", t("public-review.close_panel"));
+  close.title = t("public-review.close_panel");
+  close.append(icon("x"));
   close.addEventListener("click", () => controller.selectSection(null));
   head.append(close);
   aside.append(head);
@@ -434,11 +476,7 @@ function renderCommentForm(
   textarea.addEventListener("input", () => {
     controller.setDraftBody(parentId, textarea.value);
   });
-  const row = el("div", "review-meta");
-  const btn = el("button", "review-btn review-btn-primary", t(parentId ? "public-review.submit" : "public-review.add_comment"));
-  btn.type = "submit";
-  btn.disabled = state.busy;
-  row.append(btn);
+  const row = el("div", "review-actions");
   if (parentId) {
     const cancel = el("button", "review-btn review-btn-quiet", t("public-review.cancel"));
     cancel.type = "button";
@@ -447,6 +485,10 @@ function renderCommentForm(
     });
     row.append(cancel);
   }
+  const btn = el("button", "review-btn review-btn-primary", t(parentId ? "public-review.submit" : "public-review.add_comment"));
+  btn.type = "submit";
+  btn.disabled = state.busy;
+  row.append(btn);
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     void controller.submitComment(sectionKey, textarea.value, parentId).then((ok) => {
@@ -469,7 +511,7 @@ function renderNicknameModal(state: ReviewViewerState): HTMLElement {
   input.maxLength = 40;
   input.value = state.viewer.display_name;
   input.placeholder = t("public-review.nickname_placeholder");
-  const row = el("div", "review-meta");
+  const row = el("div", "review-actions");
   const save = el("button", "review-btn review-btn-primary", t("public-review.save_name"));
   save.type = "submit";
   save.disabled = state.busy;
@@ -480,7 +522,7 @@ function renderNicknameModal(state: ReviewViewerState): HTMLElement {
     e.preventDefault();
     void controller.saveNickname(input.value);
   });
-  row.append(save, cancel);
+  row.append(cancel, save);
   form.append(input, row);
   modal.append(form);
   backdrop.append(modal);
