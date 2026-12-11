@@ -21,8 +21,12 @@
 #   component normalizes on the list its Host's Categories hands over (the root's infoCategories and its version).
 #   TrackFocus is the two values of trackEntryOf the tagging reads; turnread.Last takes the Host.
 # - spaceOf, from the root's health.go, is copied into infotag/shared.go.
-# - conversationCategories (no caller in production), the tagInfoWith wrapper and infoTaggedByAgent (no use in
-#   production) go; info_use.go's infoNoneTagged becomes infotag.NoneTagged.
+# - conversationCategories (no caller in production), the tagInfoWith wrapper (its call is infotagcap.TagInfoWith on
+#   the Host's categories) and infoTaggedByAgent (no use in production) go; info_use.go's infoNoneTagged becomes
+#   infotag.NoneTagged, and the body of its infoTagTurnStart becomes TurnStart. infoTagResolved and infoTagCacheMax are
+#   tagResolved and cacheMax.
+# - The root's modelUnconfigured and modelPaused (inbox_hub.go) become what they wrap, ai.IsNotConfigured and
+#   errors.As on *ai.PausedError, so no root helper is copied for them.
 # - The turn's budget is the component's knob, and the root's tests reach it and tagConversation through the two hooks
 #   of infotag/hooks.go (TurnTagTimeout, TagConversation).
 # - Docs: infotag/host.go (the package doc, the layer, the Host's docs, Component and New), and the paths in
