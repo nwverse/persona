@@ -135,8 +135,10 @@ private struct MenuIslandHost<Content: View & Equatable>: UIViewControllerRepres
 /// every push, and the hosting controller took each as a trait change: its graph ran again, and SwiftUI handed the open
 /// menu to UIKit again, which put it back at its first item. The container hands down the traits it had when it last
 /// took them, as a whole, and takes them again only when one that changes how the island draws does (the look, the text
-/// size, the size classes, the scale, the direction); a menu open at that moment is replaced, as anywhere. What the
-/// island's content reads from the page's environment comes in its root (`IslandEnvironment`), not through the traits.
+/// size, the size classes, the scale, the direction); a menu open at that moment is replaced, as anywhere. The traits
+/// also carry the page's environment (SwiftUI hands it to a nested hosting controller with them), so the island sees it
+/// as it was when the traits were last taken. What can change while the island is on screen comes in its root
+/// (`IslandEnvironment`), set both ways.
 final class MenuIslandController: UIViewController {
     let host: UIHostingController<AnyView>
 
@@ -190,9 +192,10 @@ final class MenuIslandController: UIViewController {
 /// What of the page's environment a `MenuIsland` draws again for: the look and the type size, the style (its font design
 /// too) and its theme color, Bold Text, and whether the page has it enabled. The rest it reads from the app model as it
 /// changes.
-/// The island holds the traits the page hands down (`MenuIslandController`), so nothing of the page's environment
-/// reaches it but what its root carries (`IslandEnvironment`): a `.disabled` around it, or the style's `.fontDesign`,
-/// must be in both (#29052).
+/// The island holds the traits the page hands down (`MenuIslandController`), and with them the page's environment as it
+/// was when it took them: a value that can change while the island is on screen (whether the page is enabled, the
+/// style's font design) reaches it only as its root carries it (`IslandEnvironment`), so it must be in both, and the
+/// root sets it both ways (#29052).
 struct IslandLook: Equatable {
     var colorScheme: ColorScheme
     var dynamicTypeSize: DynamicTypeSize
@@ -240,7 +243,9 @@ struct IslandEnvironment: ViewModifier {
             .environment(\.layoutDirection, env.layoutDirection)
             .environment(\.legibilityWeight, env.legibilityWeight)
             .fontDesign(AppStyle.current.fontDesign) // RootView's: the style's (Clay's rounded words)
-            .disabled(!env.isEnabled) // what the page disabled around the island (a composer that cannot send)
+            // Whether the page is enabled around the island (a composer that cannot send), both ways: `.disabled(false)`
+            // cannot enable an island that took a disabled environment when it appeared (#29052).
+            .environment(\.isEnabled, env.isEnabled)
             .tint(Theme.accent) // RootView's
     }
 }

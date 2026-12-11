@@ -152,6 +152,38 @@ struct ComposerModesMenuTests {
         window.isHidden = true
     }
 
+    // The island takes the page's environment with the traits it holds, as they were when it appeared: a page disabled
+    // then hands it a disabled environment, and its root must enable it again once the page is (a chat opened while it
+    // cannot send, #29052). `.disabled(false)` cannot: it only ever takes away.
+    @Test func anIslandThatAppearedDisabledIsEnabledWithThePage() async {
+        let page = IslandPage()
+        let seen = SeenEnvironment()
+        let host = UIHostingController(rootView: PageAroundIsland(page: page, seen: seen))
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map(UIWindow.init(windowScene:)) ?? UIWindow()
+        window.frame = CGRect(x: 0, y: 0, width: 200, height: 120)
+        window.rootViewController = host
+        window.isHidden = false
+        await settle(host)
+        #expect(seen.isEnabled == false, "the island in a disabled page")
+        page.enabled = true
+        await settle(host)
+        #expect(seen.isEnabled == true, "the island once the page is enabled")
+        page.enabled = false
+        await settle(host)
+        #expect(seen.isEnabled == false, "and disabled with it again")
+        window.isHidden = true
+    }
+
+    /// Lets SwiftUI and UIKit run the updates a change scheduled.
+    private func settle(_ host: UIViewController) async {
+        for _ in 0..<5 {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
     @Test func theButtonsWordsMakeADifferentMenu() throws {
         let items = menu(try session())
         let opus = ComposerModesMenu(title: .init(model: "Opus 5.5", effort: "High"), disclosure: false, items: items)
@@ -164,6 +196,33 @@ struct ComposerModesMenuTests {
 private final class SeenEnvironment {
     var isEnabled: Bool?
     var legibilityWeight: LegibilityWeight?
+}
+
+/// A page with a menu island in it, disabled while `enabled` is false (`anIslandThatAppearedDisabledIsEnabledWithThePage`).
+@Observable private final class IslandPage {
+    var enabled = false
+}
+
+private struct PageAroundIsland: View {
+    let page: IslandPage
+    let seen: SeenEnvironment
+
+    var body: some View {
+        MenuIsland(content: SeeIslandEnvironment(seen: seen)).disabled(!page.enabled)
+    }
+}
+
+/// What a view inside a `MenuIsland` sees of the environment.
+private struct SeeIslandEnvironment: View, Equatable {
+    let seen: SeenEnvironment
+    @Environment(\.isEnabled) private var isEnabled
+
+    nonisolated static func == (_: Self, _: Self) -> Bool { true }
+
+    var body: some View {
+        let _ = { seen.isEnabled = isEnabled }()
+        Color.clear.frame(width: 40, height: 20)
+    }
 }
 
 private struct SeeEnvironment: View {

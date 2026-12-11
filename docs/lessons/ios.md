@@ -3438,10 +3438,20 @@ The lens then jumped on by 33–50 ms of its 0.65 s glide in one frame, by up to
   environment does not change with the pushes.
 - `MenuIslandController` now holds the traits it hands to the island's hosting controller as a whole collection
   (`setOverrideTraitCollection(_:forChild:)`, deprecated, but `traitOverrides` can only set traits it names) and takes them
-  again only when a trait that changes the drawing does. What the island draws from the page's environment comes in its root.
-- Once the traits are held, nothing of the page's environment reaches the island but what its root carries: the composer's
-  `.disabled` while it cannot send stayed out until `IslandLook` and `IslandEnvironment` carried it, and the root now sets
-  the style's `.fontDesign` (Clay's rounded words) itself, which `EnvironmentValues` does not expose (`ComposerModelButtonTests`). Anything else the page sets around an island goes there too.
+  again only when a trait that changes the drawing does.
+- The held traits carry the page's environment as it was when the island last took them (SwiftUI hands its environment
+  to a nested hosting controller with the traits): when it appeared (Clay's rounded `.fontDesign` came that way) and on a
+  drawing trait's change, which leaving the app for the home screen makes too. Changes in between do not reach it. What
+  can change while the island is on screen comes in its root (`IslandLook`, `IslandEnvironment`), set both ways. Without it
+  the model button stayed enabled when the composer was disabled; with `.disabled(!isEnabled)` in the root it stayed
+  disabled once the chat could send again, when the island had taken the environment while it could not (opened then, or
+  the app left meanwhile, or a launch with a saved draft, the composer disabled until the hub answers): `.disabled` only
+  takes away. The root sets `.environment(\.isEnabled, …)` (`ComposerModelButtonTests`, `ComposerModesMenuTests`), and the
+  style's `.fontDesign` (RootView's; `EnvironmentValues` has no way to read it), so a change of style reaches it too.
+  Anything else the page sets around an island goes there too.
+- Against the mock, a chat opened while its manager was offline stayed unable to send after the manager came back until
+  the app connected again: the hub's `managers` event did not have the app read the manager list again (no
+  `GET /api/v1/managers` followed it), so `ComposerModelButtonTests` leaves the app and comes back.
 - The menu in the island reads nothing that a push changes: the composer reads what it shows and hands it in
   (`SessionModesMenu.Shown`), and its session is compared without the fields every push changes (`SessionModesMenu.drawn`), so
   a missed field costs a replacement, never a stale menu. Equality through a `Binding` is always true (both sides read the
