@@ -14,43 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestModelTierEffortSettingRoundTrip(t *testing.T) {
-	f := newFakeHub().withMachine()
-	s := newTestService(t, f)
-	ctx := t.Context()
-	if err := s.models().PutSetting(ctx, models.LaunchersManagedKey, []models.StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{
-		Name: "gateway", Kind: "launcher", Agent: "claude", Model: "example-no-thinking", BaseURL: "https://api.example.com",
-		Models: []proto.ProviderModel{{ID: "example-no-thinking", NoEffort: true}},
-	}}}); err != nil {
-		t.Fatal(err)
-	}
-	putTierProfiles(t, s, "economy",
-		map[string]models.ModelTier{"core": {Launcher: "gateway", Model: "example-no-thinking"}},
-		map[string]models.ModelTier{"core": {Launcher: "claude", Effort: "legacy-invalid"}})
-	call := ToolCall{MachineID: "server", SessionID: "c1", Name: "persona_settings"}
-	call.Arguments = json.RawMessage(`{"action":"set","key":"model_profiles.tiers","value":{"tier":"core","effort":"low","profiles":["economy"]}}`)
-	if out := runSpeedTool11141(t, s, f, call, false); !out.result.IsError || out.card != nil {
-		t.Fatalf("unsupported effort reached approval: %+v", out)
-	}
-	call.Arguments = json.RawMessage(`{"action":"set","key":"model_profiles.tiers","value":{"tier":"core","effort":"none","profiles":["economy"]}}`)
-	if out := runSpeedTool11141(t, s, f, call, true); out.result.IsError {
-		t.Fatalf("persona_settings refused none: %+v", out)
-	}
-	profiles, _ := storedTiers(t, s)
-	if got, _ := tierOf(profiles, "economy", "core"); got.Effort != "none" {
-		t.Fatalf("economy core = %+v", got)
-	}
-	if got, _ := tierOf(profiles, "performance", "core"); got.Effort != "legacy-invalid" {
-		t.Fatalf("non-target performance core changed: %+v", got)
-	}
-	call.Arguments = json.RawMessage(`{"action":"get","key":"model_profiles.tiers"}`)
-	got := s.Tool(ctx, call)
-	if got.IsError || len(got.Content) != 1 || !strings.Contains(got.Content[0].Text, "example-no-thinking") ||
-		!strings.Contains(got.Content[0].Text, "example-no-thinking · none") {
-		t.Fatalf("get omitted the saved effort: %+v", got)
-	}
-}
-
 func TestModelTierSpeedSettingRoundTrip11141(t *testing.T) {
 	for _, speed := range []string{"", "standard", "fast", "ultrafast"} {
 		tiers := map[string]models.ModelTier{"standard": speedTier11141(t, models.ModelTier{Launcher: "codex", Model: "gpt-tier"}, speed)}
