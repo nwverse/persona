@@ -420,7 +420,7 @@ func TestAcceptanceGapsDeclineRequiresRationale(t *testing.T) {
 	}
 }
 
-// === Accept-landing guard integration tests (G1/G2/G3) ===
+// === Accept-landing guard wiring tests; rule coverage lives in acceptlanding ===
 func setBriefGoal(t *testing.T, s *Service, id, goal string) {
 	t.Helper()
 	s.tbriefs.mu.Lock()
@@ -430,46 +430,39 @@ func setBriefGoal(t *testing.T, s *Service, id, goal string) {
 	}
 }
 
-func landingPtr(v bool) *bool { return &v }
-
-func TestAcceptLandingGuardsIntegration(t *testing.T) {
-	on := func(s *Service, key string) {
-		setSettings(t, s, func(v *Settings) {
-			switch key {
-			case "goal":
-				v.AcceptGoalLandingCheck = landingPtr(true)
-			case "followup":
-				v.AcceptUnlandedFollowupRequired = landingPtr(true)
-			default:
-				v.HandoffRequiresStructure = landingPtr(true)
-			}
-		})
-	}
+func TestAcceptLandingGuardsWired(t *testing.T) {
+	ptr := func(v bool) *bool { return &v }
 	review := func(s *Service, id string, f map[string]any) error {
 		_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, id, f))
 		return err
 	}
-	// Off by default: the goal-only review still closes exactly as before.
-	if s, _, todo := acceptanceGapTask(t, "The analysis is ready."); true {
-		setBriefGoal(t, s, todo.ID, "Get the fix merged upstream")
-		if err := review(s, todo.ID, map[string]any{"verdict": reviewAccepted, "note": "done", "checks": metChecks()}); err != nil {
-			t.Fatalf("guards off must preserve behavior: %v", err)
-		}
+	// Default off preserves historical acceptance.
+	s0, _, t0 := acceptanceGapTask(t, "The analysis is ready.")
+	setBriefGoal(t, s0, t0.ID, "Get the fix merged upstream")
+	if err := review(s0, t0.ID, map[string]any{"verdict": reviewAccepted, "checks": metChecks()}); err != nil {
+		t.Fatalf("off must preserve behavior: %v", err)
 	}
-	refuse := []struct{ key, note, goal, want, reply string }{
-		{"goal", "committed locally", "可合入上游", "goal landing not evidenced", "Implemented locally, committed."},
-		{"followup", "已在本地提交", "修复登录 bug 并提交代码", "unlanded delivery needs a follow-up", "Done. " + gapReport("Artifact", "commit a1b2c3d")},
-		{"handoff", "PR、Issue、CI 由主对话收口", "", "cross-conversation handoff is only a chat statement", "The work is done."},
-	}
-	for _, tc := range refuse {
-		t.Run(tc.key+" refuse", func(t *testing.T) {
+	for _, tc := range []struct{ key, note, goal, want, reply string }{
+		{"goal", "committed locally", "可合入上游", "goal landing not evidenced", "local commit."},
+		{"followup", "已在本地提交", "修复登录 bug", "unlanded delivery needs a follow-up", "Done. " + gapReport("Artifact", "commit x")},
+		{"handoff", "PR、CI 由主对话收口", "", "cross-conversation handoff is only a chat statement", "done."},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
 			s, _, todo := acceptanceGapTask(t, tc.reply)
-			on(s, tc.key)
+			setSettings(t, s, func(v *Settings) {
+				switch tc.key {
+				case "goal":
+					v.AcceptGoalLandingCheck = ptr(true)
+				case "followup":
+					v.AcceptUnlandedFollowupRequired = ptr(true)
+				default:
+					v.HandoffRequiresStructure = ptr(true)
+				}
+			})
 			if tc.goal != "" {
 				setBriefGoal(t, s, todo.ID, tc.goal)
 			}
-			err := review(s, todo.ID, map[string]any{"verdict": reviewAccepted, "note": tc.note, "checks": metChecks()})
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err := review(s, todo.ID, map[string]any{"verdict": reviewAccepted, "note": tc.note, "checks": metChecks()}); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("want %q, got %v", tc.want, err)
 			}
 			if todoNow(s, todo.ID).DoneAt != nil {
@@ -477,23 +470,12 @@ func TestAcceptLandingGuardsIntegration(t *testing.T) {
 			}
 		})
 	}
-	pass := []struct{ key, note, goal, scope, reply string }{
-		{"goal", "local work done", "可合入上游", "Push branch and open PR", "The work is done."},
-		{"followup", "local commit", "修复登录 bug", "Push and open PR", "Done. " + gapReport("Artifact", "commit a1b2c3d")},
-		{"handoff", "PR 由主对话收口", "", "Close PR and CI in main", "The work is done."},
-	}
-	for _, tc := range pass {
-		t.Run(tc.key+" follow-up", func(t *testing.T) {
-			s, _, todo := acceptanceGapTask(t, tc.reply)
-			on(s, tc.key)
-			if tc.goal != "" {
-				setBriefGoal(t, s, todo.ID, tc.goal)
-			}
-			next := createRequestAndPiece(t, s, "conv1", tc.scope, "", todo.ID, nil)
-			err := review(s, todo.ID, map[string]any{"verdict": reviewAccepted, "note": tc.note, "checks": metChecks(), "deferred_scope": tc.scope, "follow_up_todo_id": next.ID})
-			if err != nil {
-				t.Fatalf("linked follow-up must pass: %v", err)
-			}
-		})
+	// A linked follow-up is the prescribed remedy and passes the goal guard.
+	s, _, todo := acceptanceGapTask(t, "local work.")
+	setSettings(t, s, func(v *Settings) { v.AcceptGoalLandingCheck = ptr(true) })
+	setBriefGoal(t, s, todo.ID, "可合入上游")
+	next := createRequestAndPiece(t, s, "conv1", "Push and open PR", "", todo.ID, nil)
+	if err := review(s, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": metChecks(), "deferred_scope": "Push and open PR", "follow_up_todo_id": next.ID}); err != nil {
+		t.Fatalf("follow-up must pass: %v", err)
 	}
 }
