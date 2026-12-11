@@ -39,7 +39,7 @@ func TestAssistantSessionsIncludeNativeSubagents(t *testing.T) {
 	path := writeTranscript(t, home, cwd, id, time.Now(),
 		`{"type":"ai-title","aiTitle":"Space conversation","sessionId":"`+id+`"}`,
 		`{"type":"user","timestamp":"2026-12-11T10:00:00Z","cwd":"`+cwd+`","sessionId":"`+id+`","message":{"role":"user","content":"look into it"}}`)
-	dir := filepath.Join(filepath.TrimSuffix(path, ".jsonl"), "subagents")
+	dir := filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
