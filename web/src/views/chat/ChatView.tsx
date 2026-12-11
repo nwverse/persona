@@ -38,7 +38,7 @@ import { PREVIEW_FEATURE } from "../../lib/preview-link";
 import { buildTaskIndex, loopCadence, loopNext, stableSubagents, STOP_LOOP_MESSAGE, subagentCall, subagentCardKey, subagentTitle, terminalCalls, type TaskIndex } from "../../lib/tasks";
 import { runStep, sameStep, turnDone, type RunStep } from "../../lib/run-step";
 import { stabilizeLines, stableValue } from "../../lib/stable-lines";
-import { workLineStyle } from "../../lib/work-groups";
+import { spawnedChild, workLineStyle } from "../../lib/work-groups";
 import { echoed, taggedSeen, type Sent } from "../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../lib/undelivered";
 import { lazyPage } from "../../lib/lazy-page";
@@ -3341,7 +3341,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (kids.loaded) doneSubagentLink(mid, sid);
       return;
     }
-    if (![...places.values()].some((ps) => ps.some(matchPlace))) {
+    const placement = [...places].find(([, ps]) => ps.some(matchPlace));
+    if (!placement) {
       const pages = childLinkPages.current;
       if (pages.child !== linkKey) Object.assign(pages, { child: linkKey, pages: 0 });
       if (tr.hasMore && pages.pages++ < CHILD_LINK_PAGES) void tr.loadEarlier();
@@ -3349,10 +3350,20 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       return;
     }
     doneSubagentLink(mid, sid);
+    if (collaborationRoles) {
+      const exchange = lines.find((row) => row.kind === "segment" && row.seg.id === placement[0]);
+      const spawn = exchange?.kind === "segment" && exchange.seg.steps.find((step) => spawnedChild(step, linkedChildRef.mid ?? mid, linkedChildRef.sid));
+      if (spawn) {
+        const call = spawn.use.tool_use_id ?? spawn.use.id;
+        openExpanded([subagentCardKey(`${mid}/${sid}:`, call)]);
+        jump(call);
+        return;
+      }
+    }
     openExpanded([childCardKey(`${mid}/${sid}:`, linkedChildRef.sid, linkedChildRef.mid)]);
     jump(childCall(linkedChildRef.sid, linkedChildRef.mid));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [linkedAgent, session, tr.loading, tr.loadingEarlier, tr.hasMore, detail.loading, kids.loaded, childRows, places, mid, sid, jump]);
+  }, [linkedAgent, session, tr.loading, tr.loadingEarlier, tr.hasMore, detail.loading, kids.loaded, childRows, places, mid, sid, jump, collaborationRoles, lines]);
   // what runs its subagents: its own agent (a Paseo provider's subagent cards say "Grok", #8142)
   const harness = session && !assistant ? sessionAgentName(session) : undefined;
   // Streaming makes the turn live again, but an Agent's existing wait / subagent bar stays as it was while the answer
@@ -3375,8 +3386,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // can use that feedback without adding an empty row to the transcript.
   const dockTurnClock = Boolean(session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
   const ctx = useMemo<ChatContextValue>(
-    () => ({ tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded, windowHistory: segs.length >= CHAT_WINDOW_MIN_SEGMENTS, windowDrawn, suppressWindowMount, registerJumpSettled }),
-    [tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded, segs.length, windowDrawn, registerJumpSettled],
+    () => ({ tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded, windowHistory: segs.length >= CHAT_WINDOW_MIN_SEGMENTS, windowDrawn, suppressWindowMount, registerJumpSettled }),
+    [tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded, segs.length, windowDrawn, registerJumpSettled],
   );
   // ── "Search in chat" (ChatSearch.tsx, Android ChatSearchState): where the reader was when it opened, going to a hit (the
   // rows that hold it open, search-reveal.ts), lit for HIT_MS, and "Back to where you were" ──

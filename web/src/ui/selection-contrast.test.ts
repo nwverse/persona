@@ -14,6 +14,22 @@ import { pageTokens } from "../../page-tokens";
 const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
 const tokens = pageTokens(css);
 
+describe("collaboration role activity contrast", () => {
+  for (const scheme of ["light", "dark"] as const) {
+    for (const tone of TONES) {
+      it(`${scheme} / ${tone}: the role chip and its selected text meet WCAG AA`, () => {
+        const palette = { ...tokens[scheme], ...tokens.tones[scheme][tone] };
+        expect(contrast(palette["ink-2"], palette.field)).toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
+        expect(contrast(palette.ink, palette["accent-tint"])).toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
+      });
+    }
+  }
+
+  it("keeps the selected text pair on the card and its descendants", () => {
+    expect(css).toContain(".role-activity::selection, .role-activity :where(*)::selection { background-color: var(--accent-tint); color: var(--ink); }");
+  });
+});
+
 function pair(scheme: "light" | "dark", tone: (typeof TONES)[number]) {
   const overrides = tokens.tones[scheme][tone] ?? {};
   const t = { ...tokens[scheme], ...overrides };
