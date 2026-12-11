@@ -302,6 +302,12 @@ Registration and historical recognition are separate: transcript readers, task c
 continue accepting `mcp__persona__*` and `mcp__jarvis__*` forever. Extension namespaces and their permission rules are
 unchanged. Guest allow lists remain restricted to their configured tools; namespace selection grants no extra tools.
 
+### Agent third-party MCP exposure rollout (#29958)
+
+The Agent MCP exposure policy is node-local in this step: it adds no session-start field, node capability or hub feature, so an old hub with a new Node and a new hub with an old Node keep their existing RPC contract. A new Node enforces the configured policy only on native Claude Code terminal starts. An old Node ignores the policy file and continues inheriting user/project MCP registrations; a new Node talking to an old hub still protects a newly started session because the decision needs no hub data.
+
+The session-state row gains optional `mcp_policy`. Old managers and hubs store and return that JSON object with the rest of the opaque session state; an old Node ignores the unknown field. A row without it means `inherit` on resume, preserving sessions started before the upgrade. A new session records its resolved policy before its first launch and keeps it through resume, launcher switch and herdr restore. Removing the policy file never widens an existing session: its recorded allowlist remains until a new Agent is started. Other runtimes are unchanged in this step, as recorded in [the Claude integration support matrix](../integrations/claude-integration.md#third-party-mcp-exposure-for-agents-29958).
+
 ### Conditional automatic stop
 
 `session.stop_if_idle` is additive; the node protocol version and minimum remain 1. It takes
