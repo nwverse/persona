@@ -688,7 +688,7 @@ func (c *Component) MachineLauncherRoutes() {
 		}
 		if purpose == "" || purpose == "agent.new" {
 			// where a start that keeps the default opens, when the computer starts New Agents as Orca chats (#17650)
-			if opens := c.host.OrcaChatDefault(ctx, d, def, r.URL.Query().Get("host")); opens != nil {
+			if opens := c.orcaChatDefault(ctx, d, def, r.URL.Query().Get("host")); opens != nil {
 				out["default_opens"] = opens
 			}
 			usable := make([]assistantwire.ConfiguredLauncher, 0, len(shown))

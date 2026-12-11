@@ -789,11 +789,9 @@ func (h *serviceHost) AdmissionLauncherGroups(ctx context.Context) ([]LauncherGr
 	return v.LauncherGroups, v.Enabled == nil || *v.Enabled
 }
 
-// OrcaChatDefault: the root's test Service is given no OrcaChats (Options{}), so no computer starts New Agents as Orca
-// chats and a default opens nowhere else (Service.orcaChatDefault).
-func (h *serviceHost) OrcaChatDefault(context.Context, assistantwire.Device, map[string]any, string) map[string]any {
-	return nil
-}
+// OrcaChatStarts: the root's test Service is given no OrcaChats (Options{}), so no computer starts New Agents as Orca
+// chats and a default opens nowhere else (modelsHost.OrcaChatStarts).
+func (h *serviceHost) OrcaChatStarts(context.Context, string) bool { return false }
 
 // TaskViews is the root's (modelsHost.TaskViews, the schedule's task views) for a schedule no test edits: the two
 // default routines its first read moves over (schedule.DefaultRoutines, in the hub's language), the evening one off.

@@ -48,7 +48,7 @@ func (c *conversation) runTool(gen int, e event) {
 			if c.replyVoiced {
 				c.pace.playEnd = now
 				c.barge = barge{}
-				c.sendApp(map[string]any{"type": "clear"})
+				c.clearApp()
 				c.closeReply(true)
 			} else if c.replyOpen {
 				c.closeReply(false)

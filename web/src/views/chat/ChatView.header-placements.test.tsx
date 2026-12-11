@@ -33,6 +33,8 @@ import {
   CONVERSATION_FILES,
   CONVERSATION_FIND,
   CONVERSATION_GIT,
+  projectConversationHeaderPlacements,
+  resolveConversationHeaderPlacements,
   CONVERSATION_HEADER_REGION,
   CONVERSATION_KNOWLEDGE,
   CONVERSATION_LOCATE_IN_SIDEBAR,
@@ -765,5 +767,51 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     const menuLabels = allMenuLabels(false);
     expect(menuLabels).not.toContain(t("assistant-assistantchat.clear"));
     expect(menuLabels).not.toContain(t("assistant-assistantchat.new_main_ellipsis"));
+  });
+
+  it("places move-direction and background-activity in More by default and supports promoting/hiding (#28869 Phase 8-2)", async () => {
+    const offered = [
+      { id: "core/conversation.move-direction" as const, menuKey: "move-to-direction", onSelect: () => {} },
+      { id: "core/conversation.background-activity" as const, menuKey: "background-activity", onSelect: () => {} },
+    ];
+    // 1. Unadopted default puts both in overflow (`more`).
+    const unadopted = resolveConversationHeaderPlacements(900, offered);
+    expect(unadopted.toolbar).toHaveLength(0);
+    expect(unadopted.overflow.map((a) => a.key)).toEqual([
+      "core/conversation.move-direction",
+      "core/conversation.background-activity",
+    ]);
+
+    // 2. Adopted layout promoting move-direction to pinned and hiding background-activity.
+    const bucket: UIPlacementBucket = {
+      scope: uIPlacementScope("global"),
+      region_id: REGION,
+      entries: [
+        { id: uIPlacementID("core/conversation.move-direction"), visibility: "more", binding: { hosts: ["web"] } },
+        { id: uIPlacementID("core/conversation.background-activity"), visibility: "more", binding: { hosts: ["web"] } },
+      ],
+    };
+    const projected = projectConversationHeaderPlacements(
+      {
+        owner: OWNER,
+        revision: uIPlacementRevision("rev-header-82"),
+        baseline: [bucket],
+        overrides: [
+          {
+            scope: uIPlacementScope("web:regular"),
+            region_id: REGION,
+            entries: [
+              { id: uIPlacementID("core/conversation.move-direction"), visibility: "pinned" },
+              { id: uIPlacementID("core/conversation.background-activity"), visibility: "hidden" },
+            ],
+          },
+        ],
+      },
+      { digest: "digest-header-82", baseline: [bucket] },
+    );
+    const resolved = resolveConversationHeaderPlacements(900, offered, projected);
+    expect(resolved.toolbar.map((a) => a.key)).toEqual(["core/conversation.move-direction"]);
+    expect(resolved.overflow).toHaveLength(0);
+    expect(resolved.hiddenIds.has("core/conversation.background-activity")).toBe(true);
   });
 });

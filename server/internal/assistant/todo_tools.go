@@ -61,10 +61,6 @@ func (s *Service) toolTodo(ctx context.Context, machine, self, name string, args
 
 // ---- reading ----
 
-func (s *Service) toolTodoList(ctx context.Context, args json.RawMessage) (string, error) {
-	return s.toolTodoListFor(ctx, "", args)
-}
-
 func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		Status         string `json:"status"`

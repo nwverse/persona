@@ -544,7 +544,7 @@ func TestAutoSupervisionOffKeepsLedgerReviewAndApprovals(t *testing.T) {
 		t.Fatalf("a supervision message went out while off: %q", n)
 	}
 	// The owner's active query and acceptance: the review tool answers and closes the task.
-	if out, err := s.toolTodoList(ctx, json.RawMessage(`{}`)); err != nil || !strings.Contains(out, todo.ID) {
+	if out, err := s.toolTodoListFor(ctx, "", json.RawMessage(`{}`)); err != nil || !strings.Contains(out, todo.ID) {
 		t.Fatalf("listing the tasks: %v %q", err, out)
 	}
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "checked by hand",

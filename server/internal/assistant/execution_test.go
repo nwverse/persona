@@ -166,60 +166,6 @@ func TestSharedChannelAliases(t *testing.T) {
 	}
 }
 
-// Every change is a rollback point; a rollback restores it (the launchers a change folded in included) and is a point
-// itself, so it can be undone.
-func TestChannelLedgerRollback(t *testing.T) {
-	s, mux := launcherTestService(t)
-	ctx := context.Background()
-	if code, raw := launcherCall(t, mux, "POST", "/api/v1/launchers", `{"name":"gw-claude","base_url":"https://old.example.com","model":"m1","api_key":"`+fakeKey+`"}`); code != 200 {
-		t.Fatal(code, raw)
-	}
-	folded := strings.Replace(testChannel, `"bindings"`, `"replace_launchers":["gw-claude"],"bindings"`, 1)
-	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw", folded); code != 200 {
-		t.Fatal(code, raw)
-	}
-	if l, _ := s.models().ManagedNamed(ctx, "gw-claude"); l.ChannelAlias != "gw" {
-		t.Fatalf("gw-claude not folded into the channel: %+v", l)
-	}
-	moved := strings.Replace(testChannel, "https://gw.example.com", "https://new.example.com", 1)
-	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw?x=1", strings.Replace(moved, `{"base_url"`, `{"revision":2,"base_url"`, 1)); code != 409 {
-		t.Fatalf("a stale revision = %d %s", code, raw)
-	}
-	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw", strings.Replace(moved, `{"base_url"`, `{"revision":1,"base_url"`, 1)); code != 200 {
-		t.Fatal(code, raw)
-	}
-	if l, _ := s.models().ManagedNamed(ctx, "gw-codex"); l.BaseURL != "https://new.example.com" {
-		t.Fatalf("after the move: %+v", l)
-	}
-	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/rollback", ""); code != 200 {
-		t.Fatal(code, raw)
-	}
-	if l, _ := s.models().ManagedNamed(ctx, "gw-codex"); l.BaseURL != "https://gw.example.com" {
-		t.Fatalf("rolled back: %+v", l)
-	}
-	v, err := s.models().ChannelCatalogView(ctx)
-	if err != nil || v.Revision != 3 || len(v.Rollbacks) != 2 || v.Rollbacks[0].Action != "rollback" {
-		t.Fatalf("ledger = %+v %v", v, err)
-	}
-	// Back to before the channel: gw-claude is the launcher of its own again, its key kept.
-	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/rollback", `{}`); code != 200 {
-		t.Fatal(code, raw)
-	}
-	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/rollback", `{"revision":`+jsonInt(v.Rollbacks[1].Revision)+`}`); code != 200 {
-		t.Fatal(code, raw)
-	}
-	l, ok := s.models().ManagedNamed(ctx, "gw-claude")
-	if !ok || l.ChannelAlias != "" || l.BaseURL != "https://old.example.com" || l.KeySealed == "" {
-		t.Fatalf("gw-claude restored = %+v %v", l, ok)
-	}
-	if _, ok := s.models().ManagedNamed(ctx, "gw-codex"); ok {
-		t.Fatal("the channel's alias outlived the channel")
-	}
-	if code, raw := launcherCall(t, mux, "DELETE", "/api/v1/execution/channels/nope", ""); code != 404 {
-		t.Fatalf("delete unknown = %d %s", code, raw)
-	}
-}
-
 // A channel's own quota source is its aliases' usage pool; an admission group's quota_pool still wins.
 func TestChannelQuotaHeadroom(t *testing.T) {
 	s, d := routingRig(t)
@@ -544,62 +490,6 @@ func TestClaudeTierPicksSaveAndRunTheCanonicalModel(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestClaudeTierAliasEvidenceIsScopedToTheMachineAndLauncher(t *testing.T) {
-	s, f := pickFixture(t)
-	ctx := t.Context()
-	f.devices = []Device{
-		{ID: "server", Online: true, ClaudeVersion: "2.1.0"},
-		{ID: "other", Online: true, ClaudeVersion: "2.1.0"},
-	}
-	const newer, older = "claude-opus-5-5", "claude-opus-4-6"
-	modelList := []proto.ProviderModel{{ID: newer}, {ID: older}}
-	putLaunchers(t, s,
-		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Models: modelList}},
-		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "relay", Models: modelList}},
-		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "bare", Models: modelList, OpusModel: newer, DisableOneMillionSuffix: true}},
-	)
-	cache := func(machine, launcher, model string) {
-		s.models().CacheLauncherModelRows(ctx, machine, launcher, []proto.AgentModel{{ID: model, Aliases: []string{"opus"}}})
-	}
-	cache("server", "gw", newer)
-	cache("other", "gw", older)
-	cache("server", "relay", older)
-	cache("server", "claude", newer)
-	cache("other", "claude", older)
-
-	for _, tc := range []struct{ machine, channel, id, want string }{
-		{"server", "gw", "opus", newer}, {"other", "gw", "opus", older},
-		{"server", "relay", "opus", older}, {"other", "relay", "opus", ""},
-		{"server", "native:claude", "opus", newer}, {"other", "native:claude", "opus", older},
-		{"server", "bare", "opus[1m]", newer},
-	} {
-		v := s.models().ExecDecl(ctx).Judge(proto.ExecutionSpec{Runtime: "claude", Channel: tc.channel, Model: tc.id}, tc.machine)
-		if tc.want == "" {
-			if !v.Blocked() || v.Reasons[0].Code != proto.ReasonModelNotOffered {
-				t.Fatalf("unmapped %+v resolved as %+v", tc, v)
-			}
-		} else if v.Blocked() || v.Spec.Model != tc.want || v.WireModel != tc.want {
-			t.Fatalf("%+v resolved as %+v", tc, v)
-		}
-	}
-	old := models.ModelPick{MachineID: "other", Launcher: "gw", Runtime: "claude", Channel: "gw", Model: "opus"}
-	params := map[string]any{}
-	if got := s.models().WithExecTurn(ctx, params, old); got.Model != older {
-		t.Fatalf("old saved pick: %+v with %+v", got, params)
-	}
-
-	cache("server", "bare", older) // disagrees with the configured tier
-	s.models().CacheLauncherModelRows(ctx, "server", "relay", []proto.AgentModel{{ID: "opus", Resolved: newer}, {ID: "opus", Resolved: older}})
-	for _, channel := range []string{"bare", "relay"} {
-		d := s.models().ExecDecl(ctx)
-		for _, pick := range []proto.ExecutionSpec{{Model: "opus"}, {Runtime: "claude", Channel: channel, Model: "opus"}} {
-			if _, err := d.ProjectSpec(channel, pick, "server"); err == nil {
-				t.Fatalf("accepted conflicting mapping on %s for %+v", channel, pick)
-			}
-		}
 	}
 }
 

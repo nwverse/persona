@@ -3,7 +3,6 @@ package persona.platform.phonetools.control
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
-import android.graphics.Rect
 import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.Dispatchers
@@ -95,14 +94,16 @@ internal class AndroidScreenController(
     override suspend fun tapRef(ref: String, snapshotId: String): ActionOutcome = withContext(Dispatchers.IO) {
         val a11y = requireA11y()
         val entry = resolveNode(ref, snapshotId) ?: return@withContext ActionOutcome.Failed("ref_expired:$ref")
-        if (findClickableAncestor(entry.node)?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) {
+        val route = tapRoute(entry, ancestorChain(entry.node))
+        if (route is TapRoute.Click && route.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
             delay(ACTION_SETTLE_MS)
             return@withContext ActionOutcome.Ok("Clicked $ref (${entry.element.name.take(24)})")
         }
-        val rect = Rect().also { entry.node.getBoundsInScreen(it) }
-        val ok = a11y.tap(Display.DEFAULT_DISPLAY, rect.centerX().toFloat(), rect.centerY().toFloat())
+        val x = entry.element.centerX
+        val y = entry.element.centerY
+        val ok = a11y.tap(Display.DEFAULT_DISPLAY, x.toFloat(), y.toFloat())
         delay(ACTION_SETTLE_MS)
-        if (ok) ActionOutcome.Ok("Tapped $ref at (${rect.centerX()},${rect.centerY()})") else ActionOutcome.Failed("Failed to tap $ref")
+        if (ok) ActionOutcome.Ok("Tapped $ref at ($x,$y)") else ActionOutcome.Failed("Failed to tap $ref")
     }
 
     override suspend fun tapXY(x: Int, y: Int): ActionOutcome = withContext(Dispatchers.IO) {
@@ -270,27 +271,14 @@ internal class AndroidScreenController(
         nodeCache.clear()
     }
 
-    private fun resolveNode(ref: String, snapshotId: String): CollectedNode? {
-        val trimmed = ref.trim()
-        if (trimmed.isEmpty()) return null
-        val bare = trimmed.removePrefix("@")
-        val nodes = nodeCache[snapshotId] ?: nodeCache.values.firstOrNull() ?: return null
-        return nodes.firstOrNull { it.element.ref == trimmed }
-            ?: nodes.firstOrNull { it.element.ref.removePrefix("@").equals(bare, ignoreCase = true) }
-    }
+    private fun nodesFor(snapshotId: String?): List<CollectedNode>? =
+        snapshotId?.let { nodeCache[it] } ?: nodeCache.values.firstOrNull()
 
-    private fun resolveEditableNode(ref: String?, snapshotId: String?): AccessibilityNodeInfo? {
-        if (ref != null && snapshotId != null) {
-            val matched = resolveNode(ref, snapshotId)?.node
-            if (matched != null) {
-                if (matched.isEditable) return matched
-                findEditableDescendant(matched)?.let { return it }
-            }
-        }
-        val nodes = snapshotId?.let { nodeCache[it] } ?: nodeCache.values.firstOrNull()
-        return nodes?.firstOrNull { it.element.editable && it.element.focused }?.node
-            ?: nodes?.firstOrNull { it.element.editable }?.node
-    }
+    private fun resolveNode(ref: String, snapshotId: String): CollectedNode? =
+        nodesFor(snapshotId)?.let { findNodeByRef(it, ref) }
+
+    private fun resolveEditableNode(ref: String?, snapshotId: String?): AccessibilityNodeInfo? =
+        editableTarget(nodesFor(snapshotId), ref, isEditable = { it.isEditable }, editableDescendant = ::findEditableDescendant)
 
     private fun findEditableDescendant(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
@@ -306,8 +294,14 @@ internal class AndroidScreenController(
         return null
     }
 
-    private fun findClickableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? =
-        findAncestor(node) { it.isClickable }
+    /** [node] and its ancestors, nearest first, as far up as a page's DOM can nest inside its WebView. */
+    private fun ancestorChain(node: AccessibilityNodeInfo): List<AccessibilityNodeInfo> = buildList {
+        var cur: AccessibilityNodeInfo? = node
+        while (cur != null && size < MAX_ANCESTOR_DEPTH) {
+            val _ = add(cur)
+            cur = cur.parent
+        }
+    }
 
     private fun findScrollableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? =
         findAncestor(node) { it.isScrollable }
@@ -323,6 +317,7 @@ internal class AndroidScreenController(
     }
 
     private companion object {
+        const val MAX_ANCESTOR_DEPTH = 64
         const val EMPTY_TREE_RETRY_COUNT = 2
         const val EMPTY_TREE_RETRY_DELAY_MS = 350L
         const val ACTION_SETTLE_MS = 220L
@@ -332,6 +327,36 @@ internal class AndroidScreenController(
         const val LAUNCH_SETTLE_MS = 700L
     }
 }
+
+/** How `tap` with a ref reaches its element: an accessibility click on a node, or a tap gesture on the screen. */
+internal sealed interface TapRoute {
+    data class Click(val node: AccessibilityNodeInfo) : TapRoute
+
+    data class Gesture(val x: Int, val y: Int) : TapRoute
+}
+
+/**
+ * How `tap` reaches [entry], given its [chain] of nodes (itself first, then its ancestors). An element of a web page
+ * (any node under an `android.webkit.WebView`, which is how Chrome and app WebViews expose page content) gets a tap
+ * gesture at the center of its visible part: Chrome answers `ACTION_CLICK` on a page element from a service like this
+ * one with success but dispatches no DOM event (no click, focus or pointer event), so the page never reacts, while a
+ * real tap does. Anywhere else the nearest clickable node within eight levels gets `ACTION_CLICK`, and an element
+ * without one gets the gesture.
+ */
+internal fun tapRoute(
+    entry: CollectedNode,
+    chain: List<AccessibilityNodeInfo>,
+    className: (AccessibilityNodeInfo) -> CharSequence? = { it.className },
+    isClickable: (AccessibilityNodeInfo) -> Boolean = { it.isClickable },
+): TapRoute {
+    val gesture = TapRoute.Gesture(entry.element.centerX, entry.element.centerY)
+    if (chain.any { className(it)?.toString() == WEB_VIEW_CLASS }) return gesture
+    val clickable = chain.take(CLICKABLE_ANCESTOR_DEPTH).firstOrNull(isClickable) ?: return gesture
+    return TapRoute.Click(clickable)
+}
+
+private const val WEB_VIEW_CLASS = "android.webkit.WebView"
+private const val CLICKABLE_ANCESTOR_DEPTH = 8
 
 /**
  * Fills the newest matching verification code through [setText] and marks it consumed only once the fill succeeded:
@@ -352,4 +377,33 @@ internal suspend fun fillOtpThenConsume(
     }
     val _ = notifications.markConsumed(otp.otpId)
     return ActionOutcome.Ok("Filled verification code from ${otp.senderOrTitle} (${otp.packageName})")
+}
+
+/** The cached element [ref] names: an exact match first, then one that differs only by the leading "@" or by case. */
+internal fun findNodeByRef(nodes: List<CollectedNode>, ref: String): CollectedNode? {
+    val trimmed = ref.trim()
+    if (trimmed.isEmpty()) return null
+    val bare = trimmed.removePrefix("@")
+    return nodes.firstOrNull { it.element.ref == trimmed }
+        ?: nodes.firstOrNull { it.element.ref.removePrefix("@").equals(bare, ignoreCase = true) }
+}
+
+/**
+ * The field `input_text` and `fill_verification_code` write into (#29602). A [ref] the caller names is the only
+ * candidate: when it does not resolve, or neither it nor an editable descendant can take text, the answer is null and
+ * nothing is written, rather than the text (a verification code) going into another field on screen, such as a browser's
+ * address bar. Only a call without a ref falls back to the focused editable field, then the first editable one.
+ */
+internal fun editableTarget(
+    nodes: List<CollectedNode>?,
+    ref: String?,
+    isEditable: (AccessibilityNodeInfo) -> Boolean,
+    editableDescendant: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
+): AccessibilityNodeInfo? {
+    if (!ref.isNullOrBlank()) {
+        val named = nodes?.let { findNodeByRef(it, ref) }?.node ?: return null
+        return if (isEditable(named)) named else editableDescendant(named)
+    }
+    return nodes?.firstOrNull { it.element.editable && it.element.focused }?.node
+        ?: nodes?.firstOrNull { it.element.editable }?.node
 }

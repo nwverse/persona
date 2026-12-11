@@ -273,6 +273,16 @@ describe("todo-reorganize helpers (#14758)", () => {
 
     const resolveName = (d: DirectionTree["directions"][number]) => (d.secretary ? "Secretary" : d.name || d.id);
 
+    it.each([false, true])("retains tasks under an ordinary conversation in By direction (v2=%s)", (todosV2) => {
+      const sections = resolveDirectionSections({
+        tree: { ...tree, conversations: [{ id: "garden", name: "Herb garden", counts, running: true, tasks: [{ id: "planters", title: "Compare planters", state: "working" }] }] },
+        openTodos: [makeTodo("planters", "Compare planters")],
+        todosV2,
+        resolveDirectionName: resolveName,
+      });
+      expect(sections.map(({ title, todos }) => [title, todos.map((todo) => todo.id)])).toEqual([["Herb garden", ["planters"]]]);
+    });
+
     it("ignores explicit direction_id and keeps legacy directionTree grouping when todosV2 is false", () => {
       const openTodos = [
         makeTodo("t1", "Infra A"),

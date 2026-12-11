@@ -642,7 +642,7 @@
     }
   },
   "inbox.detail-toolbar-and-reply": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/inbox/InboxBar.tsx",
@@ -926,7 +926,7 @@
     }
   },
   "overview.header-and-arrangement": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/Home.tsx",
@@ -1147,7 +1147,7 @@
     }
   },
   "tasks.board-toolbar-and-modes": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/tasks/TasksBasicPage.tsx",
@@ -1170,7 +1170,7 @@
     }
   },
   "tasks.detail-toolbar-and-handoff": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/tasks/TaskDetailView.tsx",

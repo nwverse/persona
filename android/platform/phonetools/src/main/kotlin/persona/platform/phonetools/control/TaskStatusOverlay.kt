@@ -48,6 +48,11 @@ interface TaskOverlayActions {
  * falls back to an app overlay window when the service is not connected but "Display over other apps" is granted.
  * The executor's screenshots and gestures go around it: [hiddenWhile] hides it for a screenshot and
  * [passingTouchesWhile] lets a gesture reach the app underneath. All window work runs on the main thread.
+ *
+ * Android can take the window away without telling the app: a change in the accessibility state (another service or a
+ * UI automation client connecting) replaces the service's overlay window token and removes its windows, and the service
+ * can be unbound and connected again. While a task is active the overlay puts its window back ([recheckWindow]): the
+ * service calls it when the windows change or it connects or unbinds, and every [update] checks too.
  */
 class TaskStatusOverlay(
     private val context: Context,
@@ -56,6 +61,7 @@ class TaskStatusOverlay(
     private val canDrawOverlays: () -> Boolean = { runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false) },
     private val windowManagerFor: (Context) -> WindowManager? = { it.getSystemService(WindowManager::class.java) },
     private val dismissDelayMs: Long = DISMISS_DELAY_MS,
+    private val overlayWindowShown: () -> Boolean? = { PhoneControlAccessibilityService.instance.value?.ownOverlayWindowShown() },
 ) : AutoCloseable {
     private val main = Handler(Looper.getMainLooper())
     private val hiddenDepth = AtomicInteger(0)
@@ -64,6 +70,13 @@ class TaskStatusOverlay(
     private var windowManager: WindowManager? = null
     private var view: TaskOverlayView? = null
     private var params: WindowManager.LayoutParams? = null
+    private var host: Context? = null
+    private var seenOnScreen = false
+    private var missedOnce = false
+    private var recheckPending = false
+
+    @Volatile
+    private var closed = false
     private var summary: OverlayTaskSummary = OverlayTaskSummary.Idle
     private var expandedByPerson = false
     private var dismiss: Runnable? = null
@@ -82,6 +95,21 @@ class TaskStatusOverlay(
     /** Removes the window now. */
     fun hide() {
         val _ = main.post { detachOnMain() }
+    }
+
+    /**
+     * Checks soon that a running task still has its window and puts it back if Android removed it, or moves it to the
+     * accessibility service that is connected now. Cheap and coalesced: several calls in a row run one check.
+     */
+    fun recheckWindow() {
+        val _ = main.post {
+            if (recheckPending) return@post
+            recheckPending = true
+            val _ = main.postDelayed({
+                recheckPending = false
+                recheckOnMain()
+            }, RECHECK_DELAY_MS)
+        }
     }
 
     /** Hides the overlay while [block] runs (a screenshot), so it is not part of the picture. */
@@ -114,6 +142,7 @@ class TaskStatusOverlay(
     }
 
     override fun close() {
+        closed = true
         hide()
         val _ = active.compareAndSet(this, null)
     }
@@ -131,6 +160,7 @@ class TaskStatusOverlay(
         }
         if (next.taskId != summary.taskId) expandedByPerson = false
         summary = next
+        if (next.active && windowLostOnMain()) detachOnMain()
         val attached = view ?: attachOnMain() ?: return
         attached.bind(next, expanded = expandedByPerson || OverlayPresentation.forcesExpanded(next))
         if (!next.active) {
@@ -150,6 +180,9 @@ class TaskStatusOverlay(
                 windowManager = wm
                 view = overlayView
                 params = lp
+                this.host = host
+                seenOnScreen = false
+                missedOnce = false
                 if (hiddenDepth.get() > 0) overlayView.visibility = View.INVISIBLE
                 if (passThroughDepth.get() > 0) setTouchableOnMain(false)
                 return overlayView
@@ -179,6 +212,53 @@ class TaskStatusOverlay(
         }
     }
 
+    /** Reattaches the window of an active task when [windowLostOnMain] says it is gone or on the wrong host. */
+    private fun recheckOnMain() {
+        val current = summary
+        if (closed || !current.active) return
+        if (view != null && !windowLostOnMain()) return
+        detachOnMain()
+        val attached = attachOnMain() ?: return
+        attached.bind(current, expanded = expandedByPerson || OverlayPresentation.forcesExpanded(current))
+    }
+
+    /**
+     * Whether the attached window must be attached again: it belongs to an accessibility service that is no longer the
+     * connected one, it is an app overlay while the service is back, or the service's window list no longer has it
+     * after having shown it, on two checks in a row (a list that never showed it proves nothing). Not decided while
+     * hidden for a screenshot, when the window is legitimately off the list.
+     */
+    private fun windowLostOnMain(): Boolean {
+        val lp = params ?: return false
+        val a11yHost = accessibilityHost()
+        if (lp.type == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) {
+            if (a11yHost !== host) return true
+            if (hiddenDepth.get() > 0) return false
+            return when (overlayWindowShown()) {
+                true -> {
+                    seenOnScreen = true
+                    missedOnce = false
+                    false
+                }
+                false -> missingTwice()
+                null -> false
+            }
+        }
+        return a11yHost != null
+    }
+
+    /**
+     * A window the list showed before and now misses is lost only when the next check misses it too: the list can lag
+     * behind a window that was hidden for a screenshot a moment ago.
+     */
+    private fun missingTwice(): Boolean {
+        if (!seenOnScreen) return false
+        if (missedOnce) return true
+        missedOnce = true
+        recheckWindow()
+        return false
+    }
+
     private fun detachOnMain() {
         cancelDismiss()
         val wm = windowManager
@@ -186,6 +266,9 @@ class TaskStatusOverlay(
         view = null
         params = null
         windowManager = null
+        host = null
+        seenOnScreen = false
+        missedOnce = false
         if (wm != null && v != null) {
             v.stopPulse()
             val _ = runCatching { wm.removeViewImmediate(v) }
@@ -248,10 +331,16 @@ class TaskStatusOverlay(
         const val WINDOW_TITLE = "PersonaTaskStatus"
         const val DISMISS_DELAY_MS = 2_500L
         private const val FRAME_SETTLE_MS = 48L
+        internal const val RECHECK_DELAY_MS = 300L
         private val active = AtomicReference<TaskStatusOverlay?>(null)
 
         /** Hides the live overlay, if any, while [block] runs. */
         suspend fun <T> hidingActive(block: suspend () -> T): T = active.get()?.hiddenWhile(block) ?: block()
+
+        /** Asks the live overlay, if any, to check that its window is still there ([recheckWindow]). */
+        fun recheckActiveWindow() {
+            active.get()?.recheckWindow()
+        }
 
         /** Lets touches pass through the live overlay, if any, while [block] runs. */
         suspend fun <T> passingTouchesThroughActive(block: suspend () -> T): T =

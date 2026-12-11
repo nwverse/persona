@@ -69,7 +69,7 @@ func TestUpstreamInvalidArgumentStopsInEveryTier(t *testing.T) {
 		transientRateLimited(c) || limitFallbackModelRoute(c) || sessionResumableAfterOutage(c) || upstreamInvalidArgument(apiErrorTurn("s1", c.TurnError)) {
 		t.Fatal("the bare 400 is not read as its own code that nothing continues, or its words alone are")
 	}
-	for _, tier := range []string{orchestrationGuided, orchestrationModelLed, orchestrationAutonomous} {
+	for _, tier := range []string{orchestrationGuided, " model_led ", orchestrationAutonomous} {
 		s, f := workService(t) // the triage on, with automatic continuation and wakes
 		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = tier })
 		f.setSessions("box", bare)

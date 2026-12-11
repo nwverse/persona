@@ -19,6 +19,7 @@ func (s *Service) Run(ctx context.Context) {
 	// Everything below is the assistant's own work, not a request: it borrows from the background pool, so a stuck
 	// loop cannot take the connections requests need (#18578). s.running stays unmarked for the work requests start.
 	ctx = db.Background(ctx)
+	s.retireModelLedPolicy(ctx) // before any loop reads the tier (orchestration_policy.go)
 	recovered := make(chan struct{})
 	defer s.moduleRuntime.StartJobs(ctx, recovered, s.remindLoop)()
 	go s.a2aLoop(ctx)
@@ -44,7 +45,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.taskCloseLoop(ctx)                // the agents of finished tasks (tasks_close.go)
 	go s.projectReviewLoop(ctx)            // owner input and task events to the configured review session (project_review.go)
 	go s.runSuperviseLoop(ctx)             // immediate startup sweep, then periodic superviseLoop (supervise_signals.go)
-	go s.autopullIdleDirectionsLoop(ctx)   // opt-in model_led idle direction autopull (orchestration_autopull.go)
+	go s.autopullIdleDirectionsLoop(ctx)   // opt-in idle direction autopull under autonomous (orchestration_autopull.go)
 	go s.runWorkLoop(ctx)                  // immediate startup sweep, then periodic workLoop (agents_work_tick.go)
 	go s.clubAgentRunLoop(ctx)             // personal Agent runs followed on to-dos (club_agent_runs.go)
 	go s.replyLoop(ctx)                    // questions the user looked at and left unanswered (agents_reply.go)

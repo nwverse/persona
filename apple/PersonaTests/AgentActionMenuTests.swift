@@ -77,6 +77,42 @@ import PersonaWire
         #expect(hidden != normal)
     }
 
+    @Test func rowChoicesKeepProtectedActionsAndRespectTheDeviceScope() throws {
+        let session = try session()
+        let region = try #require(SecondaryPlacementRegion.registrations(on: .iPhone).first { $0.id == AgentRowPlacement.region.id })
+        let recommended = UIPlacementBucket(scope: UIPlacementScope("global"), regionId: region.id, entries: [
+            UIPlacementEntry(id: AgentRowPlacement.pin.id, binding: .init(hosts: ["ios"]), visibility: .more),
+            UIPlacementEntry(id: AgentRowPlacement.attach.id, binding: .init(hosts: ["ios"]), visibility: .more),
+            UIPlacementEntry(id: AgentRowPlacement.close.id, binding: .init(hosts: ["ios"]), visibility: .more),
+            UIPlacementEntry(id: AgentRowPlacement.mute.id, binding: .init(hosts: ["ios"]), visibility: .more),
+            UIPlacementEntry(id: AgentRowPlacement.copyFolder.id, binding: .init(hosts: ["ios"]), visibility: .more),
+            UIPlacementEntry(id: AgentRowPlacement.copyResume.id, binding: .init(hosts: ["ios"]), visibility: .more),
+        ])
+        let phone = UIPlacementBucket(scope: UIPlacementScope("ios:compact"), regionId: region.id, entries: [
+            UIPlacementEntry(id: AgentRowPlacement.pin.id, visibility: .more),
+            UIPlacementEntry(id: AgentRowPlacement.attach.id, visibility: .pinned),
+            UIPlacementEntry(id: AgentRowPlacement.close.id, visibility: .hidden),
+            UIPlacementEntry(id: AgentRowPlacement.mute.id, visibility: .pinned),
+            UIPlacementEntry(id: AgentRowPlacement.copyFolder.id, visibility: .pinned),
+            UIPlacementEntry(id: AgentRowPlacement.copyResume.id, visibility: .pinned),
+        ])
+        let layout = UIPlacementLayout(baseline: [recommended], overrides: [phone])
+        let recommendation = UIPlacementRecommendation(baseline: [recommended])
+        let compact = UIPlacementProjection(layout: layout, recommendation: recommendation, scope: .iPhone, region: region)
+        let regular = UIPlacementProjection(layout: layout, recommendation: recommendation, scope: .iPad, region: region)
+        let changed = AgentActionFacts(session: session, currentPane: .files, rowProjection: compact).layout
+        #expect(changed.top.map(\.id).contains(.attach))
+        #expect(changed.top.map(\.id).contains(.mute))
+        #expect(changed.top.map(\.id).contains(.copyDirectory))
+        #expect(changed.top.map(\.id).contains(.copyResume))
+        #expect(changed.more.map(\.id).contains(.pin))
+        #expect(changed.top.map(\.id).contains(.backToChat))
+        #expect(changed.top.map(\.id).contains(.interrupt))
+        #expect(!changed.more.map(\.id).contains(.close))
+        #expect(changed.last?.id != .close)
+        #expect(AgentActionFacts(session: session, rowProjection: regular).layout == AgentActionFacts(session: session).layout)
+    }
+
     @Test func conversationPlacementsHideOnlyTheRegisteredMenuActions() throws {
         let s = try session()
         let region = ConversationHeaderPlacement.region

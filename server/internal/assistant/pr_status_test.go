@@ -1179,7 +1179,7 @@ func TestMergedPRsAreCountedByTheirMergeTime(t *testing.T) {
 func TestScheduledWorkQueueStartsWithMergedPRCount(t *testing.T) {
 	s, _, _, task := newLinkedDeliveryTask(t)
 	ctx := context.Background()
-	setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+	setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
 	if block := s.scheduledWorkQueueBlock(ctx, "sched"); !strings.HasPrefix(block, "<persona-work-queue>\nPRs merged in the past hour: 0\n") || !strings.Contains(block, "\nActive tasks: ") {
 		t.Fatalf("block without merges:\n%s", block)
 	}

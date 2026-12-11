@@ -86,6 +86,8 @@ var identityAdded = []string{
 	"Assistant", "ToneCard", "OwnerToneCard", "AssistantContext.Language",
 	"AssistantClaudeMD.SOTAToolSurface", "AssistantClaudeMD.WriteBoundary",
 	"InboxAgent.RichContext",
+	"InboxAgent.ResponseTier", "InboxAgent.ReusedFromChat", "InboxAgent.PreviousTitle", "InboxAgent.RecentChatMatters",
+	"VoiceInstructions.Avatar",
 }
 
 // identityWords are the strings fillIdentity picks from: the values the prompts branch on, and text that tests escaping.

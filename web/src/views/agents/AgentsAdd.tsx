@@ -18,7 +18,7 @@ const NewTerminal = lazyDialog(() => import("../terminal/NewTerminalDialog").the
 
 /** Agent and shell creation share the section's +; the terminal inventory is an explicit destination. `className`: the
  *  section's + (SectionAdd's), not the header's. */
-export function AgentsAdd({ onNewAgent, onNavigate, header = false, className }: { onNewAgent: () => void; onNavigate?: () => void; header?: boolean; className?: string }) {
+export function AgentsAdd({ onNewAgent, onNavigate, header = false, className, placementId }: { onNewAgent: () => void; onNavigate?: () => void; header?: boolean; className?: string; placementId?: string }) {
   const menu = useMenu();
   const [terminal, setTerminal] = useState(false);
   const panes = useStore(s => s.features.includes("terminal_panes"));
@@ -64,7 +64,7 @@ export function AgentsAdd({ onNewAgent, onNavigate, header = false, className }:
           /* ui-placement-ok: trigger for projected core/agents.directory-actions add menu */
           <IconButton icon="plus" label={t("sidebar.new_agent")} onClick={menu.open} />
         )
-      : <SectionAdd label={t("sidebar.new_agent")} onClick={menu.open} className={className} />)}
+      : <SectionAdd label={t("sidebar.new_agent")} onClick={menu.open} className={className} placementId={placementId} />)}
     {menu.anchor && items.length > 0 && (
       /* ui-placement-ok: menu for projected core/agents.directory-actions add entries */
       <Menu anchor={menu.anchor} align="right" onClose={menu.close} items={items} />

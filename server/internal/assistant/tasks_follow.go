@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
@@ -1765,7 +1766,7 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 	body := map[string]string{"text": text, "machine_id": c.MachineID, "session_id": c.SessionID}
 	if relay != "" {
 		body["relay"] = relay
-		if short := clip(oneLine(answer), answeredLineMax); short != "" {
+		if short := clip(oneLine(answer), cardanswer.LineMax); short != "" {
 			body["answer"] = short
 		}
 	}

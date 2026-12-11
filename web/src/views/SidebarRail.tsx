@@ -2,6 +2,8 @@
 // Imports only SidebarParts among the sidebar's files.
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
+import { conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../lib/direction-tree";
+import { useSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
 import { activityOf } from "../lib/format";
 import { href, type Route } from "../lib/router";
 import { pickMainChat } from "../lib/handoff";
@@ -17,11 +19,11 @@ import { NavPageIcon } from "./extensions/NavPageIcon";
 import { arrangePageList, railPageRuns } from "./SidebarPageList";
 import { requestDirectWaiting } from "../lib/direct-waiting";
 import { needsYouAutoOpen } from "../lib/needs-you-auto-open";
-import { useMainWaiting } from "./assistant/use-main-waiting";
+import { mainDirectionCounts, useMainWaiting } from "./assistant/use-main-waiting";
 import type { UIColor } from "../lib/extension-ui-v6";
 import { ShellLive } from "../core/ShellSlots";
 import { usePublicUIPlacements } from "../lib/ui-placements-client";
-import { NAV_SEARCH_CHATS, projectSidebarConversations, projectSidebarHeader } from "./sidebar-placements";
+import { NAV_SEARCH_CHATS, NAV_SIDEBAR_AGENTS_ADD, projectSidebarAgents, projectSidebarConversations, projectSidebarHeader } from "./sidebar-placements";
 
 export const SIDEBAR_CONTROL = "touch-hit relative z-10 flex shrink-0 items-center justify-center rounded-control text-ink-3 transition-[background-color,color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.94]";
 
@@ -86,13 +88,22 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
   const publicPlacements = usePublicUIPlacements();
   const headerPlacement = useMemo(() => projectSidebarHeader(publicPlacements, "regular"), [publicPlacements]);
   const convPlacement = useMemo(() => projectSidebarConversations(publicPlacements, "regular"), [publicPlacements]);
+  const agentsPlacement = useMemo(() => projectSidebarAgents(publicPlacements, "regular"), [publicPlacements]);
   const [moreMenu, setMoreMenu] = useState<HTMLElement | null>(null);
   const bindings = useBindings();
   const activeKey = useActiveKey(route);
   const go = useGo();
   const st = main ? activityOf(main) : undefined;
   const mainWaiting = useMainWaiting(main);
-  const pending = mainWaiting.count;
+  const tree = useDirectionTree();
+  const conversationTreeEnabled = useSidebarConversationTreeEnabled();
+  const background = conversationTreeEnabled && hasConversationHomes(tree)
+    ? mainDirectionCounts(secretaryDirection(tree, main?.session_id), mainWaiting, conversationDirections(tree))
+    : undefined;
+  const pending = background?.needs_you ?? mainWaiting.count;
+  const status = conversationTreeEnabled && (st === "working" || background?.running)
+    ? "working"
+    : pending === 0 && (st === "working" || st === "needs_you" || st === "unread") ? st : undefined;
   // `color`: a page's icon color (NavPage.color, #10822), kept under the pointer as well
   const link = (k: string, to: Route, label: string, icon: React.ReactNode, dot?: React.ReactNode, title?: string, color?: UIColor, after?: () => void) => {
     const active = activeKey === k;
@@ -133,11 +144,17 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
           { name: "persona" },
           pending > 0 ? t("sidebar.main_waiting_badge_title", { count: pending }) : t("sidebar.main_chat"),
           <Icon name="home" size={16} stroke={1.8} />,
-          pending > 0 ? <span aria-hidden className="absolute top-1 right-1 size-2 rounded-full bg-status-needs ring-2 ring-canvas" />
-            : st === "working" || st === "needs_you" || st === "unread" ? <span aria-hidden className="absolute top-0.5 right-0.5 flex rounded-full ring-2 ring-canvas"><StatusMark state={st} /></span> : null,
+          <>
+            {pending > 0 && <span aria-hidden className="absolute top-1 right-1 size-2 rounded-full bg-status-needs ring-2 ring-canvas" />}
+            {status && (
+              <span aria-hidden className={cx("absolute right-0.5 flex rounded-full ring-2 ring-canvas", pending > 0 ? "bottom-0.5" : "top-0.5")}>
+                <StatusMark state={status} />
+              </span>
+            )}
+          </>,
           pending > 0 ? t("sidebar.main_waiting_badge_title", { count: pending }) : bindings.persona ? `${t("sidebar.main_chat")} (${formatChord(bindings.persona)})` : t("sidebar.main_chat"),
           undefined,
-          () => { if (main && pending > 0 && needsYouAutoOpen()) requestDirectWaiting(main.session_id); },
+          () => { if (main && mainWaiting.count > 0 && needsYouAutoOpen()) requestDirectWaiting(main.session_id); },
         )}
         {hasAssistant && convPlacement.showCreate && link("j:new", { name: "persona-new" }, t("sidebar.new_chat"), <Icon name="compose" size={15} stroke={1.8} />)}
       </div>
@@ -177,10 +194,12 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
       {/* what a module keeps live away from its page (a voice call, #20622) */}
       <ShellLive place="rail" />
       {/* a new Agent at the foot; the connection is the assistant's mark at the top, as in the open sidebar */}
-      {/* ui-placement-ok: starts an Agent from the rail footer */}
-      <button type="button" onClick={onNewAgent} aria-label={t("sidebar.new_agent")} title={t("sidebar.new_agent")} className={cx(RAIL_ITEM, "mt-2 text-ink-3 hover:bg-hover hover:text-ink")}>
-        <Icon name="plus" size={15} stroke={1.8} />
-      </button>
+      {agentsPlacement.showAdd && (
+        // ui-placement-ok: starts an Agent from the rail footer
+        <button type="button" data-ui-placement={NAV_SIDEBAR_AGENTS_ADD} onClick={onNewAgent} aria-label={t("sidebar.new_agent")} title={t("sidebar.new_agent")} className={cx(RAIL_ITEM, "mt-2 text-ink-3 hover:bg-hover hover:text-ink")}>
+          <Icon name="plus" size={15} stroke={1.8} />
+        </button>
+      )}
     </aside>
   );
 }

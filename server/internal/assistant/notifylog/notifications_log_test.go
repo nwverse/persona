@@ -195,6 +195,86 @@ func TestNotificationsLogMergesAndDeduplicatesScheduledRuns(t *testing.T) {
 	}
 }
 
+// A waiting-skip notice pushed with the skipped run's own id/status must keep that linkage: RunForSession excludes
+// RunSkipped runs, so an empty run id infers the latest eligible run in the session (the earlier failed/successful
+// run, which can later fail and show stale status). A deterministic per-run id also collapses repeated tells of the
+// same occurrence to one record while preserving the owner's ack state.
+func TestWaitingSkipRecordKeepsSkippedRunAndDedups(t *testing.T) {
+	l := newTestLog(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	sc, err := l.h.LockedSchedule(ctx)
+	if err != nil {
+		t.Fatalf("LockedSchedule: %v", err)
+	}
+	sc.Tasks = []schedule.Task{
+		{ID: "job-skip", Title: "Skipped routine", RunMachineID: "mac", RunSessionID: "sess-skip"},
+	}
+	sc.Runs = []schedule.ScheduleRun{
+		// The earlier run the old empty-runID inference would bind to; in production it later became failed.
+		{ID: "run-prev", Kind: "routine", RefID: "job-skip", Title: "Skipped routine", At: now.Add(-3 * time.Minute),
+			Status: schedule.RunFailed, Error: "later upstream failure", MachineID: "mac", SessionID: "sess-skip"},
+		// The occurrence the notice is about: ineligible for RunForSession inference.
+		{ID: "run-skip-1", Kind: "routine", RefID: "job-skip", Title: "Skipped routine", At: now.Add(-time.Minute),
+			Status: schedule.RunSkipped, Error: "task busy", MachineID: "mac", SessionID: "sess-skip"},
+	}
+	sc.Mu.Unlock()
+
+	skipID := "ntf_skip_runskip1" // schedule.waitingSkipNotifID is the production shape; the log only sees the id.
+	skipRecord := func(body string) assistantwire.NotificationRecord {
+		return assistantwire.NotificationRecord{
+			ID: assistantwire.NotificationID(skipID), Kind: assistantwire.NotificationKindRoutinePush, Source: "schedule_skipped",
+			Title: "早报 等你处理后跳过", Body: body, At: now,
+			MachineID: "mac", SessionID: "sess-skip", TaskID: "job-skip", TaskTitle: "Skipped routine",
+			RunID: "run-skip-1", RunStatus: assistantwire.NotificationRunStatusSkipped,
+		}
+	}
+	l.Record(ctx, skipRecord("first tell"), false)
+
+	got := listNotificationsForTest(t, l)
+	skip, ok := got[skipID]
+	if !ok {
+		t.Fatalf("skip notice missing from log: %+v", got)
+	}
+	if string(skip.RunID) != "run-skip-1" || skip.RunStatus != assistantwire.NotificationRunStatusSkipped {
+		t.Fatalf("skip record attached to %q/%q, want run-skip-1/skipped (must not infer run-prev)", skip.RunID, skip.RunStatus)
+	}
+	if skip.Ack.State != assistantwire.NotificationAckHandled {
+		t.Fatalf("new skipped routine notice starts handled, got %q", skip.Ack.State)
+	}
+
+	// The pre-fix write shape (empty run id) reproduces the production bug: inference lands on the previous failed run.
+	l.Record(ctx, assistantwire.NotificationRecord{
+		ID: "ntf_old_empty_run", Kind: assistantwire.NotificationKindRoutinePush, Source: "schedule_skipped",
+		Title: "old shape", Body: "no run id", At: now,
+		MachineID: "mac", SessionID: "sess-skip", TaskID: "job-skip",
+	}, false)
+	old := listNotificationsForTest(t, l)["ntf_old_empty_run"]
+	if string(old.RunID) != "run-prev" || old.RunStatus != assistantwire.NotificationRunStatusFailed {
+		t.Fatalf("empty-runID record inferred %q/%q, want run-prev/failed (the stale attachment the fix avoids)", old.RunID, old.RunStatus)
+	}
+
+	// The owner reopens the skip notice; a repeated tell for the same skipped run (same deterministic id) must update
+	// the one record and keep that ack instead of resetting it or appending a duplicate.
+	ackNotificationForTest(t, l, skipID, string(assistantwire.NotificationAckUnhandled))
+	l.Record(ctx, skipRecord("redelivered tell"), false)
+	again := listNotificationsForTest(t, l)
+	if len(again) != 2 {
+		t.Fatalf("repeated skip tell produced %d records, want 2 (skip + old-shape contrast)", len(again))
+	}
+	skip2 := again[skipID]
+	if skip2.Body != "redelivered tell" {
+		t.Fatalf("same-id record was not updated: body=%q", skip2.Body)
+	}
+	if skip2.Ack.State != assistantwire.NotificationAckUnhandled {
+		t.Fatalf("repeated tell reset ack to %q, want the owner's unhandled state kept", skip2.Ack.State)
+	}
+	if string(skip2.RunID) != "run-skip-1" || skip2.RunStatus != assistantwire.NotificationRunStatusSkipped {
+		t.Fatalf("repeated tell lost skip linkage: %q/%q", skip2.RunID, skip2.RunStatus)
+	}
+}
+
 func TestNotificationsLogFailedLoadDoesNotOverwritePersistedLog(t *testing.T) {
 	l := newTestLog(t)
 	st := l.h.MemStore()
@@ -397,5 +477,19 @@ func TestNotificationsLogRoutinePushesStartHandledUnlessTheyNeedTheOwner(t *test
 	l.Record(ctx, routine("ntf_done"), false)
 	if ack := listNotificationsForTest(t, l)["ntf_done"].Ack; ack.Handled() {
 		t.Fatalf("a rewrite should keep the owner's reopen, got %+v", ack)
+	}
+}
+
+func TestClaimOnceCoversMemoryAndDurableRecord(t *testing.T) {
+	ctx := t.Context()
+	l := newTestLog(t)
+	if !l.ClaimOnce(ctx, "ntf_receipt") || l.ClaimOnce(ctx, "ntf_receipt") {
+		t.Fatal("same process claimed a receipt twice")
+	}
+	l.Record(ctx, assistantwire.NotificationRecord{ID: "ntf_receipt", Kind: assistantwire.NotificationKindNotifyUser,
+		Source: "notify_user", Title: "Message sent", At: time.Now()}, false)
+	l.claims = nil // a new process has no in-memory claim, but the durable record remains
+	if l.ClaimOnce(ctx, "ntf_receipt") {
+		t.Fatal("durable notification record did not suppress a duplicate receipt")
 	}
 }

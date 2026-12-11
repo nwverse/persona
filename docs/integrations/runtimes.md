@@ -1055,6 +1055,13 @@ session continuously stuck at `unknown` / `summary_behind` for 20 seconds, it st
 apply; recent external writes can defer the check further. A confirmed rewind masks the abandoned export tail without
 truncating files. Observation stops when the state recovers, the session leaves the list, or the runtime stops.
 
+Foreground completion lets the runtime offer the first queued message to the same open ACP worker. The worker,
+model, mode, policy and origin must match. The runtime removes the queue head when it writes the request and keeps its
+message ID and input ordinal for matching against the native export. The new foreground settles on its own ACP result
+or verified export. One passive ACP request per conversation can still receive a late response and release that request.
+If the head needs a different configuration, the runtime waits for the native request to end. After the runtime's
+settle interval (10 seconds by default), it reports a retryable busy result and keeps the original message at the head.
+
 What subagents and background tasks send back reaches the CLI companion's chat (#14625). agy 1.5.15 writes each
 as a `SYSTEM_MESSAGE` step whose body is `[Message] … sender=<id> … content=<text>`; the companion maps it to a
 `notice` item with a `task` note (`integrations/antigravity/lib/map.js`): a subagent's report or its "has gone idle"
@@ -1067,18 +1074,23 @@ opens the new exchange with the resumed step, because a client may already hold 
 cards take their description from `toolSummary`, else `Role`, else `TypeName`, and their prompt from `Subagents`,
 else `Prompt`. Panes read by the node (`server/internal/node/agytranscript.go`) do not map these yet.
 
-The companion may have delivered the foreground reply while agy still holds the ACP prompt open for background work.
-The prompt watchdog checks the loaded worker's background tasks and native subagent summaries. A newly exported
-background report counts as activity even when agy emits no matching ACP notification. The report gives agy time
-to resume the prompt. The next model step still comes from agy. If the prompt stays inactive, the companion replaces
-the worker only when it can do so without stopping other work on that process.
+The companion can release the foreground while agy holds a native ACP prompt open. It can verify a streamed reply
+against the export after five seconds when the worker has background work, or use the verified export after ten
+quiet minutes. The ordinary inactivity probe runs after eight quiet minutes. The same wait has a sixteen-minute
+limit from the last attributable foreground progress. Setting `PERSONA_AGY_PROMPT_INACTIVITY_MS` to zero disables
+the ordinary probe. The foreground limit still applies. Open approval and question cards retain their blocked state.
 
-A Swarm coordinator parked in `swarm_wait` sends no ACP update while the workers it woke run in the same `agy acp`
-process (#29258). The watchdog and the stalled-worker replacement therefore count a worker listed in the coordinator's
-`.system_generated/swarm/members.json` (not killed, not the coordinator) as live work while agy's summary says it is
-running and its own conversation files changed within the watchdog window. A summary row that an exited process left
-running does not count, so a Swarm where nothing moves still ends the wait and replaces the process on the original
-timeout. Rows left running that way are not cleared here.
+At the limit a verified final export completes the turn. A coordinator explicitly parked in `swarm_wait` can return
+the foreground to idle while its rostered workers continue. A worker must be running in the native summary and
+have recent writes to its own conversation files. Otherwise an unresolved turn gives the user an unknown-result
+notice with a prompt to reconcile the conversation before retrying. The notice follows the companion's locale.
+An exported report becomes visible through the existing transcript cursor. Subsequent model work can open another
+foreground segment. Transport updates, a steer write, and background log growth leave the deadline in place.
+
+Process protection uses the complete inventory of tasks owned by the worker. The foreground decision uses the
+current input and the task it is waiting for. A silent automatically backgrounded shell can protect its process
+without retaining the foreground. The compatible queue head can continue on the same worker after the handoff.
+Automatic handoff leaves the native request alive and uses no session cancellation. (#25841)
 
 CLI companion sessions and herdr panes show images from exported tool results. Conversation pages carry only image
 references; Persona loads the bytes when an image is shown. It accepts PNG, JPEG, GIF and WebP up to 1,152 KiB from

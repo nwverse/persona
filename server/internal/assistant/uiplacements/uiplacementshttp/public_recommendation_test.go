@@ -44,28 +44,63 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/conversation.export=more core/conversation.archive=more core/conversation.terminal=more
 			core/conversation.compact=more core/conversation.clear=more core/conversation.new-main=more core/conversation.pin=more
 			core/conversation.mute=more core/conversation.git=more core/conversation.review-changes=more
-			core/conversation.copy-session-id=more core/conversation.delete=more`},
+			core/conversation.copy-session-id=more core/conversation.delete=more
+			core/conversation.move-direction=more core/conversation.background-activity=more`},
+		{"core/conversation.chrome", `
+			core/conversation.nav-rail=pinned core/conversation.relation-bar=pinned core/conversation.topics-bar=pinned
+			core/conversation.pinned-anchor-bar=pinned core/conversation.goal-bar=pinned
+			core/conversation.running-status-bar=pinned core/conversation.queue-strip=pinned`},
+		{"core/conversation.task-tray", `
+			core/conversation.task-tray-bar=pinned core/conversation.task-tray-needs=pinned core/conversation.task-tray-running=pinned
+			core/conversation.task-tray-verify=pinned core/conversation.task-tray-parked=pinned core/conversation.task-tray-review=pinned
+			core/conversation.task-tray-finished=pinned core/conversation.task-tray-wrapup=pinned core/conversation.task-tray-summary=pinned`},
 		{"core/message.footer", `
 			core/message.copy=pinned core/message.fork=pinned core/message.quote=pinned core/message.translate=pinned core/message.turn-usage=pinned
 			core/message.pin=more core/message.forward=more core/message.share-image=more core/message.star=more core/message.save-as-prompt=more
 			core/message.edit=pinned core/message.select-text=more core/message.scroll-to-top=pinned core/message.use-as-context=more
 			core/message.rewind-conversation=more core/message.rewind-code=more core/message.delete=more`},
+		{"core/message.process-blocks", `
+			core/message.thinking-block=pinned core/message.work-steps=pinned core/message.answer-body=pinned
+			core/message.turn-sources=pinned core/message.turn-changes=pinned`},
 		{"core/message.selection-toolbar", `
 			core/message.selection-copy=pinned core/message.selection-share=pinned core/message.selection-translate=pinned
 			core/message.selection-ask-on-side=pinned core/message.selection-add-image=pinned`},
 		{"core/composer.actions", `
 			core/composer.open-attachments=pinned core/composer.model=pinned module/voice/dictation=pinned core/composer.context-meter=pinned
 			core/composer.attach-local=more core/composer.attach-plan=more core/composer.reference-file=more
-			core/composer.reference-session=more core/composer.reference-skill=more`},
+			core/composer.reference-session=more core/composer.reference-skill=more core/composer.permission-mode=pinned`},
+		{"core/composer.status-bar", `
+			core/composer.status-source=pinned core/composer.status-workspace=pinned core/composer.status-quota=pinned`},
 		{"core/navigation.sidebar-header", `
 			core/navigation.search-chats=pinned core/navigation.open-split=pinned core/navigation.theme=pinned core/navigation.fullscreen=hidden`},
-		{"core/navigation.sidebar-conversations", "core/navigation.conversation-display=pinned core/navigation.conversation-create=pinned"},
+		{"core/navigation.sidebar-conversations", `
+			core/navigation.conversation-display=pinned core/navigation.conversation-create=pinned
+			core/navigation.conversation-status-counts=pinned core/navigation.conversation-hover-card=pinned
+			core/navigation.conversation-view-all=pinned
+			core/navigation.conversation-pinned-section=pinned core/navigation.conversation-tag-groups=pinned
+			core/navigation.conversation-waiting-section=pinned core/navigation.conversation-recent-section=pinned
+			core/navigation.conversation-direction-todos=pinned core/navigation.conversation-direction-details=pinned
+			core/navigation.conversation-row-todo-tag=pinned core/navigation.conversation-row-machine=pinned
+			core/navigation.conversation-row-origin=pinned core/navigation.conversation-row-timestamp=pinned
+			core/navigation.conversation-row-secondary-hints=pinned`},
+		{"core/navigation.sidebar-hover-card", `
+			core/navigation.hover-preview=pinned core/navigation.hover-chips=pinned core/navigation.hover-activity=pinned
+			core/navigation.hover-machine=pinned core/navigation.hover-workspace=pinned core/navigation.hover-branch=pinned
+			core/navigation.hover-source=pinned core/navigation.hover-todo=pinned`},
+		{"core/navigation.sidebar-agents", `
+			core/navigation.sidebar-agents-section=pinned core/navigation.sidebar-agents-counts=pinned
+			core/navigation.sidebar-agents-pinned-chip=pinned core/navigation.sidebar-agents-display=pinned
+			core/navigation.sidebar-agents-add=pinned core/navigation.sidebar-history=pinned core/navigation.sidebar-terminal=pinned`},
+		{"core/navigation.sidebar-footer", "core/navigation.sidebar-spaces=pinned core/navigation.sidebar-usage=pinned"},
 		{"core/navigation.sidebar-conversation-menu", `
 			core/navigation.conversation-group=more core/navigation.conversation-mark-read=more core/navigation.conversation-compact=more
 			core/navigation.conversation-clear=more core/navigation.conversation-new-main=more core/navigation.conversation-move-direction=more
 			core/navigation.conversation-rename=more core/navigation.conversation-archive=more core/navigation.conversation-copy-id=more
 			core/navigation.conversation-delete=more`},
 		{"core/navigation.mobile-tab-bar", "core/navigation.phone-messages=hidden core/navigation.phone-external-chats=pinned"},
+		{"core/usage.popover", `
+			core/usage.refresh=pinned core/usage.view-toggle=pinned core/usage.scale-toggle=pinned
+			core/usage.pinned-bar=pinned core/usage.reset-timeline=pinned core/usage.unconnected=pinned`},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {
 			want := strings.Fields(tc.want)
@@ -74,18 +109,93 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			}
 			if tc.region == ConversationHeader {
 				for i, entry := range want {
-					if id, pinned := strings.CutSuffix(entry, "=pinned"); pinned {
-						want[i] = id + "=more"
+					switch entry {
+					case "core/conversation.tasks=pinned", "core/conversation.locate-in-sidebar=pinned",
+						"core/conversation.session-overview=pinned", "core/conversation.files=pinned", "core/conversation.new-chat=pinned":
+						want[i] = strings.TrimSuffix(entry, "=pinned") + "=more"
 					}
 				}
 			}
-			if got := placementsOn(state.Effective, "compact", tc.region, "web"); !slices.Equal(got, want) {
-				t.Fatalf("compact Web placements = %v, want %v", got, want)
+			for _, scope := range []assistantwire.UIPlacementScope{"compact", "web:compact"} {
+				if got := placementsOn(state.Effective, scope, tc.region, "web"); !slices.Equal(got, want) {
+					t.Fatalf("%s Web placements = %v, want %v", scope, got, want)
+				}
 			}
 		})
 	}
+
+	webRegions := []assistantwire.UIPlacementRegionID{
+		"core/navigation.sidebar-conversations", "core/navigation.sidebar-hover-card",
+		"core/navigation.sidebar-agents", "core/navigation.sidebar-footer",
+		"core/composer.status-bar", "core/conversation.chrome", "core/conversation.task-tray", "core/usage.popover",
+	}
+	webItems := []assistantwire.UIPlacementID{
+		"core/conversation.move-direction", "core/conversation.background-activity", "core/composer.permission-mode",
+		"core/message.turn-sources",
+	}
+	for _, bucket := range state.Recommendation.Baseline {
+		for _, entry := range bucket.Entries {
+			if !slices.Contains(webRegions, bucket.RegionID) && !slices.Contains(webItems, entry.ID) {
+				continue
+			}
+			if entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, []string{"web"}) {
+				t.Errorf("%s binding = %+v, want Web only", entry.ID, entry.Binding)
+			}
+		}
+	}
 	row, _ := store.Raw(settingKey(state.Layout.Owner))
 	t.Logf("initialized public layout is %d bytes", len(row))
+}
+
+func TestPublicHeaderOverflowKeepsAcceptedVisibilityUntilAdoption(t *testing.T) {
+	const (
+		hub                                      = "example-hub"
+		scope     assistantwire.UIPlacementScope = "web:regular"
+		direction assistantwire.UIPlacementID    = "core/conversation.move-direction"
+		activity  assistantwire.UIPlacementID    = "core/conversation.background-activity"
+	)
+	owner := assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: hub, ManagerID: "carrier"}
+	layout := assistantwire.UIPlacementLayout{Owner: owner, Revision: "accepted-before-overflow-defaults", Baseline: []assistantwire.UIPlacementBucket{{
+		Scope: "global", RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{
+			hostedPlacement(direction, "pinned", "web"),
+			hostedPlacement(activity, "pinned", "web"),
+		},
+	}}}
+	store := &platformtest.MemStore{}
+	key, original := settingKey(owner), encode(t, layout)
+	store.SetRaw(key, original)
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil)
+	get := func() assistantwire.UIPlacementState {
+		t.Helper()
+		return response[assistantwire.UIPlacementState](t,
+			uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath, hub, "full", nil), http.StatusOK)
+	}
+	pinned := []string{direction.String() + "=pinned", activity.String() + "=pinned"}
+	before := get()
+	if raw, _ := store.Raw(key); !bytes.Equal(raw, original) {
+		t.Fatal("the overflow recommendation rewrote the accepted layout")
+	}
+	if got := placementsOn(before.Effective, "regular", ConversationHeader, "web"); !slices.Equal(got, pinned) {
+		t.Fatalf("before adoption = %v, want %v", got, pinned)
+	}
+	patch := assistantwire.UIPlacementPatch{Owner: owner, Revision: before.Layout.Revision, Operations: []assistantwire.UIPlacementOp{{
+		Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: before.Layout.Revision, RecommendationDigest: before.Recommendation.Digest,
+		Confirmed: []assistantwire.UIPlacementConfirmation{
+			{Target: assistantwire.UIPlacementTarget{Scope: scope, RegionID: ConversationHeader, ID: direction}, Leaf: assistantwire.UIPlacementLeafVisibility},
+			{Target: assistantwire.UIPlacementTarget{Scope: scope, RegionID: ConversationHeader, ID: activity}, Leaf: assistantwire.UIPlacementLeafVisibility},
+		},
+	}}}
+	response[assistantwire.UIPlacementReceipt](t,
+		uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath, hub, "full", encode(t, patch)), http.StatusOK)
+	after := get()
+	more := []string{direction.String() + "=more", activity.String() + "=more"}
+	if got := placementsOn(after.Effective, scope, ConversationHeader, "web"); !slices.Equal(got, more) {
+		t.Errorf("%s after adoption = %v, want %v", scope, got, more)
+	}
+	if got := placementsOn(after.Effective, "web:compact", ConversationHeader, "web"); !slices.Equal(got, pinned) {
+		t.Errorf("web:compact after adoption = %v, want %v", got, pinned)
+	}
 }
 
 func TestPublicRecommendationPreservesNativeHeaderDefaults(t *testing.T) {

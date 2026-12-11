@@ -66,7 +66,7 @@ import { CheckMark } from "../settings/ProviderFields";
 import { InboxBar } from "./InboxBar";
 import { groupClear, type GroupClear } from "./group-clear";
 import { OfflineState, useShownOffline } from "../ManagerParts";
-import { INBOX_FILTERS, INBOX_FOLDERS, INBOX_SEARCH, projectInboxListToolbar } from "./inbox-list-toolbar-placements";
+import { INBOX_FILTERS, INBOX_FOLDERS, INBOX_SEARCH, INBOX_SELECTION_ACTIONS, projectInboxListToolbar } from "./inbox-list-toolbar-placements";
 
 function useStored(key: string): [string, (v: string) => void] {
   const [v, setV] = useState(() => {
@@ -819,7 +819,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
             const checked = n === 0 ? false : n === members.length ? true : "mixed";
             return (
               <ItemRow key={stack?.key ?? itemKey(it)} it={it} stack={stack} selected={members.some(isSelected)} showAccount={chips.length > 1} folder={foldersShown ? folder : undefined} onEdit={setEditing} pick={picking && !off ? pickGroup : undefined} picked={checked} off={off && picking}
-                startPick={!picking && onPicked && !off ? startPick : undefined} pickMenu={picking && !off ? openPickMenu : undefined}
+                startPick={!picking && onPicked && !off && toolbarPlacement.showSelectionActions ? startPick : undefined} pickMenu={picking && !off && toolbarPlacement.showSelectionActions ? openPickMenu : undefined}
                 offerTodo={!off && canAddInboxTodo(scope)} offerTaskLink={canLinkInboxTask(scope)} personalTodos={scope.personalTodos} />
             );
           };
@@ -904,7 +904,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
       </div>
       {editing && <DraftDialog item={editing} onClose={() => setEditing(null)} />}
     </div>
-    {picking && pickMenu && (
+    {picking && pickMenu && toolbarPlacement.showSelectionActions && (
       // ui-placement-ok: actions on the current Inbox selection
       <Menu anchor={pickMenu.anchor ?? null} point={pickMenu.point} onClose={() => setPickMenu(null)} width={224} items={[
         // ui-placement-ok: completes the selected Inbox items
@@ -927,8 +927,8 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         { key: "stop", label: t("inbox-inboxlist.stop_selecting"), divider: true, onSelect: () => onPicked?.(null) },
       ]} />
     )}
-    {picking && (
-      <div role="toolbar" aria-label={t("inbox-inboxlist.selection")} data-pick-bar className="shrink-0 border-t border-line bg-inset px-3 py-2.5 sm:px-4 max-sm:pb-[calc(10px+env(safe-area-inset-bottom))]">
+    {picking && toolbarPlacement.showSelectionActions && (
+      <div role="toolbar" aria-label={t("inbox-inboxlist.selection")} data-pick-bar data-ui-placement={INBOX_SELECTION_ACTIONS} className="shrink-0 border-t border-line bg-inset px-3 py-2.5 sm:px-4 max-sm:pb-[calc(10px+env(safe-area-inset-bottom))]">
         <div className="mx-auto flex max-w-[760px] items-center gap-2">
           {/* ui-placement-ok: changes the current Inbox selection */}
           <Button tone="quiet" onClick={pickAll} disabled={!shownOpen.length || fullPending}>{allChosen ? t("inbox-inboxlist.deselect_all") : t("inbox-inboxlist.select_all")}</Button>

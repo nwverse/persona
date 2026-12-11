@@ -137,9 +137,9 @@ export function AssistantScopeBar({
                   }}
                   title={assistantIdentityDetail(m)}
                   className={cx(
-                    "inline-flex h-8 max-w-full items-center gap-1.5 rounded-control px-2.5 text-tree-row transition-colors duration-150 focus-visible:outline-none focus-visible:shadow-[0_0_0_1px_var(--line-strong),0_0_0_3px_var(--accent-tint)]",
+                    "inline-flex h-8 max-w-full items-center gap-1.5 rounded-control px-2.5 text-tree-row transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-tint focus-visible:ring-offset-1 focus-visible:ring-offset-line-strong",
                     active
-                      ? "bg-accent-tint font-medium text-ink shadow-[inset_0_0_0_1px_var(--line-strong)]"
+                      ? "bg-accent-tint font-medium text-ink inset-ring-1 inset-ring-line-strong"
                       : "text-ink-2 hover:bg-hover hover:text-ink",
                     !m.online && !active && "text-ink-3",
                   )}

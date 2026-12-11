@@ -599,7 +599,7 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 		} else {
 			candidate = append(candidate, l)
 		}
-		migrated, err = c.migrateTierAliases(WithManagedSnapshot(ctx, candidate), *old, &l)
+		migrated, err = c.migrateTierAliases(ctx, candidate, *old, &l)
 		if err != nil {
 			return StoredLauncher{}, err
 		}

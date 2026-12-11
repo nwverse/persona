@@ -1391,7 +1391,7 @@ func cleanAgyText(s string, maxBytes int) string {
 
 // Older companions used the account label as the title. Keep that metadata without changing identity keys.
 func normalizeAgyUsageTitle(a *proto.UsageAccount) {
-	if !isAgyUsageProvider(a.Provider) {
+	if a.ReadingSource == proto.UsageReadingLocalFile || !isAgyUsageProvider(a.Provider) {
 		return
 	}
 	a.AccountLabel = cleanAgyText(agyUsageLabel(*a), 128)

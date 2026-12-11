@@ -17,7 +17,7 @@ type Region = { id: StableID } & (
   | {
     kind: "ordered_items"; access: "editable"; owner: "ui_placements"; entries: readonly Entry[];
     migratedHosts?: readonly string[];
-    pendingEntries?: readonly StableID[];
+    pendingEntries?: readonly Entry[];
   }
   | { kind: "ordered_items"; access: "editable"; owner: "navigation"; field: "overview"; entries: readonly Entry[] }
   | { kind: "content_surface"; access: "editable"; views: "authorized"; entries?: readonly Entry[]; migratedHosts?: readonly string[] }
@@ -120,6 +120,34 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   ],
   "conversation.activity-and-accessories": [
     protectedSurface("core/conversation.activity-status"),
+    items(
+      "core/conversation.chrome",
+      "core/conversation.nav-rail",
+      "core/conversation.relation-bar",
+      "core/conversation.topics-bar",
+      "core/conversation.pinned-anchor-bar",
+      "core/conversation.goal-bar",
+      "core/conversation.running-status-bar",
+      "core/conversation.queue-strip",
+    ),
+    items(
+      "core/conversation.task-tray",
+      "core/conversation.task-tray-bar",
+      "core/conversation.task-tray-needs",
+      "core/conversation.task-tray-running",
+      "core/conversation.task-tray-verify",
+      "core/conversation.task-tray-parked",
+      "core/conversation.task-tray-review",
+      "core/conversation.task-tray-finished",
+      "core/conversation.task-tray-wrapup",
+      "core/conversation.task-tray-summary",
+    ),
+    items(
+      "core/composer.status-bar",
+      "core/composer.status-source",
+      "core/composer.status-workspace",
+      "core/composer.status-quota",
+    ),
     items("core/conversation.accessory-actions", "core/conversation.activity-session-info",
       "core/conversation.activity-copy-command", "core/conversation.activity-filter-highlights"),
     surface("core/conversation.accessory-content"),
@@ -139,7 +167,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         managed("module/voice/dictation", "settings-assistantsettings.dictation_engine",
           { category: "integrations", integrationSub: "builtin_module:voice", anchor: "voice-dictation" }, "source_manager"),
         "core/composer.context-meter", "core/composer.attach-local", "core/composer.attach-plan",
-        "core/composer.reference-file", "core/composer.reference-session", "core/composer.reference-skill"),
+        "core/composer.reference-file", "core/composer.reference-session", "core/composer.reference-skill",
+        "core/composer.permission-mode"),
       migratedHosts: [
         "web/src/views/chat/Composer.tsx",
         "web/src/views/chat/ComposerPanel.tsx",
@@ -150,7 +179,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/composer.input-and-delivery"),
   ],
   "conversation.header-actions": [
-    // Remaining host-owned header controls; the 22 core/conversation.header entries live in the migrated region below.
+    // Remaining host-owned header controls; the 24 core/conversation.header entries live in the migrated region below.
     items("core/conversation.header-actions", "core/conversation.team", "core/conversation.screen", "core/conversation.open-spatial"),
     surface("core/conversation.header-title"),
   ],
@@ -160,12 +189,12 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/conversation.assistant-profile",
       "core/conversation.assistant-info-copy", "core/conversation.manage-reviews",
       "core/conversation.todo-detail", "core/conversation.link-todo", "core/conversation.relink-todo",
-      "core/conversation.unlink-todo", "core/conversation.move-direction", "core/conversation.attach-live",
+      "core/conversation.unlink-todo", "core/conversation.attach-live",
       "core/conversation.side-sessions",
       "core/conversation.resume-terminal", "core/conversation.take-over", "core/conversation.continue-takeover",
       "core/conversation.review-session",
       "core/conversation.review-session-with", "core/conversation.compare-runs", "core/conversation.preview",
-      "core/conversation.open-in-lark", "core/conversation.background-activity",
+      "core/conversation.open-in-lark",
       "core/conversation.important-turns", "core/conversation.session-info",
       "core/conversation.rename-space",
       "core/conversation.copy-folder", "core/conversation.copy-resume-command",
@@ -197,6 +226,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.review-changes",
         "core/conversation.copy-session-id",
         "core/conversation.delete",
+        "core/conversation.move-direction",
+        "core/conversation.background-activity",
       ),
       migratedHosts: ["web/src/views/chat/ChatHeaderActions.tsx"],
     },
@@ -220,6 +251,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
   ],
   "conversation.message-overflow": [
+    items(
+      "core/message.process-blocks",
+      "core/message.thinking-block",
+      "core/message.work-steps",
+      "core/message.answer-body",
+      "core/message.turn-sources",
+      "core/message.turn-changes",
+    ),
     items("core/message.more",
       "core/message.send-to-parent", "core/message.promote-side-question", "core/message.read-side-threads",
       "core/message.publish-review",
@@ -337,16 +376,25 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
   ],
   "inbox.detail-toolbar-and-reply": [
-    items("core/inbox.detail-toolbar", "core/inbox.link-task", "core/inbox.create-todo", "core/inbox.open-source",
-      "core/inbox.hand-off", "core/inbox.knowledge", "core/inbox.detail-status", "core/inbox.reply-quote",
-      "core/inbox.reply-attachment", "core/inbox.reply-mention"),
+    {
+      ...items("core/inbox.detail-toolbar", "core/inbox.link-task", "core/inbox.create-todo", "core/inbox.open-source",
+        "core/inbox.hand-off", "core/inbox.detail-status", "core/inbox.reply-quote"),
+      pendingEntries: ["core/inbox.knowledge", "core/inbox.reply-attachment", "core/inbox.reply-mention"],
+      migratedHosts: [
+        "web/src/views/inbox/InboxBar.tsx",
+        "web/src/views/inbox/InboxDetail.tsx",
+        "web/src/views/inbox/InboxParts.tsx",
+        "web/src/views/inbox/ConnectorThread.tsx",
+        "web/src/views/inbox/LarkComposer.tsx",
+        "web/src/views/inbox/InboxHandOff.tsx",
+      ],
+    },
     protectedSurface("core/inbox.reply-delivery"),
   ],
   "inbox.list-toolbar-and-selection": [
     {
       ...items("core/inbox.list-toolbar", "core/inbox.search", "core/inbox.filters", "core/inbox.folders",
-        "core/inbox.source-scopes"),
-      pendingEntries: ["core/inbox.history", "core/inbox.history-refresh", "core/inbox.selection-actions"],
+        "core/inbox.source-scopes", "core/inbox.history", "core/inbox.history-refresh", "core/inbox.selection-actions"),
       migratedHosts: [
         "web/src/views/inbox/Inbox.tsx",
         "web/src/views/inbox/InboxFolders.tsx",
@@ -396,7 +444,24 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "navigation.sidebar-conversation-content": [
     {
       ...surface("core/navigation.sidebar-conversations"),
-      entries: ["core/navigation.conversation-display", "core/navigation.conversation-create"],
+      entries: [
+        "core/navigation.conversation-display",
+        "core/navigation.conversation-create",
+        "core/navigation.conversation-status-counts",
+        "core/navigation.conversation-hover-card",
+        "core/navigation.conversation-view-all",
+        "core/navigation.conversation-pinned-section",
+        "core/navigation.conversation-tag-groups",
+        "core/navigation.conversation-waiting-section",
+        "core/navigation.conversation-recent-section",
+        "core/navigation.conversation-direction-todos",
+        "core/navigation.conversation-direction-details",
+        "core/navigation.conversation-row-todo-tag",
+        "core/navigation.conversation-row-machine",
+        "core/navigation.conversation-row-origin",
+        "core/navigation.conversation-row-timestamp",
+        "core/navigation.conversation-row-secondary-hints",
+      ],
       migratedHosts: [
         "web/src/views/Sidebar.tsx",
         "web/src/views/SidebarDerived.tsx",
@@ -404,6 +469,32 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "web/src/views/SidebarRail.tsx",
       ],
     },
+    items(
+      "core/navigation.sidebar-hover-card",
+      "core/navigation.hover-preview",
+      "core/navigation.hover-chips",
+      "core/navigation.hover-activity",
+      "core/navigation.hover-machine",
+      "core/navigation.hover-workspace",
+      "core/navigation.hover-branch",
+      "core/navigation.hover-source",
+      "core/navigation.hover-todo",
+    ),
+    items(
+      "core/navigation.sidebar-agents",
+      "core/navigation.sidebar-agents-section",
+      "core/navigation.sidebar-agents-counts",
+      "core/navigation.sidebar-agents-pinned-chip",
+      "core/navigation.sidebar-agents-display",
+      "core/navigation.sidebar-agents-add",
+      "core/navigation.sidebar-history",
+      "core/navigation.sidebar-terminal",
+    ),
+    items(
+      "core/navigation.sidebar-footer",
+      "core/navigation.sidebar-spaces",
+      "core/navigation.sidebar-usage",
+    ),
   ],
   "navigation.sidebar-conversation-menu": [
     {
@@ -464,7 +555,13 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/overview.card-content"),
   ],
   "overview.header-and-arrangement": [
-    items("core/overview.header", "core/overview.follow-all"),
+    {
+      ...items("core/overview.header", "core/overview.follow-all"),
+      migratedHosts: [
+        "web/src/views/Home.tsx",
+        "web/src/views/extensions/OverviewArrange.tsx",
+      ],
+    },
     protectedSurface("core/overview.arrangement-editor"),
   ],
   "projects-and-spaces.actions": [
@@ -516,6 +613,15 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/shell.split-stage"),
     surface("core/shell.assistant-tray"),
     surface("core/shell.usage-popover"),
+    items(
+      "core/usage.popover",
+      "core/usage.refresh",
+      "core/usage.view-toggle",
+      "core/usage.scale-toggle",
+      "core/usage.pinned-bar",
+      "core/usage.reset-timeline",
+      "core/usage.unconnected",
+    ),
     surface("core/shell.widget-surface"),
     protectedSurface("core/shell.navigation-and-connection"),
   ],
@@ -524,15 +630,39 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/shell.palette-runtime-search", "core/shell.palette-ai-search", "core/shell.palette-shortcuts"),
   ],
   "tasks.board-toolbar-and-modes": [
-    items("core/tasks.board-toolbar", "core/tasks.board-find", "core/tasks.open-detail",
-      managed("module/task-workspace/board-mode", "settings-labs.task_workspace_module_title",
-        { category: "integrations", integrationSub: "builtin_module:task-workspace" }, "source_manager"),
-      "module/task-workspace/select-workspace", "module/task-workspace/select-branch", "module/task-workspace/open-window"),
+    {
+      ...items("core/tasks.board-toolbar", "core/tasks.board-find", "core/tasks.open-detail"),
+      pendingEntries: [
+        managed("module/task-workspace/board-mode", "settings-labs.task_workspace_module_title",
+          { category: "integrations", integrationSub: "builtin_module:task-workspace" }, "source_manager"),
+        "module/task-workspace/select-workspace",
+        "module/task-workspace/select-branch",
+        "module/task-workspace/open-window",
+      ],
+      migratedHosts: [
+        "web/src/views/tasks/TasksBasicPage.tsx",
+        "web/src/views/tasks/TasksViewSwitcher.tsx",
+        "web/src/views/assistant/TaskWorkspaceControls.tsx",
+        "web/src/views/assistant/TaskWorkspace.tsx",
+        "web/src/views/assistant/TaskPanel.tsx",
+        "web/src/core/TasksSlots.tsx",
+      ],
+    },
     surface("core/tasks.board-content"),
   ],
   "tasks.detail-toolbar-and-handoff": [
-    items("core/tasks.detail-toolbar", "core/tasks.done-check", "core/tasks.quiet", "core/tasks.refresh",
-      "core/tasks.delete", "core/tasks.open-deliverables", "core/tasks.handoff", "core/tasks.watch-info"),
+    {
+      ...items("core/tasks.detail-toolbar", "core/tasks.done-check", "core/tasks.quiet", "core/tasks.refresh",
+        "core/tasks.delete", "core/tasks.open-deliverables", "core/tasks.handoff", "core/tasks.watch-info"),
+      migratedHosts: [
+        "web/src/views/tasks/TaskDetailView.tsx",
+        "web/src/views/tasks/TaskDetailHeaderContext.tsx",
+        "web/src/views/assistant/TaskDeliverables.tsx",
+        "web/src/views/assistant/Handoff.tsx",
+        "web/src/views/assistant/TaskWatchInfo.tsx",
+        "web/src/core/TasksSlots.tsx",
+      ],
+    },
     surface("core/tasks.detail-content"),
   ],
   "terminal.history-and-pane-actions": [
@@ -582,5 +712,5 @@ export type WebUIPlacementRegion = (typeof WEB_UI_PLACEMENT_REGISTRY)[WebUIPlace
 export type WebUIPlacementRegionID = WebUIPlacementRegion["id"];
 type WebUIPlacementEntry =
   | Extract<WebUIPlacementRegion, { entries: readonly Entry[] }>["entries"][number]
-  | Extract<WebUIPlacementRegion, { pendingEntries: readonly StableID[] }>["pendingEntries"][number];
+  | Extract<WebUIPlacementRegion, { pendingEntries: readonly Entry[] }>["pendingEntries"][number];
 export type WebUIPlacementEntryID = Exclude<WebUIPlacementEntry, ManagedEntry> | Extract<WebUIPlacementEntry, ManagedEntry>["id"];

@@ -800,7 +800,9 @@ func setupCursorACPTestNodeWithEvents(t *testing.T, home string, onAsk func(prot
 	n, _ := testNode(t)
 	n.home = home
 	n.logger = log.New(io.Discard, "", 0)
-	runtimeSock := filepath.Join(t.TempDir(), "runtime.sock")
+	// shortTempDir: a unix socket path has a length limit (108 bytes on Linux), which a long test name under t.TempDir()
+	// passes.
+	runtimeSock := filepath.Join(shortTempDir(t), "runtime.sock")
 	n.setCursorHistory(false)
 
 	var askedMu sync.Mutex
@@ -977,7 +979,8 @@ func TestCursorACPStartEnvPermissionsAlwaysAllowAndRefusal(t *testing.T) {
 		switch e["event"] {
 		case "spawn":
 			sawSpawn = true
-			if e["cwd"] != workDir {
+			// The fake reports its own working directory, which is the physical path (/private/var on macOS for /var).
+			if cwd, _ := e["cwd"].(string); resolved(t, cwd) != resolved(t, workDir) {
 				t.Errorf("cmd.Dir = %v, want %q", e["cwd"], workDir)
 			}
 			if e["model_flag"] != "claude-4.5-sonnet-high" {

@@ -647,19 +647,6 @@ func (r *reading) localRunActive() bool {
 	})
 }
 
-// canonicalLocalRunActive reads the current sessions directly: canonical facts deliberately do not precompute the
-// legacy run kind, so an older review must not hide a genuinely active later run.
-func (r *reading) canonicalLocalRunActive() bool {
-	return slices.ContainsFunc(r.runs, func(rn run) bool {
-		switch runReading(rn, r.now) {
-		case runRunning, runPersona, runStarting, runBackground:
-			return true
-		default:
-			return false
-		}
-	})
-}
-
 // ---- row 5: someone works on it ----
 
 // working: Persona or an Agent works on it now, else a run starts, else one works in the background or the hub
@@ -818,12 +805,10 @@ func (r *reading) finish() (time.Time, *assistantwire.TodoLine, bool) {
 	if a := openAsk(f); a != nil && (a.Outcome == "" || a.Outcome == outcomeDone) {
 		return a.AskedAt, line(assistantwire.TodoLineKeyFinished), true
 	}
-	if reviewState(f) == reviewUserCheck && f.Supervision != nil {
-		at := f.Supervision.UpdatedAt
-		if review := latestReview(f.Supervision); review != nil && review.Verdict == reviewAccepted {
-			at = review.At
-		}
-		return at, line(assistantwire.TodoLineKeyFinished), true
+	// Left to the owner to verify with no ask to say so: finished only once its supervisor accepted it, read as the
+	// canonical list reads it (awaitsUserCheck). Until then it is still the work's, and a parent goes on working.
+	if review := latestReview(f.Supervision); reviewState(f) == reviewUserCheck && review != nil && review.Verdict == reviewAccepted {
+		return cmp.Or(review.At, f.Supervision.UpdatedAt), line(assistantwire.TodoLineKeyAccepted), true
 	}
 	return time.Time{}, nil, false
 }

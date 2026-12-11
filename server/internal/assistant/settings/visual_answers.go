@@ -41,18 +41,23 @@ func BoolOn(v *bool) bool {
 	return v != nil && *v
 }
 
-// BoolPtrPair binds an optional boolean destination pointer to a parsed patch pointer.
+// BoolPtrPair binds an optional boolean destination pointer to a parsed patch pointer; CopyBool makes one.
 type BoolPtrPair struct {
-	Dst **bool
-	Src *bool
+	dst **bool
+	src *bool
+}
+
+// CopyBool is the pair that ApplyOptionalBools copies src onto dst through.
+func CopyBool(dst **bool, src *bool) BoolPtrPair {
+	return BoolPtrPair{dst: dst, src: src}
 }
 
 // ApplyOptionalBools copies each non-nil source boolean onto its destination pointer as a fresh heap copy.
 func ApplyOptionalBools(pairs ...BoolPtrPair) {
 	for _, p := range pairs {
-		if p.Src != nil {
-			b := *p.Src
-			*p.Dst = &b
+		if p.src != nil {
+			b := *p.src
+			*p.dst = &b
 		}
 	}
 }

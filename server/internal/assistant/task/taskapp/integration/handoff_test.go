@@ -742,8 +742,8 @@ func TestHandoffToBlockedToDoneAndProgressSubscriptionsRealPG(t *testing.T) {
 	}
 	loopAfterRecap := loadPersistedInboxRow(t, database, "item:loop")
 	if loopAfterRecap.Handling == nil || loopAfterRecap.Handling.State != assistant.HandlingWaiting ||
-		loopAfterRecap.Follow == nil || loopAfterRecap.Follow.CheckAt == nil || loopAfterRecap.Follow.Checks != 1 {
-		t.Fatalf("recap after blocked did not return to HandlingWaiting with CheckAt intact: handling=%+v follow=%+v", loopAfterRecap.Handling, loopAfterRecap.Follow)
+		loopAfterRecap.Follow == nil || loopAfterRecap.Follow.CheckAt == nil || loopAfterRecap.Follow.Checks != 0 {
+		t.Fatalf("recap after blocked did not return to HandlingWaiting with CheckAt intact and Checks==0: handling=%+v follow=%+v", loopAfterRecap.Handling, loopAfterRecap.Follow)
 	}
 
 	// Repeat identical blocked report -> 0 secondary wake!
@@ -1146,7 +1146,7 @@ func TestObservedPRCIWaitAndDeferredProgressCoalescingRealPG(t *testing.T) {
 		t.Fatalf("t_obs_ci wait_state was not recorded as observed PR wait: ok=%t err=%v stage=%+v", ok, err, stages["t_obs_ci"])
 	}
 
-	// P1-2 (coalesce): Two distinct blocked reports on t_coalesce while concurrency=1 -> coalesce in-place; when admitted, Checks==1 (not 2)!
+	// P1-2 (coalesce): Two distinct blocked reports on t_coalesce while concurrency=1 -> coalesce in-place; when admitted, Checks stays 0 and WakeAt is stamped!
 	b1Args, _ := json.Marshal(map[string]any{"kind": "blocked", "text": "Blocker reason one"})
 	if res := callAgentTool(t, svc, "dev-box", "worker-coalesce", "report_to_supervisor", b1Args); res.IsError {
 		t.Fatalf("blocked #1 failed: %+v", res.Content)
@@ -1197,7 +1197,7 @@ func TestObservedPRCIWaitAndDeferredProgressCoalescingRealPG(t *testing.T) {
 		return r.Agent != nil && r.Agent.DeferredAt == nil && len(r.Chain) >= 2
 	})
 
-	// Free concurrency cap (bump to 4) and run handPass -> item:coalesce admitted ONCE with Checks==1 and latest summary; item:drop_chain stays unwoken!
+	// Free concurrency cap (bump to 4) and run handPass -> item:coalesce admitted ONCE with Checks==0 and latest summary; item:drop_chain stays unwoken!
 	hub.setInboxConfig(json.RawMessage(`{"agent":{"enabled":true,"concurrency":4}}`), nil)
 	if err := svc.InboxCollected(ctx, w.InboxRound{Epoch: "ep-admit-coalesced", Seq: 1}); err != nil {
 		t.Fatal(err)
@@ -1206,8 +1206,8 @@ func TestObservedPRCIWaitAndDeferredProgressCoalescingRealPG(t *testing.T) {
 		return len(hub.sendsFor("sess_coalesce")) == 1
 	})
 	admitted := loadPersistedInboxRow(t, database, "item:coalesce")
-	if admitted.Follow == nil || admitted.Follow.Checks != 1 {
-		t.Fatalf("coalesced deferred progress wake burned multiple checks: checks=%d, want 1", admitted.Follow.Checks)
+	if admitted.Follow == nil || admitted.Follow.Checks != 0 {
+		t.Fatalf("coalesced deferred progress wake burned follow-up checks: checks=%d, want 0", admitted.Follow.Checks)
 	}
 	if !strings.Contains(hub.sendsFor("sess_coalesce")[0], "Blocker reason two") {
 		t.Fatalf("coalesced wake delivered stale reason:\n%s", hub.sendsFor("sess_coalesce")[0])

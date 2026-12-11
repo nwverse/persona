@@ -50,6 +50,7 @@
   "open_covering_todo": "View task",
   "images_section": "Images · {count}",
   "image_label": "Image {n}",
+  "image_unavailable": "Image unavailable",
   "image_open": "Open {name}",
   "sent": "Sent and handed to the agent",
   "sent_persona": "Handed to {target}",

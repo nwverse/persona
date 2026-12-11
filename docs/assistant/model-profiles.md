@@ -30,16 +30,36 @@ A capture copies the current collaboration roles into the saved profile when the
 
 | Purpose or tier | Performance | Economy |
 | --- | --- | --- |
-| Main chat and question delegation | Strong available model | Available supervisor model; no unavailable-model dependency |
+| Conversation defaults and question delegation | Strong available model | Available model for everyday chats and delegation |
 | New Agents / dev | Strong available coding model | Standard coding model, using its native runtime where available |
 | Knowledge processing and screening | Strong model where useful | Fast economical model |
 | core | Design and implementation model | Available supervisor model |
 | deploy | Model that follows a runbook reliably | Fast model for mechanical steps |
 | research | Long-context model | Economical long-context model |
 
-Every purpose binding has `provider`, `model`, optional `effort`, and (for launcher-backed purposes only) optional `permission_mode`. Empty provider with empty model inherits the existing default source; empty model or permission mode uses its inherited/launcher default. Legacy model-only category bindings (non-empty `model` with empty `provider`) are normalized to their resolved provider on read, capture, save, apply, and rollback when a configured provider exists, so they display and apply predictably without drifting when defaults change (empty `{}` bindings and effort-only bindings keep inheriting). Profiles cover `assistant`, `agent.new`, `kb`, `inbox.triage`, `agent.delegate`, and `translate`; independent extension overrides such as `lark.agent` are not changed.
+Profiles keep six slots for `assistant`, `agent.new`, `kb`, `inbox.triage`, `agent.delegate`, and `translate`.
+The `assistant` slot sets Conversation defaults. Main chat, the background supervisor, and Lark /agent have separate
+overrides that keep their own records. Lark /agent follows Conversation defaults for its model and Agents for permissions
+it inherits.
 
-A scheduled task whose saved new-namespace override outlives the task can be cleaned up without recreating that task. `persona_settings` accepts `{"action":"set","key":"model_config.task.<id>","value":null}` only when the task is absent and a non-empty override actually exists. The ordinary card (or an `owner_action_prepare` item) shows the old binding → inherit Main chat, checks its record revision again, and reads back the empty override. Any non-null value is refused: a nonexistent task can never receive a new binding. The retired legacy `model_config.task.<id>` records remain inert and are not resurrected.
+Information screening follows Information processing. Question delegation and Translation follow screening and apply
+their provider-specific model policies. A profile can set or clear any of the four slots independently. Omitting a slot
+keeps its current record. An empty object clears its saved model choices so it follows its default.
+For the three background children, a model-only or effort-only binding keeps following the parent connection.
+The three root slots keep the legacy normalization of model-only records to their configured provider.
+Use `capture: true` to capture the saved bindings, or pair it with `pin_resolved: true` to capture effective model selections.
+
+Preview and apply resolve the entire profile together, including changes to managed launchers. For example, a profile
+can change Information processing while clearing screening and translation, and the preview shows the translation
+model that will run with the new connection. Drift compares saved fields, so a child that follows its parent can use a
+new model without drifting. Existing profile and rollback entries that need a binding to preserve their previous
+screening choice are updated during the one-time manager upgrade. See [Model Settings](model-config.md#editing-and-inheritance).
+
+A scheduled task whose saved override outlives the task can be cleaned up without recreating that task.
+`persona_settings` accepts `{"action":"set","key":"model_config.task.<id>","value":null}` when the task is absent
+and has a nonempty override. The approval card or `owner_action_prepare` item shows the old choice and the return to
+Conversation defaults. Approval rechecks the revision and returns the empty override. The retired legacy
+`model_config.task.<id>` records remain inert.
 
 ## Collaboration roles
 
@@ -278,5 +298,9 @@ A launcher's custom environment or arguments can override its model fields. Revi
 ## Atomicity, rollback, and audit
 
 Switches commit the purpose records, managed launcher model fields, active profile, bounded rollback history (up to 10 before-images, keeping `previous` synced to the latest entry for backward compatibility), and audit event in one Postgres transaction. A validation or storage failure leaves the switch unapplied. Keeping up to 10 rollback points means a quick round trip such as `performance` → `economy` → `performance` preserves the original pre-switch configuration: repeated `POST /api/v1/model-profiles/rollback` calls step back through each switch, or `{"id"}` jumps directly to a specific point from `rollbacks` in one atomic transaction by folding intermediate before-images. Rolling back the last remaining rollback point stores a single redo entry (`redo: true`), which a subsequent forward switch clears. Rollback restores only the purposes and launcher model fields changed by the unwound switches, preserving the current runtime, credentials, endpoints, and unrelated launcher settings. If a required launcher has been deleted, restore it before rollback. Manual edits to those touched model fields after a switch are replaced by rollback; inspect the preview first.
+
+Applying or rolling back a profile checks whether Inbox screening can run with the final bindings and launcher settings.
+If it becomes uncallable with dependent plugins enabled, the write returns HTTP 422 `triage_model_in_use` with `plugins[]`.
+If the manager needs the plugin inventory and it is unavailable, the write returns HTTP 503.
 
 The history retains the last 50 seed/switch/edit/delete/rollback events and exposes the most recent 20, including actor kind (`device`, `hub`, `assistant`, `system`), device name where available, time, source/target profile, and changed fields. Every save event records its actual stored diff as `name`, `description`, `purposes.<id>`, `launchers.<name>.<field>` and `tiers.<name>` paths (an empty entry whose presence alone changed uses `launchers.<name>`); older readers can ignore this optional field. A tier edit through `persona_settings` remains one event with `<profile>.tiers.<name>` for each profile it changed. These audit paths are distinct from a profile view's `changes`, which compares the saved profile with current configuration. Saves and deletes send the `model_profile` event too, so open settings pages read the profiles again. Reapplying the already-active unchanged profile retains the previous rollback. In-memory serialization protects model-profile operations within the manager; this is not a distributed multi-manager configuration coordinator.

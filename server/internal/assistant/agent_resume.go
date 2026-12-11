@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
@@ -401,7 +402,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 			// `from` before `relay`, so keeping from=assistant would misclassify it.
 			delete(body, "from")
 			body["relay"] = owner.relay
-			if short := clip(oneLine(owner.answer), answeredLineMax); short != "" {
+			if short := clip(oneLine(owner.answer), cardanswer.LineMax); short != "" {
 				body["answer"] = short
 			}
 			body["delivery"] = "resumed_same_session"

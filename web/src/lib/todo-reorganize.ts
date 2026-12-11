@@ -1,5 +1,5 @@
 import { api } from "./api";
-import { directionTitle, leaderDirections, type Direction, type DirectionTree } from "./direction-tree";
+import { conversationDirections, directionTitle, leaderDirections, secretaryDirection, type Direction, type DirectionTree } from "./direction-tree";
 import { currentHeaders } from "./manager-choice";
 import type { Todo } from "./todos";
 import type { Session } from "./types";
@@ -188,7 +188,7 @@ export interface ResolvedDirectionSection {
 /**
  * Resolves "By direction" sections for the Web To-dos list (#15653, #17181).
  *
- * - When `todosV2 === false`: preserves 100% of the legacy `directionTree` runtime grouping.
+ * - When `todosV2 === false`: uses each open to-do's home in the display tree.
  * - When `todosV2 === true`: prioritizes each open to-do's explicit `direction_id`, falling back
  *   to its server-resolved `effective_direction_id` (such as unanimous-child umbrella goals) before
  *   runtime `directionTree` membership. If a target direction is not present in `tree.directions`,
@@ -209,9 +209,11 @@ export function resolveDirectionSections({
   resolveFallbackName?: (id: string) => string | undefined;
 }): ResolvedDirectionSection[] {
   const openById = new Map(openTodos.map((td) => [td.id, td]));
+  const secretary = secretaryDirection(tree);
+  const homes = [...leaderDirections(tree), ...conversationDirections(tree), ...(secretary ? [secretary] : [])];
 
   if (!todosV2) {
-    return tree.directions
+    return homes
       .map((d) => ({
         d,
         todos: (d.tasks ?? []).map((task) => openById.get(task.id)).filter((td): td is Todo => !!td),
@@ -239,7 +241,7 @@ export function resolveDirectionSections({
   const sections: ResolvedDirectionSection[] = [];
   const sectionsById = new Map<string, ResolvedDirectionSection>();
 
-  for (const d of tree.directions) {
+  for (const d of homes) {
     const todos: Todo[] = [];
     for (const task of d.tasks ?? []) {
       const td = openById.get(task.id);

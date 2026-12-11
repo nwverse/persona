@@ -21,7 +21,7 @@ func (s *Service) invalidateAssistantLark(ctx context.Context) (buswire.None, er
 }
 
 // commandGateHost is the command gate component's Host (assistant/commandgate): the policy lives in manager.json
-// (readCommandGatePolicy, ownconfig.go), and a change reaches the nodes as invalidateAssistantLark above.
+// (readCommandGatePolicy, managerjson_wire.go), and a change reaches the nodes as invalidateAssistantLark above.
 type commandGateHost struct{ s *Service }
 
 var _ commandgate.Host = commandGateHost{}

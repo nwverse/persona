@@ -56,6 +56,22 @@ var componentHooks = []struct {
 	{"internal/assistant/notifygate/hooks.go", 1},     // the root's live-round test: the owner-subscribed task the gate finds for a conversation (#7891)
 	{"internal/assistant/infotag/hooks.go", 2},        // the root's tagging tests: the turn's budget, and a conversation tagged by the model, an agent or the user (#7891)
 	{"internal/assistant/suggestnext/hooks.go", 2},    // the root's suggestion tests: the call-end knob and the reported step (#7891)
+	// the root's category tests: the model's pick they fake, the idle queue they wait for and a model call of their
+	// own (#7891)
+	{"internal/assistant/todo/categories/hooks.go", 3},
+	{"internal/assistant/exttranscribe/hooks.go", 4}, // the root's transcription tests: a job's times and most audio, the jobs held, and an end to them all (#7891)
+	{"internal/assistant/workouts/hooks.go", 1},      // the root's workout tests: an upload's write without the route (#7891)
+	// the root's password card and 1Password store tests: the outcome's shape and its five statuses, the output's
+	// bound and the store's arguments (#7891)
+	{"internal/assistant/secrets/hooks.go", 8},
+	{"internal/assistant/owndb/hooks.go", 1}, // the root's second database name test, kept in its registered path (#7891)
+	// the root's review call test: how long a review call is listed at the longest, when the next call is over, and
+	// the sweep's stop (#7891)
+	{"internal/assistant/livecalls/hooks.go", 3},
+	// the root's place tests: the bound on the places the limit test fills up to, and the book a use takes (#7891)
+	{"internal/assistant/savedplaces/hooks.go", 2},
+	// the root's busy Lark /agent conversation test: the one switch it queues (#7891)
+	{"internal/assistant/larkagentmodel/hooks.go", 1},
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +

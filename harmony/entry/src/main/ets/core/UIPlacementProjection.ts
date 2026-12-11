@@ -1,5 +1,5 @@
 import { parseUIPlacementVisibility } from '../models/UIPlacementsWire';
-import type { UIPlacementBucket, UIPlacementEntry, UIPlacementID, UIPlacementLayout, UIPlacementOp, UIPlacementPatch,
+import type { UIPlacementBucket, UIPlacementConfirmation, UIPlacementEntry, UIPlacementID, UIPlacementLayout, UIPlacementOp, UIPlacementPatch,
   UIPlacementRecommendation, UIPlacementRegionID, UIPlacementTarget, UIPlacementVariantID, UIPlacementVisibility } from '../models/UIPlacementsWire';
 import type { UIPlacementEditorStatus } from './UIPlacementReads';
 import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
@@ -198,9 +198,10 @@ export function placementResetPatch(read: UIPlacementRead, region: UIPlacementRe
 }
 
 export function placementVisibilityPatch(read: UIPlacementRead, region: UIPlacementRegion, formFactor: UIPlacementFormFactor,
-  id: UIPlacementID, choice: UIPlacementChoice): UIPlacementPatch | undefined {
+  id: UIPlacementID, choice: UIPlacementChoice, adoptNativeDefault: boolean = false): UIPlacementPatch | undefined {
   const recommended = resolveUIPlacementBuckets(region, formFactor, read.recommendation.baseline);
-  if (!read.recommendation.digest || !hasHarmonyBinding(entryIn(recommended, id))) return undefined;
+  const recommendation = entryIn(recommended, id);
+  if (!read.recommendation.digest || !hasHarmonyBinding(recommendation)) return undefined;
   const target: UIPlacementTarget = { scope: harmonyPlacementScope(formFactor), region_id: region.id, id };
   const revision = read.layout.revision;
   const operations: UIPlacementOp[] = [];
@@ -209,10 +210,15 @@ export function placementVisibilityPatch(read: UIPlacementRead, region: UIPlacem
     operations.push({ op: 'clear_override', target, leaf: 'visibility' });
   } else {
     const accepted = resolveUIPlacementBuckets(region, formFactor, read.layout.baseline, read.layout.overrides);
-    if (!hasHarmonyBinding(entryIn(accepted, id))) {
+    const entry = entryIn(accepted, id);
+    if (!hasHarmonyBinding(entry)) {
       // Choosing a position also confirms the new Harmony binding in this scope.
+      const confirmed: UIPlacementConfirmation[] = [{ target, leaf: 'binding' }];
+      if (adoptNativeDefault && entry?.visibility !== undefined && entry.visibility !== recommendation?.visibility) {
+        confirmed.push({ target, leaf: 'visibility' });
+      }
       operations.push({ op: 'adopt_recommendation', revision, recommendation_digest: read.recommendation.digest,
-        confirmed: [{ target, leaf: 'binding' }] });
+        confirmed });
     }
     operations.push({ op: 'set_visibility', target, visibility: choice });
   }

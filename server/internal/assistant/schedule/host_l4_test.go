@@ -48,6 +48,9 @@ type hubL4 struct {
 	// sessions are each machine's sessions; its keys are the hub's machines, each named by its ID, online and reachable
 	// (the root fake's devices.list with no machine down).
 	sessions map[string][]proto.Session
+	// devices, when set, are what the hub lists of its machines instead (the root fake's devices), to every Service on
+	// it from then on; the machines' sessions and calls stay those of sessions.
+	devices []assistantwire.Device
 	// items are what session.items answers; with pageTurns, only the last turns the node pages; page, when set, pages
 	// a real transcript instead.
 	items     []proto.Item
@@ -116,6 +119,9 @@ func (f *hubL4) applyLocked(b *platformtest.FakeBase) {
 	for _, id := range slices.Sorted(maps.Keys(f.sessions)) {
 		devices = append(devices, assistantwire.Device{ID: id, Name: id, Online: true, Reachable: true})
 		b.SetSessions(id, f.sessions[id]...)
+	}
+	if f.devices != nil {
+		devices = f.devices
 	}
 	b.SetDevices(devices...)
 }
@@ -239,7 +245,7 @@ func (h *hostL4) ListScopeIncludes(scope spaceprofile.ListScope, raw string) boo
 	return f == nil && scope.Includes(slug)
 }
 
-// KeepWorkoutReceipt is the root's keepWorkoutReceipt (workouts.go).
+// KeepWorkoutReceipt is the workout uploads' KeepReceipt (assistant/workouts).
 func (h *hostL4) KeepWorkoutReceipt(ctx context.Context, t Task) error {
 	if t.WorkoutID == "" {
 		return nil

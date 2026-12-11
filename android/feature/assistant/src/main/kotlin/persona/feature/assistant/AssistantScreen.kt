@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
@@ -2126,6 +2127,7 @@ internal fun AssistantDrawer(
     overviewCount: Int = 0,
     overviewDot: Boolean = false,
     tasksSplit: SidebarTasksSplit? = null,
+    pendingRequests: List<persona.core.contracts.Interaction> = emptyList(),
 ) {
     // iOS UnifiedSidebar.atRoot (UnifiedSidebar.swift:39–41): a place root shades its row, not a conversation.
     val shadeConversations = shadedPlace == null || shadedPlace == AssistantSidebarShade.Conversation
@@ -2186,6 +2188,11 @@ internal fun AssistantDrawer(
         if (main != null && mainHit != null) MessageJumps.request(main.machineId, main.sessionId, mainHit.itemId)
         onMain()
     }
+    val mainActivity = remember(groups.main, groups.mainSession, groups.conversationTreeEnabled, groups.conversationHomes, pendingRequests) {
+        if (groups.conversationTreeEnabled) {
+            mainSidebarActivity(groups.main, groups.mainSession, groups.secretary, groups.conversationHomes?.conversations.orEmpty(), pendingRequests)
+        } else null
+    }
     val mainSelected = shadeConversations && groups.main?.key == active && (merged != null || groups.main != null)
     val mainEnd = groups.main?.let { m -> onEnd?.let { action -> { action(m) } } }
     val mainEditTags = groups.main?.let { m -> onEditTags?.let { action -> { action(m) } } }
@@ -2200,18 +2207,56 @@ internal fun AssistantDrawer(
             onEndMain = mainEnd, onCopyMain = { groups.main?.let(onCopy) },
             onEditMainTags = mainEditTags, onDiagnosticsMain = mainDiagnostics,
             onFullSearch = onFullSearch, onFoldColumn = onFoldColumn?.let(haptics::tapped),
+            showMainShortcut = !groups.conversationTreeEnabled,
         )
         val mainRow: @Composable () -> Unit = {
-            MainConversationRow(groups.main,
-                selected = mainSelected,
-                hasMain = hasMain,
-                onMain = openMain, onEnd = mainEnd,
-                onCopy = { groups.main?.let(onCopy) },
-                onEditTags = mainEditTags,
-                onDiagnostics = mainDiagnostics,
-                said = mainHit?.let(::markedSnippet))
+            DirectionLeadRows(groups.secretary, stringResource(R.string.assistant_main_chat),
+                GroupPosition.Single, onOpenTodo, onOpenAgent, shadedPlace,
+                compact = narrowDrawer, mode = SidebarTreeMode.Main, onOpenConversation = onOpen) { _, disclosure ->
+                MainConversationRow(groups.main,
+                    selected = mainSelected,
+                    hasMain = hasMain,
+                    onMain = openMain, onEnd = mainEnd,
+                    onCopy = { groups.main?.let(onCopy) },
+                    onEditTags = mainEditTags,
+                    onDiagnostics = mainDiagnostics,
+                    said = mainHit?.let(::markedSnippet),
+                    activity = mainActivity,
+                    disclosure = disclosure,
+                    compact = narrowDrawer)
+            }
         }
-        if (merged != null) mainRow()
+        if (merged != null && !groups.conversationTreeEnabled) mainRow()
+        // An expanded conversation keeps one visible home even when the extra history is open.
+        val allChats = if (recentOpen && groups.conversationHomes != null) {
+            val recentKeys = groups.recent.mapTo(HashSet()) { it.key }
+            groups.others.filterNot { it.key in recentKeys }
+        } else groups.others
+        val recentHasDisclosure = groups.recent.any { groups.conversationHome(it).hasSidebarChildren() }
+        val othersHaveDisclosure = allChats.any { groups.conversationHome(it).hasSidebarChildren() }
+        val unpinnedRow: @Composable (Session, GroupPosition, Boolean) -> Unit = { session, groupPosition, reserveSlot ->
+            val node = groups.conversationHome(session)
+            DirectionLeadRows(node, session.conversationTitle(conversationWords()), groupPosition,
+                onOpenTodo, onOpenAgent, shadedPlace, compact = narrowDrawer,
+                mode = SidebarTreeMode.Conversation, onOpenConversation = onOpen) { position, disclosure ->
+                val builtIn = session.sessionId == groups.background
+                ConversationRow(session, selected = shadeConversations && session.key == active,
+                    position = position,
+                    onOpen = { onOpen(session.key) }, onEnd = onEnd?.takeUnless { builtIn }?.let { action -> { action(session) } },
+                    onCopy = { onCopy(session) }, onArchive = onArchive?.takeUnless { builtIn }?.let { action -> { action(session) } },
+                    onDelete = onDelete?.takeIf { !builtIn && canDelete(session) }?.let { action -> { action(session) } },
+                    onRename = onRename?.takeUnless { builtIn }?.let { action -> { action(session) } },
+                    onEditTags = onEditTags?.takeUnless { builtIn }?.let { action -> { action(session) } },
+                    onDiagnostics = onDiagnostics?.let { action -> { action(session) } },
+                    onLeader = onLeader?.takeUnless { builtIn }?.let { action -> { action(session) } },
+                    onArrange = onArrange,
+                    named = if (builtIn) stringResource(R.string.assistant_background_supervisor) else null,
+                    origin = if (builtIn) AssistantConversationOrigin.Task.id else session.origin,
+                    compact = narrowDrawer, disclosure = disclosure,
+                    working = node?.running == true,
+                    reserveLeadingSlot = narrowDrawer && reserveSlot)
+            }
+        }
         val sidebarPageEntries = buildSidebarPageEntries(
             onInbox = onInbox, inboxCount = inboxCount, showTodos = showTodos, onTodos = onTodos, todoCount = todoCount,
             showSchedule = showSchedule, showKnowledge = merged?.showKnowledge != false, onHealth = onHealth,
@@ -2329,7 +2374,7 @@ internal fun AssistantDrawer(
                 }
             } else if (found != null) {
                 val showFoundMain = narrowDrawer && groups.main != null && found.any { it.session.key == groups.main.key }
-                if (showFoundMain) {
+                if (showFoundMain && !groups.conversationTreeEnabled) {
                     item(key = "found-main") { mainRow() }
                 }
                 val rows = found.filter { groups.main == null || it.session.key != groups.main.key }
@@ -2373,7 +2418,7 @@ internal fun AssistantDrawer(
                     JEmptyState(stringResource(R.string.assistant_no_match), stringResource(R.string.assistant_no_match_detail))
                 }
             } else {
-            if (narrowDrawer && activeTag != null && groups.main != null) {
+            if (narrowDrawer && !groups.conversationTreeEnabled && activeTag != null && groups.main != null) {
                 item(key = "tag-filtered-main") { mainRow() }
             }
             // The leader conversations, "常驻" (#4331), under their names, each saying what it has open. Whether a chat
@@ -2426,47 +2471,18 @@ internal fun AssistantDrawer(
                         size = Tokens.Space.l, tint = PersonaTheme.palette.ink3) })
             }
             if (recentOpen) itemsIndexed(groups.recent, key = { _, session -> "recent-" + session.key.path }) { index, session ->
-                val builtIn = session.sessionId == groups.background
-                ConversationRow(session, selected = shadeConversations && session.key == active,
-                    position = GroupPosition.of(index, groups.recent.size),
-                    onOpen = { onOpen(session.key) }, onEnd = onEnd?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onCopy = { onCopy(session) }, onArchive = onArchive?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onDelete = onDelete?.takeIf { !builtIn && canDelete(session) }?.let { action -> { action(session) } },
-                    onRename = onRename?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onEditTags = onEditTags?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onDiagnostics = onDiagnostics?.let { action -> { action(session) } },
-                    onLeader = onLeader?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onArrange = onArrange,
-                    named = if (builtIn) stringResource(R.string.assistant_background_supervisor) else null,
-                    origin = if (builtIn) AssistantConversationOrigin.Task.id else session.origin,
-                    compact = narrowDrawer)
+                unpinnedRow(session, GroupPosition.of(index, groups.recent.size), recentHasDisclosure)
             }
             // Every other chat is under one "All chats" row, which opens the list in place (a search lists what it finds
             // at once instead; the drawer's search finds every conversation either way).
             val searching = query.isNotBlank()
-            if (!searching && groups.others.isNotEmpty()) item(key = "all-chats") {
-                val label = pluralStringResource(R.plurals.assistant_show_all_recent, groups.others.size, groups.others.size)
+            if (!searching && allChats.isNotEmpty()) item(key = "all-chats") {
+                val label = pluralStringResource(R.plurals.assistant_show_all_recent, allChats.size, allChats.size)
                 if (narrowDrawer) NarrowSidebarUtilityRow(label, if (showAllChats) PersonaIcons.expand else PersonaIcons.groupChat, { showAllChats = !showAllChats }, Modifier.testTag("sidebar-all-chats"))
                 else JGroupItem(GroupPosition.Single) { DrawerItem(label, if (showAllChats) PhIcons.CaretDown else PhIcons.ChatsCircle, onClick = { showAllChats = !showAllChats }) }
             }
-            if (searching || showAllChats) itemsIndexed(groups.others, key = { _, session -> session.key.path }) { index, session ->
-                // The background supervisor (#4927) is built in: listed here with the chats Persona opened itself, under
-                // its own name, and its menu only copies (the hub refuses to pin, archive or end it; its row shows the
-                // built-in name, so a rename would show nowhere).
-                val builtIn = session.sessionId == groups.background
-                ConversationRow(session, selected = shadeConversations && session.key == active,
-                    position = GroupPosition.of(index, groups.others.size),
-                    onOpen = { onOpen(session.key) }, onEnd = onEnd?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onCopy = { onCopy(session) }, onArchive = onArchive?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onDelete = onDelete?.takeIf { !builtIn && canDelete(session) }?.let { action -> { action(session) } },
-                    onRename = onRename?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onEditTags = onEditTags?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onDiagnostics = onDiagnostics?.let { action -> { action(session) } },
-                    onLeader = onLeader?.takeUnless { builtIn }?.let { action -> { action(session) } },
-                    onArrange = onArrange,
-                    named = if (builtIn) stringResource(R.string.assistant_background_supervisor) else null,
-                    origin = if (builtIn) AssistantConversationOrigin.Task.id else session.origin,
-                    compact = narrowDrawer)
+            if (searching || showAllChats) itemsIndexed(allChats, key = { _, session -> session.key.path }) { index, session ->
+                unpinnedRow(session, GroupPosition.of(index, allChats.size), othersHaveDisclosure)
             }
             // Archived (N) at the end, where the archived conversations are (iOS `archivedRow`); a search lists only what it finds.
             if (!searching && archivedCount > 0 && onArchived != null) item(key = "archived") {
@@ -2482,9 +2498,9 @@ internal fun AssistantDrawer(
         }
         val chatsSummary = remember(groups) { sidebarChatsFoldSummary(groups) }
         val assistantRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
-            if (!narrowDrawer && merged == null && (activeTag == null || groups.main != null)) item(key = "persona") {
+            if (groups.conversationTreeEnabled || (!narrowDrawer && merged == null && (activeTag == null || groups.main != null))) item(key = "persona") {
                 mainRow()
-                JDivider(Modifier.padding(vertical = Tokens.Space.s))
+                if (!narrowDrawer && merged == null) JDivider(Modifier.padding(vertical = Tokens.Space.s))
             }
             if (merged != null) item(key = "sidebar-pages") {
                 JSidebarSectionHeading(stringResource(R.string.assistant_sidebar_pages), open = !pagesFolded,
@@ -2817,23 +2833,36 @@ internal fun conversationActions(
  */
 @Composable
 private fun MainConversationRow(main: Session?, selected: Boolean, hasMain: Boolean, onMain: () -> Unit, onEnd: (() -> Unit)?, onCopy: () -> Unit,
-    onEditTags: (() -> Unit)? = null, onDiagnostics: (() -> Unit)? = null, said: AnnotatedString? = null) {
+    onEditTags: (() -> Unit)? = null, onDiagnostics: (() -> Unit)? = null, said: AnnotatedString? = null,
+    activity: MainSidebarActivity? = null, disclosure: (@Composable () -> Unit)? = null, compact: Boolean = false,
+) {
     var menu by remember { mutableStateOf(false) }
     val status = main?.conversationStatus()
-    val pending = main?.pendingInteractions ?: 0
-    val title = stringResource(R.string.assistant_main_conversation)
+    val pending = activity?.pending ?: main?.pendingInteractions ?: 0
+    val title = stringResource(if (activity == null) R.string.assistant_main_conversation else R.string.assistant_main_chat)
     Column {
-        JRow(title, onClick = onMain, onLongClick = main?.let { { menu = true } }, selected = selected,
-            subtitle = if (main == null && !hasMain) stringResource(R.string.assistant_start_main) else null,
-            subtitleMark = said,
-            leadingIcon = PersonaIcons.home, chevron = false,
-            trailing = if (main == null) null else ({
-                Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s), verticalAlignment = Alignment.CenterVertically) {
-                    if (pending > 0) JBadge(pending)
-                    else if (status == Status.Working || status == Status.NeedsYou || status == Status.Unread) StatusLabel(status)
-                    JIconButton(PhIcons.DotsThree, stringResource(R.string.assistant_conversation_actions), { menu = true })
-                }
-            }))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (compact && disclosure != null) {
+                Box(Modifier.padding(start = Tokens.Space.xs).width(compactDisclosureSlotWidth()),
+                    contentAlignment = Alignment.Center) { disclosure() }
+            }
+            JRow(title, modifier = Modifier.weight(1f), onClick = onMain, onLongClick = main?.let { { menu = true } }, selected = selected,
+                subtitle = if (main == null && !hasMain) stringResource(R.string.assistant_start_main) else null,
+                subtitleMark = said,
+                leadingIcon = PersonaIcons.home, leading = activity?.let { { MainSidebarAvatar(it.running) } }, chevron = false,
+                trailing = if (main == null && disclosure == null && pending == 0) null else ({
+                    Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s), verticalAlignment = Alignment.CenterVertically) {
+                        if (pending > 0) {
+                            val label = activity?.pendingLabel()
+                            JBadge(pending, if (label == null) Modifier else Modifier.clearAndSetSemantics { contentDescription = label })
+                        } else if (status != null && ((status == Status.Working && activity == null) || status == Status.NeedsYou || status == Status.Unread)) {
+                            StatusLabel(status)
+                        }
+                        if (!compact) disclosure?.invoke()
+                        if (main != null) JIconButton(PhIcons.DotsThree, stringResource(R.string.assistant_conversation_actions), { menu = true })
+                    }
+                }))
+        }
         if (main != null) ConversationTagLabels(main,
             Modifier.padding(start = rowTitleStart, end = rowPadding, bottom = Tokens.Space.xs))
     }

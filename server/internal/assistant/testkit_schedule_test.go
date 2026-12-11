@@ -1334,7 +1334,7 @@ func newTaskExecutionWaitService(t *testing.T, f *fakeHub, h Hub, assistantConfi
 			t.Fatal(err)
 		}
 		f.mu.Lock()
-		f.hello = c.over(f.hello)
+		f.hello = c.Over(f.hello)
 		f.mu.Unlock()
 	}
 	st := &memStore{}

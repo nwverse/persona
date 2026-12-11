@@ -113,3 +113,33 @@ func TestCanonicalUserCheckWithActiveRunStaysWorking(t *testing.T) {
 		t.Fatalf("user_check with a running external run = %+v, want working", v)
 	}
 }
+
+// Left to the owner to verify but not accepted (no review yet, or a later review that is not an acceptance), the work
+// is not finished: the canonical list keeps reading it as Persona working, and the legacy list does not read it as
+// finished either. Only an accepted review makes a user_check to-do finished work, in both projections.
+func TestUserCheckWithoutAcceptedReviewIsNotFinished(t *testing.T) {
+	for name, sv := range map[string]*Supervision{
+		"no review": {State: reviewUserCheck, UpdatedAt: hours(-72)},
+		"not accepted since": {State: reviewUserCheck, UpdatedAt: hours(-72),
+			Reviews: []Review{{Verdict: reviewAccepted, At: hours(-96)}, {Verdict: "rework", At: hours(-72)}}},
+	} {
+		f := userCheckCanonicalRow(t, sv)
+		f.Sessions = []proto.Session{{MachineID: "computer", SessionID: "worker", Status: proto.StatusIdle, StateSince: hours(-73)}}
+		v, board := projectOne(f, testNow)
+		if v.Phase != assistantwire.TodoPhaseWorking || v.Section != assistantwire.TodoListSectionWorking ||
+			v.Reason != assistantwire.TodoReasonPersonaWorking || board != string(assistantwire.TodoBoardSectionKeyPendingReview) ||
+			v.Line == nil || v.Line.Key != string(assistantwire.TodoLineKeyPersonaWorking) {
+			t.Fatalf("%s: canonical user_check = %s/%+v, want board pending_review, list working/persona_working", name, board, v)
+		}
+
+		legacy := f
+		legacy.Canonical, legacy.TodosV2 = nil, false
+		v, _ = projectOne(legacy, testNow)
+		if v.Phase == assistantwire.TodoPhaseReady || v.Phase == assistantwire.TodoPhaseDone ||
+			v.Section == assistantwire.TodoListSectionJustFinished || v.Reason == assistantwire.TodoReasonFinishedUnseen ||
+			v.Reason == assistantwire.TodoReasonFinishedRecent || v.Reason == assistantwire.TodoReasonFinishedSeen ||
+			v.Line != nil && (v.Line.Key == string(assistantwire.TodoLineKeyAccepted) || v.Line.Key == string(assistantwire.TodoLineKeyFinished)) {
+			t.Fatalf("%s: legacy user_check reads as finished work: %+v", name, v)
+		}
+	}
+}

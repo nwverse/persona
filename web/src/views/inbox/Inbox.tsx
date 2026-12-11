@@ -35,7 +35,12 @@ import { reloadScoped, useInboxScopePolling } from "../../lib/inbox-scopes";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { NARROW, useMedia } from "../../lib/viewport";
 import { ScopeMenu, useScopeSessionPick } from "./InboxScopes";
-import { projectInboxListToolbar } from "./inbox-list-toolbar-placements";
+import {
+  INBOX_HISTORY,
+  INBOX_HISTORY_REFRESH,
+  INBOX_SELECTION_ACTIONS,
+  projectInboxListToolbar,
+} from "./inbox-list-toolbar-placements";
 
 const BackgroundActivity = lazyDialog(() => import("../chat/BackgroundActivity").then((m) => m.default));
 // The History tab: a chunk of its own, fetched when it is opened
@@ -109,6 +114,11 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
   const [picked, setPicked] = useState<Set<string> | null>(null);
   const [chatStack, setChatStack] = useState<InboxChatStack>();
   const picking = picked !== null;
+  useEffect(() => {
+    if (!toolbarPlacement.showSelectionActions && picking) {
+      setPicked(null);
+    }
+  }, [toolbarPlacement.showSelectionActions, picking]);
   useEffect(() => {
     if (!picking) return;
     const onKey = (e: KeyboardEvent) => {
@@ -192,20 +202,32 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
             over an opened item that has the list's place, which has its own title and ‹) */}
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <h1 className="sr-only">{t("inbox-inbox.title")}</h1>
-          {!picking && <div className={cx("shrink-0", id && "@max-3xl:hidden")}><InboxViews history={history} /></div>}
+          {!picking && toolbarPlacement.showHistory && (
+            <div data-ui-placement={INBOX_HISTORY} className={cx("shrink-0", id && "@max-3xl:hidden")}>
+              <InboxViews history={history} />
+            </div>
+          )}
           {!history && toolbarPlacement.showSourceScopes && <ScopeMenu className={cx(id && "@max-3xl:hidden")} />}
         </div>
         {history ? (
-          // ui-placement-ok: reloads the open History tab
-          <IconButton icon="retry" label={t("inbox-inbox.refresh_history")} onClick={() => setHistoryReload((n) => n + 1)} />
+          toolbarPlacement.showHistoryRefresh && (
+            <span data-ui-placement={INBOX_HISTORY_REFRESH} className="inline-flex">
+              {/* ui-placement-ok: renders the projected History refresh control */}
+              <IconButton icon="retry" label={t("inbox-inbox.refresh_history")} onClick={() => setHistoryReload((n) => n + 1)} />
+            </span>
+          )
         ) : (
           <>
             {loading && loaded && <Spinner />}
             {/* the list's: not over an opened item that has the list's place */}
-            {/* ui-placement-ok: enters or exits the Inbox selection workflow */}
-            <Button ref={selectButton} tone="quiet" onClick={() => setPicked(picking ? null : new Set())} className={cx(!picking && id && "@max-3xl:hidden")}>
-              {picking ? t("inbox-inbox.select_done") : t("inbox-inbox.select")}
-            </Button>
+            {toolbarPlacement.showSelectionActions && (
+              <span data-ui-placement={INBOX_SELECTION_ACTIONS} className={cx("inline-flex", !picking && id && "@max-3xl:hidden")}>
+                {/* ui-placement-ok: renders the projected Inbox selection workflow trigger */}
+                <Button ref={selectButton} tone="quiet" onClick={() => setPicked(picking ? null : new Set())}>
+                  {picking ? t("inbox-inbox.select_done") : t("inbox-inbox.select")}
+                </Button>
+              </span>
+            )}
             {!picking && (
               <>
                 {main &&

@@ -153,7 +153,7 @@ type contentSearchComputer struct {
 	Code           string         `json:"code,omitempty"`
 	Backend        string         `json:"backend,omitempty"`
 	TookMS         int64          `json:"took_ms,omitempty"`
-	SearchedBackTo *time.Time     `json:"searched_back_to,omitempty"`
+	SearchedBackTo time.Time      `json:"searched_back_to,omitzero"`
 	NotCovered     map[string]int `json:"not_covered,omitempty"`
 }
 
@@ -311,7 +311,7 @@ func (d *Devices) contentSearchRoutes(mux *http.ServeMux) {
 				writeErr(w, http.StatusBadRequest, i18n.Err("http-status.bad_request"))
 				return
 			}
-			params.Since = &since
+			params.Since = since
 		}
 		if v := q.Get("limit"); v != "" {
 			n, err := strconv.Atoi(v)

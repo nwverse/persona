@@ -335,10 +335,10 @@ nonisolated enum MentionRows {
     static func rows(query: String, cwd: String?, used: [String], listing: [FileEntry]?, sessions all: [Session],
                      except: SessionKey?, workspaces workspaceRows: [MentionRow] = [],
                      roles: [String: ModelRole] = [:],
-                     directions: [DirectionMention] = [],
+                     directions: [DirectionMention] = [], includeFiles: Bool = true,
                      preferHerdrTabName: (Session) -> Bool = { _ in false }) -> [MentionRow] {
         let entries = listing ?? []
-        if let target = browseTarget(query, cwd: cwd) {
+        if includeFiles, let target = browseTarget(query, cwd: cwd) {
             let hits = entries.filter { nameMatches($0.name, target.filter) }
             let ordered = byPrefix(hits.filter(\.dir), name: \.name, filter: target.filter)
                 + byPrefix(hits.filter { !$0.dir }, name: \.name, filter: target.filter)
@@ -403,6 +403,9 @@ struct MentionSource {
     /// The original composer on Mac and visionOS keeps its existing @ behavior when Labs is off.
     var rolesOnly = false
     var directions: Directions?
+
+    enum Filter: Equatable { case files, sessions }
+    var filter: Filter?
 }
 
 extension AppModel {
@@ -554,7 +557,7 @@ struct ComposerMentionMenu: View {
         MentionMenu(rows: projection.rows, empty: projection.empty, offersWorkspaces: source.workspaces, offersRoles: source.roles,
                     rolesOnly: source.rolesOnly, pick: pick)
             .onAppear {
-                if used == nil { used = source.files() }
+                if used == nil, source.filter != .sessions { used = source.files() }
                 rebuild()
             }
             .onChange(of: token.query, initial: true) { _, query in
@@ -565,6 +568,10 @@ struct ComposerMentionMenu: View {
                 rebuild()
             }
             .onChange(of: source.cwd ?? "") { _, _ in rebuild() }
+            .onChange(of: source.filter) { _, _ in
+                if used == nil, source.filter != .sessions { used = source.files() }
+                rebuild()
+            }
             .onChange(of: folders.revision) { _, _ in rebuild() }
             .onChange(of: workspaces.rows) { _, _ in rebuild() }
             .onChange(of: roles) { _, _ in rebuild() }
@@ -599,12 +606,14 @@ struct ComposerMentionMenu: View {
             if next != projection { projection = next }
             return
         }
-        let dir = MentionRows.folder(for: token.query, cwd: cwd)
+        let includeFiles = source.filter != .sessions
+        let dir = includeFiles ? MentionRows.folder(for: token.query, cwd: cwd) : nil
         let listing = dir.flatMap { folders.entries(in: $0) }
-        let browsing = MentionRows.browseTarget(token.query, cwd: cwd) != nil
-        let rows = MentionRows.rows(query: token.query, cwd: cwd, used: used ?? [], listing: listing,
-                                    sessions: model.sessionsNow, except: source.except, workspaces: workspaces.rows, roles: roles,
-                                    directions: directions,
+        let browsing = includeFiles && MentionRows.browseTarget(token.query, cwd: cwd) != nil
+        let rows = MentionRows.rows(query: token.query, cwd: cwd, used: includeFiles ? used ?? [] : [], listing: listing,
+                                    sessions: source.filter == .files ? [] : model.sessionsNow, except: source.except,
+                                    workspaces: source.workspaces ? workspaces.rows : [], roles: roles,
+                                    directions: source.filter == nil ? directions : [], includeFiles: includeFiles,
                                     preferHerdrTabName: { model.prefersHerdrTabName(for: $0) })
         let empty: MentionMenu.Empty = dir != nil && listing == nil ? .reading : browsing ? .noMatchInFolder : .noMatch
         let next = MentionProjection(directory: dir, rows: rows, empty: empty)

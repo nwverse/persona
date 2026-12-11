@@ -26,6 +26,7 @@ import { CommandInputCard } from "./CommandInputCard";
 import { RowConfirm } from "../settings/SettingsParts";
 import { Card, permissionFrom, resolve, useCardKeys } from "./Interactions";
 import { CardDetails, CardFold, CardText, WholeText } from "./CardDetails";
+import { SettingsApprovalDiff, settingsApprovalDiff } from "./SettingsApprovalDiff";
 import { useOutboundToneAdapt } from "./outbound-sender";
 import { usePermissionSender } from "./permission-sender";
 import { usePermissionText } from "./permission-text";
@@ -567,7 +568,8 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
   const input = ix.tool_input ?? {};
   const hasInput = Object.keys(input).length > 0;
   const detail = permissionDetail(ix.tool_name, input);
-  const settingsChange = settingsTextChange(ix);
+  const approvalDiff = settingsApprovalDiff(ix);
+  const settingsChange = approvalDiff ? null : settingsTextChange(ix);
   const settingsDiffs = useMemo(
     () => (settingsChange ? [lineDiff(settingsChange.before, settingsChange.after)] : null),
     [settingsChange?.before, settingsChange?.after],
@@ -577,12 +579,16 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
   const summary = summaryForPermissionBody(ix);
   const extra = detail ? summaryExtra(summary, detail.fields) : "";
   const extraShown = extra && extra !== detail?.note && extra !== reason && !detail?.fields.some((f) => f.value === extra);
-  const lead = detail || settingsChange ? undefined : summary?.trim();
-  const hasPreview = Boolean(detail || settingsChange || lead);
+  const lead = detail || approvalDiff || settingsChange ? undefined : summary?.trim();
+  const hasPreview = Boolean(detail || approvalDiff || settingsChange || lead);
   const look = ix.format === "markdown" ? "markdown" : "text";
   const outward = ix.outward_write === true;
   const title = detailsTitle(ix);
-  const inputText = hasInput ? JSON.stringify(input, null, 2) : "";
+  // The optional presentation never falls through into Original for an unreadable or redacted card.
+  const originalInput = ix.tool_name === "persona_settings" && Object.hasOwn(input, "settings_diff")
+    ? Object.fromEntries(Object.entries(input).filter(([key]) => key !== "settings_diff"))
+    : input;
+  const inputText = hasInput ? JSON.stringify(originalInput, null, 2) : "";
   // the card's Details hold the whole lead with the raw input: the lead offers none of its own then
   const leadInDetails = Boolean(lead) && (hasInput || look === "markdown");
   return (
@@ -595,6 +601,7 @@ function ToolPermissionDetails({ ix }: { ix: Interaction }) {
           <CardText id={`${ix.id}:field:${f.label}`} title={title} text={f.value} look="code" lines={4} />
         </div>
       ))}
+      {approvalDiff && <SettingsApprovalDiff diff={approvalDiff} />}
       {settingsChange && settingsDiffs && (
         <div className="flex flex-col gap-2" data-settings-change>
           {(settingsChange.setting || (settingsStats && (settingsStats.add > 0 || settingsStats.del > 0))) && (

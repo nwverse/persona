@@ -484,7 +484,7 @@ later without sending.
   and `modelretry.Permanent`; the same words without the code stay as before. Readiness ignores it, and it never selects a
   backup launcher (`assistant.limit_fallbacks`): a handoff carries only a summary, so a call that already ran could run again.
 - No tier continues it by itself: `turnErrorTransient` is false for it, the triage stops on a `blocked · user` card
-  (`upstream_invalid_argument_stopped`, `upstream_invalid_argument_ask`) in guided, model_led and autonomous alike, and a
+  (`upstream_invalid_argument_stopped`, `upstream_invalid_argument_ask`) in guided and autonomous alike, and a
   node outage does not wake it. Persona chats on the web show the code as its own card with "Switch model" (the chat's own
   model panel) beside Retry, never model_route's "Fix it". An older client does not know the code and shows its generic
   model-error card.
