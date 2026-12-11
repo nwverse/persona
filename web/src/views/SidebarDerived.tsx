@@ -261,8 +261,8 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   };
   const arrangeDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats, canGroup ? moveToGroup : undefined);
   const { groups: pinnedTagGroups, ungrouped: ungroupedChats } = useMemo(
-    () => groupConversations(shownChats, groupList),
-    [shownChats, groupList],
+    () => (convPlacement.showTagGroups ? groupConversations(shownChats, groupList) : { groups: [], ungrouped: [...shownChats] }),
+    [convPlacement.showTagGroups, shownChats, groupList],
   );
   const hasPinnedTags = pinnedTagGroups.length > 0;
   const botmuxHidden = useBotmuxHidden();
