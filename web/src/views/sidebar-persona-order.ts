@@ -56,8 +56,6 @@ export interface PersonaChatOrder {
   /** The chats in no tag group: 等你回复's, Recent's and the ones past its count. */
   ungrouped: Session[];
   plan: RecentPlan<Session>;
-  /** Whether Recent has a heading of its own: something is listed above it (常驻, a tag group, 等你回复). */
-  subgroups: boolean;
   /** The chats the block does not show (past Recent's count, past the cap while it is folded), in the list's order. */
   rest: Session[];
 }
@@ -84,7 +82,6 @@ export function personaChatOrder(o: {
   sections?: PersonaChatSectionVisibility;
 }): PersonaChatOrder {
   const a = o.assistant;
-  const showPinned = o.sections?.showPinnedSection ?? true;
   const showTagGroups = o.sections?.showTagGroups ?? true;
   const showWaiting = o.sections?.showWaitingSection ?? true;
   const leaders = sidebarLeaders(a);
@@ -118,7 +115,6 @@ export function personaChatOrder(o: {
     tagGroups,
     ungrouped,
     plan,
-    subgroups: (showPinned && directions.length > 0) || (showTagGroups && tagGroups.length > 0) || (showWaiting && plan.waiting.length > 0),
     rest: ungrouped.filter((c) => !shown.has(c)),
   };
 }
