@@ -5,8 +5,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The root's side of manager.json's reader (internal/assistant/ownconfig): the names bus.go, main.go, service.go and
-// the root's tests read it by. Each read takes supervise_batch.go's bound of assistant.supervision_batch_minutes.
+// The root's side of manager.json's reader (internal/assistant/ownconfig): the names the root and its tests read it
+// by. Each read takes supervise_batch.go's bound of assistant.supervision_batch_minutes.
 
 // ownConfig is manager.json's sections (ownconfig.Config).
 type ownConfig = ownconfig.Config

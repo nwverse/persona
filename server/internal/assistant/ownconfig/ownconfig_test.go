@@ -11,7 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// maxBatch is the bound the root reads manager.json with: supervise_batch.go's maxSupervisionBatchMinutes.
+// maxBatch is the bound these tests read manager.json with. The root passes its own (supervise_batch.go), and the
+// root's TestOwnConfigReadsWithTheSupervisionBatchBound pins that one.
 const maxBatch = 1440
 
 // The manager's manager.json goes over the hub's hello section by section; what it lacks keeps the hello's (an older
