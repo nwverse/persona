@@ -43,9 +43,11 @@ final class AppController {
     }()
 
     private lazy var uiPlacements: UIPlacementReader = {
-        let reader = UIPlacementReader(scope: .mac, region: ConversationHeaderPlacement.region)
+        let reader = UIPlacementReader(scope: .mac, region: ConversationHeaderPlacement.region,
+                                       additionalRegions: SecondaryPlacementRegion.registrations(on: .mac))
         reader.onProjectionChanged = { [weak self] in
             guard let self else { return }
+            self.window.secondaryLayoutChanged()
             let placement = ConversationHeaderPlacement.terminal.visibility(in: self.uiPlacements.projection, on: .mac)
             guard placement != self.sessionTerminalPlacement else { return }
             self.sessionTerminalPlacement = placement
@@ -54,6 +56,7 @@ final class AppController {
         reader.onEditorChanged = { [weak self] in
             guard let self else { return }
             self.window.placementEditorChanged(self.placementEditorValue())
+            self.window.secondaryLayoutChanged()
         }
         return reader
     }()
@@ -300,6 +303,49 @@ final class AppController {
     func placementEditorValue() -> Value {
         let terminal = ConversationHeaderPlacement.terminal
         return .record(placementEditorValue(uiPlacements.editor(for: terminal.id), fallback: terminal.defaultVisibility(on: .mac)))
+    }
+
+    func secondaryPlacementValue(in region: SecondaryPlacementRegion) -> Value {
+        let projection = uiPlacements.currentProjection(in: region.id)
+        func value(_ action: some SecondaryPlacementAction) -> Value {
+            .string(action.visibility(in: projection, native: .pinned).rawValue)
+        }
+        switch region {
+        case .inboxList: return .record(["history": value(InboxListPlacement.history)])
+        case .agentDirectory:
+            return .record(["search": value(AgentDirectoryPlacement.search), "filters": value(AgentDirectoryPlacement.filters)])
+        default: return .null
+        }
+    }
+
+    func secondaryEditorValue() -> Value {
+        let groups: [(SecondaryPlacementRegion, String)] = [(.inboxList, "Nav.Inbox"), (.agentDirectory, "Nav.Agents")]
+        return .list(groups.map { region, title in
+            var group = placementEditorValue(uiPlacements.editor(in: region.id), fallback: .pinned)
+            group["id"] = .string(region.rawValue)
+            group["title"] = .string(title)
+            group["actions"] = .list(region.actions(on: .mac).map { action in
+                let editor = uiPlacements.editor(for: action.id, in: region.id)
+                var row = placementEditorValue(editor, fallback: action.defaultVisibility(on: .mac))
+                row["id"] = .string(action.rawValue)
+                if !editor.hasOverride { row["visibility"] = .string("default") }
+                return .record(row)
+            })
+            return .record(group)
+        })
+    }
+
+    func editSecondaryPlacement(region key: String, id: String, choice: String) async {
+        guard let region = SecondaryPlacementRegion(rawValue: key) else { return }
+        let actions = region.actions(on: .mac)
+        guard !actions.isEmpty else { return }
+        switch choice {
+        case "retry": uiPlacements.retry()
+        case "restore": await uiPlacements.restoreDefaults(in: region.id)
+        default:
+            guard let action = actions.first(where: { $0.rawValue == id }) else { return }
+            await uiPlacements.edit(.setVisibility(UIPlacementVisibility(rawValue: choice)), entry: action.id, in: region.id)
+        }
     }
 
     func savedPromptEditorValue() -> Value {

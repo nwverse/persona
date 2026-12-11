@@ -7,6 +7,8 @@ state settings = ["launchAtLogin": false, "island": false, "notifications": true
                   "dictationPaste": true, "dictationKey": "rightOption", "dictationLanguage": "auto", "hub": "", "device": ""]
 state permissions = ["microphone": "", "speech": "", "accessibility": false]
 state placements = ["status": "loading", "visibility": "pinned", "hasOverride": false, "canRetry": false, "feedback": ""]
+state secondaryLayout = []
+state openLayoutRegion = ""
 state savedPromptLayout = ["status": "loading", "assistant": "", "generation": 0, "prompts": []]
 let placementChoices = ["pinned", "more", "hidden"]
 let dictationKeys = ["rightOption", "rightCommand", "function"]
@@ -45,6 +47,10 @@ exclusive on editPlacement(choice) {
     if placements.status == "ready" || (choice == "retry" && placements.canRetry) {
         let result = await app.editTerminalPlacement(choice)
     }
+}
+
+exclusive on editSecondaryPlacement(region, id, choice) {
+    let result = await app.editSecondaryPlacement(region, id, choice)
 }
 
 func placementStatus() = placements.status == "ready" ? placements.feedback : placements.status
@@ -130,6 +136,42 @@ ZStack {
                             Spacer()
                             Button(l10n("Layout.Retry")) { emit("editPlacement", "retry") }.id("retry-placement")
                         }.padding(h: 14, v: 8)
+                    }
+                }
+                for region in slice(secondaryLayout, 0, 2) key region.id {
+                    Card {
+                        HStack(spacing: 10) {
+                            Text(l10n(region.title)).grow()
+                            Button(l10n(openLayoutRegion == region.id ? "Layout.Done" : "Layout.Customize")) {
+                                openLayoutRegion = openLayoutRegion == region.id ? "" : region.id
+                            }.id("layout-region-\(region.id)")
+                        }.padding(h: 14, v: 10)
+                        if openLayoutRegion == region.id {
+                            for action in slice(region.actions, 0, 2) key action.id {
+                                HStack(spacing: 10) {
+                                    Text(l10n("Layout.Secondary.\(action.id)")).grow()
+                                    if action.visibility == "default" {
+                                        Text(l10n("Layout.Default")).font(.caption).color(.secondary)
+                                    }
+                                    Segments(titles: [l10n("Layout.ShowPrompt"), l10n("Layout.MoveToMore"), l10n("Layout.Hide")],
+                                             selected: indexOf(placementChoices, action.visibility))
+                                        .onChange { emit("editSecondaryPlacement", region.id, action.id, placementChoices[newValue]) }
+                                        .disabled(action.status != "ready").accessibilityLabel(l10n("Layout.Secondary.\(action.id)"))
+                                        .frame(width: 300).id("placement-\(action.id)")
+                                }.padding(h: 14, v: 8)
+                            }
+                            if (region.status == "ready" ? region.feedback : region.status) != "" {
+                                Row(title: l10n("Layout.\(region.status == "ready" ? region.feedback : region.status)")).id("secondary-layout-status")
+                            }
+                            HStack(spacing: 10) {
+                                Text(l10n("Layout.Scope")).font(.caption).color(.secondary).grow()
+                                if region.canRetry {
+                                    Button(l10n("Layout.Retry")) { emit("editSecondaryPlacement", region.id, "", "retry") }
+                                }
+                                Button(l10n("Layout.RestoreAll")) { emit("editSecondaryPlacement", region.id, "", "restore") }
+                                    .disabled(region.status != "ready" || !region.hasOverride).id("restore-\(region.id)")
+                            }.padding(h: 14, v: 8)
+                        }
                     }
                 }
                 SectionTitle(text: l10n("Layout.SavedPrompts"))

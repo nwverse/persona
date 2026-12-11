@@ -98,3 +98,17 @@ test "restores the current assistant saved prompt layout as a group" {
     expectCall("app.editSavedPromptPlacement", args: ["", "restoreAll", 4], count: 1)
     expectCall("app.editTerminalPlacement", count: 0)
 }
+
+test "secondary section writes exact IDs and restores its region" {
+    set(secondaryLayout: [["id": "core/agents.directory-actions", "title": "Nav.Agents", "status": "ready",
+                          "feedback": "", "hasOverride": true,
+                          "actions": [["id": "core/agents.directory-filters", "visibility": "pinned", "status": "ready"]]]])
+    expect(!element("placement-core/agents.directory-filters").exists)
+    tap("layout-region-core/agents.directory-actions")
+    select("placement-core/agents.directory-filters", 1)
+    advance(20)
+    expectCall("app.editSecondaryPlacement", args: ["core/agents.directory-actions", "core/agents.directory-filters", "more"], count: 1)
+    tap("restore-core/agents.directory-actions")
+    advance(20)
+    expectCall("app.editSecondaryPlacement", args: ["core/agents.directory-actions", "", "restore"], count: 1)
+}

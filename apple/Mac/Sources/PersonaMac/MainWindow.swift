@@ -110,8 +110,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
         sidebarItem.isCollapsed = false
         var state = ["params": HostedScreen.params(route.params)]
         if route.name == "session" { state["terminalPlacement"] = .string(controller.sessionTerminalPlacement.rawValue) }
+        if route.name == "inbox" { state["layout"] = controller.secondaryPlacementValue(in: .inboxList) }
+        if route.name == "agent-list" { state["layout"] = controller.secondaryPlacementValue(in: .agentDirectory) }
         if route.name == "settings" {
             state["placements"] = controller.placementEditorValue()
+            state["secondaryLayout"] = controller.secondaryEditorValue()
             state["savedPromptLayout"] = controller.savedPromptEditorValue()
         }
         guard let screen = HostedScreen.make(route.name, controller: controller, state: state) else {
@@ -147,6 +150,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
     func placementEditorChanged(_ editor: Value) {
         guard current?.name == "settings" else { return }
         current?.set("placements", editor)
+    }
+
+    func secondaryLayoutChanged() {
+        guard let current else { return }
+        switch current.name {
+        case "inbox": current.set("layout", controller.secondaryPlacementValue(in: .inboxList))
+        case "agent-list": current.set("layout", controller.secondaryPlacementValue(in: .agentDirectory))
+        case "settings": current.set("secondaryLayout", controller.secondaryEditorValue())
+        default: break
+        }
     }
 
     func selectPromptConversation(machine: String, session: String, manager: String?, from libraries: HostLibraries) {
