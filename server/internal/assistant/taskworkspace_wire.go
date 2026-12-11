@@ -249,10 +249,23 @@ func (h taskWorkspaceHost) QueueOf(ctx context.Context, id string) []journey.Que
 	return out
 }
 
-// AskWaiting reads the to-do in task, which is a journeyTodo: the Host hands out no other TraceTask (TaskNow,
-// Neighbors, and the root's todoJourneyInput).
+// todoOf is the to-do in task: its Todo when task is a journeyTodo, as every TraceTask the Host hands out is (TaskNow,
+// Neighbors, and the root's todoJourneyInput), else the to-do book's copy of to-do task.ID(); false when the book has
+// none.
+func (h taskWorkspaceHost) todoOf(task workspace.TraceTask) (Todo, bool) {
+	if j, ok := task.(journeyTodo); ok {
+		return j.t, true
+	}
+	return h.s.todoNow(task.ID())
+}
+
+// AskWaiting reads the to-do in task (todoOf); a to-do the book does not have waits on no one.
 func (h taskWorkspaceHost) AskWaiting(ctx context.Context, task workspace.TraceTask) (bool, time.Time) {
-	s, todo := h.s, task.(journeyTodo).t
+	todo, ok := h.todoOf(task)
+	if !ok {
+		return false, time.Time{}
+	}
+	s := h.s
 	if ask, ok := s.askCopy(todo.ID); ok && (decisionOpen(&ask, todo) || s.outsideBackingPending(todo.ID)) {
 		return true, ask.AskedAt
 	}
@@ -262,9 +275,13 @@ func (h taskWorkspaceHost) AskWaiting(ctx context.Context, task workspace.TraceT
 	return false, time.Time{}
 }
 
-// Neighbors reads the to-do in task, which is a journeyTodo, as AskWaiting does.
+// Neighbors reads the to-do in task (todoOf), as AskWaiting does; a to-do the book does not have has none.
 func (h taskWorkspaceHost) Neighbors(task workspace.TraceTask) []workspace.TraceTask {
-	neighbors := h.s.todoJourneyNeighbors(task.(journeyTodo).t)
+	todo, ok := h.todoOf(task)
+	if !ok {
+		return nil
+	}
+	neighbors := h.todoJourneyNeighbors(todo)
 	out := make([]workspace.TraceTask, len(neighbors))
 	for i, neighbor := range neighbors {
 		out[i] = journeyTodo{neighbor}
@@ -273,7 +290,8 @@ func (h taskWorkspaceHost) Neighbors(task workspace.TraceTask) []workspace.Trace
 }
 
 // todoJourneyNeighbors returns only current one-hop relations; invisible extension neighbors are removed by the caller.
-func (s *Service) todoJourneyNeighbors(todo Todo) []Todo {
+func (h taskWorkspaceHost) todoJourneyNeighbors(todo Todo) []Todo {
+	s := h.s
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	ids := map[string]bool{}

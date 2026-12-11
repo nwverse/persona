@@ -39,10 +39,11 @@ type Host interface {
 	// RunSessions are machine's sessions among want, for the runs a journey observes (Service.todoRunSessions).
 	RunSessions(ctx context.Context, machine string, want map[string]bool) ([]proto.Session, error)
 	// AskWaiting says whether to-do task waits on the owner's answer, and since when: an open decision or a pending
-	// outside backing on it, else an open ask of the owner it holds. task is one the Host handed out.
+	// outside backing on it, else an open ask of the owner it holds. A task the Host did not hand out is read from the
+	// to-do book by its id; one the book does not have waits on no one.
 	AskWaiting(ctx context.Context, task TraceTask) (bool, time.Time)
-	// Neighbors are to-do task's current one-hop relations, sorted by id (Service.todoJourneyNeighbors). task is one
-	// the Host handed out.
+	// Neighbors are to-do task's current one-hop relations, sorted by id. A task the Host did not hand out is read
+	// from the to-do book by its id; one the book does not have has none.
 	Neighbors(task TraceTask) []TraceTask
 	// MergeTrainTasks are the open, uncancelled to-dos with an observed PR, copied from the to-do book.
 	MergeTrainTasks() []MergeTrainTask
