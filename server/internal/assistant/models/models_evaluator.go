@@ -157,7 +157,7 @@ func (e modelEvaluator) parentBinding(p ModelPurpose, parent string, path []stri
 	b, err := e.resolve(parent, path)
 	if err == nil && p.LaunchForm() == "headless" && e.c.desktopAppProvider(e.ctx, b.Provider) {
 		// A desktop app's launcher cannot run a headless conversation.
-		return assistantwire.ModelBinding{Provider: LauncherProvider("claude"), ConfigDir: b.ConfigDir}, Mc(e.c.RequestCtxLang(e.ctx), "source_desktop_fallback"), nil
+		return assistantwire.ModelBinding{Provider: LauncherProvider("claude"), ConfigDir: b.ConfigDir}, modelDesktopFallback, nil
 	}
 	return b, parent, err
 }

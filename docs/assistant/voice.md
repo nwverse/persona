@@ -1794,3 +1794,38 @@ A call through the system's call UI (LiveCommunicationKit) is a `VoiceConversati
 - **Mute**: the system's Mute, AirPods and the call screen's Mute reach the voice through the manager (`setCallMuted`); the bar's own Mute is passed to the system so its call UI says the same.
 - **Connected**: the first `ready` sets `connectedAt` (the call's duration) and tells the manager, which reports the call connected.
 
+### 6.13 The avatar on the call screen (#29298)
+
+The iPhone's side of 5.13; the call screen's behaviour is in `docs/apple/calls.md` "The avatar's video".
+
+- **Negotiation**: only a system call (`.call`, the one with a call screen) offers it, in every `start`:
+  `"avatar":{"video":["h264"],"audio":["opus"]}`. Nothing else changes unless `ready.features` lists `avatar`
+  (`VoiceAvatar.negotiated`, again on every connection). Without it the binary frames are the extension's PCM as before.
+- **Audio** (`VoiceOpusDecoder`): with the avatar every binary frame on `/ws` starts with its type byte
+  (`VoiceAvatarWire`, values as 5.13 gives them; others are skipped); PCM goes to the player as before, an Opus packet
+  is decoded by the system's decoder (`AVAudioConverter`, 48 kHz mono in, PCM16 at the call's output rate out) and
+  played through the same `VoiceAudio.play` with its presentation time (`play(_:at:after:)`), so the jitter buffer, echo
+  cancellation and `clear` by generation are unchanged. A hole in a reply's times (Opus DTX between words) comes with
+  the packet after it, and the player schedules as silence only what of it is still ahead of it
+  (`VoicePlayerClock.pauseAhead`: the pause less what the player already spent silent waiting for it), so the words
+  after it are heard the reply's lead after they come, as the hub's real-time accounting assumes, and stay on the
+  pictures' timeline; such a pause, however long within one reply, is no stall of the jitter buffer. A new connection is
+  a new conversation: the generations count from 1 again, the decoder starts a new timeline, and nothing a clear cut on
+  the last one carries over.
+- **Speaking**: from an avatar reply's `reply{start}` to its `reply{end}` the call reads as speaking (Interrupt Voice
+  offered) even while the player runs dry in a pause between its words; it stops at the reply's end, at Interrupt Voice
+  or a `clear`, when the connection goes, or after 10 s of nothing (`VoiceConversation.replyQuietAtMost`, for an end
+  that never came). A call without the avatar goes by the player alone, as before.
+- **The clock**: the player keeps where each timed buffer starts on its timeline (`VoicePlayerClock.marks`), and reads
+  the moment heard (render position less the route's output latency and I/O buffer) back as a time on the avatar's
+  timeline (`VoiceAudio.playhead`). `-openVoice silent`'s audio keeps the same clock on the system's uptime.
+- **Video**: `/avatar/ws?call=<ready.avatar.token>` (`call`: a hub removes `token`, its own auth, from the query) only
+  while the call screen shows it (`avatar_view`), the assistant's own picture whenever the avatar is not `live` and
+  while a reply comes as PCM, H.264 decoded by VideoToolbox (every unit, also one hidden by `gen`), shown in an
+  `AVSampleBufferDisplayLayer` by that clock (`VoiceAvatarSchedule`). `clear{gen}` drops the cut reply's pictures with
+  its voice, its tail included (hidden until the avatar answered the clear and 300 ms after); the avatar's last idle
+  picture shows at once meanwhile.
+- **Mock**: `scripts/mock/voice_mock.py` has the avatar on demand (`/mock/voice2?avatar=on`; `avatar_video=stop|on`,
+  `avatar_reply=on|off|pcm|late`, `avatar_answer=<ms>|none`, `avatar_pause=<ms>` (the pause between words 1 s into each
+  reply's voice, 500 ms by default; `/mock/voice2` says `avatar_pausing` while one is in it), `avatar_state=lost`,
+  `avatar_loss=1`, `avatar=failed`), from `scripts/mock/avatar/fixture.bin` (a made-up face and hum, `make_fixture.sh`).
