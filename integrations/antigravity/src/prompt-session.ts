@@ -39,7 +39,7 @@ export class PromptSession {
   readonly #child: object;
   #observer?: Request;
   #wake?: () => void;
-  #settle?: () => void;
+  #settle?: (observe: boolean) => void;
 
   constructor(acp: PromptTransport, sessionId: string) {
     this.acp = acp;
@@ -55,8 +55,12 @@ export class PromptSession {
     this.#wake?.();
   }
 
-  settle() {
-    this.#settle?.();
+  settle(observe = true) {
+    if (!observe) {
+      this.#observer?.controller.abort();
+      this.#observer = undefined;
+    }
+    this.#settle?.(observe);
     this.wake();
   }
 
@@ -65,7 +69,6 @@ export class PromptSession {
     continuing: boolean;
     beforeSend?: () => void;
     onSent?: () => void;
-    onInactive?: (error: PromptError) => void;
     startSteering?: (send: (blocks: readonly unknown[], options: SteerOptions) => void) => void;
     stopSteering: () => void;
     drain: (pending: Promise<unknown>, failure: unknown) => Promise<boolean>;
@@ -84,8 +87,6 @@ export class PromptSession {
         pending.delete(request);
         if (this.#observer === request) {
           this.#observer = undefined;
-          const error = failure as PromptError | undefined;
-          if (error?.promptInactive && this.acp.proc === this.#child) options.onInactive?.(error);
           this.wake();
         }
         if (request.detached) return;
@@ -108,9 +109,9 @@ export class PromptSession {
         onSent: () => { request.sent = true; latest = request; steer?.onSent(); },
       }).then(reply => completed(reply), failure => completed(undefined, failure));
     };
-    this.#settle = () => {
+    this.#settle = observe => {
       // Keep one native receipt for the open session. Only this foreground owns the other requests.
-      this.#observer ??= [...pending].find(request => request.sent);
+      if (observe) this.#observer ??= [...pending].find(request => request.sent);
       for (const request of pending) {
         request.detached = true;
         if (request !== this.#observer) request.controller.abort();
@@ -235,7 +236,6 @@ interface RetryMarker {
 
 interface PromptError extends Error {
   code?: string;
-  promptInactive?: boolean;
   noPromptReplay?: boolean;
   signInReplaced?: boolean;
 }

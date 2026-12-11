@@ -45480,6 +45480,28 @@
       },
       "extractionState": "manual"
     },
+    "Composer Tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Composer Tools"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "入力ツール"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入框工具"
+          }
+        }
+      }
+    },
     "Content [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -76753,6 +76775,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Customize the current assistant’s shortcuts.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Customize the current assistant’s shortcuts."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のアシスタントのショートカットを設定できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义当前助手的快捷入口。"
+          }
+        }
+      }
     },
     "Custom… [Agent Follow-Up]": {
       "extractionState": "manual",
@@ -132061,6 +132105,28 @@
       },
       "extractionState": "manual"
     },
+    "Mention a File": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mention a File"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルを参照"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用文件"
+          }
+        }
+      }
+    },
     "Mention a File or Session": {
       "extractionState": "manual",
       "localizations": {
@@ -132080,6 +132146,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "提及文件或会话"
+          }
+        }
+      }
+    },
+    "Mention a Session": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mention a Session"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話を参照"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用会话"
           }
         }
       }
@@ -132812,6 +132900,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "第 %1$lld 条"
+          }
+        }
+      }
+    },
+    "Message Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息操作"
           }
         }
       }
@@ -135959,6 +136069,28 @@
       },
       "extractionState": "manual"
     },
+    "More Composer Tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More Composer Tools"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その他の入力ツール"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多输入框工具"
+          }
+        }
+      }
+    },
     "Move to More": {
       "extractionState": "manual",
       "localizations": {
@@ -136949,6 +137081,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "プレビューを再生"
+          }
+        }
+      }
+    },
+    "Restore Defaults": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore Defaults"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デフォルトに戻す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复默认"
           }
         }
       }
@@ -138327,6 +138481,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法确认更改是否保存。请重试。"
+          }
+        }
+      }
+    },
+    "iPhone Tab Bar": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone Tab Bar"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhoneのタブバー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 底部栏"
           }
         }
       }

@@ -35,12 +35,19 @@ final class HubLink: Identifiable {
     static var placementScope: AppleUIPlacementScope { UIDevice.current.userInterfaceIdiom == .pad ? .iPad : .iPhone }
 
     @ObservationIgnored lazy var uiPlacements = UIPlacementReader(
-        scope: Self.placementScope, region: ConversationHeaderPlacement.region
+        scope: Self.placementScope, region: ConversationHeaderPlacement.region,
+        additionalRegions: [MessageFooterPlacement.region, ComposerActionPlacement.region]
+            + (Self.placementScope == .iPhone ? [PhoneTabPlacement.region] : [])
     )
     private var placementsCredential: String?
 
     var uiPlacementProjection: UIPlacementProjection? {
         placementsCredential == config.token ? uiPlacements.projection : nil
+    }
+
+    func uiPlacementProjection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
+        guard placementsCredential == config.token else { return nil }
+        return uiPlacements.currentProjection(in: region)
     }
 
     var uiPlacementEditor: UIPlacementReader? {

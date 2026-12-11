@@ -239,7 +239,7 @@ func (h *hostL4) ListScopeIncludes(scope spaceprofile.ListScope, raw string) boo
 	return f == nil && scope.Includes(slug)
 }
 
-// KeepWorkoutReceipt is the root's keepWorkoutReceipt (workouts.go).
+// KeepWorkoutReceipt is the workout uploads' KeepReceipt (assistant/workouts).
 func (h *hostL4) KeepWorkoutReceipt(ctx context.Context, t Task) error {
 	if t.WorkoutID == "" {
 		return nil

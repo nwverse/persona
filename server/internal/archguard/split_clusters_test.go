@@ -302,6 +302,23 @@ var movedClusters = []struct {
 		"compileTodoCategorySettings", "todoCategoryBody", "todoCategoryOwner", "writeTodoCategoryError",
 		"todoCategoryQueueLimit", "todoCategoryStoreWait", "todoCategoryTimeout", "errTodoCategoriesStale",
 		"errTodoCategoriesUnavailable", "errTodoCategoryRuleGone", "errTodoCategoryUnknown"}},
+	// manager.json's reader (#7891): the sections of the manager's manager.json that the hub's hello used to carry,
+	// read, checked and laid over the hello, with the project review's section. managerjson_wire.go (the root's names
+	// that main.go, service.go, bus.go and the root's tests read it by) matches no prefix; the root's tests that go
+	// through BusHub or the Service keep ownconfig_test.go.
+	{"assistant", "assistant/ownconfig", []string{"ownconfig"}, nil},
+	// The transcription for extensions (#7891, #8485): an extension's own audio on the chosen contribution's replay,
+	// its jobs, and the job dial the meetings and dictation use too. exttranscribe_wire.go (the Host, the aliases of the
+	// Service's two fields' types, and the forwarders bus.go, dictation_socket.go and recording_host.go call) matches no
+	// prefix; the root's integration tests keep their file's name. The prefixes are the moved files' whole names rather
+	// than "meeting_transcribe", which names no cluster of its own.
+	{"assistant", "assistant/exttranscribe", []string{"extension_transcribe", "meeting_transcribe_ext",
+		"meeting_transcribe_job"}, nil},
+	// The workout uploads (#7891): the phone's report of a finished workout, its checks, the report task in the Health
+	// space with its receipt, and the strength report's prompt assembled when the task runs. healthworkouts_wire.go
+	// (the accessor, the Host and the routes' forwarder service.go calls) matches no prefix, and health_layer.go (the
+	// Health module's adapter) stays in the root; the root's integration tests keep their file's name.
+	{"assistant", "assistant/workouts", []string{"workouts"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
