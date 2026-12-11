@@ -2135,10 +2135,10 @@ explicit user-facing actions still follow the usual visibility rules.
   For read-only research (#29297), `task_plan` names the intended reader with `audience`, shown in supervision events
   and `todo_get`. The supervising conversation accepts `autonomous` work after using its findings. Read-only `human`
   work and owner-requested read-only work with no audience require an owner check or visible delivery in the
-  original conversation. Existing owner checks and group Inbox tasks require owner action. When the supervisor
-  delivers the result with acceptance in the original conversation's supervision turn, the hub promotes that
-  turn and commits an informational notice. The notice stays visible outside folded work and calls for no owner
-  action. A later silent finish is refused for the promoted turn.
+  original conversation. For owner-requested reports, an existing owner check takes precedence over audience.
+  Group Inbox tasks require owner action. When the supervisor delivers the result with acceptance in the original
+  conversation's supervision turn, the hub promotes that turn and commits an informational notice. The notice stays
+  visible outside folded work and calls for no owner action. A later silent finish is refused for the promoted turn.
   Existing daily-briefing totals keep their meaning; a separate exact silently-handled daily total is out of scope
   because round metrics do not record visibility.
 - **Not folded** (the visibility rule supervision rounds use, `supervisionVisible` / `fold.supervision_user` from
