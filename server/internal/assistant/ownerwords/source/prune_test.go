@@ -126,7 +126,16 @@ func TestOwnerPruneDropsUnneededCallsAndClearsThem(t *testing.T) {
 		{"open session with pages left", open, 0, []bool{true, false, false}},
 		{"budget spent, page still scheduled", func() ownerReadState { s := open; s.pending = true; return s }(), 1, []bool{true, false, false}},
 		{"budget spent, nothing scheduled", open, 1, []bool{false, false, false}},
-		{"page being consumed", func() ownerReadState { s := open; s.pending, s.reading = true, true; return s }(), 1, []bool{true, true, false}},
+		{"page being consumed, newer items in it", func() ownerReadState {
+			s := open
+			s.pending, s.reading, s.pageNewest = true, true, at.Add(2*time.Minute)
+			return s
+		}(), 1, []bool{true, true, false}},
+		{"page being consumed, nothing newer in it", func() ownerReadState {
+			s := open
+			s.pending, s.reading, s.pageNewest = true, true, at.Add(-time.Hour)
+			return s
+		}(), 1, []bool{true, false, false}},
 		{"done", func() ownerReadState { s := open; s.done = true; return s }(), 0, []bool{false, false, false}},
 	} {
 		e := ownerEvidence{calls: make([]ownerCall, 0, 8)}

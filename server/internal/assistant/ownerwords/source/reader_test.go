@@ -251,7 +251,7 @@ func TestOwnerScanReadsBackToTheWindow(t *testing.T) {
 	sc := ownerScanTargets(context.Background(), targets, from, until, pages.read, map[string]string{"laptop": "Laptop"}, ownerPageBudget)
 	var texts []string
 	for _, l := range sc.lines {
-		texts = append(texts, l.line.item.Text)
+		texts = append(texts, l.verdictOf().text)
 	}
 	if strings.Join(texts, "|") != "Inside the window.|Also inside." && strings.Join(texts, "|") != "Also inside.|Inside the window." {
 		t.Fatalf("lines %q", texts)

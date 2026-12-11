@@ -44,9 +44,10 @@ type ownerReadState struct {
 	oldestTS      time.Time // oldest item seen; a later page of this session holds only older items
 	done          bool
 	err           error
-	pageTooLarge  bool // this session stopped at a response that could not be decoded into an older position
-	pending       bool // a page of it is scheduled in this round and not consumed yet, even if its computer's budget is spent
-	reading       bool // its current page is being consumed, so items later in that page are newer than oldestTS
+	pageTooLarge  bool      // this session stopped at a response that could not be decoded into an older position
+	pending       bool      // a page of it is scheduled in this round and not consumed yet, even if its computer's budget is spent
+	reading       bool      // its current page is being consumed: items later in that page may be newer than oldestTS,
+	pageNewest    time.Time // but none is newer than the newest item of that page
 }
 
 // ownerRetain accounts the retained scan incrementally. evidence is the part that online pruning can release;
@@ -173,6 +174,12 @@ func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time
 	typed := map[int]bool{}
 	for _, pos := range transcript.UserInputPositions(page.Items) {
 		typed[pos.Seq] = true
+	}
+	s.pageNewest = time.Time{}
+	for _, it := range page.Items {
+		if it.TS.After(s.pageNewest) {
+			s.pageNewest = it.TS
+		}
 	}
 	first, reached := 0, false
 	for _, it := range page.Items {
@@ -420,9 +427,9 @@ func ownerSize(value any, limit int) int {
 
 // The online pruning below rests on one property of session.items: a session is read from its newest page back, so
 // every item of a later page is older than every item already read from that session (its oldestTS), while the
-// items of the page being consumed may still be newer. A call can prove only a line at or after its own time, so a
-// pending call no open session can still yield such a line for is dropped once every line read so far has been
-// matched against it.
+// items of the page being consumed are at most as new as that page's newest item. A call can prove only a line at or
+// after its own time, so a pending call no open session can still yield such a line for is dropped once every line
+// read so far has been matched against it.
 
 // ownerCallBytes is what one pending call is charged: its storage, twice for the slice it grows.
 func ownerCallBytes(c ownerCall, limit int) int { return 2 * ownerSize(c, limit) }
@@ -541,8 +548,8 @@ func (e *ownerEvidence) offer(id string, c ownerCall, charge func(int)) {
 	e.proofs[id] = c
 }
 
-// ownerFrontier is the newest a line an open session may still yield can be: unbounded (inf) while its current page
-// is being consumed or before anything of it was read, else its oldest item so far.
+// ownerFrontier is the newest a line an open session may still yield can be: its oldest item so far, or the newest
+// item of the page it is consuming when that is later; unbounded (inf) before anything of it with a time was read.
 type ownerFrontier struct {
 	at               time.Time
 	inf, ok          bool
@@ -575,8 +582,11 @@ func ownerFrontiersOf(states []ownerReadState, used map[string]int, pageLimit in
 		if s.done || s.err != nil || s.pageTooLarge || (used[s.target.machine] >= pageLimit && !s.pending) {
 			continue
 		}
-		f := ownerFrontier{at: s.oldestTS, inf: s.reading || s.oldestTS.IsZero(), ok: true,
-			machine: s.target.machine, session: s.target.session}
+		at := s.oldestTS
+		if s.reading && s.pageNewest.After(at) {
+			at = s.pageNewest
+		}
+		f := ownerFrontier{at: at, inf: at.IsZero(), ok: true, machine: s.target.machine, session: s.target.session}
 		switch {
 		case f.newer(top[0]):
 			top[1], top[0] = top[0], f
