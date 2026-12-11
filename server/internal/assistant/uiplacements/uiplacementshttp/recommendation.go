@@ -209,11 +209,8 @@ func privateRecommendation(ctx context.Context, store Store) (assistantwire.UIPl
 	entries := make([]assistantwire.UIPlacementEntry, len(ids))
 	for i, id := range ids {
 		// The namespace gives the composer one fixed action for the referenced prompt.
-		entries[i] = assistantwire.UIPlacementEntry{
-			ID:         assistantwire.UIPlacementID("saved-prompt/fill_draft/" + id),
-			Binding:    &assistantwire.UIPlacementBinding{Hosts: []string{"web"}},
-			Visibility: assistantwire.UIPlacementVisibilityMore,
-		}
+		entries[i] = hostedPlacement(assistantwire.UIPlacementID("saved-prompt/fill_draft/"+id),
+			assistantwire.UIPlacementVisibilityMore, "web", "android", "harmony", "ios", "macos")
 	}
 	return recommendation([]assistantwire.UIPlacementBucket{{Scope: "global", RegionID: privateComposer, Entries: entries}}), nil
 }
