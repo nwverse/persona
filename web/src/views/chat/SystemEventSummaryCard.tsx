@@ -13,6 +13,8 @@ export interface SystemEventSummaryTextProps extends ContextLinkProps {
   mid?: string;
   /** Keep surrounding non-JSON lines in plain pre-wrap text (for ContextDetails). */
   plain?: boolean;
+  /** Draws each excerpt as Markdown after this rewrite (a supervision digest's lines, with short links). */
+  excerptMarkdown?: (excerpt: string) => string;
 }
 
 function statusLabel(status: string): string {
@@ -66,10 +68,12 @@ function DefaultSummaryLink({ url, title, resolveHref }: { url: string; title?: 
 
 function SystemEventCard({
   summary,
+  mid,
+  excerptMarkdown,
   linkManager,
   resolveLinkHref,
   onLinkClick,
-}: { summary: SystemEventSummary } & ContextLinkProps) {
+}: { summary: SystemEventSummary } & Pick<SystemEventSummaryTextProps, "mid" | "excerptMarkdown"> & ContextLinkProps) {
   const title = summary.title || t("chat-system-event.untitled");
   const status = summary.status ? statusLabel(summary.status) : "";
   // A stored supervision digest names its source with the server's word for it; people know it by the role's name.
@@ -98,14 +102,18 @@ function SystemEventCard({
           {t("chat-system-event.source", { source })}
         </div>
       )}
-      {summary.excerpt && (
+      {summary.excerpt && (excerptMarkdown ? (
+        <div className="min-w-0 text-ink-2 [overflow-wrap:anywhere]" data-system-event-excerpt>
+          <MarkdownOnDemand text={keepLineBreaks(excerptMarkdown(summary.excerpt))} mid={mid} small />
+        </div>
+      ) : (
         <div
           className="min-w-0 whitespace-pre-wrap text-[length:var(--chat-secondary)] leading-[1.55] text-ink-2 [overflow-wrap:anywhere]"
           data-system-event-excerpt
         >
           {summary.excerpt}
         </div>
-      )}
+      ))}
       {summary.url && (
         controlledLink ? (
           <SummaryLinkView
@@ -130,6 +138,7 @@ export default function SystemEventSummaryText({
   text,
   mid,
   plain,
+  excerptMarkdown,
   linkManager,
   resolveLinkHref,
   onLinkClick,
@@ -142,6 +151,8 @@ export default function SystemEventSummaryText({
           <SystemEventCard
             key={`${part.summary.eventId}:${index}`}
             summary={part.summary}
+            mid={mid}
+            excerptMarkdown={excerptMarkdown}
             linkManager={linkManager}
             resolveLinkHref={resolveLinkHref}
             onLinkClick={onLinkClick}

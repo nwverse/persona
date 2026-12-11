@@ -1,6 +1,7 @@
 """Supervision digests the hub stored (#29529), a domain of scripts/mock/mock_domains.py.
 
-MOCK_SUPERVISION_STORED=1: Persona's main conversation ends with three background supervision rounds. The first two
+MOCK_SUPERVISION_STORED=1: a Persona conversation other than the main one (the dinner plan, ASK3) ends with three
+background supervision rounds; the main conversation keeps quiet rounds out of sight. The first two
 digests were too long to deliver whole, so the conversation holds what the hub sends instead
 (server/internal/assistant/event_payload_relay.go budgetSupervisionEvent): a provenance block with the relay id, the
 digest's header, and a one-line system-event summary whose excerpt is the first 512 bytes of the rest. The first
@@ -10,7 +11,7 @@ one task's two signals grouped (prompt_context_dedup). Synthetic text, reserved 
 import json
 import os
 
-HELP = ("MOCK_SUPERVISION_STORED=1  Persona's main conversation ends with stored supervision digests: one that reads "
+HELP = ("MOCK_SUPERVISION_STORED=1  The dinner-plan Persona conversation ends with stored supervision digests: one that reads "
         "as tasks, one with a task line no client reads, and a grouped digest (#29529)")
 ON = os.environ.get("MOCK_SUPERVISION_STORED") == "1"
 
@@ -94,4 +95,4 @@ def register(d):
     if not ON:
         return
     hub = d.hub
-    hub.ITEMS[hub.ASK1] = hub.ITEMS[hub.ASK1] + items(hub)
+    hub.ITEMS[hub.ASK3] = hub.ITEMS[hub.ASK3] + items(hub)

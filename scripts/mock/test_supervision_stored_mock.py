@@ -1,6 +1,6 @@
 """The mock hub's stored supervision digests (supervision_stored_mock.py, #29529): the hub's delivery of a digest it
-stored, one that reads as tasks and one that does not, and a grouped digest, in the main conversation only with the
-switch on.
+stored, one that reads as tasks and one that does not, and a grouped digest, in a Persona conversation other than the main
+one only with the switch on.
 
     python3 -B -m unittest scripts/mock/test_supervision_stored_mock.py
 """
@@ -17,10 +17,10 @@ PROVENANCE = '<persona-context kind="message-source" title="">\n'
 
 
 class Hub:
-    ASK1 = "main"
+    ASK3 = "dinner-plan"
 
     def __init__(self):
-        self.ITEMS = {self.ASK1: []}
+        self.ITEMS = {self.ASK3: []}
 
     def it(self, role, kind, at, **kw):
         return {"role": role, "kind": kind, "at": at, **kw}
@@ -60,11 +60,11 @@ def summary_of(text):
 
 class SupervisionStoredMockTest(unittest.TestCase):
     def inputs(self):
-        return [i for i in registered("1").hub.ITEMS[Hub.ASK1] if i["role"] == "user" and i["kind"] == "text"]
+        return [i for i in registered("1").hub.ITEMS[Hub.ASK3] if i["role"] == "user" and i["kind"] == "text"]
 
     def test_off_adds_nothing_and_still_helps(self):
         d = registered(None)
-        self.assertEqual(d.hub.ITEMS[Hub.ASK1], [])
+        self.assertEqual(d.hub.ITEMS[Hub.ASK3], [])
         self.assertEqual(len(d.helps), 1)
         self.assertTrue(d.helps[0].startswith("MOCK_SUPERVISION_STORED=1"))
 
@@ -95,7 +95,7 @@ class SupervisionStoredMockTest(unittest.TestCase):
         self.assertEqual(grouped.count("\n   - signal="), 2)
 
     def test_each_round_ends_quietly(self):
-        items = registered("1").hub.ITEMS[Hub.ASK1]
+        items = registered("1").hub.ITEMS[Hub.ASK3]
         finishes = [i for i in items if i.get("tool_name") == "mcp__persona__supervision_finish"]
         self.assertEqual(len(finishes), 3)
         self.assertTrue(all(f["tool_input"]["visibility"] == "silent" for f in finishes))

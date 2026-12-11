@@ -119,10 +119,10 @@ function SupervisionTasks({ prompt, sid, embedded }: { prompt: SupervisionPrompt
     {tasks.map((task, i) => <TaskSummary key={i} task={task} sid={sid} embedded={embedded} />)}
     {stored && (
       // Only the digest's start reached this conversation; the whole of it is kept on the server.
-      <p className={cx("text-[length:var(--chat-secondary)] text-ink-3 [overflow-wrap:anywhere]", embedded && "pt-2.5")} data-supervision-stored>
-        {count > tasks.length && <>{t("chat-supervision.stored_more", { count: count - tasks.length })} </>}
-        {t(linked ? "chat-supervision.stored_note" : "chat-supervision.stored_note_plain")}
-      </p>
+      <div className={cx("flex min-w-0 flex-col gap-0.5 text-[length:var(--chat-secondary)] text-ink-3 [overflow-wrap:anywhere]", embedded && "pt-2.5")} data-supervision-stored>
+        {count > tasks.length && <p>{t("chat-supervision.stored_more", { count: count - tasks.length })}</p>}
+        <p>{t(linked ? "chat-supervision.stored_note" : "chat-supervision.stored_note_plain")}</p>
+      </div>
     )}
   </div>;
 }
@@ -138,7 +138,7 @@ function SupervisionWords({ text, mid, embedded }: { text: string; mid: string; 
       {title && !repeated && <p className="text-[length:var(--chat-secondary)] font-medium text-ink">{title}</p>}
       {summaries ? (
         <Suspense fallback={<div className="h-16" aria-hidden="true" />}>
-          <SystemEventSummaryText text={body} mid={mid} />
+          <SystemEventSummaryText text={body} mid={mid} excerptMarkdown={shortenBareLinks} />
         </Suspense>
       ) : body && <Markdown text={shortenBareLinks(body)} mid={mid} small compact lineBreaks />}
     </div>

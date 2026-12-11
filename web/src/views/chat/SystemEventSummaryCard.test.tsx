@@ -216,7 +216,11 @@ describe("SystemEventSummaryCard across chat surfaces", () => {
   });
 
   it("shows an unreadable stored digest without markup, its title once and the role's name as its source", async () => {
-    const host = await mountNode(<SupervisionInput items={[supervisionItem(storedDigest("1. 任务「Cut befo", 1))]} mid="m1" sid="s1" />);
+    const excerpt = "1. 任务「Example」（todo_demo，signal=report，priority=high）：see https://example.com/runs/2026/12/run-42 for deta";
+    const host = await mountNode(<SupervisionInput items={[supervisionItem(storedDigest(excerpt, 1))]} mid="m1" sid="s1" />);
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
 
     expect(host.querySelector("[data-supervision-summary]")).toBeNull();
     expect(host.querySelector("pre")).toBeNull();
@@ -224,6 +228,7 @@ describe("SystemEventSummaryCard across chat surfaces", () => {
     expect(card?.querySelector("[data-system-event-source]")?.textContent).toBe("来源：督办巡检");
     expect(card?.querySelector("[data-system-event-note]")?.textContent).toBe("此处仅显示摘要，完整内容保存在 Persona 服务器上。");
     expect(host.textContent?.split("📋 督办：你派出去的任务有 1 个要你处理")).toHaveLength(2);
+    expect(card?.querySelector('[data-system-event-excerpt] a[href="https://example.com/runs/2026/12/run-42"]')?.textContent).toBe("example.com/…/run-42");
     expect(host.textContent).not.toMatch(/<persona-|"event_id"|"expand_event"|原始输入|这是 Persona 的督办消息/);
   });
 
