@@ -2,11 +2,9 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/agentprompt"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -27,10 +25,6 @@ func (s *Service) agentKnowledgeAllowed(ctx context.Context, machine, session st
 	return linked
 }
 
-func (s *Service) agentNotesDispatchOn(ctx context.Context) bool {
-	return settings.BoolOn(s.settings(ctx).AgentNotesDispatch)
-}
-
 func (s *Service) agentKnowledgeDestination(ctx context.Context, machine string) bool {
 	// Current hubs have one fleet. Older peers can still name legacy work destinations.
 	return machine != "" && s.knowledge.On(ctx) && !s.machinePending(ctx, machine) &&
@@ -41,5 +35,5 @@ func (s *Service) withAgentNotes(ctx context.Context, m Device, cwd string, name
 	if !s.agentKnowledgeDestination(ctx, m.ID) {
 		return prompt
 	}
-	return agentprompt.AppendSection(prompt, s.knowledge.AgentNotesBlock(ctx, m, cwd, named, repoLookup))
+	return s.knowledge.AppendAgentNotes(ctx, m, cwd, named, s.settings(ctx).NotesBudget(), repoLookup, prompt)
 }

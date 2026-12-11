@@ -246,6 +246,14 @@ func (s *Service) allOwnSettings() []ownSetting {
 			func(v *Settings) **bool { return &v.WaitUntil }),
 		s.offByDefaultBoolSetting(settings.AgentNotesDispatchKey, "assistant-settings_tool.change_agent_notes_dispatch", getSet,
 			func(v *Settings) **bool { return &v.AgentNotesDispatch }),
+		{Setting: settings.ManagerEntry(settings.AgentNotesDispatchBytesKey, getSet),
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.settings(ctx).NotesBudget()), nil },
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				return s.setIntSetting(ctx, raw, settings.ValidAgentNotesDispatchBytes,
+					"assistant-settings_tool.bad_agent_notes_dispatch_bytes", s.settings(ctx).NotesBudget(), true,
+					"assistant-settings_tool.unchanged_agent_notes_dispatch_bytes", "assistant-settings_tool.change_agent_notes_dispatch_bytes", false,
+					func(v *Settings) **int { return &v.AgentNotesDispatchBytes }, "assistant-settings_tool.saved_agent_notes_dispatch_bytes")
+			}},
 		s.offByDefaultBoolSetting(settings.AgentBackgroundSearchKey, "assistant-settings_tool.change_agent_background_search", getSet,
 			func(v *Settings) **bool { return &v.AgentBackgroundSearch }),
 		s.offByDefaultBoolSetting("assistant.prompt_runtime_slim", "assistant-settings_tool.change_prompt_runtime_slim", getSet,

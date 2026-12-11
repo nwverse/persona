@@ -402,7 +402,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		}
 		cfg := s.settings(ctx)
 		background := cfg.AgentBackgroundSearch != nil && *cfg.AgentBackgroundSearch
-		typed := (background || s.agentNotesDispatchOn(ctx)) && s.agentKnowledgeDestination(ctx, machine)
+		typed := (background || s.settings(ctx).NotesEnabled()) && s.agentKnowledgeDestination(ctx, machine)
 		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background)
 	}
 	callerSpace := s.agentCallerSpace(ctx, machine, session)

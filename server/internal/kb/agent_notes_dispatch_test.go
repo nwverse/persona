@@ -45,7 +45,6 @@ func TestAgentNotesDispatchSelectionAndBudget(t *testing.T) {
 	write("topics/large", "# Large topic\n"+strings.Repeat("c", 2000))
 	write("topics/named", "# Named\nRead the acceptance criteria.")
 	write("chats/private", "---\nagent_notes: {always: true}\n---\nPrivate source")
-	full, index, omitted := AgentNotesForDispatch(t.Context(), archive, "github.com/fixture/widget", "/work/widget-test/src", "", "", []string{"large", "named", "always", "named"})
 	titles := func(rows []prompts.AgentNote) []string {
 		var out []string
 		for _, row := range rows {
@@ -53,15 +52,29 @@ func TestAgentNotesDispatchSelectionAndBudget(t *testing.T) {
 		}
 		return out
 	}
-	if got := titles(full); !slices.Equal(got, []string{"Always", "Directory", "Repository", "Named"}) {
-		t.Fatalf("full notes = %v", got)
-	}
-	if got := titles(index); omitted != 1 || !slices.Equal(got, []string{"Unrelated", "Large topic"}) {
-		t.Fatalf("index = %v, omitted = %d", got, omitted)
-	}
-	for _, row := range index {
-		if row.Text != "" {
-			t.Fatalf("index carried body: %q", row.Path)
-		}
+	for _, tc := range []struct {
+		name            string
+		budget, omitted int
+		full, index     []string
+	}{
+		{"default", 8192, 1, []string{"Always", "Directory", "Repository", "Named"}, []string{"Unrelated", "Large topic"}},
+		{"smaller", 1024, 3, []string{"Directory", "Named"}, []string{"Repository", "Unrelated", "Always", "Large topic"}},
+		{"larger", 16384, 0, []string{"Always", "Directory", "Repository", "Large topic", "Named"}, []string{"Unrelated"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			named := []string{"large", "named", "always", "named"}
+			full, index, omitted := AgentNotesForDispatch(t.Context(), archive, "github.com/fixture/widget", "/work/widget-test/src", "", "", named, tc.budget)
+			if got := titles(full); !slices.Equal(got, tc.full) {
+				t.Fatalf("full notes = %v, want %v", got, tc.full)
+			}
+			if got := titles(index); omitted != tc.omitted || !slices.Equal(got, tc.index) {
+				t.Fatalf("index = %v, omitted = %d; want %v and %d", got, omitted, tc.index, tc.omitted)
+			}
+			for _, row := range index {
+				if row.Text != "" {
+					t.Fatalf("index carried body: %q", row.Path)
+				}
+			}
+		})
 	}
 }

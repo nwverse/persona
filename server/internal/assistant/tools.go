@@ -1340,7 +1340,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["cwd"], params["workspace_id"] = wt.Path, wt.WorkspaceID
 			note = fmt.Sprintf(" It runs in a new worktree on branch %s.", wt.Branch) + note
 		}
-		if s.agentNotesDispatchOn(sctx) && self != "" {
+		if s.settings(sctx).NotesEnabled() && self != "" {
 			if _, guest, err := s.guestOf(sctx, machine, self); err == nil && !guest {
 				params["prompt"] = s.withAgentNotes(sctx, am, a.Cwd, a.AgentNotes, params["prompt"].(string))
 			}

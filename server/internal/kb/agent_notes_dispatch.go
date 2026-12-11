@@ -12,8 +12,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const agentNotesDispatchBytes = 8 * 1024
-
 type agentNoteScope struct {
 	Always bool     `yaml:"always"`
 	Repos  []string `yaml:"repos"`
@@ -53,7 +51,7 @@ func agentNoteTitle(slug, text string) string {
 }
 
 // AgentNotesForDispatch selects published notes in priority order, using path order within each priority.
-func AgentNotesForDispatch(ctx context.Context, archive, repo, cwd, home, homeReal string, named []string) (full, index []prompts.AgentNote, omitted int) {
+func AgentNotesForDispatch(ctx context.Context, archive, repo, cwd, home, homeReal string, named []string, budget int) (full, index []prompts.AgentNote, omitted int) {
 	root, err := os.OpenRoot(archive)
 	if err != nil {
 		return nil, nil, 0
@@ -96,7 +94,7 @@ func AgentNotesForDispatch(ctx context.Context, archive, repo, cwd, home, homeRe
 		}
 		category.Close()
 	}
-	left := agentNotesDispatchBytes
+	left := budget
 	for _, group := range groups {
 		for _, note := range group {
 			// Charge the per-note heading and separators as well as the original Markdown body.

@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func (c *Component) AgentNotesBlock(ctx context.Context, m assistantwire.Device, cwd string, named []string, lookup time.Duration) string {
+func (c *Component) AppendAgentNotes(ctx context.Context, m assistantwire.Device, cwd string, named []string, budget int, lookup time.Duration, prompt string) string {
 	var repo proto.RepositoryIdentity
 	if cwd != "" {
 		probe, cancel := context.WithTimeout(ctx, lookup)
@@ -20,11 +21,13 @@ func (c *Component) AgentNotesBlock(ctx context.Context, m assistantwire.Device,
 		}
 		cancel()
 	}
-	full, index, omitted := kb.AgentNotesForDispatch(ctx, c.Dir(), repo.Origin, cwd, m.Home, m.HomeReal, named)
+	full, index, omitted := kb.AgentNotesForDispatch(ctx, c.Dir(), repo.Origin, cwd, m.Home, m.HomeReal, named, budget)
 	if len(full)+len(index) == 0 {
-		return ""
+		return prompt
 	}
-	return prompts.RenderAgentNotesDispatch(prompts.AgentNotesDispatch{Lang: string(c.host.Lang(ctx)), Full: full, Index: index, Omitted: omitted})
+	return agentprompt.AppendSection(prompt, prompts.RenderAgentNotesDispatch(prompts.AgentNotesDispatch{
+		Lang: string(c.host.Lang(ctx)), Full: full, Index: index, Omitted: omitted,
+	}))
 }
 
 func (c *Component) AgentKnowledgeCall(ctx context.Context, name string, args json.RawMessage, typed, backgroundOn bool) proto.ToolResult {
