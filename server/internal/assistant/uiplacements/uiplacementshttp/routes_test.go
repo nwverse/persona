@@ -64,6 +64,36 @@ func setLimit(target assistantwire.UIPlacementRegionID, limit int) assistantwire
 	}
 }
 
+func TestUIPlacementsRecommendExistingTerminalOnlyOnApple(t *testing.T) {
+	rec := publicRecommendation()
+	owner := assistantwire.UIPlacementOwnerRef{
+		Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "example-hub", ManagerID: "carrier",
+	}
+	row, err := uiplacementsadapt.Initialize(uiplacementsadapt.Record{}, owner, "revision-a", rec.Baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		scope assistantwire.UIPlacementScope
+		want  assistantwire.UIPlacementVisibility
+	}{
+		{"ios:compact", assistantwire.UIPlacementVisibilityMore},
+		{"ios:regular", assistantwire.UIPlacementVisibilityMore},
+		{"macos:regular", assistantwire.UIPlacementVisibilityPinned},
+	} {
+		view, err := uiplacementsadapt.Project(row, rec, tc.scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(view) != 1 || !slices.ContainsFunc(view[0].Entries, func(entry assistantwire.UIPlacementEntry) bool {
+			return entry.ID == conversationTerminal && entry.Visibility == tc.want && entry.Binding != nil &&
+				slices.Equal(entry.Binding.Hosts, []string{"ios", "macos"})
+		}) {
+			t.Errorf("%s: want the native Terminal default, got %+v", tc.scope, view)
+		}
+	}
+}
+
 func TestUIPlacementsTwoDevicesCommitOneRevision(t *testing.T) {
 	dsn := os.Getenv(dbtest.Env)
 	if dsn == "" {
@@ -185,6 +215,37 @@ func TestUIPlacementsPrivateTargetsAndHubScopes(t *testing.T) {
 	}
 }
 
+func TestUIPlacementsRecommendHarmonyTopicsWithoutChangingTheAcceptedBaseline(t *testing.T) {
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	legacy := []assistantwire.UIPlacementBucket{{
+		Scope: "global", RegionID: ConversationHeader,
+		Entries: []assistantwire.UIPlacementEntry{{
+			ID: ConversationTasks, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}},
+			Visibility: assistantwire.UIPlacementVisibilityPinned,
+		}},
+	}}
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, nil,
+		func() []assistantwire.UIPlacementBucket { return legacy })
+	state := response[assistantwire.UIPlacementState](t,
+		uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath, "example-hub", "full", nil), http.StatusOK)
+	if !reflect.DeepEqual(state.Layout.Baseline, legacy) {
+		t.Fatalf("recommendation changed the accepted layout: %+v", state.Layout.Baseline)
+	}
+	for _, bucket := range state.Recommendation.Baseline {
+		for _, entry := range bucket.Entries {
+			if entry.ID == conversationTopics {
+				if bucket.RegionID != ConversationHeader || entry.Visibility != assistantwire.UIPlacementVisibilityMore ||
+					entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, []string{"harmony"}) {
+					t.Fatalf("unexpected Topics placement: %+v in %s", entry, bucket.RegionID)
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("the public recommendation did not include the HarmonyOS Topics binding")
+}
+
 func TestUIPlacementsPreserveOpenScopeIDs(t *testing.T) {
 	store := &platformtest.MemStore{}
 	mux := http.NewServeMux()
@@ -252,6 +313,60 @@ func TestUIPlacementsPreserveOpenScopeIDs(t *testing.T) {
 	requireLimit(reread.Effective, clientScope, 5)
 	requireLimit(reread.Effective, "regular", 2)
 	requireLimit(reread.Layout.Overrides, futureScope, futureLimit)
+}
+
+func TestAndroidFindCanBeAdoptedWithoutChangingOtherHosts(t *testing.T) {
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	// An existing layout was saved before Find had an Android implementation.
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, func() []assistantwire.UIPlacementBucket {
+		return []assistantwire.UIPlacementBucket{{
+			Scope: "global", RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{{
+				ID: ConversationTasks, Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}},
+				Visibility: assistantwire.UIPlacementVisibilityPinned,
+			}},
+		}}
+	})
+	call := func(method string, body []byte) *httptest.ResponseRecorder {
+		return uiPlacementRequest(mux, method, assistantwire.UIPlacementsPath, "example-hub", "full", body)
+	}
+	find := func(state assistantwire.UIPlacementState, scope assistantwire.UIPlacementScope) (assistantwire.UIPlacementEntry, bool) {
+		for _, bucket := range state.Effective {
+			if bucket.Scope == scope && bucket.RegionID == ConversationHeader {
+				for _, entry := range bucket.Entries {
+					if entry.ID == conversationFind {
+						return entry, true
+					}
+				}
+			}
+		}
+		return assistantwire.UIPlacementEntry{}, false
+	}
+
+	before := response[assistantwire.UIPlacementState](t, call(http.MethodGet, nil), http.StatusOK)
+	if _, exists := find(before, "compact"); exists {
+		t.Fatal("recommendation alone added Find to the accepted layout")
+	}
+	target := &assistantwire.UIPlacementTarget{Scope: "android:compact", RegionID: ConversationHeader, ID: conversationFind}
+	req := assistantwire.UIPlacementPatch{Owner: before.Layout.Owner, Revision: before.Layout.Revision, Operations: []assistantwire.UIPlacementOp{{
+		Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: before.Layout.Revision,
+		RecommendationDigest: before.Recommendation.Digest,
+		Confirmed:            []assistantwire.UIPlacementConfirmation{{Target: *target, Leaf: assistantwire.UIPlacementLeafBinding}},
+	}, {
+		Op: assistantwire.UIPlacementOpSetVisibility, Target: target, Visibility: assistantwire.UIPlacementVisibilityPinned,
+	}}}
+	response[assistantwire.UIPlacementReceipt](t, call(http.MethodPatch, encode(t, req)), http.StatusOK)
+	after := response[assistantwire.UIPlacementState](t, call(http.MethodGet, nil), http.StatusOK)
+	entry, exists := find(after, "android:compact")
+	if !exists || entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, []string{"android"}) ||
+		entry.Visibility != assistantwire.UIPlacementVisibilityPinned {
+		t.Fatalf("Android compact Find: %+v", entry)
+	}
+	for _, scope := range []assistantwire.UIPlacementScope{"global", "compact", "regular", "ios:compact", "android:regular"} {
+		if _, exists := find(after, scope); exists {
+			t.Fatalf("Android compact adoption reached %q", scope)
+		}
+	}
 }
 
 func TestUIPlacementsValidationAndFailedCommit(t *testing.T) {

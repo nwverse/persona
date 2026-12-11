@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
+	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
@@ -114,8 +115,9 @@ type fleetBook struct {
 	// sent: what is kept of each machine's last session list told the hub (fleet.sessions or fleet.sessions_patch):
 	// digests and, for patches, its session ids in order. sentMu covers decoration through delivery (publishList), so
 	// the lists reach the hub in order.
-	sentMu sync.Mutex
-	sent   sessionspatch.History
+	sentMu  sync.Mutex
+	sent    sessionspatch.History
+	sidebar sidebar.Publisher
 	// archived is what was told of each machine's archived rows (fleet.archived, tellArchived), under sentMu.
 	archived map[string]archivedSent
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in
@@ -553,6 +555,11 @@ func sessionTurnErrorCode(c proto.Session) string {
 	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
 	if code == "" && runtimeStepDesync(c) {
 		return proto.TurnErrorRuntimeStepDesync
+	}
+	// Preserve the runtime's own upstream_invalid_argument over whatever the words of a 400 suggest: the runtime saw
+	// no cause in the service's answer (turn_error_desync.go).
+	if upstreamInvalidArgument(c) {
+		return proto.TurnErrorUpstreamInvalidArgument
 	}
 	// Preserve structured capacity_unavailable (#26409), including on a 503 whose words also
 	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.

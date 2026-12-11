@@ -232,6 +232,13 @@ type Node struct {
 	senders            senderIndex           // the sending calls in this disk's transcripts (senders.go)
 	projectDirectories projectDirectoryCache // directory entries shared by session discovery and the usage sweep
 	dirProbes          dirProbeIndex         // bounded availability probes for Claude and Antigravity directories
+	// claudeSearchDirsMemo memoizes claudeSessionSearchDirs, the pid-miss fan-out root list, for a short window: an agent
+	// poll resolves it once per pid, so without the memo a fleet burst re-probes every root for every pid (#27051).
+	// Keyed by the process-scan generation and invalidated by hub config edits; the TTL bounds state/FS changes.
+	claudeSearchDirsMu    sync.Mutex
+	claudeSearchDirsAt    time.Time
+	claudeSearchDirsGen   uint64
+	claudeSearchDirsCache []string
 	// liveClaudeScans counts liveClaudes calls, each a glob+stat+proc scan of every sessions/*.json directory.
 	liveClaudeScans atomic.Int64
 	listPush        listPush // the list pushes sends ask for, one build at a time (notifySessionsSoon)
@@ -526,6 +533,7 @@ type Node struct {
 	larkCfgTryAt time.Time // the last attempt to refresh it, kept even when that failed
 	// Explicit invalidation and transport replacement discard old allow rules. A pull commits only at the generation it started at.
 	larkCfgGen                uint64
+	larkWriteGeneration       int64
 	larkCfgInvalid            bool
 	larkCfgTransport          uint64
 	larkCfgTransportLive      bool
@@ -3815,18 +3823,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.gitWrite(ctx, method, params) // the Git panel's writes and pull request (gitwrite.go, gitpr.go)
 	case "skills.import":
 		return n.importSkill(ctx, params)
-	case assistantwire.DeviceCLICapabilities:
-		var in assistantwire.CLICapabilitiesRequest
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, err
-		}
-		return n.cliCapabilities(in), nil
-	case assistantwire.DeviceSkillInspect:
-		var in assistantwire.SkillInspectRequest
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, err
-		}
-		return n.inspectSkill(ctx, in), nil
 	case "skills.list": // the skills the assistant gets on this machine (docs/operations/hub-update.md "Skills move out of the binary")
 		var catalog struct {
 			skillCatalogRequest

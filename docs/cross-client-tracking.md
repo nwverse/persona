@@ -19,6 +19,10 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [scheduled-task-tags](#scheduled-task-tags) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
+| [progressive-context-inspector](#progressive-context-inspector) | `P2` | `feature` | `gap` | `experiment` | `gap` | `gap` | `gap` |
+| [persona-chat-total](#persona-chat-total) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
+| [subscription-quota-account-label](#subscription-quota-account-label) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [quiet-relay-deliver-now](#quiet-relay-deliver-now) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [park-watch-auto-approve](#park-watch-auto-approve) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
 | [task-dependencies-and-one-todo-home](#task-dependencies-and-one-todo-home) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
@@ -61,6 +65,87 @@
 | [meeting-bot-attendance-switch](#meeting-bot-attendance-switch) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 
 ## Item profiles
+
+### scheduled-task-tags
+
+**Title:** Scheduled task tags and tag filtering · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Show task tags as badges and filter the list by a selected label.
+   - Edit tags while treating missing older-hub fields as empty lists.
+2. **Impact**: People can organize recurring tasks and one-off reminders without title prefixes.
+3. **Rollout**: Additive optional tags and tag query; old edits preserve tags. Not deployed.
+4. **Client status**:
+   - **Server** (`experiment`): Normalizes and persists tags; HTTP filtering and MCP/CLI writes supported.
+   - **Web** (`experiment`): Existing pills and tokens, tag filter and editor with en, zh-Hans and ja strings.
+   - **iOS** (`gap`): Native decoding, editing, badges and filters not implemented; no native build validation.
+   - **Android** (`gap`): Native editing, badges and filters not implemented; no native build validation.
+   - **Harmony** (`gap`): Native editing, badges and filters not implemented; no native build validation.
+5. **Exit bar**: Verify and ship server and Web; implement and verify native tag controls.
+6. **Evidence**:
+   - Issues: [#28758](https://github.com/nwverse/persona/issues/28758)
+   - Paths: `server/internal/assistant/schedule/schedule_tags.go`, `server/internal/toolcli/schedule_tags.go`, `web/src/views/assistant/Routines.tsx`, `web/src/views/assistant/TaskEditor.tsx`, `docs/protocol/protocol.md`
+
+### progressive-context-inspector
+
+**Title:** Progressive context inspector · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Keep the context overview compact and open category and payload details only on demand.
+   - Attribute only loaded transcript data; private runtime prompts, schemas and cache boundaries remain unavailable.
+   - Bound previews and support message navigation when the client provides a locator.
+2. **Impact**: People can inspect large visible calls and injected context before compacting a conversation.
+3. **Rollout**: Web presentation only; no wire changes. Not deployed.
+4. **Client status**:
+   - **Server** (`gap`): Does not expose private runtime payloads, schema catalogs or cache and delta boundaries.
+   - **Web** (`experiment`): Three-layer inspector over loaded messages with explicit estimates and bounded previews.
+   - **iOS** (`gap`): Progressive context inspection is not implemented.
+   - **Android** (`gap`): Progressive context inspection is not implemented.
+   - **Harmony** (`gap`): Progressive context inspection is not implemented.
+5. **Exit bar**: Verify Web; add authoritative runtime attribution and native client inspection in follow-up work.
+6. **Evidence**:
+   - Issues: [#28760](https://github.com/nwverse/persona/issues/28760)
+   - Paths: `web/src/lib/context-inspector.ts`, `web/src/views/chat/ContextInspector.tsx`, `web/src/views/chat/SessionInsightsPopover.tsx`
+
+### persona-chat-total
+
+**Title:** Server-owned View All Chats total · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Read sidebar.unarchived_chat_count from the assistant response and assistant_settings events.
+   - Preserve explicit zero; only older hubs use the Web local-list fallback or omit native counts.
+2. **Impact**: People see one authoritative total for available unarchived Persona chats across devices.
+3. **Rollout**: Additive optional sidebar object; old clients ignore it. Not deployed.
+4. **Client status**:
+   - **Server** (`experiment`): Computes the manager-scoped total and broadcasts inventory changes, including explicit zero.
+   - **Web** (`experiment`): Both sidebars and All Chats prefer the server total, with older-hub fallback.
+   - **iOS** (`gap`): Trailing secondary-color count and optional decoder remain unimplemented; Xcode unavailable locally. Tracked by issue 26180.
+   - **Android** (`gap`): Consume the same field when the drawer has View All Chats. Tracked by issue 26180.
+   - **Harmony** (`gap`): Sidebar count presentation is not implemented. Tracked by issue 26180.
+5. **Exit bar**: Verify and ship Hub and Web; implement and verify native decoding and rendering.
+6. **Evidence**:
+   - Issues: [#26180](https://github.com/nwverse/persona/issues/26180)
+   - Paths: `server/internal/assistant/sidebar/sidebar.go`, `server/internal/assistantwire/sidebar.go`, `web/src/views/Sidebar.tsx`, `web/src/views/assistant/History.tsx`, `docs/protocol/protocol.md`
+
+### subscription-quota-account-label
+
+**Title:** Subscription quota product titles and readable account labels · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Keep product and plan in the primary title and an optional account_label below it.
+   - Accept missing account_label and ignore unknown optional fields during rolling upgrades.
+2. **Impact**: People can distinguish subscription accounts without confusing their email with their plan.
+3. **Rollout**: Additive optional display metadata; account keys and existing quota fields remain unchanged. Native secondary-label rendering remains follow-up work under issue 28999.
+4. **Client status**:
+   - **Server** (`experiment`): Collects bounded Codex display claims, preserves Antigravity account keys, and carries labels through persistence and merging. Not deployed.
+   - **Web** (`experiment`): Cards, table, and timeline display the same secondary account label; old responses remain supported.
+   - **iOS** (`gap`): Existing decoder ignores the new field; secondary-label rendering is not implemented in this change. Tracked by issue 28999.
+   - **Android** (`gap`): Existing decoder ignores the new field; secondary-label rendering is not implemented in this change. Tracked by issue 28999.
+   - **Harmony** (`gap`): Existing decoder ignores the new field; secondary-label rendering is not implemented in this change. Tracked by issue 28999.
+5. **Exit bar**: Verify and ship the server and Web change; add native secondary-label rendering or record a product decision.
+6. **Evidence**:
+   - Issues: [#28999](https://github.com/nwverse/persona/issues/28999)
+   - Paths: `server/internal/proto/usagewindows.go`, `server/internal/node/usagewindows_codex.go`, `integrations/antigravity/src/usage.ts`, `web/src/views/UsagePopover.tsx`, `docs/server/usage-windows.md`
 
 ### quiet-relay-deliver-now
 
@@ -792,7 +877,7 @@
 4. **Client status**:
    - **Server** (`shipped`): First-share enrollment (`AutoEnrollFirstShareDevice`), the sharing site setting (`server/internal/hub/sharing_site.go`) and `show_tools` for Persona conversation shares (#26515).
    - **Web** (`shipped`): `web/src/sharing/SharingDialog.tsx`, `web/src/sharing/model.ts`, the header Share button and menu layout (`web/src/views/agent-menu-layout.ts`), and Settings › Hub › Sharing links (#26515).
-   - **iOS** (`shipped`): `AgentSharingSheet`, `AgentSharingModel`, `AssistantTopBar`, `ChatView`, `AgentActionMenu`, and Settings › Hub › Sharing links (`SharingSiteSettingsView`) (#26838, #26899).
+   - **iOS** (`shipped`): `AgentSharingSheet`, `AgentSharingModel`, `AssistantTopBar`, `ChatView`, `AgentActionMenu`, and Settings › Hub › Sharing links (`SharingSiteSettingsView`) (#26838, #26899). On a phone's drawer bar (the Tab Bar and Sidebar layouts) a Persona conversation has no header Share button (#29040); the Share entry is still in the conversation's top area, as the title menu's first item.
    - **Android** (`gap`): `AgentShareSheet` still follows the earlier flow (#26554).
    - **Harmony** (`gap`): `AgentSharingSheet.ets` still follows the earlier flow (#26555).
 5. **Exit bar**: Every client opens one Share sheet from the conversation header that lists missing prerequisites with their fixes, sets the sharing address, shows links with Stop sharing, and previews Markdown losslessly.

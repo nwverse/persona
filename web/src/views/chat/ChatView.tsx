@@ -30,6 +30,7 @@ import { SessionDetailNotice } from "../../ui/SessionDetailNotice";
 import { asBackgroundSupervisorCard, isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../lib/background-supervisor";
 import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, markRead, refresh, refreshAssistant, refreshTodos, saveMutes, taskSessionLookup, upsertSession, useStore, viewSession } from "../../lib/store";
 import { useStoreRows } from "../../lib/store-rows";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { useCodexThread, waitsForFirstMessage } from "../../lib/codex-waiting";
 import { useManualRead } from "../../lib/manual-read";
 import { foldRows } from "../../lib/folded-rows";
@@ -42,6 +43,7 @@ import { echoed, taggedSeen, type Sent } from "../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../lib/undelivered";
 import { lazyPage } from "../../lib/lazy-page";
 import { acceptOutgoing, discardOutbox, forgetOutgoing, inSendOrder, keepFailed, keepOutgoing, noteWritten, outboxKey, outboxSent, placeFailed, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../lib/outbox";
+import { effectiveRequestedModel } from "../../lib/model-change";
 import { apiOp } from "../../lib/ops";
 import { beginMessageSend, markMessageQueued, observeMessageItems, resumeMessageHandoff, settleMessageEcho, useMessageFeedback } from "../../lib/message-send";
 import { claimRestore, noteOwnSend, withdrawnOwnSend } from "../../lib/own-sends";
@@ -105,7 +107,7 @@ const ChatEmptyState = lazyPage(() => import("./ChatEmptyState").then((m) => m.C
 const PendingCards = lazyPage(() => import("./Interactions").then((m) => m.PendingCards));
 import { FoldRow } from "./FoldRow";
 import { ChatHeaderActions } from "./ChatHeaderActions";
-import { CONVERSATION_TASKS, resolveChatHeaderPlacement, type ChatHeaderPlacement } from "./conversation-header-placements";
+import { CONVERSATION_TASKS, projectConversationTasks, resolveChatHeaderPlacement, type ChatHeaderPlacement } from "./conversation-header-placements";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "./header";
 import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "./ModelPill";
 import { mainDefault, subscribeModelLists, switchRefused } from "../../lib/session-models";
@@ -142,6 +144,7 @@ import type { MessageView } from "./land-message";
 import { applyConversationClear, publishTranscript, unpublishTranscript } from "./transcript-share";
 import { useEarlierStretches } from "./useEarlierStretches";
 import { dayRowKey, withDayDividers } from "./day-dividers";
+import type { AutoFreshSection } from "./AutoFreshSegmentNotice";
 import type { ChatRowWithModes, ModeChanges } from "./mode-changes";
 import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, renameTitle, SessionInfoDialog, SideChatDialog } from "./SessionDialogs";
 import { PermissionPicker, usePlanMode } from "./PermissionPicker";
@@ -165,9 +168,8 @@ import { lineItemIds, lineOfItem, loadEarlierForSearch, untilStill, type ChatSea
 import type { SearchLoadOutcome } from "../../lib/chat-search-history";
 import { chatFiles } from "../../lib/mentions";
 import { dedupeQueuedOutbox, OutboxBubbles } from "./OutboxBubbles";
-import { MainRuntimeSlot } from "../assistant/MainRuntimeSlot";
+import { MainRotationSlot, MainRuntimeSlot } from "../assistant/MainRuntimeSlot";
 import { AssistantFace, CompactionStrip, useAssistantMenu } from "../assistant/AssistantChat";
-import { MainRotationNotice } from "../assistant/MainRotationNotice";
 import { PageBoundary } from "../PageBoundary";
 import { ViewLayer } from "../session/ViewLayer";
 import { conversationTitle } from "../assistant/conversations";
@@ -1238,6 +1240,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const assistantLauncher = useStore((s) => assistant ? s.assistant?.launcher : undefined);
   const skillEnvironment = JSON.stringify([session?.launcher, session?.model_pick, session?.pending_switch, session?.source_kind, assistantLauncher]);
   const mention = useMemo(() => ({ cwd: session?.cwd, self: draftKey, files: () => chatFiles(items.current), workspaces: Boolean(assistant),
+    directions: assistant ? skillManager || true as const : undefined,
     repositories: assistant ? skillManager : undefined,
     roles: collaborationRoles ? skillManager || true as const : undefined,
     skills: { manager: skillManager, session: sid, launcher: assistant ? skillLauncher : undefined, environment: skillEnvironment, agent: !assistant },
@@ -2717,7 +2720,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const compactingTail = compactingOnly && !detached && !viewingHistory;
   // Historical windows use their own transcript evidence for model footers.
   const liveModelState = !viewingHistory && !detached;
-  const askedModel = liveModelState ? session?.requested_model : undefined;
+  const askedModel = liveModelState ? effectiveRequestedModel(session) : undefined;
   const replyModelAgent = liveModelState ? session?.agent : undefined;
   const activeModelFallback = liveModelState ? session?.model_fallback : undefined;
   const allLines = useMemo(
@@ -2928,10 +2931,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [modes, mid, sid, dayRows, tr.hasMore, earlier.stretches.length, earlier.liveItems],
   );
   const feedFrom = assistant ? historyFrom : undefined;
-  const assistantLines = useMemo(
-    () => (assistant && !holdUnanchoredFeed ? displayLines(lines, quiet.timelineFeed, feedFrom) : NO_DISPLAY_LINES),
-    [assistant, holdUnanchoredFeed, lines, quiet.timelineFeed, feedFrom],
-  );
+  const sectionScope = !embedded && !chrome && !notFound && !archivedHere && !readOnlySession && !viewingHistory && !detached &&
+    (isMain || isDirectionLeader) && assistantInfo?.auto_fresh_segment?.enabled && skillManager && assistantInfo.manager === skillManager
+    ? JSON.stringify([skillManager, draftKey, live.clearFloorSeq]) : undefined;
+  const [autoFreshSection, setAutoFreshSection] = useState<AutoFreshSection>();
+  const section = autoFreshSection?.scope === sectionScope ? autoFreshSection : undefined;
+  const oldestSectionSeq = live.firstRead && !live.replacing ? (tr.hasMore ? firstLiveSeq : 0) : Infinity;
+  const assistantLines = useMemo(() => {
+    if (!assistant || holdUnanchoredFeed) return NO_DISPLAY_LINES;
+    const rows = displayLines(lines, quiet.timelineFeed, feedFrom);
+    return section ? section.insertDivider(rows, oldestSectionSeq, section) : rows;
+  }, [assistant, holdUnanchoredFeed, lines, quiet.timelineFeed, feedFrom, section, oldestSectionSeq]);
   const groupedAssistantLines = useMemo(() => (assistant ? groupAssistantLines(assistantLines) : NO_DISPLAY_LINES), [assistant, assistantLines]);
   // Whether the replacement page paints any row on the main timeline. A page whose rounds are all unpromoted
   // background rounds is split into Background activity and leaves the timeline empty; the rewrite cascade guard
@@ -4334,13 +4344,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         </Suspense>
       )}
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
-      {isMain && !embedded && <MainRotationNotice sid={sid} manager={session?.manager ?? assistantManager} />}
-      {!embedded && !chrome && !notFound && !archivedHere && !readOnlySession && (isMain || isDirectionLeader) &&
-        assistantInfo?.auto_fresh_segment?.enabled && skillManager && assistantInfo.manager === skillManager && (
-          <Suspense fallback={null}>
-            <AutoFreshSegmentNotice mid={mid} sid={sid} manager={skillManager} history={live.history} clearFloorSeq={live.clearFloorSeq} />
-          </Suspense>
-        )}
+      {isMain && !embedded && <MainRotationSlot sid={sid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && !notFound && (
         <ConversationTopicsSlot
@@ -4432,6 +4436,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         <ChatActionsContext.Provider value={actions}>
         <div ref={scrollRef} onScroll={onScroll} data-chat-scroll data-chat-draft-key={draftKey} data-chat-context-window={detached || undefined} className="relative h-full overflow-y-auto [overflow-anchor:none]">
           <div data-chat-content className="mx-auto flex w-full max-w-[880px] flex-col gap-3.5 px-5 pt-7 pb-10 sm:px-8">
+            {sectionScope && skillManager && <Suspense fallback={null}>
+              <AutoFreshSegmentNotice mid={mid} sid={sid} manager={skillManager} scope={sectionScope} history={live.history} onSection={setAutoFreshSection} />
+            </Suspense>}
             {session?.start_error && (session.start_error_code ? (
               // a refusal with a code (#1642): the hub's whole sentence in the user's language, its remedy last, under a title
               <div role="alert" data-testid="start-error-coded" className="rounded-control bg-inset px-3 py-2 text-[13px]">
@@ -4534,6 +4541,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                       <QuickResultCard key={d.id} result={d.result} />
                     ) : d.kind === "day" ? (
                       <DayLine key={d.id} date={d.date} />
+                    ) : d.kind === "auto_section" ? (
+                      d.divider
                     ) : d.line.id === bannerError?.id ? null : (
                       <ChatLineView
                         key={d.id}
@@ -4885,6 +4894,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               session={session}
               assistant={isAssistant}
               items={earlier.liveItems}
+              onJumpToItem={jumpToTopicItem}
               compactBlocked={compactBlocked}
               onCompact={isAssistant || agentCompactBlocked ? undefined : compactSession}
               showSource={!readOnlyContinue}
@@ -5183,7 +5193,10 @@ export const Header = memo(function Header({
     observer.observe(header, { box: "border-box" });
     return () => observer.disconnect();
   }, []);
-  const { compact, toolbar, overflow } = resolveChatHeaderPlacement(logicalWidth, placement);
+  const publicPlacements = usePublicUIPlacements();
+  const projectedPlacements = useMemo(() => publicPlacements &&
+    projectConversationTasks(publicPlacements.layout, publicPlacements.recommendation), [publicPlacements]);
+  const { compact, toolbar, overflow } = resolveChatHeaderPlacement(logicalWidth, placement, projectedPlacements);
   // A rail and a phone drawer have no assistant head beside the page. Older hubs have a product head instead.
   const headBesidePage = !narrow && sidebarShown(layout) && !sidebarRail(layout) && identity !== null;
   const menu = useMenu();

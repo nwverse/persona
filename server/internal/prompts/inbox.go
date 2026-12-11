@@ -18,6 +18,13 @@ type InboxItem struct {
 	Context   string
 	// Latest is the newest Lark DM's preview, separate from the older conversation; "" for other sources.
 	Latest string
+	// DocNotice is a doc item's notice kind: mention | comment | reply | share; "" when not known.
+	DocNotice string
+	// AtMe and AtAll are a Lark item's own @ flags (InboxLark), so the model (and ruleTier) can tell an @all
+	// announcement from an @me asking for the user, and a group @ from a tagged mention elsewhere in the body.
+	AtMe, AtAll bool
+	// MomentNotice is a Moments item's notice kind: comment | reply | atInPost | atInComment; "" when not known.
+	MomentNotice string
 }
 
 func RenderInboxItem(it InboxItem) string { return render("inbox/item", it) }
@@ -221,6 +228,10 @@ type InboxAgent struct {
 	// ReplyPolicy adds the drafting restrictions only when this item is in an enabled policy's scope. False leaves the
 	// legacy prompt byte-identical when the feature is absent or disabled.
 	ReplyPolicy bool
+	// AutoStartAgent adds auto-start guidance to kind="agent" instructions only when the feature is enabled. False
+	// leaves the legacy prompt byte-identical.
+	AutoStartAgent        bool
+	AutoStartDelayMinutes int
 	// Resumed: the conversation that handled the event is gone; Recap and Chain are where it got to.
 	Resumed bool
 	Recap   string
@@ -258,6 +269,37 @@ type InboxAgent struct {
 	// ToneCard is the owner's tone card bound where the reply goes, already inside its guardrail (RenderToneCard, as
 	// the owner), in its own section after the style sections; empty renders the message as it was before cards.
 	ToneCard string
+	// RichContext carries bounded, privacy-filtered local background for the AI twin's first turn
+	// (sender metadata without private DM summaries, project progress logs, active/recent tasks
+	// without internal IDs, and earlier same-chat history). Nil leaves the rendered prompt byte-identical.
+	RichContext *InboxAgentRichContext
+}
+
+// InboxAgentRichContext holds bounded, privacy-filtered local context for the automatic Inbox AI twin
+// (inbox/agent_rich_context). All fields are optional; nil omits the entire block.
+type InboxAgentRichContext struct {
+	Now          string                  // latest message timestamp in the owner's timezone
+	ReplyTarget  string                  // latest sender and preview anchor
+	ReplyTo      string                  // destination label when known
+	PersonName   string                  // sender display name from KB metadata
+	PersonInfo   string                  // bounded sender metadata (never private DM summary sections)
+	Projects     []InboxAgentRichProject // relevant project updates / recent logs
+	Tasks        []InboxAgentRichTask    // active & recently completed relevant tasks (internal IDs stripped)
+	ExtraHistory string                  // bounded earlier messages from the same conversation only
+}
+
+// InboxAgentRichProject is one relevant project update for the automatic Inbox AI twin.
+type InboxAgentRichProject struct {
+	Name    string
+	Summary string   // omitted when already rendered in KBContext.Projects
+	Recent  []string // latest timeline log lines
+}
+
+// InboxAgentRichTask is one active or recently completed task summary for the automatic Inbox AI twin.
+type InboxAgentRichTask struct {
+	Title  string
+	State  string
+	Detail string
 }
 
 // InboxHandoffTarget is an eligible existing conversation on this manager listed in inbox/agent (#13562).
@@ -347,6 +389,7 @@ type InboxHandlingNote struct {
 	Owner            string
 	Text             string
 	Edited           bool
+	AutoStarted      bool
 	Failed           bool
 	Context          string
 	Who              string // who or what a due check waits on; "" means the other side's reply

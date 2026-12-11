@@ -40,17 +40,6 @@ func RenderAssistantSelectedSkills(skills []AssistantSelectedSkill) string {
 	return render("assistant/selected_skills", skills)
 }
 
-type AssistantPinnedSkill struct{ Name, Summary string }
-
-// RenderPinnedSharedSkills renders one bounded section from sanitized metadata. The caller measures these exact
-// bytes and skips the section when there are no summaries to include.
-func RenderPinnedSharedSkills(language string, skills []AssistantPinnedSkill) string {
-	return render("assistant/pinned_shared_skills", struct {
-		Language string
-		Skills   []AssistantPinnedSkill
-	}{language, skills})
-}
-
 // AssistantMachine is one computer in the assistant's CLAUDE.md, as seen from where the assistant runs.
 type AssistantMachine struct {
 	Name, ID string
@@ -68,17 +57,22 @@ type AssistantClaudeMD struct {
 	NonClaude          bool
 	CollaborationRoles bool
 
-	WorkGuide    bool
-	ModelLed     bool
-	Autonomous   bool
-	Owner        string // "" is "user"
-	Assistant    string // what the owner calls the assistant (Hello.AssistantName); "" is Persona
-	Machines     []AssistantMachine
-	Notes        string // Settings › Assistant › About me, trimmed
-	ExtraDirs    []string
-	StateDir     string
-	KnowledgeDir string
-	OnHub        bool
+	WorkGuide       bool
+	SOTAToolSurface bool
+	ModelLed        bool
+	Autonomous      bool
+	Owner           string // "" is "user"
+	Assistant       string // what the owner calls the assistant (Hello.AssistantName); "" is Persona
+	Machines        []AssistantMachine
+	Notes           string // Settings › Assistant › About me, trimmed
+	ExtraDirs       []string
+	StateDir        string
+	KnowledgeDir    string
+	OnHub           bool
+
+	// WriteBoundary adds the delegation rule for a protected main conversation.
+	WriteBoundary bool
+
 	// LarkCLI: hub.json configures lark-cli (docs/plans/plan-lark-cli.md), on the assistant's PATH.
 	LarkCLI bool
 	// Language is the language the user reads, by its own name ("English", or Japanese written in Japanese); "" is Chinese, as before i18n.

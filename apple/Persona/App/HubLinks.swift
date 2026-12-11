@@ -1,5 +1,9 @@
 import Foundation
 import Observation
+#if os(iOS)
+import PersonaModuleAPI
+import UIKit
+#endif
 import PersonaWire
 
 /// One group of paired hubs as the app runs it (docs/protocol/multi-hub.md): its socket, the hello of the hub it is on, and the
@@ -28,6 +32,40 @@ final class HubLink: Identifiable {
     /// The last good workspace snapshot for this group's @ menus; replaced, never accumulated, and dropped with the link.
     @ObservationIgnored let workspaceMentions = MentionWorkspaceCache()
     #if os(iOS)
+    static var placementScope: AppleUIPlacementScope { UIDevice.current.userInterfaceIdiom == .pad ? .iPad : .iPhone }
+
+    @ObservationIgnored lazy var uiPlacements = UIPlacementReader(
+        scope: Self.placementScope, region: ConversationHeaderPlacement.region
+    )
+    private var placementsCredential: String?
+
+    var uiPlacementProjection: UIPlacementProjection? {
+        placementsCredential == config.token ? uiPlacements.projection : nil
+    }
+
+    var uiPlacementEditor: UIPlacementReader? {
+        guard !isDemo, placementsCredential == nil || placementsCredential == config.token else { return nil }
+        return uiPlacements
+    }
+
+    private func receiveUIPlacementsHello(_ hello: HubHello) {
+        // Separate credentials even when a replacement pairing reuses this HubLink's group.
+        if placementsCredential != config.token {
+            placementsCredential = config.token
+            uiPlacements.reset()
+        }
+        // Bind edits to the authenticated route that supplied the owner and revision.
+        var boundAPI = api
+        boundAPI.requestRoute = nil
+        let client = boundAPI
+        uiPlacements.hello(
+            UIPlacementHello(features: hello.features, owner: hello.readOnly ? nil : hello.uiPlacementsOwner),
+            write: { try await client.requestUIPlacements($0) }
+        ) {
+            try await client.requestUIPlacements()
+        }
+    }
+
     private(set) var questionReads: ChatQuestionReads?
     @ObservationIgnored private var questionReadPairings: [QuestionReadPairing] = []
 
@@ -72,6 +110,7 @@ final class HubLink: Identifiable {
         live.usesSessionList = true
         #if os(iOS)
         live.usesExtensionUIStream = true
+        live.usesUIPlacements = true
         #endif
     }
 
@@ -147,6 +186,9 @@ final class HubLink: Identifiable {
         let f = Set(hello.features)
         let changed = f != features
         if changed { features = f }
+        #if os(iOS)
+        receiveUIPlacementsHello(hello)
+        #endif
         // The sources are read again when the hub's features change (a source coming or going changes `messaging`), or
         // while none is known; not on every reconnect.
         if changed || messagingSources.isEmpty { Task { await refreshMessagingSources() } }
@@ -156,6 +198,18 @@ final class HubLink: Identifiable {
         if !f.isEmpty { TodosV1.shared.heard(TodoFeatures(f), from: group) }
     }
 }
+
+#if os(iOS)
+private extension APIClient {
+    func requestUIPlacements(_ patch: UIPlacementPatch? = nil) async throws -> Data {
+        do {
+            return try await request(patch == nil ? "GET" : "PATCH", UIPlacementHello.path, body: patch, followRedirects: false)
+        } catch let error as APIError {
+            throw UIPlacementReader.HTTPFailure(status: error.status, code: error.code)
+        }
+    }
+}
+#endif
 
 extension AppModel {
     /// Sends the error reports kept on disk to `group`'s hub (the caller passes the hub-level one), or deletes them when its last hello has no

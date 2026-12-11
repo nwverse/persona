@@ -132,6 +132,7 @@ go server/internal/assistant/cardburst/integration core
 go server/internal/assistant/cardpolicy core
 go server/internal/assistant/cardreceipt core
 go server/internal/assistant/channelimages core
+go server/internal/assistant/channelroute core
 go server/internal/assistant/chatsearch core
 go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
@@ -151,10 +152,12 @@ go server/internal/assistant/dbpools core
 go server/internal/assistant/dbpools/pooltest core
 go server/internal/assistant/decisionformat core
 go server/internal/assistant/devicelist core
+go server/internal/assistant/devupdate core
 go server/internal/assistant/dispatchcap core
 go server/internal/assistant/dispatchlimit core
 go server/internal/assistant/dispatchmatch core
 go server/internal/assistant/durablehistory core
+go server/internal/assistant/entitylinks core
 go server/internal/assistant/externalbinding core
 go server/internal/assistant/externalbinding/externalbindingadapt core
 go server/internal/assistant/externalsources core
@@ -178,6 +181,7 @@ go server/internal/assistant/foldadapt core
 go server/internal/assistant/githubdiag core
 go server/internal/assistant/idleness core
 go server/internal/assistant/handoffstats core
+go server/internal/assistant/healthtell core
 go server/internal/assistant/histguard core
 go server/internal/assistant/histguard/integration core
 go server/internal/assistant/hometerm core
@@ -247,6 +251,8 @@ go server/internal/assistant/ownerwords/utterance/utteranceadapt core
 go server/internal/assistant/outboundscan core
 go server/internal/assistant/outboundtext core
 go server/internal/assistant/outboundvoice core
+go server/internal/assistant/pageroutine core
+go server/internal/assistant/parkconsent core
 # Ranks the computers for every Agent start (automatic placement, the machines list); only the assistant core calls it.
 go server/internal/assistant/placement core
 go server/internal/assistant/placement/integration core
@@ -286,11 +292,14 @@ go server/internal/assistant/segmentrotate core
 go server/internal/assistant/selfcheck core
 go server/internal/assistant/selfcheck/integration core
 go server/internal/assistant/sessionauth core
+go server/internal/assistant/sessionreview core
 go server/internal/assistant/sessionspatch core
 go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
 go server/internal/assistant/settings/integration core
 go server/internal/assistant/sharedelegation core
+go server/internal/assistant/sidebar core
+go server/internal/assistant/sidebar/integration core
 go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/spaceprofile core
@@ -309,6 +318,7 @@ go server/internal/assistant/task/links core
 go server/internal/assistant/task/links/linksadapt core
 go server/internal/assistant/task/projection core
 go server/internal/assistant/task/projection/integration core
+go server/internal/assistant/task/records core
 # The Task Kernel HTTP catalog includes reads and commands on the shared ledger.
 go server/internal/assistant/task/routes core
 go server/internal/assistant/task/taskapp core
@@ -350,6 +360,7 @@ go server/internal/assistant/tray core
 go server/internal/assistant/traytell core
 go server/internal/assistant/turnchanges core
 go server/internal/assistant/turnread core
+go server/internal/assistant/turnrecovery core
 go server/internal/assistant/uiplacements core
 go server/internal/assistant/uiplacements/uiplacementsadapt core
 go server/internal/assistant/undelivered core
@@ -589,6 +600,8 @@ go server/internal/wireids core
 go server/internal/workspaceboard core
 go server/internal/workspacenaming core
 go server/internal/workspacenaming/workspacenamingtest core
+go server/internal/writeboundary core
+go server/internal/writeboundary/ossandbox core
 go server/plugins core
 go server/scripts/assistant_extract core
 go server/scripts/fleetsoak core
