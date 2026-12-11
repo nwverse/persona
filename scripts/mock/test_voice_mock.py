@@ -352,6 +352,17 @@ class VoiceMockTests(unittest.TestCase):
             finally:
                 ws.close()
             self.avatar_call(offer)
+            # a session that failed before ready: off with its reason, the voice as PCM with its type byte
+            self.get("/mock/voice2?avatar=failed&avatar_video=on")
+            ws = Socket(self.port, "/api/v1/extensions/voice/ws")
+            try:
+                ws.send({"type": "start", "protocol": 2, "target": TARGET, "surface": "call", "avatar": offer})
+                ready = ws.until(lambda f: f["type"] == "ready")[-1]
+                self.assertIn("avatar", ready["features"])
+                self.assertEqual((ready["avatar"]["state"], ready["avatar"]["reason"]), ("off", "create_failed"))
+                self.assertEqual(ws.until_binary(timeout=5)[0], 0x01)
+            finally:
+                ws.close()
         finally:
             self.get("/mock/voice2?avatar=off&avatar_video=on")
 
@@ -385,11 +396,15 @@ class VoiceMockTests(unittest.TestCase):
                 self.assertLess(time.monotonic(), deadline, "no speech picture")
                 op, frame = video.frame()
             self.assertEqual(frame[1] & 1, 1, "a reply's pictures start at a keyframe")
-            self.assertLess(abs(struct.unpack(">Q", frame[6:14])[0] - opus_pts), 200_000, "one timeline")
+            # one timeline: the reply's first voice comes after its leading silence (300 ms), its pictures from the start
+            self.assertLess(abs(opus_pts - struct.unpack(">Q", frame[6:14])[0] - 300_000), 100_000, "one timeline")
             ws.send({"type": "interrupt"})
             clear = ws.until(lambda f: f["type"] == "clear", timeout=5)[-1]
             self.assertEqual(clear["gen"], spoken)
-            gens = [struct.unpack(">I", video.frame()[1][2:6])[0] for _ in range(8)]
+            # what was already on its way, the cut reply's tail, then idle pictures again
+            gens, deadline = [], time.monotonic() + 5
+            while 0 not in gens and time.monotonic() < deadline:
+                gens.append(struct.unpack(">I", video.frame()[1][2:6])[0])
             self.assertIn(0, gens, "idle pictures after the clear: %s" % gens)
             ws.send({"type": "avatar_view", "on": False})
             log = self.get("/mock/voice2")
@@ -397,6 +412,29 @@ class VoiceMockTests(unittest.TestCase):
             self.assertGreaterEqual(log["avatar_sockets"], 1)
             self.assertEqual(log["avatar_clears"][-1], spoken)
             self.assertGreaterEqual(log["avatar_sent"]["stale"], 1)
+            # viewed again: a new run; a reply the avatar did not answer in time comes as PCM with its type byte, and
+            # idle pictures go on (gen 0)
+            ws.send({"type": "avatar_view", "on": True})
+            sent = self.get("/mock/voice2?avatar_reply=pcm")["avatar_sent"]
+            deadline = time.monotonic() + 5
+            while True:
+                kind, data = ws.frame()
+                if kind == 2 and data[0] == 0x01:
+                    break
+                self.assertLess(time.monotonic(), deadline, "no PCM reply")
+            self.assertEqual(len(data), 961)
+            self.assertEqual(struct.unpack(">I", video.frame()[1][2:6])[0], 0)
+            self.get("/mock/voice2?avatar_reply=off")
+            # a packet lost: the run ends, the next picture is a keyframe
+            self.get("/mock/voice2?avatar_loss=1")
+            kind, frame = video.frame()
+            while frame[1] & 1 == 0:  # what was on its way before the loss
+                kind, frame = video.frame()
+            self.assertEqual(frame[1] & 1, 1)
+            self.assertGreater(self.get("/mock/voice2")["avatar_sent"]["pcm"], sent["pcm"])
+            # the avatar leaves: off (lost)
+            self.get("/mock/voice2?avatar_state=lost")
+            ws.until(lambda f: f["type"] == "avatar" and f["state"] == "off" and f.get("reason") == "lost")
             # pictures stop on demand, the socket stays
             self.assertEqual(self.get("/mock/voice2?avatar_video=stop")["avatar_video"], "stop")
         finally:

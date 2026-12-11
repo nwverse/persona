@@ -22,7 +22,8 @@ nonisolated protocol VoiceAvatarDecoding: AnyObject, Sendable {
 /// a queue of its own by VideoToolbox (in hardware where there is one) into IOSurface-backed pixel buffers the display
 /// layer takes without a copy. The avatar sends a keyframe rarely (only at its start and when asked), so a decoder that
 /// starts, loses a frame to an error or is reset drops everything until the next keyframe (the hub starts every socket
-/// at one), and the call screen shows the assistant's own picture meanwhile. The parameter sets come before each
+/// and every run at one), decoded on a new session after an error, and the call screen shows the assistant's own
+/// picture meanwhile. The parameter sets come before each
 /// keyframe; new ones make a new session.
 nonisolated final class VoiceAvatarDecoder: VoiceAvatarDecoding, @unchecked Sendable {
     nonisolated static let log = Logger(subsystem: "persona", category: "voice")
@@ -86,6 +87,8 @@ nonisolated final class VoiceAvatarDecoder: VoiceAvatarDecoding, @unchecked Send
         } catch {
             failures += 1
             waitingForKey = true
+            // A session that failed may fail every frame after it, keyframes too: the next keyframe starts a new one.
+            invalidate()
             if failures % 50 == 1 {
                 Self.log.error("voice: an avatar picture would not decode (\(String(describing: error), privacy: .public), \(self.failures, privacy: .public) so far); waiting for a keyframe")
             }

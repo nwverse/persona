@@ -676,6 +676,15 @@ page, updated 2026-12-04, and its "must read" page), without a key: its tests re
 - **What the player rendered is not what is heard.** `AVAudioPlayerNode`'s render position is ahead of the speaker by
   the route's output latency and the I/O buffer (tens of ms on the speaker, more on Bluetooth); the playhead subtracts
   both, read when the player is wired, or the mouth moves before the sound.
+- **A clear stopped the player on the main thread.** `PhoneVoiceAudio.clear` (Interrupt Voice, the extension's `clear`)
+  called `AVAudioPlayerNode.stop()` on the main actor, the same wait on the engine's timer queue #28858 moved off it at
+  hang-up: on a loaded simulator it held the main thread for 9.2 s after Interrupt Voice (timed around the call), with
+  the call screen and the avatar's picture frozen on the cut reply and every socket message queued behind it. The clear
+  now mutes the player, stops it on `VoiceAudioTeardown.queue` and plays what came meanwhile once it is down
+  (`PhoneVoiceAudio.flush`); a new route or engine waits for such a stop before it touches the node.
+- **The call screen can be seen before the call's voice exists.** The avatar's visibility went to `call.voice?.avatar`
+  on change only; the page became visible before the voice (and its avatar) was made, nothing changed after, and the
+  video never came. `CallAvatarSeen` watches the avatar's identity with the visibility.
 - **Building for `generic/platform=iOS Simulator` links x86_64 too**, and the Rust core's simulator slice
   (`build-apple.sh --simulator`) is arm64 only: the app compiles, then fails to link with "Undefined symbols for
   architecture x86_64". Build for a simulator's id (`-destination id=<udid>`), as `scripts/app/sim.sh` does.

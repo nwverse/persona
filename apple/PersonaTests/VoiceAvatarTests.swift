@@ -28,6 +28,8 @@ struct VoiceAvatarTests {
         #expect(r.avatar == VoiceAvatarReady(state: .starting, token: "0123456789abcdef0123456789abcdef"))
         guard case .ready(let old)? = VoiceFrame.parse(#"{"type":"ready","protocol":2,"avatar":{"state":"live"}}"#) else { return }
         #expect(old.avatar == nil, "no token, no video socket")
+        guard case .ready(let failed)? = VoiceFrame.parse(#"{"type":"ready","protocol":2,"features":["avatar"],"avatar":{"state":"off","reason":"create_failed","token":"0123456789abcdef0123456789abcdef"}}"#) else { return }
+        #expect(failed.avatar == VoiceAvatarReady(state: .off, reason: "create_failed", token: "0123456789abcdef0123456789abcdef"))
     }
 
     @Test func avatarAndClearFrames() {
@@ -366,12 +368,17 @@ struct VoiceAvatarTests {
         socket.deliver(#"{"type":"clear","gen":1}"#)
         #expect(rig.audio.clears == clears + 1)
         #expect(call.avatar?.schedule.cut == 1)
+        // Interrupt Voice cuts the reply playing here and now, before the extension's clear comes.
+        socket.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 2_000_000), data: packets[2])))
+        call.interruptSpeech()
+        #expect(call.avatar?.cut == 3)
+        #expect(socket.texts.last == VoiceMessage.interrupt)
         // Its voice still coming after the clear is dropped; the next reply's plays.
         let played = rig.audio.stamped.count
         socket.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 1, micros: 60000), data: packets[0])))
         #expect(rig.audio.stamped.count == played)
-        socket.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 2, micros: 900_000), data: packets[1])))
-        #expect(rig.audio.stamped.last?.stamp == VoiceMediaStamp(generation: 2, micros: 900_000))
+        socket.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 4, micros: 900_000), data: packets[1])))
+        #expect(rig.audio.stamped.last?.stamp == VoiceMediaStamp(generation: 4, micros: 900_000))
         call.end(.user)
     }
 
@@ -433,6 +440,47 @@ struct VoiceAvatarTests {
         #expect(pose.filmed(true) == CallAvatarPose(heard: 0.7, mouth: 0.5))
     }
 
+    /// A reply the avatar did not answer in time (or one after it left) comes as the extension's PCM: the assistant's own
+    /// picture shows while it plays, even with the avatar live, and the pictures (idle ones) keep the layer current
+    /// behind it; the avatar's next reply brings the video back.
+    @Test func aReplyAsPCMShowsTheAssistantsOwnPicture() async throws {
+        let rig = VoiceRig()
+        let (call, socket) = await liveAvatarCall(rig)
+        let avatar = try #require(call.avatar)
+        avatar.setSeen(true)
+        socket.deliver(#"{"type":"avatar","state":"live"}"#)
+        let decoder = try #require(rig.decoders.last)
+        decoder.picture(VoiceMediaStamp(generation: 0, micros: 0))
+        _ = avatar.picture()
+        rig.avatarNow += 0.2
+        #expect(avatar.picture() != nil && avatar.showing)
+        // The extension's own voice: PCM with its type byte.
+        socket.deliver(#"{"type":"reply","state":"start"}"#)
+        socket.deliver(data: Data([0x01, 0x05, 0x00]))
+        rig.audio.emit(.playing(true))
+        #expect(rig.audio.played.last == Data([0x05, 0x00]))
+        decoder.picture(VoiceMediaStamp(generation: 0, micros: 240_000))
+        rig.avatarNow += 0.2
+        #expect(avatar.picture() != nil, "the layer stays current")
+        #expect(!avatar.showing, "the assistant's own picture while the reply is not the avatar's")
+        // Its end: still playing, still the assistant's own; once quiet, the video again.
+        socket.deliver(#"{"type":"reply","state":"end"}"#)
+        decoder.picture(VoiceMediaStamp(generation: 0, micros: 480_000))
+        rig.avatarNow += 0.2
+        _ = avatar.picture()
+        #expect(!avatar.showing)
+        rig.audio.emit(.playing(false))
+        decoder.picture(VoiceMediaStamp(generation: 0, micros: 720_000))
+        rig.avatarNow += 0.25
+        #expect(avatar.picture() != nil)
+        #expect(avatar.showing)
+        // The avatar leaving the room: off (lost), the assistant's own picture whatever comes.
+        socket.deliver(#"{"type":"avatar","state":"off","reason":"lost"}"#)
+        #expect(avatar.picture() == nil && !avatar.showing)
+        #expect(rig.socket?.closed == true)
+        call.end(.user)
+    }
+
     // MARK: H.264 in VideoToolbox
 
     @Test func theDecoderStartsAtAKeyframe() async throws {
@@ -458,6 +506,42 @@ struct VoiceAvatarTests {
         while got.stamps.count < 5, Date.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         #expect(got.stamps.last?.micros == 1_000_000)
         #expect(got.stamps.count == 5)
+    }
+
+    /// A packet lost between the avatar and the hub ends a run: the frames after it never come, the next run starts at a
+    /// fresh keyframe (its SPS and PPS in front), and the decoder takes it up without a reset.
+    @Test func aNewRunsKeyframeResyncsMidStream() async throws {
+        let units = try Synthetic.h264(frames: 6, keyframes: [4])
+        #expect(units.map(\.key) == [true, false, false, false, true, false])
+        let got = Pictures()
+        let decoder = VoiceAvatarDecoder { stamp, picture in got.add(stamp, picture) }
+        // Frames 0 and 1, then 2 and 3 lost, then the next run from frame 4's keyframe.
+        for i in [0, 1, 4, 5] {
+            decoder.decode(VoiceAvatarAccessUnit(stamp: VoiceMediaStamp(generation: 0, micros: Int64(i) * 40000), keyframe: units[i].key,
+                                                 annexB: units[i].bytes))
+        }
+        let deadline = Date.now.addingTimeInterval(5)
+        while got.stamps.count < 4, Date.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(got.stamps.map(\.micros) == [0, 40000, 160_000, 200_000])
+    }
+
+    /// A unit that does not decode leaves its session behind: the next keyframe decodes on a new one, and so does every
+    /// picture after it.
+    @Test func aBrokenUnitWaitsForTheNextKeyframe() async throws {
+        let units = try Synthetic.h264(frames: 6, keyframes: [4])
+        let got = Pictures()
+        let decoder = VoiceAvatarDecoder { stamp, picture in got.add(stamp, picture) }
+        var broken = units[2].bytes
+        broken.replaceSubrange(8..<broken.count, with: Data(repeating: 0xFF, count: max(0, broken.count - 8)))
+        let feed: [(Int, Data, Bool)] = [(0, units[0].bytes, true), (1, units[1].bytes, false), (2, broken, false),
+                                          (3, units[3].bytes, false), (4, units[4].bytes, true), (5, units[5].bytes, false)]
+        for (i, bytes, key) in feed {
+            decoder.decode(VoiceAvatarAccessUnit(stamp: VoiceMediaStamp(generation: 0, micros: Int64(i) * 40000), keyframe: key, annexB: bytes))
+        }
+        let deadline = Date.now.addingTimeInterval(5)
+        while !got.stamps.contains(where: { $0.micros == 200_000 }), Date.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(got.stamps.contains { $0.micros == 160_000 }, "the keyframe after the broken unit: \(got.stamps)")
+        #expect(got.stamps.contains { $0.micros == 200_000 })
     }
 
     private func object(_ text: String) -> [String: Any]? {
@@ -522,7 +606,7 @@ enum Synthetic {
         var units: [(key: Bool, bytes: Data)] = []
     }
 
-    static func h264(frames: Int) throws -> [(key: Bool, bytes: Data)] {
+    static func h264(frames: Int, keyframes: Set<Int> = []) throws -> [(key: Bool, bytes: Data)] {
         var made: VTCompressionSession?
         let status = VTCompressionSessionCreate(allocator: nil, width: Int32(side), height: Int32(side), codecType: kCMVideoCodecType_H264,
                                                 encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
@@ -541,8 +625,9 @@ enum Synthetic {
             let base = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
             for n in 0..<(CVPixelBufferGetBytesPerRow(buffer) * side) { base[n] = UInt8((n / 4 + i * 16) & 0xFF) }
             CVPixelBufferUnlockBaseAddress(buffer, [])
+            let properties = keyframes.contains(i) ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
             VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: 25),
-                                            duration: .invalid, frameProperties: nil, infoFlagsOut: nil) { _, _, sample in
+                                            duration: .invalid, frameProperties: properties, infoFlagsOut: nil) { _, _, sample in
                 guard let sample else { return }
                 sink.units.append(annexB(sample))
             }

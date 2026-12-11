@@ -388,7 +388,8 @@ nonisolated enum VoiceFrame: Equatable, Sendable {
 
     private static func avatar(_ value: JSONValue?) -> VoiceAvatarReady? {
         guard case .object(let a)? = value, let token = str(a["token"]), !token.isEmpty else { return nil }
-        return VoiceAvatarReady(state: VoiceAvatarState(wire: str(a["state"]) ?? ""), token: token)
+        return VoiceAvatarReady(state: VoiceAvatarState(wire: str(a["state"]) ?? ""),
+                                reason: str(a["reason"]).flatMap { $0.isEmpty ? nil : $0 }, token: token)
     }
 
     private static func target(_ value: JSONValue?) -> VoiceTargetInfo? {

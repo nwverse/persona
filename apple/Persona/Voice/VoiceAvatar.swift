@@ -45,8 +45,9 @@ nonisolated enum VoiceAvatarPreference {
 ///   keyframe); otherwise `avatar_view{on:false}` and the socket closes. A socket that drops while seen is opened again.
 /// - **Shown by the voice**: pictures decode in order and wait in `VoiceAvatarSchedule`, which picks the one whose time
 ///   the voice has reached; between replies the idle pictures show as they come.
-/// - **The assistant's own picture otherwise** (`showing` false): before the first picture, after `stallAfter` without a
-///   new one, and from `idleWithin` after a clear until an idle picture shows.
+/// - **The assistant's own picture otherwise** (`showing` false): whenever the avatar is not live, while a reply comes as
+///   the extension's PCM, before the first picture, after `stallAfter` without a new one, and from `idleWithin` after a
+///   clear until an idle picture shows.
 @MainActor @Observable final class VoiceAvatar {
     nonisolated static let log = Logger(subsystem: "persona", category: "voice")
 
@@ -55,6 +56,8 @@ nonisolated enum VoiceAvatarPreference {
     /// After a clear, the cut reply's last picture stays at most this long; then the assistant's own picture shows until
     /// an idle one does.
     static let idleWithin: TimeInterval = 0.3
+    /// A reply as PCM whose end never came is taken as over this long after its last piece.
+    static let pcmQuiet: TimeInterval = 3
     /// The avatar socket's retries while it is seen: after 1, 2, then every 4 seconds.
     static let retryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)]
 
@@ -95,6 +98,13 @@ nonisolated enum VoiceAvatarPreference {
     /// Pictures dropped for being late since the socket opened (for its closing line).
     @ObservationIgnored private var lateDrops = 0
     @ObservationIgnored private var shownCount = 0
+    /// A reply comes as the extension's PCM (the avatar did not answer it in time, or left): the assistant's own picture
+    /// shows until that voice is over, even while the avatar is live (5.13).
+    @ObservationIgnored private var voiceAsPCM = false
+    /// That reply ended (`reply{end}`); its voice may still be playing.
+    @ObservationIgnored private var pcmReplyEnded = false
+    /// When its last PCM came: without its end (an extension that did not say it), it is over `pcmQuiet` after that.
+    @ObservationIgnored private var pcmAt: TimeInterval = 0
 
     init(deps: VoiceAvatarDeps) {
         self.deps = deps
@@ -122,7 +132,8 @@ nonisolated enum VoiceAvatarPreference {
         token = has ? ready.avatar?.token : nil
         tokenGone = false
         if has {
-            Self.log.notice("avatar: negotiated (\(ready.avatar.map { String(describing: $0.state) } ?? "no token", privacy: .public))")
+            let said = ready.avatar.map { "\($0.state)" + ($0.reason.map { ", \($0)" } ?? "") } ?? "no token"
+            Self.log.notice("avatar: negotiated (\(said, privacy: .public))")
             let next = ready.avatar?.state ?? .starting
             if state != next { state = next }
             // A new connection is a new session on a timeline of its own.
@@ -136,6 +147,7 @@ nonisolated enum VoiceAvatarPreference {
     func disconnected() {
         if connected { connected = false }
         viewSent = nil
+        voiceAsPCM = false
         closeSocket(reason: "the call's connection went")
         if showing { showing = false }
     }
@@ -158,15 +170,42 @@ nonisolated enum VoiceAvatarPreference {
 
     /// A piece of the avatar's voice came (before the jitter buffer).
     func voiceArrived(_ stamp: VoiceMediaStamp) {
+        voiceAsPCM = false
         schedule.voiceArrived(stamp, at: deps.now())
+    }
+
+    /// A piece of the extension's own PCM came on a call with the avatar: this reply is not the avatar's.
+    func voiceAsPCMArrived() {
+        guard negotiated else { return }
+        if !voiceAsPCM, state == .live {
+            Self.log.notice("avatar: a reply comes as the extension's voice; the assistant's own picture shows")
+        }
+        voiceAsPCM = true
+        pcmReplyEnded = false
+        pcmAt = deps.now()
+    }
+
+    /// The extension said a reply ended (`reply{end}`); `playing`: its voice still plays.
+    func replyEnded(playing: Bool) {
+        guard voiceAsPCM else { return }
+        if playing { pcmReplyEnded = true } else { voiceAsPCM = false }
+    }
+
+    /// The voice started or stopped playing: a PCM reply that ended is over once it stops.
+    func audioPlaying(_ on: Bool) {
+        guard !on, voiceAsPCM, pcmReplyEnded else { return }
+        voiceAsPCM = false
+        pcmReplyEnded = false
     }
 
     /// The voice was cut off (`clear`, its reply's generation when the extension says it): the cut reply's pictures go,
     /// queued or still on their way; idle ones show next.
     func clear(generation: UInt32?) {
         guard negotiated else { return }
+        voiceAsPCM = false
         schedule.clear(generation: generation)
-        if socket != nil, shownCount > 0 { clearedAt = deps.now() }
+        // Interrupt Voice cuts here first, the extension's clear follows: the time to idle runs from the first.
+        if socket != nil, shownCount > 0, clearedAt == nil { clearedAt = deps.now() }
     }
 
     // MARK: The call screen
@@ -175,6 +214,7 @@ nonisolated enum VoiceAvatarPreference {
     func setSeen(_ on: Bool) {
         guard seen != on else { return }
         seen = on
+        Self.log.notice("avatar: \(on ? "seen" : "not seen", privacy: .public)")
         update()
     }
 
@@ -197,6 +237,13 @@ nonisolated enum VoiceAvatarPreference {
         let now = deps.now()
         let decision = schedule.next(voice: deps.playhead(), at: now)
         lateDrops += decision.dropped
+        // A reply as PCM: the pictures go on (idle ones) behind the assistant's own picture, so the layer is current
+        // when it gives way again.
+        if voiceAsPCM, now - pcmAt > Self.pcmQuiet { voiceAsPCM = false }
+        if voiceAsPCM {
+            if showing { showing = false }
+            return decision.show?.picture
+        }
         if let show = decision.show {
             shownCount += 1
             if case .voice(let voice) = decision.clock, show.stamp.generation != VoiceAvatarWire.idleGeneration,

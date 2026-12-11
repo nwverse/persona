@@ -36,9 +36,11 @@ nonisolated struct VoiceAvatarStatus: Equatable, Sendable {
     var reason: String?
 }
 
-/// `ready.avatar` on a call that negotiated it: the avatar's state then, and the token that names the call's video socket.
+/// `ready.avatar` on a call that negotiated it: the avatar's state and reason as they are when `ready` goes (usually
+/// starting; off with its reason when the session failed before), and the token that names the call's video socket.
 nonisolated struct VoiceAvatarReady: Equatable, Sendable {
     var state: VoiceAvatarState
+    var reason: String? = nil
     var token: String
 }
 

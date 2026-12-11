@@ -168,14 +168,17 @@ as before: no Show Avatar, no second socket, the binary frames are the extension
   seen is opened again after 1, 2, then every 4 s; a 404 (`avatar_not_found`: the token ended) waits for the next `ready`.
 - **Shown by the voice heard** (`VoiceAvatarSchedule`, pure): every access unit is decoded in order on the decoder's
   own queue by VideoToolbox (`VoiceAvatarDecoder`; the avatar sends keyframes rarely, so even a picture that will not
-  show decodes, and after a reset or an error everything waits for the next keyframe). A display link at up to 30 steps a
+  show decodes, and after a reset or an error everything waits for the next keyframe; a new run's keyframe, its SPS and
+  PPS in front, is taken up mid-stream, as after a packet the hub lost). A display link at up to 30 steps a
   second (`CallAvatarVideo`, only while the video is wanted and its socket open) asks for the picture due: while the
   avatar's voice is heard, the newest whose time the voice reached (`VoiceAudio.playhead`, the player's render position
   less the route's output latency, read off the timed buffers: `VoicePlayerClock.playhead`), one more than 100 ms behind
   dropped, one ahead waiting; between replies the idle pictures as they come (a clock of their own 120 ms behind the
   newest); a reply whose voice came but is not heard yet (the jitter buffer gathers it) holds its pictures until it is.
 - **The assistant's own picture otherwise** (`VoiceAvatar.showing` false): whenever the avatar is not `live` (starting,
-  or off with its reason in the log), before the first picture, more than a second
+  or off with its reason in the log, `ready`'s included), while a reply comes as the extension's PCM (`0x01`: one the
+  avatar did not answer in time, or after it left; until that reply ended and its voice played out, the idle pictures
+  kept current behind it), before the first picture, more than a second
   without a new one, from 300 ms after a cut-off until an idle picture shows, with Reduce Motion or Low Power Mode, and
   with Show Avatar off. While the video shows the shared bounce and ripples rest (the video moves its own mouth); the ring
   still follows the voice.

@@ -1559,7 +1559,7 @@ The iPhone's side of 5.13; the call screen's behaviour is in `docs/apple/calls.m
   the moment heard (render position less the route's output latency and I/O buffer) back as a time on the avatar's
   timeline (`VoiceAudio.playhead`). `-openVoice silent`'s audio keeps the same clock on the system's uptime.
 - **Video**: `/avatar/ws?token=<ready.avatar.token>` only while the call screen shows it (`avatar_view`), the assistant's
-  own picture whenever the avatar is not `live`, H.264 decoded by VideoToolbox (every unit, also one hidden by `gen`), shown in an
+  own picture whenever the avatar is not `live` and while a reply comes as PCM, H.264 decoded by VideoToolbox (every unit, also one hidden by `gen`), shown in an
   `AVSampleBufferDisplayLayer` by that clock (`VoiceAvatarSchedule`). `clear{gen}` drops the cut reply's pictures with its
   voice.
 - **Mock**: `scripts/mock/voice_mock.py` has the avatar on demand (`/mock/voice2?avatar=on`; `avatar_video=stop|on`,

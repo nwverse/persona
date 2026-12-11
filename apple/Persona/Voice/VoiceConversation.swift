@@ -768,6 +768,9 @@ private enum VoiceRouteResult {
         Self.log.notice("voice: Interrupt tapped while the voice \(self.playing ? "played" : "was quiet", privacy: .public)")
         socket.send(text: VoiceMessage.interrupt)
         audio?.clear()
+        // The avatar's pictures stop with its voice (#29298), not a round trip later at the extension's clear.
+        opus?.reset()
+        avatar?.clear(generation: nil)
         lastActivity = deps.clock.now
     }
 
@@ -1082,7 +1085,9 @@ private enum VoiceRouteResult {
                 return
             }
             switch VoiceAvatarWire.audio(frame) {
-            case .pcm(let pcm): audio?.play(pcm)
+            case .pcm(let pcm):
+                audio?.play(pcm)
+                avatar.voiceAsPCMArrived()
             case .opus(let packet): play(packet, avatar)
             case .unknown: break
             }
@@ -1209,7 +1214,9 @@ private enum VoiceRouteResult {
             // tells by the silences, as with an extension from before `reply`.
             switch edge {
             case .start: audio?.reply(true)
-            case .end: audio?.reply(false)
+            case .end:
+                audio?.reply(false)
+                avatar?.replyEnded(playing: playing)
             case .other: break
             }
         case .avatar(let status):
@@ -1379,6 +1386,7 @@ private enum VoiceRouteResult {
         switch event {
         case .playing(let on):
             playing = on
+            avatar?.audioPlaying(on)
             if on {
                 lastActivity = deps.clock.now
                 think(false)

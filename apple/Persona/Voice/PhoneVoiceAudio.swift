@@ -194,6 +194,11 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
     private var playout = VoicePlayout<Piece>(rate: VoiceFrame.defaultOutputRate)
     private var holdTimer: Task<Void, Never>?
     private var holdDue: TimeInterval?
+    /// A clear stops the player off the main actor (`flush`): until it is done nothing touches the node here, and what
+    /// is to play waits in `afterFlush`. `flushEpoch` tells a flush's late answer from the current one's.
+    private var flushing = false
+    private var flushEpoch = 0
+    private var afterFlush: [Piece] = []
     /// How often the voice ran dry mid-reply this call (#12922), for the log's last line.
     private var stalls = 0
     private var activated = false
@@ -346,6 +351,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
     /// The system's session: the engine goes, and what was queued to play with it; the uplink, the events and the
     /// observers stay for the next `activate`.
     private func tearDown() {
+        settleFlush()
         dropQueued("dropped as the system took the call's audio away")
         if let engineObserver { NotificationCenter.default.removeObserver(engineObserver) }
         engineObserver = nil
@@ -381,7 +387,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
     /// The avatar's timeline as it is heard now (#29298): the player's render position less what is still on its way
     /// to the speaker, read off the timed buffers it has (`VoicePlayerClock.playhead`). Nil while nothing timed plays.
     var playhead: VoiceMediaStamp? {
-        guard let player, engine?.isRunning == true, player.isPlaying, let rendered = player.renderedSeconds else { return nil }
+        guard !flushing, let player, engine?.isRunning == true, player.isPlaying, let rendered = player.renderedSeconds else { return nil }
         return clock.playhead(heard: rendered - heardLag)
     }
 
@@ -418,15 +424,57 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
         dropHeld()
         let was = !queued.isEmpty
         queued = []
+        afterFlush = []
         if let player {
-            player.stop()
             clock.restart()
-            if engine?.isRunning == true { player.play() }
+            flush(player)
         }
         if was {
             events?(.outputLevel(0))
             events?(.playing(false))
         }
+    }
+
+    /// Stops `player` off the main actor (#29298): `AVAudioPlayerNode.stop()` waits on the engine's own timer queue
+    /// (#28858), which held the main thread for seconds at Interrupt Voice (9 s on a loaded simulator), with the call
+    /// screen and the avatar's video frozen on the cut reply. The player is muted at once; what comes meanwhile waits
+    /// (`afterFlush`) and goes to it once it stopped and plays again (`flushed`).
+    private func flush(_ player: AVAudioPlayerNode) {
+        player.volume = 0
+        flushEpoch += 1
+        flushing = true
+        let epoch = flushEpoch
+        let node = VoiceAudioTeardown.Node(player: player)
+        VoiceAudioTeardown.queue.async { [weak self] in
+            node.player.stop()
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.flushed(epoch, node.player) } }
+        }
+    }
+
+    /// The flush's stop is done: the player plays again at full volume, with what came meanwhile.
+    private func flushed(_ epoch: Int, _ stopped: AVAudioPlayerNode) {
+        guard epoch == flushEpoch, flushing else { return }
+        flushing = false
+        let held = afterFlush
+        afterFlush = []
+        guard stopped === player else { return }
+        stopped.volume = 1
+        clock.restart()
+        guard engine?.isRunning == true else { return }
+        stopped.play()
+        // A cue was held with a level below 0 (it has none: it is not the voice).
+        for piece in held { enqueue(piece.buffer, level: piece.level < 0 ? nil : piece.level, stamp: piece.stamp, on: stopped) }
+    }
+
+    /// Before the graph changes on the main actor (a new route, a new engine, the system taking the session): a flush still
+    /// stopping the player finishes first, so two threads never work on the node at once. What it held goes with it.
+    private func settleFlush() {
+        guard flushing else { return }
+        VoiceAudioTeardown.queue.sync {}
+        flushEpoch += 1
+        flushing = false
+        afterFlush = []
+        player?.volume = 1
     }
 
     /// The app's session after an interruption that may go on (#9887, the phone's voice chat): active again, and the
@@ -469,6 +517,10 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
     /// runs it, so a new engine never comes up while the old one still runs). Either way it goes down on the teardown
     /// queue, in order behind any earlier teardown.
     private func stop(waiting: Bool) {
+        // A flush still stopping the player is ahead of the graph on the teardown queue; its answer finds no player.
+        flushEpoch += 1
+        flushing = false
+        afterFlush = []
         probeLater = false
         interruptedNow = false
         rewireOnResume = false
@@ -596,6 +648,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
     /// Takes the engine apart and puts it together again for the input as it is now (a new route or new rates). What
     /// was queued to play is gone with the old player.
     private func rewire(_ engine: AVAudioEngine) throws {
+        settleFlush()
         dropQueued("dropped as the player was set up again")
         input?.removeTap(onBus: 0)
         input = nil
@@ -613,6 +666,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
     /// will not run): the old one would not start again there (voice processing on a route it does not run on, a
     /// headset still coming up).
     private func rebuild() throws {
+        settleFlush()
         dropQueued("dropped with the old engine")
         if let engineObserver { NotificationCenter.default.removeObserver(engineObserver) }
         engineObserver = nil
@@ -716,7 +770,8 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
     /// What the player still has to play, off its render position (`VoicePlayerClock.left`). A player that is not playing
     /// starts its timeline again when it does.
     private func playerLeft(_ player: AVAudioPlayerNode) -> TimeInterval? {
-        guard player.isPlaying else {
+        // Being stopped off the main actor: nothing is left, and the node is not asked.
+        guard !flushing, player.isPlaying else {
             clock.restart()
             return nil
         }
@@ -745,6 +800,10 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
 
     /// Onto the player: the voice with its loudness, a cue without.
     private func enqueue(_ buffer: AVAudioPCMBuffer, level: Float?, stamp: VoiceMediaStamp? = nil, on player: AVAudioPlayerNode) {
+        if flushing {
+            afterFlush.append(Piece(buffer: buffer, level: level ?? -1, stamp: stamp))
+            return
+        }
         let generation = generation
         let voice = level != nil
         if let level {
@@ -962,6 +1021,11 @@ nonisolated extension AVAudioPlayerNode {
 /// engine timer queue's own default QoS, so the wait is not an inversion there either.
 nonisolated enum VoiceAudioTeardown {
     static let queue = DispatchQueue(label: "persona.voice.teardown", qos: .default)
+
+    /// A player a clear stops on this queue (`PhoneVoiceAudio.flush`): the main actor does not touch it meanwhile.
+    struct Node: @unchecked Sendable {
+        let player: AVAudioPlayerNode
+    }
 
     /// What `stop` took from the voice. Nothing else holds them once they are here, so this queue is their only user.
     struct Graph: @unchecked Sendable {

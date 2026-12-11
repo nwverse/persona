@@ -534,14 +534,22 @@ private struct CallAvatarFilm: View {
 }
 
 /// Tells the call's avatar whether its place is seen (on screen, the page in front and uncovered, the app active, motion
-/// allowed), and that it is not once it goes (#29298): the video comes only while it is.
+/// allowed), and that it is not once it goes (#29298): the video comes only while it is. Said again when the avatar
+/// itself comes: the page can be seen before the call's voice (and its avatar) exists.
 private struct CallAvatarSeen: ViewModifier {
     let avatar: VoiceAvatar?
     let seen: Bool
 
+    private nonisolated struct Watched: Equatable {
+        var avatar: ObjectIdentifier?
+        var seen: Bool
+    }
+
     func body(content: Content) -> some View {
         content
-            .onChange(of: seen, initial: true) { _, now in avatar?.setSeen(now) }
+            .onChange(of: Watched(avatar: avatar.map(ObjectIdentifier.init), seen: seen), initial: true) { _, now in
+                avatar?.setSeen(now.seen)
+            }
             .onDisappear { avatar?.setSeen(false) }
     }
 }

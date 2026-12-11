@@ -72,6 +72,7 @@ final class CallAvatarVideoTests: XCTestCase {
         let allow = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch // i18n-ignore: the system's own button
         if allow.waitForExistence(timeout: 5) { allow.tap() }
         XCTAssertTrue(element(app, "call-screen").waitForExistence(timeout: 15), "no call screen\n\(app.debugDescription)")
+        titleFrame = .zero
         XCTAssertTrue(element(app, "call-duration").waitForExistence(timeout: 30),
                       "the call never connected (the Simulator must be allowed to record, docs/operations/testing.md)\n\(app.debugDescription)")
     }
@@ -82,11 +83,20 @@ final class CallAvatarVideoTests: XCTestCase {
         case idle, speaking, own
     }
 
+    /// The name's frame, read once a call is up: every query takes a snapshot of the app's accessibility tree on its main
+    /// thread, which would hold up the very pictures being looked at.
+    private var titleFrame = CGRect.zero
+    private var screenWidth: CGFloat = 0
+
     @MainActor private func face(_ app: XCUIApplication) -> Face {
-        let title = element(app, "call-title").frame
-        let image = app.screenshot().image
-        guard let cg = image.cgImage, title.width > 0 else { return .own }
-        let scale = CGFloat(cg.width) / app.frame.width
+        if titleFrame.width == 0 {
+            titleFrame = element(app, "call-title").frame
+            screenWidth = app.frame.width
+        }
+        let title = titleFrame
+        let image = XCUIScreen.main.screenshot().image
+        guard let cg = image.cgImage, title.width > 0, screenWidth > 0 else { return .own }
+        let scale = CGFloat(cg.width) / screenWidth
         let box = CGRect(x: title.midX - 30, y: max(0, title.minY - 130), width: 60, height: 100)
         let crop = CGRect(x: box.minX * scale, y: box.minY * scale, width: box.width * scale, height: box.height * scale).integral
         guard let part = cg.cropping(to: crop) else { return .own }
@@ -101,7 +111,8 @@ final class CallAvatarVideoTests: XCTestCase {
             if r < 60, (120...185).contains(g), (125...195).contains(b) { teal += 1 }
             if r > 200, (80...160).contains(g), b < 70 { orange += 1 }
         }
-        let enough = w * h / 20
+        // The mock's faces fill the avatar's circle with their colour; the assistant's own picture has at most a dot of it.
+        let enough = w * h / 4
         if orange > enough, orange > teal { return .speaking }
         if teal > enough { return .idle }
         return .own
@@ -114,6 +125,7 @@ final class CallAvatarVideoTests: XCTestCase {
             if face(app) == want { return true }
             Thread.sleep(forTimeInterval: 0.25)
         }
+        shot("avatar-no-\(want.rawValue)-face", app)
         return false
     }
 
@@ -193,6 +205,44 @@ final class CallAvatarVideoTests: XCTestCase {
         app.buttons["call-end"].tap()
         XCTAssertTrue(element(app, "call-screen").waitForNonExistence(timeout: 15), "the ended call stayed")
         app.terminate()
+    }
+
+    /// The assistant's own picture stands in whenever the avatar does not speak (5.13): a reply the avatar did not answer
+    /// in time comes as the extension's PCM, with the avatar still live; a packet lost on its way ends a run and the
+    /// pictures come back from the next keyframe; the avatar leaving the room turns it off (lost). A session that failed
+    /// before `ready` (off, create_failed) shows Show Avatar and the assistant's own picture.
+    @MainActor func testTheAssistantsOwnPictureStandsIn() throws {
+        let hub = try hub
+        try get(hub, "/mock/voice2?avatar=on&avatar_video=on&avatar_reply=off")
+        let app = try launch()
+        call(app)
+        XCTAssertTrue(wait(for: .idle, app), "no idle face")
+        try get(hub, "/mock/voice2?avatar_reply=pcm")
+        XCTAssertTrue(wait(for: .own, app, timeout: 5), "the video stayed while a reply came as PCM")
+        shot("avatar-pcm-reply", app)
+        XCTAssertGreaterThan((try get(hub, "/mock/voice2")["avatar_sent"] as? [String: Int])?["pcm"] ?? 0, 0)
+        try get(hub, "/mock/voice2?avatar_reply=off")
+        XCTAssertTrue(wait(for: .idle, app, timeout: 10), "the video did not come back after the PCM reply")
+        try get(hub, "/mock/voice2?avatar_loss=1")
+        XCTAssertTrue(wait(for: .idle, app, timeout: 5), "the pictures did not come back from the next keyframe")
+        try get(hub, "/mock/voice2?avatar_state=lost")
+        XCTAssertTrue(wait(for: .own, app, timeout: 5), "the video stayed with the avatar gone")
+        shot("avatar-lost", app)
+        app.buttons["call-end"].tap()
+        XCTAssertTrue(element(app, "call-screen").waitForNonExistence(timeout: 15), "the ended call stayed")
+        app.terminate()
+
+        try get(hub, "/mock/voice2?avatar=failed")
+        let again = try launch()
+        call(again)
+        XCTAssertTrue(element(again, "call-avatar-switch").waitForExistence(timeout: 10), "no Show Avatar with the avatar negotiated")
+        sleep(2)
+        XCTAssertEqual(face(again), .own)
+        let log = try get(hub, "/mock/voice2")
+        XCTAssertEqual((log["starts"] as? [[String: Any]])?.last?["avatar"] as? [String: [String]], ["video": ["h264"], "audio": ["opus"]])
+        again.buttons["call-end"].tap()
+        XCTAssertTrue(element(again, "call-screen").waitForNonExistence(timeout: 15), "the ended call stayed")
+        again.terminate()
     }
 
     /// An extension without an avatar (an older hub): the start still offers it, nothing new happens: no Show Avatar, the

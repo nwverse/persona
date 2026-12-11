@@ -50,7 +50,11 @@ What it adds, under /api/v1/extensions and the old /api/v1/plugins alike:
                                                the reply's gen while the voice speaks. A clear says the cut gen and three
                                                more pictures of it follow on the video socket (late ones the app drops).
                                                ?avatar_video=stop|on stops and restarts the pictures (the socket stays);
-                                               ?avatar_reply=on|off has every call with an avatar speak or stop now;
+                                               ?avatar_reply=on|off|pcm has every call with an avatar speak or stop
+                                               now (pcm: a reply the avatar did not answer in time, as PCM, its gen
+                                               used up); ?avatar_state=lost: the avatar left (off, lost), replies as
+                                               PCM, no video; ?avatar_loss=1: a packet lost, nothing until the next
+                                               keyframe; ?avatar=failed: ready.avatar off (create_failed), all PCM;
                                                /mock/voice2 lists avatar_views (the app's on/off, oldest first),
                                                avatar_sockets (opened), avatar_sent (pictures by kind) and avatar_clears
 The model configuration's use plugin.voice comes from mock_hub.py's own MOCK_VOICE code.
@@ -81,10 +85,10 @@ PACE = float(os.environ.get("MOCK_VOICE_PACE") or "1")
 FEATURES = ["target", "runs", "asks", "resume", "suspend", "speech_gate", "hold"]
 LOG = {"starts": [], "texts": [], "interrupts": 0, "resends": [], "audio": 0, "audio_bytes": 0, "audio_sizes": {}, "audio_silent": 0, "steps": [], "closes": 0, "voices": 0,
        "speaks": [], "talks_ignored": 0, "holds": [],
-       "avatar_views": [], "avatar_sockets": 0, "avatar_sent": {"idle": 0, "speech": 0, "stale": 0, "voice": 0}, "avatar_clears": []}
+       "avatar_views": [], "avatar_sockets": 0, "avatar_sent": {"idle": 0, "speech": 0, "stale": 0, "voice": 0, "pcm": 0}, "avatar_clears": []}
 # The talking-head avatar (#29298): whether the extension has one (off: as before it), and whether its pictures flow.
 AVATAR = {"mode": "off", "video": "on"}
-AVATAR_MODES = ("off", "on")
+AVATAR_MODES = ("off", "on", "failed")
 # voice_meeting_mock.py once install loaded it: the meeting calls (#3862 phase 4).
 MEETING = None
 # How POST …/speak answers (#5004): ok the tone, fail a 502 upstream_failed, slow the tone after SPEAK_SLOW seconds,
@@ -198,11 +202,19 @@ def install(hub):
             if video_how in ("on", "stop"):
                 AVATAR["video"] = video_how
             reply_how = (q.get("avatar_reply") or [None])[0]
-            if reply_how in ("on", "off"):
-                with CALLS_LOCK:
-                    calls = [c for c in CALLS if c.media is not None]
-                for call in calls:
-                    call.speak(reply_how == "on")
+            state_how = (q.get("avatar_state") or [None])[0]
+            loss = (q.get("avatar_loss") or [None])[0] == "1"
+            with CALLS_LOCK:
+                calls = [c for c in CALLS if c.media is not None]
+            for call in calls:
+                if state_how == "lost":
+                    call.media.lose()
+                if loss:
+                    call.media.packet_lost()
+                if reply_how == "pcm":
+                    call.media.pcm_next = True
+                if reply_how in ("on", "off", "pcm"):
+                    call.speak(reply_how != "off")
             if (q.get("unprompted") or [None])[0] == "1":
                 with CALLS_LOCK:
                     calls = list(CALLS)
@@ -447,8 +459,10 @@ class Call:
                                                         "echo_cancellation", "speech_gate", "surface", "avatar")})
         offer = start.get("avatar") if isinstance(start.get("avatar"), dict) else {}
         # The extension has an avatar and the app takes what it sends (H.264 and Opus).
-        self.avatar = AVATAR["mode"] == "on" and "h264" in (offer.get("video") or []) and "opus" in (offer.get("audio") or [])
-        self.media = Media(self) if self.avatar else None
+        self.avatar = AVATAR["mode"] in ("on", "failed") and "h264" in (offer.get("video") or []) and "opus" in (offer.get("audio") or [])
+        # failed: the session could not start before ready (ready.avatar off, create_failed); the voice comes as PCM
+        self.avatar_failed = self.avatar and AVATAR["mode"] == "failed"
+        self.media = Media(self) if self.avatar and not self.avatar_failed else None
         self.avatar_token = uuid.uuid4().hex if self.avatar else None
 
     # frames out
@@ -668,7 +682,9 @@ class Call:
                              "kind": "main" if self.label == "Persona" else "agent",
                              "title": (self.session or {}).get("title", ""),
                              "agent_label": "" if self.label == "Persona" else "Claude Code", "machine_name": self.mid}}
-        if self.avatar:
+        if self.avatar_failed:
+            ready["avatar"] = {"state": "off", "reason": "create_failed", "token": self.avatar_token}
+        elif self.avatar:
             ready["avatar"] = {"state": "starting", "token": self.avatar_token}
         self.say(ready)
         threading.Thread(target=self.script, args=(time.monotonic(),), daemon=True).start()
@@ -703,10 +719,11 @@ class Call:
                 if kind == "interrupt":
                     LOG["interrupts"] += 1
                     if self.speaking:
-                        self.speak(False)
-                        if self.media is not None:
+                        if self.media is not None:  # clear, then reply{end}, as a cut sends them
+                            self.speaking = False
                             self.media.clear()
                         else:
+                            self.speak(False)
                             self.say({"type": "clear"})
                 elif kind == "avatar_view":
                     LOG["avatar_views"].append(msg.get("on") is True)
@@ -772,11 +789,12 @@ def video_frame(gen, pts_us, key, unit):
 
 class Media:
     """One call's avatar as the hub relays it: a 20 ms clock on the avatar's timeline (pts from the call's ready). While
-    a reply is spoken, every tick sends its voice packet (none where the hum is silent: Opus DTX leaves holes in the
-    times) and every second tick a speech picture with the reply's gen; between replies every second tick an idle
+    a reply is spoken, every tick sends its voice packet (none for its first 300 ms: the TTS's leading silence, which
+    Opus DTX does not send) and every second tick a speech picture with the reply's gen; between replies every second tick an idle
     picture (gen 0). Pictures go only to an open video socket the app said it views, from a keyframe on."""
 
     TICK = 0.02
+    LEAD = 15  # ticks of a reply's leading silence: its first voice packet comes 300 ms after its first picture
 
     def __init__(self, call):
         self.call = call
@@ -790,7 +808,11 @@ class Media:
         self.speech_at = 0  # the reply's tick count, 0 at its start
         self.idle_at = 0
         self.stale = []  # pictures of a cut reply still to send after its clear
+        self.last_speech = -1  # the speech loop's index of the last speech picture sent
         self.running = False
+        self.pcm_next = False  # the next reply is one the avatar does not answer in time: PCM, its gen used up
+        self.as_pcm = False  # the reply being spoken comes as PCM
+        self.lost = False  # the avatar left the room (off, lost): every reply as PCM, no video
 
     def start(self):
         self.running = True
@@ -804,22 +826,52 @@ class Media:
             sock.close()
 
     def reply(self, on):
+        """A reply begins or ends, reply{start} and reply{end} paired around it as the extension sends them."""
+        edge = None
         with self.lock:
-            if on and not self.replying:
-                self.gen += 1
-                self.replying, self.speech_at = True, 0
-            elif not on and self.replying:
-                self.replying, self.idle_at = False, 0
+            if on and not (self.replying or self.as_pcm):
+                self.gen += 1  # used up even when the avatar does not answer it
+                if self.pcm_next or self.lost:
+                    self.pcm_next, self.as_pcm = False, True
+                else:
+                    self.replying, self.speech_at = True, 0
+                edge = "start"
+            elif not on and (self.replying or self.as_pcm):
+                if self.replying:
+                    self.replying, self.idle_at = False, 0
+                self.as_pcm = False
+                edge = "end"
+        if edge:
+            try:
+                self.call.say({"type": "reply", "state": edge})
+            except OSError:
+                pass
+
+    def lose(self):
+        """The avatar left the room: off (lost); the replies after come as PCM, no more video."""
+        with self.lock:
+            self.lost, self.replying, self.as_pcm = True, False, self.replying or self.as_pcm
+        self.call.say({"type": "avatar", "state": "off", "reason": "lost"})
+
+    def packet_lost(self):
+        """A packet lost on the way from the avatar ends the run: nothing more until the next keyframe."""
+        with self.lock:
+            self.need_key = True
+        LOG["avatar_sent"]["runs_ended"] = LOG["avatar_sent"].get("runs_ended", 0) + 1
 
     def clear(self):
         """The voice cut off: clear with its gen at once, three more pictures of it in flight, then idle."""
         with self.lock:
-            gen, at = self.gen, self.speech_at
-            self.replying, self.idle_at = False, 0
+            gen, at, was = self.gen, self.speech_at, self.replying or self.as_pcm
+            stale = self.replying
+            self.replying, self.as_pcm, self.idle_at = False, False, 0
             speech = fixture()["S"]
-            self.stale = [(gen, speech[(at // 2 + k) % len(speech)]) for k in range(3)]
+            # the next three of the cut reply's pictures, as they were on their way
+            self.stale = [(gen, speech[(self.last_speech + 1 + k) % len(speech)]) for k in range(3)] if stale else []
         LOG["avatar_clears"].append(gen)
         self.call.say({"type": "clear", "gen": gen})
+        if was:
+            self.call.say({"type": "reply", "state": "end"})
 
     def view(self, on):
         with self.lock:
@@ -857,34 +909,44 @@ class Media:
             pts = self.tick * int(self.TICK * 1_000_000)
             with self.lock:
                 replying, gen, sock, viewing = self.replying, self.gen, self.socket, self.viewing
+                as_pcm, lost = self.as_pcm, self.lost
                 if replying:
                     at = self.speech_at
                     self.speech_at += 1
                 else:
                     at = self.idle_at
                     self.idle_at += 1
+            if as_pcm:  # the extension's own voice: 20 ms of 24 kHz PCM16 with its type byte
+                try:
+                    self.call.frame(0x2, b"\x01" + bytes(960))
+                    LOG["avatar_sent"]["pcm"] += 1
+                except OSError:
+                    return
             if replying:
                 key, packet = f["A"][at % len(f["A"])]
-                # the hum's breath (0.8-1 s of each second) sends nothing, as DTX would
-                if (at * self.TICK) % 1.0 < 0.8:
+                # a reply's leading 300 ms of silence sends nothing, as the avatar's Opus DTX does
+                if at >= self.LEAD:
                     try:
                         self.call.frame(0x2, opus_frame(gen, pts, packet))
                         LOG["avatar_sent"]["voice"] += 1
                     except OSError:
                         return
             # video only once live, viewed and on an open socket
-            if self.tick % 2 or self.tick < live_at or sock is None or not viewing or AVATAR["video"] != "on":
+            if self.tick % 2 or self.tick < live_at or lost or sock is None or not viewing or AVATAR["video"] != "on":
                 continue
             with self.lock:
                 stale, self.stale = self.stale, []
             for old_gen, (key, unit) in stale:
                 self.send(sock, video_frame(old_gen, pts, key, unit), "stale")
             loop = f["S"] if replying else f["I"]
-            key, unit = loop[(at // 2) % len(loop)]
+            index = (at // 2) % len(loop)
+            key, unit = loop[index]
             with self.lock:
                 if self.need_key and not key:
                     continue
                 self.need_key = False
+            if replying:
+                self.last_speech = index
             self.send(sock, video_frame(gen if replying else 0, pts, key, unit), "speech" if replying else "idle")
 
     def send(self, sock, frame, kind):

@@ -33,6 +33,25 @@ import Testing
         #expect(engine.stopped.value == .background)
     }
 
+    /// Interrupt Voice and the extension's `clear` stop the player off the main actor too (#29298): a stop that waits on
+    /// the engine's timer queue held the main thread for seconds, the call screen and the avatar's video frozen on the
+    /// cut reply. The clear returns at once and the node is stopped on the teardown queue.
+    @Test func aClearStopsThePlayerOffTheMainThread() async throws {
+        let audio = PhoneVoiceAudio(session: .system)
+        let engine = StopWitness.Engine()
+        let player = StopWitness.Player(delay: 0.5)
+        audio.adoptForTesting(engine: engine, player: player)
+
+        let began = ContinuousClock.now
+        audio.clear()
+        #expect(ContinuousClock.now - began < .milliseconds(200), "the clear waited for the player to stop")
+        #expect(player.volume == 0, "silent at once")
+        try await waitUntil { player.stopped.value != nil }
+        #expect(player.stopped.value == .background, "the player node was stopped on the main thread")
+        audio.stop()
+        VoiceAudioTeardown.queue.sync {}
+    }
+
     private func waitUntil(_ done: () -> Bool) async throws {
         let deadline = Date.now.addingTimeInterval(5)
         while !done(), Date.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
