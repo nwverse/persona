@@ -463,14 +463,6 @@ func (s *Service) verifyOutboundReplyTarget(ctx context.Context, channel, identi
 	return res.Found && validMessageChat(res.Target) && res.Target == target
 }
 
-func formatOutboundTarget(l i18n.Lang, target, title string) string {
-	title = outboundtext.SanitizeDisplay(title, outboundtext.MaxChatTitleRunes)
-	if title == "" || strings.EqualFold(title, strings.TrimSpace(target)) {
-		return target
-	}
-	return i18n.T(l, "assistant-outbound.target_with_name", i18n.Args{"name": title, "target": target})
-}
-
 type outboundSendCardContext struct {
 	channel           string
 	targetDisplay     string
@@ -481,60 +473,6 @@ type outboundSendCardContext struct {
 	replyPreview      string
 	boundMentions     []string
 	plainTextMentions []string
-}
-
-func larkCLIOptionPreviewMentions(opt assistantwire.InboxOutboundOption, bindings []outboundtext.Binding) (boundLabels, plainLabels []string) {
-	list, hasHint, truncated := outboundtext.ParseLarkCLIDegradedHint(opt.Hint)
-	if !hasHint {
-		return outboundtext.PreviewLabels(bindings, false)
-	}
-	isDM := opt.ChatScope == connectorwire.OutboundChatScopeOwnerDM || opt.ChatScope == connectorwire.OutboundChatScopeBotDM
-	for _, b := range bindings {
-		label := "@" + b.Token
-		sanitized := "@" + strings.TrimPrefix(outboundtext.SanitizeDisplay(b.Token, outboundtext.MaxMentionNameRunes), "@")
-		if outboundtext.MentionListContainsLabel(list, label) || outboundtext.MentionListContainsLabel(list, sanitized) ||
-			(truncated && (!b.SupportsLarkAt || (isDM && b.IsAll))) {
-			plainLabels = append(plainLabels, label)
-		} else {
-			boundLabels = append(boundLabels, label)
-		}
-	}
-	return boundLabels, plainLabels
-}
-
-func effectiveOutboundPreviewMentions(channel string, options []assistantwire.InboxOutboundOption, defaultSender proto.SenderKey, bindings []outboundtext.Binding) (boundLabels, plainLabels []string) {
-	if len(bindings) == 0 {
-		return nil, nil
-	}
-	if len(options) == 0 {
-		return outboundtext.PreviewLabels(bindings, channel == "larkcli")
-	}
-	if defaultSender != "" {
-		for _, opt := range options {
-			if opt.Key == defaultSender && !opt.Disabled {
-				if opt.Connector == "larkcli" {
-					return larkCLIOptionPreviewMentions(opt, bindings)
-				}
-				return outboundtext.PreviewLabels(bindings, false)
-			}
-		}
-	}
-	var firstLarkCLI *assistantwire.InboxOutboundOption
-	for i := range options {
-		if options[i].Disabled {
-			continue
-		}
-		if options[i].Connector != "larkcli" {
-			return outboundtext.PreviewLabels(bindings, false)
-		}
-		if firstLarkCLI == nil {
-			firstLarkCLI = &options[i]
-		}
-	}
-	if firstLarkCLI != nil {
-		return larkCLIOptionPreviewMentions(*firstLarkCLI, bindings)
-	}
-	return outboundtext.PreviewLabels(bindings, false)
 }
 
 func formatOutboundSendSummary(l i18n.Lang, cardCtx outboundSendCardContext, msg outboundtext.Message) string {
@@ -1151,10 +1089,10 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 	if in.ReplyTo != "" && replyPreview == "" && !suppressReplyPreview {
 		replyPreview = s.lookupInboxReplyPreview(in.Channel, in.Target, in.ReplyTo, visCfg)
 	}
-	targetDisplay := formatOutboundTarget(lang, in.Target, chatTitle)
+	targetDisplay := outboundtext.FormatTarget(lang, in.Target, chatTitle)
 	scopeDisplay := outboundvoice.ScopeDisplay(lang, prepOptions, defaultSender, chatTitle, outboundtext.SanitizeDisplay)
 	senderDisplay := outboundvoice.SenderDisplay(lang, prepOptions, defaultSender, identity, outboundtext.SanitizeDisplay)
-	boundMentions, plainMentions := effectiveOutboundPreviewMentions(in.Channel, prepOptions, defaultSender, prepared.Bindings)
+	boundMentions, plainMentions := outboundtext.EffectivePreviewMentions(in.Channel, prepOptions, defaultSender, prepared.Bindings)
 	summary := formatOutboundSendSummary(lang, outboundSendCardContext{
 		channel:           in.Channel,
 		targetDisplay:     targetDisplay,
