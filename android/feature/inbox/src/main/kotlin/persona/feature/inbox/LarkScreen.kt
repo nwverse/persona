@@ -4,7 +4,11 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.pluralStringResource
 
+import persona.core.moduleapi.SecondaryAction.InboxStatus
+import persona.core.moduleapi.SecondaryPlacementRegion
+import persona.core.moduleapi.rememberSecondaryPlacement
 import persona.core.designsystem.*
+import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.core.contracts.api.ConnectionState
 import persona.core.navigation.ConnectionSettingsRoute
@@ -442,31 +446,38 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
                 }
             })
     }
+    val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.InboxDetail)
+    val haptics = rememberHaptics()
+    val statusLabel = stringResource(if (record?.item?.isDone == true) R.string.inbox_move_back else R.string.inbox_done)
+    val changeStatus: (() -> Unit)? = if (record == null) null else ({
+            markingDone = true
+            haptics(doneHaptic(!record.item.isDone, single = true))
+            scope.launch {
+                try { repository.setDone(record.item.id, !record.item.isDone); error = null; navigator.back() }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { if (feedback?.failure(e, operation = true) != true) error = res.getString(R.string.inbox_failed_retry) }
+                finally { markingDone = false }
+            }
+    })
     if (more) JActionSheet(title = stringResource(R.string.inbox_lark_actions), onDismiss = { more = false }, actions = buildList {
+        if (changeStatus != null && placement.more(InboxStatus)) {
+            add(JAction(statusLabel, PersonaIcons.success, enabled = !markingDone, onClick = changeStatus))
+        }
         navigation.mention?.let { mention -> add(JAction(res.getString(R.string.inbox_lark_jump_mention), PhIcons.At) { jumpTo(mention) }) }
         add(JAction(res.getString(R.string.inbox_lark_pins_title), PhIcons.PushPin) { showingPins = true })
         add(JAction(res.getString(R.string.inbox_lark_refresh), PhIcons.ArrowClockwise, enabled = !refreshing) { refreshConversation() })
     })
     val title = conversation.title.ifBlank { stringResource(R.string.inbox_lark_conversation) }
     val connectionDetails = rememberConnectionDetails(connection, { navigator.navigate(ConnectionSettingsRoute) }, onRetry = { refreshConversation() })
-    val haptics = rememberHaptics()
     JPage(title = title, topBar = {
         ChatTopBar(title = title, onBack = navigator::back,
             statusText = if (connection == ConnectionState.Online) stringResource(R.string.inbox_source_lark) else inboxTitle(connection),
             busy = connection in setOf(ConnectionState.Connecting, ConnectionState.Updating),
             onTitleClick = if (connection == ConnectionState.Online) null else connectionDetails,
             actions = {
-                if (record != null) InboxStatusAction(stringResource(if (record.item.isDone) R.string.inbox_move_back else R.string.inbox_done),
-                    enabled = !markingDone, onClick = {
-                        markingDone = true
-                        haptics(doneHaptic(!record.item.isDone, single = true))
-                        scope.launch {
-                            try { repository.setDone(record.item.id, !record.item.isDone); error = null; navigator.back() }
-                            catch (e: CancellationException) { throw e }
-                            catch (e: Exception) { if (feedback?.failure(e, operation = true) != true) error = res.getString(R.string.inbox_failed_retry) }
-                            finally { markingDone = false }
-                        }
-                    })
+                if (changeStatus != null && placement.pinned(InboxStatus)) {
+                    JIconButton(PersonaIcons.success, statusLabel, changeStatus, enabled = !markingDone)
+                }
                 JIconButton(PhIcons.DotsThree, stringResource(R.string.inbox_more), { more = true })
             })
     }, bottomBar = {

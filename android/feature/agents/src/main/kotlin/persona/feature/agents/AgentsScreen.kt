@@ -1185,7 +1185,9 @@ private fun DirectoryGroupControls(
         HeadingAction(PersonaIcons.add, newInGroup.label, onClick = newInGroup.onClick)
     }
     val groupActions = if (group.workspace == null) emptyList() else actions(group)
-    val menuActions = if (newInGroup != null && placement.more(DirectoryNewInGroup)) listOf(newInGroup) + groupActions else groupActions
+    val menuActions = placement.order(listOf(DirectoryNewInGroup, DirectoryGroupActions)).flatMap {
+        if (it == DirectoryGroupActions) groupActions else listOfNotNull(newInGroup?.takeIf { placement.more(DirectoryNewInGroup) })
+    }
     if (menuActions.isEmpty()) return
     var sheet by remember { mutableStateOf(false) }
     HeadingAction(PersonaIcons.moreMenu, stringResource(R.string.agents_repo_actions), { sheet = true })
