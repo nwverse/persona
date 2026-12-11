@@ -19,6 +19,8 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [scheduled-task-tags](#scheduled-task-tags) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
+| [progressive-context-inspector](#progressive-context-inspector) | `P2` | `feature` | `gap` | `experiment` | `gap` | `gap` | `gap` |
 | [persona-chat-total](#persona-chat-total) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [subscription-quota-account-label](#subscription-quota-account-label) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [quiet-relay-deliver-now](#quiet-relay-deliver-now) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
@@ -63,6 +65,47 @@
 | [meeting-bot-attendance-switch](#meeting-bot-attendance-switch) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 
 ## Item profiles
+
+### scheduled-task-tags
+
+**Title:** Scheduled task tags and tag filtering · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Show task tags as badges and filter the list by a selected label.
+   - Edit tags while treating missing older-hub fields as empty lists.
+2. **Impact**: People can organize recurring tasks and one-off reminders without title prefixes.
+3. **Rollout**: Additive optional tags and tag query; old edits preserve tags. Not deployed.
+4. **Client status**:
+   - **Server** (`experiment`): Normalizes and persists tags; HTTP filtering and MCP/CLI writes supported.
+   - **Web** (`experiment`): Existing pills and tokens, tag filter and editor with en, zh-Hans and ja strings.
+   - **iOS** (`gap`): Native decoding, editing, badges and filters not implemented; no native build validation.
+   - **Android** (`gap`): Native editing, badges and filters not implemented; no native build validation.
+   - **Harmony** (`gap`): Native editing, badges and filters not implemented; no native build validation.
+5. **Exit bar**: Verify and ship server and Web; implement and verify native tag controls.
+6. **Evidence**:
+   - Issues: [#28758](https://github.com/nwverse/persona/issues/28758)
+   - Paths: `server/internal/assistant/schedule/schedule_tags.go`, `server/internal/toolcli/schedule_tags.go`, `web/src/views/assistant/Routines.tsx`, `web/src/views/assistant/TaskEditor.tsx`, `docs/protocol/protocol.md`
+
+### progressive-context-inspector
+
+**Title:** Progressive context inspector · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Keep the context overview compact and open category and payload details only on demand.
+   - Attribute only loaded transcript data; private runtime prompts, schemas and cache boundaries remain unavailable.
+   - Bound previews and support message navigation when the client provides a locator.
+2. **Impact**: People can inspect large visible calls and injected context before compacting a conversation.
+3. **Rollout**: Web presentation only; no wire changes. Not deployed.
+4. **Client status**:
+   - **Server** (`gap`): Does not expose private runtime payloads, schema catalogs or cache and delta boundaries.
+   - **Web** (`experiment`): Three-layer inspector over loaded messages with explicit estimates and bounded previews.
+   - **iOS** (`gap`): Progressive context inspection is not implemented.
+   - **Android** (`gap`): Progressive context inspection is not implemented.
+   - **Harmony** (`gap`): Progressive context inspection is not implemented.
+5. **Exit bar**: Verify Web; add authoritative runtime attribution and native client inspection in follow-up work.
+6. **Evidence**:
+   - Issues: [#28760](https://github.com/nwverse/persona/issues/28760)
+   - Paths: `web/src/lib/context-inspector.ts`, `web/src/views/chat/ContextInspector.tsx`, `web/src/views/chat/SessionInsightsPopover.tsx`
 
 ### persona-chat-total
 

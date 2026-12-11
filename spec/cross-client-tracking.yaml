@@ -1,5 +1,72 @@
 schema_version: 1
 items:
+  - id: scheduled-task-tags
+    title: Scheduled task tags and tag filtering
+    priority: P2
+    kind: feature
+    client_changes:
+      - Show task tags as badges and filter the list by a selected label.
+      - Edit tags while treating missing older-hub fields as empty lists.
+    impact: People can organize recurring tasks and one-off reminders without title prefixes.
+    rollout: Additive optional tags and tag query; old edits preserve tags. Not deployed.
+    clients:
+      server:
+        status: experiment
+        note: Normalizes and persists tags; HTTP filtering and MCP/CLI writes supported.
+      web:
+        status: experiment
+        note: Existing pills and tokens, tag filter and editor with en, zh-Hans and ja strings.
+      ios:
+        status: gap
+        note: Native decoding, editing, badges and filters not implemented; no native build validation.
+      android:
+        status: gap
+        note: Native editing, badges and filters not implemented; no native build validation.
+      harmony:
+        status: gap
+        note: Native editing, badges and filters not implemented; no native build validation.
+    exit_bar: Verify and ship server and Web; implement and verify native tag controls.
+    evidence:
+      issues: [28758]
+      paths:
+        - server/internal/assistant/schedule/schedule_tags.go
+        - server/internal/toolcli/schedule_tags.go
+        - web/src/views/assistant/Routines.tsx
+        - web/src/views/assistant/TaskEditor.tsx
+        - docs/protocol/protocol.md
+  - id: progressive-context-inspector
+    title: Progressive context inspector
+    priority: P2
+    kind: feature
+    client_changes:
+      - Keep the context overview compact and open category and payload details only on demand.
+      - Attribute only loaded transcript data; private runtime prompts, schemas and cache boundaries remain unavailable.
+      - Bound previews and support message navigation when the client provides a locator.
+    impact: People can inspect large visible calls and injected context before compacting a conversation.
+    rollout: Web presentation only; no wire changes. Not deployed.
+    clients:
+      server:
+        status: gap
+        note: Does not expose private runtime payloads, schema catalogs or cache and delta boundaries.
+      web:
+        status: experiment
+        note: Three-layer inspector over loaded messages with explicit estimates and bounded previews.
+      ios:
+        status: gap
+        note: Progressive context inspection is not implemented.
+      android:
+        status: gap
+        note: Progressive context inspection is not implemented.
+      harmony:
+        status: gap
+        note: Progressive context inspection is not implemented.
+    exit_bar: Verify Web; add authoritative runtime attribution and native client inspection in follow-up work.
+    evidence:
+      issues: [28760]
+      paths:
+        - web/src/lib/context-inspector.ts
+        - web/src/views/chat/ContextInspector.tsx
+        - web/src/views/chat/SessionInsightsPopover.tsx
   - id: persona-chat-total
     title: Server-owned View All Chats total
     priority: P2

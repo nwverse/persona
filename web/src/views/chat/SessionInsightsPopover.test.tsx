@@ -430,10 +430,10 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
     const dialog = document.querySelector("[data-session-insights]")!;
     expect(dialog.querySelector('[data-insights-stacked-bar] [data-breakdown-segment="tools_and_mcp"]')).not.toBeNull();
     expect(dialog.querySelector('[data-breakdown-source="estimated"]')?.textContent).toContain("~");
-    expect(dialog.querySelector('[data-breakdown-row="tool_outputs"]')?.textContent).toContain("~50K");
+    expect(dialog.querySelector('[data-breakdown-row="turns_and_outputs"]')?.textContent).toContain("~75K");
     expect(dialog.querySelector('[data-breakdown-row="free"]')?.textContent).toContain("100K");
     expect(dialog.querySelector("[data-breakdown-auto-compact]")?.textContent).toContain("160K");
-    expect(dialog.querySelector('[data-breakdown-top-consumer="tool_outputs"]')?.textContent).toContain("50%");
+    expect(dialog.querySelector('[data-breakdown-top-consumer="turns_and_outputs"]')?.textContent).toContain("75%");
     expect(dialog.querySelector("[data-insights-ttft]")?.textContent).toBe("1.45 s");
     expect(dialog.querySelector("[data-insights-speed-latest]")?.textContent).toBe("40 tok/s");
     expect(dialog.querySelector("[data-insights-speed-avg]")?.textContent).toBe("40 tok/s");
@@ -574,5 +574,112 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
       if (prevWidth) Object.defineProperty(document.documentElement, "clientWidth", prevWidth);
       else delete (document.documentElement as unknown as Record<string, unknown>).clientWidth;
     }
+  });
+});
+
+
+describe("progressive context inspector", () => {
+  const visible: Item[] = [
+    { id: "u", seq: 1, role: "user", kind: "text", text: '<persona-context kind="memory" title="Saved facts">Only real text</persona-context>Question' },
+    { id: "call", seq: 2, role: "assistant", kind: "tool_use", tool_name: "read_notes", tool_use_id: "c", tool_input: { path: "notes.txt" } },
+    { id: "result", seq: 3, role: "user", kind: "tool_result", tool_use_id: "c", text: "<script>bad()</script>" + "x".repeat(20000) },
+  ];
+  const click = async (selector: string) => { await act(async () => document.querySelector<HTMLButtonElement>(selector)!.click()); };
+  it("drills down from rows, switches all four categories, previews real text, and returns to the compact overview", async () => {
+    await mount(<SessionInsightsPopover anchor={{ current: host }} session={baseSession} items={visible} onClose={() => {}} />);
+    expect(document.querySelector("[data-context-inspector]")).toBeNull();
+    await click('[data-breakdown-row="persona_context"] button');
+    expect(document.querySelector("[data-context-inspector]")).not.toBeNull();
+    expect(document.querySelector("[data-insights-tokens]")).toBeNull();
+    expect(document.querySelector("[data-inspector-payload]")).toBeNull();
+    await click('[data-inspector-segment="context"] button');
+    expect(document.querySelector("[data-inspector-payload]")?.textContent).toContain("Only real text");
+    const switches = [...document.querySelectorAll<HTMLButtonElement>('[data-context-inspector] [aria-pressed]')];
+    expect(switches).toHaveLength(4);
+    for (const button of switches) {
+      await act(async () => button.click());
+      expect(button.getAttribute("aria-pressed")).toBe("true");
+      expect(document.querySelectorAll('[data-context-inspector] [aria-pressed="true"]')).toHaveLength(1);
+      expect(document.querySelector("[data-inspector-payload]")).toBeNull();
+    }
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-context-inspector] button")!.click());
+    expect(document.querySelector("[data-context-inspector]")).toBeNull();
+    expect(document.querySelector("[data-insights-breakdown]")).not.toBeNull();
+  });
+  it("opens from a bar, truncates unsafe large output as text, and closes before jumping to the actual call", async () => {
+    const events: string[] = [];
+    await mount(<ContextMeter session={{ ...baseSession, context_breakdown: { source: "estimated", system_and_rules: 100, tools_and_mcp: 200, conversation: 300, tool_outputs: 1000 } }} items={visible} onJumpToItem={id => events.push(id)} onOpenChange={open => { if (!open) events.push("close"); }} />);
+    await act(async () => host.querySelector<HTMLButtonElement>("button")!.click());
+    await waitForPopover();
+    await click('[data-breakdown-segment="turns_and_outputs"]');
+    await click('[data-inspector-top] [data-inspector-segment="tool"] button');
+    const payload = document.querySelector<HTMLElement>("[data-inspector-top] [data-inspector-payload]")!;
+    expect(payload.querySelector("pre")!.textContent!.length).toBeLessThanOrEqual(6000);
+    expect(payload.querySelector("script")).toBeNull();
+    expect(payload.textContent).toContain(t("chat-sessioninsights.inspector_truncated"));
+    await click('[data-inspector-top] [data-inspector-payload] button');
+    expect(events).toEqual(["close", "call"]);
+    expect(document.querySelector("[data-session-insights]")).toBeNull();
+  });
+  it("shows estimated runtime and empty content honestly, hides unavailable jumps, and supports Escape at depth", async () => {
+    const onClose = vi.fn();
+    await mount(<SessionInsightsPopover anchor={{ current: host }} session={{ ...baseSession, context_breakdown: { source: "estimated", system_and_rules: 100, tools_and_mcp: 200, conversation: 300, tool_outputs: 0 } }} items={[]} onClose={onClose} />);
+    await click('[data-breakdown-row="system_and_rules"] button');
+    await click('[data-inspector-segment="runtime"] button');
+    expect(document.querySelector("[data-inspector-payload]")?.textContent).toContain(t("chat-sessioninsights.inspector_runtime_missing"));
+    expect(document.querySelector("[data-inspector-payload] pre")).toBeNull();
+    const buttons = document.querySelectorAll<HTMLButtonElement>('[data-context-inspector] [aria-pressed]');
+    await act(async () => buttons[2].click());
+    expect(document.querySelector("[data-context-inspector]")?.textContent).toContain(t("chat-sessioninsights.inspector_empty"));
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await mount(<SessionInsightsPopover anchor={{ current: host }} session={baseSession} items={visible} onClose={onClose} />);
+    await act(async () => document.querySelectorAll<HTMLButtonElement>('[data-context-inspector] [aria-pressed]')[3].click());
+    await click('[data-inspector-top] [data-inspector-segment="tool"] button');
+    expect(document.querySelector("[data-inspector-payload] button")).toBeNull();
+  });
+});
+
+
+describe("context inspector review regressions", () => {
+  it("does not infer remaining capacity from a partial transcript below a nearly full meter", async () => {
+    await mount(<SessionInsightsPopover anchor={{ current: host }} session={{ ...baseSession, context_tokens: 190_000 }}
+      items={[{ id: "u", seq: 1, role: "user", kind: "text", text: "hello" }]} onClose={() => {}} />);
+    expect(document.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("95");
+    expect(document.querySelector('[data-breakdown-row="free"]')).toBeNull();
+    expect(document.querySelector('[data-breakdown-source="estimated"]')).not.toBeNull();
+  });
+  it("preserves exact overview telemetry while labeling the opened attribution as estimated", async () => {
+    const items: Item[] = [{ id: "u", seq: 1, role: "user", kind: "text", text: '<persona-context kind="memory">visible</persona-context>hi' }];
+    await mount(<SessionInsightsPopover anchor={{ current: host }} session={{ ...baseSession, context_breakdown: {
+      source: "exact", system_and_rules: 1000, tools_and_mcp: 2000, conversation: 3000, tool_outputs: 4000,
+    } }} items={items} onClose={() => {}} />);
+    expect(document.querySelector('[data-breakdown-source="exact"]')).not.toBeNull();
+    expect(document.querySelector('[data-breakdown-row="conversation"]')?.textContent).toContain("3K");
+    expect(document.querySelector('[data-breakdown-row="conversation"]')?.textContent).not.toContain("~");
+    expect(document.querySelector('[data-breakdown-row="free"]')?.textContent).toContain("190K");
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-breakdown-segment="conversation"]')!.click());
+    expect(document.querySelector('[data-context-inspector]')?.textContent).toContain(t("chat-sessioninsights.inspector_scope"));
+    expect(document.querySelectorAll('[data-context-inspector] [aria-pressed]')).toHaveLength(4);
+  });
+  it("keeps Assistant segment labels plain and category labels on one line", async () => {
+    await mount(<SessionInsightsPopover anchor={{ current: host }} session={{ ...baseSession, assistant: true }}
+      items={[{ id: "u", seq: 1, role: "user", kind: "text", text: "hello" }]} onClose={() => {}} />);
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-breakdown-row="turns_and_outputs"] button')!.click());
+    const inspector = document.querySelector('[data-context-inspector]')!;
+    expect(inspector.textContent).not.toMatch(/R--|INJ|RW\+/);
+    expect(inspector.textContent).toContain(t("chat-sessioninsights.inspector_label_RW+"));
+    expect(inspector.querySelectorAll('[aria-pressed] .truncate')).toHaveLength(4);
+  });
+  it("leaves initial focus to the modal hook and refocuses only when the category changes", async () => {
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    try {
+      await mount(<SessionInsightsPopover anchor={{ current: host }} session={baseSession} items={sampleItems} onClose={() => {}} />);
+      const dialog = document.querySelector('[data-session-insights]')!;
+      expect(focus.mock.contexts.filter(el => el === dialog)).toHaveLength(1);
+      await act(async () => document.querySelector<HTMLButtonElement>('[data-breakdown-row="turns_and_outputs"] button')!.click());
+      expect(focus.mock.contexts.filter(el => el === dialog)).toHaveLength(2);
+      expect(document.activeElement).toBe(dialog);
+    } finally { focus.mockRestore(); }
   });
 });
