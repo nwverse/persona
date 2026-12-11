@@ -367,6 +367,8 @@ final class LiveUpdateTests: XCTestCase {
         let modes = app.buttons["shell-composer-modes"]
         XCTAssertTrue(modes.waitForExistence(timeout: 10), "the composer's model button")
         keep("composer-button-closed")
+        // Read before the menu opens: reading the probe while it is open moves the menu itself.
+        let before = counts()
         modes.tap()
         let other = NSPredicate(format: "label BEGINSWITH %@", "其他模型") // i18n-ignore: the test runs in zh-Hans
         XCTAssertTrue(app.buttons.matching(other).firstMatch.waitForExistence(timeout: 5), "the model menu opened:\n\(app.debugDescription)")
@@ -400,6 +402,14 @@ final class LiveUpdateTests: XCTestCase {
         XCTAssertTrue(list.exists, "the menu is still open")
         XCTAssertTrue(still, "「\(label)」, scrolled to, is still on screen:\n\(app.debugDescription)")
         XCTAssertEqual(after, y, accuracy: 1, "the menu did not scroll or jump back to its first item")
+        // The pushes reached the composer meanwhile, so a menu that held still was not one left alone by a mock that
+        // stopped pushing this conversation: the chat's footer, which holds the composer and hands it its environment,
+        // ran on them (the composer itself need not: what reached the menu was that environment).
+        let pushed = counts()
+        let footerRuns = (pushed.bodies["ChatFooter.body"] ?? 0) - (before.bodies["ChatFooter.body"] ?? 0)
+        print("TRUTH composer model menu: \(pushed.events - before.events) pushes, the chat's footer ran \(footerRuns) times")
+        XCTAssertGreaterThanOrEqual(pushed.events - before.events, Self.rounds, "the app took the churn's pushes")
+        XCTAssertGreaterThanOrEqual(footerRuns, Self.rounds, "the pushes reached the chat's footer around the composer")
         // Closed by a tap on the chat beside it (the menu is on the leading side), the keyboard and the open composer stay.
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.45)).tap()
         XCTAssertTrue(list.waitForNonExistence(timeout: 5), "the menu closed")
