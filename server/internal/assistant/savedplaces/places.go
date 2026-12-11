@@ -1,4 +1,4 @@
-package assistant
+package savedplaces
 
 import (
 	"context"
@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -59,8 +60,9 @@ type placeInput struct {
 	RadiusMeters int      `json:"radius_meters"`
 }
 
-// placeBook serializes the changes: each reads the list, changes it and writes it back.
-type placeBook struct {
+// Book serializes the changes: each reads the list, changes it and writes it back. The assistant keeps one for as long
+// as it runs and hands it to New.
+type Book struct {
 	mu sync.Mutex
 }
 
@@ -117,8 +119,8 @@ func (in placeInput) place() (Place, error) {
 func sameName(a, b string) bool { return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) }
 
 // places are the saved places, in the order they were added.
-func (s *Service) places(ctx context.Context) ([]Place, error) {
-	st := s.store()
+func (c *Component) places(ctx context.Context) ([]Place, error) {
+	st := c.host.Store()
 	if st == nil {
 		return nil, errPlacesStore
 	}
@@ -130,10 +132,10 @@ func (s *Service) places(ctx context.Context) ([]Place, error) {
 }
 
 // changePlaces runs change on the saved places and keeps what it returns; one change at a time.
-func (s *Service) changePlaces(ctx context.Context, change func([]Place) ([]Place, error)) error {
-	s.placeBook.mu.Lock()
-	defer s.placeBook.mu.Unlock()
-	places, err := s.places(ctx)
+func (c *Component) changePlaces(ctx context.Context, change func([]Place) ([]Place, error)) error {
+	c.book.mu.Lock()
+	defer c.book.mu.Unlock()
+	places, err := c.places(ctx)
 	if err != nil {
 		return err
 	}
@@ -141,12 +143,12 @@ func (s *Service) changePlaces(ctx context.Context, change func([]Place) ([]Plac
 	if err != nil {
 		return err
 	}
-	return s.store().PutSetting(ctx, placesKey, next)
+	return c.host.Store().PutSetting(ctx, placesKey, next)
 }
 
 // addPlace adds p; a place of the same name is an error.
-func (s *Service) addPlace(ctx context.Context, p Place) (Place, error) {
-	err := s.changePlaces(ctx, func(places []Place) ([]Place, error) {
+func (c *Component) addPlace(ctx context.Context, p Place) (Place, error) {
+	err := c.changePlaces(ctx, func(places []Place) ([]Place, error) {
 		if slices.ContainsFunc(places, func(x Place) bool { return sameName(x.Name, p.Name) }) {
 			return nil, placeNameTaken(p.Name)
 		}
@@ -161,8 +163,8 @@ func (s *Service) addPlace(ctx context.Context, p Place) (Place, error) {
 }
 
 // updatePlace changes place id to p's name, address, coordinates and radius; a name another place has is an error.
-func (s *Service) updatePlace(ctx context.Context, id string, p Place) (Place, error) {
-	err := s.changePlaces(ctx, func(places []Place) ([]Place, error) {
+func (c *Component) updatePlace(ctx context.Context, id string, p Place) (Place, error) {
+	err := c.changePlaces(ctx, func(places []Place) ([]Place, error) {
 		i := slices.IndexFunc(places, func(x Place) bool { return x.ID == id })
 		if i < 0 {
 			return nil, errPlaceNotFound
@@ -178,9 +180,9 @@ func (s *Service) updatePlace(ctx context.Context, id string, p Place) (Place, e
 }
 
 // savePlace adds p, or changes the place of the same name (save_place): it says whether it added one.
-func (s *Service) savePlace(ctx context.Context, p Place) (Place, bool, error) {
+func (c *Component) savePlace(ctx context.Context, p Place) (Place, bool, error) {
 	added := false
-	err := s.changePlaces(ctx, func(places []Place) ([]Place, error) {
+	err := c.changePlaces(ctx, func(places []Place) ([]Place, error) {
 		now := time.Now().UTC()
 		if i := slices.IndexFunc(places, func(x Place) bool { return sameName(x.Name, p.Name) }); i >= 0 {
 			p.ID, p.CreatedAt, p.UpdatedAt = places[i].ID, places[i].CreatedAt, now
@@ -197,8 +199,8 @@ func (s *Service) savePlace(ctx context.Context, p Place) (Place, bool, error) {
 }
 
 // deletePlace removes place id; one that is not there is not an error (deleting twice is fine).
-func (s *Service) deletePlace(ctx context.Context, id string) error {
-	return s.changePlaces(ctx, func(places []Place) ([]Place, error) {
+func (c *Component) deletePlace(ctx context.Context, id string) error {
+	return c.changePlaces(ctx, func(places []Place) ([]Place, error) {
 		return slices.DeleteFunc(places, func(x Place) bool { return x.ID == id }), nil
 	})
 }
@@ -220,9 +222,10 @@ func writePlaceError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Service) placeRoutes() {
-	s.handle("GET /api/v1/assistant/places", func(w http.ResponseWriter, r *http.Request) {
-		places, err := s.places(r.Context())
+// Routes serves the saved places' routes: the list for every device, and the add, change and delete for a full one.
+func (c *Component) Routes() {
+	c.host.Handle("GET /api/v1/assistant/places", func(w http.ResponseWriter, r *http.Request) {
+		places, err := c.places(r.Context())
 		if err != nil {
 			writePlaceError(w, err)
 			return
@@ -234,7 +237,7 @@ func (s *Service) placeRoutes() {
 	})
 	// readPlace is the place in the request's body; false when it answered an error.
 	readPlace := func(w http.ResponseWriter, r *http.Request) (Place, bool) {
-		if !fullRole(r) {
+		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, errPlaceReadOnly)
 			return Place{}, false
 		}
@@ -250,36 +253,36 @@ func (s *Service) placeRoutes() {
 		}
 		return p, true
 	}
-	s.handle("POST /api/v1/assistant/places", func(w http.ResponseWriter, r *http.Request) {
+	c.host.Handle("POST /api/v1/assistant/places", func(w http.ResponseWriter, r *http.Request) {
 		p, ok := readPlace(w, r)
 		if !ok {
 			return
 		}
-		p, err := s.addPlace(r.Context(), p)
+		p, err := c.addPlace(r.Context(), p)
 		if err != nil {
 			writePlaceError(w, err)
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"place": p})
 	})
-	s.handle("PUT /api/v1/assistant/places/{id}", func(w http.ResponseWriter, r *http.Request) {
+	c.host.Handle("PUT /api/v1/assistant/places/{id}", func(w http.ResponseWriter, r *http.Request) {
 		p, ok := readPlace(w, r)
 		if !ok {
 			return
 		}
-		p, err := s.updatePlace(r.Context(), r.PathValue("id"), p)
+		p, err := c.updatePlace(r.Context(), r.PathValue("id"), p)
 		if err != nil {
 			writePlaceError(w, err)
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"place": p})
 	})
-	s.handle("DELETE /api/v1/assistant/places/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
+	c.host.Handle("DELETE /api/v1/assistant/places/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, errPlaceReadOnly)
 			return
 		}
-		if err := s.deletePlace(r.Context(), r.PathValue("id")); err != nil {
+		if err := c.deletePlace(r.Context(), r.PathValue("id")); err != nil {
 			writePlaceError(w, err)
 			return
 		}
@@ -287,9 +290,9 @@ func (s *Service) placeRoutes() {
 	})
 }
 
-// toolListPlaces answers list_places: the saved places as JSON, or a line saying there are none.
-func (s *Service) toolListPlaces(ctx context.Context) (string, error) {
-	places, err := s.places(ctx)
+// ListTool answers list_places: the saved places as JSON, or a line saying there are none.
+func (c *Component) ListTool(ctx context.Context) (string, error) {
+	places, err := c.places(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -313,8 +316,8 @@ func (s *Service) toolListPlaces(ctx context.Context) (string, error) {
 	return string(b), err
 }
 
-// toolSavePlace answers save_place: it adds the place, or changes the saved place of the same name.
-func (s *Service) toolSavePlace(ctx context.Context, args json.RawMessage) (string, error) {
+// SaveTool answers save_place: it adds the place, or changes the saved place of the same name.
+func (c *Component) SaveTool(ctx context.Context, args json.RawMessage) (string, error) {
 	var in placeInput
 	if err := json.Unmarshal(args, &in); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
@@ -323,7 +326,7 @@ func (s *Service) toolSavePlace(ctx context.Context, args json.RawMessage) (stri
 	if err != nil {
 		return "", errors.New(placeErrorText(err))
 	}
-	p, added, err := s.savePlace(ctx, p)
+	p, added, err := c.savePlace(ctx, p)
 	if err != nil {
 		return "", errors.New(placeErrorText(err))
 	}
