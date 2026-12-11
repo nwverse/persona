@@ -1,5 +1,7 @@
 package assistantwire
 
+import "github.com/nwverse/persona/server/internal/wireids"
+
 const RouteSourceTodo = "POST /api/v1/todos/from-source"
 
 func init() { Routes = append(Routes, RouteSourceTodo) }
@@ -13,6 +15,6 @@ type SourceTodoRequest struct {
 }
 
 type SourceTodoReply struct {
-	TodoID  string `json:"todo_id"`
-	Created bool   `json:"created"`
+	TodoID  wireids.TodoID `json:"todo_id"`
+	Created bool           `json:"created"`
 }

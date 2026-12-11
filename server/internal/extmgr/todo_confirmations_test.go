@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func confirmationPost(t *testing.T, w *botWorld, key string) todoConfirmationReply {
@@ -65,7 +66,7 @@ func TestTodoConfirmationZeroPrecreationAndConcurrentOwnerAcceptance(t *testing.
 			id = "todo_" + in.SourceKey
 			todos[key] = id
 		}
-		body, _ := json.Marshal(assistantwire.SourceTodoReply{TodoID: id, Created: !exists})
+		body, _ := json.Marshal(assistantwire.SourceTodoReply{TodoID: wireids.TodoID(id), Created: !exists})
 		return assistantwire.HTTPResponse{Status: 200, Body: body}, nil
 	})
 	accepted := confirmationPost(t, w, "message-42")

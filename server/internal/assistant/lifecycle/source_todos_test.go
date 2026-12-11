@@ -53,7 +53,7 @@ func TestSourceTodoHTTPConcurrentReplayAndScopes(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			ids <- out.TodoID
+			ids <- string(out.TodoID)
 		}()
 	}
 	wg.Wait()

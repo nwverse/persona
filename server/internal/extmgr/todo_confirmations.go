@@ -242,7 +242,7 @@ func (h *Manager) todoConfirmationAction(ctx context.Context, api botport.Client
 			if rec.State != "accepting" && rec.State != "accepted" {
 				return nil, errors.New("confirmation is no longer accepted")
 			}
-			rec.State, rec.TodoID = "accepted", result.TodoID
+			rec.State, rec.TodoID = "accepted", string(result.TodoID)
 			return json.Marshal(rec)
 		})
 		if err != nil {

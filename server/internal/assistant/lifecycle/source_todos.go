@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type sourceTodoStore interface {
@@ -103,6 +104,6 @@ func SourceTodoHandler(store func() SettingsReader, publish func(context.Context
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		apierr.WriteJSON(w, assistantwire.SourceTodoReply{TodoID: row.ID, Created: created})
+		apierr.WriteJSON(w, assistantwire.SourceTodoReply{TodoID: wireids.TodoID(row.ID), Created: created})
 	}
 }
