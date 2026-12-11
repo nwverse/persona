@@ -366,7 +366,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(19);
+    expect(WORKBENCH_REGIONS.length).toBe(24);
     for (const region of WORKBENCH_REGIONS) {
       const reg = registryRegions.get(region.id);
       expect(reg, `region ${region.id} must exist in WEB_UI_PLACEMENT_REGISTRY`).toBeDefined();
@@ -387,6 +387,33 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     for (const link of Object.values(SIDEBAR_PAGE_MANAGEMENT)) {
       expect(validCategories.has(link.route.category)).toBe(true);
     }
+
+    // Phase 4-C1: verify all 10 new conversation.header entries and 7 new message.footer entries are cataloged with exact defaults.
+    const headerRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/conversation.header")!;
+    const headerDefaults = Object.fromEntries(headerRegion.items.filter((i) => !i.hostProtected).map((i) => [i.id, i.defaultVisibility]));
+    expect(headerDefaults).toMatchObject({
+      "core/conversation.terminal": "more",
+      "core/conversation.compact": "more",
+      "core/conversation.clear": "more",
+      "core/conversation.new-main": "more",
+      "core/conversation.pin": "more",
+      "core/conversation.mute": "more",
+      "core/conversation.git": "more",
+      "core/conversation.review-changes": "more",
+      "core/conversation.copy-session-id": "more",
+      "core/conversation.delete": "more",
+    });
+    const footerRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/message.footer")!;
+    const footerDefaults = Object.fromEntries(footerRegion.items.filter((i) => !i.hostProtected).map((i) => [i.id, i.defaultVisibility]));
+    expect(footerDefaults).toMatchObject({
+      "core/message.edit": "pinned",
+      "core/message.select-text": "more",
+      "core/message.scroll-to-top": "pinned",
+      "core/message.use-as-context": "more",
+      "core/message.rewind-conversation": "more",
+      "core/message.rewind-code": "more",
+      "core/message.delete": "more",
+    });
   });
 
   it("resolves Option A scopes, anchored reorder ops, recognized reset ops, adoption ops, and copy batches", () => {
@@ -535,6 +562,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
     expect(host.querySelector('[data-testid="uil-preview-overview"]')).not.toBeNull();
     expect(host.querySelector('[data-uil-slot="core/overview.header"]')).not.toBeNull();
+    expect(host.querySelectorAll("[data-overview-preview-card]")).toHaveLength(4);
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-scene-btn="tasks"]')!.click();
@@ -545,11 +573,15 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(host.querySelector('[data-uil-slot="core/tasks.detail-toolbar"]')).not.toBeNull();
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-scene-btn="overview"]')!.click();
+      host.querySelector<HTMLButtonElement>('[data-scene-btn="agents"]')!.click();
     });
     await flush();
-    expect(host.querySelector('[data-testid="uil-preview-overview"]')).not.toBeNull();
-    expect(host.querySelectorAll("[data-overview-preview-card]")).toHaveLength(4);
+    expect(host.querySelector('[data-testid="uil-preview-agents"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.directory-actions"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.row-menu"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.worktree-actions"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.history-actions"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.workspace-board-toolbar"]')).not.toBeNull();
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click();
@@ -861,10 +893,16 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    // Non-fullscreen Feed shows all 19 public regions + 1 assistant-private Saved Prompts region;
-    // filter to "workspace" narrows to 8 regions (Overview Cards, Overview Header, File Toolbar, File Preview,
-    // Inbox Filter Bar, Inbox Detail Toolbar, Tasks Board Toolbar, Task Detail Toolbar)
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(20);
+    // Non-fullscreen Feed shows all 24 public regions + 1 assistant-private Saved Prompts region;
+    // filter to "agents" narrows to 5 regions, and "workspace" narrows to 8 regions
+    // (Overview Cards, Overview Header, File Toolbar, File Preview, Inbox Filter Bar,
+    // Inbox Detail Toolbar, Tasks Board Toolbar, Task Detail Toolbar)
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(25);
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
+    });
+    await flush();
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(5);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="workspace"]')!.click();
     });
