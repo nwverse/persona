@@ -208,8 +208,7 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 			s.pinSpaceTaskToHost(ctx, hostMachine, t)
 		}
 	case "scratch":
-		if caller != "" && t.Machine == "" && t.MachinePolicy != machineFlexible && hasHost &&
-			(hostMachine.ScratchWorkspace || hostMachine.SpaceWorkspace) {
+		if caller != "" && t.Machine == "" && t.MachinePolicy != machineFlexible && hasHost && hostMachine.ScratchWorkspace {
 			s.pinSpaceTaskToHost(ctx, hostMachine, t)
 		}
 	}
@@ -239,7 +238,6 @@ func spaceDirOn(m Device, dirName string) string {
 
 // prepareSpaceWorkspace asks the Space host for the sibling-isolated cwd. A node from before the capability uses
 // scratch on that same machine, never a different computer.
-
 func (s *Service) prepareSpaceWorkspace(ctx context.Context, t *PlanTask, dryRun bool) (nodeproto.SpaceWorkspaceResult, error) {
 	id := firstNonEmpty(t.TodoID, t.ReuseTodo, t.ReservedTodoID)
 	if !nodeproto.ValidScratchID(id) {
@@ -308,7 +306,6 @@ func (s *Service) prepareSpaceScratchFallback(ctx context.Context, t *PlanTask, 
 
 // withSpaceTaskPrompt adds the Space data-access boundary to a worker's first prompt. The paths come from the
 // node-verified preparation result or the stored resolved workspace, never from the model.
-
 func (s *Service) withSpaceTaskPrompt(ctx context.Context, prompt string, ws *TaskWorkspace, res nodeproto.SpaceWorkspaceResult, readonly bool) string {
 	if ws == nil || ws.Mode != workspaceSpace || res.SpaceDir == "" {
 		return prompt

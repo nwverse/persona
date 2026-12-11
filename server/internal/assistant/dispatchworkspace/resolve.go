@@ -101,7 +101,7 @@ func Resolve(caller opt.Option[Space], cwd Cwd, selection Selection) (out outcom
 			return out.Err(reject("dispatchworkspace.cwd.cross_space", "cwd"))
 		}
 	}
-	raw := cwd.path.text
+	raw := cwd.path.path
 	if selection.mode == ModeScratch() {
 		if strings.TrimSpace(raw) != "" {
 			return out.Err(reject("dispatchworkspace.scratch_with_cwd", "cwd"))
@@ -120,8 +120,8 @@ func Resolve(caller opt.Option[Space], cwd Cwd, selection Selection) (out outcom
 		}
 		return spaceResolution(space, "")
 	}
-	rel, inside := relativeWithin(raw, space.root.text)
-	if climbsFrom(raw, space.root.text) {
+	rel, inside := relativeWithin(raw, space.root.directory)
+	if climbsFrom(raw, space.root.directory) {
 		return out.Err(reject("dispatchworkspace.subpath.parent", "cwd"))
 	}
 	if inside {
