@@ -26,7 +26,7 @@ func TestPromptContextDedupSettings(t *testing.T) {
 	read := func(want bool) {
 		t.Helper()
 		got := call(`{"action":"get","key":"assistant.prompt_context_dedup"}`)
-		if got.IsError || len(got.Content) != 1 || got.Content[0].Text != strconv.FormatBool(want) {
+		if got.IsError || len(got.Content) != 1 || !strings.HasPrefix(got.Content[0].Text, strconv.FormatBool(want)+" (effective: "+strconv.FormatBool(want)+",") {
 			t.Fatalf("setting readback = %+v, want %t", got, want)
 		}
 		res := httptest.NewRecorder()

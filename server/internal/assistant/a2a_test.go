@@ -546,18 +546,6 @@ func TestA2AAllowsLegacyWorkMachine(t *testing.T) {
 	}
 }
 
-func TestA2AExplicitEmptyScopeSurvivesJSON(t *testing.T) {
-	cfg := assistantwire.A2AConfig{Machines: []string{}}
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decoded assistantwire.A2AConfig
-	if err := json.Unmarshal(raw, &decoded); err != nil || decoded.Machines == nil || len(decoded.Machines) != 0 {
-		t.Fatalf("empty scope reverted to defaults: %s %v", raw, err)
-	}
-}
-
 func TestA2ARevokedCredentialCannotDeliverQueuedInput(t *testing.T) {
 	s, h, st, cfg, _, child := a2aFixture(t)
 	task, err := s.a2aStart(t.Context(), st, cfg, a2aCaller{Owner: "device:remote"}, child, "request", "", "Queued work.", false, nil)

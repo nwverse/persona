@@ -31,8 +31,15 @@ import java.util.concurrent.atomic.AtomicReference
  * - `action`: one UI action, after the [SafetyGatePolicy] (a `tap_xy` is checked against the element under the point,
  *   on a freshly read screen when no `observe` came first).
  *   A gated action does nothing and answers `gated: true` with `waiting_for`; `launch_app` never accepts `://`.
- * - `session`: task id, step and status; `done` / `failed` / `cancelled` end the task.
+ * - `session`: task id, step, status, summary and what the task waits for; `waiting_on_phone` asks the person for help,
+ *   `done` / `failed` / `cancelled` end the task, `clear_flags` resets the person's choices, and a call with only
+ *   `task_id` reads them (`overlay_control`) without changing anything.
  * - `otp_consume`: hands one verification code to the caller, once, while OTP auto-login is allowed.
+ *
+ * The person steers a task from the overlay or the notification ([togglePauseFromPhone], [takeOverFromPhone],
+ * [handBackFromPhone], [stopFromPhone]); every change is published through [onOverlayUpdate] and [onAttention], and
+ * an `action` is refused while the task is paused (`paused_on_phone`), taken over (`gated`, `manual_takeover`) or
+ * stopped (`cancelled_on_phone`).
  *
  * Every call is refused with `control_disabled` while the switch is off, and an object or array where an argument must
  * be a primitive with `invalid_params`. `observe` and `action` run one at a time;
@@ -46,6 +53,10 @@ class PhoneControlExecutor(
     private val onSessionLifecycle: (active: Boolean, terminal: Boolean) -> Unit = { _, _ -> },
     private val callGate: PhoneControlCallGate = PhoneControlCallGate(),
     private val handedOutCodes: () -> Set<String> = { emptySet() },
+    private val onOverlayUpdate: (OverlayTaskSummary) -> Unit = {},
+    private val onAttention: (AttentionRequest?) -> Unit = {},
+    private val copy: OverlayCopy = OverlayCopy(),
+    private val screenshotRedactor: ScreenshotRedactor = AndroidScreenshotRedactor,
 ) {
     private val gate = SafetyGatePolicy(safetyPolicyProvider)
     private val screenRef = AtomicReference<ScreenPort?>(null)
@@ -56,6 +67,16 @@ class PhoneControlExecutor(
 
     @Volatile
     private var lastKnownStep: Int = 0
+
+    /** What the task waits for while `waiting_on_phone`; null otherwise. */
+    @Volatile
+    private var attention: AttentionRequest? = null
+
+    @Volatile
+    private var lastApp: String? = null
+
+    /** This executor's hold on [AssistOverlayHandoverBus]. */
+    private val assistHoldKey = "phone_control:${System.identityHashCode(this)}"
 
     private val _controlState = MutableStateFlow(OverlayControlState())
     val controlState: StateFlow<OverlayControlState> = _controlState.asStateFlow()
@@ -139,7 +160,11 @@ class PhoneControlExecutor(
         if (taskId != null) {
             ensureSessionTaskId(taskId)
             rememberStep(body.int("step") ?: lastKnownStep)
-            onSessionLifecycle(true, false)
+            markActive()
+            val ctrl = _controlState.value
+            if (!ctrl.paused && !ctrl.takeoverRequested && !ctrl.stopRequested && attention == null) {
+                publish(status = "running", summary = body.string("narration") ?: copy.readingScreen)
+            }
         }
 
         val captured = screen().captureSnapshot(
@@ -148,8 +173,10 @@ class PhoneControlExecutor(
             screenshotQuality = quality,
         )
         lastSnapshot = captured
-        // A code already read or filled stays on screen (in the field it was typed into); it is not sent again.
-        val snap = captured.maskingCodes(handedOutCodes())
+        // A code already read or filled stays on screen (in the field it was typed into); it is not sent again,
+        // neither in the text nor in the screenshot.
+        val codes = handedOutCodes()
+        val snap = captured.maskingCodes(codes).guardingScreenshot(captured, codes, quality)
 
         val policy = safetyPolicyProvider()
         val otpMeta = if (includeOtpMeta && policy.allowNotificationOtpAutoLogin) {
@@ -204,6 +231,7 @@ class PhoneControlExecutor(
             put("otp_meta", otpMeta.toJson())
             put("screenshot", snap.screenshot?.toJson() ?: JsonNull)
             put("screenshot_omitted_reason", snap.screenshotOmittedReason)
+            put("screenshot_redacted", snap.screenshotRedacted)
             if (passiveVerdict is GateDecision.RequirePhone) {
                 putJsonObject("screen_gate") {
                     put("gated", true)
@@ -230,13 +258,36 @@ class PhoneControlExecutor(
         if (taskId != null) {
             ensureSessionTaskId(taskId)
             rememberStep(body.int("step") ?: lastKnownStep)
-            onSessionLifecycle(true, false)
+            markActive()
         }
+        val ctrl = _controlState.value
+        when {
+            ctrl.stopRequested -> return actionResult(
+                ok = false,
+                cancelledOnPhone = true,
+                detail = copy.stopped,
+                error = copy.stopped,
+            )
+            ctrl.takeoverRequested -> return actionResult(
+                ok = false,
+                gated = true,
+                waitingFor = WAITING_MANUAL_TAKEOVER,
+                reason = copy.takenOver,
+            )
+            ctrl.paused -> return actionResult(
+                ok = false,
+                pausedOnPhone = true,
+                detail = copy.paused,
+                error = copy.paused,
+            )
+        }
+        body.string("narration")?.let { if (attention == null) publish(status = "running", summary = it) }
 
         // With no screen held, a tap_xy would be checked against nothing (no package, label or visible text) and pass
         // every gate, payment blocking included. Read the screen first so the gate sees what the point lands on.
         val snap = lastSnapshot ?: if (action == "tap_xy") captureForGate() else null
         val app = snap?.topPackage
+        if (app != null) lastApp = app
         val ref = params.string("ref")
         val tapX = params.int("x")
         val tapY = params.int("y")
@@ -402,41 +453,196 @@ class PhoneControlExecutor(
     private fun syncSession(body: JsonObject): JsonObject {
         val taskId = body.string("task_id") ?: throw PhoneControlException("invalid_params", "task_id is required")
         val status = body.string("status")?.lowercase().orEmpty()
+        val summary = body.string("summary").orEmpty()
         ensureSessionTaskId(taskId)
         rememberStep(body.int("step") ?: lastKnownStep)
-        if (body.bool("clear_flags") == true) {
-            _controlState.value = OverlayControlState(taskId = taskId)
+        body.string("app")?.let { lastApp = it }
+        // A stop on the phone is final: until the hub ends the task, a non-terminal update (a repeated
+        // waiting_on_phone, a running sent before the hub read stop_requested, a retry) neither asks for the person
+        // again, nor shows the task as running, nor clears the flags the hub has yet to read.
+        val stopped = _controlState.value.stopRequested && status !in TERMINAL_STATUSES
+        if (body.bool("clear_flags") == true && !stopped) {
+            setControl(OverlayControlState(taskId = taskId))
+            setAttention(null)
         }
+        // The person's choices as they stand before this call; a poll (no status) reads them and changes nothing.
         val control = _controlState.value
-        if (status in TERMINAL_STATUSES) {
-            endSession()
-            onSessionLifecycle(false, true)
-        } else {
-            onSessionLifecycle(true, false)
+        when {
+            status.isEmpty() || stopped -> Unit
+            status in TERMINAL_STATUSES -> {
+                setAttention(null)
+                publish(status = status, summary = summary.ifBlank { copy.labelFor(status) }, active = false)
+                endSession()
+                onSessionLifecycle(false, true)
+            }
+            status == STATUS_WAITING_ON_PHONE -> {
+                val waitingFor = body.string("waiting_for") ?: WAITING_HAND_TO_USER
+                val reason = summary.ifBlank { copy.attentionNeeded }
+                // The hub's hint wins (`requires_foreground`, then `handover_hint`); otherwise only hardware and system
+                // limits need the full screen.
+                val fullscreen = body.bool("requires_foreground")
+                    ?: (body.string("handover_hint").equals("fullscreen", ignoreCase = true) ||
+                        HandoverRules.needsFullscreen(waitingFor, reason, lastApp))
+                val request = AttentionRequest(taskId, waitingFor, reason, lastApp, fullscreen)
+                // Once the person has taken over, the request is already answered on the phone.
+                if (!_controlState.value.takeoverRequested) {
+                    setAttention(request)
+                    setControl(_controlState.value.copy(handoverPhase = HandoverPhase.PENDING_ATTENTION))
+                }
+                publish(status = status, summary = reason)
+                markActive()
+            }
+            else -> {
+                setAttention(null)
+                val cur = _controlState.value
+                if (!cur.takeoverRequested && cur.handoverPhase != HandoverPhase.NONE) {
+                    setControl(cur.copy(handoverPhase = HandoverPhase.NONE))
+                }
+                publish(status = status, summary = summary.ifBlank { copy.labelFor(status) })
+                markActive()
+            }
         }
+        if (status.isEmpty()) markActive()
         return buildJsonObject {
             put("task_id", taskId)
             put("overlay_control", control.toJson())
         }
     }
 
+    /** Pause or resume from the phone. False when no task runs or it was stopped. */
+    fun togglePauseFromPhone(): Boolean {
+        val cur = _controlState.value
+        if (cur.taskId == null || cur.stopRequested) return false
+        val paused = !cur.paused
+        setControl(cur.copy(paused = paused, resumedFromPhone = false))
+        publish(status = if (paused) "paused" else "running", summary = if (paused) copy.paused else copy.resumed)
+        return true
+    }
+
+    /**
+     * The person takes the phone: the task stops acting (actions return `manual_takeover`) until [handBackFromPhone].
+     * Also answers a `waiting_on_phone` request: the person is now handling it.
+     */
+    fun takeOverFromPhone(): Boolean {
+        val cur = _controlState.value
+        if (cur.taskId == null || cur.stopRequested) return false
+        // A request that needs the full screen gets it at once; anything else is handled in place first.
+        val phase = if (attention?.fullscreen == true) HandoverPhase.FULLSCREEN else HandoverPhase.INLINE
+        setControl(cur.copy(takeoverRequested = true, resumedFromPhone = false, handoverPhase = phase))
+        setAttention(null)
+        publish(status = STATUS_WAITING_ON_PHONE, summary = if (phase == HandoverPhase.FULLSCREEN) copy.fullScreen else copy.takenOver)
+        return true
+    }
+
+    /**
+     * From an inline handover to the full screen: Persona's assistant overlay steps aside ([AssistOverlayHandoverBus])
+     * until the person hands back or stops. False unless the person has taken over in place.
+     */
+    fun switchToFullScreenFromPhone(): Boolean {
+        val cur = _controlState.value
+        if (cur.taskId == null || cur.stopRequested || !cur.takeoverRequested || cur.handoverPhase != HandoverPhase.INLINE) return false
+        setControl(cur.copy(handoverPhase = HandoverPhase.FULLSCREEN))
+        publish(status = STATUS_WAITING_ON_PHONE, summary = copy.fullScreen)
+        return true
+    }
+
+    /** The person is done on the phone: the task continues (`resumed_from_phone`), unpaused. */
+    fun handBackFromPhone(): Boolean {
+        val cur = _controlState.value
+        if (cur.taskId == null || cur.stopRequested) return false
+        setControl(cur.copy(takeoverRequested = false, paused = false, resumedFromPhone = true, handoverPhase = HandoverPhase.NONE))
+        setAttention(null)
+        publish(status = "running", summary = copy.handedBack)
+        return true
+    }
+
+    /**
+     * Emergency stop: the task acts no more (`cancelled_on_phone`), the hub reads `stop_requested` on its next call,
+     * and the phone stops keeping the connection for it. The task id stays until the hub ends it, so that read works.
+     */
+    fun stopFromPhone(): Boolean {
+        val cur = _controlState.value
+        if (cur.taskId == null || cur.stopRequested) return false
+        setControl(
+            cur.copy(stopRequested = true, userCancelled = true, paused = false, takeoverRequested = false, handoverPhase = HandoverPhase.NONE),
+        )
+        setAttention(null)
+        publish(status = "cancelled", summary = copy.stopped, active = false)
+        lastSnapshot = null
+        screenRef.get()?.clearCaches()
+        onSessionLifecycle(false, true)
+        return true
+    }
+
+    /** The hub went away during a task: pause it so nothing runs on stale instructions; the person can resume or stop. */
+    fun pauseForDisconnect() {
+        val cur = _controlState.value
+        if (cur.taskId == null || cur.stopRequested) return
+        setControl(cur.copy(paused = true))
+        publish(status = "paused", summary = copy.connectionLost)
+    }
+
     /** Forgets the current task and its cached screen, for example when the switch turns off or the hub stays away. */
     fun resetSession() {
+        val hadTask = _controlState.value.taskId != null
         endSession()
+        if (hadTask) onOverlayUpdate(OverlayTaskSummary.Idle)
     }
 
     private fun endSession() {
-        _controlState.value = OverlayControlState()
+        setControl(OverlayControlState())
+        setAttention(null)
         lastKnownStep = 0
         lastSnapshot = null
+        lastApp = null
         screenRef.get()?.clearCaches()
     }
 
     private fun ensureSessionTaskId(taskId: String) {
         if (_controlState.value.taskId != taskId) {
-            _controlState.value = OverlayControlState(taskId = taskId)
+            setControl(OverlayControlState(taskId = taskId))
+            setAttention(null)
             lastKnownStep = 0
+            lastApp = null
         }
+    }
+
+    /** Every change of the person's choices goes here, so the assistant overlay hold follows the handover phase. */
+    private fun setControl(state: OverlayControlState) {
+        _controlState.value = state
+        if (state.handoverPhase == HandoverPhase.FULLSCREEN) {
+            AssistOverlayHandoverBus.suspendForFullscreen(assistHoldKey)
+        } else {
+            AssistOverlayHandoverBus.releaseFullscreen(assistHoldKey)
+        }
+    }
+
+    /** A call for the current task: keep the connection for it, unless the person stopped it on the phone. */
+    private fun markActive() {
+        if (!_controlState.value.stopRequested) onSessionLifecycle(true, false)
+    }
+
+    private fun setAttention(request: AttentionRequest?) {
+        if (attention == request) return
+        attention = request
+        onAttention(request)
+    }
+
+    private fun publish(status: String, summary: String, active: Boolean = true) {
+        val ctrl = _controlState.value
+        onOverlayUpdate(
+            OverlayTaskSummary(
+                taskId = ctrl.taskId,
+                status = status,
+                step = lastKnownStep,
+                summary = summary,
+                paused = ctrl.paused,
+                takenOver = ctrl.takeoverRequested,
+                waitingOnPhone = attention != null,
+                active = active,
+                handoverPhase = ctrl.handoverPhase,
+            ),
+        )
     }
 
     private fun rememberStep(step: Int) {
@@ -459,6 +665,8 @@ class PhoneControlExecutor(
         apps: JsonArray? = null,
         otp: ExtractedOtp? = null,
         error: String? = null,
+        pausedOnPhone: Boolean = false,
+        cancelledOnPhone: Boolean = false,
     ): JsonObject = buildJsonObject {
         put("ok", ok)
         put("gated", gated)
@@ -467,8 +675,8 @@ class PhoneControlExecutor(
         put("app", app)
         put("detail", detail)
         put("ui_changed", uiChanged)
-        put("paused_on_phone", false)
-        put("cancelled_on_phone", false)
+        put("paused_on_phone", pausedOnPhone)
+        put("cancelled_on_phone", cancelledOnPhone)
         put("apps", apps ?: JsonArray(emptyList()))
         if (otp != null) {
             putJsonObject("otp") {
@@ -485,6 +693,27 @@ class PhoneControlExecutor(
         }
         error?.let { put("error", it) }
         put("overlay_control", _controlState.value.toJson())
+    }
+
+    /**
+     * The screenshot as `observe` may return it: unchanged, with the handed-out codes covered, or left out with
+     * [OtpScreenshotGuard.OMIT_REASON] when they cannot be located or covered. [unmasked] is the frame before
+     * [maskingCodes], where the codes can still be found.
+     */
+    private fun ScreenSnapshot.guardingScreenshot(unmasked: ScreenSnapshot, codes: Set<String>, quality: Int): ScreenSnapshot {
+        val shot = screenshot ?: return this
+        return when (val plan = OtpScreenshotGuard.plan(unmasked, codes)) {
+            ScreenshotGuardPlan.Unchanged -> this
+            is ScreenshotGuardPlan.Omit -> copy(screenshot = null, screenshotOmittedReason = plan.reason)
+            is ScreenshotGuardPlan.Cover -> {
+                val covered = screenshotRedactor.cover(shot, plan.rects, quality)
+                if (covered == null) {
+                    copy(screenshot = null, screenshotOmittedReason = OtpScreenshotGuard.OMIT_REASON)
+                } else {
+                    copy(screenshot = covered, screenshotRedacted = true)
+                }
+            }
+        }
     }
 
     private fun ScreenSnapshot.maskingCodes(codes: Set<String>): ScreenSnapshot {
@@ -525,5 +754,8 @@ class PhoneControlExecutor(
         const val MAX_ELEMENTS = 100
         const val MAX_LISTED_APPS = 80
         val TERMINAL_STATUSES = setOf("done", "failed", "cancelled")
+        const val STATUS_WAITING_ON_PHONE = "waiting_on_phone"
+        const val WAITING_MANUAL_TAKEOVER = "manual_takeover"
+        const val WAITING_HAND_TO_USER = "hand_to_user"
     }
 }

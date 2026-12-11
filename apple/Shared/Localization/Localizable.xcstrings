@@ -8123,6 +8123,42 @@
         }
       }
     },
+    "%lld more tasks aren't listed. [Supervision Activity]": {
+      "comment": "Under the tasks read from a long supervision message the server kept: how many of its tasks are not shown.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more task isn't listed."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more tasks aren't listed."
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかに %lld 件のタスクがあります（ここには表示していません）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "另有 %lld 个任务没有列出。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "%lld more to-dos [To-dos Calendar]": {
       "comment": "The to-dos calendar's pill: how many more to-dos an hour, a day's All Day row or a day of the month has than it shows; a tap shows them.",
       "extractionState": "manual",
@@ -136123,6 +136159,54 @@
           }
         }
       }
+    },
+    "Only the start of this long supervision message is shown here. The full message is kept on the Persona server. [Supervision Activity]": {
+      "comment": "Under the start of a long supervision message the server kept, when no task in it can be opened.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the start of this long supervision message is shown here. The full message is kept on the Persona server."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この進捗チェックのメッセージは長いため、ここには冒頭だけを表示しています。全文は Persona サーバーに保存されています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这条督办消息较长，这里只显示开头。完整内容保存在 Persona 服务器上。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Only the start of this long supervision message is shown here. The full message is kept on the Persona server; tap a task's name to open it and see its latest progress. [Supervision Activity]": {
+      "comment": "Under the tasks read from a long supervision message the server kept; the task names are links.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the start of this long supervision message is shown here. The full message is kept on the Persona server; tap a task's name to open it and see its latest progress."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この進捗チェックのメッセージは長いため、ここには冒頭だけを表示しています。全文は Persona サーバーに保存されています。タスク名をタップするとタスクが開き、最新の進捗を確認できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这条督办消息较长，这里只显示开头。完整内容保存在 Persona 服务器上；点任务名可以打开任务，查看最新进展。"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Open Tasks [Task Blockers]": {
       "extractionState": "manual",

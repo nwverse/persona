@@ -54,7 +54,7 @@ func SensitiveKey(key string) bool {
 	switch key {
 	case "assistant.idle_auto_compact_tokens", "assistant.agy_idle_auto_compact_tokens", "assistant.main_auto_compact_tokens":
 		return false
-	case "mail.accounts":
+	case "mail.accounts", "assistant.cross_space_borrow_enabled": // never auto-approved: it opens a private space
 		return true
 	}
 	if _, ok := DirectionPromptID(key); ok {

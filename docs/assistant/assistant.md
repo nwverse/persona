@@ -250,6 +250,14 @@ setting (`familiar`, `large_group`, `public_professional`) and conversation or c
   identity, through the manager's hello, with or without a card (the design asks for the name in every prompt); the
   default name and look keep them byte-identical ([tone cards](tone-cards.md), "The assistant's name").
 
+### Prompt-slimming switches under Autonomous (RFC #29028)
+
+Three prompt-slimming switches keep their own stored settings in the catalog, `persona_settings` and `GET`/`PUT /api/v1/assistant`: `assistant.prompt_runtime_slim` (#24135), `assistant.prompt_context_dedup` (#24136) and `assistant.prompt_worker_slim` (#24151). Their effective value is `stored || orchestration_policy == autonomous` (`autonomy.PromptSlimSetting`), read by the main conversation's instructions (`start.go`), the supervision wakeup and compaction recovery (`promptContextDedupOn`), a task worker's first instruction (`promptWorkerSlimOn`) and the `GET /api/v1/assistant` view. A tier change never rewrites what is stored, so under `guided` each switch is exactly what is stored, and with all three unset or stored `false` every output is byte for byte what it was before (`TestPromptSlimTierByteParityAndOr`). Switching the tier changes the prepared instructions, so the node's instruction digest moves at once (`TestPromptSlimPersonaSettingsAndStoredValues`).
+
+This replaces #26381's rule for these switches ("an unset switch is on under `autonomous`, a saved value always wins", which also left `prompt_context_dedup` out): under `autonomous` all three are on, even one stored `false`, and going back to `guided` restores the stored values. Other autonomous defaults (`assistant.pr_events_route_to_agent`, `assistant.max_rework_rounds` and the rest of `autonomy/defaults.go`) keep the saved-value-wins rule.
+
+`persona_settings` `get` on one of them answers with the effective value first, then where it comes from and what is stored, for example `true (effective: true, source: orchestration_policy=autonomous, stored: false)`; the sources are `default`, `setting`, `orchestration_policy=autonomous` and `setting+orchestration_policy=autonomous`. `set` compares and writes the stored value, so under `autonomous` a change from stored `true` to `false` (or from unset to `true`) is stored, and its card and reply say that the switch stays on until the tier is `guided` again (`TestPromptSlimPersonaSettingsAndStoredValues`). The model still cannot raise the tier to `autonomous`.
+
 ## Per-criterion acceptance progress (#3635)
 
 `todo_supervision.done_when` remains the ordered list of criterion text. The additive
@@ -373,7 +381,9 @@ Codex keeps its normal launcher configuration and Claude keeps its existing disp
 matching manager and full role; Agent-initiated changes require owner confirmation. Details and rollback:
 `docs/assistant/todos.md`.
 
-It also exposes a three-tier `orchestration_policy` (`guided` conservative default, `model_led` balanced, and opt-in `autonomous` full autonomy), available as a three-segment control in Web Settings › Automation and Android Settings (Glass, Brief, and Board styles) and as a menu on the iOS Agent Follow-Up page, and is readable via `persona_settings` as `assistant.orchestration_policy`. `guided` preserves existing step-by-step workflow instructions and strict ceremony checks unchanged. `model_led` keeps every safety, approval, ownership, delivery-gate, and anti-runaway guardrail intact while replacing tactical supervision scripts with concise principles, turning non-safety plan/review ceremony refusals into structured advisories, surfacing open unstarted backlog and direction capacity on task closeout, and attaching a bounded read-only `<persona-work-queue>` block to scheduled rounds. `autonomous` is a pure opt-in tier that inherits Model-Led orchestration semantics and requires explicit owner confirmation (`confirm_autonomous: true` on authenticated full-role `PUT`/`PATCH /api/v1/assistant` with an explicit matching manager, returning HTTP `400` with code `autonomous_confirmation_required` when omitted or false). No AI or MCP tool — including `persona_settings` (single or batch) and an assistant already in `autonomous` mode — can escalate `orchestration_policy` to `autonomous`. Stepping down to `model_led` or `guided` succeeds immediately without confirmation, and `assistant.model_led_bundle` remains scoped to the balanced `model_led` tier (never escalating to `autonomous`). Details: `docs/assistant/todos.md`.
+It also exposes a two-tier `orchestration_policy`: `guided` (Default) and opt-in `autonomous` (full autonomy), available in Web Settings › Automation, Android Settings (Glass, Brief, and Board styles) and the iOS Agent Follow-Up page, and readable via `persona_settings` as `assistant.orchestration_policy`. `guided` preserves existing step-by-step workflow instructions and strict ceremony checks unchanged. `autonomous` keeps every safety, approval, ownership, delivery-gate, and anti-runaway guardrail intact while replacing tactical supervision scripts with concise principles, turning non-safety plan/review ceremony refusals into structured advisories, surfacing open unstarted backlog and direction capacity on task closeout, and attaching a bounded read-only `<persona-work-queue>` block to scheduled rounds. It requires explicit owner confirmation (`confirm_autonomous: true` on authenticated full-role `PUT`/`PATCH /api/v1/assistant` with an explicit matching manager, returning HTTP `400` with code `autonomous_confirmation_required` when omitted or false). No AI or MCP tool — including `persona_settings` (single or batch) and an assistant already in `autonomous` mode — can escalate `orchestration_policy` to `autonomous`. Stepping down to `guided` succeeds immediately without confirmation. `assistant.autopull_idle_directions` and `assistant.autopull_replenish_idle_directions` stay opt-in switches that take effect only under `autonomous`; their stored values are never rewritten. Details: `docs/assistant/todos.md`.
+
+The former balanced tier `model_led` is retired (RFC #29028): its behaviour is part of `autonomous`. A stored `model_led` (any case or spacing) reads as `guided` at once, and on start the manager rewrites it to `guided` once, changing only `orchestration_policy` and recording the move in the decision history (operation `migration.retire_model_led`); a second start changes nothing, and an older build reads the result as a valid `guided`. Until the next restart, `GET /api/v1/assistant` then carries `orchestration_policy_notice: "model_led_retired"`. A `PUT`/`PATCH` that writes `model_led` answers `200` with `orchestration_policy: "guided"` and the same notice; a `persona_settings` write of `model_led` is saved as `guided` with a note saying so, not refused. `GET /api/v1/assistant/settings/model-led-bundle` answers `404` and `POST` answers `410`, both with code `model_led_retired` and without reading or changing any setting, and `persona_settings` answers `assistant.model_led_bundle` with the same explanation.
 
 To change the default, name the target explicitly with `X-Persona-Manager: <manager id>` or `?manager=<manager id>`, including the built-in `assistant`. Capture that id when opening the settings and use it for every read and save; do not read a later global page selection. Conflicting header and query targets, an omitted target, an unknown target, an invalid mode, an empty string or `null` are refused without saving mixed fields. Omitting the field preserves it; sending `default` restores ordinary approval mode. Existing role checks apply. Web and Android assistant/model configuration pages show the selected assistant and keep requests and responses scoped to it. Native runtime policy remains subject to node version and managed restrictions; a saved preference alone does not prove the next turn accepted it.
 
@@ -900,7 +910,7 @@ anthropics/claude-code#97074). Anthropic documents no such weighting, so this is
 
 ## Next-message suggestions (#4644)
 
-The strip over an empty composer (#2978) reads `Session.suggestion`. Click or Tab fills the composer. The arrow sends a suggestion eligible for direct send. The manager considers these sources in order (`server/internal/assistant/suggest_next.go`).
+The strip over an empty composer (#2978) reads `Session.suggestion`. Click or Tab fills the composer. The arrow sends a suggestion eligible for direct send. The manager considers these sources in order (`server/internal/assistant/suggestnext/suggest_next.go`).
 
 - **An Agent's explicit offer** (#11874). A completed final work report can supply one optional `next` reply. It is available even if the owner opens the chat after the turn ends. The turn stays done and the owner decides whether to answer. A new message or turn spends the offer. Blocked or unfinished reports, pending decisions, quoted examples and free-form questions do not produce this suggestion.
 
@@ -2167,7 +2177,7 @@ explicit user-facing actions still follow the usual visibility rules.
 ## Messages from the system wait for the owner (#4925)
 
 The owner comes first in every assistant conversation, the main chat and leader conversations alike
-(`docs/design/proposals/main-chat-availability.md` 3b rules 1 and 3; `server/internal/assistant/relay_presence.go`).
+(`docs/design/proposals/main-chat-availability.md` 3b rules 1 and 3; `server/internal/assistant/relay_drain.go`).
 What the system puts into a conversation (supervision messages, task notices, late `ask_user` answers, messages from
 other conversations) goes through one per-conversation queue (`assistant.relay`, "Managing its own conversations"):
 
@@ -2411,6 +2421,10 @@ operation then read as accepted and the bubble waited for the transcript and wen
 - **Between conversations.** `conversation_send` to a conversation that cannot take the message now no longer fails:
   the message goes into its relay queue and is tried again under the same `once_id`. A conversation that failed to
   take a relayed message is tried again after `relayRetryGap` (30 s), not on every session list.
+  A node's `queued: true` receipt keeps the message in the relay queue until its transcript confirms delivery.
+  If the send reply was lost, the sender sees that delivery is awaiting confirmation. A requested interjection
+  gets an interjection receipt only when the node accepts it for immediate delivery. Queue reminders show the
+  wait and the queue position when Persona can determine it. The receiving runtime may report queuing without a position.
 
   What a failed relay send means is decided once, by `relayFailureOf` (`server/internal/assistant/relay_refusal.go`,
   #11393), for every path that relays into an assistant conversation: `conversation_send`, the queue's drain,
@@ -2441,6 +2455,11 @@ operation then read as accepted and the bubble waited for the transcript and wen
 
   Each refusal for good is logged once; no work event records it yet (#11399), which is why Persona's own notices
   end with a push. A queued hand-over dropped because its receiver is gone becomes `not_delivered` with `gone`.
+
+- **Stuck supervision.** The watch escalates an unresolved incident to the main conversation once, 30 minutes after
+  issuing the original reminder. The escalation reports whether the supervisor received it, it remains queued, or
+  delivery is unconfirmed. It includes the wait for delivery and the blocker when known. The supervisor or owner
+  can inspect or resume a blocked conversation. Escalation sends a reminder and leaves process control with the owner.
 
 ### Messages to an Agent whose computer is away (#10661)
 

@@ -492,10 +492,21 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, cfg assistantwire
 		return s.a2aExpireDelivery(ctx, st, t, i)
 	}
 	sess, ok, err := s.sessionNow(ctx, to.Machine, to.Session)
+	if err == nil && ok && e.Kind != "message" && relaypriority.ClearUnlistedWait(&e.WaitingSince) {
+		return true, s.a2aSave(ctx, st, t)
+	}
 	if err != nil || !ok {
 		if errors.Is(err, apierr.ErrOffline) {
 			if _, setErr := s.a2aSetWaitingReason(ctx, st, t, i, a2aComputerOfflineWaitingReason); setErr != nil {
 				return false, setErr
+			}
+		} else if err == nil && !ok && e.Kind != "message" && s.probeUnlistedSession(ctx, to.Machine, to.Session, false).absent {
+			started, expired := relaypriority.NoteUnlistedWait(&e.WaitingSince, time.Now(), a2aConfirmFor)
+			if expired {
+				e.Delivery = a2aExpired
+			}
+			if started || expired {
+				return true, s.a2aSave(ctx, st, t)
 			}
 		}
 		return deferOrExpire()
