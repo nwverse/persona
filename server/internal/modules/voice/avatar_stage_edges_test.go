@@ -388,6 +388,8 @@ func TestAvatarUpstreamRepliesRoutedOnce(t *testing.T) {
 		uc := newUpAvatarCall(t, true, true)
 		s := uc.live(t)
 		uc.send(replyLifecycleEvent("r1", "response.created")) // the avatar's: no reply frame yet
+		uc.send(map[string]any{"type": "session.output_transcript.delta", "delta": "marker"})
+		uc.a.until(func(f map[string]any) bool { return f["type"] == "transcript" && f["role"] == "assistant" }) // read in order
 		s.ev.gone("left")
 		uc.a.until(func(f map[string]any) bool { return f["type"] == "avatar" && f["state"] == avatarOff })
 		uc.audio(3200)
