@@ -105,9 +105,10 @@ func completeGapReviewCriteriaError(doneWhen []string, checks []assistantwire.Re
 	return taskapp.CompleteReviewCriteriaError(doneWhen, proof)
 }
 
-// Accept-landing guards G1-G3; rules are in internal/assistant/acceptlanding.
+// Accept-landing guards G1-G3; rules live in internal/assistant/acceptlanding.
 func (s *Service) landingOn(ctx context.Context, k string) bool {
-	p := map[string]*bool{"goal": s.settings(ctx).AcceptGoalLandingCheck, "followup": s.settings(ctx).AcceptUnlandedFollowupRequired, "handoff": s.settings(ctx).HandoffRequiresStructure}[k]
+	v := s.settings(ctx)
+	p := map[string]*bool{"goal": v.AcceptGoalLandingCheck, "followup": v.AcceptUnlandedFollowupRequired, "handoff": v.HandoffRequiresStructure}[k]
 	return p != nil && *p
 }
 
@@ -142,7 +143,7 @@ func (s *Service) landingFacts(t Todo, a taskReviewArgs, checks []ReviewCheck, r
 
 func (s *Service) landingCode(t Todo) bool {
 	b, _ := s.committedBriefOfTodo(t.ID)
-	if acceptlanding.CodeWorkPattern.MatchString(b.Goal) {
+	if acceptlanding.CodeWorkPattern.MatchString(b.Goal) || strings.TrimSpace(t.PRURL) != "" || len(t.PRs) > 0 {
 		return true
 	}
 	for _, c := range t.SupervisionCriteria() {
@@ -150,7 +151,8 @@ func (s *Service) landingCode(t Todo) bool {
 			return true
 		}
 	}
-	return strings.TrimSpace(t.PRURL) != "" || len(t.PRs) > 0
+	r, _, _, _, err := s.todoLinkedDeliveryRefs(context.Background(), t.ID, t.PRURL)
+	return err == nil && len(r) > 0
 }
 
 func (t Todo) SupervisionCriteria() []db.TodoCriterion {
