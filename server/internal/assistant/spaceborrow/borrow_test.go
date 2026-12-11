@@ -510,3 +510,74 @@ func TestOwnerInput(t *testing.T) {
 		}
 	}
 }
+
+// A page of a conversation with no borrow recorded and no envelope comes back as it is, before its owner's messages
+// are looked for: no allocation, and the ledger stays empty.
+func TestWithoutUnborrowedPageIsFree(t *testing.T) { // not parallel: AllocsPerRun
+	const session = "main-without-free"
+	page := []proto.Item{
+		{Seq: 1, Role: "user", Kind: proto.KindText, Text: "plan my week"},
+		{Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Here is a plan"},
+		{Seq: 3, Role: "user", Kind: proto.KindText, Text: "book a table"},
+		{Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "Booked"},
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if got := Without(session, page); &got[0] != &page[0] || len(got) != len(page) {
+			t.Fatal("nothing to skip, but the items were copied")
+		}
+	}); allocs != 0 {
+		t.Fatalf("an unborrowed page cost %v allocations, want 0", allocs)
+	}
+	if len(book.records(session)) > 0 {
+		t.Fatal("an unborrowed page left a record")
+	}
+}
+
+// With a borrow recorded the owner's messages are still found: the next one ends the borrow turn, and a page after it
+// is whole again; an envelope alone still skips its turn.
+func TestWithoutWithARecordStillClosesTheTurn(t *testing.T) {
+	t.Parallel()
+	const session = "main-without-close"
+	book.add(record{id: "c1", session: session, start: 20, at: time.Now()})
+	page := []proto.Item{
+		{Seq: 20, Role: "user", Kind: proto.KindText, Text: "check my health notes"},
+		{Seq: 21, Role: "assistant", Kind: proto.KindText, Text: "Your notes say " + secretWord},
+		{Seq: 30, Role: "user", Kind: proto.KindText, Text: "book a table"},
+		{Seq: 31, Role: "assistant", Kind: proto.KindText, Text: "Booked"},
+	}
+	if got := Without(session, page); len(got) != 2 || got[0].Seq != 30 {
+		t.Fatalf("kept %+v, want the turn from 30", got)
+	}
+	if _, open := book.open(session); open {
+		t.Fatal("the owner's next message did not end the borrow turn")
+	}
+	if rs := book.records(session); len(rs) != 1 || rs[0].end != 30 {
+		t.Fatalf("records %+v, want the turn ended at 30", rs)
+	}
+	later := page[2:]
+	if got := Without(session, later); &got[0] != &later[0] || len(got) != len(later) {
+		t.Fatal("a page after the ended turn was not whole")
+	}
+	enveloped := append(append([]proto.Item(nil), page[:1]...),
+		proto.Item{Seq: 22, Role: "user", Kind: proto.KindToolResult, ToolUseID: "t1", Text: Envelope("x2", "health", 2, secretWord)})
+	enveloped = append(enveloped, page[2:]...)
+	if got := Without("main-without-close-envelope", enveloped); len(got) != 2 || got[0].Seq != 30 {
+		t.Fatalf("by envelope: kept %+v, want the turn from 30", got)
+	}
+	if len(book.records("main-without-close-envelope")) > 0 {
+		t.Fatal("an envelope alone left a record")
+	}
+}
+
+func BenchmarkWithoutUnborrowedPage(b *testing.B) {
+	page := make([]proto.Item, 0, 200)
+	for i := range 100 {
+		page = append(page,
+			proto.Item{Seq: 2*i + 1, Role: "user", Kind: proto.KindText, Text: "a question about the week"},
+			proto.Item{Seq: 2*i + 2, Role: "assistant", Kind: proto.KindText, Text: "an answer about the week"})
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		Without("main-without-bench", page)
+	}
+}

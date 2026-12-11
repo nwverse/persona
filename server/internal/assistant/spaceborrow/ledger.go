@@ -58,6 +58,13 @@ func (l *ledger) records(session string) []record {
 	return append([]record(nil), l.m[session]...)
 }
 
+// has is whether session has a record.
+func (l *ledger) has(session string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.m[session]) > 0
+}
+
 // open is session's latest borrow while no owner's message after it has been seen.
 func (l *ledger) open(session string) (record, bool) {
 	l.mu.Lock()
@@ -86,6 +93,11 @@ func (l *ledger) closeAt(session string, seq int) {
 // message of the page belong to a turn that started before it: they are skipped while the ledger holds a borrow turn
 // that started before them and had not ended by them. When nothing is skipped, items itself comes back.
 func Without(session string, items []proto.Item) []proto.Item {
+	// With no borrow recorded there is no turn to close and, without an envelope, none to skip: the owner's messages
+	// need not be found.
+	if !book.has(session) && !anyEnvelope(items) {
+		return items
+	}
 	var bounds []int
 	for i, it := range items {
 		if OwnerInput(it) {
@@ -94,9 +106,6 @@ func Without(session string, items []proto.Item) []proto.Item {
 		}
 	}
 	recs := book.records(session)
-	if len(recs) == 0 && !anyEnvelope(items) {
-		return items
-	}
 	skip := make([]bool, len(items))
 	skipped := false
 	mark := func(lo, hi int) {

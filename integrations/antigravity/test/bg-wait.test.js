@@ -3,7 +3,7 @@ import { Writable } from 'node:stream'
 import { test } from 'node:test'
 import { AgyAcpClient } from '../lib/acp.js'
 import { selectForegroundCompletion } from '../lib/turn-lifecycle.js'
-import { FOREGROUND_LIMIT_MS, PROBE_MS, promptProbeMs, waitPhase } from '../lib/work-progress.js'
+import { createWorkProgress, FOREGROUND_LIMIT_MS, PROBE_MS, promptProbeMs } from '../lib/work-progress.js'
 
 // Focused coverage for the "foreground reply finished, only a non-daemon background task keeps
 // session/prompt open" state. Every predicate case is fail-closed; T1-T5 map to the RCA fix matrix.
@@ -40,7 +40,7 @@ function fixture(over = {}) {
     ],
     ...over.exported,
   }
-  const tasks = over.tasks ?? { running: [{ id: `${RAW}/task-1`, kind: 'shell', started_at: iso(NOW - 5_000) }] }
+  const tasks = over.tasks ?? { runningAll: [{ id: `${RAW}/task-1`, kind: 'shell', started_at: iso(NOW - 5_000) }] }
   const options = { now: NOW, graceMs: 5_000, quietMs: 0, since: turn.startedAt, tasks: () => tasks, ...over.options }
   return { turn, exported, options }
 }
@@ -77,11 +77,11 @@ test('T3 long-thinking / no completed disk reply never pauses (mutation M1 guard
 })
 
 test('T4 no running background task never pauses (mutation M2 guard)', () => {
-  const none = fixture({ tasks: { running: [], ended: [] } })
+  const none = fixture({ tasks: { runningAll: [], ended: [] } })
   assert.equal(completion(none), undefined)
 
   // An only-ended task list is equally insufficient.
-  const endedOnly = fixture({ tasks: { running: [], ended: [{ id: `${RAW}/task-9`, ended_at: iso(NOW - 1000) }] } })
+  const endedOnly = fixture({ tasks: { runningAll: [], ended: [{ id: `${RAW}/task-9`, ended_at: iso(NOW - 1000) }] } })
   assert.equal(completion(endedOnly), undefined)
 
   // Presentation can omit a working task. The full inventory still proves it belongs to the worker.
@@ -91,12 +91,12 @@ test('T4 no running background task never pauses (mutation M2 guard)', () => {
 
 test('T5 stale ghost background task from before this turn never pauses (mutation M4 time bound)', () => {
   const ghost = fixture({
-    tasks: { running: [{ id: `${RAW}/task-old`, kind: 'shell', started_at: iso(NOW - 3_600_000) }] }, // 1 h ago, << turn.startedAt
+    tasks: { runningAll: [{ id: `${RAW}/task-old`, kind: 'shell', started_at: iso(NOW - 3_600_000) }] }, // 1 h ago, << turn.startedAt
   })
   assert.equal(completion(ghost), undefined)
 
   // A task with an unparseable timestamp cannot prove it belongs to this turn/process.
-  const badTime = fixture({ tasks: { running: [{ id: `${RAW}/task-x`, started_at: 'not-a-date' }] } })
+  const badTime = fixture({ tasks: { runningAll: [{ id: `${RAW}/task-x`, started_at: 'not-a-date' }] } })
   assert.equal(completion(badTime), undefined)
 
 
@@ -104,7 +104,7 @@ test('T5 stale ghost background task from before this turn never pauses (mutatio
 
 test('a previous prompt in the same ACP worker can own the only remaining background task', () => {
   const older = fixture({
-    tasks: { running: [{ id: `${RAW}/task-2`, started_at: iso(NOW - 90_000) }] },
+    tasks: { runningAll: [{ id: `${RAW}/task-2`, started_at: iso(NOW - 90_000) }] },
     options: { since: NOW - 120_000 },
   })
   assert.equal(completion(older)?.index, 11)
@@ -127,12 +127,17 @@ test('the hard limit accepts an authoritative reply after a stale live tool', ()
 
 test('an unchanged observation cannot earn a second probe or extend the same deadline', () => {
   for (const probe of [PROBE_MS, 0]) {
+    const work = createWorkProgress('', () => false, { probe, limit: FOREGROUND_LIMIT_MS }, () => {})
+    const turn = { foregroundAt: 0 }
     let firstRelease
     let probes = 0
     for (let tick = 1; tick <= 112; tick++) {
       const elapsed = tick * PROBE_MS
-      const phase = waitPhase(elapsed, FOREGROUND_LIMIT_MS, probe, probes > 0)
-      if (phase === 'probe') probes++
+      const phase = work.phase(turn, elapsed)
+      if (phase === 'probe') {
+        probes++
+        turn.workProbed = true
+      }
       if (phase === 'expired') firstRelease ??= elapsed
     }
     assert.equal(probes, probe ? 1 : 0)

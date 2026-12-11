@@ -1040,7 +1040,11 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	apierr.WriteJSON(w, s.view(ctx, false))
+	out := s.view(ctx, false)
+	if notice := settings.OrchestrationPolicyNotice(in.OrchestrationPolicyRaw); notice != "" {
+		out.OrchestrationPolicyNotice = notice // model_led was written and saved as guided: the client tells the owner once
+	}
+	apierr.WriteJSON(w, out)
 }
 
 // checkLauncher: the assistant runs Claude Code (claude -p), Codex (codex app-server) or an agent runtime that says it

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -159,15 +160,15 @@ type Settings struct {
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
 	// ExtensionInstructionsMode controls how extension instructions are injected ("inline" default, "indexed" opt-in).
 	ExtensionInstructionsMode string `json:"extension_instructions_mode,omitempty"`
-	// OrchestrationPolicy selects the autonomy tier: "guided" (conservative default),
-	// "model_led" (balanced), or "autonomous" (opt-in full autonomy, owner Settings REST only).
+	// OrchestrationPolicy selects the autonomy tier: "guided" (the default) or "autonomous" (opt-in full autonomy,
+	// owner Settings REST only). The retired "model_led" reads as guided (retireModelLedPolicy rewrites it once).
 	OrchestrationPolicy string `json:"orchestration_policy,omitempty"`
 
 	// These prompt overrides are saved through the owner-approved settings tool.
 	LeaderAcceptancePrompt string `json:"leader_acceptance_prompt,omitempty"`
 	AutoReviewFocusPrompt  string `json:"auto_review_focus_prompt,omitempty"`
 	// MaxReworkRounds configures the stalled/low-ROI rework cap per task before
-	// escalating to needs_user (and the model_led rework ROI reminder threshold).
+	// escalating to needs_user (and the autonomous rework ROI reminder threshold).
 	// Nil / <= 0 defaults to maxReworkRounds (2). Always bounded by [1, maxTotalReworkRounds].
 	MaxReworkRounds *int `json:"max_rework_rounds,omitempty"`
 	// SentinelRecovery enables bounded automatic resume nudges (default on) when a supervised task's turn ends on the
@@ -176,12 +177,12 @@ type Settings struct {
 	// SentinelRecoveryMaxNudges caps the automatic resume nudges per recovery episode (default 2, clamped to [1,3]).
 	SentinelRecoveryMaxNudges *int `json:"sentinel_recovery_max_nudges,omitempty"`
 	// AutopullIdleDirections is opt-in (nil/false by default): active when
-	// orchestration_policy is "model_led" or "autonomous", auto_supervision_mode is
+	// orchestration_policy is "autonomous", auto_supervision_mode is
 	// "all" or "outcomes", and this flag is true; periodically wakes idle direction
 	// leaders with open capacity and unattended-eligible ready to-dos.
 	AutopullIdleDirections *bool `json:"autopull_idle_directions,omitempty"`
 	// AutopullReplenishIdleDirections is opt-in (nil/false by default): only when
-	// orchestration_policy is "model_led" or "autonomous", auto_supervision_mode == "all",
+	// orchestration_policy is "autonomous", auto_supervision_mode == "all",
 	// autopull_idle_directions == true, and this flag is true, Persona quietly wakes
 	// idle repo-bound directions with zero active agents and zero unattended-eligible
 	// ready to-dos (at most once per 24h per direction, with quality backoff) to run
@@ -555,6 +556,9 @@ type settingsBook struct {
 	gen         uint64 // counts the changes saved: a read begun before one does not replace what it saved
 	mcpLanguage string
 	autonomy    *autonomy.Engine
+	// modelLedRetired: this manager moved a stored model_led to guided (retireModelLedPolicy), so the settings view
+	// carries orchestration_policy_notice for the clients to tell the owner once.
+	modelLedRetired atomic.Bool
 }
 
 // savedSettings are the settings as saved (zero when never written); false when they could not be read.
@@ -1305,6 +1309,7 @@ type assistantView struct {
 	ReadonlyMode                    string `json:"readonly_mode"`
 	ExtensionInstructionsMode       string `json:"extension_instructions_mode"`
 	OrchestrationPolicy             string `json:"orchestration_policy"`
+	OrchestrationPolicyNotice       string `json:"orchestration_policy_notice,omitempty"` // model_led_retired: model_led was moved to guided
 	MaxReworkRounds                 int    `json:"max_rework_rounds"`
 	AutopullIdleDirections          bool   `json:"autopull_idle_directions"`
 	AutopullReplenishIdleDirections bool   `json:"autopull_replenish_idle_directions"`
@@ -1507,6 +1512,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ReadonlyMode:                    readonlyModeOf(v),
 		ExtensionInstructionsMode:       settings.NormalizeExtensionInstructionsMode(v.ExtensionInstructionsMode),
 		OrchestrationPolicy:             orchestrationPolicyOf(v),
+		OrchestrationPolicyNotice:       s.modelLedRetiredNotice(),
 		MaxReworkRounds:                 maxReworkRoundsOf(v),
 		AutopullIdleDirections:          autopullIdleDirectionsOf(v),
 		AutopullReplenishIdleDirections: autopullReplenishIdleDirectionsOf(v),
@@ -1724,7 +1730,7 @@ func (s *Service) profileRoutes() {
 	s.handle(assistantwire.RoutePatchAssistantSettings, s.putSettings)
 	admissionapi.RegisterRoutes(s.handle, admissionAPIHost{s})
 	settings.CopyRoutes(s.handle, settingsHost{s, s})
-	settings.ModelLedBundleRoutes(s.handle, settingsHost{s, s})
+	settings.ModelLedBundleRoutes(s.handle)
 	s.autonomyRoutes()
 	s.approvalExplanationRoute()
 	// warm: the app opened the chat tab; get a process ready so the first message skips claude's startup, and say what

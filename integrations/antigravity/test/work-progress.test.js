@@ -63,7 +63,7 @@ test('an attributable native subagent protects its worker across the foreground 
   const worker = { proc: {}, startedAt: now, loadedSessions: new Map(), isSessionLoaded: id => id === SESSION }
   const at = new Date(now).toISOString()
   const old = new Date(now - 60_000).toISOString()
-  const inventory = { running: [], invokedSubagents: new Map([[child, at]]) }
+  const inventory = { runningAll: [], invokedSubagents: new Map([[child, at]]) }
   assert.equal(work.protectsWorker(worker, SESSION, new Map([[child, { status: 'RUNNING' }]]), inventory, true), true)
   assert.equal(work.protectsWorker(worker, SESSION, new Map([[other, { status: 'RUNNING' }]]), inventory, true), false)
   inventory.invokedSubagents.set(child, old)

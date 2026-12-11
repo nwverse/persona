@@ -1083,9 +1083,9 @@ the ordinary probe. The foreground limit still applies. Open approval and questi
 At the limit a verified final export completes the turn. A coordinator explicitly parked in `swarm_wait` can return
 the foreground to idle while its rostered workers continue. A worker must be running in the native summary and
 have recent writes to its own conversation files. Otherwise an unresolved turn gives the user an unknown-result
-notice with a prompt to reconcile the conversation before retrying. An exported report becomes visible through the
-existing transcript cursor. Subsequent model work can open another foreground segment. Transport updates, a steer
-write, and background log growth leave the deadline in place.
+notice with a prompt to reconcile the conversation before retrying. The notice follows the companion's locale.
+An exported report becomes visible through the existing transcript cursor. Subsequent model work can open another
+foreground segment. Transport updates, a steer write, and background log growth leave the deadline in place.
 
 Process protection uses the complete inventory of tasks owned by the worker. The foreground decision uses the
 current input and the task it is waiting for. A silent automatically backgrounded shell can protect its process

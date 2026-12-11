@@ -76,24 +76,25 @@ export function lastRelevantStep(steps: readonly TurnStep[], after = -Infinity):
   return undefined;
 }
 
-function truncatedReply(step: TurnStep, content: string) {
+function truncatedReply(step: TurnStep, content: string, displayOnly = false) {
   if (!step.truncated_fields?.includes("content")) return;
-  const [head, omitted, tail, extra] = content.split(/<truncated (\d+) bytes>/);
-  if (tail === undefined || extra !== undefined) return;
-  return { bytes: Buffer.byteLength(head!) + Number(omitted) + Buffer.byteLength(tail), head: head!.trimEnd(), tail: tail.trimStart() };
+  const [before = "", omitted, after, extra] = content.split(/<truncated (\d+) bytes>/);
+  if (after === undefined || extra !== undefined) return;
+  const head = before.trimEnd(), tail = after.trimStart();
+  if (displayOnly) return { head, tail };
+  if (head.length < 8 || tail.length < 8) return;
+  return { bytes: Buffer.byteLength(before) + Number(omitted) + Buffer.byteLength(after), head: head.slice(0, 8), tail: tail.slice(-8) };
 }
 
 export function replyMatchesStep(step: TurnStep, reply: string, displayOnly = false): boolean {
   const raw = String(step.content ?? "");
   const content = raw.trim();
   if (content === reply) return true;
-  const truncated = truncatedReply(step, displayOnly ? raw : content);
+  const truncated = truncatedReply(step, displayOnly ? raw : content, displayOnly);
   if (!truncated) return false;
   const { bytes, head, tail } = truncated;
   // Compact exports can omit a longer display span than their marker says. This match is only used to replace an overlay.
-  if (displayOnly) return reply.startsWith(head) && reply.endsWith(tail);
-  return head.length >= 8 && tail.length >= 8 && bytes === Buffer.byteLength(reply) &&
-    reply.startsWith(head.slice(0, 8)) && reply.endsWith(tail.slice(-8));
+  return (displayOnly || bytes === Buffer.byteLength(reply)) && reply.startsWith(head) && reply.endsWith(tail);
 }
 
 function hasForegroundWork(turn: TurnActivity): boolean {
@@ -111,8 +112,7 @@ export function completionDue(turn: TurnActivity, elapsed: number, grace: number
 }
 
 interface BackgroundTasks {
-  runningAll?: readonly { started_at?: string }[];
-  running?: readonly { started_at?: string }[];
+  runningAll: readonly { started_at?: string }[];
 }
 
 interface CompletionCursor {
@@ -163,8 +163,7 @@ export function selectForegroundCompletion(turn: TurnActivity & { inputCount: nu
   const streamMatches = !!stream && replyMatchesStep(last, stream);
   if (!quietDue) {
     if (!streamMatches) return undefined;
-    const { runningAll, running } = options.tasks();
-    if (!(runningAll ?? running)?.some(task => Date.parse(task.started_at ?? "") >= since)) return undefined;
+    if (!options.tasks().runningAll.some(task => Date.parse(task.started_at ?? "") >= since)) return undefined;
   }
 
   // Keep a complete stream that the truncated export proves. A complete export already has the authoritative text.
@@ -267,8 +266,8 @@ export function turnCompletionEvidence(history: string, last: TurnStep | undefin
   const text = last.content.trim();
   const full = replyHash(history, index, text);
   const truncated = truncatedReply(last, text);
-  return truncated && truncated.head.length >= 8 && truncated.tail.length >= 8
-    ? { full, edges: edgeHash(history, index, truncated.bytes, truncated.head.slice(0, 8), truncated.tail.slice(-8)) }
+  return truncated?.bytes !== undefined
+    ? { full, edges: edgeHash(history, index, truncated.bytes, truncated.head, truncated.tail) }
     : { full };
 }
 

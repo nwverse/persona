@@ -20,8 +20,7 @@ interface Task {
 }
 
 interface Inventory {
-  running: readonly Task[];
-  runningAll?: readonly Task[];
+  runningAll: readonly Task[];
   invokedSubagents?: ReadonlyMap<string, string>;
 }
 
@@ -32,16 +31,16 @@ interface NativeState {
 
 export const PROBE_MS = 8 * 60_000;
 export const FOREGROUND_LIMIT_MS = 16 * 60_000;
+export const CONVERSATION_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
-const unknownOutcome = {
+const unknownOutcome: Record<string, string> = {
   en: "Result unconfirmed. Check the conversation before retrying.",
-  "zh-Hans": "结果尚未确认。请先查看对话，再重试。",
+  zh: "结果尚未确认。请先查看对话，再重试。",
   ja: "結果を確認できません。再試行の前に会話を確認してください。",
 };
 
 export function unknownOutcomeText(locale = process.env.PERSONA_LANG || Intl.DateTimeFormat().resolvedOptions().locale) {
-  const lang = locale.slice(0, 2).toLowerCase();
-  return unknownOutcome[lang === "zh" ? "zh-Hans" : lang === "ja" ? "ja" : "en"];
+  return unknownOutcome[locale.slice(0, 2).toLowerCase()] ?? unknownOutcome.en;
 }
 
 export function promptProbeMs() {
@@ -58,10 +57,8 @@ export function ownedTasks(worker: Worker | undefined, id: string, tasks: Invent
   if (!worker?.proc || !worker.isSessionLoaded(id)) return [];
   const floor = workFloor(worker, id);
   // An undated record can protect a loaded conversation without proving progress.
-  return (tasks.runningAll ?? tasks.running).filter(task => !(Date.parse(task.started_at ?? "") < floor));
+  return tasks.runningAll.filter(task => !(Date.parse(task.started_at ?? "") < floor));
 }
-
-const conversationId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
 function swarmWorkers(file: string, coordinator: string): string[] {
   try {
@@ -69,7 +66,7 @@ function swarmWorkers(file: string, coordinator: string): string[] {
     const { members } = JSON.parse(readFileSync(file, "utf8"));
     return Object.values(members ?? {}).flatMap(member => {
       const { conversation_id: id, role, killed } = (member ?? {}) as { conversation_id?: unknown; role?: string; killed?: boolean };
-      return typeof id === "string" && conversationId.test(id) && id.toLowerCase() !== coordinator &&
+      return typeof id === "string" && CONVERSATION_ID.test(id) && id.toLowerCase() !== coordinator &&
         role !== "coordinator" && killed !== true ? [id.toLowerCase()] : [];
     });
   } catch {
