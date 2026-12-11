@@ -271,7 +271,7 @@ type Host interface {
 	PageWriteError(err error) error
 	// ProviderRecoveryAt is when a provider's outage named in a turn error is over (usage_limit.go).
 	ProviderRecoveryAt(raw, decorated proto.Session, text string, anchor, now time.Time) (time.Time, bool)
-	// RunHold is how long a run waits for the owner to be away (relay_presence.go).
+	// RunHold is how long a run waits for the owner to be away (relay_drain.go).
 	RunHold(present map[string]time.Time, t Task, due, now time.Time) time.Duration
 	// SameTurn: c is still at the turn that began at turnAt (agents_work.go).
 	SameTurn(c proto.Session, turnAt time.Time) bool

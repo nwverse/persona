@@ -2167,7 +2167,7 @@ explicit user-facing actions still follow the usual visibility rules.
 ## Messages from the system wait for the owner (#4925)
 
 The owner comes first in every assistant conversation, the main chat and leader conversations alike
-(`docs/design/proposals/main-chat-availability.md` 3b rules 1 and 3; `server/internal/assistant/relay_presence.go`).
+(`docs/design/proposals/main-chat-availability.md` 3b rules 1 and 3; `server/internal/assistant/relay_drain.go`).
 What the system puts into a conversation (supervision messages, task notices, late `ask_user` answers, messages from
 other conversations) goes through one per-conversation queue (`assistant.relay`, "Managing its own conversations"):
 

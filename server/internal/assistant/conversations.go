@@ -337,7 +337,7 @@ type relayMsg struct {
 	// version that does not know it drops it on its next save: the relay then shows above the composer until it is
 	// consumed, as an Urgent message ranks as any other.
 	Internal bool `json:"internal,omitempty"`
-	// Urgent: a supervision message with a signal that waits on a decision (relay_presence.go). A version that does
+	// Urgent: a supervision message with a signal that waits on a decision (relay_drain.go). A version that does
 	// not know it drops it on its next save: the message then ranks and waits as any other supervision message.
 	Urgent bool `json:"urgent,omitempty"`
 	// Interject: this supervision message contains a validated decision_reply for a pending round; the node may bring
@@ -348,7 +348,7 @@ type relayMsg struct {
 	QueuedAt time.Time `json:"queued_at,omitzero"`
 	Depth    int       `json:"depth,omitempty"`
 	// DecisionAt is when it began to wait on a decision, where that is later than QueuedAt: it took the place of a
-	// queued message that waited on none (replacing, relay_presence.go).
+	// queued message that waited on none (replacing, relay_drain.go).
 	DecisionAt time.Time `json:"decision_at,omitzero"`
 	// Owner: what the owner themselves just did, their answer on the card of a question asked without waiting
 	// (ask_later.go). It is not held for their presence (holdLocked): it is what they are waiting to see taken up. A
@@ -437,7 +437,7 @@ type relayState struct {
 	// Spawned: the conversations conversation_new opened, by id, until they report back or their parent is told
 	// (spawned.go, #4669).
 	Spawned map[string]spawnedConv `json:"spawned,omitempty"`
-	// Spoke: when the owner last sent each conversation a message, kept for ownerPresentFor (relay_presence.go).
+	// Spoke: when the owner last sent each conversation a message, kept for ownerPresentFor (relay_drain.go).
 	Spoke map[string]time.Time `json:"spoke,omitempty"`
 	// Later: by receiver, what conversation_send with wake: false kept for it, to go in with its next delivered message
 	// (relay_later.go, #11614, #12867). A version that does not know it drops it on its next save: those acknowledgements
@@ -512,7 +512,7 @@ type relayBook struct {
 	placeholderWait map[string]bool
 	// ownerTurns: the conversations whose round the owner is on, in memory only (#6394). While one is set, every
 	// queued message waits, whatever its rank: the owner's own message always goes before the queue. A restart falls
-	// back on the persisted Spoke presence window (relay_presence.go).
+	// back on the persisted Spoke presence window (relay_drain.go).
 	ownerTurns map[string]ownerTurn
 	// ownerNoticeAnnounced: stable "<session>/<relayMsgID>" keys of verified owner-quote messages already surfaced
 	// in a tool-result waiting notice (#18709). In memory only: each queued correction is annotated at most once per
@@ -777,7 +777,7 @@ func (b *relayBook) hopLocked(from, to string, now time.Time) (int, bool) {
 }
 
 // userSpoke: the user sent a message to the conversation, which works for them again (hop 0); what the system has
-// for it waits while they talk (relay_presence.go).
+// for it waits while they talk (relay_drain.go).
 func (s *Service) userSpoke(id string) {
 	b := &s.relays
 	b.mu.Lock()
@@ -981,7 +981,7 @@ func relayText(msg relayMsg, w quoteWords) string {
 }
 
 // queueRelay keeps a message for a conversation until it may go in: its turn ended and the owner is not talking in it
-// (relay_presence.go). The queue is kept in the order the messages came; drainRelays picks by rank. A turn held by an
+// (relay_drain.go). The queue is kept in the order the messages came; drainRelays picks by rank. A turn held by an
 // ask_user waiting for the owner lets go of it after a while (ask_release.go).
 func (s *Service) queueRelay(to string, msg relayMsg) int {
 	b := &s.relays
@@ -1515,7 +1515,7 @@ func (s *Service) takeRelayHeadLocked(id string, msg relayMsg, replayOK bool) (r
 
 // drainRelays delivers the next queued message to every conversation of the machine that is not running (called
 // whenever its list changes: a turn that just ended, or the hub starting with messages still queued). Next is the
-// best-ranked message the owner's presence does not hold (relay_presence.go); it is moved to the head of the queue,
+// best-ranked message the owner's presence does not hold (pickLocked); it is moved to the head of the queue,
 // where the message going in is. A conversation whose messages are all held is drained again when the first hold
 // ends.
 func (s *Service) drainRelays(machine string, list []proto.Session) {
