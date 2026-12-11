@@ -91,7 +91,7 @@ func TestClassifyReadsARecentRunAfterARestart(t *testing.T) {
 		{"started longer ago than the watch timeout", now.Add(-schedule.RunWatchTimeout - time.Minute), false},
 	} {
 		h.setTasks(t, []schedule.Task{task}, run(c.at))
-		_, got := g.OwnerSubscribedTask(ctx, "box", "user-chat", now)
+		_, got := g.ownerSubscribedScheduledTask(ctx, "box", "user-chat", now)
 		if got != c.want {
 			t.Errorf("%s: owner-subscribed = %v, want %v", c.name, got, c.want)
 		}
@@ -103,7 +103,7 @@ func TestClassifyReadsARecentRunAfterARestart(t *testing.T) {
 	h.setTasks(t, []schedule.Task{task}, run(now.Add(-time.Minute)))
 	h.sched.NoteRound("box", "user-chat", "fu_once", "", now.Add(-time.Minute))
 	h.sched.EndRound("box", "user-chat", "fu_once")
-	if _, got := g.OwnerSubscribedTask(ctx, "box", "user-chat", now); got {
+	if _, got := g.ownerSubscribedScheduledTask(ctx, "box", "user-chat", now); got {
 		t.Error("a run whose round ended still counts as under way")
 	}
 }
