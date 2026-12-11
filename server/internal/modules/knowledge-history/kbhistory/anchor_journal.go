@@ -113,7 +113,6 @@ func readHistoryAnchorLog(path string, raw []byte, firstEnd int, c historyAnchor
 	valid := baseEnd
 	offset := baseEnd
 	for offset < len(raw) {
-		lineStart := offset
 		rel := bytes.IndexByte(raw[offset:], '\n')
 		var line []byte
 		var next int
