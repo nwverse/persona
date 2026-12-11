@@ -270,7 +270,7 @@ test('Topics goes through the real repository PATCH to the announced public owne
   greet({ features: ['ui_placements_v1'], ui_placements_owner: owner });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(model.publicPlacementEditorStatus, 'ready');
-  await model.editConversationTopics('compact', 'hidden');
+  await model.editConversationHeader('compact', id, 'hidden');
   assert.deepEqual(requests, [
     { path, method: 'GET', body: '' },
     { path, method: 'PATCH', body: JSON.stringify({ owner, revision: layout.revision, operations: [
@@ -281,7 +281,7 @@ test('Topics goes through the real repository PATCH to the announced public owne
   ]);
   assert.deepEqual(model.publicPlacementRead.layout, receipt.layout);
   greet();
-  await model.editConversationTopics('regular', 'hidden');
+  await model.editConversationHeader('regular', id, 'hidden');
   assert.equal(model.publicPlacementEditorStatus, 'legacy');
   assert.equal(requests.length, 2);
 });

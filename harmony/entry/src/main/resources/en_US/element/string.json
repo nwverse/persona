@@ -11521,20 +11521,16 @@
       "value": "Changes apply to wide HarmonyOS windows."
     },
     {
-      "name": "conversation_layout_topics_shown",
-      "value": "Shown in More"
+      "name": "conversation_layout_in_title",
+      "value": "In the top bar"
     },
     {
-      "name": "conversation_layout_topics_hidden",
-      "value": "Hidden from More"
+      "name": "conversation_layout_in_more",
+      "value": "In More"
     },
     {
-      "name": "conversation_layout_hide",
-      "value": "Hide from More"
-    },
-    {
-      "name": "conversation_layout_show",
-      "value": "Show in More"
+      "name": "conversation_layout_hidden",
+      "value": "Hidden"
     },
     {
       "name": "conversation_layout_restore",

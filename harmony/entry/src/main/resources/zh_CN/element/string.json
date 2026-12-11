@@ -11521,20 +11521,16 @@
       "value": "更改适用于 HarmonyOS 宽窗口。"
     },
     {
-      "name": "conversation_layout_topics_shown",
-      "value": "已在“更多”中显示"
+      "name": "conversation_layout_in_title",
+      "value": "显示在顶栏"
     },
     {
-      "name": "conversation_layout_topics_hidden",
-      "value": "已从“更多”中隐藏"
+      "name": "conversation_layout_in_more",
+      "value": "收起至更多"
     },
     {
-      "name": "conversation_layout_hide",
-      "value": "从“更多”中隐藏"
-    },
-    {
-      "name": "conversation_layout_show",
-      "value": "在“更多”中显示"
+      "name": "conversation_layout_hidden",
+      "value": "隐藏"
     },
     {
       "name": "conversation_layout_restore",

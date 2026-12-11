@@ -121,13 +121,13 @@ import {
 import type { TraySyncDecision, TraySyncSnapshot } from './AssistantTrays';
 import type { ConversationTray } from './ConversationTrayWire';
 import { HubRepository, segment } from './HubRepository';
-import { conversationTopicsPatch } from '../core/ConversationPlacements';
-import type { ConversationTopicsEdit } from '../core/ConversationPlacements';
-import type { UIPlacementFormFactor } from '../core/UIPlacementProjection';
+import { conversationHeaderPatch } from '../core/ConversationPlacements';
+import type { ConversationHeaderAction } from '../core/ConversationPlacements';
+import type { UIPlacementChoice, UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { UIPlacementReads } from '../core/UIPlacementReads';
 import type { UIPlacementEditorStatus } from '../core/UIPlacementReads';
 import { UI_PLACEMENTS_FEATURE } from '../core/UIPlacementsLegacyCompat';
-import type { PublicUIPlacementRead } from '../core/UIPlacementsLegacyCompat';
+import type { UIPlacementRead } from '../core/UIPlacementsLegacyCompat';
 import type { UIPlacementPatch } from './UIPlacementsWire';
 import { groupUserImages, transcriptItemImageVersion, transcriptItemSourceMachine } from '../core/MessageImageGallery';
 import { parseAssistantActionSource } from '../core/CardReplyPlace';
@@ -540,9 +540,9 @@ export class ClientModel {
   private pendingContinuationDraft: PendingContinuationDraft | undefined = undefined;
   private pendingComposeDraft: PendingContinuationDraft | undefined = undefined;
   @Trace rememberedHubModules: string[] | null = null;
-  @Trace publicPlacementRead: PublicUIPlacementRead | undefined = undefined;
+  @Trace publicPlacementRead: UIPlacementRead | undefined = undefined;
   @Trace publicPlacementEditorStatus: UIPlacementEditorStatus = 'offline';
-  private readonly placementReads = new UIPlacementReads((value: PublicUIPlacementRead | undefined) => {
+  private readonly placementReads = new UIPlacementReads((value: UIPlacementRead | undefined) => {
     this.publicPlacementRead = value;
   }, (status: UIPlacementEditorStatus) => {
     this.publicPlacementEditorStatus = status;
@@ -3345,10 +3345,10 @@ export class ClientModel {
     return k.length ? this.local.put(this.agentsDisplayKey(profileId), JSON.stringify(Wire.payload(k, v))).catch(() => {}) : Promise.resolve();
   }
   dismissAgentIntroducedUnreadHint(): void { this.agentIntroducedUnreadHintDismissed = true; this.local.put('agents-introduced-unread-hint-dismissed', '1').catch(() => {}); }
-  async editConversationTopics(formFactor: UIPlacementFormFactor, edit: ConversationTopicsEdit): Promise<void> {
+  async editConversationHeader(formFactor: UIPlacementFormFactor, id: ConversationHeaderAction, edit: UIPlacementChoice): Promise<void> {
     const read = this.publicPlacementRead;
     if (!read || !this.connected || this.viewerRole !== 'full') return;
-    const patch = conversationTopicsPatch(read, formFactor, edit);
+    const patch = conversationHeaderPatch(read, formFactor, id, edit);
     if (patch) await this.placementReads.patch(patch);
   }
 
