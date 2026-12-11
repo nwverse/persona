@@ -64,6 +64,7 @@ var componentHooks = []struct {
 	// the root's password card and 1Password store tests: the outcome's shape and its five statuses, the output's
 	// bound and the store's arguments (#7891)
 	{"internal/assistant/secrets/hooks.go", 8},
+	{"internal/assistant/owndb/hooks.go", 1}, // the root's second database name test, kept in its registered path (#7891)
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +
