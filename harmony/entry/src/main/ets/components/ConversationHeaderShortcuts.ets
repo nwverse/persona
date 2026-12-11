@@ -64,21 +64,29 @@ export struct ConversationHeaderShortcuts {
       this.layout.visibility.get(TOPICS_PLACEMENT) !== 'hidden' && (this.showTopicsBadge || this.topicsPinned);
   }
 
+  @Computed get titleButtons(): ChatActionEntry[] {
+    return this.actions.filter((item: ChatActionEntry) => conversationHeaderBinding(item.identity || '')?.id !== TOPICS_PLACEMENT);
+  }
+
+  @Builder topicsBadge() {
+    if (this.showTopics) ConversationTopicsHeaderBadge({
+      model: this.model, conversationId: this.model.selected.session || this.model.selected.id,
+      pinned: this.topicsPinned,
+      onOpen: () => { if (this.showTopics) this.onTopics(); }
+    })
+  }
+
   build() {
-    if (this.showTopics || this.actions.length > 0) {
+    // The existing badge can render nothing. Give it no extra row until there are pinned title buttons.
+    if (this.titleButtons.length === 0) this.topicsBadge()
+    else {
       Row({ space: Tokens.spaceS }) {
-        if (this.showTopics) ConversationTopicsHeaderBadge({
-          model: this.model, conversationId: this.model.selected.session || this.model.selected.id,
-          pinned: this.topicsPinned,
-          onOpen: () => { if (this.showTopics) this.onTopics(); }
-        })
-        ForEach(this.actions, (item: ChatActionEntry) => {
-          if (conversationHeaderBinding(item.identity || '')?.id !== TOPICS_PLACEMENT) {
-            PhoneIconButton({ symbol: item.symbol || Symbols.document, label: item.title,
-              controlDiameter: Math.max(this.diameter, Tokens.touch), identity: 'chat.title.' + item.identity, action: () => {
-                if (this.canRun(item.identity || '')) item.action();
-              } })
-          }
+        this.topicsBadge()
+        ForEach(this.titleButtons, (item: ChatActionEntry) => {
+          PhoneIconButton({ symbol: item.symbol || Symbols.document, label: item.title,
+            controlDiameter: Math.max(this.diameter, Tokens.touch), identity: 'chat.title.' + item.identity, action: () => {
+              if (this.canRun(item.identity || '')) item.action();
+            } })
         }, (item: ChatActionEntry) => this.model.scope() + ':' + String(this.model.connectionGeneration()) + ':' +
           this.model.target() + ':' + item.identity + ':' + item.title)
       }.flexShrink(0)
