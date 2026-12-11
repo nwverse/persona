@@ -65,11 +65,12 @@ func (c *conversation) connect(woken bool) error {
 	}
 	style := tone()
 	c.mu.Lock()
-	snap, waiting, hasTTS := c.snap, c.waiting(), c.tts != nil
+	snap, waiting, hasTTS, avatar := c.snap, c.waiting(), c.tts != nil, c.avatarAtStart(c.w)
 	c.mu.Unlock()
 	in := prompts.VoiceInstructions{
 		Lang: string(c.language()), Owner: c.pl.cfg.Owner, Assistant: style.AssistantName, ToneCard: style.Block,
 		Notes: c.pl.cfg.Notes, History: clipHistory(history), Target: snap, Waiting: waiting, Paused: woken, TTS: hasTTS,
+		Avatar: avatar,
 	}
 	tools := c.toolSet()
 	var rate int
@@ -90,6 +91,7 @@ func (c *conversation) connect(woken bool) error {
 		return errors.New("closed")
 	}
 	c.up, c.ready, c.connectedAt = up, true, time.Now()
+	c.avatarTellLocked() // the avatar went live or off while the session started
 	c.dictationPartial = partial
 	c.textOnly = textOnly
 	gen := c.gen
@@ -279,6 +281,7 @@ func (c *conversation) startSession(ctx context.Context, up upLink, w wire, p *P
 	in prompts.VoiceInstructions, tools []string, textOnly bool, onStarted ...func(event)) (int, error) {
 	s := session{Model: model, Voice: voice, InputRate: p.inputRate(), Instructions: c.instructions(in, tools),
 		Tools: toolDecls(tools, c.meeting != nil, string(c.language())), TextOnly: textOnly}
+	c.avatarToldAt(up, w, in, tools, s.Instructions)
 	return startUpstream(ctx, up, w, p, s, onStarted...)
 }
 

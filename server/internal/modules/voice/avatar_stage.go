@@ -97,6 +97,10 @@ type avatarStage struct {
 	relaying bool
 	view     bool            // the app shows the video (avatar_view)
 	out      *avatarVideoOut // the app's video socket
+	// viewSaid: an avatar_view came (apps send their first after ready, after the call's first session started);
+	// viewWhileOff: the last one came while the avatar was off (apps stop showing an avatar that is off, and say again
+	// once it starts), so it says nothing of the page once the avatar is starting again (avatar_instructions.go).
+	viewSaid, viewWhileOff bool
 	// lastKey is when a keyframe was last asked for; keyOwed: none came since.
 	lastKey time.Time
 	keyOwed bool
@@ -234,6 +238,7 @@ func (c *conversation) avatarState(state, reason string) {
 		return
 	}
 	a.state, a.reason = state, reason
+	c.avatarTellLocked() // the upstream session is told whether its face is seen (avatar_instructions.go)
 	if !c.started {
 		return // ready says it
 	}
@@ -942,10 +947,15 @@ func (c *conversation) avatarView(on bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	a := c.av
-	if a == nil || a.view == on {
+	if a == nil {
+		return
+	}
+	a.viewSaid, a.viewWhileOff = true, a.state == avatarOff
+	if a.view == on {
 		return
 	}
 	a.view = on
+	c.avatarTellLocked()
 	switch {
 	case on:
 		c.avatarRun(time.Now())

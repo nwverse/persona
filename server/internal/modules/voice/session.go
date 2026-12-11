@@ -214,6 +214,10 @@ type conversation struct {
 	// with its type byte (writeApp); set before ready, never cleared.
 	av    *avatarStage
 	typed atomic.Bool
+	// faceTold is what the current upstream session was told of the avatar's face (avatar_instructions.go); faceTellMu
+	// keeps the updates to it one at a time, in order.
+	faceTold   avatarTold
+	faceTellMu sync.Mutex
 }
 
 type outFrame struct {
