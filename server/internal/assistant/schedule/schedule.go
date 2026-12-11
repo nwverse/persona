@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3596,7 +3598,19 @@ func (c *Component) stateWithoutManagerCards(machine, id string) (state string, 
 // that is only still working is not told (it ends by itself) and clears the mark, as does one no longer waiting. A
 // muted conversation is not pushed. A quiet task (pushesOnlyAsked) is pushed all the same, as its failed runs are
 // (run_failed): this says it did not run, not what it found.
+//
+// TellWaitingSkip is the run-id-less entry point for callers that do not know the skipped run's id; the log then infers
+// the run by session/time, which cannot see RunSkipped (RunForSession excludes it) and can attach the notice to the
+// previous run. Production skip paths use TellWaitingSkipRun with the recorded ScheduleRun.ID.
 func (s *Component) TellWaitingSkip(ctx context.Context, t Task, m assistantwire.Device) {
+	s.TellWaitingSkipRun(ctx, t, m, "")
+}
+
+// TellWaitingSkipRun is TellWaitingSkip carrying the exact ScheduleRun.ID of the skipped occurrence. The id is pushed
+// through to the notification record so it displays the skipped run (status skipped), never the earlier run the
+// session/time inference would pick. The notification id is deterministic per run so a redelivered or retried tell for
+// the same occurrence updates one record instead of duplicating it. An empty runID keeps the legacy random id.
+func (s *Component) TellWaitingSkipRun(ctx context.Context, t Task, m assistantwire.Device, runID string) {
 	if t.PageID != "" {
 		s.host.PageStatusChanged(t.PageID)
 		return
@@ -3630,16 +3644,32 @@ func (s *Component) TellWaitingSkip(ctx context.Context, t Task, m assistantwire
 	}
 	skipTitle := i18n.T(l, "assistant-schedule.waiting_skipped", i18n.Args{"name": name})
 	skipBody := i18n.T(l, "assistant-schedule.waiting_skipped_body")
-	notifID := "ntf_" + randomHex(8)
+	notifID := waitingSkipNotifID(runID)
 	_ = s.host.PushRoutine(ctx, cardScheduleSkipped, assistantwire.Notification{ID: notifID, Subtitle: m.Name, DeviceID: m.ID, SessionID: t.RunSessionID,
-		Title: skipTitle, Body: skipBody}, t.ID, name, "", assistantwire.NotificationRunStatusSkipped, t.Space, true) // the task's own space: "" is the main one
+		Title: skipTitle, Body: skipBody}, t.ID, name, runID, assistantwire.NotificationRunStatusSkipped, t.Space, true) // the task's own space: "" is the main one
+}
+
+// waitingSkipNotifID derives the deterministic notification id for one skipped run. Run ids are unique per recorded
+// occurrence, so the digest names that occurrence; a run without an id keeps the per-push random id of the legacy path.
+func waitingSkipNotifID(runID string) string {
+	if runID == "" {
+		return "ntf_" + randomHex(8)
+	}
+	sum := sha256.Sum256([]byte("schedule-waiting-skip:" + runID))
+	return "ntf_skip_" + hex.EncodeToString(sum[:12])
 }
 
 func (c *Component) SkipRun(run ScheduleRun, why error) error {
+	_, err := c.SkipRunID(run, why)
+	return err
+}
+
+// SkipRunID records the skip and returns the persisted ScheduleRun.ID, including the id RecordRun assigns when the
+// caller left it empty, so a follow-up notice can attach to exactly this skipped run.
+func (c *Component) SkipRunID(run ScheduleRun, why error) (string, error) {
 	run.Status, run.Error = RunSkipped, i18n.Localize(why, c.host.Lang(context.Background())) // the history keeps it in the user's language
 	run.NotReady = errors.Is(why, c.host.ErrNotReady())
-	c.RecordRun(run)
-	return why
+	return c.RecordRun(run), why
 }
 
 const RunWatchTimeout = 30 * time.Minute
