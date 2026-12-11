@@ -1,6 +1,7 @@
-package assistant
+package parkwatch
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -10,12 +11,13 @@ import (
 // A bare clock needs explicit wait language. Never guess tomorrow for a past time,
 // accept multiple times, or interpret an observation duration as a deadline.
 var reportWaitClock = lazyre.New(`\b([01][0-9]|2[0-3]):([0-5][0-9])\b`)
+var reportWaitDate = lazyre.New(`\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2}))?\b`)
 
-func reportedWaitDeadline(text string, now time.Time, loc *time.Location) (time.Time, bool) {
+func ReportedWaitDeadline(text string, now time.Time, loc *time.Location) (time.Time, bool) {
 	if loc == nil {
 		loc = time.UTC
 	}
-	dates := closeoutDate.FindAllString(text, -1)
+	dates := reportWaitDate.FindAllString(text, -1)
 	if len(dates) == 1 {
 		at, err := time.Parse(time.RFC3339, dates[0])
 		if len(dates[0]) == len(time.DateOnly) {
@@ -44,16 +46,22 @@ func reportedWaitDeadline(text string, now time.Time, loc *time.Location) (time.
 		return time.Time{}, false
 	}
 	at := time.Date(local.Year(), local.Month(), local.Day(), clock.Hour(), clock.Minute(), 0, 0, loc)
-	return at, !at.Before(now.Add(parkMin)) && !at.After(now.Add(parkMax))
+	return at, !at.Before(now.Add(ParkMin)) && !at.After(now.Add(ParkMax))
 }
 
-func reportedTimedAction(text string, now time.Time, loc *time.Location) bool {
-	at, ok := reportedWaitDeadline(text, now, loc)
+func ReportedTimedAction(text string, now time.Time, loc *time.Location) bool {
+	at, ok := ReportedWaitDeadline(text, now, loc)
 	// i18n-ignore: literal Agent next-action inputs, not an owner approval.
 	return ok && at.After(now) && !containsAny(strings.ToLower(text), []string{"approval", "decision", "批准", "拍板", "决定"})
 }
 
-func reportedWaitIntent(text string) bool {
+func ReportedWaitIntent(text string) bool {
 	// i18n-ignore: literal Agent report inputs.
 	return containsAny(strings.ToLower(text), []string{"wait", "until", "after", "等", "待", "需主对话", "まで", "以降"})
+}
+
+func containsAny(text string, words []string) bool {
+	return slices.ContainsFunc(words, func(word string) bool {
+		return strings.Contains(text, word) || strings.Contains(word, text)
+	})
 }
