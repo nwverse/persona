@@ -141,9 +141,6 @@ func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launche
 		if h == nil || h != n.runtimes.discoveredAgyAssistant() {
 			return nil, nil
 		}
-		if strings.TrimSpace(env["GOOGLE_GEMINI_BASE_URL"]) != "" && env["PERSONA_AGY_MODEL_PROVIDER"] == "" {
-			env["PERSONA_AGY_MODEL_PROVIDER"] = "gemini"
-		}
 		return buildAgyChannelSpec(launcher, "", env), nil
 	}
 	return n.agyChannelFor(ctx, launcher)
@@ -151,13 +148,14 @@ func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launche
 
 func buildAgyChannelSpec(id, rev string, envMap map[string]string) *agyChannelSpec {
 	hasKey := strings.TrimSpace(envMap["GEMINI_API_KEY"]) != ""
+	hasBaseURL := strings.TrimSpace(envMap["GOOGLE_GEMINI_BASE_URL"]) != ""
 	provider := strings.TrimSpace(envMap["PERSONA_AGY_MODEL_PROVIDER"])
-	if hasKey && provider == "" {
-		envMap["PERSONA_AGY_MODEL_PROVIDER"] = "gemini"
-		provider = "gemini"
+	if (hasKey || hasBaseURL) && provider == "" {
+		envMap["PERSONA_AGY_MODEL_PROVIDER"] = agyGeminiProvider
+		provider = agyGeminiProvider
 	}
 	authMode := "oauth"
-	if strings.EqualFold(provider, "gemini") || hasKey {
+	if strings.EqualFold(provider, agyGeminiProvider) || hasKey {
 		authMode = "gemini-api-key"
 	}
 	if authMode == "oauth" && len(envMap) == 0 {
@@ -231,7 +229,7 @@ func (rh *RuntimeHost) wakeAgyBridge() {
 	}
 }
 
-// EnableAutoCompanions turns on automatic supervision of built-in companions (Antigravity `agy`, `opencode`, and
+// EnableAutoCompanions turns on automatic supervision of built-in companions (Antigravity `agy`, `opencode`, Kiro CLI, and
 // Antigravity Desktop on macOS) once Listen runs. Production nodes (`personad node --attach` and `personad node --stdio`)
 // enable this; unit test fixtures leave it off so the host machine's installed CLIs and desktop apps never join
 // synthetic runtime tests.
@@ -760,6 +758,34 @@ func builtinAgyPackageHash() string {
 		return ""
 	}
 	return pkg.Hash
+}
+
+// localAgyAccount reports whether an external agy companion that said hello is, for model.run, the node's own local
+// agy sign-in (#28936). model.run runs the node's own agy CLI over the node's agy directory and nothing through the
+// runtime, so it may answer for that runtime's launcher only when the launcher is that same account on this computer
+// (#12120: a runtime on another account or backend never runs on the local sign-in). All of these hold: the runtime's
+// own process connected on this node's socket (not a daemon's link, a pipe or a relay, whose peer is not the runtime)
+// as the node's user; it is the default agy runtime, not a custom runtime id (another agy directory or wrapper,
+// docs/integrations/runtimes.md "Antigravity CLI") nor a remote-agent instance; it runs this node's own companion
+// package; and the agy directory it declares (data_dir) is the node's.
+func (rh *RuntimeHost) localAgyAccount(h *runtimeConn, hello runtimeHello) bool {
+	if hello.Runtime != agyRuntimeID || hello.Caps.RemoteAgent || !filepath.IsAbs(hello.DataDir) {
+		return false
+	}
+	h.mu.Lock()
+	local := h.daemon == "" && h.pid > 0 && h.sameUser
+	h.mu.Unlock()
+	if !local {
+		return false
+	}
+	if hash := builtinAgyPackageHash(); hash == "" || hello.CompanionHash != hash {
+		return false
+	}
+	home := userHome()
+	if n := rh.current(); n != nil && n.home != "" {
+		home = n.home
+	}
+	return sameDir(hello.DataDir, agyDataRootIn(home))
 }
 
 // isOutdatedExternalAgy reports whether hello is an external agy companion whose companion_hash differs from the

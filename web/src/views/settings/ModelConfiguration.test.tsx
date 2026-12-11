@@ -491,7 +491,7 @@ describe("a provider this use can't pick", () => {
   it("does not misclassify an offline or outdated compatible runtime on Lark /agent as incompatible", async () => {
     use = LARK;
     readonly = { ...child(), id: TWIN.id, name: "Inbox Agent", fields: [] };
-    for (const statusText of ["Machine offline", "Node needs an update"]) {
+    for (const statusText of ["Machine offline", "Persona on that computer needs an update"]) {
       current = {
         ...child(),
         effective: { provider: "launcher.grok" },

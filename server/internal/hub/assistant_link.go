@@ -66,6 +66,10 @@ var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() 
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
 		switch pattern {
+		case assistantwire.RouteUIPlacementsGet, assistantwire.RouteUIPlacementsPatch,
+			assistantwire.RoutePrivatePlacementsGet, assistantwire.RoutePrivatePlacementsPatch:
+			api.HandleFunc(pattern, h.forwardUIPlacements)
+			continue
 		case assistantwire.RouteCapabilityInspect:
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 				if !isFullCredential(principalOf(r.Context())) {
@@ -662,6 +666,7 @@ func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
 	}
 	devices := out.devices
 	res.Devices = &devices
+	res.GradingBasis = out.gradingBasis
 	if out.kept > 0 {
 		res.Kept = out.kept
 	}

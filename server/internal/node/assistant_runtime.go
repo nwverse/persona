@@ -372,6 +372,19 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if isAgy && proto.IsOrchestratorModelID(pickedModel) {
 		pickedEffort = ""
 	}
+	recordedEffort := pickedEffort
+	if isAgy && pickedModel != "" && pickedEffort != "" {
+		pickedModel, pickedEffort = n.agyRuntimeModelEffort(launcher, pickedModel, pickedEffort)
+	}
+	main, mainKnown := ctx.Value(runtimeMainConversationKey{}).(bool)
+	if !mainKnown {
+		main = st.IsMain
+	}
+	main = main && !isGuest && origin != originInbox
+	writeProfile, boundaryErr := n.runtimeWriteBoundary(ctx, h, cwd, main)
+	if boundaryErr != nil {
+		return "", boundaryErr
+	}
 	var memDir string
 	if !isGuest {
 		n.assistantRuntimeSkillsForSend(cwd)
@@ -387,7 +400,15 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	} else {
 		environment, releaseEnv, bindEnv = n.assistantEnvForRuntimeLease(h, cwd, id)
 	}
+	environment, releaseCache, bindCache, restartCache := n.agyCacheWarmEnvironment(ctx, h, id, launcher, agyChannel, environment, isGuest || origin == originInbox)
+	defer releaseCache()
 	turn := map[string]any{"assistant": true}
+	if restartCache {
+		turn["restart_worker"] = true
+	}
+	if main && isAgy {
+		writeProfile.apply(turn, h)
+	}
 	if memDir != "" {
 		turn["memory_dir"] = memDir
 	}
@@ -423,6 +444,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	if startedNew {
 		startParams := map[string]any{"cwd": cwd, "assistant": true}
+		if main && isAgy {
+			writeProfile.apply(startParams, h)
+		}
 		if environment != nil {
 			startParams["env"] = environment
 		}
@@ -557,6 +581,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			st.AutoDegraded = true
 		}
 		id = s.SessionID
+		bindCache(id)
 		if localAgy && id != "" {
 			defer n.typing.lock(id)()
 		}
@@ -604,13 +629,13 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			}
 		}
 	} else {
-		n.noteModes(id, mode, pickedEffort)
+		n.noteModes(id, mode, recordedEffort)
 		if m := n.assistantModeOf(id); m != "" {
 			turn["mode"] = m
 		}
 	}
 	originStateChanged := !deferOriginPersist && (st.Origin != origin || st.OriginKnown != originKnown)
-	if startedNew || !known || !st.RuntimeAssistant || st.Launcher != launcher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (remote && !wasRemote) || originStateChanged || (isGuest && (st.Guest == nil || st.GuestKind == "")) {
+	if startedNew || !known || !st.RuntimeAssistant || st.IsMain != main || st.Launcher != launcher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (remote && !wasRemote) || originStateChanged || (isGuest && (st.Guest == nil || st.GuestKind == "")) {
 		if st.StartedAt.IsZero() {
 			st.StartedAt = time.Now().UTC()
 		}
@@ -618,7 +643,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		if !deferOriginPersist {
 			st.Origin, st.OriginKnown = origin, originKnown
 		}
-		st.RuntimeAssistant = true
+		st.RuntimeAssistant, st.IsMain = true, main
 		if isGuest {
 			if st.Guest == nil {
 				st.Guest = slices.Clone(guestTools)
@@ -633,7 +658,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		n.state.put(id, st)
 	}
 	if !deferOriginPersist {
-		n.persistModes(id, mode, pickedEffort, modeExplicit && origin != originInbox)
+		n.persistModes(id, mode, recordedEffort, modeExplicit && origin != originInbox)
 		if startedNew {
 			if st.AutoDegraded {
 				n.setAutoDegraded(id, true)
@@ -826,7 +851,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		params["mode"] = mode
 		sendAutoDegraded = true
 		if !deferOriginPersist {
-			n.noteModes(id, mode, pickedEffort)
+			n.noteModes(id, mode, recordedEffort)
 			n.persistModes(id, mode, pickedEffort, modeExplicit)
 			n.setAutoDegraded(id, true)
 		}
@@ -855,7 +880,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			mode = proto.ModeBypass
 			sendAutoDegraded = true
 			if !deferOriginPersist {
-				n.noteModes(id, mode, pickedEffort)
+				n.noteModes(id, mode, recordedEffort)
 				n.persistModes(id, mode, pickedEffort, modeExplicit)
 				n.setAutoDegraded(id, true)
 			}
@@ -905,14 +930,15 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			cur.RuntimeAssistant = true
 			return true
 		})
-		n.noteModes(id, mode, pickedEffort)
-		n.persistModes(id, mode, pickedEffort, modeExplicit && origin != originInbox)
+		n.noteModes(id, mode, recordedEffort)
+		n.persistModes(id, mode, recordedEffort, modeExplicit && origin != originInbox)
 		if sendAutoDegraded {
 			n.setAutoDegraded(id, true)
 		} else if modeExplicit && mode != "" && mode != "auto" {
 			n.setAutoDegraded(id, false)
 		}
 	}
+	bindCache(id)
 	n.state.clearStopAfterAssistantInput(id, previousStopAt)
 	if h.agent() == agyAgent {
 		n.clearAgyStopped(id, sentAt)

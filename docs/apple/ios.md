@@ -346,11 +346,17 @@ Chat page:
     forwards), so the bar keeps its width; Share as Image is the first row of the picker. Messages not sent yet, the Mac and
     Apple Vision Pro keep Share.
   - **Forward To** (`ForwardSheet`): Share as Image, the message being forwarded, Persona (Main Chat, unless that is this
-    chat) and New Agent…, then Recent (`ForwardMemory`: the last 8 targets per hub group, ids only, never synced, gone with
-    the group) and each computer's live Agents in the Machines order, latest first (`ForwardTargets`: same hub, takes
-    messages, computer online, never this chat or Health). Search matches titles, Agents, projects and computers, and also
-    finds ended Agents (the send resumes them) and Persona's other conversations. The lists are the sessions the app holds,
-    read once as the sheet opens.
+    chat) and New Agent…, then the chats in the order the app lists them elsewhere, under the same headings (#28723,
+    `ForwardTargets`: same hub, takes messages, computer online, never this chat or Health). Persona's chats as the sidebar
+    lists them (`AssistantSidebarGroups.chats`, the one function the sidebar draws Directions, Waiting for You and Recent
+    from: Directions under their names, then Waiting for You and Recent, what the attention limit folds away in its place);
+    the Agents as the Agents list lists them (`AgentListSections`: the list's projection
+    with its own settings, `AgentListSettings`, walked by `AgentListRows` with every fold open, so a folded section's or
+    an idle row's Agent is in its place); Agents the list does not have, by computer in the list's order; Persona's chats
+    past Recent last, under Other Persona Chats. Search only leaves out what does not match (titles, Agents, projects,
+    computers) and also finds ended Agents (the send resumes them). The lists are the sessions the app holds, read once as
+    the sheet opens. Forward To no longer lists the chats forwards went to lately first; what an earlier version kept goes
+    with its hub group (`ForwardMemory.forget`).
   - **Picking a target** reads the whole message when the chat holds it cut (`/items/{iid}/full`) and the photos of your own
     message, then opens the target's chat (`AppModel.forward`) with the forward over its box (`composerContexts`, like a
     quote, × takes it off) and a line saying where it comes from and goes ("From MacBook Pro · to Codex on Mac Studio"), the
@@ -904,6 +910,10 @@ Inspired by dot and ChatGPT App (user-provided screenshots). Code in `Persona/Vi
   Copy shows a confirmation on the large avatar's name capsule or as a toast in the shell. Slow / offline networks replace the name with spinner + Waiting for network / Connecting… / Updating…,
   and the menu's first item becomes Connection details.
 - Left circular **Chat history** button opens the sidebar; right circular **New chat** button (disabled on the new-chat page). Both icon-only.
+- **Share conversation** is the title menu's first item. On a phone's drawer bar (the Tab Bar layout and the Sidebar layout,
+  `drawerRow`) it is the only Share entry: New Chat stands alone on the right, and the title capsule takes the room, as wide as
+  the name up to the space between the face and New Chat (#29040). The Assistant | Agents switch bar, the iPhone Duo side
+  rail and the iPad bar keep a round Share button too.
 - **Assistant model menus** request `purpose=assistant` for both launchers and their models, including the new-chat
   composers and the typed-model sheet. They use the assistant catalog separately from New Agent's cached list: on a
   Paseo computer, a shell launcher can share a provider's name while running different credentials and models.

@@ -143,6 +143,8 @@ type Options struct {
 	// Pages draws the assistant's pages (Dashboards, #15017) under the reserved extension id PagesExtension
 	// (pages_hook.go); nil: there are none (only the default manager has them).
 	Pages Pages
+	// LegacyUIPlaces filters the existing UI discovery feed at the Manager's export boundary.
+	LegacyUIPlaces func([]UIPlace) []UIPlace
 }
 
 // Manager is the extensions, connectors and bots as the manager runs them.
@@ -695,6 +697,9 @@ func (h *Manager) SyncModules(modules moduleswitch.Set) {
 	select {
 	case <-h.started:
 		h.syncCacheMonitor()
+		if h.syncGitHubConnector() && h.opts.MCPToolsChanged != nil {
+			h.opts.MCPToolsChanged()
+		}
 	default:
 	}
 }

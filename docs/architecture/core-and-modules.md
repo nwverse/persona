@@ -201,7 +201,7 @@ Because a missing flag means off, every flag a client gates on has to be announc
   the same choices. For built-ins that declare `"hot_reload": true`, the settings coordinator applies subsequent
   choices in commit order after the database releases the row lock. It refreshes MCP discovery and the manager's
   advertised capabilities after publication. Second opinion, briefing, web publishing, personal to-dos, weekly review,
-  Task Workspace, and Cache Monitor accept live changes. Second opinion retains its per-manager quota, briefing finishes
+  Task Workspace, Cache Monitor, and GitHub accept live changes. Second opinion retains its per-manager quota, briefing finishes
   admitted runs with the same runner, and publishing confirms work through the same port. Core owns the single to-do
   reminder job. Weekly review and Task Workspace cancel and join their jobs on disable. The extension host reconciles
   Cache Monitor's registry entry and UI with the published switch before the settings write returns. Its extension
@@ -404,8 +404,10 @@ an extension's GitHub connector can still take the id (`TestManagerWithoutGitHub
 `scripts/ci/server.sh build` runs "Builds without the connector modules" with both tags, and
 `scripts/ci/core-only-smoke.py` checks that a core-only hub lists no GitHub connector.
 Its `module.json` declares `feature` = `module.github`, so a hub whose manager loaded the module announces it.
-Switched off in the `modules` row, `githubport` hands the manager no factory, so the connector is absent as in a build
-without it (`TestManagerWithoutGitHub` runs both ways).
+Live module updates are applied per Manager. Switching off withdraws its built-in connector and joins its background
+workers before another module change can start them again. Switching on restores the saved connector switch, feeds,
+options and token source before the new connector can run. An installed extension holding the `github` connector id
+keeps it through either change. When that extension gives up the id, the built-in connector returns if its module is on.
 
 The iMessage connector (`server/internal/modules/imessage`, #13936) is the same kind of connector, with a second side:
 the reader of a Mac's Messages runs in that Mac's node. The manager reaches the connector through the contract
@@ -488,6 +490,12 @@ needs in its own terms:
   `rexhost`/`rexcli` through `server/internal/modules/all/node/enginesextra.go`; without it or when switched off,
   `node.info` reports Tern and Rex as unavailable without calling external binaries, selecting Tern or Rex returns an
   error, and core engines keep working.
+
+The hub relays the default manager's effective extra-engine switch to connected computers through `node.configure`.
+Each computer's own manager delivers the call. A computer that reconnects gets the same policy in its handoff.
+Turning the module off removes the Tern and Rex views, watchers and terminal streams while preserving the saved
+engine choice and the other live hosts. Turning it back on restores the selected extra hosts and refreshes the
+engine picker through the existing `engines.changed` event.
 
 Such a module keeps its manager side small: the module's root package (`internal/modules/<id>`) holds only its
 manifest and a `modapi.Module` that registers nothing, and `internal/modules/all` lists it, so a hub announces its flag
@@ -682,9 +690,9 @@ chosen extension or on the phone. The apps' composer dictation is core; the exte
 `dictation` feature. Still in the core and named by string, to move as the host serves their slots: the channel kind
 (`channel.KindVoice`), `assistantwire.PluginsVoice`, the `voice` and `speech` extension points, the extension host's
 glue (`internal/extmgr/voice_extension.go`) and the `hub-voice_extension.*` strings. The official `voice` package
-(#16264) takes the built-in's row over as volc's does ("Modules from extensions"); the host keeps two guarantees for
-it on any build: its key follows its address (`isVoiceProvider`), and the default meeting transcription (`""`) follows
-the built-in's verified successor, never a package installed fresh. A gateway change restarts only the built-in. The developer tool
+(#16264) takes the built-in's row over as volc's does ("Modules from extensions"); the host keeps one guarantee for it
+on any build (`isVoiceProvider`): the default meeting transcription (`""`) follows the built-in's verified successor,
+never a package installed fresh. Its keys stay when its addresses change, as the built-in's do (#28946). A gateway change restarts only the built-in. The developer tool
 `server/scripts/transcribelive` measures live transcription and reads the knowledge base.
 
 ### Recording
@@ -830,7 +838,7 @@ which the kernel announces while it is loaded (it left `modapi.ClientModules` wi
   aliases); the `health_intake` table and its SQL stay in `internal/db`; the tool's description stays in
   `server/internal/prompts/mcp/health`. The Health *space* (its conversations' directory, policies and outbound
   confirmation, `server/internal/assistant/health.go`) is core: every core tool's space check reads it.
-  Tell Health (#14714, `server/internal/assistant/health_tell.go`) also belongs to the core, alongside workout uploads:
+  Tell Health (#14714, `server/internal/assistant/healthtell`) also belongs to the core, alongside workout uploads:
   it stores receipts and controls Health conversations, their delivery and their training-chat pointer. Its route
   and `health_tell` capability remain available when the Health data module is absent or switched off.
 - **Tests**: the module's tests run on a fake core (`fakecore_test.go`); the water import's acceptance also runs on the

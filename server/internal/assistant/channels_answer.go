@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -83,7 +84,7 @@ func (s *Service) checkChannelRun(id string) (unrelated bool) {
 	if err != nil {
 		return // the hub could not be asked: next tick
 	}
-	look := channel.Look{Exists: exists, Working: working(sess), Offline: sess.Status == proto.StatusOffline, Background: channel.Background(sess),
+	look := channel.Look{Exists: exists, Working: channel.Working(sess), Offline: sess.Status == proto.StatusOffline, Background: channel.Background(sess),
 		Lang: s.botLang(ctx)}
 	if !exists {
 		d, _, _ := s.deviceKnown(ctx, r.MachineID)
@@ -420,10 +421,9 @@ func (s *Service) channelAnswered(ctx context.Context, machine, session string) 
 	return ok && c.clock().Sub(at) < window
 }
 
-// transientRetryTurn is a failed turn the mechanical auto-continue loop will retry. Mirroring each attempt would
-// present transient retry state as a series of final answers; the chain's eventual non-transient turn mirrors as usual.
+// transientRetryTurn is a failed turn the mechanical auto-continue loop will retry, suppressing intermediate mirrors.
 func (s *Service) transientRetryTurn(ctx context.Context, sess proto.Session) bool {
-	return s.triageSwitches(ctx).transientOn() && turnErrorTransient(sess)
+	return s.triageSwitches(ctx).transientOn() && turnErrorTransient(sess) && !modelretry.LocalNetworkFailure(sess.TurnError)
 }
 
 // channelTurnEnded: a conversation finished a turn (session.turn_ended). Its runs are checked at once rather than on

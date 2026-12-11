@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
 	"github.com/nwverse/persona/server/internal/assistant/outboundscan"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -76,11 +77,13 @@ func (t Target) Empty() bool {
 // Guidance carries pure human-typed owner style samples and, strictly when fewer
 // than ownerStyleColdStartThreshold (3) samples exist, a cold-start KB entity communication_style.
 // Card is the tone card bound where the draft goes, rendered inside its guardrail for the system prompt (tone.go):
-// alone when it is bound to the conversation or contact, else only where there is no communication style.
+// alone when it is bound to the conversation or contact, else only where there is no communication style. Tone is that
+// card's id and version, which a draft written with it carries to the sent-as-user ledger; none when Card is "".
 type Guidance struct {
 	Samples []string
 	Profile string
 	Card    string
+	Tone    proto.ToneCardRef
 }
 
 func (g Guidance) Empty() bool {
@@ -216,13 +219,13 @@ func (s *Component) GuidanceForTarget(ctx context.Context, target Target, caller
 }
 
 // styleChain is the owner style chain once the privacy checks passed (tone.go lists its positions): personal is the card
-// bound to this conversation or person (toneCard with personal set, "" for none), samples reads the owner's recent lines (with the distinct days they were written on, nil when they were not read, and whether a
+// bound to this conversation or person (toneCard with personal set, none when its Card is ""), samples reads the owner's recent lines (with the distinct days they were written on, nil when they were not read, and whether a
 // lookup failed, which fails closed), profile the knowledge base's communication style (blocked: a privacy rule
 // refused it, which also refuses the card and the skeleton).
-func (c *Component) styleChain(ctx context.Context, target Target, personal string, samples func() ([]string, *int, bool), profile func() (string, bool)) Guidance {
+func (c *Component) styleChain(ctx context.Context, target Target, personal Guidance, samples func() ([]string, *int, bool), profile func() (string, bool)) Guidance {
 	place := TonePlace(target)
-	if personal != "" {
-		return Guidance{Card: personal}
+	if personal.Card != "" {
+		return personal
 	}
 	lines, ownerDays, failClosed := samples()
 	if failClosed {
@@ -240,7 +243,9 @@ func (c *Component) styleChain(ctx context.Context, target Target, personal stri
 		return g
 	}
 	place.Signals.OwnerDays = ownerDays
-	if g.Card = c.toneCard(ctx, place, false); g.Card == "" && target.TargetLang == proto.VoiceLintLangEn {
+	if card := c.toneCard(ctx, place, false); card.Card != "" {
+		g.Card, g.Tone = card.Card, card.Tone
+	} else if target.TargetLang == proto.VoiceLintLangEn {
 		g.Profile = outboundvoice.ENTechnicalSyncSkeleton(target.MsgType)
 	}
 	return g
@@ -290,18 +295,11 @@ func (c *Component) ownerStyleWindowDays() (windowDays, ledgerKeepDays int, ok b
 	return windowDays, ledgerKeepDays, true
 }
 
-func IsLarkFamilySource(s string) bool {
-	switch strings.TrimSpace(s) {
-	case "lark", "larkcli", "larksync":
-		return true
-	default:
-		return false
-	}
-}
+// IsLarkFamilySource says whether s is one of Lark's connector ids (larkfamily, shared with the knowledge base's
+// sent marks).
+func IsLarkFamilySource(s string) bool { return larkfamily.IsSource(s) }
 
-func ownerStyleLarkConnectors() []string {
-	return []string{"lark", "larkcli", "larksync"}
-}
+func ownerStyleLarkConnectors() []string { return larkfamily.Connectors() }
 
 func ResolveChats(e *kb.Engine, target Target) ([]*kb.Chat, bool) {
 	seen := map[string]bool{}
@@ -853,6 +851,45 @@ func fetchOwnerStyleLedgerBatch(ctx context.Context, ledger ownerStyleSentStore,
 	return all, true
 }
 
+// AgentSentTexts is what an Agent or the assistant sent as the owner into target's conversation from since up to now
+// (with the send slack): the sent-as-user rows matched to its chats the way style samples drop them. ok is false when
+// the chats or the ledger could not be read in time; a store without a ledger has nothing to report.
+func (c *Component) AgentSentTexts(ctx context.Context, target Target, since, now time.Time) (texts []string, ok bool) {
+	if c == nil || target.Empty() {
+		return nil, true
+	}
+	ledger, has := c.host.Store().(ownerStyleSentStore)
+	if !has || ledger == nil {
+		return nil, true
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, ownerStyleLookupTimeout)
+	defer cancel()
+	e, err := c.host.Knowledge().Get(lookupCtx)
+	if err != nil || e == nil || e.Store == nil {
+		return nil, false
+	}
+	chats, okChats := ResolveChats(e, target)
+	if !okChats {
+		return nil, false
+	}
+	chatTargets := TargetIDs(target, chats)
+	for _, conn := range ownerStyleLedgerConnectors(chats) {
+		rows, err := ledger.SentAsUsersForArchive(lookupCtx, conn, since, now.Add(ownerStyleSentSlack))
+		if err != nil {
+			return nil, false
+		}
+		for _, row := range rows {
+			for _, chat := range chats {
+				if ownerStyleRowMatchesTarget(chat, row, chatTargets) {
+					texts = append(texts, row.Text)
+					break
+				}
+			}
+		}
+	}
+	return texts, true
+}
+
 func parseOwnerStyleDayMessage(text, day string, zone *time.Location) (time.Time, string, string, bool) {
 	return outboundvoice.ParseArchiveDayMessage(text, day, zone)
 }
@@ -902,11 +939,8 @@ func ownerStyleRowTargets(row db.SentAsUser) []string {
 				out = append(out, accountID+"-"+lower)
 			}
 		}
-		if stripped := outboundvoice.MessageTarget(value); stripped != "" {
-			out = append(out, stripped)
-		}
-		if feed, ok := outboundvoice.LarkChatFeed(value); ok {
-			out = append(out, feed)
+		if chat := larkfamily.Chat(value); chat != "" {
+			out = append(out, chat)
 		}
 	}
 	for _, key := range []string{"chat", "thread", "channel", "conversation", "recipient", "to", "cc", "bcc", "ref"} {
@@ -996,14 +1030,12 @@ func ownerStyleSameRefNamespace(chatConn, rowConn, archiveRef, rowRef string) bo
 	if IsLarkFamilySource(chatConn) && IsLarkFamilySource(rowConn) {
 		// Within Lark, only treat two non-empty refs as the same ID namespace when both are
 		// open-platform om_* IDs or both are non-om_ gateway IDs.
-		return strings.HasPrefix(archiveRef, "om_") == strings.HasPrefix(rowRef, "om_")
+		return larkfamily.SameRefSpace(archiveRef, rowRef)
 	}
 	return chatConn == rowConn
 }
 
-func isLarkOpenPlatformID(id string) bool {
-	return strings.HasPrefix(id, "oc_") || strings.HasPrefix(id, "ou_") || strings.HasPrefix(id, "on_")
-}
+func isLarkOpenPlatformID(id string) bool { return larkfamily.IsOpenPlatformID(id) }
 
 func ownerStyleCrossLarkFormatMismatch(chat *kb.Chat, row db.SentAsUser) bool {
 	chatIsOpen := isLarkOpenPlatformID(chat.SourceID)
@@ -1014,11 +1046,8 @@ func ownerStyleCrossLarkFormatMismatch(chat *kb.Chat, row db.SentAsUser) bool {
 	sawAny := false
 	for _, t := range targets {
 		norm := t
-		if s := outboundvoice.MessageTarget(norm); s != "" {
-			norm = s
-		}
-		if f, ok := outboundvoice.LarkChatFeed(norm); ok {
-			norm = f
+		if chat := larkfamily.Chat(norm); chat != "" {
+			norm = chat
 		}
 		if norm == "" {
 			continue
