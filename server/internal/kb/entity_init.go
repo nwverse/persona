@@ -6,10 +6,11 @@ import (
 	"net/mail"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 var (
@@ -19,10 +20,10 @@ var (
 	ErrHandleConflictsExistingPerson = errors.New("kb_update stable_identity conflicts with an existing person's binding")
 )
 
-var stablePhone = regexp.MustCompile(`^\+?(?:[0-9]+|\([0-9]+\))(?:[ .-]?(?:[0-9]+|\([0-9]+\)))*$`)
-var stableGitHub = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$`)
-var stableTelegram = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]{3,30}[a-zA-Z0-9]$`)
-var stableLark = regexp.MustCompile(`^o[un]_[a-zA-Z0-9]+$`)
+var stablePhone = lazyre.New(`^\+?(?:[0-9]+|\([0-9]+\))(?:[ .-]?(?:[0-9]+|\([0-9]+\)))*$`)
+var stableGitHub = lazyre.New(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$`)
+var stableTelegram = lazyre.New(`^[a-zA-Z][a-zA-Z0-9_]{3,30}[a-zA-Z0-9]$`)
+var stableLark = lazyre.New(`^o[un]_[a-zA-Z0-9]+$`)
 
 func (u UserUpdate) createsEntity() bool {
 	return u.Create != nil && *u.Create

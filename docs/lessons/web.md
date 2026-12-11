@@ -1,5 +1,12 @@
 # Lessons: web UI and interactions
 
+## A link box belongs in a link bar (#29513)
+
+`.share-link-box` (ui/share-tokens.css) sizes itself as a flex item of a row (`flex: 1 1 16rem`). Put straight into a
+column (a link row, a stack) that basis becomes a 16rem height, and an invite's one-line link drew as a tall grey
+block. Wrap it in `.share-link-bar`, which is the row it was written for. Likewise `.share-buttons > button` takes the
+44px touch height: a dialog footer's buttons go in `.share-footer`, which puts them back to the 32px of `Button`.
+
 ## Live totals can precede the first snapshot (#26180)
 
 A settings push can arrive while the initial assistant request is pending, before there is an assistant object to
@@ -2208,3 +2215,18 @@ Tailwind v4 writes a rule for every class-like word in the files it scans, and `
 vendored `tailwindcss.min.js` there names every utility, which added about 290 unused rules to every page's blocking
 CSS. `styles.css` excludes `../public` with `@source not`; anything vendored into the web tree belongs there or under
 an excluded path.
+
+## State a reply keeps in the browser survives the tests that draw it (#29428)
+
+Remembering a reply's translation by its item id (`lib/reply-translation-memory.ts`) made the paged-answer translation
+tests restore and request a translation the previous test left showing: they draw the same `m/s/paged-reply#0`, and
+jsdom's localStorage lasts for the whole file. Tests that start from an untouched reply clear the storage in
+`beforeEach`. To test a reload, load the page's modules afresh (`vi.resetModules()` and dynamic imports of i18n, api,
+the contexts and the component) and keep localStorage: React and the other packages are not reloaded, so the fresh
+components still render with the test's `createRoot` and `act`. Check that such a test fails with the old code before
+trusting it: the "behaves as before" cases (another language, Show original) pass either way.
+
+A reloaded page fetches its lazy chunks again, so on a busy machine a fixed number of `act` rounds is not enough: wait
+for the state you expect. Do not wait with `vi.waitFor` around an `act()` call: on timeout it gives up while that
+`act()` is still running, and the next test renders inside it and fails for no reason of its own. Loop instead,
+finishing each round before checking (`until` in `views/chat/Answer.translation-memory.test.tsx`).

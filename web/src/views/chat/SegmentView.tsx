@@ -43,6 +43,7 @@ import { useFullText } from "./FullText";
 import { LazyFileCards, LazyReplyFiles } from "./LazyFileCards";
 import { LazyReplyPorts, LazyTurnChanges, LazyTurnImages } from "./LazyTurnExtras";
 import { MessageActions } from "./MessageActions";
+import { replyTranslationId } from "../../lib/reply-translation-memory";
 import { useChatActions, type ChatActions } from "./chat-actions";
 import { skillEditText } from "../../lib/skill-mentions";
 import { contextXML } from "../../lib/context-xml";
@@ -272,8 +273,8 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
         data-user-bubble data-from-card={fromCard.view} data-items={[msg.id, ...msg.images.map((i) => i.id)].join(" ")}>
         {msg.images.length > 0 && <MessagePictures items={msg.images} mid={mid} sid={sid} />}
         {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
-        {contexts.length > 0 && <ContextGroup contexts={contexts} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
+        {contexts.length > 0 && <ContextGroup contexts={contexts} />}
         <CardReplyNote reply={{ ...fromCard, text: whole }} attached={attached} loaded={Boolean(cardPlace?.loaded)} mid={mid} sid={sid} />
         {full.more}
         {delivery}
@@ -295,8 +296,9 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
           </MessageActions>
         ) : imageStrip}
         {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
-        {remaining.length > 0 && <ContextGroup contexts={remaining} />}
+        {/* the composer's order (#29430): pictures, files, context chips, then forwards, quotes and comments in the bubble */}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
+        {remaining.length > 0 && <ContextGroup contexts={remaining} />}
         {editNode ?? ((displayText || forwards.length > 0) && (
           <MessageActions text={displayText} loadFull={loadFullText} editText={displayTrailer
             ? `${displayContexts.map((c) => contextXML({ ...c, kind: c.kind as ContextRef["kind"], title: c.title ?? "", url: c.url ?? "" })).join("\n")}\n\n${displayText}${displayTrailer}`
@@ -476,6 +478,7 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, 
       starSource={!live && mid && sid && item?.id ? { mid, sid, item: item.id, seq: item.seq, fingerprint: item.source_fingerprint } : undefined}
       pinSource={!live && mid && sid && item?.id ? { mid, sid, id: item.id, lineId, role: "assistant", ts: item.ts } : undefined}
       textLang={item?.text_lang}
+      translationId={!live && mid && sid && item?.id ? replyTranslationId(mid, sid, item.id, item.source_fingerprint) : undefined}
       translationSource={item?.full_size ? {
         key: JSON.stringify([mid, sid, item.id, item.text, item.full_size, item.source_fingerprint, Boolean(stripCloseout)]),
         load: async () => {
