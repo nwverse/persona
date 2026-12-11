@@ -51,7 +51,7 @@ func newWorld(t *testing.T) *world {
 	w := &world{t: t, st: &ownerwordstest.Store{}, base: platformtest.NewBase(t), items: map[string][]proto.Item{}}
 	w.base.SetHello(assistantwire.Hello{Locale: "en"})
 	w.host = progresstest.New(w.base, w.st)
-	w.triage = triage.New(w.host)
+	w.triage = triage.New(w.host, w.host)
 	w.p = progress.New(w.host, w.triage)
 	w.base.HandleCalls(func(_ context.Context, _, method string, params any) (any, error) {
 		if method != assistantwire.DeviceSessionItems {
