@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_fleet
-
-package assistant
+package models
 
 import (
 	"encoding/json"
@@ -8,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -15,9 +14,9 @@ import (
 // The machine's configured launcher is the only evidence for a launcher absent
 // from the node; query parameters cannot supply it.
 func TestWorkSessionOptionsManagerPreservesScope(t *testing.T) {
-	f, s, _ := guestService(t)
+	f, s := guestServiceSR(t)
 	f.devicesFull = true
-	f.hello.Models.Launchers = map[string][]ConfiguredLauncher{
+	f.hello.Models.Launchers = map[string][]assistantwire.ConfiguredLauncher{
 		"server": {{Launcher: proto.Launcher{Name: "work"}, AgentType: "codex"}},
 	}
 	f.nodes = map[string]nodeAnswer{}
@@ -26,7 +25,7 @@ func TestWorkSessionOptionsManagerPreservesScope(t *testing.T) {
 		_ = json.Unmarshal(raw, &got)
 		return map[string]any{"agent_type": "codex", "models": []proto.AgentModel{{ID: "chosen"}}}, nil
 	}
-	r := serve(s, http.MethodGet, "/api/v1/machines/server/launchers/work/start-options?configured_agent=other", "")
+	r := request(s, http.MethodGet, "/api/v1/machines/server/launchers/work/start-options?configured_agent=other", "")
 	if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `"chosen"`) {
 		t.Fatalf("%d %s", r.Code, r.Body)
 	}
@@ -36,7 +35,7 @@ func TestWorkSessionOptionsManagerPreservesScope(t *testing.T) {
 }
 
 func TestWorkSessionOptionsManagerRefusesExcludedMachine(t *testing.T) {
-	f, s, _ := guestService(t)
+	f, s := guestServiceSR(t)
 	f.devicesFull = true
 	f.devicesOther = []string{"server"}
 	f.nodes = map[string]nodeAnswer{}
@@ -45,19 +44,19 @@ func TestWorkSessionOptionsManagerRefusesExcludedMachine(t *testing.T) {
 		called = true
 		return map[string]any{}, nil
 	}
-	r := serve(s, http.MethodGet, "/api/v1/machines/server/launchers/work/start-options", "")
+	r := request(s, http.MethodGet, "/api/v1/machines/server/launchers/work/start-options", "")
 	if r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), "machine_pending") || called {
 		t.Fatalf("%d %s (called %v)", r.Code, r.Body, called)
 	}
 	f.devicesFull = false
-	r = serve(s, http.MethodGet, "/api/v1/machines/server/launchers/work/start-options", "")
+	r = request(s, http.MethodGet, "/api/v1/machines/server/launchers/work/start-options", "")
 	if r.Code != http.StatusConflict || called {
 		t.Fatalf("an incomplete device list: %d %s (called %v)", r.Code, r.Body, called)
 	}
 }
 
 func TestWorkSessionOptionsManagerUsesOnlyItsNode(t *testing.T) {
-	f, s, _ := guestService(t)
+	f, s := guestServiceSR(t)
 	f.devicesFull = true
 	f.nodes = map[string]nodeAnswer{}
 	called := false
@@ -70,7 +69,7 @@ func TestWorkSessionOptionsManagerUsesOnlyItsNode(t *testing.T) {
 		}
 		return map[string]any{}, nil
 	}
-	r := serve(s, http.MethodGet, "/api/v1/machines/server/launchers/other/start-options?configured=1&configured_agent=codex", "")
+	r := request(s, http.MethodGet, "/api/v1/machines/server/launchers/other/start-options?configured=1&configured_agent=codex", "")
 	if r.Code != http.StatusOK || !called {
 		t.Fatalf("%d %s (called %v)", r.Code, r.Body, called)
 	}

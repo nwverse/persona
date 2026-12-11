@@ -63,9 +63,12 @@ type serviceHost struct {
 	// hello is the hub's manager.hello answer.
 	hello assistantwire.Hello
 	// sessions are the machines the hub has, each with its sessions; devices, when set, is what devices.list answers
-	// instead of one online machine per key of sessions.
-	sessions map[string][]proto.Session
-	devices  []assistantwire.Device
+	// instead of one online machine per key of sessions. devicesFull: devices.list says its list is complete (a
+	// machine not in it was removed); devicesOther: its ids kept out of it (pending, leaving, absorbed).
+	sessions     map[string][]proto.Session
+	devices      []assistantwire.Device
+	devicesFull  bool
+	devicesOther []string
 	// devs is Service.devs (nil: no device layer, as the root's tests' Service has); refs is Service.refs.
 	devs DeviceLayer
 	refs LauncherSecrets
@@ -165,6 +168,7 @@ func newComponentOn(tb testing.TB, f *serviceHost, st platform.Store) *Component
 	})
 	f.c = c
 	c.SetModelsSecret(secretkey.NewWithFallback(""))
+	c.StartPresetRoutes()
 	c.ModelPickRoutes()
 	c.LastGoodRoutes()
 	c.ExecutionRoutes()
@@ -173,6 +177,7 @@ func newComponentOn(tb testing.TB, f *serviceHost, st platform.Store) *Component
 	c.ModelProfileRoutes()
 	c.LauncherRoutes()
 	c.MachineLauncherRoutes()
+	c.WorkSessionStartRoutes()
 	c.LauncherQuotaRoutes()
 	c.ProviderProbeRoutes()
 	c.ProviderCatalogRoutes()
@@ -423,7 +428,7 @@ func (h *serviceHost) deviceCall(ctx context.Context, p assistantwire.DeviceCall
 	defer h.mu.Unlock()
 	h.calls = append(h.calls, p)
 	if p.Device == assistantwire.DeviceAll && p.Method == assistantwire.DeviceDevicesList {
-		return json.Marshal(map[string]any{"devices": h.devicesLocked(), "complete": false, "others": []string(nil)})
+		return json.Marshal(map[string]any{"devices": h.devicesLocked(), "complete": h.devicesFull, "others": h.devicesOther})
 	}
 	if _, ok := h.sessions[p.Device]; !ok {
 		return nil, fmt.Errorf("%w %q", assistantwire.ErrNoDevice, p.Device)
