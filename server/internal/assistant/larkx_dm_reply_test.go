@@ -108,17 +108,17 @@ func TestLarkxDMWorkspaceToolsAreBoundAndRevocable(t *testing.T) {
 	revoked := false
 	reads := 0
 	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
-		var req guestworkspace.Request
+		var req assistantwire.LarkxWorkspaceRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			t.Fatal(err)
 		}
-		if req.Binding != rec.workspaceBinding() || revoked {
+		if req.LarkxWorkspaceBinding != rec.workspaceBinding() || revoked {
 			return nil, errors.New("not authorized")
 		}
 		if req.Action == "read" {
 			reads++
 		}
-		return guestworkspace.Response{Text: "Approved evidence."}, nil
+		return assistantwire.LarkxWorkspaceResponse{Text: "Approved evidence."}, nil
 	})
 	got := sessionToolNames(t, s, "mac", rec.SessionID)
 	for _, name := range tools {
@@ -165,12 +165,12 @@ func TestLarkxDMWorkspaceReviewFailureBlocksAllConfirm(t *testing.T) {
 	}
 	var sends int
 	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
-		var req guestworkspace.Request
+		var req assistantwire.LarkxWorkspaceRequest
 		_ = json.Unmarshal(raw, &req)
 		if req.Action == "send" {
 			sends++
 		}
-		return guestworkspace.Response{}, nil
+		return assistantwire.LarkxWorkspaceResponse{}, nil
 	})
 	if out := larkxDMTestCall(t, s, rec.SessionID, "Approved evidence."); !out.IsError {
 		t.Fatalf("reply went through after review failure: %+v", out)
@@ -197,7 +197,7 @@ func TestLarkxDMResearchRequiresOwnerDecisionEvenInAutoMode(t *testing.T) {
 	const question = "What happens without a login?"
 	sends := make(chan string, 2)
 	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
-		var req guestworkspace.Request
+		var req assistantwire.LarkxWorkspaceRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
 		}
@@ -209,11 +209,11 @@ func TestLarkxDMResearchRequiresOwnerDecisionEvenInAutoMode(t *testing.T) {
 			if req.Text != question {
 				return nil, errors.New("unexpected research question")
 			}
-			return guestworkspace.Response{Text: answer}, nil
+			return assistantwire.LarkxWorkspaceResponse{Text: answer}, nil
 		case "send":
 			sends <- req.Text
 		}
-		return guestworkspace.Response{}, nil
+		return assistantwire.LarkxWorkspaceResponse{}, nil
 	})
 	turn := assistantwire.LarkxDMGuestTurn{
 		RequestID: "om_research", SenderID: "u_guest", ChatID: "oc_dm", Question: question,

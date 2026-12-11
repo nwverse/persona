@@ -1,6 +1,9 @@
 package assistantwire
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // LarkxDMRequestID is the source message id of one private-DM trigger.
 type LarkxDMRequestID string
@@ -17,6 +20,37 @@ const MethodLarkxDMGuest = "larkx.guest"
 
 // PluginsLarkxDMAudit is an assistant-to-manager app.call, never an extension HTTP route.
 const PluginsLarkxDMAudit = "plugins.larkx_dm_audit"
+
+type LarkxWorkspaceBinding struct {
+	SenderID  LarkxDMSenderID      `json:"sender_id"`
+	ChatID    LarkxDMRequestChatID `json:"chat_id"`
+	RequestID LarkxDMRequestID     `json:"request_id"`
+	Revision  string               `json:"revision"`
+}
+
+type LarkxWorkspaceRequest struct {
+	LarkxWorkspaceBinding
+	Action string          `json:"action"`
+	Tool   string          `json:"tool,omitempty"`
+	Args   json.RawMessage `json:"args,omitempty"`
+	Text   string          `json:"text,omitempty"`
+}
+
+type LarkxWorkspaceResponse struct {
+	Text string `json:"text,omitempty"`
+}
+
+type LarkxWorkspaceQuery struct {
+	RequestID LarkxDMRequestID `json:"request_id"`
+	Resource  string           `json:"resource"`
+	Path      string           `json:"path,omitempty"`
+	Keyword   string           `json:"keyword,omitempty"`
+	FirstLine int              `json:"first_line,omitempty"`
+	LastLine  int              `json:"last_line,omitempty"`
+	Start     string           `json:"start,omitempty"`
+	End       string           `json:"end,omitempty"`
+	Key       string           `json:"key,omitempty"`
+}
 
 // LarkxDMGuestTurn is one admitted visitor request. Policy and selected context settings come from the manager's
 // saved larkx configuration; none of these fields is accepted from an arbitrary extension token.

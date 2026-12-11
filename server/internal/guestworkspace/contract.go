@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,38 +37,7 @@ const (
 
 var names = []string{CodeSearch, CodeRead, LogRead, RDSRead, HiveRead, DoradoRead}
 
-type Binding struct {
-	SenderID  string `json:"sender_id"`
-	ChatID    string `json:"chat_id"`
-	RequestID string `json:"request_id"`
-	Revision  string `json:"revision"`
-}
-
-type Request struct {
-	Binding
-	Action string          `json:"action"`
-	Tool   string          `json:"tool,omitempty"`
-	Args   json.RawMessage `json:"args,omitempty"`
-	Text   string          `json:"text,omitempty"`
-}
-
-type Response struct {
-	Text string `json:"text,omitempty"`
-}
-
 func Names() []string { return append([]string(nil), names...) }
-
-type Query struct {
-	RequestID string `json:"request_id"`
-	Resource  string `json:"resource"`
-	Path      string `json:"path,omitempty"`
-	Keyword   string `json:"keyword,omitempty"`
-	FirstLine int    `json:"first_line,omitempty"`
-	LastLine  int    `json:"last_line,omitempty"`
-	Start     string `json:"start,omitempty"`
-	End       string `json:"end,omitempty"`
-	Key       string `json:"key,omitempty"`
-}
 
 type shape struct {
 	description string
@@ -122,8 +92,8 @@ func ValidPath(path string) bool {
 	return true
 }
 
-func Parse(name string, input json.RawMessage) (Query, error) {
-	var q Query
+func Parse(name string, input json.RawMessage) (assistantwire.LarkxWorkspaceQuery, error) {
+	var q assistantwire.LarkxWorkspaceQuery
 	s, ok := shapes[name]
 	if !ok || len(input) > 2048 {
 		return q, errors.New("workspace tool is not allowed")

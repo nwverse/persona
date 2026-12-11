@@ -72,7 +72,7 @@ func (h *Manager) assistantAppCall(ctx context.Context, p assistantwire.AppCall)
 		h.larkxDMAudit(audit)
 		return map[string]any{}, nil
 	case assistantwire.AppPlugins + " " + guestworkspace.Method:
-		var req guestworkspace.Request
+		var req assistantwire.LarkxWorkspaceRequest
 		if err := json.Unmarshal(p.Params, &req); err != nil {
 			return nil, err
 		}

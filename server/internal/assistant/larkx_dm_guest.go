@@ -118,12 +118,15 @@ func (s *Service) larkxDMReplyTools() []proto.Tool {
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"request_id":{"type":"string"},"text":{"type":"string"}},"required":["request_id","text"]}`)}}
 }
 
-func (r *larkxDMRecord) workspaceBinding() guestworkspace.Binding {
-	return guestworkspace.Binding{SenderID: r.SenderID, ChatID: r.ChatID, RequestID: r.RequestID, Revision: r.WorkspaceRevision}
+func (r *larkxDMRecord) workspaceBinding() assistantwire.LarkxWorkspaceBinding {
+	return assistantwire.LarkxWorkspaceBinding{
+		SenderID: assistantwire.LarkxDMSenderID(r.SenderID), ChatID: assistantwire.LarkxDMRequestChatID(r.ChatID),
+		RequestID: assistantwire.LarkxDMRequestID(r.RequestID), Revision: r.WorkspaceRevision,
+	}
 }
 
-func (s *Service) larkxWorkspaceCheck(ctx context.Context, binding guestworkspace.Binding) bool {
-	return s.appCall(ctx, AppPlugins, guestworkspace.Method, guestworkspace.Request{Binding: binding, Action: "check"}, nil) == nil
+func (s *Service) larkxWorkspaceCheck(ctx context.Context, binding assistantwire.LarkxWorkspaceBinding) bool {
+	return s.appCall(ctx, AppPlugins, guestworkspace.Method, assistantwire.LarkxWorkspaceRequest{LarkxWorkspaceBinding: binding, Action: "check"}, nil) == nil
 }
 
 func (s *Service) larkxDMTools(ctx context.Context, key, session string) []proto.Tool {
@@ -184,8 +187,8 @@ func (s *Service) larkxWorkspaceRead(ctx context.Context, key, session, name str
 	}
 	readCtx, cancel := context.WithDeadline(ctx, expires)
 	defer cancel()
-	var response guestworkspace.Response
-	req := guestworkspace.Request{Binding: binding, Action: "read", Tool: name, Args: args}
+	var response assistantwire.LarkxWorkspaceResponse
+	req := assistantwire.LarkxWorkspaceRequest{LarkxWorkspaceBinding: binding, Action: "read", Tool: name, Args: args}
 	if err := s.appCall(readCtx, AppPlugins, guestworkspace.Method, req, &response); err != nil ||
 		response.Text == "" || len(response.Text) > guestworkspace.MaxResult || guestworkspace.Restricted(response.Text) {
 		return proto.TextResult(unavailable, true)
@@ -313,23 +316,23 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 	return nil
 }
 
-func (s *Service) runLarkxWorkspaceResearch(ctx context.Context, turn assistantwire.LarkxDMGuestTurn, binding guestworkspace.Binding, key, session string) {
+func (s *Service) runLarkxWorkspaceResearch(ctx context.Context, turn assistantwire.LarkxDMGuestTurn, binding assistantwire.LarkxWorkspaceBinding, key, session string) {
 	ctx, cancel := context.WithDeadline(ctx, turn.ExpiresAt)
 	defer cancel()
-	var result guestworkspace.Response
-	req := guestworkspace.Request{Binding: binding, Action: "research", Text: turn.Question}
+	var result assistantwire.LarkxWorkspaceResponse
+	req := assistantwire.LarkxWorkspaceRequest{LarkxWorkspaceBinding: binding, Action: "research", Text: turn.Question}
 	if err := s.appCall(ctx, AppPlugins, guestworkspace.Method, req, &result); err != nil || ctx.Err() != nil {
 		s.larkxDMAudit(context.WithoutCancel(ctx), "workspace_failed", "research_unavailable", turn, session)
 		b := s.larkxDMBook()
 		b.mu.Lock()
-		if current := b.records[key]; current != nil && current.RequestID == binding.RequestID && current.State == larkxDMStateAsked {
+		if current := b.records[key]; current != nil && current.RequestID == string(binding.RequestID) && current.State == larkxDMStateAsked {
 			current.State, current.Reason, current.Question = larkxDMStateDeclined, "research_unavailable", ""
 			_ = b.save(ctx, s)
 		}
 		b.mu.Unlock()
 		return
 	}
-	args, _ := json.Marshal(map[string]string{"request_id": binding.RequestID, "text": result.Text})
+	args, _ := json.Marshal(map[string]string{"request_id": string(binding.RequestID), "text": result.Text})
 	_ = s.larkxDMReplyCall(ctx, key, session, larkxDMReplyTool, args)
 }
 

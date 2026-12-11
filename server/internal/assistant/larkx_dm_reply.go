@@ -138,10 +138,10 @@ func (s *Service) larkxDMKnownSession(ctx context.Context, rec *larkxDMRecord, s
 		(g.RuntimeSession == session || session == rec.SessionID)
 }
 
-func (s *Service) sendLarkxDMAnswer(ctx context.Context, chatID, requestID, text string, binding guestworkspace.Binding) error {
+func (s *Service) sendLarkxDMAnswer(ctx context.Context, chatID, requestID, text string, binding assistantwire.LarkxWorkspaceBinding) error {
 	if binding.Revision != "" {
-		return s.appCall(ctx, AppPlugins, guestworkspace.Method, guestworkspace.Request{
-			Binding: binding, Action: "send", Text: text,
+		return s.appCall(ctx, AppPlugins, guestworkspace.Method, assistantwire.LarkxWorkspaceRequest{
+			LarkxWorkspaceBinding: binding, Action: "send", Text: text,
 		}, nil)
 	}
 	return s.appCall(ctx, AppChannels, ChannelsSend, map[string]any{

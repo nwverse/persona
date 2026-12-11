@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/guestworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -121,22 +122,22 @@ func larkxWorkspaceRevision(cfg larkxDMGuestConfig, provider offeredTool) string
 	return cfg.Revision + "/" + provider.ext.Record.UpdatedAt.UTC().Format(time.RFC3339Nano)
 }
 
-func (h *Manager) larkxWorkspaceAuthorized(ctx context.Context, req guestworkspace.Request) (larkxDMGuestConfig, larkxWorkspaceGrant, offeredTool, bool) {
+func (h *Manager) larkxWorkspaceAuthorized(ctx context.Context, req assistantwire.LarkxWorkspaceRequest) (larkxDMGuestConfig, larkxWorkspaceGrant, offeredTool, bool) {
 	cfg := h.larkxDMConfig()
 	provider, ok := h.larkxWorkspaceProvider(ctx)
 	if !ok {
 		return cfg, larkxWorkspaceGrant{}, offeredTool{}, false
 	}
 	applyLarkxWorkspaceConfig(&cfg, provider)
-	grant, ok := cfg.workspaceGrant(req.SenderID, req.ChatID)
+	grant, ok := cfg.workspaceGrant(string(req.SenderID), string(req.ChatID))
 	if !ok || req.Revision == "" || req.RequestID == "" {
 		return cfg, grant, offeredTool{}, false
 	}
 	return cfg, grant, provider, larkxWorkspaceRevision(cfg, provider) == req.Revision
 }
 
-func (h *Manager) larkxWorkspaceCall(ctx context.Context, req guestworkspace.Request) (guestworkspace.Response, error) {
-	out := guestworkspace.Response{}
+func (h *Manager) larkxWorkspaceCall(ctx context.Context, req assistantwire.LarkxWorkspaceRequest) (assistantwire.LarkxWorkspaceResponse, error) {
+	out := assistantwire.LarkxWorkspaceResponse{}
 	cfg, grant, provider, ok := h.larkxWorkspaceAuthorized(ctx, req)
 	if !ok {
 		return out, errLarkxWorkspaceUnavailable
@@ -193,7 +194,7 @@ func (h *Manager) larkxWorkspaceCall(ctx context.Context, req guestworkspace.Req
 			return out, errLarkxWorkspaceUnavailable
 		}
 		_, err := h.channelSendPiece(ctx, larkxDMChannel, channel.SendParams{
-			Ref: "larkxdm:" + req.RequestID, ReplyTo: req.RequestID, Kind: "answer", Text: req.Text,
+			Ref: "larkxdm:" + string(req.RequestID), ReplyTo: string(req.RequestID), Kind: "answer", Text: req.Text,
 		}, proto.ToneCardRef{})
 		return out, err
 	case "read":
@@ -206,9 +207,9 @@ func (h *Manager) larkxWorkspaceCall(ctx context.Context, req guestworkspace.Req
 		}
 		q.RequestID = ""
 		args, err := json.Marshal(struct {
-			Profile string               `json:"profile"`
-			Tool    string               `json:"tool"`
-			Query   guestworkspace.Query `json:"query"`
+			Profile string                            `json:"profile"`
+			Tool    string                            `json:"tool"`
+			Query   assistantwire.LarkxWorkspaceQuery `json:"query"`
 		}{grant.Profile, req.Tool, q})
 		if err != nil {
 			return out, errLarkxWorkspaceUnavailable
