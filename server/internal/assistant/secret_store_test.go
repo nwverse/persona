@@ -208,6 +208,33 @@ func TestSecretStorageCardDeclineReturnsDeclinedKind(t *testing.T) {
 	}
 }
 
+// A yes that reached the hand-off card around the hub, which no device vouched for, writes nothing: secretsHost's
+// HandoffApprover finds no claim, so the provider only described the target.
+func TestSecretStorageApprovalAroundTheHubWritesNothing(t *testing.T) {
+	r := newHandoffRig(t)
+	r.devs.setSessions("box", []proto.Session{{MachineID: "box", SessionID: "writer", Title: "Write test"}})
+	f := &storeFake{handoffSecretsFake: r.secrets}
+	r.s.refs = f
+	target := wire.SecretStoreTarget{Operation: "create", Vault: "Dev", Title: "Unvouched item", Category: "API_CREDENTIAL", Fields: []wire.SecretStoreField{{Name: "credential", Type: "CONCEALED"}}}
+	args, _ := json.Marshal(secrets.StoreArgs{Phase: "prepare", Target: target})
+	done := make(chan proto.ToolResult, 1)
+	go func() { done <- r.s.toolSecretStoreFor(context.Background(), "box", "writer", args, false) }()
+	ix := r.card()
+	if _, err := r.s.Action(context.Background(), Action{Op: "answer", InteractionID: ix.ID, Answer: json.RawMessage(`{"allow":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-done:
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if got.ErrorKind != proto.ToolErrorDeclined || len(f.phases) != 1 {
+			t.Fatalf("approval around the hub = %+v after the provider's %v, want declined after describe only", got, f.phases)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("card did not finish")
+	}
+}
+
 func TestSecretStorageVerifiedAssistantOutsideListedSessions(t *testing.T) {
 	r := newHandoffRig(t)
 	r.f.hello.Assistant.MachineID = "server"

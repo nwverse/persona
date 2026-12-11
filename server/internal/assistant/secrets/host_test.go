@@ -244,3 +244,23 @@ func TestApprovalsOutliveTheComponent(t *testing.T) {
 		t.Fatalf("cards %+v: want one hand-off card with the Host's waits", cards)
 	}
 }
+
+// An approval on the hand-off card that no device the hub vouched for claimed (the Host's HandoffApprover answers
+// none) writes nothing: the provider only described the target, and the tool answers declined.
+func TestStoreWritesNothingWithoutAVouchedApprover(t *testing.T) {
+	h := newFakeHost(t)
+	h.SetHello(assistantwire.Hello{SecretHandoffGate: true})
+	h.SetSessions("mac", proto.Session{MachineID: "mac", SessionID: "writer", Title: "Write test"})
+	f := &storageFake{}
+	h.refs = f
+	yes := true
+	h.answer = proto.Resolution{Allow: &yes}
+	prepare, _ := json.Marshal(storeToolArgs{Phase: "prepare", Target: wire.SecretStoreTarget{Operation: "create", Vault: "Dev",
+		Title: "Test item", Category: "API_CREDENTIAL", Fields: []wire.SecretStoreField{{Name: "credential", Type: "CONCEALED"}}}})
+	res := h.secrets(&Approvals{}).Store(t.Context(), "mac", "writer", prepare, false)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !res.IsError || res.ErrorKind != proto.ToolErrorDeclined || len(f.phases) != 1 || f.phases[0] != "describe" {
+		t.Fatalf("unvouched approval: %+v after the provider's %v; want declined after describe only", res, f.phases)
+	}
+}
