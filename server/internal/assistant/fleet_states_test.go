@@ -452,8 +452,8 @@ func TestSnapshotPartsTheFleetReads(t *testing.T) {
 			Quiet: []SessionRef{ref("q1")}},
 		Channels: &ChannelsReport{Turns: []ChannelTurn{{MachineID: "mac", SessionID: "c1"}}},
 	})
-	if !s.isInboxAgent("in1") || s.isInboxAgent("t1") {
-		t.Fatal("isInboxAgent")
+	if !s.isInboxAgent("in1") || s.isInboxAgent("t1") || s.fleet.rep.sessions["provisional"].SessionID != "" {
+		t.Fatal("isInboxAgent, or the complete report kept the seeded cache's provisional view")
 	}
 	if !s.quietSession("mac", "q1") || s.quietSession("mac", "t1") {
 		t.Fatal("quietSession")
