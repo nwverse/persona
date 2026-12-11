@@ -23,13 +23,11 @@ type TodoFact struct {
 	CancelledAt *time.Time
 }
 
-// TodoYield is called once for every todo while the manager's todo lock is held by the caller.
-type TodoYield func(TodoFact)
-
 // Decorate fills each session's Work counts from the todos whose origin is that session and from the session's own
-// subagents, workflows, background tasks and children. Todos are read synchronously through todos; the callback may be
-// nil when only session-native sources should be recounted. The row's existing triage WorkState is copied, never shared.
-func Decorate(sessions []proto.Session, now time.Time, todos func(TodoYield)) {
+// subagents, workflows, background tasks and children. Todos are read synchronously through the callback; it may be
+// nil when only session-native sources should be recounted. The row's existing triage WorkState is copied, never
+// shared.
+func Decorate(sessions []proto.Session, now time.Time, todos func(func(TodoFact))) {
 	byOrigin := map[string]convwork.Totals{}
 	if todos != nil {
 		todos(func(t TodoFact) {

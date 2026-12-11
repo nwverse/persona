@@ -9,8 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func timePtr(t time.Time) *time.Time { return &t }
-
 func decorate(t *testing.T, sessions []proto.Session, facts []convworkadapt.TodoFact, now time.Time) {
 	t.Helper()
 	convworkadapt.Decorate(sessions, now, func(yield func(convworkadapt.TodoFact)) {
