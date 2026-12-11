@@ -53,7 +53,7 @@ Then read the code around the change, and the platform doc it names (`docs/web/w
 - Web: `cd web && npm test && npm run build` (or the narrower `npx vitest run <files>` first), plus `npx tsc -b`.
 - Apple: the tests named in `DESIGN_SYSTEM.md` section 1.3 for what you touched; Android: `scripts/app/android.sh test`.
 - Screenshots of every changed screen, light and dark (web: a local build with the mock hub and Playwright; iOS:
-  `scripts/app/sim.sh` and `xcrun simctl io <udid> screenshot`; Android: `scripts/app/android.sh shots`). For motion,
+  `scripts/app/sim.sh` and `xcrun simctl io <udid> screenshot`; Android: `scripts/app/android.sh shots -s emulator-<port> --out <directory>` on a booted dedicated emulator (the script exits 2 without `-s emulator-*`)). For motion,
   capture key frames (start, middle, end) or a short GIF, and one capture with reduced motion on.
 
 ## Your report
