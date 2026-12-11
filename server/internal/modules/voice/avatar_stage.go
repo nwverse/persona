@@ -228,6 +228,7 @@ func (c *conversation) avatarState(state, reason string) {
 		return
 	}
 	a.state, a.reason = state, reason
+	c.avatarTellLocked() // the upstream session is told whether its face is seen (avatar_instructions.go)
 	if !c.started {
 		return // ready says it
 	}
@@ -931,6 +932,7 @@ func (c *conversation) avatarView(on bool) {
 		return
 	}
 	a.view = on
+	c.avatarTellLocked()
 	switch {
 	case on:
 		c.avatarRun(time.Now())
