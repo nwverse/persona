@@ -2715,9 +2715,10 @@ A browser-local experiment outside the seen-tracking catalog: **Keep the sidebar
 sidebar's scroll (`holdSidebarScroll`) instead of revealing the same Agent in the Agents section; clicks in the Agents
 section always reveal. Off, nothing changes.
 
-**Expand main chat tasks in the sidebar** (#22401, `web/src/lib/labs-sidebar-main-tasks.ts`) is a browser-local
-experiment outside the seen-tracking catalog, off by default. Turning it on lets the main chat row in the wide sidebar
-expand to its open tasks and their Agents, like a pinned direction. Turning it off immediately restores the original sidebar.
+**Expand main chat tasks in the sidebar** (#22401) is no longer in Labs: #29760 replaced it with **Expand tasks & agents
+in sidebar** under Settings › Appearance › Icons & Navigation (`web/src/lib/sidebar-conversation-tree.ts`), off by default
+and stored in this browser. Turning it on lets Main chat and unpinned chats in the sidebar expand to their open tasks and
+Agents, with progress on hover. Turning it off immediately restores the classic sidebar.
 
 **New To verify drawer** (#24095) is a browser-local experiment outside the seen-tracking catalog, off by default.
 Turning it on immediately gives the main chat's To verify drawer more room, puts the selected task's summary and
