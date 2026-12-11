@@ -1,3 +1,4 @@
+import { runPromptSession } from "./prompt-session.js";
 import {
   backgroundWaitTurnIdle,
   BG_WAIT_GRACE_MS,
@@ -3791,39 +3792,55 @@ const turn={seq:nextTurnSeq++,historySeq:void 0,userText,compaction,clientMsgId:
     syncLiveWake(rawId, pid, turn, false, snapshot);
     pollForegroundTurn(rawId, turn, acp, snapshot);
     settleCompactionTurn(rawId, pid, turn, snapshot.exported.steps);
-  }, exportPollMs),turn.pollTimer.unref?.(),prepared=!0),acp.isAsst&&acp.proc?.pid&&(!acp.inbox||isAttestedInboxAcp(acp))&&(!acp.guest||isAttestedGuestAcp(acp))&&rt.assistantPid(pid,acp.proc.pid),deferredStarts.delete(rawId),persistPersonaSession(rawId,{awaiting_first_message:!1,supervision_policy:policyHash(nextPolicy),origin:acp.inbox?INBOX_ORIGIN:"",inbox_policy:acp.inbox?params.inbox_policy??inboxSessions.get(rawId)?.rawPolicy:void 0,guest_policy:acp.guest?params.guest_policy??guestSessions.get(rawId)?.rawPolicy:void 0}),readyResolve?.(),isCompact&&(compactPrompted=!0);const steeredPromises=[],steerAbort=new AbortController,promptProc=acp.proc;runner.activeModel=sessionModels.get(rawId)||runner.activeModel;runner.activeMode=effectiveModeOf(rawId);runner.activeEffort=params.effort||readStoredMode(rawId)?.effort||"";runner.activeOrchestrator=validateOrchestratorParam(params.orchestrator);runner.steer = steerEntry => {
-    const steerBlocks = buildPromptBlocks(steerEntry.params, steerEntry.images);
-    const images = steerBlocks.filter(block => block.type === "image");
-    const text = cleanUserText(steerEntry.params.text || "");
-    const clientMsgId = typeof steerEntry.params.client_msg_id === "string" && steerEntry.params.client_msg_id || undefined;
-    const next = acp.prompt(rawId, steerBlocks, {
-      signal: steerAbort.signal, cancelled, expectedProc: promptProc,
-      onSent: () => {
-        steered = true;
-        turn.inputCount++;
-        turn.lastSessionUpdateAt = Date.now();
-        resumeBackgroundTurn(rawId, pid, turn);
-        if (text || images.length) {
-          const input = liveUserInput(text, clientMsgId, new Date().toISOString(), images);
-          input.steered = true;
-          if (clientMsgId) {
-            sentMsgIds.set(rawId + ":" + turn.inputCount, { text: comparableInput(text), clientMsgId });
-            if (sentMsgIds.size > 512) sentMsgIds.delete(sentMsgIds.keys().next().value);
+  }, exportPollMs),turn.pollTimer.unref?.(),prepared=!0),acp.isAsst&&acp.proc?.pid&&(!acp.inbox||isAttestedInboxAcp(acp))&&(!acp.guest||isAttestedGuestAcp(acp))&&rt.assistantPid(pid,acp.proc.pid),deferredStarts.delete(rawId),persistPersonaSession(rawId,{awaiting_first_message:!1,supervision_policy:policyHash(nextPolicy),origin:acp.inbox?INBOX_ORIGIN:"",inbox_policy:acp.inbox?params.inbox_policy??inboxSessions.get(rawId)?.rawPolicy:void 0,guest_policy:acp.guest?params.guest_policy??guestSessions.get(rawId)?.rawPolicy:void 0}),readyResolve?.(),isCompact&&(compactPrompted=!0);runner.activeModel=sessionModels.get(rawId)||runner.activeModel;runner.activeMode=effectiveModeOf(rawId);runner.activeEffort=params.effort||readStoredMode(rawId)?.effort||"";runner.activeOrchestrator=validateOrchestratorParam(params.orchestrator);const { result: nativeResult, failure } = await runPromptSession(acp, rawId, blocks, {
+    cancelled,
+    stopping: () => stopped,
+    drain: pending => waitBounded(pending, Math.max(1, Math.min(interruptSettleMs, 2e3))),
+    stalled: () => { turn.stalled = true; acp.stalledSequence = acp.sequence; },
+    stopSteering: () => { runner.steer = null; runner.setupPending = false; },
+    steerWith: send => {
+      runner.steer = steerEntry => {
+      const steerBlocks = buildPromptBlocks(steerEntry.params, steerEntry.images);
+      const images = steerBlocks.filter(block => block.type === "image");
+      const text = cleanUserText(steerEntry.params.text || "");
+      const clientMsgId = typeof steerEntry.params.client_msg_id === "string" && steerEntry.params.client_msg_id || undefined;
+      send(steerBlocks, () => {
+          steered = true;
+          turn.inputCount++;
+          turn.lastSessionUpdateAt = Date.now();
+          resumeBackgroundTurn(rawId, pid, turn);
+          if (text || images.length) {
+            const input = liveUserInput(text, clientMsgId, new Date().toISOString(), images);
+            input.steered = true;
+            if (clientMsgId) {
+              sentMsgIds.set(rawId + ":" + turn.inputCount, { text: comparableInput(text), clientMsgId });
+              if (sentMsgIds.size > 512) sentMsgIds.delete(sentMsgIds.keys().next().value);
+            }
+            recordSteeredInput(rawId, turn.inputCount, text, clientMsgId);
+            // ACP can receive queued input before the previous reply finishes.
+            if (turn.deferredSteers?.length || (!turn.liveTextCommitted && turn.streamingText.trim())) {
+              (turn.deferredSteers ??= []).push({ ordinal: turn.inputCount, input });
+            } else {
+              appendLiveInput(turn, input);
+              syncTranscriptAppend(rawId);
+            }
           }
-          recordSteeredInput(rawId, turn.inputCount, text, clientMsgId);
-          // ACP can receive queued input before the previous reply finishes.
-          if (turn.deferredSteers?.length || (!turn.liveTextCommitted && turn.streamingText.trim())) {
-            (turn.deferredSteers ??= []).push({ ordinal: turn.inputCount, input });
-          } else {
-            appendLiveInput(turn, input);
-            syncTranscriptAppend(rawId);
-          }
+      });
+      };
+      runner.setupPending = false;
+      const buffered = runner.pendingSteers.splice(0);
+      for (const [index, entry] of buffered.entries()) {
+        if (!optionsMatchActiveTurn(rawId, runner, entry)) {
+          queuedTurns.set(pid, buffered.slice(index).concat(queuedTurns.get(pid) ?? []));
+          rt.sessionsChanged(0);
+          break;
         }
-      },
-    });
-    next.catch(() => {});
-    steeredPromises.push(next);
-  };let result,failure;try{const firstPrompt=acp.prompt(rawId,blocks,{cancelled});firstPrompt.catch(()=>{}),runner.setupPending=!1;const bufferedList=runner.pendingSteers.splice(0);for(let i=0;i<bufferedList.length;i++){if(!optionsMatchActiveTurn(rawId,runner,bufferedList[i])){queuedTurns.set(pid,[...bufferedList.slice(i),...queuedTurns.get(pid)||[]]),rt.sessionsChanged(0);break}runner.steer(bufferedList[i])}for(result=await firstPrompt;steeredPromises.length>0&&!cancelled();)result=await steeredPromises.shift()}catch(err){failure=err}finally{runner.steer=null,runner.setupPending=!1;const draining=steeredPromises.splice(0);if(draining.length>0)if(stopped||failure?.promptInactive||!acp.proc||acp.proc!==promptProc)steerAbort.abort(failure||new Error("steered prompt aborted"));else if(!(await waitBounded(Promise.allSettled(draining),Math.max(1,Math.min(interruptSettleMs,2e3)))))steerAbort.abort(new Error("steered prompt drain timed out")),turn.stalled=!0,acp.stalledSequence=acp.sequence}const retry=steered?void 0:await retryPrompt(acp,rawId,blocks,turn,{failure,result,cancelled,allowAuthRetry:attempt===0});if(cancelled())return;if(retry){if(retried=!0,retry.failure)throw retry.failure;if(result=retry.result,emptyPrompt(turn,result,promptSteps(rawId,turn)))throw turn.emptyResponse=!0,new Error(EMPTY_RESPONSE)}else if(failure)throw failure;const streamed=streamedErrorInfo(turn.streamingText);if(streamed)throw turn.streamingText="",turn.streamedError=streamed,new Error(streamed.turn_error);return result?.stopReason==="cancelled"&&(!turn.cancelled&&!cancelling.has(rawId)&&turn.gateRuleDenials?.length?turn.gateStopped=!0:turn.cancelled=!0),result}catch(err){const unreadableStates=err?.invalidSession&&!prepared&&!cancelled()?readConversationStatesChecked():null,unreadableFailed=summaryReadFailure.count>0;let fallbackMs=0;if(unreadableStates&&!resumed&&!createdAt.has(rawId)){const logs=join(brainDirOf(rawId),".system_generated","logs");fallbackMs=Math.max(fileMtimeMs(join(logs,"transcript_full.jsonl")),fileMtimeMs(join(logs,"transcript.jsonl")))||fileMtimeMs(brainDirOf(rawId))}const localMissing=!!unreadableStates&&!resumed&&localDbAbsent(rawId,unreadableStates,unreadableFailed,!1,!0,void 0,void 0,fallbackMs);if(!err?.invalidSession||attempt>0||localMissing||retried||steered||cancelled()){if(err?.invalidSession&&(attempt>0||localMissing)&&!prepared&&!cancelled()){putLru(unreadableSessions,rawId,unreadableStateOf(rawId,unreadableStates,unreadableFailed,err.message),512),deferredStarts.delete(rawId),turn.discardPending=!0,retireUnreadable=!!acp.isAsst,markedUnreadable=!0;throw new RpcError(err.message,"not_found",{delivered:"none",reason:"session_unreadable",retryable:!1})}throw err}}}})}catch(err){if(retireUnreadable&&acp?.isAsst)try{await retireAssistantAcp(acp,void 0,"session_unreadable")}catch{}if(markedUnreadable&&!stopped)rt.sessionsChanged();if(isCompact&&(compactErr=err?.message||"Compaction failed"),readyReject?.(err),!prepared&&hasPolicy&&nextPolicy!==prevPolicy)try{syncPolicy(policyRoot,rawId,prevPolicy)}catch{}turn.failed=!0,turn.inactive=err.promptInactive===!0,turn.signInReplaced=err?.signInReplaced===!0,turn.inactive&&(acp.stalledSequence=acp.sequence),turn.signInReplaced||noteAccountTrouble(acp,turn.streamedError||err),(prepared||!readyResolve)&&!stopped&&!turn.cancelled&&!turn.pendingDetach&&!cancelling.has(rawId)&&!isInterruptedErrorText(err.message)&&promptFailures.set(rawId,{input:inputKey(rawId),fields:{turn_error:err.message,...turn.signInReplaced||/^agy acp exited \((?:0|SIGTERM|SIGKILL)\)$/.test(err.message||"")?{turn_error_kind:"stopped"}:turn.streamedError?{...turn.streamedError.turn_error_kind?{turn_error_kind:turn.streamedError.turn_error_kind}:{},...turn.streamedError.turn_error_code?{turn_error_code:turn.streamedError.turn_error_code}:{},...turn.streamedError.turn_error_resets_at?{turn_error_resets_at:turn.streamedError.turn_error_resets_at}:{}}:{},turn_error_after_work:promptWork(turn,[])}}),log(`agy prompt error (${pid}): ${err.message}`)}finally{try{
+        runner.steer(entry);
+      }
+    },
+  });
+  let result = nativeResult;
+  const retry=steered?void 0:await retryPrompt(acp,rawId,blocks,turn,{failure,result,cancelled,allowAuthRetry:attempt===0});if(cancelled())return;if(retry){if(retried=!0,retry.failure)throw retry.failure;if(result=retry.result,emptyPrompt(turn,result,promptSteps(rawId,turn)))throw turn.emptyResponse=!0,new Error(EMPTY_RESPONSE)}else if(failure)throw failure;const streamed=streamedErrorInfo(turn.streamingText);if(streamed)throw turn.streamingText="",turn.streamedError=streamed,new Error(streamed.turn_error);return result?.stopReason==="cancelled"&&(!turn.cancelled&&!cancelling.has(rawId)&&turn.gateRuleDenials?.length?turn.gateStopped=!0:turn.cancelled=!0),result}catch(err){const unreadableStates=err?.invalidSession&&!prepared&&!cancelled()?readConversationStatesChecked():null,unreadableFailed=summaryReadFailure.count>0;let fallbackMs=0;if(unreadableStates&&!resumed&&!createdAt.has(rawId)){const logs=join(brainDirOf(rawId),".system_generated","logs");fallbackMs=Math.max(fileMtimeMs(join(logs,"transcript_full.jsonl")),fileMtimeMs(join(logs,"transcript.jsonl")))||fileMtimeMs(brainDirOf(rawId))}const localMissing=!!unreadableStates&&!resumed&&localDbAbsent(rawId,unreadableStates,unreadableFailed,!1,!0,void 0,void 0,fallbackMs);if(!err?.invalidSession||attempt>0||localMissing||retried||steered||cancelled()){if(err?.invalidSession&&(attempt>0||localMissing)&&!prepared&&!cancelled()){putLru(unreadableSessions,rawId,unreadableStateOf(rawId,unreadableStates,unreadableFailed,err.message),512),deferredStarts.delete(rawId),turn.discardPending=!0,retireUnreadable=!!acp.isAsst,markedUnreadable=!0;throw new RpcError(err.message,"not_found",{delivered:"none",reason:"session_unreadable",retryable:!1})}throw err}}}})}catch(err){if(retireUnreadable&&acp?.isAsst)try{await retireAssistantAcp(acp,void 0,"session_unreadable")}catch{}if(markedUnreadable&&!stopped)rt.sessionsChanged();if(isCompact&&(compactErr=err?.message||"Compaction failed"),readyReject?.(err),!prepared&&hasPolicy&&nextPolicy!==prevPolicy)try{syncPolicy(policyRoot,rawId,prevPolicy)}catch{}turn.failed=!0,turn.inactive=err.promptInactive===!0,turn.signInReplaced=err?.signInReplaced===!0,turn.inactive&&(acp.stalledSequence=acp.sequence),turn.signInReplaced||noteAccountTrouble(acp,turn.streamedError||err),(prepared||!readyResolve)&&!stopped&&!turn.cancelled&&!turn.pendingDetach&&!cancelling.has(rawId)&&!isInterruptedErrorText(err.message)&&promptFailures.set(rawId,{input:inputKey(rawId),fields:{turn_error:err.message,...turn.signInReplaced||/^agy acp exited \((?:0|SIGTERM|SIGKILL)\)$/.test(err.message||"")?{turn_error_kind:"stopped"}:turn.streamedError?{...turn.streamedError.turn_error_kind?{turn_error_kind:turn.streamedError.turn_error_kind}:{},...turn.streamedError.turn_error_code?{turn_error_code:turn.streamedError.turn_error_code}:{},...turn.streamedError.turn_error_resets_at?{turn_error_resets_at:turn.streamedError.turn_error_resets_at}:{}}:{},turn_error_after_work:promptWork(turn,[])}}),log(`agy prompt error (${pid}): ${err.message}`)}finally{try{
     if (compactPrompted) acp.invalidateMcp(rawId);
     if(clearTimeout(turn.thoughtTimer),turn.thoughtTimer=void 0,clearInterval(turn.pollTimer),wasCancelled=turn.cancelled||cancelling.has(rawId),(promptTurns.get(pid)===turn||activeTurns.get(pid)?.turn===turn)&&cancelling.delete(rawId),((wasCancelled||turn.gateStopped||turn.inactive)&&turn.exportedBaseMax!==void 0||turn.signInReplaced)){const count=readConversationStates().get(rawId)?.step_count;staleWorkingAt.set(rawId,Number.isInteger(count)?count:-1)}withdrawPermissionAsks(rawId,"the turn ended");const missingSteers=!stopped&&!archived.has(rawId)&&finishSteerInputs(rawId,pid,turn);const expectReply=!!turn.streamingText.trim(),rollbackEarly=earlyPrepared&&!prepared;rollbackEarly&&(turn.liveSteps.length=0,turn.clientMsgId&&sentMsgIds.get(`${rawId}:${turn.inputCount}`)?.clientMsgId===turn.clientMsgId&&(sentMsgIds.delete(`${rawId}:${turn.inputCount}`),bumpSentMsgVersion(rawId)));let awaitExport=!1;if(!rollbackEarly&&!stopped&&!archived.has(rawId)&&turn.exportedBaseMax!==void 0){const notice=turn.streamedError?`API Error: ${turn.streamedError.turn_error}`:wasCancelled&&!expectReply&&!turn.pendingDetach?"\u5DF2\u4E2D\u65AD":turn.emptyResponse?`API Error: ${EMPTY_RESPONSE}`:!wasCancelled&&!turn.pendingDetach&&!turn.failed&&turn.gateRuleDenials?.length&&(entry.policyFollowUpCount||0)>=MAX_GATE_RULE_FOLLOW_UPS&&!turn.repliedAfterGateRule?formatGateRuleNotice(turn.gateRuleDenials):"",recorded=notice&&rememberPromptNotice(rawId,turn,notice,turn.streamedError),keepPartial=wasCancelled&&expectReply&&!turn.pendingDetach,keepPrior=!recorded&&!keepPartial&&(wasCancelled||turn.failed)&&turn.priorPending.length>0;if(recorded||keepPartial||!wasCancelled&&!turn.failed){const exported=exportedTranscriptOf(rawId);
         if (acp.verifyPersonaMcp && exported.steps.findLast(step => step.type === "CHECKPOINT")?.step_index > turn.exportedBaseMax) {
