@@ -9,6 +9,7 @@ import { useAgentRowStyle } from "../lib/agents-display";
 import { activityOf, backgroundWaiting, baseName, externalLink, sessionDisplayTab, sessionTitle, sessionTitleDetail, stateOf, tabLabel } from "../lib/format";
 import { useHerdrTabName } from "../lib/agents-display";
 import { useSidebarRowDisplay } from "../lib/sidebar-display";
+import { useSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
 import { firstAndCurrent } from "../lib/persona-nav";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../lib/mesh";
 import { pickMainChat } from "../lib/handoff";
@@ -663,7 +664,11 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
   // item at the row's end gives way first (`asideItemsGiveWay` below), and the machine capsule shrinks. Without a floor
   // a title sized `flex-1 … min-w-0` (basis 0) was squeezed to 0px — a blank row — by the shrink-0 capsule, counts and
   // time, even at the default width when a row ran on another computer (the owner's screenshot, 2026-12-07).
-  const compactChatHint = !showState && Boolean(hintFull && hint);
+  // The narrow touch drawer's variant below (the hint keeps its words, the title's floor drops) belongs to the opt-in
+  // conversation tree (#29760). With the switch off the row stays classic: the title keeps ROW_TITLE_MIN and the hint
+  // gives way first (#15507).
+  const conversationTree = useSidebarConversationTreeEnabled();
+  const compactChatHint = conversationTree && !showState && Boolean(hintFull && hint);
   const titleMin = cx(ROW_TITLE_MIN, compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:min-w-8");
   // A narrow drawer keeps actionable words intact and lets a long title take the remaining room.
   const titleFirst = tail ? cx("basis-auto", compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:basis-0") : undefined;
