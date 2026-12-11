@@ -4,11 +4,11 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // ---- duplicates ----
@@ -20,7 +20,7 @@ func duplicateHints(t PlanTask, todos []Todo, sessions []proto.Session, isHost f
 	if isHost == nil {
 		isHost = homelessHostDir
 	}
-	refs := issueRefs(t.Title + " " + t.Prompt)
+	refs := dispatchmatch.IssueRefs(t.Title + " " + t.Prompt)
 	var out []string
 	seen := map[string]bool{}
 	add := func(key, line string) {
@@ -33,7 +33,7 @@ func duplicateHints(t PlanTask, todos []Todo, sessions []proto.Session, isHost f
 		if o.DoneAt != nil {
 			continue
 		}
-		if shared := sharedRef(refs, issueRefs(o.Title+" "+o.Notes+" "+o.PRURL)); shared != "" {
+		if shared := dispatchmatch.SharedRef(refs, dispatchmatch.IssueRefs(o.Title+" "+o.Notes+" "+o.PRURL)); shared != "" {
 			add("todo:"+o.ID, fmt.Sprintf("任务「%s」（%s）也提到 %s", o.Title, o.ID, shared))
 		} else if similar, sameDir := similarPlanTodoTitle(t, o, isHost); similar {
 			add("todo:"+o.ID, fmt.Sprintf("任务「%s」（%s）标题相近%s", o.Title, o.ID, map[bool]string{true: "，在同一个目录", false: ""}[sameDir]))
@@ -46,9 +46,9 @@ func duplicateHints(t PlanTask, todos []Todo, sessions []proto.Session, isHost f
 		title := cmp.Or(c.Title, c.LastText)
 		where := fmt.Sprintf("%s 上的 Agent「%s」（session_id=%s）", c.MachineID, clip(oneLine(title), 40), short(c.SessionID))
 		sameDir := c.MachineID == t.Machine && sharedWorkDir(isHost, c.MachineID, c.Cwd, t.Machine, t.Cwd)
-		if shared := sharedRef(refs, issueRefs(c.Title+" "+c.LastText)); shared != "" {
+		if shared := dispatchmatch.SharedRef(refs, dispatchmatch.IssueRefs(c.Title+" "+c.LastText)); shared != "" {
 			add("agent:"+c.MachineID+"/"+c.SessionID, where+"也在做 "+shared)
-		} else if sim := titleSimilarity(t.Title, c.Title); sim >= 0.7 || sameDir && sim >= 0.4 {
+		} else if sim := dispatchmatch.TitleSimilarity(t.Title, c.Title); sim >= 0.7 || sameDir && sim >= 0.4 {
 			add("agent:"+c.MachineID+"/"+c.SessionID, where+"在做相近的事")
 		}
 	}
@@ -60,76 +60,8 @@ func similarPlanTodoTitle(t PlanTask, todo Todo, isHost func(machine, dir string
 		return a.ReleasedAt == nil && a.DismissedAt == nil && a.MachineID == t.Machine &&
 			sharedWorkDir(isHost, a.MachineID, a.Cwd, t.Machine, t.Cwd)
 	})
-	sim := titleSimilarity(t.Title, todo.Title)
+	sim := dispatchmatch.TitleSimilarity(t.Title, todo.Title)
 	return sim >= 0.7 || sameDir && sim >= 0.4, sameDir
-}
-
-// issueRefs are the issue / PR numbers s names: #123, issues/123, pull/123 (three digits or more: not a list's #1).
-func issueRefs(s string) []string {
-	var out []string
-	for i := 0; i < len(s); i++ {
-		var rest string
-		switch {
-		case s[i] == '#':
-			rest = s[i+1:]
-		case strings.HasPrefix(s[i:], "issues/"):
-			rest = s[i+len("issues/"):]
-		case strings.HasPrefix(s[i:], "pull/"):
-			rest = s[i+len("pull/"):]
-		default:
-			continue
-		}
-		n := 0
-		for n < len(rest) && rest[n] >= '0' && rest[n] <= '9' {
-			n++
-		}
-		if n >= 3 && n <= 7 {
-			ref := "#" + rest[:n]
-			if !slices.Contains(out, ref) {
-				out = append(out, ref)
-			}
-		}
-	}
-	return out
-}
-
-func sharedRef(a, b []string) string {
-	for _, x := range a {
-		if slices.Contains(b, x) {
-			return x
-		}
-	}
-	return ""
-}
-
-// dirsOverlap: one directory is the other or inside it.
-func dirsOverlap(a, b string) bool {
-	a, b = strings.TrimRight(a, "/"), strings.TrimRight(b, "/")
-	if a == "" || b == "" {
-		return false
-	}
-	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
-}
-
-// titleSimilarity is how alike two short titles are: the Dice coefficient of their character textfmt.Bigrams (spaces and
-// punctuation dropped, letters folded), 0 to 1.
-func titleSimilarity(a, b string) float64 {
-	ga, gb := textfmt.Bigrams(a), textfmt.Bigrams(b)
-	if len(ga) == 0 || len(gb) == 0 {
-		return 0
-	}
-	common := 0
-	left := map[string]int{}
-	for _, g := range gb {
-		left[g]++
-	}
-	for _, g := range ga {
-		if left[g] > 0 {
-			left[g]--
-			common++
-		}
-	}
-	return 2 * float64(common) / float64(len(ga)+len(gb))
 }
 
 // reuseHint is an active agent on an open to-do the caller opened or supervises, working in the same directory as new
@@ -166,7 +98,7 @@ func (s *Service) reuseHints(ctx context.Context, self, machine, cwd string, lim
 			continue
 		}
 		for _, a := range t.Agents {
-			if !a.active() || !dirsOverlap(a.Cwd, cwd) {
+			if !a.active() || !dispatchmatch.DirsOverlap(a.Cwd, cwd) {
 				continue
 			}
 			key := a.MachineID + "/" + a.SessionID
