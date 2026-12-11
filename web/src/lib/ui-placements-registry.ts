@@ -52,32 +52,70 @@ function managed<const ID extends StableID>(
  */
 export const WEB_UI_PLACEMENT_REGISTRY = {
   "agents.directory-actions": [
-    items("core/agents.directory-actions", "core/agents.directory-search", "core/agents.directory-filters",
-      "core/agents.directory-grouping", "core/agents.directory-sort", "core/agents.directory-style",
-      "core/agents.directory-new-agent", "core/agents.directory-new-terminal", "core/agents.directory-shell",
-      "core/agents.directory-terminal-history", "core/agents.directory-new-in-group", "core/agents.directory-group-actions"),
+    {
+      ...items("core/agents.directory-actions", "core/agents.directory-search", "core/agents.directory-filters",
+        "core/agents.directory-grouping", "core/agents.directory-sort", "core/agents.directory-style",
+        "core/agents.directory-new-agent", "core/agents.directory-new-terminal", "core/agents.directory-shell",
+        "core/agents.directory-terminal-history", "core/agents.directory-new-in-group", "core/agents.directory-group-actions"),
+      migratedHosts: [
+        "web/src/views/AgentsPage.tsx",
+        "web/src/views/agents/AgentChatListControls.tsx",
+        "web/src/views/agents/AgentFilterMenu.tsx",
+        "web/src/views/agents/AgentsAdd.tsx",
+        "web/src/views/agents/AgentsDirectory.tsx",
+        "web/src/views/agents/AgentsView.tsx",
+        "web/src/views/agents/GroupedSessions.tsx",
+        "web/src/views/agents/LocalAgentsTab.tsx",
+      ],
+    },
   ],
   "agents.history-archived-and-comparison": [
-    items("core/agents.history-actions", "core/agents.history-filter", "core/agents.history-resume", "core/agents.history-refresh",
-      "core/agents.history-restore", "core/agents.history-compare-runs"),
+    {
+      ...items("core/agents.history-actions", "core/agents.history-filter", "core/agents.history-resume", "core/agents.history-refresh",
+        "core/agents.history-restore", "core/agents.history-compare-runs"),
+      migratedHosts: [
+        "web/src/views/CompareRuns.tsx",
+        "web/src/views/agents/AgentArchives.tsx",
+        "web/src/views/agents/HistoryBrowser.tsx",
+      ],
+    },
     surface("core/agents.history-content"),
   ],
   "agents.launch-and-worktree-actions": [
     surface("core/agents.launch-surface"),
-    items("core/agents.worktree-actions", "core/agents.worktree-open", "core/agents.worktree-new-agent",
-      "core/agents.worktree-new-child", "core/agents.worktree-rename", "core/agents.worktree-copy-name",
-      "core/agents.worktree-copy-path", "core/agents.worktree-parent", "core/agents.worktree-close",
-      "core/agents.worktree-delete", "core/agents.worktree-close-space"),
+    {
+      ...items("core/agents.worktree-actions", "core/agents.worktree-open", "core/agents.worktree-new-agent",
+        "core/agents.worktree-new-child", "core/agents.worktree-rename", "core/agents.worktree-copy-name",
+        "core/agents.worktree-copy-path", "core/agents.worktree-parent", "core/agents.worktree-close",
+        "core/agents.worktree-delete", "core/agents.worktree-close-space"),
+      migratedHosts: [
+        "web/src/views/WorktreeActions.tsx",
+        "web/src/views/WorktreeActionsMenu.tsx",
+      ],
+    },
   ],
   "agents.row-menu": [
-    items("core/agents.row-menu", "core/agents.row-seen", "core/agents.row-attach", "core/agents.row-open-spatial",
-      "core/agents.row-open-split", "core/agents.row-pin", "core/agents.row-rename", "core/agents.row-mute",
-      "core/agents.row-hand-off", "core/agents.row-link-todo", "core/agents.row-unlink-todo", "core/agents.row-move-direction",
-      "core/agents.row-copy-folder", "core/agents.row-copy-resume", "core/agents.row-archive", "core/agents.row-close", "core/agents.row-delete"),
+    {
+      ...items("core/agents.row-menu", "core/agents.row-seen", "core/agents.row-attach", "core/agents.row-open-spatial",
+        "core/agents.row-open-split", "core/agents.row-pin", "core/agents.row-rename", "core/agents.row-mute",
+        "core/agents.row-hand-off", "core/agents.row-link-todo", "core/agents.row-unlink-todo", "core/agents.row-move-direction",
+        "core/agents.row-copy-folder", "core/agents.row-copy-resume", "core/agents.row-archive", "core/agents.row-close", "core/agents.row-delete"),
+      migratedHosts: [
+        "web/src/views/AgentMenus.tsx",
+        "web/src/views/AgentRowMenu.tsx",
+        "web/src/views/agents/LocalAgentsTab.tsx",
+      ],
+    },
   ],
   "agents.workspace-board": [
-    items("core/agents.workspace-board-toolbar", "core/agents.board-select", "core/agents.board-move", "core/agents.board-pin",
-      "core/agents.board-rename", "core/agents.board-reorder"),
+    {
+      ...items("core/agents.workspace-board-toolbar", "core/agents.board-select", "core/agents.board-move", "core/agents.board-pin",
+        "core/agents.board-rename", "core/agents.board-reorder"),
+      migratedHosts: [
+        "web/src/views/WorkspaceBoard.tsx",
+        "web/src/views/workspace-board/BulkControls.tsx",
+      ],
+    },
     surface("core/agents.workspace-board-content"),
   ],
   "conversation.activity-and-accessories": [
@@ -112,7 +150,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/composer.input-and-delivery"),
   ],
   "conversation.header-actions": [
-    // Remaining host-owned header controls; the 12 core/conversation.header entries live in the migrated region below.
+    // Remaining host-owned header controls; the 22 core/conversation.header entries live in the migrated region below.
     items("core/conversation.header-actions", "core/conversation.team", "core/conversation.screen", "core/conversation.open-spatial"),
     surface("core/conversation.header-title"),
   ],
@@ -120,19 +158,18 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     items("core/conversation.header-overflow", "core/conversation.panel-open-window", "core/conversation.panel-remove-task",
       "core/conversation.mark-read", "core/conversation.space-agents",
       "core/conversation.assistant-profile",
-      "core/conversation.assistant-info-copy", "core/conversation.compact", "core/conversation.clear",
-      "core/conversation.new-main", "core/conversation.manage-reviews",
+      "core/conversation.assistant-info-copy", "core/conversation.manage-reviews",
       "core/conversation.todo-detail", "core/conversation.link-todo", "core/conversation.relink-todo",
       "core/conversation.unlink-todo", "core/conversation.move-direction", "core/conversation.attach-live",
-      "core/conversation.side-sessions", "core/conversation.terminal",
+      "core/conversation.side-sessions",
       "core/conversation.resume-terminal", "core/conversation.take-over", "core/conversation.continue-takeover",
-      "core/conversation.git", "core/conversation.review-changes", "core/conversation.review-session",
+      "core/conversation.review-session",
       "core/conversation.review-session-with", "core/conversation.compare-runs", "core/conversation.preview",
       "core/conversation.open-in-lark", "core/conversation.background-activity",
       "core/conversation.important-turns", "core/conversation.session-info",
-      "core/conversation.rename-space", "core/conversation.mute", "core/conversation.pin",
-      "core/conversation.copy-session-id", "core/conversation.copy-folder", "core/conversation.copy-resume-command",
-      "core/conversation.restore", "core/conversation.close", "core/conversation.delete"),
+      "core/conversation.rename-space",
+      "core/conversation.copy-folder", "core/conversation.copy-resume-command",
+      "core/conversation.restore", "core/conversation.close"),
   ],
   "conversation.header-tasks-placement": [
     {
@@ -150,6 +187,16 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.rename",
         "core/conversation.export",
         "core/conversation.archive",
+        "core/conversation.terminal",
+        "core/conversation.compact",
+        "core/conversation.clear",
+        "core/conversation.new-main",
+        "core/conversation.pin",
+        "core/conversation.mute",
+        "core/conversation.git",
+        "core/conversation.review-changes",
+        "core/conversation.copy-session-id",
+        "core/conversation.delete",
       ),
       migratedHosts: ["web/src/views/chat/ChatHeaderActions.tsx"],
     },
@@ -161,7 +208,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/message.footer", "core/message.copy", "core/message.fork", "core/message.quote",
         "core/message.translate", "core/message.turn-usage", "core/message.pin", "core/message.forward",
-        "core/message.share-image", "core/message.star", "core/message.save-as-prompt"),
+        "core/message.share-image", "core/message.star", "core/message.save-as-prompt",
+        "core/message.edit", "core/message.select-text", "core/message.scroll-to-top",
+        "core/message.use-as-context", "core/message.rewind-conversation", "core/message.rewind-code",
+        "core/message.delete"),
       migratedHosts: [
         "web/src/views/chat/MessageActions.tsx",
         "web/src/views/chat/ReplyBar.tsx",
@@ -170,11 +220,11 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
   ],
   "conversation.message-overflow": [
-    items("core/message.more", "core/message.edit", "core/message.select-text", "core/message.use-as-context",
+    items("core/message.more",
       "core/message.send-to-parent", "core/message.promote-side-question", "core/message.read-side-threads",
       "core/message.publish-review",
-      "core/message.pick-for-forward", "core/message.rewind-conversation", "core/message.rewind-code",
-      "core/message.delete", "core/message.edit-comment", "core/message.remove-comment", "core/message.jump-to-comment"),
+      "core/message.pick-for-forward",
+      "core/message.edit-comment", "core/message.remove-comment", "core/message.jump-to-comment"),
   ],
   "conversation.message-selection": [
     {
