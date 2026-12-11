@@ -132,6 +132,7 @@ type inboxBook struct {
 	autoStarting    map[string]bool                  // due auto-start Agent launches in flight by item id, under mu
 	debounceWake    inboxautoagent.WakeAlarm         // single coalesced timer waking handInbox when chat debounce elapses
 	autoStartWake   inboxautoagent.WakeAlarm         // single coalesced timer waking checkInboxAutoAgents for sub-minute delays
+	deliveryWake    inboxautoagent.WakeAlarm         // single coalesced timer waking handInbox when deliveryAfter backoff elapses
 	activeChats     inboxautoagent.ActiveChatTracker // recent owner direct replies per chat for active-chat cooldown
 	hardBrakes      inboxautoagent.HardBrakeQueue    // post-commit interrupt / auto-agent stop queue & approval suppression
 	sessionReuses   inboxautoagent.ChatSessionReuseTracker
