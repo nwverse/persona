@@ -843,18 +843,12 @@
     }
   },
   "navigation.sidebar-conversation-menu": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
-        "web/src/views/ConversationRowMenu.tsx",
         "web/src/views/ConversationMenu.tsx",
         "web/src/views/ConversationMenuItems.tsx",
-        "web/src/views/SidebarDisplayControls.tsx",
-        "web/src/views/SidebarDisplayMenus.tsx",
-        "web/src/views/SidebarFilterSegments.tsx",
-        "web/src/views/SectionAdd.tsx",
-        "web/src/views/SpaceMenu.tsx",
-        "web/src/views/TodoStageBar.tsx"
+        "web/src/views/ConversationRowMenu.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Assistant/AssistantSidebar.swift",

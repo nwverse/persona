@@ -31,6 +31,7 @@ import { UI_PLACEMENTS_FEATURE } from "../../lib/early-contract";
 import { loadPages } from "../../lib/lazy-page";
 import { chooseManager, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { resetRoster, setRoster, type Manager } from "../../lib/managers";
+import { adoptOverview, getOverviewPrefs, onOverviewSaved, type OverviewEntry } from "../../lib/overview-cards";
 import { resetSavedPrompts } from "../../lib/saved-prompts";
 import { SETTINGS_CATEGORY_GROUPS } from "../../lib/settings/compat-routes";
 import { getSidebarPrefs, resetSidebarPrefs } from "../../lib/sidebar-pages";
@@ -238,6 +239,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   localStorage.clear();
   resetSidebarPrefs();
+  adoptOverview([]);
   resetRoster();
   resetManagerChoice();
   resetSavedPrompts();
@@ -254,6 +256,8 @@ afterEach(async () => {
   act(() => root.unmount());
   host.remove();
   resetSidebarPrefs();
+  adoptOverview([]);
+  onOverviewSaved(() => {});
   resetRoster();
   resetManagerChoice();
   resetSavedPrompts();
@@ -362,7 +366,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(16);
+    expect(WORKBENCH_REGIONS.length).toBe(18);
     for (const region of WORKBENCH_REGIONS) {
       const reg = registryRegions.get(region.id);
       expect(reg, `region ${region.id} must exist in WEB_UI_PLACEMENT_REGISTRY`).toBeDefined();
@@ -383,6 +387,33 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     for (const link of Object.values(SIDEBAR_PAGE_MANAGEMENT)) {
       expect(validCategories.has(link.route.category)).toBe(true);
     }
+
+    // Phase 4-C1: verify all 10 new conversation.header entries and 7 new message.footer entries are cataloged with exact defaults.
+    const headerRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/conversation.header")!;
+    const headerDefaults = Object.fromEntries(headerRegion.items.filter((i) => !i.hostProtected).map((i) => [i.id, i.defaultVisibility]));
+    expect(headerDefaults).toMatchObject({
+      "core/conversation.terminal": "more",
+      "core/conversation.compact": "more",
+      "core/conversation.clear": "more",
+      "core/conversation.new-main": "more",
+      "core/conversation.pin": "more",
+      "core/conversation.mute": "more",
+      "core/conversation.git": "more",
+      "core/conversation.review-changes": "more",
+      "core/conversation.copy-session-id": "more",
+      "core/conversation.delete": "more",
+    });
+    const footerRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/message.footer")!;
+    const footerDefaults = Object.fromEntries(footerRegion.items.filter((i) => !i.hostProtected).map((i) => [i.id, i.defaultVisibility]));
+    expect(footerDefaults).toMatchObject({
+      "core/message.edit": "pinned",
+      "core/message.select-text": "more",
+      "core/message.scroll-to-top": "pinned",
+      "core/message.use-as-context": "more",
+      "core/message.rewind-conversation": "more",
+      "core/message.rewind-code": "more",
+      "core/message.delete": "more",
+    });
   });
 
   it("resolves Option A scopes, anchored reorder ops, recognized reset ops, adoption ops, and copy batches", () => {
@@ -528,6 +559,13 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       host.querySelector<HTMLButtonElement>('[data-scene-btn="inbox"]')!.click();
     });
     await flush();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scene-btn="overview"]')!.click();
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="uil-preview-overview"]')).not.toBeNull();
+    expect(host.querySelectorAll("[data-overview-preview-card]")).toHaveLength(4);
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click();
@@ -839,14 +877,14 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    // Non-fullscreen Feed shows all 16 public regions + 1 assistant-private Saved Prompts region;
-    // filter to "workspace" narrows to 6 regions
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(17);
+    // Non-fullscreen Feed shows all 18 public regions + 1 assistant-private Saved Prompts region;
+    // filter to "workspace" narrows to 7 regions
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(19);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="workspace"]')!.click();
     });
     await flush();
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(6);
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(7);
 
     // Click an item in preview -> opens Notion 36px FloatBar portaled to document.body
     const kbNavBtn = host.querySelector<HTMLButtonElement>('[data-ui-placement="nav:kb"]')!;
@@ -1290,5 +1328,187 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await act(async () => pinBtn.click());
     await flush(12);
     expect(host.querySelector('[data-testid="uil-private-conflict-banner"]')).not.toBeNull();
+  });
+
+  it("edits Overview built-in cards exclusively through overview-cards.ts with zero ui_placements double writes and preserves unedited entries", async () => {
+    const savedHistory: OverviewEntry[][] = [];
+    onOverviewSaved((next) => savedHistory.push(next));
+
+    const { patches } = await seedLivePlacements(makeSnapshot({ withSecondEntry: true }));
+    // Pre-seed unedited extension card (with custom full span) and a future unknown section under the active sign-in scope.
+    adoptOverview([
+      { extension: "ext-alpha", id: "summary", span: "full" },
+      { section: "computers" },
+      { section: "tokens" },
+      { section: "knowledge" },
+      { section: "persona" },
+      { section: "future_widget" },
+    ]);
+    await act(async () => {
+      root.render(<InterfaceLayoutPage />);
+    });
+    await flush();
+
+    const overviewCard = host.querySelector<HTMLElement>('[data-feed-slot="core/overview.cards-and-sections"]')!;
+    expect(overviewCard).not.toBeNull();
+
+    // Hide Tokens card -> writes ONLY to overview-cards.ts, zero ui_placements PATCHes, preserves extension card & unknown section.
+    await act(async () => {
+      overviewCard.querySelector<HTMLButtonElement>('[data-vis-btn="core/overview.tokens:hidden"]')!.click();
+    });
+    await flush();
+
+    expect(patches).toHaveLength(0);
+    expect(savedHistory).toHaveLength(1);
+    expect(getOverviewPrefs()).toEqual([
+      { extension: "ext-alpha", id: "summary", span: "full" },
+      { section: "computers" },
+      { section: "tokens", hidden: true },
+      { section: "knowledge" },
+      { section: "persona" },
+      { section: "future_widget" },
+    ]);
+
+    // Preview switches to Overview scene automatically and hides Tokens while keeping 3 visible cards.
+    expect(host.querySelector('[data-testid="uil-preview-overview"]')).not.toBeNull();
+    expect([...host.querySelectorAll<HTMLElement>("[data-overview-preview-card]")].map((el) => el.dataset.overviewPreviewCard)).toEqual([
+      "core/overview.computers",
+      "core/overview.knowledge",
+      "core/overview.persona",
+    ]);
+
+    // Keyboard ArrowUp on Persona moves it ahead of Knowledge with zero ui_placements writes.
+    const personaRow = overviewCard.querySelector<HTMLElement>('[data-deck-row="core/overview.persona"]')!;
+    const dragBtn = personaRow.querySelector<HTMLButtonElement>(".uil-drag-handle")!;
+    await act(async () => {
+      dragBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+    });
+    await flush();
+
+    expect(patches).toHaveLength(0);
+    expect(savedHistory).toHaveLength(2);
+    // `overview-edit.ts` keeps unknown entries anchored right after the entry they followed (`persona`).
+    expect(getOverviewPrefs()).toEqual([
+      { extension: "ext-alpha", id: "summary", span: "full" },
+      { section: "computers" },
+      { section: "tokens", hidden: true },
+      { section: "persona" },
+      { section: "future_widget" },
+      { section: "knowledge" },
+    ]);
+    expect([...host.querySelectorAll<HTMLElement>("[data-overview-preview-card]")].map((el) => el.dataset.overviewPreviewCard)).toEqual([
+      "core/overview.computers",
+      "core/overview.persona",
+      "core/overview.knowledge",
+    ]);
+
+    // Copy to scope must NEVER write `core/overview.cards-and-sections` into ui_placements.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-copy-scope-trigger"]')!.click();
+    });
+    await flush();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-copy-target="web:compact"]')!.click();
+    });
+    await flush();
+    for (const patch of patches) {
+      for (const op of patch.operations) {
+        if ("target" in op) {
+          expect(op.target.region_id).not.toBe("core/overview.cards-and-sections");
+        }
+      }
+    }
+
+    // Reset Overview Cards restores all 4 built-in cards to default order & visible while keeping unedited entries.
+    const patchesBeforeReset = patches.length;
+    const resetBtn = overviewCard.querySelector<HTMLButtonElement>('[data-feed-reset="core/overview.cards-and-sections"]')!;
+    expect(resetBtn.disabled).toBe(false);
+    await act(async () => resetBtn.click());
+    await flush();
+
+    expect(patches).toHaveLength(patchesBeforeReset);
+    expect(getOverviewPrefs()).toEqual([
+      { extension: "ext-alpha", id: "summary", span: "full" },
+      { section: "future_widget" },
+    ]);
+    expect([...host.querySelectorAll<HTMLElement>("[data-overview-preview-card]")].map((el) => el.dataset.overviewPreviewCard)).toEqual([
+      "core/overview.computers",
+      "core/overview.tokens",
+      "core/overview.knowledge",
+      "core/overview.persona",
+    ]);
+  });
+
+  it("lists, previews, and edits core/navigation.sidebar-conversation-menu live in Settings v2", async () => {
+    const base = makeSnapshot({ withSecondEntry: true });
+    const convMenuRegion = uIPlacementRegionID("core/navigation.sidebar-conversation-menu");
+    const convMenuEntries = [
+      "core/navigation.conversation-group",
+      "core/navigation.conversation-mark-read",
+      "core/navigation.conversation-compact",
+      "core/navigation.conversation-clear",
+      "core/navigation.conversation-new-main",
+      "core/navigation.conversation-move-direction",
+      "core/navigation.conversation-rename",
+      "core/navigation.conversation-archive",
+      "core/navigation.conversation-copy-id",
+      "core/navigation.conversation-delete",
+    ].map((id) => ({
+      id: uIPlacementID(id),
+      visibility: "more" as const,
+      binding: { hosts: ["web"] as ("web")[] },
+    }));
+    const snap: PublicPlacements = {
+      layout: {
+        ...base.layout,
+        baseline: [
+          ...base.layout.baseline,
+          { region_id: convMenuRegion, scope: uIPlacementScope("global"), entries: convMenuEntries },
+        ],
+      },
+      recommendation: {
+        ...base.recommendation,
+        baseline: [
+          ...base.recommendation.baseline,
+          { region_id: convMenuRegion, scope: uIPlacementScope("global"), entries: convMenuEntries },
+        ],
+      },
+    };
+
+    const { patches } = await seedLivePlacements(snap);
+    await act(async () => {
+      root.render(<InterfaceLayoutPage />);
+    });
+    await flush();
+
+    const menuCard = host.querySelector<HTMLElement>('[data-feed-slot="core/navigation.sidebar-conversation-menu"]')!;
+    expect(menuCard).not.toBeNull();
+    expect(menuCard.querySelectorAll("[data-deck-row]")).toHaveLength(10);
+
+    // Clicking Locate opens the live sidebar conversation menu overlay inside the 1:1 preview.
+    await act(async () => {
+      menuCard.querySelector<HTMLButtonElement>('[data-feed-locate="core/navigation.sidebar-conversation-menu"]')!.click();
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="uil-preview-conv-menu"]')).not.toBeNull();
+
+    // Hiding Archive sends a valid set_visibility PATCH scoped to web:regular.
+    await act(async () => {
+      menuCard.querySelector<HTMLButtonElement>('[data-vis-btn="core/navigation.conversation-archive:hidden"]')!.click();
+    });
+    await flush();
+    expect(patches).toHaveLength(1);
+    expect(patches[0].operations).toEqual([
+      {
+        op: "set_visibility",
+        target: {
+          region_id: "core/navigation.sidebar-conversation-menu",
+          scope: "web:regular",
+          id: "core/navigation.conversation-archive",
+        },
+        visibility: "hidden",
+      },
+    ]);
+    assertValidWireOp(patches[0].operations[0]!);
   });
 });

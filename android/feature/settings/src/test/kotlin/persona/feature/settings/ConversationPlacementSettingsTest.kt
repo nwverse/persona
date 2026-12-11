@@ -3,6 +3,9 @@ package persona.feature.settings
 import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -24,6 +27,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
+import java.nio.file.Files
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
@@ -35,6 +39,7 @@ import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.UIPlacementAccess
+import persona.core.contracts.UIPlacementEdit
 import persona.core.contracts.UIPlacementEditResult
 import persona.core.contracts.UIPlacementEditor
 import persona.core.contracts.UIPlacementEditorState
@@ -42,22 +47,29 @@ import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.UIPlacementVisibilityEdit
 import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.SavedPrompt
+import persona.core.contracts.generated.UIPlacementAdoptRecommendation
 import persona.core.contracts.generated.UIPlacementBinding
+import persona.core.contracts.generated.UIPlacementClearOverride
 import persona.core.contracts.generated.UIPlacementBucket
 import persona.core.contracts.generated.UIPlacementEntry
 import persona.core.contracts.generated.UIPlacementLayout
+import persona.core.contracts.generated.UIPlacementID
+import persona.core.contracts.generated.UIPlacementMoveBefore
 import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementRegionID
 import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
+import persona.core.contracts.generated.UIPlacementSetVisibility
 import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalWindowLayout
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.WindowLayout
 import persona.feature.chat.ConversationHeaderAction as Action
+import persona.feature.chat.ComposerTool
 import persona.feature.chat.LocalSavedPromptPlacements
 import persona.feature.chat.LocalSavedPrompts
+import persona.feature.chat.MessageFooterAction
 import persona.feature.chat.SavedPromptPlacement
 import persona.feature.chat.SavedPromptPlacementSource
 import persona.feature.chat.savedPromptDraftOwner
@@ -93,7 +105,7 @@ class ConversationPlacementSettingsTest {
         rule.onNodeWithText("Saving layout…").assertExists()
         row("Search", "Show in More").assertIsNotEnabled()
         rule.runOnIdle {
-            val (preview, change) = editor.edits.single()
+            val (preview, change) = editor.visibilityEdits.single()
             assertEquals("old", preview.layout.revision.raw)
             assertEquals(Action.Find.id, change.target.id)
             assertEquals(phone, change.target.scope)
@@ -104,7 +116,7 @@ class ConversationPlacementSettingsTest {
         row("Search", "Pin to top bar").assertIsEnabled()
         select("Files", "Hide")
         rule.runOnIdle {
-            val change = editor.edits.last().second
+            val change = editor.visibilityEdits.last().second
             assertEquals(Action.Files.id, change.target.id)
             assertEquals(phone, change.target.scope)
             assertEquals(UIPlacementVisibility.Hidden, change.visibility)
@@ -118,13 +130,13 @@ class ConversationPlacementSettingsTest {
         row("Files", "Show in More").assertIsEnabled()
         select("Files", "Pin to top bar")
         rule.runOnIdle {
-            assertEquals(tablet, editor.edits.last().second.target.scope)
+            assertEquals(tablet, editor.visibilityEdits.last().second.target.scope)
             editor.complete(snapshot("both", Triple(phone, Action.Files, UIPlacementVisibility.Hidden),
                 Triple(tablet, Action.Files, UIPlacementVisibility.Pinned)))
         }
         select("Files", "Restore default")
         rule.runOnIdle {
-            val change = editor.edits.last().second
+            val change = editor.visibilityEdits.last().second
             assertEquals(tablet, change.target.scope)
             assertEquals(Action.Files.id, change.target.id)
             assertNull(change.visibility)
@@ -154,7 +166,7 @@ class ConversationPlacementSettingsTest {
         rule.onNodeWithText("Try again").performClick()
         rule.runOnIdle {
             assertEquals(1, editor.refreshes)
-            assertEquals(1, editor.edits.size)
+            assertEquals(1, editor.visibilityEdits.size)
         }
     }
 
@@ -171,7 +183,7 @@ class ConversationPlacementSettingsTest {
         rule.onNodeWithText("Private layout for Work.", substring = true).assertExists()
         select(review.name, "Above draft")
         rule.runOnIdle {
-            val (preview, edit) = editor.edits.single()
+            val (preview, edit) = editor.visibilityEdits.single()
             assertEquals(savedPromptDraftOwner(work.hubId, work.shown), preview.layout.owner)
             assertEquals(promptRegion, edit.target.regionId)
             assertEquals(phone, edit.target.scope)
@@ -193,6 +205,132 @@ class ConversationPlacementSettingsTest {
         rule.onNodeWithText("Loading layout…").assertExists()
         rule.runOnIdle { editor.state.value = privateState(home, prompts.value, UIPlacementVisibility.More) }
         row(summary.name, "In / menu").assertIsEnabled()
+    }
+
+    @Test fun composerAndMessageSectionsUseTheExistingEditorAndResetOnlyTheOpenSection() {
+        showChatSections(UIPlacementEditorState(chatSnapshot(), UIPlacementAccess.Ready))
+        rule.onNodeWithText("Copy").assertDoesNotExist()
+        rule.onNodeWithText("Attach from this device").assertDoesNotExist()
+        open("Message actions")
+        row("Copy", "Show in toolbar").assertIsEnabled()
+        open("Message actions")
+        open("Composer tools")
+        select("Attach from this device", "Show in toolbar")
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.single()
+            val patch = edit.patch(preview)
+            val adoption = patch.operations.first() as UIPlacementAdoptRecommendation
+            val visibility = patch.operations.last() as UIPlacementSetVisibility
+            assertEquals(listOf(visibility.target), adoption.confirmed.map { it.target })
+            assertEquals(phone, visibility.target.scope)
+            assertEquals(ComposerTool.region.id, visibility.target.regionId)
+            assertEquals(ComposerTool.LocalAttachment.id, visibility.target.id)
+            editor.complete(chatSnapshot(accepted = true, pinnedLocal = true))
+        }
+        row("Attach from this device", "Show in toolbar").assertIsEnabled()
+        select("Attach from this device", "Move up")
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.last()
+            val move = edit.patch(preview).operations.last() as UIPlacementMoveBefore
+            assertEquals(ComposerTool.LocalAttachment.id, move.target.id)
+            assertEquals(ComposerTool.Attachments.id, move.beforeId)
+            editor.complete(chatSnapshot(accepted = true, pinnedLocal = true,
+                composerOrder = listOf(ComposerTool.LocalAttachment.id, ComposerTool.Attachments.id)))
+        }
+        open("Restore defaults for this section")
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.last()
+            val clears = edit.patch(preview).operations.map { it as UIPlacementClearOverride }
+            assertEquals(3, clears.size)
+            assertTrue(clears.all { it.target.scope == phone && it.target.regionId == ComposerTool.region.id })
+            editor.complete(chatSnapshot(accepted = true))
+        }
+        row("Attach from this device", "Show in More").assertIsEnabled()
+        open("Composer tools")
+        open("Message actions")
+        row("Quote", "Hide").assertIsEnabled()
+
+        rule.runOnIdle { regular.value = true }
+        open("Message actions")
+        select("Copy", "Show in More")
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.last()
+            val set = edit.patch(preview).operations.last() as UIPlacementSetVisibility
+            assertEquals(tablet, set.target.scope)
+            assertEquals(MessageFooterAction.Copy.id, set.target.id)
+            editor.complete(chatSnapshot(accepted = true))
+        }
+    }
+
+    @Test fun chatSectionsKeepNativeDefaultsWhenLegacyOrUnavailable() {
+        showChatSections(UIPlacementEditorState(access = UIPlacementAccess.Unsupported))
+        open("Message actions")
+        rule.onNodeWithText("Update the hub to edit this layout.").assertExists()
+        row("Copy", "Show in toolbar").assertIsNotEnabled()
+        open("Message actions")
+        open("Composer tools")
+        rule.runOnIdle {
+            editor.state.value = UIPlacementEditorState(chatSnapshot(accepted = true, pinnedLocal = true), UIPlacementAccess.Unavailable)
+        }
+        rule.onNodeWithText("Layout editing is temporarily unavailable.", substring = true).assertExists()
+        row("Attach from this device", "Show in More").assertIsNotEnabled()
+    }
+
+    @Test fun capturesTheNewAppearanceGroups() = captureChatSections("chat-groups")
+
+    @Config(fontScale = 2f)
+    @Test fun capturesTheNewAppearanceGroupsAtLargeText() = captureChatSections("chat-groups-large")
+
+    private fun captureChatSections(name: String) {
+        showChatSections(UIPlacementEditorState(chatSnapshot(accepted = true, pinnedLocal = true), UIPlacementAccess.Ready))
+        open("Message actions")
+        capture("$name-messages") { row("Quote", "Hide").assertIsEnabled() }
+        open("Message actions")
+        open("Composer tools")
+        capture("$name-composer") {
+            row("Attach from this device", "Show in toolbar").assertIsEnabled()
+            rule.onNodeWithText("Message actions").assertExists()
+            rule.onNodeWithText("Saved prompt shortcuts").assertExists()
+        }
+    }
+
+    private fun showChatSections(state: UIPlacementEditorState) {
+        editor.state.value = state
+        val prompts = listOf(review)
+        val privateEditor = Editor().apply { this.state.value = privateState(work, prompts, UIPlacementVisibility.More) }
+        val privateSource = SavedPromptPlacementSource(work, privateEditor) { prompts }
+        show {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                ConversationHeaderPlacementSettings(editor, collapsible = true)
+                MessagePlacementSettings(editor)
+                ComposerPlacementSettings(editor)
+                CompositionLocalProvider(LocalSavedPromptPlacements provides privateSource, LocalSavedPrompts provides prompts) {
+                    SavedPromptPlacementSettings("Work", collapsible = true)
+                }
+            }
+        }
+    }
+
+    private fun chatSnapshot(
+        accepted: Boolean = false, pinnedLocal: Boolean = false, composerOrder: List<UIPlacementID>? = null,
+    ): UIPlacementSnapshot {
+        val host = UIPlacementBinding(hosts = listOf("android"))
+        val catalog = baseline + listOf(
+            UIPlacementBucket(UIPlacementScope("global"), MessageFooterAction.region.id, entries = MessageFooterAction.entries.map {
+                UIPlacementEntry(it.id, host, it.defaultVisibility)
+            }),
+            UIPlacementBucket(UIPlacementScope("global"), ComposerTool.region.id, entries = ComposerTool.entries.map {
+                UIPlacementEntry(it.id, host, it.defaultVisibility)
+            }),
+        )
+        val overrides = buildList {
+            if (accepted) add(UIPlacementBucket(phone, MessageFooterAction.region.id,
+                entries = listOf(UIPlacementEntry(MessageFooterAction.Quote.id, visibility = UIPlacementVisibility.Hidden))))
+            if (pinnedLocal) add(UIPlacementBucket(phone, ComposerTool.region.id, order = composerOrder,
+                entries = listOf(UIPlacementEntry(ComposerTool.LocalAttachment.id, visibility = UIPlacementVisibility.Pinned))))
+        }
+        return UIPlacementSnapshot(UIPlacementLayout(revision = UIPlacementRevision("chat"), baseline = if (accepted) catalog else emptyList(),
+            overrides = overrides), UIPlacementRecommendation("chat-catalog", catalog))
     }
 
     @Test fun rendersTheEditorInEveryStyleAndAppearance() = capturePublic("standard")
@@ -218,7 +356,8 @@ class ConversationPlacementSettingsTest {
     }
 
     private fun capture(name: String, verify: () -> Unit) {
-        val output = File(System.getenv("PERSONA_PLACEMENT_SHOTS") ?: "build/reports/tests/conversation-layout-shots").apply { mkdirs() }
+        val base = File(System.getenv("PERSONA_PLACEMENT_SHOTS") ?: "build/reports/tests/conversation-layout-shots").apply { mkdirs() }
+        val output = Files.createTempDirectory(base.toPath(), "$name-").toFile()
         for (style in AppStyle.entries) for (isDark in listOf(false, true)) {
             rule.runOnIdle { appStyle.value = style; dark.value = isDark }
             verify()
@@ -285,12 +424,13 @@ class ConversationPlacementSettingsTest {
 
     private class Editor : UIPlacementEditor {
         override val state = MutableStateFlow(UIPlacementEditorState())
-        val edits = mutableListOf<Pair<UIPlacementSnapshot, UIPlacementVisibilityEdit>>()
+        val edits = mutableListOf<Pair<UIPlacementSnapshot, UIPlacementEdit>>()
+        val visibilityEdits get() = edits.mapNotNull { (preview, edit) -> (edit as? UIPlacementVisibilityEdit)?.let { preview to it } }
         private val replies = Channel<UIPlacementEditResult>(Channel.UNLIMITED)
         var refreshes = 0
 
         override fun refresh() { refreshes++ }
-        override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementVisibilityEdit): UIPlacementEditResult {
+        override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementEdit): UIPlacementEditResult {
             edits.add(preview to change)
             return replies.receive()
         }
