@@ -81,6 +81,7 @@ import { Sidebar, SidebarRail } from "./Sidebar";
 import { SidebarDirectionsSection } from "./SidebarDirections";
 import { SidebarRowHoverHost } from "./SidebarRowHover";
 import { SessionRow, SidebarConversationsPlacementContext } from "./SidebarRows";
+import { personaChatOrder, personaTargetGroups } from "./sidebar-persona-order";
 import { UsageBars } from "./UsageBars";
 import {
   NAV_CONVERSATION_CREATE,
@@ -1024,5 +1025,107 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     );
     renderDirections();
     expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DIRECTION_TODOS}"]`)).toBeNull();
+  });
+
+  it("folds waiting and tagged chats into Recent when those sections are hidden and mirrors section order in personaTargetGroups", async () => {
+    const waitingChat = {
+      machine_id: "m1",
+      session_id: "waiting-needs-you",
+      title: "Waiting Approval Chat",
+      cwd: "/work",
+      status: "needs_you",
+      state: "needs_you",
+      assistant: true,
+      unread: true,
+    };
+    const taggedChat = {
+      machine_id: "m1",
+      session_id: "tagged-chat",
+      title: "Tagged Launch Chat",
+      cwd: "/work",
+      status: "idle",
+      state: "idle",
+      assistant: true,
+      tags: ["Launch"],
+    };
+    const leaderChat = {
+      machine_id: "m1",
+      session_id: "leader-1",
+      title: "Project Alpha",
+      cwd: "/work",
+      status: "idle",
+      state: "idle",
+      assistant: true,
+    };
+    const assistant = {
+      machine_id: "m1",
+      main: "main-chat",
+      leaders: ["leader-1"],
+      conversation_groups: [{ tag: "Launch", pinned: true }],
+      conversations: [
+        { machine_id: "m1", session_id: "main-chat", title: "Persona", cwd: "/work", status: "idle", state: "idle", assistant: true },
+        leaderChat,
+        waitingChat,
+        taggedChat,
+        ...chats.slice(0, 2),
+      ],
+    };
+    placementsState.assistant = assistant;
+
+    // Hide Waiting and Tag Groups and reorder Recent before Pinned.
+    placementsState.value = makeSnapshot(
+      [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          order: [
+            uIPlacementID(NAV_CONVERSATION_RECENT_SECTION),
+            uIPlacementID(NAV_CONVERSATION_PINNED_SECTION),
+            uIPlacementID(NAV_CONVERSATION_TAG_GROUPS),
+            uIPlacementID(NAV_CONVERSATION_WAITING_SECTION),
+          ],
+          entries: [
+            { id: uIPlacementID(NAV_CONVERSATION_WAITING_SECTION), visibility: "hidden" },
+            { id: uIPlacementID(NAV_CONVERSATION_TAG_GROUPS), visibility: "hidden" },
+          ],
+        },
+      ],
+      { includePhase8: true },
+    );
+    const projected = projectSidebarConversations(placementsState.value, "regular", 5);
+
+    // Pure order + Forward target groups mirror section visibility/order and preserve waiting & tagged chats in Recent.
+    const order = personaChatOrder({
+      assistant: assistant as never,
+      conversations: assistant.conversations as never,
+      pendingTags: new Map(),
+      recentCount: projected.recentLimit,
+      mutes: { spaces: [], sessions: [] },
+      sections: projected,
+    });
+    expect(order.plan.waiting).toEqual([]);
+    expect(order.tagGroups).toEqual([]);
+    expect(order.plan.recent.map((c) => c.session_id)).toContain("waiting-needs-you");
+    expect(order.plan.recent.map((c) => c.session_id)).toContain("tagged-chat");
+
+    const targets = personaTargetGroups(order, projected);
+    expect(targets.groups.map((g) => g.id)).toEqual(["recent", "directions"]);
+    expect(targets.groups[0]?.sessions.map((c) => c.session_id)).toContain("waiting-needs-you");
+    expect(targets.groups[0]?.sessions.map((c) => c.session_id)).toContain("tagged-chat");
+
+    // Live Sidebar renders no separate Waiting or Tag Groups wrapper, yet keeps Waiting Approval Chat visible inside Recent.
+    await act(async () => {
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await Promise.resolve();
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_WAITING_SECTION}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_TAG_GROUPS}"]`)).toBeNull();
+    const recentSection = host.querySelector<HTMLElement>(`[data-ui-placement="${NAV_CONVERSATION_RECENT_SECTION}"]`);
+    expect(recentSection).not.toBeNull();
+    expect(recentSection?.textContent).toContain("Waiting Approval Chat");
+    expect(recentSection?.textContent).toContain("Tagged Launch Chat");
   });
 });
