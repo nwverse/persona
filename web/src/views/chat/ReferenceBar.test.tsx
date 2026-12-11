@@ -89,7 +89,8 @@ describe("ComposerStagedArea", () => {
     const area = host.querySelector<HTMLElement>("[data-composer-staged-area]")!;
     expect(area.style.maxHeight).toContain("280px");
     expect(area.className).not.toContain("overflow-y-auto");
-    expect(area.hasAttribute("data-scroll-box")).toBe(false);
+    expect(area.hasAttribute("data-fold-scroll")).toBe(false);
+    expect(area.style.maskImage).toBe("");
   });
 
   it("scrolls inside once its items pass the cap, so the field keeps its room", () => {
@@ -98,6 +99,6 @@ describe("ComposerStagedArea", () => {
     act(() => root.render(<ComposerStagedArea><div>many tiles</div></ComposerStagedArea>));
     const area = host.querySelector<HTMLElement>("[data-composer-staged-area]")!;
     expect(area.className).toContain("overflow-y-auto");
-    expect(area.hasAttribute("data-scroll-box")).toBe(true);
+    expect(area.hasAttribute("data-fold-scroll")).toBe(true);
   });
 });
