@@ -865,6 +865,9 @@ final class WebPageState {
 final class WebViewBridge: NSObject, WKNavigationDelegate, WKUIDelegate {
     weak var webView: SelectableWebView?
     let state: WebPageState
+    #if os(iOS)
+    private var appHandoffConfirmationPending = false
+    #endif
 
     init(webView: SelectableWebView, state: WebPageState) {
         self.webView = webView
@@ -872,6 +875,48 @@ final class WebViewBridge: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     // MARK: WKNavigationDelegate
+
+    #if os(iOS)
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+        let url = navigationAction.request.url
+        guard let url, LinkSheetNavigation.kind(for: url) == .app else {
+            // Preserve WebKit's download, load, and ignore behavior when this delegate method is absent.
+            let scheme = url?.scheme?.lowercased()
+            let canHandleScheme = scheme.map {
+                WKWebView.handlesURLScheme($0) || webView.configuration.urlSchemeHandler(forURLScheme: $0) != nil
+            } ?? false
+            decisionHandler(LinkSheetNavigation.defaultPolicy(
+                canHandleScheme: canHandleScheme,
+                shouldPerformDownload: navigationAction.shouldPerformDownload
+            ))
+            return
+        }
+        // WebKit can ask for policy on a new window before it calls the UI delegate. Cancel here to handle it only once.
+        decisionHandler(.cancel)
+        handOffToApp(url, isMainFrame: navigationAction.targetFrame?.isMainFrame ?? true,
+                     isLinkActivated: navigationAction.navigationType == .linkActivated)
+    }
+
+    private func handOffToApp(_ url: URL, isMainFrame: Bool, isLinkActivated: Bool) {
+        switch LinkSheetNavigation.appHandoff(isPresented: state.isPresented, isMainFrame: isMainFrame,
+                                              isLinkActivated: isLinkActivated) {
+        case .ignore:
+            break
+        case .open:
+            UIApplication.shared.open(url)
+        case .confirm:
+            guard !appHandoffConfirmationPending else { return }
+            appHandoffConfirmationPending = true
+            let message = String(localized: "Open this link in another app?")
+            state.enqueueDialog(WebDialog(.confirm(message: message, done: { [weak self] accepted in
+                guard let self else { return }
+                self.appHandoffConfirmationPending = false
+                if accepted, self.state.isPresented { UIApplication.shared.open(url) }
+            })))
+        }
+    }
+    #endif
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         state.loadError = nil
@@ -999,6 +1044,12 @@ final class WebViewBridge: NSObject, WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard let url = navigationAction.request.url else { return nil }
+        #if os(iOS)
+        if LinkSheetNavigation.kind(for: url) == .app {
+            handOffToApp(url, isMainFrame: true, isLinkActivated: navigationAction.navigationType == .linkActivated)
+            return nil
+        }
+        #endif
         if PortForwarder.shared.isLoopbackURL(url) {
             webView.load(navigationAction.request)
         } else {
