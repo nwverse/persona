@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -728,22 +729,6 @@ func keepsWords(it *InboxItem) bool {
 		(it.handlesNewMessages() || a != nil && a.SessionID != "" && a.Of == it.Last)
 }
 
-// fallbackEventTitle removes a redundant conversation-name prefix only when a real title remains.
-func fallbackEventTitle(title, where string) string {
-	title = strings.TrimSpace(title)
-	if where == "" {
-		return title
-	}
-	rest, ok := strings.CutPrefix(title, where+"：") // i18n-ignore: the connector's fallback title separator, matched as written
-	if !ok {
-		return title
-	}
-	if rest = strings.TrimSpace(rest); rest != "" {
-		return rest
-	}
-	return title
-}
-
 // putEvent keeps an event the connector wrote (or the hub composed), under the item's id: the model's title, summary
 // and tier, or under the fallback a new event's title and rule tier with "By rule". Fallback messages joining an
 // existing event leave its title, summary, urgency and triager unchanged and never lower its tier. The batch's rule
@@ -883,7 +868,7 @@ func (s *Service) putEvent(c assistantwire.InboxSource, thread string, e planned
 		if tier == "" {
 			tier = b.fallbackEventTier(thing, it)
 		}
-		if t := fallbackEventTitle(e.title, it.Where); t != "" {
+		if t := inboxreconcile.FallbackEventTitle(e.title, it.Where); t != "" {
 			it.Title = t
 		}
 		it.Summary, it.Tier, it.Reason, it.TriagedBy, it.TitleBy = "", tier, b.byRules(), "rules", TitleByRules
@@ -910,8 +895,9 @@ func (s *Service) putEvent(c assistantwire.InboxSource, thread string, e planned
 	if reopened && it.Agent != nil {
 		// A close note belongs to the filing that just ended, not to the conversation's new turn.
 		it.Agent.Pending = slices.DeleteFunc(it.Agent.Pending, func(n inboxNote) bool { return n.Name == prompts.NoteClosed })
-		if !e.twinDisabled && b.policyTwin(it) != TwinNever && it.Agent.SessionID != "" {
-			// Looking makes handled() true, so escalate queues the new messages to this session regardless of tier.
+		if inboxreconcile.ShouldReopenIntoLooking(e.twinDisabled, b.policyTwin(it) == TwinNever, it.Source, it.Kind,
+			it.Agent.SessionID, it.Context, it.externallyRouted(), it.VisibilityExcluded, it.Agent.Of, it.Last) {
+			it.Agent.StartedAt, it.Agent.Back = nil, ""
 			b.setHandling(it, HandlingLooking, "", now)
 		}
 	}

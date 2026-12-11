@@ -3961,6 +3961,12 @@ gesture region and keep the last row and primary action above it.
 
 The 4 vp footer is application spacing, not a fixed HarmonyOS safe-area measurement. Native Navigation paints the primary pane's canvas background through the gesture area while leaving scrolling controls in the safe layout region; a short list's remaining height is not extra inset. Question, plan-editor, context-selection and Spaces sheet content uses 16 vp internal edges plus only the outstanding measured system overlap. The intrinsic-height Agent filter sheet uses 16 vp side and bottom edges and an 8 vp top edge, and measures its own outstanding overlap; centered sheets add no system inset. Chat siblings and wrapped GridRow rows use 8 vp gaps, and same-level feed cards use 16 vp content edges. The compact composer reserves fixed action targets and 8 vp gaps, giving its remaining width to the same editor instead of rounding button slots to coarse columns. Do not merge the jump-to-latest button into the composer surface. Appearance labels and Select controls wrap as whole items. At enlarged text sizes Inbox status uses the Agents native Select pattern. Native Back visibility also determines whether a custom title needs its own leading 16 vp inset.
 
+Conversation Layout gives people who customize their workspace five folded groups for Inbox, Tasks, Agents, Terminal
+and Files. Each group uses the existing inline position selector and a single Restore group defaults button. Controls
+start in their usual positions for the active window size. More uses a native menu and appears only while it has actions.
+An action that controls an existing field or section reveals that native control from More. Back, error recovery, and
+the confirmation after a destructive command belong to the host. The generic link reader keeps its native controls.
+
 Conversation detail hides its title only while the matching selected row is fully visible in the expanded master
 and identifies the conversation for the same owner. Compact, collapsed, filtered-out, offscreen or different-owner
 contexts restore the native title. Child pages keep their own title and back action. A title already provided by the
