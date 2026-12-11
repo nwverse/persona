@@ -72,7 +72,7 @@ func (s *Service) todoDecisionsBatchRoute() {
 		}
 		ctx := r.Context()
 		if ownerFindingDropRequest(r) {
-			ctx = withOwnerFindingDrop(ctx)
+			ctx = context.WithValue(withOwnerFindingDrop(ctx), ownerDecisionCardKey{}, true)
 		}
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)

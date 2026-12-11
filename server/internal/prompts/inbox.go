@@ -228,6 +228,10 @@ type InboxAgent struct {
 	// ReplyPolicy adds the drafting restrictions only when this item is in an enabled policy's scope. False leaves the
 	// legacy prompt byte-identical when the feature is absent or disabled.
 	ReplyPolicy bool
+	// AutoStartAgent adds auto-start guidance to kind="agent" instructions only when the feature is enabled. False
+	// leaves the legacy prompt byte-identical.
+	AutoStartAgent        bool
+	AutoStartDelayMinutes int
 	// Resumed: the conversation that handled the event is gone; Recap and Chain are where it got to.
 	Resumed bool
 	Recap   string
@@ -241,10 +245,13 @@ type InboxAgent struct {
 	// HandoffTargets are the eligible existing conversations on this manager (main, leaders, linked task)
 	// that kind "handoff" may propose handing the item to (#13562).
 	HandoffTargets []InboxHandoffTarget
-	Lark           *InboxAgentLark
-	Doc            *InboxAgentDoc
-	Moment         *InboxAgentMoment
-	Mail           *InboxAgentMail
+	// LinkedAgents lists non-deleted ChainAgent sessions already started for this item so kind "agent"
+	// can pass machine and session to continue them with context instead of starting over.
+	LinkedAgents []InboxLinkedAgent
+	Lark         *InboxAgentLark
+	Doc          *InboxAgentDoc
+	Moment       *InboxAgentMoment
+	Mail         *InboxAgentMail
 	// Connector: an item of a connector's (GitHub…).
 	Connector *InboxAgentConnector
 	KB        *KBContext // what the knowledge base knows about the item's chat
@@ -265,6 +272,37 @@ type InboxAgent struct {
 	// ToneCard is the owner's tone card bound where the reply goes, already inside its guardrail (RenderToneCard, as
 	// the owner), in its own section after the style sections; empty renders the message as it was before cards.
 	ToneCard string
+	// RichContext carries bounded, privacy-filtered local background for the AI twin's first turn
+	// (sender metadata without private DM summaries, project progress logs, active/recent tasks
+	// without internal IDs, and earlier same-chat history). Nil leaves the rendered prompt byte-identical.
+	RichContext *InboxAgentRichContext
+}
+
+// InboxAgentRichContext holds bounded, privacy-filtered local context for the automatic Inbox AI twin
+// (inbox/agent_rich_context). All fields are optional; nil omits the entire block.
+type InboxAgentRichContext struct {
+	Now          string                  // latest message timestamp in the owner's timezone
+	ReplyTarget  string                  // latest sender and preview anchor
+	ReplyTo      string                  // destination label when known
+	PersonName   string                  // sender display name from KB metadata
+	PersonInfo   string                  // bounded sender metadata (never private DM summary sections)
+	Projects     []InboxAgentRichProject // relevant project updates / recent logs
+	Tasks        []InboxAgentRichTask    // active & recently completed relevant tasks (internal IDs stripped)
+	ExtraHistory string                  // bounded earlier messages from the same conversation only
+}
+
+// InboxAgentRichProject is one relevant project update for the automatic Inbox AI twin.
+type InboxAgentRichProject struct {
+	Name    string
+	Summary string   // omitted when already rendered in KBContext.Projects
+	Recent  []string // latest timeline log lines
+}
+
+// InboxAgentRichTask is one active or recently completed task summary for the automatic Inbox AI twin.
+type InboxAgentRichTask struct {
+	Title  string
+	State  string
+	Detail string
 }
 
 // InboxHandoffTarget is an eligible existing conversation on this manager listed in inbox/agent (#13562).
@@ -272,6 +310,13 @@ type InboxHandoffTarget struct {
 	Machine string
 	Session string
 	Role    string // main | leader | task
+	Title   string
+}
+
+// InboxLinkedAgent is a previously linked ChainAgent session on the current item listed in inbox/agent.
+type InboxLinkedAgent struct {
+	Machine string
+	Session string
 	Title   string
 }
 
@@ -354,12 +399,14 @@ type InboxHandlingNote struct {
 	Owner            string
 	Text             string
 	Edited           bool
+	AutoStarted      bool
 	Failed           bool
 	Context          string
 	Who              string // who or what a due check waits on; "" means the other side's reply
 	Next             string // the next step to consider on a due check
 	Checks           int    // the consecutive due check's number, starting at 1
 	Machine, Session string
+	Continued        bool   // true when NoteAgentStarted reports continuing an existing Agent via agent_send
 	TaskID           string // linked task id for NoteTaskEvent
 	Handoff          bool   // the note goes to a conversation the event was handed to (wrapped by inbox/handoff_note)
 }

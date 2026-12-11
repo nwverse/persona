@@ -80,6 +80,7 @@ type waitUntilArgs struct {
 	URL            string          `json:"url,omitempty"`
 	PREvent        string          `json:"pr_event,omitempty"`
 	Watch          *parkWatch      `json:"watch,omitempty"`
+	RecheckURL     *string         `json:"recheck_url_if_approval_required,omitempty"`
 	DeployContains *parkDeployment `json:"deploy_contains,omitempty"`
 }
 
@@ -154,9 +155,6 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 	if a.Reason == "" {
 		return "", errors.New("reason is required: name the deployment, batch, PR, Agent or other external result")
 	}
-	if a.Until == "" {
-		a.Until = "1h"
-	}
 	if a.Watch != nil {
 		resolved, err := s.resolveWaitMachine(ctx, machine, a.Watch.Machine)
 		if err != nil {
@@ -169,18 +167,18 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 	if err != nil {
 		return "", err
 	}
-	if p.Evidence.Watch != nil {
-		ask := parkWatchAsk{Todo: t, Machine: machine, Session: session, Agent: true,
-			Target: p.Evidence.Target, Wake: p.Evidence.Wake, Reason: p.Reason}
-		if err := s.approveParkWatch(ctx, ask, p.Evidence.Watch); err != nil {
-			return "", err
-		}
+	ask := parkWatchAsk{Todo: t, Machine: machine, Session: session, Agent: true}
+	if err := s.approveParkWatchOrRecheck(ctx, ask, &p, a.RecheckURL, a.Target, a.Until); err != nil {
+		return "", err
 	}
 	previousKind, previousOn := t.WaitingKind, t.WaitingOn
 	w := &agentWaitState{ID: fmt.Sprintf("%s@%d", session, now.UnixNano()), Machine: machine, Session: session,
 		PreviousKind: previousKind, PreviousOn: previousOn}
 	if err := s.admitAgentWait(ctx, t, p, w, now); err != nil {
 		return "", err
+	}
+	if p.Evidence.isScheduledRecheck() {
+		return watchRecheckAnswer(t.ID, p.Until, assistantwire.WaitRecheckWaiting, "Scheduled recheck registered. End this turn. The hub will resume this session at the recheck time."), nil
 	}
 	return fmt.Sprintf(`{"ok":true,"todo_id":%q,"until":%q,"state":"waiting","instruction":"Wait registered. End this turn now; do not poll or repeat status commands. The hub will resume this exact session when the condition is met or at the timeout."}`,
 		t.ID, p.Until.Format(time.RFC3339)), nil
@@ -232,6 +230,9 @@ func (s *Service) resolveWaitMachine(ctx context.Context, caller, requested stri
 }
 
 func waitUntilExistingAnswer(id string, p *TaskReview) string {
+	if p.Evidence.isScheduledRecheck() {
+		return watchRecheckAnswer(id, p.Until, assistantwire.WaitRecheckAlreadyWaiting, "This recheck is already registered. End this turn.")
+	}
 	return fmt.Sprintf(`{"ok":true,"todo_id":%q,"until":%q,"state":"already_waiting","instruction":"This wait is already registered. End this turn; do not poll."}`,
 		id, p.Until.Format(time.RFC3339))
 }
@@ -274,11 +275,10 @@ func (s *Service) waitUntilPark(a waitUntilArgs, now time.Time) (Parked, error) 
 		e.Watch = a.Watch
 		e.URL, e.PREvent, e.Deploy = "", "", nil
 	}
-	p, err := readPark(a.Reason, a.Until, parkExternalEvent, e, now)
-	if err != nil {
-		return Parked{}, err
+	if a.Until == "" {
+		a.Until = "1h"
 	}
-	return p, nil
+	return readPark(a.Reason, a.Until, parkExternalEvent, e, now)
 }
 
 func waitUntilString(v string) *string { return &v }
@@ -286,6 +286,14 @@ func waitUntilString(v string) *string { return &v }
 // admitAgentWait appends one supervisor-free parked round. It deliberately skips the repeated-park reading limit:
 // each round is created by the worker's own new turn and names an observable condition.
 func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agentWaitState, now time.Time) error {
+	var target parkTarget
+	var targetErr error
+	if p.Evidence.isScheduledRecheck() {
+		target, targetErr = s.resolveParkTarget(ctx, t, p.Evidence)
+		if targetErr != nil {
+			return targetErr
+		}
+	}
 	if _, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
 		if cur.DoneAt != nil || cur.AgentAborted(w.Machine, w.Session) {
 			return false
@@ -293,7 +301,8 @@ func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agent
 		if cur.Supervision != nil && (cur.Supervision.parking() != nil || cur.Supervision.State == reviewPending || cur.Supervision.State == reviewNeedsUser) {
 			return false
 		}
-		return true
+		targetErr = verifyParkTarget(cur, target)
+		return targetErr == nil
 	}, func(v *Supervision) bool {
 		v.Reviews = append(v.Reviews, TaskReview{
 			At: now, Verdict: reviewParked, Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn,
@@ -304,6 +313,8 @@ func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agent
 		return true
 	}); err != nil {
 		return err
+	} else if targetErr != nil {
+		return targetErr
 	} else if !changed {
 		return errors.New("the task already has another wait, review or released worker; no new wait was registered")
 	}
@@ -731,7 +742,7 @@ func (s *Service) agentWaitSupervisorFallback(ctx context.Context, id string, at
 }
 
 func agentWaitConditionMet(t Todo, r *TaskReview) bool {
-	if r == nil || r.Evidence == nil {
+	if r == nil || r.Evidence == nil || r.Evidence.isScheduledRecheck() {
 		return false
 	}
 	e := r.Evidence

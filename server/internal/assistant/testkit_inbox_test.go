@@ -1647,6 +1647,16 @@ func forwardHub(t *testing.T, vis *assistantwire.InboxVisibilityConfig) (*Servic
 	return s, f, forwardInbox(t, s, f, vis), repoStore
 }
 
+func artifactInboxItem(s *Service, id, url string) *InboxItem {
+	it := &InboxItem{ID: id, Source: "github", Kind: KindMention, Title: "Review update", Sender: "maintainer",
+		Last: id, Count: 1, Preview: "Please check the reported failure.", UpdatedAt: time.Now(),
+		Connector: &InboxConnector{Thread: "example/project#7", URL: url}}
+	s.inbox.mu.Lock()
+	s.inbox.items[id] = it
+	s.inbox.mu.Unlock()
+	return it
+}
+
 // forwardInbox attaches a ready fake inbox (visibility vis) to s and turns the to-do forward switch on.
 func forwardInbox(t *testing.T, s *Service, f *fakeHub, vis *assistantwire.InboxVisibilityConfig) *fakeInbox {
 	t.Helper()
@@ -2718,4 +2728,28 @@ func keptFor(s *Service, to string) []relayMsg {
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()
 	return slices.Clone(s.relays.st.Later[to])
+}
+
+type fakeToneModel struct {
+	fn    func(ctx context.Context, req ai.Request) (ai.Reply, error)
+	calls atomic.Int32
+}
+
+func (f *fakeToneModel) Chat(ctx context.Context, req ai.Request) (ai.Reply, error) {
+	f.calls.Add(1)
+	return f.fn(ctx, req)
+}
+
+func postToneAdapt(t *testing.T, s *Service, body string, headers map[string]string) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/outbound/adapt-tone", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec, out
 }

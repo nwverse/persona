@@ -1,6 +1,6 @@
 // ── the rail: the sidebar folded to its icons on a wide screen (#2524) ──
 // Imports only SidebarParts among the sidebar's files.
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
 import { activityOf } from "../lib/format";
 import { href, type Route } from "../lib/router";
@@ -20,6 +20,8 @@ import { needsYouAutoOpen } from "../lib/needs-you-auto-open";
 import { useMainWaiting } from "./assistant/use-main-waiting";
 import type { UIColor } from "../lib/extension-ui-v6";
 import { ShellLive } from "../core/ShellSlots";
+import { usePublicUIPlacements } from "../lib/ui-placements-client";
+import { NAV_SEARCH_CHATS, projectSidebarConversations, projectSidebarHeader } from "./sidebar-placements";
 
 export const SIDEBAR_CONTROL = "touch-hit relative z-10 flex shrink-0 items-center justify-center rounded-control text-ink-3 transition-[background-color,color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.94]";
 
@@ -80,6 +82,9 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
   const list = arrangePageList(sections, allMore);
   const { runs, tucked: more } = railPageRuns(list);
   const hasAssistant = useStore((s) => Boolean(s.assistant));
+  const publicPlacements = usePublicUIPlacements();
+  const headerPlacement = useMemo(() => projectSidebarHeader(publicPlacements, "regular"), [publicPlacements]);
+  const convPlacement = useMemo(() => projectSidebarConversations(publicPlacements, "regular"), [publicPlacements]);
   const [moreMenu, setMoreMenu] = useState<HTMLElement | null>(null);
   const bindings = useBindings();
   const activeKey = useActiveKey(route);
@@ -116,8 +121,8 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
       )}
       <div className="mt-1 flex flex-col items-center gap-0.5">
         <AssistantSwitcher compact phase={phase} online={online} total={total} route={route} settingsInSidebar={list.top.some((p) => p.k === "settings")} />
-        {!hideCollapse && (
-          <button type="button" onClick={onSearch} aria-label={t("sidebar.search_sessions")} title={`${t("sidebar.search_sessions")} (${jumpHint(bindings)})`} className={cx(RAIL_ITEM, "mt-1 text-ink-3 hover:bg-hover hover:text-ink")}>
+        {!hideCollapse && headerPlacement.showSearch && (
+          <button type="button" data-ui-placement={NAV_SEARCH_CHATS} onClick={onSearch} aria-label={t("sidebar.search_sessions")} title={`${t("sidebar.search_sessions")} (${jumpHint(bindings)})`} className={cx(RAIL_ITEM, "mt-1 text-ink-3 hover:bg-hover hover:text-ink")}>
             <Icon name="search" size={15} stroke={1.8} />
           </button>
         )}
@@ -132,7 +137,7 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
           undefined,
           () => { if (main && pending > 0 && needsYouAutoOpen()) requestDirectWaiting(main.session_id); },
         )}
-        {hasAssistant && link("j:new", { name: "persona-new" }, t("sidebar.new_chat"), <Icon name="compose" size={15} stroke={1.8} />)}
+        {hasAssistant && convPlacement.showCreate && link("j:new", { name: "persona-new" }, t("sidebar.new_chat"), <Icon name="compose" size={15} stroke={1.8} />)}
       </div>
       <span aria-hidden className="my-2 h-px w-6 shrink-0 bg-line" />
       <nav aria-label={t("sidebar.pages")} className="flex min-h-0 w-full flex-1 flex-col items-center gap-0.5 overflow-y-auto overscroll-contain">

@@ -1,5 +1,13 @@
 # Lessons: hub / node and networking
 
+## Scope requested reconnects to the peer that closed (2026-12-10, #28449)
+
+An SSH update closes its current RPC peer before waiting for the replacement. Treat that close as planned using a
+local error sentinel and the peer's first close cause, not a machine-wide flag or an error string. A later reconnect
+request must not overwrite an earlier network failure or exempt the next failed dial. Keep the existing detach and
+restart behavior separate from path-health accounting. Test with the production backoff unit and inspect health
+before the next dial, rather than accepting a reconnect that only succeeds after waiting out the penalty.
+
 ## Count a peer's refusal only on its word, and a 101 skips WriteHeader (2026-12-10, #28863)
 
 A mesh member counted every 401 from its center as a failed credential of the client's address. The member updated
@@ -3822,3 +3830,9 @@ initial Node configuration take their module flags from the default manager.
 - With a live stream and a stale socket path, time path recovery, the next runtime hello and a successful business
   request independently. For exec, also check runner identity and the applied cursor across both images. A probe
   that accepts a connection during descriptor validation can consume a real client from the inherited backlog.
+- Keep `node-attach.sock` in the same periodic watchdog and pre-exec identity check that #28553 and #28672 use for
+  `node.sock` and `runtime.sock` (`server/internal/node/local_services.go`, `server/internal/node/resident_transport_unix.go`):
+  because the resident already holds `node-attach.sock.run`, a replaced or deleted `node-attach.sock` would otherwise
+  block SSH relays indefinitely or hand a detached listener descriptor across `exec`. Log each repair reason once
+  (both in the watchdog and in `PrepareExec`/`Exec`) and deduplicate repeated watchdog error logs per path so an
+  unrepairable foreign entry logs once instead of repeating every 15 seconds.

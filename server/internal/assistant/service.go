@@ -38,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/modruntime"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
@@ -247,9 +248,11 @@ type Service struct {
 	// viewsComponent is the views component (views_wire.go: viewsComp() reads it, and makes it for a Service a test
 	// builds as a literal).
 	viewsComponent atomic.Pointer[views.Component]
-	// scheduleComponent is the schedule component (schedule_wire.go: schedule() reads it, and makes it for a Service a
-	// test builds as a literal): the tasks, runs and delayed waits, and what the scheduler keeps of them (#23799).
-	scheduleComponent atomic.Pointer[schedule.Component]
+	// Background components are shared by their loops, routes and recovery, including on a zero-value Service.
+	backgroundComponents struct {
+		schedule    atomic.Pointer[schedule.Component]
+		memoryDream atomic.Pointer[memorydream.Component]
+	}
 	// refs is the provider extensions' values for launcher keys that are references (launcher_secrets.go); nil: none.
 	refs models.LauncherSecrets
 	// trans reaches the transcription contributions (meeting_transcribe_ext.go): the extensions' when they offer it
@@ -424,8 +427,7 @@ type Service struct {
 	infoTags             infotagcap.Cache       // info_tag.go
 	infoTagWaiting       infotagwait.Book       // info_use.go
 	captures             captureWork            // capture_sort.go: wakes the loop that sorts quick captures
-	healthTells          captureWork            // health_tell.go: wakes ordered Health delivery
-	trainingChatMu       sync.Mutex
+	healthTells          healthTellRef
 	spaceFill            spaceBackfill  // conversation_space_backfill.go
 	outcomeLines         outcomeLines   // todo_outcome.go
 	workerOutcomes       workerOutcomes // worker_memory.go
@@ -1429,7 +1431,12 @@ func (s *Service) publish(ctx context.Context) {
 	s.directionsSoon() // a leader, its title or its tasks may have changed (directions.go)
 }
 
-func (s *Service) Resync(ctx context.Context) { s.publish(ctx) }
+func (s *Service) Resync(ctx context.Context) {
+	s.publish(ctx)
+	s.fleet.sidebar.PublishObserved(s.managerIdentity(), func(event assistantwire.SidebarEvent) {
+		s.broadcastEvent(ctx, assistantwire.SidebarEvent{Type: "assistant_settings", Manager: event.Manager, Sidebar: event.Sidebar})
+	})
+}
 
 func (s *Service) seedBookSessionViews(_ context.Context, cfg Settings) (map[string]*SessionView, func(string, string) *SessionView, map[string]shownTitle, bool) {
 	views := map[string]*SessionView{}

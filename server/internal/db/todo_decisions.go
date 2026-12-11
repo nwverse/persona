@@ -48,10 +48,11 @@ type TodoDecisionRow struct {
 	SourceMessage string `json:"source_message"`
 	// AskID binds an owner's card answer to its exact ask round. Unlike SourceMessage it is unique even for
 	// recommended options, which have no conversation message to dedupe on. Empty for other decision writers.
-	AskID        string    `json:"ask_id,omitempty"`
-	SupersedesID string    `json:"supersedes_id"`
-	SupersededBy string    `json:"superseded_by"`
-	CreatedAt    time.Time `json:"created_at"`
+	AskID         string    `json:"ask_id,omitempty"`
+	GrantsExecute bool      `json:"grants_execute,omitempty"`
+	SupersedesID  string    `json:"supersedes_id"`
+	SupersededBy  string    `json:"superseded_by"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 // ListTodoDecisions returns a todo's decisions, oldest first: only those in effect, or all of them with all.
@@ -68,7 +69,7 @@ func listTodoDecisions(ctx context.Context, q rowQuerier, todoID string, all boo
 	rows, err := q.Query(ctx, `SELECT d.id, d.todo_id, d.question, d.choice, d.reason, d.source, d.source_machine,
 			d.source_session, d.source_message, COALESCE(d.ask_id, ''), COALESCE(d.supersedes_id, ''),
 			COALESCE((SELECT n.id FROM todo_decisions n WHERE n.supersedes_id = d.id ORDER BY n.created_at DESC, n.id DESC LIMIT 1), ''),
-			d.created_at
+			d.created_at, d.grants_execute
 		FROM todo_decisions d WHERE d.todo_id = $1
 		ORDER BY d.created_at, d.id`, todoID)
 	if err != nil {
@@ -79,7 +80,7 @@ func listTodoDecisions(ctx context.Context, q rowQuerier, todoID string, all boo
 	for rows.Next() {
 		var r TodoDecisionRow
 		if err := rows.Scan(&r.ID, &r.TodoID, &r.Question, &r.Choice, &r.Reason, &r.Source, &r.SourceMachine,
-			&r.SourceSession, &r.SourceMessage, &r.AskID, &r.SupersedesID, &r.SupersededBy, &r.CreatedAt); err != nil {
+			&r.SourceSession, &r.SourceMessage, &r.AskID, &r.SupersedesID, &r.SupersededBy, &r.CreatedAt, &r.GrantsExecute); err != nil {
 			return nil, err
 		}
 		if all || r.SupersededBy == "" {
@@ -93,7 +94,7 @@ func listTodoDecisions(ctx context.Context, q rowQuerier, todoID string, all boo
 // owner answered lately, counted when a standing rule is suggested (assistant/rule_suggest.go, #4929).
 func (d *DB) TodoDecisionsSince(ctx context.Context, since time.Time) ([]TodoDecisionRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT d.id, d.todo_id, d.question, d.choice, d.reason, d.source, d.source_machine,
-			d.source_session, d.source_message, COALESCE(d.supersedes_id, ''), d.created_at
+			d.source_session, d.source_message, COALESCE(d.supersedes_id, ''), d.created_at, d.grants_execute
 		FROM todo_decisions d
 		WHERE d.created_at >= $1 AND NOT EXISTS (SELECT 1 FROM todo_decisions n WHERE n.supersedes_id = d.id)
 		ORDER BY d.created_at, d.id`, since)
@@ -105,7 +106,7 @@ func (d *DB) TodoDecisionsSince(ctx context.Context, since time.Time) ([]TodoDec
 	for rows.Next() {
 		var r TodoDecisionRow
 		if err := rows.Scan(&r.ID, &r.TodoID, &r.Question, &r.Choice, &r.Reason, &r.Source, &r.SourceMachine,
-			&r.SourceSession, &r.SourceMessage, &r.SupersedesID, &r.CreatedAt); err != nil {
+			&r.SourceSession, &r.SourceMessage, &r.SupersedesID, &r.CreatedAt, &r.GrantsExecute); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -149,11 +150,11 @@ func InsertTodoDecisionTx(ctx context.Context, tx pgx.Tx, r TodoDecisionRow) (bo
 		}
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO todo_decisions (id, todo_id, question, choice, reason, source, source_machine,
-			source_session, source_message, ask_id, supersedes_id, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $12, NULLIF($10, ''), $11)
+			source_session, source_message, ask_id, supersedes_id, created_at, grants_execute)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $12, NULLIF($10, ''), $11, $13)
 		ON CONFLICT DO NOTHING`,
 		r.ID, r.TodoID, r.Question, r.Choice, r.Reason, r.Source, r.SourceMachine, r.SourceSession, r.SourceMessage,
-		r.SupersedesID, r.CreatedAt, r.AskID)
+		r.SupersedesID, r.CreatedAt, r.AskID, r.GrantsExecute)
 	if err != nil {
 		return false, err
 	}

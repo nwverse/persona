@@ -10,6 +10,7 @@ package schedule
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -110,7 +111,7 @@ type Host interface {
 	KbReady(ctx context.Context) bool
 	// KeepNoticeLater is Service.keepNoticeLater (2 uses).
 	KeepNoticeLater(to string, src string, title string, text string) (int, bool)
-	// KeepTrainingChat is Service.keepTrainingChat (1 uses).
+	// KeepTrainingChat is Tell Health's KeepTrainingChat (assistant/healthtell).
 	KeepTrainingChat(ctx context.Context, day string, ref assistantwire.SessionRef, replace bool)
 	// KeepWorkoutReceipt is Service.keepWorkoutReceipt (2 uses).
 	KeepWorkoutReceipt(ctx context.Context, t Task) error
@@ -131,6 +132,8 @@ type Host interface {
 	ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool)
 	// MissingAssistantMachine is Service.missingAssistantMachine (1 uses).
 	MissingAssistantMachine(ctx context.Context) error
+	// OwnerFindingDropRequest is ownerFindingDropRequest (2 uses).
+	OwnerFindingDropRequest(r *http.Request) bool
 	// Models is the models component itself, Service.models (60 uses of 30 of its methods): a task's model record,
 	// launchers and tiers, and the models' lock (LockModels, UnlockModels) the schedule holds around a task's model
 	// edit, as it did before the move. With Knowledge, it is the one place a component reaches a sibling component.
@@ -227,7 +230,7 @@ type Host interface {
 	TitleFixed(machine string, id string, started time.Time, kind string, topic string)
 	// TodosLoaded is Service.todosLoaded (1 uses).
 	TodosLoaded() bool
-	// TrainingChat is Service.trainingChat (1 uses).
+	// TrainingChat is Tell Health's TrainingChat (assistant/healthtell).
 	TrainingChat(ctx context.Context, day string) (assistantwire.SessionRef, bool)
 	// TransientTriageOn is Service.transientTriageOn (1 uses).
 	TransientTriageOn(ctx context.Context) bool

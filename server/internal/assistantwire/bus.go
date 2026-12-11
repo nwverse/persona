@@ -192,6 +192,10 @@ type ManagerStatus struct {
 	Switch *SwitchStatus `json:"switch,omitempty"`
 }
 
+// SwitchState is one of the switch states below, as the status layers carry it (update_layers.go). The states stay
+// untyped constants, so SwitchStatus.State, a plain string, takes them as well.
+type SwitchState string
+
 // The switch states: the closed set of manager-handover.md §11 ("State"). A new state is added there first.
 const (
 	SwitchNotNeeded  = "not_needed"
@@ -234,10 +238,14 @@ type SwitchBlock struct {
 
 // SwitchRef points at one thing that holds a manager back.
 type SwitchRef struct {
-	Kind  string `json:"kind"`
-	ID    string `json:"id"`
-	Title string `json:"title,omitempty"`
+	Kind  string      `json:"kind"`
+	ID    SwitchRefID `json:"id"`
+	Title string      `json:"title,omitempty"`
 }
+
+// SwitchRefID is the id of what a SwitchRef points at; its Kind says what the id names (a conversation's session id,
+// for "conversation").
+type SwitchRefID string
 
 // TodoAnswerDelivery is EventTodoAnswerDelivery's params (#25289): how the way to its Agent ended for an owner's answer
 // the manager recorded and answered with delivered "pending", said as the answer to the write would have said it.
