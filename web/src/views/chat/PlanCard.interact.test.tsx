@@ -17,6 +17,8 @@ import { useEscapeClose } from "../../ui/overlay";
 import { latestPlan, usePlanClosed } from "./latest-plan";
 import { PlanCard, PlanPill } from "./PlanCard";
 import { SegmentView } from "./SegmentView";
+import { TaskPlansContext } from "./task-plans-context";
+import { taskPlans } from "../../lib/task-plan";
 
 const todos: Todo[] = [
   { content: "读代码", status: "completed" },
@@ -301,6 +303,43 @@ describe("an exchange's plan in its summary", () => {
     const rows = [...host.querySelectorAll('[data-action-row="TodoWrite"]')];
     expect(rows.map((r) => r.getAttribute("data-tool-use"))).toEqual(["c-1", "c-4"]);
   });
+
+  it("Claude Code's task calls draw one card, the list folded up to the exchange's latest task call (#29276)", async () => {
+    forgetExpanded();
+    const task = (n: number, name: string, input: Record<string, unknown>, text: string): Segment["steps"][number] => ({
+      kind: "tool", id: `t${n}#0`,
+      use: { id: `t${n}#0`, seq: n, role: "assistant", kind: "tool_use", tool_name: name, tool_use_id: `c-${n}`, tool_input: input } as Item,
+      result: { id: `t${n}-r#0`, seq: n, role: "user", kind: "tool_result", tool_use_id: `c-${n}`, text } as Item,
+      images: [],
+    });
+    const steps = [
+      task(1, "TaskCreate", { subject: "Rotate the token", description: "…" }, "Task #1 created successfully: Rotate the token"),
+      task(2, "TaskCreate", { subject: "Update the docs", description: "…" }, "Task #2 created successfully: Update the docs"),
+      task(3, "TaskUpdate", { taskId: "1", status: "in_progress" }, "Updated task #1 status"),
+      answer,
+    ];
+    const seg: Segment = { id: "seg", steps, tools: 3, thoughts: 0, replies: 1, folds: [] };
+    const ctx: ChatContextValue = { tasks: emptyTaskIndex(), subagents: [], scope: "tasks:", lineStyle: "agents" };
+    await render(
+      <ChatContext.Provider value={ctx}>
+        <TaskPlansContext.Provider value={taskPlans([seg])}>
+          <SegmentView seg={seg} live={false} mid="m" sid="s" expandFold={async () => {}} />
+        </TaskPlansContext.Provider>
+      </ChatContext.Provider>,
+    );
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>("[data-work-group] > button")!.click();
+      await vi.dynamicImportSettled();
+    });
+    const cards = [...host.querySelectorAll("[data-plan-card]")];
+    expect(cards.map((c) => c.getAttribute("data-plan-id"))).toEqual(["t3#0"]);
+    expect([...cards[0].querySelectorAll("[data-todo]")].map((r) => [r.getAttribute("data-todo"), r.textContent])).toEqual([
+      ["in_progress", "Rotate the token"],
+      ["pending", "Update the docs"],
+    ]);
+    // every call stays inspectable: the earlier task calls are rows
+    expect([...host.querySelectorAll('[data-action-row="TaskCreate"]')].map((r) => r.getAttribute("data-tool-use"))).toEqual(["c-1", "c-2"]);
+  });
 });
 
 describe("latestPlan", () => {
@@ -343,5 +382,43 @@ describe("latestPlan", () => {
     expect(latestPlan([planSeg("a", user("u1")), plain("b", user("u2", { queued: true }))])?.superseded).toBe(false);
     // a newer plan in the later turn is that turn's own
     expect(latestPlan([planSeg("a", user("u1")), planSeg("b", user("u2"))])).toMatchObject({ id: "b-tw#0", superseded: false });
+  });
+
+  describe("Claude Code's task calls (#29276)", () => {
+    const task = (id: string, name: string, input: Record<string, unknown>, text: string): Segment["steps"][number] => ({
+      kind: "tool", id, use: { id, seq: 1, role: "assistant", kind: "tool_use", tool_name: name, tool_input: input } as Item,
+      result: { id: `${id}-r`, seq: 2, role: "user", kind: "tool_result", text } as Item, images: [],
+    });
+    const create = (id: string, n: string, subject: string) => task(id, "TaskCreate", { subject }, `Task #${n} created successfully: ${subject}`);
+    const update = (id: string, n: string, status: string) => task(id, "TaskUpdate", { taskId: n, status }, `Updated task #${n} ${status === "deleted" ? "deleted" : "status"}`);
+    const stepsSeg = (id: string, steps: Segment["steps"], u?: UserMessage): Segment => ({ id, user: u, steps, tools: steps.length, thoughts: 0, replies: 0, folds: [] });
+    const newest = (segs: Segment[]) => latestPlan(segs, taskPlans(segs));
+
+    it("is the list the newest task call left, an earlier turn's once the user writes again", () => {
+      const segs = [stepsSeg("a", [create("c1", "1", "A"), create("c2", "2", "B"), update("u1", "1", "completed")], user("u1"))];
+      expect(newest(segs)).toEqual({ id: "u1", todos: [{ content: "A", status: "completed" }, { content: "B", status: "pending" }], superseded: false });
+      expect(newest([...segs, plain("b", user("u2"))])).toMatchObject({ id: "u1", superseded: true });
+      // a task call in the later turn is that turn's own, and carries the list on
+      expect(newest([...segs, stepsSeg("b", [update("u2", "2", "in_progress")], user("u2"))])).toEqual({
+        id: "u2", todos: [{ content: "A", status: "completed" }, { content: "B", status: "in_progress" }], superseded: false,
+      });
+    });
+
+    it("is none once the newest call left fewer than two items: an older list or an older TodoWrite does not come back", () => {
+      const made = [create("c1", "1", "A"), create("c2", "2", "B")];
+      expect(newest([planSeg("p", user("u0")), stepsSeg("a", [...made, update("d2", "2", "deleted")], user("u1"))])).toBeUndefined();
+      expect(newest([stepsSeg("a", [...made, update("d1", "1", "deleted"), update("d2", "2", "deleted")])])).toBeUndefined();
+      expect(newest([stepsSeg("a", [create("c1", "1", "A")])])).toBeUndefined();
+    });
+
+    it("finds the list in a fold the hub made of task calls", () => {
+      const fold: Item = { id: "f#0", seq: 5, role: "assistant", kind: "fold", fold: { items: 6, tools: 3, thoughts: 0, through_seq: 10, tasks: [
+        { fallback_status: "pending", entries: [{ id: "task:1", subject: "A" }], source_item_id: "c1", source_tool_use_id: "c1", source_seq: 6 },
+        { fallback_status: "pending", entries: [{ id: "task:2", subject: "B" }], source_item_id: "c2", source_tool_use_id: "c2", source_seq: 7 },
+        { entries: [{ id: "task:1", status: "in_progress" }], source_item_id: "u1", source_tool_use_id: "u1", source_seq: 8 },
+      ] } };
+      const seg = { id: "s", steps: [{ kind: "fold" as const, id: fold.id, item: fold }], tools: 3, thoughts: 0, replies: 0, folds: [fold] };
+      expect(newest([seg])).toEqual({ id: "f#0", todos: [{ content: "A", status: "in_progress" }, { content: "B", status: "pending" }], superseded: false });
+    });
   });
 });

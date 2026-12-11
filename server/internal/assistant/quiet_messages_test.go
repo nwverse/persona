@@ -33,10 +33,20 @@ func postQuietHTTP(s *Service, id, body string, headers map[string]string) *http
 	return rec
 }
 
+// quietMessagesTestNow anchors the injected quiet-message clock to the real
+// present instead of a fixed calendar date. Kept messages expire after
+// relayLaterKeep (7 days), but the prune paths in relay_later.go read the real
+// clock with time.Now, so a pinned date starts failing once it is more than 7
+// days in the past (#29507). Truncating to the hour keeps the injected clock
+// slightly behind the real clock while staying far inside the retention window.
+func quietMessagesTestNow() time.Time {
+	return time.Now().UTC().Truncate(time.Hour)
+}
+
 func TestQuietMessagesHTTPBasicMainAliasAndOwnerDrain(t *testing.T) {
 	st := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
+	now := quietMessagesTestNow()
 	s.quietMessages.SetClock(func() time.Time { return now })
 
 	f.setSessions("server",
@@ -141,7 +151,7 @@ func TestQuietMessagesHTTPBasicMainAliasAndOwnerDrain(t *testing.T) {
 func TestQuietMessagesDedupWhileQueuedPreservesQueuedAt(t *testing.T) {
 	st := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	now := quietMessagesTestNow()
 	s.quietMessages.SetClock(func() time.Time { return now })
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 
@@ -170,7 +180,7 @@ func TestQuietMessagesDedupWhileQueuedPreservesQueuedAt(t *testing.T) {
 func TestQuietMessagesExternalSubQuotaNeverCrowdsOutInternal(t *testing.T) {
 	st := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	now := quietMessagesTestNow()
 	s.quietMessages.SetClock(func() time.Time { return now })
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 
@@ -268,7 +278,7 @@ func TestQuietMessagesExternalSubQuotaNeverCrowdsOutInternal(t *testing.T) {
 func TestQuietMessagesRateLimitPairAndCaller(t *testing.T) {
 	st := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)
+	now := quietMessagesTestNow()
 	s.quietMessages.SetClock(func() time.Time { return now })
 	f.setSessions("server",
 		proto.Session{SessionID: "c1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
