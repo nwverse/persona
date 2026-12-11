@@ -158,6 +158,8 @@ type TaskReview struct {
 	// VerifiedDelivery keeps the checked delivery when acceptance is deferred to the owner's Pass.
 	VerifiedDelivery *reviewDelivery  `json:"verified_delivery,omitempty"`
 	DeliveryRecheck  *deliveryRecheck `json:"delivery_recheck,omitempty"`
+	// DeliveryVerification is the automatic PR/gate/commit report for the result this verdict reviews.
+	DeliveryVerification assistantwire.DeliveryVerification `json:"delivery_verification,omitzero"`
 	// UnconfirmedOwnerInstructions records the number of linked sessions with an owner instruction outside the last assignment.
 	UnconfirmedOwnerInstructions int `json:"unconfirmed_owner_instructions,omitempty"`
 	// DeferredScope and FollowUpTodoID record what an accepted review handed back or assigned separately.

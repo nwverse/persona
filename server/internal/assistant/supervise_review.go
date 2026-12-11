@@ -783,6 +783,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			r := TaskReview{Link: validWebURL(a.Link), Links: append([]visualLink(nil), a.Links...), At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, UserCheck: a.UserCheck,
 				DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, WithdrewNeedsUser: withdraw}
+			if t.Check != nil {
+				r.DeliveryVerification = t.Check.DeliveryVerification
+			}
 			if verdict == reviewAccepted && t.DoneAt == nil {
 				r.UnconfirmedOwnerInstructions = v.unconfirmedOwnerInstructions(t.Agents)
 			}

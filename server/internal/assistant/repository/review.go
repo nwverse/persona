@@ -46,6 +46,18 @@ const (
 // Merged: the request is merged.
 func (r ReviewStatus) Merged() bool { return r.State == ReviewMerged }
 
+// SamePR reports whether a and b name the same review request. A canonical task link answers for a URL when the
+// host's link parser recognizes it; otherwise the raw strings are compared.
+func SamePR(a, b string) bool {
+	canonical := func(raw string) string {
+		if _, link, err := repositorywire.ParseTaskLink(raw); err == nil && link.Kind == "pull_request" {
+			return link.CanonicalURL
+		}
+		return raw
+	}
+	return a == b || canonical(a) == canonical(b)
+}
+
 // ReviewReader is the extensions' repo.pr_status (extmgr.Manager), for providers whose contribution declares the
 // pr_status capability. Errors are *ProviderError.
 type ReviewReader interface {

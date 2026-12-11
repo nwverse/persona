@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
@@ -24,13 +25,7 @@ import (
 // A host no code host can read never holds a task: the supervisor's evidence stands, and its reply says so.
 
 // codeHost reads review requests on one host.
-type codeHost interface {
-	// Name is the host's name for the supervisor (GitHub, a provider's name).
-	Name() string
-	// ReviewStatus is url's review request as the host says. errReviewUnsupported means the host cannot tell.
-	// errNotReviewRequest means url is not a review request there.
-	ReviewStatus(ctx context.Context, url string) (repository.ReviewStatus, error)
-}
+type codeHost = deliveryverify.PRHost
 
 var (
 	errReviewUnsupported = repository.ErrReviewUnsupported
@@ -85,6 +80,16 @@ func (g githubHost) ReviewStatus(ctx context.Context, url string) (repository.Re
 	number, err := strconv.Atoi(m[2])
 	if err != nil {
 		return repository.ReviewStatus{}, errNotReviewRequest
+	}
+	if statusForge, ok := g.forge.(prStatusForge); ok {
+		if st, statusErr := statusForge.PRStatus(ctx, m[1], number); statusErr == nil {
+			out := repository.ReviewStatus{State: st.State, Title: st.Title, Draft: st.Draft, HeadSHA: st.HeadOID,
+				TerminalAt: st.terminalAt, MergeProof: st.mergeProof}
+			if st.mergeProof != nil {
+				out.MergeCommit = string(st.mergeProof.ResultOID)
+			}
+			return out, nil
+		}
 	}
 	merged, sha, err := g.forge.PRMerge(ctx, m[1], number)
 	if err != nil || !merged {

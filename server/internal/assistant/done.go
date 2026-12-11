@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
@@ -89,6 +90,7 @@ func doneSignals(replies []taskDoneReply) taskDoneSignals {
 // taskDoneCheck is one judgment, as POST /api/v1/todos/{id}/done-check answers it.
 type taskDoneCheck struct {
 	run        *db.TodoRun     // the execution observed before judging
+	claimText  string          // the judged replies, for the review-time delivery claim check
 	Verdict    string          `json:"verdict"`
 	Reason     string          `json:"reason"`
 	WouldClose bool            `json:"would_close"`
@@ -96,7 +98,8 @@ type taskDoneCheck struct {
 	Replies    int             `json:"replies"`
 	Signals    taskDoneSignals `json:"signals"`
 	// Delivery: how far the work went out, when the delivery is judged (done_needs_delivery).
-	Delivery *TodoDelivery `json:"delivery,omitempty"`
+	Delivery             *TodoDelivery                      `json:"delivery,omitempty"`
+	DeliveryVerification assistantwire.DeliveryVerification `json:"delivery_verification,omitzero"`
 	// AutoCheck: the judge's own check of a supervised task's done_when, when asked (taskDoneInput.Checks,
 	// supervise_sample.go).
 	AutoCheck *taskAutoCheck `json:"auto_check,omitempty"`
@@ -346,7 +349,11 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 		// Spot-checking on: the judge records each criterion as delivery evidence; it never accepts or closes the task.
 		in.Checks = len(in.Criteria) > 0 && s.reviewSamplePercent(ctx) < 100
 	}
-	return judgeTaskDoneWith(ctx, s.models().PurposeModel("inbox.judge"), in)
+	c, err := judgeTaskDoneWith(ctx, s.models().PurposeModel("inbox.judge"), in)
+	for _, reply := range replies {
+		c.claimText += reply.Text + "\n"
+	}
+	return c, err
 }
 
 // jsonModel is the one call each single-call judge makes (done, delegation, triage): a system and a user text in, a
@@ -618,6 +625,10 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 		c = taskDoneCheck{Verdict: verdictWaiting, Reason: models.Mc(s.lang(ctx), s.models().NoAPIStatus(ctx))}
 	}
 	if err == nil || ai.IsNotConfigured(err) {
+		if c.Verdict == verdictDone && t.Supervision != nil && deliveryverify.HasTarget(t.PRURL, t.PRs, c.claimText) {
+			c.DeliveryVerification = deliveryverify.Check(ctx, s.call, s.codeHostFor, t.PRURL, t.PRs, c.claimText,
+				s.taskAgents(ctx, t), time.Now().UTC())
+		}
 		s.keepTaskCheck(ctx, t, work, c) // why it is (not) done, on the todo (task_check.go)
 	}
 	if err == nil && c.Delivery != nil && c.Verdict != verdictNotDone {

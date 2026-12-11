@@ -166,6 +166,8 @@ var readCallMethodList = []string{
 	"git.status",
 	"git.diff",
 	"git.log",
+	"delivery.gate_status",
+	"delivery.commit_exists",
 	"worktree.status",
 	"worktree.read_tracked",
 	"node.info",

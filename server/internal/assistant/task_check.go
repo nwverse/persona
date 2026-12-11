@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -21,6 +22,8 @@ type TodoCheck struct {
 	Reason    string    `json:"reason,omitempty"`
 	At        time.Time `json:"at"`
 	WorkSince time.Time `json:"work_since"`
+	// DeliveryVerification is this judged stretch's PR/gate/commit evidence; zero without a delivery claim.
+	DeliveryVerification assistantwire.DeliveryVerification `json:"delivery_verification,omitzero"`
 }
 
 // Reasons the hub gives itself when it decides without the model (taskDoneWithoutModel), by i18n key: what is kept
@@ -42,7 +45,7 @@ func checkOf(l i18n.Lang, c taskDoneCheck, work, at time.Time) TodoCheck {
 	if reason == "" && c.Verdict == verdictDone {
 		reason = i18n.T(l, doneReasonFallback)
 	}
-	return TodoCheck{Verdict: c.Verdict, Reason: reason, At: at, WorkSince: work}
+	return TodoCheck{Verdict: c.Verdict, Reason: reason, At: at, WorkSince: work, DeliveryVerification: c.DeliveryVerification}
 }
 
 // keepTaskCheck keeps judgment c of t's work since work on the todo, unless a new turn started meanwhile (a turn that

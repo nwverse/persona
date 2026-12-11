@@ -1,0 +1,294 @@
+package deliveryverify_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
+	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/repositorywire"
+)
+
+const (
+	prURL     = "https://github.com/example/project/pull/7"
+	headSHA   = "0123456789abcdef0123456789abcdef01234567"
+	mergeSHA  = "fedcba9876543210fedcba9876543210fedcba98"
+	otherSHA  = "1111111111111111111111111111111111111111"
+	checkedAt = "2026-12-11T12:00:00Z"
+)
+
+type fakeHost struct {
+	status repository.ReviewStatus
+	err    error
+}
+
+func (h fakeHost) Name() string { return "GitHub" }
+func (h fakeHost) ReviewStatus(context.Context, string) (repository.ReviewStatus, error) {
+	return h.status, h.err
+}
+
+func hostFor(status repository.ReviewStatus, err error) deliveryverify.PRHostFunc {
+	return func(context.Context, string) (deliveryverify.PRHost, string) {
+		return fakeHost{status: status, err: err}, "GitHub"
+	}
+}
+
+func agent() []proto.Session {
+	return []proto.Session{{MachineID: "machine-a", SessionID: "session-a", Cwd: "/tmp/task-checkout"}}
+}
+
+func closeoutWith(merged, sha string) string {
+	return `<closeout status="done" merged="` + merged + `">
+did: finished the work
+artifact: pr ` + prURL + `
+artifact: commit ` + sha + `
+verified: go test ./...
+</closeout>`
+}
+
+type nodeAnswer struct {
+	commit  repositorywire.DeliveryCommitExistsResult
+	gate    repositorywire.DeliveryGateStatusResult
+	err     error
+	gateErr error
+	calls   []string
+}
+
+func (a *nodeAnswer) call(_ context.Context, _ string, method string, params, out any) error {
+	a.calls = append(a.calls, method)
+	switch method {
+	case repositorywire.MethodDeliveryCommitExists:
+		if a.err != nil {
+			return a.err
+		}
+		p := params.(repositorywire.DeliveryEvidenceParams)
+		if p.Commit == "" || p.Cwd == "" {
+			return errors.New("invalid params")
+		}
+		*(out.(*repositorywire.DeliveryCommitExistsResult)) = a.commit
+	case repositorywire.MethodDeliveryGateStatus:
+		if a.gateErr != nil {
+			return a.gateErr
+		}
+		*(out.(*repositorywire.DeliveryGateStatusResult)) = a.gate
+	}
+	return nil
+}
+
+func runCheck(t *testing.T, text string, status repository.ReviewStatus, hostErr error, node *nodeAnswer) assistantwire.DeliveryVerification {
+	t.Helper()
+	now, _ := time.Parse(time.RFC3339, checkedAt)
+	var call deliveryverify.NodeCall
+	if node != nil {
+		call = node.call
+	}
+	return deliveryverify.Check(context.Background(), call, hostFor(status, hostErr), "", nil, text, agent(), now)
+}
+
+func checkOf(t *testing.T, report assistantwire.DeliveryVerification, kind assistantwire.DeliveryCheckKind) assistantwire.DeliveryCheck {
+	t.Helper()
+	for _, check := range report.Checks {
+		if check.Kind == kind {
+			return check
+		}
+	}
+	t.Fatalf("no %s check in %+v", kind, report.Checks)
+	return assistantwire.DeliveryCheck{}
+}
+
+func TestAllThreeVerifiedWithExactRevision(t *testing.T) {
+	node := &nodeAnswer{
+		commit: repositorywire.DeliveryCommitExistsResult{Exists: true, FullSHA: headSHA, HeadSHA: headSHA},
+		gate: repositorywire.DeliveryGateStatusResult{State: repositorywire.DeliveryGatePassed, Summary: "all groups passed",
+			Output: "exit=0", URL: "https://ci.example/run/1", Verifier: "gate"},
+	}
+	report := runCheck(t, closeoutWith("yes", headSHA), repository.ReviewStatus{
+		State: repository.ReviewMerged, HeadSHA: headSHA, MergeCommit: mergeSHA,
+	}, nil, node)
+	if report.SchemaVersion != 1 || len(report.Checks) != 3 {
+		t.Fatalf("report = %+v, want three checks", report)
+	}
+	pr := checkOf(t, report, assistantwire.DeliveryCheckPR)
+	if pr.Status != assistantwire.DeliveryVerified || pr.PRState != assistantwire.DeliveryPRMerged ||
+		pr.HeadSHA != headSHA || pr.MergeCommit != mergeSHA {
+		t.Fatalf("PR check = %+v", pr)
+	}
+	gate := checkOf(t, report, assistantwire.DeliveryCheckGate)
+	if gate.Status != assistantwire.DeliveryVerified || gate.GateState != assistantwire.DeliveryGatePassed ||
+		gate.Commit != headSHA || gate.Output != "exit=0" || gate.URL == "" {
+		t.Fatalf("gate check = %+v", gate)
+	}
+	commit := checkOf(t, report, assistantwire.DeliveryCheckCommit)
+	if commit.Status != assistantwire.DeliveryVerified || commit.FullSHA != headSHA {
+		t.Fatalf("commit check = %+v", commit)
+	}
+	summary := deliveryverify.RenderSummary(report)
+	for _, want := range []string{"unverified is not a pass", "pr: verified", "gate: verified", "commit: verified", "untrusted verifier output", "ci.example"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("summary missing %q:\n%s", want, summary)
+		}
+	}
+}
+
+func TestClaimContradictionsAreMismatches(t *testing.T) {
+	node := &nodeAnswer{
+		commit: repositorywire.DeliveryCommitExistsResult{Exists: false},
+		gate:   repositorywire.DeliveryGateStatusResult{State: repositorywire.DeliveryGateFailed, Summary: "one test failed"},
+	}
+	report := runCheck(t, closeoutWith("yes", headSHA), repository.ReviewStatus{
+		State: repository.ReviewOpen, Draft: true, HeadSHA: headSHA,
+	}, nil, node)
+	pr := checkOf(t, report, assistantwire.DeliveryCheckPR)
+	if pr.Status != assistantwire.DeliveryMismatch || pr.Reason != "pr_not_merged" || pr.PRState != assistantwire.DeliveryPRDraft {
+		t.Fatalf("PR = %+v", pr)
+	}
+	gate := checkOf(t, report, assistantwire.DeliveryCheckGate)
+	if gate.Status != assistantwire.DeliveryMismatch || gate.Reason != "gate_failed" {
+		t.Fatalf("gate = %+v", gate)
+	}
+	commit := checkOf(t, report, assistantwire.DeliveryCheckCommit)
+	if commit.Status != assistantwire.DeliveryMismatch || commit.Reason != "commit_missing" {
+		t.Fatalf("commit = %+v", commit)
+	}
+}
+
+func TestExistingCommitOutsidePRRevisionsIsMismatch(t *testing.T) {
+	node := &nodeAnswer{
+		commit: repositorywire.DeliveryCommitExistsResult{Exists: true, FullSHA: otherSHA},
+		gate:   repositorywire.DeliveryGateStatusResult{State: repositorywire.DeliveryGatePassed},
+	}
+	report := runCheck(t, closeoutWith("yes", otherSHA), repository.ReviewStatus{
+		State: repository.ReviewMerged, HeadSHA: headSHA, MergeCommit: mergeSHA,
+	}, nil, node)
+	commit := checkOf(t, report, assistantwire.DeliveryCheckCommit)
+	if commit.Status != assistantwire.DeliveryMismatch || commit.Reason != "commit_not_pr_revision" {
+		t.Fatalf("commit = %+v", commit)
+	}
+}
+
+func TestShortClaimedSHAIsResolvedBeforeGateLookup(t *testing.T) {
+	short := headSHA[:8]
+	node := &nodeAnswer{
+		commit: repositorywire.DeliveryCommitExistsResult{Exists: true, FullSHA: headSHA},
+		gate:   repositorywire.DeliveryGateStatusResult{State: repositorywire.DeliveryGatePassed},
+	}
+	report := runCheck(t, closeoutWith("yes", short), repository.ReviewStatus{
+		State: repository.ReviewMerged, HeadSHA: headSHA, MergeCommit: mergeSHA,
+	}, nil, node)
+	commit := checkOf(t, report, assistantwire.DeliveryCheckCommit)
+	if commit.Status != assistantwire.DeliveryVerified || commit.FullSHA != headSHA {
+		t.Fatalf("commit = %+v", commit)
+	}
+	gate := checkOf(t, report, assistantwire.DeliveryCheckGate)
+	if gate.Commit != headSHA {
+		t.Fatalf("gate queried %q, want resolved %q", gate.Commit, headSHA)
+	}
+}
+
+func TestNodeFailuresAndOldNodeAreUnverified(t *testing.T) {
+	node := &nodeAnswer{err: errors.New("unknown method delivery.commit_exists"), gateErr: errors.New("unknown method delivery.gate_status")}
+	report := runCheck(t, closeoutWith("yes", headSHA), repository.ReviewStatus{State: repository.ReviewMerged, HeadSHA: headSHA}, nil, node)
+	for _, kind := range []assistantwire.DeliveryCheckKind{assistantwire.DeliveryCheckGate, assistantwire.DeliveryCheckCommit} {
+		check := checkOf(t, report, kind)
+		if check.Status != assistantwire.DeliveryUnverified || check.Reason != "node_unsupported" {
+			t.Fatalf("%s = %+v, want unverified/node_unsupported", kind, check)
+		}
+	}
+}
+
+func TestMissingVerifierAndTimeoutAreUnverified(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want string
+	}{
+		"not configured": {errors.New("no delivery gate verifier is configured for this repository"), "verifier_not_configured"},
+		"timeout":        {context.DeadlineExceeded, "node_timeout"},
+		"offline":        {errors.New("machine_offline: node is not connected"), "node_offline"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			node := &nodeAnswer{
+				commit:  repositorywire.DeliveryCommitExistsResult{Exists: true, FullSHA: headSHA},
+				gateErr: tc.err,
+			}
+			report := runCheck(t, closeoutWith("yes", headSHA), repository.ReviewStatus{State: repository.ReviewMerged}, nil, node)
+			gate := checkOf(t, report, assistantwire.DeliveryCheckGate)
+			if gate.Status != assistantwire.DeliveryUnverified || gate.Reason != tc.want {
+				t.Fatalf("gate = %+v, want %s", gate, tc.want)
+			}
+		})
+	}
+}
+
+func TestPRReadFailureIsUnverifiedAndNeverMerged(t *testing.T) {
+	node := &nodeAnswer{
+		commit: repositorywire.DeliveryCommitExistsResult{Exists: true, FullSHA: headSHA},
+		gate:   repositorywire.DeliveryGateStatusResult{State: repositorywire.DeliveryGatePassed},
+	}
+	report := runCheck(t, closeoutWith("yes", headSHA), repository.ReviewStatus{}, errors.New("GitHub authentication unavailable"), node)
+	pr := checkOf(t, report, assistantwire.DeliveryCheckPR)
+	if pr.Status != assistantwire.DeliveryUnverified || pr.Reason != "pr_read_failed" || pr.PRState != "" {
+		t.Fatalf("PR = %+v", pr)
+	}
+}
+
+func TestNoCommitClaimLeavesCommitUnverifiedAndGateUsesPRHead(t *testing.T) {
+	text := `<closeout status="done" merged="yes">
+artifact: pr ` + prURL + `
+</closeout>`
+	node := &nodeAnswer{gate: repositorywire.DeliveryGateStatusResult{State: repositorywire.DeliveryGatePassed}}
+	report := runCheck(t, text, repository.ReviewStatus{State: repository.ReviewMerged, HeadSHA: headSHA, MergeCommit: mergeSHA}, nil, node)
+	commit := checkOf(t, report, assistantwire.DeliveryCheckCommit)
+	if commit.Status != assistantwire.DeliveryUnverified || commit.Reason != "no_commit_claim" {
+		t.Fatalf("commit = %+v", commit)
+	}
+	gate := checkOf(t, report, assistantwire.DeliveryCheckGate)
+	if gate.Status != assistantwire.DeliveryVerified || gate.Commit != headSHA {
+		t.Fatalf("gate = %+v", gate)
+	}
+}
+
+func TestNoTargetReturnsZeroReport(t *testing.T) {
+	report := runCheck(t, "finished without a PR or commit", repository.ReviewStatus{}, nil, nil)
+	if report.SchemaVersion != 0 || len(report.Checks) != 0 || deliveryverify.RenderSummary(report) != "" {
+		t.Fatalf("report = %+v", report)
+	}
+	if deliveryverify.HasTarget("", nil, "just a summary") {
+		t.Fatal("plain text counted as a delivery target")
+	}
+}
+
+func TestClaimedMergedNoAgainstMergedPRIsMismatch(t *testing.T) {
+	report := runCheck(t, closeoutWith("no", headSHA), repository.ReviewStatus{State: repository.ReviewMerged, HeadSHA: headSHA}, nil, nil)
+	pr := checkOf(t, report, assistantwire.DeliveryCheckPR)
+	if pr.Status != assistantwire.DeliveryMismatch || pr.Reason != "pr_unexpectedly_merged" || pr.Claim != "no" {
+		t.Fatalf("PR = %+v", pr)
+	}
+}
+
+func TestReportJSONIsAdditiveAndZeroCanBeOmitted(t *testing.T) {
+	report := assistantwire.DeliveryVerification{SchemaVersion: 1, Checks: []assistantwire.DeliveryCheck{{
+		Kind: assistantwire.DeliveryCheckGate, Status: assistantwire.DeliveryUnverified, Summary: "no verifier",
+	}}}
+	data, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"schema_version":1`, `"kind":"gate"`, `"status":"unverified"`} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("JSON %s missing %s", data, want)
+		}
+	}
+	wrapper := struct {
+		Evidence assistantwire.DeliveryVerification `json:"delivery_verification,omitzero"`
+	}{}
+	empty, _ := json.Marshal(wrapper)
+	if string(empty) != "{}" {
+		t.Fatalf("zero report was not omitted: %s", empty)
+	}
+}

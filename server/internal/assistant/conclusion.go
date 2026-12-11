@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -17,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Conclusion cards (#1226, docs/extensions/bots.md "Conclusions"): the owner hands out many tasks and wants one thing of
@@ -793,22 +793,7 @@ func lastAgent(t Todo) TodoAgent {
 }
 
 // validWebURL returns raw trimmed when it is a well-formed http(s) URL with a non-empty host; "" otherwise.
-func validWebURL(raw string) string {
-	u := strings.TrimSpace(raw)
-	if u == "" || urlRe.FindString(u) != u {
-		return ""
-	}
-	parsed, err := url.Parse(u)
-	if err != nil || parsed.Host == "" {
-		return ""
-	}
-	switch strings.ToLower(parsed.Scheme) {
-	case "http", "https":
-		return u
-	default:
-		return ""
-	}
-}
+func validWebURL(raw string) string { return textfmt.ValidWebURL(raw) }
 
 // todoRepositoryDeliveryPR returns the first canonical delivery PR/MR URL saved in task id's repository bindings.
 // It reads saved bindings without mutating state and skips reference-role links.

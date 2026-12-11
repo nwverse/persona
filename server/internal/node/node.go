@@ -172,6 +172,8 @@ type Node struct {
 	external *externalAdapterRegistry
 	// repoAdapters holds the machine-local repository registrations read at startup.
 	repoAdapters *repoAdapterRegistry
+	// deliveryVerifiers holds optional fixed gate-status commands read from the node-local trusted config.
+	deliveryVerifiers *deliveryVerifierRegistry
 	// externalStarts contains cancelable initialization only, never the lifetime of an established conversation.
 	externalStarts externalStarts
 	// startOps tracks in-flight and completed op_ids for new-Agent starts (start_op.go, #10674).
@@ -689,6 +691,9 @@ func New(version string) (*Node, error) {
 	}
 	if n.repoAdapters, err = loadRepoAdapterRegistry(dir); err != nil {
 		n.logger.Printf("repository adapter configuration rejected: %v", err)
+	}
+	if n.deliveryVerifiers, err = loadDeliveryVerifierRegistryFromEnv(); err != nil {
+		n.logger.Printf("delivery verifier configuration rejected: %v", err)
 	}
 	if n.uid, err = LoadMachineUID(dir); err != nil {
 		n.logger.Printf("machine uid: %v", err) // the hubs then treat this computer as theirs alone
