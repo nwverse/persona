@@ -39,6 +39,39 @@ var errConversationID = errors.New("invalid conversation id")
 
 // Routes registers the routes that change a conversation's tags and its group.
 func Routes(handle func(string, http.HandlerFunc), h Host) {
+	handle(assistantwire.RouteConversationGroups, func(w http.ResponseWriter, r *http.Request) {
+		if !requestrole.Full(r) {
+			apierr.Write(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
+			return
+		}
+		var in assistantwire.ConversationGroupsUpdate
+		if err := reqbody.Decode(w, r, &in, bodyMax); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if in.ExpectedConversationGroups == nil || in.ConversationGroups == nil {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("http-status.bad_request"))
+			return
+		}
+		next, err := NormalizeGroups(in.ConversationGroups)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		// UpdateGroups supplies the effective list under the same settings lock used by
+		// profile writes, moves and renames. Compare the exact snapshot the client saw.
+		err = h.UpdateGroups(r.Context(), func(current []assistantwire.ConversationGroup, filters []string) ([]assistantwire.ConversationGroup, []string, error) {
+			if !slices.Equal(current, in.ExpectedConversationGroups) {
+				return nil, nil, errGroupsChanged
+			}
+			return next, filters, nil
+		})
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		apierr.WriteJSON(w, assistantwire.ConversationGroupAnswer{OK: true, Changed: !slices.Equal(in.ExpectedConversationGroups, next)})
+	})
 	// PUT .../tags replaces one conversation's tags.
 	handle("PUT /api/v1/assistant/conversations/{id}/tags", func(w http.ResponseWriter, r *http.Request) {
 		machine, id, ok := conversation(w, r, h, i18n.Err("assistant-model_pick.err_role"))
@@ -176,6 +209,7 @@ func renameAllowed(groups []assistantwire.ConversationGroup, from, to string) er
 }
 
 var errBookUnread = errors.New("conversation tags could not be read")
+var errGroupsChanged = errors.New("conversation groups changed")
 
 // writeError answers a refused write: a broken rule is the request's fault, a missing group 404, a taken name 409, the
 // rest the hub's.
@@ -187,7 +221,7 @@ func writeError(w http.ResponseWriter, err error) {
 		code = http.StatusBadRequest
 	case errors.Is(err, errNoGroup):
 		code = http.StatusNotFound
-	case errors.Is(err, errGroupExists):
+	case errors.Is(err, errGroupExists), errors.Is(err, errGroupsChanged):
 		code = http.StatusConflict
 	case errors.Is(err, errBookUnread):
 		code = http.StatusServiceUnavailable

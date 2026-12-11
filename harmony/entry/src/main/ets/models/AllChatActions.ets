@@ -253,6 +253,7 @@ export class GroupEditorTarget {
 }
 
 const groupSettingsPath = '/api/v1/assistant';
+const groupSettingsWritePath = '/api/v1/assistant/conversation-groups';
 const groupRenamePath = '/api/v1/assistant/conversation-groups/rename';
 
 @ObservedV2
@@ -267,6 +268,8 @@ export class ConversationGroupActions {
   private readSequence: number = 0;
   private seenRevision: number = -1;
   private reloadPending: boolean = false;
+  private indexedRows: readonly ResourceRow[] | undefined;
+  private rowsBySession: Map<string, ResourceRow[]> = new Map();
 
   close(): void {
     this.readSequence++;
@@ -279,6 +282,24 @@ export class ConversationGroupActions {
     this.pendingTags = new Map();
     this.seenRevision = -1;
     this.reloadPending = false;
+    this.indexedRows = undefined;
+    this.rowsBySession = new Map();
+  }
+
+  /** Build the scoped session index once per immutable conversation snapshot for row-menu guards. */
+  private indexRows(rows: readonly ResourceRow[]): void {
+    if (rows === this.indexedRows) return;
+    const bySession = new Map<string, ResourceRow[]>();
+    for (const row of rows) {
+      const id = row.session || row.id;
+      if (!id || (row.group && row.group !== this.owner?.client.profile.id) ||
+          (row.manager && row.manager !== this.owner?.client.profile.manager)) continue;
+      const matches = bySession.get(id);
+      if (matches) matches.push(row);
+      else bySession.set(id, [row]);
+    }
+    this.indexedRows = rows;
+    this.rowsBySession = bySession;
   }
 
   bind(client: ClientModel): void {
@@ -286,7 +307,9 @@ export class ConversationGroupActions {
     if (!this.owner || this.owner.client !== client || !this.owner.active()) {
       this.close();
       this.owner = new GroupOwner(client);
-    } else if (this.seenRevision === client.assistantSettingsRevision) return;
+    }
+    this.indexRows(client.conversations);
+    if (this.seenRevision === client.assistantSettingsRevision) return;
     this.seenRevision = client.assistantSettingsRevision;
     void this.refresh(this.owner);
   }
@@ -322,8 +345,8 @@ export class ConversationGroupActions {
         owner.scope !== target.scope || !target.session) return undefined;
     const client = owner.client, id = target.session, config = Wire.parse(client.sidebarConfig);
     if (id === client.mainId || id === Wire.text(config, 'background_supervisor') || Wire.strings(config, 'leaders').includes(id)) return undefined;
-    const matches = client.conversations.filter(row => (row.session || row.id) === id &&
-      (!row.group || row.group === client.profile.id) && (!row.manager || row.manager === client.profile.manager));
+    this.indexRows(client.conversations);
+    const matches = this.rowsBySession.get(id) || [];
     if (matches.length !== 1) return undefined;
     const row = matches[0], data = row.readData();
     return row.machine === target.machine && row.kind === 'conversation' && !Wire.bool(data, 'archived') &&
@@ -347,21 +370,16 @@ export class ConversationGroupActions {
     const valid = (): boolean => this.editable(owner) && this.readSequence === requestSequence && admit();
     try {
       const acknowledged = (result: Record<string, Object>): boolean => {
-        if (path !== groupSettingsPath) return result['ok'] === true && typeof result['changed'] === 'boolean';
-        try { return readConversationGroups(result).supported; } catch (_) { return false; }
+        if (path !== groupSettingsWritePath) return result['ok'] === true && typeof result['changed'] === 'boolean';
+        return result['ok'] === true && typeof result['changed'] === 'boolean';
       };
-      // A whole-list PUT cannot express a delta. Refuse a stale edit when another client changed the list.
-      if (path === groupSettingsPath) {
-        const latest = readConversationGroups(await owner.request(groupSettingsPath, 'GET', {}, valid));
-        if (!valid() || !latest.supported || latest.groups.length !== previous.length ||
-            latest.groups.some((group, i) => group.tag !== previous[i].tag || group.color !== previous[i].color)) {
-          throw new Error('request_updated');
-        }
-      }
-      const answer = await owner.request(path, method, body, valid, acknowledged);
+      const requestBody = path === groupSettingsWritePath
+        ? { 'conversation_groups': groups, 'expected_conversation_groups': previous }
+        : body;
+      const answer = await owner.request(path, method, requestBody, valid, acknowledged);
       if (!this.current(owner) || this.readSequence !== requestSequence) return 'request_updated';
       if (!acknowledged(answer)) throw new Error('result_unknown');
-      if (path === groupSettingsPath) this.groups = readConversationGroups(answer).groups;
+      if (path === groupSettingsWritePath) this.groups = groups;
       if (tags.size) {
         // Publish immutable rows so existing bindings also see the move. Preserve unrelated fields and newer tag edits.
         owner.client.conversations = owner.client.conversations.map(row => {
@@ -379,6 +397,7 @@ export class ConversationGroupActions {
       this.groups = previous;
       const data = problem as Object as Record<string, Object>;
       const status = Wire.number(data, 'status');
+      if (path === groupSettingsWritePath && status === 409) return 'request_updated';
       if (path === groupRenamePath && status === 409) return 'conversation_groups_name_taken';
       if (path === groupRenamePath && status === 404) return 'conversation_groups_missing';
       if (status === 403) return 'permission_denied';
@@ -398,7 +417,7 @@ export class ConversationGroupActions {
   }
 
   private save(owner: GroupOwner, groups: ConversationGroup[]): Promise<string> {
-    return this.write(owner, groupSettingsPath, 'PUT', { 'conversation_groups': groups }, groups, new Map(), () => true);
+    return this.write(owner, groupSettingsWritePath, 'PUT', { 'conversation_groups': groups }, groups, new Map(), () => true);
   }
 
   async step(owner: GroupOwner, tag: string, delta: -1 | 1): Promise<string> {

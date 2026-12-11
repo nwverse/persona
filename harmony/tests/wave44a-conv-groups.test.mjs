@@ -57,7 +57,15 @@ async function fixture(rows = [chat('chat/1', ['note', 'One'])], profile = { con
       assert.equal(headers['X-Persona-Manager'], client.profile.manager);
       if (method === 'GET') return state.get ? state.get() : structuredClone(state.profile);
       state.calls.push({ path, method, body });
-      const result = state.change ? await state.change(path, body, admit) : path === '/api/v1/assistant'
+      const result = state.change ? await state.change(path, body, admit) : path === '/api/v1/assistant/conversation-groups'
+        ? (() => {
+            const expected = JSON.stringify(body.expected_conversation_groups);
+            const current = JSON.stringify(state.profile.conversation_groups || []);
+            if (expected !== current) throw Object.assign(new Error('groups_changed'), { status: 409 });
+            state.profile.conversation_groups = structuredClone(body.conversation_groups);
+            return { ok: true, changed: true };
+          })()
+        : path === '/api/v1/assistant'
         ? (state.profile = structuredClone(body)) : { ok: true, changed: true };
       assert.equal(typeof acknowledged, 'function');
       if (!acknowledged(result)) throw Object.assign(new Error('result_unknown'), { resultUnknown: true });
@@ -285,6 +293,6 @@ test('a stale whole-list edit reloads the server order without overwriting a rem
   state.profile = { conversation_groups: [two, one, group('Added elsewhere', 'purple')] };
   assert.equal(await actions.step(owner, 'One', 1), 'request_updated');
   await nextTurn();
-  assert.deepEqual(state.calls, []);
+  assert.equal(state.calls.length, 1);
   assert.deepEqual(actions.groups, state.profile.conversation_groups);
 });

@@ -12,13 +12,16 @@ type ConversationGroup struct {
 // show them. A group without one takes the first one no other group has, starting from the second (convtags).
 var ConversationGroupColors = []string{"gray", "blue", "green", "amber", "orange", "pink", "purple", "teal"}
 
-// The routes that change conversation groups (#25940); the order and the colors are written with PUT /api/v1/assistant.
+// The routes that change conversation groups (#25940).
 const (
+	RouteConversationGroups      = "PUT /api/v1/assistant/conversation-groups"
 	RouteConversationGroup       = "PUT /api/v1/assistant/conversations/{id}/group"
 	RouteConversationGroupRename = "POST /api/v1/assistant/conversation-groups/rename"
 )
 
-func init() { Routes = append(Routes, RouteConversationGroup, RouteConversationGroupRename) }
+func init() {
+	Routes = append(Routes, RouteConversationGroup, RouteConversationGroupRename, RouteConversationGroups)
+}
 
 // ConversationGroupMove is RouteConversationGroup's body: the group the chat goes into ("" takes it out of its group)
 // and, for a group that does not exist yet, its color ("" takes the next free one).
@@ -27,14 +30,21 @@ type ConversationGroupMove struct {
 	Color string `json:"color,omitempty"`
 }
 
+// ConversationGroupsUpdate replaces the ordered group list only when
+// ExpectedConversationGroups matches the effective list in order, including colors.
+// Both lists are required. An empty array matches or saves an empty list.
+type ConversationGroupsUpdate struct {
+	ConversationGroups         []ConversationGroup `json:"conversation_groups"`
+	ExpectedConversationGroups []ConversationGroup `json:"expected_conversation_groups"`
+}
+
 // ConversationGroupRename is RouteConversationGroupRename's body.
 type ConversationGroupRename struct {
 	From string `json:"from"`
 	To   string `json:"to"`
 }
 
-// ConversationGroupAnswer is what RouteConversationGroup and RouteConversationGroupRename answer: whether anything
-// changed (moving a chat into the group it is in changes nothing).
+// ConversationGroupAnswer reports whether a group mutation changed the list or a chat.
 type ConversationGroupAnswer struct {
 	OK      bool `json:"ok"`
 	Changed bool `json:"changed"`

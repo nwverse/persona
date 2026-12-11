@@ -15,12 +15,13 @@ import (
 
 // fakeHost is a tag book and a group list in memory. A conversation id it knows has a machine; "bad id" is no id.
 type fakeHost struct {
-	tags     map[string][]string
-	groups   []group
-	filters  []string
-	unread   bool
-	failTags error
-	updates  int
+	tags         map[string][]string
+	groups       []group
+	filters      []string
+	unread       bool
+	failTags     error
+	updates      int
+	beforeUpdate func()
 }
 
 func (f *fakeHost) ConversationMachine(_ context.Context, id string) (string, bool) {
@@ -55,12 +56,57 @@ func (f *fakeHost) RenameConversationTag(_ context.Context, from, to string) err
 func (f *fakeHost) Groups(context.Context) []group { return Groups(f.groups, f.filters) }
 
 func (f *fakeHost) UpdateGroups(_ context.Context, fn func([]group, []string) ([]group, []string, error)) error {
+	if f.beforeUpdate != nil {
+		beforeUpdate := f.beforeUpdate
+		f.beforeUpdate = nil
+		beforeUpdate()
+	}
 	groups, filters, err := fn(Groups(f.groups, f.filters), f.filters)
 	if err == nil {
 		f.groups, f.filters = groups, filters
 		f.updates++
 	}
 	return err
+}
+
+func TestConditionalGroupListRejectsConcurrentDeviceWithoutOverwritingIt(t *testing.T) {
+	f := &fakeHost{groups: []group{{Tag: "One", Color: "blue"}}}
+	f.beforeUpdate = func() {
+		f.groups = append(f.groups, group{Tag: "Other device", Color: "orange"})
+	}
+	w := serve(f, http.MethodPut, "/api/v1/assistant/conversation-groups", "full",
+		`{"conversation_groups":[{"tag":"Two","color":"green"}],"expected_conversation_groups":[{"tag":"One","color":"blue"}]}`)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("concurrent list edit: %d %s", w.Code, w.Body)
+	}
+	want := []group{{Tag: "One", Color: "blue"}, {Tag: "Other device", Color: "orange"}}
+	if !reflect.DeepEqual(f.groups, want) {
+		t.Fatalf("stale request overwrote concurrent list: %v", f.groups)
+	}
+}
+
+func TestConditionalGroupListRequiresPrecondition(t *testing.T) {
+	f := &fakeHost{groups: []group{{Tag: "One", Color: "blue"}}}
+	w := serve(f, http.MethodPut, "/api/v1/assistant/conversation-groups", "full",
+		`{"conversation_groups":[{"tag":"Two","color":"green"}]}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("missing precondition: %d %s", w.Code, w.Body)
+	}
+	if !reflect.DeepEqual(f.groups, []group{{Tag: "One", Color: "blue"}}) {
+		t.Fatalf("missing precondition changed groups: %v", f.groups)
+	}
+}
+
+func TestConditionalGroupListUpdatesMatchingSnapshot(t *testing.T) {
+	f := &fakeHost{groups: []group{{Tag: "One", Color: "blue"}}}
+	w := serve(f, http.MethodPut, "/api/v1/assistant/conversation-groups", "full",
+		`{"conversation_groups":[{"tag":"Two","color":"green"}],"expected_conversation_groups":[{"tag":"One","color":"blue"}]}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"ok":true`) || !strings.Contains(w.Body.String(), `"changed":true`) {
+		t.Fatalf("matching snapshot: %d %s", w.Code, w.Body)
+	}
+	if want := []group{{Tag: "Two", Color: "green"}}; !reflect.DeepEqual(f.groups, want) {
+		t.Fatalf("matching snapshot did not replace groups: %v", f.groups)
+	}
 }
 
 func serve(f *fakeHost, method, path, role, body string) *httptest.ResponseRecorder {
