@@ -12,28 +12,36 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// setTodoWriteSeqHeader exposes the merged managers' highest write water mark. A missing or invalid answer omits it:
+// todoWriteSeqOfAnswers returns the merged managers' highest write water mark. A missing or invalid answer omits it:
 // clients then use the legacy explicit-refetch path instead of comparing against an incomplete fleet.
-func setTodoWriteSeqHeader(h http.Header, answers []listAnswer) uint64 {
+func todoWriteSeqOfAnswers(answers []listAnswer) (uint64, bool) {
 	if len(answers) == 0 {
-		return 0
+		return 0, false
 	}
 	var highest uint64
 	for _, a := range answers {
 		raw := a.header.Get(assistantwire.TodoWriteSeqHeader)
 		if !a.ok() || raw == "" {
-			return 0
+			return 0, false
 		}
 		n, err := strconv.ParseUint(raw, 10, 64)
 		if err != nil {
-			return 0
+			return 0, false
 		}
 		if n > highest {
 			highest = n
 		}
 	}
-	h.Set(assistantwire.TodoWriteSeqHeader, strconv.FormatUint(highest, 10))
-	return highest
+	return highest, true
+}
+
+func setTodoWriteSeqHeader(h http.Header, answers []listAnswer) uint64 {
+	seq, ok := todoWriteSeqOfAnswers(answers)
+	if !ok {
+		return 0
+	}
+	h.Set(assistantwire.TodoWriteSeqHeader, strconv.FormatUint(seq, 10))
+	return seq
 }
 
 // The hub-wide to-do revision is a hash of every participating manager's id and token. A partial or failed answer never
