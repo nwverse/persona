@@ -264,6 +264,11 @@ var movedClusters = []struct {
 	// (the Host, the owner quotes' bookkeeping on the notifications book, and the forwarders fleet_tools.go and
 	// tools.go call) matches no prefix; the root's integration tests keep their file's name.
 	{"assistant", "assistant/notifygate", []string{"notify_decision_gate"}, nil},
+	// The information tagging (#7891): a conversation's categories, the tagging of each turn after it ends and of a text
+	// on its way out, with the answers kept and the wait a send settles. infotag_wire.go (the Host, and the forwarders
+	// that service.go, memory_assemble_entry.go, the extensions' trust and the exit tagging call) matches no prefix;
+	// info_use.go (the uses of what was tagged) and the root's integration tests keep their files' names.
+	{"assistant", "assistant/infotag", []string{"info_tag"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
