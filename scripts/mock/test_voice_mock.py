@@ -425,6 +425,32 @@ class VoiceMockTests(unittest.TestCase):
             self.assertEqual(len(data), 961)
             self.assertEqual(struct.unpack(">I", video.frame()[1][2:6])[0], 0)
             self.get("/mock/voice2?avatar_reply=off")
+            # a reply whose start went but whose avatar audio never comes: its pictures carry its gen and no Opus
+            # comes; then PCM inside that same reply (no second start), and the pictures go on with gen 0
+            self.get("/mock/voice2?avatar_reply=late")
+            ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=5)
+            deadline, late = time.monotonic() + 5, 0
+            while late == 0:
+                late = struct.unpack(">I", video.frame()[1][2:6])[0]
+                self.assertLess(time.monotonic(), deadline, "no picture with the late reply's gen")
+            self.assertGreater(late, spoken)
+            deadline, starts = time.monotonic() + 5, 0
+            while True:
+                kind, data = ws.frame()
+                if kind == 1:
+                    edge = json.loads(data)
+                    starts += edge["type"] == "reply" and edge.get("state") == "start"
+                self.assertFalse(kind == 2 and data[0] == 0x02, "Opus of a reply the avatar does not answer")
+                if kind == 2 and data[0] == 0x01:
+                    break
+                self.assertLess(time.monotonic(), deadline, "no PCM inside the late reply")
+            self.assertEqual(starts, 0, "a second reply start")
+            deadline = time.monotonic() + 5
+            while struct.unpack(">I", video.frame()[1][2:6])[0] != 0:
+                self.assertLess(time.monotonic(), deadline, "the late reply's gen stayed on the pictures")
+            self.get("/mock/voice2?avatar_reply=off")
+            ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=5)
+            self.assertGreater(self.get("/mock/voice2")["avatar_sent"]["late"], 0)
             # a packet lost: the run ends, the next picture is a keyframe
             self.get("/mock/voice2?avatar_loss=1")
             kind, frame = video.frame()

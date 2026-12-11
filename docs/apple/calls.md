@@ -177,11 +177,14 @@ as before: no Show Avatar, no second socket, the binary frames are the extension
   newest); a reply whose voice came but is not heard yet (the jitter buffer gathers it) holds its pictures until it is.
 - **The assistant's own picture otherwise** (`VoiceAvatar.showing` false): whenever the avatar is not `live` (starting,
   or off with its reason in the log, `ready`'s included), while a reply comes as the extension's PCM (`0x01`: one the
-  avatar did not answer in time, or after it left; until that reply ended and its voice played out, the idle pictures
-  kept current behind it), before the first picture, more than a second
-  without a new one, from 300 ms after a cut-off until an idle picture shows, with Reduce Motion or Low Power Mode, and
-  with Show Avatar off. While the video shows the shared bounce and ripples rest (the video moves its own mouth); the ring
-  still follows the voice.
+  avatar did not answer in time, also one whose start came and whose avatar audio did not, which goes on as PCM inside
+  that same reply; one begun as PCM before the avatar came up; or after it left) until that reply ended and its voice
+  played out (the player plays in order: the avatar's next reply, sent while that PCM still plays, shows once its voice
+  is heard; without a `reply{end}`, once nothing plays and none came for 3 s), the idle pictures kept current behind
+  it; before the first picture; more than a second without a new one (a packet lost on its way ends the run and nothing
+  comes until the next keyframe: the last picture holds meanwhile); from 300 ms after a cut-off until an idle picture
+  shows; with Reduce Motion or Low Power Mode; and with Show Avatar off. While the video shows the shared bounce and
+  ripples rest (the video moves its own mouth); the ring still follows the voice.
 - **A cut-off** (`clear{gen}`): the player drops the voice as before, the Opus decoder starts the next reply afresh, and
   the schedule drops every picture of the cut reply, queued or still on its way on the video socket (its generation is
   the clear's or older); idle pictures (generation 0) show again at once.

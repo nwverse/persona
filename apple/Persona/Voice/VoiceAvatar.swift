@@ -56,7 +56,8 @@ nonisolated enum VoiceAvatarPreference {
     /// After a clear, the cut reply's last picture stays at most this long; then the assistant's own picture shows until
     /// an idle one does.
     static let idleWithin: TimeInterval = 0.3
-    /// A reply as PCM whose end never came is taken as over this long after its last piece.
+    /// A reply as PCM whose end never came (an extension that does not mark its replies) is taken as over once nothing
+    /// plays and none of it came for this long.
     static let pcmQuiet: TimeInterval = 3
     /// The avatar socket's retries while it is seen: after 1, 2, then every 4 seconds.
     static let retryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)]
@@ -101,10 +102,13 @@ nonisolated enum VoiceAvatarPreference {
     /// A reply comes as the extension's PCM (the avatar did not answer it in time, or left): the assistant's own picture
     /// shows until that voice is over, even while the avatar is live (5.13).
     @ObservationIgnored private var voiceAsPCM = false
-    /// That reply ended (`reply{end}`); its voice may still be playing.
+    /// None of that PCM comes any more (its `reply{end}`, or the avatar's next reply came); it may still be playing, and
+    /// the player plays in order: it is over once the voice stops or the avatar's voice is heard after it.
     @ObservationIgnored private var pcmReplyEnded = false
-    /// When its last PCM came: without its end (an extension that did not say it), it is over `pcmQuiet` after that.
+    /// When its last PCM came.
     @ObservationIgnored private var pcmAt: TimeInterval = 0
+    /// The call's voice plays now (the player's word).
+    @ObservationIgnored private var playing = false
 
     init(deps: VoiceAvatarDeps) {
         self.deps = deps
@@ -170,7 +174,9 @@ nonisolated enum VoiceAvatarPreference {
 
     /// A piece of the avatar's voice came (before the jitter buffer).
     func voiceArrived(_ stamp: VoiceMediaStamp) {
-        voiceAsPCM = false
+        // A reply as PCM may still be playing when the avatar's next one comes (sent ahead of time; one begun as PCM
+        // stays PCM to its end, 5.13): its picture gives way when this voice is heard, not now.
+        if voiceAsPCM { pcmReplyEnded = true }
         schedule.voiceArrived(stamp, at: deps.now())
     }
 
@@ -193,6 +199,7 @@ nonisolated enum VoiceAvatarPreference {
 
     /// The voice started or stopped playing: a PCM reply that ended is over once it stops.
     func audioPlaying(_ on: Bool) {
+        playing = on
         guard !on, voiceAsPCM, pcmReplyEnded else { return }
         voiceAsPCM = false
         pcmReplyEnded = false
@@ -203,6 +210,7 @@ nonisolated enum VoiceAvatarPreference {
     func clear(generation: UInt32?) {
         guard negotiated else { return }
         voiceAsPCM = false
+        pcmReplyEnded = false
         schedule.clear(generation: generation)
         // Interrupt Voice cuts here first, the extension's clear follows: the time to idle runs from the first.
         if socket != nil, shownCount > 0, clearedAt == nil { clearedAt = deps.now() }
@@ -235,11 +243,17 @@ nonisolated enum VoiceAvatarPreference {
             return nil
         }
         let now = deps.now()
-        let decision = schedule.next(voice: deps.playhead(), at: now)
+        let voice = deps.playhead()
+        let decision = schedule.next(voice: voice, at: now)
         lateDrops += decision.dropped
         // A reply as PCM: the pictures go on (idle ones) behind the assistant's own picture, so the layer is current
-        // when it gives way again.
-        if voiceAsPCM, now - pcmAt > Self.pcmQuiet { voiceAsPCM = false }
+        // when it gives way again: once the avatar's voice after it is heard, or (a reply with no end) once nothing plays
+        // and no more came for a while.
+        let avatarHeard = voice.map { $0.generation > schedule.cut } ?? false
+        if voiceAsPCM, (pcmReplyEnded && avatarHeard) || (!playing && now - pcmAt > Self.pcmQuiet) {
+            voiceAsPCM = false
+            pcmReplyEnded = false
+        }
         if voiceAsPCM {
             if showing { showing = false }
             return decision.show?.picture

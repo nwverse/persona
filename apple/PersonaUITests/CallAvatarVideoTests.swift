@@ -208,7 +208,8 @@ final class CallAvatarVideoTests: XCTestCase {
     }
 
     /// The assistant's own picture stands in whenever the avatar does not speak (5.13): a reply the avatar did not answer
-    /// in time comes as the extension's PCM, with the avatar still live; a packet lost on its way ends a run and the
+    /// in time comes as the extension's PCM, with the avatar still live (also one whose start came first, going on as PCM
+    /// inside that reply); a packet lost on its way ends a run and the
     /// pictures come back from the next keyframe; the avatar leaving the room turns it off (lost). A session that failed
     /// before `ready` (off, create_failed) shows Show Avatar and the assistant's own picture.
     @MainActor func testTheAssistantsOwnPictureStandsIn() throws {
@@ -223,6 +224,11 @@ final class CallAvatarVideoTests: XCTestCase {
         XCTAssertGreaterThan((try get(hub, "/mock/voice2")["avatar_sent"] as? [String: Int])?["pcm"] ?? 0, 0)
         try get(hub, "/mock/voice2?avatar_reply=off")
         XCTAssertTrue(wait(for: .idle, app, timeout: 10), "the video did not come back after the PCM reply")
+        // A reply whose start came and whose avatar audio does not: 1.5 s on it goes on as PCM inside that same reply.
+        try get(hub, "/mock/voice2?avatar_reply=late")
+        XCTAssertTrue(wait(for: .own, app, timeout: 6), "the video stayed while the late reply came as PCM")
+        try get(hub, "/mock/voice2?avatar_reply=off")
+        XCTAssertTrue(wait(for: .idle, app, timeout: 10), "the video did not come back after the late reply")
         try get(hub, "/mock/voice2?avatar_loss=1")
         XCTAssertTrue(wait(for: .idle, app, timeout: 5), "the pictures did not come back from the next keyframe")
         try get(hub, "/mock/voice2?avatar_state=lost")

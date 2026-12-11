@@ -1563,4 +1563,4 @@ The iPhone's side of 5.13; the call screen's behaviour is in `docs/apple/calls.m
   `AVSampleBufferDisplayLayer` by that clock (`VoiceAvatarSchedule`). `clear{gen}` drops the cut reply's pictures with its
   voice.
 - **Mock**: `scripts/mock/voice_mock.py` has the avatar on demand (`/mock/voice2?avatar=on`; `avatar_video=stop|on`,
-  `avatar_reply=on|off`), from `scripts/mock/avatar/fixture.bin` (a made-up face and hum, `make_fixture.sh`).
+  `avatar_reply=on|off|pcm|late`, `avatar_state=lost`, `avatar_loss=1`, `avatar=failed`), from `scripts/mock/avatar/fixture.bin` (a made-up face and hum, `make_fixture.sh`).

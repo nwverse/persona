@@ -426,10 +426,19 @@ struct VoiceAvatarTests {
         rig.avatarNow += 0.2
         #expect(avatar.picture() != nil)
         #expect(avatar.showing)
-        // No picture for over a second: the assistant's own again.
-        rig.avatarNow += 1.1
+        // A packet lost on its way ends the run: nothing comes until the next keyframe (5.13). Under a second the last
+        // picture holds; past it, the assistant's own, until the pictures come again.
+        rig.avatarNow += 0.6
+        _ = avatar.picture()
+        #expect(avatar.showing, "the last picture holds while the next keyframe is on its way")
+        rig.avatarNow += 0.5
         _ = avatar.picture()
         #expect(!avatar.showing)
+        decoder.picture(VoiceMediaStamp(generation: 0, micros: 2_500_000))
+        _ = avatar.picture()
+        rig.avatarNow += 0.2
+        #expect(avatar.picture() != nil)
+        #expect(avatar.showing)
         call.end(.user)
     }
 
@@ -478,6 +487,63 @@ struct VoiceAvatarTests {
         socket.deliver(#"{"type":"avatar","state":"off","reason":"lost"}"#)
         #expect(avatar.picture() == nil && !avatar.showing)
         #expect(rig.socket?.closed == true)
+        call.end(.user)
+    }
+
+    /// A reply begun as the extension's PCM stays the assistant's own picture to its end, even when the avatar comes up
+    /// half way; the avatar's next reply, sent while that PCM still plays, brings the video back once its voice is heard.
+    /// A reply whose start came but whose avatar audio never does shows its pictures as they come, then goes on as PCM
+    /// inside that same reply: the assistant's own picture until it played (5.13).
+    @Test func aReplyAsPCMStaysTheAssistantsOwnToItsEnd() async throws {
+        let rig = VoiceRig()
+        let (call, socket) = await liveAvatarCall(rig)
+        let avatar = try #require(call.avatar)
+        avatar.setSeen(true)
+        let decoder = try #require(rig.decoders.last)
+        let packets = try Synthetic.opus(seconds: 0.02)
+        // Begun as PCM while the avatar still starts; it comes up half way.
+        socket.deliver(#"{"type":"reply","state":"start"}"#)
+        socket.deliver(data: Data([0x01, 0x05, 0x00]))
+        rig.audio.emit(.playing(true))
+        socket.deliver(#"{"type":"avatar","state":"live"}"#)
+        decoder.picture(VoiceMediaStamp(generation: 0, micros: 0))
+        _ = avatar.picture()
+        rig.avatarNow += 0.2
+        #expect(avatar.picture() != nil, "the layer stays current")
+        #expect(!avatar.showing, "begun as PCM: the assistant's own picture to its end")
+        socket.deliver(#"{"type":"reply","state":"end"}"#)
+        // The avatar's next reply comes while that PCM still plays.
+        socket.deliver(#"{"type":"reply","state":"start"}"#)
+        socket.deliver(data: VoiceAvatarWire.opusFrame(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 1, micros: 200_000), data: packets[0])))
+        decoder.picture(VoiceMediaStamp(generation: 1, micros: 200_000))
+        rig.avatarNow += 0.2
+        _ = avatar.picture()
+        #expect(!avatar.showing, "its PCM still plays")
+        rig.audio.playhead = VoiceMediaStamp(generation: 1, micros: 200_500)
+        #expect(avatar.picture() != nil)
+        #expect(avatar.showing, "the avatar's voice is heard: the PCM played out")
+        socket.deliver(#"{"type":"reply","state":"end"}"#)
+        rig.audio.playhead = nil
+        rig.audio.emit(.playing(false))
+        // A reply whose start came and whose avatar audio does not: its pictures show as they come.
+        socket.deliver(#"{"type":"reply","state":"start"}"#)
+        decoder.picture(VoiceMediaStamp(generation: 2, micros: 600_000))
+        rig.avatarNow += 0.4
+        #expect(avatar.picture() != nil)
+        #expect(avatar.showing)
+        // It goes on as PCM inside the same reply (no second start): the assistant's own picture until it played.
+        socket.deliver(data: Data([0x01, 0x05, 0x00]))
+        rig.audio.emit(.playing(true))
+        decoder.picture(VoiceMediaStamp(generation: 0, micros: 640_000))
+        rig.avatarNow += 0.1
+        _ = avatar.picture()
+        #expect(!avatar.showing)
+        socket.deliver(#"{"type":"reply","state":"end"}"#)
+        rig.audio.emit(.playing(false))
+        decoder.picture(VoiceMediaStamp(generation: 0, micros: 800_000))
+        rig.avatarNow += 0.2
+        #expect(avatar.picture() != nil)
+        #expect(avatar.showing)
         call.end(.user)
     }
 

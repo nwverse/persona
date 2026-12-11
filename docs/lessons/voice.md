@@ -682,6 +682,10 @@ page, updated 2026-12-04, and its "must read" page), without a key: its tests re
   the call screen and the avatar's picture frozen on the cut reply and every socket message queued behind it. The clear
   now mutes the player, stops it on `VoiceAudioTeardown.queue` and plays what came meanwhile once it is down
   (`PhoneVoiceAudio.flush`); a new route or engine waits for such a stop before it touches the node.
+- **A reply's PCM can still be playing when the avatar's next reply arrives.** The extension sends PCM ahead of time,
+  and a reply begun as PCM stays PCM to its end (5.13), so the next reply's Opus can come while seconds of that PCM are
+  still queued in the player. Taking "the avatar's voice came" as the end of the PCM reply brought the video back over
+  the old voice; it ends when the voice stops or when the avatar's voice is heard (the player plays in order).
 - **The call screen can be seen before the call's voice exists.** The avatar's visibility went to `call.voice?.avatar`
   on change only; the page became visible before the voice (and its avatar) was made, nothing changed after, and the
   video never came. `CallAvatarSeen` watches the avatar's identity with the visibility.
