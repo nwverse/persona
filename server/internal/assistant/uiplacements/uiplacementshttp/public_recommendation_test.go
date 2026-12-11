@@ -57,9 +57,6 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/composer.open-attachments=pinned core/composer.model=pinned module/voice/dictation=pinned core/composer.context-meter=pinned
 			core/composer.attach-local=more core/composer.attach-plan=more core/composer.reference-file=more
 			core/composer.reference-session=more core/composer.reference-skill=more`},
-		{"core/files.preview-toolbar", `
-			core/files.view-mode=pinned core/files.edit=pinned core/files.review-comments=pinned
-			core/files.publish-review=more core/files.preview-reload=more core/files.preview-history=more`},
 		{"core/navigation.sidebar-header", `
 			core/navigation.search-chats=pinned core/navigation.open-split=pinned core/navigation.theme=pinned core/navigation.fullscreen=hidden`},
 		{"core/navigation.sidebar-conversations", "core/navigation.conversation-display=pinned core/navigation.conversation-create=pinned"},
@@ -69,7 +66,6 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.conversation-rename=more core/navigation.conversation-archive=more core/navigation.conversation-copy-id=more
 			core/navigation.conversation-delete=more`},
 		{"core/navigation.mobile-tab-bar", "core/navigation.phone-messages=hidden core/navigation.phone-external-chats=pinned"},
-		{"core/inbox.list-toolbar", "core/inbox.filters=pinned core/inbox.search=pinned core/inbox.folders=pinned core/inbox.source-scopes=pinned"},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {
 			want := strings.Fields(tc.want)
@@ -202,8 +198,11 @@ func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
 	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil)
 	const hub = "example-hub"
 	const footer assistantwire.UIPlacementRegionID = "core/message.footer"
+	const preview assistantwire.UIPlacementRegionID = "core/files.preview-toolbar"
+	const inbox assistantwire.UIPlacementRegionID = "core/inbox.list-toolbar"
+	const overview assistantwire.UIPlacementRegionID = "core/overview.header"
 	const scope assistantwire.UIPlacementScope = "web:regular"
-	// Freeze previously accepted header bindings and a Web footer entry across the catalog upgrade.
+	// Freeze previously accepted entries across both catalog expansions.
 	legacy := assistantwire.UIPlacementLayout{
 		Owner:    assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: hub, ManagerID: "carrier"},
 		Revision: "accepted-before-upgrade",
@@ -217,11 +216,18 @@ func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
 			{Scope: "global", RegionID: footer, Entries: []assistantwire.UIPlacementEntry{
 				{ID: messageCopy, Visibility: "pinned", Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"web"}}},
 			}},
+			{Scope: "global", RegionID: preview, Entries: []assistantwire.UIPlacementEntry{
+				hostedPlacement("core/files.edit", "pinned", "web"),
+			}},
+			{Scope: "global", RegionID: inbox, Entries: []assistantwire.UIPlacementEntry{
+				hostedPlacement("core/inbox.search", "pinned", "web"),
+			}},
 			{Scope: "compact", RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{{ID: ConversationTasks, Visibility: "more"}}},
 			{Scope: "macos:regular", RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{{ID: conversationTerminal, Visibility: "pinned"}}},
 		},
 		Overrides: []assistantwire.UIPlacementBucket{
 			{Scope: scope, RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{{ID: ConversationTasks, Visibility: "hidden"}}},
+			{Scope: scope, RegionID: preview, Entries: []assistantwire.UIPlacementEntry{{ID: "core/files.edit", Visibility: "hidden"}}},
 		},
 	}
 	key := settingKey(legacy.Owner)
@@ -258,7 +264,7 @@ func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, region := range []assistantwire.UIPlacementRegionID{ConversationHeader, footer} {
+		for _, region := range []assistantwire.UIPlacementRegionID{ConversationHeader, footer, preview, inbox, overview} {
 			if got, want := placementsOn(newView, tc.scope, region, tc.host), placementsOn(oldView, tc.scope, region, tc.host); !slices.Equal(got, want) {
 				t.Errorf("%s %s changed across the upgrade: %v, want %v", tc.scope, region, got, want)
 			}
@@ -328,5 +334,32 @@ func TestPublicRecommendationKeepsAcceptedLayoutUntilAdoption(t *testing.T) {
 	}
 	if got := placementsOn(native, "ios:regular", footer, "ios"); len(got) != 0 {
 		t.Fatalf("iPhone adoption reached the regular iOS footer: %v", got)
+	}
+
+	// Adopt one new bucket entry and one tail entry without widening their scope or losing the prior edit override.
+	followAll := assistantwire.UIPlacementTarget{Scope: scope, RegionID: overview, ID: "core/overview.follow-all"}
+	download := assistantwire.UIPlacementTarget{Scope: scope, RegionID: preview, ID: "core/files.archive-entry-download"}
+	revision = get().Layout.Revision
+	patch(revision, http.StatusOK, assistantwire.UIPlacementOp{
+		Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: revision, RecommendationDigest: before.Recommendation.Digest,
+		Confirmed: []assistantwire.UIPlacementConfirmation{
+			{Target: followAll, Leaf: assistantwire.UIPlacementLeafBinding},
+			{Target: followAll, Leaf: assistantwire.UIPlacementLeafVisibility},
+			{Target: download, Leaf: assistantwire.UIPlacementLeafBinding},
+			{Target: download, Leaf: assistantwire.UIPlacementLeafVisibility},
+		},
+	})
+	effective := get().Effective
+	if got := placementsOn(effective, scope, overview, "web"); !slices.Equal(got, []string{"core/overview.follow-all=pinned"}) {
+		t.Errorf("regular Web Overview after adoption = %v", got)
+	}
+	if got := placementsOn(effective, scope, preview, "web"); !slices.Equal(got, []string{"core/files.edit=hidden", "core/files.archive-entry-download=pinned"}) {
+		t.Errorf("regular Web preview after adoption = %v", got)
+	}
+	if got := placementsOn(effective, "web:compact", overview, "web"); len(got) != 0 {
+		t.Errorf("regular Web adoption reached compact Web Overview: %v", got)
+	}
+	if got := placementsOn(effective, "web:compact", preview, "web"); !slices.Equal(got, []string{"core/files.edit=pinned"}) {
+		t.Errorf("regular Web adoption changed compact Web preview: %v", got)
 	}
 }

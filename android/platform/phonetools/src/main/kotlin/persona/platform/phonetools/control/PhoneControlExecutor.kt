@@ -56,6 +56,7 @@ class PhoneControlExecutor(
     private val onOverlayUpdate: (OverlayTaskSummary) -> Unit = {},
     private val onAttention: (AttentionRequest?) -> Unit = {},
     private val copy: OverlayCopy = OverlayCopy(),
+    private val screenshotRedactor: ScreenshotRedactor = AndroidScreenshotRedactor,
 ) {
     private val gate = SafetyGatePolicy(safetyPolicyProvider)
     private val screenRef = AtomicReference<ScreenPort?>(null)
@@ -172,8 +173,10 @@ class PhoneControlExecutor(
             screenshotQuality = quality,
         )
         lastSnapshot = captured
-        // A code already read or filled stays on screen (in the field it was typed into); it is not sent again.
-        val snap = captured.maskingCodes(handedOutCodes())
+        // A code already read or filled stays on screen (in the field it was typed into); it is not sent again,
+        // neither in the text nor in the screenshot.
+        val codes = handedOutCodes()
+        val snap = captured.maskingCodes(codes).guardingScreenshot(captured, codes, quality)
 
         val policy = safetyPolicyProvider()
         val otpMeta = if (includeOtpMeta && policy.allowNotificationOtpAutoLogin) {
@@ -228,6 +231,7 @@ class PhoneControlExecutor(
             put("otp_meta", otpMeta.toJson())
             put("screenshot", snap.screenshot?.toJson() ?: JsonNull)
             put("screenshot_omitted_reason", snap.screenshotOmittedReason)
+            put("screenshot_redacted", snap.screenshotRedacted)
             if (passiveVerdict is GateDecision.RequirePhone) {
                 putJsonObject("screen_gate") {
                     put("gated", true)
@@ -453,14 +457,18 @@ class PhoneControlExecutor(
         ensureSessionTaskId(taskId)
         rememberStep(body.int("step") ?: lastKnownStep)
         body.string("app")?.let { lastApp = it }
-        if (body.bool("clear_flags") == true) {
+        // A stop on the phone is final: until the hub ends the task, a non-terminal update (a repeated
+        // waiting_on_phone, a running sent before the hub read stop_requested, a retry) neither asks for the person
+        // again, nor shows the task as running, nor clears the flags the hub has yet to read.
+        val stopped = _controlState.value.stopRequested && status !in TERMINAL_STATUSES
+        if (body.bool("clear_flags") == true && !stopped) {
             setControl(OverlayControlState(taskId = taskId))
             setAttention(null)
         }
         // The person's choices as they stand before this call; a poll (no status) reads them and changes nothing.
         val control = _controlState.value
         when {
-            status.isEmpty() -> Unit
+            status.isEmpty() || stopped -> Unit
             status in TERMINAL_STATUSES -> {
                 setAttention(null)
                 publish(status = status, summary = summary.ifBlank { copy.labelFor(status) }, active = false)
@@ -685,6 +693,27 @@ class PhoneControlExecutor(
         }
         error?.let { put("error", it) }
         put("overlay_control", _controlState.value.toJson())
+    }
+
+    /**
+     * The screenshot as `observe` may return it: unchanged, with the handed-out codes covered, or left out with
+     * [OtpScreenshotGuard.OMIT_REASON] when they cannot be located or covered. [unmasked] is the frame before
+     * [maskingCodes], where the codes can still be found.
+     */
+    private fun ScreenSnapshot.guardingScreenshot(unmasked: ScreenSnapshot, codes: Set<String>, quality: Int): ScreenSnapshot {
+        val shot = screenshot ?: return this
+        return when (val plan = OtpScreenshotGuard.plan(unmasked, codes)) {
+            ScreenshotGuardPlan.Unchanged -> this
+            is ScreenshotGuardPlan.Omit -> copy(screenshot = null, screenshotOmittedReason = plan.reason)
+            is ScreenshotGuardPlan.Cover -> {
+                val covered = screenshotRedactor.cover(shot, plan.rects, quality)
+                if (covered == null) {
+                    copy(screenshot = null, screenshotOmittedReason = OtpScreenshotGuard.OMIT_REASON)
+                } else {
+                    copy(screenshot = covered, screenshotRedacted = true)
+                }
+            }
+        }
     }
 
     private fun ScreenSnapshot.maskingCodes(codes: Set<String>): ScreenSnapshot {
