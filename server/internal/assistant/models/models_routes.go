@@ -23,6 +23,12 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 	if err != nil {
 		return p, err
 	}
+	p, _, err = c.modelPurpose(ctx, p, providers)
+	return p, err
+}
+
+func (c *Component) modelPurpose(ctx context.Context, p ModelPurpose, providers []ModelProvider) (ModelPurpose, modelEvaluation, error) {
+	id := p.ID
 	p.Launch = p.LaunchForm()
 	recordID := ModelRecordID(p)
 	stored, known := c.StoredLaunchersKnown(ctx)
@@ -32,7 +38,7 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 	e := c.modelEvaluator(ctx)
 	resolution, err := e.evaluate(p, nil, nil)
 	if err != nil {
-		return p, err
+		return p, resolution, err
 	}
 	r := resolution.record
 	p.Override, p.Revision = r.Binding, r.Revision
@@ -57,8 +63,10 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 	}
 	p.Fields = []string{"provider", "model"}
 	p.ProviderIDs = c.purposeProviderIDs(p, providers, stored, roomHere)
+	var effectiveProvider ModelProvider
 	for _, v := range providers {
 		if v.ID == p.Effective.Provider {
+			effectiveProvider = v
 			if p.Effective.Model == "" {
 				p.Effective.Model = v.Model
 			}
@@ -118,6 +126,11 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 		}
 	} else if p.Kind == "api" {
 		config, e := c.ApiConfig(ctx, p.Effective)
+		_, snapshot := inheritanceSnapshotFrom(ctx)
+		hasKey := config.APIKey != "" || config.APIKeyFile != ""
+		if snapshot && config.BaseURL != "" {
+			hasKey, _ = c.hasSavedAPIKey(ctx, effectiveProvider, config.ViaMachine)
+		}
 		switch {
 		case config.RunLauncher != "": // the launcher's own model when none is chosen
 			if e != nil {
@@ -129,7 +142,7 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 			p.Status = Mc(l, "status_no_model")
 		case e != nil:
 			p.Status = i18n.Localize(e, l)
-		case config.APIKey == "" && config.APIKeyFile == "":
+		case !hasKey:
 			p.Status = Mc(l, "status_no_credentials")
 		default:
 			if pause := ai.Held(config); pause != nil {
@@ -190,7 +203,7 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 	}
 	p.EffectiveResolved = c.resolvePurposeBinding(ctx, l, p, providers, stored)
 	p.EffectivePermission = c.resolvePurposePermission(ctx, l, p, resolution.permissionBase, providers, stored)
-	return p, nil
+	return p, resolution, nil
 }
 
 func providerOffersAPIEffort(p ModelProvider) bool {
@@ -346,7 +359,12 @@ func (c *Component) larkAgentIncompatibleStatus(ctx context.Context, l i18n.Lang
 func (c *Component) ModelConfigRoutes() {
 	c.host.Handle("GET /api/v1/model-config", func(w http.ResponseWriter, r *http.Request) {
 		// Every purpose shares the provider list, settings reads and device inventory.
-		ctx := c.host.WithRequestDeviceMemo(withLocalDefaultProbe(r.Context()))
+		ctx := c.host.WithRequestDeviceMemo(r.Context())
+		if r.URL.Query().Get("view") == "inheritance" {
+			c.serveInheritanceCatalog(c.withInheritanceSnapshot(ctx), w)
+			return
+		}
+		ctx = withLocalDefaultProbe(ctx)
 		providers := c.ModelProviders(ctx)
 		purposes := []ModelPurpose{}
 		for _, id := range ModelConfigIDs {
@@ -375,7 +393,11 @@ func (c *Component) ModelConfigRoutes() {
 	})
 	detail := func(ctx context.Context, w http.ResponseWriter, r *http.Request) {
 		providers := c.ModelProviders(ctx)
-		p, err := c.ModelPurpose(ctx, r.PathValue("id"), providers)
+		p, err := c.ModelPurposeDef(ctx, r.PathValue("id"))
+		var evaluated modelEvaluation
+		if err == nil {
+			p, evaluated, err = c.modelPurpose(ctx, p, providers)
+		}
 		if err != nil {
 			status := http.StatusInternalServerError
 			if errors.Is(err, ErrModelPurposeNotFound) {
@@ -384,6 +406,21 @@ func (c *Component) ModelConfigRoutes() {
 			apierr.Write(w, status, err)
 			return
 		}
+		if r.Method == http.MethodGet {
+			_, snapshotOnly := inheritanceSnapshotFrom(ctx)
+			if !snapshotOnly {
+				ctx = c.withInheritanceSnapshot(ctx)
+				// A task's baseline follows its execution computer. Reuse the same saved-facts evaluation as the catalog.
+				if IsTaskPurpose(p.ID) {
+					evaluated, err = c.modelEvaluator(ctx).evaluate(p, nil, nil)
+					if err != nil {
+						apierr.Write(w, http.StatusInternalServerError, err)
+						return
+					}
+				}
+			}
+			p.Inheritance = c.purposeInheritance(ctx, p, evaluated, providers)
+		}
 		apierr.WriteJSON(w, map[string]any{
 			"purpose":                 p,
 			"providers":               providers,
@@ -391,7 +428,14 @@ func (c *Component) ModelConfigRoutes() {
 		})
 	}
 	c.host.Handle("GET /api/v1/model-config/purposes/{id}", func(w http.ResponseWriter, r *http.Request) {
-		detail(c.host.WithRequestDeviceMemo(withLocalDefaultProbe(r.Context())), w, r)
+		ctx := c.host.WithRequestDeviceMemo(r.Context())
+		if r.URL.Query().Get("view") == "inheritance" {
+			ctx = c.withInheritanceSnapshot(ctx)
+		} else {
+			// Keep the existing detail fields' local default and launcher discovery for older clients.
+			ctx = withLocalDefaultProbe(ctx)
+		}
+		detail(ctx, w, r)
 	})
 	c.host.Handle("GET /api/v1/model-config/providers/{id}/models", c.providerModels)
 	// Both verbs keep sparse updates and the same revision-checked write path.
