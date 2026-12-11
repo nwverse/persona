@@ -13,8 +13,8 @@ import {
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 import type { IconName } from "../../ui/icons";
 
-export type WorkbenchDomainId = "navigation" | "chat" | "workspace";
-export type WorkbenchScene = "chat" | "files" | "terminal" | "inbox" | "overview";
+export type WorkbenchDomainId = "navigation" | "chat" | "workspace" | "agents";
+export type WorkbenchScene = "chat" | "files" | "terminal" | "inbox" | "overview" | "agents";
 export type WorkbenchPlatform = "web" | "ios" | "android" | "harmony" | "macos";
 export type WorkbenchContainerKind = "grouped_nav" | "overview_cards" | "ordered_with_more" | "ordered_pinned" | "content_surface";
 
@@ -78,6 +78,7 @@ export const WORKBENCH_DOMAINS: readonly WorkbenchDomainDef[] = [
   { id: "navigation", titleKey: "settings-ui-layout.group_nav" },
   { id: "chat", titleKey: "settings-ui-layout.group_chat" },
   { id: "workspace", titleKey: "settings-ui-layout.group_files" },
+  { id: "agents", titleKey: "settings-ui-layout.group_agents" },
 ];
 
 type RegistryEntryMeta = {
@@ -1006,6 +1007,144 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/inbox.search", titleKey: "settings-ui-layout.item_inbox_search", descKey: "settings-ui-layout.item_inbox_search_desc", icon: "search", defaultVisibility: "pinned" },
       { id: "core/inbox.folders", titleKey: "settings-ui-layout.item_inbox_folders", descKey: "settings-ui-layout.item_inbox_folders_desc", icon: "folder", defaultVisibility: "pinned" },
       { id: "core/inbox.source-scopes", titleKey: "settings-ui-layout.item_inbox_sources", descKey: "settings-ui-layout.item_inbox_sources_desc", icon: "layers", defaultVisibility: "pinned", management: { labelKey: "settings-ui-layout.link_notifications", route: { category: "notifications" } } },
+    ],
+  },
+
+  // ── Agents & Workspaces ────────────────────────────────
+  {
+    id: "core/agents.directory-actions",
+    domain: "agents",
+    scene: "agents",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_agents_directory",
+    descKey: "settings-ui-layout.slot_agents_directory_desc",
+    icon: "agent",
+    clients: ["web"],
+    variants: [
+      { id: "default", titleKey: "settings-ui-layout.variant_agents_default", descKey: "settings-ui-layout.variant_agents_default_desc", thumb: "standard" },
+    ],
+    items: [
+      { id: "core/agents.directory-search", titleKey: "settings-ui-layout.item_agents_dir_search", descKey: "settings-ui-layout.item_agents_dir_search_desc", icon: "search", defaultVisibility: "pinned" },
+      { id: "core/agents.directory-filters", titleKey: "settings-ui-layout.item_agents_dir_filters", descKey: "settings-ui-layout.item_agents_dir_filters_desc", icon: "filter", defaultVisibility: "pinned" },
+      { id: "core/agents.directory-grouping", titleKey: "settings-ui-layout.item_agents_dir_grouping", descKey: "settings-ui-layout.item_agents_dir_grouping_desc", icon: "layers", defaultVisibility: "pinned" },
+      { id: "core/agents.directory-sort", titleKey: "settings-ui-layout.item_agents_dir_sort", descKey: "settings-ui-layout.item_agents_dir_sort_desc", icon: "flag", defaultVisibility: "pinned" },
+      { id: "core/agents.directory-style", titleKey: "settings-ui-layout.item_agents_dir_style", descKey: "settings-ui-layout.item_agents_dir_style_desc", icon: "sliders", defaultVisibility: "more" },
+      { id: "core/agents.directory-new-agent", titleKey: "settings-ui-layout.item_agents_dir_new_agent", descKey: "settings-ui-layout.item_agents_dir_new_agent_desc", icon: "plus", defaultVisibility: "pinned", compactVisibility: "more" },
+      { id: "core/agents.directory-new-terminal", titleKey: "settings-ui-layout.item_agents_dir_new_terminal", descKey: "settings-ui-layout.item_agents_dir_new_terminal_desc", icon: "terminal", defaultVisibility: "more" },
+      { id: "core/agents.directory-shell", titleKey: "settings-ui-layout.item_agents_dir_shell", descKey: "settings-ui-layout.item_agents_dir_shell_desc", icon: "list", defaultVisibility: "more" },
+      { id: "core/agents.directory-terminal-history", titleKey: "settings-ui-layout.item_agents_dir_terminal_history", descKey: "settings-ui-layout.item_agents_dir_terminal_history_desc", icon: "history", defaultVisibility: "pinned" },
+      { id: "core/agents.directory-new-in-group", titleKey: "settings-ui-layout.item_agents_dir_new_in_group", descKey: "settings-ui-layout.item_agents_dir_new_in_group_desc", icon: "plus", defaultVisibility: "pinned" },
+      { id: "core/agents.directory-group-actions", titleKey: "settings-ui-layout.item_agents_dir_group_actions", descKey: "settings-ui-layout.item_agents_dir_group_actions_desc", icon: "more", defaultVisibility: "more" },
+    ],
+  },
+  {
+    id: "core/agents.row-menu",
+    domain: "agents",
+    scene: "agents",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_agents_row_menu",
+    descKey: "settings-ui-layout.slot_agents_row_menu_desc",
+    icon: "more",
+    clients: ["web"],
+    variants: [
+      { id: "default", titleKey: "settings-ui-layout.variant_agents_default", descKey: "settings-ui-layout.variant_agents_default_desc", thumb: "standard" },
+    ],
+    items: [
+      {
+        id: "protected/agents.row-stop",
+        hostProtected: true,
+        protectedReasonKey: "settings-ui-layout.protected_agent_stop_reason",
+        titleKey: "settings-ui-layout.item_agents_row_stop",
+        descKey: "settings-ui-layout.item_agents_row_stop_desc",
+        icon: "stop",
+        defaultVisibility: "pinned",
+      },
+      { id: "core/agents.row-seen", titleKey: "settings-ui-layout.item_agents_row_seen", descKey: "settings-ui-layout.item_agents_row_seen_desc", icon: "check", defaultVisibility: "more" },
+      { id: "core/agents.row-attach", titleKey: "settings-ui-layout.item_agents_row_attach", descKey: "settings-ui-layout.item_agents_row_attach_desc", icon: "link", defaultVisibility: "more" },
+      { id: "core/agents.row-open-spatial", titleKey: "settings-ui-layout.item_agents_row_open_spatial", descKey: "settings-ui-layout.item_agents_row_open_spatial_desc", icon: "external", defaultVisibility: "more" },
+      { id: "core/agents.row-open-split", titleKey: "settings-ui-layout.item_agents_row_open_split", descKey: "settings-ui-layout.item_agents_row_open_split_desc", icon: "grid", defaultVisibility: "more" },
+      { id: "core/agents.row-pin", titleKey: "settings-ui-layout.item_agents_row_pin", descKey: "settings-ui-layout.item_agents_row_pin_desc", icon: "pin", defaultVisibility: "more" },
+      { id: "core/agents.row-rename", titleKey: "settings-ui-layout.item_agents_row_rename", descKey: "settings-ui-layout.item_agents_row_rename_desc", icon: "pencil", defaultVisibility: "more" },
+      { id: "core/agents.row-mute", titleKey: "settings-ui-layout.item_agents_row_mute", descKey: "settings-ui-layout.item_agents_row_mute_desc", icon: "bellOff", defaultVisibility: "more" },
+      { id: "core/agents.row-hand-off", titleKey: "settings-ui-layout.item_agents_row_hand_off", descKey: "settings-ui-layout.item_agents_row_hand_off_desc", icon: "spark", defaultVisibility: "more" },
+      { id: "core/agents.row-link-todo", titleKey: "settings-ui-layout.item_agents_row_link_todo", descKey: "settings-ui-layout.item_agents_row_link_todo_desc", icon: "todo", defaultVisibility: "more" },
+      { id: "core/agents.row-unlink-todo", titleKey: "settings-ui-layout.item_agents_row_unlink_todo", descKey: "settings-ui-layout.item_agents_row_unlink_todo_desc", icon: "x", defaultVisibility: "more" },
+      { id: "core/agents.row-move-direction", titleKey: "settings-ui-layout.item_agents_row_move_direction", descKey: "settings-ui-layout.item_agents_row_move_direction_desc", icon: "folder", defaultVisibility: "more" },
+      { id: "core/agents.row-copy-folder", titleKey: "settings-ui-layout.item_agents_row_copy_folder", descKey: "settings-ui-layout.item_agents_row_copy_folder_desc", icon: "copy", defaultVisibility: "more" },
+      { id: "core/agents.row-copy-resume", titleKey: "settings-ui-layout.item_agents_row_copy_resume", descKey: "settings-ui-layout.item_agents_row_copy_resume_desc", icon: "terminal", defaultVisibility: "more" },
+      { id: "core/agents.row-archive", titleKey: "settings-ui-layout.item_agents_row_archive", descKey: "settings-ui-layout.item_agents_row_archive_desc", icon: "archive", defaultVisibility: "more" },
+      { id: "core/agents.row-close", titleKey: "settings-ui-layout.item_agents_row_close", descKey: "settings-ui-layout.item_agents_row_close_desc", icon: "x", defaultVisibility: "more" },
+      { id: "core/agents.row-delete", titleKey: "settings-ui-layout.item_agents_row_delete", descKey: "settings-ui-layout.item_agents_row_delete_desc", icon: "trash", defaultVisibility: "more" },
+    ],
+  },
+  {
+    id: "core/agents.worktree-actions",
+    domain: "agents",
+    scene: "agents",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_agents_worktree",
+    descKey: "settings-ui-layout.slot_agents_worktree_desc",
+    icon: "git",
+    clients: ["web"],
+    variants: [
+      { id: "default", titleKey: "settings-ui-layout.variant_agents_default", descKey: "settings-ui-layout.variant_agents_default_desc", thumb: "standard" },
+    ],
+    items: [
+      { id: "core/agents.worktree-open", titleKey: "settings-ui-layout.item_agents_wt_open", descKey: "settings-ui-layout.item_agents_wt_open_desc", icon: "folder", defaultVisibility: "more" },
+      { id: "core/agents.worktree-new-agent", titleKey: "settings-ui-layout.item_agents_wt_new_agent", descKey: "settings-ui-layout.item_agents_wt_new_agent_desc", icon: "agent", defaultVisibility: "more" },
+      { id: "core/agents.worktree-new-child", titleKey: "settings-ui-layout.item_agents_wt_new_child", descKey: "settings-ui-layout.item_agents_wt_new_child_desc", icon: "branch", defaultVisibility: "more" },
+      { id: "core/agents.worktree-rename", titleKey: "settings-ui-layout.item_agents_wt_rename", descKey: "settings-ui-layout.item_agents_wt_rename_desc", icon: "pencil", defaultVisibility: "more" },
+      { id: "core/agents.worktree-copy-name", titleKey: "settings-ui-layout.item_agents_wt_copy_name", descKey: "settings-ui-layout.item_agents_wt_copy_name_desc", icon: "copy", defaultVisibility: "more" },
+      { id: "core/agents.worktree-copy-path", titleKey: "settings-ui-layout.item_agents_wt_copy_path", descKey: "settings-ui-layout.item_agents_wt_copy_path_desc", icon: "copy", defaultVisibility: "more" },
+      { id: "core/agents.worktree-parent", titleKey: "settings-ui-layout.item_agents_wt_parent", descKey: "settings-ui-layout.item_agents_wt_parent_desc", icon: "folder", defaultVisibility: "more" },
+      { id: "core/agents.worktree-close", titleKey: "settings-ui-layout.item_agents_wt_close", descKey: "settings-ui-layout.item_agents_wt_close_desc", icon: "x", defaultVisibility: "more" },
+      { id: "core/agents.worktree-delete", titleKey: "settings-ui-layout.item_agents_wt_delete", descKey: "settings-ui-layout.item_agents_wt_delete_desc", icon: "trash", defaultVisibility: "more" },
+      { id: "core/agents.worktree-close-space", titleKey: "settings-ui-layout.item_agents_wt_close_space", descKey: "settings-ui-layout.item_agents_wt_close_space_desc", icon: "x", defaultVisibility: "more" },
+    ],
+  },
+  {
+    id: "core/agents.history-actions",
+    domain: "agents",
+    scene: "agents",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_agents_history",
+    descKey: "settings-ui-layout.slot_agents_history_desc",
+    icon: "history",
+    clients: ["web"],
+    variants: [
+      { id: "default", titleKey: "settings-ui-layout.variant_agents_default", descKey: "settings-ui-layout.variant_agents_default_desc", thumb: "standard" },
+    ],
+    items: [
+      { id: "core/agents.history-filter", titleKey: "settings-ui-layout.item_agents_hist_filter", descKey: "settings-ui-layout.item_agents_hist_filter_desc", icon: "filter", defaultVisibility: "pinned" },
+      { id: "core/agents.history-resume", titleKey: "settings-ui-layout.item_agents_hist_resume", descKey: "settings-ui-layout.item_agents_hist_resume_desc", icon: "terminal", defaultVisibility: "pinned" },
+      { id: "core/agents.history-refresh", titleKey: "settings-ui-layout.item_agents_hist_refresh", descKey: "settings-ui-layout.item_agents_hist_refresh_desc", icon: "retry", defaultVisibility: "pinned" },
+      { id: "core/agents.history-restore", titleKey: "settings-ui-layout.item_agents_hist_restore", descKey: "settings-ui-layout.item_agents_hist_restore_desc", icon: "undo", defaultVisibility: "pinned" },
+      { id: "core/agents.history-compare-runs", titleKey: "settings-ui-layout.item_agents_hist_compare", descKey: "settings-ui-layout.item_agents_hist_compare_desc", icon: "fileDiff", defaultVisibility: "more" },
+    ],
+  },
+  {
+    id: "core/agents.workspace-board-toolbar",
+    domain: "agents",
+    scene: "agents",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_agents_board",
+    descKey: "settings-ui-layout.slot_agents_board_desc",
+    icon: "grid",
+    clients: ["web"],
+    variants: [
+      { id: "default", titleKey: "settings-ui-layout.variant_agents_default", descKey: "settings-ui-layout.variant_agents_default_desc", thumb: "standard" },
+    ],
+    items: [
+      { id: "core/agents.board-select", titleKey: "settings-ui-layout.item_agents_board_select", descKey: "settings-ui-layout.item_agents_board_select_desc", icon: "check", defaultVisibility: "pinned" },
+      { id: "core/agents.board-move", titleKey: "settings-ui-layout.item_agents_board_move", descKey: "settings-ui-layout.item_agents_board_move_desc", icon: "layers", defaultVisibility: "more" },
+      { id: "core/agents.board-pin", titleKey: "settings-ui-layout.item_agents_board_pin", descKey: "settings-ui-layout.item_agents_board_pin_desc", icon: "pin", defaultVisibility: "more" },
+      { id: "core/agents.board-rename", titleKey: "settings-ui-layout.item_agents_board_rename", descKey: "settings-ui-layout.item_agents_board_rename_desc", icon: "pencil", defaultVisibility: "more" },
+      { id: "core/agents.board-reorder", titleKey: "settings-ui-layout.item_agents_board_reorder", descKey: "settings-ui-layout.item_agents_board_reorder_desc", icon: "arrowUp", defaultVisibility: "more" },
     ],
   },
 ];

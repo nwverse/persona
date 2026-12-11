@@ -194,6 +194,11 @@ export function InterfaceLayoutPreview({
   const filePreviewRegion = regionsById.get("core/files.preview")!;
   const terminalRegion = regionsById.get("core/terminal.history-and-pane-actions")!;
   const inboxRegion = regionsById.get("core/inbox.list-toolbar")!;
+  const agentsDirRegion = regionsById.get("core/agents.directory-actions");
+  const agentsRowMenuRegion = regionsById.get("core/agents.row-menu");
+  const agentsWorktreeRegion = regionsById.get("core/agents.worktree-actions");
+  const agentsHistoryRegion = regionsById.get("core/agents.history-actions");
+  const agentsBoardRegion = regionsById.get("core/agents.workspace-board-toolbar");
 
   const sidebarAsRail = sidebarHeaderRegion.variant === "rail";
   const sidebarCompact = sidebarHeaderRegion.variant === "compact";
@@ -1384,6 +1389,58 @@ export function InterfaceLayoutPreview({
     </div>
   );
 
+  // ── Agents & Workspaces Scene Preview (pure, zero side effects) ──
+  const renderAgentsChipGroup = (region: ResolvedWorkbenchRegion | undefined) => {
+    if (!region) return null;
+    const shown = region.items.filter((e) => e.visibility !== "hidden" || showHidden);
+    return (
+      <PreviewZone
+        regionId={region.region.id}
+        activeRegionId={activeRegionId}
+        focusedItemId={focusedItemId}
+        onSelectZone={onSelectZone}
+        className="flex flex-col gap-1.5 rounded-card border border-line bg-surface p-3 shadow-card"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-label font-semibold text-ink">
+            <Icon name={region.region.icon} size={13} className="shrink-0 text-ink-3" />
+            <span>{t(region.region.titleKey)}</span>
+          </div>
+          <span className="text-submeta text-ink-3 tabular-nums">{shown.length}</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1">
+          {shown.map((entry) => (
+            <button
+              key={entry.item.id}
+              type="button"
+              className="uil-preview-action-btn"
+              data-ui-placement={entry.item.id}
+              data-ui-protected={entry.item.hostProtected ? "true" : undefined}
+              data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+              data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+              onClick={pickItem(region.region.id, entry.item.id)}
+            >
+              <Icon name={entry.item.icon} size={12} />
+              <span>{t(entry.item.titleKey)}</span>
+            </button>
+          ))}
+        </div>
+      </PreviewZone>
+    );
+  };
+
+  const agentsPane = (
+    <div className="uil-real-inbox-pane" data-testid="uil-preview-agents">
+      <div className="flex flex-col gap-2.5 overflow-y-auto">
+        {renderAgentsChipGroup(agentsDirRegion)}
+        {renderAgentsChipGroup(agentsRowMenuRegion)}
+        {renderAgentsChipGroup(agentsWorktreeRegion)}
+        {renderAgentsChipGroup(agentsHistoryRegion)}
+        {renderAgentsChipGroup(agentsBoardRegion)}
+      </div>
+    </div>
+  );
+
   // Desktop Files mirrors real Persona 3-column coexistence: [ Sidebar | Chat | Right FileView SidePanel ].
   const mainScene =
     scene === "files"
@@ -1403,7 +1460,9 @@ export function InterfaceLayoutPreview({
           ? inboxPane
           : scene === "overview"
             ? overviewPane
-            : chatPane;
+            : scene === "agents"
+              ? agentsPane
+              : chatPane;
 
   if (formFactor === "regular") {
     return (

@@ -1,5 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { agentRowMenuPlacementBinding } from "../views/agents/agent-row-menu-placements";
+import { agentsDirectoryPlacementBinding } from "../views/agents/agents-directory-placements";
+import { agentsHistoryPlacementBinding } from "../views/agents/agents-history-placements";
 import { composerActionsPlacementBinding } from "../views/chat/composer-actions-placements";
 import { conversationHeaderPlacementBinding } from "../views/chat/conversation-header-placements";
 import { messageFooterPlacementBinding } from "../views/chat/message-footer-placements";
@@ -12,6 +15,8 @@ import { workspaceTabsPlacementBinding } from "../views/session/files/workspace-
 import { sidebarConversationMenuPlacementBinding } from "../views/sidebar-conversation-menu-placements";
 import { sidebarConversationsPlacementBinding, sidebarHeaderPlacementBinding } from "../views/sidebar-placements";
 import { terminalActionsPlacementBinding } from "../views/terminal/terminal-actions-placements";
+import { workspaceBoardPlacementBinding } from "../views/workspace-board/workspace-board-placements";
+import { worktreeActionsPlacementBinding } from "../views/worktree-actions-placements";
 import { WEB_UI_PLACEMENT_REGISTRY, type WebUIPlacementRegion } from "./ui-placements-registry";
 
 const repoFile = (name: string) => new URL(`../../../${name}`, import.meta.url);
@@ -30,6 +35,24 @@ const allRegistryEntryIDs = new Set(
 
 // Keep the composition root tied to the declarations the hosts actually consume.
 const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Record<string, unknown>> }>> = {
+  "core/agents.directory-actions:web/src/views/AgentsPage.tsx": agentsDirectoryPlacementBinding,
+  "core/agents.directory-actions:web/src/views/agents/AgentChatListControls.tsx": agentsDirectoryPlacementBinding,
+  "core/agents.directory-actions:web/src/views/agents/AgentFilterMenu.tsx": agentsDirectoryPlacementBinding,
+  "core/agents.directory-actions:web/src/views/agents/AgentsAdd.tsx": agentsDirectoryPlacementBinding,
+  "core/agents.directory-actions:web/src/views/agents/AgentsDirectory.tsx": agentsDirectoryPlacementBinding,
+  "core/agents.directory-actions:web/src/views/agents/AgentsView.tsx": agentsDirectoryPlacementBinding,
+  "core/agents.directory-actions:web/src/views/agents/GroupedSessions.tsx": agentsDirectoryPlacementBinding,
+  "core/agents.directory-actions:web/src/views/agents/LocalAgentsTab.tsx": agentsDirectoryPlacementBinding,
+  "core/agents.history-actions:web/src/views/CompareRuns.tsx": agentsHistoryPlacementBinding,
+  "core/agents.history-actions:web/src/views/agents/AgentArchives.tsx": agentsHistoryPlacementBinding,
+  "core/agents.history-actions:web/src/views/agents/HistoryBrowser.tsx": agentsHistoryPlacementBinding,
+  "core/agents.row-menu:web/src/views/AgentMenus.tsx": agentRowMenuPlacementBinding,
+  "core/agents.row-menu:web/src/views/AgentRowMenu.tsx": agentRowMenuPlacementBinding,
+  "core/agents.row-menu:web/src/views/agents/LocalAgentsTab.tsx": agentRowMenuPlacementBinding,
+  "core/agents.workspace-board-toolbar:web/src/views/WorkspaceBoard.tsx": workspaceBoardPlacementBinding,
+  "core/agents.workspace-board-toolbar:web/src/views/workspace-board/BulkControls.tsx": workspaceBoardPlacementBinding,
+  "core/agents.worktree-actions:web/src/views/WorktreeActions.tsx": worktreeActionsPlacementBinding,
+  "core/agents.worktree-actions:web/src/views/WorktreeActionsMenu.tsx": worktreeActionsPlacementBinding,
   "core/composer.actions:web/src/views/chat/Composer.tsx": composerActionsPlacementBinding,
   "core/composer.actions:web/src/views/chat/ComposerPanel.tsx": composerActionsPlacementBinding,
   "core/composer.actions:web/src/views/chat/ComposerPinnedTool.tsx": composerActionsPlacementBinding,

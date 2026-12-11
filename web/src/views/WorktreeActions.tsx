@@ -51,11 +51,11 @@ export function WorktreeActionsHost(props: WorktreeActionsHostProps) {
   const close = () => closeWorktreeActions(request.id);
   return <OverlayBoundary open onClose={close}>
     <Suspense fallback={
-      // ui-placement-ok: loading fallback menu for lazy worktree actions
+      /* ui-placement-ok: loading placeholder menu for lazy projected worktree actions */
       <Menu anchor={request.at?.anchor || request.anchor} point={request.at?.point} onClose={close} align="right"
         header={request.target.label || t("worktree-actions.worktree")} headerAsWritten={Boolean(request.target.label)}
         items={[
-          // ui-placement-ok: loading placeholder row for lazy worktree menu
+          // ui-placement-ok: loading status row while worktree actions chunk loads
           { key: "loading", label: t("worktree-actions.checking_access"), note: true, onSelect: () => {} },
         ]} />
     }>
