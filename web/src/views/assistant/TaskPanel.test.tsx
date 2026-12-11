@@ -271,6 +271,24 @@ describe("Agent panel new-window destination", () => {
     expect(new Set(labels()).size).toBe(labels().length);
   });
 
+  it("lists a task Agent's every action in sections, the window command first and Close… last (the user, 2026-12-11)", async () => {
+    await open({ kind: "task", todo: "example-task" }, task(), [first]);
+    await clickMore();
+    const rows = [...document.querySelectorAll<HTMLElement>('[role="menuitem"], [role="presentation"]')]
+      .filter((row) => row.closest('[role="menu"]'));
+    const labels = rows.filter((row) => row.getAttribute("role") === "menuitem").map((row) => row.querySelector("span")?.textContent);
+    const headings = rows.filter((row) => row.getAttribute("role") === "presentation").map((row) => row.textContent);
+    expect(labels[0]).toBe(t("assistant-taskpanel.open_in_new_window"));
+    expect(labels).not.toContain(t("sidebar.more"));
+    expect(labels.at(-1)).toBe(t("agentmenus.close"));
+    expect(labels.indexOf(t("chat-chatview.interrupt"))).toBeLessThan(labels.indexOf(t("chat-chatview.share")));
+    expect(labels.indexOf(t("chat-chatview.share"))).toBeLessThan(labels.indexOf(t("chat-chatview.export")));
+    expect(labels.indexOf(t("chat-chatview.export"))).toBeLessThan(labels.indexOf(t("chat-chatview.unlink_todo")));
+    expect(labels.indexOf(t("chat-chatview.copy_session_id"))).toBeGreaterThan(labels.indexOf(t("chat-chatview.mute")));
+    expect(headings).toEqual([t("agentmenus.section_conversation"), t("agentmenus.section_organize"), t("agentmenus.developer")]);
+    expect(new Set(labels).size).toBe(labels.length);
+  });
+
   it("keeps the open conversation and its focused draft when another task Agent becomes more urgent", async () => {
     await open({ kind: "task", todo: "example-task" }, task([first, second]), [first, second]);
     const field = host.querySelector<HTMLTextAreaElement>("aside textarea")!;

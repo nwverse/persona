@@ -5780,10 +5780,14 @@ export const Header = memo(function Header({
   const panelItems = chrome?.items ?? [];
   // The menu opens once its archive actions and layout arrive. Persona follows the phone's order and sections.
   const laidOut = isAgentMenu || Boolean(assistant && session);
+  // a task panel's Agent lists every item in the same sections, the panel's commands among them (the user, 2026-12-11)
+  const taskAgentMenu = Boolean(session && !session.assistant && !assistant && !main && chrome?.kind === "task");
   const sessionItems = !menuLayout ? own : isAgentMenu ? menuLayout.groupAgentMenu(own) : laidOut ? menuLayout.groupAssistantMenu(own) : own;
-  const items = panelItems.length && sessionItems.length
-    ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
-    : [...panelItems, ...sessionItems];
+  const items = menuLayout && taskAgentMenu
+    ? menuLayout.listAgentMenu(own, panelItems)
+    : panelItems.length && sessionItems.length
+      ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
+      : [...panelItems, ...sessionItems];
   // ⋯ sits at the right end of the header toolbar; on the main assistant page desktop uses the title pill on the left,
   // so ⋯ only appears on narrow screens when the shell switch hides the title.
   const assistantTitleMenu = Boolean(assistant && main);
