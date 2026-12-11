@@ -1,4 +1,15 @@
-package assistant
+// Package owndb is the built-in manager's own database (docs/server/server.md "The default manager's own database").
+// The manager used to keep its state in the hub's database (hub.json's database_url); now it has one of its own
+// (ProvisionOwn). Its data moves there once, at a start, before it serves anything. What says it did is in the
+// databases themselves: its own records the copy that filled it, in the same transaction as the data ('in'); the hub's
+// that the data left ('out'). Its manager.json says where its own is (and that it moved, managerconf.DatabaseMovedKey,
+// which only saves a look). A start that finds its own database filled runs there and never copies over it; one that
+// finds the data left the hub's database for one it does not know does not start; once moved it never runs on the
+// hub's database again. Until the copy went through, the hub's database stays the one in use, and the next start tries
+// again. DropShared drops the stale copy the hub's database keeps, only when asked (drop-shared-tables).
+//
+//persona:layer application
+package owndb
 
 import (
 	"cmp"
@@ -19,15 +30,6 @@ import (
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/pgdocker"
 )
-
-// The built-in manager's own database (docs/server/server.md "The default manager's own database"). It used to keep its state
-// in the hub's database (hub.json's database_url); now it has one of its own (provisionOwn). Its data moves there once,
-// at a start, before it serves anything. What says it did is in the databases themselves: its own records the copy
-// that filled it, in the same transaction as the data ('in'); the hub's that the data left ('out'). Its manager.json
-// says where its own is (and that it moved, managerconf.DatabaseMovedKey, which only saves a look). A start that finds
-// its own database filled runs there and never copies over it; one that finds the data left the hub's database for
-// one it does not know does not start; once moved it never runs on the hub's database again. Until the copy went
-// through, the hub's database stays the one in use, and the next start tries again.
 
 // ownContainerID is the name its container and volume go by (persona-mgr-<id>-pg): the built-in manager's id and a
 // short hash of its data directory, so two hubs or two users on one Docker never share one.
@@ -59,18 +61,18 @@ func databaseMovedAt(moved time.Time) string {
 // moveWait is how long the move waits for other processes to leave the manager's tables in the shared database.
 var moveWait = time.Minute
 
-// provisioner makes sure the built-in manager's own database is there (made the first time, started every time) and
+// Provisioner makes sure the built-in manager's own database is there (made the first time, started every time) and
 // says where it is (URL set); kept is what manager.json has of it, shared the hub's database. created: it was made
 // now (one that had its data and was lost comes back empty).
-type provisioner func(ctx context.Context, home, shared string, kept managerconf.OwnDatabase) (own managerconf.OwnDatabase, created bool, err error)
+type Provisioner func(ctx context.Context, home, shared string, kept managerconf.OwnDatabase) (own managerconf.OwnDatabase, created bool, err error)
 
 // errMovedElsewhere: the data left the hub's database for a database this data directory does not know.
 var errMovedElsewhere = errors.New("the built-in manager's data moved out of the hub's database into a database this data directory does not know: restore its managers/assistant/manager.json")
 
-// builtinDatabase is the database the built-in manager runs on: its own once its data is there, else (no own database
+// BuiltinDatabase is the database the built-in manager runs on: its own once its data is there, else (no own database
 // can be made yet, the move must wait or failed before its copy went through) the one it shares with the hub:
 // onShared. An error: it must not start (its data is in a database that is not up, or one it does not know).
-func builtinDatabase(ctx context.Context, home, shared string, provision provisioner, logf func(string, ...any)) (url string, onShared bool, err error) {
+func BuiltinDatabase(ctx context.Context, home, shared string, provision Provisioner, logf func(string, ...any)) (url string, onShared bool, err error) {
 	kept := managerconf.ReadOwnDatabase(home)
 	if !kept.Moved.IsZero() {
 		own, _, err := provision(ctx, home, shared, kept)
@@ -96,7 +98,7 @@ func builtinDatabase(ctx context.Context, home, shared string, provision provisi
 	}
 	own, _, err := provision(ctx, home, shared, kept)
 	if err != nil {
-		if hasData && movedOut(ctx, shared) {
+		if hasData && MovedOut(ctx, shared) {
 			return "", false, errMovedElsewhere
 		}
 		logf("database: no database of its own yet (%v): on the hub's for now; tried again at the next start", err)
@@ -122,7 +124,7 @@ func builtinDatabase(ctx context.Context, home, shared string, provision provisi
 		logf("database: its own database: %v: on the hub's for now; tried again at the next start", err)
 		return shared, true, nil
 	}
-	if !hasData && movedOut(ctx, shared) { // its old tables dropped there (drop-shared-tables), the record kept
+	if !hasData && MovedOut(ctx, shared) { // its old tables dropped there (drop-shared-tables), the record kept
 		return "", false, errMovedElsewhere
 	}
 	if !hasData { // a fresh install: nothing to copy, and the hub's database gets none of the manager's tables
@@ -132,7 +134,7 @@ func builtinDatabase(ctx context.Context, home, shared string, provision provisi
 		}
 		return record("a fresh install")
 	}
-	if movedOut(ctx, shared) {
+	if MovedOut(ctx, shared) {
 		return "", false, errMovedElsewhere
 	}
 	rep, err := moveData(ctx, shared, own, logf)
@@ -194,9 +196,9 @@ func markFresh(ctx context.Context, url string) error {
 	return d.MarkMovedIn(ctx, "fresh install")
 }
 
-// movedOut: the hub's database at shared says the manager's data left it (db.MovedOut), or cannot tell (an error
+// MovedOut: the hub's database at shared says the manager's data left it (db.MovedOut), or cannot tell (an error
 // counts as moved: running on a copy that may be stale is what must not happen). Read without migrating.
-func movedOut(ctx context.Context, shared string) bool {
+func MovedOut(ctx context.Context, shared string) bool {
 	ok, err := db.ManagerMovedOut(ctx, shared)
 	return ok || err != nil
 }
@@ -297,9 +299,9 @@ const (
 // defaultLocation is where one goes when manager.json does not say.
 var defaultLocation = LocationHubServer
 
-// provisionOwn is provisioner on this machine: its container (pgdocker.ProvisionManagerDB: made the first time,
+// ProvisionOwn is a Provisioner on this machine: its container (pgdocker.ProvisionManagerDB: made the first time,
 // started every time), or a second database in the hub's Postgres server. One it has stays the kind and the one it is.
-func provisionOwn(ctx context.Context, home, shared string, kept managerconf.OwnDatabase) (managerconf.OwnDatabase, bool, error) {
+func ProvisionOwn(ctx context.Context, home, shared string, kept managerconf.OwnDatabase) (managerconf.OwnDatabase, bool, error) {
 	switch {
 	case kept.Name != "":
 		return provisionSecond(ctx, shared, kept, kept.Name)
@@ -376,10 +378,10 @@ func pingDatabase(ctx context.Context, url string) error {
 // shareCheckEvery is how often a manager on the hub's database makes sure it still holds the move lock's share.
 var shareCheckEvery = 30 * time.Second
 
-// holdShare keeps share held while ctx lasts: its connection lost (the server restarted), it is taken again; the data
+// HoldShare keeps share held while ctx lasts: its connection lost (the server restarted), it is taken again; the data
 // moved meanwhile (a move by another process while it was not held), it stops the manager (stop): running on would
 // write to a copy no longer in use.
-func holdShare(ctx context.Context, share *db.ShareHold, shared string, stop context.CancelFunc, logf func(string, ...any)) {
+func HoldShare(ctx context.Context, share *db.ShareHold, shared string, stop context.CancelFunc, logf func(string, ...any)) {
 	t := time.NewTicker(shareCheckEvery)
 	defer t.Stop()
 	for {

@@ -1,6 +1,6 @@
 Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.
 
-wait_seconds observes inline up to 50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply. Only immediate one-task dispatches wait.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{end}}{{template "shared/mcp_language" .}}
+wait_seconds (immediate one-task dispatches only) observes inline ≤50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{end}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -130,8 +130,7 @@ wait_seconds observes inline up to 50s after dispatch: completed(this input's re
           },
           "multi_issue_report": {"type":"boolean","description":"needs findings"},
           "readonly": {
-            "type": "boolean",
-            "description": "true: no writes"
+            "type": "boolean"
           },
           "work_mode": {
             "type": "string",
@@ -145,7 +144,7 @@ wait_seconds observes inline up to 50s after dispatch: completed(this input's re
           },
           "user_requested": {
             "type": "boolean",
-            "description": "only if the user's last message asked"
+            "description": "only if user's last message asked"
           },
           "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"]},
           "why": {
@@ -229,7 +228,7 @@ wait_seconds observes inline up to 50s after dispatch: completed(this input's re
           },
           "audience": {
             "type": "string",
-            "description": "autonomous for caller, human for owner review",
+            "description": "autonomous: caller; human: owner review",
             "enum": [
               "human",
               "autonomous"
@@ -263,7 +262,8 @@ wait_seconds observes inline up to 50s after dispatch: completed(this input's re
           },
           "speed": {
             "type": "string",
-            "enum": ["standard", "fast", "ultrafast"]
+            "enum": ["standard", "fast", "ultrafast"],
+            "description": "speed: standard/fast/ultrafast"
           },
           "effort": {
             "type": "string",

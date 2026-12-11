@@ -8436,11 +8436,20 @@ the current Manager cannot serve the contract.
   Defaults inherit from global to form factor to client and form factor. Client buckets override only the differing
   defaults or bindings. For example, HarmonyOS shows Agents search in More at compact widths and directly at regular
   widths. Web compact puts New agent and the Inbox detail task and to-do actions in More.
-  The Web sidebar catalog includes the conversation status counts, row hover preview and View all chats in
-  `core/navigation.sidebar-conversations`. The Agents section, its header controls and the History and Terminal
+  The Web sidebar catalog includes the conversation status counts, row hover preview, View all chats, list sections,
+  direction disclosure and details link, and row metadata in `core/navigation.sidebar-conversations`.
+  `core/navigation.sidebar-hover-card` covers the preview text, chips, activity time, computer, workspace, branch,
+  source and bound to-do in the hover card. The Agents section, its header controls and the History and Terminal
   shortcuts are in `core/navigation.sidebar-agents`. The Spaces section and model usage bar are in
-  `core/navigation.sidebar-footer`. These entries bind only Web and default to `pinned` at both widths. The assistant
-  switcher, main conversation and sidebar collapse button remain host-protected.
+  `core/navigation.sidebar-footer`. The assistant switcher, main conversation and sidebar collapse button remain
+  host-protected.
+  The Web recommendation includes Move to direction and Background activity in `core/conversation.header` and
+  the permission picker in `core/composer.actions`. `core/composer.status-bar` covers the source, workspace and
+  quota below the composer alongside the existing context meter. `core/conversation.chrome` covers the navigation
+  rail, session relation, topics, pinned message, goal, running status and queued messages. The assistant task tray
+  and its capsules are in `core/conversation.task-tray`. `core/usage.popover` covers the refresh, view and scale
+  controls, pinned accounts bar, reset timeline and unconnected providers.
+  These entries bind only Web and default to `pinned` at both widths.
   New entries and host bindings appear in the recommendation. An existing owner's accepted baseline gains them
   only through a confirmed `adopt_recommendation` operation.
 - PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named

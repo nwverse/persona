@@ -674,8 +674,9 @@ func FindTaskEventMark[M any](marks []M, match func(M) bool) (M, bool) {
 
 // InstantFromPtr converts an optional *time.Time into an instant.Instant (zero when nil or zero).
 func InstantFromPtr(at *time.Time) instant.Instant {
+	var zero instant.Instant
 	if at == nil {
-		return instant.Instant{}
+		return zero
 	}
 	return instant.At(*at)
 }
