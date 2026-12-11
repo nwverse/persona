@@ -1,4 +1,4 @@
-package assistant
+package exttranscribe
 
 // Transcription for extensions (#8485, docs/extensions/extensions.md "Transcription for extensions",
 // schema/extension/transcription.schema.json): an extension granted the transcription scope hands its own audio, a
@@ -58,8 +58,9 @@ var extTranscribeIdle = time.Minute
 // extTranscribeSamplesMost is the most audio a job takes: 15 minutes (tests shorten it).
 var extTranscribeSamplesMost int64 = 15 * 60 * kb.AudioRate
 
-// extTranscriptions are the extensions' jobs running now.
-type extTranscriptions struct {
+// Jobs are the extensions' jobs running now. The root's Service holds them, so they outlive each use of the
+// component, and the Host hands them over.
+type Jobs struct {
 	mu   sync.Mutex
 	jobs map[string]*extJob
 }
@@ -88,8 +89,8 @@ type extJob struct {
 	wake     chan struct{}
 }
 
-// transcriptionRequest answers the manager's MethodTranscriptionExtension; false for any other method.
-func (s *Service) transcriptionRequest(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
+// Request answers the manager's MethodTranscriptionExtension; false for any other method.
+func (c *Component) Request(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
 	if method != assistantwire.MethodTranscriptionExtension {
 		return nil, false, nil
 	}
@@ -101,19 +102,19 @@ func (s *Service) transcriptionRequest(ctx context.Context, method string, param
 		}
 		return nil
 	}
-	return models.HandleAssistantRequest(ctx, assistantwire.TranscriptionExtensionMethod, decode, s.extensionTranscription)
+	return models.HandleAssistantRequest(ctx, assistantwire.TranscriptionExtensionMethod, decode, c.extensionTranscription)
 }
 
-func (s *Service) extensionTranscription(ctx context.Context, call assistantwire.ExtensionTranscription) (json.RawMessage, error) {
+func (c *Component) extensionTranscription(ctx context.Context, call assistantwire.ExtensionTranscription) (json.RawMessage, error) {
 	switch call.Method {
 	case assistantwire.TranscriptionStartMethod.Name:
-		return handleTranscriptionMethod(ctx, assistantwire.TranscriptionStartMethod, call, s.extTranscribeStart)
+		return handleTranscriptionMethod(ctx, assistantwire.TranscriptionStartMethod, call, c.extTranscribeStart)
 	case assistantwire.TranscriptionAudioMethod.Name:
-		return handleTranscriptionMethod(ctx, assistantwire.TranscriptionAudioMethod, call, s.extTranscribeAudio)
+		return handleTranscriptionMethod(ctx, assistantwire.TranscriptionAudioMethod, call, c.extTranscribeAudio)
 	case assistantwire.TranscriptionFinishMethod.Name:
-		return handleTranscriptionMethod(ctx, assistantwire.TranscriptionFinishMethod, call, s.extTranscribeFinish)
+		return handleTranscriptionMethod(ctx, assistantwire.TranscriptionFinishMethod, call, c.extTranscribeFinish)
 	case assistantwire.TranscriptionCancelMethod.Name:
-		return handleTranscriptionMethod(ctx, assistantwire.TranscriptionCancelMethod, call, s.extTranscribeCancel)
+		return handleTranscriptionMethod(ctx, assistantwire.TranscriptionCancelMethod, call, c.extTranscribeCancel)
 	}
 	return nil, invalidTranscription(call.Method, "no such method")
 }
@@ -139,13 +140,13 @@ func transcriptionError(code, format string, args ...any) error {
 	return &rpc.Error{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
-func (s *Service) extTranscribeStart(ctx context.Context, extension string, p assistantwire.TranscriptionStartParams) (assistantwire.TranscriptionStartResult, error) {
+func (c *Component) extTranscribeStart(ctx context.Context, extension string, p assistantwire.TranscriptionStartParams) (assistantwire.TranscriptionStartResult, error) {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	jctx, stop := context.WithCancel(context.WithoutCancel(ctx))
 	job := &extJob{id: hex.EncodeToString(b[:]), ext: extension, label: transcriptionLabel(p.Label), ctx: jctx, stop: stop,
 		heard: time.Now(), done: make(chan struct{}), wake: make(chan struct{}, 1)}
-	t := &s.extTr
+	t := c.host.Jobs()
 	t.mu.Lock()
 	running := 0
 	for _, j := range t.jobs {
@@ -167,34 +168,35 @@ func (s *Service) extTranscribeStart(ctx context.Context, extension string, p as
 	t.jobs[job.id] = job // its place is held while it starts
 	t.mu.Unlock()
 
-	jc, err := s.extTranscribeDial(ctx, p.Language)
+	jc, err := c.extTranscribeDial(ctx, p.Language)
 	if err != nil {
-		s.endExtJob(job, "unavailable")
+		c.endExtJob(job, "unavailable")
 		return assistantwire.TranscriptionStartResult{}, err
 	}
 	job.mu.Lock()
 	job.jc = jc
-	job.idle = time.AfterFunc(extTranscribeIdle, func() { s.endExtJob(job, "cancelled: no call for a minute") })
+	job.idle = time.AfterFunc(extTranscribeIdle, func() { c.endExtJob(job, "cancelled: no call for a minute") })
 	job.mu.Unlock()
-	go s.extTranscribeRead(job)
+	go c.extTranscribeRead(job)
 	return assistantwire.TranscriptionStartResult{Job: job.id}, nil
 }
 
 // extTranscribeDial opens a replay job on the chosen contribution and waits for it to be ready; every way it cannot is
 // transcription_unavailable.
-func (s *Service) extTranscribeDial(ctx context.Context, language string) (*transcribejob.Conn, error) {
+func (c *Component) extTranscribeDial(ctx context.Context, language string) (*transcribejob.Conn, error) {
 	unavailable := func(why string, args ...any) error {
 		return transcriptionError(assistantwire.CodeTranscriptionUnavailable, "transcription.start: "+why, args...)
 	}
-	if s.trans == nil {
+	trans := c.host.Transcribers()
+	if trans == nil {
 		return nil, unavailable("no transcription in this manager")
 	}
-	ref, _, err := s.transcriptionTarget(ctx)
+	ref, err := c.host.TranscriptionTarget(ctx)
 	if err != nil {
 		return nil, unavailable("%v", err)
 	}
-	ictx, cancel := context.WithTimeout(ctx, transcriptionInfoTimeout)
-	info, err := s.trans.TranscriptionInfo(ictx, ref)
+	ictx, cancel := context.WithTimeout(ctx, c.infoTimeout)
+	info, err := trans.TranscriptionInfo(ictx, ref)
 	cancel()
 	switch {
 	case err != nil:
@@ -206,7 +208,7 @@ func (s *Service) extTranscribeDial(ctx context.Context, language string) (*tran
 	}
 	rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), jobReadyWait)
 	defer rcancel()
-	jc, err := s.dialJob(rctx, ref)
+	jc, err := c.DialJob(rctx, ref)
 	if err != nil {
 		return nil, unavailable("%v", err)
 	}
@@ -224,7 +226,7 @@ func (s *Service) extTranscribeDial(ctx context.Context, language string) (*tran
 }
 
 // extTranscribeRead reads the job's frames until it is done, failed or ended.
-func (s *Service) extTranscribeRead(job *extJob) {
+func (c *Component) extTranscribeRead(job *extJob) {
 	job.mu.Lock()
 	jc := job.jc
 	job.mu.Unlock()
@@ -259,14 +261,14 @@ func (s *Service) extTranscribeRead(job *extJob) {
 		case extwire.TFUsage:
 			job.usage = max(job.usage, f.Seconds)
 		case extwire.TFWarning:
-			s.logf("extension %s: transcription warning %s", job.ext, f.Code)
+			c.host.Logf("extension %s: transcription warning %s", job.ext, f.Code)
 		case extwire.TFError:
 			if f.Fatal {
 				job.endLocked(&transcribejob.Error{Code: f.Code})
 				job.mu.Unlock()
 				return
 			}
-			s.logf("extension %s: transcription error %s", job.ext, f.Code)
+			c.host.Logf("extension %s: transcription error %s", job.ext, f.Code)
 		case extwire.TFDone:
 			job.segments = append(job.segments, job.cur...) // sentences after the last window
 			job.cur = nil
@@ -308,10 +310,11 @@ func (j *extJob) failed(method string, err error) error {
 }
 
 // lookup is job id of extension ext while it runs; its calls are serialized (the caller unlocks calls).
-func (s *Service) extTranscribeJob(method, ext, id string) (*extJob, error) {
-	s.extTr.mu.Lock()
-	job := s.extTr.jobs[id]
-	s.extTr.mu.Unlock()
+func (c *Component) extTranscribeJob(method, ext, id string) (*extJob, error) {
+	t := c.host.Jobs()
+	t.mu.Lock()
+	job := t.jobs[id]
+	t.mu.Unlock()
 	if job == nil || job.ext != ext {
 		return nil, invalidTranscription(method, "no such job (finished, cancelled, or not this extension's)")
 	}
@@ -331,7 +334,7 @@ func (s *Service) extTranscribeJob(method, ext, id string) (*extJob, error) {
 
 // extTranscribeCallDone releases one serialized call and restarts its no-call deadline only while the job lives.
 // Finish and every error path end the job without rearming this timer.
-func (s *Service) extTranscribeCallDone(job *extJob) {
+func (c *Component) extTranscribeCallDone(job *extJob) {
 	job.mu.Lock()
 	if job.idle != nil && !job.ended {
 		job.idle.Reset(extTranscribeIdle)
@@ -340,7 +343,7 @@ func (s *Service) extTranscribeCallDone(job *extJob) {
 	job.calls.Unlock()
 }
 
-func (s *Service) extTranscribeAudio(ctx context.Context, extension string, p assistantwire.TranscriptionAudioParams) (buswire.None, error) {
+func (c *Component) extTranscribeAudio(ctx context.Context, extension string, p assistantwire.TranscriptionAudioParams) (buswire.None, error) {
 	const method = assistantwire.MethodTranscriptionAudio
 	if base64.StdEncoding.DecodedLen(len(p.Data)) > extTranscribeChunkMost+3 {
 		return buswire.None{}, invalidTranscription(method, "at most %d bytes of PCM a call", extTranscribeChunkMost)
@@ -354,16 +357,16 @@ func (s *Service) extTranscribeAudio(ctx context.Context, extension string, p as
 	case len(pcm)%2 != 0:
 		return buswire.None{}, invalidTranscription(method, "PCM16: an even number of bytes")
 	}
-	job, err := s.extTranscribeJob(method, extension, p.Job)
+	job, err := c.extTranscribeJob(method, extension, p.Job)
 	if err != nil {
 		return buswire.None{}, err
 	}
-	defer s.extTranscribeCallDone(job)
+	defer c.extTranscribeCallDone(job)
 	job.mu.Lock()
 	sent := job.sent
 	job.mu.Unlock()
 	if sent+int64(len(pcm)/2) > extTranscribeSamplesMost {
-		s.endExtJob(job, "too long")
+		c.endExtJob(job, "too long")
 		return buswire.None{}, transcriptionError(assistantwire.CodeTranscriptionTooLong, "%s: more than %d minutes of audio: the job is ended", method,
 			extTranscribeSamplesMost/kb.AudioRate/60)
 	}
@@ -371,13 +374,13 @@ func (s *Service) extTranscribeAudio(ctx context.Context, extension string, p as
 	for len(pcm) > 0 {
 		n := min(len(pcm), replayFrame)
 		if err := job.waitRoom(ctx, ahead); err != nil {
-			return buswire.None{}, s.extTranscribeFailed(job, method, err)
+			return buswire.None{}, c.extTranscribeFailed(job, method, err)
 		}
 		job.mu.Lock()
 		jc := job.jc
 		job.mu.Unlock()
 		if err := jc.SendAudio(job.ctx, pcm[:n]); err != nil {
-			return buswire.None{}, s.extTranscribeFailed(job, method, err)
+			return buswire.None{}, c.extTranscribeFailed(job, method, err)
 		}
 		job.mu.Lock()
 		job.sent += int64(n / 2)
@@ -426,13 +429,13 @@ func (j *extJob) waitRoom(ctx context.Context, ahead int64) error {
 }
 
 // extTranscribeFailed ends job after err in method, and is the error the call answers.
-func (s *Service) extTranscribeFailed(job *extJob, method string, err error) error {
+func (c *Component) extTranscribeFailed(job *extJob, method string, err error) error {
 	switch {
 	case errors.Is(err, errStalled):
-		s.endExtJob(job, "timed out")
+		c.endExtJob(job, "timed out")
 		return transcriptionError(assistantwire.CodeTranscriptionTimeout, "%s: %v: the job is ended", method, err)
 	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
-		s.endExtJob(job, "the extension stopped waiting")
+		c.endExtJob(job, "the extension stopped waiting")
 		return err
 	}
 	// A write that failed because the contribution failed the job and closed: its error frame says why, and the reader
@@ -449,17 +452,17 @@ func (s *Service) extTranscribeFailed(job *extJob, method string, err error) err
 		err = job.err
 	}
 	job.mu.Unlock()
-	s.endExtJob(job, "failed")
+	c.endExtJob(job, "failed")
 	return job.failed(method, err)
 }
 
-func (s *Service) extTranscribeFinish(ctx context.Context, extension string, p assistantwire.TranscriptionJobParams) (assistantwire.TranscriptionFinishResult, error) {
+func (c *Component) extTranscribeFinish(ctx context.Context, extension string, p assistantwire.TranscriptionJobParams) (assistantwire.TranscriptionFinishResult, error) {
 	const method = assistantwire.MethodTranscriptionFinish
-	job, err := s.extTranscribeJob(method, extension, p.Job)
+	job, err := c.extTranscribeJob(method, extension, p.Job)
 	if err != nil {
 		return assistantwire.TranscriptionFinishResult{}, err
 	}
-	defer s.extTranscribeCallDone(job)
+	defer c.extTranscribeCallDone(job)
 	job.mu.Lock()
 	if job.idle != nil {
 		job.idle.Stop() // finishing: it ends here, however long the transcription takes
@@ -467,7 +470,7 @@ func (s *Service) extTranscribeFinish(ctx context.Context, extension string, p a
 	jc := job.jc
 	job.mu.Unlock()
 	if err := jc.Send(job.ctx, extwire.TranscriptionFrame{Type: extwire.TFEnd}); err != nil {
-		return assistantwire.TranscriptionFinishResult{}, s.extTranscribeFailed(job, method, err)
+		return assistantwire.TranscriptionFinishResult{}, c.extTranscribeFailed(job, method, err)
 	}
 	for {
 		job.mu.Lock()
@@ -475,7 +478,7 @@ func (s *Service) extTranscribeFinish(ctx context.Context, extension string, p a
 		job.mu.Unlock()
 		left := jobDoneWait - time.Since(heard)
 		if left <= 0 {
-			return assistantwire.TranscriptionFinishResult{}, s.extTranscribeFailed(job, method, errStalled)
+			return assistantwire.TranscriptionFinishResult{}, c.extTranscribeFailed(job, method, errStalled)
 		}
 		t := time.NewTimer(left)
 		select {
@@ -487,42 +490,44 @@ func (s *Service) extTranscribeFinish(ctx context.Context, extension string, p a
 				Seconds: float64(job.sent) / kb.AudioRate}
 			job.mu.Unlock()
 			if err != nil {
-				return assistantwire.TranscriptionFinishResult{}, s.extTranscribeFailed(job, method, err)
+				return assistantwire.TranscriptionFinishResult{}, c.extTranscribeFailed(job, method, err)
 			}
 			if out.Segments == nil {
 				out.Segments = []assistantwire.TranscriptionSegment{}
 			}
-			s.endExtJob(job, "finished")
+			c.endExtJob(job, "finished")
 			return out, nil
 		case <-job.wake: // a frame came: the wait starts over from it
 		case <-t.C:
 		case <-ctx.Done():
 			t.Stop()
-			return assistantwire.TranscriptionFinishResult{}, s.extTranscribeFailed(job, method, ctx.Err())
+			return assistantwire.TranscriptionFinishResult{}, c.extTranscribeFailed(job, method, ctx.Err())
 		}
 		t.Stop()
 	}
 }
 
-func (s *Service) extTranscribeCancel(_ context.Context, extension string, p assistantwire.TranscriptionJobParams) (buswire.None, error) {
+func (c *Component) extTranscribeCancel(_ context.Context, extension string, p assistantwire.TranscriptionJobParams) (buswire.None, error) {
 	const method = assistantwire.MethodTranscriptionCancel
-	s.extTr.mu.Lock()
-	job := s.extTr.jobs[p.Job]
-	s.extTr.mu.Unlock()
+	t := c.host.Jobs()
+	t.mu.Lock()
+	job := t.jobs[p.Job]
+	t.mu.Unlock()
 	if job == nil || job.ext != extension {
 		return buswire.None{}, invalidTranscription(method, "no such job (finished, cancelled, or not this extension's)")
 	}
-	s.endExtJob(job, "cancelled")
+	c.endExtJob(job, "cancelled")
 	return buswire.None{}, nil
 }
 
 // endExtJob ends job (its socket closed, its place given back) and logs it once: how it ended, never what was said.
-func (s *Service) endExtJob(job *extJob, how string) {
-	s.extTr.mu.Lock()
-	if s.extTr.jobs[job.id] == job {
-		delete(s.extTr.jobs, job.id)
+func (c *Component) endExtJob(job *extJob, how string) {
+	t := c.host.Jobs()
+	t.mu.Lock()
+	if t.jobs[job.id] == job {
+		delete(t.jobs, job.id)
 	}
-	s.extTr.mu.Unlock()
+	t.mu.Unlock()
 	job.mu.Lock()
 	if job.ended {
 		job.mu.Unlock()
@@ -542,7 +547,7 @@ func (s *Service) endExtJob(job *extJob, how string) {
 	if jc == nil && how == "unavailable" {
 		return // nothing ran: the caller has the reason
 	}
-	s.logf("extension %s: transcription %q %s: %.1f s of audio, %d sentence(s), %d gap(s), %.1f s billed", job.ext, job.label, how,
+	c.host.Logf("extension %s: transcription %q %s: %.1f s of audio, %d sentence(s), %d gap(s), %.1f s billed", job.ext, job.label, how,
 		seconds, sentences, gaps, usage)
 }
 

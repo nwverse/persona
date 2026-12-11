@@ -2160,6 +2160,37 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (`todo_categories_test.go`) run the categories through the to-do routes and the stores and reach the classifier and
   the queue through `hooks.go`; the rule precedence test and the component's own tests, on a
   `platformtest.FakeBase`, are the component's.
+- **manager.json's reader** is the leaf `assistant/ownconfig` (#7891): the sections of the manager's `manager.json`
+  that the hub's hello used to carry (whose assistant it is and where it runs, the Agents business's limits, the
+  knowledge base, the models, the hook timeout and the project review), read and checked, and laid over the hello
+  section by section. `ownconfig.go` moved with the codemod (`server/scripts/assistant_extract/ownconfig.map` has the
+  replay command and the hand edits), after the project review's section, its check and its reference pattern joined
+  it from `project_review.go`. It uses no `Service` member, so it has no `Host`, no wire adapter and no `Service`
+  field; it declares `application` because it reads the file and imports `commandgate` and `segmentrotate`. The bound
+  of `assistant.supervision_batch_minutes` stays the root's (`supervise_batch.go`) and is handed to `Read`, so it is
+  not copied. The root keeps its names in `managerjson_wire.go`: `readOwnConfig` and `readCommandGatePolicy` are
+  one-line forwarders and `ownConfig` is an alias of `ownconfig.Config`, so `main.go`, `service.go` and most callers
+  compile unchanged; `bus.go` and the root's tests call `Over` where they called `over`. `project_review.go`'s
+  `projectReviewConfig` is an alias of `ownconfig.ProjectReviewConfig`, and it checks its references with
+  `ownconfig.IsProjectReviewRef`, over the package's one pattern, which stays unexported so that no importer can swap
+  it. The pure tests are the package's own; those that go through `BusHub` or the `Service` stay in the root.
+- **The transcription for extensions** is `assistant/exttranscribe` (#7891): an extension granted the transcription
+  scope hands its own audio, a piece at a time, to the transcription the owner chose for meetings, on the
+  contribution's replay mode, and gets the sentences back (#8485, `docs/extensions/extensions.md` "Transcription for
+  extensions"); with it, the job dial that a meeting's passes (through the recording module's host) and dictation use
+  too. `extension_transcribe.go`, `meeting_transcribe_ext.go` and `meeting_transcribe_job.go` moved with the codemod
+  (`server/scripts/assistant_extract/exttranscribe.map` has the replay command and the hand edits). It holds no state:
+  the jobs running now stay the `Service`'s `extTr`, which its `Host` hands over, and the `Service`'s `extTr` and
+  `trans` keep their names, their types being the root's aliases of the component's `Jobs` and `Transcribers`, so the
+  `Service` gains no field and `service.go` is not edited. The root makes it at each use through `s.extTranscribe()`
+  (`exttranscribe_wire.go`, with its `Host` over `platform.Base`). The `Host` asks in its own words: the jobs, the
+  contributions, and the contribution a job dials now (the meetings' choice's reference, so `Settings` stays out of
+  it). The info probe's timeout is handed to `New` from `meeting_transcription_settings.go`, and the strict params
+  decode is a copy of `conversations_rpc.go`'s in `shared.go`. `bus.go`, `dictation_socket.go` and
+  `recording_host.go` compile unchanged through one-line forwarders in the wire file; archguard's bus guard reads the
+  component's `Request` as one more function `BusHub.request` hands the method to. The root's integration tests run
+  the jobs through a whole `Service` on a fake contribution and reach a job's times and the jobs held through
+  `hooks.go`; the calls' validation and the log's label are the component's own tests, on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
