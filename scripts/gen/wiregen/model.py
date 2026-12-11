@@ -35,7 +35,7 @@ class Field:
     doc: str = ""
     pointer: bool = False  # x-go-pointer: a Go scalar whose absence means something
     literal: object = None  # const fields retain literal types in TypeScript
-    nullable: bool = False  # an optional property accepting an explicit null
+    nullable: bool = False  # a property accepting an explicit null
     legacy_type: str = ""  # x-legacy-type: preserve legacy Go/Swift/Kotlin field type while schema accepts Bindable*
     go_field_name: str = ""  # x-go-field: disambiguate colliding JSON property names in Go's flat union struct
 
@@ -296,8 +296,10 @@ def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] =
             req = set(s.get("required", []))
             for fname, fs in s.get("properties", {}).items():
                 options = fs.get("anyOf", [])
-                nullable = fname not in req and len(options) == 2 and options[1] == {"type": "null"}
+                nullable = len(options) == 2 and options[1] == {"type": "null"}
                 field_type = typeof(options[0] if nullable else fs, f"{name}.{fname}")
+                if nullable and fname in req and field_type.kind != "bool":
+                    raise SchemaError(f"{name}.{fname}: required nullable fields support booleans")
                 fields.append(Field(fname, field_type, fname in req, fs.get("description", ""),
                                     bool(fs.get("x-go-pointer")), fs.get("const"), nullable,
                                     fs.get("x-legacy-type", ""), fs.get("x-go-field", "")))

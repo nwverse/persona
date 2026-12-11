@@ -88,7 +88,7 @@ def gen_go(defs: dict[str, Def], calls: list[Call] | None = None, *, header: lis
     def field_line(f: Field, force_optional: bool = False) -> list[str]:
         optional = force_optional or not f.required
         ft = eff_type(f)
-        typ = gtype(ft, optional, f.pointer)
+        typ = gtype(ft, optional, f.pointer or (f.required and f.nullable))
         if f.go_field_name:
             return comment("\t// ", f.doc) + [f'\t{go_name(f)} {typ} `json:"-"`']
         tag = f.name
