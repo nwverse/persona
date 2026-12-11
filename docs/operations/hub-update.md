@@ -1361,7 +1361,7 @@ scenario follows the Hub's rebuilt package index through a standalone Manager's 
 | POST | `/api/v1/hub/update` | Start update. On Web development, `{"target": "latest"}` resolves the latest commit under reservation. `{"now": true}` is **Update Now** after the second confirmation, skipping the idle wait |
 | PUT | `/api/v1/hub/update/settings` | `{auto}`; `{auto_notice_seen: true}`; `{auto_update_nodes: true\|false}` |
 | GET | `/api/v1/hub/update/history` | Update history, newest first |
-| GET | `/api/v1/skills` | Skills on the machine running the assistant: `[{name, description, source: user\|builtin}]` |
+| GET | `/api/v1/skills` | Skills on the machine running the assistant: `[{name, description, source: user\|builtin\|plugin}]` |
 | WS event | `hub_update` | Shared status with the public fields below, pushed to open clients when state or progress changes |
 
 `state`: `idle` / `checking` / `resolving` / `available` / `downloading` / `waiting_idle` / `restarting` / `confirming` / `updated` / `rolled_back` / `failed`.
