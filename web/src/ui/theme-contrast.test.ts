@@ -43,9 +43,9 @@ function tokens(scheme: "light" | "dark"): Record<string, string> {
 
 describe("Reply highlights contrast", () => {
   for (const [index, scheme] of (["light", "dark"] as const).entries()) {
-    it(`${scheme}: text and the neutral bubble read on every built-in tone`, () => {
+    it(`${scheme}: every Codex Markdown role reads on every built-in tone`, () => {
       const color = (role: string) => [...css.matchAll(new RegExp(`--reply-highlight-${role}:\\s*(#[0-9a-f]{6})\\b`, "gi"))][index]?.[1] ?? "";
-      for (const role of ["strong", "code", "link", "meta"]) {
+      for (const role of ["strong", "h2", "heading", "code", "link", "marker", "quote"]) {
         const foreground = color(role);
         expect(foreground, role).toMatch(/^#[0-9a-f]{6}$/i);
         for (const tone of TONES) {
@@ -54,11 +54,21 @@ describe("Reply highlights contrast", () => {
           }
         }
       }
-      for (const tone of TONES) {
-        expect(contrast(pageToken("ink", scheme, tone), color("bubble")), tone).toBeGreaterThanOrEqual(4.5);
-      }
     });
   }
+
+  it("uses the independent preference and leaves bubbles and metadata alone", () => {
+    expect(css).toContain(':root[data-reply-highlight="auto"]');
+    expect(css).toContain("& h1:not(");
+    expect(css).toContain("& h2:not(");
+    expect(css).toContain("& :is(h3, h4, h5, h6):not(");
+    expect(css).toContain("& li:not(:where(blockquote *, mark *, [data-assistant-card] *))::marker");
+    expect(css).toContain("& blockquote { color: var(--reply-highlight-quote); }");
+    expect(css).not.toContain('data-accent="reply-highlight"');
+    expect(css).not.toContain("--reply-highlight-bubble");
+    expect(css).not.toContain("--reply-highlight-meta");
+    expect(css).not.toContain("[data-reply-preview-bubble]");
+  });
 });
 
 describe("default palette contrast", () => {

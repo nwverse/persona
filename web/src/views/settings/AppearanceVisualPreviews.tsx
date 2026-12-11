@@ -18,7 +18,7 @@ const previewPanel = "mx-4 mb-3.5 rounded-card border border-line bg-inset/70 px
 
 export function ReplyHighlightPreview({ selected }: { selected: boolean }) {
   return (
-    <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2" aria-hidden="true">
+    <div className="mx-4 mt-1 mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2" aria-hidden="true">
       {(["before", "after"] as const).map((state) => (
         <div
           key={state}
@@ -26,14 +26,11 @@ export function ReplyHighlightPreview({ selected }: { selected: boolean }) {
           data-selected={(state === "after") === selected}
           className={cx("min-w-0 rounded-control border bg-inset p-2.5", (state === "after") === selected ? "border-accent" : "border-line")}
         >
-          <p className="mb-2 text-label font-medium text-ink-2">{t("ui-look.reply-highlight_" + state)}</p>
-          <div className="mb-1.5 flex justify-end">
-            <span data-reply-preview-bubble className="rounded-control bg-user-bubble px-2 py-1 text-label text-ink">{t("ui-look.reply-highlight_question")}</span>
-          </div>
-          <p data-reply-meta className="text-submeta text-tool-ink">{t("ui-look.reply-highlight_time")}</p>
+          <p className="mb-2 text-label font-medium text-ink-2">{t("ui-look.reply_highlight_" + state)}</p>
           <div data-reply-preview-prose className="prose-j prose-sm">
-            <p><strong>{t("ui-look.reply-highlight_bold")}</strong> <code>logs/</code></p>
-            <p><a>{t("ui-look.reply-highlight_link")}</a></p>
+            <h3>{t("ui-look.reply_highlight_heading")}</h3>
+            <p><strong>{t("ui-look.reply_highlight_bold")}</strong> <code>logs/</code></p>
+            <p><a>{t("ui-look.reply_highlight_link")}</a></p>
           </div>
         </div>
       ))}

@@ -11,9 +11,9 @@ import { contentThemeKey } from "../../ui/extension-theme-choice";
 import { PaletteContext } from "../../ui/extension-theme-provider";
 import { Icon } from "../../ui/icons";
 import {
-  ACCENT_PRESETS, accentTokens, PRESET_COLORS, setAccentChoice, setGlassTranslucency, setSurfaceStyle, setTextSize,
-  SURFACE_STYLES, TEXT_SIZES, useAccentChoice, useGlassTranslucency, usePersonaAccent, useSurfaceStyle, useTextSize,
-  type AccentChoice, type Pair, type SurfaceStyle, type TextSize,
+  ACCENT_PRESETS, accentTokens, PRESET_COLORS, setAccentChoice, setGlassTranslucency, setReplyHighlight, setSurfaceStyle, setTextSize,
+  SURFACE_STYLES, TEXT_SIZES, useAccentChoice, useGlassTranslucency, usePersonaAccent, useReplyHighlight, useSurfaceStyle, useTextSize,
+  type AccentChoice, type Pair, type ReplyHighlight, type SurfaceStyle, type TextSize,
   TRAY_HEIGHTS, setTrayHeight, useTrayHeight, type TrayHeight,
 } from "../../ui/look";
 import { RECENT_COUNTS, setRecentCount, useRecentCount } from "../../lib/sidebar-recent";
@@ -62,7 +62,7 @@ const darkNow = () => document.documentElement.classList.contains("dark");
 
 /** The accent a theme color gives a scheme in one of its tones: the same contrast floor as accentTokens; "Default"'s is styles.css's own. */
 function accentIn(c: AccentChoice, personaAccent: Pair | null, scheme: Scheme, tone: Tone): string {
-  const pair = c === "default" || c === "reply-highlight" ? null : c === "persona" ? personaAccent : PRESET_COLORS[c].accent;
+  const pair = c === "default" ? null : c === "persona" ? personaAccent : PRESET_COLORS[c].accent;
   return pair ? accentTokens(pair, undefined, { [scheme]: tone })[scheme]["--accent"] : pageToken("accent", scheme, tone);
 }
 
@@ -75,12 +75,10 @@ export function ThemeColorPicker() {
   const tones = { light: useTone("light"), dark: useTone("dark") };
   const personaAccent = usePersonaAccent();
   const persona = usePersona();
-  const palette = useContext(PaletteContext);
-  const contentTheme = choice === "reply-highlight" ? palette.content.find((theme) => contentThemeKey(theme) === palette.selected) : undefined;
-  const extension = useActiveExtensionTheme() ?? contentTheme;
+  const extension = useActiveExtensionTheme();
   const scheme = useSyncExternalStore(subscribeScheme, darkNow) ? "dark" : "light";
-  const options: AccentChoice[] = ["default", ...(personaAccent || choice === "persona" ? (["persona"] as const) : []), ...ACCENT_PRESETS, "reply-highlight"];
-  const disc = (c: AccentChoice) => c === "reply-highlight" ? "var(--reply-highlight-strong)" : accentIn(c, personaAccent, scheme, tones[scheme]);
+  const options: AccentChoice[] = ["default", ...(personaAccent || choice === "persona" ? (["persona"] as const) : []), ...ACCENT_PRESETS];
+  const disc = (c: AccentChoice) => accentIn(c, personaAccent, scheme, tones[scheme]);
   const sub = (c: AccentChoice) => (c === "persona" ? (personaAccent ? persona.name : t("ui-look.persona_none")) : t(`ui-look.${c}_sub`));
   return (
     <div className="px-4 py-3" data-settings-row="theme-color">
@@ -105,7 +103,7 @@ export function ThemeColorPicker() {
                 style={selected ? { boxShadow: `inset 0 0 0 2px ${color}` } : undefined}
               >
                 {/* the disc is data (a color to choose), like the persona picker's swatches */}
-                <span className="flex size-full items-center justify-center rounded-full text-white shadow-hairline" style={{ background: color, color: c === "reply-highlight" ? "var(--page)" : undefined }}>
+                <span className="flex size-full items-center justify-center rounded-full text-white shadow-hairline" style={{ background: color }}>
                   {selected && <Icon name="check" size={14} stroke={2.6} />}
                 </span>
               </span>
@@ -116,8 +114,33 @@ export function ThemeColorPicker() {
           );
         })}
       </div>
-      <ReplyHighlightPreview selected={choice === "reply-highlight" && !extension} />
       {extension && <p className="mt-2.5 text-[11.5px] leading-relaxed text-ink-3">{t("ui-look.extension_over", { name: extension.name })}</p>}
+    </div>
+  );
+}
+
+/** Markdown colors are a reading preference, not part of the interface accent. */
+export function ReplyHighlightRow() {
+  const value = useReplyHighlight();
+  const label = t("ui-look.reply_highlight");
+  const palette = useContext(PaletteContext);
+  const contentTheme = palette.content.find((theme) => contentThemeKey(theme) === palette.selected);
+  const extension = useActiveExtensionTheme() ?? contentTheme;
+  return (
+    <div data-settings-row="reply-highlight">
+      <Row label={label} hint={t("ui-look.reply_highlight_hint")} wrapHint wrapLabel stackOnNarrow>
+        <Segmented<ReplyHighlight>
+          label={label}
+          value={value}
+          options={[
+            { v: "off", label: t("ui-look.reply_highlight_off") },
+            { v: "auto", label: t("ui-look.reply_highlight_auto") },
+          ]}
+          onChange={setReplyHighlight}
+        />
+      </Row>
+      <ReplyHighlightPreview selected={value === "auto" && !extension} />
+      {extension && <p className="px-4 pb-2 text-[11.5px] leading-relaxed text-ink-3">{t("ui-look.reply_highlight_extension_over", { name: extension.name })}</p>}
     </div>
   );
 }

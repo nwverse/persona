@@ -503,7 +503,7 @@ export function MessageActions({
             : "absolute top-2 right-2 rounded-[8px] bg-surface px-0.5 shadow-hairline",
         )}
       >
-        {side && ts && !latest && <span data-reply-meta className="mr-1 text-[12px] whitespace-nowrap text-ink-3 tabular-nums">{clock(ts)}</span>}
+        {side && ts && !latest && <span className="mr-1 text-[12px] whitespace-nowrap text-ink-3 tabular-nums">{clock(ts)}</span>}
         {sideBarActions.map((entry) => {
             if (entry.kind === "extra") {
               return (
