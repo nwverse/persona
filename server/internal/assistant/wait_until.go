@@ -284,14 +284,6 @@ func (s *Service) waitUntilPark(a waitUntilArgs, now time.Time) (Parked, error) 
 
 func waitUntilString(v string) *string { return &v }
 
-func workerWaitHeld(t Todo) bool {
-	switch t.Supervision.state(t) {
-	case reviewPending, reviewNeedsUser, reviewUserCheck:
-		return true
-	}
-	return false
-}
-
 // admitAgentWait appends one supervisor-free parked round. It deliberately skips the repeated-park reading limit:
 // each round is created by the worker's own new turn and names an observable condition.
 func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agentWaitState, now time.Time) error {
@@ -307,7 +299,13 @@ func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agent
 		if cur.DoneAt != nil || cur.AgentAborted(w.Machine, w.Session) {
 			return false
 		}
-		if workerWaitHeld(cur) || cur.Supervision.parking() != nil {
+		if cur.Supervision != nil && (cur.Supervision.parking() != nil || cur.Supervision.State == reviewPending || cur.Supervision.State == reviewNeedsUser) {
+			return false
+		}
+		// Owner verification is the current action too: a worker wait must not install a competing park while the
+		// owner is checking the result. It is a standalone fence so a concurrent takeover admission can rewrite the
+		// park guard above without dropping this check.
+		if cur.Supervision != nil && cur.Supervision.State == reviewUserCheck {
 			return false
 		}
 		targetErr = verifyParkTarget(cur, target)

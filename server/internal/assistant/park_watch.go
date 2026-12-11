@@ -383,6 +383,17 @@ func (s *Service) startParkWatchSweep(ctx context.Context, now time.Time) {
 	}()
 }
 
+// workerWaitHeld reports whether an owner decision or verification is the current action: a pending review,
+// an owner-only decision, or the owner's personal verification. Worker wait and watch admissions must not install a
+// competing park while one of these holds the task.
+func workerWaitHeld(t Todo) bool {
+	switch t.Supervision.state(t) {
+	case reviewPending, reviewNeedsUser, reviewUserCheck:
+		return true
+	}
+	return false
+}
+
 // agentParkWatchRequest admits a monitor only for the reporting agent's own task.
 type agentParkWatchRequest struct {
 	Condition parkWatch `json:"condition"`
