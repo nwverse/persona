@@ -39,6 +39,7 @@ secrets               13   # embeds platform.Base
 task/recovery         13   # embeds platform.Base
 task/workspace        13   # embeds platform.Base, platform.Routes
 agentnaming           12   # embeds platform.Base, platform.Routes, platform.SessionLookup
+larkagentmodel        12   # embeds platform.Base
 notifygate            11   # embeds platform.Base
 readiness             11   # embeds platform.Base, platform.Routes
 healthtell            10   # embeds platform.Base, platform.Routes
@@ -73,4 +74,5 @@ agentdays             1    # embeds platform.Base
 livecalls             1    # embeds platform.Base, platform.Routes
 platform.Routes       1    # the assistant's HTTP mux, as a component serves its own routes on it
 platform.Request      1    # what the request in front of the assistant says (its language)
+savedplaces           0    # embeds platform.Base, platform.Routes
 settings              0    # embeds labsHost, tierHost, toolHost, approvalHost
