@@ -1,4 +1,4 @@
-package assistant
+package categories
 
 import (
 	"context"
@@ -26,7 +26,7 @@ type todoCategoryJob struct {
 
 // Queue at most one pending input per to-do, with a single worker per manager. Bursts beyond the queue's capacity
 // leave items uncategorized until their next meaningful edit. Automatic matching never waits for a model.
-func (s *Service) queueTodoCategoryLocked(ctx context.Context, id string, cfg *todoCategorySettings, signals todoCategorySignals, replacedAssignment bool) error {
+func (c *Component) queueTodoCategoryLocked(ctx context.Context, id string, cfg *todoCategorySettings, signals todoCategorySignals, replacedAssignment bool) error {
 	if !cfg.Catalog().UseAI || !cfg.Catalog().Enabled {
 		return nil
 	}
@@ -40,7 +40,7 @@ func (s *Service) queueTodoCategoryLocked(ctx context.Context, id string, cfg *t
 	if !active {
 		return nil
 	}
-	b := &s.categories
+	b := &c.categories
 	index := slices.IndexFunc(b.pending, func(pending todoCategoryJob) bool { return pending.id == id })
 	if index < 0 && !replacedAssignment && b.running != nil && b.running.id == id && b.running.cfg == cfg && b.running.signals.Equal(signals) {
 		return nil
@@ -49,7 +49,7 @@ func (s *Service) queueTodoCategoryLocked(ctx context.Context, id string, cfg *t
 		return nil
 	}
 	job := todoCategoryJob{id: id, cfg: cfg, signals: signals}
-	if st, ok := s.store().(todoCategoryStore); ok {
+	if st, ok := c.host.Store().(todoCategoryStore); ok {
 		job.attempt = randomHex(8)
 		staged, err := st.StageTodoCategoryAI(ctx, id, job.attempt)
 		if err != nil || !staged {
@@ -61,17 +61,17 @@ func (s *Service) queueTodoCategoryLocked(ctx context.Context, id string, cfg *t
 		b.pending[index] = job
 	case b.running == nil:
 		b.running = &job
-		go s.runTodoCategoryQueue(s.runCtx(), job)
+		go c.runTodoCategoryQueue(c.host.RunCtx(), job)
 	default:
 		b.pending = append(b.pending, job)
 	}
 	return nil
 }
 
-func (s *Service) runTodoCategoryQueue(ctx context.Context, job todoCategoryJob) {
-	b := &s.categories
+func (c *Component) runTodoCategoryQueue(ctx context.Context, job todoCategoryJob) {
+	b := &c.categories
 	for {
-		s.runTodoCategoryJob(ctx, job)
+		c.runTodoCategoryJob(ctx, job)
 		b.mu.Lock()
 		if len(b.pending) == 0 || ctx.Err() != nil {
 			b.pending = nil
@@ -88,17 +88,17 @@ func (s *Service) runTodoCategoryQueue(ctx context.Context, job todoCategoryJob)
 	}
 }
 
-func (s *Service) runTodoCategoryJob(ctx context.Context, job todoCategoryJob) {
+func (c *Component) runTodoCategoryJob(ctx context.Context, job todoCategoryJob) {
 	ctx, cancel := context.WithTimeout(db.Background(ctx), todoCategoryTimeout)
 	defer cancel()
-	b := &s.categories
-	st, _ := s.store().(todoCategoryStore)
-	if !s.todoCategoryJobCurrent(ctx, job, st) {
+	b := &c.categories
+	st, _ := c.host.Store().(todoCategoryStore)
+	if !c.todoCategoryJobCurrent(ctx, job, st) {
 		return
 	}
 	classify := b.classify
 	if classify == nil {
-		classify = s.askTodoCategoryModel
+		classify = c.askTodoCategoryModel
 	}
 	id := classify(ctx, job)
 	category, ok := job.cfg.Category(id)
@@ -106,49 +106,49 @@ func (s *Service) runTodoCategoryJob(ctx context.Context, job todoCategoryJob) {
 		return
 	}
 	if st != nil {
-		if !s.todoCategoryJobCurrent(ctx, job, st) {
+		if !c.todoCategoryJobCurrent(ctx, job, st) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(ctx, todoCategoryStoreWait)
 		defer cancel()
 		changed, err := st.FinishTodoCategoryAI(ctx, job.id, job.attempt, id, job.cfg.Catalog().Revision)
 		if err != nil {
-			s.logf("todo categories: cannot save classification: %v", err)
+			c.host.Logf("todo categories: cannot save classification: %v", err)
 		} else if changed {
-			s.todoCategoriesChanged()
+			c.host.CategoriesChanged()
 		}
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !s.todoCategoryJobMatches(ctx, job, s.todoCategoryRowsLocked) {
+	if !c.todoCategoryJobMatches(ctx, job, c.todoCategoryRowsLocked) {
 		return
 	}
-	if err := s.setTodoCategoryLocked(ctx, job.id, assistantwire.TodoCategoryAssignment{
+	if err := c.setTodoCategoryLocked(ctx, job.id, assistantwire.TodoCategoryAssignment{
 		CategoryID: id, CategorySource: assistantwire.TodoCategoryByAI,
 	}); err != nil {
-		s.logf("todo categories: cannot save classification: %v", err)
+		c.host.Logf("todo categories: cannot save classification: %v", err)
 	}
 }
 
-func (s *Service) todoCategoryJobCurrent(ctx context.Context, job todoCategoryJob, st todoCategoryStore) bool {
+func (c *Component) todoCategoryJobCurrent(ctx context.Context, job todoCategoryJob, st todoCategoryStore) bool {
 	if st != nil {
-		return s.todoCategoryJobMatches(ctx, job, st.TodoCategoryAssignments)
+		return c.todoCategoryJobMatches(ctx, job, st.TodoCategoryAssignments)
 	}
-	s.categories.mu.Lock()
-	defer s.categories.mu.Unlock()
-	return s.todoCategoryJobMatches(ctx, job, s.todoCategoryRowsLocked)
+	c.categories.mu.Lock()
+	defer c.categories.mu.Unlock()
+	return c.todoCategoryJobMatches(ctx, job, c.todoCategoryRowsLocked)
 }
 
-func (s *Service) todoCategoryJobMatches(ctx context.Context, job todoCategoryJob,
+func (c *Component) todoCategoryJobMatches(ctx context.Context, job todoCategoryJob,
 	read func(context.Context, []string) (map[string]assistantwire.TodoCategoryAssignment, error),
 ) bool {
-	if ctx.Err() != nil || s.categories.settings.Load() != job.cfg {
+	if ctx.Err() != nil || c.categories.settings.Load() != job.cfg {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, todoCategoryStoreWait)
 	defer cancel()
-	todo, ok := s.categorizedTodoNow(job.id)
+	todo, ok := c.host.TodoNow(job.id)
 	if !ok {
 		return false
 	}
@@ -160,7 +160,7 @@ func (s *Service) todoCategoryJobMatches(ctx context.Context, job todoCategoryJo
 	return err == nil && job.signals.Equal(signals)
 }
 
-func (s *Service) askTodoCategoryModel(ctx context.Context, job todoCategoryJob) assistantwire.TodoCategoryID {
+func (c *Component) askTodoCategoryModel(ctx context.Context, job todoCategoryJob) assistantwire.TodoCategoryID {
 	type modelCategory struct {
 		ID   assistantwire.TodoCategoryID `json:"id"`
 		Name string                       `json:"name"`
@@ -183,10 +183,10 @@ func (s *Service) askTodoCategoryModel(ctx context.Context, job todoCategoryJob)
 	}
 	req := ai.Request{System: prompts.RenderTodoCategory(), Messages: []ai.Message{{Role: ai.RoleUser, Content: string(raw)}},
 		MaxTokens: 80, DisableThinking: true, BoundOutput: true}
-	err := s.models().PurposeModel(purposeTriage).JSONRequest(ctx, req, &answer)
-	if modelUnconfigured(err) {
+	err := c.host.Models().PurposeModel(purposeTriage).JSONRequest(ctx, req, &answer)
+	if ai.IsNotConfigured(err) {
 		answer.CategoryID = ""
-		err = s.models().PurposeModel("kb").JSONRequest(ctx, req, &answer)
+		err = c.host.Models().PurposeModel("kb").JSONRequest(ctx, req, &answer)
 	}
 	if err != nil {
 		return ""

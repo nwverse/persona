@@ -1,4 +1,4 @@
-package assistant
+package categories
 
 import (
 	"context"
@@ -31,15 +31,15 @@ type todoCategoryStore interface {
 
 var _ todoCategoryStore = (*db.DB)(nil)
 
-// categorizedTodo is a to-do as the categories read it: whether it is a concern, which is never categorized, and the
+// Todo is a to-do as the categories read it: whether it is a concern, which is never categorized, and the
 // signals the rules match. The root reads it from the to-do book (todocategories_wire.go).
-type categorizedTodo interface {
+type Todo interface {
 	Concern() bool
 	Signals(ctx context.Context) (todoCategorySignals, error)
 }
 
 // The deterministic rule engine moved to internal/assistant/todocategory (PR-D2 Orca B1 root-line ratchet).
-// These aliases and thin wrappers keep the root category book, routes and existing tests on their old names.
+// These aliases and the thin wrapper keep the category book and routes on their old names.
 type (
 	todoCategorySettings = todocategory.Settings
 	todoCategorySignals  = todocategory.Signals
@@ -61,13 +61,13 @@ type todoCategoryBook struct {
 	classify    func(context.Context, todoCategoryJob) assistantwire.TodoCategoryID // test override, installed before use
 }
 
-func (s *Service) todoCategorySettingsLocked(ctx context.Context) (*todoCategorySettings, error) {
-	b := &s.categories
+func (c *Component) todoCategorySettingsLocked(ctx context.Context) (*todoCategorySettings, error) {
+	b := &c.categories
 	if cfg := b.settings.Load(); cfg != nil {
 		return cfg, nil
 	}
 	var raw assistantwire.TodoCategorySettings
-	if st := s.store(); st != nil {
+	if st := c.host.Store(); st != nil {
 		if _, err := st.Setting(ctx, db.TodoCategorySettingsKey, &raw); err != nil {
 			return nil, err
 		}
@@ -80,21 +80,22 @@ func (s *Service) todoCategorySettingsLocked(ctx context.Context) (*todoCategory
 	return &cfg, nil
 }
 
-func (s *Service) readTodoCategorySettings(ctx context.Context) (assistantwire.TodoCategorySettings, error) {
-	if cfg := s.categories.settings.Load(); cfg != nil {
+// Catalog is the manager's catalog: its revision, its switches and its ordered categories.
+func (c *Component) Catalog(ctx context.Context) (assistantwire.TodoCategorySettings, error) {
+	if cfg := c.categories.settings.Load(); cfg != nil {
 		return cfg.Catalog(), nil
 	}
-	s.categories.mu.Lock()
-	defer s.categories.mu.Unlock()
-	cfg, err := s.todoCategorySettingsLocked(ctx)
+	c.categories.mu.Lock()
+	defer c.categories.mu.Unlock()
+	cfg, err := c.todoCategorySettingsLocked(ctx)
 	if err != nil {
 		return assistantwire.TodoCategorySettings{}, err
 	}
 	return cfg.Catalog(), nil
 }
 
-func (s *Service) saveTodoCategorySettingsLocked(ctx context.Context, next assistantwire.TodoCategorySettings) (assistantwire.TodoCategorySettings, error) {
-	current, err := s.todoCategorySettingsLocked(ctx)
+func (c *Component) saveTodoCategorySettingsLocked(ctx context.Context, next assistantwire.TodoCategorySettings) (assistantwire.TodoCategorySettings, error) {
+	current, err := c.todoCategorySettingsLocked(ctx)
 	if err != nil {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoriesUnavailable
 	}
@@ -115,40 +116,40 @@ func (s *Service) saveTodoCategorySettingsLocked(ctx context.Context, next assis
 	if err != nil {
 		return assistantwire.TodoCategorySettings{}, err
 	}
-	if st := s.store(); st != nil {
+	if st := c.host.Store(); st != nil {
 		if err := st.PutSetting(ctx, db.TodoCategorySettingsKey, cfg.Catalog()); err != nil {
 			return assistantwire.TodoCategorySettings{}, errTodoCategoriesUnavailable
 		}
 	}
-	s.categories.settings.Store(&cfg)
-	s.categories.pending = nil // old revisions no longer describe this catalog
-	s.todoCategoriesChanged()
+	c.categories.settings.Store(&cfg)
+	c.categories.pending = nil // old revisions no longer describe this catalog
+	c.host.CategoriesChanged()
 	return cfg.Catalog(), nil
 }
 
-func (s *Service) todoCategoryRowsLocked(ctx context.Context, ids []string) (map[string]assistantwire.TodoCategoryAssignment, error) {
-	if st, ok := s.store().(todoCategoryStore); ok {
+func (c *Component) todoCategoryRowsLocked(ctx context.Context, ids []string) (map[string]assistantwire.TodoCategoryAssignment, error) {
+	if st, ok := c.host.Store().(todoCategoryStore); ok {
 		return st.TodoCategoryAssignments(ctx, ids)
 	}
 	out := make(map[string]assistantwire.TodoCategoryAssignment)
 	for _, id := range ids {
-		if a, ok := s.categories.assignments[id]; ok {
+		if a, ok := c.categories.assignments[id]; ok {
 			out[id] = a
 		}
 	}
 	return out, nil
 }
 
-func (s *Service) setTodoCategoryLocked(ctx context.Context, id string, a assistantwire.TodoCategoryAssignment) error {
+func (c *Component) setTodoCategoryLocked(ctx context.Context, id string, a assistantwire.TodoCategoryAssignment) error {
 	var changed bool
-	if st, ok := s.store().(todoCategoryStore); ok {
+	if st, ok := c.host.Store().(todoCategoryStore); ok {
 		updated, err := st.SetTodoCategory(ctx, id, a)
 		if err != nil {
 			return err
 		}
 		changed = updated
 	} else {
-		b := &s.categories
+		b := &c.categories
 		old := b.assignments[id]
 		if old == a || old.CategorySource == assistantwire.TodoCategoryManual && a.CategorySource != assistantwire.TodoCategoryManual {
 			return nil
@@ -164,27 +165,28 @@ func (s *Service) setTodoCategoryLocked(ctx context.Context, id string, a assist
 		changed = true
 	}
 	if changed {
-		s.todoCategoriesChanged()
+		c.host.CategoriesChanged()
 	}
 	return nil
 }
 
-// Read assignments in one query for the requested list window. Category storage cannot take the base to-do API down.
-func (s *Service) todoCategoryProjection(ctx context.Context, ids []string) (map[string]assistantwire.TodoCategoryAssignment, bool) {
+// Projection reads the assignments of the to-dos that ids names in one query for the requested list window; false
+// when they could not be read. Category storage cannot take the base to-do API down.
+func (c *Component) Projection(ctx context.Context, ids []string) (map[string]assistantwire.TodoCategoryAssignment, bool) {
 	if len(ids) == 0 {
 		return nil, true
 	}
 	ctx, cancel := context.WithTimeout(ctx, todoCategoryStoreWait)
 	defer cancel()
-	s.categories.mu.Lock()
-	defer s.categories.mu.Unlock()
-	cfg, err := s.todoCategorySettingsLocked(ctx)
+	c.categories.mu.Lock()
+	defer c.categories.mu.Unlock()
+	cfg, err := c.todoCategorySettingsLocked(ctx)
 	if err != nil || cfg.Catalog().Revision == 0 {
 		return nil, err == nil
 	}
-	rows, err := s.todoCategoryRowsLocked(ctx, ids)
+	rows, err := c.todoCategoryRowsLocked(ctx, ids)
 	if err != nil {
-		s.logf("todo categories: cannot read assignments: %v", err)
+		c.host.Logf("todo categories: cannot read assignments: %v", err)
 		return nil, false
 	}
 	for id, a := range rows {
@@ -202,46 +204,47 @@ func (s *Service) todoCategoryProjection(ctx context.Context, ids []string) (map
 	return rows, true
 }
 
-// todoCategoriesNeverSaved says whether the catalog is known and was never saved, so no to-do has a category.
-func (s *Service) todoCategoriesNeverSaved() bool {
-	cfg := s.categories.settings.Load()
+// NeverSaved says whether the catalog is known and was never saved, so no to-do has a category.
+func (c *Component) NeverSaved() bool {
+	cfg := c.categories.settings.Load()
 	return cfg != nil && cfg.Catalog().Revision == 0
 }
 
-func (s *Service) forgetLocalTodoCategory(id string) {
-	if _, durable := s.store().(todoCategoryStore); !durable {
-		s.categories.mu.Lock()
-		delete(s.categories.assignments, id)
-		s.categories.mu.Unlock()
+// ForgetLocal drops the assignment of the deleted to-do id on a storeless service; a store drops it with the row.
+func (c *Component) ForgetLocal(id string) {
+	if _, durable := c.host.Store().(todoCategoryStore); !durable {
+		c.categories.mu.Lock()
+		delete(c.categories.assignments, id)
+		c.categories.mu.Unlock()
 	}
 }
 
-// categoryAfterTodoWrite runs the cheap tier after a committed change and outside the to-do writer. Classification is
+// AfterTodoWrite runs the cheap tier after a committed change and outside the to-do writer. Classification is
 // an independent, best-effort write. Neither storage failure nor an unavailable model changes the underlying task.
-func (s *Service) categoryAfterTodoWrite(ctx context.Context, id string) {
-	if cfg := s.categories.settings.Load(); cfg != nil && (!cfg.Catalog().Enabled || len(cfg.Catalog().Categories) == 0) {
+func (c *Component) AfterTodoWrite(ctx context.Context, id string) {
+	if cfg := c.categories.settings.Load(); cfg != nil && (!cfg.Catalog().Enabled || len(cfg.Catalog().Categories) == 0) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, todoCategoryStoreWait)
 	defer cancel()
-	b := &s.categories
+	b := &c.categories
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if err := s.classifyTodoByRuleLocked(ctx, id); err != nil && !errors.Is(err, db.ErrTodoNotFound) {
-		s.logf("todo categories: rule classification: %v", err)
+	if err := c.classifyTodoByRuleLocked(ctx, id); err != nil && !errors.Is(err, db.ErrTodoNotFound) {
+		c.host.Logf("todo categories: rule classification: %v", err)
 	}
 }
 
-func (s *Service) classifyTodoByRuleLocked(ctx context.Context, id string) error {
-	cfg, err := s.todoCategorySettingsLocked(ctx)
+func (c *Component) classifyTodoByRuleLocked(ctx context.Context, id string) error {
+	cfg, err := c.todoCategorySettingsLocked(ctx)
 	if err != nil || !cfg.Catalog().Enabled || len(cfg.Catalog().Categories) == 0 {
 		return err
 	}
-	todo, ok := s.categorizedTodoNow(id)
+	todo, ok := c.host.TodoNow(id)
 	if !ok || todo.Concern() {
 		return nil
 	}
-	rows, err := s.todoCategoryRowsLocked(ctx, []string{id})
+	rows, err := c.todoCategoryRowsLocked(ctx, []string{id})
 	assignment := rows[id]
 	if err != nil || assignment.CategorySource == assistantwire.TodoCategoryManual {
 		return err
@@ -254,18 +257,18 @@ func (s *Service) classifyTodoByRuleLocked(ctx context.Context, id string) error
 		return err
 	}
 	if category := cfg.RuleMatch(signals); category != "" {
-		return s.setTodoCategoryLocked(ctx, id, assistantwire.TodoCategoryAssignment{
+		return c.setTodoCategoryLocked(ctx, id, assistantwire.TodoCategoryAssignment{
 			CategoryID: category, CategorySource: assistantwire.TodoCategoryByRule,
 		})
 	}
 	replacedAssignment := assignment.CategorySource != ""
 	if replacedAssignment {
-		if err := s.setTodoCategoryLocked(ctx, id, assistantwire.TodoCategoryAssignment{}); err != nil {
+		if err := c.setTodoCategoryLocked(ctx, id, assistantwire.TodoCategoryAssignment{}); err != nil {
 			return err
 		}
 	}
 	if cfg.Catalog().UseAI {
-		return s.queueTodoCategoryLocked(ctx, id, cfg, signals, replacedAssignment)
+		return c.queueTodoCategoryLocked(ctx, id, cfg, signals, replacedAssignment)
 	}
 	return nil
 }
