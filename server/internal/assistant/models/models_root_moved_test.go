@@ -4,14 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -477,5 +484,421 @@ func TestChatSaveTierAliasRollbackOnlyKeepsProfileRevision(t *testing.T) {
 	}
 	if eventTypesB1(f) != "model_profile" {
 		t.Fatalf("rollback-only event = %q", eventTypesB1(f))
+	}
+}
+
+func TestClaudeTierAliasEvidenceIsScopedToTheMachineAndLauncher(t *testing.T) {
+	s, f := pickFixture(t)
+	ctx := t.Context()
+	f.devices = []assistantwire.Device{
+		{ID: "server", Online: true, ClaudeVersion: "2.1.0"},
+		{ID: "other", Online: true, ClaudeVersion: "2.1.0"},
+	}
+	const newer, older = "claude-opus-5-5", "claude-opus-4-6"
+	modelList := []proto.ProviderModel{{ID: newer}, {ID: older}}
+	putLaunchers(t, s,
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Models: modelList}},
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "relay", Models: modelList}},
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "bare", Models: modelList, OpusModel: newer, DisableOneMillionSuffix: true}},
+	)
+	cache := func(machine, launcher, model string) {
+		s.CacheLauncherModelRows(ctx, machine, launcher, []proto.AgentModel{{ID: model, Aliases: []string{"opus"}}})
+	}
+	cache("server", "gw", newer)
+	cache("other", "gw", older)
+	cache("server", "relay", older)
+	cache("server", "claude", newer)
+	cache("other", "claude", older)
+
+	for _, tc := range []struct{ machine, channel, id, want string }{
+		{"server", "gw", "opus", newer}, {"other", "gw", "opus", older},
+		{"server", "relay", "opus", older}, {"other", "relay", "opus", ""},
+		{"server", "native:claude", "opus", newer}, {"other", "native:claude", "opus", older},
+		{"server", "bare", "opus[1m]", newer},
+	} {
+		v := s.ExecDecl(ctx).Judge(proto.ExecutionSpec{Runtime: "claude", Channel: tc.channel, Model: tc.id}, tc.machine)
+		if tc.want == "" {
+			if !v.Blocked() || v.Reasons[0].Code != proto.ReasonModelNotOffered {
+				t.Fatalf("unmapped %+v resolved as %+v", tc, v)
+			}
+		} else if v.Blocked() || v.Spec.Model != tc.want || v.WireModel != tc.want {
+			t.Fatalf("%+v resolved as %+v", tc, v)
+		}
+	}
+	old := ModelPick{MachineID: "other", Launcher: "gw", Runtime: "claude", Channel: "gw", Model: "opus"}
+	params := map[string]any{}
+	if got := s.WithExecTurn(ctx, params, old); got.Model != older {
+		t.Fatalf("old saved pick: %+v with %+v", got, params)
+	}
+
+	cache("server", "bare", older) // disagrees with the configured tier
+	s.CacheLauncherModelRows(ctx, "server", "relay", []proto.AgentModel{{ID: "opus", Resolved: newer}, {ID: "opus", Resolved: older}})
+	for _, channel := range []string{"bare", "relay"} {
+		d := s.ExecDecl(ctx)
+		for _, pick := range []proto.ExecutionSpec{{Model: "opus"}, {Runtime: "claude", Channel: channel, Model: "opus"}} {
+			if _, err := d.ProjectSpec(channel, pick, "server"); err == nil {
+				t.Fatalf("accepted conflicting mapping on %s for %+v", channel, pick)
+			}
+		}
+	}
+}
+
+func TestModelProfilesCaptureCurrentConfiguration(t *testing.T) {
+	s, f, st := modelService(t)
+	ctx := context.Background()
+	sealed, err := s.SealKey("test-secret-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "current", Model: "test-current", SmallModel: "test-small",
+		SubagentModel: "test-subagent", OpusModel: "test-opus", SonnetModel: "test-sonnet", HaikuModel: "test-haiku",
+		FableModel: "test-fable", Effort: "high", BaseURL: "https://example.invalid", Args: []string{"test-argument"}}, KeySealed: sealed}
+	putLaunchers(t, s, l)
+	for id, binding := range map[string]assistantwire.ModelBinding{
+		"assistant":      {Provider: "launcher.current", Model: "test-chat", ConfigDir: AssistantConfigDirLegacy},
+		"agent.new":      {Provider: "launcher.current", Model: "test-agents"},
+		"agent.delegate": {Model: "test-delegate"},
+	} {
+		if err := st.PutSetting(ctx, ModelRecordKey(id), ModelRecord{Revision: 3, Binding: binding}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, puts := profileStoreSnapshot(st)
+	for revision, id := range []string{"performance", "economy"} {
+		body := fmt.Sprintf(`{"revision":%d,"name":%q,"capture":true}`, revision, id)
+		if r := request(s, http.MethodPut, "/api/v1/model-profiles/"+id, body); r.Code != http.StatusOK {
+			t.Fatalf("creating a profile from current settings: %d %s", r.Code, r.Body.String())
+		}
+	}
+	v := profilesOf(t, s)
+	if v.Revision != 2 || v.Active != "" || v.Rollback != nil || len(v.Events) != 2 || v.Events[0].Action != "save" ||
+		len(v.Profiles) != 2 {
+		t.Fatalf("captured profiles: %+v", v)
+	}
+	for _, p := range v.Profiles {
+		if p.Purposes["assistant"].Model != "test-chat" || p.Purposes["assistant"].ConfigDir != "" ||
+			p.Purposes["agent.delegate"].Model != "test-delegate" || len(p.Changes) != 0 {
+			t.Fatalf("capture differs from the current model-only configuration: %+v", p)
+		}
+		m := p.Launchers["current"]
+		for _, field := range LauncherModelFields(&m, &l.ManagedLauncher) {
+			if *field.Set == nil || **field.Set != *field.Launcher {
+				t.Fatalf("capture lost launcher field %s", field.Name)
+			}
+		}
+		// With Roles off, core follows Main chat and dev follows New Agents.
+		core, dev := p.Tiers["core"], p.Tiers["dev"]
+		if core.Description == "" || dev.Description == "" || len(p.Tiers) != 2 {
+			t.Fatalf("captured tiers lack descriptions: %+v", p.Tiers)
+		}
+		core.Description, dev.Description = "", ""
+		core.DisplayName, dev.DisplayName = "", ""
+		// Each answers to its older name too, as a migrated one does (#15010).
+		if !core.Equal(ModelTier{Launcher: "current", Model: "test-chat", Aliases: []string{"strong"}}) ||
+			!dev.Equal(ModelTier{Launcher: "current", Model: "test-agents", Aliases: []string{"standard"}}) {
+			t.Fatalf("tiers are not the current configuration: %+v", p.Tiers)
+		}
+	}
+	after, n := profileStoreSnapshot(st)
+	delete(after, ModelProfilesKey)
+	delete(after, ModelProfileStateKey)
+	if !reflect.DeepEqual(before, after) || n != puts+4 {
+		t.Fatal("capturing reset model defaults or changed another setting")
+	}
+	if eventTypesB1(f) != "model_profile model_profile" || len(f.managed) != 0 {
+		t.Fatal("capturing did not publish catalog changes or pushed launcher settings")
+	}
+	before, puts = profileStoreSnapshot(st)
+	profilesOf(t, s)
+	requireProfileStoreUnchanged(t, st, before, puts)
+
+	// Recapturing an existing profile with Roles off leaves its tier definitions intact.
+	if err := st.PutSetting(ctx, ModelRecordKey("assistant"), ModelRecord{Revision: 4,
+		Binding: assistantwire.ModelBinding{Provider: "launcher.current", Model: "test-later", ConfigDir: AssistantConfigDirLegacy}}); err != nil {
+		t.Fatal(err)
+	}
+	customTiers := map[string]ModelTier{"custom": {Launcher: "current", Model: "test-custom"}}
+	if _, err := s.SaveModelProfile(ctx, nil, "performance", ProfileActor{Kind: "hub"}, func(p *ModelProfile, _ bool) error {
+		p.Tiers = customTiers
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := request(s, "PUT", "/api/v1/model-profiles/performance", `{"revision":3,"name":"Captured","capture":true}`)
+	if r.Code != http.StatusOK {
+		t.Fatalf("capture: %d %s", r.Code, r.Body.String())
+	}
+	v = profilesOf(t, s)
+	if v.Profiles[0].Purposes["assistant"].Model != "test-later" ||
+		!reflect.DeepEqual(v.Profiles[0].Tiers, customTiers) || v.Profiles[1].Purposes["assistant"].Model != "test-chat" || v.Active != "" {
+		t.Fatalf("capture applied or overwrote other profile data: %+v", v)
+	}
+	if got, err := s.ModelRecord(ctx, "assistant"); err != nil || got.Binding.Model != "test-later" || got.Revision != 4 {
+		t.Fatalf("capture changed running configuration: %+v %v", got, err)
+	}
+}
+
+func TestDiscoverySaveFailureAndRevisionConflict(t *testing.T) {
+	s, mux := launcherTestService(t)
+	status := 200
+	calls := 0
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(status)
+		fmt.Fprint(w, `{"data":[{"id":"discovered"}]}`)
+	}))
+	defer gateway.Close()
+	body := strings.Replace(testChannelM8, "https://gw.example.com", gateway.URL, 1)
+	body = strings.Replace(body, `"models":`, `"model_policy":{"mode":"passthrough","discover":{"path":"/v1/models","refresh":"save"}},"models":`, 1)
+	if code, raw := launcherCall(t, mux, "PUT", "/api/v1/execution/channels/gw", body); code != 200 {
+		t.Fatal(code, raw)
+	}
+	before := storedChannelNamedB1(t, s, "gw")
+	if calls != 1 || before.ModelPolicy.DiscoveredAt.IsZero() {
+		t.Fatal("save did not discover once")
+	}
+	status = 503
+	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/gw/refresh-models", `{}`); code != 400 {
+		t.Fatal(code, raw)
+	}
+	after := storedChannelNamedB1(t, s, "gw")
+	if before.Rev() != after.Rev() || !before.ModelPolicy.DiscoveredAt.Equal(after.ModelPolicy.DiscoveredAt) {
+		t.Fatal("failure changed saved channel")
+	}
+	status = 200
+	revision := int64(-1)
+	if err := s.RefreshChannelModels(t.Context(), "gw", &revision); err != ErrChannelRevision {
+		t.Fatalf("stale refresh: %v", err)
+	}
+	if storedChannelNamedB1(t, s, "gw").Rev() != before.Rev() {
+		t.Fatal("stale refresh wrote")
+	}
+	if code, raw := launcherCall(t, mux, "POST", "/api/v1/execution/channels/missing/refresh-models", `{}`); code != 404 {
+		t.Fatal(code, raw)
+	}
+}
+
+func TestDiscoveryDoesNotHoldMutationLockAndRejectsConcurrentSave(t *testing.T) {
+	for _, trigger := range []string{"refresh", "save"} {
+		t.Run(trigger, func(t *testing.T) {
+			s, _ := launcherTestService(t)
+			started, release := make(chan struct{}), make(chan struct{})
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(started)
+				<-release
+				fmt.Fprint(w, `{"data":[{"id":"discovered"}]}`)
+			}))
+			defer gateway.Close()
+			releaseOnce := sync.OnceFunc(func() { close(release) })
+			defer releaseOnce()
+			cfg := proto.ChannelConfig{Name: "gw", BaseURL: gateway.URL, APIKey: fakeKey, Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}}}
+			if err := s.SaveChannel(t.Context(), cfg, nil); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				if trigger == "refresh" {
+					done <- s.RefreshChannelModels(t.Context(), "gw", nil)
+					return
+				}
+				discovering := cfg
+				discovering.ModelPolicy = &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough, Discover: &proto.ModelDiscover{Path: "/v1/models", Refresh: "save"}}
+				done <- s.SaveChannel(t.Context(), discovering, nil)
+			}()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("discovery did not start")
+			}
+			edited := cfg
+			edited.DisplayName = "Manual edit"
+			saved := make(chan error, 1)
+			go func() { saved <- s.SaveChannel(t.Context(), edited, nil) }()
+			select {
+			case err := <-saved:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("upstream held the mutation lock")
+			}
+			releaseOnce()
+			select {
+			case err := <-done:
+				if err != ErrChannelRevision {
+					t.Fatalf("stale discovery: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("discovery did not finish")
+			}
+			c := storedChannelNamedB1(t, s, "gw")
+			if c.DisplayName != "Manual edit" || len(c.Models) != 0 {
+				t.Fatalf("stale discovery overwrote concurrent save: %+v", c)
+			}
+		})
+	}
+}
+
+func TestDiscoveryTimestampIsReadOnly(t *testing.T) {
+	s, _ := launcherTestService(t)
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"data":[]}`) }))
+	defer gateway.Close()
+	cfg := proto.ChannelConfig{Name: "gw", BaseURL: gateway.URL, Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}}, ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough, DiscoveredAt: time.Unix(1, 0)}}
+	if err := s.SaveChannel(t.Context(), cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !storedChannelNamedB1(t, s, "gw").ModelPolicy.DiscoveredAt.IsZero() {
+		t.Fatal("client forged a discovery timestamp")
+	}
+	if err := s.RefreshChannelModels(t.Context(), "gw", nil); err != nil {
+		t.Fatal(err)
+	}
+	discoveredAt := storedChannelNamedB1(t, s, "gw").ModelPolicy.DiscoveredAt
+	if err := s.SaveChannel(t.Context(), cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !storedChannelNamedB1(t, s, "gw").ModelPolicy.DiscoveredAt.Equal(discoveredAt) {
+		t.Fatal("client overwrote the successful timestamp")
+	}
+	cfg.ModelPolicy = nil // an older client does not send the policy
+	if err := s.SaveChannel(t.Context(), cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := storedChannelNamedB1(t, s, "gw").ModelPolicy; got == nil || !got.DiscoveredAt.Equal(discoveredAt) {
+		t.Fatal("an omitted policy cleared the successful timestamp")
+	}
+
+}
+
+func TestDiscoveryKeepsImplicitPassthrough(t *testing.T) {
+	s, _ := launcherTestService(t)
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"data":[{"id":"recommended"}]}`) }))
+	defer gateway.Close()
+	cfg := proto.ChannelConfig{Name: "gw", BaseURL: gateway.URL, Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}}}
+	if err := s.SaveChannel(t.Context(), cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RefreshChannelModels(t.Context(), "gw", nil); err != nil {
+		t.Fatal(err)
+	}
+	c := storedChannelNamedB1(t, s, "gw")
+	if len(c.Models) != 1 || c.ModelPolicy.Mode != proto.ModelPolicyPassthrough {
+		t.Fatalf("discovery changed channel policy: %+v", c)
+	}
+	if v := s.ExecDecl(t.Context()).Judge(proto.ExecutionSpec{Runtime: "codex", Channel: "gw", Model: "custom-unlisted"}, ""); v.Blocked() {
+		t.Fatal("discovery blocked custom models")
+	}
+}
+
+func TestLegacyClientSavePreservesPassthroughAndDiscoverWithDiscoveredModels(t *testing.T) {
+	s, _ := launcherTestService(t)
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":[{"id":"recommended-a"},{"id":"recommended-b"}]}`)
+	}))
+	defer gateway.Close()
+
+	// 1. Implicit passthrough channel gains discovered models, then an older client (ModelPolicy == nil)
+	// saves it back carrying the discovered models list. It must stay passthrough, not flip to fixed.
+	implicit := proto.ChannelConfig{
+		Name:      "gw-implicit",
+		BaseURL:   gateway.URL,
+		Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}},
+	}
+	if err := s.SaveChannel(t.Context(), implicit, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RefreshChannelModels(t.Context(), "gw-implicit", nil); err != nil {
+		t.Fatal(err)
+	}
+	before := storedChannelNamedB1(t, s, "gw-implicit")
+	if before.ModelPolicy == nil || before.ModelPolicy.Mode != proto.ModelPolicyPassthrough || len(before.Models) != 2 {
+		t.Fatalf("after discovery = %+v", before)
+	}
+	legacySave := implicit
+	legacySave.DisplayName = "Legacy Edit"
+	legacySave.Models = before.Models
+	legacySave.ModelPolicy = nil
+	if err := s.SaveChannel(t.Context(), legacySave, nil); err != nil {
+		t.Fatal(err)
+	}
+	after := storedChannelNamedB1(t, s, "gw-implicit")
+	if after.ModelPolicy == nil || after.ModelPolicy.Mode != proto.ModelPolicyPassthrough || !after.ModelPolicy.DiscoveredAt.Equal(before.ModelPolicy.DiscoveredAt) {
+		t.Fatalf("legacy save flipped or cleared policy: %+v", after.ModelPolicy)
+	}
+	if v := s.ExecDecl(t.Context()).Judge(proto.ExecutionSpec{Runtime: "codex", Channel: "gw-implicit", Model: "custom-unlisted"}, ""); v.Blocked() {
+		t.Fatalf("legacy save blocked custom passthrough model: %+v", v)
+	}
+
+	// 2. Explicit passthrough channel with custom Discover config keeps both Mode and Discover across a legacy save.
+	explicit := proto.ChannelConfig{
+		Name:      "gw-explicit",
+		BaseURL:   gateway.URL,
+		Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}},
+		ModelPolicy: &proto.ModelPolicy{
+			Mode:     proto.ModelPolicyPassthrough,
+			Discover: &proto.ModelDiscover{Path: "/custom/models", Protocol: proto.ProtocolOpenAIResponses, Refresh: "manual"},
+		},
+	}
+	if err := s.SaveChannel(t.Context(), explicit, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RefreshChannelModels(t.Context(), "gw-explicit", nil); err != nil {
+		t.Fatal(err)
+	}
+	beforeExp := storedChannelNamedB1(t, s, "gw-explicit")
+	legacyExp := explicit
+	legacyExp.DisplayName = "Legacy Edit 2"
+	legacyExp.Models = beforeExp.Models
+	legacyExp.ModelPolicy = nil
+	if err := s.SaveChannel(t.Context(), legacyExp, nil); err != nil {
+		t.Fatal(err)
+	}
+	afterExp := storedChannelNamedB1(t, s, "gw-explicit")
+	if afterExp.ModelPolicy == nil || afterExp.ModelPolicy.Mode != proto.ModelPolicyPassthrough ||
+		afterExp.ModelPolicy.Discover == nil || afterExp.ModelPolicy.Discover.Path != "/custom/models" ||
+		afterExp.ModelPolicy.Discover.Protocol != proto.ProtocolOpenAIResponses ||
+		afterExp.ModelPolicy.Discover.Refresh != "manual" ||
+		!afterExp.ModelPolicy.DiscoveredAt.Equal(beforeExp.ModelPolicy.DiscoveredAt) {
+		t.Fatalf("legacy save lost explicit policy/discover: %+v", afterExp.ModelPolicy)
+	}
+}
+
+func TestMachineDoctorChecksStaleSnapshotAndFixRefresh(t *testing.T) {
+	s, f, _ := modelService(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	f.devices = []assistantwire.Device{
+		{ID: "box", Name: "Workstation", Online: true, Reachable: true, ClaudeVersion: "2.1.322"},
+	}
+	f.sessions["box"] = nil
+	// Live launchers.list has a newly added shell alias "fresh-alias", while persisted launchers.zshrc only has "work".
+	f.zshrc = map[string][]proto.Launcher{
+		"box": {
+			{Name: "work", BaseURL: "https://gw.example.com", Source: "zshrc"},
+			{Name: "fresh-alias", BaseURL: "https://gw2.example.com", Source: "zshrc"},
+		},
+	}
+	s.ModelsConfigState().ZshrcMu.Lock()
+	s.ModelsConfigState().Zshrc = map[string][]proto.Launcher{
+		"box": {{Name: "work", BaseURL: "https://gw.example.com", Source: "zshrc"}},
+	}
+	s.ModelsConfigState().ZshrcSync = map[string]LauncherSync{
+		"box": {Machine: "box", Name: "Workstation", State: "ok", SyncedAt: &now},
+	}
+	s.ModelsConfigState().ZshrcMu.Unlock()
+
+	// Read-only check catches the stale snapshot gap (fresh-alias is in picker but not yet in execution catalog).
+	checks := s.MachineDoctorChecks(ctx, "box", i18n.En, false)
+	if len(checks) != 1 || checks[0].Name != DoctorExecutionChannelsCheck || checks[0].Status != devicewire.DoctorStatusWarn {
+		t.Fatalf("read-only doctor checks = %+v, want warn for fresh-alias", checks)
+	}
+	if !strings.Contains(checks[0].Detail, "fresh-alias") || !strings.Contains(checks[0].Hint, "fresh-alias") {
+		t.Fatalf("read-only doctor detail/hint = %+v", checks[0])
+	}
+
+	// Fix refreshes the computer's launcher snapshot and clears the stale-snapshot mismatch (plain claude is also ready).
+	fixedChecks := s.MachineDoctorChecks(ctx, "box", i18n.En, true)
+	if len(fixedChecks) != 1 || fixedChecks[0].Name != DoctorExecutionChannelsCheck || fixedChecks[0].Status != devicewire.DoctorStatusOK {
+		t.Fatalf("post-fix doctor checks = %+v, want ok", fixedChecks)
 	}
 }
