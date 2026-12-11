@@ -52,7 +52,7 @@ type ownerReadState struct {
 	reading       bool         // its current page is being consumed: items later in that page may be newer than oldestTS,
 	pageNewest    time.Time    // but none is newer than the newest item of that page
 	cut           bool         // the retained-result limit stopped the read inside its page
-	assumed       time.Time    // the frontier the last prune assumed for it, slack included; zero: unbounded or none yet
+	assumed       time.Time    // the lowest bounded frontier any prune assumed for it, slack included; zero: none yet
 	kept          *ownerTarget // its own copy of the target, made with its first kept line and shared by the rest
 }
 
@@ -202,7 +202,8 @@ func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time
 		if s.oldestTS.IsZero() || it.TS.Before(s.oldestTS) {
 			s.oldestTS = it.TS
 		}
-		if !s.assumed.IsZero() && it.TS.After(s.assumed) {
+		late := !s.assumed.IsZero() && it.TS.After(s.assumed)
+		if late {
 			sc.disordered++ // a call the prune dropped on this frontier might have proved it
 		}
 		if it.TS.Before(from.Add(-ownerLookback)) {
@@ -235,25 +236,24 @@ func (s *ownerReadState) consume(sc *ownerScan, page ownerPage, from, until time
 			continue
 		}
 		line := ownerLine{item: it, machine: t.machine, session: t.session, pane: t.pane, persona: t.persona, typedTurn: typed[it.Seq]}
-		target := s.kept
-		if target == nil {
-			// A copy of its own, so that kept lines pin only the targets of sessions that yielded lines, never the
-			// read's state array.
-			target = new(ownerTarget)
-			*target = s.target
-		}
-		kept, ok := newOwnerScanned(line, target, maxWords)
+		kept, ok := newOwnerScanned(line, nil, maxWords)
 		if !ok {
 			continue // tool results and other non-rows are not retained and get no gap
 		}
+		kept.late = late
 		n := ownerLineBytes(kept, retain.limit)
-		if s.kept == nil {
+		target := s.kept
+		if target == nil {
+			// A copy of its own, made only for a session that yields a line, so that kept lines pin only the targets
+			// of such sessions, never the read's state array.
+			target = new(ownerTarget)
+			*target = s.target
 			n += ownerSize(*target, retain.limit)
 		}
 		if !sc.keep(retain, n, prune) {
 			return
 		}
-		s.kept = target
+		kept.target, s.kept = target, target
 		sc.lines = append(sc.lines, kept)
 	}
 	s.done = reached || !page.HasMore || len(page.Items) == 0 || first <= 1 || (s.before > 0 && first >= s.before)
@@ -612,9 +612,9 @@ func (f ownerFrontier) newer(o ownerFrontier) bool {
 // frontier of another session is the first of these two that is not the call's.
 type ownerFrontiers [2]ownerFrontier
 
-// ownerFrontiersOf finds them in one pass and notes each open session's frontier as assumed. A session is open until
-// it is done, failed or stopped at an oversized page; a computer's spent page budget closes it only when no scheduled
-// page of it is still waiting to be consumed. A Persona conversation is left out: its lines are the owner's app's and
+// ownerFrontiersOf finds them in one pass and notes each open session's lowest bounded frontier so far as assumed. A
+// session is open until it is done, failed or stopped at an oversized page; a computer's spent page budget closes it
+// only when no scheduled page of it is still waiting to be consumed. A Persona conversation is left out: its lines are the owner's app's and
 // never looked up by a sender's call.
 func ownerFrontiersOf(states []ownerReadState, used map[string]int, pageLimit int) ownerFrontiers {
 	var top ownerFrontiers
@@ -632,8 +632,12 @@ func ownerFrontiersOf(states []ownerReadState, used map[string]int, pageLimit in
 		}
 		if !at.IsZero() {
 			at = at.Add(ownerFrontierSlack)
+			// The lowest bounded frontier any prune assumed: a later, higher one (the page being read) does not
+			// undo what an earlier prune already let go on the lower one.
+			if s.assumed.IsZero() || at.Before(s.assumed) {
+				s.assumed = at
+			}
 		}
-		s.assumed = at
 		f := ownerFrontier{at: at, inf: at.IsZero(), ok: true, machine: s.target.machine, session: s.target.session}
 		switch {
 		case f.newer(top[0]):

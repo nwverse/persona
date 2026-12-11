@@ -162,6 +162,7 @@ type ownerScanned struct {
 	at                     time.Time
 	machine, session, pane string
 	persona                bool
+	late                   bool          // newer than a frontier a prune assumed for its session: its sender may be gone
 	verdict                ownerVerdict  // judgeOwnerLine's; words cut to a prefix for a line over ownerLineWordsMax
 	record                 string        // ownerRecordWords of all of the line's words
 	windows                []string      // ownerWindows of all of its words; none when no sender is looked for
@@ -653,6 +654,12 @@ func ownerRowsOf(sc *ownerScan, records ownerRecordBook, prefix *regexp.Regexp, 
 		}
 		line := l.line()
 		v = judgeOwnerSender(v, line, recorded, &sc.evidence, sc.disk.of(line), prefix)
+		if l.late && v.source == ownerSourceTyped {
+			// The read may have let go of the call that sent it, so its having no sender proves nothing: never
+			// call it typed when a read that kept every call might have found one.
+			v.source = ownerSourceUnverified
+			v.why = "no sender among the sessions read, but it is newer than its session list said when calls that might have sent it were let go"
+		}
 		at := l.at
 		row := ownerRow{At: at.In(loc).Format(time.RFC3339), Machine: l.target.machineName, Session: l.target.session,
 			Title: l.target.title, Link: l.target.link, Source: v.source, Why: v.why, Text: v.text, key: l.key(),
