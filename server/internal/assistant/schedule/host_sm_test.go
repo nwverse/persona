@@ -295,17 +295,17 @@ const importKeyASM = "sk-test-import-a"
 var hideAliasSM = models.ZshrcAlias{Alias: "acc", Command: "claude", File: "~/.bashrc", Env: map[string]string{
 	"ANTHROPIC_BASE_URL": "https://a.example.com", "ANTHROPIC_API_KEY": importKeyASM, "ANTHROPIC_MODEL": "a1"}}
 
-// hideRemoteSM is the root's hideRemote (testkit_models_test.go): what another computer's node answers for its own
-// aliases (err: no answer).
+// hideRemoteSM is the root's hideRemote (testkit_models_test.go, which drops it with its last user, the case moved
+// here): what another computer's node answers for its own aliases (err: no answer).
 type hideRemoteSM struct {
 	aliases []models.ZshrcAlias
 	err     error
 }
 
-// hideTestHubOnSM is the root's hideTestHubOn (testkit_models_test.go): an import hub with three computers, the
-// assistant's (server), m1 (Laptop, imported from) and m2 (Studio), on store st; rc are their rc-file launchers, the
-// other computers answer their own aliases from remote (none: they have none); asked are the computers other than m1
-// asked for theirs.
+// hideTestHubOnSM is the root's hideTestHubOn (testkit_models_test.go, which folds it into hideTestHub, its one caller
+// left, once the case moved here no longer calls it): an import hub with three computers, the assistant's (server),
+// m1 (Laptop, imported from) and m2 (Studio), on store st; rc are their rc-file launchers, the other computers answer
+// their own aliases from remote (none: they have none); asked are the computers other than m1 asked for theirs.
 func hideTestHubOnSM(t *testing.T, st platform.Store, aliases []models.ZshrcAlias, rc map[string][]proto.Launcher, remote map[string]hideRemoteSM) (*Component, http.Handler, *[]string) {
 	t.Helper()
 	f := newFakeHubSM().withMachine()
