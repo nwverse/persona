@@ -214,6 +214,7 @@ test('task actions always enter the native confirmation path and a late menu can
   assert.deepEqual(calls, [task]);
   assert.match(source, /identity: 'core_tasks.detail.error'[\s\S]*?this.loadTaskDetail\(/);
   assert.match(source, /closeIdentity: 'core_tasks.detail.close'/);
+  assert.match(component('SessionTools'), /if \(\(this.showGitHistory \|\| !!this.workspace.gitHistoryError\) && this.workspace.gitMoreCommits\)/);
   assert.doesNotMatch(component('LinkReader'), /secondaryPlacementLayout/);
 });
 
@@ -289,4 +290,3 @@ test('every setting resolves localized copy and resource placeholders match in a
     for (const key of keys) assert.ok(strings.get(key).length, locale + ' ' + key);
   }
 });
-

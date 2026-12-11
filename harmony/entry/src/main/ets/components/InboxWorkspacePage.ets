@@ -2866,12 +2866,12 @@ export struct InboxWorkspacePage {
 
   private leadingInboxDetailActions(): SecondaryAction[] {
     const items = this.inboxDetailActions('pinned');
-    return items.at(-1)?.id === 'core/inbox.create-todo' ? items.slice(0, -1) : items;
+    return items[items.length - 1]?.id === 'core/inbox.create-todo' ? items.slice(0, -1) : items;
   }
 
   private trailingInboxDetailActions(): SecondaryAction[] {
     const items = this.inboxDetailActions('pinned');
-    return items.at(-1)?.id === 'core/inbox.create-todo' ? items.slice(-1) : [];
+    return items[items.length - 1]?.id === 'core/inbox.create-todo' ? items.slice(-1) : [];
   }
 
   private runInboxDetailAction(item: SecondaryAction, position: 'pinned' | 'more'): void {

@@ -2672,13 +2672,13 @@ export struct SessionTools {
             .backgroundColor(Colors.surface).borderRadius(this.gitMetric(26,26,Tokens.card)).clip(true)
             .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: this.gitMetric(26,26,Tokens.card) })
             .shadow(PhoneStyle.cardElevation(this.env.dark))
-          if (this.showGitHistory && this.workspace.gitMoreCommits) ListItem() {
+          if ((this.showGitHistory || !!this.workspace.gitHistoryError) && this.workspace.gitMoreCommits) ListItem() {
             Button(tr(this.workspace.gitHistoryError ? 'retry' : 'session_git_earlier'),{buttonStyle:ButtonStyleMode.TEXTUAL})
               .constraintSize({minHeight:44}).width('100%').fontSize(Tokens.typeSize('buttonSecondary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary')).fontColor(Colors.link).enabled(!this.workspace.gitHistoryBusy)
               .onClick(() => this.workspace.olderGitCommits()).id('session.git.older')
           }
           if (this.showGitHistory && this.workspace.gitHistoryBusy) ListItem() { LoadingProgress().width(25).height(25) }
-          if (this.showGitHistory && this.workspace.gitHistoryError) ListItem() { Text(tr('session_git_history_error')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).padding(9) }
+          if (this.workspace.gitHistoryError) ListItem() { Text(tr('session_git_history_error')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).padding(9) }
         }.width('100%').layoutWeight(1).padding({left:this.paneHorizontalPadding(),right:this.paneHorizontalPadding(),top:this.phoneSheetHeight !== SheetSize.LARGE ? 35 : this.paneTopPadding(this.env.fontScale>=1.5 ? 10 : 27),bottom:12})
         if (this.workspace.gitFiles.length > 0 && this.workspace.canWriteGit()) Row() { this.stagedCommitBar() }
           .width('100%').padding({left:this.paneHorizontalPadding(),right:this.paneHorizontalPadding(),top:2,bottom:this.gitMetric(14,14,8)})

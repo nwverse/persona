@@ -1373,12 +1373,12 @@ export struct CoreTasksView {
 
   private topTaskActions(): SecondaryAction[] {
     const actions = this.taskPinnedActions;
-    return actions.at(-1)?.id === 'core/tasks.delete' ? actions.slice(0, -1) : actions;
+    return actions[actions.length - 1]?.id === 'core/tasks.delete' ? actions.slice(0, -1) : actions;
   }
 
   private finalTaskActions(): SecondaryAction[] {
     const actions = this.taskPinnedActions;
-    return actions.at(-1)?.id === 'core/tasks.delete' ? actions.slice(-1) : [];
+    return actions[actions.length - 1]?.id === 'core/tasks.delete' ? actions.slice(-1) : [];
   }
 
   @Builder taskRow(task: TasksKernelItemSummary) {

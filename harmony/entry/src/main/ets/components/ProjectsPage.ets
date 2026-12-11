@@ -450,7 +450,9 @@ export struct ProjectsPage {
 
   @Builder actionMenu(key: string) {
     if (this.worktreeMenuItems(key).length > 0) Menu() {
-      SecondaryMenuItems(this.worktreeMenuItems(key), (item: SecondaryAction) => this.runWorktreeAction(key, item, 'more'))
+      MenuItemGroup() {
+        SecondaryMenuItems(this.worktreeMenuItems(key), (item: SecondaryAction) => this.runWorktreeAction(key, item, 'more'))
+      }
     }
   }
 
@@ -707,7 +709,14 @@ export struct ProjectsPage {
 
   @Builder projectMenu(key: string, position: 'pinned' | 'more') {
     if (this.projectActions(key, position).length > 0) Menu() {
-      SecondaryMenuItems(this.projectActions(key, position), (item: SecondaryAction) => this.runProjectAction(key, item, position))
+      SecondaryMenuItems(this.projectActions(key, position).filter((item: SecondaryAction) => item.id === 'core/agents.directory-group-actions'),
+        (item: SecondaryAction) => this.runProjectAction(key, item, position))
+      if (this.projectActions(key, position).some((item: SecondaryAction) => item.id !== 'core/agents.directory-group-actions')) {
+        MenuItemGroup() {
+          SecondaryMenuItems(this.projectActions(key, position).filter((item: SecondaryAction) => item.id !== 'core/agents.directory-group-actions'),
+            (item: SecondaryAction) => this.runProjectAction(key, item, position))
+        }
+      }
     }
   }
   private agentContext(agent: ProjectAgent, paneName: string = '', starter: boolean = false): string {
