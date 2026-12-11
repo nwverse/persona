@@ -28,7 +28,8 @@
 # - orca_chat_default_test.go (the root's): the routed launcher's prefix is the literal "orca-", as its other checks
 #   name "orca-claude" and "orca-codex", so the component exports no name for a root test only.
 # - In the lists commit, after the move: the paths that named the moved file (docs/integrations/engines.md,
-#   docs/integrations/orca.md and devices/orca_chat_starts.go). web/src/lib/orca-chat.ts names
+#   docs/integrations/orca.md and devices/orca_chat_starts.go); in a later commit, the root test's opening comment
+#   (orca_chat_default_test.go), which names it as models/orca_chat_default.go. web/src/lib/orca-chat.ts names
 #   assistant/orca_chat_default.go in a comment and is left as it is (a web change runs the web lanes); service.go's
 #   two comments name the file by its base name, which it keeps.
 #

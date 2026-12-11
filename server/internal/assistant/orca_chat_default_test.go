@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// "Start new Agents as Orca chats" (orca_chat_default.go, #17650).
+// "Start new Agents as Orca chats" (models/orca_chat_default.go, #17650).
 
 // fakeOrcaChats is the devices' switches: the computers it is on for (Orca in their engine set).
 type fakeOrcaChats map[string]bool
