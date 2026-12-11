@@ -45,3 +45,39 @@ func TestZeroBucketIsARuleViolation(t *testing.T) {
 	var zero convwork.Bucket
 	totals = totals.Add(zero)
 }
+
+type bucketNames struct{ names []string }
+
+func (v *bucketNames) VisitRunning()    { v.names = append(v.names, "running") }
+func (v *bucketNames) VisitNeedsYou()   { v.names = append(v.names, "needs_you") }
+func (v *bucketNames) VisitFailed()     { v.names = append(v.names, "failed") }
+func (v *bucketNames) VisitDoneRecent() { v.names = append(v.names, "done_recent") }
+
+func TestBucketAcceptVisitsEveryKind(t *testing.T) {
+	var v bucketNames
+	for _, b := range []convwork.Bucket{convwork.BucketRunning(), convwork.BucketNeedsYou(),
+		convwork.BucketFailed(), convwork.BucketDoneRecent()} {
+		b.Accept(&v)
+	}
+	want := []string{"running", "needs_you", "failed", "done_recent"}
+	if len(v.names) != len(want) {
+		t.Fatalf("visited %v, want %v", v.names, want)
+	}
+	for i := range want {
+		if v.names[i] != want[i] {
+			t.Fatalf("visited %v, want %v", v.names, want)
+		}
+	}
+}
+
+func TestZeroBucketAcceptIsARuleViolation(t *testing.T) {
+	defer func() {
+		r := recover()
+		d, ok := r.(defect.Defect)
+		if !ok || d.Error() != "convwork.Bucket.Accept: the zero Bucket" {
+			t.Fatalf("raised %v, want the zero-bucket defect", r)
+		}
+	}()
+	var zero convwork.Bucket
+	zero.Accept(&bucketNames{})
+}

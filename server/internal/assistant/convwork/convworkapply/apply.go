@@ -12,8 +12,8 @@ import (
 // recentWindow is how long a finished todo, workflow or subagent stays in done_recent.
 const recentWindow = 24 * time.Hour
 
-// TodoYield is one todo fact: origin, completion/start evidence, phase and wait, cancellation, and supervision state.
-type TodoYield func(origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
+// TodoYield is one todo fact: id, origin, completion/start evidence, phase and wait, cancellation and supervision.
+type TodoYield func(id, origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
 	doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string)
 
 // TodoSource calls yield once for each todo while the caller holds its lock.
@@ -21,6 +21,7 @@ type TodoSource func(TodoYield)
 
 // todoFact is the part of a manager todo the summary reads.
 type todoFact struct {
+	id          string
 	origin      string
 	doneAt      *time.Time
 	startError  string
@@ -31,6 +32,21 @@ type todoFact struct {
 	supervision string
 }
 
+// collect snapshots the source into the application's own facts. The source runs under the manager's todo lock;
+// aggregation and wire conversion then use this private slice without holding it.
+func collect(todos TodoSource) []todoFact {
+	if todos == nil {
+		return nil
+	}
+	var out []todoFact
+	todos(func(id, origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
+		doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string) {
+		out = append(out, todoFact{id: id, origin: origin, doneAt: doneAt, startError: startError, waitState: waitState,
+			doneBy: doneBy, cancelledAt: cancelledAt, phase: phase, supervision: supervision})
+	})
+	return out
+}
+
 // Decorate fills the rows at the manager's current time.
 func Decorate(sessions []proto.Session, todos TodoSource, dedup map[string]proto.SessionChildren) {
 	DecorateAt(sessions, time.Now(), todos, dedup)
@@ -39,7 +55,12 @@ func Decorate(sessions []proto.Session, todos TodoSource, dedup map[string]proto
 // DecorateAt is Decorate with an explicit clock for tests and deterministic callers. dedup holds child counts that
 // are already represented by an origin todo for the same parent, so a dispatched agent is not counted twice.
 func DecorateAt(sessions []proto.Session, now time.Time, todos TodoSource, dedup map[string]proto.SessionChildren) {
-	byOrigin := originTotals(now, todos)
+	decorateFacts(sessions, now, collect(todos), dedup)
+}
+
+// decorateFacts applies previously collected facts.
+func decorateFacts(sessions []proto.Session, now time.Time, facts []todoFact, dedup map[string]proto.SessionChildren) {
+	byOrigin := originTotals(now, facts)
 	for i := range sessions {
 		s := &sessions[i]
 		totals := byOrigin[s.SessionID]
@@ -84,7 +105,7 @@ func DecorateAt(sessions []proto.Session, now time.Time, todos TodoSource, dedup
 // are omitted; the caller compares maps to decide which conversation hosts to refresh.
 func TodoWork(now time.Time, todos TodoSource) map[string]proto.WorkState {
 	out := map[string]proto.WorkState{}
-	for origin, totals := range originTotals(now, todos) {
+	for origin, totals := range originTotals(now, collect(todos)) {
 		wire := &convworkadapt.Work{}
 		totals.Accept(wire)
 		out[origin] = wire.Counts()
@@ -93,22 +114,16 @@ func TodoWork(now time.Time, todos TodoSource) map[string]proto.WorkState {
 }
 
 // originTotals classifies the todos by their origin conversation.
-func originTotals(now time.Time, todos TodoSource) map[string]convwork.Totals {
+func originTotals(now time.Time, facts []todoFact) map[string]convwork.Totals {
 	byOrigin := map[string]convwork.Totals{}
-	if todos == nil {
-		return byOrigin
-	}
-	todos(func(origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
-		doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string) {
-		t := todoFact{origin: origin, doneAt: doneAt, startError: startError, waitState: waitState,
-			doneBy: doneBy, cancelledAt: cancelledAt, phase: phase, supervision: supervision}
+	for _, t := range facts {
 		if t.origin == "" {
-			return
+			continue
 		}
 		if b, ok := todoBucket(t, now); ok {
 			byOrigin[t.origin] = byOrigin[t.origin].Add(b)
 		}
-	})
+	}
 	return byOrigin
 }
 

@@ -635,7 +635,6 @@ func TestReportOnlyStopDedupesWithoutMarkingHooks(t *testing.T) {
 		t.Error("a hook event of Persona's own no longer counts")
 	}
 }
-
 func TestDecorateTodosConversationWork(t *testing.T) {
 	s := &Service{}
 	s.todos.todos = map[string]*Todo{"t1": {Origin: "conv"}}
@@ -644,15 +643,5 @@ func TestDecorateTodosConversationWork(t *testing.T) {
 	s.decorateConversationWork("machine", rows, true)
 	if rows[0].Work == nil || rows[0].Work.Running != 2 {
 		t.Fatalf("work = %+v, want two running units", rows[0].Work)
-	}
-}
-
-func TestOriginHostFindsTheConversationMachineWithoutATodoAgent(t *testing.T) {
-	sessions := map[string]SessionView{"space-conv": {MachineID: "machine-a", SessionID: "space-conv"}}
-	if got := originHost("space-conv", sessions, nil); got != "machine-a" {
-		t.Fatalf("origin host = %q, want machine-a", got)
-	}
-	if got := originHost("main-conv", nil, &Profile{Main: "main-conv", MachineID: "machine-b"}); got != "machine-b" {
-		t.Fatalf("main fallback host = %q, want machine-b", got)
 	}
 }
