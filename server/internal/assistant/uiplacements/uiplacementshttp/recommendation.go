@@ -204,10 +204,11 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 		{
 			Scope: "global", RegionID: "core/message.process-blocks",
 			Entries: []assistantwire.UIPlacementEntry{
-				web("core/message.thinking-block", pinned),
-				web("core/message.work-steps", pinned),
+				hostedPlacement("core/message.thinking-block", pinned, "web", "ios"),
+				hostedPlacement("core/message.work-steps", pinned, "web", "ios"),
+				hostedPlacement("core/message.answer-body", pinned, "web", "ios", "macos"),
 				web("core/message.turn-sources", pinned),
-				web("core/message.turn-changes", pinned),
+				hostedPlacement("core/message.turn-changes", pinned, "web", "ios"),
 			},
 		},
 		{
