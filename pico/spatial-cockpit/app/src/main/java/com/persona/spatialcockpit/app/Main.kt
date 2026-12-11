@@ -1,0 +1,77 @@
+package com.persona.spatialcockpit.app
+
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.persona.spatialcockpit.ui.agentwindow.AgentFloatingWindow
+import com.persona.spatialcockpit.ui.overview.OverviewCockpitScreen
+import com.persona.spatialcockpit.ui.stage.MrCommandStageScreen
+import com.persona.spatialcockpit.ui.volume.OrbRadarVolumeScreen
+import com.pico.spatial.ui.design.PicoTheme
+import com.pico.spatial.ui.foundation.dsl.DefaultWindowContainer
+import com.pico.spatial.ui.foundation.dsl.Form
+import com.pico.spatial.ui.foundation.dsl.Immersion
+import com.pico.spatial.ui.foundation.dsl.SpatialAppScope
+import com.pico.spatial.ui.foundation.dsl.Stage
+import com.pico.spatial.ui.foundation.dsl.WindowContainer
+import com.pico.spatial.ui.foundation.dsl.WindowContainerSize
+import com.pico.spatial.ui.foundation.dsl.WorldScale
+import com.pico.spatial.ui.platform.resize.ContainerResizeType
+
+const val CONTAINER_AGENT_WINDOW_ID = "agent_window"
+const val CONTAINER_ORB_VOLUME_ID = "orb_radar_volume"
+const val STAGE_MR_COMMAND_ID = "mr_command_stage"
+const val TAG_ORB_VOLUME_MAIN = "orb_radar_main"
+const val BUNDLE_KEY_AGENT_ID = "agent_id"
+
+fun mainSpatialCockpitApp(scope: SpatialAppScope) = with(scope) {
+    DefaultWindowContainer {
+        PicoTheme {
+            OverviewCockpitScreen(
+                modifier = Modifier.windowConstraints(minWidth = 1120.dp, minHeight = 700.dp)
+            )
+        }
+    }
+
+    WindowContainer(
+        id = CONTAINER_AGENT_WINDOW_ID,
+        form = Form.Planar,
+        defaultSize = WindowContainerSize(width = 620.dp, height = 720.dp),
+        resizeType = ContainerResizeType.ContentMinSize,
+        worldScale = WorldScale.Dynamic,
+        enableMaterialBackground = true
+    ) {
+        PicoTheme {
+            AgentFloatingWindow(
+                modifier = Modifier.windowConstraints(minWidth = 540.dp, minHeight = 620.dp)
+            )
+        }
+    }
+
+    WindowContainer(
+        id = CONTAINER_ORB_VOLUME_ID,
+        form = Form.Volumetric,
+        defaultSize = WindowContainerSize(width = 920.dp, height = 540.dp, depth = 920.dp),
+        resizeType = ContainerResizeType.ContentSize,
+        worldScale = WorldScale.Fixed,
+        enableMaterialBackground = false
+    ) {
+        PicoTheme {
+            OrbRadarVolumeScreen(
+                modifier = Modifier.windowConstraints(
+                    width = 920.dp,
+                    height = 540.dp,
+                    depth = 920.dp
+                )
+            )
+        }
+    }
+
+    Stage(
+        id = STAGE_MR_COMMAND_ID,
+        immersion = Immersion(default = 0, min = 0, max = 100)
+    ) {
+        PicoTheme {
+            MrCommandStageScreen()
+        }
+    }
+}
