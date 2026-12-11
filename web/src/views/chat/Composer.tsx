@@ -6,13 +6,13 @@ import { storedValue } from "../../lib/compatibility";
 // Its bottom row is cindy's toolbar (#5324, at the owner's request): a bare round + that opens the + / @ panel
 // (ComposerPanel.tsx) and the `leading` permission picker on the left; the model pill, a module's action, dictation,
 // and the Stop and Send / Queue controls on the right.
-import { Fragment, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
+import { Fragment, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
 import { useQuickPrompts } from "../../lib/extension-declared";
 import { promptCommands, type ComposerCommand as Command } from "../../lib/extension-prompts";
 import { shownManager, useShownManager } from "../../lib/manager-choice";
 import { useSavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
 import { privatePlacementsGeneration, usePrivateUIPlacements, usePrivateUIPlacementsGeneration, usePublicUIPlacements } from "../../lib/ui-placements-client";
-import { resolveComposerActionsPlacements } from "./composer-actions-placements";
+import { getContextMeterOverflow, resolveComposerActionsPlacements, subscribeContextMeterOverflow } from "./composer-actions-placements";
 import {
   COMPOSER_SAVED_PROMPTS_REGION,
   projectPinnedComposerSavedPrompts,
@@ -24,7 +24,7 @@ import { WORKFLOWS_COMMAND } from "../../lib/background-panel";
 import { credentialOwner } from "../../lib/api";
 import { baseName } from "../../lib/format";
 import { lazyPage } from "../../lib/lazy-page";
-import { enterSends, hasFinePointer, useMedia } from "../../lib/viewport";
+import { enterSends, hasFinePointer, PHONE, useMedia } from "../../lib/viewport";
 import { focusTaken } from "../../lib/dock-focus";
 import { useComposition } from "../../lib/ime";
 import { COMPACT_COMPOSER, COMPOSER_LINES, lineCount, offersExpand } from "./composer-grow";
@@ -66,7 +66,8 @@ import { cx, EASE, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { ContextChips, ContextChipList } from "../link/ContextChips";
 import { ForwardBars } from "./ForwardCard";
-import { ComposerDictation } from "./ComposerDictation";
+import { ComposerDictation, dictationAvailable } from "./ComposerDictation";
+import { useDictationConfig } from "../../lib/dictation-config";
 import { ComposerField, preloadInlineField } from "./ComposerField";
 import type { ComposerImageStageHandle } from "./ComposerImageStage";
 import type { InlineMentionInputHandle } from "./InlineMentionInput";
@@ -733,10 +734,24 @@ export const Composer = memo(function Composer({
   const publicPlacements = usePublicUIPlacements();
   const privatePlacements = usePrivateUIPlacements();
   const privateGeneration = usePrivateUIPlacementsGeneration();
-  const placementFormFactor = compact ? "compact" : "regular";
+  const phoneViewport = useMedia(PHONE);
+  const placementFormFactor = phoneViewport ? "compact" : "regular";
   const composerPlacements = useMemo(
     () => resolveComposerActionsPlacements(publicPlacements, placementFormFactor),
     [publicPlacements, placementFormFactor],
+  );
+  const [overflowDictating, setOverflowDictating] = useState(false);
+  const handleDictationActive = useCallback((active: boolean) => {
+    setDictating(active);
+    if (!active) setOverflowDictating(false);
+  }, []);
+  useEffect(() => {
+    setOverflowDictating(false);
+  }, [draftKey]);
+  const wantsOverflowMeter = composerPlacements.live && composerPlacements.overflowToolbarOrder.includes("core/composer.context-meter");
+  const overflowMeter = useSyncExternalStore(
+    subscribeContextMeterOverflow,
+    () => (wantsOverflowMeter ? getContextMeterOverflow(draftKey) : null),
   );
   const hasPlusTrigger = composerPlacements.showOpenAttachments || composerPlacements.pinnedMenuActions.some((id) =>
     id === "core/composer.reference-file" || id === "core/composer.reference-session" || id === "core/composer.reference-skill",
@@ -1266,7 +1281,60 @@ export const Composer = memo(function Composer({
       )}
       {plusOpen && !disabled && (
         <Suspense fallback={null}>
-          <MentionPanel key={skillEnvironment} memory={catalogMemory} from="plus" source={mention} machineId={machineId} attach={editor ? undefined : machineId ? "files" : "images"} plan={planMode} menuPlacements={composerPlacements} onPick={(p) => pickPanel(p, null)} onClose={closePlus} />
+          <MentionPanel
+            key={skillEnvironment}
+            memory={catalogMemory}
+            from="plus"
+            source={mention}
+            machineId={machineId}
+            attach={editor ? undefined : machineId ? "files" : "images"}
+            plan={planMode}
+            menuPlacements={composerPlacements}
+            overflowControls={composerPlacements.live && composerPlacements.overflowToolbarOrder.length > 0 ? (() => {
+              const items: ReactNode[] = [];
+              for (const id of composerPlacements.overflowToolbarOrder) {
+                if (id === "core/composer.model" && trailing) {
+                  items.push(
+                    <span key={id} data-ui-placement={id} className="inline-flex shrink-0 items-center">
+                      {trailing}
+                    </span>,
+                  );
+                } else if (id === "module/voice/dictation" && !compact && !editor && !disabled && !blocked && !loadingDraft) {
+                  items.push(
+                    <OverflowDictationButton
+                      key={id}
+                      onStart={() => {
+                        setPlusOpen(false);
+                        setOverflowDictating(true);
+                      }}
+                    />,
+                  );
+                } else if (id === "core/composer.context-meter" && overflowMeter) {
+                  items.push(
+                    <button
+                      key={id}
+                      type="button"
+                      data-ui-placement={id}
+                      aria-label={overflowMeter.tip}
+                      title={overflowMeter.tip}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setPlusOpen(false);
+                        overflowMeter.open();
+                      }}
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-xs text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+                    >
+                      <Icon name="gauge" size={14} stroke={2} className="shrink-0" />
+                      <span className="tabular-nums">{overflowMeter.label}</span>
+                    </button>,
+                  );
+                }
+              }
+              return items.length ? items : undefined;
+            })() : undefined}
+            onPick={(p) => pickPanel(p, null)}
+            onClose={closePlus}
+          />
         </Suspense>
       )}
 
@@ -1619,11 +1687,12 @@ export const Composer = memo(function Composer({
                 <Icon name={action.icon} size={15} stroke={2} />
               </button>
             ) : null;
-            const dictationNode = !compact && !editor && !disabled && !blocked && !loadingDraft ? (
+            const makeDictationNode = (autoStart: boolean) => (!compact && !editor && !disabled && !blocked && !loadingDraft ? (
               <ComposerDictation
                 key={draftKey}
                 className={TOOL}
-                onActive={setDictating}
+                autoStart={autoStart}
+                onActive={handleDictationActive}
                 draft={{
                   key: draftKey,
                   keyNow,
@@ -1639,7 +1708,8 @@ export const Composer = memo(function Composer({
                   },
                 }}
               />
-            ) : null;
+            ) : null);
+            const dictationNode = makeDictationNode(false);
             if (!composerPlacements.live) {
               return (
                 <>
@@ -1691,7 +1761,7 @@ export const Composer = memo(function Composer({
                   );
                 })}
                 {!modelInBar && actionNode}
-                {!dictationInBar && dictating && dictationNode}
+                {!dictationInBar && (dictating || overflowDictating) && makeDictationNode(overflowDictating)}
               </>
             );
           })()}
@@ -1791,6 +1861,26 @@ function StopButton({ stopping, onStop }: { stopping?: boolean; onStop: () => vo
       className="touch-hit flex size-7 shrink-0 items-center justify-center rounded-full bg-hover text-red transition-colors hover:bg-hover-2"
     >
       {stopping ? <Spinner /> : <Icon name="stop" size={20} />}
+    </button>
+  );
+}
+
+/** Overflow dictation button rendered inside the `+` panel when `module/voice/dictation` is set to `more`. */
+function OverflowDictationButton({ onStart }: { onStart: () => void }) {
+  useDictationConfig();
+  if (!dictationAvailable()) return null;
+  return (
+    <button
+      type="button"
+      data-ui-placement="module/voice/dictation"
+      aria-label={t("chat-composer.dictate")}
+      title={t("chat-composer.dictate")}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={onStart}
+      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-xs text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+    >
+      <Icon name="mic" size={14} stroke={2} className="shrink-0" />
+      <span>{t("chat-composer.dictate")}</span>
     </button>
   );
 }

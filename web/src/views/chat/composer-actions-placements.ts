@@ -32,6 +32,47 @@ export type ComposerPlusMenuEntryID =
 
 export type ComposerToolbarEntryID = Exclude<ComposerActionEntryID, "core/composer.open-attachments" | "core/composer.context-meter">;
 
+export type ComposerOverflowToolbarEntryID =
+  | "core/composer.model"
+  | "module/voice/dictation"
+  | "core/composer.context-meter";
+
+export interface ContextMeterOverflowHandle {
+  label: string;
+  tip: string;
+  open: () => void;
+}
+
+const contextMeterOverflowRegistry = new Map<string, ContextMeterOverflowHandle>();
+const contextMeterOverflowListeners = new Set<() => void>();
+
+function notifyContextMeterOverflow() {
+  for (const listener of contextMeterOverflowListeners) listener();
+}
+
+/** Register a `ContextMeter` moved into the `more` bucket so `+` overflow can open its insights popover. */
+export function registerContextMeterOverflow(key: string, handle: ContextMeterOverflowHandle): () => void {
+  contextMeterOverflowRegistry.set(key, handle);
+  notifyContextMeterOverflow();
+  return () => {
+    if (contextMeterOverflowRegistry.get(key) === handle) {
+      contextMeterOverflowRegistry.delete(key);
+      notifyContextMeterOverflow();
+    }
+  };
+}
+
+export function subscribeContextMeterOverflow(listener: () => void): () => void {
+  contextMeterOverflowListeners.add(listener);
+  return () => {
+    contextMeterOverflowListeners.delete(listener);
+  };
+}
+
+export function getContextMeterOverflow(key: string): ContextMeterOverflowHandle | null {
+  return contextMeterOverflowRegistry.get(key) ?? null;
+}
+
 export const COMPOSER_ACTIONS_DEFAULTS: Readonly<Record<ComposerActionEntryID, UIPlacementVisibility>> = {
   "core/composer.open-attachments": "pinned",
   "core/composer.model": "pinned",
@@ -60,6 +101,8 @@ export interface ResolvedComposerActionsPlacements {
   showContextMeter: boolean;
   /** Right-cluster toolbar entries (`model`, `dictation`, and any promoted `+`-menu shortcuts) in projected order. */
   toolbarOrder: readonly ComposerToolbarEntryID[];
+  /** Toolbar-default entries (`model`, `dictation`, `context-meter`) placed in `more`, rendered in the `+` overflow. */
+  overflowToolbarOrder: readonly ComposerOverflowToolbarEntryID[];
   /** Promoted `+`-menu actions (`pinned`) rendered directly on the composer toolbar. */
   pinnedMenuActions: readonly ComposerPlusMenuEntryID[];
   /** Order of `+`-menu actions & resource groups inside `ComposerPanel` (`from="plus"`). */
@@ -81,8 +124,10 @@ function buildResolved(
   visibility: Readonly<Record<ComposerActionEntryID, UIPlacementVisibility>>,
 ): ResolvedComposerActionsPlacements {
   const toolbarOrder: ComposerToolbarEntryID[] = [];
+  const overflowToolbarOrder: ComposerOverflowToolbarEntryID[] = [];
   const pinnedMenuActions: ComposerPlusMenuEntryID[] = [];
   const plusMenuOrder: ComposerPlusMenuEntryID[] = [];
+  let hasMoreMenuEntry = false;
 
   for (const id of order) {
     const vis = visibility[id];
@@ -91,21 +136,38 @@ function buildResolved(
       if (vis === "pinned") {
         pinnedMenuActions.push(id as ComposerPlusMenuEntryID);
         toolbarOrder.push(id as ComposerToolbarEntryID);
+      } else if (vis === "more") {
+        hasMoreMenuEntry = true;
       }
       continue;
     }
     if (id === "core/composer.model" || id === "module/voice/dictation") {
       if (vis === "pinned") toolbarOrder.push(id);
+      else if (vis === "more") overflowToolbarOrder.push(id);
+      continue;
+    }
+    if (id === "core/composer.context-meter" && vis === "more") {
+      overflowToolbarOrder.push(id);
     }
   }
+
+  const openVisibility = visibility["core/composer.open-attachments"];
+  const hasAnyMore = hasMoreMenuEntry || overflowToolbarOrder.length > 0;
+  // Keep `+` reachable as the overflow host when `open-attachments` is `more` (not `hidden`) and
+  // any `+`/overflow item is reachable, or when a toolbar control has been moved into `more`.
+  const showOpenAttachments =
+    openVisibility === "pinned" ||
+    (openVisibility === "more" && hasAnyMore) ||
+    overflowToolbarOrder.length > 0;
 
   return {
     live,
     visibility,
     order,
-    showOpenAttachments: visibility["core/composer.open-attachments"] === "pinned",
+    showOpenAttachments,
     showContextMeter: visibility["core/composer.context-meter"] === "pinned",
     toolbarOrder,
+    overflowToolbarOrder,
     pinnedMenuActions,
     plusMenuOrder,
   };

@@ -5,7 +5,7 @@
 // PromptComposer.swift): files this chat's tools touched and the session's folder (a query with a slash browses that folder
 // on the session's computer: `src/` lists src), the hub's workspaces in the Persona assistant, other sessions. Picking a
 // folder keeps browsing, a file types `@path `, a workspace or a session becomes a context chip (Composer.tsx).
-import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react";
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { api, enc } from "../../lib/api";
 import { stampedHeaders } from "../../lib/manager-choice";
 import { PickerMenu, type PickerButton } from "./PickerMenu";
@@ -96,6 +96,8 @@ export interface ComposerPanelProps {
   closeOnBack?: boolean;
   /** Projected `core/composer.actions` placements for `from="plus"` (resolved from live store when omitted). */
   menuPlacements?: ResolvedComposerActionsPlacements;
+  /** Toolbar-default composer controls (`model`, `dictation`, `context-meter`) placed in `more` for `from="plus"`. */
+  overflowControls?: ReactNode;
 }
 
 export interface MentionSource {
@@ -488,6 +490,7 @@ function ComposerPanelView({
   handle,
   closeOnBack = true,
   menuPlacements,
+  overflowControls,
   hasSkillStatus,
   q,
   currentSearch,
@@ -621,7 +624,7 @@ function ComposerPanelView({
     if (from !== "plus") return;
     const down = (e: Event) => {
       const target = e.target as Element | null;
-      if (root.current?.contains(target) || target?.closest?.('[data-composer-plus],[data-ui-placement^="core/composer.reference-"]')) return;
+      if (root.current?.contains(target) || target?.closest?.('[data-composer-plus],[data-ui-placement^="core/composer.reference-"],[role="dialog"],[role="menu"]')) return;
       onClose(false);
     };
     document.addEventListener("pointerdown", down);
@@ -693,7 +696,8 @@ function ComposerPanelView({
       renderRow={row} title={skill?.name} detail={skill && <SkillDetail skill={skill} />}
       hasDetails={rows.some(row => row.kind === "skill")}
       onBlur={(e) => {
-        if (from === "plus" && !root.current?.contains(e.relatedTarget as Node | null)) onClose(false);
+        const related = e.relatedTarget as Element | null;
+        if (from === "plus" && !root.current?.contains(related) && !related?.closest?.('[role="dialog"],[role="menu"]')) onClose(false);
       }}
       header={from === "plus" && (
         <div className="relative shrink-0 px-1 pb-1.5">
@@ -727,13 +731,19 @@ function ComposerPanelView({
           />
         </div>
       )}
-      empty={!entries.length && skillStatus !== "loading" && (
+      empty={!entries.length && !(from === "plus" && empty && overflowControls) && skillStatus !== "loading" && (
         <div className="flex h-9 items-center justify-center text-meta text-ink-3">
           {loading ? t("chat-composerpanel.reading_folder") :
             browsing ? t("chat-composerpanel.no_match_in_folder") : t("chat-composerpanel.no_match")}
         </div>
       )}
-      footer={<><SkillCatalogStatus status={skillStatus} />
+      footer={<>
+        {from === "plus" && overflowControls && (
+          <div data-composer-overflow className="mt-1 flex shrink-0 flex-wrap items-center gap-1.5 border-t border-line px-2 pt-1.5 pb-0.5 empty:hidden">
+            {overflowControls}
+          </div>
+        )}
+        <SkillCatalogStatus status={skillStatus} />
         {from === "at" && empty && !rolesFirst && entries.length > 0 && <div className="mt-1 shrink-0 border-t border-line px-2.5 pt-1.5 pb-1 text-xs text-ink-3">{searchLabel}</div>}
       </>} />
   );
