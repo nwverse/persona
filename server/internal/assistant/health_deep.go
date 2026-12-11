@@ -25,8 +25,9 @@ type extensionLeaseAgeReader interface {
 
 // healthDeepReport collects the manager's pool telemetry (:fg/:bg/:ctl), aged idle-in-tx count,
 // re-entrant acquire counter, and extension lease renewal age using the control pool (:ctl)
-// so diagnostics remain responsive even when :fg is completely saturated (#18578).
-func (s *Service) healthDeepReport(ctx context.Context, ext Extensions) assistantwire.HealthDeepReport {
+// so diagnostics remain responsive even when :fg is completely saturated (#18578). store is the manager's store and
+// ext its extensions: a store that is not a database (none, a test's) gives the bare report.
+func healthDeepReport(ctx context.Context, store, ext any) assistantwire.HealthDeepReport {
 	now := time.Now().UTC()
 	rep := assistantwire.HealthDeepReport{
 		OK:          true,
@@ -37,7 +38,7 @@ func (s *Service) healthDeepReport(ctx context.Context, ext Extensions) assistan
 		rep.ExtensionLeaseRenewAgeSeconds = r.ExtensionLeaseRenewAge().Seconds()
 	}
 
-	hdb, ok := s.store().(healthDeepDB)
+	hdb, ok := store.(healthDeepDB)
 	if !ok {
 		return rep
 	}
