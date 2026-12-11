@@ -97,29 +97,6 @@ func (s *Service) larkAgentOverrideSaved(ctx context.Context) bool {
 	return err == nil && (r.Binding.Provider != "" || r.Binding.Model != "" || r.Binding.Effort != "")
 }
 
-// larkAgentChannelOrigin distinguishes the unified larkx channel's ordinary origin from the older explicit
-// lark_agent origin, whose existing follow-the-purpose behavior must stay active even with an empty override.
-func (s *Service) larkAgentChannelOrigin(ctx context.Context, machine, sid string) bool {
-	origin, ref, _, _, ok, err := s.conversationOriginOf(ctx, machine, sid)
-	return err == nil && ok && origin == OriginChannel && ref == "larkx"
-}
-
-func (s *Service) larkAgentConversation(ctx context.Context, machine, sid string) bool {
-	b := &s.origins
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.originsLocked(ctx) {
-		return false
-	}
-	o := b.m[sid]
-	if o == nil || o.MachineID != "" && o.MachineID != machine {
-		return false
-	}
-	// The unified larkx channel keeps its ordinary origin "channel" and records the channel id as ref. Accept both
-	// it and the older explicit lark_agent origin, including conversations started before this purpose was wired.
-	return o.Origin == OriginLarkAgent || o.Origin == OriginChannel && o.Ref == "larkx"
-}
-
 func (s *Service) larkAgentApplyCurrentModel(ctx context.Context, params map[string]any, binding ModelBinding, launcher string, lang i18n.Lang) error {
 	delete(params, "model_fingerprint")
 	delete(params, "proc_fingerprint")
@@ -137,31 +114,31 @@ func (s *Service) larkAgentApplyCurrentModel(ctx context.Context, params map[str
 func (s *Service) larkAgentCurrentExecution(ctx context.Context, machine, sid string, row proto.Session) (models.ConversationExecution, string, error) {
 	st, ok := s.store().(logicalSwitchStore)
 	if !ok {
-		return conversationExecutionNow(machine, row, nil), proto.AssistantExecutionIdentity(sessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher), nil
+		return s.larkAgentExecutionNow(machine, row, nil), proto.AssistantExecutionIdentity(s.larkAgentEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher), nil
 	}
 	logical, err := st.LogicalConversation(ctx, machine, sid)
 	if err != nil {
 		return models.ConversationExecution{}, "", err
 	}
-	current := conversationExecutionNow(machine, row, logical)
+	current := s.larkAgentExecutionNow(machine, row, logical)
 	if logical != nil && logical.Epoch > 1 {
 		if active, ok := logical.Active(); ok {
 			return current, active.Engine, nil
 		}
 	}
-	engine := proto.AssistantExecutionIdentity(sessionEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher)
+	engine := proto.AssistantExecutionIdentity(s.larkAgentEngineAgent(row), row.SourceKind, row.SourceInstanceID, row.Launcher)
 	return current, engine, nil
 }
 
 func (s *Service) larkAgentExecutionIdentity(ctx context.Context, machine, launcher string) (string, error) {
 	_, segments := s.store().(logicalSwitchStore)
 	if segments && s.segmentsEnabled(ctx) {
-		target, err := s.logicalTarget(ctx, machine, launcher)
+		engine, ok, err := s.larkAgentLogicalEngine(ctx, machine, launcher)
 		if err != nil {
 			return "", err
 		}
-		if target.Registered && target.Prepare {
-			return target.Engine, nil
+		if ok {
+			return engine, nil
 		}
 		return "", fmt.Errorf("launcher %q cannot run an existing Lark /agent conversation on %s", launcher, machine)
 	}
