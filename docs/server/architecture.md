@@ -2274,7 +2274,7 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   identity the node resolves for a launcher and whether it prepares a segment (rather than the logical switch's
   target), what a conversation runs on now and the agent a session row runs (`logical_switch.go`'s, not copied), and
   the models, the switch book and the logical send's model step. `start.go` and `logical_calls.go` compile unchanged,
-  through one-line forwarders and a constant in the wire file. The root's three tests send through a whole `Service`
+  through one-line forwarders and a constant in the wire file. The root's tests of it send through a whole `Service`
   (the model and conversation switch rigs), one of them queuing the switch through `hooks.go`; the component's own
   tests hold its decisions to a `platformtest.FakeBase`.
 

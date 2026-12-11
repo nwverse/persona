@@ -33,7 +33,7 @@
 #   replays at their own commits and stay as they are.
 #
 # What stays in the root, and why: the two origin reads (they read the origin book under its lock, and start.go calls
-# them too); the three tests of models_lark_agent_existing_test.go, which send through the whole Service on the root's
+# them too); the tests of models_lark_agent_existing_test.go, which send through the whole Service on the root's
 # model and conversation switch rigs (modelService, newConversationSwitchTestRig). The component's own tests
 # (larkagentmodel/host_test.go) hold its decisions to a fake Host on the platform's fake base.
 # The debt: the forwarders, until start.go calls s.larkAgentModel() itself, and the constant, until start.go and
