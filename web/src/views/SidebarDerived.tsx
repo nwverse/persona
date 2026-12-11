@@ -61,7 +61,7 @@ import { SectionAdd } from "./SectionAdd";
 import { SidebarFilterSegments } from "./SidebarFilterSegments";
 import { BADGE_CLASS, DOT_CLASS, type GoFn, GROUP_FILL, HISTORY_ICON, morePagesLabel, morePagesMenu, type NavPage, pageIconStyle, pageLabel, type RegFn, type RowMenuFn, Section, TITLE_ICON_TOUCH, useActiveKey, useGo, useNavPages, useSidebarGlide } from "./SidebarParts";
 import { NavPageIcon } from "./extensions/NavPageIcon";
-import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SubHeading, unreadShown } from "./SidebarRows";
+import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SidebarConversationsPlacementContext, SubHeading, unreadShown } from "./SidebarRows";
 import type { WorkspaceTreeActions } from "./SidebarTree";
 import { CollapseButton, PagesTally } from "./SidebarRail";
 import type { PageSection } from "../lib/sidebar-pages";
@@ -75,6 +75,9 @@ import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import {
   DEFAULT_SIDEBAR_AGENTS,
   NAV_CONVERSATION_DISPLAY,
+  NAV_CONVERSATION_PINNED_SECTION,
+  NAV_CONVERSATION_RECENT_SECTION,
+  NAV_CONVERSATION_TAG_GROUPS,
   NAV_FULLSCREEN,
   NAV_OPEN_SPLIT,
   NAV_SEARCH_CHATS,
@@ -387,9 +390,11 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   const onConvMenu = useCallback<RowMenuFn>((s, anchor, at) => setConvMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at })), []);
   const onMainMenu = useCallback<RowMenuFn>((s, anchor, at) => setConvMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at, main: true })), []);
   if (convMenu?.main && convMenu.s.session_id !== assistant?.main) setConvMenu(null);
-  const hasDirections = directions.length > 0;
-  const hasSubgroups = hasDirections || hasPinnedTags;
-  const hasMineRows = hasDirections || hasPinnedTags || recent.length > 0;
+  const hasDirections = convPlacement.showPinnedSection && directions.length > 0;
+  const showTagGroups = convPlacement.showTagGroups && hasPinnedTags;
+  const showRecent = convPlacement.showRecentSection;
+  const hasSubgroups = hasDirections || showTagGroups;
+  const hasMineRows = hasDirections || showTagGroups || (showRecent && recent.length > 0);
   const [recentFolded, toggleRecent] = useFolded("recent-chats", false, { holds: recent.some((c) => revealKey === `j:${c.session_id}`), locateGen: locate.locateGen });
   const unreadRecent = recent.filter(unreadShown).length;
   const effectiveChatSubTab: ChatSubTab = chatSubTab === "continuations" && continuations.length === 0
@@ -475,6 +480,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   return (
     <LocateGeneration.Provider value={locate.locateGen}>
     <SidebarLocateContext.Provider value={locate.contextValue}>
+    <SidebarConversationsPlacementContext.Provider value={convPlacement}>
     <InSidebarRoot.Provider value>
     <aside data-sidebar-root data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"} className="flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
@@ -557,7 +563,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                 </div>
                 {convPlacement.actions.map((id) =>
                   id === NAV_CONVERSATION_DISPLAY ? (
-                    <SidebarRowDisplayButton key={id} placementId={id} />
+                    <SidebarRowDisplayButton key={id} placementId={id} convPlacement={convPlacement} />
                   ) : (
                     <SectionAdd key={id} placementId={id} icon="compose" label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} />
                   ),
@@ -599,56 +605,74 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                   <>
                     {hasMineRows ? (
                       <InGroupFill.Provider value>
-                        <div className={GROUP_FILL}>
-                          <SidebarDirectionsSection
-                            directions={directions}
-                            nameOf={directionName}
-                            renderRow={directionRow}
-                            reg={reg}
-                            hover={hover}
-                            go={go}
-                            onNavigate={onNavigate}
-                            onReorder={onReorderDirections}
-                            directionTree={directionTree ?? null}
-                          />
-                          <div onPointerDown={arrangeDown} onPointerEnter={preloadHoldArrange}>
-                            {hasPinnedTags && (
-                              <Suspense fallback={null}>
-                                <SidebarTagGroups
-                                  groups={pinnedTagGroups}
-                                  isGroupFolded={isTagGroupFolded}
-                                  onToggleGroup={toggleTagGroup}
-                                  counts={counts}
-                                  isExpandable={hasConversationChildren}
-                                  renderRow={conversationRow}
-                                  editable={canGroup}
-                                  onEdit={(tag, anchor) => setGroupEditor({ tag, anchor })}
-                                  onReorder={(next) => void groupWrites().then((m) => m.saveGroups(next))}
-                                  onUngroup={(tag) => void groupWrites().then((m) => m.ungroup(tag))}
-                                />
-                              </Suspense>
-                            )}
-                            {hasSubgroups ? (
-                              recent.length > 0 && (
-                                <>
-                                  <div data-arrange-group-head={canGroup ? "" : undefined} className="rounded-control">
-                                    <SubHeading
-                                      label={t("sidebar.recent_chats")}
-                                      folded={recentFolded}
-                                      onToggle={toggleRecent}
-                                      help={t("sidebar.recent_chats_help")}
-                                      tally={recentFolded && unreadRecent > 0 ? <StateTally chats counts={{ needs_you: 0, working: 0, bg_waiting: 0, unread: unreadRecent }} /> : undefined}
+                        <div className={GROUP_FILL} onPointerDown={arrangeDown} onPointerEnter={preloadHoldArrange}>
+                          {convPlacement.sectionOrder.map((sectionId) => {
+                            if (sectionId === NAV_CONVERSATION_PINNED_SECTION) {
+                              return hasDirections ? (
+                                <div key={sectionId} data-ui-placement={sectionId}>
+                                  <SidebarDirectionsSection
+                                    directions={directions}
+                                    nameOf={directionName}
+                                    renderRow={directionRow}
+                                    reg={reg}
+                                    hover={hover}
+                                    go={go}
+                                    onNavigate={onNavigate}
+                                    onReorder={onReorderDirections}
+                                    directionTree={directionTree ?? null}
+                                  />
+                                </div>
+                              ) : null;
+                            }
+                            if (sectionId === NAV_CONVERSATION_TAG_GROUPS) {
+                              return showTagGroups ? (
+                                <div key={sectionId} data-ui-placement={sectionId}>
+                                  <Suspense fallback={null}>
+                                    <SidebarTagGroups
+                                      groups={pinnedTagGroups}
+                                      isGroupFolded={isTagGroupFolded}
+                                      onToggleGroup={toggleTagGroup}
+                                      counts={counts}
+                                      isExpandable={hasConversationChildren}
+                                      renderRow={conversationRow}
+                                      editable={canGroup}
+                                      onEdit={(tag, anchor) => setGroupEditor({ tag, anchor })}
+                                      onReorder={(next) => void groupWrites().then((m) => m.saveGroups(next))}
+                                      onUngroup={(tag) => void groupWrites().then((m) => m.ungroup(tag))}
                                     />
-                                  </div>
-                                  <Collapse open={!recentFolded} sidebarFold>
-                                    <div className="sidebar-indent" inert={recentFolded || undefined} data-arrange-group="">
-                                      {recent.map((c) => conversationRow(c, recentSlots))}
+                                  </Suspense>
+                                </div>
+                              ) : null;
+                            }
+                            if (sectionId === NAV_CONVERSATION_RECENT_SECTION) {
+                              if (!showRecent) return null;
+                              return hasSubgroups ? (
+                                recent.length > 0 ? (
+                                  <div key={sectionId} data-ui-placement={sectionId}>
+                                    <div data-arrange-group-head={canGroup ? "" : undefined} className="rounded-control">
+                                      <SubHeading
+                                        label={t("sidebar.recent_chats")}
+                                        folded={recentFolded}
+                                        onToggle={toggleRecent}
+                                        help={t("sidebar.recent_chats_help")}
+                                        tally={recentFolded && unreadRecent > 0 ? <StateTally chats counts={{ needs_you: 0, working: 0, bg_waiting: 0, unread: unreadRecent }} /> : undefined}
+                                      />
                                     </div>
-                                  </Collapse>
-                                </>
-                              )
-                            ) : recent.map((c) => conversationRow(c, recentSlots))}
-                          </div>
+                                    <Collapse open={!recentFolded} sidebarFold>
+                                      <div className="sidebar-indent" inert={recentFolded || undefined} data-arrange-group="">
+                                        {recent.map((c) => conversationRow(c, recentSlots))}
+                                      </div>
+                                    </Collapse>
+                                  </div>
+                                ) : null
+                              ) : (
+                                <div key={sectionId} data-ui-placement={sectionId}>
+                                  {recent.map((c) => conversationRow(c, recentSlots))}
+                                </div>
+                              );
+                            }
+                            return null;
+                          })}
                         </div>
                       </InGroupFill.Provider>
                     ) : (
@@ -786,6 +810,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
       {footerPlacement.showUsage && <SidebarUsage />}
     </aside>
     </InSidebarRoot.Provider>
+    </SidebarConversationsPlacementContext.Provider>
     </SidebarLocateContext.Provider>
     </LocateGeneration.Provider>
   );

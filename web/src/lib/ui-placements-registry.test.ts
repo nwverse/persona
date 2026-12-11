@@ -19,12 +19,14 @@ import { fileBrowserToolbarPlacementBinding } from "../views/session/files/file-
 import { filePreviewToolbarPlacementBinding } from "../views/session/files/file-preview-toolbar-placements";
 import { workspaceTabsPlacementBinding } from "../views/session/files/workspace-tabs-placements";
 import { sidebarConversationMenuPlacementBinding } from "../views/sidebar-conversation-menu-placements";
+import { sidebarHoverCardPlacementBinding } from "../views/sidebar-hover-card-placements";
 import {
   sidebarAgentsPlacementBinding,
   sidebarConversationsPlacementBinding,
   sidebarFooterPlacementBinding,
   sidebarHeaderPlacementBinding,
 } from "../views/sidebar-placements";
+import { usagePopoverPlacementBinding } from "../views/usage-popover-placements";
 import { projectsSpacesActionsPlacementBinding } from "../views/spaces/spaces-actions-placements";
 import { tasksBoardToolbarPlacementBinding } from "../views/tasks/tasks-board-toolbar-placements";
 import { tasksDetailToolbarPlacementBinding } from "../views/tasks/tasks-detail-toolbar-placements";
@@ -221,8 +223,13 @@ describe("Web placement composition root", () => {
     ]);
   });
 
-  it("reconciles Phase 7-0 sidebar-agents and sidebar-footer bindings against WEB_UI_PLACEMENT_REGISTRY", () => {
-    for (const binding of [sidebarAgentsPlacementBinding, sidebarFooterPlacementBinding]) {
+  it("reconciles Phase 7-0 and Phase 8-1 sidebar & usage bindings against WEB_UI_PLACEMENT_REGISTRY", () => {
+    for (const binding of [
+      sidebarAgentsPlacementBinding,
+      sidebarFooterPlacementBinding,
+      sidebarHoverCardPlacementBinding,
+      usagePopoverPlacementBinding,
+    ]) {
       const region = regions.find((r) => r.id === binding.region);
       expect(region, binding.region).toBeDefined();
       expect("entries" in region! && region.entries.map(entryID).sort()).toEqual(
