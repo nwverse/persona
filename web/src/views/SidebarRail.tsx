@@ -23,7 +23,7 @@ import { mainDirectionCounts, useMainWaiting } from "./assistant/use-main-waitin
 import type { UIColor } from "../lib/extension-ui-v6";
 import { ShellLive } from "../core/ShellSlots";
 import { usePublicUIPlacements } from "../lib/ui-placements-client";
-import { NAV_SEARCH_CHATS, projectSidebarConversations, projectSidebarHeader } from "./sidebar-placements";
+import { NAV_SEARCH_CHATS, NAV_SIDEBAR_AGENTS_ADD, projectSidebarAgents, projectSidebarConversations, projectSidebarHeader } from "./sidebar-placements";
 
 export const SIDEBAR_CONTROL = "touch-hit relative z-10 flex shrink-0 items-center justify-center rounded-control text-ink-3 transition-[background-color,color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.94]";
 
@@ -88,6 +88,7 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
   const publicPlacements = usePublicUIPlacements();
   const headerPlacement = useMemo(() => projectSidebarHeader(publicPlacements, "regular"), [publicPlacements]);
   const convPlacement = useMemo(() => projectSidebarConversations(publicPlacements, "regular"), [publicPlacements]);
+  const agentsPlacement = useMemo(() => projectSidebarAgents(publicPlacements, "regular"), [publicPlacements]);
   const [moreMenu, setMoreMenu] = useState<HTMLElement | null>(null);
   const bindings = useBindings();
   const activeKey = useActiveKey(route);
@@ -193,10 +194,12 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
       {/* what a module keeps live away from its page (a voice call, #20622) */}
       <ShellLive place="rail" />
       {/* a new Agent at the foot; the connection is the assistant's mark at the top, as in the open sidebar */}
-      {/* ui-placement-ok: starts an Agent from the rail footer */}
-      <button type="button" onClick={onNewAgent} aria-label={t("sidebar.new_agent")} title={t("sidebar.new_agent")} className={cx(RAIL_ITEM, "mt-2 text-ink-3 hover:bg-hover hover:text-ink")}>
-        <Icon name="plus" size={15} stroke={1.8} />
-      </button>
+      {agentsPlacement.showAdd && (
+        // ui-placement-ok: starts an Agent from the rail footer
+        <button type="button" data-ui-placement={NAV_SIDEBAR_AGENTS_ADD} onClick={onNewAgent} aria-label={t("sidebar.new_agent")} title={t("sidebar.new_agent")} className={cx(RAIL_ITEM, "mt-2 text-ink-3 hover:bg-hover hover:text-ink")}>
+          <Icon name="plus" size={15} stroke={1.8} />
+        </button>
+      )}
     </aside>
   );
 }

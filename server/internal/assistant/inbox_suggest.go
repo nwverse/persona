@@ -700,7 +700,7 @@ suggestionKept:
 		}
 	}
 	if from == nil && it.Agent != nil {
-		it.Agent.RecoveryAttempts = 0
+		it.Agent.RecoveryAttempts, it.Agent.TurnRetries = 0, 0
 	}
 	id := it.ID
 	version := it.SuggestSeq

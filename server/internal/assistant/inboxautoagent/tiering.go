@@ -2,16 +2,16 @@ package inboxautoagent
 
 import (
 	"errors"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 var (
-	reWorkIssueRef = regexp.MustCompile(`(?i)(?:^|[\s(\[（【])(?:#\d{2,}|(?:pr|mr)\s*[!#]?\d+)`) // i18n-ignore: matches full-width brackets before issue/PR refs
-	reWorkFileExt  = regexp.MustCompile(`(?i)[a-z0-9_/-]\.(?:go|ts|tsx|js|jsx|py|rb|rs|java|kt|cpp|cc|h|sql|json|yaml|yml|toml|md|csv|xlsx|xls|pdf|log|sh|proto|thrift)\b`)
+	reWorkIssueRef = lazyre.New(`(?i)(?:^|[\s(\[（【])(?:#\d{2,}|(?:pr|mr)\s*[!#]?\d+)`) // i18n-ignore: matches full-width brackets before issue/PR refs
+	reWorkFileExt  = lazyre.New(`(?i)[a-z0-9_/-]\.(?:go|ts|tsx|js|jsx|py|rb|rs|java|kt|cpp|cc|h|sql|json|yaml|yml|toml|md|csv|xlsx|xls|pdf|log|sh|proto|thrift)\b`)
 
 	workResearchSignals = []string{
 		// URLs, attachments, media, and document links

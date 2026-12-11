@@ -73,12 +73,20 @@ import { mainDirectionCounts, useMainWaiting } from "./assistant/use-main-waitin
 import { ShellLive } from "../core/ShellSlots";
 import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import {
+  DEFAULT_SIDEBAR_AGENTS,
   NAV_CONVERSATION_DISPLAY,
   NAV_FULLSCREEN,
   NAV_OPEN_SPLIT,
   NAV_SEARCH_CHATS,
+  NAV_SIDEBAR_AGENTS_ADD,
+  NAV_SIDEBAR_AGENTS_SECTION,
+  NAV_SIDEBAR_HISTORY,
+  NAV_SIDEBAR_TERMINAL,
+  projectSidebarAgents,
   projectSidebarConversations,
+  projectSidebarFooter,
   projectSidebarHeader,
+  type ProjectedSidebarAgents,
 } from "./sidebar-placements";
 import { SidebarFullscreenButton } from "./SidebarFullscreenButton";
 
@@ -228,6 +236,14 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     () => projectSidebarConversations(publicPlacements, placementFormFactor, localRecentCount),
     [publicPlacements, placementFormFactor, localRecentCount],
   );
+  const agentsPlacement = useMemo(
+    () => projectSidebarAgents(publicPlacements, placementFormFactor),
+    [publicPlacements, placementFormFactor],
+  );
+  const footerPlacement = useMemo(
+    () => projectSidebarFooter(publicPlacements, placementFormFactor),
+    [publicPlacements, placementFormFactor],
+  );
   const recentCount = convPlacement.recentLimit;
   const ownChats = recentConversations(mainline, assistant?.main, leaders, background, false, assistant?.conversation_order);
   // the conversation groups (#25940), as in Sidebar.tsx
@@ -296,7 +312,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
       setSavedPrimaryTab("local");
     }
   }, [hasDimFilter]);
-  const showWorkTabs = active && !(narrow && route.name === "agent-list");
+  const showWorkTabs = active && agentsPlacement.showSection && !(narrow && route.name === "agent-list");
   const primaryTab: PrimaryTab = !chats && savedPrimaryTab === "chats"
     ? (todosSupported === false ? "local" : "dispatched")
     : !showWorkTabs && chats
@@ -460,7 +476,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     <LocateGeneration.Provider value={locate.locateGen}>
     <SidebarLocateContext.Provider value={locate.contextValue}>
     <InSidebarRoot.Provider value>
-    <aside data-sidebar-root className="flex h-full w-full flex-col bg-canvas">
+    <aside data-sidebar-root data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"} className="flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
         <div className={cx("flex items-center gap-0.5", hideCollapse ? "mb-1" : "mb-2")}>
           <div className="min-w-0 flex-1" data-ui-placement="core/navigation.switch-assistant" data-ui-protected="true"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
@@ -523,7 +539,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
         ) : (
           <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} notice={pageNotice} />
         )}
-        <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} /></Suspense>
+        {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} /></Suspense>}
         {narrow && sections
           .filter((g) => g.id && g.pages.length > 0)
           .map((g) => <PageGroup showHubNotice={active} key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}
@@ -660,7 +676,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
             )}
 
             {showWorkTabs && primaryTab === "dispatched" && (
-              <div data-sidebar-agents>
+              <div data-sidebar-agents data-ui-placement={NAV_SIDEBAR_AGENTS_SECTION}>
                 <DispatchedTasksPanel
                   model={dispatchedModel}
                   activeKey={revealKey}
@@ -668,13 +684,13 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                   onOpenTask={narrow ? undefined : onOpenTaskPopover}
                   onNavigate={onNavigate}
                   reg={reg}
-                  trailing={!workBrowserReady ? <AgentsAdd onNewAgent={onNewAgent} onNavigate={onNavigate} className={TITLE_ICON_TOUCH} /> : undefined}
+                  trailing={!workBrowserReady && agentsPlacement.showAdd ? <AgentsAdd onNewAgent={onNewAgent} onNavigate={onNavigate} className={TITLE_ICON_TOUCH} placementId={NAV_SIDEBAR_AGENTS_ADD} /> : undefined}
                 />
               </div>
             )}
 
             {showWorkTabs && primaryTab === "local" && (
-              <div data-sidebar-agents>
+              <div data-sidebar-agents data-ui-placement={NAV_SIDEBAR_AGENTS_SECTION}>
                 <Suspense fallback={<ListLoading />}>
                   <LocalAgentsTab
                     workspaceActions={workspaceActions}
@@ -684,10 +700,11 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                     go={go}
                     onNewAgent={onNewAgent}
                     onNavigate={onNavigate}
-                    add={!workBrowserReady}
+                    add={!workBrowserReady && agentsPlacement.showAdd}
                     foldable
                     localOnly={localOnly}
                     hubUnreachable={hubUnreachable}
+                    agentsPlacement={agentsPlacement}
                   />
                 </Suspense>
               </div>
@@ -701,10 +718,16 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
 
         <PersonalAgents reg={reg} hover={hover} activeKey={activeKey} go={go} />
 
-        {active && workBrowserReady && <PendingAgents route={route} reg={reg} hover={hover} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} />}
-        {!workBrowserReady && <NavRow k="terminal" reg={reg} hover={hover} active={activeKey === "terminal"} to={{ name: "terminal" }} go={go} label={t("work-entry.title")} icon={HISTORY_ICON} />}
+        {active && workBrowserReady && agentsPlacement.showSection && <PendingAgents route={route} reg={reg} hover={hover} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} agentsPlacement={agentsPlacement} />}
+        {active && workBrowserReady && !agentsPlacement.showSection && (
+          <>
+            {agentsPlacement.showHistory && <NavRow k="work:all" placementId={NAV_SIDEBAR_HISTORY} reg={reg} hover={hover} active={false} to={{ name: "terminal" }} go={go} label={t("work-entry.all")} icon={HISTORY_ICON} />}
+            {shellEntry && agentsPlacement.showTerminal && <NavRow k="shell" placementId={NAV_SIDEBAR_TERMINAL} reg={reg} hover={hover} active={route.name === "shell"} to={{ name: "shell" }} go={goShell} label={t("sidebar.nav_shell")} icon="terminal" />}
+          </>
+        )}
+        {!workBrowserReady && agentsPlacement.showHistory && <NavRow k="terminal" placementId={NAV_SIDEBAR_HISTORY} reg={reg} hover={hover} active={activeKey === "terminal"} to={{ name: "terminal" }} go={go} label={t("work-entry.title")} icon={HISTORY_ICON} />}
         {/* Terminal (/shell) beside History: in the Pending section when that is drawn, else here (lib/shell-entry.ts) */}
-        {shellEntry && !(active && workBrowserReady) && <NavRow k="shell" reg={reg} hover={hover} active={route.name === "shell"} to={{ name: "shell" }} go={goShell} label={t("sidebar.nav_shell")} icon="terminal" />}
+        {shellEntry && agentsPlacement.showTerminal && !(active && workBrowserReady) && <NavRow k="shell" placementId={NAV_SIDEBAR_TERMINAL} reg={reg} hover={hover} active={route.name === "shell"} to={{ name: "shell" }} go={goShell} label={t("sidebar.nav_shell")} icon="terminal" />}
         </div>
       </div>
       </div>
@@ -760,7 +783,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
       {/* what a module keeps live away from its page (a voice call, #20622): nothing is drawn while nothing is */}
       <ShellLive place="sidebar" />
       {/* subscription rate-limit windows (#2432): nothing is drawn without data */}
-      <SidebarUsage />
+      {footerPlacement.showUsage && <SidebarUsage />}
     </aside>
     </InSidebarRoot.Provider>
     </SidebarLocateContext.Provider>
@@ -781,8 +804,8 @@ function useGoShell(go: GoFn, route: Route): GoFn {
   }), [go, onShell]);
 }
 
-function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAgents, onCodeProjects }: {
-  route: Route; reg: RegFn; hover: (key: string | null) => void; go: GoFn; onNewAgent: () => void; onNavigate?: () => void; onShowAgents?: () => void; onCodeProjects?: () => void;
+function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAgents, onCodeProjects, agentsPlacement = DEFAULT_SIDEBAR_AGENTS }: {
+  route: Route; reg: RegFn; hover: (key: string | null) => void; go: GoFn; onNewAgent: () => void; onNavigate?: () => void; onShowAgents?: () => void; onCodeProjects?: () => void; agentsPlacement?: ProjectedSidebarAgents;
 }) {
   const scope = useScope();
   const { sessions, loaded } = usePendingWorkSessions(scope.several ? scope.id : undefined);
@@ -794,7 +817,8 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
   const goShell = useGoShell(go, route);
   const [folded, toggle] = useFolded("work-pending", false, { all: false });
   return (
-    <Section top title={t("work-entry.pending")} folded={folded} onToggle={toggle} right={<>{onCodeProjects && <SectionAdd icon="folder" label={t("lib-agent-groups.by_code_projects")} onClick={onCodeProjects} />}{onShowAgents && <SectionAdd icon="agent" label={t("work-entry.all")} onClick={onShowAgents} />}<AgentsAdd onNewAgent={onNewAgent} onNavigate={onNavigate} /></>}>
+    <div data-ui-placement={NAV_SIDEBAR_AGENTS_SECTION}>
+    <Section top title={t("work-entry.pending")} folded={folded} onToggle={toggle} right={<>{onCodeProjects && <SectionAdd icon="folder" label={t("lib-agent-groups.by_code_projects")} onClick={onCodeProjects} />}{onShowAgents && <SectionAdd icon="agent" label={t("work-entry.all")} onClick={onShowAgents} />}{agentsPlacement.showAdd && <AgentsAdd onNewAgent={onNewAgent} onNavigate={onNavigate} placementId={NAV_SIDEBAR_AGENTS_ADD} />}</>}>
       {loaded && !rows.length && <p className="px-2 py-1.5 text-label text-ink-3">{t("work-entry.pending_empty")}</p>}
       {rows.map((row) => {
         const card = row.cards[0];
@@ -806,9 +830,10 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
           label={label} title={[label, machineWithHub(row.machineId, machines), row.cards.length > 1 ? t("sidebar.pending_requests_badge_title", { count: row.cards.length }) : ""].filter(Boolean).join(" · ")} icon="chat" dot="needs_you"
           badge={row.cards.length > 1 ? row.cards.length : undefined} badgeTone="attention" badgeLabel={row.cards.length > 1 ? t("sidebar.pending_requests_badge_title", { count: row.cards.length }) : undefined} />;
       })}
-      <NavRow k="work:all" reg={reg} hover={hover} active={false} to={{ name: "terminal" }} go={go} label={t("work-entry.all")} icon={HISTORY_ICON} />
-      {shellEntry && <NavRow k="shell" reg={reg} hover={hover} active={route.name === "shell"} to={{ name: "shell" }} go={goShell} label={t("sidebar.nav_shell")} icon="terminal" />}
+      {agentsPlacement.showHistory && <NavRow k="work:all" placementId={NAV_SIDEBAR_HISTORY} reg={reg} hover={hover} active={false} to={{ name: "terminal" }} go={go} label={t("work-entry.all")} icon={HISTORY_ICON} />}
+      {shellEntry && agentsPlacement.showTerminal && <NavRow k="shell" placementId={NAV_SIDEBAR_TERMINAL} reg={reg} hover={hover} active={route.name === "shell"} to={{ name: "shell" }} go={goShell} label={t("sidebar.nav_shell")} icon="terminal" />}
     </Section>
+    </div>
   );
 }
 
