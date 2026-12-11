@@ -52,32 +52,70 @@ function managed<const ID extends StableID>(
  */
 export const WEB_UI_PLACEMENT_REGISTRY = {
   "agents.directory-actions": [
-    items("core/agents.directory-actions", "core/agents.directory-search", "core/agents.directory-filters",
-      "core/agents.directory-grouping", "core/agents.directory-sort", "core/agents.directory-style",
-      "core/agents.directory-new-agent", "core/agents.directory-new-terminal", "core/agents.directory-shell",
-      "core/agents.directory-terminal-history", "core/agents.directory-new-in-group", "core/agents.directory-group-actions"),
+    {
+      ...items("core/agents.directory-actions", "core/agents.directory-search", "core/agents.directory-filters",
+        "core/agents.directory-grouping", "core/agents.directory-sort", "core/agents.directory-style",
+        "core/agents.directory-new-agent", "core/agents.directory-new-terminal", "core/agents.directory-shell",
+        "core/agents.directory-terminal-history", "core/agents.directory-new-in-group", "core/agents.directory-group-actions"),
+      migratedHosts: [
+        "web/src/views/AgentsPage.tsx",
+        "web/src/views/agents/AgentChatListControls.tsx",
+        "web/src/views/agents/AgentFilterMenu.tsx",
+        "web/src/views/agents/AgentsAdd.tsx",
+        "web/src/views/agents/AgentsDirectory.tsx",
+        "web/src/views/agents/AgentsView.tsx",
+        "web/src/views/agents/GroupedSessions.tsx",
+        "web/src/views/agents/LocalAgentsTab.tsx",
+      ],
+    },
   ],
   "agents.history-archived-and-comparison": [
-    items("core/agents.history-actions", "core/agents.history-filter", "core/agents.history-resume", "core/agents.history-refresh",
-      "core/agents.history-restore", "core/agents.history-compare-runs"),
+    {
+      ...items("core/agents.history-actions", "core/agents.history-filter", "core/agents.history-resume", "core/agents.history-refresh",
+        "core/agents.history-restore", "core/agents.history-compare-runs"),
+      migratedHosts: [
+        "web/src/views/CompareRuns.tsx",
+        "web/src/views/agents/AgentArchives.tsx",
+        "web/src/views/agents/HistoryBrowser.tsx",
+      ],
+    },
     surface("core/agents.history-content"),
   ],
   "agents.launch-and-worktree-actions": [
     surface("core/agents.launch-surface"),
-    items("core/agents.worktree-actions", "core/agents.worktree-open", "core/agents.worktree-new-agent",
-      "core/agents.worktree-new-child", "core/agents.worktree-rename", "core/agents.worktree-copy-name",
-      "core/agents.worktree-copy-path", "core/agents.worktree-parent", "core/agents.worktree-close",
-      "core/agents.worktree-delete", "core/agents.worktree-close-space"),
+    {
+      ...items("core/agents.worktree-actions", "core/agents.worktree-open", "core/agents.worktree-new-agent",
+        "core/agents.worktree-new-child", "core/agents.worktree-rename", "core/agents.worktree-copy-name",
+        "core/agents.worktree-copy-path", "core/agents.worktree-parent", "core/agents.worktree-close",
+        "core/agents.worktree-delete", "core/agents.worktree-close-space"),
+      migratedHosts: [
+        "web/src/views/WorktreeActions.tsx",
+        "web/src/views/WorktreeActionsMenu.tsx",
+      ],
+    },
   ],
   "agents.row-menu": [
-    items("core/agents.row-menu", "core/agents.row-seen", "core/agents.row-attach", "core/agents.row-open-spatial",
-      "core/agents.row-open-split", "core/agents.row-pin", "core/agents.row-rename", "core/agents.row-mute",
-      "core/agents.row-hand-off", "core/agents.row-link-todo", "core/agents.row-unlink-todo", "core/agents.row-move-direction",
-      "core/agents.row-copy-folder", "core/agents.row-copy-resume", "core/agents.row-archive", "core/agents.row-close", "core/agents.row-delete"),
+    {
+      ...items("core/agents.row-menu", "core/agents.row-seen", "core/agents.row-attach", "core/agents.row-open-spatial",
+        "core/agents.row-open-split", "core/agents.row-pin", "core/agents.row-rename", "core/agents.row-mute",
+        "core/agents.row-hand-off", "core/agents.row-link-todo", "core/agents.row-unlink-todo", "core/agents.row-move-direction",
+        "core/agents.row-copy-folder", "core/agents.row-copy-resume", "core/agents.row-archive", "core/agents.row-close", "core/agents.row-delete"),
+      migratedHosts: [
+        "web/src/views/AgentMenus.tsx",
+        "web/src/views/AgentRowMenu.tsx",
+        "web/src/views/agents/LocalAgentsTab.tsx",
+      ],
+    },
   ],
   "agents.workspace-board": [
-    items("core/agents.workspace-board-toolbar", "core/agents.board-select", "core/agents.board-move", "core/agents.board-pin",
-      "core/agents.board-rename", "core/agents.board-reorder"),
+    {
+      ...items("core/agents.workspace-board-toolbar", "core/agents.board-select", "core/agents.board-move", "core/agents.board-pin",
+        "core/agents.board-rename", "core/agents.board-reorder"),
+      migratedHosts: [
+        "web/src/views/WorkspaceBoard.tsx",
+        "web/src/views/workspace-board/BulkControls.tsx",
+      ],
+    },
     surface("core/agents.workspace-board-content"),
   ],
   "conversation.activity-and-accessories": [

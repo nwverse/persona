@@ -366,7 +366,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(20);
+    expect(WORKBENCH_REGIONS.length).toBe(25);
     for (const id of [
       "core/schedules.automation-toolbar",
       "core/devices.actions",
@@ -569,6 +569,17 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
     expect(host.querySelector('[data-testid="uil-preview-overview"]')).not.toBeNull();
     expect(host.querySelectorAll("[data-overview-preview-card]")).toHaveLength(4);
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scene-btn="agents"]')!.click();
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="uil-preview-agents"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.directory-actions"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.row-menu"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.worktree-actions"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.history-actions"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.workspace-board-toolbar"]')).not.toBeNull();
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click();
@@ -880,9 +891,15 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    // Non-fullscreen Feed shows all 20 public regions + 1 assistant-private Saved Prompts region;
-    // filter to "workspace" narrows to 8 regions (Overview Cards, File Toolbar, File Preview, Inbox Filter Bar, Schedules, Devices, Spaces, Web Preview)
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(21);
+    // Non-fullscreen Feed shows all 25 public regions + 1 assistant-private Saved Prompts region;
+    // filter to "agents" narrows to 5 regions, and "workspace" narrows to 8 regions
+    // (Overview Cards, File Toolbar, File Preview, Inbox Filter Bar, Schedules, Devices, Spaces, Web Preview)
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(26);
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
+    });
+    await flush();
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(5);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="workspace"]')!.click();
     });
