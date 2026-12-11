@@ -24,16 +24,18 @@ type CardDiffGroup struct {
 	Note       string          `json:"note,omitempty"`
 }
 
+type ApprovalModelID string
+
 type CandidateDiff struct {
-	Change      string `json:"change"`
-	ChangeLabel string `json:"change_label"`
-	Order       string `json:"order"`
-	Launcher    string `json:"launcher"`
-	Model       string `json:"model"`
-	ModelID     string `json:"model_id,omitempty"`
-	Effort      string `json:"effort"`
-	Permission  string `json:"permission"`
-	Options     string `json:"options,omitempty"`
+	Change      string          `json:"change"`
+	ChangeLabel string          `json:"change_label"`
+	Order       string          `json:"order"`
+	Launcher    string          `json:"launcher"`
+	Model       string          `json:"model"`
+	ModelID     ApprovalModelID `json:"model_id,omitempty"`
+	Effort      string          `json:"effort"`
+	Permission  string          `json:"permission"`
+	Options     string          `json:"options,omitempty"`
 }
 
 // An absent After shows a single value, for example an unchanged description.

@@ -105,7 +105,7 @@ func candidateDiff(l i18n.Lang, candidate assistantwire.TierCandidate, models ma
 	}
 	return CandidateDiff{
 		Change: state, ChangeLabel: DiffLabel(l, state), Order: order, Launcher: candidate.Launcher,
-		Model: DiffDefault(l, model), ModelID: candidate.Model, Effort: DiffEffort(l, candidate.Effort),
+		Model: DiffDefault(l, model), ModelID: assistantwire.ApprovalModelID(candidate.Model), Effort: DiffEffort(l, candidate.Effort),
 		Permission: DiffPermission(l, candidate.PermissionMode), Options: strings.Join(options, " · "),
 	}
 }

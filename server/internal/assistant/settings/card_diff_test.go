@@ -32,7 +32,7 @@ func TestTierApprovalDiffShowsReplacementAndExactIdentifiers(t *testing.T) {
 	group := shown.Diff.Groups[0]
 	rows := group.Candidates
 	if string(shown.Value) != string(original) || shown.Diff.Context != "Review this proposal." || group.Title != "Economy · core" ||
-		len(rows) != 3 || rows[0].Change != "removed" || rows[0].Order != "1" || rows[0].ModelID != oldID ||
+		len(rows) != 3 || rows[0].Change != "removed" || rows[0].Order != "1" || string(rows[0].ModelID) != oldID ||
 		rows[0].Permission != "Skip confirmations" || rows[1].Change != "added" || rows[1].Model != "new-model" ||
 		rows[1].Effort != "High" || rows[2].Change != "unchanged" || rows[2].Order != "2" {
 		t.Fatalf("wrong approval card: %s", input)
