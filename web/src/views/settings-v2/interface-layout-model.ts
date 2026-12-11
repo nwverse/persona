@@ -131,8 +131,8 @@ const BUCKET_SCOPED_FALLBACK_REGIONS = new Set<string>([
 
 /**
  * Legacy sidebar-conversations action buttons that `sidebar-placements.ts` hides once the region
- * bucket exists without them; Phase 7-0 entries (`conversation-status-counts`,
- * `conversation-hover-card`, `conversation-view-all`) fall back to `pinned` until adopted.
+ * bucket exists without them; Phase 7-0 & Phase 8-1 entries (status counts, hover card, view all,
+ * conversation sections, direction to-dos/details, and per-row metadata) fall back to `pinned` until adopted.
  */
 const SIDEBAR_CONVERSATIONS_BUCKET_GATED_ENTRIES = new Set<string>([
   "core/navigation.conversation-display",
