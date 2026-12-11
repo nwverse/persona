@@ -88,8 +88,25 @@ tap or type while a task runs. It is off by default and needs the app's accessib
 - Each relay call runs with the hub's deadline (`timeout` past it) and a relay cancel ends it (`cancelled`). Ops are
   `device_state`, `observe`, `action`, `session` and `otp_consume`; `control/PhoneControlExecutor` runs them on the
   default display only (foreground mode).
-- A running task holds a keep-alive lease: the app keeps the hub connection's foreground service while it runs. If the
-  hub stays away for 40 s the task is ended on the phone; nothing pauses it, since there is no on-phone control to resume.
+- A running task holds a keep-alive lease: the app keeps the hub connection's foreground service while it runs. When the
+  hub goes away the task is paused at once, and ended on the phone if the hub stays away for 40 s.
+- While a task runs, `control/TaskStatusOverlay` shows a small capsule at the right edge (a window of the accessibility
+  service, so it needs no extra permission and is never part of the screen the task reads): status and step, and when
+  opened the latest summary with Pause / Resume, Take over and Stop. It opens by itself when the task needs the person
+  (`waiting_on_phone`), offering Hand back and Stop, can be dragged up and down, and fades out after the task ends. It is
+  hidden for each screenshot and lets dispatched gestures through. A `waiting_on_phone` request is also posted as a
+  notification with Take over and Stop (`control/PhoneControlNotifications`).
+- Handover: a `waiting_on_phone` request opens the capsule with Take over and Stop (`handover_phase`
+  `pending_attention`). Taking over hands the phone to the person in place (`inline`): the capsule offers Hand back,
+  Full screen and Stop, and nothing else moves. Only hardware and system limits (a locked screen, a fingerprint or face
+  prompt, a protected screen; `HandoverRules`, matching the extension) or the hub's `requires_foreground` /
+  `handover_hint` go straight to `fullscreen`, where Persona's assistant overlay (the digital assistant sheet and its
+  ACTION_ASSIST activity) hides in place through `AssistOverlayHandoverBus`, keeping its conversation and draft, until
+  the person hands back, stops, or the task ends or is reset.
+- `session` carries `status`, `step`, `summary`, `waiting_for`, `app`, `requires_foreground`, `handover_hint`; a call with only `task_id` reads the person's
+  choices without changing anything, and `clear_flags` resets them. They come back as `overlay_control` (`paused`,
+  `takeover_requested`, `stop_requested`, `resumed_from_phone`, `user_cancelled`, `handover_phase`), and an `action` is refused while the
+  task is paused (`paused_on_phone`), taken over (gated, `manual_takeover`) or stopped (`cancelled_on_phone`).
 - Safety gates (`control/SafetyGatePolicy`) stop before payments and transfers (switchable, on by default), and always
   before biometric prompts and puzzle or slider checks. A gated action is not performed: the call returns it as gated,
   and the extension waits for the person to finish that step on the phone (until its own timeout).
@@ -101,4 +118,4 @@ tap or type while a task runs. It is off by default and needs the app's accessib
   the code masked in its preview), and masks a code already handed out where it shows on screen again. Nothing logs
   the notification text or a code. With verification codes off, these actions return as gated
   (`login_verification`) and the task waits for the person.
-- Not here yet: a virtual display and the on-phone task overlay (pause, take over, stop).
+- Not here yet: a virtual display (tasks run on the screen in front of the person).

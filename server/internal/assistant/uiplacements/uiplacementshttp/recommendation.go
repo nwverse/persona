@@ -27,6 +27,16 @@ const (
 	conversationTerminal assistantwire.UIPlacementID = "core/conversation.terminal"
 )
 
+const (
+	messageFooter assistantwire.UIPlacementRegionID = "core/message.footer"
+	mobileTabBar  assistantwire.UIPlacementRegionID = "core/navigation.mobile-tab-bar"
+	messageCopy   assistantwire.UIPlacementID       = "core/message.copy"
+	messageFork   assistantwire.UIPlacementID       = "core/message.fork"
+	messageQuote  assistantwire.UIPlacementID       = "core/message.quote"
+	messageEdit   assistantwire.UIPlacementID       = "core/message.edit"
+	phoneMessages assistantwire.UIPlacementID       = "core/navigation.phone-messages"
+)
+
 const privateComposer assistantwire.UIPlacementRegionID = "core/composer.saved-prompts"
 
 func publicRecommendation() assistantwire.UIPlacementRecommendation {
@@ -38,9 +48,15 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 	web := func(id assistantwire.UIPlacementID, visibility assistantwire.UIPlacementVisibility) assistantwire.UIPlacementEntry {
 		return hostedPlacement(id, visibility, "web")
 	}
+	// HarmonyOS and iOS offer these shortcuts in their long-press menus.
+	messageMenuDefaults := []assistantwire.UIPlacementEntry{
+		{ID: messageCopy, Visibility: more},
+		{ID: messageFork, Visibility: more},
+		{ID: messageQuote, Visibility: more},
+		{ID: messageEdit, Visibility: more},
+	}
 
-	// The editable Web entries follow the Interface Layout catalog's IDs and order.
-	// The conversation header also includes actions with existing native entry points.
+	// Web entries reuse the Interface Layout registry IDs and preserve the order of existing entries.
 	return recommendation([]assistantwire.UIPlacementBucket{
 		{
 			Scope: "global", RegionID: ConversationHeader, Limit: new(4),
@@ -58,22 +74,39 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 				hostedPlacement("core/conversation.export", more, "web", "harmony"),
 				web("core/conversation.archive", more),
 				hostedPlacement(conversationTopics, more, "android", "harmony"),
-				hostedPlacement(conversationTerminal, more, "android", "ios", "macos"),
+				// Web places this menu entry alongside its independent terminal switch.
+				hostedPlacement(conversationTerminal, more, "web", "android", "ios", "macos"),
+				web("core/conversation.compact", more),
+				web("core/conversation.clear", more),
+				web("core/conversation.new-main", more),
+				web("core/conversation.pin", more),
+				web("core/conversation.mute", more),
+				web("core/conversation.git", more),
+				web("core/conversation.review-changes", more),
+				web("core/conversation.copy-session-id", more),
+				web("core/conversation.delete", more),
 			},
 		},
 		{
-			Scope: "global", RegionID: "core/message.footer",
+			Scope: "global", RegionID: messageFooter,
 			Entries: []assistantwire.UIPlacementEntry{
-				web("core/message.copy", pinned),
-				web("core/message.fork", pinned),
-				web("core/message.quote", pinned),
-				web("core/message.translate", pinned),
-				web("core/message.turn-usage", pinned),
+				hostedPlacement(messageCopy, pinned, "web", "android", "harmony", "ios"),
+				hostedPlacement(messageFork, pinned, "web", "android", "harmony", "ios"),
+				hostedPlacement(messageQuote, pinned, "web", "android", "harmony", "ios"),
+				hostedPlacement("core/message.translate", pinned, "web", "harmony", "ios"),
+				hostedPlacement("core/message.turn-usage", pinned, "web", "android", "harmony", "ios"),
 				web("core/message.pin", more),
-				web("core/message.forward", more),
-				web("core/message.share-image", more),
-				web("core/message.star", more),
+				hostedPlacement("core/message.forward", more, "web", "android", "harmony", "ios"),
+				hostedPlacement("core/message.share-image", more, "web", "android", "ios"),
+				hostedPlacement("core/message.star", more, "web", "android", "harmony", "ios"),
 				web("core/message.save-as-prompt", more),
+				hostedPlacement(messageEdit, pinned, "web", "android", "harmony", "ios"),
+				hostedPlacement("core/message.select-text", more, "web", "android", "harmony", "ios"),
+				web("core/message.scroll-to-top", pinned),
+				hostedPlacement("core/message.use-as-context", more, "web", "android", "harmony"),
+				hostedPlacement("core/message.rewind-conversation", more, "web", "android", "harmony", "ios"),
+				hostedPlacement("core/message.rewind-code", more, "web", "android", "harmony", "ios"),
+				hostedPlacement("core/message.delete", more, "web", "android", "ios"),
 			},
 		},
 		{
@@ -89,14 +122,15 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 		{
 			Scope: "global", RegionID: "core/composer.actions",
 			Entries: []assistantwire.UIPlacementEntry{
-				web("core/composer.open-attachments", pinned),
-				web("core/composer.model", pinned),
-				web("module/voice/dictation", pinned),
+				hostedPlacement("core/composer.open-attachments", pinned, "web", "android", "harmony", "ios"),
+				hostedPlacement("core/composer.model", pinned, "web", "android", "harmony", "ios"),
+				hostedPlacement("module/voice/dictation", pinned, "web", "android", "harmony", "ios"),
 				web("core/composer.context-meter", pinned),
-				web("core/composer.attach-local", more),
+				hostedPlacement("core/composer.expand", pinned, "android", "harmony", "ios"),
+				hostedPlacement("core/composer.attach-local", more, "web", "android", "harmony", "ios"),
 				web("core/composer.attach-plan", more),
-				web("core/composer.reference-file", more),
-				web("core/composer.reference-session", more),
+				hostedPlacement("core/composer.reference-file", more, "web", "android", "harmony", "ios"),
+				hostedPlacement("core/composer.reference-session", more, "web", "android", "harmony", "ios"),
 				web("core/composer.reference-skill", more),
 			},
 		},
@@ -128,9 +162,24 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 			},
 		},
 		{
-			Scope: "global", RegionID: "core/navigation.mobile-tab-bar", Limit: new(4),
+			Scope: "global", RegionID: "core/navigation.sidebar-conversation-menu",
 			Entries: []assistantwire.UIPlacementEntry{
-				web("core/navigation.phone-messages", hidden),
+				web("core/navigation.conversation-group", more),
+				web("core/navigation.conversation-mark-read", more),
+				web("core/navigation.conversation-compact", more),
+				web("core/navigation.conversation-clear", more),
+				web("core/navigation.conversation-new-main", more),
+				web("core/navigation.conversation-move-direction", more),
+				web("core/navigation.conversation-rename", more),
+				web("core/navigation.conversation-archive", more),
+				web("core/navigation.conversation-copy-id", more),
+				web("core/navigation.conversation-delete", more),
+			},
+		},
+		{
+			Scope: "global", RegionID: mobileTabBar, Limit: new(4),
+			Entries: []assistantwire.UIPlacementEntry{
+				web(phoneMessages, hidden),
 				web("core/navigation.phone-external-chats", pinned),
 			},
 		},
@@ -193,6 +242,14 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 		{
 			Scope: "macos:regular", RegionID: ConversationHeader,
 			Entries: []assistantwire.UIPlacementEntry{{ID: conversationTerminal, Visibility: pinned}},
+		},
+		{Scope: "harmony:compact", RegionID: messageFooter, Entries: messageMenuDefaults},
+		{Scope: "harmony:regular", RegionID: messageFooter, Entries: messageMenuDefaults},
+		{Scope: "ios:compact", RegionID: messageFooter, Entries: messageMenuDefaults},
+		{Scope: "ios:regular", RegionID: messageFooter, Entries: messageMenuDefaults},
+		{
+			Scope: "ios:compact", RegionID: mobileTabBar,
+			Entries: []assistantwire.UIPlacementEntry{hostedPlacement(phoneMessages, hidden, "ios")},
 		},
 	})
 }
