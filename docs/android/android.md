@@ -1856,6 +1856,18 @@ Aligned with iOS `ThemeColor` / `ColorSchemeChoice`. These are new options; at d
 - Light / dark and theme color apply to every App window: `AppStyleStore` writes the scheme to `AppAppearance.scheme`; `PersonaApp` writes the theme-color-derived accent to `AppAppearance.accent`; `PersonaTheme` reads both by default (`appDarkTheme()`), so windows not going through `MainActivity`—share page, floating capsule, "Approve first" dialog, health permissions page—follow too (`AppAppearanceTest`). Android 12+ also sets the App's night mode with `UiModeManager.setApplicationNightMode`, so WebView pages and system dialogs change too; on Android 11 they still follow the system. `MainActivity` additionally uses `AppearanceOverride` to change Compose's Configuration; screenshot debug argument `debug.theme` still takes precedence.
 - Screenshots: `SettingsParityShotsTest` in `feature/settings` (`build/parity-shots/`).
 
+### Page layouts
+
+In **Settings › Appearance**, the Inbox, Tasks, Agents, Terminal, Files and Git, and Web and document previews groups list
+the optional actions already available on Android. Open a region to show its actions, move them to More, hide them, or
+change their order among actions on the same surface. Native row and file menus keep visible actions in their existing
+menu. Restore a region or the page group from the same settings screen.
+
+The Hub supplies the action catalog and accepted choices. Compact and regular Android windows save independently. A first
+edit can accept the newly available recommendation and save the change together. A conflict refreshes the preview for
+review. An older or temporarily unavailable Hub leaves the controls read-only and uses the shipped page layout.
+Back, refresh gestures, error recovery, input, approvals, and confirmation dialogs belong to their pages.
+
 ## APK update discovery
 
 The paired app checks its hub's APK feed on launch and when returning to the foreground. Automatic attempts, including failed ones, are limited to one per six hours per hub; Settings › Check for updates bypasses that interval. No resident background timer is required or promised. Demo mode and onboarding do not check automatically.

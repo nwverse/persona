@@ -270,6 +270,10 @@ func (h *hostL4) CrossSpaceDenied(context.Context, string, string) bool { return
 // to-do of the task's conversation); none is set.
 func (h *hostL4) ScheduleFailureTarget(context.Context, Task) (string, bool) { return "", false }
 
+// RunHold is the root's runHold (relay_drain.go): a run waits only while the owner was present in its conversation,
+// and OwnersPresent here says nobody is, so nothing is held.
+func (h *hostL4) RunHold(map[string]time.Time, Task, time.Time, time.Time) time.Duration { return 0 }
+
 // OwnersPresent is the root's ownersPresent (the relay's owners); the relay is empty.
 func (h *hostL4) OwnersPresent(time.Time) map[string]time.Time { return map[string]time.Time{} }
 

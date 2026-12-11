@@ -14,7 +14,7 @@ import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 import type { IconName } from "../../ui/icons";
 
 export type WorkbenchDomainId = "navigation" | "chat" | "workspace" | "agents";
-export type WorkbenchScene = "chat" | "files" | "inbox" | "overview" | "agents";
+export type WorkbenchScene = "chat" | "files" | "terminal" | "inbox" | "overview" | "agents";
 export type WorkbenchPlatform = "web" | "ios" | "android" | "harmony" | "macos";
 export type WorkbenchContainerKind = "grouped_nav" | "overview_cards" | "ordered_with_more" | "ordered_pinned" | "content_surface";
 
@@ -890,6 +890,62 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     ],
   },
   {
+    id: "core/files.browser-toolbar",
+    domain: "workspace",
+    scene: "files",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_file_browser",
+    descKey: "settings-ui-layout.slot_file_browser_desc",
+    icon: "folder",
+    clients: ["web"],
+    variants: [
+      { id: "default", titleKey: "settings-ui-layout.variant_file_browser_default", descKey: "settings-ui-layout.variant_file_browser_default_desc", thumb: "standard" },
+      { id: "compact", titleKey: "settings-ui-layout.variant_file_browser_compact", descKey: "settings-ui-layout.variant_file_browser_compact_desc", thumb: "compact" },
+    ],
+    items: [
+      { id: "core/files.tree", titleKey: "settings-ui-layout.item_file_tree", descKey: "settings-ui-layout.item_file_tree_desc", icon: "sidebar", defaultVisibility: "more" },
+      { id: "core/files.hidden-files", titleKey: "settings-ui-layout.item_file_hidden", descKey: "settings-ui-layout.item_file_hidden_desc", icon: "eye", defaultVisibility: "more" },
+      { id: "core/files.new-folder", titleKey: "settings-ui-layout.item_file_new_folder", descKey: "settings-ui-layout.item_file_new_folder_desc", icon: "folder", defaultVisibility: "more" },
+      { id: "core/files.new-text", titleKey: "settings-ui-layout.item_file_new_text", descKey: "settings-ui-layout.item_file_new_text_desc", icon: "file", defaultVisibility: "more" },
+      { id: "core/files.upload", titleKey: "settings-ui-layout.item_file_upload", descKey: "settings-ui-layout.item_file_upload_desc", icon: "upload", defaultVisibility: "pinned" },
+      { id: "core/files.open", titleKey: "settings-ui-layout.item_file_open", descKey: "settings-ui-layout.item_file_open_desc", icon: "arrowRight", defaultVisibility: "more" },
+      { id: "core/files.download", titleKey: "settings-ui-layout.item_file_download", descKey: "settings-ui-layout.item_file_download_desc", icon: "download", defaultVisibility: "more" },
+      { id: "core/files.rename", titleKey: "settings-ui-layout.item_file_rename", descKey: "settings-ui-layout.item_file_rename_desc", icon: "pencil", defaultVisibility: "more" },
+      { id: "core/files.move", titleKey: "settings-ui-layout.item_file_move", descKey: "settings-ui-layout.item_file_move_desc", icon: "arrowRight", defaultVisibility: "more" },
+      { id: "core/files.copy-to", titleKey: "settings-ui-layout.item_file_copy_to", descKey: "settings-ui-layout.item_file_copy_to_desc", icon: "copy", defaultVisibility: "more" },
+      { id: "core/files.copy-path", titleKey: "settings-ui-layout.item_file_copy_path", descKey: "settings-ui-layout.item_file_copy_path_desc", icon: "copy", defaultVisibility: "pinned" },
+      { id: "core/files.delete", titleKey: "settings-ui-layout.item_file_delete", descKey: "settings-ui-layout.item_file_delete_desc", icon: "trash", defaultVisibility: "more" },
+    ],
+  },
+  {
+    id: "core/files.workspace-tabs",
+    domain: "workspace",
+    scene: "files",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_workspace_tabs",
+    descKey: "settings-ui-layout.slot_workspace_tabs_desc",
+    icon: "git",
+    clients: ["web"],
+    variants: [
+      { id: "default", titleKey: "settings-ui-layout.variant_workspace_tabs_default", descKey: "settings-ui-layout.variant_workspace_tabs_default_desc", thumb: "standard" },
+      { id: "compact", titleKey: "settings-ui-layout.variant_workspace_tabs_compact", descKey: "settings-ui-layout.variant_workspace_tabs_compact_desc", thumb: "compact" },
+    ],
+    items: [
+      { id: "core/files.workspace-browser", titleKey: "settings-ui-layout.item_ws_browser", descKey: "settings-ui-layout.item_ws_browser_desc", icon: "folder", defaultVisibility: "pinned" },
+      { id: "core/files.workspace-git", titleKey: "settings-ui-layout.item_ws_git", descKey: "settings-ui-layout.item_ws_git_desc", icon: "git", defaultVisibility: "pinned" },
+      { id: "core/files.workspace-changes", titleKey: "settings-ui-layout.item_ws_changes", descKey: "settings-ui-layout.item_ws_changes_desc", icon: "fileDiff", defaultVisibility: "pinned" },
+      { id: "core/files.workspace-review", titleKey: "settings-ui-layout.item_ws_review", descKey: "settings-ui-layout.item_ws_review_desc", icon: "pullRequest", defaultVisibility: "pinned" },
+      { id: "core/files.git-refresh", titleKey: "settings-ui-layout.item_ws_git_refresh", descKey: "settings-ui-layout.item_ws_git_refresh_desc", icon: "retry", defaultVisibility: "pinned" },
+      { id: "core/files.git-history", titleKey: "settings-ui-layout.item_ws_git_history", descKey: "settings-ui-layout.item_ws_git_history_desc", icon: "history", defaultVisibility: "pinned" },
+      { id: "core/files.diff-scope", titleKey: "settings-ui-layout.item_ws_diff_scope", descKey: "settings-ui-layout.item_ws_diff_scope_desc", icon: "filter", defaultVisibility: "pinned" },
+      { id: "core/files.diff-view", titleKey: "settings-ui-layout.item_ws_diff_view", descKey: "settings-ui-layout.item_ws_diff_view_desc", icon: "list", defaultVisibility: "pinned" },
+      { id: "core/files.review-commit", titleKey: "settings-ui-layout.item_ws_review_commit", descKey: "settings-ui-layout.item_ws_review_commit_desc", icon: "commit", defaultVisibility: "pinned" },
+      { id: "core/files.worktree-menu", titleKey: "settings-ui-layout.item_ws_worktree_menu", descKey: "settings-ui-layout.item_ws_worktree_menu_desc", icon: "branch", defaultVisibility: "more" },
+    ],
+  },
+  {
     id: "core/files.preview-toolbar",
     domain: "workspace",
     scene: "files",
@@ -910,6 +966,9 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/files.publish-review", titleKey: "settings-ui-layout.item_file_publish_review", descKey: "settings-ui-layout.item_file_publish_review_desc", icon: "share", defaultVisibility: "more" },
       { id: "core/files.preview-reload", titleKey: "settings-ui-layout.item_file_reload", descKey: "settings-ui-layout.item_file_reload_desc", icon: "retry", defaultVisibility: "more" },
       { id: "core/files.preview-history", titleKey: "settings-ui-layout.item_file_history", descKey: "settings-ui-layout.item_file_history_desc", icon: "history", defaultVisibility: "more" },
+      { id: "core/files.preview-port", titleKey: "settings-ui-layout.item_file_preview_port", descKey: "settings-ui-layout.item_file_preview_port_desc", icon: "web", defaultVisibility: "pinned" },
+      { id: "core/files.archive-entry-download", titleKey: "settings-ui-layout.item_file_archive_download", descKey: "settings-ui-layout.item_file_archive_download_desc", icon: "download", defaultVisibility: "pinned" },
+      { id: "core/files.archive-filter", titleKey: "settings-ui-layout.item_file_archive_filter", descKey: "settings-ui-layout.item_file_archive_filter_desc", icon: "filter", defaultVisibility: "pinned" },
     ],
   },
   {
@@ -928,6 +987,33 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "enhanced", titleKey: "settings-ui-layout.variant_preview_enhanced", descKey: "settings-ui-layout.variant_preview_enhanced_desc", thumb: "enhanced" },
     ],
     items: [],
+  },
+  {
+    id: "core/terminal.history-and-pane-actions",
+    domain: "workspace",
+    scene: "terminal",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_terminal_actions",
+    descKey: "settings-ui-layout.slot_terminal_actions_desc",
+    icon: "terminal",
+    clients: ["web"],
+    variants: [
+      { id: "default", titleKey: "settings-ui-layout.variant_terminal_default", descKey: "settings-ui-layout.variant_terminal_default_desc", thumb: "standard" },
+      { id: "compact", titleKey: "settings-ui-layout.variant_terminal_compact", descKey: "settings-ui-layout.variant_terminal_compact_desc", thumb: "compact" },
+    ],
+    items: [
+      { id: "core/terminal.new", titleKey: "settings-ui-layout.item_term_new", descKey: "settings-ui-layout.item_term_new_desc", icon: "plus", defaultVisibility: "pinned" },
+      { id: "core/terminal.history", titleKey: "settings-ui-layout.item_term_history", descKey: "settings-ui-layout.item_term_history_desc", icon: "history", defaultVisibility: "pinned" },
+      { id: "core/terminal.rename-tab", titleKey: "settings-ui-layout.item_term_rename_tab", descKey: "settings-ui-layout.item_term_rename_tab_desc", icon: "pencil", defaultVisibility: "more" },
+      { id: "core/terminal.close-tab", titleKey: "settings-ui-layout.item_term_close_tab", descKey: "settings-ui-layout.item_term_close_tab_desc", icon: "x", defaultVisibility: "more" },
+      { id: "core/terminal.shortcuts", titleKey: "settings-ui-layout.item_term_shortcuts", descKey: "settings-ui-layout.item_term_shortcuts_desc", icon: "bolt", defaultVisibility: "pinned" },
+      { id: "core/terminal.wrap", titleKey: "settings-ui-layout.item_term_wrap", descKey: "settings-ui-layout.item_term_wrap_desc", icon: "wrap", defaultVisibility: "more" },
+      { id: "core/terminal.files", titleKey: "settings-ui-layout.item_term_files", descKey: "settings-ui-layout.item_term_files_desc", icon: "folder", defaultVisibility: "more" },
+      { id: "core/terminal.settings", titleKey: "settings-ui-layout.item_term_settings", descKey: "settings-ui-layout.item_term_settings_desc", icon: "gear", defaultVisibility: "more" },
+      { id: "core/terminal.reconnect", titleKey: "settings-ui-layout.item_term_reconnect", descKey: "settings-ui-layout.item_term_reconnect_desc", icon: "retry", defaultVisibility: "more" },
+      { id: "core/terminal.pane-actions", titleKey: "settings-ui-layout.item_term_pane_actions", descKey: "settings-ui-layout.item_term_pane_actions_desc", icon: "window", defaultVisibility: "more" },
+    ],
   },
   {
     id: "core/inbox.list-toolbar",

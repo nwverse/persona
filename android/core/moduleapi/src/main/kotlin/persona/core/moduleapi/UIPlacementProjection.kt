@@ -47,11 +47,9 @@ data class UIPlacementProjection(
     /** Reorder ranked actions in their native slots. Unranked actions keep their positions. */
     fun <T> order(native: List<T>, id: (T) -> UIPlacementID?): List<T> =
         orders.fold(native) { actions, order ->
-            val byId = actions.associateBy(id)
-            val ranked = order.mapNotNull(byId::get)
-            val present = order.toSet()
-            val next = ranked.iterator()
-            actions.map { if (id(it) in present && next.hasNext()) next.next() else it }
+            val rank = order.withIndex().associate { it.value to it.index }
+            val sorted = actions.filter { id(it) in rank }.sortedBy { rank[id(it)] }.iterator()
+            actions.map { if (id(it) in rank) sorted.next() else it }
         }
 }
 
@@ -99,10 +97,16 @@ fun UIPlacementSnapshot.project(
 /** Only visibility of a native entry is editable here. Reset addresses its exact client-layer leaf. */
 class UIPlacementVisibilityTarget internal constructor(
     internal val target: UIPlacementTarget,
-    internal val adoptBinding: Boolean,
+    private val adoptBinding: Boolean,
+    private val adoptVisibility: Boolean,
     val hasOverride: Boolean,
 ) {
-    fun change(visibility: UIPlacementVisibility?) = UIPlacementVisibilityEdit(target, visibility, adoptBinding && visibility != null)
+    internal fun confirmations(): List<UIPlacementConfirmation> = buildList {
+        if (adoptBinding) add(UIPlacementConfirmation(target, UIPlacementLeaf.Binding))
+        if (adoptVisibility) add(UIPlacementConfirmation(target, UIPlacementLeaf.Visibility))
+    }
+
+    fun change(visibility: UIPlacementVisibility?) = UIPlacementVisibilityEdit(target, visibility, adoptBinding, adoptVisibility)
 }
 
 /** Move one native action before another, adopting only the bindings needed by this move. */
@@ -115,19 +119,15 @@ fun UIPlacementSnapshot.moveBefore(
 ): UIPlacementEdit? {
     if (id == before || before !in visibleOrder) return null
     val moving = visibilityTarget(region, form, id) ?: return null
-    val anchor = visibilityTarget(region, form, before) ?: return null
+    val peers = visibleOrder.filter { it != id && visibilityTarget(region, form, it) != null }.toMutableList()
+    val anchor = peers.indexOf(before)
+    if (anchor < 0) return null
+    peers.add(anchor, id)
     return UIPlacementBatchEdit(buildList {
-        val confirmed = listOf(moving, anchor).filter { it.adoptBinding }
-            .map { UIPlacementConfirmation(it.target, UIPlacementLeaf.Binding) }
+        val confirmed = (listOf(id, before) + peers).distinct().flatMap { visibilityTarget(region, form, it)?.confirmations().orEmpty() }
         if (confirmed.isNotEmpty()) add(UIPlacementAdoptRecommendation(
             revision = layout.revision, recommendationDigest = recommendation.digest, confirmed = confirmed,
         ))
-        // Earlier visibility edits may have adopted bindings in a different order from the native toolbar.
-        // Write the visible peer order so one move keeps the other ranked actions in place.
-        val peers = visibleOrder.filter { peer ->
-            peer != id && (peer == before || visibilityTarget(region, form, peer)?.adoptBinding == false)
-        }.toMutableList()
-        peers.add(peers.indexOf(before), id)
         for ((first, second) in peers.zipWithNext().asReversed()) {
             add(UIPlacementMoveBefore(target = moving.target.copy(id = first), beforeId = second))
         }
@@ -152,7 +152,8 @@ fun UIPlacementSnapshot.visibilityTarget(
     form: UIPlacementFormFactor,
     id: UIPlacementID,
 ): UIPlacementVisibilityTarget? {
-    if (id !in region.entries || AndroidHost !in recommendation.baseline.layers(region, form).bindingHosts(id)) return null
+    val recommended = recommendation.baseline.layers(region, form)
+    if (id !in region.entries || AndroidHost !in recommended.bindingHosts(id)) return null
     val overrides = layout.overrides.layers(region, form)
     val accepted = layout.baseline.layers(region, form) + overrides
     val adoptBinding = AndroidHost !in accepted.bindingHosts(id)
@@ -161,6 +162,10 @@ fun UIPlacementSnapshot.visibilityTarget(
     return UIPlacementVisibilityTarget(
         UIPlacementTarget(form.clientScope, region.id, id),
         adoptBinding,
+        // A newly bound Android action can inherit a different default from a saved Web baseline.
+        adoptVisibility = adoptBinding && layout.baseline.layers(region, form).visibilityOf(id)?.let {
+            it != recommended.visibilityOf(id)
+        } == true,
         hasOverride = ownEntry?.visibility in UIPlacementVisibility.ALL,
     )
 }
@@ -170,5 +175,8 @@ private fun List<UIPlacementBucket>.layers(region: UIPlacementRegion, form: UIPl
 
 private fun List<UIPlacementBucket>.bindingHosts(id: UIPlacementID): List<String> =
     asReversed().firstNotNullOfOrNull { bucket -> bucket.entries?.firstOrNull { it.id == id }?.binding }?.hosts.orEmpty()
+
+private fun List<UIPlacementBucket>.visibilityOf(id: UIPlacementID): UIPlacementVisibility? =
+    asReversed().firstNotNullOfOrNull { bucket -> bucket.entries?.firstOrNull { it.id == id }?.visibility }
 
 private const val AndroidHost = "android"
