@@ -135,9 +135,9 @@ export function UndeliveredBubble({ mid, sid, m, compacting, work }: { mid: stri
   const interrupt = waitsForWork ? work?.interrupt : undefined;
   const sendNow = interrupt && (async () => {
     const ok = await askConfirm({
-      title: t("chat-undeliveredbubbles.send_now_title"),
-      message: t("chat-undeliveredbubbles.send_now_body"),
-      confirmLabel: t("chat-undeliveredbubbles.send_now_confirm"),
+      title: t("chat-undeliveredbubbles.confirm_send_now_title"),
+      message: t("chat-undeliveredbubbles.confirm_send_now_body"),
+      confirmLabel: t("chat-undeliveredbubbles.confirm_send_now_label"),
     });
     if (ok) await interrupt();
   });

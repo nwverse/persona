@@ -82,9 +82,9 @@ describe("a kept message waiting for the current work", () => {
     act(() => { sendNow()!.click(); sendNow()!.click(); });
     expect(mocks.ask).toHaveBeenCalledTimes(1);
     expect(mocks.ask).toHaveBeenCalledWith({
-      title: t("chat-undeliveredbubbles.send_now_title"),
-      message: t("chat-undeliveredbubbles.send_now_body"),
-      confirmLabel: t("chat-undeliveredbubbles.send_now_confirm"),
+      title: t("chat-undeliveredbubbles.confirm_send_now_title"),
+      message: t("chat-undeliveredbubbles.confirm_send_now_body"),
+      confirmLabel: t("chat-undeliveredbubbles.confirm_send_now_label"),
     });
     expect(sendNow()!.disabled).toBe(true);
     await act(async () => answer(false));
