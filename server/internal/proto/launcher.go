@@ -6,12 +6,17 @@ import (
 	"strings"
 )
 
+type AgyProfileID string
+
 type Launcher struct {
 	Name string `json:"name"`
 	// QuotaScope is the opaque execution account instance advertised by the node.
-	QuotaScope string `json:"quota_scope,omitempty"`
-	BaseURL    string `json:"base_url"`
-	Model      string `json:"model"`
+	QuotaScope     string       `json:"quota_scope,omitempty"`
+	ProfileID      AgyProfileID `json:"profile_id,omitempty"`
+	IsolationMode  string       `json:"isolation_mode,omitempty"`
+	ActiveSessions int          `json:"active_sessions,omitempty"`
+	BaseURL        string       `json:"base_url"`
+	Model          string       `json:"model"`
 	// Source: "zshrc" (a function in the machine's ~/.zshrc), "path" (a wrapper script on its PATH, node/pathlaunchers.go), "persona" (managed in Settings › Models, the manager's assistant/models/models_launchers.go) "claude_desktop" (claude-desktop, a new session in Claude's desktop app, node/claudedesktop_new.go) or "codex_app" (codex-app, a new chat in the Codex App, node/codexapp_new.go). Empty
 	// from an older node: zshrc.
 	Source string `json:"source,omitempty"`

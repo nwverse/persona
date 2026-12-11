@@ -22,6 +22,15 @@ import (
 // runtimes this machine does not enable never offer launchers (runtimeRegistry.hostOff), so they cannot take a name
 // from an enabled runtime.
 func (n *Node) runtimeOf(name string) *runtimeConn {
+	if strings.HasPrefix(name, agyProfilePrefix) {
+		if n.runtimes != nil {
+			h := n.runtimes.launcherRuntime(agyAgent)
+			if n.isBuiltinAgyRuntime(h) || (h != nil && h.localAgyRuntime()) {
+				return h
+			}
+		}
+		return nil
+	}
 	if shellLauncherNames()[name] {
 		return nil
 	}
@@ -43,6 +52,9 @@ func (n *Node) engineHostOff(runtime string) bool {
 // name. Checks about an agent already in a terminal (a launcher switch) ask here; a new start asks startRuntimeIn.
 // nil when the start is not a runtime's.
 func (n *Node) startRuntime(name string) (h *runtimeConn, model string) {
+	if strings.HasPrefix(name, agyProfilePrefix) {
+		return n.runtimeOf(name), ""
+	}
 	if h = n.runtimeOf(name); h != nil {
 		return h, ""
 	}
@@ -56,6 +68,9 @@ func (n *Node) startRuntime(name string) (h *runtimeConn, model string) {
 // whose engine runtime runs only its own launchers, that runtime for every name it offers); false when none does.
 func (n *Node) runtimeStart(ctx context.Context, p runtimeStartParams) (*proto.Session, *proto.StartInstead, error, bool) {
 	h, model := n.startRuntimeIn(ctx, p.Launcher)
+	if strings.HasPrefix(p.Launcher, agyProfilePrefix) && h == nil {
+		return nil, nil, errors.New("agy-profile: a local Antigravity companion is required"), true
+	}
 	if h == nil || n.usesAgyPane(ctx, p.Launcher, p.AgentType) {
 		return nil, nil, nil, false
 	}
@@ -236,6 +251,10 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		_ = json.Unmarshal(res.Session, &row)
 	}
 	if p.Resume == "" && runtimeIDRe.MatchString(s.SessionID) {
+		if id, profile := strings.CutPrefix(p.Launcher, agyProfilePrefix); profile {
+			s.Launcher = p.Launcher
+			s.SetQuotaScope(agyProfileScope(id))
+		}
 		n.recordAgyRuntimeStart(h, &s, p)
 		if !h.isDaemon() && s.StartError == "" {
 			transcript := row.Transcript
