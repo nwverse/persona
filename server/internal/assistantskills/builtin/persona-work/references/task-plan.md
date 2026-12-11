@@ -43,6 +43,7 @@ When the matter is unclear, call `task_plan` with the proposed tasks and `previe
 ## Brief and completion
 
 - `title` names the deliverable. `prompt` holds the goal, bounds and new facts, and the manager adds project context, criteria and rules. `context` holds extra facts outside project background. `skip_project_memory: true` leaves project and direction memory out of the prompt.
+- `agent_notes`: project or topic note slugs whose full text joins the Agent's first message when the owner has turned on `assistant.agent_notes_dispatch`, within that block's byte budget; with the switch off it adds nothing.
 - Writable tasks need `done_when` (up to 6 checkable results, shared with the Agent; ignored with `continues`). Read-only tasks need `goal`; a writable task's goal defaults to its title.
 - `out_of_bounds`: optional forbidden actions or areas, one per entry (up to 6).
 - `completion_mode` (new task): `inherit` uses the assistant settings, `draft` is a draft artifact, `ready` is ready for review, `landed` is merged or published, `verified` is confirmed live.
@@ -50,7 +51,6 @@ When the matter is unclear, call `task_plan` with the proposed tasks and `previe
 - `why`: one line on the machine, directory and model choice.
 - `due`: a date, RFC 3339, or `2h`/`3d`; omit to keep or auto-set. `expect_minutes` overrides the expected minutes (0 or omitted: automatic or 60 minutes).
 - `attachments`: up to 8 absolute paths of chat files (Claude or app); they are copied and mentions updated.
-- `agent_notes`: notes supplied to the assigned Agent.
 - `project`: an existing `kb_list` projects slug or name; never a near-duplicate. `audience`: `human` or `autonomous`. `direction_id`: the direction.
 
 ## Overlap, continuations and pieces

@@ -93,6 +93,8 @@
   "Layout.Scope": "このハブに接続する Mac に適用されます。",
   "Layout.ShowPrompt": "表示",
   "Layout.Terminal": "ターミナルのショートカット",
+  "Layout.Header": "会話ヘッダー",
+  "Layout.RestoreAll": "デフォルトに戻す",
   "Layout.Title": "会話のレイアウト",
   "Layout.conflict": "レイアウトが変更されました。最新の設定を確認してからやり直してください。",
   "Layout.hidden": "非表示",

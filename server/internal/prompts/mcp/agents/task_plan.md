@@ -1,6 +1,6 @@
-Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need write mode, readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.
+Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.
 
-`wait_seconds` observes inline up to 50s after dispatch: `completed`(this input's `reply`), `question`(pending `interaction_id`), `timeout/cancelled/unavailable/interrupted/failed`, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out to avoid a wrong reply. Only immediate one-task dispatches wait.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{end}}{{template "shared/mcp_language" .}}
+wait_seconds observes inline up to 50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply. Only immediate one-task dispatches wait.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{end}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -57,7 +57,7 @@ Main/lead, readonly, user_requested or preapproved start now. Others and owner s
           },
           "machine": {
             "type": "string",
-            "description": "machine id"
+            "description": "id"
           },
           "machine_policy": {
             "type": "string",
@@ -267,8 +267,7 @@ Main/lead, readonly, user_requested or preapproved start now. Others and owner s
           },
           "speed": {
             "type": "string",
-            "enum": ["standard", "fast", "ultrafast"],
-            "description": "speed: standard/fast/ultrafast"
+            "enum": ["standard", "fast", "ultrafast"]
           },
           "effort": {
             "type": "string",

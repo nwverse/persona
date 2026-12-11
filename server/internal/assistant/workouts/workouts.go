@@ -1,4 +1,4 @@
-package assistant
+package workouts
 
 import (
 	"context"
@@ -11,8 +11,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/answerlang"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -36,6 +39,8 @@ type WorkoutReport struct {
 	HeartRateMax  *float64       `json:"heart_rate_max,omitempty"`
 	Splits        []WorkoutSplit `json:"splits,omitempty"` // whole kilometres in order, pauses left out
 }
+
+// WorkoutHeartRate is the average heart rate over one minute of the workout, the first being minute 0.
 type WorkoutHeartRate struct {
 	Minute int     `json:"minute"`
 	BPM    float64 `json:"bpm"`
@@ -99,11 +104,14 @@ func (v WorkoutReport) validate(now time.Time) error {
 	}
 	return nil
 }
-func (s *Service) keepWorkoutReceipt(ctx context.Context, t schedule.Task) error {
+
+// KeepReceipt writes the receipt of t's workout, so an upload of it again is acknowledged without a new task; a task
+// that reports no workout has none.
+func (c *Component) KeepReceipt(ctx context.Context, t schedule.Task) error {
 	if t.WorkoutID == "" {
 		return nil
 	}
-	st := s.store()
+	st := c.host.Store()
 	if st == nil {
 		return errors.New("workout storage unavailable")
 	}
@@ -112,13 +120,13 @@ func (s *Service) keepWorkoutReceipt(ctx context.Context, t schedule.Task) error
 
 // The task and receipt are written before acknowledgment. A failed receipt write leaves the durable task
 // as a second deduplication key; pruning and deletion must preserve its receipt first.
-func (s *Service) acceptWorkout(ctx context.Context, v WorkoutReport) error {
-	sc, err := s.schedule().LockedSchedule(ctx)
+func (c *Component) acceptWorkout(ctx context.Context, v WorkoutReport) error {
+	sc, err := c.host.LockedSchedule(ctx)
 	if err != nil {
 		return err
 	}
 	defer sc.Mu.Unlock()
-	st := s.store()
+	st := c.host.Store()
 	if st == nil {
 		return errors.New("workout storage unavailable")
 	}
@@ -132,42 +140,47 @@ func (s *Service) acceptWorkout(ctx context.Context, v WorkoutReport) error {
 	}
 	id := "workout-" + v.ID
 	if i := sc.IndexLocked(id); i >= 0 {
-		return s.keepWorkoutReceipt(ctx, sc.Tasks[i])
+		return c.KeepReceipt(ctx, sc.Tasks[i])
 	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
 	if v.Activity == assistantwire.WorkoutActivityStrength {
-		if err := s.healthWorkoutReceived(ctx, assistantwire.StrengthWorkout{ID: v.ID, Start: v.Start, End: v.End, Report: data}); err != nil {
+		if err := c.host.HealthWorkoutReceived(ctx, assistantwire.StrengthWorkout{ID: v.ID, Start: v.Start, End: v.End, Report: data}); err != nil {
 			return err
 		}
 	}
 	now := time.Now().UTC()
-	task := schedule.Task{ID: id, WorkoutID: v.ID, Title: v.Title, Prompt: prompts.RenderWorkoutReport(prompts.WorkoutReport{Data: string(data)}), Repeat: schedule.RepeatOnce, At: now, Enabled: true, Space: SpaceHealth, CreatedBy: "device", CreatedAt: now}
-	if err := s.schedule().SaveLocked(sc, append(slices.Clone(sc.Tasks), task)); err != nil {
+	task := schedule.Task{ID: id, WorkoutID: v.ID, Title: v.Title, Prompt: prompts.RenderWorkoutReport(prompts.WorkoutReport{Data: string(data)}), Repeat: schedule.RepeatOnce, At: now, Enabled: true, Space: identity.SpaceHealth, CreatedBy: "device", CreatedAt: now}
+	if err := c.host.SaveLocked(sc, append(slices.Clone(sc.Tasks), task)); err != nil {
 		return err
 	}
-	return s.keepWorkoutReceipt(ctx, task)
+	return c.KeepReceipt(ctx, task)
 }
 
-func (s *Service) workoutPromptNow(ctx context.Context, t schedule.Task) (schedule.Task, string) {
-	if t.WorkoutID == "" || t.Space != SpaceHealth {
+// PromptNow is t with the Health module's strength report prompt assembled now, and the report's local start day
+// (YYYY-MM-DD) for the training chat; t unchanged and "" when t is no workout report in the Health space or the module
+// gives none.
+func (c *Component) PromptNow(ctx context.Context, t schedule.Task) (schedule.Task, string) {
+	if t.WorkoutID == "" || t.Space != identity.SpaceHealth {
 		return t, ""
 	}
-	p, ok, err := s.healthWorkoutReport(ctx, t.WorkoutID, answerLanguage(s.hello(ctx).Locale))
+	p, ok, err := c.host.HealthWorkoutReport(ctx, t.WorkoutID, answerlang.Of(c.host.Hello(ctx).Locale))
 	if err != nil {
-		s.logf("workout report %s: assembled prompt unavailable, using the stored one: %v", t.WorkoutID, err)
+		c.host.Logf("workout report %s: assembled prompt unavailable, using the stored one: %v", t.WorkoutID, err)
 	}
 	if ok && err == nil {
 		t.Prompt, t.PromptSelections = p.Prompt, false
-		return t, p.Start.In(s.location(ctx)).Format("2006-01-02")
+		return t, p.Start.In(c.host.Location(ctx)).Format("2006-01-02")
 	}
 	return t, ""
 }
-func (s *Service) workoutRoutes() {
-	s.handle("POST /api/v1/assistant/health/workouts", func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
+
+// Routes serves the upload's route, which only a device that may do everything (requestrole.Full) may use.
+func (c *Component) Routes() {
+	c.host.Handle("POST /api/v1/assistant/health/workouts", func(w http.ResponseWriter, r *http.Request) {
+		if !requestrole.Full(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -180,7 +193,7 @@ func (s *Service) workoutRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := s.acceptWorkout(r.Context(), v); err != nil {
+		if err := c.acceptWorkout(r.Context(), v); err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}

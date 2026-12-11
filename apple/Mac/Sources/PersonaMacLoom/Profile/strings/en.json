@@ -93,6 +93,8 @@
   "Layout.Scope": "Applies to Macs connected to this hub.",
   "Layout.ShowPrompt": "Show",
   "Layout.Terminal": "Terminal Shortcut",
+  "Layout.Header": "Conversation Header",
+  "Layout.RestoreAll": "Restore Defaults",
   "Layout.Title": "Conversation Layout",
   "Layout.conflict": "The layout changed. Review the latest setting and try again.",
   "Layout.hidden": "Hidden",

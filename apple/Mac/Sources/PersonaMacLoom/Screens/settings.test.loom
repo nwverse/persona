@@ -88,3 +88,13 @@ test "saved prompt edits carry the assistant generation separately from Terminal
     expect(element("restore-prompt-p1").disabled)
     expect(element("saved-prompt-status").exists)
 }
+
+test "restores the current assistant saved prompt layout as a group" {
+    set(savedPromptLayout: ["status": "ready", "assistant": "Planner", "generation": 4, "hasOverride": true, "prompts": [
+        ["id": "p1", "name": "Plan", "status": "ready", "visibility": "pinned", "hasOverride": true]
+    ]])
+    tap("restore-saved-prompt-layout")
+    advance(20)
+    expectCall("app.editSavedPromptPlacement", args: ["", "restoreAll", 4], count: 1)
+    expectCall("app.editTerminalPlacement", count: 0)
+}
