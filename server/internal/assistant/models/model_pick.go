@@ -1101,10 +1101,16 @@ func (c *Component) CheckStartLauncher(ctx context.Context, machine, launcher st
 // refusals (e.g. model_not_offered) directly or wrapping other pick rejections as 400 PickError.
 func (c *Component) CheckPickedStartModel(ctx context.Context, machine, launcher, askedModel string, params map[string]any) error {
 	model, _ := params["model"].(string)
-	if askedModel == "" || model != askedModel {
+	if askedModel == "" || model == "" {
 		return nil
 	}
-	err := c.PickedModelRefusal(ctx, machine, launcher, model)
+	turn, _ := params["exec"].(proto.ExecTurn)
+	var err error
+	if !proto.IsExternalLauncher(launcher) && c.launcherIsAgy(ctx, machine, launcher, turn.Spec.Runtime) {
+		err = c.agyStartModelRefusal(ctx, machine, launcher, cmp.Or(turn.WireModel, model))
+	} else if model == askedModel {
+		err = c.PickedModelRefusal(ctx, machine, launcher, model)
+	}
 	if err == nil {
 		return nil
 	}
@@ -1113,6 +1119,28 @@ func (c *Component) CheckPickedStartModel(ctx context.Context, machine, launcher
 		return err
 	}
 	return RefusePick(http.StatusBadRequest, err)
+}
+
+// Antigravity accepts concrete IDs from its own catalog. A previous picker snapshot or a
+// saved provider row can outlive an ID. Check the settled launcher's current rows before
+// starting a session, without adding aliases or models from other sources.
+func (c *Component) agyStartModelRefusal(ctx context.Context, machine, launcher, model string) error {
+	ctx, cancel := context.WithTimeout(WithLauncherPurpose(ctx, "assistant"), 10*time.Second)
+	defer cancel()
+	res, err := c.LauncherModelRows(ctx, machine, launcher, true)
+	if err != nil {
+		return err
+	}
+	if res.Locked != "" {
+		return i18n.Err("assistant-model_pick.err_locked", i18n.Args{"launcher": launcher})
+	}
+	res = c.ApplyChannelModelEdges(ctx, launcher, res)
+	for _, row := range res.Models {
+		if row.ID == model {
+			return nil
+		}
+	}
+	return c.modelNotOfferedError(ctx, machine, launcher, model, availableAgentModelIDs(res.Models))
 }
 
 // CheckAskedSendLauncher verifies an explicit launcher picked on a message send exists on machine and matches the
