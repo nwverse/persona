@@ -176,7 +176,7 @@ describe("the hub's space order (#19150)", () => {
 
 describe("By status held while the sidebar is in use (the user, 2026-12-11)", () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-  type Drawn = { section: string; ids: string[]; states: string[] }[];
+  type Drawn = { section?: string; ids: string[]; states: (string | undefined)[] }[];
   function Probe({ sessions, frozen, out }: { sessions: Session[]; frozen: boolean; out: { current: Drawn } }) {
     const dates = useActivityDates(sessions, frozen);
     const phases = useActivityPhases(sessions, frozen);
