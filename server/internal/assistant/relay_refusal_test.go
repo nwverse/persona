@@ -203,8 +203,11 @@ func TestQueuedRoleChangeRefusalWaitsForWorkCompletion(t *testing.T) {
 				t.Fatalf("after completion: %d queued, %d sent, tries %q, texts %q", queued, sent, triesOf(f, tries), f.sentTexts("conv1"))
 			}
 			got := f.sentTexts("conv1")
+			for i, text := range got {
+				got[i] = relayWords(text)
+			}
 			slices.Sort(got) // pickLocked deliberately takes the message that was not stuck first
-			if len(got) != 2 || !strings.HasSuffix(got[0], "first") || !strings.HasSuffix(got[1], "second") {
+			if !slices.Equal(got, []string{"first", "second"}) {
 				t.Fatalf("delivered texts %q, want first and second once each", got)
 			}
 			drainSettled(t, s, idle) // a repeated completion event has nothing to deliver again
