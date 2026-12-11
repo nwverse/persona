@@ -106,26 +106,22 @@ func completeGapReviewCriteriaError(doneWhen []string, checks []assistantwire.Re
 
 // === Accept-landing guards: thin root wiring; rules in acceptlanding ===
 
-func (s *Service) acceptGoalLandingCheckOn(ctx context.Context) bool {
-	v := s.settings(ctx).AcceptGoalLandingCheck
-	return v != nil && *v
+func (s *Service) landingOn(ctx context.Context, which string) bool {
+	v := s.settings(ctx)
+	var p *bool
+	switch which {
+	case "goal":
+		p = v.AcceptGoalLandingCheck
+	case "followup":
+		p = v.AcceptUnlandedFollowupRequired
+	default:
+		p = v.HandoffRequiresStructure
+	}
+	return p != nil && *p
 }
 
-func (s *Service) acceptUnlandedFollowupOn(ctx context.Context) bool {
-	v := s.settings(ctx).AcceptUnlandedFollowupRequired
-	return v != nil && *v
-}
-
-func (s *Service) handoffStructureRequiredOn(ctx context.Context) bool {
-	v := s.settings(ctx).HandoffRequiresStructure
-	return v != nil && *v
-}
-
-func (s *Service) attributedFinalReport(ctx context.Context, t Todo) string {
-	report, _ := s.attributedTurnReportAndItems(ctx, t)
-	return report
-}
-
+// attributedTurnReportAndItems returns the attributed final closeout report and
+// its turn items for the handoff guard. Mirrors acceptedGapError attribution.
 func (s *Service) attributedTurnReportAndItems(ctx context.Context, t Todo) (string, []proto.Item) {
 	for _, agent := range t.Agents {
 		if agent.ReleasedAt != nil || agent.DismissedAt != nil {
@@ -133,53 +129,44 @@ func (s *Service) attributedTurnReportAndItems(ctx context.Context, t Todo) (str
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		items, _, _, attributed := s.attributedTaskTurn(readCtx, t, agent)
-		var answer string
+		answer := ""
 		if attributed {
 			_, preview := turnread.Exchange(items)
 			answer = s.taskAnswer(readCtx, agent.MachineID, agent.SessionID, items, preview)
 		}
 		cancel()
-		if !attributed {
-			continue
+		if attributed {
+			return deliveryCloseout(acceptanceReportLabels.Replace(answer)), items
 		}
-		if report := deliveryCloseout(acceptanceReportLabels.Replace(answer)); report != "" {
-			return report, items
-		}
-		return "", items
 	}
 	return "", nil
 }
 
-func (s *Service) landingFacts(ctx context.Context, t Todo, a taskReviewArgs, checks []ReviewCheck, report string, items []proto.Item, codeContext bool) acceptlanding.ReviewFacts {
+func (s *Service) landingFacts(t Todo, a taskReviewArgs, checks []ReviewCheck, report string, items []proto.Item, code bool) acceptlanding.ReviewFacts {
 	brief, _ := s.committedBriefOfTodo(t.ID)
 	links := make([]string, 0, len(a.Links))
 	for _, l := range a.Links {
 		links = append(links, l.URL)
 	}
-	return acceptlanding.ReviewFacts{
-		TaskID: t.ID, Goal: brief.Goal, CompletionMode: brief.CompletionModeNow, TaskPRURL: t.PRURL,
-		Link: a.Link, Links: links, Checks: checks, Note: a.Note, Reason: a.Reason,
-		DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, Report: report, TurnItems: items,
-		CodeContext: codeContext, PRURLPattern: ciPRURL.MatchString, OtherReviewLink: otherReviewLink, Clip: clip,
-	}
+	return acceptlanding.ReviewFacts{TaskID: t.ID, Goal: brief.Goal, CompletionMode: brief.CompletionModeNow, TaskPRURL: t.PRURL, Link: a.Link, Links: links, Checks: checks, Note: a.Note, Reason: a.Reason, DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, Report: report, TurnItems: items, CodeContext: code, PRURLPattern: ciPRURL.MatchString, OtherReviewLink: otherReviewLink, Clip: clip}
 }
 
 func (s *Service) acceptedGoalLandingError(ctx context.Context, t Todo, a taskReviewArgs, checks []ReviewCheck) error {
-	return acceptlanding.G1Refusal(s.landingFacts(ctx, t, a, checks, "", nil, false), s.acceptGoalLandingCheckOn(ctx))
+	return acceptlanding.G1Refusal(s.landingFacts(t, a, checks, "", nil, false), s.landingOn(ctx, "goal"))
 }
 
 func (s *Service) acceptedUnlandedFollowupError(ctx context.Context, t Todo, a taskReviewArgs, checks []ReviewCheck, report string) error {
-	codeContext := s.taskHasCodeContext(ctx, t)
-	return acceptlanding.G2Refusal(s.landingFacts(ctx, t, a, checks, report, nil, codeContext), s.acceptUnlandedFollowupOn(ctx))
+	return acceptlanding.G2Refusal(s.landingFacts(t, a, checks, report, nil, s.taskHasCodeContext(t)), s.landingOn(ctx, "followup"))
 }
 
 func (s *Service) acceptedStructuredHandoffError(ctx context.Context, t Todo, a taskReviewArgs) error {
 	report, items := s.attributedTurnReportAndItems(ctx, t)
-	return acceptlanding.G3Refusal(s.landingFacts(ctx, t, a, nil, report, items, false), s.handoffStructureRequiredOn(ctx))
+	return acceptlanding.G3Refusal(s.landingFacts(t, a, nil, report, items, false), s.landingOn(ctx, "handoff"))
 }
 
-func (s *Service) taskHasCodeContext(ctx context.Context, t Todo) bool {
-	if acceptlanding.CodeWorkPattern.MatchString(s.briefGoal(t.ID)) {
+func (s *Service) taskHasCodeContext(t Todo) bool {
+	brief, _ := s.committedBriefOfTodo(t.ID)
+	if acceptlanding.CodeWorkPattern.MatchString(brief.Goal) {
 		return true
 	}
 	if t.Supervision != nil {
@@ -192,13 +179,13 @@ func (s *Service) taskHasCodeContext(ctx context.Context, t Todo) bool {
 	if strings.TrimSpace(t.PRURL) != "" || len(t.PRs) > 0 {
 		return true
 	}
-	if repoPRs, _, _, _, err := s.todoLinkedDeliveryRefs(ctx, t.ID, t.PRURL); err == nil && len(repoPRs) > 0 {
+	if repoPRs, _, _, _, err := s.todoLinkedDeliveryRefs(context.Background(), t.ID, t.PRURL); err == nil && len(repoPRs) > 0 {
 		return true
 	}
 	return false
 }
 
-func (s *Service) briefGoal(id string) string {
-	b, _ := s.committedBriefOfTodo(id)
-	return b.Goal
+func (s *Service) attributedFinalReport(ctx context.Context, t Todo) string {
+	report, _ := s.attributedTurnReportAndItems(ctx, t)
+	return report
 }
