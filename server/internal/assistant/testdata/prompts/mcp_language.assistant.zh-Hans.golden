@@ -3260,7 +3260,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tasks and owner steps wait for 开始. Queued≠started. Edits require write mode and readonly=false. Honor org readonly. Explicit repo URL/path wins; skip lookup for non-repo work; not a required preflight. Rules: persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50s after dispatch, inline: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out, never an unrelated reply. Only immediately dispatchable one-task plans wait.",
+    "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps wait for 开始. Queued≠started. Edits need write mode, readonly=false. Honor org readonly. Explicit repo URL/path wins. Repo lookup optional. Skip for non-repo work. See persona-work references/task-plan.md.\n\n`wait_seconds` observes up to 50s after dispatch: `completed` (this input's `reply`), `question` (`interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session IDs. Never answers, accepts, resends or cancels. `task_review` still applies. Older nodes time out. Only immediately dispatchable single-task plans wait.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3687,6 +3687,7 @@
               },
               "audience": {
                 "type": "string",
+                "description": "Caller consumes (autonomous) or owner reviews (human).",
                 "enum": [
                   "human",
                   "autonomous"
