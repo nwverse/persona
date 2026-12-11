@@ -541,6 +541,18 @@ on-demand model panel, not the everyday Assistant home (#6887).
   name on one line truncated in the middle, and under it how far it got ("1.3 MB / 2.4 MB"), Waiting, its size, or
   Failed · Tap to Retry, a thin accent bar along the bottom while it waits or uploads, and the photos' ✕ at the top
   corner (hit through `tapTargetOutset(.all)`). Up to 10, three uploading at once; a tap on a failed card tries again. Send waits for them as for a video.
+- Web staged items above the field (#29430): one order, the one the sent message reads in, top to bottom: attachments
+  (photos, then remote files, each in the order added), then references (context chips, forwards, the quote, then the
+  comments), then pasted-text chips, then the field. Each group is a row of its own, 6 px apart; nothing shares the
+  attachments' row. Forwards, the quote and the comments are one bar shape (`ReferenceBar.tsx`): the control radius,
+  `inset` fill and hairline, a 3 px `accent` rule, a heading line (12 px mark and the source, `submeta` medium `ink-3`),
+  the content, and a 24 px × at the end. A quote or a single forward folds to two lines (a forward among several to
+  one), and **Show quote** / **Show all** opens the whole passage in place. The comments are one bar: its heading is
+  the full list's button (**Comments**, with "+N more" past three), and under it the first three comments. Context
+  chips and pasted-text chips are 28 px tall with a 20 px round ×. The staged items stop at 280 px (less when little
+  is visible: 40% of the visible height) and scroll inside past it; under the cap nothing is clipped. In the sent
+  bubble the pictures, files and context chips sit above it in that order, and its forwards, quote and comments open
+  it, so both read pictures → files → chips → forwards → quote → comments → words.
 - Web attachments (#15408): photos and remote files share one wrapping strip above the field with an 8 px gap.
   The 52 px tiles use the control radius (8 px) and an inset `line` border: the strip sits on the composer card's 6 px
   padding, so the tiles' corners are concentric with the card's 14 px ones; the picture inside its 1 px frame takes 7 px.

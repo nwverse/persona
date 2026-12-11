@@ -60,12 +60,12 @@ export function FoldedText({ text, lines = 2, expand, collapse }: { text: string
     <>
       <span
         ref={ref}
+        className={cx(
+          open ? "whitespace-pre-line" : lines === 1 ? "line-clamp-1" : "line-clamp-2",
+          "max-w-full text-tree-row leading-[1.5] text-ink-2 [overflow-wrap:anywhere]",
+        )}
         data-reference-text
         data-open={open || undefined}
-        className={cx(
-          "max-w-full text-tree-row leading-[1.5] text-ink-2 [overflow-wrap:anywhere]",
-          open ? "whitespace-pre-line" : lines === 1 ? "line-clamp-1" : "line-clamp-2",
-        )}
       >
         {text}
       </span>
