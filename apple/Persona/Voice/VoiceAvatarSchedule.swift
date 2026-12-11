@@ -25,8 +25,9 @@ nonisolated struct VoiceAvatarSchedule<Picture> {
     /// pictures are still there when a raised lead plays its voice; past it the oldest go. A bound in time, not in
     /// pictures: it holds whatever the avatar's frame rate, and no more than the voice can need.
     static var aheadMost: TimeInterval { (VoicePlayout<Int>.raisedLeads.last ?? 2) + 0.5 }
-    /// The most pictures kept waiting whatever their span: `aheadMost` at 30 fps. A faster avatar (5.13 allows up to 60)
-    /// keeps less time than that, and its decoded buffers stay bounded.
+    /// A ceiling on the pictures kept waiting beside `aheadMost`. At 25 or 30 fps the time bound comes first (4 s is 100
+    /// or 120 pictures); it binds only for a faster avatar (5.13 allows up to 60 fps), and only while a raised lead holds
+    /// its voice back, so such an avatar's decoded buffers stay bounded.
     static var picturesMost: Int { 120 }
 
     struct Frame {

@@ -673,7 +673,8 @@ All are listed in `scripts/release/debug_switches.txt`; `release.sh` fails a Rel
   screen's pixels under Minimize, Interrupt Voice tapped once in a 4 s pause between the avatar's words
   (`avatar_pause`), the avatar's last idle face 600 ms after it while the mock still sends the cut reply's pictures
   until 300 ms after its answer to the clear, the large video while pictures show and the round head back in its size
-  when they stop (`testTheVideoIsLargeWhileItShows`, also run on a small and a large iPhone and an iPad), the
+  when they stop (`testTheVideoIsLargeWhileItShows`, also run on a small and a large iPhone and an iPad), an iPad
+  window narrowed during a call (`testTheVideoInANarrowWindow`: the video inside the window's margins), the
   assistant's own picture with Show Avatar off, `avatar_view` off while minimised, and an older hub unchanged), its
   screenshots and `avatar-flow.json` beside them.
 - The mock's `GET /mock/voice2` keeps each start's `surface` (`"call"` for a system call) and the app's `hold` frames

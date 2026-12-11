@@ -763,6 +763,13 @@ box and building the stage taught:
   ran it dry mid-reply: the call read Listening and Interrupt Voice went away until the next word (a UI test's tap
   landed in the mock's 500 ms pause and did nothing). On a call with the avatar the span from `reply{start}` to
   `reply{end}` speaks (`VoiceConversation.replyOpen`); Interrupt Voice, a `clear`, a drop or 10 s of nothing ends it.
+- **A width measured through what it sizes holds itself.** The call screen took the video's side from its middle's
+  width, read off the middle's scroll view, and a vertical scroll view is as wide as what it holds: once the video was
+  480 pt the width read 480 pt. An iPad window narrowed during a call kept the video, and the page with it, at 480 pt
+  past the window's edges; a window that launched narrow was right. The width now comes from a frame with a minimum of
+  0, which is the proposal's whatever the content. `testTheVideoInANarrowWindow` narrows the window by the springboard's
+  `resize-grabber` and puts it back with its window controls' Zoom: iPadOS keeps a window's size for the next launch,
+  and the screen-pixel checks of the tests after it assume the window fills the screen.
 - **A reconnect is a new conversation.** The extension makes a new conversation and avatar stage for every `/ws`
   connection, so reply generations start again at 1. Keeping what a clear cut across a reconnect dropped the new
   connection's first replies as cut: nothing was heard after an interrupt and a network handover. Every `ready` starts

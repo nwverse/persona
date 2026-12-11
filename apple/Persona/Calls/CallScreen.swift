@@ -294,6 +294,10 @@ private struct CallScreenMiddle: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollIndicators(.hidden)
+        // The width offered, whatever the content is: a vertical scroll view is as wide as what it holds, so a large
+        // video measured through it held its own width when the window narrowed (an iPad window resized during a call)
+        // and pushed the page past the window's edges. A minimum of zero makes the frame the proposal's.
+        .frame(minWidth: .zero, maxWidth: .infinity)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
             if abs(room - size.height) >= 1 { room = size.height }
             if abs(width - size.width) >= 1 { width = size.width }

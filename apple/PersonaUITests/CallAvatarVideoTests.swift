@@ -55,8 +55,10 @@ final class CallAvatarVideoTests: XCTestCase {
         return app
     }
 
+    /// The whole screen: the app's own screenshot comes out garbled on an iPad turned to landscape, and holds only part
+    /// of the screen for a window that is not the screen's.
     @MainActor private func shot(_ name: String, _ app: XCUIApplication) {
-        let image = Self.upright(app.screenshot().image)
+        let image = Self.upright(XCUIScreen.main.screenshot().image)
         let attachment = XCTAttachment(image: image)
         attachment.name = name
         attachment.lifetime = .keepAlways
@@ -237,10 +239,8 @@ final class CallAvatarVideoTests: XCTestCase {
         try get(hub, "/mock/voice2?avatar_video=on")
         XCTAssertTrue(wait(for: .idle, app), "the face did not come back")
 
-        // Show Avatar off: the assistant's own picture, and the hub is told nobody views it. On its way out the video
-        // shrinks into the round head's place, its corners growing into the circle (three shots as it goes, for review).
+        // Show Avatar off: the assistant's own picture, and the hub is told nobody views it.
         toggle.tap()
-        for step in 1...3 { shot("avatar-exit-\(step)", app) }
         XCTAssertTrue(wait(for: .own, app, timeout: 5), "the video stayed with Show Avatar off")
         XCTAssertEqual(toggle.value as? String, "0")
         sleep(1) // settled: the video shrinks into the round head's place as it fades
@@ -364,6 +364,55 @@ final class CallAvatarVideoTests: XCTestCase {
         XCTAssertEqual(end.frame.minY, controls.minY, accuracy: 1, "the controls moved")
         end.tap()
         XCTAssertTrue(element(app, "call-screen").waitForNonExistence(timeout: 15), "the ended call stayed")
+        app.terminate()
+    }
+
+    /// An iPad's window narrowed during a call (by its corner grabber, as iPadOS's windowed apps are): the video becomes a
+    /// square inside the window's margins, centred, the name under it and the controls clear of it. It was once held at
+    /// its large size by a width measured through itself, pushing the page past the window's edges. The window is made
+    /// full screen again at the end: iPadOS keeps a window's size for the app's next launch.
+    @MainActor func testTheVideoInANarrowWindow() throws {
+        guard Self.pad else { throw XCTSkip("an iPhone's app fills the screen") }
+        let hub = try hub
+        try get(hub, "/mock/voice2?avatar=on&avatar_video=on&avatar_reply=off")
+        let app = try launch()
+        call(app)
+        XCTAssertTrue(wait(for: .idle, app), "no idle face")
+        let board = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let grabber = board.otherElements["resize-grabber"]
+        guard grabber.waitForExistence(timeout: 5) else {
+            app.buttons["call-end"].tap()
+            throw XCTSkip("no window to resize here (full-screen apps)")
+        }
+        // The window's frame on the screen (the page's would grow past it with the very bug this looks for).
+        let page = element(app, "call-screen")
+        let wide = app.windows.firstMatch.frame
+        let screen = board.coordinate(withNormalizedOffset: .zero)
+        grabber.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            .press(forDuration: 0.6, thenDragTo: screen.withOffset(CGVector(dx: wide.minX + wide.width * 0.42, dy: grabber.frame.midY)))
+        sleep(2) // settled
+        let window = app.windows.firstMatch.frame
+        XCTAssertLessThan(window.width, wide.width * 0.75, "the window did not narrow (\(wide.width) → \(window.width))")
+        let video = element(app, "call-avatar").frame
+        let title = element(app, "call-title").frame
+        let end = app.buttons["call-end"].frame
+        shot("avatar-narrow", app)
+        XCTAssertEqual(video.width, video.height, accuracy: 1, "not a square: \(video)")
+        XCTAssertTrue(video.minX > window.minX && video.maxX < window.maxX, "not inside the window's margins: \(video) in \(window)")
+        XCTAssertEqual(video.midX, window.midX, accuracy: 1, "not centred in the window")
+        XCTAssertGreaterThan(title.minY, video.maxY, "the name is not under the video")
+        XCTAssertLessThan(title.maxY, end.minY, "the name runs into the controls")
+        XCTAssertTrue(page.frame.minX >= window.minX && page.frame.maxX <= window.maxX, "the page runs past the window: \(page.frame) in \(window)")
+        XCTAssertTrue(app.buttons["call-minimise"].frame.minX >= window.minX, "Minimize is off the window")
+        // The window's size again (its Zoom), for the tests after this one: iPadOS keeps it for the app's next launch.
+        board.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'window-controls:'")).firstMatch.tap()
+        let zoom = board.buttons["Zoom-button"]
+        XCTAssertTrue(zoom.waitForExistence(timeout: 5), "no window controls")
+        zoom.tap()
+        sleep(2)
+        XCTAssertEqual(app.windows.firstMatch.frame.width, wide.width, accuracy: 1, "the window did not fill the screen again")
+        app.buttons["call-end"].tap()
+        XCTAssertTrue(page.waitForNonExistence(timeout: 15), "the ended call stayed")
         app.terminate()
     }
 

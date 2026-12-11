@@ -491,7 +491,7 @@ private enum VoiceRouteResult {
     /// its lead; the reply goes on all the same (`quietInReply`).
     @ObservationIgnored private var replyOpen = false
     /// The player ran dry inside an open reply: the voice still counts as playing (speaking, Interrupt Voice offered)
-    /// until the reply ends, is cut off, or stays quiet `replyQuietAtMost`.
+    /// until the reply ends, is cut off, or stays quiet `replyQuietAtMost` (which closes the reply as well).
     @ObservationIgnored private var quietInReply = false
     @ObservationIgnored private var hearing = false
     @ObservationIgnored private var hearingTick = 0
@@ -1428,7 +1428,8 @@ private enum VoiceRouteResult {
             if !on, replyOpen {
                 // A pause between the avatar's words: the reply still speaks.
                 quietInReply = true
-                after(Self.replyQuietAtMost, "replyQuiet") { me in me.endQuietInReply() }
+                // A reply{end} that never came: over, so the dry players after it are quiet again.
+                after(Self.replyQuietAtMost, "replyQuiet") { me in me.closeReply() }
                 return
             }
             quietInReply = false

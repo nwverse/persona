@@ -858,9 +858,11 @@ struct VoiceAvatarTests {
         #expect(VoiceConversation.replyQuietAtMost == .seconds(10))
         await rig.advance(10.1, sleepers: sleeping + 1)
         #expect(!call.speaking && call.phase == listening, "quiet too long: no longer speaking")
-        // It speaks again when its voice comes.
+        // It speaks again when its voice comes; that reply is over, so its next dry player is quiet at once.
         rig.audio.emit(.playing(true))
         #expect(call.speaking)
+        rig.audio.emit(.playing(false))
+        #expect(!call.speaking && call.phase == listening, "a reply whose end never came still held the speaking")
         call.end(.user)
 
         // Without the avatar a dry player is quiet, as before.
