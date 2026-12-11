@@ -74,6 +74,10 @@ struct ChatLinesTests {
                 == ["user", "work", "answer"])
     }
 
+    @Test func assistantMinimalRepliesAreOffByDefault() {
+        #expect(!AssistantReplyPresentation.enabledByDefault)
+    }
+
     @Test func minimalRepliesShowProgressThenTheAnswerWithOneExpandableSummary() throws {
         let narration = item(5, .text, text: "Checking the records")
         let input = [item(1, .text, role: "user", text: "Summarize the sample records"),
