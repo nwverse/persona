@@ -8,6 +8,7 @@ package kb
 // same step from line one, a few calls a round.
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -185,7 +186,7 @@ func (e *Engine) DistillTopics(ctx context.Context, max int) int {
 	if e.Model == nil || !e.topicsOn() || e.Store.ReadOnly() {
 		return 0
 	}
-	now := time.Now()
+	now := e.now()
 	var todo []distillSource
 	for _, src := range e.dueForDistill(now) {
 		if len(todo) >= max {
@@ -279,8 +280,10 @@ var errSourceGone = errors.New("the source is gone")
 // (a project's; 0 for a chat). maxLines > 0 caps them: a stretch that ran out of time before is tried in a smaller one
 // (retrySet.shrink). The mark moves only over what was distilled.
 func (e *Engine) distill(ctx context.Context, src distillSource, now time.Time, maxLines int) (sent int, err error) {
-	in := prompts.KBTopicDistillInput{Topics: e.topicRefs()}
+	today := now.In(e.Store.Zone()).Format(time.DateOnly)
+	in := prompts.KBTopicDistillInput{Today: today, Topics: e.topicRefs()}
 	mark := e.Store.topicMark(src.kind, src.id)
+	floor := "" // the source's earliest day: no point it gives was confirmed before it
 	switch src.kind {
 	case KindProject:
 		p, ok := e.Store.Project(src.id)
@@ -300,6 +303,9 @@ func (e *Engine) distill(ctx context.Context, src distillSource, now time.Time, 
 			size += len(l)
 			to++
 		}
+		if len(in.Lines) > 0 {
+			floor = timelineDay(in.Lines[0])
+		}
 		in.Project, in.Name, in.Goal = true, p.Name, p.Goal
 		in.From, in.To, in.Total = from+1, to, len(lines)
 		sent = to - from
@@ -315,6 +321,9 @@ func (e *Engine) distill(ctx context.Context, src distillSource, now time.Time, 
 		// A chat's summary is one piece (compression keeps it short): clipped to the same size, not split.
 		sum := strings.TrimSpace(e.Store.Summary(KindChat, src.id))
 		in.Name, in.Summary = c.Name, clip(sum, distillInput)
+		if days := e.Store.Days(src.id); len(days) > 0 {
+			floor = days[0]
+		}
 		mark = topicMark{Summary: summaryHash(sum), At: now}
 	}
 	owner := e.knowledgeOwner()
@@ -326,7 +335,46 @@ func (e *Engine) distill(ctx context.Context, src distillSource, now time.Time, 
 	if err := jsonMaxNoThinking(cctx, e.modelFor("kb.topics"), system, prompts.RenderKBTopicDistillInput(in), 12000, &d); err != nil {
 		return sent, err
 	}
-	return sent, e.fileCandidates(src, d.Points, mark, now)
+	return sent, e.fileCandidates(src, d.Points, mark, now, floor)
+}
+
+// timelineDay is the day of a timeline line ("- 2006-01-02 15:04 · …"), or "" when it has none.
+func timelineDay(line string) string {
+	day, ok := strings.CutPrefix(line, "- ")
+	if !ok || len(day) < len(time.DateOnly) {
+		return ""
+	}
+	day = day[:len(time.DateOnly)]
+	if _, err := time.Parse(time.DateOnly, day); err != nil {
+		return ""
+	}
+	return day
+}
+
+// distillWhen is a candidate's date checked against what its source can support. A chat's summary writes dates
+// without a year ("12-04"), and the model may put one in the wrong year: a date after today is taken a year back,
+// one before floor (the source's earliest day; "" for none) whole years forward, when that lands it between floor
+// and today; any other date out of that range, like an empty one, becomes today. Dates are YYYY-MM-DD.
+func distillWhen(when, today, floor string) string {
+	inRange := func(d string) bool { return d <= today && (floor == "" || d >= floor) }
+	if when == "" || inRange(when) {
+		return cmp.Or(when, today)
+	}
+	at, err := time.Parse(time.DateOnly, when)
+	if err != nil {
+		return today
+	}
+	shifts := []int{-1}
+	if when < floor {
+		shifts = []int{1, 2, 3}
+	}
+	for _, years := range shifts {
+		moved := at.AddDate(years, 0, 0)
+		if d := moved.Format(time.DateOnly); moved.Day() == at.Day() && inRange(d) {
+			return d
+		}
+	}
+	return today
 }
 
 // topicRefs are the existing topics the model may file points under, the biggest first.
@@ -345,16 +393,16 @@ func (e *Engine) topicRefs() []prompts.KBTopicRef {
 
 // fileCandidates files a source's candidate points under their topics, then moves the source's mark: a crash between
 // the two only files the same candidates again, which the merge folds into the points they match.
-func (e *Engine) fileCandidates(src distillSource, points []distillPoint, mark topicMark, now time.Time) error {
+func (e *Engine) fileCandidates(src distillSource, points []distillPoint, mark topicMark, now time.Time, floor string) error {
 	s := e.Store
 	s.topicMu.Lock()
 	defer s.topicMu.Unlock()
 	if !s.sourceExists(src) {
 		return errSourceGone
 	}
-	day := now.In(s.Zone()).Format("2006-01-02")
+	day := now.In(s.Zone()).Format(time.DateOnly)
 	topics := s.Topics()
-	opened, dropped := 0, 0
+	opened, dropped, redated := 0, 0, 0
 	filed := map[string][]TopicPoint{}
 	byslug := map[string]*Topic{}
 	var order []string
@@ -385,8 +433,11 @@ func (e *Engine) fileCandidates(src distillSource, points []distillPoint, mark t
 			topics = append(topics, t)
 			opened++
 		}
-		if p.When == "" {
-			p.When = day
+		if when := distillWhen(p.When, day, floor); when != p.When {
+			if p.When != "" {
+				redated++
+			}
+			p.When = when
 		}
 		p.Sources = []TopicSource{{Kind: src.kind, ID: src.id, Day: p.When}}
 		if _, ok := byslug[t.Slug]; !ok {
@@ -394,6 +445,9 @@ func (e *Engine) fileCandidates(src distillSource, points []distillPoint, mark t
 		}
 		byslug[t.Slug] = t
 		filed[t.Slug] = append(filed[t.Slug], p)
+	}
+	if redated > 0 {
+		e.logf("topics: %s/%s: %d point date(s) outside %s–%s corrected", src.kind, src.id, redated, cmp.Or(floor, "…"), day)
 	}
 	if dropped > 0 {
 		e.logf("topics: %s/%s: %d point(s) for new topics dropped (at most %d new a call, %d in all)", src.kind, src.id, dropped, distillMaxNewTopics, maxTopics)
