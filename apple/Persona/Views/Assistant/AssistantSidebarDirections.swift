@@ -253,6 +253,7 @@ struct DirectionAgentRow: View {
             .accessibilityLabel([title, state.label]
                 .joined(separator: String(localized: ", ", comment: "Separator between the parts of a VoiceOver label")))
             .accessibilityAddTraits(.isButton)
+            .accessibilityAction { open(key) }
             .accessibilityIdentifier("sidebar-direction-agent")
             if let onOpenTask {
                 DirectionTreeLink(symbol: Theme.Icon.todo, label: String(localized: "View to-do details"),
@@ -331,6 +332,21 @@ struct DirectionFoldButton: View {
     }
 }
 
+/// Keep the conversation's name readable when the breakdown cannot fit. The containing button speaks every count.
+struct SidebarConversationAttention: View {
+    let counts: DirectionTree.Counts
+    let label: String
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            Text(label).font(Theme.Font.label.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+            CountBadge(count: SidebarConversationTaskPresentation.attentionTotal(counts),
+                       look: counts.needsYou > 0 ? .needs : .neutral)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 nonisolated enum SidebarConversationTaskPresentation {
     private struct RequestID: Hashable {
         let manager: String
@@ -398,6 +414,10 @@ nonisolated enum SidebarConversationTaskPresentation {
 
     static func reviewing(_ counts: DirectionTree.Counts) -> Int {
         max(0, counts.review - counts.userCheck)
+    }
+
+    static func attentionTotal(_ counts: DirectionTree.Counts) -> Int {
+        counts.needsYou + counts.stuck + reviewing(counts) + counts.userCheck
     }
 
     static func attentionLabel(_ counts: DirectionTree.Counts) -> String? {

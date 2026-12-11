@@ -70,6 +70,7 @@ struct AssistantTopBarTests {
         #expect(counts.stuck == 2)
         #expect(counts.userCheck == 2)
         #expect(SidebarConversationTaskPresentation.reviewing(counts) == 1)
+        #expect(SidebarConversationTaskPresentation.attentionTotal(counts) == 8)
         #expect(SidebarConversationTaskPresentation.mainCounts(main, conversations: [other], requests: [], pending: 1).needsYou == 1)
         #expect(SidebarConversationTaskPresentation.mainCounts(main, conversations: [other], requests: [], pending: 4).needsYou == 4)
     }

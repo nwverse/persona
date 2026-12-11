@@ -1855,9 +1855,10 @@ extension AssistantSidebar {
                         .scaledFrame(width: Theme.Sidebar.glyphColumn)
                 }
                 Text("Main Chat").font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
+                    .layoutPriority(treeCounts == nil ? 0 : 1)
                 Spacer(minLength: 0)
-                if let counts {
-                    Text(counts).font(Theme.Font.label.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                if let treeCounts, let counts {
+                    SidebarConversationAttention(counts: treeCounts, label: counts)
                 }
                 if let main, treeCounts == nil || main.state == .unread || (main.state == .needsYou && counts == nil) {
                     RowStateMark(state: main.state)
@@ -2337,10 +2338,8 @@ extension AssistantSidebar {
         let title = isMain ? String(localized: "Main Chat") : named ?? (s.title.isEmpty || s.title == "Claude Code" ? String(localized: "New Chat [Quick Actions ea4b29]") : s.title)
         let preview = s.lastText.map { Fmt.plain($0).replacingOccurrences(of: "\n", with: " ") } ?? ""
         let direction = model.assistantLeaders.contains(s.sessionID) ? model.directionTree?.leader(s.sessionID) : nil
-        let counts = conversationNode.flatMap {
-            SidebarConversationTaskPresentation.attentionLabel(SidebarConversationTaskPresentation.countsWithLooseRequests($0))
-        }
-            ?? direction?.counts.label
+        let conversationCounts = conversationNode.map(SidebarConversationTaskPresentation.countsWithLooseRequests)
+        let counts = conversationCounts.flatMap(SidebarConversationTaskPresentation.attentionLabel) ?? direction?.counts.label
         // One activity mark for the whole row (#6230): it spins whether this conversation runs its own turn or anything
         // under it runs (the tree's `running`, an Agent at work, #6626); the row's own needs-you / unread dot still takes
         // precedence. It is the only way the row says so: no "N working" beside it.
@@ -2374,13 +2373,14 @@ extension AssistantSidebar {
                     }
                 } else {
                     titleText(title, named: !isMain)
+                        .layoutPriority(conversationNode == nil ? 0 : 1)
                 }
                 ConversationSourceMark(source: source, channels: s.channels, opener: opener) // what opened it, or its latest message's channel
                 Spacer(minLength: Theme.Space.xs)
                 // What waits on you under a direction ("N need you", #4331); what runs is the mark after it (#6626).
-                if conversationNode != nil {
+                if let conversationCounts {
                     if let counts {
-                        Text(counts).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+                        SidebarConversationAttention(counts: conversationCounts, label: counts)
                     }
                     if leadWorking || s.state == .working { WorkingArc() }
                     if RowStateMark.dot(s.state) != nil { RowStateMark(state: s.state) }
