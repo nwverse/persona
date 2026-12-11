@@ -22,8 +22,8 @@ export interface InlineMentionInputHandle {
 }
 
 export interface InlineMentionInputProps extends Pick<HTMLAttributes<HTMLElement>,
-  "className" | "style" | "role" | "onFocus" | "onBlur" | "onKeyDown" | "onPaste" | "onCompositionStart" | "onCompositionEnd"
-  | "aria-controls" | "aria-expanded" | "aria-haspopup" | "aria-autocomplete" | "aria-activedescendant"> {
+  "className" | "style" | "onFocus" | "onBlur" | "onKeyDown" | "onPaste" | "onCompositionStart" | "onCompositionEnd"
+  | "aria-controls" | "aria-haspopup" | "aria-autocomplete" | "aria-activedescendant"> {
   inputRef: Ref<InlineMentionInputHandle>;
   value: InlineDocument;
   label: string;
@@ -113,8 +113,7 @@ function preview(ref: ContextRef): string {
 /** The browser owns draft text and composition nodes. React only renders icons in the atomic spans we create. */
 export function InlineMentionInput({ inputRef, label, placeholder, value, onChange, onSelectionChange, onFocus, onBlur,
   onKeyDown, onPaste, onCompositionStart, onCompositionEnd, disabled, readOnly, composerInput, className, style,
-  role = "textbox",
-  "aria-controls": ariaControls, "aria-expanded": ariaExpanded, "aria-haspopup": ariaHasPopup,
+  "aria-controls": ariaControls, "aria-haspopup": ariaHasPopup,
   "aria-autocomplete": ariaAutocomplete, "aria-activedescendant": ariaActiveDescendant,
 }: InlineMentionInputProps) {
   const root = useRef<HTMLDivElement>(null);
@@ -271,7 +270,7 @@ export function InlineMentionInput({ inputRef, label, placeholder, value, onChan
   return <>
     <div
       ref={root}
-      role={role}
+      role="textbox"
       aria-label={label}
       aria-placeholder={placeholder}
       aria-multiline="true"
@@ -279,7 +278,6 @@ export function InlineMentionInput({ inputRef, label, placeholder, value, onChan
       aria-readonly={readOnly || undefined}
       aria-busy={readOnly || undefined}
       aria-controls={ariaControls}
-      aria-expanded={ariaExpanded}
       aria-haspopup={ariaHasPopup}
       aria-autocomplete={ariaAutocomplete}
       aria-activedescendant={ariaActiveDescendant}

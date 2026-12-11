@@ -33,7 +33,13 @@ const MOCK_SKILLS = [
 ];
 
 const api = vi.fn(async (path: string): Promise<unknown> => {
-  if (path === "/workspaces") return { workspaces: [] };
+  if (path === "/workspaces") {
+    return {
+      workspaces: [
+        { machine_id: "studio", cwd: "/workspace/idle-ws", title: "Idle workspace", available: true },
+      ],
+    };
+  }
   if (path.includes("/skills")) return { catalog_version: 1, complete: true, skills: MOCK_SKILLS };
   if (path.startsWith("/machines/")) return { path: "/workspace/app", entries: [{ name: "src", dir: true }, { name: "README.md", dir: false }] };
   throw new Error(`unexpected ${path}`);
@@ -119,6 +125,27 @@ function buildLargeFixture() {
       parent_session_id: "main-chat",
       slot_name: "cache-bench",
     }),
+    // Bound to main-chat & waiting (tier 1 alongside working, ahead of idle)
+    makeSession("bound-wait-1", {
+      machine_id: "studio",
+      title: "Wait for staging deploy",
+      state: "idle",
+      status: "idle",
+      waiting: true,
+      updated_at: agoIso(42),
+      todo: { id: "t-wait-1", title: "Staging deploy" },
+      slot_name: "staging-wait",
+    }),
+    // Bound to main-chat & open idle (tier 2 — still leads ahead of unbound sessions, actions, skills, files, workspaces)
+    makeSession("bound-idle-1", {
+      machine_id: "laptop",
+      title: "Idle review follow-up",
+      state: "idle",
+      status: "idle",
+      updated_at: agoIso(70),
+      todo: { id: "t-idle-1", title: "Review follow-up" },
+      slot_name: "docs-followup",
+    }),
     // 28 recent active/idle unbound sessions
     ...Array.from({ length: 28 }, (_, i) => {
       const n = i + 1;
@@ -192,6 +219,14 @@ function buildLargeFixture() {
       conversation_id: "main-chat",
       agents: [{ machine_id: "laptop", session_id: "bound-work-1", linked_at: agoIso(120) }],
     }),
+    makeTodo("t-wait-1", {
+      origin: "main-chat",
+      agents: [{ machine_id: "studio", session_id: "bound-wait-1", linked_at: agoIso(120) }],
+    }),
+    makeTodo("t-idle-1", {
+      origin: "main-chat",
+      agents: [{ machine_id: "laptop", session_id: "bound-idle-1", linked_at: agoIso(120) }],
+    }),
     makeTodo("t-closed", {
       origin: "main-chat",
       done_at: agoIso(5),
@@ -203,29 +238,76 @@ function buildLargeFixture() {
 }
 
 describe("rankMentionSessions (ranking, filtering, limits)", () => {
-  it("ranks bound needs_you then bound working then recent, returns lead sessions, hides finished/archived, and counts remaining", () => {
+  it("ranks all bound open Agents first (needs_you -> working/waiting -> idle), then recent, hides finished/archived, and counts only omitted open sessions (R2-S4)", () => {
     const { selfKey, sessions, todos } = buildLargeFixture();
     const res = rankMentionSessions(sessions, "", { except: selfKey, todos, machineName });
 
-    // 42 non-assistant mentionable sessions: 32 active + 10 finished/archived
-    expect(res.total).toBe(42);
+    // 44 non-assistant mentionable sessions: 34 open (6 bound + 28 unbound) + 10 finished/archived.
+    // Match iOS MentionRows.taskRows: bare @ counts ONLY open sessions (34), excluding finished/archived ones.
+    expect(res.total).toBe(34);
     expect(res.sessions).toHaveLength(EMPTY_SESSION_LIMIT);
-    expect(res.remaining).toBe(42 - EMPTY_SESSION_LIMIT);
+    expect(res.remaining).toBe(34 - EMPTY_SESSION_LIMIT);
 
-    // Lead sessions: bound needs_you then bound working (newest first within tier)
+    // Lead sessions: ALL bound open sessions — needs_you, then working/waiting, then other open (idle), newest first within tier.
     expect(res.lead.map((s) => s.session_id)).toEqual([
       "bound-needs-2",
       "bound-needs-1",
       "bound-work-2",
+      "bound-wait-1",
       "bound-work-1",
+      "bound-idle-1",
     ]);
-    // First four match lead; remaining slots: most recent active unbound sessions
-    expect(res.sessions.slice(0, 4).map((s) => s.session_id)).toEqual(res.lead.map((s) => s.session_id));
-    expect(res.sessions.slice(4).map((s) => s.session_id)).toEqual(["recent-01", "recent-02", "recent-03", "recent-04"]);
+    // First six match lead; remaining slots: most recent open unbound sessions
+    expect(res.sessions.slice(0, 6).map((s) => s.session_id)).toEqual(res.lead.map((s) => s.session_id));
+    expect(res.sessions.slice(6).map((s) => s.session_id)).toEqual(["recent-01", "recent-02"]);
     // None of the finished/archived sessions appear on empty query
     for (const s of res.sessions) {
       expect(isMentionSessionFinished(s, new Set(["t-closed"]))).toBe(false);
     }
+
+    // With <= EMPTY_SESSION_LIMIT open sessions plus finished sessions, remaining is 0 (finished ones are not counted)
+    const few = rankMentionSessions(
+      [
+        makeSession("open-1", { updated_at: agoIso(5) }),
+        makeSession("open-2", { updated_at: agoIso(10) }),
+        makeSession("done-1", { status: "done", updated_at: agoIso(1) }),
+        makeSession("arch-1", { archived: true, updated_at: agoIso(1) }),
+      ],
+      "",
+      { except: selfKey },
+    );
+    expect(few.sessions.map((s) => s.session_id)).toEqual(["open-1", "open-2"]);
+    expect(few.total).toBe(2);
+    expect(few.remaining).toBe(0);
+
+    // A bound todo in waiting phase ranks in the working/waiting tier ahead of an idle bound task
+    const todoWaiting = rankMentionSessions(
+      [
+        makeSession("b-idle", { state: "idle", updated_at: agoIso(1), todo: { id: "tw-idle", title: "Idle" } }),
+        makeSession("b-wait", { state: "idle", updated_at: agoIso(20), todo: { id: "tw-wait", title: "Waiting" } }),
+      ],
+      "",
+      {
+        except: selfKey,
+        todos: [
+          makeTodo("tw-idle", { origin: "main-chat" }),
+          makeTodo("tw-wait", { origin: "main-chat", view: { phase: "waiting", section: "waiting" } as Todo["view"] }),
+        ],
+      },
+    );
+    expect(todoWaiting.sessions.map((s) => s.session_id)).toEqual(["b-wait", "b-idle"]);
+    expect(todoWaiting.lead.map((s) => s.session_id)).toEqual(["b-wait", "b-idle"]);
+  });
+
+  it("keeps matching bound open Agents in lead ahead of unbound matches on typed queries (R2-S4)", () => {
+    const { selfKey, sessions, todos } = buildLargeFixture();
+    const extra = [
+      ...sessions,
+      makeSession("unbound-idle-match", { title: "Idle unbound worker", updated_at: agoIso(1) }),
+    ];
+    const ranked = rankMentionSessions(extra, "idle", { except: selfKey, todos, machineName });
+    expect(ranked.lead.map((s) => s.session_id)).toEqual(["bound-idle-1"]);
+    expect(ranked.sessions.map((s) => s.session_id)).toEqual(["bound-idle-1", "unbound-idle-match"]);
   });
 
   it("filters case-, width-, and accent-insensitively by title, machine name/id, and slot/agent/task name", () => {
@@ -405,22 +487,31 @@ describe("Composer @ mention picker component behavior", () => {
     expect(card.className).toContain("calc(var(--kb-h)*0.4)");
     expect(listbox()!.className).toContain("overflow-y-auto");
 
-    // B2: Bound needs_you & bound working sessions appear at the VERY TOP (indices 0..3), BEFORE actions, skills, and files!
+    // B2 + R2-S4: ALL bound open sessions (needs_you -> working/waiting -> idle) appear at the VERY TOP (indices 0..5),
+    // BEFORE actions, skills, files, workspaces, and unbound sessions!
     const allTexts = options().map((o) => o.textContent ?? "");
     expect(allTexts[0]).toContain("Confirm migration rollback");
     expect(allTexts[0]).toContain("Build Server · bound-needs-2");
     expect(allTexts[1]).toContain("Approve release checklist");
     expect(allTexts[2]).toContain("Audit cache benchmarks");
-    expect(allTexts[3]).toContain("Fix popover overflow");
+    expect(allTexts[3]).toContain("Wait for staging deploy");
+    expect(allTexts[4]).toContain("Fix popover overflow");
+    expect(allTexts[5]).toContain("Idle review follow-up");
     // Actions, skills, and files follow the lead bound sessions
     const addIndex = options().findIndex((o) => o.getAttribute("data-panel-action") === "attach");
     const skillIndex = allTexts.findIndex((txt) => txt.includes("review-pr"));
     const fileIndex = allTexts.findIndex((txt) => txt.includes("index.ts"));
-    expect(addIndex).toBe(4);
+    expect(addIndex).toBe(6);
     expect(skillIndex).toBeGreaterThan(addIndex);
     expect(fileIndex).toBeGreaterThan(skillIndex);
     expect(allTexts.join("|")).not.toContain("Archived legacy sync");
     expect(allTexts.join("|")).not.toContain("Done metrics export");
+
+    // R2-S2: Group headings are unique (lead bound sessions use "In this chat", other sessions use "Sessions" — never duplicate "Sessions")
+    const headings = [...panel()!.querySelectorAll<HTMLElement>("[data-picker-group]")].map((el) => el.textContent ?? "");
+    expect(headings[0]).toBe(t("chat-composerpanel.this_chat"));
+    expect(headings.at(-1)).toBe(t("chat-composerpanel.sessions"));
+    expect(new Set(headings).size).toBe(headings.length);
 
     // S1: Row uses touch 2-line stacking inside h-11 and fine-pointer 40% meta cap
     const firstRow = options()[0];
@@ -432,23 +523,52 @@ describe("Composer @ mention picker component behavior", () => {
     expect(firstRow.getAttribute("aria-label")).toBe(`Confirm migration rollback, ${stateName("needs_you")}, Build Server · bound-needs-2`);
     expect(options()[2].getAttribute("aria-label")).toBe(`Audit cache benchmarks, ${stateName("working")}, Studio Desktop · bound-work-2`);
 
-    // B1: Even with 6 skills loaded, NO hidden 8rem detail card is reserved in @ mode while a non-skill row is active
+    // B1 + R2-N3: Even with 6 skills loaded, NO hidden 8rem detail card container is reserved in @ mode while a non-skill row is active
+    expect(panel()!.querySelector("[data-picker-detail-card]")).toBeNull();
     expect(panel()!.querySelector("[data-picker-detail]")).toBeNull();
     expect(panel()!.innerHTML).not.toContain("height: 8rem");
     expect(panel()!.innerHTML).not.toContain("visibility: hidden");
 
-    // Non-selectable plain-text overflow hint counts omitted sessions only (N6) and has no role="status" (S4)
-    expect(moreHint()?.textContent).toBe(expectedEmptyHint(42 - EMPTY_SESSION_LIMIT));
+    // R2-S4 + N6 + S4: Non-selectable plain-text overflow hint counts ONLY omitted open sessions (34 - 8 = 26, not finished ones)
+    expect(moreHint()?.textContent).toBe(expectedEmptyHint(34 - EMPTY_SESSION_LIMIT));
     expect(moreHint()?.getAttribute("role")).toBeNull();
+
+    // R2-S4: On a typed query, matching bound open Agents STILL lead ahead of workspaces, skills, files, and unbound sessions (unique headings too)
+    await type("@idle");
+    const idleTexts = options().map((o) => o.textContent ?? "");
+    expect(idleTexts[0]).toContain("Idle review follow-up");
+    expect(idleTexts.findIndex((txt) => txt.includes("Idle workspace"))).toBeGreaterThan(0);
+    const idleHeadings = [...panel()!.querySelectorAll<HTMLElement>("[data-picker-group]")].map((el) => el.textContent ?? "");
+    expect(idleHeadings[0]).toBe(t("chat-composerpanel.this_chat"));
+    expect(new Set(idleHeadings).size).toBe(idleHeadings.length);
+
+    await type("@review");
+    const reviewTexts = options().map((o) => o.textContent ?? "");
+    expect(reviewTexts[0]).toContain("Idle review follow-up");
+    expect(reviewTexts.findIndex((txt) => txt.includes("review-pr"))).toBeGreaterThan(0);
 
     // When filtering matches more than FILTER_SESSION_LIMIT (20 of 32 "alpha" matches), footer uses keep-typing wording
     await type("@alpha");
     expect(moreHint()?.textContent).toBe(expectedFilteredHint(32 - FILTER_SESSION_LIMIT));
   });
 
-  it("B1: renders skill detail in @ mode only when a skill row is focused on phone width, keeping a shrinking detail card and listbox floor", async () => {
+  it("B1 + R2-N1 + R2-N3: renders inside skill detail on tall phones only when focused and room permits, never reserving a hidden card or squeezing short keyboard viewports", async () => {
     const origWidth = window.innerWidth;
+    const origHeight = window.innerHeight;
+    const origRect = Element.prototype.getBoundingClientRect;
+    const origOffsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetParent");
+    let viewHeight = 844;
+    let anchorTop = 720;
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, get: () => viewHeight });
+    Object.defineProperty(HTMLElement.prototype, "offsetParent", {
+      configurable: true,
+      get() { return this.parentElement; },
+    });
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this.parentElement === host) return new DOMRect(16, anchorTop, 358, 96);
+      return origRect.call(this);
+    });
     try {
       const sourceWithSkills: MentionSource = {
         self: "studio/main-chat",
@@ -461,28 +581,42 @@ describe("Composer @ mention picker component behavior", () => {
         expect(options().some((o) => o.textContent?.includes("review-pr"))).toBe(true);
       });
 
-      // Active row 0 is a bound Agent -> zero detail card rendered (no hidden 8rem reservation)
+      // Active row 0 is a bound Agent -> zero detail card container rendered (kills R-B1a)
+      expect(panel()!.querySelector("[data-picker-detail-card]")).toBeNull();
       expect(panel()!.querySelector("[data-picker-detail]")).toBeNull();
       expect(listbox()!.className).toContain("min-h-0");
 
-      // Move to the first skill row -> inside detail card renders without fixed 8rem height, shrinks, and listbox gets floor
+      // Move to the first skill row at 390x844 (room 704 -> cardMax 268 >= 220) -> inside detail renders cleanly capped at 4.5rem
       const skillIndex = options().findIndex((o) => o.textContent?.includes("review-pr"));
       expect(skillIndex).toBeGreaterThan(0);
       for (let i = 0; i < skillIndex; i++) press("ArrowDown");
 
-      const detail = panel()!.querySelector<HTMLElement>("[data-picker-detail]");
+      const card = panel()!.firstElementChild as HTMLElement;
+      expect(card.className).toContain("overflow-hidden");
+      const detail = panel()!.querySelector<HTMLElement>("[data-picker-detail-card][data-picker-detail]");
       expect(detail).not.toBeNull();
       expect(detail!.textContent).toContain("Inspect pull request diffs");
-      expect(detail!.className).toContain("shrink");
-      expect(detail!.className).not.toContain("shrink-0");
+      expect(detail!.className).toContain("max-h-[4.5rem]");
       expect(detail!.style.height).toBe("");
       expect(listbox()!.className).toContain("min-h-[4.5rem]");
+
+      // R2-N1: On a short keyboard-up viewport (390x480, composer at 370 -> room 354 -> cardMax 141 < 220),
+      // suppress the inside detail strip completely so rows stay readable and aria-describedby never dangles
+      viewHeight = 480;
+      anchorTop = 370;
+      act(() => void window.dispatchEvent(new Event("resize")));
+      expect(panel()!.querySelector("[data-picker-detail-card]")).toBeNull();
+      expect(options()[skillIndex].getAttribute("aria-describedby")).toBeNull();
     } finally {
       Object.defineProperty(window, "innerWidth", { configurable: true, value: origWidth });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: origHeight });
+      if (origOffsetParent) Object.defineProperty(HTMLElement.prototype, "offsetParent", origOffsetParent);
+      else delete (HTMLElement.prototype as { offsetParent?: unknown }).offsetParent;
+      vi.restoreAllMocks();
     }
   });
 
-  it("S5: keeps the + panel unchanged (3 sessions, Add actions first, no overflow hint footer)", async () => {
+  it("S5 + R2-S3: keeps the + panel identical to main (newest-first 3 sessions, runtime · folder meta, icon instead of StatusMark, single-line layout, no overflow hint)", async () => {
     renderComposer();
     await act(async () => {
       host.querySelector<HTMLButtonElement>("button[data-composer-plus]")!.click();
@@ -493,12 +627,28 @@ describe("Composer @ mention picker component behavior", () => {
     expect(plusPanel()).not.toBeNull();
     const plusOpts = [...plusPanel()!.querySelectorAll<HTMLButtonElement>('[role="option"]')];
     expect(plusOpts[0].getAttribute("data-panel-action")).toBe("attach");
-    const plusSessions = plusOpts.filter((o) => !o.hasAttribute("data-panel-action"));
+    const plusSessions = plusOpts.filter((o) => !o.hasAttribute("data-panel-action") && !o.textContent?.includes("Idle workspace"));
     expect(plusSessions).toHaveLength(3);
+    // Exact main ranking: 3 most recently updated sessions (agoIso(1), grouped by store machine order), NOT bound sessions
+    expect(plusSessions.map((o) => o.textContent ?? "")).toEqual([
+      expect.stringContaining("Done metrics export"),
+      expect.stringContaining("Closed task worker"),
+      expect.stringContaining("Archived alpha archive 1"),
+    ]);
+    expect(plusSessions.map((o) => o.textContent ?? "").join("|")).not.toContain("Confirm migration rollback");
+    // Exact main secondary label: runtime · folder (NOT computer · folder)
+    expect(plusSessions[0].textContent).toContain("Claude · done-status");
+    expect(plusSessions[0].textContent).not.toContain("Studio Desktop");
+    // Exact main icon & single-line layout: no touch two-line flex-col stacking, 50% meta cap, no overflow hint
+    for (const row of plusSessions) {
+      expect(row.innerHTML).not.toContain("[@media(pointer:coarse)]:flex-col");
+      expect(row.innerHTML).toContain("max-w-[min(240px,50%)]");
+      expect(row.querySelector("svg")).not.toBeNull();
+    }
     expect(plusPanel()!.querySelector("[data-picker-more-hint]")).toBeNull();
   });
 
-  it("shows overflow hint instead of empty message when all sessions are finished or archived", async () => {
+  it("hides finished/archived sessions without counting them in the bare-@ footer, and reveals them on a matching filter (R2-S4)", async () => {
     reset();
     applyCompleteSessions([
       makeSession("a1", { archived: true, title: "Old archived task" }),
@@ -507,22 +657,23 @@ describe("Composer @ mention picker component behavior", () => {
     renderComposer({ mention: { self: "studio/main-chat", files: () => [] }, machineId: undefined });
     await type("@");
     expect(sessionOptions()).toHaveLength(0);
-    expect(moreHint()?.textContent).toBe(t("chat-composerpanel.more_type_to_filter", { count: 2 }));
+    // Match iOS: finished/archived sessions are NOT counted in the bare-@ overflow hint
+    expect(moreHint()).toBeNull();
     await type("@archived");
     expect(sessionOptions().map((o) => o.textContent)).toEqual([expect.stringContaining("Old archived task")]);
     expect(moreHint()).toBeNull();
   });
 
-  it("wires combobox/listbox/group/option ARIA on both textarea and InlineMentionInput (M17), tabIndex=-1, keyboard selection, and debounced live announcements (S4)", async () => {
+  it("wires ARIA 1.2 textbox+listbox attributes on both textarea and InlineMentionInput (M17, R2-N2), tabIndex=-1, keyboard selection, and debounced live announcements including zero results (S4, R2-S1)", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     renderComposer();
 
-    // Closed combobox exposes role="combobox", aria-expanded="false", and persistent empty polite live region
+    // Closed textbox stays a multiline textbox (R2-N2: no non-conforming role="combobox" or aria-expanded on textarea)
     const initialInput = box();
-    expect(initialInput.getAttribute("role")).toBe("combobox");
+    expect(initialInput.getAttribute("role")).toBeNull();
+    expect(initialInput.getAttribute("aria-expanded")).toBeNull();
     expect(initialInput.getAttribute("aria-haspopup")).toBe("listbox");
     expect(initialInput.getAttribute("aria-autocomplete")).toBe("list");
-    expect(initialInput.getAttribute("aria-expanded")).toBe("false");
     expect(initialInput.getAttribute("aria-controls")).toBeNull();
     expect(liveRegion()).not.toBeNull();
     expect(liveRegion()!.getAttribute("aria-live")).toBe("polite");
@@ -534,7 +685,6 @@ describe("Composer @ mention picker component behavior", () => {
     const input = box();
     expect(list.id).toBeTruthy();
     expect(input.getAttribute("aria-controls")).toBe(list.id);
-    expect(input.getAttribute("aria-expanded")).toBe("true");
 
     // N4: Groups wrap sections with role="group" + aria-labelledby, options have tabIndex=-1
     const groups = [...list.querySelectorAll<HTMLElement>('[role="group"]')];
@@ -550,9 +700,11 @@ describe("Composer @ mention picker component behavior", () => {
     expect(input.getAttribute("aria-activedescendant")).toBe(opts[0].id);
     expect(opts[0].getAttribute("aria-selected")).toBe("true");
 
-    // S4: Live region announces immediately once on open
+    // S4: Live region announces immediately once on open, then debounces async workspace arrival
+    expect(liveRegion()!.textContent).toBe(t("chat-composerpanel.announce_shown_more", { shown: opts.length - 1, more: 34 - EMPTY_SESSION_LIMIT }));
+    act(() => { vi.advanceTimersByTime(320); });
     const openedAnnouncement = liveRegion()!.textContent;
-    expect(openedAnnouncement).toBe(t("chat-composerpanel.announce_shown_more", { shown: opts.length, more: 42 - EMPTY_SESSION_LIMIT }));
+    expect(openedAnnouncement).toBe(t("chat-composerpanel.announce_shown_more", { shown: opts.length, more: 34 - EMPTY_SESSION_LIMIT }));
 
     // ArrowDown / ArrowUp move highlight & aria-activedescendant without changing live region
     press("ArrowDown");
@@ -572,6 +724,18 @@ describe("Composer @ mention picker component behavior", () => {
     act(() => { vi.advanceTimersByTime(320); });
     expect(liveRegion()!.textContent).toBe(t("chat-composerpanel.announce_shown", { shown: 1 }));
 
+    // R2-S1: Zero results announce "No matching items" after debounce instead of keeping a stale count
+    await type("@zzzq");
+    expect(options()).toHaveLength(0);
+    expect(liveRegion()!.textContent).toBe(t("chat-composerpanel.announce_shown", { shown: 1 }));
+    act(() => { vi.advanceTimersByTime(320); });
+    expect(liveRegion()!.textContent).toBe(t("chat-composerpanel.no_match"));
+
+    // Recovering from 0 results back to a match announces the new count after debounce
+    await type("@approve");
+    act(() => { vi.advanceTimersByTime(320); });
+    expect(liveRegion()!.textContent).toBe(t("chat-composerpanel.announce_shown", { shown: 1 }));
+
     // Select via Tab: inserts inline chip (swapping to InlineMentionInput), closes popover, clears live region, keeps focus
     const activeBeforeTab = options()[0];
     expect(box().getAttribute("aria-activedescendant")).toBe(activeBeforeTab.id);
@@ -579,17 +743,18 @@ describe("Composer @ mention picker component behavior", () => {
     expect(panel()).toBeNull();
     expect(composerFieldText(host)).toBe("Approve release checklist ");
     expect(document.activeElement).toBe(box());
-    expect(box().getAttribute("aria-expanded")).toBe("false");
     expect(box().getAttribute("aria-activedescendant")).toBeNull();
     expect(box().getAttribute("aria-controls")).toBeNull();
     expect(liveRegion()!.textContent).toBe("");
 
-    // M17: InlineMentionInput (contenteditable div) forwards combobox ARIA + aria-activedescendant
+    // M17 + R2-N2: InlineMentionInput (contenteditable div) keeps role="textbox" + aria-multiline="true" and forwards ARIA listbox attrs
     expect(box()).toBeInstanceOf(HTMLDivElement);
     expect(box().getAttribute("contenteditable")).toBe("true");
     await type("@confirm", { append: true });
-    expect(box().getAttribute("role")).toBe("combobox");
-    expect(box().getAttribute("aria-expanded")).toBe("true");
+    expect(box().getAttribute("role")).toBe("textbox");
+    expect(box().getAttribute("aria-multiline")).toBe("true");
+    expect(box().getAttribute("aria-haspopup")).toBe("listbox");
+    expect(box().getAttribute("aria-autocomplete")).toBe("list");
     expect(box().getAttribute("aria-controls")).toBe(listbox()!.id);
     expect(box().getAttribute("aria-activedescendant")).toBe(options()[0].id);
 
@@ -598,7 +763,6 @@ describe("Composer @ mention picker component behavior", () => {
     expect(panel()).toBeNull();
     expect(composerFieldText(host)).toBe("Approve release checklist Confirm migration rollback ");
     expect(document.activeElement).toBe(box());
-    expect(box().getAttribute("aria-expanded")).toBe("false");
     expect(box().getAttribute("aria-activedescendant")).toBeNull();
   });
 
@@ -691,8 +855,9 @@ describe("Composer @ mention picker component behavior", () => {
       outsideBtn.remove();
     }
 
-    // 6. Switching conversation closes immediately (M4: shownKey gate prevents rendering new source with old draft)
-    // and stays closed even when caret moves to the end of a stored draft ending in "@" (M3/M5)
+    // 6. Switching draftKey on a kept Composer closes immediately (M4: shownKey gate prevents rendering the new source
+    // with the old draft) and keeps the panel dismissed when focus/selection lands programmatically at the end of a stored
+    // draft ending in "@" without new input (M3/M5; R2-N4).
     await type("hi @");
     expect(panel()).not.toBeNull();
     localStorage.setItem("draft:studio/other-chat", "ping @");
@@ -707,7 +872,7 @@ describe("Composer @ mention picker component behavior", () => {
     expect(otherFiles).not.toHaveBeenCalled();
     expect(panel()).toBeNull();
 
-    // M3/M5: Moving the caret to the end of "ping @" in the switched conversation keeps the panel dismissed
+    // M3/M5: Programmatic focus + selection at the end of "ping @" in the switched draft keeps the panel dismissed
     const switchedField = box() as HTMLTextAreaElement;
     expect(switchedField.value).toBe("ping @");
     act(() => {
@@ -719,7 +884,7 @@ describe("Composer @ mention picker component behavior", () => {
     expect(panel()).toBeNull();
   });
 
-  it("caps --picker-room strictly below the pane's [data-chat-header] (N2)", async () => {
+  it("caps --picker-room strictly below the pane's [data-chat-header] (N2) and skips no-op resize/scroll re-measures (N3 / R-N3)", async () => {
     const unrelatedHeader = document.createElement("header");
     const chatHeader = document.createElement("header");
     chatHeader.setAttribute("data-chat-header", "");
@@ -729,6 +894,7 @@ describe("Composer @ mention picker component behavior", () => {
     host.append(paneWrapper);
     const paneRoot = createRoot(paneWrapper);
 
+    let anchorTop = 700;
     const origRect = Element.prototype.getBoundingClientRect;
     const origOffsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetParent");
     Object.defineProperty(HTMLElement.prototype, "offsetParent", {
@@ -738,7 +904,7 @@ describe("Composer @ mention picker component behavior", () => {
     vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
       if (this === unrelatedHeader) return new DOMRect(0, 0, 390, 200);
       if (this === chatHeader) return new DOMRect(0, 0, 390, 56);
-      if (this.parentElement === paneWrapper) return new DOMRect(16, 700, 358, 96);
+      if (this.parentElement === paneWrapper) return new DOMRect(16, anchorTop, 358, 96);
       return origRect.call(this);
     });
     try {
@@ -756,6 +922,17 @@ describe("Composer @ mention picker component behavior", () => {
       const room = parseFloat(card.style.getPropertyValue("--picker-room"));
       // Uses pane's [data-chat-header] bottom 56 (not unrelatedHeader bottom 200): 700 - EDGE(8) - 56 - EDGE(8) = 628
       expect(room).toBe(628);
+
+      // R-N3: Repeated resize/scroll with identical geometry must short-circuit without rewriting --picker-room
+      const setPropSpy = vi.spyOn(card.style, "setProperty");
+      act(() => void window.dispatchEvent(new Event("resize")));
+      expect(setPropSpy).not.toHaveBeenCalled();
+
+      // Changing geometry DOES recompute and update --picker-room
+      anchorTop = 480;
+      act(() => void window.dispatchEvent(new Event("resize")));
+      expect(setPropSpy).toHaveBeenCalledWith("--picker-room", "408px");
+      expect(parseFloat(card.style.getPropertyValue("--picker-room"))).toBe(408);
     } finally {
       act(() => paneRoot.unmount());
       paneWrapper.remove();

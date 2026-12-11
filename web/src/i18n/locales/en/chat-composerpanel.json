@@ -18,6 +18,7 @@
   "skills": "Skills",
   "files": "Files and folders",
   "sessions": "Sessions",
+  "this_chat": "In this chat",
   "directions": "Directions",
   "direction_context": "Direction: {title}",
   "search_assistant": "Search items to add",

@@ -9,6 +9,7 @@ const EDGE = 8;
 // - Coarse pointer: 5.5 × 44px rows + 24px heading + 30px chrome = 296px (fallback room: 296 / 0.4 = 740px)
 const AT_PANEL_MAX_H = "max-h-[min(268px,calc(var(--kb-h)*0.4),calc(var(--picker-room,670px)*0.4))] [@media(pointer:coarse)]:max-h-[min(296px,calc(var(--kb-h)*0.4),calc(var(--picker-room,740px)*0.4))]";
 const DEFAULT_PANEL_MAX_H = "max-h-[min(400px,calc(var(--kb-h)*0.5),var(--picker-room,400px))]";
+const AT_INSIDE_DETAIL_MIN_CARD_H = 220;
 type Place = { side: "inside" | "left" | "right"; top: number; height: number; clippedTitle: boolean };
 export type PickerButton = ComponentProps<"button">;
 
@@ -47,6 +48,10 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
   const pointer = useRef<{ x: number; y: number }>(null);
   const hovered = useRef<string>(undefined);
   const [place, setPlace] = useState<Place>({ side: "inside", top: 0, height: 0, clippedTitle: false });
+  const [insideDetailFits, setInsideDetailFits] = useState(() => {
+    const viewH = typeof window === "undefined" ? 800 : (window.visualViewport?.height ?? window.innerHeight);
+    return viewH * 0.4 >= AT_INSIDE_DETAIL_MIN_CARD_H;
+  });
   const [, measure] = useReducer((n: number) => n + 1, 0);
   const width = wide ? 480 : 320;
   const activeKey = items[current] && itemKey(items[current]);
@@ -103,16 +108,23 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
       if (headerEl && headerEl.height > 0 && headerEl.bottom <= box.top && headerEl.right > box.left && headerEl.left < box.right) {
         ceiling = Math.max(ceiling, headerEl.bottom);
       }
+      const viewH = view?.height ?? innerHeight;
       const above = (mode === "plus" ? box.bottom : box.top - EDGE) - ceiling - EDGE;
       const below = floor - box.bottom - 2 * EDGE;
       const flip = mode !== "plus" && above < 144 && below > above;
-      const nextRoom = `${Math.max(1, flip ? below : above)}px`;
-      const sig = `${nextRoom}|${flip}|${Math.round(box.left)}|${Math.round(box.width)}|${window.innerWidth}`;
+      const roomPx = Math.max(1, flip ? below : above);
+      const nextRoom = `${roomPx}px`;
+      const fine = window.matchMedia?.("(pointer: fine)")?.matches ?? true;
+      const cardMaxH = Math.min(fine ? 268 : 296, viewH * 0.4, roomPx * 0.4);
+      // In compact @ mode, only show the inside skill detail when the card leaves room for >= 3 rows, chrome, and >= 2 readable lines.
+      const nextInsideDetailFits = cardMaxH >= AT_INSIDE_DETAIL_MIN_CARD_H;
+      const sig = `${nextRoom}|${flip}|${nextInsideDetailFits}|${Math.round(box.left)}|${Math.round(box.width)}|${window.innerWidth}|${Math.round(viewH)}`;
       if (sig === lastSig) return;
       lastSig = sig;
       popup.style.bottom = flip ? "auto" : "";
       popup.style.top = flip ? "calc(100% + 8px)" : "";
       p.style.setProperty("--picker-room", nextRoom);
+      setInsideDetailFits(nextInsideDetailFits);
       measure();
     };
     const scroll = (event: Event) => { if (!(event.target instanceof Node && p.contains(event.target))) fit(); };
@@ -169,7 +181,9 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
   });
 
   const inside = place.side === "inside";
-  const showDetailCard = Boolean(detail || (inside && hasDetails && mode !== "at"));
+  const showDetailCard = inside
+    ? (mode === "at" ? Boolean(detail && insideDetailFits) : Boolean(detail || hasDetails))
+    : Boolean(detail);
   // Group contiguous items with the same heading so ARIA listbox sections use role="group" + aria-labelledby
   // without introducing a positioned ancestor that would change option offsetTop relative to the listbox.
   const sections: Array<{ heading?: string; items: Array<{ item: T; index: number }> }> = [];
@@ -179,7 +193,7 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
     if (prev && prev.heading === heading) prev.items.push({ item, index });
     else sections.push({ heading, items: [{ item, index }] });
   });
-  const listMinHeight = mode === "at" && inside && detail
+  const listMinHeight = mode === "at" && inside && showDetailCard
     ? (items.length > 1 ? "min-h-[4.5rem]" : "min-h-11")
     : "min-h-0";
   return (
@@ -188,7 +202,7 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
       style={{ width, animation: `fade-in 150ms ${EASE} both` }}
       onBlur={onBlur} onKeyDown={onKeyDown} onMouseDown={e => { if (!(e.target as Element).closest("input")) e.preventDefault(); }}>
       {/* the card's corner (14 px) less its hairline and padding (7 px) is about the rows' 8 px, so a lit row follows it */}
-      <div ref={panel} className={`relative flex ${mode === "at" ? AT_PANEL_MAX_H : DEFAULT_PANEL_MAX_H} flex-col rounded-card border border-line bg-surface p-1.5 shadow-overlay`}>
+      <div ref={panel} className={`relative flex ${mode === "at" ? AT_PANEL_MAX_H : DEFAULT_PANEL_MAX_H} ${!showDetailCard || inside ? "overflow-hidden" : ""} flex-col rounded-card border border-line bg-surface p-1.5 shadow-overlay`}>
         {header}
         {items.length > 0 && (
           <div ref={list} id={resolvedListId} role="listbox" aria-label={label} onScroll={detail && !inside ? measure : undefined} className={`relative ${listMinHeight} overflow-y-auto overscroll-contain`}>
@@ -202,7 +216,7 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
                   {renderRow(item, {
                     id: `${resolvedListId}-opt-${i}`,
                     ref: i === current ? active : undefined, type: "button", role: "option", tabIndex: -1,
-                    "aria-selected": i === current, "aria-describedby": describedBy?.(item, i) ?? (detail && i === current ? detailId : undefined),
+                    "aria-selected": i === current, "aria-describedby": describedBy?.(item, i) ?? (detail && showDetailCard && i === current ? detailId : undefined),
                     onMouseMove: event => hover(event, i, key), onClick: () => onPick(item),
                   })}
                 </Fragment>;
@@ -218,12 +232,12 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
           </div>
         )}
         {empty}
-        {/* Keep room for details below the list in + / slash modes; in compact @ mode only show detail when focused so skills never crush rows to 0px on phones. */}
+        {/* Keep room for details below the list in + / slash modes; in compact @ mode only show inside detail when focused and enough card room remains. */}
         {showDetailCard && (
-          <div ref={card} id={detail ? detailId : undefined} data-picker-detail={detail ? true : undefined}
+          <div ref={card} id={detail ? detailId : undefined} data-picker-detail-card="" data-picker-detail={detail ? true : undefined}
             data-slash-card={detail && mode === "slash" ? true : undefined}
             className={inside
-              ? `mt-1 max-h-[min(8rem,18dvh,calc(var(--picker-room,400px)*0.34))] ${mode === "at" ? "min-h-0 shrink" : "shrink-0"} overflow-y-auto overscroll-contain border-t border-line px-2.5 pt-2 pb-1 text-meta leading-normal [overflow-wrap:anywhere]`
+              ? `mt-1 ${mode === "at" ? "max-h-[4.5rem]" : "max-h-[min(8rem,18dvh,calc(var(--picker-room,400px)*0.34))]"} shrink-0 overflow-y-auto overscroll-contain border-t border-line px-2.5 pt-2 pb-1 text-meta leading-normal [overflow-wrap:anywhere]`
               : "absolute overflow-y-auto overscroll-contain rounded-card border border-line bg-surface p-3.5 shadow-overlay [overflow-wrap:anywhere]"}
             style={inside
               ? (mode === "at" ? undefined : { height: "8rem", visibility: detail ? undefined : "hidden" })

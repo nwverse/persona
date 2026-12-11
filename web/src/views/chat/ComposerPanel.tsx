@@ -16,7 +16,7 @@ import type { FsListing } from "../../lib/files";
 import { stateOf } from "../../lib/format";
 import { rowKey } from "../../lib/child-sessions";
 import { displayTitle } from "../../lib/mentions";
-import { browseTarget, byPrefix, EMPTY_SESSION_LIMIT, foldSearch, nameMatches, pageSessions, rankMentionSessions, relPath, sessionDetail, sessionQuote } from "../../lib/mentions-panel";
+import { browseTarget, byPrefix, EMPTY_SESSION_LIMIT, foldSearch, nameMatches, otherSessions, pageSessions, rankMentionSessions, relPath, sessionDetail, sessionQuote } from "../../lib/mentions-panel";
 import { machineWithHub } from "../../lib/mesh";
 import { stateName } from "../../lib/state-labels";
 import type { ContextRef } from "../../lib/links";
@@ -321,33 +321,52 @@ function useMentionRowsCore(
       out.push(...assistant.rows(query));
     }
     const sessionCap = panelFrom === "at" ? EMPTY_SESSION_LIMIT : EMPTY_PER_GROUP;
-    const rankedSessions = source.sessions === false
-      ? { sessions: [], lead: [], remaining: 0, total: 0 }
-      : rankMentionSessions(candidateSessions, query, {
+    let rankedTotal = 0;
+    if (source.sessions !== false) {
+      if (panelFrom === "at") {
+        const rankedSessions = rankMentionSessions(candidateSessions, query, {
           except: source.self,
           todos,
           machineName: resolveMachineName,
-          limit: !q.trim() && panelFrom === "plus" ? EMPTY_PER_GROUP : undefined,
         });
-    const leadKeys = new Set(rankedSessions.lead.map((s) => rowKey(s.machine_id, s.session_id)));
-    for (const s of rankedSessions.sessions) {
-      out.push({
-        kind: "session",
-        id: `session:${s.machine_id}/${s.session_id}`,
-        name: displayTitle(s),
-        detail: sessionDetail(s, resolveMachineName),
-        session: s,
-        lead: leadKeys.has(rowKey(s.machine_id, s.session_id)) || undefined,
-        toContext: () => ({ kind: "context", ...sessionQuote(s) }),
-      });
+        rankedTotal = rankedSessions.total;
+        const leadKeys = new Set(rankedSessions.lead.map((s) => rowKey(s.machine_id, s.session_id)));
+        for (const s of rankedSessions.sessions) {
+          out.push({
+            kind: "session",
+            id: `session:${s.machine_id}/${s.session_id}`,
+            name: displayTitle(s),
+            detail: sessionDetail(s, resolveMachineName),
+            session: s,
+            lead: leadKeys.has(rowKey(s.machine_id, s.session_id)) || undefined,
+            toContext: () => ({ kind: "context", ...sessionQuote(s) }),
+          });
+        }
+      } else {
+        for (const s of otherSessions([...candidateSessions], source.self, query)) {
+          out.push({
+            kind: "session",
+            id: `session:${s.machine_id}/${s.session_id}`,
+            name: displayTitle(s),
+            detail: sessionDetail(s),
+            session: s,
+            toContext: () => ({ kind: "context", ...sessionQuote(s) }),
+          });
+        }
+      }
     }
     // A large skill inventory must not crowd the existing resource groups out of the empty panel.
     const matches: MentionRow[] = matchingSkills(skills ?? [], q).map(skill => ({ kind: "skill", id: `skill:${skill.id}`, skill }));
     const roleRows = out.filter((row) => row.kind === "role");
-    const resources = out.filter((row) => row.kind !== "role");
+    const leadRows = panelFrom === "at" ? out.filter((row) => row.kind === "session" && row.lead) : [];
+    const resources = out.filter((row) => row.kind !== "role" && !(panelFrom === "at" && row.kind === "session" && row.lead));
     const limited = q.trim() ? resources : firstOfEach(resources, sessionCap);
-    const capped = limited.slice(0, MAX_ROWS);
-    return { rows: [...roleRows, ...matches, ...capped], hiddenCount: panelFrom === "at" ? rankedSessions.remaining : 0 };
+    const capped = [...leadRows, ...limited].slice(0, MAX_ROWS);
+    const shownSessions = capped.filter((row) => row.kind === "session").length;
+    return {
+      rows: [...roleRows, ...matches, ...capped],
+      hiddenCount: panelFrom === "at" ? Math.max(0, rankedTotal - shownSessions) : 0,
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query, source, listing, candidateSessions, cwd, files, assistant, skills, todos, resolveMachineName, panelFrom]);
 
@@ -524,8 +543,8 @@ function StoreMentionRowsBridge(props: MentionRowsBridgeProps) {
   const storeTodos = useStore((s) => s.todos) ?? NO_TODOS;
   const storeMachines = useStore((s) => s.machines) ?? NO_MACHINES;
   const candidateSessions = useMemo(
-    () => pageSessions(sessions, listed, Object.values(taskRows)),
-    [sessions, listed, taskRows],
+    () => pageSessions(sessions, listed, props.from === "at" ? Object.values(taskRows) : NO_ROWS),
+    [sessions, listed, taskRows, props.from],
   );
   return (
     <ControlledMentionRowsBridge
@@ -670,7 +689,7 @@ function ComposerPanelView({
     const resources: Extract<Entry, { kind: "row" }>[] = orderedRows.map((row) => ({ kind: "row", row }));
     if (browsing) return resources;
     if (from === "at" && empty) {
-      // Match iOS #29922: on a bare @, bound active Agents (needs_you / working) lead the list ahead of actions, skills and files.
+      // Match iOS #29922: open Agents bound to this conversation lead ahead of roles, actions, skills, files and other groups.
       const leadSessions = resources.filter(({ row }) => row.kind === "session" && row.lead);
       const roles = resources.filter(({ row }) => row.kind === "role");
       const rest = resources.filter(({ row }) => !(row.kind === "session" && row.lead) && row.kind !== "role");
@@ -684,15 +703,23 @@ function ComposerPanelView({
       const l = foldSearch(label);
       return l.startsWith(lq) || l.split(/[\s…]+/).some((w) => w.startsWith(lq));
     };
-    return [...resources, ...actions.filter((a) => starts(a.label))];
+    const matchedActions = actions.filter((a) => starts(a.label));
+    if (from === "at") {
+      // Match iOS #29922: matching open Agents bound to this conversation still lead on typed queries.
+      const leadSessions = resources.filter(({ row }) => row.kind === "session" && row.lead);
+      const rest = resources.filter(({ row }) => !(row.kind === "session" && row.lead));
+      return [...leadSessions, ...rest, ...matchedActions];
+    }
+    return [...resources, ...matchedActions];
   }, [attach, plan, rows, empty, browsing, q, from, plusPlacements]);
 
   const statusText = useMemo(() => {
     if (from !== "at") return "";
     if (hiddenCount > 0) return t("chat-composerpanel.announce_shown_more", { shown: entries.length, more: hiddenCount });
     if (entries.length > 0) return t("chat-composerpanel.announce_shown", { shown: entries.length });
-    return "";
-  }, [from, entries.length, hiddenCount]);
+    if (loading || skillStatus === "loading") return "";
+    return t(browsing ? "chat-composerpanel.no_match_in_folder" : "chat-composerpanel.no_match");
+  }, [from, entries.length, hiddenCount, loading, skillStatus, browsing]);
   const reportStatus = useRef(onStatusChange);
   reportStatus.current = onStatusChange;
   useEffect(() => {
@@ -701,11 +728,6 @@ function ComposerPanelView({
 
   const fallbackListId = useId();
   const resolvedListId = listId ?? fallbackListId;
-  const [plusActiveId, setPlusActiveId] = useState<string | undefined>();
-  const handleActiveOptionChange = (optionId: string | undefined) => {
-    if (from === "plus") setPlusActiveId(optionId);
-    onActiveOptionChange?.(optionId);
-  };
 
   const itemKey = (e: Entry) => e.kind === "action" ? e.action : e.row.id;
   const [selection, setSelection] = useState<{ query: string; id: string }>();
@@ -773,6 +795,7 @@ function ComposerPanelView({
 
   const group = (e: Entry) => {
     if (e.kind === "action") return t("chat-composerpanel.add");
+    if (e.row.kind === "session" && e.row.lead) return t("chat-composerpanel.this_chat");
     return t(({ skill: "chat-composerpanel.skills", role: "chat-composerpanel.roles", file: "chat-composerpanel.files",
       session: "chat-composerpanel.sessions", workspace: "chat-composerpanel.workspaces",
       direction: "chat-composerpanel.directions",
@@ -807,6 +830,22 @@ function ComposerPanelView({
       );
     }
     const folder = r.kind === "file" && r.dir;
+    if (from !== "at") {
+      return (
+        // ui-placement-ok: picks a resource within the composer picker
+        <button key={r.id} {...common} title={r.detail ? `${r.name} · ${r.detail}` : r.name} className="relative flex h-9 w-full items-center gap-2 rounded-control px-2.5 text-left text-sm text-ink [@media(pointer:coarse)]:h-11"
+          aria-keyshortcuts={folder ? "ArrowRight" : undefined}
+          onClick={(event) => {
+            if (folder && (event.target as Element).closest("[data-browse-folder]")) browse(r.insert);
+            else common.onClick?.(event);
+          }}>
+          <Icon name={r.kind === "session" || r.kind === "direction" ? "chat" : r.kind === "repository" ? "git" : r.kind === "workspace" || r.dir ? "folder" : "file"} size={16} className="shrink-0 text-ink-3" />
+          <span className="min-w-0 flex-1 truncate">{r.name}</span>
+          {r.detail && <span className="ml-auto max-w-[min(240px,50%)] shrink-0 truncate pl-2 text-xs text-ink-3">{r.detail}</span>}
+          {folder && <span data-browse-folder title={t("chat-composerpanel.browse_folder")} aria-hidden className="-mr-2 flex h-full w-11 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover-2"><Icon name="chevronRight" size={14} /></span>}
+        </button>
+      );
+    }
     const sessionPhase = r.kind === "session" ? stateOf(r.session) : undefined;
     const activeStatus = sessionPhase === "needs_you" || sessionPhase === "working" ? sessionPhase : undefined;
     const optionAriaLabel = r.kind === "session"
@@ -838,7 +877,7 @@ function ComposerPanelView({
 
   return (
     <PickerMenu root={root} mode={from} label={t("chat-composerpanel.label")}
-      listId={resolvedListId} onActiveOptionChange={handleActiveOptionChange}
+      listId={resolvedListId} onActiveOptionChange={onActiveOptionChange}
       items={entries} current={current} itemKey={itemKey} group={group} onHover={setActive} onPick={choose}
       renderRow={row} title={skill?.name} detail={skill && <SkillDetail skill={skill} />}
       hasDetails={rows.some(row => row.kind === "skill")}
@@ -863,11 +902,6 @@ function ComposerPanelView({
           <input
             ref={searchBox}
             type="text"
-            role="combobox"
-            aria-autocomplete="list"
-            aria-expanded={true}
-            aria-controls={resolvedListId}
-            aria-activedescendant={plusActiveId}
             value={currentSearch}
             data-composer-panel-search
             aria-label={searchLabel}

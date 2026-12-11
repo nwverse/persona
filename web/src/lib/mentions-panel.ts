@@ -15,9 +15,14 @@ export const EMPTY_SESSION_LIMIT = 8;
 /** Upper bound on matching sessions shown for a typed @ filter; additional matches appear in the overflow hint. */
 export const FILTER_SESSION_LIMIT = 20;
 
+const ASCII_PRINTABLE_RE = /^[\x20-\x7e\t\n\r]*$/;
+const COMBINING_MARKS_RE = /\p{M}+/gu;
+
 /** Case-, width-, and diacritic-insensitive search folding (matching iOS MentionRows.folded). */
 export function foldSearch(value: string): string {
-  return value.normalize("NFKD").replace(/\p{M}+/gu, "").normalize("NFKC").toLowerCase();
+  if (!value) return "";
+  if (ASCII_PRINTABLE_RE.test(value)) return value.toLowerCase();
+  return value.normalize("NFKD").replace(COMBINING_MARKS_RE, "").normalize("NFKC").toLowerCase();
 }
 
 /** A path as typed after @: relative to the session's folder when inside it. */
@@ -91,11 +96,11 @@ export interface MentionSessionOptions {
 
 export interface RankedMentionSessions {
   sessions: Session[];
-  /** Bound active sessions (tier 0: needs_you, tier 1: working) shown at the top of a bare @ list. */
+  /** Open sessions bound to the current conversation (tiers: needs_you, working/waiting, other open), leading both bare and filtered @ lists. */
   lead: Session[];
-  /** Mentionable sessions omitted from `sessions` (hidden finished/archived ones on empty query or items beyond `limit`). */
+  /** Mentionable sessions omitted from `sessions` (open sessions beyond `limit` on empty query; matching sessions beyond `limit` when filtering). */
   remaining: number;
-  /** Total mentionable sessions in the pool (or total matching sessions when filtering). */
+  /** Total open mentionable sessions on empty query, or total matching sessions when filtering. */
   total: number;
 }
 
@@ -103,7 +108,7 @@ export interface RankedMentionSessions {
 export function isMentionSessionFinished(s: Session, closedTodoIds?: ReadonlySet<string>): boolean {
   if (s.archived || s.deleted) return true;
   const phase = stateOf(s);
-  if (phase === "needs_you" || phase === "working" || s.starting) return false;
+  if (phase === "needs_you" || phase === "working" || s.starting || s.waiting || s.background_working || s.background_waiting) return false;
   if (s.status === "done" || s.work?.phase === "done") return true;
   if (s.todo?.id && closedTodoIds?.has(s.todo.id)) return true;
   if (s.completed_todo && !s.todo) return true;
@@ -126,10 +131,13 @@ function isTodoClosed(todo: Pick<Todo, "done_at" | "start_error" | "cancelled_at
 }
 
 /**
- * Ranks and filters mentionable Agent sessions using the shared iOS/web rules:
- * - Empty query: bound to this conversation + needs owner, then bound + working, then recent active; finished/archived hidden.
- * - Non-empty query: case-, width-, and accent-insensitive match on title, machine, folder, and Agent/slot/task names
- *   (including finished/archived matches), active matches ahead of finished/archived, title prefix matches first, then relevance and recency.
+ * Ranks and filters mentionable Agent sessions using the shared iOS/web rules (iOS `MentionRows.taskRows`):
+ * - Empty query: all open Agents bound to this conversation lead (`needs_you`, then `working` / `waiting`, then other open
+ *   including idle, each newest first), followed by recent open unbound Agents up to 8; finished/archived stay hidden and are
+ *   excluded from `remaining`.
+ * - Non-empty query: case-, width-, and accent-insensitive match on title, computer, folder, and Agent/slot/task names
+ *   (revealing finished/archived matches after open ones), keeping open bound matches first, title prefix matches before
+ *   other matches, up to 20.
  */
 export function rankMentionSessions(
   all: readonly Session[],
@@ -141,9 +149,12 @@ export function rankMentionSessions(
   const boundSessionKeys = new Set<string>();
   const boundTodoIds = new Set<string>();
   const closedTodoIds = new Set<string>();
+  const todoById = new Map<string, Todo>();
+  const todoBySession = new Map<string, Todo>();
 
   if (todos?.length) {
     for (const todo of todos) {
+      todoById.set(todo.id, todo);
       const closed = isTodoClosed(todo);
       if (closed) closedTodoIds.add(todo.id);
       const bound = Boolean(
@@ -155,15 +166,18 @@ export function rankMentionSessions(
           || todo.supervision?.supervisor === selfSid
         ),
       );
-      if (!bound) continue;
-      if (!closed) boundTodoIds.add(todo.id);
+      if (bound) boundTodoIds.add(todo.id);
       for (const agent of todo.agents ?? []) {
         if (!agent.released_at && !agent.dismissed_at) {
-          boundSessionKeys.add(rowKey(agent.machine_id, agent.session_id));
+          const key = rowKey(agent.machine_id, agent.session_id);
+          if (!closed || !todoBySession.has(key)) todoBySession.set(key, todo);
+          if (bound) boundSessionKeys.add(key);
         }
       }
       if (todo.responsible?.kind === "session" && todo.responsible.machine_id && todo.responsible.session_id) {
-        boundSessionKeys.add(rowKey(todo.responsible.machine_id, todo.responsible.session_id));
+        const key = rowKey(todo.responsible.machine_id, todo.responsible.session_id);
+        if (!closed || !todoBySession.has(key)) todoBySession.set(key, todo);
+        if (bound) boundSessionKeys.add(key);
       }
     }
   }
@@ -172,6 +186,7 @@ export function rankMentionSessions(
     if (!selfSid) return false;
     if (boundSessionKeys.has(rowKey(s.machine_id, s.session_id))) return true;
     if (s.todo?.id && boundTodoIds.has(s.todo.id)) return true;
+    if (s.completed_todo?.id && boundTodoIds.has(s.completed_todo.id)) return true;
     if (s.parent_session_id === selfSid && (!s.parent_machine_id || !selfMid || s.parent_machine_id === selfMid)) return true;
     if (s.folded_under === selfSid && (!s.folded_under_machine_id || !selfMid || s.folded_under_machine_id === selfMid)) return true;
     if (s.parent_agent_id === selfSid && (!selfMid || s.machine_id === selfMid)) return true;
@@ -186,24 +201,47 @@ export function rankMentionSessions(
 
   type Scored = {
     session: Session;
+    bound: boolean;
     finished: boolean;
     prefix: boolean;
-    tier: number;
-    title: string;
+    stateTier: number;
   };
 
   const score = (s: Session): Scored | null => {
     const title = displayTitle(s);
     const finished = isMentionSessionFinished(s, closedTodoIds);
-    const phase = stateOf(s);
-    const needsOwner = !finished && (phase === "needs_you" || (s.pending_interactions ?? 0) > 0);
-    const working = !finished && !needsOwner && (phase === "working" || Boolean(s.starting));
+    if (!q && finished) return null;
+
     const bound = isBound(s);
-    const tier = bound && needsOwner ? 0 : bound && working ? 1 : finished ? 3 : 2;
+    const linkedTodo = (s.todo?.id ? todoById.get(s.todo.id) : undefined) ?? todoBySession.get(rowKey(s.machine_id, s.session_id));
+    const phase = stateOf(s);
+    const todoPhase = linkedTodo?.view?.phase;
+    const todoSection = linkedTodo?.view?.section;
+    const needsOwner = !finished && (
+      phase === "needs_you"
+      || (s.pending_interactions ?? 0) > 0
+      || todoPhase === "needs_you"
+      || todoSection === "needs_you"
+    );
+    const workingOrWaiting = !finished && !needsOwner && (
+      phase === "working"
+      || Boolean(s.starting)
+      || Boolean(s.waiting)
+      || Boolean(s.background_working)
+      || Boolean(s.background_waiting)
+      || todoPhase === "working"
+      || todoPhase === "waiting"
+      || todoSection === "working"
+      || todoSection === "waiting"
+      || Boolean(linkedTodo?.wait)
+      || Boolean(linkedTodo?.primary_wait)
+      || Boolean(linkedTodo?.start_waiting)
+    );
+    // Match iOS MentionRows.taskTier: needs_you (0), working/waiting (1), other open including idle (2).
+    const stateTier = bound ? (needsOwner ? 0 : workingOrWaiting ? 1 : 2) : 2;
 
     if (!q) {
-      if (finished) return null;
-      return { session: s, finished, prefix: false, tier, title };
+      return { session: s, bound, finished, prefix: false, stateTier };
     }
 
     const machine = machineName?.(s.machine_id)?.trim() ?? "";
@@ -239,7 +277,7 @@ export function rankMentionSessions(
     if (!matched) return null;
     // Match iOS MentionRows.taskRows: restrict the prefix boost to titles so a computer name prefix does not outrank title hits.
     const prefix = titleFields.some((field) => field && foldSearch(field).startsWith(q));
-    return { session: s, finished, prefix, tier, title };
+    return { session: s, bound, finished, prefix, stateTier };
   };
 
   const scored: Scored[] = [];
@@ -249,33 +287,34 @@ export function rankMentionSessions(
   }
 
   scored.sort((a, b) => {
+    const fin = (a.finished ? 1 : 0) - (b.finished ? 1 : 0);
+    if (fin) return fin;
+    const boundDiff = (a.bound ? 0 : 1) - (b.bound ? 0 : 1);
+    if (boundDiff) return boundDiff;
     if (q) {
-      const fin = (a.finished ? 1 : 0) - (b.finished ? 1 : 0);
-      if (fin) return fin;
       const pre = (a.prefix ? 0 : 1) - (b.prefix ? 0 : 1);
       if (pre) return pre;
     }
-    const tierDiff = a.tier - b.tier;
+    const tierDiff = a.stateTier - b.stateTier;
     if (tierDiff) return tierDiff;
     return byTime(b.session.updated_at, a.session.updated_at);
   });
 
   const shownEntries = scored.slice(0, limit);
   const shown = shownEntries.map((entry) => entry.session);
-  const lead = q ? [] : shownEntries.filter((entry) => entry.tier <= 1).map((entry) => entry.session);
-  const total = q ? scored.length : candidates.length;
+  const lead = shownEntries.filter((entry) => entry.bound && !entry.finished).map((entry) => entry.session);
+  const total = scored.length;
   return { sessions: shown, lead, remaining: Math.max(0, total - shown.length), total };
 }
 
-/** Other agents' sessions, ranked for the @ picker, at most `limit` (PromptItems.sessions). */
-export function otherSessions(
-  all: Session[],
-  except: string | undefined,
-  query: string,
-  limit = EMPTY_SESSION_LIMIT,
-  options?: Omit<MentionSessionOptions, "except" | "limit">,
-): Session[] {
-  return rankMentionSessions(all, query, { ...options, except, limit }).sessions;
+/** Other agents' sessions, most recently active first, at most `limit` (PromptItems.sessions; used by the + panel). */
+export function otherSessions(all: Session[], except: string | undefined, query: string, limit = EMPTY_SESSION_LIMIT): Session[] {
+  const q = query.toLowerCase();
+  return all
+    .filter((s) => !s.assistant && `${s.machine_id}/${s.session_id}` !== except)
+    .filter((s) => !q || displayTitle(s).toLowerCase().includes(q) || sessionDetail(s).toLowerCase().includes(q))
+    .sort((a, b) => byTime(b.updated_at, a.updated_at))
+    .slice(0, limit);
 }
 
 /** Secondary label for a session row: "computer · folder" (matching iOS TaskPlace.line), falling back to "runtime · folder" when no computer name is known. */

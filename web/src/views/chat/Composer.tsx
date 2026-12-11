@@ -848,7 +848,11 @@ export const Composer = memo(function Composer({
   }, [mOpen, clearMentionAnnounceTimer]);
   const reportMentionStatus = useCallback((next: string) => {
     clearMentionAnnounceTimer();
-    if (!next) return;
+    if (!next) {
+      mentionAnnouncedText.current = "";
+      setMentionAnnouncement("");
+      return;
+    }
     if (!mentionAnnouncedOpen.current) {
       mentionAnnouncedOpen.current = true;
       mentionAnnouncedText.current = next;
@@ -1465,10 +1469,8 @@ export const Composer = memo(function Composer({
           disabled={disabled}
           {...ime.handlers}
           readOnly={loadingDraft || dictating}
-          role={canMention ? "combobox" : undefined}
           aria-haspopup={canMention ? "listbox" : undefined}
           aria-autocomplete={canMention ? "list" : undefined}
-          aria-expanded={canMention ? mOpen : undefined}
           aria-controls={mOpen ? atListId : undefined}
           aria-activedescendant={activeMentionId}
           onFocus={() => {
