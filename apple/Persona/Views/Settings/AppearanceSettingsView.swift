@@ -148,7 +148,7 @@ struct AppearanceSection: View {
     }
 }
 
-#if os(iOS) || os(macOS)
+#if os(iOS)
 struct SidebarConversationTreeSettingsSection: View {
     @Environment(AppModel.self) private var model
 

@@ -253,7 +253,7 @@ enum SettingsCatalog {
 struct AppearanceSettingsPage: View {
     var body: some View {
         SettingsForm {
-            #if os(iOS) || os(macOS)
+            #if os(iOS)
             SidebarConversationTreeSettingsSection()
             #endif
             AppearanceSection()

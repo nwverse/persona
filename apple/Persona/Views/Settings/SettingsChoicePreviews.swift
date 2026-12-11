@@ -1,4 +1,4 @@
-#if os(iOS) || os(macOS)
+#if os(iOS)
 import SwiftUI
 
 /// Two examples of the same content. The setting remains the only control that changes the choice.
