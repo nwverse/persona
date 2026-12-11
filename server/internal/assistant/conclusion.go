@@ -792,7 +792,6 @@ func lastAgent(t Todo) TodoAgent {
 	return t.Agents[len(t.Agents)-1]
 }
 
-// validWebURL returns raw trimmed when it is a well-formed http(s) URL with a non-empty host; "" otherwise.
 func validWebURL(raw string) string { return textfmt.ValidWebURL(raw) }
 
 // todoRepositoryDeliveryPR returns the first canonical delivery PR/MR URL saved in task id's repository bindings.

@@ -100,8 +100,7 @@ type taskDoneCheck struct {
 	// Delivery: how far the work went out, when the delivery is judged (done_needs_delivery).
 	Delivery             *TodoDelivery                      `json:"delivery,omitempty"`
 	DeliveryVerification assistantwire.DeliveryVerification `json:"delivery_verification,omitzero"`
-	// AutoCheck: the judge's own check of a supervised task's done_when, when asked (taskDoneInput.Checks,
-	// supervise_sample.go).
+	// AutoCheck: the judge's own criterion check when asked (taskDoneInput.Checks, supervise_sample.go).
 	AutoCheck *taskAutoCheck `json:"auto_check,omitempty"`
 	// reasonKey: the i18n key of the hub's own reason, when it decided without the model (the todo's check says it in
 	// the user's language, task_check.go); "" for the judge's.
@@ -625,9 +624,14 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 		c = taskDoneCheck{Verdict: verdictWaiting, Reason: models.Mc(s.lang(ctx), s.models().NoAPIStatus(ctx))}
 	}
 	if err == nil || ai.IsNotConfigured(err) {
-		if c.Verdict == verdictDone && t.Supervision != nil && deliveryverify.HasTarget(t.PRURL, t.PRs, c.claimText) {
-			c.DeliveryVerification = deliveryverify.Check(ctx, s.call, s.codeHostFor, t.PRURL, t.PRs, c.claimText,
-				s.taskAgents(ctx, t), time.Now().UTC())
+		if c.Verdict == verdictDone && t.Supervision != nil {
+			if prs, prErr := s.todoDeliveryPRs(ctx, t); prErr == nil {
+				t.PRs = prs // include delivery PRs bound through repository links, not only legacy stage fields
+			}
+			if deliveryverify.HasTarget(t.PRURL, t.PRs, c.claimText) {
+				c.DeliveryVerification = deliveryverify.Check(ctx, s.call, s.codeHostFor, t.PRURL, t.PRs, c.claimText,
+					s.taskAgents(ctx, t), time.Now().UTC())
+			}
 		}
 		s.keepTaskCheck(ctx, t, work, c) // why it is (not) done, on the todo (task_check.go)
 	}

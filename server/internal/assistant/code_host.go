@@ -24,7 +24,6 @@ import (
 //
 // A host no code host can read never holds a task: the supervisor's evidence stands, and its reply says so.
 
-// codeHost reads review requests on one host.
 type codeHost = deliveryverify.PRHost
 
 var (

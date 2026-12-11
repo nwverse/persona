@@ -201,7 +201,8 @@ func verifyPRs(ctx context.Context, hostFor PRHostFunc, c claims, now time.Time)
 			continue
 		}
 		check.PRState, check.HeadSHA, check.MergeCommit = state, st.HeadSHA, st.MergeCommit
-		check.Repository, check.Source = hostName, hostName
+		repoPath, _ := repositoryOf(prURL)
+		check.Repository, check.Source = repoPath, hostName
 		check.Claim = mergedClaim(c)
 		switch {
 		case c.mergedYes && state != assistantwire.DeliveryPRMerged:
