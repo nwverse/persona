@@ -405,7 +405,13 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "navigation.sidebar-conversation-content": [
     {
       ...surface("core/navigation.sidebar-conversations"),
-      entries: ["core/navigation.conversation-display", "core/navigation.conversation-create"],
+      entries: [
+        "core/navigation.conversation-display",
+        "core/navigation.conversation-create",
+        "core/navigation.conversation-status-counts",
+        "core/navigation.conversation-hover-card",
+        "core/navigation.conversation-view-all",
+      ],
       migratedHosts: [
         "web/src/views/Sidebar.tsx",
         "web/src/views/SidebarDerived.tsx",
@@ -413,6 +419,21 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "web/src/views/SidebarRail.tsx",
       ],
     },
+    items(
+      "core/navigation.sidebar-agents",
+      "core/navigation.sidebar-agents-section",
+      "core/navigation.sidebar-agents-counts",
+      "core/navigation.sidebar-agents-pinned-chip",
+      "core/navigation.sidebar-agents-display",
+      "core/navigation.sidebar-agents-add",
+      "core/navigation.sidebar-history",
+      "core/navigation.sidebar-terminal",
+    ),
+    items(
+      "core/navigation.sidebar-footer",
+      "core/navigation.sidebar-spaces",
+      "core/navigation.sidebar-usage",
+    ),
   ],
   "navigation.sidebar-conversation-menu": [
     {
