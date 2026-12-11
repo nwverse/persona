@@ -37,18 +37,18 @@ func NewCwd(path Path, foreign Slug, main Protection) Cwd {
 }
 
 // Selection is the requested workspace mode. The zero Selection is an omitted workspace, which means automatic.
-type Selection struct{ mode Mode }
+type Selection struct{ selection Mode }
 
 // ParseSelection parses the workspace spellings task_plan and agent_start accept. "space" is accepted as an explicit
 // request for the caller's own Space; the caller, not the model, supplies its slug.
 func ParseSelection(raw string) (out outcome.Of[Selection, Fail]) {
 	switch strings.TrimSpace(raw) {
 	case "", "none", "space":
-		return out.Ok(Selection{mode: ModeAuto()})
+		return out.Ok(Selection{selection: ModeAuto()})
 	case "scratch":
-		return out.Ok(Selection{mode: ModeScratch()})
+		return out.Ok(Selection{selection: ModeScratch()})
 	case "new", "existing", "backend", "container":
-		return out.Ok(Selection{mode: ModeProject()})
+		return out.Ok(Selection{selection: ModeProject()})
 	default:
 		return out.Err(invalidParts(wrong(nil, false, "dispatchworkspace.selection.unknown", "workspace")))
 	}
@@ -102,20 +102,20 @@ func Resolve(caller opt.Option[Space], cwd Cwd, selection Selection) (out outcom
 		}
 	}
 	raw := cwd.path.path
-	if selection.mode == ModeScratch() {
+	if selection.selection == ModeScratch() {
 		if strings.TrimSpace(raw) != "" {
 			return out.Err(reject("dispatchworkspace.scratch_with_cwd", "cwd"))
 		}
 		return out.Ok(Resolution{mode: ModeScratch()})
 	}
 	if !inSpace {
-		if strings.TrimSpace(raw) == "" && selection.mode == ModeAuto() {
+		if strings.TrimSpace(raw) == "" && selection.selection == ModeAuto() {
 			return out.Err(reject("dispatchworkspace.cwd.required", "cwd"))
 		}
 		return out.Ok(Resolution{mode: ModeProject()})
 	}
 	if strings.TrimSpace(raw) == "" {
-		if selection.mode != ModeAuto() {
+		if selection.selection != ModeAuto() {
 			return out.Ok(Resolution{mode: ModeProject()})
 		}
 		return spaceResolution(space, "")

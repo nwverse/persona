@@ -44,13 +44,13 @@ func (m Mode) Accept(v ModeVisitor) {
 
 // Protection says whether the raw cwd is a main-assistant control directory. The zero Protection is no answer;
 // NewCwd always receives one of the constructors.
-type Protection struct{ protected uint8 }
+type Protection struct{ protection uint8 }
 
 // ProtectionOrdinary is a cwd that is not a main-assistant directory.
-func ProtectionOrdinary() Protection { return Protection{protected: 1} }
+func ProtectionOrdinary() Protection { return Protection{protection: 1} }
 
 // ProtectionMainAssistant is a main-assistant directory, which no worker may use.
-func ProtectionMainAssistant() Protection { return Protection{protected: 2} }
+func ProtectionMainAssistant() Protection { return Protection{protection: 2} }
 
 // IsMain reports whether p forbids the cwd as a main-assistant directory.
-func (p Protection) IsMain() bool { return p.protected == 2 }
+func (p Protection) IsMain() bool { return p.protection == 2 }
