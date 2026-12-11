@@ -19,8 +19,8 @@ type Region = { id: StableID } & (
     migratedHosts?: readonly string[];
   }
   | { kind: "ordered_items"; access: "editable"; owner: "navigation"; field: "overview"; entries: readonly Entry[] }
-  | { kind: "content_surface"; access: "editable"; views: "authorized"; migratedHosts?: readonly string[] }
-  | { kind: "content_surface"; access: "host_protected" }
+  | { kind: "content_surface"; access: "editable"; views: "authorized"; entries?: readonly Entry[]; migratedHosts?: readonly string[] }
+  | { kind: "content_surface"; access: "host_protected"; entries?: readonly Entry[] }
 );
 
 function items<const ID extends StableID, const Entries extends readonly Entry[]>(id: ID, ...entries: Entries) {
@@ -85,9 +85,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/conversation.accessory-content"),
   ],
   "conversation.attachments-menu": [
-    items("core/composer.attachments-menu", "core/composer.attach-local", "core/composer.attach-plan",
-      "core/composer.reference-file", "core/composer.reference-session", "core/composer.reference-workspace",
-      "core/composer.reference-repository", "core/composer.reference-role", "core/composer.reference-skill"),
+    items("core/composer.attachments-menu", "core/composer.reference-workspace",
+      "core/composer.reference-repository", "core/composer.reference-role"),
     surface("core/composer.attachment-tray"),
     items("core/composer.attachment-preview-tools", "core/composer.attachment-annotate-box",
       "core/composer.attachment-annotate-pen", "core/composer.attachment-crop", "core/composer.attachment-undo",
@@ -95,14 +94,16 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   ],
   "conversation.composer-actions": [
     {
-      ...items("core/composer.actions", "core/composer.open-attachments", "core/composer.permission-mode",
+      ...items("core/composer.actions", "core/composer.open-attachments",
         managed("core/composer.model", "settings-v2.cat_models", { category: "models" }, "source_manager"),
         managed("module/voice/dictation", "settings-assistantsettings.dictation_engine",
           { category: "integrations", integrationSub: "builtin_module:voice", anchor: "voice-dictation" }, "source_manager"),
-        "core/composer.context-meter", "core/composer.expand", "core/composer.recall-history"),
+        "core/composer.context-meter", "core/composer.attach-local", "core/composer.attach-plan",
+        "core/composer.reference-file", "core/composer.reference-session", "core/composer.reference-skill"),
       migratedHosts: [
         "web/src/views/chat/Composer.tsx",
         "web/src/views/chat/ComposerPanel.tsx",
+        "web/src/views/chat/ComposerPinnedTool.tsx",
         "web/src/views/chat/ContextMeter.tsx",
       ],
     },
@@ -156,31 +157,30 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   ],
   "conversation.message-footer": [
     {
-      ...items("core/message.footer", "core/message.copy", "core/message.quote", "core/message.edit",
-        "core/message.translate", "core/message.select-text", "core/message.fork", "core/message.scroll-to-top",
-        "core/message.turn-usage"),
+      ...items("core/message.footer", "core/message.copy", "core/message.fork", "core/message.quote",
+        "core/message.translate", "core/message.turn-usage", "core/message.pin", "core/message.forward",
+        "core/message.share-image", "core/message.star", "core/message.save-as-prompt"),
       migratedHosts: [
         "web/src/views/chat/MessageActions.tsx",
         "web/src/views/chat/ReplyBar.tsx",
+        "web/src/views/chat/ReplyTranslationButton.tsx",
       ],
     },
   ],
   "conversation.message-overflow": [
-    items("core/message.more", "core/message.forward", "core/message.use-as-context", "core/message.share-image",
+    items("core/message.more", "core/message.edit", "core/message.select-text", "core/message.use-as-context",
       "core/message.send-to-parent", "core/message.promote-side-question", "core/message.read-side-threads",
-      "core/message.publish-review", "core/message.save-as-prompt", "core/message.star", "core/message.pin",
+      "core/message.publish-review",
       "core/message.pick-for-forward", "core/message.rewind-conversation", "core/message.rewind-code",
       "core/message.delete", "core/message.edit-comment", "core/message.remove-comment", "core/message.jump-to-comment"),
   ],
   "conversation.message-selection": [
     {
-      ...items("core/message.selection-toolbar", "core/message.selection-copy", "core/message.selection-comment",
-        "core/message.selection-share", "core/message.selection-translate", "core/message.selection-copy-translation",
-        "core/message.selection-lookup", "core/message.selection-forward", "core/message.selection-export-image",
-        "core/message.selection-jump-to-source", "core/message.selection-ask-on-side", "core/message.selection-add-image",
-        "core/message.selection-delete-comment"),
+      ...items("core/message.selection-toolbar", "core/message.selection-copy", "core/message.selection-share",
+        "core/message.selection-translate", "core/message.selection-ask-on-side", "core/message.selection-add-image"),
       migratedHosts: [
         "web/src/views/chat/CommentBar.tsx",
+        "web/src/views/chat/PinnedMessagePanel.tsx",
       ],
     },
   ],
@@ -242,8 +242,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/files.preview"),
     {
       ...items("core/files.preview-toolbar", "core/files.view-mode", "core/files.edit", "core/files.review-comments",
-        "core/files.publish-review", "core/files.preview-reload", "core/files.preview-history",
-        "core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter"),
+        "core/files.publish-review", "core/files.preview-reload", "core/files.preview-history"),
       migratedHosts: ["web/src/views/session/files/FileView.tsx"],
     },
   ],
@@ -261,8 +260,13 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "inbox.list-toolbar-and-selection": [
     {
       ...items("core/inbox.list-toolbar", "core/inbox.search", "core/inbox.filters", "core/inbox.folders",
-        "core/inbox.source-scopes", "core/inbox.history", "core/inbox.history-refresh", "core/inbox.selection-actions"),
-      migratedHosts: ["web/src/views/inbox/Inbox.tsx", "web/src/views/inbox/InboxList.tsx"],
+        "core/inbox.source-scopes"),
+      migratedHosts: [
+        "web/src/views/inbox/Inbox.tsx",
+        "web/src/views/inbox/InboxFolders.tsx",
+        "web/src/views/inbox/InboxList.tsx",
+        "web/src/views/inbox/InboxScopes.tsx",
+      ],
     },
   ],
   "knowledge.browser-toolbar-and-content": [
@@ -300,24 +304,42 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "navigation.sidebar-conversation-content": [
     {
       ...surface("core/navigation.sidebar-conversations"),
-      migratedHosts: ["web/src/views/Sidebar.tsx"],
+      entries: ["core/navigation.conversation-display", "core/navigation.conversation-create"],
+      migratedHosts: [
+        "web/src/views/Sidebar.tsx",
+        "web/src/views/SidebarDerived.tsx",
+        "web/src/views/SidebarDisplayControls.tsx",
+        "web/src/views/SidebarRail.tsx",
+      ],
     },
   ],
   "navigation.sidebar-conversation-menu": [
-    items("core/navigation.sidebar-conversation-menu", "core/navigation.conversation-create", "core/navigation.conversation-archive",
+    items("core/navigation.sidebar-conversation-menu", "core/navigation.conversation-archive",
       "core/navigation.conversation-compact", "core/navigation.conversation-clear", "core/navigation.conversation-new-main",
       "core/navigation.conversation-copy-id", "core/navigation.conversation-mark-read", "core/navigation.conversation-rename",
       "core/navigation.conversation-group", "core/navigation.conversation-move-direction", "core/navigation.conversation-reorder",
       "core/navigation.conversation-delete", "core/navigation.conversation-direction-detail", "core/navigation.conversation-leader",
-      "core/navigation.conversation-display", "core/navigation.conversation-filters", "core/navigation.conversation-space-actions",
+      "core/navigation.conversation-filters", "core/navigation.conversation-space-actions",
       "core/navigation.conversation-todo-stage"),
   ],
   "navigation.sidebar-header": [
     {
-      ...items("core/navigation.sidebar-header", "core/navigation.switch-assistant", "core/navigation.new-assistant",
+      ...items("core/navigation.sidebar-header", "core/navigation.search-chats", "core/navigation.open-split",
+        "core/navigation.theme", "core/navigation.fullscreen"),
+      migratedHosts: [
+        "web/src/views/AssistantSwitcherMenu.tsx",
+        "web/src/views/Sidebar.tsx",
+        "web/src/views/SidebarDerived.tsx",
+        "web/src/views/SidebarFullscreenButton.tsx",
+        "web/src/views/SidebarRail.tsx",
+      ],
+    },
+    {
+      ...protectedSurface("core/navigation.assistant-switcher"),
+      entries: [
+        "core/navigation.switch-assistant", "core/navigation.new-assistant",
         managed("core/navigation.manage-assistants", "sidebar.manage_assistants", { category: "assistant", anchor: "managers" }),
-        "core/navigation.search-chats", "core/navigation.open-split", "core/navigation.theme", "core/navigation.fullscreen"),
-      migratedHosts: ["web/src/views/Sidebar.tsx", "web/src/views/AssistantSwitcherMenu.tsx"],
+      ],
     },
   ],
   "navigation.sidebar-pages": [

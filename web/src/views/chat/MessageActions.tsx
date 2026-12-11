@@ -81,12 +81,18 @@ function messageActions(
   loadFull?: () => Promise<string>,
 ): { actions: Action[]; inPlaceEdit: boolean } {
   if (editMeta?.imageOnly || !text.trim()) return { actions: [], inPlaceEdit: false };
-  const out: Action[] = [{
-    key: "copy", label: t("chat-messageactions.copy"), icon: "copy",
-    onSelect: copy,
-  }];
+  const out: Action[] = [
+    // ui-placement-ok: copy action bound by the message footer
+    {
+      key: "copy", label: t("chat-messageactions.copy"), icon: "copy",
+      onSelect: copy,
+    },
+  ];
   if (chat?.canCompose) {
-    out.push({ key: "quote", label: t("chat-messageactions.quote"), icon: "quote", onSelect: () => runWithText(text, loadFull, (value) => sendDraft(chat.draftKey, { type: "quote", text: value, from: isUser ? t("chat-messageactions.me") : chat.speaker, ts, task })) });
+    out.push(
+      // ui-placement-ok: quote action bound by the message footer
+      { key: "quote", label: t("chat-messageactions.quote"), icon: "quote", onSelect: () => runWithText(text, loadFull, (value) => sendDraft(chat.draftKey, { type: "quote", text: value, from: isUser ? t("chat-messageactions.me") : chat.speaker, ts, task })) },
+    );
   }
   out.push(...messageContextActions(text, chat, forward, loadFull));
   let inPlaceEdit = false;
@@ -97,14 +103,17 @@ function messageActions(
       !um?.beforeCompact && !um?.retiredSegment &&
       (!editMeta.images?.length || chat.rewind.editInPlace),
     );
-    out.push({
-      key: "edit",
-      label: t(inPlaceEdit ? "chat-messageactions.edit_in_place" : "chat-messageactions.edit"),
-      icon: "pencil",
-      onSelect: inPlaceEdit
-        ? () => chat.inPlaceEdit?.start(um ?? { id: editMeta!.messageId!, text, images: editMeta?.images ?? [], contexts: [] }, editText)
-        : () => void sendDraft(chat.draftKey, { type: "replace", text: editText ?? text }),
-    });
+    out.push(
+      // ui-placement-ok: the message menu owns edits to the current message
+      {
+        key: "edit",
+        label: t(inPlaceEdit ? "chat-messageactions.edit_in_place" : "chat-messageactions.edit"),
+        icon: "pencil",
+        onSelect: inPlaceEdit
+          ? () => chat.inPlaceEdit?.start(um ?? { id: editMeta!.messageId!, text, images: editMeta?.images ?? [], contexts: [] }, editText)
+          : () => void sendDraft(chat.draftKey, { type: "replace", text: editText ?? text }),
+      },
+    );
   }
   return { actions: out, inPlaceEdit };
 }
@@ -116,11 +125,17 @@ export function messageContextActions(text: string, chat: ChatActions | null, fo
   const title = t("chat-messageactions.context_title", { title: chat.title });
   const out: Action[] = [];
   const send = chat.forward;
-  if (send && forward) out.push({ key: "forward", label: t("chat-forward.forward"), icon: "forward", onSelect: () => send(forward) });
-  if (chat.canCompose) out.push({
-    key: "context", label: t("chat-messageactions.use_as_context"), icon: "clip",
-    onSelect: () => runWithText(text, loadFull, (value) => addContext(chat.draftKey, newContext("context", title, "", value))),
-  });
+  if (send && forward) out.push(
+    // ui-placement-ok: forward action bound by the message footer
+    { key: "forward", label: t("chat-forward.forward"), icon: "forward", onSelect: () => send(forward) },
+  );
+  if (chat.canCompose) out.push(
+    // ui-placement-ok: uses this message as context from the message menu
+    {
+      key: "context", label: t("chat-messageactions.use_as_context"), icon: "clip",
+      onSelect: () => runWithText(text, loadFull, (value) => addContext(chat.draftKey, newContext("context", title, "", value))),
+    },
+  );
   return out;
 }
 
@@ -241,13 +256,18 @@ export function MessageActions({
   const rootRef = useRef<HTMLDivElement>(null);
   const interactive = !disabled;
   const { actions: message, inPlaceEdit } = messageActions(chat, text, copyShown, Boolean(isUser), ts, task, pick, editText, { messageId, userMessage, images, imageOnly }, completeText);
-  const actions = showTranslateInMenu ? [message[0], {
-    key: "translate", label: t(translation.shown ? "chat-messageactions.show_original" : "chat-messageactions.translate"), icon: "translate",
-    onSelect: () => {
-      if (!translation.entry) void loadTranslationView();
-      translation.toggle();
-    },
-  } satisfies Action, ...message.slice(1)] : message;
+  const actions = showTranslateInMenu ? [
+    message[0],
+    // ui-placement-ok: translation row for the projected message action
+    {
+      key: "translate", label: t(translation.shown ? "chat-messageactions.show_original" : "chat-messageactions.translate"), icon: "translate",
+      onSelect: () => {
+        if (!translation.entry) void loadTranslationView();
+        translation.toggle();
+      },
+    } satisfies Action,
+    ...message.slice(1),
+  ] : message;
   // the chat picks messages to forward (#3838): the checkbox over this one, when it is one to forward
   const picker = interactive && chat?.forward ? chat.pick : undefined;
   const picking = Boolean(picker);
@@ -479,6 +499,7 @@ export function MessageActions({
             const { action: a, placementId } = entry;
             const isCopy = a.key === "copy";
             return (
+              // ui-placement-ok: renders projected footer actions and native message edits
               <button
                 key={a.key}
                 type="button"
@@ -496,6 +517,7 @@ export function MessageActions({
             );
           })}
         {!side && !isUser && (
+          // ui-placement-ok: returns to the top of the transcript
           <button
             type="button"
             aria-label={t("chat-messageactions.scroll_to_top")}
@@ -507,6 +529,7 @@ export function MessageActions({
           </button>
         )}
         {hasMore && (
+          // ui-placement-ok: opens overflow for the message actions
           <button
             type="button"
             aria-label={t("chat-messageactions.more")}

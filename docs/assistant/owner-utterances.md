@@ -283,7 +283,7 @@ input, never a rule.
   attached, suggested, `not_task` or unsure, and a line attached to a task waiting on the owner still wakes its
   supervisor; both happen. An entry naming a direction the batch did not offer is left out; nothing is written for it
   (the line's row is unchanged), and the hub's log says which line was taken for which direction.
-  - When a round finds one, the direction's leader conversation is told (`Host.TellLeader`, the root's
+  - When a round finds one, the direction's leader conversation is told (`Waker.TellLeader`, the root's
     `ownerWordsHost`): the same supervision message, kind `owner_words`, with no task, addressed to the leader (a
     direction's id is its leader conversation's), when it is still a leader with a conversation of its own (not an
     outside direction); none for a direction that has no such conversation. The text

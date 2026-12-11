@@ -15,9 +15,21 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
+// Waker is the supervision path wake.go asks for: Supervisor names the conversation a task's supervision messages
+// go to ("" while nobody supervises it), and WakeSupervisor sends one detail under a dedup key. It is a separate
+// collaborator from Host because only this wake path uses it; New receives it explicitly.
+type Waker interface {
+	Supervisor(ctx context.Context, task string) string
+	WakeSupervisor(task, key, detail string)
+	// TellLeader tells the leader conversation of direction (a direction's id is its leader conversation's) detail,
+	// once per key: the same supervision message without a task (#29466). False, telling nobody, when the direction has
+	// no leader conversation to tell.
+	TellLeader(ctx context.Context, direction, key, detail string) bool
+}
+
 // Waking a task's supervisor (#29394, docs/assistant/owner-utterances.md "Triage"): when a round attaches a line to an
 // open task that waits on the owner (waiting_kind owner_decision or owner_action), the task's supervisor is told what
-// the owner said, when and where (Host.WakeSupervisor, a supervision message). It changes nothing on the task: the
+// the owner said, when and where (Waker.WakeSupervisor, a supervision message). It changes nothing on the task: the
 // supervisor decides whether the words answer what it waits for.
 //
 //   - Only a round's attaches: a window run and a dry run tell nobody.
@@ -29,7 +41,7 @@ import (
 //
 // Telling a direction's leader (#29466): when a round finds a line the owner's standing instruction for a direction
 // (a line's outcome aside: batch.standingOf), the direction's leader conversation is told the words, when and where
-// they were written, with the same supervision message (Host.TellLeader) and the same rules: only a round's, only new
+// they were written, with the same supervision message (Waker.TellLeader) and the same rules: only a round's, only new
 // lines, not a line written in the leader's own conversation, at most one message per direction in wakeEvery.
 const (
 	wakeEvery = 15 * time.Minute
@@ -75,7 +87,7 @@ func (w *waking) seen(on bool, now time.Time) {
 // supervisor or a direction's leader was told less than wakeEvery ago.
 func (t *Triage) wake(ctx context.Context, st Store, start time.Time, read map[int64]db.OwnerUtteranceRow, attached []db.TaskWordsLink,
 	standings []standingLine) {
-	if len(attached) == 0 && len(standings) == 0 {
+	if t.waker == nil || len(attached) == 0 && len(standings) == 0 {
 		return
 	}
 	fresh := start.Add(-max(2*t.every(ctx), wakeFresh))
@@ -110,6 +122,9 @@ func (t *Triage) wake(ctx context.Context, st Store, start time.Time, read map[i
 // flush tells the lines held for each task whose supervisor, and each direction whose leader, was told wakeEvery ago
 // or more.
 func (t *Triage) flush(ctx context.Context) {
+	if t.waker == nil {
+		return
+	}
 	t.waking.mu.Lock()
 	defer t.waking.mu.Unlock()
 	for d, lines := range t.waking.leadHeld {
@@ -140,7 +155,7 @@ func (t *Triage) tell(ctx context.Context, st Store, task string, lines []db.Own
 	if waiting == "" {
 		return
 	}
-	supervisor := t.host.Supervisor(ctx, task)
+	supervisor := t.waker.Supervisor(ctx, task)
 	lines = slices.DeleteFunc(slices.Clone(lines), func(r db.OwnerUtteranceRow) bool { return r.SessionID == supervisor })
 	if supervisor == "" || len(lines) == 0 {
 		return
@@ -157,7 +172,7 @@ func (t *Triage) tell(ctx context.Context, st Store, task string, lines []db.Own
 		t.waking.told, t.waking.held = map[string]time.Time{}, map[string][]db.OwnerUtteranceRow{}
 	}
 	t.waking.told[task] = t.now()
-	t.host.WakeSupervisor(task, "line:"+strconv.FormatInt(lines[len(lines)-1].ID, 10), prompts.RenderOwnerWordsWake(w))
+	t.waker.WakeSupervisor(task, "line:"+strconv.FormatInt(lines[len(lines)-1].ID, 10), prompts.RenderOwnerWordsWake(w))
 }
 
 // lead tells the leader of each direction the new standing instructions found for it, but for those written in the
@@ -200,7 +215,7 @@ func (t *Triage) tellLeader(ctx context.Context, direction string, lines []stand
 	if t.waking.led == nil {
 		t.waking.led, t.waking.leadHeld = map[string]time.Time{}, map[string][]standingLine{}
 	}
-	if t.host.TellLeader(ctx, direction, "line:"+strconv.FormatInt(lines[len(lines)-1].row.ID, 10), prompts.RenderOwnerWordsStanding(w)) {
+	if t.waker.TellLeader(ctx, direction, "line:"+strconv.FormatInt(lines[len(lines)-1].row.ID, 10), prompts.RenderOwnerWordsStanding(w)) {
 		t.waking.led[direction] = t.now()
 	}
 }

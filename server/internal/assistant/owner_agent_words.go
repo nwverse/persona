@@ -35,7 +35,7 @@ func (s *Service) noteOwnerAgentInput(ref SessionRef, text, inputSource, clientM
 	}
 }
 
-// ownerWordsHost is source.Host and triage.Host: the Service's platform.Base and what only the assistant answers.
+// ownerWordsHost is source.Host, triage.Host and triage.Waker: the Service's platform.Base and what only the assistant answers.
 type ownerWordsHost struct {
 	platform.Base
 	s *Service
