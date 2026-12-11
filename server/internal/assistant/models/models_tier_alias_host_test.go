@@ -489,3 +489,26 @@ func TestChatSaveMigratesTierAliasesAcrossMultiPointRollbacks(t *testing.T) {
 		t.Fatalf("Previous not synced with migrated top rollback: %+v", gotState.Previous)
 	}
 }
+
+func TestChatSaveMigratesTranslationAliasWithComposedRollbackParent(t *testing.T) {
+	s, _, st := chatAliasFixtureM8(t)
+	ctx := context.Background()
+	state := ModelProfileState{Active: "live"}
+	state.SetRollbacks([]ModelProfileImage{
+		{ID: "1", Purposes: map[string]assistantwire.ModelBinding{PurposeTranslate: {Model: "sonnet"}}},
+		{ID: "2", Purposes: map[string]assistantwire.ModelBinding{"inbox.triage": {Provider: "launcher.chat"}}},
+	})
+	putAliasRecordM8(t, st, ModelRecordKey("inbox.triage"), 1, assistantwire.ModelBinding{Provider: "legacy.triage"})
+	if err := st.PutSetting(ctx, ModelProfileStateKey, state); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := clearChatAliasTiersM8(t, s); code != 200 {
+		t.Fatalf("save: %d %s", code, body)
+	}
+	if _, err := s.rollbackModelProfileTo(ctx, "1", ProfileActor{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ResolveModel(ctx, PurposeTranslate); err != nil || got.Provider != "launcher.chat" || got.Model != "gw/sonnet" {
+		t.Fatalf("restored translation = %+v, %v, want Chat's concrete Sonnet model", got, err)
+	}
+}
