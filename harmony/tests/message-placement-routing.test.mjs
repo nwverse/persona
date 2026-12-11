@@ -79,3 +79,16 @@ test('moving and hiding message actions changes their native entry points and ke
   host.runMessageAction(owned, 'core/message.rewind-code', undefined, true);
   assert.equal(events.length, 2);
 });
+
+test('a live translation toggle follows its selected placement', () => {
+  const { host, owned } = fixture();
+  const translate = 'core/message.translate';
+  host.translationEntry = () => ({ running: true, shown: true });
+  assert.ok(host.messageFooterIDs(owned).includes(translate));
+  host.messagePlacements.visibility.set(translate, 'more');
+  assert.ok(!host.messageFooterIDs(owned).includes(translate));
+  assert.ok(host.messageMenuIds(owned, false).includes(translate));
+  host.messagePlacements.visibility.set(translate, 'hidden');
+  assert.ok(!host.messageFooterIDs(owned).includes(translate));
+  assert.ok(!host.messageMenuIds(owned, false).includes(translate));
+});

@@ -149,6 +149,22 @@ export struct ComposerPinnedTools {
   @BuilderParam expand: () => void;
   @Event onPick: (id: string, event: ClickEvent) => void = () => {};
 
+  @Computed get visibleTools(): string[] {
+    return this.ordered.filter((id: string) => {
+      switch (id) {
+        case 'core/composer.open-attachments': return true;
+        case 'core/composer.model': return this.modelAvailable;
+        case 'module/voice/dictation': return this.dictationAvailable;
+        case 'core/composer.expand': return this.expandAvailable;
+        case 'core/composer.attach-local':
+        case 'core/composer.reference-file':
+        case 'core/composer.reference-session':
+          return this.showExtraTools;
+        default: return false;
+      }
+    });
+  }
+
   @Builder shortcut(id: string, label: string, symbol: Resource) {
     Button({ type: ButtonType.Circle }) {
       SymbolGlyph(symbol).fontSize(Tokens.symbolFont).fontColor([this.ink])
@@ -161,17 +177,17 @@ export struct ComposerPinnedTools {
 
   build() {
     Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
-      ForEach(this.ordered, (id: string) => {
+      ForEach(this.visibleTools, (id: string) => {
         if (id === 'core/composer.open-attachments') this.attachments()
-        else if (id === 'core/composer.model' && this.modelAvailable) {
+        else if (id === 'core/composer.model') {
           Row() { this.model() }.constraintSize({ maxWidth: '50%' })
-        } else if (id === 'module/voice/dictation' && this.dictationAvailable) this.dictation()
-        else if (id === 'core/composer.expand' && this.expandAvailable) this.expand()
-        else if (id === 'core/composer.attach-local' && this.showExtraTools)
+        } else if (id === 'module/voice/dictation') this.dictation()
+        else if (id === 'core/composer.expand') this.expand()
+        else if (id === 'core/composer.attach-local')
           this.shortcut(id, 'conversation_layout_attach_local', Symbols.document)
-        else if (id === 'core/composer.reference-file' && this.showExtraTools)
+        else if (id === 'core/composer.reference-file')
           this.shortcut(id, 'conversation_layout_reference_file', Symbols.document)
-        else if (id === 'core/composer.reference-session' && this.showExtraTools)
+        else if (id === 'core/composer.reference-session')
           this.shortcut(id, 'conversation_layout_reference_session', Symbols.agents)
       }, (id: string) => id)
       if (!this.ordered.includes('core/composer.open-attachments')) this.attachments()
