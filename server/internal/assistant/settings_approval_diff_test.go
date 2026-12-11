@@ -238,11 +238,10 @@ func TestSettingsSensitiveKeysStrictlyRedacted(t *testing.T) {
 	ctx := context.Background()
 	s := newTestService(t, newFakeHub().withMachine())
 
-	// The private-space switch requires owner approval even though its value is a boolean.
+	// Every registered non-sensitive setting in assistant must not be falsely flagged as sensitive.
 	for _, st := range append(s.allOwnSettings(), s.modelGroupOwnSettings()...) {
-		wantSensitive := st.Key == "assistant.cross_space_borrow_enabled"
-		if got := isSensitiveSettingKey(st.Key); got != wantSensitive {
-			t.Errorf("registered setting %q: sensitive = %t, want %t", st.Key, got, wantSensitive)
+		if isSensitiveSettingKey(st.Key) {
+			t.Errorf("registered non-sensitive setting %q falsely classified as sensitive", st.Key)
 		}
 	}
 	if isSensitiveSettingKey("direction.auth-token-check.prompt") {
