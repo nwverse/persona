@@ -257,7 +257,7 @@ class SavedPromptComposerTest {
             ))
 
             override fun refresh() = Unit
-            override suspend fun edit(preview: UIPlacementSnapshot, change: persona.core.contracts.UIPlacementVisibilityEdit) = error("Unexpected edit")
+            override suspend fun edit(preview: UIPlacementSnapshot, change: persona.core.contracts.UIPlacementEdit) = error("Unexpected edit")
         }
         private val source = SavedPromptPlacementSource(choice, editor) { prompts.value }
 

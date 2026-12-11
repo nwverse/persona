@@ -290,8 +290,8 @@ class ConversationPlacementSettingsTest {
         var refreshes = 0
 
         override fun refresh() { refreshes++ }
-        override suspend fun edit(preview: UIPlacementSnapshot, change: UIPlacementVisibilityEdit): UIPlacementEditResult {
-            edits.add(preview to change)
+        override suspend fun edit(preview: UIPlacementSnapshot, change: persona.core.contracts.UIPlacementEdit): UIPlacementEditResult {
+            edits.add(preview to (change as UIPlacementVisibilityEdit))
             return replies.receive()
         }
 
