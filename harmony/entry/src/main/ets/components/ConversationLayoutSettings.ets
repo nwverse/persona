@@ -1,6 +1,6 @@
-import { conversationHeaderRows } from '../core/ConversationPlacements';
-import type { ConversationHeaderAction } from '../core/ConversationPlacements';
-import { savedPromptPlacementRows } from '../core/SavedPromptPlacements';
+import { conversationPlacementReset, conversationPlacementRows } from '../core/ConversationPlacements';
+import type { ConversationHeaderAction, ConversationPlacementSection } from '../core/ConversationPlacements';
+import { savedPromptPlacementReset, savedPromptPlacementRows } from '../core/SavedPromptPlacements';
 import type { UIPlacementChoice, UIPlacementFormFactor, UIPlacementRow } from '../core/UIPlacementProjection';
 import type { UIPlacementEditorStatus } from '../core/UIPlacementReads';
 import { Colors } from '../design/Colors';
@@ -11,6 +11,8 @@ import { ClientModel } from '../models/ClientModel';
 import { savedPromptsFor, SavedPromptsStore } from '../models/SavedPromptsStore';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
+type LayoutSection = ConversationPlacementSection | 'prompts';
+
 @ComponentV2
 export struct ConversationLayoutSettings {
   @Require @Param model: ClientModel;
@@ -19,13 +21,9 @@ export struct ConversationLayoutSettings {
   @Local private environment: NativeEnvironment = nativeEnvironment;
   private get promptStore(): SavedPromptsStore { return savedPromptsFor(this.model); }
 
-  @Computed get headerRows(): UIPlacementRow[] {
-    return conversationHeaderRows(this.model.publicPlacementRead, this.formFactor, this.model.publicPlacementEditorStatus);
-  }
-
-  @Computed get headerStatus(): UIPlacementEditorStatus {
-    const status = this.model.publicPlacementEditorStatus;
-    return status === 'ready' && this.headerRows.every((row: UIPlacementRow) => !row.canEdit) ? 'legacy' : status;
+  private rows(section: LayoutSection): UIPlacementRow[] {
+    if (section === 'prompts') return this.promptRows;
+    return conversationPlacementRows(this.model.publicPlacementRead, this.formFactor, this.model.publicPlacementEditorStatus, section);
   }
 
   @Computed get promptRows(): UIPlacementRow[] {
@@ -57,10 +55,16 @@ export struct ConversationLayoutSettings {
     return row.canRestore ? ['pinned', 'more', 'hidden', 'restore'] : ['pinned', 'more', 'hidden'];
   }
 
-  private positionLabel(choice: UIPlacementChoice, prompt: boolean): string {
+  private positionLabel(choice: UIPlacementChoice, section: LayoutSection): string {
     switch (choice) {
-      case 'pinned': return tr(prompt ? 'conversation_layout_above_draft' : 'conversation_layout_in_title');
-      case 'more': return tr(prompt ? 'conversation_layout_in_quick_commands' : 'conversation_layout_in_more');
+      case 'pinned':
+        if (section === 'prompts') return tr('conversation_layout_above_draft');
+        if (section === 'messages') return tr('conversation_layout_below_message');
+        return tr(section === 'composer' ? 'conversation_layout_in_composer' : 'conversation_layout_in_title');
+      case 'more':
+        if (section === 'prompts') return tr('conversation_layout_in_quick_commands');
+        if (section === 'messages') return tr('conversation_layout_in_message_menu');
+        return tr(section === 'composer' ? 'conversation_layout_in_tool_menu' : 'conversation_layout_in_more');
       case 'hidden': return tr('conversation_layout_hidden');
       case 'restore': return tr('conversation_layout_restore');
     }
@@ -70,13 +74,35 @@ export struct ConversationLayoutSettings {
     return JSON.stringify([this.model.scope(), this.model.connectionGeneration(), this.formFactor]);
   }
 
-  private edit(row: UIPlacementRow, index: number, key: string, prompt: boolean): void {
+  private edit(row: UIPlacementRow, index: number, key: string, section: LayoutSection): void {
     const choice = this.choices(row)[index];
     if (!this.active || key !== this.editorKey() || !choice || choice === row.visibility) return;
-    const current = (prompt ? this.promptRows : this.headerRows).find((entry: UIPlacementRow) => entry.id === row.id);
+    const current = this.rows(section).find((entry: UIPlacementRow) => entry.id === row.id);
     if (current?.canEdit && current.visibility === row.visibility && (choice !== 'restore' || current.canRestore)) {
-      if (prompt) void this.model.editSavedPromptPlacement(this.formFactor, row.id, choice);
-      else void this.model.editConversationHeader(this.formFactor, row.id as ConversationHeaderAction, choice);
+      if (section === 'prompts') void this.model.editSavedPromptPlacement(this.formFactor, row.id, choice);
+      else if (section === 'header') void this.model.editConversationHeader(this.formFactor, row.id as ConversationHeaderAction, choice);
+      else void this.model.editConversationActions(this.formFactor, section, row.id, choice);
+    }
+  }
+
+  private canReset(section: LayoutSection): boolean {
+    if (!this.active) return false;
+    const rows = this.rows(section);
+    if (!rows.some((row: UIPlacementRow) => row.canEdit)) return false;
+    if (section === 'prompts') {
+      const read = this.model.activePrivatePlacements();
+      return read !== undefined && savedPromptPlacementReset(read, this.formFactor, rows.map((row: UIPlacementRow) => row.id)) !== undefined;
+    }
+    const read = this.model.publicPlacementRead;
+    return read !== undefined && conversationPlacementReset(read, this.formFactor, section) !== undefined;
+  }
+
+  private reset(section: LayoutSection, key: string): void {
+    if (key !== this.editorKey() || !this.canReset(section)) return;
+    if (section === 'prompts') {
+      void this.model.resetSavedPromptPlacements(this.formFactor, this.promptRows.map((row: UIPlacementRow) => row.id));
+    } else {
+      void this.model.resetConversationPlacements(this.formFactor, section);
     }
   }
 
@@ -89,7 +115,7 @@ export struct ConversationLayoutSettings {
       .width('100%')
   }
 
-  @Builder positionRow(row: UIPlacementRow, label: string, key: string, prompt: boolean) {
+  @Builder positionRow(row: UIPlacementRow, label: string, key: string, section: LayoutSection) {
     Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
       Text(label)
         .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
@@ -98,37 +124,62 @@ export struct ConversationLayoutSettings {
         .fontColor(Colors.ink)
         .constraintSize({ maxWidth: '100%' })
         .padding({ right: Tokens.inset, top: Tokens.fine, bottom: Tokens.fine })
-      Select(this.choices(row).map((choice: UIPlacementChoice): SelectOption => ({ value: this.positionLabel(choice, prompt) })))
+      Select(this.choices(row).map((choice: UIPlacementChoice): SelectOption => ({ value: this.positionLabel(choice, section) })))
         .attributeModifier(SelectStyles.inline)
         .selected(this.choices(row).indexOf(row.visibility))
-        .value(this.positionLabel(row.visibility, prompt))
+        .value(this.positionLabel(row.visibility, section))
         .enabled(this.active && row.canEdit)
-        .accessibilityText(label + ' · ' + this.positionLabel(row.visibility, prompt))
-        .onSelect((index: number) => this.edit(row, index, key, prompt))
+        .accessibilityText(label + ' · ' + this.positionLabel(row.visibility, section))
+        .onSelect((index: number) => this.edit(row, index, key, section))
         .id('settings.conversation-layout.' + row.id)
     }.width('100%').padding(Tokens.inset)
   }
 
-  @Builder placementRows(prompt: boolean) {
+  @Builder placementRows(section: LayoutSection) {
     Column() {
-      ForEach(prompt ? this.promptRows : this.headerRows, (row: UIPlacementRow, index: number) => {
+      ForEach(this.rows(section), (row: UIPlacementRow, index: number) => {
         if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
-        this.positionRow(row, prompt ? row.label : tr(row.label), this.editorKey(), prompt)
+        this.positionRow(row, section === 'prompts' ? row.label : tr(row.label), this.editorKey(), section)
       }, (row: UIPlacementRow) => this.editorKey() + ':' + row.id + ':' + row.label + ':' + row.visibility +
         ':' + String(row.canEdit) + ':' + String(row.canRestore))
     }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
   }
 
-  @Builder promptSection() {
-    Text(tr('conversation_layout_prompt_shortcuts'))
+  @Builder sectionHeading(key: string) {
+    Text(tr(key))
       .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
       .minFontScale(Tokens.typeMinScale('cardTitle'))
       .maxFontScale(Tokens.typeMaxScale('cardTitle'))
       .fontColor(Colors.ink)
       .accessibilityGroup(true)
+  }
+
+  @Builder restoreSection(section: LayoutSection, title: string, key: string) {
+    Button(tr('conversation_layout_restore_section'))
+      .attributeModifier(ButtonStyles.quiet)
+      .enabled(this.canReset(section))
+      .accessibilityText(tr(title) + ' · ' + tr('conversation_layout_restore_section'))
+      .onClick(() => this.reset(section, key))
+      .id('settings.conversation-layout.restore.' + section)
+  }
+
+  @Builder publicSection(section: ConversationPlacementSection, title: string) {
+    Column({ space: Tokens.gap }) {
+      this.sectionHeading(title)
+      this.placementRows(section)
+      if (section === 'header') this.detail('conversation_layout_title_overflow')
+      if (this.model.publicPlacementEditorStatus === 'ready' &&
+        this.rows(section).every((row: UIPlacementRow) => !row.canEdit)) this.detail('conversation_layout_legacy')
+      this.restoreSection(section, title, this.editorKey())
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder promptSection() {
+    this.sectionHeading('conversation_layout_prompt_shortcuts')
     this.detail('conversation_layout_prompt_scope')
     if (this.promptRows.length > 0) {
-      this.placementRows(true)
+      this.placementRows('prompts')
+      this.restoreSection('prompts', 'conversation_layout_prompt_shortcuts', this.editorKey())
     } else if (this.promptStore.state === 'ready') {
       this.detail('conversation_layout_no_prompts')
     }
@@ -155,16 +206,17 @@ export struct ConversationLayoutSettings {
     Scroll() {
       Column({ space: Tokens.inset }) {
         this.detail(this.formFactor === 'compact' ? 'conversation_layout_scope_compact' : 'conversation_layout_scope_regular')
-        this.placementRows(false)
-        this.detail('conversation_layout_title_overflow')
-        if (this.noticeKey(this.headerStatus)) this.detail(this.noticeKey(this.headerStatus))
-        if (this.headerStatus === 'unavailable') {
+        if (this.noticeKey(this.model.publicPlacementEditorStatus)) this.detail(this.noticeKey(this.model.publicPlacementEditorStatus))
+        if (this.model.publicPlacementEditorStatus === 'unavailable') {
           Button(tr('retry'))
             .attributeModifier(ButtonStyles.quiet)
             .enabled(this.active)
             .onClick(() => { if (this.active) void this.model.retryPublicPlacements(); })
             .id('settings.conversation-layout.retry')
         }
+        this.publicSection('header', 'conversation_layout_header')
+        this.publicSection('messages', 'conversation_layout_messages')
+        this.publicSection('composer', 'conversation_layout_composer')
         this.promptSection()
       }.width('100%').padding(Tokens.page).alignItems(HorizontalAlign.Start)
     }.width('100%').height('100%').align(Alignment.TopStart)
