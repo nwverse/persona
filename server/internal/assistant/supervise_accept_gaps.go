@@ -105,15 +105,13 @@ func completeGapReviewCriteriaError(doneWhen []string, checks []assistantwire.Re
 	return taskapp.CompleteReviewCriteriaError(doneWhen, proof)
 }
 
-// Accept-landing guards (G1 goal alignment, G2 unlanded follow-up, G3 structured
-// handoff). Rules live in internal/assistant/acceptlanding; this is root wiring.
+// Accept-landing guards G1-G3; rules are in internal/assistant/acceptlanding.
 func (s *Service) landingOn(ctx context.Context, k string) bool {
-	v := s.settings(ctx)
-	p := map[string]*bool{"goal": v.AcceptGoalLandingCheck, "followup": v.AcceptUnlandedFollowupRequired, "handoff": v.HandoffRequiresStructure}[k]
+	p := map[string]*bool{"goal": s.settings(ctx).AcceptGoalLandingCheck, "followup": s.settings(ctx).AcceptUnlandedFollowupRequired, "handoff": s.settings(ctx).HandoffRequiresStructure}[k]
 	return p != nil && *p
 }
 
-func (s *Service) landingReportItems(ctx context.Context, t Todo) (string, []proto.Item) {
+func (s *Service) landingItems(ctx context.Context, t Todo) (string, []proto.Item) {
 	for _, ag := range t.Agents {
 		if ag.ReleasedAt != nil || ag.DismissedAt != nil {
 			continue
@@ -133,16 +131,16 @@ func (s *Service) landingReportItems(ctx context.Context, t Todo) (string, []pro
 	return "", nil
 }
 
-func (s *Service) landingFacts(t Todo, a taskReviewArgs, checks []ReviewCheck, report string, items []proto.Item, code bool) acceptlanding.ReviewFacts {
+func (s *Service) landingFacts(t Todo, a taskReviewArgs, checks []ReviewCheck, rep string, items []proto.Item, code bool) acceptlanding.ReviewFacts {
 	b, _ := s.committedBriefOfTodo(t.ID)
 	links := make([]string, 0, len(a.Links))
 	for _, l := range a.Links {
 		links = append(links, l.URL)
 	}
-	return acceptlanding.ReviewFacts{TaskID: t.ID, Goal: b.Goal, CompletionMode: b.CompletionModeNow, TaskPRURL: t.PRURL, Link: a.Link, Links: links, Checks: checks, Note: a.Note, Reason: a.Reason, DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, Report: report, TurnItems: items, CodeContext: code, PRURLPattern: ciPRURL.MatchString, OtherReviewLink: otherReviewLink, Clip: clip}
+	return acceptlanding.ReviewFacts{TaskID: t.ID, Goal: b.Goal, CompletionMode: b.CompletionModeNow, TaskPRURL: t.PRURL, Link: a.Link, Links: links, Checks: checks, Note: a.Note, Reason: a.Reason, DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, Report: rep, TurnItems: items, CodeContext: code, PRURLPattern: ciPRURL.MatchString, OtherReviewLink: otherReviewLink, Clip: clip}
 }
 
-func (s *Service) landingCodeContext(t Todo) bool {
+func (s *Service) landingCode(t Todo) bool {
 	b, _ := s.committedBriefOfTodo(t.ID)
 	if acceptlanding.CodeWorkPattern.MatchString(b.Goal) {
 		return true
@@ -169,13 +167,13 @@ func (s *Service) acceptLandingGuards(ctx context.Context, t Todo, a taskReviewA
 		}
 	}
 	if s.landingOn(ctx, "followup") {
-		rep, _ := s.landingReportItems(ctx, t)
-		if err := acceptlanding.G2Refusal(s.landingFacts(t, a, checks, rep, nil, s.landingCodeContext(t)), true); err != nil {
+		rep, _ := s.landingItems(ctx, t)
+		if err := acceptlanding.G2Refusal(s.landingFacts(t, a, checks, rep, nil, s.landingCode(t)), true); err != nil {
 			return err
 		}
 	}
 	if s.landingOn(ctx, "handoff") {
-		rep, items := s.landingReportItems(ctx, t)
+		rep, items := s.landingItems(ctx, t)
 		if err := acceptlanding.G3Refusal(s.landingFacts(t, a, nil, rep, items, false), true); err != nil {
 			return err
 		}
