@@ -9,10 +9,7 @@ func TestParkRestoreTimeline(t *testing.T) {
 	local := time.FixedZone("CST", 8*60*60)
 	at := time.Date(2026, 12, 9, 20, 16, 0, 0, local)
 	work, check := at.Add(54*time.Minute), at.Add(56*time.Minute)
-	until, err := ParseParkUntil("2026-12-09T22:40:00+08:00", at)
-	if err != nil {
-		t.Fatal(err)
-	}
+	until := time.Date(2026, 12, 9, 22, 40, 0, 0, local)
 	for _, tc := range []struct {
 		name       string
 		state      string

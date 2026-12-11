@@ -94,7 +94,7 @@ func (s *Service) prepareTaskHandoff(ctx context.Context, self, machine, session
 		req.Check == "" || len([]rune(req.Check)) > 200 || strings.TrimSpace(req.Until) == "" {
 		return nil, fmt.Errorf("handoff requires two distinct to-dos, a check of up to 200 characters and a deadline")
 	}
-	until, err := parseTaskParkUntil(req.Until, time.Now())
+	until, err := parseParkUntil(req.Until, time.Now())
 	if err != nil {
 		return nil, err
 	}

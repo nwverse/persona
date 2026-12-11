@@ -1,6 +1,9 @@
 package taskapp
 
-import "time"
+import (
+	"strconv"
+	"time"
+)
 
 const parkedState = "parked"
 
@@ -22,4 +25,43 @@ func RestoreParkAfterSideTurn(state *string, until, work, now time.Time, endedAt
 	default:
 		return false, false
 	}
+}
+
+// ActiveTimeOutsideParks discounts parked intervals from the current period of inactivity.
+func ActiveTimeOutsideParks(since, now time.Time, reviews int, interval func(int) (time.Time, time.Time)) time.Duration {
+	active, cursor := now.Sub(since), since
+	for i := 0; i < reviews; i++ {
+		start, end := interval(i)
+		if start.IsZero() {
+			continue
+		}
+		if end.After(now) {
+			end = now
+		}
+		if cursor.After(start) {
+			start = cursor
+		}
+		if end.After(start) {
+			active -= end.Sub(start)
+			cursor = end
+		}
+	}
+	return active
+}
+
+// ParkReminderReceipt accepts the next reminder or the last one admitted to the durable relay.
+func ParkReminderReceipt(key, parkKey string, told bool, resends int) (int, bool) {
+	if !told {
+		return 0, key == parkKey
+	}
+	if key == parkKey+"#resend="+strconv.Itoa(resends+1) {
+		return resends + 1, true
+	}
+	if resends > 0 {
+		parkKey += "#resend=" + strconv.Itoa(resends)
+	}
+	if key == parkKey {
+		return resends, true
+	}
+	return 0, false
 }

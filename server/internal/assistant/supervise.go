@@ -421,7 +421,29 @@ func (t *Todo) resetReopenedUserCheck(resetAt time.Time) {
 	}
 }
 
-var parseTaskParkUntil = taskapp.ParseParkUntil
+func (v *Supervision) activeTimeSince(since, now time.Time) time.Duration {
+	return taskapp.ActiveTimeOutsideParks(since, now, len(v.Reviews), func(i int) (time.Time, time.Time) {
+		r := v.Reviews[i]
+		if r.Verdict != reviewParked {
+			return time.Time{}, time.Time{}
+		}
+		end := r.ParkEndedAt
+		if end.IsZero() {
+			end = v.UpdatedAt
+			if i+1 < len(v.Reviews) {
+				end = v.Reviews[i+1].At
+			}
+		}
+		return r.At, end
+	})
+}
+
+func parkedDueReminder(r *TaskReview, key string) (int, bool) {
+	if r == nil {
+		return 0, false
+	}
+	return taskapp.ParkReminderReceipt(key, parkKey(r), !r.DueAt.IsZero(), r.DueResends)
+}
 
 func (s *Service) restoreParkAfterSideTurn(ctx context.Context, id string, work time.Time) {
 	now := time.Now().UTC()

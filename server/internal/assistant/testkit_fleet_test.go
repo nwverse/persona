@@ -4693,7 +4693,7 @@ func parkFor(t *testing.T, s *Service, id, what, on, until string) {
 			kind, target, sourceURL, wake = "external_event", "the upstream release", "https://example.com/releases/next", "The upstream release is published"
 		case parkDate:
 			kind, target, wake = "date", "the agreed date", "The recorded date arrives"
-			at, err := parseTaskParkUntil(until, time.Now())
+			at, err := parseParkUntil(until, time.Now())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -4813,7 +4813,7 @@ func waitingPark() map[string]any {
 func seedLegacyPark(t *testing.T, s *Service, id, reason, waitingOn, until string) {
 	t.Helper()
 	at := time.Now().UTC()
-	deadline, err := parseTaskParkUntil(until, at)
+	deadline, err := parseParkUntil(until, at)
 	if err != nil {
 		t.Fatal(err)
 	}
