@@ -103,7 +103,8 @@ export class AvatarPosterLoader {
   private loaded: Loaded | null = null;
   private failed: string | null = null;
   private inflight: string | null = null;
-  private disposed = false;
+  /** The version already asked for again after the hub answered another: never a second time (no loop). */
+  private retried: string | null = null;
 
   constructor(private readonly deps: AvatarPosterDeps) {
     const kept = deps.cacheKey !== undefined ? lastPosters.get(deps.cacheKey) : undefined;
@@ -131,15 +132,6 @@ export class AvatarPosterLoader {
     if (before !== v) this.deps.onChange();
   }
 
-  /** The call ended: nothing is wanted any more (the kept poster stays for the next call). */
-  dispose(): void {
-    this.disposed = true;
-    if (this.wanted !== null) {
-      this.wanted = null;
-      this.deps.onChange();
-    }
-  }
-
   private async fetch(version: string): Promise<void> {
     this.inflight = version;
     let got: AvatarPosterFetch | null = null;
@@ -149,7 +141,6 @@ export class AvatarPosterLoader {
       got = null;
     }
     if (this.inflight === version) this.inflight = null;
-    if (this.disposed) return;
     if (!got) return this.fail(version);
     const actual = got.version ?? version;
     let decoded: { url: string; backdrop: string | null; release(): void };
@@ -158,16 +149,14 @@ export class AvatarPosterLoader {
     } catch {
       return this.fail(version);
     }
-    if (this.disposed) {
-      // The call ended while it loaded: still the extension's poster for the next call.
-      this.keep({ version: actual, ...decoded });
-      return;
-    }
+    // Kept even when the call ended while it loaded: still the extension's poster for the next call.
     this.keep({ version: actual, ...decoded });
     this.deps.onChange();
     // The hub answered a newer poster than the call was told of, or the call moved on meanwhile.
-    if (this.wanted !== null && this.wanted !== actual && this.inflight !== this.wanted && this.failed !== this.wanted) {
-      void this.fetch(this.wanted);
+    const wanted = this.wanted;
+    if (wanted !== null && wanted !== actual && this.inflight !== wanted && this.failed !== wanted && this.retried !== wanted) {
+      this.retried = wanted;
+      void this.fetch(wanted);
     }
   }
 
