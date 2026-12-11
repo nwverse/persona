@@ -302,8 +302,20 @@ func TestOwnerPruneWorkGrowsLinearly(t *testing.T) {
 			t.Fatalf("pages %d: limited=%v lines=%d gaps=%v / %v", pages, sc.limited, len(sc.lines), sc.unread, sc.incomplete)
 		}
 		if pages == 150 {
-			t.Logf("one line is charged %d retained bytes, its session's target once %d more",
-				ownerLineBytes(sc.lines[0], ownerRetainBytes), ownerSize(*sc.lines[0].target, ownerRetainBytes))
+			// What the read charged for the same line before it was judged on reading: the trimmed raw item and its
+			// target, twice.
+			l := sc.lines[0]
+			raw := struct {
+				line   ownerLine
+				target *ownerTarget
+			}{ownerLine{item: proto.Item{ID: l.item, Seq: l.seq, TS: l.at, Role: "user", Kind: proto.KindText, Text: l.verdict.text},
+				machine: l.machine, session: l.session, typedTurn: true}, l.target}
+			now, before := ownerLineBytes(l, ownerRetainBytes), 2*ownerSize(raw, ownerRetainBytes)
+			t.Logf("one line is charged %d retained bytes (its session's target once %d more); the raw line was %d",
+				now, ownerSize(*l.target, ownerRetainBytes), before)
+			if now > before {
+				t.Fatalf("a judged line costs %d bytes of the cap, more than the %d its raw line did", now, before)
+			}
 		}
 		return sc.evidence.work, f.n() * pages * (f.fillers + 1), len(sc.lines), took
 	}
