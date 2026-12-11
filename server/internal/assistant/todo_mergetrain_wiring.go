@@ -2,71 +2,19 @@ package assistant
 
 import (
 	"context"
-	"maps"
 	"net/http"
-	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-type mergeTrainTiming struct {
-	QueuedAt time.Time `json:"queued_at"`
-	LeftAt   time.Time `json:"left_at,omitzero"`
-}
-
-// noteMergeTrainObservation keeps first-observed and terminal times for the legacy read endpoint.
-func (st *todoStage) noteMergeTrainObservation(status TodoPRStatus, previous *TodoPRStatus, now time.Time) {
-	_, _, prURL, ok := mergetrain.ParsePRURL(status.URL)
-	if !ok {
-		return
-	}
-	timing := st.MergeTrain[prURL]
-	switch status.State {
-	case "open":
-		if !timing.QueuedAt.IsZero() && timing.LeftAt.IsZero() {
-			return
-		}
-		timing = mergeTrainTiming{QueuedAt: now}
-		if previous != nil && previous.State == "open" && !previous.CheckedAt.IsZero() {
-			timing.QueuedAt = previous.CheckedAt
-		}
-	case "merged", "closed":
-		if timing.QueuedAt.IsZero() && previous != nil && previous.State == "open" {
-			timing.QueuedAt = previous.CheckedAt
-		}
-		if timing.QueuedAt.IsZero() || !timing.LeftAt.IsZero() {
-			return
-		}
-		timing.LeftAt = now
-	default:
-		return
-	}
-	st.MergeTrain = maps.Clone(st.MergeTrain)
-	if st.MergeTrain == nil {
-		st.MergeTrain = make(map[string]mergeTrainTiming)
-	}
-	st.MergeTrain[prURL] = timing
-}
-
-func (st *todoStage) pruneMergeTrain() {
-	if len(st.MergeTrain) == 0 {
-		return
-	}
-	kept := make(map[string]bool, len(st.PRs)+1)
-	for _, ref := range append([]string{st.PR}, st.PRs...) {
-		if _, _, url, ok := mergetrain.ParsePRURL(ref); ok {
-			kept[url] = true
-		}
-	}
-	st.MergeTrain = maps.Clone(st.MergeTrain)
-	maps.DeleteFunc(st.MergeTrain, func(url string, _ mergeTrainTiming) bool { return !kept[url] })
-}
-
-func (s *Service) readMergeTrain(ctx context.Context) (mergetrain.Snapshot, error) {
-	return s.projectMergeTrain(ctx)
+// mergeTrainTask is an open to-do with an observed PR, as the merge train reads it (the root's mergeTrainTodo answers
+// it).
+type mergeTrainTask interface {
+	ID() string
+	// Entries are the to-do's open PRs as merge train entries, less those whose PR key excluded holds.
+	Entries(excluded map[string]bool) []mergetrain.Entry
 }
 
 func (s *Service) projectMergeTrain(ctx context.Context) (mergetrain.Snapshot, error) {
@@ -74,86 +22,21 @@ func (s *Service) projectMergeTrain(ctx context.Context) (mergetrain.Snapshot, e
 		return mergetrain.Snapshot{}, err
 	}
 
-	s.todos.mu.RLock()
-	var todos []Todo
-	for _, todo := range s.todos.todos {
-		if todo.DoneAt == nil && !todo.Cancelled() && (todo.PRStatus != nil || len(todo.OtherPRs) > 0) {
-			todos = append(todos, copyTodoLocked(todo))
-		}
-	}
-	s.todos.mu.RUnlock()
+	todos := s.mergeTrainTasks()
 
-	exclusions, err := s.mergeTrainPRExclusions(ctx, todos)
+	ids := make([]string, 0, len(todos))
+	for _, todo := range todos {
+		ids = append(ids, todo.ID())
+	}
+	exclusions, err := s.mergeTrainPRExclusions(ctx, ids)
 	if err != nil {
 		return mergetrain.Snapshot{}, err
 	}
 	var entries []mergetrain.Entry
 	for _, todo := range todos {
-		entries = append(entries, mergeTrainTaskEntries(todo, exclusions[todo.ID])...)
+		entries = append(entries, todo.Entries(exclusions[todo.ID()])...)
 	}
 	return mergetrain.Project(entries), nil
-}
-
-func (s *Service) mergeTrainPRExclusions(ctx context.Context, todos []Todo) (map[string]map[string]bool, error) {
-	out := make(map[string]map[string]bool)
-	if len(todos) == 0 {
-		return out, nil
-	}
-	if batch, ok := s.store().(todoRepositoryBatchStore); ok {
-		ids := make([]string, 0, len(todos))
-		for _, t := range todos {
-			ids = append(ids, t.ID)
-		}
-		bindings, err := batch.ListTodoRepositories(ctx, ids)
-		if err != nil {
-			return nil, err
-		}
-		for id, rows := range bindings {
-			out[id] = nonDeliveryPRKeys(rows)
-		}
-		return out, nil
-	}
-	if _, ok := s.store().(todoRepositoryStore); ok {
-		for _, t := range todos {
-			rows, err := s.todoRepositoryBindings(ctx, t.ID)
-			if err != nil {
-				return nil, err
-			}
-			out[t.ID] = nonDeliveryPRKeys(rows)
-		}
-	}
-	return out, nil
-}
-
-func mergeTrainTaskEntries(todo Todo, excluded map[string]bool) []mergetrain.Entry {
-	var entries []mergetrain.Entry
-	add := func(status TodoPRStatus) {
-		if status.State != "open" || excluded[normalizePRKey(status.URL)] {
-			return
-		}
-		repo, number, pr, ok := mergetrain.ParsePRURL(status.URL)
-		if !ok {
-			return
-		}
-		queuedAt := todo.mergeTrain[pr].QueuedAt
-		if queuedAt.IsZero() {
-			queuedAt = status.CheckedAt
-			if queuedAt.IsZero() {
-				queuedAt = todo.CreatedAt
-			}
-		}
-		entries = append(entries, mergetrain.Entry{TodoID: todo.ID, RepoKey: repo, PRNumber: number, PRURL: pr, QueuedAt: queuedAt,
-			Approved:    strings.EqualFold(status.Review, "approved") && !status.Draft,
-			ChecksGreen: strings.EqualFold(status.Checks, "success") && !status.Draft && !status.Conflicts,
-			Conflicts:   status.Conflicts, HeadOID: status.HeadOID, CheckedAt: status.CheckedAt})
-	}
-	if todo.PRStatus != nil {
-		add(*todo.PRStatus)
-	}
-	for _, status := range todo.OtherPRs {
-		add(status)
-	}
-	return entries
 }
 
 func mergeTrainItemView(e mergetrain.Entry, pos int) assistantwire.MergeTrainQueueItem {
@@ -237,7 +120,7 @@ func buildMergeTrainSnapshotResponse(snap mergetrain.Snapshot, hidden map[string
 func (s *Service) todoMergeTrainRoutes() {
 	s.handle("GET /api/v1/todos/mergetrain", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		snap, err := s.readMergeTrain(ctx)
+		snap, err := s.projectMergeTrain(ctx)
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return

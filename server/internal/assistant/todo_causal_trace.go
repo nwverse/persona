@@ -15,19 +15,20 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type todoDecisionLister interface {
 	ListTodoDecisions(ctx context.Context, todoID string, all bool) ([]db.TodoDecisionRow, error)
 }
 
-type todoCausalTraceEvent = journey.TraceEvent
-
-type todoCausalTraceResponse struct {
-	TodoID string                 `json:"todo_id"`
-	Title  string                 `json:"title"`
-	Events []todoCausalTraceEvent `json:"events"`
-	Count  int                    `json:"count"`
+// traceTask is the to-do a causal trace or journey reads, as the to-do book had it when the read found it (the root's
+// journeyTodo answers it).
+type traceTask interface {
+	ID() string
+	Title() string
+	// DTO is the to-do as the manager sends it, which journey decodes.
+	DTO() any
 }
 
 // todoCausalTraceRoutes keeps the legacy endpoint as a thin delegate of todo/journey's event synthesizer.
@@ -63,82 +64,69 @@ func (s *Service) todoJourneyRoutes() {
 	})
 }
 
-func (s *Service) todoTraceRead(w http.ResponseWriter, r *http.Request) (Todo, bool) {
+func (s *Service) todoTraceRead(w http.ResponseWriter, r *http.Request) (traceTask, bool) {
 	ctx := r.Context()
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
-		return Todo{}, false
+		return nil, false
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	todo, ok := s.todoNow(id)
+	todo, ok := s.traceTaskNow(id)
 	if !ok {
 		apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
-		return Todo{}, false
+		return nil, false
 	}
 	if r.Header.Get(RoleHeader) == roleExtension && s.todosHidden(ctx, []string{id}, nil)[id] {
 		apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
-		return Todo{}, false
+		return nil, false
 	}
 	return todo, true
 }
 
-func (s *Service) buildTodoCausalTrace(ctx context.Context, todo Todo) (todoCausalTraceResponse, error) {
-	in, err := s.todoJourneyInput(ctx, todo, false, false)
+func (s *Service) buildTodoCausalTrace(ctx context.Context, todo traceTask) (assistantwire.TodoCausalTraceResponse, error) {
+	in, err := s.traceJourneyInput(ctx, todo, false, false)
 	if err != nil {
-		return todoCausalTraceResponse{}, err
+		return assistantwire.TodoCausalTraceResponse{}, err
 	}
 	events := journey.BuildTrace(in)
-	return todoCausalTraceResponse{TodoID: todo.ID, Title: todo.Title, Events: events, Count: len(events)}, nil
+	return assistantwire.TodoCausalTraceResponse{TodoID: wireids.TodoID(todo.ID()), Title: todo.Title(), Events: events, Count: len(events)}, nil
 }
 
-func (s *Service) buildTodoJourney(ctx context.Context, todo Todo, full, extension bool) (assistantwire.TodoJourney, error) {
-	in, err := s.todoJourneyInput(ctx, todo, true, extension)
+func (s *Service) buildTodoJourney(ctx context.Context, todo traceTask, full, extension bool) (assistantwire.TodoJourney, error) {
+	in, err := s.traceJourneyInput(ctx, todo, true, extension)
 	if err != nil {
 		return assistantwire.TodoJourney{}, err
 	}
 	in.Now = s.todoViewNow().UTC()
-	in.AdaptiveVisual, in.FreshnessSignals = todovisual.ReadAuxiliary(ctx, s.store(), in.Todo, full, s.logf), freshness.ReadAuxiliary(ctx, s.store(), todo.ID, full, s.logf)
+	in.AdaptiveVisual, in.FreshnessSignals = todovisual.ReadAuxiliary(ctx, s.store(), in.Todo, full, s.logf), freshness.ReadAuxiliary(ctx, s.store(), todo.ID(), full, s.logf)
 	return journey.Build(in), nil
 }
 
-// todoJourneyInput is the manager's only I/O adapter. In particular lifecycle observation is not present on Todo:
+// traceJourneyInput is the manager's only I/O adapter. In particular lifecycle observation is not present on Todo:
 // read it explicitly from db.TodoRow rather than pretending the detail DTO carries it.
-func (s *Service) todoJourneyInput(ctx context.Context, todo Todo, lifecycleAndGraph, extension bool) (journey.Input, error) {
-	in, err := journey.DecodeInput(todo)
+func (s *Service) traceJourneyInput(ctx context.Context, todo traceTask, lifecycleAndGraph, extension bool) (journey.Input, error) {
+	in, err := journey.DecodeInput(todo.DTO())
 	if err != nil {
 		return journey.Input{}, err
 	}
-	in.Todo.ID, in.Todo.Title = assistantwire.TodoJourneyID(todo.ID), todo.Title
-	for _, plan := range s.queueCandidatePlans(ctx) {
-		if plan == nil {
-			continue
-		}
-		for i, task := range plan.Tasks {
-			if task.TodoID != todo.ID || task.Queue == nil {
-				continue
-			}
-			in.Queue = append(in.Queue, journey.QueueItem{PlanID: assistantwire.TodoJourneyID(plan.ID), PlanUpdatedAt: plan.UpdatedAt, TaskIndex: i, TodoID: assistantwire.TodoJourneyID(task.TodoID),
-				Queue: &journey.Queue{Key: task.Queue.Key, Reason: task.Queue.Reason, QueuedAt: task.Queue.QueuedAt, Blockers: slices.Clone(task.Queue.Blockers)}})
-		}
-	}
-	if st := s.todoBlockerDB(); st != nil {
-		if rows, readErr := st.ListTodoBlockersByTodo(ctx, todo.ID); readErr == nil {
-			for _, row := range rows {
-				in.Blockers = append(in.Blockers, journey.Blocker{ID: assistantwire.TodoJourneyID(row.ID), Kind: assistantwire.TodoJourneyBlockerKind(row.Kind), TargetRef: row.TargetRef, State: assistantwire.TodoJourneyBlockerState(row.State),
-					Attempts: row.Attempts, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, ResolvedAt: timeOrZero(row.ResolvedAt)})
-			}
+	in.Todo.ID, in.Todo.Title = assistantwire.TodoJourneyID(todo.ID()), todo.Title()
+	in.Queue = append(in.Queue, s.traceQueue(ctx, todo.ID())...)
+	if rows, readErr := s.listTodoBlockers(ctx, todo.ID()); readErr == nil {
+		for _, row := range rows {
+			in.Blockers = append(in.Blockers, journey.Blocker{ID: assistantwire.TodoJourneyID(row.ID), Kind: assistantwire.TodoJourneyBlockerKind(row.Kind), TargetRef: row.TargetRef, State: assistantwire.TodoJourneyBlockerState(row.State),
+				Attempts: row.Attempts, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, ResolvedAt: timeOrZero(row.ResolvedAt)})
 		}
 	}
 	if st, ok := s.store().(interface {
 		GetTodoRecoveryState(context.Context, string) (db.TodoRecoveryState, bool, error)
 	}); ok {
-		if row, found, readErr := st.GetTodoRecoveryState(ctx, todo.ID); readErr == nil && found {
+		if row, found, readErr := st.GetTodoRecoveryState(ctx, todo.ID()); readErr == nil && found {
 			in.Recovery = &journey.Recovery{MachineID: assistantwire.TodoJourneyID(row.MachineID), SessionID: assistantwire.TodoJourneyID(row.SessionID), LastActiveBootEpoch: row.LastActiveBootEpoch,
 				RecoveryAttempts: row.RecoveryAttempts, LastRecoveredAt: timeOrZero(row.LastRecoveredAt), UpdatedAt: row.UpdatedAt}
 		}
 	}
 	if st, ok := s.store().(todoDecisionLister); ok && st != nil {
-		if rows, readErr := st.ListTodoDecisions(ctx, todo.ID, true); readErr == nil {
+		if rows, readErr := st.ListTodoDecisions(ctx, todo.ID(), true); readErr == nil {
 			for _, row := range rows {
 				in.Decisions = append(in.Decisions, journey.Decision{ID: assistantwire.TodoJourneyID(row.ID), Question: row.Question, Choice: row.Choice, Source: row.Source, CreatedAt: row.CreatedAt})
 			}
@@ -148,15 +136,13 @@ func (s *Service) todoJourneyInput(ctx context.Context, todo Todo, lifecycleAndG
 		return in, nil
 	}
 	todoruntime.ObserveJourneyRuns(ctx, &in, s.todoRunSessions)
-	if ask, ok := s.askCopy(todo.ID); ok && (decisionOpen(&ask, todo) || s.outsideBackingPending(todo.ID)) {
-		in.AskWaiting, in.AskAskedAt = true, ask.AskedAt
-	} else if a, ok := s.askTodoOf(ctx, todo.ID); ok && todo.DoneAt == nil && !a.ByDefault && a.AnsweredAt.IsZero() && a.DroppedAt.IsZero() && !a.held(time.Now()) {
-		in.AskWaiting, in.AskAskedAt = true, a.AskedAt
+	if waiting, askedAt := s.traceAskWaiting(ctx, todo); waiting {
+		in.AskWaiting, in.AskAskedAt = true, askedAt
 	}
 	if st, ok := s.store().(interface {
 		GetTodo(context.Context, string) (*db.TodoRow, error)
 	}); ok {
-		if row, readErr := st.GetTodo(ctx, todo.ID); readErr == nil && row != nil {
+		if row, readErr := st.GetTodo(ctx, todo.ID()); readErr == nil && row != nil {
 			in.Todo.ContentHash = db.TodoMaterialHash(row)
 			in.Todo.LifecycleState = assistantwire.TodoJourneyLifecycleState(row.LifecycleState)
 			in.Todo.LastReviewedAt = timeOrZero(row.LastReviewedAt)
@@ -166,17 +152,17 @@ func (s *Service) todoJourneyInput(ctx context.Context, todo Todo, lifecycleAndG
 			in.Todo.ReviewIntervalSec = row.ReviewIntervalSec
 		}
 	}
-	neighbors := s.todoJourneyNeighbors(todo)
+	neighbors := s.traceNeighbors(todo)
 	if extension && len(neighbors) > 0 {
 		ids := make([]string, len(neighbors))
 		for i := range neighbors {
-			ids[i] = neighbors[i].ID
+			ids[i] = neighbors[i].ID()
 		}
 		hidden := s.todosHidden(ctx, ids, nil)
-		neighbors = slices.DeleteFunc(neighbors, func(neighbor Todo) bool { return hidden[neighbor.ID] })
+		neighbors = slices.DeleteFunc(neighbors, func(neighbor traceTask) bool { return hidden[neighbor.ID()] })
 	}
 	for _, neighbor := range neighbors {
-		decoded, decodeErr := journey.DecodeTodo(neighbor)
+		decoded, decodeErr := journey.DecodeTodo(neighbor.DTO())
 		if decodeErr != nil {
 			return journey.Input{}, decodeErr
 		}
@@ -190,32 +176,4 @@ func timeOrZero(value *time.Time) time.Time {
 		return time.Time{}
 	}
 	return value.UTC()
-}
-
-// todoJourneyNeighbors returns only current one-hop relations; invisible extension neighbors are removed by the caller.
-func (s *Service) todoJourneyNeighbors(todo Todo) []Todo {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	ids := map[string]bool{}
-	for _, id := range append(slices.Clone(todo.After), todo.PartOf, todo.SplitFrom, todo.MergedInto) {
-		if id != "" {
-			ids[id] = true
-		}
-	}
-	for id, other := range s.todos.todos {
-		if id == todo.ID {
-			continue
-		}
-		if other.PartOf == todo.ID || other.SplitFrom == todo.ID || other.MergedInto == todo.ID || slices.Contains(other.After, todo.ID) {
-			ids[id] = true
-		}
-	}
-	out := make([]Todo, 0, len(ids))
-	for id := range ids {
-		if neighbor := s.todos.todos[id]; neighbor != nil {
-			out = append(out, copyTodoLocked(neighbor))
-		}
-	}
-	slices.SortFunc(out, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
-	return out
 }
