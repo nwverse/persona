@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { isOwnMessage, segments } from "../../lib/turns";
 import type { Item } from "../../lib/types";
 import { SegmentView } from "./SegmentView";
@@ -29,6 +29,13 @@ const render = (it: Item) => {
 };
 
 describe("the user's own bubble", () => {
+  // SegmentView loads SourceMessage lazily (#29142), and a static render only shows its placeholder: render a relayed
+  // message once and wait for that import, so the renders below get the source block itself.
+  beforeAll(async () => {
+    render(u(1, relay));
+    await vi.dynamicImportSettled();
+  });
+
   it.each(cases)("%s", (_, item, own) => {
     expect(isOwnMessage(segments([item])[0].user!)).toBe(own);
     const html = render(item);
