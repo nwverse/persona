@@ -237,8 +237,10 @@ final class CallAvatarVideoTests: XCTestCase {
         try get(hub, "/mock/voice2?avatar_video=on")
         XCTAssertTrue(wait(for: .idle, app), "the face did not come back")
 
-        // Show Avatar off: the assistant's own picture, and the hub is told nobody views it.
+        // Show Avatar off: the assistant's own picture, and the hub is told nobody views it. On its way out the video
+        // shrinks into the round head's place, its corners growing into the circle (three shots as it goes, for review).
         toggle.tap()
+        for step in 1...3 { shot("avatar-exit-\(step)", app) }
         XCTAssertTrue(wait(for: .own, app, timeout: 5), "the video stayed with Show Avatar off")
         XCTAssertEqual(toggle.value as? String, "0")
         sleep(1) // settled: the video shrinks into the round head's place as it fades
