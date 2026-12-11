@@ -14,7 +14,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -55,14 +54,14 @@ internal fun SettingsApprovalDiffView(diff: SettingsApprovalDiff) {
 @Composable
 private fun SettingsCandidateRow(row: SettingsApprovalDiff.Candidate, labels: SettingsApprovalDiff.Labels) {
     val palette = PersonaTheme.palette
-    val fill = when (row.change) {
-        SettingsApprovalDiff.Change.Added -> palette.diffAddFill
-        SettingsApprovalDiff.Change.Removed -> palette.diffDelFill
-        else -> Color.Transparent
+    val background = when (row.change) {
+        SettingsApprovalDiff.Change.Added -> Modifier.background(palette.diffAddFill)
+        SettingsApprovalDiff.Change.Removed -> Modifier.background(palette.diffDelFill)
+        else -> Modifier
     }
     val ink = if (row.change == SettingsApprovalDiff.Change.Unchanged) palette.ink2 else palette.ink
     Row(
-        Modifier.fillMaxWidth().background(fill).padding(Tokens.Space.xs),
+        Modifier.fillMaxWidth().then(background).padding(Tokens.Space.xs),
         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
         verticalAlignment = Alignment.CenterVertically,
     ) {
