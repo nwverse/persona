@@ -1173,13 +1173,13 @@ func (s *Service) profile(ctx context.Context, tasks []TaskView, todos *TodoRepo
 	if tasks != nil && todos != nil {
 		if placed, err := s.directionKeep(ctx, v); err != nil {
 			s.logf("assistant: keep: %v", err)
-		} else {
+		} else if convs, ok := s.spaceKeep(ctx, v); ok {
 			rows, _, _ := s.logicalIndex()
 			var canon func(string) string
 			if d := s.physicalDevices(); d != nil {
 				canon = d.Canonical
 			}
-			p.Keep = logicalrow.ResolveKeep(keptSessions(v, tasks, todos.Links, s.leadSessions(ctx, v), s.spaceKeep(ctx, v), placed), rows, s.isArchived, canon)
+			p.Keep = logicalrow.ResolveKeep(keptSessions(v, tasks, todos.Links, s.leadSessions(ctx, v), convs, placed), rows, s.isArchived, canon)
 		}
 	}
 	return p

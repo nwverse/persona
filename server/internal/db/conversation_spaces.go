@@ -99,7 +99,9 @@ const spaceConversationJoins = `FROM ids
 // retention set in memory; the table is small and the selection rules change independently of SQL.
 func (d *DB) SpaceConversations(ctx context.Context) ([]SpaceConversation, error) {
 	rows, err := d.pool.Query(ctx, `WITH ids AS (
-		SELECT machine_id, session_id FROM assistant_conversation_spaces WHERE space <> ''
+		SELECT sp.machine_id, sp.session_id FROM assistant_conversation_spaces sp
+		WHERE EXISTS (SELECT 1 FROM assistant_conversation_spaces any_space
+			WHERE any_space.session_id = sp.session_id AND any_space.space <> '')
 	)
 	SELECT `+spaceConversationColumns+` `+spaceConversationJoins+`
 	ORDER BY ids.machine_id, ids.session_id`)
@@ -117,17 +119,15 @@ func (d *DB) SpaceConversations(ctx context.Context) ([]SpaceConversation, error
 	return out, nil
 }
 
-// ConversationRegistrations finds registered conversations by full id or an id prefix of at least eight characters.
-// A durable history row is itself evidence that the conversation existed even if its space note is missing.
+// ConversationRegistrations finds space-noted conversations by full id or an id prefix of at least eight characters.
+// A history row without a space note is deliberately not enough: its space is unknown and must fail closed rather
+// than being treated as the assistant's own (main) space.
 func (d *DB) ConversationRegistrations(ctx context.Context, id string) ([]SpaceConversation, error) {
 	if id == "" {
 		return nil, nil
 	}
 	rows, err := d.pool.Query(ctx, `WITH ids AS (
 		SELECT machine_id, session_id FROM assistant_conversation_spaces
-		WHERE session_id = $1 OR (char_length($1) >= 8 AND starts_with(session_id, $1))
-		UNION
-		SELECT machine_id, session_id FROM conversation_histories
 		WHERE session_id = $1 OR (char_length($1) >= 8 AND starts_with(session_id, $1))
 	)
 	SELECT `+spaceConversationColumns+` `+spaceConversationJoins+`
@@ -170,6 +170,14 @@ func (d *DB) markSpaceConversationState(ctx context.Context, rows []SpaceConvers
 	if len(rows) == 0 {
 		return nil
 	}
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.SessionID)
+	}
+	spaces, err := d.ConversationSpaces(ctx, ids)
+	if err != nil {
+		return err
+	}
 	var archivedRaw, deletedRaw, titlesRaw []byte
 	if err := d.pool.QueryRow(ctx, `SELECT
 		coalesce((SELECT value FROM settings WHERE key = $1), '{}'::jsonb),
@@ -192,6 +200,11 @@ func (d *DB) markSpaceConversationState(ctx context.Context, rows []SpaceConvers
 		return err
 	}
 	for i := range rows {
+		// The same id may have notes on several computers. Use the session-wide Space rule (any non-empty Space wins),
+		// exactly as ordinary space reads do, rather than letting one empty machine note widen access.
+		if space, ok := spaces[rows[i].SessionID]; ok {
+			rows[i].Space = space
+		}
 		a := archived[rows[i].SessionID]
 		rows[i].Archived = len(a) > 0 && string(a) != "null"
 		del := deleted[conversationDeletionKey(rows[i].MachineID, rows[i].SessionID)]

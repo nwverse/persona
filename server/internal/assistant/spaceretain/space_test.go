@@ -2,6 +2,7 @@ package spaceretain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -151,5 +152,30 @@ func TestRefsCanonicalize(t *testing.T) {
 	got := Refs([]db.SpaceConversation{{MachineID: "old", SessionID: "s"}}, func(string) string { return "new" })
 	if len(got) != 1 || got[0].MachineID != "new" || got[0].SessionID != "s" {
 		t.Fatalf("refs = %+v", got)
+	}
+}
+
+type fakeCatalogStore struct {
+	rows []db.SpaceConversation
+	err  error
+}
+
+func (f *fakeCatalogStore) SpaceConversations(context.Context) ([]db.SpaceConversation, error) {
+	return f.rows, f.err
+}
+
+func TestCatalogKeepsLastGoodSnapshot(t *testing.T) {
+	ctx := context.Background()
+	catalog := &Catalog{}
+	if _, ok := catalog.Rows(ctx, &fakeCatalogStore{err: errors.New("database unavailable")}, nil); ok {
+		t.Fatal("a first failed read must not claim a usable catalog")
+	}
+	good := []db.SpaceConversation{{MachineID: "m", SessionID: "s", Space: "qa"}}
+	if rows, ok := catalog.Rows(ctx, &fakeCatalogStore{rows: good}, nil); !ok || len(rows) != 1 {
+		t.Fatalf("good read = %+v, %v", rows, ok)
+	}
+	catalog.at = time.Now().Add(-catalogTTL - time.Minute)
+	if rows, ok := catalog.Rows(ctx, &fakeCatalogStore{err: errors.New("database unavailable")}, nil); !ok || len(rows) != 1 {
+		t.Fatalf("failed refresh should reuse the last good rows, got %+v, %v", rows, ok)
 	}
 }

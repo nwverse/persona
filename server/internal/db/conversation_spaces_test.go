@@ -137,13 +137,36 @@ func TestSpaceConversationCatalogAndRegistrationLookup(t *testing.T) {
 	if err != nil || len(found) != 1 || found[0].SessionID != "space-new" {
 		t.Fatalf("prefix lookup = %+v, %v", found, err)
 	}
+	found, err = d.ConversationRegistrations(ctx, "space-main")
+	if err != nil || len(found) != 1 || found[0].Space != "" {
+		t.Fatalf("explicit main-space registration = %+v, %v", found, err)
+	}
 	found, err = d.ConversationRegistrations(ctx, "history-only")
-	if err != nil || len(found) != 1 || found[0].Space != "" || !found[0].HasHistory {
-		t.Fatalf("history-only lookup = %+v, %v", found, err)
+	if err != nil || len(found) != 0 {
+		t.Fatalf("history without a space note must fail closed: %+v, %v", found, err)
 	}
 	found, err = d.ConversationRegistrations(ctx, "missing")
 	if err != nil || len(found) != 0 {
 		t.Fatalf("missing lookup = %+v, %v", found, err)
+	}
+}
+
+func TestConversationRegistrationsAggregateSpaceAcrossMachines(t *testing.T) {
+	d, ctx := open(t), context.Background()
+	if err := d.NoteConversationSpaces(ctx, []ConversationSpace{
+		{MachineID: "server", SessionID: "shared-chat", Space: ""},
+		{MachineID: "laptop", SessionID: "shared-chat", Space: "health"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := d.ConversationRegistrations(ctx, "shared-chat")
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("registrations = %+v, %v", rows, err)
+	}
+	for _, row := range rows {
+		if row.Space != "health" {
+			t.Fatalf("%s row space = %q, want the session-wide health space: %+v", row.MachineID, row.Space, row)
+		}
 	}
 }
 

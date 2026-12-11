@@ -11,6 +11,8 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -64,6 +66,57 @@ func Select(rows []db.SpaceConversation, skip func(db.SpaceConversation) bool) [
 		}
 	}
 	return out
+}
+
+// Catalog caches the last good Space registration catalog. A failed refresh reuses it; before the first good read
+// Rows reports ok=false so the caller can leave the node's existing keep set untouched.
+type Catalog struct {
+	mu   sync.Mutex
+	at   time.Time
+	rows []db.SpaceConversation
+}
+
+type catalogStore interface {
+	SpaceConversations(context.Context) ([]db.SpaceConversation, error)
+}
+
+const (
+	catalogTTL     = 30 * time.Second
+	catalogTimeout = 5 * time.Second
+)
+
+// Invalidate makes the next read query the store (new notes and archive/deletion changes use it).
+func (c *Catalog) Invalidate() {
+	c.mu.Lock()
+	c.at = time.Time{}
+	c.mu.Unlock()
+}
+
+// Rows returns a fresh or cached catalog and whether a usable snapshot exists.
+func (c *Catalog) Rows(ctx context.Context, store any, logf func(string, ...any)) ([]db.SpaceConversation, bool) {
+	st, ok := store.(catalogStore)
+	if !ok {
+		return nil, true // stores without the optional catalog simply have no registered Space rows
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.at.IsZero() && time.Since(c.at) < catalogTTL {
+		return c.rows, true
+	}
+	readCtx, cancel := context.WithTimeout(ctx, catalogTimeout)
+	defer cancel()
+	rows, err := st.SpaceConversations(readCtx)
+	if err != nil {
+		if logf != nil {
+			logf("conversation spaces: catalog: %v", err)
+		}
+		if !c.at.IsZero() {
+			return c.rows, true
+		}
+		return nil, false
+	}
+	c.rows, c.at = rows, time.Now()
+	return rows, true
 }
 
 // Refs maps selected rows to profile keep references. canonical may be nil.

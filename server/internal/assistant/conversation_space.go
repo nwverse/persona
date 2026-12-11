@@ -14,16 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The space each of the assistant's conversations is in, as the manager noted it (#10941, docs/extensions/extensions.md
-// "Never shown to extensions"): what keeps the health space's words from an extension (todo_scope.go, assistant/feed)
-// tells a conversation by its space, and a computer lists a quiet assistant conversation only for a week and only its
-// 100 newest, and nothing before it is back after a restart. So the space is noted when the manager starts a
-// conversation (startConversationOn) and whenever a computer lists one (SessionsChanged), kept in the store
-// (db.NoteConversationSpaces), and read when no computer lists it (conversationSpaces). A conversation noted in the
-// space other than the assistant's own stays there. One a to-do names that was quiet since before spaces were noted is listed again for it to
-// be noted (conversation_space_backfill.go); one never noted is still not told (its transcript gone): the rule fails
-// closed for it.
-
 // conversationSpaceStore keeps the conversations' spaces (assistant_conversation_spaces).
 type conversationSpaceStore interface {
 	NoteConversationSpaces(ctx context.Context, rows []db.ConversationSpace) error
@@ -41,15 +31,10 @@ var (
 	_ conversationDeletionsStore = (*db.DB)(nil)
 )
 
-// conversationSpaceTimeout bounds noting the spaces of one list or start.
 const conversationSpaceTimeout = 5 * time.Second
 
-// convSpaceBook is what the manager knows of its conversations' spaces. noted: what it wrote, by computer and session,
-// so a list noted once is not written again; known: by session, what it read of the store and every space other than
-// the assistant's own it noted (that space when either says so), so a read asks the store only of a conversation it has not read.
-// A conversation noted outside the space is read back from the store, which tells it by session on whichever computer
-// noted it, rather than taken from the note. For a manager without such a store (in memory) the book is all there is,
-// and what it notes is what it knows.
+// convSpaceBook holds noted/written spaces, session-level known spaces, the pending list writer and the last good catalog.
+// A manager without a durable store relies on the in-memory maps alone.
 type convSpaceBook struct {
 	mu    sync.Mutex
 	noted map[[2]string]string
@@ -57,6 +42,8 @@ type convSpaceBook struct {
 	// pending: what the computers' lists left to write, writing: a writer is on it (writeListedSpaces).
 	pending []db.ConversationSpace
 	writing bool
+	// catalog holds the last good Space registration catalog; its cache and stale-on-error rules are in spaceretain.
+	catalog spaceretain.Catalog
 }
 
 // learnLocked takes space for session id into known: a space other than the assistant's own stays. b.mu is held.
@@ -69,10 +56,6 @@ func (b *convSpaceBook) learnLocked(id, space string) {
 	}
 }
 
-// noteConversationSpaces notes rows (each a conversation's computer, session and space): in the store, and once
-// written in the book. One noted already as it is now, or in a space other than the assistant's own, is not written
-// again. A failed write is tried again with the next list; a space it noted is known all the same, since that only
-// hides. A conversation named in two spaces is noted in the stricter (the store takes the first of them).
 func (s *Service) noteConversationSpaces(ctx context.Context, rows []db.ConversationSpace) {
 	rows = slices.DeleteFunc(slices.Clone(rows), func(r db.ConversationSpace) bool {
 		return r.SessionID == "" || r.MachineID == "" || !s.trackKnown(ctx, r.Space)
@@ -120,38 +103,39 @@ func (s *Service) noteConversationSpaces(ctx context.Context, rows []db.Conversa
 	}
 	b.mu.Unlock()
 	if written && durable {
+		s.invalidateSpaceCatalog()
 		s.adoptSpaceConversations(ctx, st, fresh)
 	}
 	s.spaceBackfillNoted(ids) // noted: no computer need list them for it any more
 }
 
-// spaceCatalogStore is the optional durable catalog behind the Space retention and recovery fallback.
 type spaceCatalogStore interface {
 	SpaceConversations(context.Context) ([]db.SpaceConversation, error)
 	ConversationRegistrations(context.Context, string) ([]db.SpaceConversation, error)
 }
 
-func (s *Service) spaceCatalog(ctx context.Context) []db.SpaceConversation {
-	st, ok := s.store().(spaceCatalogStore)
-	if !ok {
-		return nil
+func (s *Service) invalidateSpaceCatalog() { s.convSpaces.catalog.Invalidate() }
+
+func (s *Service) spaceCatalog(ctx context.Context) (rows []db.SpaceConversation, ok bool) {
+	st, available := s.store().(spaceCatalogStore)
+	if !available {
+		return nil, true // in-memory stores have no catalog, not a failed read
 	}
-	rows, err := st.SpaceConversations(ctx)
-	if err != nil {
-		s.logf("conversation spaces: catalog: %v", err)
-	}
-	return rows
-}
-func (s *Service) spaceKeepRefs(ctx context.Context) []SessionRef {
-	rows := s.spaceCatalog(ctx)
-	if len(rows) == 0 {
-		return nil
-	}
-	selected := spaceretain.Select(rows, func(row db.SpaceConversation) bool { return row.Archived || row.Deleted })
-	return spaceretain.Refs(selected, s.canonical)
+	return s.convSpaces.catalog.Rows(ctx, st, s.logf)
 }
 
-// projectSpaceRows builds offline rows for registrations no computer listed, optionally leaving archived rows out.
+func (s *Service) spaceKeepRefs(ctx context.Context) ([]SessionRef, bool) {
+	rows, ok := s.spaceCatalog(ctx)
+	if !ok {
+		return nil, false
+	}
+	if len(rows) == 0 {
+		return nil, true
+	}
+	selected := spaceretain.Select(rows, func(row db.SpaceConversation) bool { return row.Archived || row.Deleted })
+	return spaceretain.Refs(selected, s.canonical), true
+}
+
 func (s *Service) projectSpaceRows(rows []db.SpaceConversation, includeArchived bool) []proto.Session {
 	if !includeArchived {
 		rows = slices.DeleteFunc(slices.Clone(rows), func(row db.SpaceConversation) bool { return row.Archived })
@@ -159,7 +143,7 @@ func (s *Service) projectSpaceRows(rows []db.SpaceConversation, includeArchived 
 	return spaceretain.Sessions(rows, s.canonical)
 }
 func (s *Service) registeredSpaceSessions(ctx context.Context, includeArchived bool) []proto.Session {
-	rows := s.spaceCatalog(ctx)
+	rows, _ := s.spaceCatalog(ctx)
 	if len(rows) == 0 {
 		return nil
 	}
@@ -178,8 +162,6 @@ func (s *Service) lookupRegisteredConversations(ctx context.Context, id string) 
 	return s.projectSpaceRows(rows, true)
 }
 
-// adoptSpaceConversations adopts rows whose durable history is known. historySync retries rows whose first page has
-// not arrived; the database makes repeated and concurrent adoption idempotent.
 func (s *Service) adoptSpaceConversations(ctx context.Context, store any, rows []db.ConversationSpace) {
 	launcher := s.settings(ctx).Launcher
 	spaceretain.Adopt(ctx, store, rows, func() string { return randomHex(16) },
@@ -192,9 +174,6 @@ func (s *Service) adoptSpaceConversations(ctx context.Context, store any, rows [
 		}, s.physicalAliases, s.logf, s.logicalChanged)
 }
 
-// listedSpace is the space of assistant conversation c as a computer lists it (its own space or its directory's, a
-// directory inside a space counting as the space: runSpace), and false for a row that is no conversation of this
-// manager's assistant, or a deleted one's.
 func (s *Service) listedSpace(c proto.Session) (string, bool) {
 	if c.SessionID == "" || c.IsDeleted() || !s.isAssistantRow(c) {
 		return "", false
@@ -205,8 +184,6 @@ func (s *Service) listedSpace(c proto.Session) (string, bool) {
 	return runSpace(c), true
 }
 
-// isAssistantSpaceMachine reports whether machine is one of the computers the assistant runs or ran on
-// (spaceBackfillMachines).
 func (s *Service) isAssistantSpaceMachine(cfg Settings, machine string) bool {
 	for _, m := range spaceBackfillMachines(cfg) {
 		if s.sameMachine(machine, m) {
@@ -216,10 +193,6 @@ func (s *Service) isAssistantSpaceMachine(cfg Settings, machine string) bool {
 	return false
 }
 
-// spaceMachineAllowed reports whether machine may tell a non-strict space (such as the assistant's default space "")
-// for conversation id: one of the assistant's own computers (spaceBackfillMachines), or the computer recorded when
-// the manager started id (originByStart). Another computer may only tell a strict/hidden space, so an unrelated
-// computer cannot un-hide a never-noted chat by listing an assistant row under its id (#12216).
 func (s *Service) spaceMachineAllowed(ctx context.Context, cfg Settings, machine, id string) bool {
 	if s.isAssistantSpaceMachine(cfg, machine) {
 		return true
@@ -230,11 +203,6 @@ func (s *Service) spaceMachineAllowed(ctx context.Context, cfg Settings, machine
 	return false
 }
 
-// conversationSpacesListed notes the space of each assistant conversation in machine's list (SessionsChanged). A space
-// other than the assistant's own is known at once; the store is written off the list's way (writeListedSpaces), so a store that does not answer
-// holds up no list: while it is written, a conversation listed is told by the list. Only the assistant's own computers
-// (spaceBackfillMachines) and the computer recorded when a conversation started (originByStart) may note a non-strict
-// space; any other computer's row is accepted only when its space has strictPolicy (which only hides).
 func (s *Service) conversationSpacesListed(machine string, list []proto.Session) {
 	if machine == "" {
 		return
@@ -322,8 +290,6 @@ func (s *Service) conversationSpacesListed(machine string, list []proto.Session)
 	}
 }
 
-// writeListedSpaces notes what the lists left to write (conversationSpacesListed), one write at a time, until none is
-// left.
 func (s *Service) writeListedSpaces() {
 	b := &s.convSpaces
 	for {
@@ -348,8 +314,6 @@ func (s *Service) listedSpacesWritten() bool {
 	return !b.writing
 }
 
-// notedSpaces are the spaces noted of conversations ids, by session id: from the book, and those it has not seen read
-// from the store in one query. One noted nowhere is left out, and so are those the store could not be read for.
 func (s *Service) notedSpaces(ctx context.Context, ids []string) map[string]string {
 	out, err := s.readNotedSpaces(ctx, ids)
 	if err != nil {
@@ -395,18 +359,6 @@ type spaceTold struct {
 	known bool
 }
 
-// conversationSpaces are the spaces of the conversations ids a to-do or a feed names ("" the assistant's own, as for
-// no conversation), each told once: a task leader's agent (task_leader.go, whose workers' to-dos it opens and
-// supervises) as its run's (leaderSpace); an assistant conversation as the manager noted it (from its book, and one
-// read of the store for those it has not seen), which is what its computer listed or what it was started in, so the
-// computer is not asked; one never noted as the assistant's computer lists it (one call for all those), or, when that
-// list cannot be read, as the computer answers for each, else as the computer its origin record names lists it (one
-// call a computer: the Lark agent's, the Inbox AI twin's); the main conversation as the computer it is routed to lists
-// it (Settings.mainRouteMachine: one kept on the assistant's former computer); else as the record of its deletion
-// keeps it (one read for all). A row listed under the id tells it only as the assistant's conversation (isAssistantRow,
-// as a note is taken: listedSpace) or as one in a space (which only hides): a session started under the id
-// in a terminal is not the chat the id names. One none of them tells (quiet since before its space was noted, the
-// store unreadable) is not told.
 func (s *Service) conversationSpaces(ctx context.Context, ids []string) map[string]spaceTold {
 	out := make(map[string]spaceTold, len(ids))
 	plain := map[string]bool{}
@@ -510,8 +462,6 @@ func (s *Service) conversationSpaces(ctx context.Context, ids []string) map[stri
 	return out
 }
 
-// deletedConversationsOf are the records of machine's conversations ids that were deleted, by id: in one read where the
-// store can, else one at a time. An unreadable one is left out.
 func (s *Service) deletedConversationsOf(ctx context.Context, machine string, ids []string) map[string]deletedConversation {
 	out := map[string]deletedConversation{}
 	if len(ids) == 0 {

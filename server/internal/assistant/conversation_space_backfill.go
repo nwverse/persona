@@ -161,9 +161,6 @@ func (b *spaceBackfill) machinesLocked(base []string, id string) []string {
 	return base
 }
 
-// originMachines are the computers the origins book places conversations ids on (originSet: the one it was started on),
-// by id: none for one it has no start record of, or while it cannot be read. Backfilled origins from arbitrary
-// computers' session lists are excluded so another computer cannot claim a never-noted conversation (#12216).
 func (s *Service) originMachines(ctx context.Context, ids []string) map[string]string {
 	out := map[string]string{}
 	b := &s.origins
@@ -182,10 +179,8 @@ func (s *Service) originMachines(ctx context.Context, ids []string) map[string]s
 	return out
 }
 
-// spaceKeep are the sessions their computers list however quiet: open task leaders' agents, the backfill batch on
-// its possible computers, and the newest registered Space conversations (spaceKeepRefs). The to-dos are read for
-// the backfill on their own scan; the batch that fills goes in the next profile.
-func (s *Service) spaceKeep(ctx context.Context, v Settings) []SessionRef {
+// spaceKeep lists task leaders, the backfill batch and recent Space chats; ok=false means no catalog read yet.
+func (s *Service) spaceKeep(ctx context.Context, v Settings) ([]SessionRef, bool) {
 	s.spaceBackfillScanSoon(v)
 	seen := map[SessionRef]bool{}
 	s.todos.mu.RLock()
@@ -213,7 +208,11 @@ func (s *Service) spaceKeep(ctx context.Context, v Settings) []SessionRef {
 		}
 	}
 	b.mu.Unlock()
-	for _, ref := range s.spaceKeepRefs(ctx) {
+	spaceRefs, ok := s.spaceKeepRefs(ctx)
+	if !ok {
+		return nil, false
+	}
+	for _, ref := range spaceRefs {
 		seen[ref] = true
 	}
 	out := make([]SessionRef, 0, len(seen))
@@ -223,11 +222,9 @@ func (s *Service) spaceKeep(ctx context.Context, v Settings) []SessionRef {
 	slices.SortFunc(out, func(a, b SessionRef) int {
 		return cmp.Or(cmp.Compare(a.MachineID, b.MachineID), cmp.Compare(a.SessionID, b.SessionID))
 	})
-	return out
+	return out, true
 }
 
-// spaceBackfillMachines are the computers the batch is kept on, each once: those the assistant ran on (its own, the
-// main conversation's, the former main ones').
 func spaceBackfillMachines(v Settings) []string {
 	var out []string
 	add := func(m string) {
@@ -243,10 +240,6 @@ func spaceBackfillMachines(v Settings) []string {
 	return out
 }
 
-// spaceBackfillScanSoon has the to-dos read for the backfill (spaceBackfillScan) on their own, once a run of the
-// manager, and again spaceBackfillRescan after a read that failed: the read takes every to-do's conversations from the
-// store, and the profile that asks is on a publish's way, which every owner's write that publishes waits behind. Once
-// the batch holds any, the next profile keeps them.
 func (s *Service) spaceBackfillScanSoon(v Settings) {
 	b := &s.spaceFill
 	b.mu.Lock()
@@ -272,8 +265,7 @@ func (s *Service) spaceBackfillScanSoon(v Settings) {
 	}()
 }
 
-// waitSpaceBackfillScan blocks until any in-flight backfill scan completes. It waits on a channel rather than sleeping
-// so tests inside testing/synctest bubbles do not stall waiting on a frozen fake clock.
+// waitSpaceBackfillScan waits for an in-flight scan without sleeping, so fake-clock tests do not stall.
 func (s *Service) waitSpaceBackfillScan() {
 	b := &s.spaceFill
 	for {
@@ -287,8 +279,6 @@ func (s *Service) waitSpaceBackfillScan() {
 	}
 }
 
-// spaceBackfillScanIdle says whether no read of the to-dos for the backfill is on, nor the publish it asked for when the
-// publish does not wait (tests wait for it).
 func (s *Service) spaceBackfillScanIdle() bool {
 	b := &s.spaceFill
 	b.mu.Lock()
@@ -296,8 +286,6 @@ func (s *Service) spaceBackfillScanIdle() bool {
 	return !b.scanning
 }
 
-// spaceBackfillScan reads the conversations every to-do names (the open ones' first) and takes up those never noted
-// and with no deletion record; it says whether the batch took any. One that fails leaves the to-dos to be read again.
 func (s *Service) spaceBackfillScan(ctx context.Context, v Settings) bool {
 	b := &s.spaceFill
 	ctx, cancel := context.WithTimeout(ctx, conversationSpaceTimeout)
@@ -372,8 +360,6 @@ func (s *Service) spaceBackfillScan(ctx context.Context, v Settings) bool {
 	return filled
 }
 
-// spaceBackfillWant takes up the conversations a verdict could not tell (todoVerdicts: never noted, not listed, no
-// deletion record), for their computers to list them; a batch with room asks for them at once.
 func (s *Service) spaceBackfillWant(ids []string) {
 	if len(ids) == 0 {
 		return
@@ -409,9 +395,6 @@ func (s *Service) spaceBackfillWant(ids []string) {
 	}
 }
 
-// spaceBackfillListed marks the conversations of the batch that list (a computer's, SessionsChanged) has as assistant
-// conversations: a computer has their transcripts, so they are never given up, and stay kept until their notes are
-// written (a write that failed is tried again with the next list).
 func (s *Service) spaceBackfillListed(list []proto.Session) {
 	b := &s.spaceFill
 	b.mu.Lock()
@@ -426,8 +409,7 @@ func (s *Service) spaceBackfillListed(list []proto.Session) {
 	}
 }
 
-// spaceBackfillNoted takes the conversations ids out of the backfill once their spaces are noted
-// (noteConversationSpaces), and fills the batch with what waits.
+// spaceBackfillNoted removes noted ids from the batch and fills it from the queue.
 func (s *Service) spaceBackfillNoted(ids []string) {
 	b := &s.spaceFill
 	b.mu.Lock()
@@ -449,10 +431,6 @@ func (s *Service) spaceBackfillNoted(ids []string) {
 	}
 }
 
-// spaceBackfillComputers says which computers are on (on), as the hub's list of them says: one it lists, when online;
-// one it does not, when it is not the assistant's own and is no longer the hub's (the list complete without it, as
-// machineRemoved reads it; one the hub has moved out of the manager's list, or a list that is not complete, counts as
-// off). false when the list cannot be read.
 func (s *Service) spaceBackfillComputers(ctx context.Context, v Settings) (on func(string) bool, read bool) {
 	var res struct {
 		Devices  []Device `json:"devices"`
@@ -470,12 +448,6 @@ func (s *Service) spaceBackfillComputers(ctx context.Context, v Settings) (on fu
 	}, true
 }
 
-// spaceBackfillCheck goes through the batch. A conversation a computer listed stays until its note is written. While
-// the assistant's computer is off, the others' waits start again. One kept spaceBackfillWait and still not listed is
-// given up once every computer it is kept on (spaceBackfillMachines and its origin's) has been on for the whole wait,
-// and parked while one of them is off (those on do not have it); what is parked is kept again, first, once every one
-// it is kept on is. It fills the batch again, tells the computers, and checks again while the batch or what is parked
-// holds any.
 func (s *Service) spaceBackfillCheck() {
 	b := &s.spaceFill
 	b.mu.Lock()
@@ -573,8 +545,7 @@ func (s *Service) spaceBackfillCheck() {
 	}
 }
 
-// spaceBackfillReadGone reads, once, the conversations given up before (spaceBackfillGoneKey): those given up less than
-// spaceBackfillRetry ago are not taken up again. One that cannot be read is tried again with the next scan or give-up.
+// spaceBackfillReadGone reads the give-up ledger once; recent give-ups are not taken up again.
 func (s *Service) spaceBackfillReadGone(ctx context.Context) {
 	b := &s.spaceFill
 	b.mu.Lock()
@@ -614,8 +585,6 @@ func (s *Service) spaceBackfillReadGone(ctx context.Context) {
 	b.gone = gone
 }
 
-// spaceBackfillGaveUp keeps ids, just given up, in the setting (best effort: a manager that starts again without it
-// keeps them once more).
 func (s *Service) spaceBackfillGaveUp(ids []string) {
 	st := s.store()
 	if st == nil {

@@ -24,13 +24,9 @@ import (
 	"time"
 )
 
-// The conversations' spaces as the manager notes them (conversation_space.go, #10941): the rule that keeps the health
-// space's words from an extension tells a conversation its computer no longer lists (quiet for a week, or past its 100
-// newest) and one it has not reported since a restart by what was noted, so the owner's ordinary tasks stay shown, a
-// health conversation's stay hidden, and one never noted stays hidden (fail closed). The names and words are made up.
+// Space noting keeps ordinary tasks visible and Health hidden when their computer no longer lists them; unknown stays hidden.
 
-// quietSessions are the assistant's computer's conversations: the main one conv1, an ordinary chat conv2, a direction
-// conv_lead that supervises tasks, a health conversation h0, and a run s1 outside the space.
+// quietSessions: main conv1, ordinary conv2, direction lead conv_lead, Health h0 and an outside run s1.
 func quietSessions() (main, chat, lead, health, run proto.Session) {
 	main, chat = scopeSession("conv1", "Persona", ""), scopeSession("conv2", "Moving house", "")
 	lead, health = scopeSession("conv_lead", "Home", ""), scopeSession("h0", "Sleep", identity.HealthDir("/home/owner"))
@@ -110,12 +106,8 @@ func wantShown(t *testing.T, e *todoEnv, when string, all []Todo, shown ...Todo)
 	}
 }
 
-// The regression check of #10941: a task from a chat its computer no longer lists, one a quiet direction supervises
-// and, while the computer lists nothing (a restart, before the node is back), the main conversation's, all stay on an
-// extension's list and answer its routes; the health conversation's stays hidden (404, as one that does not exist),
-// and one from a conversation never noted, whose space cannot be told yet, stays off the list while its routes answer
-// 503 todo_not_told_yet with Retry-After rather than "does not exist" (#12216 item 12), carrying none of its words. On
-// the store the spaces outlive a restart of the manager.
+// Quiet ordinary and direction chats stay visible to extensions, including the main chat during a restart; Health
+// stays hidden, and a never-noted chat answers 503 until its space can be told. The store survives manager restart.
 func TestQuietConversationsTasksStayShown(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
 		q := newQuietTasks(t, e)
@@ -236,10 +228,8 @@ func TestQuietConversationsEventsAreTold(t *testing.T) {
 	})
 }
 
-// A closed task's outcome line waits while its to-do's verdict cannot be told (the conversation that handed it out
-// was never noted and is not listed): a project's timeline is outside the health space and kb.read reads it, so the
-// line is written only once the conversation is told outside the space, and dropped once it is told in it
-// (TestHiddenTaskOutcomeStaysOutOfProjects: one known at close is never held).
+// A closed task's outcome line waits while its verdict is untold, then is kept outside the space or dropped when the
+// conversation is told in Health; a verdict known at close is never held.
 func TestOutcomeLineWaitsForItsVerdict(t *testing.T) {
 	for _, store := range []string{"memory", "store"} {
 		for _, health := range []bool{false, true} {
@@ -423,13 +413,8 @@ func keeps(t *testing.T, s *Service, ids ...string) map[string]bool {
 	return out
 }
 
-// The regression check of #10941, again: a conversation quiet since before the manager noted spaces (an upgrade; a
-// chat quiet more than a week, or past the 100 newest, is listed by no computer) was never noted, so every to-do it
-// opened, done or not, was hidden from extensions for good. The backfill has the assistant's computer list such a
-// conversation however quiet until it is noted, then no longer: the to-dos are shown, their routes and its feed answer,
-// and the chat leaves the list again. One whose transcript is gone is given up once kept a while with the computer on
-// (not while it is off), and its to-do stays hidden (fail closed). On the store the conversations are found by reading
-// the to-dos when the manager starts; in memory, by the verdict that could not tell them.
+// The backfill keeps a never-noted quiet chat listed until its space is noted; a transcript that is gone is given up
+// only while its computer is on and stays hidden. Store scans read to-dos on manager start; memory uses the verdict.
 func TestNeverNotedConversationsAreListedUntilNoted(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
 		ctx := context.Background()
@@ -578,14 +563,8 @@ func TestSpaceBackfillBatches(t *testing.T) {
 	}
 }
 
-// The regression check of #10941, a forged session: a computer with no transcript of a conversation's id starts a new
-// one under it when asked to resume it (an extension's resume, refused at the hub and the node now). A to-do whose
-// health chat was never noted was then told by that session's row, a terminal's outside the space: shown to
-// extensions, its held outcome line written to the project's timeline (kb.read). A row tells a conversation only as the
-// assistant's or as one in the space now, as a note is taken; the chat's real row in the space still hides it. Until
-// then the task cannot be told: its routes answer 503 todo_not_told_yet with Retry-After rather than "does not exist"
-// (#12216 item 12), and neither they, the list nor the project's timeline carry its words; once the chat is listed in
-// the space they answer 404 and its verdict is hidden.
+// A forged terminal row cannot tell a never-noted Health chat's space or expose its words; the real Space row still
+// hides it. Until noted, routes answer 503 rather than "does not exist"; afterward the verdict stays hidden.
 func TestNeverNotedChatIsNotToldByASessionUnderItsID(t *testing.T) {
 	const title, reply = "Book the sleep clinic", "Booked the sleep clinic for Tuesday 9:00 after the new dose"
 	projectStores(t, func(t *testing.T, e *todoEnv) {
@@ -1147,6 +1126,7 @@ func TestProfileKeepsRegisteredSpaceConversations(t *testing.T) {
 	if _, err := s.setArchived(ctx, "server", "space-b", true, titleByUser); err != nil {
 		t.Fatal(err)
 	}
+	s.invalidateSpaceCatalog()
 	if p = s.profile(ctx, []TaskView{}, &TodoReport{}); !has(p, "space-a") || has(p, "space-b") {
 		t.Fatalf("archived Space chat kept: %+v", p)
 	}
@@ -1154,6 +1134,7 @@ func TestProfileKeepsRegisteredSpaceConversations(t *testing.T) {
 	if err := database.PutConversationDeletion(ctx, "server", "space-a", raw); err != nil {
 		t.Fatal(err)
 	}
+	s.invalidateSpaceCatalog()
 	if p = s.profile(ctx, []TaskView{}, &TodoReport{}); has(p, "space-a") {
 		t.Fatalf("deleted Space chat kept: %+v", p)
 	}

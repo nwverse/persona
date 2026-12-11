@@ -209,6 +209,7 @@ func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, 
 		s.settingsChanged(ctx)
 	}
 	if changed {
+		s.invalidateSpaceCatalog()
 		if on {
 			s.afterConversationArchived(ctx, machine, id)
 		}
@@ -1347,11 +1348,13 @@ func (s *Service) lookupConversationOnMachines(ctx context.Context, machines []s
 		return proto.Session{}, errors.New("the assistant's machine is not configured")
 	}
 	primary, err := s.sessions(ctx, machines[0])
-	if errors.Is(err, ErrNoDevice) {
-		return proto.Session{}, errors.New("the assistant's machine is not configured")
-	}
+	var listErr error
 	if err != nil {
-		return proto.Session{}, err
+		listErr = err
+		if errors.Is(err, ErrNoDevice) {
+			listErr = errors.New("the assistant's machine is not configured")
+		}
+		primary = nil // a registered durable row may still be recoverable below
 	}
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -1394,7 +1397,7 @@ func (s *Service) lookupConversationOnMachines(ctx context.Context, machines []s
 	}
 	if len(found) == 0 {
 		for _, c := range s.lookupRegisteredConversations(ctx, id) {
-			if !c.Assistant || allow != nil && !allow(c) {
+			if !slices.ContainsFunc(machines, func(machine string) bool { return s.sameMachine(c.MachineID, machine) }) || !c.Assistant || allow != nil && !allow(c) {
 				continue
 			}
 			if c.SessionID == id {
@@ -1408,6 +1411,9 @@ func (s *Service) lookupConversationOnMachines(ctx context.Context, machines []s
 	case 1:
 		return found[0], nil
 	case 0:
+		if listErr != nil {
+			return proto.Session{}, listErr
+		}
 		return proto.Session{}, fmt.Errorf("no conversation %q (conversations_list has the ids)", id)
 	}
 	return proto.Session{}, fmt.Errorf("%q is the start of %d conversations: give more of the id", id, len(found))

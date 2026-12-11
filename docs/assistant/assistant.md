@@ -3907,3 +3907,142 @@ scope lists recipients, topic, identity, deadline and group/everyone permission,
 before revocation. The switch stays off until the owner confirms and the effective setting is read back. The existing phone permission card confirms the complete scope. Other native settings
 surfaces do not yet have the new toggle or scope panel; the phone can still answer the existing approval card.
 Tests use fake recipients and transports; local test evidence does not establish deployed delivery.
+
+## Space conversation registration and backfill internals
+
+These detailed design notes live here while the assistant root package is held line-flat; the code keeps short behavior comments beside the implementation.
+
+### `server/internal/assistant/conversation_space.go`
+
+#### noteConversationSpaces
+
+noteConversationSpaces notes rows (each a conversation's computer, session and space): in the store, and once
+written in the book. One noted already as it is now, or in a space other than the assistant's own, is not written
+again. A failed write is tried again with the next list; a space it noted is known all the same, since that only
+hides. A conversation named in two spaces is noted in the stricter (the store takes the first of them).
+
+#### adoptSpaceConversations
+
+adoptSpaceConversations adopts rows whose durable history is known. historySync retries rows whose first page has
+not arrived; the database makes repeated and concurrent adoption idempotent.
+
+#### listedSpace
+
+listedSpace is the space of assistant conversation c as a computer lists it (its own space or its directory's, a
+directory inside a space counting as the space: runSpace), and false for a row that is no conversation of this
+manager's assistant, or a deleted one's.
+
+#### isAssistantSpaceMachine
+
+isAssistantSpaceMachine reports whether machine is one of the computers the assistant runs or ran on
+(spaceBackfillMachines).
+
+#### spaceMachineAllowed
+
+spaceMachineAllowed reports whether machine may tell a non-strict space (such as the assistant's default space "")
+for conversation id: one of the assistant's own computers (spaceBackfillMachines), or the computer recorded when
+the manager started id (originByStart). Another computer may only tell a strict/hidden space, so an unrelated
+computer cannot un-hide a never-noted chat by listing an assistant row under its id (#12216).
+
+#### conversationSpacesListed
+
+conversationSpacesListed notes the space of each assistant conversation in machine's list (SessionsChanged). A space
+other than the assistant's own is known at once; the store is written off the list's way (writeListedSpaces), so a store that does not answer
+holds up no list: while it is written, a conversation listed is told by the list. Only the assistant's own computers
+(spaceBackfillMachines) and the computer recorded when a conversation started (originByStart) may note a non-strict
+space; any other computer's row is accepted only when its space has strictPolicy (which only hides).
+
+#### writeListedSpaces
+
+writeListedSpaces notes what the lists left to write (conversationSpacesListed), one write at a time, until none is
+left.
+
+#### notedSpaces
+
+notedSpaces are the spaces noted of conversations ids, by session id: from the book, and those it has not seen read
+from the store in one query. One noted nowhere is left out, and so are those the store could not be read for.
+
+#### conversationSpaces
+
+conversationSpaces are the spaces of the conversations ids a to-do or a feed names ("" the assistant's own, as for
+no conversation), each told once: a task leader's agent (task_leader.go, whose workers' to-dos it opens and
+supervises) as its run's (leaderSpace); an assistant conversation as the manager noted it (from its book, and one
+read of the store for those it has not seen), which is what its computer listed or what it was started in, so the
+computer is not asked; one never noted as the assistant's computer lists it (one call for all those), or, when that
+list cannot be read, as the computer answers for each, else as the computer its origin record names lists it (one
+call a computer: the Lark agent's, the Inbox AI twin's); the main conversation as the computer it is routed to lists
+it (Settings.mainRouteMachine: one kept on the assistant's former computer); else as the record of its deletion
+keeps it (one read for all). A row listed under the id tells it only as the assistant's conversation (isAssistantRow,
+as a note is taken: listedSpace) or as one in a space (which only hides): a session started under the id
+in a terminal is not the chat the id names. One none of them tells (quiet since before its space was noted, the
+store unreadable) is not told.
+
+#### deletedConversationsOf
+
+deletedConversationsOf are the records of machine's conversations ids that were deleted, by id: in one read where the
+store can, else one at a time. An unreadable one is left out.
+
+#### file header
+
+The space each of the assistant's conversations is in, as the manager noted it (#10941, docs/extensions/extensions.md
+"Never shown to extensions"): what keeps the health space's words from an extension (todo_scope.go, assistant/feed)
+tells a conversation by its space, and a computer lists a quiet assistant conversation only for a week and only its
+100 newest, and nothing before it is back after a restart. So the space is noted when the manager starts a
+conversation (startConversationOn) and whenever a computer lists one (SessionsChanged), kept in the store
+(db.NoteConversationSpaces), and read when no computer lists it (conversationSpaces). A conversation noted in the
+space other than the assistant's own stays there. One a to-do names that was quiet since before spaces were noted is listed again for it to
+be noted (conversation_space_backfill.go); one never noted is still not told (its transcript gone): the rule fails
+closed for it.
+
+
+### `server/internal/assistant/conversation_space_backfill.go`
+
+#### spaceBackfillScanSoon
+
+spaceBackfillScanSoon has the to-dos read for the backfill (spaceBackfillScan) on their own, once a run of the
+manager, and again spaceBackfillRescan after a read that failed: the read takes every to-do's conversations from the
+store, and the profile that asks is on a publish's way, which every owner's write that publishes waits behind. Once
+the batch holds any, the next profile keeps them.
+
+#### spaceBackfillListed
+
+spaceBackfillListed marks the conversations of the batch that list (a computer's, SessionsChanged) has as assistant
+conversations: a computer has their transcripts, so they are never given up, and stay kept until their notes are
+written (a write that failed is tried again with the next list).
+
+#### spaceBackfillComputers
+
+spaceBackfillComputers says which computers are on (on), as the hub's list of them says: one it lists, when online;
+one it does not, when it is not the assistant's own and is no longer the hub's (the list complete without it, as
+machineRemoved reads it; one the hub has moved out of the manager's list, or a list that is not complete, counts as
+off). false when the list cannot be read.
+
+#### spaceBackfillCheck
+
+spaceBackfillCheck goes through the batch. A conversation a computer listed stays until its note is written. While
+the assistant's computer is off, the others' waits start again. One kept spaceBackfillWait and still not listed is
+given up once every computer it is kept on (spaceBackfillMachines and its origin's) has been on for the whole wait,
+and parked while one of them is off (those on do not have it); what is parked is kept again, first, once every one
+it is kept on is. It fills the batch again, tells the computers, and checks again while the batch or what is parked
+holds any.
+
+#### originMachines
+
+originMachines are the computers the origins book places conversations ids on (originSet: the one it was started on),
+by id: none for one it has no start record of, or while it cannot be read. Backfilled origins from arbitrary
+computers' session lists are excluded so another computer cannot claim a never-noted conversation (#12216).
+
+#### spaceBackfillScan
+
+spaceBackfillScan reads the conversations every to-do names (the open ones' first) and takes up those never noted
+and with no deletion record; it says whether the batch took any. One that fails leaves the to-dos to be read again.
+
+#### spaceBackfillWant
+
+spaceBackfillWant takes up the conversations a verdict could not tell (todoVerdicts: never noted, not listed, no
+deletion record), for their computers to list them; a batch with room asks for them at once.
+
+#### spaceBackfillGaveUp
+
+spaceBackfillGaveUp keeps ids, just given up, in the setting (best effort: a manager that starts again without it
+keeps them once more).
