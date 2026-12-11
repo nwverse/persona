@@ -8374,12 +8374,15 @@ the current Manager cannot serve the contract.
   projectable client scopes named in the layout or recommendation. Unrecognized scopes remain in the stored layout.
   The public recommendation includes Web conversation and message actions, the sidebar conversation menu, and built-in
   controls for Agents, file browsing and preview, Git workspaces, Terminal, Inbox, Overview, Tasks, routines and
-  subscriptions, Devices, Spaces, Messages and link previews. The secondary-page entries use Web registry IDs and
-  Web-only host bindings. Independent module controls stay with their modules.
+  subscriptions, Devices, Spaces, Messages and link previews. The catalog reuses Web registry IDs and binds existing
+  native controls in Inbox, Tasks, Agents, Terminal, Files and generic Web and document previews. Independent module
+  controls stay with their modules.
   The catalog also describes native conversation header, message footer, composer and mobile tab controls where clients
-  implement them. Defaults follow each host's existing toolbar, menu or hidden placement. The Web compact scope moves
-  New agent in the Agents directory and the Inbox detail task and to-do actions into their phone menus. Clients apply
-  their own availability rules for individual conversations, messages and window layouts.
+  implement them. A host binding records that the client implements the control in that region. Clients apply the
+  control's existing contextual availability rules and preserve their native presentation.
+  Defaults inherit from global to form factor to client and form factor. Client buckets override only the differing
+  defaults or bindings. For example, HarmonyOS shows Agents search in More at compact widths and directly at regular
+  widths. Web compact puts New agent and the Inbox detail task and to-do actions in More.
   New entries and host bindings appear in the recommendation. An existing owner's accepted baseline gains them
   only through a confirmed `adopt_recommendation` operation.
 - PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named
