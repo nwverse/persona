@@ -72,50 +72,83 @@ final class CallAvatarVideoTests: XCTestCase {
         let allow = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch // i18n-ignore: the system's own button
         if allow.waitForExistence(timeout: 5) { allow.tap() }
         XCTAssertTrue(element(app, "call-screen").waitForExistence(timeout: 15), "no call screen\n\(app.debugDescription)")
-        titleFrame = .zero
+        topFrame = .zero
         XCTAssertTrue(element(app, "call-duration").waitForExistence(timeout: 30),
                       "the call never connected (the Simulator must be allowed to record, docs/operations/testing.md)\n\(app.debugDescription)")
     }
 
     /// What the avatar's place shows: the mock's idle face (teal), its speaking face (orange), or neither (the assistant's
-    /// own picture). Read off the pixels in a box above the name, where the avatar is.
+    /// own picture). Read off the pixels in a box at the top of the avatar's place, under Minimize: the round head's and
+    /// the large video's tops are both there (the name under it moves with the video's size).
     enum Face: String {
         case idle, speaking, own
     }
 
-    /// The name's frame, read once a call is up: every query takes a snapshot of the app's accessibility tree on its main
-    /// thread, which would hold up the very pictures being looked at.
-    private var titleFrame = CGRect.zero
+    /// Minimize's frame and the screen's width, read once a call is up: every query takes a snapshot of the app's
+    /// accessibility tree on its main thread, which would hold up the very pictures being looked at.
+    private var topFrame = CGRect.zero
     private var screenWidth: CGFloat = 0
 
-    @MainActor private func face(_ app: XCUIApplication) -> Face {
-        if titleFrame.width == 0 {
-            titleFrame = element(app, "call-title").frame
+    /// The screenshot's pixels in `box` (points), and the screen's scale.
+    @MainActor private func pixels(_ app: XCUIApplication, _ box: (CGRect, CGFloat) -> CGRect) -> (pixels: [UInt8], width: Int, scale: CGFloat)? {
+        if topFrame.width == 0 {
+            topFrame = element(app, "call-minimise").frame
             screenWidth = app.frame.width
         }
-        let title = titleFrame
         let image = XCUIScreen.main.screenshot().image
-        guard let cg = image.cgImage, title.width > 0, screenWidth > 0 else { return .own }
+        guard let cg = image.cgImage, topFrame.width > 0, screenWidth > 0 else { return nil }
         let scale = CGFloat(cg.width) / screenWidth
-        let box = CGRect(x: title.midX - 30, y: max(0, title.minY - 130), width: 60, height: 100)
-        let crop = CGRect(x: box.minX * scale, y: box.minY * scale, width: box.width * scale, height: box.height * scale).integral
-        guard let part = cg.cropping(to: crop) else { return .own }
+        let area = box(topFrame, screenWidth)
+        let crop = CGRect(x: area.minX * scale, y: area.minY * scale, width: area.width * scale, height: area.height * scale).integral
+        guard let part = cg.cropping(to: crop) else { return nil }
         let w = part.width, h = part.height
         var pixels = [UInt8](repeating: 0, count: w * h * 4)
         let ctx = CGContext(data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         ctx?.draw(part, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return (pixels, w, scale)
+    }
+
+    private static func isTeal(_ p: ArraySlice<UInt8>) -> Bool {
+        let r = Int(p[p.startIndex]), g = Int(p[p.startIndex + 1]), b = Int(p[p.startIndex + 2])
+        return r < 60 && (120...185).contains(g) && (125...195).contains(b)
+    }
+
+    private static func isOrange(_ p: ArraySlice<UInt8>) -> Bool {
+        let r = Int(p[p.startIndex]), g = Int(p[p.startIndex + 1]), b = Int(p[p.startIndex + 2])
+        return r > 200 && (80...160).contains(g) && b < 70
+    }
+
+    /// The top of the avatar's place: under Minimize's row and the page's gap (`Theme.Space.l`).
+    private static let placeGap: CGFloat = 16
+
+    @MainActor private func face(_ app: XCUIApplication) -> Face {
+        guard let read = pixels(app, { top, width in
+            CGRect(x: width / 2 - 30, y: top.maxY + Self.placeGap + 8, width: 60, height: 40)
+        }) else { return .own }
+        let pixels = read.pixels, w = read.width, h = pixels.count / 4 / max(w, 1)
         var teal = 0, orange = 0
         for i in stride(from: 0, to: pixels.count, by: 4) {
-            let r = Int(pixels[i]), g = Int(pixels[i + 1]), b = Int(pixels[i + 2])
-            if r < 60, (120...185).contains(g), (125...195).contains(b) { teal += 1 }
-            if r > 200, (80...160).contains(g), b < 70 { orange += 1 }
+            if Self.isTeal(pixels[i..<i + 3]) { teal += 1 }
+            if Self.isOrange(pixels[i..<i + 3]) { orange += 1 }
         }
         // The mock's faces fill the avatar's circle with their colour; the assistant's own picture has at most a dot of it.
         let enough = w * h / 4
         if orange > enough, orange > teal { return .speaking }
         if teal > enough { return .idle }
         return .own
+    }
+
+    /// How wide the avatar's face is drawn, in points: the mock's colour across a line near the top of its place (the
+    /// round head's circle there is narrower than its box; the large video is its whole side).
+    @MainActor private func faceWidth(_ app: XCUIApplication) -> CGFloat {
+        guard let read = pixels(app, { top, width in CGRect(x: 0, y: top.maxY + Self.placeGap + 40, width: width, height: 1) })
+        else { return 0 }
+        var count = 0
+        for i in stride(from: 0, to: read.width * 4, by: 4) where Self.isTeal(read.pixels[i..<i + 3]) || Self.isOrange(read.pixels[i..<i + 3]) {
+            count += 1
+        }
+        return CGFloat(count) / read.scale
     }
 
     /// Waits up to `timeout` for the avatar's place to show `want`.
@@ -254,7 +287,54 @@ final class CallAvatarVideoTests: XCTestCase {
         again.terminate()
     }
 
-    /// At the largest text size the avatar's video keeps its place and Show Avatar its round button beside Minimize.
+    /// While its pictures show the avatar's video is large: a rounded square as wide as the page's margins allow (capped
+    /// rather than stretched), with the name under it and the controls where they were; when the pictures stop, the round
+    /// head is back in its own size, and the video again when they come back. The call screen is the iPhone's, portrait
+    /// (the iPad's phone icon is the voice chat in the app); run it on a small phone and a large one too.
+    @MainActor func testTheVideoIsLargeWhileItShows() throws {
+        let hub = try hub
+        try get(hub, "/mock/voice2?avatar=on&avatar_video=on&avatar_reply=off")
+        let app = try launch()
+        call(app)
+        let end = app.buttons["call-end"]
+        XCTAssertTrue(wait(for: .idle, app), "no idle face")
+        sleep(1) // the size change settles
+        let controls = end.frame
+        let width = app.frame.width
+        shot("avatar-large", app)
+        let wide = faceWidth(app)
+        // Larger than the round head's whole face (`callAvatar` × `callAvatarFace`), and on a phone taller than the SE's
+        // most of its width (the SE's height leaves it less: the words and the controls keep their room).
+        XCTAssertGreaterThan(wide, 140, "the video is not larger than the round head: \(wide)")
+        if app.frame.height > 700 {
+            XCTAssertGreaterThan(wide, min(width - 2 * Self.placeGap, 480) * 0.6, "the video is not large: \(wide) of \(width)")
+        }
+        XCTAssertLessThanOrEqual(wide, 481, "the video stretched past its cap: \(wide)")
+        let large = element(app, "call-title").frame
+        XCTAssertGreaterThan(large.minY, topFrame.maxY + wide, "the name is not under the video")
+        XCTAssertLessThan(large.maxY, controls.minY, "the name runs into the controls")
+
+        // The pictures stop: past a second the round head, in its own size; the controls stay.
+        try get(hub, "/mock/voice2?avatar_video=stop")
+        XCTAssertTrue(wait(for: .own, app, timeout: 5), "the round head did not come back when the pictures stopped")
+        sleep(1)
+        let round = element(app, "call-title").frame
+        XCTAssertLessThan(round.minY, large.minY - 20, "the round head is not back in its own size (\(large.minY) → \(round.minY))")
+        XCTAssertEqual(end.frame.minY, controls.minY, accuracy: 1, "the controls moved")
+        shot("avatar-round-fallback", app)
+
+        try get(hub, "/mock/voice2?avatar_video=on")
+        XCTAssertTrue(wait(for: .idle, app), "the video did not come back")
+        sleep(1)
+        XCTAssertEqual(element(app, "call-title").frame.minY, large.minY, accuracy: 1, "the large video's layout did not come back")
+        XCTAssertEqual(end.frame.minY, controls.minY, accuracy: 1, "the controls moved")
+        end.tap()
+        XCTAssertTrue(element(app, "call-screen").waitForNonExistence(timeout: 15), "the ended call stayed")
+        app.terminate()
+    }
+
+    /// At the largest text size the avatar's video is still large, the words under it, and Show Avatar keeps its round
+    /// button beside Minimize.
     @MainActor func testTheAvatarAtTheLargestTextSize() throws {
         let hub = try hub
         try get(hub, "/mock/voice2?avatar=on&avatar_video=on&avatar_reply=off")

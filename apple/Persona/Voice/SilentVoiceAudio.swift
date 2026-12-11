@@ -29,8 +29,11 @@ import Foundation
     /// Nothing goes up, so nothing of the voice comes back.
     var cancelsEcho: Bool { true }
 
-    func play(_ pcm: Data, at stamp: VoiceMediaStamp) {
-        clock.scheduled(Double(pcm.count / 2) / Double(max(rate, 1)), rendered: ProcessInfo.processInfo.systemUptime, stamp: stamp)
+    func play(_ pcm: Data, at stamp: VoiceMediaStamp, after pause: TimeInterval) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let ahead = VoicePlayerClock.pauseAhead(pause, left: clock.left(rendered: now))
+        if ahead > 0 { clock.scheduled(ahead, rendered: now) }
+        clock.scheduled(Double(pcm.count / 2) / Double(max(rate, 1)), rendered: now, stamp: stamp)
         play(pcm)
     }
 

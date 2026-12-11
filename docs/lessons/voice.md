@@ -671,8 +671,12 @@ page, updated 2026-12-04, and its "must read" page), without a key: its tests re
   one comes. The hub starts every `/avatar/ws` and every `avatar_view{on:true}` at a keyframe (it asks for one).
 - **Opus DTX leaves holes in a reply's times.** The avatar's voice suppresses silence (its leading silence and pauses
   between words come as no packets). Played back to back, the words after a pause run ahead of their pictures by the
-  pause's length, and the playout clock with them. `VoiceOpusDecoder` fills a hole inside a reply with as much silence
-  (between 30 ms and 2 s; longer is a new timeline, not a pause).
+  pause's length, and the playout clock with them. Filling the whole hole with silence when the next packet came was
+  wrong the other way: the pause had already passed in real time while the player ran dry, so every word after it
+  played late by up to the pause (on the web, 550 ms instead of 130 ms after a 500 ms pause) until the reply ended,
+  pulling the pictures and the hub's real-time accounting off. The player schedules only what of the pause is still
+  ahead of it (`VoicePlayerClock.pauseAhead`; holes between 30 ms and 2 s, longer is a new timeline), and the pause is
+  no stall of the jitter buffer (`VoicePlayout.paused`).
 - **What the player rendered is not what is heard.** `AVAudioPlayerNode`'s render position is ahead of the speaker by
   the route's output latency and the I/O buffer (tens of ms on the speaker, more on Bluetooth); the playhead subtracts
   both, read when the player is wired, or the mouth moves before the sound.

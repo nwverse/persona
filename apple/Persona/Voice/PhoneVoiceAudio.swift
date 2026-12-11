@@ -382,7 +382,9 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
 
     func play(_ pcm: Data) { schedule(pcm, voice: true) }
 
-    func play(_ pcm: Data, at stamp: VoiceMediaStamp) { schedule(pcm, voice: true, stamp: stamp) }
+    func play(_ pcm: Data, at stamp: VoiceMediaStamp, after pause: TimeInterval) {
+        schedule(pcm, voice: true, stamp: stamp, pause: pause)
+    }
 
     /// The avatar's timeline as it is heard now (#29298): the player's render position less what is still on its way
     /// to the speaker, read off the timed buffers it has (`VoicePlayerClock.playhead`). Nil while nothing timed plays.
@@ -716,7 +718,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
         var stamp: VoiceMediaStamp?
     }
 
-    private func schedule(_ pcm: Data, voice: Bool, stamp: VoiceMediaStamp? = nil) {
+    private func schedule(_ pcm: Data, voice: Bool, stamp: VoiceMediaStamp? = nil, pause: TimeInterval = 0) {
         guard let player, let playFormat, engine?.isRunning == true else { return }
         let samples = VoicePCM.floats(pcm)
         guard !samples.isEmpty,
@@ -726,6 +728,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
         buffer.frameLength = AVAudioFrameCount(samples.count)
         samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: samples.count) }
         guard voice else { return enqueue(buffer, level: nil, on: player) }
+        if pause > 0, let stamp { schedulePause(pause, before: stamp, on: player, format: playFormat) }
         let stalled = playout.stalls
         let left = playerLeft(player)
         let ready = playout.add(Piece(buffer: buffer, level: VoicePCM.rms(samples), stamp: stamp), frames: samples.count, left: left,
@@ -738,6 +741,32 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
         }
         holdUntilDue()
         for piece in ready { enqueue(piece.buffer, level: piece.level, stamp: piece.stamp, on: player) }
+    }
+
+    /// A pause inside the avatar's reply before the piece at `stamp` (#29298; Opus sends nothing for it): what of it is
+    /// still ahead of the player goes on as silence first, timed, so the words after it keep their time (the reply's
+    /// lead, not the pause, late) and the pictures keep to them. While the lead gathers, all of it is held with the rest.
+    /// Never a stall: a voice that pauses has not run dry.
+    private func schedulePause(_ pause: TimeInterval, before stamp: VoiceMediaStamp, on player: AVAudioPlayerNode,
+                               format: AVAudioFormat) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let holding = playout.isHolding
+        let ahead = holding ? pause : VoicePlayerClock.pauseAhead(pause, left: playerLeft(player))
+        let frames = Int((ahead * format.sampleRate).rounded())
+        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else {
+            return playout.paused(pause, at: now)
+        }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        for channel in 0..<Int(format.channelCount) { buffer.floatChannelData?[channel].update(repeating: 0, count: frames) }
+        let silence = Piece(buffer: buffer, level: 0, stamp: stamp.advanced(by: -ahead))
+        if holding {
+            for piece in playout.add(silence, frames: frames, left: nil, at: now) {
+                enqueue(piece.buffer, level: piece.level, stamp: piece.stamp, on: player)
+            }
+        } else {
+            playout.paused(pause, at: now)
+            enqueue(buffer, level: 0, stamp: silence.stamp, on: player)
+        }
     }
 
     /// Plays what is held when `VoicePlayout.due` comes, lead or not; nothing held, no wait.

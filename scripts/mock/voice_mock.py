@@ -36,13 +36,13 @@ What it adds, under /api/v1/extensions and the old /api/v1/plugins alike:
                                                does; a repeated value is kept in `holds` and answered by nothing. While
                                                held the script's own pause and wake send no link frame (the call stays
                                                paused till the off). A meeting call ignores it
-  GET  …/voice/avatar/ws?token=…               #29298, feature `avatar` (docs/assistant/voice.md 5.13): off until GET
+  GET  …/voice/avatar/ws?call=…                #29298, feature `avatar` (docs/assistant/voice.md 5.13): off until GET
                                                /mock/voice2?avatar=on, so every other test sees the call as before. A
                                                start that offers {"avatar": {"video": ["h264"], "audio": ["opus"]}} then
                                                gets `avatar` in ready's features and ready.avatar {state: starting,
                                                token}, then avatar{live}, and every binary frame with its type byte:
                                                0x02 Opus ([gen 4B][pts_us 8B] + packet) while the voice speaks, 0x01
-                                               PCM otherwise; GET …/voice/avatar/ws?token=<token> (404
+                                               PCM otherwise; GET …/voice/avatar/ws?call=<token> (404
                                                avatar_not_found for any other; a newer one closes the older, 1000
                                                replaced) gets the made-up face (scripts/mock/avatar/fixture.bin,
                                                make_fixture.sh) once the app said avatar_view{on:true}, from a keyframe:
@@ -811,6 +811,7 @@ class Media:
     TICK = 0.02
     LEAD = 15  # ticks of a reply's leading silence: its first voice packet comes 300 ms after its first picture
     LATE = 75  # ticks a reply whose start went waits for the avatar's audio before it goes on as PCM (1.5 s)
+    PAUSE_AT, PAUSE = LEAD + 50, 25  # a pause between words 1 s into the voice: 500 ms of no packets (Opus DTX)
 
     def __init__(self, call):
         self.call = call
@@ -973,8 +974,8 @@ class Media:
                     return
             if replying and not late:
                 key, packet = f["A"][at % len(f["A"])]
-                # a reply's leading 300 ms of silence sends nothing, as the avatar's Opus DTX does
-                if at >= self.LEAD:
+                # a reply's leading 300 ms of silence sends nothing, as the avatar's Opus DTX does, nor a pause
+                if at >= self.LEAD and not self.PAUSE_AT <= at < self.PAUSE_AT + self.PAUSE:
                     try:
                         self.call.frame(0x2, opus_frame(gen, pts, packet))
                         LOG["avatar_sent"]["voice"] += 1
@@ -1042,8 +1043,9 @@ class _VideoSocket:
 
 
 def serve_avatar(h, q):
-    """GET …/voice/avatar/ws?token=<ready.avatar.token>: that call's pictures; an unknown or ended token is a 404."""
-    token = (q.get("token") or [""])[0]
+    """GET …/voice/avatar/ws?call=<ready.avatar.token>: that call's pictures; an unknown or ended token is a 404. The
+    parameter is `call`: a hub removes `token` (its own auth) before an extension sees the query, so it is never read."""
+    token = (q.get("call") or [""])[0]
     with CALLS_LOCK:
         call = next((c for c in CALLS if c.media is not None and c.avatar_token == token), None)
     if call is None:

@@ -1552,13 +1552,16 @@ The iPhone's side of 5.13; the call screen's behaviour is in `docs/apple/calls.m
   (`VoiceAvatar.negotiated`, again on every connection). Without it the binary frames are the extension's PCM as before.
 - **Audio** (`VoiceOpusDecoder`): with the avatar every binary frame on `/ws` starts with its type byte (`VoiceAvatarWire`,
   values as 5.13 gives them; others are skipped); PCM goes to the player as before, an Opus packet is decoded by the system's decoder (`AVAudioConverter`, 48 kHz mono in, PCM16 at the call's
-  output rate out) and played through the same `VoiceAudio.play` with its presentation time (`play(_:at:)`), so the
-  jitter buffer, echo cancellation and `clear` by generation are unchanged. A hole in a reply's times (Opus DTX between
-  words) is filled with as much silence first, so the voice stays on the pictures' timeline.
+  output rate out) and played through the same `VoiceAudio.play` with its presentation time (`play(_:at:after:)`), so
+  the jitter buffer, echo cancellation and `clear` by generation are unchanged. A hole in a reply's times (Opus DTX
+  between words) comes with the packet after it, and the player schedules as silence only what of it is still ahead of
+  it (`VoicePlayerClock.pauseAhead`: the pause less what the player already spent silent waiting for it), so the words
+  after it are heard the reply's lead after they come, as the hub's real-time accounting assumes, and stay on the
+  pictures' timeline; such a pause is no stall of the jitter buffer.
 - **The clock**: the player keeps where each timed buffer starts on its timeline (`VoicePlayerClock.marks`), and reads
   the moment heard (render position less the route's output latency and I/O buffer) back as a time on the avatar's
   timeline (`VoiceAudio.playhead`). `-openVoice silent`'s audio keeps the same clock on the system's uptime.
-- **Video**: `/avatar/ws?token=<ready.avatar.token>` only while the call screen shows it (`avatar_view`), the assistant's
+- **Video**: `/avatar/ws?call=<ready.avatar.token>` (`call`: a hub removes `token`, its own auth, from the query) only while the call screen shows it (`avatar_view`), the assistant's
   own picture whenever the avatar is not `live` and while a reply comes as PCM, H.264 decoded by VideoToolbox (every unit, also one hidden by `gen`), shown in an
   `AVSampleBufferDisplayLayer` by that clock (`VoiceAvatarSchedule`). `clear{gen}` drops the cut reply's pictures with its
   voice, its tail included (hidden until the avatar answered the clear and 300 ms after); the avatar's last idle

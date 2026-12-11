@@ -349,7 +349,7 @@ struct CallAvatarStatesTests {
         #expect(avatar.contains("let step = speech.pose(look, at: now, level: level)"))
         let screen = try Self.code("Persona/Calls/CallScreen.swift")
         #expect(screen.contains("CallScreenMiddle(call: call, state: state, page: height, covered: details != nil)"))
-        #expect(screen.contains("CallScreenAvatar(call: call, size: size, covered: covered)"))
+        #expect(screen.contains("CallScreenAvatar(call: call, size: size, covered: covered, stage: stage)"))
         #expect(screen.contains("size: size, covered: covered, interrupt:"))
     }
 

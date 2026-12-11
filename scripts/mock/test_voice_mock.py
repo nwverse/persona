@@ -377,9 +377,11 @@ class VoiceMockTests(unittest.TestCase):
             token = ready["avatar"]["token"]
             self.assertRegex(token, r"^[0-9a-f]{32}$")
             ws.until(lambda f: f["type"] == "avatar" and f["state"] == "live")
-            self.assertEqual(self.status("/api/v1/extensions/voice/avatar/ws?token=" + "0" * 32),
+            self.assertEqual(self.status("/api/v1/extensions/voice/avatar/ws?call=" + "0" * 32),
                              (404, {"code": "avatar_not_found", "error": "no call with that avatar token"}))
-            video = Socket(self.port, "/api/v1/extensions/voice/avatar/ws?token=" + token)
+            # `token` is the hub's own auth, removed before an extension sees the query: never what the socket reads
+            self.assertEqual(self.status("/api/v1/extensions/voice/avatar/ws?token=" + token)[0], 404)
+            video = Socket(self.port, "/api/v1/extensions/voice/avatar/ws?call=" + token)
             self.assertEqual(video.status, 101)
             ws.send({"type": "avatar_view", "on": True})
             # the first picture is a keyframe (idle, or the voice's first reply at this pace), its parameter sets first
@@ -475,6 +477,21 @@ class VoiceMockTests(unittest.TestCase):
                 kind, frame = video.frame()
             self.assertEqual(frame[1] & 1, 1)
             self.assertGreater(self.get("/mock/voice2")["avatar_sent"]["pcm"], sent["pcm"])
+            # a pause between words (Opus DTX): no packets for 500 ms inside the reply, its times jumping by as much
+            self.get("/mock/voice2?avatar_reply=on")
+            ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=5)
+            last, jump, deadline = None, 0, time.monotonic() + 5
+            while jump < 400_000:
+                self.assertLess(time.monotonic(), deadline, "no pause in the reply's voice")
+                kind, data = ws.frame()
+                if kind == 2 and data[0] == 0x02:
+                    pts = struct.unpack(">Q", data[5:13])[0]
+                    if last is not None:
+                        jump = pts - last
+                    last = pts
+            self.assertAlmostEqual(jump, 520_000, delta=40_000)
+            self.get("/mock/voice2?avatar_reply=off")
+            ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=5)
             # the avatar leaves: off (lost)
             self.get("/mock/voice2?avatar_state=lost")
             ws.until(lambda f: f["type"] == "avatar" and f["state"] == "off" and f.get("reason") == "lost")

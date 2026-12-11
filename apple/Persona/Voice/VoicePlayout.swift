@@ -191,6 +191,13 @@ nonisolated struct VoicePlayout<Piece> {
         return heldFrames >= leadFrames ? release() : []
     }
 
+    /// A pause `seconds` long inside a timed voice's reply (#29298, `VoicePlayerClock.pauseAhead`), scheduled as silence
+    /// beside the playout: counted with the reply's audio, so a voice that pauses is not taken for one that comes slow,
+    /// and never a stall.
+    mutating func paused(_ seconds: TimeInterval, at now: TimeInterval) {
+        arrived(seconds, at: now, left: nil)
+    }
+
     /// What is held, to play now (`due` came); nothing is held afterwards.
     mutating func release() -> [Piece] {
         defer {
@@ -372,6 +379,15 @@ nonisolated struct VoicePlayerClock: Equatable, Sendable {
     func playhead(heard: TimeInterval) -> VoiceMediaStamp? {
         guard let mark = marks.last(where: { $0.start <= heard }), heard < mark.start + mark.seconds else { return nil }
         return mark.stamp.advanced(by: heard - mark.start)
+    }
+
+    /// What of a pause `pause` long in a timed voice (#29298: the avatar's Opus sends nothing for silence) is still
+    /// ahead of the player as the piece after it comes with `left` to play (`left(rendered:)`: negative once it played
+    /// everything out, as long ago as that). The part it already spent silent passed in real time; scheduled again it
+    /// would make the piece, and every one after it in the reply, that much late. Nothing before anything played.
+    static func pauseAhead(_ pause: TimeInterval, left: TimeInterval?) -> TimeInterval {
+        guard pause > 0, let left else { return 0 }
+        return max(0, pause + min(0, left))
     }
 
     /// The player stopped (`clear`, a new player): its timeline starts again at zero.

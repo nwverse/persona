@@ -1164,15 +1164,15 @@ private enum VoiceRouteResult {
         if speaking { speaking = false }
     }
 
-    /// One Opus packet of the avatar's voice (#29298): decoded into the player with its times, the gaps of its reply
-    /// filled with silence (`VoiceOpusDecoder`); the avatar hears that its reply's voice came.
+    /// One Opus packet of the avatar's voice (#29298): decoded into the player with its times and the pause its reply
+    /// has before it (`VoiceOpusDecoder`); the avatar hears that its reply's voice came.
     private func play(_ packet: VoiceOpusPacket, _ avatar: VoiceAvatar) {
         // A reply a clear cut (its generation or an older one) is dropped here too, should any of it still come.
         guard packet.stamp.generation == VoiceAvatarWire.idleGeneration || packet.stamp.generation > avatar.cut else { return }
         let decoder = opus ?? VoiceOpusDecoder(outputRate: format.outputRate)
         opus = decoder
         avatar.voiceArrived(packet.stamp)
-        for piece in decoder.decode(packet) { audio?.play(piece.pcm, at: piece.stamp) }
+        if let piece = decoder.decode(packet) { audio?.play(piece.pcm, at: piece.stamp, after: piece.pause) }
     }
 
     private func handle(_ frame: VoiceFrame) {

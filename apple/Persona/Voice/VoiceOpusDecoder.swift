@@ -10,7 +10,9 @@ import os
 ///
 /// The avatar sends Opus with discontinuous transmission: within a reply, silence between words may come as no
 /// packets at all. The player would play the next words straight after the last ones, ahead of their time and of the
-/// pictures. So a gap in the presentation times inside a reply is filled with as much silence first.
+/// pictures. So a gap in the presentation times inside a reply goes with the packet after it (`Piece.pause`), and the
+/// player schedules what of it is still ahead of it (`VoicePlayerClock.pauseAhead`): the pause passed in real time while
+/// the player waited, and silence for all of it then would make every word after it late by as much.
 /// Main actor, as the socket's frames are; one packet decodes in well under a millisecond.
 nonisolated final class VoiceOpusDecoder {
     nonisolated static let log = Logger(subsystem: "persona", category: "voice")
@@ -20,11 +22,13 @@ nonisolated final class VoiceOpusDecoder {
     /// A hole longer than this is not a pause in a reply: nothing is filled (a packet lost for good, a new timeline).
     static let longestGap: TimeInterval = 2
 
-    /// One piece for the player: PCM16 at the output rate and where it starts on the avatar's timeline.
+    /// One piece for the player: PCM16 at the output rate, where it starts on the avatar's timeline, and the pause in
+    /// its reply right before it (0: none).
     struct Piece: Equatable, Sendable {
         var pcm: Data
         var stamp: VoiceMediaStamp
         var seconds: TimeInterval
+        var pause: TimeInterval = 0
     }
 
     let outputRate: Int
@@ -48,24 +52,20 @@ nonisolated final class VoiceOpusDecoder {
         if converter == nil { Self.log.error("voice: no Opus decoder for the avatar's voice") }
     }
 
-    /// The packet's audio, after the silence its reply's times leave before it; nothing when it would not decode.
-    func decode(_ packet: VoiceOpusPacket) -> [Piece] {
-        guard let pcm = decoded(packet.data) else { return [] }
+    /// The packet's audio and the pause its reply's times leave before it; nil when it would not decode.
+    func decode(_ packet: VoiceOpusPacket) -> Piece? {
+        guard let pcm = decoded(packet.data) else { return nil }
         let seconds = Double(pcm.count / 2) / Double(outputRate)
-        var out: [Piece] = []
+        var pause: TimeInterval = 0
         if let next, next.generation == packet.stamp.generation {
             let gap = Double(packet.stamp.micros - next.micros) / 1_000_000
-            if gap > Self.gapTolerance, gap < Self.longestGap {
-                let frames = Int((gap * Double(outputRate)).rounded())
-                out.append(Piece(pcm: Data(count: frames * 2), stamp: next, seconds: Double(frames) / Double(outputRate)))
-            }
+            if gap > Self.gapTolerance, gap < Self.longestGap { pause = gap }
         } else if next != nil {
             // Another reply: the decoder starts it from silence, not from the last one's tail.
             converter?.reset()
         }
-        out.append(Piece(pcm: pcm, stamp: packet.stamp, seconds: seconds))
         next = packet.stamp.advanced(by: seconds)
-        return out
+        return Piece(pcm: pcm, stamp: packet.stamp, seconds: seconds, pause: pause)
     }
 
     /// The voice was cut off: the next packet starts a reply of its own.

@@ -99,35 +99,89 @@ struct VoiceAvatarTests {
 
     // MARK: Opus
 
-    @Test func opusDecodesIntoTheOutputRateAndFillsItsGaps() throws {
+    @Test func opusDecodesIntoTheOutputRateAndTellsItsPauses() throws {
         let packets = try Synthetic.opus(seconds: 0.2)
         #expect(packets.count == 10)
         let decoder = VoiceOpusDecoder(outputRate: 24000)
         var at: Int64 = 1_000_000
         var pieces: [VoiceOpusDecoder.Piece] = []
         for packet in packets.prefix(5) {
-            pieces += decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 2, micros: at), data: packet))
+            if let piece = decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 2, micros: at), data: packet)) {
+                pieces.append(piece)
+            }
             at += 20000
         }
-        #expect(pieces.count == 5, "back to back: nothing filled")
-        #expect(pieces.allSatisfy { $0.stamp.generation == 2 })
+        #expect(pieces.count == 5)
+        #expect(pieces.allSatisfy { $0.stamp.generation == 2 && $0.pause == 0 }, "back to back: no pause")
         let decoded = pieces.map(\.pcm.count).reduce(0, +) / 2
         #expect(decoded > 2000 && decoded <= 2400, "about 100 ms at 24 kHz: \(decoded)")
-        // 200 ms with no packets inside the reply (DTX): that much silence first, from where the voice left off.
+        // 200 ms with no packets inside the reply (DTX): the pause goes with the packet after it, for the player to
+        // schedule what of it is still ahead (`aPauseKeepsTheRepliesLead`); no silence is made here.
         let end = pieces.last!.stamp.advanced(by: pieces.last!.seconds)
-        let after = decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 2, micros: end.micros + 200_000), data: packets[5]))
-        #expect(after.count == 2)
-        #expect(after[0].stamp == end)
-        #expect(abs(after[0].seconds - 0.2) < 0.001)
-        #expect(after[0].pcm.allSatisfy { $0 == 0 })
-        #expect(after[1].stamp.micros == end.micros + 200_000)
-        // Another reply, or a hole too long for a pause: nothing filled.
-        #expect(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 9_000_000), data: packets[6])).count == 1)
-        #expect(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 12_000_000), data: packets[7])).count == 1)
+        let after = try #require(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 2, micros: end.micros + 200_000), data: packets[5])))
+        #expect(abs(after.pause - 0.2) < 0.001)
+        #expect(after.stamp.micros == end.micros + 200_000)
+        #expect(after.pcm.contains { $0 != 0 }, "the packet's own sound, no silence before it")
+        // Another reply, or a hole too long for a pause: none.
+        #expect(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 9_000_000), data: packets[6]))?.pause == 0)
+        #expect(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 12_000_000), data: packets[7]))?.pause == 0)
         decoder.reset()
-        #expect(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 12_500_000), data: packets[8])).count == 1)
-        #expect(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 13_000_000), data: Data())).isEmpty,
+        #expect(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 12_500_000), data: packets[8]))?.pause == 0)
+        #expect(decoder.decode(VoiceOpusPacket(stamp: VoiceMediaStamp(generation: 3, micros: 13_000_000), data: Data())) == nil,
                 "an empty packet")
+    }
+
+    /// A pause in the avatar's reply (Opus DTX) plays at its time: the words after a 500 ms pause are heard the reply's
+    /// lead after they come, as at its start, not the pause later; it is no stall and raises no lead. The player here
+    /// runs in real time from its first piece, and the packets come at their times, 20 ms each, as `PhoneVoiceAudio`
+    /// schedules them (`VoicePlayerClock.pauseAhead`, `VoicePlayout.paused`).
+    @Test func aPauseKeepsTheRepliesLead() throws {
+        struct Piece { var ms: Int; var seconds: TimeInterval }
+        var playout = VoicePlayout<Piece>(rate: 24000)
+        var clock = VoicePlayerClock()
+        var startedAt: TimeInterval?
+        var late: [Int: TimeInterval] = [:] // a packet's time (ms) → how long after it came it is heard
+        func rendered(_ now: TimeInterval) -> TimeInterval? { startedAt.map { now - $0 } }
+        func put(_ piece: Piece, at now: TimeInterval) {
+            let began = startedAt ?? now
+            startedAt = began
+            let start = max(clock.end ?? 0, rendered(now) ?? 0)
+            clock.scheduled(piece.seconds, rendered: rendered(now))
+            late[piece.ms] = began + start - Double(piece.ms) / 1000
+        }
+        playout.replyBegan()
+        let times = Array(stride(from: 0, to: 1000, by: 20)) + Array(stride(from: 1500, to: 2000, by: 20))
+        var end: Int?
+        for ms in times {
+            let now = Double(ms) / 1000
+            let pause = end.map { Double(ms - $0) / 1000 } ?? 0
+            if pause > VoiceOpusDecoder.gapTolerance {
+                if playout.isHolding {
+                    let silence = Piece(ms: ms - Int((pause * 1000).rounded()), seconds: pause)
+                    for ready in playout.add(silence, frames: Int(pause * 24000), left: nil, at: now) { put(ready, at: now) }
+                } else {
+                    let ahead = VoicePlayerClock.pauseAhead(pause, left: clock.left(rendered: rendered(now)))
+                    playout.paused(pause, at: now)
+                    if ahead > 0 { put(Piece(ms: ms - Int((ahead * 1000).rounded()), seconds: ahead), at: now) }
+                }
+            }
+            for ready in playout.add(Piece(ms: ms, seconds: 0.02), frames: 480, left: clock.left(rendered: rendered(now)), at: now) {
+                put(ready, at: now)
+            }
+            end = ms + 20
+        }
+        let lead = try #require(late[0])
+        let afterPause = try #require(late[1500])
+        #expect(lead > 0.15 && lead < 0.25, "the reply's lead: \(lead) s")
+        #expect(abs(afterPause - lead) < 0.005, "after a 500 ms pause \(afterPause) s late, the reply's lead \(lead) s")
+        #expect(abs(try #require(late[1980]) - lead) < 0.005, "and to the reply's end")
+        #expect(playout.stalls == 0, "a pause is no stall")
+        #expect(playout.leadNow == VoicePlayout<Piece>.lead, "nor raises the lead")
+        // Without it (all of the pause as silence) the words after it were 300 ms later still.
+        #expect(abs(VoicePlayerClock.pauseAhead(0.5, left: -0.32) - 0.18) < 1e-9)
+        #expect(VoicePlayerClock.pauseAhead(0.1, left: 0.12) == 0.1, "a pause the player still had the lead for: all of it")
+        #expect(VoicePlayerClock.pauseAhead(0.5, left: -0.7) == 0, "a pause the player waited out: none")
+        #expect(VoicePlayerClock.pauseAhead(0.5, left: nil) == 0)
     }
 
     // MARK: The playout clock
@@ -289,7 +343,7 @@ struct VoiceAvatarTests {
         #expect(socket.texts.last == VoiceMessage.avatarView(true))
         #expect(rig.sockets.count == 2)
         let video = try #require(rig.socket)
-        #expect(video.request.url?.absoluteString == "wss://fake.invalid/api/v1/extensions/voice/avatar/ws?token=\(Self.token)")
+        #expect(video.request.url?.absoluteString == "wss://fake.invalid/api/v1/extensions/voice/avatar/ws?call=\(Self.token)")
         #expect(video.request.value(forHTTPHeaderField: "Authorization") == "Bearer t")
         #expect(avatar.runs)
         avatar.setSeen(false)
@@ -332,7 +386,7 @@ struct VoiceAvatarTests {
         await rig.advance(1, sleepers: 2)
         await rig.waitUntil { rig.sockets.count == 3 }
         rig.socket?.deliver(#"{"type":"ready","protocol":2,"features":["avatar"],"target":{"machine_id":"m1","session_id":"s1"},"avatar":{"state":"live","token":"fedcba9876543210fedcba9876543210"}}"#)
-        #expect(rig.socket?.request.url?.query == "token=fedcba9876543210fedcba9876543210")
+        #expect(rig.socket?.request.url?.query == "call=fedcba9876543210fedcba9876543210", "`call`: a hub keeps `token` for its own auth")
         #expect(avatar.state == .live)
         call.end(.user)
     }
@@ -447,6 +501,17 @@ struct VoiceAvatarTests {
         #expect(avatar.picture() != nil)
         #expect(avatar.showing)
         call.end(.user)
+    }
+
+    /// The large video's side on the call screen: the middle's width or the room the words leave, the smaller, at most
+    /// `callVideoMax` (never stretched); none where it would be no larger than the round head, or before it is measured.
+    @Test func theLargeVideosSide() {
+        #expect(CallScreen.videoSide(width: 361, free: 420, round: 160) == 361, "a phone's width less its margins")
+        #expect(CallScreen.videoSide(width: 361, free: 300.6, round: 160) == 300, "what the words leave")
+        #expect(CallScreen.videoSide(width: 980, free: 700, round: 160) == Theme.Size.callVideoMax, "never stretched")
+        #expect(CallScreen.videoSide(width: 361, free: 150, round: 160) == nil, "no larger than the round head")
+        #expect(CallScreen.videoSide(width: 0, free: 300, round: 160) == nil)
+        #expect(CallScreen.videoSide(width: 361, free: .infinity, round: 160) == nil)
     }
 
     /// While the video shows, the shared bounce, lift and ripples rest; the ring still follows the voice.

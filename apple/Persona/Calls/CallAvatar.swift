@@ -454,8 +454,12 @@ struct CallAvatar: View {
     var video: VoiceAvatar?
     /// Motion is allowed (neither Reduce Motion nor Low Power Mode): the video only then, the still picture otherwise.
     var motion = true
+    /// The side the page gives the avatar's video while its pictures show (`CallScreen.videoSide`): then a rounded
+    /// square that large in the round head's place, the whole picture in it; nil, in the face's circle.
+    var stage: CGFloat?
 
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var speech = CallSpeechClock()
     @State private var policy = CallMotionPolicy.shared
 
@@ -464,11 +468,15 @@ struct CallAvatar: View {
     var body: some View {
         let box = size * Theme.sizeScale(typeSize)
         let face = box * Theme.Size.callAvatarFace
+        // The video moves its own mouth: the shared bounce rests while it shows. Shown large where the page has room
+        // for it (#29298), the round head (ring, picture) gives way to it; in every other case the round head stays.
+        let filmed = video?.showing == true
+        let large = filmed ? stage : nil
+        let badge = box * Theme.Size.callAvatarBadge
+        let markAt = large.map { ($0 - badge) / 2 } ?? face * 0.36
         Button { if isButton { interrupt?() } } label: {
             VisibleWork { visible in
                 let ticks = look.ticks(visible: visible && !covered)
-                // The video moves its own mouth: the shared bounce rests while it shows.
-                let filmed = video?.showing == true
                 TimelineView(.animation(minimumInterval: Theme.Motion.voiceFrame, paused: !ticks)) { context in
                     let now = ticks ? context.date.timeIntervalSinceReferenceDate : nil
                     let step = speech.pose(look, at: now, level: level).filmed(filmed)
@@ -476,13 +484,18 @@ struct CallAvatar: View {
                         if !step.ripples.isEmpty { CallAvatarRipples(ripples: step.ripples, box: box, face: face) }
                         CallAvatarRing(look: look, lap: now.map { $0.truncatingRemainder(dividingBy: Theme.Motion.voiceSpin) / Theme.Motion.voiceSpin },
                                        level: step.heard, box: box)
+                            .opacity(large == nil ? 1 : 0)
                         ZStack {
+                            // With Reduce Motion the picture and the video cross-fade where the size would change.
                             CallAvatarPicture(look: look, assistant: assistant, agent: agent, size: face, mouth: step.mouth)
-                                .opacity(filmed ? 0 : 1)
-                            if let video { CallAvatarFilm(avatar: video, side: face, shown: filmed) }
+                                .animation(reduceMotion ? Theme.Motion.state : nil) { $0.opacity(filmed ? 0 : 1) }
+                            if let video {
+                                CallAvatarFilm(avatar: video, side: large ?? face, large: large != nil, shown: filmed,
+                                               fade: reduceMotion ? Theme.Motion.state : nil)
+                            }
                             if let mark = look.mark {
-                                CallAvatarMark(mark: mark, side: box * Theme.Size.callAvatarBadge)
-                                    .offset(x: face * 0.36, y: face * 0.36)
+                                CallAvatarMark(mark: mark, side: badge)
+                                    .offset(x: markAt, y: markAt)
                                     .transition(.opacity)
                             }
                         }
@@ -495,9 +508,10 @@ struct CallAvatar: View {
             // The scene's phase for the avatar's visibility reader and its picture's is the app's, as the policy follows
             // it: the call's window is UIKit's own over the app's scene (`CallWindow`), where SwiftUI's own may not say it.
             .environment(\.scenePhase, policy.foreground ? .active : .inactive)
-            .frame(width: box, height: box)
-            .contentShape(.circle)
+            .frame(width: large ?? box, height: large ?? box)
+            .contentShape(large == nil ? AnyShape(.circle) : AnyShape(.rect(cornerRadius: Theme.Radius.panel, style: .continuous)))
         }
+        .animation(reduceMotion ? nil : Theme.Motion.layout, value: large)
         .buttonStyle(Press())
         .disabled(!isButton)
         .allowsHitTesting(isButton)
@@ -515,19 +529,23 @@ struct CallAvatar: View {
     }
 }
 
-/// The avatar's video in the picture's place (#29298): the display layer, round as the picture, mounted while the video
-/// is wanted and in front of the picture once a picture of it shows (`shown`).
+/// The avatar's video in the picture's place (#29298): the display layer, mounted while the video is wanted and in front
+/// of the picture once a picture of it shows (`shown`); `large`, a rounded square with the whole picture in it (aspect-fit,
+/// the face never cut), otherwise round as the picture.
 private struct CallAvatarFilm: View {
     let avatar: VoiceAvatar
     let side: CGFloat
+    let large: Bool
     let shown: Bool
+    /// How it fades in and out with Reduce Motion (the size then does not animate).
+    var fade: Animation?
 
     var body: some View {
         if avatar.wanted {
-            CallAvatarVideo(avatar: avatar, runs: avatar.runs)
+            CallAvatarVideo(avatar: avatar, runs: avatar.runs, fills: !large)
                 .frame(width: side, height: side)
-                .clipShape(.circle)
-                .opacity(shown ? 1 : 0)
+                .clipShape(large ? AnyShape(.rect(cornerRadius: Theme.Radius.panel, style: .continuous)) : AnyShape(.circle))
+                .animation(fade) { $0.opacity(shown ? 1 : 0) }
                 .accessibilityHidden(true)
         }
     }

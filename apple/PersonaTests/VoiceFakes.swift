@@ -183,9 +183,9 @@ final class FakeVoiceSocket: VoiceSocket, @unchecked Sendable {
 
     func play(_ pcm: Data) { played.append(pcm) }
     /// The avatar's voice with its times (#29298), as it came.
-    private(set) var stamped: [(pcm: Data, stamp: VoiceMediaStamp)] = []
-    func play(_ pcm: Data, at stamp: VoiceMediaStamp) {
-        stamped.append((pcm, stamp))
+    private(set) var stamped: [(pcm: Data, stamp: VoiceMediaStamp, pause: TimeInterval)] = []
+    func play(_ pcm: Data, at stamp: VoiceMediaStamp, after pause: TimeInterval) {
+        stamped.append((pcm, stamp, pause))
         played.append(pcm)
     }
     /// Where the avatar's voice is heard now, as the test says.

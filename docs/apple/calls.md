@@ -151,8 +151,12 @@ Every state's frames are decoded once, off the main actor, when the call screen 
 ## The avatar's video (#29298)
 
 A call whose voice extension has a talking-head avatar (protocol: `docs/assistant/voice.md` 5.13; the app's side:
-"6.13 The avatar on the call screen") shows the avatar's video in the assistant's place, round as the picture, under the
-same ring. Only a system call (`.call`) offers it: its `start` carries `avatar: {video: ["h264"], audio: ["opus"]}`, and
+"6.13 The avatar on the call screen") shows the avatar's video in the assistant's place. While its pictures show it is large (`CallAvatar.stage`,
+`CallScreen.videoSide`): a square as wide as the page less its margins and as tall as the name, the line and the
+caption leave (the caption then keeps two lines' room, `Theme.Call.captionLinesFilmed`, instead of four), at most `Theme.Size.callVideoMax` (never stretched; the call screen is the iPhone's, in portrait), the whole picture in it
+(aspect-fit, the face never cut) with `Theme.Radius.panel` continuous corners; the words move down under it and the
+controls never move (the middle's height is the page's). The size change animates (`Theme.Motion.layout`); with Reduce
+Motion the round head and the video cross-fade. Every other time the round head stays, unchanged. Only a system call (`.call`) offers it: its `start` carries `avatar: {video: ["h264"], audio: ["opus"]}`, and
 only a `ready` that lists `avatar` makes anything new happen (`VoiceAvatar.negotiated`). Against an older hub the call is
 as before: no Show Avatar, no second socket, the binary frames are the extension's PCM.
 
@@ -163,7 +167,7 @@ as before: no Show Avatar, no second socket, the binary frames are the extension
 - **The video comes only while it is seen** (`VoiceAvatar.wanted`): the avatar's place on screen (`VisibleWork`, the page
   in front, the app active, Call Details closed), Show Avatar on, the extension's avatar not `off`, and neither Reduce
   Motion nor Low Power Mode. Then `avatar_view{on:true}` goes on the call's socket and the avatar's own socket opens
-  (`/avatar/ws?token=` with `ready.avatar.token`, the same route, headers and manager); otherwise
+  (`/avatar/ws?call=` with `ready.avatar.token`: `call`, as a hub keeps `token` for its own auth, the same route, headers and manager); otherwise
   `avatar_view{on:false}` and that socket closes. A minimised call has no avatar at all. A video socket that drops while
   seen is opened again after 1, 2, then every 4 s; a 404 (`avatar_not_found`: the token ended) waits for the next `ready`.
 - **Shown by the voice heard** (`VoiceAvatarSchedule`, pure): every access unit is decoded in order on the decoder's
@@ -655,9 +659,11 @@ All are listed in `scripts/release/debug_switches.txt`; `release.sh` fails a Rel
 - The avatar's video (#29298): unit `VoiceAvatarTests` (the frames, Annex-B and Opus made in the test, the playout clock,
   the schedule, when the video comes and goes, a call with and without an avatar, VideoToolbox starting at a keyframe);
   UI `CallAvatarVideoTests` against the mock with `/mock/voice2?avatar=on` (the idle and speaking faces read off the
-  screen's pixels, nothing of the cut reply 600 ms after Interrupt Voice though the mock sends three more of its pictures,
-  the assistant's own picture when the pictures stop and with Show Avatar off, `avatar_view` off while minimised, and an
-  older hub unchanged), its screenshots and `avatar-flow.json` beside them.
+  screen's pixels under Minimize, the avatar's last idle face 600 ms after Interrupt Voice while the mock still sends the
+  cut reply's pictures until 300 ms after its answer to the clear, the large video while pictures show and the round head
+  back in its size when they stop (`testTheVideoIsLargeWhileItShows`, also run on a small and a large iPhone), the assistant's own
+  picture with Show Avatar off, `avatar_view` off while minimised, and an older hub unchanged), its screenshots and
+  `avatar-flow.json` beside them.
 - The mock's `GET /mock/voice2` keeps each start's `surface` (`"call"` for a system call) and the app's `hold` frames
   (`holds`, oldest first); its voice extension lists `hold` and answers a hold as the extension does.
 - The microphone on a fresh install: `xcrun simctl privacy <udid> grant microphone <bundle id>` before a run that should

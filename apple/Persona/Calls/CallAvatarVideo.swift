@@ -13,6 +13,9 @@ struct CallAvatarVideo: UIViewRepresentable {
     let avatar: VoiceAvatar
     /// The display link runs.
     let runs: Bool
+    /// The pictures fill the round face (its corners cut by the circle anyway); off, the whole picture fits the box
+    /// (the large video: never cut).
+    var fills = true
 
     func makeUIView(context: Context) -> CallAvatarVideoView {
         let view = CallAvatarVideoView()
@@ -23,6 +26,7 @@ struct CallAvatarVideo: UIViewRepresentable {
     func updateUIView(_ view: CallAvatarVideoView, context: Context) {
         view.avatar = avatar
         view.running = runs
+        view.fills = fills
     }
 
     static func dismantleUIView(_ view: CallAvatarVideoView, coordinator: ()) {
@@ -35,6 +39,9 @@ final class CallAvatarVideoView: UIView {
     override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
 
     weak var avatar: VoiceAvatar?
+    var fills = true {
+        didSet { if fills != oldValue { display.videoGravity = fills ? .resizeAspectFill : .resizeAspect } }
+    }
     var running = false {
         didSet { if running != oldValue { sync() } }
     }
