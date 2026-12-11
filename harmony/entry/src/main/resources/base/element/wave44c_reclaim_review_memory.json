@@ -5,7 +5,7 @@
     {"name": "w44c_preview", "value": "Review cleanup"},
     {"name": "w44c_reclaim", "value": "Reclaim workspace"},
     {"name": "w44c_confirm_reclaim", "value": "Reclaim the workspace at {path}?"},
-    {"name": "w44c_reclaimed", "value": "Removal of {target} confirmed {when}"},
+    {"name": "w44c_reclaimed", "value": "Removal of {target} confirmed"},
     {"name": "w44c_no_workspaces", "value": "There are no managed workspaces on this computer."},
     {"name": "w44c_retention", "value": "Closed workspaces are kept for {duration}."},
     {"name": "w44c_retention_off", "value": "Automatic reclaim is off."},

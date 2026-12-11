@@ -113,6 +113,16 @@ test('an indeterminate removal clears the preview and offers a read-only invento
   assert.match(source, /'w44c_reclaim_unknown' \? 'refresh' : 'retry'\), \(\) => \{ void this\.load\(\)/);
 });
 
+test('confirmed reclaim receipts do not invent a server-side reclaim time', () => {
+  const source = read('components/AgentRepositoryRows.ets');
+  assert.doesNotMatch(source, /phoneWhenText|Date\.now\(\).*w44c_reclaimed|\{when\}/);
+  for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const strings = readFileSync(new URL('../entry/src/main/resources/' + locale + '/element/wave44c_reclaim_review_memory.json', import.meta.url), 'utf8');
+    assert.match(strings, /"name": "w44c_reclaimed"/);
+    assert.doesNotMatch(strings, /"name": "w44c_reclaimed"[^\n]*\{when\}/);
+  }
+});
+
 function reviewClient(get) {
   let generation = 1;
   const writes = [];
@@ -168,6 +178,10 @@ function between(source, start, end) {
   const a = source.indexOf(start), b = source.indexOf(end, a+start.length);
   assert.ok(a >= 0 && b > a, 'Production method ' + start);
   return source.slice(a,b);
+}
+function auditTimeHelpers(source) {
+  const helpers = between(source, 'interface AuditTime', 'interface BackgroundRecord');
+  return new Function(stripTypeScriptTypes(helpers, {mode:'transform'}) + '\nreturn {auditTime, compareAuditTime};')();
 }
 function component(methods, bindings = {}) {
   const plain = methods.replace(/^\s*@Monitor\([^\n]+\)\s*$/gm, '');
@@ -227,18 +241,42 @@ test('accepted lessons retain their server order and only eligible fresh lessons
 });
 test('mixed background records use the last activity of each round and put zero dates last', () => {
   const source = read('components/PhoneBackgroundActivity.ets');
+  const {auditTime, compareAuditTime} = auditTimeHelpers(source);
   const method = between(source, 'get records()', '  private auditWhen');
-  const Projection = new Function('Wire','isMeaningfulTime','parseTimeMs','activityFeedRound',
-    'return ' + stripTypeScriptTypes('class Timeline {' + method + '}'))(Wire,isMeaningfulTime,parseTimeMs,activityFeedRound);
+  const Projection = new Function('Wire','isMeaningfulTime','parseTimeMs','activityFeedRound','auditTime','compareAuditTime',
+    'return ' + stripTypeScriptTypes('class Timeline {' + method + '}'))(Wire,isMeaningfulTime,parseTimeMs,activityFeedRound,auditTime,compareAuditTime);
   const page = new Projection();
   const date = '2025-06-16T12:00:00Z', start=Date.parse(date);
   page.rounds=[{key:'round',value:{id:'r',start,until:start+10000,items:[{ts:start/1000+8}]}}];
-  page.eventRows=[{key:'old',value:{kind:'message',at:'0001-01-01T00:00:00Z'}},
-    {key:'new',value:{kind:'notice',at:new Date(start+9000).toISOString()}},
-    {key:'custom',value:{kind:'vendor_event',at:new Date(start+9000).toISOString()}},
-    {key:'report',value:{kind:'report',at:new Date(start+4000).toISOString()}},
-    {key:'mid',value:{kind:'plan',at:new Date(start+2000).toISOString()}}];
-  assert.deepEqual(page.records.map(item=>item.key), ['new','custom','round','report','mid','old']);
+  page.eventRows=[{key:'old',value:{id:'old',kind:'message',at:'0001-01-01T00:00:00Z'}},
+    {key:'new',value:{id:'feed-a',kind:'notice',at:new Date(start+9000).toISOString()}},
+    {key:'custom',value:{id:'feed-z',kind:'vendor_event',at:new Date(start+9000).toISOString()}},
+    {key:'report',value:{id:'feed-r',kind:'report',at:new Date(start+4000).toISOString()}},
+    {key:'mid',value:{id:'feed-m',kind:'plan',at:new Date(start+2000).toISOString()}}];
+  assert.deepEqual(page.records.map(item=>item.key), ['custom','new','round','report','mid','old']);
+});
+
+test('paged audit records keep the Hub nanosecond order and reverse ID ties only at the same instant', async () => {
+  const source = read('components/PhoneBackgroundActivity.ets');
+  const {auditTime, compareAuditTime} = auditTimeHelpers(source);
+  const Page = component(between(source, '  private async readFeed(', '  private async older(') +
+    between(source, 'get records()', '  private auditWhen'), {
+    Wire, conversationFeedPath: buildConversationFeedPath, extractFeedPlansIndex, hydrateFeedItemsWithPlans,
+    reconcileBoundRows, isMeaningfulTime, parseTimeMs, activityFeedRound, auditTime, compareAuditTime
+  });
+  const event = (id, at) => ({id, at, kind: 'notice'});
+  const first = event('z', '2025-06-16T12:00:00.12345678Z');
+  const tieA = event('a', '2025-06-16T12:00:00.123456781Z');
+  const tieB = event('b', '2025-06-16T13:00:00.123456781+01:00');
+  const last = event('0', '2025-06-16T12:00:00.12345679Z');
+  const pages = [{items: [first, tieA], next_cursor: 'next'}, {items: [tieA, tieB, last]}];
+  const page = Object.assign(new Page(), {feed: [], eventRows: [], rounds: [], row: {id: 'conv', manager: 'owner'},
+    current: () => true, model: {connected: true, repo: () => ({call: async () => pages.shift()})}});
+  await page.readFeed(1, '');
+  assert.equal(page.cursor, 'next');
+  await page.readFeed(1, page.cursor);
+  assert.deepEqual(page.feed.map(item => item.id), ['z', 'a', 'b', '0']);
+  assert.deepEqual(page.records.map(record => record.event.value.id), ['0', 'b', 'a', 'z']);
 });
 
 test('unrecognized audit kinds keep their label and a read-only summary of display fields', () => {
@@ -261,8 +299,10 @@ test('unrecognized audit kinds keep their label and a read-only summary of displ
 
 test('background activity reads plan references and the edited text actually sent from a manager feed page', async () => {
   const source = read('components/PhoneBackgroundActivity.ets');
+  const {auditTime, compareAuditTime} = auditTimeHelpers(source);
   const Page = component(between(source, '  private async readFeed(', '  private async older('), {
-    Wire, conversationFeedPath: buildConversationFeedPath, extractFeedPlansIndex, hydrateFeedItemsWithPlans, reconcileBoundRows
+    Wire, conversationFeedPath: buildConversationFeedPath, extractFeedPlansIndex, hydrateFeedItemsWithPlans, reconcileBoundRows,
+    auditTime, compareAuditTime
   });
   const summary = new Function('Wire', 'tr', 'return ' +
     stripTypeScriptTypes(between(source, 'function auditSummary(', '@ComponentV2')))(Wire, key => key);

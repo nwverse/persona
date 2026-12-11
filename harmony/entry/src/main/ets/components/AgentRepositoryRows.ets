@@ -13,7 +13,6 @@ import { HttpFailure } from '../platform/HubTransport';
 import type { WorkspaceStorageItem } from '../core/AgentWorktree';
 import { reclaimBlockerKey } from '../core/AgentWorktree';
 import { PersonaStatusPill } from '../design/NormalizedPrimitives';
-import { phoneWhenText } from '../core/PhoneDate';
 
 @ComponentV2
 export struct AgentRepositoryRows {
@@ -181,9 +180,8 @@ struct MachineWorkspaceReclaim {
       if (blocker) {
         this.receipt = this.blockerText(blocker);
       } else {
-        // The wire reports removal without a server timestamp. Date the acknowledgement explicitly.
-        this.receipt = tr('w44c_reclaimed').replace('{target}', item.title)
-          .replace('{when}', phoneWhenText(Date.now(), Date.now(), this.owner.language));
+        // The wire reports the removal result but has no authoritative reclaim timestamp.
+        this.receipt = tr('w44c_reclaimed').replace('{target}', item.title);
         this.onReclaimed();
       }
       await this.load();

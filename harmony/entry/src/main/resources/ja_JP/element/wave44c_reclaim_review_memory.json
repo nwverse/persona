@@ -5,7 +5,7 @@
     {"name": "w44c_preview", "value": "回収内容を確認"},
     {"name": "w44c_reclaim", "value": "ワークスペースを回収"},
     {"name": "w44c_confirm_reclaim", "value": "{path} のワークスペースを回収しますか？"},
-    {"name": "w44c_reclaimed", "value": "{when}に {target} の回収を確認しました"},
+    {"name": "w44c_reclaimed", "value": "{target} の回収を確認しました"},
     {"name": "w44c_no_workspaces", "value": "このコンピュータに管理対象のワークスペースはありません。"},
     {"name": "w44c_retention", "value": "終了したワークスペースは {duration} 保持されます。"},
     {"name": "w44c_retention_off", "value": "自動回収はオフです。"},

@@ -5,7 +5,7 @@
     {"name": "w44c_preview", "value": "查看回收预览"},
     {"name": "w44c_reclaim", "value": "回收工作区"},
     {"name": "w44c_confirm_reclaim", "value": "回收位于 {path} 的工作区？"},
-    {"name": "w44c_reclaimed", "value": "{when}已确认回收 {target}"},
+    {"name": "w44c_reclaimed", "value": "已确认回收 {target}"},
     {"name": "w44c_no_workspaces", "value": "这台电脑上没有托管工作区。"},
     {"name": "w44c_retention", "value": "已关闭的工作区保留 {duration}。"},
     {"name": "w44c_retention_off", "value": "自动回收已关闭。"},

@@ -36,9 +36,30 @@ const VERDICT_LABELS = new Map<string, string>([
   ['cancelled', 'phone_todo_row_cancelled']
 ]);
 
-interface BackgroundRecord {
-  key: string;
+interface AuditTime {
   at: number;
+  nanosWithinMs: number;
+}
+
+// Keep Go's RFC3339Nano precision without storing epoch nanoseconds in a JavaScript number.
+function auditTime(stamp: string): AuditTime {
+  const fraction = /\.(\d{1,9})(Z|[+-]\d\d:\d\d)$/.exec(stamp);
+  if (!fraction) return { at: Date.parse(stamp), nanosWithinMs: 0 };
+  const digits = fraction[1].padEnd(9, '0');
+  const millis = stamp.slice(0, stamp.indexOf('.')) + '.' + digits.slice(0, 3) + fraction[2];
+  return { at: Date.parse(millis), nanosWithinMs: Number(digits.slice(3)) };
+}
+
+function compareAuditTime(left: AuditTime, right: AuditTime): number {
+  const leftFinite = Number.isFinite(left.at), rightFinite = Number.isFinite(right.at);
+  if (leftFinite !== rightFinite) return leftFinite ? -1 : 1;
+  if (!leftFinite || left.at === right.at && left.nanosWithinMs === right.nanosWithinMs) return 0;
+  if (left.at !== right.at) return left.at < right.at ? -1 : 1;
+  return left.nanosWithinMs < right.nanosWithinMs ? -1 : 1;
+}
+
+interface BackgroundRecord extends AuditTime {
+  key: string;
   round?: BoundRow<BackgroundRound>;
   event?: BoundRow<Record<string, Object>>;
 }
@@ -197,7 +218,15 @@ export struct PhoneBackgroundActivity {
       const id = Wire.text(item, 'id');
       if (id && (!cursor || !items.has(id))) items.set(id, item);
     }
-    this.feed = hydrateFeedItemsWithPlans(Array.from(items.values()), extractFeedPlansIndex(page), this.row.id);
+    this.feed = hydrateFeedItemsWithPlans(Array.from(items.values()), extractFeedPlansIndex(page), this.row.id)
+      .sort((left: Record<string, Object>, right: Record<string, Object>): number => {
+        const leftTime = auditTime(Wire.text(left, 'at'));
+        const rightTime = auditTime(Wire.text(right, 'at'));
+        const timeOrder = compareAuditTime(leftTime, rightTime);
+        if (timeOrder !== 0) return timeOrder;
+        const leftId = Wire.text(left, 'id'), rightId = Wire.text(right, 'id');
+        return leftId === rightId ? 0 : leftId < rightId ? -1 : 1;
+      });
     this.eventRows = reconcileBoundRows(this.eventRows, this.feed, (item: Record<string, Object>) => Wire.text(item, 'id'),
       this.model, this.model, this.scope, this.scope);
     const next = Wire.text(page, 'next_cursor');
@@ -245,17 +274,26 @@ export struct PhoneBackgroundActivity {
           typeof rawTime === 'string' ? parseTimeMs(rawTime) : Number.NaN;
         if (isMeaningfulTime(time) && (!isMeaningfulTime(at) || time > at)) at = time;
       }
-      return { key: round.key, at, round };
+      return { key: round.key, at, nanosWithinMs: 0, round };
     });
     const rounds = this.rounds.map((binding: BoundRow<BackgroundRound>) => binding.value);
     for (const binding of this.eventRows) {
-      const event = binding.value, kind = Wire.text(event, 'kind'), at = Date.parse(Wire.text(event, 'at'));
+      const event = binding.value, kind = Wire.text(event, 'kind'), time = auditTime(Wire.text(event, 'at'));
       if (kind === 'routed' && Wire.text(Wire.object(event, 'body'), 'from') !== 'assistant' &&
-          !activityFeedRound(rounds, kind, at)) continue;
-      records.push({ key: binding.key, at, event: binding });
+          !activityFeedRound(rounds, kind, time.at)) continue;
+      records.push({ key: binding.key, at: time.at, nanosWithinMs: time.nanosWithinMs, event: binding });
     }
-    return records.sort((left: BackgroundRecord, right: BackgroundRecord) =>
-      (isMeaningfulTime(right.at) ? right.at : 0) - (isMeaningfulTime(left.at) ? left.at : 0));
+    return records.sort((left: BackgroundRecord, right: BackgroundRecord): number => {
+      const leftTime: AuditTime = isMeaningfulTime(left.at) ? left : { at: 0, nanosWithinMs: 0 };
+      const rightTime: AuditTime = isMeaningfulTime(right.at) ? right : { at: 0, nanosWithinMs: 0 };
+      const timeOrder = compareAuditTime(rightTime, leftTime);
+      if (timeOrder !== 0) return timeOrder;
+      if (left.event && right.event) {
+        const leftId = Wire.text(left.event.value, 'id'), rightId = Wire.text(right.event.value, 'id');
+        if (leftId !== rightId) return rightId < leftId ? -1 : 1;
+      }
+      return 0;
+    });
   }
 
   private auditWhen(at: number): string {
