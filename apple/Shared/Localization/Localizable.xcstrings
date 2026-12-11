@@ -167610,6 +167610,30 @@
       },
       "extractionState": "manual"
     },
+    "Open this link in another app?": {
+      "comment": "Confirmation message in the in-app browser before opening another app.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open this link in another app?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリンクを別のアプリで開きますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要在其他 App 中打开此链接吗？"
+          }
+        }
+      }
+    },
     "Open this link on the computer you're adding": {
       "localizations": {
         "en": {

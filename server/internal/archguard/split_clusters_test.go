@@ -335,6 +335,11 @@ var movedClusters = []struct {
 	// of the registry the Service keeps, and the forwarders service.go and urgentcall_wire.go call) matches no prefix;
 	// the root's integration tests keep their file's name.
 	{"assistant", "assistant/livecalls", []string{"live_calls"}, nil},
+	// The saved places (#7891, #1598): the places the user names with their coordinates and reminder radius, the routes
+	// the app keeps them with and the list_places and save_place tools. savedplaces_wire.go (the accessor, the Host, the
+	// alias of the book the Service keeps and the forwarders service.go and tools.go call) matches no prefix; the
+	// root's integration tests keep their file's name.
+	{"assistant", "assistant/savedplaces", []string{"places"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
