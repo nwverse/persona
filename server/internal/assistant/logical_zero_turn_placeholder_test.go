@@ -391,8 +391,8 @@ func TestZeroTurnPlaceholderSendSelfHealsAndDeliversFirstTurn(t *testing.T) {
 		if err != nil {
 			t.Fatalf("conversation_send refused 0-turn placeholder: %v", err)
 		}
-		if !strings.Contains(reply, "side-chat") {
-			t.Fatalf("unexpected conversation_send reply: %q", reply)
+		if q := queuedRelays(rig.s, "side-chat"); len(q) != 1 || !q[0].DeliveryQueued || !strings.Contains(reply, conversationName(proto.Session{}, "")) {
+			t.Fatalf("conversation_send should report and keep a receiver-queued receipt for side-chat: reply %q, relay queue %+v", reply, q)
 		}
 
 		waitFor(t, "zero-turn placeholder self-heal delivery", func() bool {
