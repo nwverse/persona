@@ -73,6 +73,7 @@ type LarkxDMGuestTurn struct {
 	IdleHours         int      `json:"idle_hours,omitempty"`
 	WorkspaceRevision string   `json:"workspace_revision,omitempty"`
 	WorkspaceTools    []string `json:"workspace_tools,omitempty"`
+	WorkspaceAutoSend bool     `json:"workspace_auto_send,omitempty"`
 
 	ExpiresAt time.Time `json:"expires_at"`
 }

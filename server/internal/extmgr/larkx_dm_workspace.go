@@ -19,6 +19,7 @@ type larkxWorkspaceGrant struct {
 	Sender     string `json:"sender_id"`
 	Chat       string `json:"chat_id"`
 	Profile    string `json:"profile"`
+	AutoSend   bool   `json:"auto_send"`
 	CodeSearch bool   `json:"code_search"`
 	CodeRead   bool   `json:"code_read"`
 	LogRead    bool   `json:"log_read"`
@@ -183,8 +184,11 @@ func (h *Manager) larkxWorkspaceCall(ctx context.Context, req assistantwire.Lark
 		})
 		out.Text = result
 		return out, nil
-	case "send":
+	case "send", "auto_send":
 		if cfg.Mode != larkxDMModeAuto && cfg.Mode != larkxDMModeConfirm {
+			return out, errLarkxWorkspaceUnavailable
+		}
+		if req.Action == "auto_send" && !grant.AutoSend {
 			return out, errLarkxWorkspaceUnavailable
 		}
 		if strings.TrimSpace(req.Text) == "" || len(req.Text) > 12000 || guestworkspace.Restricted(req.Text) {

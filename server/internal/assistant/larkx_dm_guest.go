@@ -257,6 +257,9 @@ func (s *Service) StartLarkxDMGuest(ctx context.Context, turn assistantwire.Lark
 		rec.Started = true
 		if rec.Mode != "shadow" {
 			rec.Mode = "all_confirm"
+			if turn.WorkspaceAutoSend {
+				rec.Mode = "auto"
+			}
 		}
 	}
 	rec.At, rec.ExpiresAt = time.Now().UTC(), turn.ExpiresAt

@@ -238,6 +238,72 @@ func TestLarkxDMResearchRequiresOwnerDecisionEvenInAutoMode(t *testing.T) {
 	}
 }
 
+func TestLarkxDMResearchAutoSendReview(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		action      string
+		unavailable bool
+		sensitive   bool
+		wantSend    bool
+		fallback    bool
+	}{
+		{name: "allow sends after review", action: "allow", wantSend: true},
+		{name: "confirm holds the draft", action: "confirm"},
+		{name: "block holds a safe fallback", action: "block", fallback: true},
+		{name: "rules hold a safe fallback", sensitive: true, fallback: true},
+		{name: "unavailable holds the draft", unavailable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ft, rec := larkxDMTestService(t, "auto")
+			if err := s.ensureTodosLoaded(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			rec.WorkspaceRevision = "synthetic-revision"
+			answer := "The approved file defines an HTTP 401 response."
+			if tc.sensitive {
+				answer = "The document covers salary."
+			}
+			reviewed := false
+			s.larkxDMReview = func(context.Context, string, string) (larkxDMReview, error) {
+				reviewed = true
+				if tc.unavailable {
+					return larkxDMReview{}, errors.New("review unavailable")
+				}
+				return larkxDMReview{Action: tc.action}, nil
+			}
+			var sends []assistantwire.LarkxWorkspaceRequest
+			ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
+				var req assistantwire.LarkxWorkspaceRequest
+				if err := json.Unmarshal(raw, &req); err != nil {
+					return nil, err
+				}
+				if req.Action != "check" {
+					if !reviewed {
+						t.Fatal("send preceded review")
+					}
+					sends = append(sends, req)
+				}
+				return assistantwire.LarkxWorkspaceResponse{}, nil
+			})
+			if out := larkxDMTestCall(t, s, rec.SessionID, answer); out.IsError {
+				t.Fatalf("reply failed: %+v", out)
+			}
+			if tc.wantSend {
+				if len(sends) != 1 || sends[0].Action != "auto_send" || sends[0].Text != answer || rec.State != larkxDMStateSent || rec.DecisionID != "" {
+					t.Fatalf("expected one automatic send and no card: sends=%+v state=%s decision=%s", sends, rec.State, rec.DecisionID)
+				}
+				return
+			}
+			if len(sends) != 0 || rec.State != larkxDMStateReview || rec.DecisionID == "" {
+				t.Fatalf("expected pending owner confirmation and zero sends: sends=%+v state=%s decision=%s", sends, rec.State, rec.DecisionID)
+			}
+			if rec.Draft == "" || (rec.Draft != answer) != tc.fallback {
+				t.Fatalf("unexpected held draft: %q", rec.Draft)
+			}
+		})
+	}
+}
+
 func TestLarkxDMAutoSafeAnswerSentWithDestination(t *testing.T) {
 	s, ft, rec := larkxDMTestService(t, "auto")
 	var got map[string]any

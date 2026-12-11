@@ -23,6 +23,13 @@ func TestLarkxDMWorkspaceGrantIsDefaultOffAndRequiresExactPair(t *testing.T) {
 	if names := grant.tools(); len(names) != 1 || names[0] != guestworkspace.CodeRead {
 		t.Fatalf("grant exposed unexpected tools: %v", names)
 	}
+	if grant.AutoSend {
+		t.Fatal("a grant without an explicit auto-send setting sent automatically")
+	}
+	cfg.WorkspaceGrants[0].AutoSend = true
+	if grant, ok := cfg.workspaceGrant("u1", "dm1"); !ok || !grant.AutoSend {
+		t.Fatal("the exact grant lost its auto-send setting")
+	}
 	if _, ok := cfg.workspaceGrant("u1", "dm2"); ok {
 		t.Fatal("same visitor in a different chat inherited permission")
 	}

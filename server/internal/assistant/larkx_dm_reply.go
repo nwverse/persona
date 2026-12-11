@@ -70,6 +70,7 @@ func (s *Service) larkxDMReplyCall(ctx context.Context, key, session string, nam
 	question, reviewPolicy, reviewError := rec.Question, rec.Review, rec.OnReviewError
 	binding := rec.workspaceBinding()
 	workspace := binding.Revision != ""
+	workspaceAuto := workspace && mode == "auto"
 	b.mu.Unlock()
 	defer func() {
 		b.mu.Lock()
@@ -83,14 +84,19 @@ func (s *Service) larkxDMReplyCall(ctx context.Context, key, session string, nam
 	if questionReview := reviewLarkxDMRules(question); questionReview.Action == "confirm" && review.Action == "allow" {
 		review = larkxDMReview{Action: "confirm", Reason: "sensitive_question_" + questionReview.Reason}
 	}
-	if workspace && (!s.larkxWorkspaceCheck(ctx, binding) || guestworkspace.Restricted(text) || review.Action != "allow") {
+	if workspace && !s.larkxWorkspaceCheck(ctx, binding) {
 		s.finishLarkxDMRecord(ctx, key, larkxDMStateDeclined, "workspace_review_blocked")
 		return proto.TextResult("workspace answer could not pass review", true)
+	}
+	if workspace && (guestworkspace.Restricted(text) || review.Action != "allow") {
+		review = larkxDMReview{Action: "block", Reason: "workspace_review_blocked"}
 	}
 	if review.Action == "allow" && (workspace || (mode == "auto" && reviewPolicy == "model_and_rules")) {
 		modelReview, err := s.reviewLarkxDMWithModel(ctx, question, text)
 		if err != nil {
-			if workspace || reviewError == "block" {
+			if workspaceAuto {
+				review = larkxDMReview{Action: "confirm", Reason: "review_unavailable"}
+			} else if workspace || reviewError == "block" {
 				review = larkxDMReview{Action: "block", Reason: "review_unavailable"}
 			} else {
 				review = larkxDMReview{Action: "confirm", Reason: "review_unavailable"}
@@ -99,9 +105,13 @@ func (s *Service) larkxDMReplyCall(ctx context.Context, key, session string, nam
 			review = modelReview
 		}
 	}
-	if workspace && (review.Action == "block" || !s.larkxWorkspaceCheck(ctx, binding)) {
+	if workspace && (!s.larkxWorkspaceCheck(ctx, binding) || review.Action == "block" && !workspaceAuto) {
 		s.finishLarkxDMRecord(ctx, key, larkxDMStateDeclined, "workspace_review_blocked")
 		return proto.TextResult("workspace answer could not pass review", true)
+	}
+	if workspaceAuto && review.Action == "block" {
+		fallback := i18n.T(s.lang(ctx), "assistant-feishu.larkx_dm_research_review_fallback")
+		return s.holdLarkxDMDraft(ctx, key, "", fallback, "workspace_review_blocked")
 	}
 	if mode == "shadow" {
 		s.larkxDMAudit(ctx, "shadow_draft", review.Reason, assistantwire.LarkxDMGuestTurn{RequestID: assistantwire.LarkxDMRequestID(requestID), ChatID: assistantwire.LarkxDMRequestChatID(chatID), SenderID: assistantwire.LarkxDMSenderID(senderID)}, session)
@@ -109,13 +119,13 @@ func (s *Service) larkxDMReplyCall(ctx context.Context, key, session string, nam
 		return proto.TextResult("shadow mode: the draft was recorded for the owner and nothing was sent; end the turn", false)
 	}
 	if mode == "all_confirm" || review.Action == "confirm" {
-		return s.holdLarkxDMDraft(ctx, key, text, review.Reason)
+		return s.holdLarkxDMDraft(ctx, key, question, text, review.Reason)
 	}
 	if review.Action == "block" {
 		s.finishLarkxDMRecord(ctx, key, larkxDMStateDeclined, review.Reason)
 		return proto.TextResult("this answer may not be sent; give a brief refusal instead", true)
 	}
-	if err := s.sendLarkxDMAnswer(ctx, chatID, requestID, text, binding); err != nil {
+	if err := s.sendLarkxDMAnswer(ctx, chatID, requestID, text, binding, workspaceAuto); err != nil {
 		return proto.TextResult("the answer could not be delivered; do not retry blindly", true)
 	}
 	s.finishLarkxDMRecord(ctx, key, larkxDMStateSent, review.Reason)
@@ -138,10 +148,14 @@ func (s *Service) larkxDMKnownSession(ctx context.Context, rec *larkxDMRecord, s
 		(g.RuntimeSession == session || session == rec.SessionID)
 }
 
-func (s *Service) sendLarkxDMAnswer(ctx context.Context, chatID, requestID, text string, binding assistantwire.LarkxWorkspaceBinding) error {
+func (s *Service) sendLarkxDMAnswer(ctx context.Context, chatID, requestID, text string, binding assistantwire.LarkxWorkspaceBinding, automatic bool) error {
 	if binding.Revision != "" {
+		action := "send"
+		if automatic {
+			action = "auto_send"
+		}
 		return s.appCall(ctx, AppPlugins, guestworkspace.Method, assistantwire.LarkxWorkspaceRequest{
-			LarkxWorkspaceBinding: binding, Action: "send", Text: text,
+			LarkxWorkspaceBinding: binding, Action: action, Text: text,
 		}, nil)
 	}
 	return s.appCall(ctx, AppChannels, ChannelsSend, map[string]any{
@@ -166,7 +180,7 @@ func (s *Service) finishLarkxDMRecord(ctx context.Context, key, state, reason st
 	_ = b.save(ctx, s)
 }
 
-func (s *Service) holdLarkxDMDraft(ctx context.Context, key, draft, reason string) proto.ToolResult {
+func (s *Service) holdLarkxDMDraft(ctx context.Context, key, question, draft, reason string) proto.ToolResult {
 	b := s.larkxDMBook()
 	b.mu.Lock()
 	if err := b.load(ctx, s); err != nil {
@@ -197,7 +211,7 @@ func (s *Service) holdLarkxDMDraft(ctx context.Context, key, draft, reason strin
 	decision, _, err := s.raiseOutsideDecision(ctx, larkxDMDMCaller(), assistantwire.OutsideDecisionRequest{
 		Ref: "larkx_dm:" + requestID, Title: i18n.T(lang, "assistant-feishu.larkx_dm_decision_title"),
 		Background: i18n.T(lang, "assistant-feishu.larkx_dm_decision_background", i18n.Args{
-			"question": clipRunesTo(rec.Question, 500), "draft": draft}),
+			"question": clipRunesTo(question, 500), "draft": draft}),
 		WhyOwner: i18n.T(lang, "assistant-feishu.larkx_dm_decision_why"),
 		Options: []assistantwire.OutsideDecisionOption{{ID: "send", Label: sendLabel, LeadsTo: i18n.T(lang, "assistant-feishu.larkx_dm_decision_send_leads")},
 			{ID: "drop", Label: dropLabel, LeadsTo: i18n.T(lang, "assistant-feishu.larkx_dm_decision_drop_leads")}},
@@ -255,7 +269,7 @@ func (s *Service) larkxDMDecisionDecided(ctx context.Context, ref, option string
 		return
 	}
 	b.mu.Unlock()
-	if err := s.sendLarkxDMAnswer(ctx, chatID, requestID, draft, binding); err != nil {
+	if err := s.sendLarkxDMAnswer(ctx, chatID, requestID, draft, binding, false); err != nil {
 		return // keep the draft and decision state for an explicit retry, never resend blindly
 	}
 	b.mu.Lock()

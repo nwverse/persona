@@ -305,11 +305,13 @@ func (h *Manager) receiveLarkxDM(ctx context.Context, raw json.RawMessage) (bool
 	key := m.Guest.SenderID + "/" + m.ChatID
 	var workspaceTools []string
 	var workspaceRevision string
+	var workspaceAutoSend bool
 	if provider, ok := h.larkxWorkspaceProvider(ctx); ok {
 		applyLarkxWorkspaceConfig(&cfg, provider)
 		if grant, ok := cfg.workspaceGrant(m.Guest.SenderID, m.ChatID); ok {
 			workspaceRevision = larkxWorkspaceRevision(cfg, provider)
 			workspaceTools = grant.tools()
+			workspaceAutoSend = grant.AutoSend
 			cfg.Hourly, cfg.Daily = min(cfg.Hourly, 6), min(cfg.Daily, 20)
 		}
 	}
@@ -336,6 +338,7 @@ func (h *Manager) receiveLarkxDM(ctx context.Context, raw json.RawMessage) (bool
 		}
 		turn.WorkspaceRevision = workspaceRevision
 		turn.WorkspaceTools = workspaceTools
+		turn.WorkspaceAutoSend = workspaceAutoSend
 		turn.ExpiresAt = now.Add(guestworkspace.ResearchDuration + 20*time.Second)
 	}
 	h.audit(context.Background(), larkxDMChannel, "larkx_dm_triggered", "", map[string]any{
