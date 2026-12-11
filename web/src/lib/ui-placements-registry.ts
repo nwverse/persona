@@ -318,13 +318,26 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
   ],
   "navigation.sidebar-conversation-menu": [
-    items("core/navigation.sidebar-conversation-menu", "core/navigation.conversation-archive",
-      "core/navigation.conversation-compact", "core/navigation.conversation-clear", "core/navigation.conversation-new-main",
-      "core/navigation.conversation-copy-id", "core/navigation.conversation-mark-read", "core/navigation.conversation-rename",
-      "core/navigation.conversation-group", "core/navigation.conversation-move-direction", "core/navigation.conversation-reorder",
-      "core/navigation.conversation-delete", "core/navigation.conversation-direction-detail", "core/navigation.conversation-leader",
-      "core/navigation.conversation-filters", "core/navigation.conversation-space-actions",
-      "core/navigation.conversation-todo-stage"),
+    {
+      ...items(
+        "core/navigation.sidebar-conversation-menu",
+        "core/navigation.conversation-group",
+        "core/navigation.conversation-mark-read",
+        "core/navigation.conversation-compact",
+        "core/navigation.conversation-clear",
+        "core/navigation.conversation-new-main",
+        "core/navigation.conversation-move-direction",
+        "core/navigation.conversation-rename",
+        "core/navigation.conversation-archive",
+        "core/navigation.conversation-copy-id",
+        "core/navigation.conversation-delete",
+      ),
+      migratedHosts: [
+        "web/src/views/ConversationMenu.tsx",
+        "web/src/views/ConversationMenuItems.tsx",
+        "web/src/views/ConversationRowMenu.tsx",
+      ],
+    },
   ],
   "navigation.sidebar-header": [
     {
