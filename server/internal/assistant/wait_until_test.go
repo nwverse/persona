@@ -130,6 +130,33 @@ func TestWaitUntilRejectsAmbiguousCondition(t *testing.T) {
 	}
 }
 
+func TestWaitUntilDefaultsTimeoutAndExplainsRegistrationErrors(t *testing.T) {
+	s, _, task := newSupervisedService(t)
+	enableWaitUntilForTest(t, s)
+	for _, tc := range []struct{ raw, example string }{
+		{`{"watch":{"command":"gh run list","trigger":"changed"}}`, waitWatchChangedExample},
+		{`{"reason":"CI","watch":{"trigger":"changed"}}`, waitWatchChangedExample},
+		{`{"reason":"CI","watch":{"command":"gh run list","trigger":"match","match":"succeeded|failed"}}`, waitWatchAnyExample},
+		{`{"reason":"CI","watch":{"command":"gh run list","trigger":"changed"},"pr_event":"merged"}`, waitWatchAnyExample},
+		{`{"reason":"PR","pr_event":"merged"}`, waitPRExample},
+		{`{"reason":"deploy","deploy_contains":{"environment":"local_hub"}}`, waitDeployExample},
+	} {
+		res := s.agentTool(t.Context(), "box", "s1", "wait_until", json.RawMessage(tc.raw))
+		if !res.IsError || !strings.Contains(resultText(res), tc.example) || !json.Valid([]byte(tc.example)) {
+			t.Fatalf("%s: %s", tc.raw, resultText(res))
+		}
+	}
+	before := time.Now()
+	res := s.agentTool(t.Context(), "box", "s1", "wait_until", json.RawMessage(waitPRExample))
+	if res.IsError {
+		t.Fatal(resultText(res))
+	}
+	park := todoNow(s, task.ID).Supervision.parking()
+	if park == nil || park.Until.Before(before.Add(2*time.Hour)) || park.Until.After(time.Now().Add(2*time.Hour)) {
+		t.Fatalf("missing two-hour default: %+v", park)
+	}
+}
+
 func TestWaitUntilDialogRetryKeepsOriginalWake(t *testing.T) {
 	for _, outcome := range []string{agentWaitOutcomeHit, agentWaitOutcomeTimeout} {
 		t.Run(outcome, func(t *testing.T) {

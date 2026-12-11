@@ -47,6 +47,67 @@ func TestParkWatchAdmission(t *testing.T) {
 	}
 }
 
+func TestParkWatchPatternAdmissionThroughTools(t *testing.T) {
+	for _, tool := range []string{"task_review", "report_to_supervisor", "wait_until"} {
+		for _, trigger := range []string{"match_any", "match_regex", "invalid_regex"} {
+			t.Run(tool+"/"+trigger, func(t *testing.T) {
+				s, _, task := newSupervisedService(t)
+				holdDigest(s)
+				st := &parkWatchTestStore{memStore: &memStore{}}
+				s.setStore(func() Store { return st })
+				// All three tools must use the same validation before recording a park.
+				enableWaitUntilForTest(t, s)
+				setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "box" })
+				condition := map[string]any{"machine": "box", "command": "gh run list", "trigger": trigger}
+				switch trigger {
+				case "match_any":
+					condition["match_any"] = []string{"success", "failed"}
+				case "match_regex":
+					condition["match_regex"] = "success|failed"
+				case "invalid_regex":
+					condition["trigger"], condition["match_regex"] = "match_regex", "[invalid"
+				}
+				var response string
+				var failed bool
+				if tool == "task_review" {
+					a := parkEvidenceArgs("external_event")
+					a["todo_id"] = task.ID
+					e := a["evidence"].(map[string]any)
+					e["kind"], e["watch"] = "watch", condition
+					delete(e, "url")
+					raw, _ := json.Marshal(a)
+					var err error
+					response, err = s.toolTaskReview(t.Context(), "conv1", raw)
+					if err != nil {
+						response, failed = err.Error(), true
+					}
+				} else {
+					args := map[string]any{"reason": "Build status", "watch": condition}
+					if tool == "report_to_supervisor" {
+						args = map[string]any{"kind": "blocked", "text": "Waiting for build", "watch": map[string]any{"condition": condition, "until": "1h", "target": "Build", "wake": "Terminal status"}}
+					}
+					raw, _ := json.Marshal(args)
+					res := s.agentTool(t.Context(), "box", "s1", tool, raw)
+					response, failed = resultText(res), res.IsError
+				}
+				if trigger == "invalid_regex" {
+					if !failed || !strings.Contains(response, "[invalid") {
+						t.Fatalf("invalid regex: %s", response)
+					}
+					return
+				}
+				if failed {
+					t.Fatal(response)
+				}
+				p := todoNow(s, task.ID).Supervision.parking()
+				if p == nil || p.Evidence == nil || p.Evidence.Watch == nil || p.Evidence.Watch.Trigger != trigger {
+					t.Fatalf("watch not persisted: %s", response)
+				}
+			})
+		}
+	}
+}
+
 func TestParkWatchWakeIsRoundScopedAndDoesNotComplete(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	holdDigest(s)

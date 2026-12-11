@@ -58,6 +58,7 @@ func (e *ParkEvidence) clone() *ParkEvidence {
 	out := *e
 	if e.Watch != nil {
 		w := *e.Watch
+		w.MatchAny = slices.Clone(w.MatchAny)
 		out.Watch = &w
 	}
 	out.WakeOn = e.WakeOn.Clone()

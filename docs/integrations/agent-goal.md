@@ -199,9 +199,10 @@ outcome and alert marker persist in `codex_wake_recovery` by machine and session
 budget on the next recovery call; there is no worker that reconstructs and replays an arbitrary original wake message,
 so the existing send/watch retry still owns that delivery and passes through this barrier.
 
-Watch `match` remains one literal byte substring, not a regex or alternatives list. New admission rejects unambiguous
-regex syntax such as `|`, anchors, groups, classes, quantifiers and backslash; historical stored conditions keep
-literal semantics during polling and are not rewritten or retroactively woken.
+Watch `match` remains one literal byte substring. New admission directs ambiguous `|` alternatives to `match_any` (up to 32
+nonempty literal substrings, any hit) or `match_regex` (Go RE2, compiled at admission). Use the corresponding trigger
+and field. Historical stored conditions keep their literal semantics. The node matches across full command output;
+regex checks fail if output exceeds 1 MiB. New modes require the node's `park_watch_patterns_v1` capability.
 
 This replaced the earlier guard that polled `NodeGoalWait` every five seconds and inferred waiting from `Status:
 blocked`, `Waiting:` and repeated work reports. `NodeGoalWait` remains for rolling-upgrade compatibility with older

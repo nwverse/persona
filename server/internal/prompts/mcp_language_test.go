@@ -240,6 +240,10 @@ func TestMCPLocalizationPreservesAuthoredToolsAndAliases(t *testing.T) {
 	}
 }
 
+func TestMCPWaitUntilGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_wait_until.json", "wait_until")
+}
+
 func TestMCPAgentCommunicationGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_agent_communication.json", "agent_communication")
 }

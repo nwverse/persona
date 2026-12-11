@@ -147,7 +147,7 @@ func Observe(trigger string, wantExit int, previousBaseline string, result proto
 			hit:      previousBaseline != "" && previousBaseline != result.OutputHash,
 			baseline: result.OutputHash,
 		}
-	case "match":
+	case "match", "match_any", "match_regex":
 		if result.ExitCode != 0 {
 			return failure(nil, result, assistantwire.TodoWaitWatchFailureCodeExecutionFailed,
 				"match watch command exited nonzero")

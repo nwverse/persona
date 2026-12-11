@@ -220,7 +220,7 @@
   },
   {
     "name": "schedule_followup",
-    "description": "Wake later with `prompt` (`new_conversation: true` opens own chat). Wakes reset hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. Repeat: `every` (5m-7d, once, never chain) or 5-field `cron` in user's zone (\u003e=5m; aliases; 0/7=Sun, day OR; check next runs). `until`: never bare clock time.\n\nInherits Main launcher/model/effort (overrides need own chat); keeps permission mode. `fresh_each_run: true` uses new chat per run with state note.\n\nRecurring supervised work takes `todo_id` (omit keeps, \"\" clears; one-shots refuse). From run 2 progress = new answers/tool calls (not waits/repeats), criterion changes or reports; long stalls ask Change approach / Keep waiting even with `push: asked`; `stall_policy: keep_waiting` holds only while `waiting_kind=external` (quota/stock/remote build, \u003c=72h). Recurring (`every`/`cron`/promoting one-off/recurring edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`, server-verified) or audited in `autonomous`; one-offs: no card.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Without a task, `at` wakes a model once to recheck. On tasks prefer model-free hub watches for CI/releases/approvals/jobs. Avoid Monitor/sleep polling; Monitor only \u003c=10m, changes-only. Wakes reset hops \u003c=1/10m. `at`: RFC3339/30m/2h/1d. Repeat once via `every` (5m-7d) or 5-field `cron` (user zone, \u003e=5m, aliases, 0/7=Sun, day OR; check next runs); never chain. `until`: no bare clock time.\n\nInherit Main launcher/model/effort and permissions; overrides need `new_conversation`. `fresh_each_run`: new chat/run with state note.\n\nRecurring supervised work: `todo_id` (omit keeps, \"\" clears; one-offs refuse). Progress from run 2 = new answers/calls, criteria or reports, excluding waits/repeats. Stalls ask Change approach / Keep waiting even with `push: asked`; `keep_waiting` only for `waiting_kind=external` (\u003c=72h). Create/promote/edit recurrence: phone card (75s pending) unless server-verified `user_requested: true` or audited `autonomous`; one-offs cardless.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -236,7 +236,7 @@
             "ask",
             "keep_waiting"
           ],
-          "description": "ask (default)/keep_waiting; needs todo_id"
+          "description": "default ask; needs todo_id"
         },
         "fresh_each_run": {
           "type": "boolean"
@@ -247,15 +247,15 @@
         },
         "at": {
           "type": "string",
-          "description": "when; every first run after one interval"
+          "description": "every starts after one interval"
         },
         "every": {
           "type": "string",
-          "description": "repeat interval, e.g. 30m"
+          "description": "e.g. 30m"
         },
         "cron": {
           "type": "string",
-          "description": "5-field cron, e.g. */30 9-18 * * 1-5"
+          "description": "e.g. */30 9-18 * * 1-5"
         },
         "prompt": {
           "type": "string"
@@ -313,7 +313,7 @@
             "worthy",
             "every"
           ],
-          "description": "off (default)/worthy/every"
+          "description": "default off"
         },
         "inbox_source": {
           "type": "string",
@@ -376,8 +376,7 @@
             "high",
             "xhigh",
             "max"
-          ],
-          "description": "thinking effort"
+          ]
         }
       }
     }
@@ -3732,7 +3731,7 @@
   },
   {
     "name": "task_review",
-    "description": "Review criteria/findings/scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md. 計画や提案なら、実装用の子タスクを作るか、判断カードでオーナーに確認。\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Review criteria/findings/scope; evidence.wake_on for replies. Park CI, release, approval or batch waits with evidence.watch (hub checks without a model); use changed, match_any or match_regex. Avoid Monitor/sleep polling; Monitor only for \u003c=10m with changes-only output. Rules: persona-work references/task-review.md. 計画や提案なら、実装用の子タスクを作るか、判断カードでオーナーに確認。\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3960,7 +3959,7 @@
         },
         "until": {
           "type": "string",
-          "description": "duration/RFC3339"
+          "description": "duration/RFC3339; default 2h for unobserved external URLs, otherwise 24h"
         },
         "link": {
           "type": "string"
@@ -4160,7 +4159,9 @@
                   "enum": [
                     "exit_code",
                     "changed",
-                    "match"
+                    "match",
+                    "match_any",
+                    "match_regex"
                   ]
                 },
                 "exit_code": {
@@ -4173,7 +4174,24 @@
                 "match": {
                   "type": "string",
                   "maxLength": 2048,
-                  "description": "リテラル部分文字列。正規表現/| は拒否。"
+                  "description": "リテラル部分文字列。複数候補は match_any / match_regex。"
+                },
+                "match_any": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048
+                  },
+                  "description": "Any literal substring"
+                },
+                "match_regex": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048,
+                  "description": "Go RE2; output \u003c= 1 MiB"
                 }
               },
               "description": "read-only check"

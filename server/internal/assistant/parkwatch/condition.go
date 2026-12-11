@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // ExternalObject reports whether a structurally validated park names something observable beyond its own target and
@@ -24,24 +26,17 @@ func ExternalObject(kind, sourceURL string, otherBinding bool) bool {
 // rejecting or migrating them during polling would change existing parks. New admission uses ValidateNewMatch.
 // It returns the risk and normalized timing values even when a later check fails, so the caller can retain a
 // bounded retry interval.
-func Validate(machine, command, trigger, match string, exitCode, interval, timeout int) (risk string, normalizedInterval, normalizedTimeout int, err error) {
-	return validate(machine, command, trigger, match, exitCode, interval, timeout, false)
+func Validate(machine, command, trigger, match string, matchAny []string, matchRegex string, exitCode, interval, timeout int) (risk string, normalizedInterval, normalizedTimeout int, err error) {
+	return validate(machine, command, trigger, match, matchAny, matchRegex, exitCode, interval, timeout, false)
 }
 
-// ValidateNewMatch additionally rejects match text that looks like regex or alternation. Execution has always
-// matched bytes literally, so silently accepting such text parks on a condition that can never hit as intended.
-// Ordinary punctuation, including dots in versions and file names, remains valid.
-func ValidateNewMatch(machine, command, trigger, match string, exitCode, interval, timeout int) (risk string, normalizedInterval, normalizedTimeout int, err error) {
-	return validate(machine, command, trigger, match, exitCode, interval, timeout, true)
+// ValidateNewMatch catches the common mistake of supplying alternatives in a literal match. Other punctuation
+// is accepted literally; expressions and literal alternatives have their own explicit triggers.
+func ValidateNewMatch(machine, command, trigger, match string, matchAny []string, matchRegex string, exitCode, interval, timeout int) (risk string, normalizedInterval, normalizedTimeout int, err error) {
+	return validate(machine, command, trigger, match, matchAny, matchRegex, exitCode, interval, timeout, true)
 }
 
-// matchLooksRegex lists unambiguous regex/alternation syntax. Dot is deliberately absent because versions and
-// paths commonly contain it; this is a guard against the frequent alternation mistake, not a regex detector.
-func matchLooksRegex(match string) bool {
-	return strings.ContainsAny(match, "|^$()[]{}*+?\\")
-}
-
-func validate(machine, command, trigger, match string, exitCode, interval, timeout int, strictMatch bool) (risk string, normalizedInterval, normalizedTimeout int, err error) {
+func validate(machine, command, trigger, match string, matchAny []string, matchRegex string, exitCode, interval, timeout int, strictMatch bool) (risk string, normalizedInterval, normalizedTimeout int, err error) {
 	if interval == 0 {
 		interval = 300
 	}
@@ -55,6 +50,12 @@ func validate(machine, command, trigger, match string, exitCode, interval, timeo
 	if interval < 60 || interval > 30*24*60*60 || timeout < 1 || timeout > 120 {
 		return "", interval, timeout, errors.New("watch interval must be at least 60 seconds and timeout between 1 and 120 seconds")
 	}
+	if _, err := proto.ValidateWatchPatterns(match, matchAny, matchRegex); err != nil {
+		return "", interval, timeout, err
+	}
+	if (len(matchAny) != 0 && trigger != "match_any") || (matchRegex != "" && trigger != "match_regex") {
+		return "", interval, timeout, errors.New("watch pattern must match its trigger")
+	}
 	switch trigger {
 	case "exit_code":
 		if exitCode < 0 || exitCode > 1 {
@@ -65,11 +66,19 @@ func validate(machine, command, trigger, match string, exitCode, interval, timeo
 		if match == "" || len(match) > 2048 {
 			return "", interval, timeout, errors.New("watch match requires a literal of at most 2048 bytes")
 		}
-		if strictMatch && matchLooksRegex(match) {
-			return "", interval, timeout, fmt.Errorf("watch match %q is a literal substring, not a regex; regex and | alternatives are not supported (including | ^ $ ( ) [ ] { } * + ? and backslash). Use one exact status, or a command that exits 0 for any accepted status with trigger=exit_code and exit_code=0", match)
+		if strictMatch && strings.Contains(match, "|") {
+			return "", interval, timeout, fmt.Errorf("watch match %q is a literal substring, not a regex; use match_any for literal alternatives or match_regex for RE2 syntax", match)
+		}
+	case "match_any":
+		if len(matchAny) == 0 || match != "" {
+			return "", interval, timeout, errors.New("watch match_any requires a nonempty list of literals")
+		}
+	case "match_regex":
+		if matchRegex == "" || match != "" {
+			return "", interval, timeout, errors.New("watch match_regex requires a nonempty RE2 pattern")
 		}
 	default:
-		return "", interval, timeout, errors.New("watch trigger must be exit_code, changed or match")
+		return "", interval, timeout, errors.New("watch trigger must be exit_code, changed, match, match_any or match_regex")
 	}
 	var reason string
 	risk, reason = ClassifyCommand(command)

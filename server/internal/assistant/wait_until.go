@@ -83,6 +83,27 @@ type waitUntilArgs struct {
 	DeployContains *parkDeployment `json:"deploy_contains,omitempty"`
 }
 
+const (
+	waitWatchChangedExample = `{"reason":"CI status changes","watch":{"command":"gh run list --limit 1 --json status","trigger":"changed"}}`
+	waitWatchAnyExample     = `{"reason":"CI finishes","watch":{"command":"gh run list --limit 1 --json conclusion","trigger":"match_any","match_any":["success","failure","cancelled"]}}`
+	waitPRExample           = `{"reason":"PR reaches a terminal state","url":"https://github.com/example/project/pull/42","pr_event":"terminal"}`
+	waitDeployExample       = `{"reason":"Hub serves the new commit","deploy_contains":{"environment":"local_hub","repository":"nwverse/persona","commit":"0123456789abcdef0123456789abcdef01234567"}}`
+)
+
+func waitUntilArgumentError(a waitUntilArgs, err error) error {
+	example := waitWatchChangedExample + "\n" + waitWatchAnyExample
+	switch {
+	case a.Watch != nil:
+	case a.URL != "" || a.PREvent != "":
+		example = waitPRExample
+	case a.DeployContains != nil:
+		example = waitDeployExample
+	default:
+		example += "\n" + waitPRExample + "\n" + waitDeployExample
+	}
+	return fmt.Errorf("%w\nExample arguments (adapt identifiers to your task):\n%s", err, example)
+}
+
 func (s *Service) waitUntilOn(ctx context.Context) bool {
 	v := s.settings(ctx).WaitUntil
 	return v != nil && *v
@@ -148,26 +169,26 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 	}
 	var a waitUntilArgs
 	if err := json.Unmarshal(raw, &a); err != nil {
-		return "", fmt.Errorf("arguments: %w", err)
+		return "", waitUntilArgumentError(a, fmt.Errorf("arguments: %w", err))
 	}
 	a.Reason = strings.TrimSpace(a.Reason)
 	if a.Reason == "" {
-		return "", errors.New("reason is required: name the deployment, batch, PR, Agent or other external result")
+		return "", waitUntilArgumentError(a, errors.New("reason is required: name the deployment, batch, PR, Agent or other external result"))
 	}
-	if a.Until == "" {
-		a.Until = "1h"
+	if strings.TrimSpace(a.Until) == "" {
+		a.Until = unobservedExternalWait.String()
 	}
 	if a.Watch != nil {
 		resolved, err := s.resolveWaitMachine(ctx, machine, a.Watch.Machine)
 		if err != nil {
-			return "", err
+			return "", waitUntilArgumentError(a, err)
 		}
 		a.Watch.Machine = resolved
 	}
 	now := time.Now().UTC()
 	p, err := s.waitUntilPark(a, now)
 	if err != nil {
-		return "", err
+		return "", waitUntilArgumentError(a, err)
 	}
 	if p.Evidence.Watch != nil {
 		ask := parkWatchAsk{Todo: t, Machine: machine, Session: session, Agent: true,

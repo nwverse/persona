@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,14 +19,16 @@ import (
 
 // parkWatch is the requested observation; defaults are fixed on admission.
 type parkWatch struct {
-	Machine  string `json:"machine"`
-	Command  string `json:"command"`
-	Interval int    `json:"interval_s,omitempty"`
-	Timeout  int    `json:"timeout_s,omitempty"`
-	Trigger  string `json:"trigger"`
-	ExitCode int    `json:"exit_code,omitempty"`
-	Match    string `json:"match,omitempty"`
-	Risk     string `json:"risk,omitempty"`
+	Machine    string   `json:"machine"`
+	Command    string   `json:"command"`
+	Interval   int      `json:"interval_s,omitempty"`
+	Timeout    int      `json:"timeout_s,omitempty"`
+	Trigger    string   `json:"trigger"`
+	ExitCode   int      `json:"exit_code,omitempty"`
+	Match      string   `json:"match,omitempty"`
+	MatchAny   []string `json:"match_any,omitempty"`
+	MatchRegex string   `json:"match_regex,omitempty"`
+	Risk       string   `json:"risk,omitempty"`
 }
 
 type parkWatchObservation = assistantwire.ParkWatchObservation
@@ -42,12 +45,12 @@ type parkWatchStore interface {
 	ControlParkWatch(context.Context, string, time.Time, bool, time.Time) (bool, error)
 }
 
-// readParkWatch validates a new admission. Regex-looking match text is refused before approval or parking.
+// readParkWatch validates a new admission before approval or parking.
 func readParkWatch(w *parkWatch) error {
 	if w == nil {
 		return errors.New("evidence.watch is required")
 	}
-	risk, interval, timeout, err := parkwatch.ValidateNewMatch(w.Machine, w.Command, w.Trigger, w.Match, w.ExitCode, w.Interval, w.Timeout)
+	risk, interval, timeout, err := parkwatch.ValidateNewMatch(w.Machine, w.Command, w.Trigger, w.Match, w.MatchAny, w.MatchRegex, w.ExitCode, w.Interval, w.Timeout)
 	w.Risk, w.Interval, w.Timeout = risk, interval, timeout
 	return err
 }
@@ -58,7 +61,7 @@ func readStoredParkWatch(w *parkWatch) error {
 	if w == nil {
 		return errors.New("evidence.watch is required")
 	}
-	risk, interval, timeout, err := parkwatch.Validate(w.Machine, w.Command, w.Trigger, w.Match, w.ExitCode, w.Interval, w.Timeout)
+	risk, interval, timeout, err := parkwatch.Validate(w.Machine, w.Command, w.Trigger, w.Match, w.MatchAny, w.MatchRegex, w.ExitCode, w.Interval, w.Timeout)
 	w.Risk, w.Interval, w.Timeout = risk, interval, timeout
 	return err
 }
@@ -208,8 +211,14 @@ func (s *Service) runParkWatchCheck(ctx context.Context, w *parkWatch) (proto.Ro
 		if !announced || !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatch) {
 			return result, errWatchUnavailable
 		}
+		if (w.Trigger == "match_any" || w.Trigger == "match_regex") && !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatchPatterns) {
+			return result, fmt.Errorf("%w: upgrade the node for %s", errWatchUnavailable, w.Trigger)
+		}
+		if strings.Contains(w.Command, ">") && !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatchSinkRedirects) {
+			return result, fmt.Errorf("%w: upgrade the node for watch output redirection", errWatchUnavailable)
+		}
 	}
-	err := call(cctx, w.Machine, proto.MethodWatchCheck, proto.RoutineCheckParams{Command: w.Command, Timeout: w.Timeout, Match: w.Match}, &result)
+	err := call(cctx, w.Machine, proto.MethodWatchCheck, proto.RoutineCheckParams{Command: w.Command, Timeout: w.Timeout, Match: w.Match, MatchAny: w.MatchAny, MatchRegex: w.MatchRegex}, &result)
 	return result, err
 }
 

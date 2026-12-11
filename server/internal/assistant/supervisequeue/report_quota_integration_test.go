@@ -139,9 +139,9 @@ func TestReportToSupervisorRejectedCallsDoNotBurnQuotaAndRateLimitIsStructured(t
 			wantParts: []string{"kind must be progress, question, blocked or done"},
 		},
 		{
-			name:      "late rejection external wait missing until",
-			payload:   `{"kind":"progress","phase":"waiting","text":"waiting for deploy","wait_state":{"waiting_on":"external","wait_target":{"ref":"staging-build"},"reason":"waiting for build"}}`,
-			wantParts: []string{"external wait requires an explicit until"},
+			name:      "late rejection invalid criterion number",
+			payload:   `{"kind":"progress","text":"checking criteria","criteria":[{"number":0,"state":"pending"}]}`,
+			wantParts: []string{"criteria: number must be between"},
 		},
 		{
 			name:      "late rejection findings on ordinary task",

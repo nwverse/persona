@@ -152,8 +152,7 @@ func closeoutPark(reply string, previous *TaskReview, now time.Time, loc *time.L
 		}
 		if input.Evidence != nil && input.Until == "" && input.Evidence.Kind != parkDate {
 			// Synthesized closeout waits carry no until field in plain closeout text; apply the documented
-			// bounded automatic-closeout fallback deadline while keeping readPark's explicit-until rule
-			// for manual task_review(parked) and explicit park: lines (#9914, #21277).
+			// bounded automatic-closeout fallback deadline (#9914, #21277).
 			input.Until = parkDefault.String()
 		}
 	}

@@ -1,4 +1,4 @@
-Review criteria/findings/scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Review criteria/findings/scope; evidence.wake_on for replies. Park CI, release, approval or batch waits with evidence.watch (hub checks without a model); use changed, match_any or match_regex. Avoid Monitor/sleep polling; Monitor only for <=10m with changes-only output. Rules: persona-work references/task-review.md.{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -112,7 +112,7 @@ Review criteria/findings/scope. Waits: evidence.wake_on or watch/timer. Rules: p
     },
     "until": {
       "type": "string",
-      "description": "duration/RFC3339"
+      "description": "duration/RFC3339; default 2h for unobserved external URLs, otherwise 24h"
     },
     "link": {
       "type": "string"
@@ -214,9 +214,11 @@ Review criteria/findings/scope. Waits: evidence.wake_on or watch/timer. Rules: p
             "command": {"type": "string", "maxLength": 4096},
             "interval_s": {"type": "integer", "minimum": 60, "default": 300},
             "timeout_s": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30},
-            "trigger": {"type": "string", "enum": ["exit_code", "changed", "match"]},
+            "trigger": {"type": "string", "enum": ["exit_code", "changed", "match", "match_any", "match_regex"]},
             "exit_code": {"type": "integer", "enum": [0, 1]},
-            "match": {"type": "string", "maxLength": 2048, "description": "{{template "shared/watch_match" .}}"}
+            "match": {"type": "string", "maxLength": 2048, "description": "{{template "shared/watch_match" .}}"},
+            "match_any": {"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":2048},"description":"Any literal substring"},
+            "match_regex": {"type":"string","minLength":1,"maxLength":2048,"description":"Go RE2; output <= 1 MiB"}
           },
           "description": "read-only check"
         },
