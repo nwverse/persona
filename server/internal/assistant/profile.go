@@ -342,6 +342,8 @@ type Settings struct {
 	TaskLessons *bool `json:"task_lessons,omitempty"`
 	// WaitUntil lets an execution Agent yield on a durable external condition instead of polling. nil is off.
 	WaitUntil *bool `json:"wait_until,omitempty"`
+	// SpaceLocalReview is spacereview.SettingKey: an isolated space's tool-free draft review. nil is off.
+	SpaceLocalReview *bool `json:"space_local_review_enabled,omitempty"`
 	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into
 	// dreaming.md (memory_dream.go). nil falls back to manager.json's assistant.memory_dreaming (default off).
 	MemoryDreaming *bool `json:"memory_dreaming,omitempty"`

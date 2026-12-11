@@ -1513,8 +1513,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   to-dos, the readiness and the round overlap, and a run's facts (`routine_contributions.go`, the briefing's). The
   root's one device-call path (`callDevice`) stays there too; the component only waits out a task execution's
   compatibility refusals (`WaitTaskExecution`). The briefing (`briefing.go`, `briefing_waits.go`, `later.go`,
-  `today.go`), the north-star readout (`north_star.go`, now moved) and the health files (`health.go`, `health_tell.go`,
-  now moved, `workouts.go`) stay in the root for moves of their own: each is a cluster of its own that reads the
+  `today.go`), the north-star readout (`north_star.go`, now moved) and the health files (`health.go`; `health_tell.go`
+  and `workouts.go`, now moved) stay in the root for moves of their own: each is a cluster of its own that reads the
   schedule or answers its `Host`, and moving it with the schedule would widen the `Host` (`schedule.map` lists them with
   the numbers); the availability metrics, which name nothing of the schedule, moved next (below). The root's integration
   tests seed and read the schedule's state through its `hooks.go`; its tests that need no root production code are
@@ -2191,6 +2191,20 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   component's `Request` as one more function `BusHub.request` hands the method to. The root's integration tests run
   the jobs through a whole `Service` on a fake contribution and reach a job's times and the jobs held through
   `hooks.go`; the calls' validation and the log's label are the component's own tests, on a `platformtest.FakeBase`.
+- **The workout uploads** are `assistant/workouts` (#7891): the phone's report of a finished workout
+  (`POST /api/v1/assistant/health/workouts`), its checks, the one-off report task in the Health space with the receipt
+  that keeps a retried or deleted report from coming back, a strength workout's window handed to the Health module
+  before the upload is acknowledged, and the strength report's prompt assembled again when the task runs.
+  `workouts.go` moved with the codemod (`server/scripts/assistant_extract/workouts.map` has the replay command and the
+  hand edits). It holds no state, so the `Service` gains no field: the root makes it at each use through
+  `s.workouts()` (`healthworkouts_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`; its name keeps
+  clear of the `workouts` prefix movedClusters holds out of the root). Its `Host` asks for the Health module's
+  strength calls (`HealthWorkoutReceived`, `HealthWorkoutReport`) and the schedule's lock and write (`LockedSchedule`,
+  `SaveLocked`), rather than for the schedule component. `service.go` calls the route through a one-line forwarder in
+  the wire file, and the schedule's adapter has the component keep a task's receipt and assemble its prompt. The
+  Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run an upload through a
+  whole `Service` and reach its write through `hooks.go`; the validation tests, and those of the upload on a
+  `platformtest.FakeBase`, are the component's.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

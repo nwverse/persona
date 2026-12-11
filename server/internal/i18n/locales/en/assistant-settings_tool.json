@@ -144,6 +144,8 @@
   "agent_knowledge_boolean": "true or false (default false)",
   "change_agent_tasks": "“Every Agent Persona starts is a supervised task”: {before} → {after}",
   "change_wait_until": "“Let Agents wait for external results”: {before} → {after}",
+  "title_space_local_review": "Quick draft review in private spaces",
+  "change_space_local_review": "“Quick draft review in private spaces”: {before} → {after}",
   "title_task_lessons": "Learn from finished tasks",
   "change_task_lessons": "“Learn from finished tasks”: {before} → {after}",
   "title_close_ended_terminals": "Close an Agent's terminal when it ends",
