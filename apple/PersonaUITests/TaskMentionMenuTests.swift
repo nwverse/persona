@@ -37,7 +37,7 @@ final class TaskMentionMenuTests: XCTestCase {
         let app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         app.launchArguments = ["-pairURL", pair, "-openChatsFresh", "YES", "-ui.scheme", env["PERSONA_SHOTS_APPEARANCE"] ?? "system",
-                               "-ui.questionCardHeight", "", "-app.tab", "assistant", "-tab", "assistant", "-openAssistant", Self.main]
+                               "-ui.questionCardHeight", "", "-showSameIcon", "YES", "-app.tab", "assistant", "-tab", "assistant", "-openAssistant", Self.main]
         app.launchPinned()
         return app
     }
