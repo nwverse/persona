@@ -1,4 +1,4 @@
-package assistant
+package integration_test
 
 import (
 	"context"
@@ -7,13 +7,18 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -53,10 +58,30 @@ func TestManagerMigratesTriageAfterMergingConfigAndHello(t *testing.T) {
 				_ = peer.Serve(r.Context(), conn)
 			}))
 			defer srv.Close()
-			st := &memStore{}
-			run := func(check func(*Service, context.Context)) {
-				b := NewBusHub(BusOptions{Hub: srv.URL, Token: "fixture-token", ConfigFile: file, Logf: testLogf(t)})
-				s := New(Options{Hub: b, Store: func() Store { return st }, Logf: testLogf(t)})
+			st := &platformtest.MemStore{}
+			const path = "/api/v1/model-config/purposes/inbox.triage"
+			request := func(ctx context.Context, s *assistant.Service, method, body string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, r)
+				return w
+			}
+			read := func(ctx context.Context, s *assistant.Service) (models.ModelRecord, assistantwire.ModelBinding) {
+				t.Helper()
+				var rec models.ModelRecord
+				if _, err := st.Setting(ctx, models.ModelRecordKey("inbox.triage"), &rec); err != nil {
+					t.Fatal(err)
+				}
+				w := request(ctx, s, http.MethodGet, "")
+				var view struct{ Purpose models.ModelPurpose }
+				if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil || w.Code != http.StatusOK {
+					t.Fatalf("read screening after hello: %d %s, %v", w.Code, w.Body, err)
+				}
+				return rec, view.Purpose.Effective
+			}
+			run := func(check func(*assistant.Service, context.Context)) {
+				b := assistant.NewBusHub(assistant.BusOptions{Hub: srv.URL, Token: "fixture-token", ConfigFile: file})
+				s := assistant.New(assistant.Options{Hub: b, Store: func() assistant.Store { return st }, Modules: []modapi.Module{}})
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 				done := make(chan error, 1)
 				go func() { done <- b.Serve(ctx, s) }()
@@ -70,39 +95,33 @@ func TestManagerMigratesTriageAfterMergingConfigAndHello(t *testing.T) {
 				check(s, ctx)
 			}
 			explicit := source != "global AI only"
-			run(func(s *Service, ctx context.Context) {
-				binding, err := s.models().ResolveModel(ctx, "inbox.triage")
-				rec, readErr := s.models().ModelRecord(ctx, "inbox.triage")
-				if err != nil || readErr != nil {
-					t.Fatalf("read after hello: %v, %v", err, readErr)
-				}
+			run(func(s *assistant.Service, ctx context.Context) {
+				rec, binding := read(ctx, s)
 				if !explicit {
-					if rec.Revision != 0 || rec.Binding != (ModelBinding{}) || binding.Provider != "legacy.kb" || binding.Model != "background-model" {
+					if rec.Revision != 0 || rec.Binding != (assistantwire.ModelBinding{}) || binding.Provider != "legacy.kb" || binding.Model != "background-model" {
 						t.Fatalf("global AI was treated as a separate selection: %+v, %+v", rec, binding)
 					}
 					return
 				}
-				cfg, err := s.models().ApiConfig(ctx, binding)
-				if err != nil || rec.Revision != 1 || rec.Binding != (ModelBinding{Provider: "legacy.triage"}) || cfg.Model != "old-screening" {
-					t.Fatalf("explicit legacy screening was lost at hello: %+v, model %q, %v", rec, cfg.Model, err)
+				if rec.Revision != 1 || rec.Binding != (assistantwire.ModelBinding{Provider: "legacy.triage"}) || binding.Model != "old-screening" {
+					t.Fatalf("explicit legacy screening was lost at hello: %+v, %+v", rec, binding)
 				}
-				res := modelRequest(s, http.MethodPatch, "inbox.triage", `{"revision":1,"provider":null,"model":null,"effort":null}`)
+				res := request(ctx, s, http.MethodPatch, `{"revision":1,"provider":null,"model":null,"effort":null}`)
 				if res.Code != http.StatusOK {
 					t.Fatalf("follow KB: %d %s", res.Code, res.Body)
 				}
 			})
-			run(func(s *Service, ctx context.Context) {
-				rec, err := s.models().ModelRecord(ctx, "inbox.triage")
+			run(func(s *assistant.Service, ctx context.Context) {
+				rec, binding := read(ctx, s)
 				wantRevision := int64(0)
 				if explicit {
 					wantRevision = 2
 				}
-				if err != nil || rec.Binding != (ModelBinding{}) || rec.Revision != wantRevision {
-					t.Fatalf("screening override resurfaced after restart: %+v, %v", rec, err)
+				if rec.Binding != (assistantwire.ModelBinding{}) || rec.Revision != wantRevision {
+					t.Fatalf("screening override resurfaced after restart: %+v", rec)
 				}
-				cfg, err := s.models().ResolveModel(ctx, "inbox.triage")
-				if err != nil || cfg.Provider != "legacy.kb" || cfg.Model != "background-model" {
-					t.Fatalf("after restart screening did not follow KB: %+v, %v", cfg, err)
+				if binding.Provider != "legacy.kb" || binding.Model != "background-model" {
+					t.Fatalf("after restart screening did not follow KB: %+v", binding)
 				}
 			})
 		})

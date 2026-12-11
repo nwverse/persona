@@ -221,9 +221,6 @@ func (in *fakeInbox) hubModels() HubModels {
 	}
 	out.TriageAI, out.JudgeAI = over(purposeTriage), over(purposeJudge)
 	out.KBAI = over(purposeDraft, models.PurposeTranslate)
-	if out.KBAI == nil {
-		out.KBAI = out.TriageAI
-	}
 	return out
 }
 

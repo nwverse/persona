@@ -105,6 +105,9 @@ func (c *Component) MigrateTriageInheritance(ctx context.Context) error {
 	if stateChanged {
 		writes[ModelProfileStateKey] = state
 	}
+	if len(writes) == 1 {
+		return st.PutSetting(ctx, triageInheritanceUpgradeKey, true)
+	}
 	return c.putModelProfileSettings(ctx, writes)
 }
 

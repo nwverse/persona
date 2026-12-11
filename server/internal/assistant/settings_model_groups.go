@@ -40,7 +40,7 @@ func (s *Service) modelGroupOwnSettings() []ownSetting {
 				About:   about,
 				Value:   value,
 			},
-			get: func(ctx context.Context) (string, error) { return s.getModelGroupSetting(ctx, id) },
+			get: func(ctx context.Context) (string, error) { return s.models().ModelGroupSetting(ctx, id) },
 			set: func(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 				if lark {
 					return s.setLarkAgentModel(ctx, v)
@@ -58,25 +58,6 @@ func (s *Service) modelGroupOwnSettings() []ownSetting {
 		})
 	}
 	return out
-}
-
-// getModelGroupSetting returns only providers compatible with this purpose. ModelProvider and ModelPurpose contain
-// connection metadata and effective bindings, never API keys, sealed keys, tokens or secret header values.
-func (s *Service) getModelGroupSetting(ctx context.Context, id string) (string, error) {
-	providers := s.models().ModelProviders(ctx)
-	p, err := s.models().ModelPurpose(ctx, id, providers)
-	if err != nil {
-		return "", err
-	}
-	compatible := make([]models.ModelProvider, 0, len(p.ProviderIDs))
-	for _, provider := range providers {
-		if slices.Contains(p.ProviderIDs, provider.ID) {
-			compatible = append(compatible, provider)
-		}
-	}
-	p = p.Localized(s.models().RequestCtxLang(ctx))
-	raw, err := json.Marshal(map[string]any{"key": models.ModelKey(id), "purpose": p, "providers": compatible})
-	return string(raw), err
 }
 
 // testModelGroupProvider is the read-only test action. It uses the existing launcher check and returns an ordinary
@@ -343,7 +324,7 @@ func (s *Service) applyModelGroupPatch(ctx context.Context, id string, in models
 	if err != nil {
 		return "", err
 	}
-	text, err := s.getModelGroupSetting(ctx, id)
+	text, err := s.models().ModelGroupSetting(ctx, id)
 	if err != nil {
 		return fmt.Sprintf("Saved %s, but reading back the saved view failed: %v", models.ModelKey(id), err), nil
 	}

@@ -208,6 +208,24 @@ func ModelGroupProviderValue(v json.RawMessage) (string, error) {
 	return provider, nil
 }
 
+// ModelGroupSetting is the purpose and its compatible providers as shown by persona_settings.
+func (c *Component) ModelGroupSetting(ctx context.Context, id string) (string, error) {
+	providers := c.ModelProviders(ctx)
+	p, err := c.ModelPurpose(ctx, id, providers)
+	if err != nil {
+		return "", err
+	}
+	compatible := make([]ModelProvider, 0, len(p.ProviderIDs))
+	for _, provider := range providers {
+		if slices.Contains(p.ProviderIDs, provider.ID) {
+			compatible = append(compatible, provider)
+		}
+	}
+	p = p.Localized(c.RequestCtxLang(ctx))
+	raw, err := json.Marshal(map[string]any{"key": ModelKey(id), "purpose": p, "providers": compatible})
+	return string(raw), err
+}
+
 // ModelGroupProviderChoice validates that provider id is configured and compatible with purpose p.
 func ModelGroupProviderChoice(p ModelPurpose, providers []ModelProvider, id string) (ModelProvider, error) {
 	for _, provider := range providers {
