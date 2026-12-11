@@ -1,3 +1,7 @@
+import { secondaryAction, secondaryActionKey, secondaryActions, secondaryPlacementLayout } from '../core/SecondaryPlacements';
+import type { SecondaryAction } from '../core/SecondaryPlacements';
+import type { NativePlacementActions, UIPlacementFormFactor } from '../core/UIPlacementProjection';
+import { SecondaryMore } from './SecondaryPlacementActions';
 import { LengthMetrics } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
 import { i18n } from '@kit.LocalizationKit';
@@ -108,6 +112,9 @@ const CORE_TASKS_PAGE_LIMIT: number = 50;
 @ComponentV2
 export struct CoreTasksView {
   @Require @Param model: ClientModel;
+  @Param placementFormFactor: UIPlacementFormFactor = 'compact';
+  @Local private findRevealed: boolean = false;
+  @Local private revealedDeliverables: string = '';
   @Param visible: boolean = true;
   @Param createRevision: number = 0;
   @Param initialTaskId: string = '';
@@ -1275,92 +1282,205 @@ export struct CoreTasksView {
     .width('100%')
   }
 
-  @Builder taskRow(task: TasksKernelItemSummary) {
-    Button({ type: ButtonType.Normal }) {
-      Column({ space: Tokens.spaceXs }) {
-        Row({ space: Tokens.spaceS }) {
-          Text(task.title || task.id)
-            .fontSize(Tokens.typeSize('cardTitle', this.isCompact))
-            .minFontScale(Tokens.typeMinScale('cardTitle'))
-            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-            .fontWeight(FontWeight.Medium)
-            .fontColor(isTerminalCoreTaskPhase(task.phase) ? Colors.secondary : Colors.ink)
-            .decoration({ type: isTerminalCoreTaskPhase(task.phase) ? TextDecorationType.LineThrough : TextDecorationType.None })
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-            .textAlign(TextAlign.Start)
-          PersonaStatusPill({
-            tone: coreTaskPhaseTone(task.phase),
-            label: tr(formatCoreTaskStatusLabelKey(task))
-          })
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Top)
+  @Computed get boardPlacement(): NativePlacementActions {
+    return secondaryPlacementLayout(this.model.publicPlacementRead, this.placementFormFactor, 'taskBoard');
+  }
 
-        if (task.wait) {
-          Row({ space: Tokens.spaceXs }) {
-            SymbolGlyph($r('sys.symbol.clock'))
-              .fontSize('13vp')
-              .fontColor([Colors.secondary])
-              .accessibilityLevel('no')
-            Text(formatCoreTaskWaitSummary(task.wait, (key: string) => tr(key)))
-              .fontSize(Tokens.typeSize('caption', this.isCompact))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.secondary)
-              .maxLines(1)
+  @Monitor('boardPlacement')
+  boardPlacementChanged(): void {
+    if (this.boardPlacement.visibility.get('core/tasks.board-find') === 'hidden' && this.query) this.onQueryChanged('');
+  }
+
+  @Computed get taskPlacement(): NativePlacementActions {
+    return secondaryPlacementLayout(this.model.publicPlacementRead, this.placementFormFactor, 'taskDetail');
+  }
+
+  private hasTaskDeliverables(d: TasksKernelDetailResponse): boolean {
+    return this.taskPlacement.visibility.get('core/tasks.open-deliverables') !== 'hidden' &&
+      (d.links.length > 0 || (d.deliverableLinks?.length ?? 0) > 0);
+  }
+
+  private canHandOff(d: TasksKernelDetailResponse): boolean {
+    return offersCoreTaskHandOff(d.task.phase, d.task.done_at, d.agents);
+  }
+
+  private taskActionTarget(id: string, manager: string): string {
+    return this.model.scope() + ':' + String(this.model.connectionGeneration()) + ':' + manager + ':' + id;
+  }
+
+  private taskActions(d: TasksKernelDetailResponse, placement: 'pinned' | 'more'): SecondaryAction[] {
+    const identity = this.taskActionTarget(d.task.id, d.task.manager);
+    const items: SecondaryAction[] = [];
+    if (this.canHandOff(d)) items.push(secondaryAction('core/tasks.handoff', tr('core_tasks_hand_to_agent'),
+      !this.actionBusy && !this.handOffBusy, identity));
+    items.push(secondaryAction('core/tasks.done-check', tr(isTerminalCoreTaskPhase(d.task.phase) ? 'reopen' : 'todo_complete'),
+      !this.actionBusy, identity));
+    items.push(secondaryAction('core/tasks.quiet', tr(d.task.quiet ? 'core_tasks_unquiet' : 'core_tasks_quiet'),
+      !this.actionBusy, identity));
+    items.push(secondaryAction('core/tasks.delete', tr('delete'), !this.actionBusy, identity, undefined, true));
+    return secondaryActions(this.taskPlacement, placement, items);
+  }
+
+  private runTaskAction(item: SecondaryAction, placement: 'pinned' | 'more'): void {
+    const d = this.detail;
+    if (!d || !this.visible || this.taskActionTarget(d.task.id, d.task.manager) !== item.identity) return;
+    const cap = this.detailCapability(d.task.manager);
+    if ((cap.known && !cap.canWrite) || !this.taskActions(d, placement).some((current: SecondaryAction) =>
+      current.enabled && secondaryActionKey(current) === secondaryActionKey(item))) return;
+    switch (item.id) {
+      case 'core/tasks.handoff': this.openHandOffSheet(); break;
+      case 'core/tasks.done-check': void this.toggleDone(d); break;
+      case 'core/tasks.quiet': void this.toggleQuiet(d); break;
+      case 'core/tasks.delete': this.confirmDeleteTask(d); break;
+    }
+  }
+
+  private taskButtonIsPrimary(item: SecondaryAction): boolean {
+    return item.id === 'core/tasks.handoff' || (item.id === 'core/tasks.done-check' &&
+      (!this.detail || !this.canHandOff(this.detail) || this.taskPlacement.visibility.get('core/tasks.handoff') !== 'pinned'));
+  }
+
+  @Builder taskPlacementButton(item: SecondaryAction, identity: string) {
+    Button(item.label, { type: ButtonType.Capsule })
+      .constraintSize({ minHeight: Tokens.controlBar })
+      .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+      .backgroundColor(item.danger ? Colors.dangerWash : this.taskButtonIsPrimary(item) ? Colors.action : Colors.control)
+      .fontColor(item.danger ? Colors.danger : this.taskButtonIsPrimary(item) ? Colors.onAction : Colors.ink)
+      .fontSize(Tokens.typeSize('caption', this.isCompact))
+      .minFontScale(Tokens.typeMinScale('caption'))
+      .maxFontScale(Tokens.typeMaxScale('caption'))
+      .enabled(item.enabled)
+      .onClick(() => this.runTaskAction(item, 'pinned'))
+      .id(identity)
+  }
+
+  private taskButtonIdentity(item: SecondaryAction): string {
+    switch (item.id) {
+      case 'core/tasks.handoff': return 'core_tasks.detail.hand_to_agent';
+      case 'core/tasks.done-check': return 'core_tasks.detail.done';
+      case 'core/tasks.quiet': return 'core_tasks.detail.quiet';
+      default: return 'core_tasks.detail.delete';
+    }
+  }
+
+  @Computed get taskPinnedActions(): SecondaryAction[] {
+    return this.detail ? this.taskActions(this.detail, 'pinned') : [];
+  }
+
+  @Computed get taskMoreActions(): SecondaryAction[] {
+    return this.detail ? this.taskActions(this.detail, 'more') : [];
+  }
+
+  private topTaskActions(): SecondaryAction[] {
+    const actions = this.taskPinnedActions;
+    return actions.at(-1)?.id === 'core/tasks.delete' ? actions.slice(0, -1) : actions;
+  }
+
+  private finalTaskActions(): SecondaryAction[] {
+    const actions = this.taskPinnedActions;
+    return actions.at(-1)?.id === 'core/tasks.delete' ? actions.slice(-1) : [];
+  }
+
+  @Builder taskRow(task: TasksKernelItemSummary) {
+    Row() {
+      Button({ type: ButtonType.Normal }) {
+        Column({ space: Tokens.spaceXs }) {
+          Row({ space: Tokens.spaceS }) {
+            Text(task.title || task.id)
+              .fontSize(Tokens.typeSize('cardTitle', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('cardTitle'))
+              .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(isTerminalCoreTaskPhase(task.phase) ? Colors.secondary : Colors.ink)
+              .decoration({ type: isTerminalCoreTaskPhase(task.phase) ? TextDecorationType.LineThrough : TextDecorationType.None })
+              .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
+              .textAlign(TextAlign.Start)
+            PersonaStatusPill({
+              tone: coreTaskPhaseTone(task.phase),
+              label: tr(formatCoreTaskStatusLabelKey(task))
+            })
           }
           .width('100%')
-        } else if (hasDistinctIdleReason(task.phase, task.idle) || (task.phase === 'idle' && formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale()))) {
-          Row({ space: Tokens.spaceXs }) {
-            if (coreTaskIdleCueKey(task)) {
-              Text(tr(coreTaskIdleCueKey(task) || ''))
+          .alignItems(VerticalAlign.Top)
+
+          if (task.wait) {
+            Row({ space: Tokens.spaceXs }) {
+              SymbolGlyph($r('sys.symbol.clock'))
+                .fontSize('13vp')
+                .fontColor([Colors.secondary])
+                .accessibilityLevel('no')
+              Text(formatCoreTaskWaitSummary(task.wait, (key: string) => tr(key)))
                 .fontSize(Tokens.typeSize('caption', this.isCompact))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontColor(Colors.secondary)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
             }
-            if (formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale())) {
-              Text(tr('core_tasks_idle_since').replace('{when}', formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale())))
-                .fontSize(Tokens.typeSize('caption', this.isCompact))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontFeature(Tokens.tabularNumerals)
-                .fontColor(Colors.tertiary)
-                .maxLines(1)
+            .width('100%')
+          } else if (hasDistinctIdleReason(task.phase, task.idle) || (task.phase === 'idle' && formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale()))) {
+            Row({ space: Tokens.spaceXs }) {
+              if (coreTaskIdleCueKey(task)) {
+                Text(tr(coreTaskIdleCueKey(task) || ''))
+                  .fontSize(Tokens.typeSize('caption', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              if (formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale())) {
+                Text(tr('core_tasks_idle_since').replace('{when}', formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale())))
+                  .fontSize(Tokens.typeSize('caption', this.isCompact))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .fontColor(Colors.tertiary)
+                  .maxLines(1)
+              }
             }
+            .width('100%')
           }
-          .width('100%')
         }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding(Tokens.spaceL)
       }
       .width('100%')
-      .alignItems(HorizontalAlign.Start)
-      .padding(Tokens.spaceL)
-    }
-    .width('100%')
-    .constraintSize({ minHeight: Tokens.controlBar })
-    .padding(0)
-    .backgroundColor(
-      this.selectedTaskId === task.id && this.selectedTaskManager === task.manager
-        ? Colors.selection
-        : Colors.surface
-    )
-    .borderRadius(PhoneStyle.cardRadius)
-    .border({
-      width: PhoneStyle.surfaceEdgeWidth(0.5),
-      color: this.selectedTaskId === task.id && this.selectedTaskManager === task.manager
-        ? Colors.link
-        : PhoneStyle.cardBorder(this.env.dark),
-      radius: PhoneStyle.cardRadius
-    })
-    .shadow(PhoneStyle.cardElevation(this.env.dark))
-    .onClick(() => { void this.openTask(task); })
-    .id('core_tasks.row.' + task.id)
+      .constraintSize({ minHeight: Tokens.controlBar })
+      .padding(0)
+      .backgroundColor(
+        this.selectedTaskId === task.id && this.selectedTaskManager === task.manager
+          ? Colors.selection
+          : Colors.surface
+      )
+      .borderRadius(PhoneStyle.cardRadius)
+      .border({
+        width: PhoneStyle.surfaceEdgeWidth(0.5),
+        color: this.selectedTaskId === task.id && this.selectedTaskManager === task.manager
+          ? Colors.link
+          : PhoneStyle.cardBorder(this.env.dark),
+        radius: PhoneStyle.cardRadius
+      })
+      .shadow(PhoneStyle.cardElevation(this.env.dark))
+      .layoutWeight(1)
+      .onClick(() => {
+        if (this.boardPlacement.visibility.get('core/tasks.open-detail') === 'pinned') void this.openTask(task);
+      })
+      .id('core_tasks.row.' + task.id)
+      if (this.boardPlacement.visibility.get('core/tasks.open-detail') === 'more') {
+        SecondaryMore({
+          items: [secondaryAction('core/tasks.open-detail', tr('conversation_layout_open_task'), true, this.taskActionTarget(task.id, task.manager))],
+          run: (item: SecondaryAction) => {
+            const target = this.tasks.find((value: TasksKernelItemSummary) => this.taskActionTarget(value.id, value.manager) === item.identity);
+            if (target && this.boardPlacement.visibility.get(item.id) === 'more') void this.openTask(target);
+          }
+        })
+      }
+    }.width('100%')
   }
 
   @Builder listPane() {
@@ -1371,7 +1491,9 @@ export struct CoreTasksView {
       .width('100%')
 
       Row({ space: Tokens.spaceS }) {
-        Search({ value: this.query, placeholder: tr('core_tasks_search_placeholder') })
+        if (this.boardPlacement.visibility.get('core/tasks.board-find') === 'pinned' ||
+          this.boardPlacement.visibility.get('core/tasks.board-find') === 'more' && (this.findRevealed || !!this.query)) {
+          Search({ value: this.query, placeholder: tr('core_tasks_search_placeholder') })
           .layoutWeight(1)
           .constraintSize({ minHeight: Tokens.controlBar })
           .textFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.isCompact) })
@@ -1384,6 +1506,17 @@ export struct CoreTasksView {
           .onChange((val: string) => { this.onQueryChanged(val); })
           .onSubmit(() => { this.submitSearch(); })
           .id('core_tasks.search')
+        }
+        if (this.boardPlacement.visibility.get('core/tasks.board-find') === 'more') {
+          SecondaryMore({
+            items: [secondaryAction('core/tasks.board-find', tr('search'), true, '', this.findRevealed || !!this.query)],
+            run: () => {
+              if (this.boardPlacement.visibility.get('core/tasks.board-find') !== 'more') return;
+              this.findRevealed = !(this.findRevealed || !!this.query);
+              if (!this.findRevealed) this.onQueryChanged('');
+            }
+          })
+        }
 
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph(Symbols.refresh).fontSize(Tokens.symbolFont).fontColor([Colors.link])
@@ -1948,7 +2081,7 @@ export struct CoreTasksView {
         if (this.activeLinkedAgents.length) this.linkedAgentSection(this.activeLinkedAgents, false)
         if (this.pastLinkedAgents.length) this.linkedAgentSection(this.pastLinkedAgents, true)
 
-        if (d.links.length > 0 || (d.deliverableLinks && d.deliverableLinks.length > 0) || d.criteriaCount > 0 || d.roundsCount > 0) {
+        if (this.hasTaskDeliverables(d) || d.criteriaCount > 0 || d.roundsCount > 0) {
           Column({ space: Tokens.spaceXs }) {
             if (d.criteriaCount > 0) {
               Text(tr('core_tasks_criteria_summary')
@@ -1980,7 +2113,22 @@ export struct CoreTasksView {
                 .fontFeature(Tokens.tabularNumerals)
                 .fontColor(Colors.secondary)
             }
-            if ((d.deliverableLinks && d.deliverableLinks.length > 0) || d.links.length > 0) {
+            if (this.hasTaskDeliverables(d) &&
+              this.taskPlacement.visibility.get('core/tasks.open-deliverables') === 'more') {
+              SecondaryMore({
+                items: [secondaryAction('core/tasks.open-deliverables', tr('conversation_layout_task_links'), true,
+                  this.taskActionTarget(d.task.id, d.task.manager), this.revealedDeliverables === this.taskActionTarget(d.task.id, d.task.manager))],
+                run: (item: SecondaryAction) => {
+                  if (!this.detail || this.taskActionTarget(this.detail.task.id, this.detail.task.manager) !== item.identity ||
+                    this.taskPlacement.visibility.get(item.id) !== 'more') return;
+                  this.revealedDeliverables = this.revealedDeliverables === item.identity ? '' : item.identity;
+                }
+              })
+            }
+            if (this.hasTaskDeliverables(d) &&
+              (this.taskPlacement.visibility.get('core/tasks.open-deliverables') === 'pinned' ||
+                this.taskPlacement.visibility.get('core/tasks.open-deliverables') === 'more' &&
+                  this.revealedDeliverables === this.taskActionTarget(d.task.id, d.task.manager))) {
               CardLinksView({
                 links: this.coreTaskDetailDeliverables(d),
                 todoId: d.task.id,
@@ -2004,43 +2152,9 @@ export struct CoreTasksView {
             alignContent: FlexAlign.Center,
             space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) }
           }) {
-            if (offersCoreTaskHandOff(d.task.phase, d.task.done_at, d.agents)) {
-              Button(tr('core_tasks_hand_to_agent'), { type: ButtonType.Capsule })
-                .constraintSize({ minHeight: Tokens.controlBar })
-                .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-                .backgroundColor(Colors.action)
-                .fontColor(Colors.onAction)
-                .fontSize(Tokens.typeSize('caption', this.isCompact))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .enabled(!this.actionBusy && !this.handOffBusy)
-                .onClick(() => { this.openHandOffSheet(); })
-                .id('core_tasks.detail.hand_to_agent')
-            }
-
-            Button(tr(isTerminalCoreTaskPhase(d.task.phase) ? 'reopen' : 'todo_complete'), { type: ButtonType.Capsule })
-              .constraintSize({ minHeight: Tokens.controlBar })
-              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-              .backgroundColor(offersCoreTaskHandOff(d.task.phase, d.task.done_at, d.agents) ? Colors.control : Colors.action)
-              .fontColor(offersCoreTaskHandOff(d.task.phase, d.task.done_at, d.agents) ? Colors.ink : Colors.onAction)
-              .fontSize(Tokens.typeSize('caption', this.isCompact))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .enabled(!this.actionBusy)
-              .onClick(() => { void this.toggleDone(d); })
-              .id('core_tasks.detail.done')
-
-            Button(tr(d.task.quiet ? 'core_tasks_unquiet' : 'core_tasks_quiet'), { type: ButtonType.Capsule })
-              .constraintSize({ minHeight: Tokens.controlBar })
-              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-              .backgroundColor(Colors.control)
-              .fontColor(Colors.ink)
-              .fontSize(Tokens.typeSize('caption', this.isCompact))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .enabled(!this.actionBusy)
-              .onClick(() => { void this.toggleQuiet(d); })
-              .id('core_tasks.detail.quiet')
+            ForEach(this.topTaskActions(), (item: SecondaryAction) => {
+              this.taskPlacementButton(item, this.taskButtonIdentity(item))
+            }, (item: SecondaryAction) => secondaryActionKey(item) + ':' + String(this.taskButtonIsPrimary(item)))
 
             if (activeCoreTaskGates(d.gates).length === 0 && !isTerminalCoreTaskPhase(d.task.phase)) {
               Button(tr('core_tasks_blocker_add'), { type: ButtonType.Capsule })
@@ -2082,17 +2196,10 @@ export struct CoreTasksView {
                 .id('core_tasks.detail.retry')
             }
 
-            Button(tr('delete'), { type: ButtonType.Capsule })
-              .constraintSize({ minHeight: Tokens.controlBar })
-              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-              .backgroundColor(Colors.dangerWash)
-              .fontColor(Colors.danger)
-              .fontSize(Tokens.typeSize('caption', this.isCompact))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .enabled(!this.actionBusy)
-              .onClick(() => { this.confirmDeleteTask(d); })
-              .id('core_tasks.detail.delete')
+            ForEach(this.finalTaskActions(), (item: SecondaryAction) => {
+              this.taskPlacementButton(item, this.taskButtonIdentity(item))
+            }, (item: SecondaryAction) => secondaryActionKey(item))
+            SecondaryMore({ items: this.taskMoreActions, run: (item: SecondaryAction) => this.runTaskAction(item, 'more') })
           }
           .width('100%')
         }
