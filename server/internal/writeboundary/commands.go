@@ -50,12 +50,28 @@ func (c *shellCheck) invoke(words []shellWord, state *shellState, depth int) {
 			return
 		}
 		c.script(strings.Join(wordValues(args), " "), state, depth+1)
-	case "command", "builtin", "exec", "nohup", "nice":
+	case "command":
+		if rest, queryOnly, ok := stripCommandOptions(args); ok {
+			if queryOnly {
+				return
+			}
+			if len(rest) != 0 {
+				c.invoke(rest, state, depth+1)
+			}
+			return
+		}
+		c.refuse("unverified shell command", executable)
+	case "nice":
+		if rest, ok := stripNiceOptions(args); ok {
+			if len(rest) != 0 {
+				c.invoke(rest, state, depth+1)
+			}
+			return
+		}
+		c.refuse("unverified shell command", executable)
+	case "builtin", "exec", "nohup":
 		if len(args) > 0 && args[0].text == "--" && !args[0].dynamic {
 			args = args[1:]
-		}
-		if executable == "command" && len(args) > 0 && !args[0].dynamic && (args[0].text == "-v" || args[0].text == "-V") {
-			return
 		}
 		if len(args) != 0 {
 			c.invoke(args, state, depth+1)
@@ -172,7 +188,71 @@ func (c *shellCheck) environment(args []shellWord, state *shellState, depth int)
 	}
 }
 
-var shellName = lazyre.New(`^[A-Za-z_][A-Za-z_0-9]*$`)
+var (
+	shellName = lazyre.New(`^[A-Za-z_][A-Za-z_0-9]*$`)
+	niceIntRe = lazyre.New(`^[+-]?[0-9]+$`)
+)
+
+func stripCommandOptions(args []shellWord) (rest []shellWord, queryOnly, ok bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a.dynamic {
+			return nil, queryOnly, queryOnly
+		}
+		if a.text == "--" {
+			return args[i+1:], queryOnly, true
+		}
+		if !strings.HasPrefix(a.text, "-") || a.text == "-" {
+			return args[i:], queryOnly, true
+		}
+		for j := 1; j < len(a.text); j++ {
+			switch a.text[j] {
+			case 'p':
+			case 'v', 'V':
+				queryOnly = true
+			default:
+				return nil, false, false
+			}
+		}
+	}
+	return nil, queryOnly, true
+}
+
+func stripNiceOptions(args []shellWord) ([]shellWord, bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a.dynamic {
+			return nil, false
+		}
+		if a.text == "--" {
+			return args[i+1:], true
+		}
+		if a.text == "-n" || a.text == "--adjustment" {
+			if i+1 >= len(args) || args[i+1].dynamic || !niceIntRe.MatchString(args[i+1].text) {
+				return nil, false
+			}
+			i++
+			continue
+		}
+		if val, ok := strings.CutPrefix(a.text, "--adjustment="); ok {
+			if !niceIntRe.MatchString(val) {
+				return nil, false
+			}
+			continue
+		}
+		if strings.HasPrefix(a.text, "-n") && len(a.text) > 2 {
+			if !niceIntRe.MatchString(a.text[2:]) {
+				return nil, false
+			}
+			continue
+		}
+		if strings.HasPrefix(a.text, "-") && a.text != "-" {
+			return nil, false
+		}
+		return args[i:], true
+	}
+	return nil, true
+}
 
 // readOnlyGit accepts known subcommands and declines shell/config execution and file output options even on reads.
 // An unrecognized subcommand can be a configured alias, including a shell alias.
@@ -184,7 +264,7 @@ func readOnlyGit(words []shellWord) (string, bool) {
 	for len(args) > 0 {
 		option, _, inline := strings.Cut(args[0], "=")
 		switch option {
-		case "--no-pager", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs", "--no-literal-pathspecs", "--no-lazy-fetch":
+		case "-P", "--no-pager", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs", "--no-literal-pathspecs", "--no-lazy-fetch":
 			args = args[1:]
 		case "--version", "--help", "-v":
 			return option, len(args) == 1
@@ -231,7 +311,8 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 		}
 	}
 	switch sub {
-	case "status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "merge-base", "describe", "ls-tree", "grep", "rev-list":
+	case "status", "log", "diff", "diff-tree", "diff-index", "diff-files", "show", "rev-parse", "ls-files", "blame",
+		"merge-base", "describe", "ls-tree", "grep", "rev-list", "shortlog", "show-ref", "name-rev", "for-each-ref", "cherry":
 		return true
 	case "branch":
 		return refList(args, []string{"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current"})
@@ -246,26 +327,46 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 }
 
 func refList(args, extras []string) bool {
-	list := len(args) == 0
-	for _, arg := range args {
+	list := false
+	hasPositional := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		switch arg {
 		case "-l", "--list":
 			list = true
 		case "--":
-			return list
-		default:
-			flag, _, inline := strings.Cut(arg, "=")
-			if slices.Contains(extras, arg) {
-				list = true
-			} else if strings.HasPrefix(arg, "-") && !(inline && slices.Contains([]string{"--format", "--sort", "--color"}, flag)) {
-				return false
-			} else if !list {
-				// A positional name without --list creates a ref.
+			if i+1 < len(args) {
+				hasPositional = true
+			}
+			return !hasPositional || list
+		case "--color", "--no-color":
+		case "--format", "--sort":
+			if i+1 >= len(args) {
 				return false
 			}
+			i++
+		default:
+			if slices.Contains(extras, arg) {
+				list = true
+				continue
+			}
+			flag, _, inline := strings.Cut(arg, "=")
+			switch flag {
+			case "--merged", "--no-merged", "--contains", "--no-contains", "--points-at":
+				list = true
+				continue
+			case "--format", "--sort", "--color":
+				if inline {
+					continue
+				}
+			}
+			if strings.HasPrefix(arg, "-") {
+				return false
+			}
+			hasPositional = true
 		}
 	}
-	return list
+	return !hasPositional || list
 }
 
 func readOnlyGH(words []shellWord) bool {
@@ -306,7 +407,11 @@ func readOnlyUtility(command string, args []shellWord) bool {
 	case "rg", "grep", "egrep", "fgrep":
 		return readOnlyGrepArgs(values)
 	case "sort":
-		_, ok := fileOperandsWithShortArgs(args, "bcdfghiMmnRrsuVz", "kt", []string{"--reverse", "--unique", "--numeric-sort"})
+		_, ok := fileOperandsWithShortArgs(args, "bcdfghiMmnRrsuVz", "kt", []string{
+			"--reverse", "--unique", "--numeric-sort", "--version-sort", "--human-numeric-sort",
+			"--general-numeric-sort", "--ignore-case", "--ignore-leading-blanks", "--dictionary-order",
+			"--month-sort", "--stable", "--zero-terminated", "--check",
+		})
 		return ok
 	case "uniq":
 		paths, ok := uniqReadOnlyOperands(args)
@@ -316,7 +421,9 @@ func readOnlyUtility(command string, args []shellWord) bool {
 	case "jq":
 		return lacksOptionPrefix(values, "--run-tests")
 	case "tree":
-		_, ok := fileOperandsWithShortArgs(args, "aAdDfFiJlnNpqQrstuUx", "LIP", nil)
+		_, ok := fileOperandsWithShortArgs(args, "aAdDfFiJlnNpqQrstuUx", "LIP", []string{
+			"--dirsfirst", "--noreport", "--gitignore", "--prune",
+		})
 		return ok
 	case "column", "fold", "expand", "unexpand", "fmt", "rev", "strings", "tac", "comm":
 		return true
@@ -413,7 +520,7 @@ func safeDate(args []shellWord) bool {
 		}
 		switch {
 		case arg.text == "-u", arg.text == "--utc", arg.text == "--universal",
-			arg.text == "-R", arg.text == "--rfc-email",
+			arg.text == "-R", arg.text == "--rfc-email", arg.text == "--rfc-2822",
 			strings.HasPrefix(arg.text, "+"):
 			continue
 		case strings.HasPrefix(arg.text, "-I"):

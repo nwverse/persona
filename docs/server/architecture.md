@@ -1962,9 +1962,22 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `Todo`, a gate as its record, the task as written, and the decisions store's absence as its error. `task_tools.go`
   (#19908's lane) compiles unchanged through one-line forwarders. The rest of the Core Task's root code stays: the reads
   (`task_reads.go`) and the stages (`task_stages.go`, `task_stage_kind.go`) read and write the to-do book, the task view
-  and revision books, the reports' stage book and the fleet's interactions under their locks, and `task_writes.go` and
-  `task_links.go` hold the root's side of `assistant/task/taskapp`'s `Host`. The root's integration tests of the tools
-  stay in the root; the tools' own tests are the component's, on a `platformtest.FakeBase`.
+  and revision books, the reports' stage book and the fleet's interactions under their locks. The root's integration
+  tests of the tools stay in the root; the tools' own tests are the component's, on a `platformtest.FakeBase`.
+- **The Core Task's write routes** are `assistant/task/routes`, beside its read routes (#7891; step 1 of the move plan
+  on #19908): they install a task's write routes behind the kernel's setting and an extension's scope, and answer the
+  quiet write, the owner's check before a task's links and prerequisites, a missing task's 404 and the link routes'
+  errors. `task_writes.go` and `task_links.go` moved with the codemod (`server/scripts/assistant_extract/taskroutes.map`
+  has the replay command and the hand edits, so an open branch of #19908 can replay the move). They hold no state, so
+  the root makes them at each use through `taskRoutesOf(s)` (`taskroutes_wire.go`, with their `Host` over
+  `platform.Base` and `platform.Routes`), and the `Service` gains neither a field nor a method. Their `Host` asks the
+  to-do book in narrow words: whether an extension may see a task, an edit answered as the task written, whether a task
+  is found, and the book's error when it cannot be loaded. `service.go`, `bus.go` and the to-do and task files (#19908's
+  lane) compile unchanged through one-line forwarders. The root's own part of the writes and links stays in
+  `taskroutes_wire.go`: the task as written from the root's `Todo`, and the root's side of `assistant/task/taskapp`'s
+  `Host` (the inbox commit, the repository links), which read and write the to-do book under its locks. The root's
+  integration tests of the routes stay in the root; the routes' own tests are the component's, on a
+  `platformtest.FakeBase`.
 - **Tell Health** is `assistant/healthtell` (#7891, #14714): the receipt route (`POST /api/v1/assistant/health/tell`),
   the training chat's pointer, and the single worker that delivers the kept sentences in order to the day's training
   chat or to a new Health conversation. `health_tell.go` moved with the codemod
@@ -2001,6 +2014,18 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   integration tests (the extension trust's rule through a whole `Service`, and the bus's `entities.session_links`)
   stay in the root and read the graph through its routes, so the component has no test hooks; the tests that need
   only the store and the sessions are the component's, on a `platformtest.FakeBase`.
+- **The Task Workspace board's projection** is `assistant/task/workspace` (#7891; step 2 of the move plan on #19908):
+  the To-dos board's status groups with goal folding, its direction groups, sidebar tree and counts, its project groups,
+  a to-do's effective direction, and the projected-view predicates they share. `todo_board_projection.go` moved with the
+  codemod (`server/scripts/assistant_extract/workspace.map` has the replay command, which runs only after the two
+  commits that prepared the root's side, and the hand edits). It uses no `Service` member and holds no state, so it is a
+  package of functions with no `Host`: it reads a listed to-do through `workspace.Row` and `workspace.DirectionRow`,
+  which the root's listed rows answer in `todo_board_rows.go` (the section from `classifyBoardSection`, the owner from
+  the direction tree's `taskOwner`), and the names the rest of the root calls it by stay as one-line root functions, so
+  the files of #19908's lane compile unchanged. The rest of the board's root code stays: the section of a listed to-do,
+  the board's pending decisions (`todo_board_contract.go`), the to-do book's index (`todo_read_neighborhood.go`), the
+  view's mapping to the root's triage, the push attention gate and the module's port (`modules_task_workspace.go`). The
+  root's board tests build the root's listed rows and stay in the root; the package's own tests run on fake rows.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
