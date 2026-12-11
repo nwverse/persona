@@ -108,7 +108,7 @@ func TestSpaceConversationCatalogAndRegistrationLookup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := d.pool.Exec(ctx, `UPDATE assistant_conversation_spaces SET noted_at=$2
+	if _, err := d.pool.Exec(ctx, `UPDATE assistant_conversation_spaces SET noted_at=$1
 		WHERE session_id IN ('space-new','space-old','space-main','space-other')`, oldAt.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}

@@ -1116,6 +1116,13 @@ func TestProfileKeepsRegisteredSpaceConversations(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	s.invalidateSpaceCatalog()
+	if catalog, err := database.SpaceConversations(ctx); err != nil || len(catalog) != 2 {
+		t.Fatalf("space catalog = %+v, %v", catalog, err)
+	}
+	if refs, ok := s.spaceKeepRefs(ctx); !ok || len(refs) != 2 {
+		t.Fatalf("space keep refs = %+v, ok=%v", refs, ok)
+	}
 	has := func(p *Profile, id string) bool {
 		return p != nil && slices.Contains(p.Keep, SessionRef{MachineID: "server", SessionID: id})
 	}

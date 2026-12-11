@@ -128,7 +128,7 @@ func (d *DB) ConversationRegistrations(ctx context.Context, id string) ([]SpaceC
 	}
 	rows, err := d.pool.Query(ctx, `WITH ids AS (
 		SELECT machine_id, session_id FROM assistant_conversation_spaces
-		WHERE session_id = $1 OR (char_length($1) >= 8 AND starts_with(session_id, $1))
+		WHERE session_id = $1::text OR (char_length($1::text) >= 8 AND starts_with(session_id, $1::text))
 	)
 	SELECT `+spaceConversationColumns+` `+spaceConversationJoins+`
 	ORDER BY ids.machine_id, ids.session_id`, id)

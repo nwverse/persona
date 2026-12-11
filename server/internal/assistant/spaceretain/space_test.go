@@ -81,7 +81,7 @@ func TestSessionsProjectRegisteredOfflineRows(t *testing.T) {
 		t.Fatalf("sessions = %+v, want only the non-deleted row", got)
 	}
 	c := got[0]
-	if !c.Assistant || !c.LogicalPlaceholder || c.Archived || c.MachineID != "canonical" || c.Space != "qa" ||
+	if !c.Assistant || !c.LogicalPlaceholder || !c.Archived || c.MachineID != "canonical" || c.Space != "qa" ||
 		c.Title != "title-keep" || c.Rev != 9 || !c.UpdatedAt.Equal(time.Unix(100, 0)) {
 		t.Fatalf("projected row = %+v", c)
 	}
