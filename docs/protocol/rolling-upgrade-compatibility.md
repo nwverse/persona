@@ -817,6 +817,8 @@ side is the next step of #22393.
 | Any hub | Unchanged: the request never reaches it, and `manager_features` is the manager's own field of `node.configure`. |
 | New node, manager from before the `program` mark (#29255) | A program's `claude -p` prompt carries a mark the manager does not know, which it reads as `unverified`: the line is not kept, as the newer manager does not keep it. |
 | Older node, manager that knows `program` | No line carries the mark: a program's prompt is judged as before, and may be kept as `owner_typed`. |
+| New node, manager from before `reply` (#29254) | The manager ignores the field: the line is kept as before, without the reply. |
+| Older node, manager that keeps `reply` | No line carries one: the column stays empty and the triage shows the line as before. |
 
 ### Titles of new sessions in Claude's desktop app (#13728)
 

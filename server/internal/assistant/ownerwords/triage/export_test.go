@@ -31,3 +31,6 @@ var AnswerSchema = answerSchemaBody
 
 // InputMax is the most bytes of input one call is sent.
 const InputMax = inputMax
+
+// ReplyMax is how much of an assistant reply the model is shown, in characters.
+const ReplyMax = replyMax
