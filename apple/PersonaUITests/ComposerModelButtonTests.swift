@@ -39,11 +39,14 @@ final class ComposerModelButtonTests: XCTestCase {
         super.tearDown()
     }
 
-    @MainActor private func launch(_ extra: [String] = []) {
+    /// The widget chat, with no draft from an earlier run (`-openDraftsFresh`: a test that failed before clearing its
+    /// draft leaves none for the next) unless `keepingDrafts` (the second launch of a test that left one on purpose).
+    @MainActor private func launch(_ extra: [String] = [], keepingDrafts: Bool = false) {
         app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         app.launchArguments = ["-pairURL", pair, "-app.tab", "chats", "-dev.openChat", Self.widget, "-tab", "dev",
-                               "-openAgentsFresh", "YES", "-openChatsFresh", "YES"] + extra
+                               "-openAgentsFresh", "YES", "-openChatsFresh", "YES",
+                               "-openDraftsFresh", keepingDrafts ? "NO" : "YES"] + extra
         app.launchPinned()
     }
 
@@ -108,7 +111,7 @@ final class ComposerModelButtonTests: XCTestCase {
 
     /// The chat opened again, its composer open with the draft; the field cannot be tapped while the chat is disabled.
     @MainActor private func reopenWithDraft() -> XCUIElement {
-        launch()
+        launch(keepingDrafts: true)
         let modes = app.buttons["shell-composer-modes"]
         XCTAssertTrue(modes.waitForExistence(timeout: 20), "the composer's model button, kept by the draft:\n\(app.debugDescription)")
         return modes

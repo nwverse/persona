@@ -3451,7 +3451,7 @@ The lens then jumped on by 33–50 ms of its 0.65 s glide in one frame, by up to
   Anything else the page sets around an island goes there too.
 - Against the mock, a chat opened while its manager was offline stayed unable to send after the manager came back until
   the app connected again: the hub's `managers` event did not have the app read the manager list again (no
-  `GET /api/v1/managers` followed it), so `ComposerModelButtonTests` leaves the app and comes back.
+  `GET /api/v1/managers` followed it; #29387), so `ComposerModelButtonTests` leaves the app and comes back.
 - The menu in the island reads nothing that a push changes: the composer reads what it shows and hands it in
   (`SessionModesMenu.Shown`), and its session is compared without the fields every push changes (`SessionModesMenu.drawn`), so
   a missed field costs a replacement, never a stale menu. Equality through a `Binding` is always true (both sides read the
