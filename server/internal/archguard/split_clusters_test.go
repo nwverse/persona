@@ -349,6 +349,12 @@ var movedClusters = []struct {
 	// logical_calls.go call) matches no prefix; the root's models_lark_agent_existing_test.go is a test, which this
 	// check does not read.
 	{"assistant", "assistant/larkagentmodel", []string{"models_lark_agent_existing"}, nil},
+	// The Orca chat default (#7891, #17650): a person's New Agent start that keeps New Agent's default sent to the
+	// computer's Orca chat launcher, and default_opens on New Agent's launchers route, in the models component beside
+	// the launchers it reads. models_wire.go (the OrcaChats interface service.go names, the devices' switch as the
+	// Host's OrcaChatStarts and the forwarder agents_start.go calls) matches no prefix; the root's integration tests
+	// keep their file's name.
+	{"assistant", "assistant/models", []string{"orca_chat_default"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
