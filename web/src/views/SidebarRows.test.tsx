@@ -309,6 +309,8 @@ describe("Persona's main row", () => {
     expect(link(html)).toContain(`aria-label="${t("sidebar.main_chat")}"`);
     expect(link(html)).toContain(`title="${t("sidebar.main_chat")}"`);
     expect(link(html)).toContain(`aria-description="${t("sidebar.persona_main")}"`);
+    // a ⌘-click, a middle click or a new tab opens the main chat, not the Start page (`/`)
+    expect(link(html)).toContain('href="/persona"');
     // an icon: nothing written beside it, so neither the name "Persona" nor a face
     expect(html.replace(/<[^>]+>/g, "")).toBe("");
     expect(html).not.toContain("<img");
@@ -339,8 +341,8 @@ describe("Persona's main row", () => {
   it("draws no ⋯ without it", () => {
     expect(renderToStaticMarkup(<PersonaRow {...props} main={undefined} active={false} />)).not.toContain("对话操作");
   });
-  it("whose menu has only 复制会话 ID and 结束…", () => {
-    expect(conversationMenuItems(main, { main: true }).map((i) => i.key)).toEqual(["copy", "end"]);
+  it("whose menu has only 复制会话 ID and 结束… after Open in new tab", () => {
+    expect(conversationMenuItems(main, { main: true }).map((i) => i.key)).toEqual(["open-tab", "copy", "end"]);
   });
 });
 

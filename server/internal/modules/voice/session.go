@@ -469,6 +469,7 @@ func (c *conversation) negotiate(s *startFrame) error {
 		c.av = newAvatarStage()
 		c.typed.Store(true)
 		c.pl.avatarCalls.Store(c.av.token, c)
+		c.pl.posters.refresh() // the avatar's poster as the service has it now, in the background (avatar_poster.go)
 	}
 	machine, session, recent := s.Target.MachineID, s.Target.SessionID, appRecent(c.language(), s.Recent)
 	c.toneConv = session

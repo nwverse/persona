@@ -461,7 +461,7 @@ struct ChatLines {
         case .tools(let steps): return steps.flatMap { step in
             switch step {
             case .call(let call): return [call.use] + [call.result].compactMap { $0 }
-            case .thought(let i), .folded(let i): return [i]
+            case .thought(let i), .folded(let i), .planResult(let i): return [i]
             }
         }
         }
@@ -558,7 +558,7 @@ struct ChatLines {
                         // Only compactions (/compact): dividers across the chat, no work line to open.
                         let dividers = work.filter { if case .notice(let i) = $0 { i.compact != nil } else { false } }.map { ChatLine.row($0) }
                         out.insert(contentsOf: dividers, at: workIndex)
-                    } else if !items.isEmpty || live || (!activity.collaboration.isEmpty && !childPlaces.isEmpty) {
+                    } else if items.contains(where: { !$0.isPlanResult }) || live || (!activity.collaboration.isEmpty && !childPlaces.isEmpty) {
                         // The answer and an interrupt end the exchange too; an idle compaction after it does not.
                         let ending = seg.rows.indices.filter { !after.contains($0) }.map { seg.rows[$0] }
                             + (k == segments.count - 1 ? t.trailing : [])
@@ -749,8 +749,13 @@ struct ChatLines {
             }
             if case .work(let id, let items, let live, _, _) = line.content, isOpen(id, live: live), !items.isEmpty {
                 // The BeautifulUI style folds runs of tool calls into a line of chips; the others list every step.
-                out += Self.gridAgents(chipRuns ? runLines(group: id, items: items)
-                    : items.enumerated().map { .workStep(group: id, item: $0.element, first: $0.offset == 0) })
+                let plan = ChatPlan.card(in: items)
+                let items = items.filter { !$0.isPlanResult }
+                guard !items.isEmpty else { continue }
+                out += Self.gridAgents(chipRuns ? runLines(group: id, items: items, plan: plan)
+                    : items.enumerated().map { index, item in
+                        .workStep(group: id, item: item, first: index == 0, plan: plan?.callID == item.id ? plan : nil)
+                    })
                 out.append(.workEnd(group: id, count: items.reduce(0) { n, item in
                     if case .step(.folded(let f)) = item { n + (f.fold.map { $0.tools + $0.thoughts } ?? 1) } else { n + 1 }
                 }, files: chipRuns ? Self.changedFiles(items) : [])) // the BeautifulUI style shows them
@@ -811,12 +816,13 @@ struct ChatLines {
     /// An open work line's steps: two or more tool calls in a row fold into one line of chips (`ToolRunRow`); opened,
     /// their rows follow it, one lazy line per call as before. Thoughts, notices and words stay lines of their own, and
     /// so does a call that went to the background: its row says how the task went (Background · Done).
-    func runLines(group: String, items: [WorkItem]) -> [ChatLine] {
+    func runLines(group: String, items: [WorkItem], plan: ChatPlan?) -> [ChatLine] {
         var out: [ChatLine] = []
-        for piece in runs(items) {
+        for piece in runs(items, planCallID: plan?.callID) {
             switch piece {
             case .item(let n):
-                out.append(.workStep(group: group, item: items[n], first: n == 0))
+                let item = items[n]
+                out.append(.workStep(group: group, item: item, first: n == 0, plan: plan?.callID == item.id ? plan : nil))
             case .run(let calls, let start, let key):
                 guard calls.count > 1 else {
                     out.append(.workStep(group: group, item: .step(.call(calls[0])), first: start == 0))
@@ -837,7 +843,7 @@ struct ChatLines {
     /// Each run's key is its first call's id, except the first run of a stretch of calls, which takes the stretch's
     /// first call: a call that goes to the background leaves its run (its row says how the task went), and when it was
     /// the first one the run went on under a new id and an opened run closed (#5602). Now it keeps the id it had.
-    private func runs(_ items: [WorkItem]) -> [RunPiece] {
+    private func runs(_ items: [WorkItem], planCallID: String?) -> [RunPiece] {
         var out: [RunPiece] = []
         var run: [ToolCall] = []
         var runStart = 0
@@ -853,7 +859,7 @@ struct ChatLines {
             }
             run = []
         }
-        for (n, item) in items.enumerated() {
+        for (n, item) in items.enumerated() where !item.isPlanResult {
             guard case .step(.call(let c)) = item else {
                 flush()
                 stretch = nil
@@ -864,7 +870,7 @@ struct ChatLines {
             if !inStretch { stretch = c.id }
             inStretch = true
             // A subagent's card is a line of its own (or in a grid), a plan's line has its bar under it.
-            if foldsIntoRun(c), !SubagentCard.isAgent(c), ToolPresentation.baseName(c.name) != "TodoWrite" {
+            if foldsIntoRun(c), !SubagentCard.isAgent(c), c.id != planCallID, ToolPresentation.baseName(c.name) != "TodoWrite" {
                 if run.isEmpty { runStart = n }
                 run.append(c)
                 continue
@@ -880,7 +886,7 @@ struct ChatLines {
 
     /// The run line (`runLines`) a call is folded into, if it is.
     func runID(holding call: String, group: String, items: [WorkItem]) -> String? {
-        for case .run(let calls, _, let key) in runs(items) where calls.count > 1 && calls.contains(where: { $0.id == call }) {
+        for case .run(let calls, _, let key) in runs(items, planCallID: ChatPlan.card(in: items)?.callID) where calls.count > 1 && calls.contains(where: { $0.id == call }) {
             return group + "/run-" + key
         }
         return nil
@@ -913,6 +919,7 @@ struct ChatLines {
         switch row {
         case .tools(let steps):
             return steps.contains { step in
+                if case .planResult = step { return false }
                 guard collaborationRoles, case .call(let call) = step else { return true }
                 return CollaborationCall.handle(call) == nil
             }
@@ -976,7 +983,7 @@ struct ChatLines {
                 case .call(let call):
                     return followsStop(call.use) || call.result.map(resultFollowsStop) == true
                         || call.results.contains(where: resultFollowsStop)
-                case .thought(let item), .folded(let item): return followsStop(item)
+                case .thought(let item), .folded(let item), .planResult(let item): return followsStop(item)
                 }
             }
         }
@@ -1480,13 +1487,6 @@ extension ChatLines {
             return candidates.first { $0 != newestID }
         }
         return pick(from: visibleLines) ?? pick(from: drawnLines) ?? newestID
-    }
-
-    /// Whether the newest plan's inline row is currently reported in `visibleLines`.
-    nonisolated static func isPlanLineVisible(planCallID: String?, visibleLines: [String]) -> Bool {
-        guard let callID = planCallID else { return false }
-        let suffix = "/" + callID
-        return visibleLines.contains { $0.hasSuffix(suffix) }
     }
 }
 

@@ -486,9 +486,10 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 		}
 	}
 	cachedKnown := foundMachine && (name == "claude" || managedInScope || slices.ContainsFunc(seen, func(l proto.Launcher) bool { return l.Name == name }))
-	if cachedKnown {
-		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false)); ok {
-			return l, true
+	_, snapshot := inheritanceSnapshotFrom(ctx)
+	if cachedKnown || snapshot {
+		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false)); ok || snapshot {
+			return l, ok
 		}
 	}
 	// When the cached machine snapshot does not contain name (or machine is absent from the cache), query the live
@@ -647,6 +648,10 @@ func (c *Component) InboxModelCheckAgentAllowed(ctx context.Context, machine, na
 
 func (c *Component) LarkAgentModelCheckAgentAllowed(ctx context.Context, machine, name, agent string) bool {
 	l, ok := c.TargetMachineLauncher(ctx, machine, name)
+	return larkAgentLauncherAllowed(l, ok, agent)
+}
+
+func larkAgentLauncherAllowed(l assistantwire.ConfiguredLauncher, ok bool, agent string) bool {
 	if ok {
 		if src := compat.Source(l.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
 			return false

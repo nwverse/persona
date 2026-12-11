@@ -133,7 +133,7 @@ func (c *conversation) connect(woken bool) error {
 		} else if c.version >= 2 {
 			ready["protocol"], ready["features"], ready["target"] = infoProtocol, features, c.target.frame()
 			if c.av != nil { // the call negotiated the avatar (avatar_stage.go)
-				ready["features"], ready["avatar"] = append(slices.Clone(features), "avatar"), c.av.readyFrame()
+				ready["features"], ready["avatar"] = append(slices.Clone(features), "avatar"), c.av.readyFrame(c.pl.posters.version())
 			}
 		}
 		c.sendApp(ready)
