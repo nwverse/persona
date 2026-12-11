@@ -314,6 +314,11 @@ var movedClusters = []struct {
 	// than "meeting_transcribe", which names no cluster of its own.
 	{"assistant", "assistant/exttranscribe", []string{"extension_transcribe", "meeting_transcribe_ext",
 		"meeting_transcribe_job"}, nil},
+	// The workout uploads (#7891): the phone's report of a finished workout, its checks, the report task in the Health
+	// space with its receipt, and the strength report's prompt assembled when the task runs. healthworkouts_wire.go
+	// (the accessor, the Host and the routes' forwarder service.go calls) matches no prefix, and health_layer.go (the
+	// Health module's adapter) stays in the root; the root's integration tests keep their file's name.
+	{"assistant", "assistant/workouts", []string{"workouts"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
