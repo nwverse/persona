@@ -875,7 +875,7 @@ func (s *Service) listedSessions(ctx context.Context, machine string) ([]proto.S
 func (s *Service) decorateTodos(mid string, list []proto.Session) {
 	r := &s.fleet.rep
 	r.mu.RLock()
-	convworkadapt.DecorateLinks(mid, list, r.links, r.completed, r.quiet)
+	fleetinventory.DecorateTodoLinks(mid, list, r.links, r.completed, r.quiet)
 	r.mu.RUnlock()
 	s.todos.mu.RLock()
 	convworkadapt.Decorate(list, time.Now(), func(yield func(convworkadapt.Record)) {

@@ -1,13 +1,13 @@
-package convworkadapt
+package fleetinventory
 
 import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// DecorateLinks applies the fleet report's agent-session todo ownership and quiet mark to one machine's rows. It is
-// the part of fleet_sessions.go's todo decoration that does not need the Service.
-func DecorateLinks(machine string, sessions []proto.Session, links, completed map[[2]string]assistantwire.TodoLink,
+// DecorateTodoLinks applies the fleet report's agent-session todo ownership and quiet mark to one machine's rows.
+// It lives here rather than in the convwork adapter because its map keys are fleet session pairs, not domain output.
+func DecorateTodoLinks(machine string, sessions []proto.Session, links, completed map[[2]string]assistantwire.TodoLink,
 	quiet map[[2]string]bool) {
 	for i := range sessions {
 		key := [2]string{machine, sessions[i].SessionID}
