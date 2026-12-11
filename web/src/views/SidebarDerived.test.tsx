@@ -284,7 +284,7 @@ describe("SidebarDerived pinned directions and expansion", () => {
     writeSidebarDerivedNav(true);
 
     await act(async () => {
-      root.render(<Sidebar route={{ name: "persona", id: "lead-1" }} onSearch={() => {}} onNewAgent={() => {}} />);
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
     });
     await settle();
 
