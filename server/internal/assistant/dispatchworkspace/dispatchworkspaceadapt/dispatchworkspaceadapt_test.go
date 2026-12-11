@@ -19,9 +19,9 @@ func TestResolveRecord(t *testing.T) {
 
 func TestResolveRecordMapsFailureCode(t *testing.T) {
 	got := dispatchworkspaceadapt.Resolve(dispatchworkspaceadapt.Record{
-		CallerSpace:  "example-space",
-		SpaceDir:     "/state/tracks/example-space",
-		Cwd:          "/state/assistant",
+		CallerSpace:   "example-space",
+		SpaceDir:      "/state/tracks/example-space",
+		Cwd:           "/state/assistant",
 		MainAssistant: true,
 	})
 	if got.Failure != "dispatchworkspace.cwd.main_assistant" {

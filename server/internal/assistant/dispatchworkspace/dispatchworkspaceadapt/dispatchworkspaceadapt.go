@@ -10,12 +10,12 @@ import (
 // Record is the raw dispatch facts the manager gathered and, on return, the resolved decision. It is the adapter's
 // contract-shaped record: plain strings cross the boundary here and nowhere in the core.
 type Record struct {
-	CallerSpace  string `json:"caller_space,omitempty"`
-	SpaceDir     string `json:"space_dir,omitempty"`
-	Cwd          string `json:"cwd,omitempty"`
-	Workspace    string `json:"workspace,omitempty"`
-	ForeignSpace string `json:"foreign_space,omitempty"`
-	MainAssistant bool  `json:"main_assistant,omitempty"`
+	CallerSpace   string `json:"caller_space,omitempty"`
+	SpaceDir      string `json:"space_dir,omitempty"`
+	Cwd           string `json:"cwd,omitempty"`
+	Workspace     string `json:"workspace,omitempty"`
+	ForeignSpace  string `json:"foreign_space,omitempty"`
+	MainAssistant bool   `json:"main_assistant,omitempty"`
 
 	Mode          string `json:"mode,omitempty"`
 	Space         string `json:"space,omitempty"`

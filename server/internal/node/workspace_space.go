@@ -357,7 +357,11 @@ func (n *Node) applySpaceClaudeLaunch(cwd, settingsPath string, dirs []string) (
 		env[categoriesEnv] = receipt.Categories
 		settings["env"] = env
 	}
-	path, err := writeSettings(n.dir, "space-"+receipt.TodoID+"-settings.json", settings)
+	rawSettings, err := json.Marshal(settings)
+	if err != nil {
+		return settingsPath, dirs, fmt.Errorf("encode Claude settings for Space workspace: %w", err)
+	}
+	path, err := writeSettings(n.dir, "space-"+receipt.TodoID+"-settings.json", rawSettings)
 	if err != nil {
 		return settingsPath, dirs, fmt.Errorf("write Claude settings for Space workspace: %w", err)
 	}
