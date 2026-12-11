@@ -216,8 +216,8 @@ describe("AgentMenus controlled mode", () => {
     ]);
     openAgentMore();
     expect(menuLabels(1)).toEqual([
-      t("agentmenus.mute"), t("agentmenus.move_to_other_todo"), t("agentmenus.unlink"), t("agentmenus.hand_to_persona"),
-      t("agentmenus.open_in_split"), t("lib-node-actions.copy_session_id"), t("agentmenus.copy_folder"), t("agentmenus.copy_resume"), "Git", t("agentmenus.delete_chat"),
+      t("agentmenus.open_in_split"), "Git", t("agentmenus.move_to_other_todo"), t("agentmenus.unlink"), t("agentmenus.hand_to_persona"),
+      t("agentmenus.mute"), t("lib-node-actions.copy_session_id"), t("agentmenus.copy_folder"), t("agentmenus.copy_resume"), t("agentmenus.delete_chat"),
     ]);
     await act(async () => { menuButton(t("agentmenus.mark_seen"))!.click(); });
     expect(mocks.markRowSeen).toHaveBeenCalledWith(s);
