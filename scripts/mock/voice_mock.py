@@ -36,6 +36,23 @@ What it adds, under /api/v1/extensions and the old /api/v1/plugins alike:
                                                does; a repeated value is kept in `holds` and answered by nothing. While
                                                held the script's own pause and wake send no link frame (the call stays
                                                paused till the off). A meeting call ignores it
+  GET  …/voice/avatar/ws?token=…               #29298, feature `avatar` (docs/assistant/voice.md 5.13): off until GET
+                                               /mock/voice2?avatar=on, so every other test sees the call as before. A
+                                               start that offers {"avatar": {"video": ["h264"], "audio": ["opus"]}} then
+                                               gets `avatar` in ready's features and ready.avatar {state: starting,
+                                               token}, then avatar{live}, and every binary frame with its type byte:
+                                               0x02 Opus ([gen 4B][pts_us 8B] + packet) while the voice speaks, 0x01
+                                               PCM otherwise; GET …/voice/avatar/ws?token=<token> (404
+                                               avatar_not_found for any other; a newer one closes the older, 1000
+                                               replaced) gets the made-up face (scripts/mock/avatar/fixture.bin,
+                                               make_fixture.sh) once the app said avatar_view{on:true}, from a keyframe:
+                                               teal idle pictures (gen 0) between replies, orange speech pictures with
+                                               the reply's gen while the voice speaks. A clear says the cut gen and three
+                                               more pictures of it follow on the video socket (late ones the app drops).
+                                               ?avatar_video=stop|on stops and restarts the pictures (the socket stays);
+                                               ?avatar_reply=on|off has every call with an avatar speak or stop now;
+                                               /mock/voice2 lists avatar_views (the app's on/off, oldest first),
+                                               avatar_sockets (opened), avatar_sent (pictures by kind) and avatar_clears
 The model configuration's use plugin.voice comes from mock_hub.py's own MOCK_VOICE code.
 
 The script (seconds after ready): the user's words come in as captions (partial, then final) and the voice hands them
@@ -63,7 +80,11 @@ PACE = float(os.environ.get("MOCK_VOICE_PACE") or "1")
 # the app's hold frame pauses the upstream until its off.
 FEATURES = ["target", "runs", "asks", "resume", "suspend", "speech_gate", "hold"]
 LOG = {"starts": [], "texts": [], "interrupts": 0, "resends": [], "audio": 0, "audio_bytes": 0, "audio_sizes": {}, "audio_silent": 0, "steps": [], "closes": 0, "voices": 0,
-       "speaks": [], "talks_ignored": 0, "holds": []}
+       "speaks": [], "talks_ignored": 0, "holds": [],
+       "avatar_views": [], "avatar_sockets": 0, "avatar_sent": {"idle": 0, "speech": 0, "stale": 0, "voice": 0}, "avatar_clears": []}
+# The talking-head avatar (#29298): whether the extension has one (off: as before it), and whether its pictures flow.
+AVATAR = {"mode": "off", "video": "on"}
+AVATAR_MODES = ("off", "on")
 # voice_meeting_mock.py once install loaded it: the meeting calls (#3862 phase 4).
 MEETING = None
 # How POST …/speak answers (#5004): ok the tone, fail a 502 upstream_failed, slow the tone after SPEAK_SLOW seconds,
@@ -170,13 +191,25 @@ def install(hub):
                 SPEAK["seconds"] = max(0.0, min(60.0, float((q.get("speak_seconds") or [SPEAK["seconds"]])[0])))
             except ValueError:
                 pass
+            avatar_how = (q.get("avatar") or [None])[0]
+            if avatar_how in AVATAR_MODES:
+                AVATAR["mode"] = avatar_how
+            video_how = (q.get("avatar_video") or [None])[0]
+            if video_how in ("on", "stop"):
+                AVATAR["video"] = video_how
+            reply_how = (q.get("avatar_reply") or [None])[0]
+            if reply_how in ("on", "off"):
+                with CALLS_LOCK:
+                    calls = [c for c in CALLS if c.media is not None]
+                for call in calls:
+                    call.speak(reply_how == "on")
             if (q.get("unprompted") or [None])[0] == "1":
                 with CALLS_LOCK:
                     calls = list(CALLS)
                 for call in calls:
                     call.unprompted()
             handler.send_json(dict(LOG, pace=PACE, voices_mode=VOICES["mode"] or "ok", speak_mode=SPEAK["mode"],
-                                   speak_seconds=SPEAK["seconds"]))
+                                   speak_seconds=SPEAK["seconds"], avatar_mode=AVATAR["mode"], avatar_video=AVATAR["video"]))
             return True
         if p == "/api/v1/extensions":
             handler.send_json({"extensions": [extension()]})
@@ -205,6 +238,8 @@ def install(hub):
                 handler.send_json(detail())
             elif rest == "ws":
                 serve(hub, handler)
+            elif rest == "avatar/ws":
+                serve_avatar(handler, q)
             else:
                 handler.send_json({"error": "not found"}, 404)
             return True
@@ -409,7 +444,12 @@ class Call:
         # the app put the call on hold (#9290): its upstream stays paused till the off
         self.held = False
         LOG["starts"].append({k: start.get(k) for k in ("model", "voice", "protocol", "target", "recent", "history", "resume",
-                                                        "echo_cancellation", "speech_gate", "surface")})
+                                                        "echo_cancellation", "speech_gate", "surface", "avatar")})
+        offer = start.get("avatar") if isinstance(start.get("avatar"), dict) else {}
+        # The extension has an avatar and the app takes what it sends (H.264 and Opus).
+        self.avatar = AVATAR["mode"] == "on" and "h264" in (offer.get("video") or []) and "opus" in (offer.get("audio") or [])
+        self.media = Media(self) if self.avatar else None
+        self.avatar_token = uuid.uuid4().hex if self.avatar else None
 
     # frames out
 
@@ -452,6 +492,10 @@ class Call:
             self.link("live")
 
     def speak(self, on):
+        if self.media is not None:  # the avatar speaks: its Opus and pictures, on its own clock
+            self.speaking = on
+            self.media.reply(on)
+            return
         if on and not self.speaking:
             self.speaking = True
             threading.Thread(target=self._audio, daemon=True).start()
@@ -460,6 +504,8 @@ class Call:
 
     def _audio(self):  # 20 ms of 24 kHz PCM16 silence every 20 ms while the voice speaks
         chunk = bytes(960)
+        if self.avatar:  # with the avatar negotiated every binary frame has its type byte (0x01: PCM)
+            chunk = b"\x01" + chunk
         while self.open and self.speaking:
             try:
                 self.frame(0x2, chunk)
@@ -615,13 +661,19 @@ class Call:
         # which the request was acknowledged but no run was ever emitted.
         with CALLS_LOCK:
             CALLS.append(self)
-        self.say({"type": "ready", "protocol": 2, "features": features(), "input_rate": 16000, "output_rate": 24000,
+        ready = {"type": "ready", "protocol": 2, "features": features() + (["avatar"] if self.avatar else []),
+                  "input_rate": 16000, "output_rate": 24000,
                   "model": self.start.get("model") or self.hub.VOICE_MODELS["default"], "voice": self.start.get("voice"),
                   "target": {"machine_id": target.get("machine_id"), "session_id": target.get("session_id"),
                              "kind": "main" if self.label == "Persona" else "agent",
                              "title": (self.session or {}).get("title", ""),
-                             "agent_label": "" if self.label == "Persona" else "Claude Code", "machine_name": self.mid}})
+                             "agent_label": "" if self.label == "Persona" else "Claude Code", "machine_name": self.mid}}
+        if self.avatar:
+            ready["avatar"] = {"state": "starting", "token": self.avatar_token}
+        self.say(ready)
         threading.Thread(target=self.script, args=(time.monotonic(),), daemon=True).start()
+        if self.media is not None:
+            self.media.start()
         r = self.h.rfile
         try:
             while True:
@@ -652,7 +704,14 @@ class Call:
                     LOG["interrupts"] += 1
                     if self.speaking:
                         self.speak(False)
-                        self.say({"type": "clear"})
+                        if self.media is not None:
+                            self.media.clear()
+                        else:
+                            self.say({"type": "clear"})
+                elif kind == "avatar_view":
+                    LOG["avatar_views"].append(msg.get("on") is True)
+                    if self.media is not None:
+                        self.media.view(msg.get("on") is True)
                 elif kind == "text":
                     LOG["texts"].append(msg.get("text", ""))
                     self.caption("t%d" % len(LOG["texts"]), "user", msg.get("text", ""))
@@ -666,6 +725,8 @@ class Call:
             pass
         finally:
             self.open = False
+            if self.media is not None:
+                self.media.stop()
             with CALLS_LOCK:
                 if self in CALLS:
                     CALLS.remove(self)
@@ -677,3 +738,210 @@ class Call:
             if self.left_working:
                 self._state("idle")
             LOG["closes"] += 1
+
+
+# ---------- the talking-head avatar (#29298) ----------
+
+FIXTURE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "avatar", "fixture.bin")
+_FIXTURE = {}
+
+
+def fixture():
+    """The made-up face and voice (scripts/mock/avatar/make_fixture.swift): {'I': idle pictures, 'S': speech pictures,
+    'A': voice packets}, each a list of (keyframe, payload)."""
+    if not _FIXTURE:
+        data = open(FIXTURE_PATH, "rb").read()
+        assert data[:4] == b"PAVF" and data[4] == 1, "not an avatar fixture"
+        out, i = {"I": [], "S": [], "A": []}, 5
+        while i < len(data):
+            kind, flags = chr(data[i]), data[i + 1]
+            n = struct.unpack(">I", data[i + 4:i + 8])[0]
+            out[kind].append((bool(flags & 1), data[i + 8:i + 8 + n]))
+            i += 8 + n
+        _FIXTURE.update(out)
+    return _FIXTURE
+
+
+def opus_frame(gen, pts_us, packet):
+    return bytes([0x02]) + struct.pack(">IQ", gen, pts_us) + packet
+
+
+def video_frame(gen, pts_us, key, unit):
+    return bytes([0x11, 1 if key else 0]) + struct.pack(">IQ", gen, pts_us) + unit
+
+
+class Media:
+    """One call's avatar as the hub relays it: a 20 ms clock on the avatar's timeline (pts from the call's ready). While
+    a reply is spoken, every tick sends its voice packet (none where the hum is silent: Opus DTX leaves holes in the
+    times) and every second tick a speech picture with the reply's gen; between replies every second tick an idle
+    picture (gen 0). Pictures go only to an open video socket the app said it views, from a keyframe on."""
+
+    TICK = 0.02
+
+    def __init__(self, call):
+        self.call = call
+        self.lock = threading.Lock()
+        self.gen = 0
+        self.replying = False
+        self.viewing = False
+        self.socket = None
+        self.need_key = True
+        self.tick = 0
+        self.speech_at = 0  # the reply's tick count, 0 at its start
+        self.idle_at = 0
+        self.stale = []  # pictures of a cut reply still to send after its clear
+        self.running = False
+
+    def start(self):
+        self.running = True
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def stop(self):
+        self.running = False
+        with self.lock:
+            sock, self.socket = self.socket, None
+        if sock is not None:
+            sock.close()
+
+    def reply(self, on):
+        with self.lock:
+            if on and not self.replying:
+                self.gen += 1
+                self.replying, self.speech_at = True, 0
+            elif not on and self.replying:
+                self.replying, self.idle_at = False, 0
+
+    def clear(self):
+        """The voice cut off: clear with its gen at once, three more pictures of it in flight, then idle."""
+        with self.lock:
+            gen, at = self.gen, self.speech_at
+            self.replying, self.idle_at = False, 0
+            speech = fixture()["S"]
+            self.stale = [(gen, speech[(at // 2 + k) % len(speech)]) for k in range(3)]
+        LOG["avatar_clears"].append(gen)
+        self.call.say({"type": "clear", "gen": gen})
+
+    def view(self, on):
+        with self.lock:
+            self.viewing = on
+            if on:
+                self.need_key = True
+
+    def attach(self, sock):
+        """A newer video socket closes the older one (1000, replaced)."""
+        with self.lock:
+            old, self.socket = self.socket, sock
+            self.need_key = True
+        if old is not None:
+            old.close(b"replaced")
+
+    def detach(self, sock):
+        with self.lock:
+            if self.socket is sock:
+                self.socket = None
+
+    def run(self):
+        began = time.monotonic()
+        live_at = 8
+        f = fixture()
+        while self.running and self.call.open:
+            self.tick += 1
+            delay = began + self.tick * self.TICK - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            if self.tick == live_at:
+                try:
+                    self.call.say({"type": "avatar", "state": "live"})
+                except OSError:
+                    return
+            pts = self.tick * int(self.TICK * 1_000_000)
+            with self.lock:
+                replying, gen, sock, viewing = self.replying, self.gen, self.socket, self.viewing
+                if replying:
+                    at = self.speech_at
+                    self.speech_at += 1
+                else:
+                    at = self.idle_at
+                    self.idle_at += 1
+            if replying:
+                key, packet = f["A"][at % len(f["A"])]
+                # the hum's breath (0.8-1 s of each second) sends nothing, as DTX would
+                if (at * self.TICK) % 1.0 < 0.8:
+                    try:
+                        self.call.frame(0x2, opus_frame(gen, pts, packet))
+                        LOG["avatar_sent"]["voice"] += 1
+                    except OSError:
+                        return
+            # video only once live, viewed and on an open socket
+            if self.tick % 2 or self.tick < live_at or sock is None or not viewing or AVATAR["video"] != "on":
+                continue
+            with self.lock:
+                stale, self.stale = self.stale, []
+            for old_gen, (key, unit) in stale:
+                self.send(sock, video_frame(old_gen, pts, key, unit), "stale")
+            loop = f["S"] if replying else f["I"]
+            key, unit = loop[(at // 2) % len(loop)]
+            with self.lock:
+                if self.need_key and not key:
+                    continue
+                self.need_key = False
+            self.send(sock, video_frame(gen if replying else 0, pts, key, unit), "speech" if replying else "idle")
+
+    def send(self, sock, frame, kind):
+        try:
+            sock.send(0x2, frame)
+            LOG["avatar_sent"][kind] += 1
+        except OSError:
+            self.detach(sock)
+
+
+class _VideoSocket:
+    def __init__(self, h):
+        self.h, self.lock, self.open = h, threading.Lock(), True
+
+    def send(self, op, data):
+        n = len(data)
+        hdr = bytes([0x80 | op]) + (bytes([n]) if n < 126 else bytes([126]) + struct.pack(">H", n) if n < 65536 else bytes([127]) + struct.pack(">Q", n))
+        with self.lock:
+            if not self.open:
+                raise OSError("closed")
+            self.h.wfile.write(hdr + data)
+            self.h.wfile.flush()
+
+    def close(self, reason=None):
+        with self.lock:
+            if self.open and reason is not None:
+                try:
+                    payload = struct.pack(">H", 1000) + reason
+                    self.h.wfile.write(bytes([0x88, len(payload)]) + payload)
+                    self.h.wfile.flush()
+                except OSError:
+                    pass
+            self.open = False
+
+
+def serve_avatar(h, q):
+    """GET …/voice/avatar/ws?token=<ready.avatar.token>: that call's pictures; an unknown or ended token is a 404."""
+    token = (q.get("token") or [""])[0]
+    with CALLS_LOCK:
+        call = next((c for c in CALLS if c.media is not None and c.avatar_token == token), None)
+    if call is None:
+        h.send_json({"code": "avatar_not_found", "error": "no call with that avatar token"}, 404)
+        return
+    _upgrade(h)
+    LOG["avatar_sockets"] += 1
+    sock = _VideoSocket(h)
+    call.media.attach(sock)
+    try:
+        while sock.open:
+            frame = _read_frame(h.rfile)
+            if frame is None or frame[0] == 8:
+                break
+            if frame[0] == 9:
+                sock.send(0xA, frame[1])
+    except OSError:
+        pass
+    finally:
+        sock.close()
+        call.media.detach(sock)
+        h.close_connection = True

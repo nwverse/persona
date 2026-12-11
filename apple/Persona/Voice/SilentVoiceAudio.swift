@@ -15,6 +15,9 @@ import Foundation
     private var rate = VoiceFrame.defaultOutputRate
     private var until = Date.distantPast
     private var quiet: Task<Void, Never>?
+    /// The avatar's voice as it would sound (#29298), on the system's uptime as the player's timeline: its pictures
+    /// follow it as they follow a speaker's.
+    private var clock = VoicePlayerClock()
 
     func start(_ format: VoiceAudioFormat, uplink: VoiceUplink, events: @escaping @MainActor (VoiceAudioEvent) -> Void) throws {
         rate = format.outputRate
@@ -25,6 +28,13 @@ import Foundation
 
     /// Nothing goes up, so nothing of the voice comes back.
     var cancelsEcho: Bool { true }
+
+    func play(_ pcm: Data, at stamp: VoiceMediaStamp) {
+        clock.scheduled(Double(pcm.count / 2) / Double(max(rate, 1)), rendered: ProcessInfo.processInfo.systemUptime, stamp: stamp)
+        play(pcm)
+    }
+
+    var playhead: VoiceMediaStamp? { clock.playhead(heard: ProcessInfo.processInfo.systemUptime) }
 
     func play(_ pcm: Data) {
         let now = Date.now
@@ -44,6 +54,7 @@ import Foundation
     func cue(_ pcm: Data) {}
 
     func clear() {
+        clock.restart()
         quiet?.cancel()
         if until > .now { events?(.playing(false)) }
         until = .distantPast

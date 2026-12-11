@@ -274,6 +274,13 @@ struct VoiceDeps {
     var callEvents: (@MainActor (VoiceCallEvent) -> Void)? = nil
     /// Where a call of the group's extension and voice starts its jitter buffer, and what it learned as it ended.
     var leads = VoiceLeadMemory()
+    /// The avatar's picture decoder (#29298): VideoToolbox's; the tests' their own.
+    var avatarDecoder: @MainActor (@escaping @MainActor @Sendable (VoiceMediaStamp, VoiceAvatarPicture) -> Void) -> any VoiceAvatarDecoding
+        = { VoiceAvatarDecoder(onPicture: $0) }
+    /// The avatar's schedule clock, seconds on a monotonic clock (the tests move it by hand).
+    var avatarNow: @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Where the Show Avatar switch is kept.
+    var avatarDefaults: UserDefaults = .standard
 
     /// A system call to Persona (#9290): the system's audio session (`audio`, which its manager activates and
     /// deactivates as the system does), and its manager told what happens (`events`).
@@ -455,6 +462,13 @@ private enum VoiceRouteResult {
     private static var formats: [String: VoiceAudioFormat] = [:]
 
     @ObservationIgnored let deps: VoiceDeps
+    /// A system call's talking-head avatar (#29298): offered in `start`, alive only when `ready` lists `avatar`. Nil for
+    /// every other call (no screen shows one).
+    @ObservationIgnored private(set) var avatar: VoiceAvatar?
+    /// The route the call's socket went by: the avatar's socket goes the same way.
+    @ObservationIgnored private var avatarRoute: APIClient?
+    /// The avatar's voice decoder, for this connection's output rate.
+    @ObservationIgnored private var opus: VoiceOpusDecoder?
     @ObservationIgnored private var uplink = VoiceUplink()
     @ObservationIgnored private var audio: (any VoiceAudio)?
     @ObservationIgnored private var socket: (any VoiceSocket)?
@@ -517,6 +531,19 @@ private enum VoiceRouteResult {
         self.deps = deps
         format = Self.formats[Self.formatKey(key.group, extensionID)] ?? .provisional
         lastActivity = deps.clock.now
+        if surface == .call, meeting == nil { avatar = makeAvatar() }
+    }
+
+    private func makeAvatar() -> VoiceAvatar {
+        VoiceAvatar(deps: VoiceAvatarDeps(
+            open: { [weak self] token in
+                guard let self, let api = self.avatarRoute else { return nil }
+                let request = VoiceAvatarEndpoint.request(api.voiceManager(self.manager), extensionID: self.extensionID, token: token)
+                return self.deps.socket(request, api)
+            },
+            send: { [weak self] text in if let self, self.ready { self.socket?.send(text: text) } },
+            playhead: { [weak self] in self?.audio?.playhead },
+            decoder: deps.avatarDecoder, now: deps.avatarNow, clock: deps.clock, defaults: deps.avatarDefaults))
     }
 
     private static func formatKey(_ group: String, _ id: String) -> String { group + "|" + id }
@@ -620,6 +647,8 @@ private enum VoiceRouteResult {
         timers = [:]
         socket?.close()
         socket = nil
+        avatar?.ended()
+        opus = nil
         uplink.close()
         rememberLead()
         audio?.stop()
@@ -842,7 +871,8 @@ private enum VoiceRouteResult {
                    resume: runs.filter { $0.state.isOpen }, echoCancellation: audio?.cancelsEcho,
                    speechGate: meeting == nil ? speechGate : nil,
                    mode: meeting == nil ? nil : VoiceStart.meetingMode, recordingID: meeting?.recordingID.uuidString.lowercased(),
-                   surface: surface == .call ? VoiceStart.callSurface : nil)
+                   surface: surface == .call ? VoiceStart.callSurface : nil,
+                   avatar: avatar == nil ? nil : VoiceAvatarOffer())
     }
 
     var history: [VoiceLine] {
@@ -1001,6 +1031,7 @@ private enum VoiceRouteResult {
         think(false)
         let socket = deps.socket(VoiceEndpoint.request(api.voiceManager(manager), extensionID: extensionID), api)
         self.socket = socket
+        avatarRoute = api
         socket.open { [weak self] event in self?.received(event, generation: generation) }
         let start = startFrame
         sentEchoCancellation = start.echoCancellation
@@ -1026,6 +1057,7 @@ private enum VoiceRouteResult {
         socket?.close()
         socket = nil
         ready = false
+        avatar?.disconnected()
         if connected { connected = false }
         if mustTapToInterrupt { mustTapToInterrupt = false }
         uplink.hold()
@@ -1041,9 +1073,19 @@ private enum VoiceRouteResult {
         switch event {
         case .text(let text):
             if let frame = VoiceFrame.parse(text) { handle(frame) }
-        case .data(let pcm):
+        case .data(let frame):
             // On hold nothing plays: what the voice says meanwhile is dropped, not saved for later.
-            if ready, !held { audio?.play(pcm) }
+            guard ready, !held else { return }
+            // With the avatar every binary frame says what it is: the extension's own PCM or the avatar's Opus.
+            guard let avatar, avatar.negotiated else {
+                audio?.play(frame)
+                return
+            }
+            switch VoiceAvatarWire.audio(frame) {
+            case .pcm(let pcm): audio?.play(pcm)
+            case .opus(let packet): play(packet, avatar)
+            case .unknown: break
+            }
         case .closed(let close):
             socket = nil
             dropped(close, generation: generation)
@@ -1057,6 +1099,7 @@ private enum VoiceRouteResult {
         logDrop(close)
         timers["ready"]?.cancel()
         ready = false
+        avatar?.disconnected()
         if connected { connected = false }
         if mustTapToInterrupt { mustTapToInterrupt = false }
         tools = []
@@ -1116,17 +1159,31 @@ private enum VoiceRouteResult {
         if speaking { speaking = false }
     }
 
+    /// One Opus packet of the avatar's voice (#29298): decoded into the player with its times, the gaps of its reply
+    /// filled with silence (`VoiceOpusDecoder`); the avatar hears that its reply's voice came.
+    private func play(_ packet: VoiceOpusPacket, _ avatar: VoiceAvatar) {
+        // A reply a clear cut (its generation or an older one) is dropped here too, should any of it still come.
+        guard packet.stamp.generation == VoiceAvatarWire.idleGeneration || packet.stamp.generation > avatar.cut else { return }
+        let decoder = opus ?? VoiceOpusDecoder(outputRate: format.outputRate)
+        opus = decoder
+        avatar.voiceArrived(packet.stamp)
+        for piece in decoder.decode(packet) { audio?.play(piece.pcm, at: piece.stamp) }
+    }
+
     private func handle(_ frame: VoiceFrame) {
         switch frame {
         case .ready(let r):
             becomeReady(r)
-        case .clear:
+        case .clear(let generation):
             // The extension's word: the user cut in (its energy rule or the upstream's), or its upstream reconnected. On
             // the loudspeaker the voice's own echo can pass for the user (#13963): the audio's line says where it played,
             // and whether the user's caption followed says which it was.
             Self.log.notice("voice: the extension cut the voice off while it \(self.playing ? "played" : "was quiet", privacy: .public) (echo cancellation \(self.audio?.cancelsEcho ?? false, privacy: .public))")
             cutAt = deps.clock.now
             audio?.clear()
+            // The avatar's voice and its pictures go together (#29298): the decoder starts the next reply afresh.
+            opus?.reset()
+            avatar?.clear(generation: generation)
         case .transcript(let t):
             caption(t)
         case .tool(let id, let label, let done):
@@ -1155,6 +1212,8 @@ private enum VoiceRouteResult {
             case .end: audio?.reply(false)
             case .other: break
             }
+        case .avatar(let status):
+            avatar?.status(status)
         case .error(let failure):
             if failure.fatal {
                 end(.failed(code: failure.code, message: failure.message))
@@ -1207,6 +1266,8 @@ private enum VoiceRouteResult {
         // Still on hold after a reconnect: the new connection's extension hears it again, before any audio goes up.
         if held { sendHold() }
         uplink.open(rate: r.inputRate) { @Sendable pcm in socket.send(data: pcm) }
+        if opus?.outputRate != r.outputRate { opus = nil }
+        avatar?.connected(r)
         lastActivity = deps.clock.now
         refreshPhase()
         if connectedAt == nil {

@@ -661,3 +661,21 @@ page, updated 2026-12-04, and its "must read" page), without a key: its tests re
   audio`) and what confirmed it; a held stretch logs one line. A held line with no cut after it is echo or noise. Before
   this the per-reply `tts audio` lines were the only clue: the reply's first audio reached the app at the line's time
   minus its span, and a cut with no `cut off` line came after the bridge had finished (or before any audio).
+
+## The call's avatar video (#29298, 2026-12-11)
+
+- **Keyframes are rare.** The measured avatar (an `AvatarRunner` publishing H.264 through libwebrtc's OpenH264) sent three
+  IDR frames in 4670 access units over a 3-minute session: one at the start and one per keyframe request. So every
+  access unit is decoded in order, even one the schedule will drop, or the pictures after it break; after a decoder
+  reset or a decode error nothing decodes until the next keyframe, and a socket opened mid-call can show nothing until
+  one comes. The hub starts every `/avatar/ws` and every `avatar_view{on:true}` at a keyframe (it asks for one).
+- **Opus DTX leaves holes in a reply's times.** The avatar's voice suppresses silence (its leading silence and pauses
+  between words come as no packets). Played back to back, the words after a pause run ahead of their pictures by the
+  pause's length, and the playout clock with them. `VoiceOpusDecoder` fills a hole inside a reply with as much silence
+  (between 30 ms and 2 s; longer is a new timeline, not a pause).
+- **What the player rendered is not what is heard.** `AVAudioPlayerNode`'s render position is ahead of the speaker by
+  the route's output latency and the I/O buffer (tens of ms on the speaker, more on Bluetooth); the playhead subtracts
+  both, read when the player is wired, or the mouth moves before the sound.
+- **Building for `generic/platform=iOS Simulator` links x86_64 too**, and the Rust core's simulator slice
+  (`build-apple.sh --simulator`) is arm64 only: the app compiles, then fails to link with "Undefined symbols for
+  architecture x86_64". Build for a simulator's id (`-destination id=<udid>`), as `scripts/app/sim.sh` does.

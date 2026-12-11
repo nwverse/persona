@@ -148,6 +148,7 @@ struct CallScreen: View {
             HStack(spacing: Theme.Space.s) {
                 minimise
                 Spacer(minLength: 0)
+                if let avatar = call.voice?.avatar { CallAvatarSwitch(avatar: avatar) }
             }
             CallScreenMiddle(call: call, state: state, page: height, covered: details != nil) { details = $0 }
             CallScreenControls(call: call, route: calls.route)
@@ -339,7 +340,8 @@ private struct CallScreenAvatar: View {
         CallAvatar(look: look, assistant: call.assistant, agent: call.conversation?.agent, level: { [levels = voice?.levels] in
             guard let levels else { return sample() }
             return Double(speaking ? levels.output : levels.input)
-        }, size: size, covered: covered, interrupt: speaking ? voice.map { voice in { voice.interruptSpeech() } } : nil)
+        }, size: size, covered: covered, interrupt: speaking ? voice.map { voice in { voice.interruptSpeech() } } : nil,
+           video: voice?.avatar, motion: motion)
     }
 }
 

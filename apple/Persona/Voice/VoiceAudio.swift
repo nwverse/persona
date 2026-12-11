@@ -101,6 +101,12 @@ nonisolated enum VoiceCapture: Equatable, Sendable {
     func reconfigure(_ format: VoiceAudioFormat) throws
     /// The voice: PCM16 at the output rate.
     func play(_ pcm: Data)
+    /// The avatar's voice (#29298): PCM16 at the output rate that starts at `stamp` on the avatar's timeline, played as
+    /// `play` plays the rest, its time kept so `playhead` can say what is heard.
+    func play(_ pcm: Data, at stamp: VoiceMediaStamp)
+    /// Where the avatar's timeline is being heard now: nil while none of its voice plays (between replies, before the
+    /// first, an audio without a player of its own).
+    var playhead: VoiceMediaStamp? { get }
     /// A short sound of the app's own (PCM16 at the output rate) through the same player, so echo cancellation takes it
     /// out of the microphone too; it does not count as the voice speaking.
     func cue(_ pcm: Data)
@@ -127,6 +133,9 @@ nonisolated enum VoiceCapture: Equatable, Sendable {
 extension VoiceAudio {
     /// Nothing to bring back by default (the Mac's, a meeting's on the recorder's capture, the samples).
     func resume() throws {}
+    /// The avatar's voice plays as any voice where there is no clock to keep (the Mac's, a meeting's, the tests').
+    func play(_ pcm: Data, at stamp: VoiceMediaStamp) { play(pcm) }
+    var playhead: VoiceMediaStamp? { nil }
     /// No jitter buffer by default (the Mac's, the samples, `-openVoice silent`).
     func reply(_ open: Bool) {}
     var lead: VoiceLead { VoiceLead() }

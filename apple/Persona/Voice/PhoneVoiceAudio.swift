@@ -187,6 +187,9 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
     private var queued: [Float] = []
     /// Where what was scheduled on the player ends on its timeline: how much it still has to play, for `playout`.
     private var clock = VoicePlayerClock()
+    /// How long after the player renders a sample it is heard (the route's output latency and the I/O buffer), read as
+    /// the player is wired: the avatar's pictures follow what is heard (`playhead`).
+    private var heardLag: TimeInterval = 0
     /// The voice held back until enough of it has gathered (#4430), and the wait that plays it anyway (set for `holdDue`).
     private var playout = VoicePlayout<Piece>(rate: VoiceFrame.defaultOutputRate)
     private var holdTimer: Task<Void, Never>?
@@ -373,6 +376,15 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
 
     func play(_ pcm: Data) { schedule(pcm, voice: true) }
 
+    func play(_ pcm: Data, at stamp: VoiceMediaStamp) { schedule(pcm, voice: true, stamp: stamp) }
+
+    /// The avatar's timeline as it is heard now (#29298): the player's render position less what is still on its way
+    /// to the speaker, read off the timed buffers it has (`VoicePlayerClock.playhead`). Nil while nothing timed plays.
+    var playhead: VoiceMediaStamp? {
+        guard let player, engine?.isRunning == true, player.isPlaying, let rendered = player.renderedSeconds else { return nil }
+        return clock.playhead(heard: rendered - heardLag)
+    }
+
     func cue(_ pcm: Data) { schedule(pcm, voice: false) }
 
     /// A reply began, or ended: then what is held plays now, without waiting for `quiet` or the lead (#14933).
@@ -386,7 +398,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
         logEndedReply()
         holdUntilDue()
         guard let player, engine?.isRunning == true else { return }
-        for piece in ready { enqueue(piece.buffer, level: piece.level, on: player) }
+        for piece in ready { enqueue(piece.buffer, level: piece.level, stamp: piece.stamp, on: player) }
     }
 
     var lead: VoiceLead { playout.lead }
@@ -577,6 +589,8 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
         // A new player for the same call: the link is the one the voice stalled on, so the raised lead stays (#12922).
         playout = playout.moved(to: format.outputRate)
         clock.restart()
+        let broker = AudioSessionBroker.shared
+        heardLag = max(0, broker.outputLatency + broker.ioBufferDuration)
     }
 
     /// Takes the engine apart and puts it together again for the input as it is now (a new route or new rates). What
@@ -640,13 +654,15 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
 
     // MARK: Playback
 
-    /// A piece of the voice and its loudness, held until it goes to the player.
+    /// A piece of the voice, its loudness and, for the avatar's voice, its presentation time; held until it goes to
+    /// the player.
     private struct Piece {
         let buffer: AVAudioPCMBuffer
         let level: Float
+        var stamp: VoiceMediaStamp?
     }
 
-    private func schedule(_ pcm: Data, voice: Bool) {
+    private func schedule(_ pcm: Data, voice: Bool, stamp: VoiceMediaStamp? = nil) {
         guard let player, let playFormat, engine?.isRunning == true else { return }
         let samples = VoicePCM.floats(pcm)
         guard !samples.isEmpty,
@@ -658,7 +674,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
         guard voice else { return enqueue(buffer, level: nil, on: player) }
         let stalled = playout.stalls
         let left = playerLeft(player)
-        let ready = playout.add(Piece(buffer: buffer, level: VoicePCM.rms(samples)), frames: samples.count, left: left,
+        let ready = playout.add(Piece(buffer: buffer, level: VoicePCM.rms(samples), stamp: stamp), frames: samples.count, left: left,
                                 at: ProcessInfo.processInfo.systemUptime)
         logEndedReply()
         if playout.stalls > stalled {
@@ -667,7 +683,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
             Self.log.notice("voice: ran dry mid-reply, \(had, privacy: .public) ms left in the player as the next piece came (below 0: silent that long); gathering \(lead, privacy: .public) ms before playing")
         }
         holdUntilDue()
-        for piece in ready { enqueue(piece.buffer, level: piece.level, on: player) }
+        for piece in ready { enqueue(piece.buffer, level: piece.level, stamp: piece.stamp, on: player) }
     }
 
     /// Plays what is held when `VoicePlayout.due` comes, lead or not; nothing held, no wait.
@@ -685,7 +701,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
             holdTimer = nil
             holdDue = nil
             guard generation == self.generation, let player, engine?.isRunning == true else { return playout.clear() }
-            for piece in playout.release() { enqueue(piece.buffer, level: piece.level, on: player) }
+            for piece in playout.release() { enqueue(piece.buffer, level: piece.level, stamp: piece.stamp, on: player) }
         }
     }
 
@@ -728,7 +744,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
     }
 
     /// Onto the player: the voice with its loudness, a cue without.
-    private func enqueue(_ buffer: AVAudioPCMBuffer, level: Float?, on player: AVAudioPlayerNode) {
+    private func enqueue(_ buffer: AVAudioPCMBuffer, level: Float?, stamp: VoiceMediaStamp? = nil, on player: AVAudioPlayerNode) {
         let generation = generation
         let voice = level != nil
         if let level {
@@ -740,7 +756,7 @@ nonisolated final class VoiceInputProbe: @unchecked Sendable {
         }
         let playing = player.isPlaying
         if !playing { clock.restart() }
-        clock.scheduled(Double(buffer.frameLength) / buffer.format.sampleRate, rendered: playing ? player.renderedSeconds : nil)
+        clock.scheduled(Double(buffer.frameLength) / buffer.format.sampleRate, rendered: playing ? player.renderedSeconds : nil, stamp: stamp)
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { @Sendable [weak self] _ in
             Task { @MainActor in self?.played(generation, voice: voice) }
         }

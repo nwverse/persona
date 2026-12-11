@@ -369,6 +369,11 @@ nonisolated struct CallAvatarPose: Equatable, Sendable {
     var lift: Double = 0
     var ripples: [CallSpeech.Ripple] = []
     var mouth: Double?
+
+    /// While the avatar's video shows (#29298) it moves its own mouth: no bounce, lift or ripples; the ring still follows.
+    func filmed(_ on: Bool) -> CallAvatarPose {
+        on ? CallAvatarPose(heard: heard, mouth: mouth) : self
+    }
 }
 
 /// Whether the call's motion may run, as the system has it now (#9887 review): Low Power Mode and the app in front, each
@@ -444,6 +449,11 @@ struct CallAvatar: View {
     var covered = false
     /// What a tap does while the assistant speaks: stop the voice. Given only then; without it this is never a button.
     var interrupt: (() -> Void)?
+    /// The call's talking-head avatar (#29298): its video in the picture's place while it shows (`VoiceAvatar.showing`),
+    /// the picture otherwise. Nil for a call without one.
+    var video: VoiceAvatar?
+    /// Motion is allowed (neither Reduce Motion nor Low Power Mode): the video only then, the still picture otherwise.
+    var motion = true
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var speech = CallSpeechClock()
@@ -457,15 +467,19 @@ struct CallAvatar: View {
         Button { if isButton { interrupt?() } } label: {
             VisibleWork { visible in
                 let ticks = look.ticks(visible: visible && !covered)
+                // The video moves its own mouth: the shared bounce rests while it shows.
+                let filmed = video?.showing == true
                 TimelineView(.animation(minimumInterval: Theme.Motion.voiceFrame, paused: !ticks)) { context in
                     let now = ticks ? context.date.timeIntervalSinceReferenceDate : nil
-                    let step = speech.pose(look, at: now, level: level)
+                    let step = speech.pose(look, at: now, level: level).filmed(filmed)
                     ZStack {
                         if !step.ripples.isEmpty { CallAvatarRipples(ripples: step.ripples, box: box, face: face) }
                         CallAvatarRing(look: look, lap: now.map { $0.truncatingRemainder(dividingBy: Theme.Motion.voiceSpin) / Theme.Motion.voiceSpin },
                                        level: step.heard, box: box)
                         ZStack {
                             CallAvatarPicture(look: look, assistant: assistant, agent: agent, size: face, mouth: step.mouth)
+                                .opacity(filmed ? 0 : 1)
+                            if let video { CallAvatarFilm(avatar: video, side: face, shown: filmed) }
                             if let mark = look.mark {
                                 CallAvatarMark(mark: mark, side: box * Theme.Size.callAvatarBadge)
                                     .offset(x: face * 0.36, y: face * 0.36)
@@ -476,6 +490,7 @@ struct CallAvatar: View {
                         .offset(y: -step.lift * box)
                     }
                 }
+                .modifier(CallAvatarSeen(avatar: video, seen: visible && !covered && motion))
             }
             // The scene's phase for the avatar's visibility reader and its picture's is the app's, as the policy follows
             // it: the call's window is UIKit's own over the app's scene (`CallWindow`), where SwiftUI's own may not say it.
@@ -497,6 +512,37 @@ struct CallAvatar: View {
         func makeBody(configuration: Configuration) -> some View {
             configuration.label.opacity(configuration.isPressed ? 0.7 : 1)
         }
+    }
+}
+
+/// The avatar's video in the picture's place (#29298): the display layer, round as the picture, mounted while the video
+/// is wanted and in front of the picture once a picture of it shows (`shown`).
+private struct CallAvatarFilm: View {
+    let avatar: VoiceAvatar
+    let side: CGFloat
+    let shown: Bool
+
+    var body: some View {
+        if avatar.wanted {
+            CallAvatarVideo(avatar: avatar, runs: avatar.runs)
+                .frame(width: side, height: side)
+                .clipShape(.circle)
+                .opacity(shown ? 1 : 0)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Tells the call's avatar whether its place is seen (on screen, the page in front and uncovered, the app active, motion
+/// allowed), and that it is not once it goes (#29298): the video comes only while it is.
+private struct CallAvatarSeen: ViewModifier {
+    let avatar: VoiceAvatar?
+    let seen: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: seen, initial: true) { _, now in avatar?.setSeen(now) }
+            .onDisappear { avatar?.setSeen(false) }
     }
 }
 

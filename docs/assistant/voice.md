@@ -1541,3 +1541,26 @@ A call through the system's call UI (LiveCommunicationKit) is a `VoiceConversati
 - **Mute**: the system's Mute, AirPods and the call screen's Mute reach the voice through the manager (`setCallMuted`); the bar's own Mute is passed to the system so its call UI says the same.
 - **Connected**: the first `ready` sets `connectedAt` (the call's duration) and tells the manager, which reports the call connected.
 
+
+
+### 6.13 The avatar on the call screen (#29298)
+
+The iPhone's side of 5.13; the call screen's behaviour is in `docs/apple/calls.md` "The avatar's video".
+
+- **Negotiation**: only a system call (`.call`, the one with a call screen) offers it, in every `start`:
+  `"avatar":{"video":["h264"],"audio":["opus"]}`. Nothing else changes unless `ready.features` lists `avatar`
+  (`VoiceAvatar.negotiated`, again on every connection). Without it the binary frames are the extension's PCM as before.
+- **Audio** (`VoiceOpusDecoder`): with the avatar every binary frame on `/ws` starts with its type byte (`VoiceAvatarWire`,
+  values as 5.13 gives them; others are skipped); PCM goes to the player as before, an Opus packet is decoded by the system's decoder (`AVAudioConverter`, 48 kHz mono in, PCM16 at the call's
+  output rate out) and played through the same `VoiceAudio.play` with its presentation time (`play(_:at:)`), so the
+  jitter buffer, echo cancellation and `clear` by generation are unchanged. A hole in a reply's times (Opus DTX between
+  words) is filled with as much silence first, so the voice stays on the pictures' timeline.
+- **The clock**: the player keeps where each timed buffer starts on its timeline (`VoicePlayerClock.marks`), and reads
+  the moment heard (render position less the route's output latency and I/O buffer) back as a time on the avatar's
+  timeline (`VoiceAudio.playhead`). `-openVoice silent`'s audio keeps the same clock on the system's uptime.
+- **Video**: `/avatar/ws?token=<ready.avatar.token>` only while the call screen shows it (`avatar_view`), the assistant's
+  own picture whenever the avatar is not `live`, H.264 decoded by VideoToolbox (every unit, also one hidden by `gen`), shown in an
+  `AVSampleBufferDisplayLayer` by that clock (`VoiceAvatarSchedule`). `clear{gen}` drops the cut reply's pictures with its
+  voice.
+- **Mock**: `scripts/mock/voice_mock.py` has the avatar on demand (`/mock/voice2?avatar=on`; `avatar_video=stop|on`,
+  `avatar_reply=on|off`), from `scripts/mock/avatar/fixture.bin` (a made-up face and hum, `make_fixture.sh`).

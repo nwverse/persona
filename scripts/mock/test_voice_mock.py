@@ -332,6 +332,78 @@ class VoiceMockTests(unittest.TestCase):
         finally:
             ws.close()
 
+    def test_avatar_is_offered_only_when_switched_on(self):
+        # #29298: off by default (every other test sees the call as before); on, a start that offers H.264 and Opus gets
+        # `avatar` in ready, its states, the voice as Opus frames, and pictures on the video socket once viewed.
+        offer = {"video": ["h264"], "audio": ["opus"]}
+        ws = Socket(self.port, "/api/v1/extensions/voice/ws")
+        try:
+            ws.send({"type": "start", "protocol": 2, "target": TARGET, "surface": "call", "avatar": offer})
+            self.assertNotIn("avatar", ws.until(lambda f: f["type"] == "ready")[-1]["features"])
+        finally:
+            ws.close()
+        self.assertEqual(self.get("/mock/voice2")["starts"][-1]["avatar"], offer)
+        try:
+            self.assertEqual(self.get("/mock/voice2?avatar=on")["avatar_mode"], "on")
+            ws = Socket(self.port, "/api/v1/extensions/voice/ws")
+            try:  # an app that does not offer it still gets none
+                ws.send({"type": "start", "protocol": 2, "target": TARGET})
+                self.assertNotIn("avatar", ws.until(lambda f: f["type"] == "ready")[-1]["features"])
+            finally:
+                ws.close()
+            self.avatar_call(offer)
+        finally:
+            self.get("/mock/voice2?avatar=off&avatar_video=on")
+
+    def avatar_call(self, offer):
+        ws = Socket(self.port, "/api/v1/extensions/voice/ws")
+        video = None
+        try:
+            ws.send({"type": "start", "protocol": 2, "target": TARGET, "surface": "call", "avatar": offer})
+            ready = ws.until(lambda f: f["type"] == "ready")[-1]
+            self.assertIn("avatar", ready["features"])
+            self.assertEqual(ready["avatar"]["state"], "starting")
+            token = ready["avatar"]["token"]
+            self.assertRegex(token, r"^[0-9a-f]{32}$")
+            ws.until(lambda f: f["type"] == "avatar" and f["state"] == "live")
+            self.assertEqual(self.status("/api/v1/extensions/voice/avatar/ws?token=" + "0" * 32),
+                             (404, {"code": "avatar_not_found", "error": "no call with that avatar token"}))
+            video = Socket(self.port, "/api/v1/extensions/voice/avatar/ws?token=" + token)
+            self.assertEqual(video.status, 101)
+            ws.send({"type": "avatar_view", "on": True})
+            # the first picture is a keyframe (idle, or the voice's first reply at this pace), its parameter sets first
+            op, first = video.frame()
+            self.assertEqual((op, first[0], first[1] & 1), (2, 0x11, 1))
+            self.assertEqual((first[14:18], first[18] & 0x1F), (b"\x00\x00\x00\x01", 7), "SPS first")
+            # the voice speaks (pace 0.1: 0.36 s after ready): Opus frames on /ws, speech pictures with its gen
+            opus = ws.until_binary(timeout=5)
+            self.assertEqual(opus[0], 0x02)
+            spoken, opus_pts = struct.unpack(">IQ", opus[1:13])
+            self.assertGreater(spoken, 0)
+            deadline, frame = time.monotonic() + 5, first
+            while struct.unpack(">I", frame[2:6])[0] != spoken:
+                self.assertLess(time.monotonic(), deadline, "no speech picture")
+                op, frame = video.frame()
+            self.assertEqual(frame[1] & 1, 1, "a reply's pictures start at a keyframe")
+            self.assertLess(abs(struct.unpack(">Q", frame[6:14])[0] - opus_pts), 200_000, "one timeline")
+            ws.send({"type": "interrupt"})
+            clear = ws.until(lambda f: f["type"] == "clear", timeout=5)[-1]
+            self.assertEqual(clear["gen"], spoken)
+            gens = [struct.unpack(">I", video.frame()[1][2:6])[0] for _ in range(8)]
+            self.assertIn(0, gens, "idle pictures after the clear: %s" % gens)
+            ws.send({"type": "avatar_view", "on": False})
+            log = self.get("/mock/voice2")
+            self.assertEqual(log["avatar_views"][-2:], [True, False])
+            self.assertGreaterEqual(log["avatar_sockets"], 1)
+            self.assertEqual(log["avatar_clears"][-1], spoken)
+            self.assertGreaterEqual(log["avatar_sent"]["stale"], 1)
+            # pictures stop on demand, the socket stays
+            self.assertEqual(self.get("/mock/voice2?avatar_video=stop")["avatar_video"], "stop")
+        finally:
+            if video is not None:
+                video.close()
+            ws.close()
+
     def test_conversation_turns_working_and_frames_are_counted(self):
         idle = {"machine_id": "macbook", "session_id": "a1f3c2d4-0000-4000-8000-000000000006"}
         state = lambda: next(r["state"] for r in self.get("/api/v1/sessions")["sessions"]
