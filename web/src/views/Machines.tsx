@@ -57,6 +57,7 @@ const ResourcesPanel = lazyPage(() => import("./machines/ResourcesPanel").then((
 const TokenSection = lazy(() => import("./machines/TokenSection"));
 const UsagePanel = lazy(() => import("./UsagePopover").then((m) => ({ default: m.UsagePanel })));
 const GatewayQuotas = lazy(() => import("./machines/GatewayQuotas").then((m) => ({ default: m.GatewayQuotas })));
+const FleetOverview = lazy(() => import("./machines/FleetOverview").then((m) => ({ default: m.FleetOverview })));
 
 /** Brings a section of the page into view (a card's title, or a link from elsewhere with `resourcesSection`). */
 function showSection(s: ResourcesSection) {
@@ -260,6 +261,10 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
             ]} />
           </div>
         </div>
+        {/* the computers side by side, their last hour and where to put new work (#29570): above the cards, with two or more */}
+        {view === "cards" && machines.length > 1 && (
+          <Suspense fallback={null}><FleetOverview machines={machines} metrics={metrics} onMachine={openMachine} /></Suspense>
+        )}
         {/* two columns, three on a wide screen: the cards used to stop at 1000px and leave half a wide window empty; a full-row item takes col-span-full, since md:col-span-2 alone leaves a third of the row to the next card */}
         <div className={cx("grid grid-cols-1 gap-3", machines.length === 1 ? fleetWidth : "md:grid-cols-2 2xl:grid-cols-3")}>
           {view === "resources" && <div className="col-span-full"><Suspense fallback={<Loading />}><ResourcesPanel /></Suspense></div>}
