@@ -145,6 +145,13 @@ func TestTaggingKeepsKnownCategoriesAndTheUsersRemovals(t *testing.T) {
 	if err := c.tagConversation(ctx, "c-main", []string{"work", "unknown", "finance", "work"}, ByModel, "m"); err != nil {
 		t.Fatal(err)
 	}
+	var stored []string
+	for _, r := range h.store.rows["c-main"] {
+		stored = append(stored, r.Category)
+	}
+	if slices.Sort(stored); !slices.Equal(stored, []string{"finance", "work"}) {
+		t.Fatalf("the store keeps %q, want the known categories only", stored)
+	}
 	if cats, tagged, ok := c.CategoryState(ctx, "c-main"); !slices.Equal(cats, []string{"finance", "work"}) || !tagged || !ok {
 		t.Fatalf("after the model tagged = %q, tagged %v, ok %v", cats, tagged, ok)
 	}
