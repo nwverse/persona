@@ -150,6 +150,9 @@ func (n *Node) bindPane(pane, id string) {
 	}
 	n.mu.Lock()
 	previous := n.panes[pane]
+	if previous != id {
+		n.revokePaneReportsLocked(pane)
+	}
 	for oldPane, oldID := range n.panes {
 		if oldPane != pane && oldID == id {
 			delete(n.panes, oldPane)
@@ -190,6 +193,7 @@ func (n *Node) forgetPane(pane string) {
 	}
 	n.mu.Lock()
 	delete(n.panes, pane)
+	n.revokePaneReportsLocked(pane)
 	n.mu.Unlock()
 	if n.state != nil {
 		n.state.forgetPane(pane)
