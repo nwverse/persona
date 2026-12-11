@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,7 +27,7 @@ const (
 // A Lark /agent conversation follows its purpose for every new input, not only
 // when the extension first opens it. An execution change uses the same durable
 // switch and first-input queue as every other cross-engine conversation move.
-func (c *Component) FollowsCurrentModel(ctx context.Context, machine, sid string, params map[string]any, lang i18n.Lang) (bool, error) {
+func (c *Component) FollowsCurrentModel(ctx context.Context, machine, sid string, params map[string]any) (bool, error) {
 	if launcher, _ := params["launcher"].(string); launcher != "" {
 		return false, nil
 	}
@@ -88,7 +87,7 @@ func (c *Component) FollowsCurrentModel(ctx context.Context, machine, sid string
 	// A model or effort change within one execution path needs no new segment.
 	// Apply the whole purpose binding, not just its launcher name.
 	params["launcher"] = launcher
-	if err := c.larkAgentApplyCurrentModel(ctx, params, binding, launcher, lang); err != nil {
+	if err := c.larkAgentApplyCurrentModel(ctx, params, binding, launcher); err != nil {
 		return true, err
 	}
 	params[InheritedModelKey] = true
@@ -104,7 +103,7 @@ func (c *Component) OverrideSaved(ctx context.Context) bool {
 	return err == nil && (r.Binding.Provider != "" || r.Binding.Model != "" || r.Binding.Effort != "")
 }
 
-func (c *Component) larkAgentApplyCurrentModel(ctx context.Context, params map[string]any, binding assistantwire.ModelBinding, launcher string, lang i18n.Lang) error {
+func (c *Component) larkAgentApplyCurrentModel(ctx context.Context, params map[string]any, binding assistantwire.ModelBinding, launcher string) error {
 	delete(params, "model_fingerprint")
 	delete(params, "proc_fingerprint")
 	delete(params, "model")

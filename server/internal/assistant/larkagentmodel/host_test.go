@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -213,7 +212,7 @@ func TestAnExplicitLauncherOrModelIsLeftAlone(t *testing.T) {
 		h := newFakeHost(t)
 		h.lark = true
 		want := maps.Clone(params)
-		handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, params, i18n.Default)
+		handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
 		if handled || err != nil || !maps.Equal(params, want) {
 			t.Fatalf("%v: handled=%v err=%v params=%v", want, handled, err, params)
 		}
@@ -223,7 +222,7 @@ func TestAnExplicitLauncherOrModelIsLeftAlone(t *testing.T) {
 	}
 	h := newFakeHost(t)
 	params := map[string]any{"model": "  "}
-	if handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, params, i18n.Default); handled || err != nil {
+	if handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, params); handled || err != nil {
 		t.Fatalf("a blank model on no Lark /agent conversation: handled=%v err=%v", handled, err)
 	}
 	if h.askedOf("LarkAgentConversation") != 1 {
@@ -243,7 +242,7 @@ func TestTheChannelOriginWithNoOverrideIsLeftAlone(t *testing.T) {
 		t.Fatal("an override is saved before any was")
 	}
 	params := map[string]any{"text": "continue"}
-	handled, err := c.FollowsCurrentModel(ctx, "server", larkChat.SessionID, params, i18n.Default)
+	handled, err := c.FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
 	if handled || err != nil || len(params) != 1 {
 		t.Fatalf("the channel origin with no override: handled=%v err=%v params=%v", handled, err, params)
 	}
@@ -257,7 +256,7 @@ func TestTheChannelOriginWithNoOverrideIsLeftAlone(t *testing.T) {
 		t.Fatal("the saved override is not seen")
 	}
 	params = map[string]any{"text": "continue"}
-	handled, err = c.FollowsCurrentModel(ctx, "server", larkChat.SessionID, params, i18n.Default)
+	handled, err = c.FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
 	if !handled || err != nil || params["launcher"] != "lark-custom" || params["model"] != "selected-new" {
 		t.Fatalf("the channel origin with an override: handled=%v err=%v params=%v", handled, err, params)
 	}
@@ -275,7 +274,7 @@ func TestTheSameEngineAppliesTheBinding(t *testing.T) {
 		h.SetSessions("server", larkChat)
 		bindLarkAgent(t, h, assistantwire.ModelBinding{Provider: "launcher." + launcher, Model: "selected-new", Effort: "low"})
 		params := map[string]any{"text": "continue", "model_fingerprint": "stale"}
-		handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, params, i18n.Default)
+		handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
 		if !handled || err != nil {
 			t.Fatalf("%s: handled=%v err=%v", launcher, handled, err)
 		}
@@ -313,7 +312,7 @@ func TestADifferentEngineQueuesOneSwitch(t *testing.T) {
 	c := New(h)
 	for i := 0; i < 2; i++ {
 		params := map[string]any{"text": "continue in the existing topic"}
-		handled, err := c.FollowsCurrentModel(ctx, "server", larkChat.SessionID, params, i18n.Default)
+		handled, err := c.FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
 		if handled || err != nil || len(params) != 1 {
 			t.Fatalf("input %d: handled=%v err=%v params=%v", i, handled, err, params)
 		}

@@ -27,9 +27,9 @@ func (s *Service) larkAgentModel() *larkagentmodel.Component {
 	return larkagentmodel.New(larkagentmodelHost{s, s})
 }
 
-// larkAgentFollowsCurrentModel is the first step of a send's model (start.go).
-func (s *Service) larkAgentFollowsCurrentModel(ctx context.Context, machine, sid string, params map[string]any, lang i18n.Lang) (bool, error) {
-	return s.larkAgentModel().FollowsCurrentModel(ctx, machine, sid, params, lang)
+// larkAgentFollowsCurrentModel is the first step of a send's model (start.go); the step needs no language.
+func (s *Service) larkAgentFollowsCurrentModel(ctx context.Context, machine, sid string, params map[string]any, _ i18n.Lang) (bool, error) {
+	return s.larkAgentModel().FollowsCurrentModel(ctx, machine, sid, params)
 }
 
 // larkAgentOverrideSaved reports whether the Lark /agent purpose has a binding of its own (start.go).
