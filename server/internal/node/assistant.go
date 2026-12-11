@@ -2193,15 +2193,15 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			if ev.Subtype != "background_tasks_changed" {
 				continue
 			}
-			tasks, changed, err := p.recordBackgroundTasksChanged(ev.Tasks)
+			tasks, _, err := p.recordBackgroundTasksChanged(ev.Tasks)
 			if err != nil {
 				n.logf("assistant background inventory: %v", err)
 				continue
 			}
 			n.rememberTasks(p.id, tasks)
-			if changed {
-				n.notifySessionsSoon()
-			}
+			// A subagent/background shell starting or ending must reach the hub without waiting for the next poll;
+			// notifySessionsSoon coalesces bursts (#29846).
+			n.notifySessionsSoon()
 			if p.retiring.Load() {
 				n.settleSoon(p)
 			}
@@ -2662,6 +2662,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
 				n.setBackground(&s, m)
+				s.Subagents = n.subagentsInPass(p.id, pass) // native Agent children, as in sessions.go (#29846)
 				s.ModelFallback = m.modelFallback
 				n.setModelRestore(&s, path, m)
 				untitled(&s, m)
@@ -2674,6 +2675,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		if len(liveTasks) > 0 {
 			mergeLiveBackgroundTasks(&s, liveTasks)
 		}
+		n.setBackgroundWait(&s) // bgwait.go: a background wait keeps a finished turn "waiting" in the lists (#29846)
 		// Publish persisted/acknowledged modes even before the first turn writes a transcript file
 		// (for example, an empty conversation start awaiting its first message).
 		s.PermissionMode, s.Effort = n.currentModes(p.id, m)

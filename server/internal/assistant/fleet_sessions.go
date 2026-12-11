@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
@@ -872,22 +873,21 @@ func (s *Service) listedSessions(ctx context.Context, machine string) ([]proto.S
 	return list, nil
 }
 
-// decorateTodos keeps active work and completed ownership separate, with quiet still decided by its own report.
+// decorateTodos keeps active/completed ownership separate and fills the conversation-work counts from todos and native background work.
 func (s *Service) decorateTodos(mid string, list []proto.Session) {
 	r := &s.fleet.rep
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for i := range list {
-		key := [2]string{mid, list[i].SessionID}
-		list[i].Todo = nil
-		list[i].SetCompletedTodo(nil)
-		if l, ok := r.links[key]; ok {
-			list[i].Todo = &proto.TodoRef{ID: l.TodoID, Title: l.Title}
-		} else if l, ok := r.completed[key]; ok {
-			list[i].SetCompletedTodo(&proto.TodoRef{ID: l.TodoID, Title: l.Title, Cancelled: l.Cancelled})
+	convworkadapt.DecorateLinks(mid, list, r.links, r.completed, r.quiet)
+	r.mu.RUnlock()
+	now := time.Now()
+	s.todos.mu.RLock()
+	convworkadapt.Decorate(list, now, func(yield func(convworkadapt.TodoFact)) {
+		for _, t := range s.todos.todos {
+			yield(convworkadapt.TodoFact{Origin: t.Origin, DoneAt: t.DoneAt, StartError: t.StartError,
+				WaitState: t.WaitState, DoneBy: t.DoneBy, CancelledAt: t.CancelledAt})
 		}
-		list[i].Quiet = r.quiet[key]
-	}
+	})
+	s.todos.mu.RUnlock()
 }
 
 func (s *Service) supervisedQuietUnreadEnabled() bool {

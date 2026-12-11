@@ -143,9 +143,15 @@ func (n *Node) claudeAgentEligible(c eligCtx, id, path string, st os.FileInfo, m
 // ownedAssistantSource), a program's one-shot run of the Codex CLI (programRun, codex_hierarchy.go), an approval
 // review opened for a tool call rather than an Agent (codexThreadOriginIn's guardian, #5486), and a runtime's live
 // claim on the thread.
-func (n *Node) codexAgentEligible(id, path, cwd string, keep map[string]bool) bool {
+func (n *Node) codexAgentEligible(id, path, cwd string, keep map[string]bool, allowAssistantDir ...bool) bool {
 	if n.agentFiltered("codex", path) && !keep[id] { // another platform's runs (agentfilters.go)
 		return false
 	}
-	return n.sessionScopeAllows(cwd) && !identity.IsAssistantDir(cwd)
+	// A verified child thread of a headless assistant/Space conversation may inherit its parent's assistant
+	// directory. The registry passes allowAssistantDir only after checking that parent; ordinary scans keep the
+	// exclusion (#29846).
+	if identity.IsAssistantDir(cwd) && !(len(allowAssistantDir) > 0 && allowAssistantDir[0]) {
+		return false
+	}
+	return n.sessionScopeAllows(cwd)
 }

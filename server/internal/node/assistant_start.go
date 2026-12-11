@@ -312,7 +312,8 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 	if inbox {
 		deny = append(deny, n.inboxSecretDenyRules()...)
 	}
-	deny = append(deny, n.healthDenyRules(cwd)...) // healthdeny.go
+	deny = append(deny, n.healthDenyRules(cwd)...)    // healthdeny.go
+	deny = append(deny, spaceSystemDenyRules(cwd)...) // Space system files stay manager-owned (#29846)
 	if len(deny) > 0 {
 		toolFlags = append(toolFlags, append([]string{"--disallowedTools"}, deny...)...)
 	}

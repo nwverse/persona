@@ -1279,9 +1279,14 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		if n.programRun(id, src, pass) {
 			continue
 		}
-		if codexThreadOriginIn(src, pass).guardian { // an approval review of a tool call, not an Agent (#5486), its rollout gone too (#8191)
+		origin := codexThreadOriginIn(src, pass)
+		if origin.guardian { // an approval review of a tool call, not an Agent (#5486), its rollout gone too (#8191)
 			continue
 		}
+		// A thread_spawn child of an assistant conversation works in its parent's Space directory. Allow that
+		// verified child through the assistant-dir exclusion so the manager can fold it under the conversation and
+		// count its work; unrelated assistant-directory threads stay hidden (#29846).
+		allowAssistantChild := origin.sub && n.assistantCodexParent(src.home, origin.parent, pass)
 		if n.agentFiltered("codex", src.path) && !n.keptSessions()[id] { // another platform's runs (agentfilters.go)
 			continue
 		}
@@ -1295,7 +1300,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		if readPath != "" {
 			if st, err := pass.stat(readPath); err == nil {
 				m = n.meta(readPath, st)
-				if !n.codexAgentEligible(id, src.path, m.cwd, n.keptSessions()) {
+				if !n.codexAgentEligible(id, src.path, m.cwd, n.keptSessions(), allowAssistantChild) {
 					continue
 				}
 				s.Cwd, s.Model, s.LastText, s.UpdatedAt, s.Rev = m.cwd, m.model, snippet(m.lastText), lastUsed(m, st), st.Size()
@@ -1328,7 +1333,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			}
 		} else if t, ok := codexAppThreadOfIn(src, pass); ok {
 			// A Codex App chat whose rollout is gone: its row in the App's database (codex_appdb.go).
-			if !n.codexAgentEligible(id, src.path, t.Cwd, n.keptSessions()) {
+			if !n.codexAgentEligible(id, src.path, t.Cwd, n.keptSessions(), allowAssistantChild) {
 				continue
 			}
 			s.Cwd, s.Title, s.UpdatedAt, s.Rev = t.Cwd, t.Title, t.updated(), t.UpdatedAtMs

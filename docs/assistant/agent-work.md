@@ -179,6 +179,13 @@ Relationship to unified states: `state` values **do not change** (old Apps displ
 "Unread" then remains only while triage is pending (a dozen or so seconds after a turn ends) or when the model cannot tell;
 what the triage found done and nobody has looked at yet waits under Just finished instead of folding away with the seen sessions.
 
+Besides the turn's triage, the same `work` object carries the conversation's unified child-work counts:
+`running`, `needs_you`, `failed` and `done_recent`. The manager aggregates task-plan todos whose origin is the
+conversation, native subagents, workflows, background work and child sessions; a finished unit stays in `done_recent`
+for 24 hours. A row with no triage state keeps `phase` empty and carries only these counts, and every count is omitted
+when zero, so older clients and hubs remain compatible. Clients use the same counts for managed tasks and for
+runtime-native background agents instead of special-casing assistant conversations.
+
 ## Responsibilities (in the manager since 2026-11-04)
 
 Triage belongs to the **manager** (currently just one: the assistant process `personad assistant`, `server/internal/assistant/agents_*.go`). The hub is only a transport
