@@ -28,12 +28,13 @@ type fakeHost struct {
 	models *models.Component
 	book   *convswitch.Component
 
-	mu     sync.Mutex
-	lark   bool   // LarkAgentConversation's answer
-	larkx  bool   // LarkxChannelOrigin's answer
-	engine string // LogicalEngine's identity; "" answers that the launcher prepares no segment
-	asked  []string
-	sent   []map[string]any // a copy of the params each LogicalSendModel was handed
+	mu          sync.Mutex
+	lark        bool   // LarkAgentConversation's answer
+	larkx       bool   // LarkxChannelOrigin's answer
+	engine      string // LogicalEngine's identity; "" answers that the launcher prepares no segment
+	segmentsOff bool   // SegmentsEnabled's answer is its opposite
+	asked       []string
+	sent        []map[string]any // a copy of the params each LogicalSendModel was handed
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
@@ -112,7 +113,7 @@ func (h *fakeHost) LogicalSendModel(_ context.Context, _ string, _ string, p map
 
 func (h *fakeHost) Models() *models.Component { return h.models }
 
-func (h *fakeHost) SegmentsEnabled(context.Context) bool { return true }
+func (h *fakeHost) SegmentsEnabled(context.Context) bool { return !h.segmentsOff }
 
 func (h *fakeHost) SessionEngineAgent(row proto.Session) string { return row.Agent }
 
@@ -335,5 +336,76 @@ func TestADifferentEngineQueuesOneSwitch(t *testing.T) {
 	}
 	if h.askedOf("LogicalChanged") != 1 || h.askedOf("HistoryWake") != 1 || h.askedOf("LogicalSendModel") != 0 {
 		t.Fatalf("asked %v", h.asked)
+	}
+}
+
+// Only the assistant's own conversation follows the purpose: with no row, a row that is not the assistant's, a pane's
+// row or a deleted row the component leaves the send alone and asks for no execution identity, though the purpose's
+// launcher runs on another engine.
+func TestRowsNotTheAssistantsAreLeftAlone(t *testing.T) {
+	ctx := context.Background()
+	deleted := larkChat
+	deleted.SetDeleted(true)
+	for name, row := range map[string]*proto.Session{
+		"no row":   nil,
+		"not its":  {SessionID: larkChat.SessionID, MachineID: "server", Launcher: "lark-custom", Agent: "claude"},
+		"a pane's": {SessionID: larkChat.SessionID, MachineID: "server", Assistant: true, PaneID: "%1", Launcher: "lark-custom", Agent: "claude"},
+		"deleted":  &deleted,
+	} {
+		h := newFakeHost(t)
+		h.lark = true
+		h.engine = "codex"
+		if row != nil {
+			h.SetSessions("server", *row)
+		}
+		bindLarkAgent(t, h, assistantwire.ModelBinding{Provider: "launcher.codex", Model: "new-model", Effort: "high"})
+		params := map[string]any{"text": "continue"}
+		handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, params)
+		if handled || err != nil || len(params) != 1 {
+			t.Fatalf("%s: handled=%v err=%v params=%v", name, handled, err, params)
+		}
+		if h.askedOf("LogicalEngine") != 0 || h.askedOf("LogicalSendModel") != 0 || h.askedOf("LogicalChanged") != 0 {
+			t.Fatalf("%s: asked %v", name, h.asked)
+		}
+		if state, _, err := h.book.Load(ctx); err != nil || len(state.Batches) != 0 {
+			t.Fatalf("%s: a switch was queued: %+v %v", name, state, err)
+		}
+	}
+}
+
+// What the component cannot do it says, and it neither sends on the previous model nor queues a switch: a launcher
+// the node cannot run the conversation on, a manager without logical segments asked to move it to another engine,
+// and an effort the binding names that the launcher's model step drops (an Orchestrator model takes none).
+func TestWhatCannotFollowIsRefused(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name        string
+		binding     assistantwire.ModelBinding
+		segmentsOff bool
+		handled     bool
+		err         string
+	}{
+		{name: "no segment on the node", binding: assistantwire.ModelBinding{Provider: "launcher.codex", Model: "new-model"},
+			handled: true, err: `launcher "codex" cannot run an existing Lark /agent conversation on server`},
+		{name: "no logical segments", binding: assistantwire.ModelBinding{Provider: "launcher.codex", Model: "new-model"},
+			segmentsOff: true, err: "this hub cannot move an existing Lark /agent conversation to another runtime; update the manager"},
+		{name: "the effort dropped", binding: assistantwire.ModelBinding{Provider: "launcher.lark-custom", Model: "gemini-orchestrator", Effort: "high"},
+			handled: true, err: `the current Lark /agent effort "high" was not applied to launcher "lark-custom"`},
+	} {
+		h := newFakeHost(t)
+		h.lark = true
+		h.segmentsOff = tc.segmentsOff
+		h.SetSessions("server", larkChat)
+		bindLarkAgent(t, h, tc.binding)
+		handled, err := New(h).FollowsCurrentModel(ctx, "server", larkChat.SessionID, map[string]any{"text": "continue"})
+		if handled != tc.handled || err == nil || err.Error() != tc.err {
+			t.Fatalf("%s: handled=%v err=%v, want handled=%v err=%q", tc.name, handled, err, tc.handled, tc.err)
+		}
+		if h.askedOf("LogicalSendModel") != 0 || h.askedOf("LogicalChanged") != 0 {
+			t.Fatalf("%s: asked %v", tc.name, h.asked)
+		}
+		if state, _, err := h.book.Load(ctx); err != nil || len(state.Batches) != 0 {
+			t.Fatalf("%s: a switch was queued: %+v %v", tc.name, state, err)
+		}
 	}
 }
