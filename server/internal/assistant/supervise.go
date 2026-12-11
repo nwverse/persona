@@ -421,6 +421,36 @@ func (t *Todo) resetReopenedUserCheck(resetAt time.Time) {
 	}
 }
 
+var parseTaskParkUntil = taskapp.ParseParkUntil
+
+func (s *Service) restoreParkAfterSideTurn(ctx context.Context, id string, work time.Time) {
+	now := time.Now().UTC()
+	absorb := false
+	_, changed, err := s.updateSupervisionAt(ctx, id, now, func(v *Supervision) bool {
+		if len(v.Reviews) == 0 {
+			return false
+		}
+		r := &v.Reviews[len(v.Reviews)-1]
+		blocked := r.Verdict != reviewParked || r.AgentWait != nil || r.Handoff != nil || r.Decided != "" || r.Reply != nil ||
+			r.ExternalPR != nil && r.ExternalPR.wakes(r) || r.ExternalIssue != nil && r.ExternalIssue.State == "closed" ||
+			r.DeployObservation.Commit != "" || r.WatchObservation != nil && r.WatchObservation.Hit ||
+			r.Evidence != nil && r.Evidence.WakeOn != nil && r.Evidence.WakeOn.Woke != nil
+		var restored bool
+		restored, absorb = taskapp.RestoreParkAfterSideTurn(&v.State, r.Until, work, now, &r.ParkEndedAt, &r.ParkRestoredAt, blocked)
+		return restored
+	})
+	if err != nil {
+		s.logf("task %s: restore park after unrelated side turn: %v", id, err)
+		return
+	}
+	if changed {
+		s.logf("task %s: unrelated turn ended; restored the original park", id)
+	}
+	if absorb && s.storeTaskCheck(ctx, id, nil) {
+		s.todosChanged(ctx)
+	}
+}
+
 // supervisionStore is what the ledgers keep in the database; a store without it keeps them in memory only.
 type supervisionStore interface {
 	ListTodoSupervision(ctx context.Context) ([]db.TodoSupervisionRow, error)

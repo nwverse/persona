@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -48,10 +47,11 @@ const (
 
 var parkWaitingOn = []string{parkSomeoneElse, parkExternalEvent, parkDate}
 
-const (
-	parkDefault = taskapp.ParkDefault
-	parkMin     = taskapp.ParkMin
-	parkMax     = taskapp.ParkMax
+var (
+	// parkDefault: how long a task is parked when the review gives no time; parkMin and parkMax bound the time it gives.
+	parkDefault = 24 * time.Hour
+	parkMin     = time.Minute
+	parkMax     = 30 * 24 * time.Hour
 )
 
 // parkedDueResendAfter is how long a told parked_due waits for the supervisor's task_review before it is told again, and
@@ -147,10 +147,6 @@ func (v *Supervision) parked() *Parked {
 	return p
 }
 
-func parseParkUntil(raw string, now time.Time) (time.Time, error) {
-	return taskapp.ParseParkUntil(raw, now)
-}
-
 // parkElse is what a refused park is told to do instead.
 const parkElse = "A task that waits for nothing is not parked: decide it yourself and send the agent on (agent_send), send " +
 	"the work back (rework), or close it (accepted or cancelled); a decision only the user can make is needs_user."
@@ -175,7 +171,7 @@ func readPark(reason, until, waitingOn string, evidence *ParkEvidence, now time.
 		githubParkPRURL(e.URL) == "" && githubIssueURL(e.URL) == "" && strings.TrimSpace(until) == "" {
 		missing = append(missing, "until (external waits without a GitHub observer require an explicit recheck time, or use evidence.kind watch)")
 	}
-	at, err := parseParkUntil(until, now)
+	at, err := parseTaskParkUntil(until, now)
 	if err != nil {
 		missing = append(missing, err.Error())
 	}
@@ -262,14 +258,16 @@ func parkedDueSignal(t Todo, now time.Time) (superviseSignal, bool) {
 		return superviseSignal{}, false
 	}
 	r := v.parking()
-	if r == nil || r.Handoff != nil {
+	if r == nil || r.Handoff != nil || now.Before(r.Until) {
 		return superviseSignal{}, false
 	}
-	key, due := taskapp.ParkReminderDue(r.At, r.Until, r.DueAt, r.DueResends, maxParkedDueResends, parkedDueResendAfter, now)
-	if !due {
+	// Told already: a reminder the supervisor did not act on (no task_review since, the park is still this one) comes
+	// again after parkedDueResendAfter, at most maxParkedDueResends times. A supervision turn that ended on a model API
+	// error (a 429) writes no review, so such a turn does not count as handled.
+	if !r.DueAt.IsZero() && (r.DueResends >= maxParkedDueResends || now.Before(laterTime(r.DueAt, r.Until).Add(parkedDueResendAfter))) {
 		return superviseSignal{}, false
 	}
-	return superviseSignal{Todo: t.ID, Kind: sigParkedDue, Key: key, Detail: r.Reason + parkProgressWarning(r),
+	return superviseSignal{Todo: t.ID, Kind: sigParkedDue, Key: parkDueKey(r), Detail: r.Reason + parkProgressWarning(r),
 		Minutes: int(now.Sub(r.At).Minutes())}, true
 }
 
@@ -287,7 +285,10 @@ func parkKey(r *TaskReview) string { return "parked@" + r.At.UTC().Format(time.R
 // parkDueKey names one parked_due reminder of park r: the first carries parkKey, each resend after it adds its number,
 // so a resend is news to the supervision dedup and a reminder already told is not raised under its old key again.
 func parkDueKey(r *TaskReview) string {
-	return taskapp.ParkReminderKey(r.At, r.DueAt, r.DueResends)
+	if r.DueAt.IsZero() {
+		return parkKey(r)
+	}
+	return parkKey(r) + "#resend=" + strconv.Itoa(r.DueResends+1)
 }
 
 // parkedDueReminder accepts the next reminder or the latest one admitted to the
@@ -533,32 +534,4 @@ func parkedHealth(p *Parked, loc *time.Location) string {
 	on := map[string]string{parkOwnerPriority: "等用户定优先级", parkSomeoneElse: "等别人", parkExternalEvent: "等外部的事", // i18n-ignore: the snapshot is the assistant's prompt
 		parkDate: "等到时间", parkTodoHandoff: "等另一条待办回传结果"}[p.WaitingOn] // i18n-ignore: the snapshot is the assistant's prompt
 	return fmt.Sprintf("已搁置到 %s（%s）：%s", p.Until.In(loc).Format("01-02 15:04"), on, p.Reason) // i18n-ignore: the snapshot is the assistant's prompt
-}
-
-func (s *Service) restoreParkAfterSideTurn(ctx context.Context, id string, work time.Time) {
-	now := time.Now().UTC()
-	absorb := false
-	_, changed, err := s.updateSupervisionAt(ctx, id, now, func(v *Supervision) bool {
-		if len(v.Reviews) == 0 {
-			return false
-		}
-		r := &v.Reviews[len(v.Reviews)-1]
-		blocked := r.Verdict != reviewParked || r.AgentWait != nil || r.Handoff != nil || r.Decided != "" || r.Reply != nil ||
-			r.ExternalPR != nil && r.ExternalPR.wakes(r) || r.ExternalIssue != nil && r.ExternalIssue.State == "closed" ||
-			r.DeployObservation.Commit != "" || r.WatchObservation != nil && r.WatchObservation.Hit ||
-			r.Evidence != nil && r.Evidence.WakeOn != nil && r.Evidence.WakeOn.Woke != nil
-		var restored bool
-		restored, absorb = taskapp.RestoreParkAfterSideTurn(&v.State, r.Until, work, now, &r.ParkEndedAt, &r.ParkRestoredAt, blocked)
-		return restored
-	})
-	if err != nil {
-		s.logf("task %s: restore park after unrelated side turn: %v", id, err)
-		return
-	}
-	if changed {
-		s.logf("task %s: unrelated turn ended; restored the original park", id)
-	}
-	if absorb && s.storeTaskCheck(ctx, id, nil) {
-		s.todosChanged(ctx)
-	}
 }

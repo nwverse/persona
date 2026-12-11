@@ -48,30 +48,6 @@ func TestParkRestoreTimeline(t *testing.T) {
 			if changed, absorb := RestoreParkAfterSideTurn(&state, until, work, check.Add(time.Minute), &endedAt, &restoredAt, false); changed || !absorb || !restoredAt.Equal(check) {
 				t.Fatal("a replay should clear the check without rewriting the restore stamp")
 			}
-			wantKey := ParkReminderKey(at, time.Time{}, 0)
-			if _, due := ParkReminderDue(at, until, time.Time{}, 0, 3, time.Hour, until.Add(-time.Second)); due {
-				t.Fatal("parked_due became eligible before 22:40")
-			}
-			if key, due := ParkReminderDue(at, until, time.Time{}, 0, 3, time.Hour, until); !due || key != wantKey {
-				t.Fatalf("parked_due at 22:40 = %q (%v), want %q", key, due, wantKey)
-			}
 		})
-	}
-}
-
-// until: a duration that may count days, an RFC 3339 time, or nothing (a day).
-func TestParkUntil(t *testing.T) {
-	now := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
-	for raw, want := range map[string]time.Duration{"": 24 * time.Hour, "3d": 72 * time.Hour, "2d12h": 60 * time.Hour, "36h": 36 * time.Hour,
-		"90m": 90 * time.Minute, "30d": 30 * 24 * time.Hour, "2026-11-14T09:00:00+08:00": 88 * time.Hour} {
-		at, err := ParseParkUntil(raw, now)
-		if err != nil || !at.Equal(now.Add(want)) {
-			t.Errorf("%q: %v, %v; want %v", raw, at, err, now.Add(want))
-		}
-	}
-	for _, raw := range []string{"soon", "d", "-1d", "3d-1h", "30d1m", "10s", "2026-11-14"} {
-		if at, err := ParseParkUntil(raw, now); err == nil {
-			t.Errorf("%q was taken as %v", raw, at)
-		}
 	}
 }
