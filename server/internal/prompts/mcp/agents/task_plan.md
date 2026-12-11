@@ -1,6 +1,6 @@
-Main/lead, readonly, user_requested or preapproved start now. Others and owner steps wait for 开始. Queued≠started. Edits need write mode, readonly=false. Honor org readonly. Explicit repo URL/path wins. Repo lookup optional. Skip for non-repo work. See persona-work references/task-plan.md.
+Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need write mode, readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup for repo tasks. See persona-work references/task-plan.md.
 
-`wait_seconds` observes up to 50s after dispatch: `completed` (this input's `reply`), `question` (`interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session IDs. Never answers, accepts, resends or cancels. `task_review` still applies. Older nodes time out. Only immediately dispatchable single-task plans wait.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{end}}{{template "shared/mcp_language" .}}
+`wait_seconds` observes inline up to 50s after dispatch: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out to avoid an unrelated reply. Only immediate single-task dispatches wait.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{end}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -44,7 +44,7 @@ Main/lead, readonly, user_requested or preapproved start now. Others and owner s
           },
           "skip_project_memory": {
             "type": "boolean",
-            "description": "default false; true: no project/direction memory in prompt"
+            "description": "true skips project/direction memory"
           },
           "pool": {
             "type": "string",
