@@ -3,6 +3,7 @@ package ownconfig
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
@@ -152,6 +153,18 @@ func TestOwnConfigReadChecksTheProjectReview(t *testing.T) {
 		got, err := Read(file, maxBatch)
 		if (err == nil) != c.ok || c.ok && (!got.ProjectReview.Enabled || len(got.ProjectReview.Projects) != 1) {
 			t.Fatalf("project %q: %+v, %v", c.project, got.ProjectReview, err)
+		}
+	}
+}
+
+// IsProjectReviewRef accepts a plain reference of up to 256 characters and refuses anything else.
+func TestIsProjectReviewRef(t *testing.T) {
+	for ref, want := range map[string]bool{
+		"todo_42": true, "box:review/7@main": true, strings.Repeat("a", 256): true,
+		"": false, "-leading": false, "alpha project": false, "line\nbreak": false, strings.Repeat("a", 257): false,
+	} {
+		if got := IsProjectReviewRef(ref); got != want {
+			t.Fatalf("IsProjectReviewRef(%q) = %v, want %v", ref, got, want)
 		}
 	}
 }

@@ -2171,9 +2171,9 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   not copied. The root keeps its names in `managerjson_wire.go`: `readOwnConfig` and `readCommandGatePolicy` are
   one-line forwarders and `ownConfig` is an alias of `ownconfig.Config`, so `main.go`, `service.go` and most callers
   compile unchanged; `bus.go` and the root's tests call `Over` where they called `over`. `project_review.go`'s
-  `projectReviewConfig` is an alias of `ownconfig.ProjectReviewConfig`, and its references match the one
-  `ownconfig.ProjectReviewRef`. The pure tests are the package's own; those that go through `BusHub` or the `Service`
-  stay in the root.
+  `projectReviewConfig` is an alias of `ownconfig.ProjectReviewConfig`, and it checks its references with
+  `ownconfig.IsProjectReviewRef`, over the package's one pattern, which stays unexported so that no importer can swap
+  it. The pure tests are the package's own; those that go through `BusHub` or the `Service` stay in the root.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

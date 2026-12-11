@@ -119,19 +119,25 @@ type ProjectReviewConfig struct {
 	ReviewUnassigned  bool                     `json:"review_unassigned_tasks"`
 }
 
-// ProjectReviewRef is what a project review's target, model, project and every reference it records look like.
-var ProjectReviewRef = lazyre.New(`^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,255}$`)
+// projectReviewRef is what a project review's target, model, project and every reference it records look like.
+// It stays unexported, so no importer can swap it and loosen the check; IsProjectReviewRef reads it.
+var projectReviewRef = lazyre.New(`^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,255}$`)
+
+// IsProjectReviewRef reports whether s looks like a project review's reference.
+func IsProjectReviewRef(s string) bool {
+	return projectReviewRef.MatchString(s)
+}
 
 func (c ProjectReviewConfig) validate() error {
 	if !c.Enabled {
 		return nil
 	}
-	if !ProjectReviewRef.MatchString(c.Target.MachineID) || !ProjectReviewRef.MatchString(c.Target.SessionID) ||
-		!ProjectReviewRef.MatchString(c.Model) || len(c.Projects) > 512 {
+	if !projectReviewRef.MatchString(c.Target.MachineID) || !projectReviewRef.MatchString(c.Target.SessionID) ||
+		!projectReviewRef.MatchString(c.Model) || len(c.Projects) > 512 {
 		return errors.New("project_review: valid target and model required, at most 512 projects")
 	}
 	for _, project := range c.Projects {
-		if !ProjectReviewRef.MatchString(project) {
+		if !projectReviewRef.MatchString(project) {
 			return errors.New("project_review: invalid project slug")
 		}
 	}

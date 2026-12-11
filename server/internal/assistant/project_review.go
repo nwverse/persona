@@ -32,7 +32,7 @@ type projectReviewBinding struct {
 // one that is not a plain reference is named by its hash, so it is still reviewed once and its text never reaches
 // the review prompt as it is.
 func projectReviewOwnerRef(id string) string {
-	if ownconfig.ProjectReviewRef.MatchString(id) {
+	if ownconfig.IsProjectReviewRef(id) {
 		return id
 	}
 	sum := sha256.Sum256([]byte(id))
@@ -60,7 +60,7 @@ type projectReviewEvent struct {
 // before the hub writes the link, and a node clock can run behind the hub's.
 func (p *projectReview) taskBinding(ref SessionRef, task Todo, at time.Time) (projectReviewBinding, bool) {
 	if p == nil || !p.Enabled || ref == p.Target || task.Cancelled() || task.Origin == "" ||
-		!ownconfig.ProjectReviewRef.MatchString(task.ID) ||
+		!ownconfig.IsProjectReviewRef(task.ID) ||
 		!(task.Project == "" && p.ReviewUnassigned || slices.Contains(p.Projects, task.Project)) {
 		return projectReviewBinding{}, false
 	}
@@ -98,7 +98,7 @@ func (p *projectReview) record(ctx context.Context, b projectReviewBinding, kind
 // its input.
 func (s *Service) projectReviewFeishuInput(ctx context.Context, ref string, target SessionRef) error {
 	p := s.projectReview
-	if p == nil || !p.FeishuOwnerInputs || !ownconfig.ProjectReviewRef.MatchString(ref) || target == p.Target {
+	if p == nil || !p.FeishuOwnerInputs || !ownconfig.IsProjectReviewRef(ref) || target == p.Target {
 		return nil
 	}
 	return p.record(ctx, projectReviewBinding{}, "owner_input", ref, "", time.Time{})
@@ -150,7 +150,7 @@ func (s *Service) projectReviewTurn(ctx context.Context, task Todo, row proto.Se
 	// The task ledger already decided that this turn is the task's (task_turns.go); end.At is the node's clock.
 	b, ok := p.taskBinding(SessionRef{MachineID: row.MachineID, SessionID: row.SessionID}, task, time.Time{})
 	// A turn without its own id ends at an item; Codex names an aborted turn's item by position (line12#0).
-	if !ok || end.At.IsZero() || !ownconfig.ProjectReviewRef.MatchString(end.Key) && !proto.PositionalItemID(end.Key) ||
+	if !ok || end.At.IsZero() || !ownconfig.IsProjectReviewRef(end.Key) && !proto.PositionalItemID(end.Key) ||
 		(state != turnDone && state != turnInterrupted) {
 		return
 	}
@@ -234,7 +234,7 @@ func (s *Service) projectReviewStall(ctx context.Context, g superviseSignal, row
 			if g.Kind == sigNeedsYou {
 				kind = "waiting_for_owner"
 			}
-			if authorized && !at.IsZero() && ownconfig.ProjectReviewRef.MatchString(g.Key) {
+			if authorized && !at.IsZero() && ownconfig.IsProjectReviewRef(g.Key) {
 				if err := p.record(ctx, b, kind, g.Key, "blocked", at); err != nil {
 					s.logf("project review: record stall: %v", err)
 				}

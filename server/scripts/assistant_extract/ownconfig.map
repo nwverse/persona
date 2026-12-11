@@ -22,9 +22,10 @@
 #   (The wire file's name does not start with "ownconfig": movedClusters' row keeps that prefix out of the root.)
 # - project_review.go: projectReviewConfig becomes an alias of ownconfig.ProjectReviewConfig (exported under the
 #   root's name, so the carry pairs the two), and the projectReview struct embeds it under the same field name, so
-#   bus.go's and project_review_test.go's literals compile unchanged; its uses of projectReviewRef read
-#   ownconfig.ProjectReviewRef, the one pattern, as the rewrite writes them. validate stays unexported: Read is its
-#   only caller.
+#   bus.go's and project_review_test.go's literals compile unchanged; its five uses of projectReviewRef call
+#   ownconfig.IsProjectReviewRef. The rewrite exports the pattern as ProjectReviewRef; by hand it goes back to the
+#   unexported projectReviewRef behind that function, so no importer can swap it and loosen the check, and the
+#   package's TestIsProjectReviewRef pins what it accepts. validate stays unexported: Read is its only caller.
 # - Read and ReadCommandGatePolicy take the bound as their parameter maxSupervisionBatchMinutes (the ident line below
 #   leaves the name free); ReadCommandGatePolicy passes it on to Read.
 # - ownconfig/ownconfig.go: the package doc and the layer (application: it reads a file, and it imports commandgate
