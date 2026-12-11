@@ -1,6 +1,5 @@
 import { useSyncExternalStore } from "react";
 import { moduleOn, useModuleStates } from "../core/module-host";
-import { isTasksContractsUnavailableError, readTasksRevision } from "../features/tasks/api";
 import type { TargetTasksCapability } from "../features/tasks/target-capability";
 import { api, ApiError, enc } from "./api";
 import { stampedHeaders, useShownManager } from "./manager-choice";
@@ -70,6 +69,9 @@ export function todosSplitTarget(route: TodosRoute, target: TargetTasksCapabilit
 
 /** The roster omits its Core flag until the first snapshot. A scoped 409 can also occur in that window. */
 export async function probeTodosTarget(manager: string, signal: AbortSignal): Promise<unknown> {
+  // The Tasks client loads with the first probe, not with the first screen: only a to-do link opened before the
+  // roster's flag is known gets here.
+  const { isTasksContractsUnavailableError, readTasksRevision } = await import("../features/tasks/api");
   try {
     await readTasksRevision({ manager, signal });
   } catch (readError) {

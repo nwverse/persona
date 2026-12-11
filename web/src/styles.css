@@ -4,6 +4,10 @@
    screen about 0.2 KB (#7418). The admin UI and the showcase import this file too, so their sources stay in. */
 @source not "../**/*.test.{ts,tsx}";
 @source not "../e2e";
+/* public/ is copied to the build as it is, never read by Tailwind: a vendored script there (agent-embed's
+   tailwindcss.min.js) names every utility Tailwind knows, and scanning it put about 290 unused rules into every
+   page's blocking CSS. */
+@source not "../public";
 
 @custom-variant dark (&:where(.dark, .dark *));
 

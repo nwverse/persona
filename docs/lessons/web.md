@@ -2189,3 +2189,20 @@ assistant's capability catalog before making the detail request. A registered pr
 the module. An older assistant's integration projection omits standalone modules, so tests should exercise both the
 catalog entry and the older module switch receipt for the same assistant. Review notifications still open the saved
 review on `/reviews/<id>` when the weekly review module is off.
+
+## A smaller lazy chunk can show later: React.lazy's reveal waits 300 ms (2026-12-12, #29794)
+
+Splitting Settings into a page per chunk made its shell arrive sooner, yet a cold `/settings` drew later. React holds a
+suspended `React.lazy` retry back until 300 ms after its fallback showed, and a chunk that used to take longer than
+that now came in within it. Load a shell that has to draw at once with `lazyPage` (lib/lazy-page.ts), whose arrival is
+an update of its own, and ask for it as it renders (`preload()`): `lazyPage` asks in an effect, which a busy start runs
+late. A chunk asked for by another lazy chunk's code starts only once that code has run, and on a busy start the
+browser runs a loaded module late: start the page a route shows from the shell's own module, not a chunk after it.
+Measure such a change under CPU throttling and on a warm app as well; the two can move in opposite directions.
+
+## Tailwind scans `web/public` unless told not to (2026-12-12, #29794)
+
+Tailwind v4 writes a rule for every class-like word in the files it scans, and `web/public/` is under the project. A
+vendored `tailwindcss.min.js` there names every utility, which added about 290 unused rules to every page's blocking
+CSS. `styles.css` excludes `../public` with `@source not`; anything vendored into the web tree belongs there or under
+an excluded path.
