@@ -92,8 +92,10 @@ They never contain a real username, host, token, proxy, repository checkout or r
 - `python3 -I <trusted-checkout>/.claude/skills/pr-review-merge-loop/scripts/run_watcher_bounded.py CONFIG WATCHER ...` optionally limits the watcher itself. It does not manage Herdr.
 - Repair sandbox helper mounts come from the explicit `PR_WATCH_REPAIR_MOUNTS` environment. Each entry maps a regular
   file to an absolute sandbox destination (`/path/to/helper:/tools/helper`); a trailing `/` marks a read-only directory.
-  Configured file arguments are rewritten to their sandbox paths. `PR_WATCH_REPAIR_ENV_NAME` can provide one required
-  non-secret environment value. Never put credentials in these environment variables or tracked JSON files.
+  Configured file arguments are rewritten to their sandbox paths. Additional non-secret environment values are
+  forwarded with the `PR_WATCH_REPAIR_ENV_<NAME>` prefix: the suffix is the variable name inside the sandbox, so
+  `PR_WATCH_REPAIR_ENV_FOO=bar` reaches the child as `FOO=bar`. Set one variable per required value. Never put
+  credentials in these environment variables or tracked JSON files.
 
 Keep the repository's existing watcher as the only review, repair and merge policy. P0 findings block and enter bounded
 semantic repair; P1/P2 remain published notes. In an explicitly configured `semantic_only` repository, verification is

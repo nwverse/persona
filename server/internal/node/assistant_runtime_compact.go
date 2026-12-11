@@ -74,6 +74,7 @@ func (n *Node) assistantCompactRuntime(ctx context.Context, id string, onlyRunni
 }
 
 func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeConn, id string, isAssistant, silent, onlyRunning bool) (*runtimeCompaction, error) {
+	n.forgetCacheWarm(id)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
