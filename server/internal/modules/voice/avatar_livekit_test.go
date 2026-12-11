@@ -44,6 +44,7 @@ type videoRelay struct {
 	out   []relayed
 	calls []uint32
 	keys  int
+	keyAt []time.Time // the relay's clock at each keyframe request
 	now   time.Time
 	seq   uint16
 }
@@ -58,7 +59,7 @@ func newVideoRelay(pts func(ts uint32) time.Duration) *videoRelay {
 		return pts(pkt.Timestamp), nil
 	}, func(au []byte, key bool, pts time.Duration) {
 		v.out = append(v.out, relayed{bytes.Clone(au), key, pts})
-	}, func() { v.keys++ })
+	}, func() { v.keys++; v.keyAt = append(v.keyAt, v.now) })
 	return v
 }
 
@@ -333,5 +334,52 @@ func TestAvatarDialectFollowsNoRedirect(t *testing.T) {
 	_, err := d.start(context.Background(), avatarStart{room: "r", sampleRate: 24000})
 	if err == nil || err.Error() != "HTTP 307" || elsewhere.Load() != 0 {
 		t.Fatalf("start: %v, the redirect's target hit %d times", err, elsewhere.Load())
+	}
+}
+
+// A fragment of a keyframe lost (two IDR slices, the first one's middle missing): nothing of that keyframe goes (its
+// second slice with the last SPS and PPS in front would be a broken picture), and the keyframe asked for in its place
+// is asked within avatarVideoStall of the loss, not after the sample builder's whole buffer.
+func TestAvatarVideoRelayDamagedKeyframe(t *testing.T) {
+	v := newVideoRelay(nil)
+	v.key(0)
+	v.delta(1)
+	lossAt := v.now
+	v.push(h264Pkt(v.next(), 2*3600, false, testSPS...), h264Pkt(v.next(), 2*3600, false, testPPS...),
+		h264Pkt(v.next(), 2*3600, false, 0x7c, 0x85, 1, 2)) // slice 1's first fragment
+	v.next()                                                   // its middle: lost
+	v.push(h264Pkt(v.next(), 2*3600, false, 0x7c, 0x45, 5, 6), // its last
+		h264Pkt(v.next(), 2*3600, false, 0x7c, 0x85, 7, 8), // slice 2
+		h264Pkt(v.next(), 2*3600, true, 0x7c, 0x45, 9, 10))
+	for f := uint32(3); f < 16; f++ {
+		v.delta(f)
+	}
+	if len(v.out) != 2 {
+		t.Fatalf("%d access units after the damaged keyframe (key %v), want none", len(v.out)-2, v.out[len(v.out)-1].key)
+	}
+	if len(v.keyAt) == 0 || v.keyAt[0].Sub(lossAt) > avatarVideoStall+300*time.Millisecond {
+		t.Fatalf("keyframe asked for at %v after the loss (%d requests)", func() time.Duration {
+			if len(v.keyAt) == 0 {
+				return -1
+			}
+			return v.keyAt[0].Sub(lossAt)
+		}(), len(v.keyAt))
+	}
+	v.key(20)
+	v.delta(21)
+	if len(v.out) != 4 || !v.out[2].key || v.out[3].key {
+		t.Fatalf("after the next keyframe: %d access units", len(v.out))
+	}
+}
+
+// An access unit of parameter sets only has nothing to decode: it is not sent, and it is no loss (they are kept for
+// the next keyframe).
+func TestAvatarVideoRelaySkipsParameterSetsOnly(t *testing.T) {
+	v := newVideoRelay(nil)
+	v.key(0)
+	v.push(h264Pkt(v.next(), 3600, false, testSPS...), h264Pkt(v.next(), 3600, true, testPPS...))
+	v.delta(2)
+	if len(v.out) != 2 || v.out[1].key || v.keys != 0 {
+		t.Fatalf("relayed %d, %d keyframe requests", len(v.out), v.keys)
 	}
 }

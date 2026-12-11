@@ -185,6 +185,8 @@ type avatarCall struct {
 	pl   *Plugin
 	fake *fakeAvatar
 	tts  *mockTTSServer
+	// conns are the upstream sessions after the first (a wake's).
+	conns chan *websocket.Conn
 }
 
 // avatarStartMore is start's avatar field.
@@ -227,7 +229,7 @@ func newAvatarCall(t *testing.T, configured, ask bool, samples int, fake *fakeAv
 		more = avatarStartMore
 	}
 	a := dialApp(t, pl, boundStart("a1", more))
-	ac := &avatarCall{t: t, a: a, up: up, pl: pl, fake: fake, tts: ttsSrv}
+	ac := &avatarCall{t: t, a: a, up: up, pl: pl, fake: fake, tts: ttsSrv, conns: conns}
 	select {
 	case ac.conn = <-conns:
 	case <-time.After(10 * time.Second):

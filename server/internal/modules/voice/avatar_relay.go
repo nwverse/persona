@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"slices"
 	"sync"
 	"time"
 
@@ -135,8 +136,9 @@ type h264Params struct{ sps, pps []byte }
 // accessUnit makes one access unit as the app gets it from a depacketized one: its NAL units each after a 4-byte
 // start code, and whether it is a keyframe (it holds an IDR slice, NAL type 5). A keyframe always begins with an SPS and
 // a PPS (its own, else the last ones the track sent), then the rest in order; access unit delimiters (NAL type 9) are
-// left out, since nothing may come before one. A keyframe with no SPS and PPS known yet is not one the app can start at
-// (ok false; its run waits for the next). Empty NAL units are dropped.
+// left out, since nothing may come before one. A keyframe with no SPS and PPS known yet is not one the app can start at,
+// and one with no slice has nothing to decode (ok false either way; a keyframe's run waits for the next). Empty NAL
+// units are dropped.
 func (p *h264Params) accessUnit(raw []byte) (au []byte, key, ok bool) {
 	var nalus [][]byte
 	var sps, pps []byte
@@ -178,15 +180,18 @@ func (p *h264Params) accessUnit(raw []byte) (au []byte, key, ok bool) {
 		}
 		nalus = append(ps, nalus...)
 	}
+	if !slices.ContainsFunc(nalus, isSlice) {
+		return nil, key, false // parameter sets or SEI only: nothing to decode
+	}
 	for _, n := range nalus {
 		out.Write(annexBStart)
 		out.Write(n)
 	}
-	if out.Len() == 0 {
-		return nil, key, false
-	}
 	return out.Bytes(), key, true
 }
+
+// isSlice: n is a coded slice (NAL types 1–5), what an access unit needs to have a picture.
+func isSlice(n []byte) bool { return len(n) > 0 && n[0]&0x1f >= 1 && n[0]&0x1f <= 5 }
 
 func firstNonEmptyBytes(a, b []byte) []byte {
 	if len(a) > 0 {
@@ -284,6 +289,7 @@ func (v *avatarVideoOut) run(ctx context.Context) {
 		var next []byte
 		if len(v.q) > 0 {
 			next = v.q[0].frame
+			v.q[0] = avatarVideoQueued{} // the frame is the writer's now: the queue's array keeps no hold on it
 			v.q = v.q[1:]
 			v.size -= len(next)
 			v.sent++

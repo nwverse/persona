@@ -30,6 +30,7 @@ var (
 	avatarDrain          = 300 * time.Millisecond  // lk.playback_finished to the reply's end: its last audio is on its way
 	avatarClearAckMost   = 2 * time.Second         // lk.clear_buffer to lk.playback_finished{interrupted}, the old reply's tail
 	avatarKeyEvery       = 200 * time.Millisecond  // keyframe requests at most this often
+	avatarRetryAfter     = 5 * time.Minute         // a wake this soon after a session that did not start does not try again
 )
 
 // The avatar's states (the avatar frame, ready.avatar).
@@ -72,14 +73,17 @@ type avatarStage struct {
 	joined  time.Time
 	video1  bool // the session's first video frame came
 	first   *time.Timer
-	// gen is the last reply generation begun; cut the watermark (no audio of a generation ≤ cut is relayed). After a
-	// clear, video frames carry tail (an interrupt's cut generation; 0 after a fallback) until the avatar acknowledges
-	// it (lk.playback_finished{interrupted}) or tailUntil. clearPending: that acknowledgement has not come; until it does
-	// (or tailUntil), what the avatar says of playback (started, a finish not interrupted) is about the cleared replies,
-	// and no reply's window opens on it or on audio alone. clearAt: the last clear, for the log.
+	// gen is the last reply generation begun; cut the watermark (no audio of a generation ≤ cut is relayed). After an
+	// interrupt, video frames carry tail (the cut generation; 0 after a fallback) until tailUntil: the avatar's
+	// acknowledgement of the clear (lk.playback_finished{interrupted}) ends it, else avatarClearAckMost; for replies the
+	// avatar had all finished, only their drain. clearAt: the last clear, for the log.
 	gen, cut, tail     uint32
 	tailUntil, clearAt time.Time
-	clearPending       bool
+	// clears are the clears whose late words may still come (avatarClearRec), oldest first, until clearUntil (clearTimer
+	// ends the wait).
+	clears     []avatarClearRec
+	clearUntil time.Time
+	clearTimer *time.Timer
 	// turns are the replies pushed and not over at the avatar, oldest first; cur is the one whose audio is relayed (its
 	// window is open; turns[0]). up is the upstream's reply being pushed (a call without TTS), upRoute where that reply
 	// is spoken (avatarRouteAvatar, avatarRouteVoice; "" before it is decided, once per reply), upLast its last audio.
@@ -97,6 +101,18 @@ type avatarStage struct {
 	// lastKey is when a keyframe was last asked for; keyOwed: none came since.
 	lastKey time.Time
 	keyOwed bool
+	// failedAt: the last session that did not start (a wake within avatarRetryAfter does not try again).
+	failedAt time.Time
+}
+
+// avatarClearRec is one clear's late words: what the avatar said of the replies it cleared before the clear reached it,
+// still on its way. The avatar's words come in order, so all of them come before its acknowledgement of that clear and
+// before any word of a reply pushed after it. ack: an acknowledgement is to come (the avatar was playing what it
+// cleared: a reply it had not finished); starts and ends: the lk.playback_started (an interrupted reply not seen
+// started) and lk.playback_finished not interrupted (one seen started, not finished) that may still come for them.
+type avatarClearRec struct {
+	ack          bool
+	starts, ends int
 }
 
 // avatarTurn is one reply pushed to the avatar.
@@ -151,8 +167,74 @@ const (
 	avatarRouteVoice  = "voice"
 )
 
-// clearing: a clear's acknowledgement is still awaited (mu held).
-func (a *avatarStage) clearing(now time.Time) bool { return a.clearPending && now.Before(a.tailUntil) }
+// lateWords: words of cleared replies may still come (mu held).
+func (a *avatarStage) lateWords(now time.Time) bool {
+	return len(a.clears) > 0 && now.Before(a.clearUntil)
+}
+
+// lateStart: an lk.playback_started may still come for a cleared reply (mu held): the next reply's first-audio check
+// waits, since its own start would be taken for that one.
+func (a *avatarStage) lateStart(now time.Time) bool {
+	return a.lateWords(now) && slices.ContainsFunc(a.clears, func(r avatarClearRec) bool { return r.starts > 0 })
+}
+
+// takeLate takes a word the avatar said (a start, else a finish not interrupted) as a cleared reply's if one of those
+// may still come (mu held).
+func (a *avatarStage) takeLate(now time.Time, start bool) bool {
+	if !a.lateWords(now) {
+		return false
+	}
+	for i := range a.clears {
+		r := &a.clears[i]
+		switch {
+		case start && r.starts > 0:
+			r.starts--
+			return true
+		case !start && r.ends > 0:
+			r.ends--
+			return true
+		}
+	}
+	return false
+}
+
+// avatarLateDone: no more late words come (a word of a later reply came after them all), but acknowledgements may
+// (mu held).
+func (c *conversation) avatarLateDone() {
+	a := c.av
+	a.clears = slices.DeleteFunc(a.clears, func(r avatarClearRec) bool { return !r.ack })
+	for i := range a.clears {
+		a.clears[i].starts, a.clears[i].ends = 0, 0
+	}
+	if len(a.clears) == 0 {
+		c.avatarClearsSettled(false)
+	}
+}
+
+// avatarClearsSettled: nothing more is waited for of the clears (mu held); tail: the cut reply's video tail is over
+// too (its acknowledgement came, or the wait ran out).
+func (c *conversation) avatarClearsSettled(tail bool) {
+	a := c.av
+	a.clears, a.clearUntil = nil, time.Time{}
+	if a.clearTimer != nil {
+		a.clearTimer.Stop()
+		a.clearTimer = nil
+	}
+	if tail {
+		a.tail, a.tailUntil = 0, time.Time{}
+	}
+	c.avatarArm()
+}
+
+// avatarClearsExpired: the clears' wait ran out (session s).
+func (c *conversation) avatarClearsExpired(s int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.avatarCurrent(s) || c.av.clearUntil.IsZero() || time.Now().Before(c.av.clearUntil) {
+		return
+	}
+	c.avatarClearsSettled(true)
+}
 
 // avatarLive: replies go to the avatar now (mu held).
 func (c *conversation) avatarLive() bool {
@@ -234,7 +316,7 @@ func (c *conversation) avatarState(state, reason string) {
 // upstream's connect, and again at a wake.
 func (c *conversation) avatarBeginLocked() {
 	a := c.av
-	if a == nil || c.closed || a.dialing || a.send != nil {
+	if a == nil || c.closed || a.dialing || a.send != nil || (!a.failedAt.IsZero() && time.Since(a.failedAt) < avatarRetryAfter) {
 		return
 	}
 	a.session++
@@ -283,6 +365,7 @@ func (c *conversation) avatarJoined(s int, began time.Time, link avatarLink, ev 
 			reason = avatarJoinFailed
 		}
 		c.logf("avatar: session %d did not start after %v (%s): %v", s, took, reason, err)
+		a.failedAt = time.Now()
 		if link != nil {
 			go link.close()
 		}
@@ -335,9 +418,15 @@ func (c *conversation) avatarStopLocked(reason string, flush bool) {
 	turns := a.turns
 	cur := a.cur
 	a.turns, a.cur, a.up, a.upRoute = nil, nil, nil, ""
+	// What the clears and the video waited for was this session's.
+	if a.clearTimer != nil {
+		a.clearTimer.Stop()
+	}
+	a.clears, a.clearUntil, a.clearTimer, a.tail, a.tailUntil, a.clearAt = nil, time.Time{}, nil, 0, time.Time{}, time.Time{}
+	a.keyOwed, a.lastKey = false, time.Time{}
 	for _, t := range turns {
 		t.stopTimers()
-		if t == cur {
+		if t == cur && (!flush || !t.heard.IsZero()) { // one begun and not heard yet is spoken as PCM, below
 			c.avatarTurnLog(t, now, "the avatar went away")
 			if flush {
 				if tt := c.ttsTurnLocked(t.tts); tt != nil && t.tts != 0 {
@@ -372,6 +461,7 @@ func (c *conversation) avatarNoVideo(s int) {
 		return
 	}
 	c.logf("avatar: session %d sent no video %v after its join: voice only", s, avatarFirstVideoMost)
+	c.av.failedAt = time.Now()
 	c.avatarStopLocked(avatarNoVideo, true)
 }
 
@@ -460,7 +550,7 @@ func (c *conversation) avatarArm() {
 		return
 	}
 	h := a.turns[0]
-	if (a.cur != nil && a.cur != h) || h.answer != nil || !h.heard.IsZero() || h.pushed == 0 {
+	if (a.cur != nil && a.cur != h) || h.answer != nil || !h.heard.IsZero() || h.pushed == 0 || a.lateStart(time.Now()) {
 		return
 	}
 	s := a.session
@@ -494,11 +584,41 @@ func (c *conversation) avatarClear(now time.Time, fallback bool) {
 	if len(turns) == 0 {
 		return
 	}
-	a.cut = a.gen
-	a.tailUntil, a.clearAt, a.clearPending = now.Add(avatarClearAckMost), now, true
+	a.cut, a.clearAt = a.gen, now
 	a.tail = 0 // a fallback's replies played nothing the app shows
 	if !fallback {
 		a.tail = a.gen
+	}
+	var rec avatarClearRec
+	var lastEnd time.Time
+	for _, t := range turns {
+		switch {
+		case !t.finished.IsZero():
+			lastEnd = latest(lastEnd, t.finished)
+		case t.pushed > 0:
+			rec.ack = true
+			if !t.started.IsZero() {
+				rec.ends++
+			} else if !fallback {
+				// An interrupted reply may have begun just before the clear. One the avatar did not begin in
+				// avatarAnswerMost (a fallback) is not waited for: a start now is the next reply's.
+				rec.starts++
+			}
+		}
+	}
+	if !rec.ack {
+		// The avatar had finished them all (an interrupt in the last reply's drain): it acknowledges nothing and says
+		// nothing more of them; what of them is still on its way is the drain's.
+		a.tailUntil = latest(now, lastEnd.Add(avatarDrain))
+	} else {
+		a.clears = append(a.clears, rec)
+		a.clearUntil = now.Add(avatarClearAckMost)
+		a.tailUntil = a.clearUntil
+		if a.clearTimer != nil {
+			a.clearTimer.Stop()
+		}
+		s := a.session
+		a.clearTimer = time.AfterFunc(avatarClearAckMost, func() { c.avatarClearsExpired(s) })
 	}
 	for _, t := range turns {
 		t.stopTimers()
@@ -543,8 +663,10 @@ func (c *conversation) avatarFallBack(now time.Time, t *avatarTurn, why string) 
 		c.speakDirectLocked(tt, pcm, now)
 	}
 	t.held = nil
-	if (t.tts != 0 && tt == nil) || (t.tts == 0 && t.done) {
-		c.closeReply(false) // the reply had all its audio: its end is now
+	if (t.tts != 0 && tt == nil) || (t.tts == 0 && (t.done || !c.turnsEnd)) {
+		// The reply had all its audio: its end is now. So is one begun on an upstream that marks no turn ends: the rest
+		// of it comes as PCM without reply frames, and nothing else would end it.
+		c.closeReply(false)
 	}
 	c.avatarTurnLog(t, now, why)
 }
@@ -597,8 +719,12 @@ func (c *conversation) avatarStarted(s int) {
 		return
 	}
 	a := c.av
-	if a.clearing(now) {
-		return // the cleared reply's: it was on its way before the clear reached the avatar
+	if a.takeLate(now, true) {
+		c.avatarArm() // the next reply's check, once no cleared reply's start is to come
+		return        // a cleared reply's: it was on its way before the clear reached the avatar
+	}
+	if len(a.clears) > 0 {
+		c.avatarLateDone() // a word of a later reply: the cleared replies' words have all come
 	}
 	if !a.startedSeen && a.cur != nil && a.cur.started.IsZero() {
 		a.startedSeen = true
@@ -631,10 +757,20 @@ func (c *conversation) avatarFinished(s int, _ time.Duration, interrupted bool) 
 			c.logf("avatar: clear → finished{interrupted} in %v", logDur(now.Sub(a.clearAt)))
 			a.clearAt = time.Time{}
 		}
-		a.tail, a.tailUntil, a.clearPending = 0, now, false // the cut reply's tail is over
+		// The oldest clear that waits for one, and every clear before it, is over: their late words came before it.
+		k := slices.IndexFunc(a.clears, func(r avatarClearRec) bool { return r.ack })
+		if k < 0 {
+			k = len(a.clears) - 1
+		}
+		a.clears = a.clears[k+1:]
+		if len(a.clears) == 0 {
+			c.avatarClearsSettled(true) // the cut reply's tail is over
+		} else {
+			c.avatarArm()
+		}
 		return
 	}
-	if a.clearing(now) {
+	if a.takeLate(now, false) {
 		return // a cleared reply's end, on its way before the clear reached the avatar
 	}
 	t := a.cur
@@ -691,7 +827,7 @@ func (c *conversation) avatarWindowOpen(now time.Time, voiced bool) *avatarTurn 
 		return a.cur
 	}
 	h := a.turns[0]
-	if a.clearing(now) || (h.started.IsZero() && (a.startedSeen || !voiced || h.pushed == 0 || now.Before(a.tailUntil))) {
+	if h.started.IsZero() && (a.startedSeen || !voiced || h.pushed == 0 || a.lateWords(now) || now.Before(a.tailUntil)) {
 		return nil
 	}
 	a.cur = h
@@ -839,8 +975,11 @@ func (c *conversation) avatarView(on bool) {
 		return
 	}
 	a.view = on
-	if on {
+	switch {
+	case on:
 		c.avatarRun(time.Now())
+	case a.out != nil:
+		a.out.restart() // what waits for the socket is not sent once the app stops showing the video
 	}
 }
 

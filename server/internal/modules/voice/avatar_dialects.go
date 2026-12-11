@@ -85,7 +85,7 @@ func (d genericDialect) start(ctx context.Context, s avatarStart) (string, error
 	b, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.url, bytes.NewReader(b))
 	if err != nil {
-		return "", avatarHTTPError{}
+		return "", errors.New("the address is not a request's")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if d.key != "" {

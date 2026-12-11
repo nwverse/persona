@@ -58,11 +58,16 @@ const (
 	lkPublishOnBehalf   = "lk.publish_on_behalf"
 	lkStreamMime        = "application/octet-stream"
 	avatarRPCTimeout    = 2 * time.Second // what the clear's request says it waits; nothing waits on it here
-	avatarVideoMaxLate  = 256             // packets the video's sample builder waits for a late one
+	avatarVideoMaxLate  = 256             // packets the video's sample builder holds for a late one (room for a large keyframe)
 	avatarRoomPrefix    = "persona-call-"
 	avatarAgentPrefix   = "persona-voice-"
 	avatarServicePrefix = "persona-avatar-"
 )
+
+// avatarVideoStall: this long with packets coming and no frame out of the sample builder, it is waiting for a packet
+// that is lost: what came after the hole goes on (the hole's frame dropped), so a loss costs this, not the builder's
+// whole buffer (2×avatarVideoMaxLate packets, seconds of video).
+var avatarVideoStall = 300 * time.Millisecond
 
 // avatarHTTP sends the dialect's requests. It follows no redirect: the key goes to avatar_url only.
 var avatarHTTP = &http.Client{Timeout: avatarCreateMost, CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -287,9 +292,11 @@ func (l *lkLink) readVideo(track *webrtc.TrackRemote, pts ptsSource) {
 // whose samples are partitions: an SPS, a PPS and an IDR sent as single packets come out one by one, so they are put
 // back together up to the packet with the RTP marker bit, RFC 6184's end of an access unit), maps each onto the
 // timeline once it is complete and in order (its first packet and when that came), and hands on only what the app can
-// decode: after a loss on the way (a packet the builder dropped, or a gap in the sequence between two samples, which it
-// skips without a word) it relays nothing until the next keyframe, asking for one at once and again every
-// avatarKeyEvery while it waits.
+// decode. A loss on the way (a packet the builder dropped, or a gap in the sequence between two samples, which it skips
+// without a word) damages the access unit it was in: nothing more of that RTP timestamp goes (a keyframe's other
+// slices with the last SPS and PPS put in front would be a broken picture), and nothing at all until the next keyframe,
+// asked for at once and again every avatarKeyEvery while it waits. The builder waiting for a lost packet is cut short
+// after avatarVideoStall.
 type avatarVideoRelay struct {
 	sb       *samplebuilder.SampleBuilder
 	params   h264Params
@@ -299,18 +306,27 @@ type avatarVideoRelay struct {
 	keyframe func()
 	arrived  map[uint32]time.Time // when each RTP timestamp's first packet came
 	order    []uint32
-	dropped  bool          // the builder dropped a packet since the last sample
+	dropped  bool // the builder dropped a packet since the last sample
+	inDrop   bool // the builder is dropping: the packets it lets go are lost
+	damaged  map[uint32]bool
 	pending  []*rtp.Packet // the access unit being put together
 	lastSeq  uint16
 	seqValid bool
+	marked   bool // the last packet out ended an access unit (its marker bit)
 	broken   bool
 	lastKey  time.Time
+	lastOut  time.Time // a sample last came out of the builder
 }
 
 func newAvatarVideoRelay(clockRate uint32, pts ptsSource, emit func([]byte, bool, time.Duration), keyframe func()) *avatarVideoRelay {
-	r := &avatarVideoRelay{pts: pts, emit: emit, keyframe: keyframe, arrived: map[uint32]time.Time{}}
+	r := &avatarVideoRelay{pts: pts, emit: emit, keyframe: keyframe, arrived: map[uint32]time.Time{}, damaged: map[uint32]bool{}}
 	r.sb = samplebuilder.New(avatarVideoMaxLate, &codecs.H264Packet{}, clockRate,
-		samplebuilder.WithPacketDroppedHandler(func() { r.dropped = true }))
+		samplebuilder.WithPacketDroppedHandler(func() { r.dropped, r.inDrop = true, true }),
+		samplebuilder.WithPacketReleaseHandler(func(p *rtp.Packet) {
+			if r.inDrop {
+				r.damaged[p.Timestamp] = true
+			}
+		}))
 	return r
 }
 
@@ -324,26 +340,74 @@ func (r *avatarVideoRelay) push(pkt *rtp.Packet, now time.Time) {
 		}
 	}
 	r.sb.Push(pkt)
+	r.inDrop = false
+	out := false
 	for {
 		pkts := r.sb.PopPackets()
+		r.inDrop = false
 		if len(pkts) == 0 {
-			return
+			break
 		}
-		first, last := pkts[0], pkts[len(pkts)-1]
-		if r.dropped || (r.seqValid && first.SequenceNumber != r.lastSeq+1) {
-			r.pending, r.broken = nil, true // an access unit missing a part is not decodable
-			r.askKey(now)
+		out = true
+		r.take(pkts, now)
+	}
+	if out || r.lastOut.IsZero() {
+		r.lastOut = now
+		return
+	}
+	if now.Sub(r.lastOut) < avatarVideoStall {
+		return
+	}
+	// The builder waits for a packet that does not come: what came after the hole goes on, the hole's frame dropped.
+	for {
+		pkts := r.sb.ForcePopPackets()
+		r.inDrop = false
+		if len(pkts) == 0 {
+			break
 		}
-		r.dropped = false
-		r.lastSeq, r.seqValid = last.SequenceNumber, true
-		if len(r.pending) > 0 && r.pending[0].Timestamp != first.Timestamp {
-			r.flush(now) // a sender that marks no end: the next frame ends it
+		r.take(pkts, now)
+	}
+	r.lastOut = now
+}
+
+// take is one sample (a partition) out of the builder, in sequence order.
+func (r *avatarVideoRelay) take(pkts []*rtp.Packet, now time.Time) {
+	first, last := pkts[0], pkts[len(pkts)-1]
+	if r.dropped || (r.seqValid && first.SequenceNumber != r.lastSeq+1) {
+		// A loss: the access unit being put together lost a part, and so may this one, unless it begins one after a
+		// whole access unit (its SPS, as a keyframe begins).
+		if len(r.pending) > 0 {
+			r.damaged[r.pending[0].Timestamp] = true
 		}
-		r.pending = append(r.pending, pkts...)
-		if last.Marker {
-			r.flush(now)
+		if !(r.marked && startsWithSPS(first)) {
+			r.damaged[first.Timestamp] = true
+		}
+		r.pending, r.broken = nil, true
+		r.askKey(now)
+	}
+	r.dropped = false
+	r.lastSeq, r.seqValid, r.marked = last.SequenceNumber, true, last.Marker
+	if len(r.pending) > 0 && r.pending[0].Timestamp != first.Timestamp {
+		r.flush(now) // a sender that marks no end: the next frame ends it
+	}
+	r.pending = append(r.pending, pkts...)
+	if last.Marker {
+		r.flush(now)
+	}
+	for ts := range r.damaged { // what is older than this sample is behind us
+		if int32(first.Timestamp-ts) > 0 {
+			delete(r.damaged, ts)
 		}
 	}
+}
+
+// startsWithSPS: p's payload begins with an SPS, alone or first in an aggregation packet (STAP-A).
+func startsWithSPS(p *rtp.Packet) bool {
+	b := p.Payload
+	if len(b) > 0 && b[0]&0x1f == 24 && len(b) > 3 { // STAP-A: a 2-byte size, then the first NAL unit
+		b = b[3:]
+	}
+	return len(b) > 0 && b[0]&0x1f == 7
 }
 
 // flush hands on the access unit put together so far.
@@ -359,9 +423,17 @@ func (r *avatarVideoRelay) flush(now time.Time) {
 		at = now
 	}
 	delete(r.arrived, first.Timestamp)
+	if r.damaged[first.Timestamp] {
+		r.broken = true
+		r.askKey(now)
+		return
+	}
 	raw, derr := depacketizeH264(pkts)
 	pts, perr := r.pts(first, at)
 	au, key, ok := r.params.accessUnit(raw)
+	if derr == nil && perr == nil && !ok && !key {
+		return // nothing to decode (parameter sets only, kept for the next keyframe): no picture is missing
+	}
 	bad := derr != nil || perr != nil || !ok
 	if bad {
 		r.broken = true

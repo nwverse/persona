@@ -103,53 +103,6 @@ func TestAvatarSpeechStartsAtItsFirstAudio(t *testing.T) {
 	})
 }
 
-// B3: after an interrupt, the avatar's word that a reply started or finished, sent before the clear reached it, is
-// about the cut reply: it opens no window for the reply pushed after the clear, and none of the cut reply's tail goes
-// out under the new reply's generation. The clear's acknowledgement ends that.
-func TestAvatarLateWordsAfterAClear(t *testing.T) {
-	setVar(t, &ttsEchoSettle, 0)
-	setVar(t, &avatarDrain, 50*time.Millisecond)
-	ac, s := liveAvatarCall(t, 480*200)
-	ac.reply("r1", "A long answer that goes on.")
-	s.next(t, "open")
-	s.ev.started()
-	ac.frame()
-	for i := range 5 {
-		s.ev.audio(opusPacket(byte(i)), time.Duration(i)*20*time.Millisecond, 20*time.Millisecond)
-	}
-	for range 5 {
-		ac.binary()
-	}
-	ac.a.speak(700*time.Millisecond, true)
-	if f := ac.frame(); f["type"] != "clear" || f["gen"] != float64(1) {
-		t.Fatalf("got %v", f)
-	}
-	ac.frame() // reply end
-	s.next(t, "clear")
-
-	ac.reply("r2", "Next answer.")
-	s.next(t, "open")
-	s.ev.started()                    // the cut reply's, late
-	s.ev.finished(time.Second, false) // and its end, late too
-	for i := range 5 {                // its tail
-		s.ev.audio(opusPacket(byte(i)), time.Duration(500+i*20)*time.Millisecond, 20*time.Millisecond)
-	}
-	ac.noBinary(200 * time.Millisecond)
-	if f := ac.a.within(100*time.Millisecond, "reply"); f != nil {
-		t.Fatalf("a late word opened the next reply: %v", f)
-	}
-
-	s.ev.finished(100*time.Millisecond, true) // the clear's acknowledgement
-	s.ev.started()                            // the next reply's own
-	if f := ac.a.within(5*time.Second, "reply"); f == nil || f["state"] != replyStart {
-		t.Fatalf("got %v, want the next reply's start", f)
-	}
-	s.ev.audio(opusPacket(9), 2*time.Second, 20*time.Millisecond)
-	if gen, _, _ := opusOf(t, ac.binary()); gen != 2 {
-		t.Fatalf("gen %d", gen)
-	}
-}
-
 // S4: a reply queued behind another gets its first-audio check when the one before it ends, whichever ends it: the
 // drain's timer or, as here, the next packet after the drain.
 func TestAvatarQueuedReplyCheckedWhenAudioEndsTheOneBefore(t *testing.T) {

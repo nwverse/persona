@@ -103,6 +103,9 @@ func TestH264AccessUnits(t *testing.T) {
 	if au, key, _ := p.accessUnit(annexB(aud, slice)); key || !bytes.Equal(au, four(slice)) {
 		t.Fatalf("delta after a delimiter: % x", au)
 	}
+	if _, _, ok := p.accessUnit(annexB(sps, pps)); ok {
+		t.Fatal("parameter sets alone made an access unit")
+	}
 	newSPS := []byte{0x67, 0x64, 0x00, 0x28}
 	au, _, _ = p.accessUnit(annexB(newSPS, idr))
 	if !bytes.Equal(au, four(newSPS, pps, idr)) {
