@@ -1348,13 +1348,16 @@ below); within one, a gap in `pts_us` (the avatar's encoder sends nothing for si
 and so on, never reused and never 0. Opus frames carry their reply's `gen`. Video frames carry the `gen` of the reply
 being played, from its `reply{start}` until its `reply{end}`; between replies (the idle picture) they carry 0.
 After a `clear` of generation N, video frames that still come before the avatar has stopped the cut reply (its
-`lk.playback_finished{interrupted: true}`, at most 2 s) carry N, so the app hides that tail; after that, 0 again. The
+`lk.playback_finished{interrupted: true}`, at most 2 s; for a reply the avatar had already finished, the rest of its
+300 ms drain) carry N, so the app hides that tail; after that, 0 again. The
 extension itself relays no Opus of a generation ≤ N after the clear (its watermark); the app's rule is the second guard.
 A reply the avatar did not answer in time (below) is cleared at the avatar without a `clear` to the app: its
 generation is used up and nothing of it is relayed, and video frames go on with 0 (an earlier interrupt's tail
-generation ends there too). Until the avatar acknowledges a clear (or 2 s pass), what it says of playback
-(`lk.playback_started`, a finish not interrupted) is taken as the cleared replies': the next reply's `reply{start}` waits
-for the acknowledgement or its own `lk.playback_started` after it.
+generation ends there too). What the avatar says of the cleared replies after a clear (it said it before the clear
+reached it) is matched to them, never to the next reply: an `lk.playback_started` of a reply cut before its start was
+seen, an `lk.playback_finished` of one cut while it played. The avatar's words come in order, so its acknowledgement of
+the clear, or a word of a reply pushed after it, ends that; the next reply's own `lk.playback_started` opens it at once,
+acknowledged or not, and a clear never makes the next reply fall back.
 
 **Replies.** On an avatar reply `reply{start}` goes when the extension relays the reply's first audio (at the avatar's
 `lk.playback_started`; from a service that has not sent one this session, at its first audio that is not silence after
@@ -1363,7 +1366,8 @@ the reply's push) and
 audio enters its own queue, before that audio reaches the hub. A cut sends `clear` and then `reply{end}` as before.
 Starts and ends stay paired, and Opus frames go only between them: no idle or comfort-noise audio between replies.
 A reply whose `reply{start}` went (at `lk.playback_started`) but whose audio does not come (below) goes on as PCM
-(`0x01`) inside that same reply: no second `reply{start}`, the same `reply{end}`.
+(`0x01`) inside that same reply: no second `reply{start}`, the same `reply{end}` (on a call without TTS whose service
+marks no replies, right after that PCM).
 
 On a call without TTS (the upstream's own audio) each reply is spoken by the avatar or as PCM from its start to its
 end, decided as it begins: one begun as PCM (the avatar not live yet) stays PCM when the avatar comes up half way, and
@@ -1395,9 +1399,11 @@ before the upgrade.
   The app shows its own avatar until its first decodable frame.
 - **No gaps inside a run.** Within a run every access unit is sent, in order. A frame the app hides by `gen` must still
   go to its decoder (decoded, not displayed): later frames refer to it. A packet lost on the way from the avatar ends
-  the run there: nothing more is sent until the next keyframe (asked for at once, and again every 200 ms while it
-  does not come), which starts the next run. A frame is sent only whole: the packets of one RTP timestamp up to the
-  one with the marker bit.
+  the run there: nothing more of that frame's RTP timestamp is sent (not its other slices either), nothing at all until
+  the next keyframe (asked for at once, and again every 200 ms while it does not come), which starts the next run; the
+  extension waits at most 300 ms for a missing packet. A frame is sent only whole: the packets of one RTP timestamp up
+  to the one with the marker bit, with at least one slice (parameter sets alone are kept for the next keyframe, not
+  sent). `avatar_view{on: false}` drops the video still queued for the socket.
 - **Bounded queue.** About 300 ms of video waits for the socket at most. Past that the queue is emptied and a new run
   starts (PLI, the next IDR, flags `0x01`). Audio never waits for video: it is on the other socket, in its own queue.
 - **Timeline.** `pts_us` (microseconds) on Opus and video frames is one timeline per avatar session: both tracks are
@@ -1434,8 +1440,11 @@ before the upgrade.
   cleared at the avatar and played as PCM from its start, with the replies pushed after it; the next reply tries the
   avatar again. The app shows its own
   avatar while a reply comes as PCM (`0x01`). The avatar leaving the room is `avatar{off, reason: lost}`: the replies
-  it had not begun to play are played as PCM. On a pause or a hold (`link{paused}`) the session ends
-  (`avatar{off, reason: paused}`) and a wake builds a new one, in parallel with the upstream's.
+  it had not begun to play are played as PCM, and so is one whose `reply{start}` went but whose audio had not come,
+  inside that reply. On a pause or a hold (`link{paused}`) the session ends
+  (`avatar{off, reason: paused}`) and a wake builds a new one, in parallel with the upstream's, unless a session failed
+  to start (`create_failed`, `create_timeout`, `join_failed`, `no_video`) in the last 5 minutes: then the avatar stays
+  `off` and the wake sends no `avatar{starting}`.
 - **Accounting.** While the avatar speaks a reply, its PCM goes only to the avatar; what the call counts as played
   (the insertion gate's `playEnd`, the echo tail) is counted as the avatar's audio is relayed to the app (`speakOut`,
   the one place every speech source counts). The start of the speech for the barge-in rule's settle window (#29002)

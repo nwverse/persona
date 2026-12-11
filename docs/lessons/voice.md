@@ -705,9 +705,21 @@ box and building the stage taught:
 - **Real-time audio is never "ahead".** PCM is sent faster than real time, so "the app had nothing left to play" marks a
   new start of speech; the avatar's Opus arrives at real time, so that is true at nearly every packet (jitter, DTX).
   Restarting #29002's settle window there held every real barge-in. Only a reply's first relayed packet starts it.
-- **A clear has echoes.** The avatar's `lk.playback_started` and `finished` for the cut reply can still be on their way
-  when the next reply is pushed; taken at face value they open the next reply's window over the cut reply's tail.
-  Ignore them until the clear's acknowledgement (or its 2 s).
+- **A clear has echoes, and not every clear is acknowledged.** The avatar's `lk.playback_started` and `finished` for
+  the cut reply can still be on their way when the next reply is pushed; taken at face value they open the next
+  reply's window over the cut reply's tail. But ignoring every word for 2 s after a clear went wrong too: the stock
+  runner acknowledges a clear only if it was playing (an interrupt in a reply's 300 ms drain, or of a reply it never
+  started, gets no acknowledgement), so the next reply's own start was dropped, it fell back to PCM after 1.5 s, and
+  that fallback's clear did the same to the reply after it. Count what can still come per clear (a start for a reply
+  cut before its start was seen, a finish for one cut while it played, an acknowledgement only if one of them was
+  unfinished) and use the avatar's own order: its words come in order, so the acknowledgement, or any word of a reply
+  pushed after the clear, means the cleared replies' words are all in. Two clears are two records: the first one's
+  acknowledgement does not end the second's wait.
+- **The sample builder waits for a lost packet as long as its buffer lasts.** With `maxLate` 256 a hole holds every
+  later frame until 2×256 packets have come (seconds at 25 fps), and when it gives up, the other slices of the damaged
+  keyframe come out complete: with the last SPS and PPS in front they look like a keyframe and decode to a broken
+  picture. Cut the wait short by time (`ForcePopPackets` after 300 ms without a frame out) and drop everything of the
+  damaged RTP timestamps (the release handler names the dropped packets while the drop handler's drop runs).
 - **The SDK logs to stderr by default** (a `stdr` logger at every level), with addresses: give the room and the SDK a
   discard logger and keep the call log's own numbers-only lines.
 - **Reaching a LiveKit server through a TCP port forward.** WebRTC media does not follow a forwarded signalling port:
