@@ -195,14 +195,14 @@ func (n *Node) searchCandidates(ctx context.Context) []searchCandidate {
 // searchCandidateMatchesFilters reports whether c passes the request's project, harness and since filters. project
 // matches as a case-folded substring of the session's working directory (a convenience filter; the manager's own
 // `project:` operator, docs/plans/plan-session-search.md section 3, is a later PR's concern, not this node's).
-func searchCandidateMatchesFilters(c searchCandidate, project, harness string, since *time.Time) bool {
+func searchCandidateMatchesFilters(c searchCandidate, project, harness string, since time.Time) bool {
 	if harness != "" && c.harness != harness {
 		return false
 	}
 	if project != "" && !strings.Contains(strings.ToLower(c.cwd), strings.ToLower(project)) {
 		return false
 	}
-	if since != nil && c.mtime.Before(*since) {
+	if !since.IsZero() && c.mtime.Before(since) {
 		return false
 	}
 	return true
@@ -241,8 +241,7 @@ func (n *Node) sessionsSearchScan(ctx context.Context, words []string, p devicew
 		}
 		sess, hitBytes, sessionPartial, ok := n.searchCandidateHits(ctx, c, words, p.IncludeTools)
 		reply.Partial = reply.Partial || sessionPartial // a session's own search cut short still makes the whole answer partial
-		mtime := c.mtime
-		reply.SearchedBackTo = &mtime
+		reply.SearchedBackTo = c.mtime
 		if !ok {
 			continue
 		}
@@ -394,7 +393,7 @@ func searchItemsForHits(f *transcript.File, items []proto.Item, words []string, 
 		if !ok {
 			continue
 		}
-		hits = append(hits, devicewire.SearchHit{ItemID: devicewire.SearchItemID(it.ID), Seq: it.Seq, Role: role, TS: it.TS, Snippet: snippet, Ranges: ranges})
+		hits = append(hits, devicewire.SearchHit{ItemID: devicewire.SearchItemID(it.ID), Seq: it.Seq, Role: devicewire.SearchHitRole(role), TS: it.TS, Snippet: snippet, Ranges: ranges})
 		totalBytes += len(snippet)
 	}
 	return hits, more, totalBytes

@@ -307,6 +307,13 @@ var movedClusters = []struct {
 	// that main.go, service.go, bus.go and the root's tests read it by) matches no prefix; the root's tests that go
 	// through BusHub or the Service keep ownconfig_test.go.
 	{"assistant", "assistant/ownconfig", []string{"ownconfig"}, nil},
+	// The transcription for extensions (#7891, #8485): an extension's own audio on the chosen contribution's replay,
+	// its jobs, and the job dial the meetings and dictation use too. exttranscribe_wire.go (the Host, the aliases of the
+	// Service's two fields' types, and the forwarders bus.go, dictation_socket.go and recording_host.go call) matches no
+	// prefix; the root's integration tests keep their file's name. The prefixes are the moved files' whole names rather
+	// than "meeting_transcribe", which names no cluster of its own.
+	{"assistant", "assistant/exttranscribe", []string{"extension_transcribe", "meeting_transcribe_ext",
+		"meeting_transcribe_job"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

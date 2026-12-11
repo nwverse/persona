@@ -1012,7 +1012,7 @@ The schema is `schema/extension/device_relay.schema.json`; the Go SDK exposes `e
 {"permissions":{"hub":["transcription"]}}
 ```
 
-Code: `extmgr/extension_transcription.go`, `assistant/extension_transcribe.go`, `assistantwire/transcription_rpc.go`.
+Code: `extmgr/extension_transcription.go`, `assistant/exttranscribe/extension_transcribe.go`, `assistantwire/transcription_rpc.go`.
 
 ### Assistant conversations (#1288)
 
