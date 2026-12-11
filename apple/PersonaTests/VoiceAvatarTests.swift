@@ -402,7 +402,8 @@ struct VoiceAvatarTests {
         socket.deliver(#"{"type":"avatar","state":"live"}"#)
         #expect(avatar.picture() == nil, "idle pictures show a moment after they come")
         rig.avatarNow += 0.2
-        #expect(avatar.picture() != nil)
+        let idle = avatar.picture()
+        #expect(idle != nil)
         #expect(avatar.showing)
         // A reply: its pictures show by the voice heard.
         decoder.picture(VoiceMediaStamp(generation: 3, micros: 1_000_000))
@@ -410,19 +411,25 @@ struct VoiceAvatarTests {
         #expect(avatar.picture() == nil, "early: it waits")
         rig.audio.playhead = VoiceMediaStamp(generation: 3, micros: 1_000_500)
         #expect(avatar.picture() != nil)
-        // A clear: the cut reply's next pictures never show; no idle picture within 300 ms, the assistant's own.
+        // A clear: the cut reply's pictures never show, also the tail still on its way (it comes until the avatar
+        // answered the clear and 300 ms after, up to 2.3 s: 5.13); its last idle picture shows at the next step,
+        // whatever the video does.
         decoder.picture(VoiceMediaStamp(generation: 3, micros: 1_040_000))
         socket.deliver(#"{"type":"clear","gen":3}"#)
         rig.audio.playhead = nil
-        decoder.picture(VoiceMediaStamp(generation: 3, micros: 1_080_000))
-        rig.avatarNow += 0.1
-        #expect(avatar.picture() == nil)
-        #expect(avatar.showing, "the last picture holds a moment")
-        rig.avatarNow += 0.25
-        #expect(avatar.picture() == nil)
-        #expect(!avatar.showing, "300 ms after the clear: the assistant's own picture")
-        // An idle picture brings the video back.
-        decoder.picture(VoiceMediaStamp(generation: 0, micros: 1_200_000))
+        rig.avatarNow += 0.03
+        let rest = avatar.picture()
+        #expect(rest != nil && rest?.buffer === idle?.buffer, "the last idle picture, at once")
+        #expect(avatar.showing)
+        for step in 1...30 {
+            decoder.picture(VoiceMediaStamp(generation: 3, micros: 1_040_000 + Int64(step) * 40000))
+            rig.avatarNow += 0.04
+            #expect(avatar.picture() == nil, "a picture of the cut reply")
+        }
+        #expect(avatar.showing, "its hidden tail keeps the video alive: no stall")
+        // Idle pictures again after the tail.
+        decoder.picture(VoiceMediaStamp(generation: 0, micros: 2_400_000))
+        _ = avatar.picture()
         rig.avatarNow += 0.2
         #expect(avatar.picture() != nil)
         #expect(avatar.showing)
@@ -434,7 +441,7 @@ struct VoiceAvatarTests {
         rig.avatarNow += 0.5
         _ = avatar.picture()
         #expect(!avatar.showing)
-        decoder.picture(VoiceMediaStamp(generation: 0, micros: 2_500_000))
+        decoder.picture(VoiceMediaStamp(generation: 0, micros: 3_700_000))
         _ = avatar.picture()
         rig.avatarNow += 0.2
         #expect(avatar.picture() != nil)
@@ -544,6 +551,52 @@ struct VoiceAvatarTests {
         rig.avatarNow += 0.2
         #expect(avatar.picture() != nil)
         #expect(avatar.showing)
+        call.end(.user)
+    }
+
+    /// After a clear the next reply waits for the avatar's answer; with none in 2 s the replies that waited come as the
+    /// extension's PCM, each in reply frames of its own (5.13). That voice plays, with the assistant's own picture, and
+    /// none of the cut reply's pictures shows, before the answer or after. A clear before any idle picture showed: the
+    /// assistant's own picture at once.
+    @Test func aClearTheAvatarDoesNotAnswer() async throws {
+        let rig = VoiceRig()
+        let (call, socket) = await liveAvatarCall(rig)
+        let avatar = try #require(call.avatar)
+        avatar.setSeen(true)
+        socket.deliver(#"{"type":"avatar","state":"live"}"#)
+        let decoder = try #require(rig.decoders.last)
+        // A reply from the first picture on: no idle picture has shown.
+        decoder.picture(VoiceMediaStamp(generation: 1, micros: 0))
+        rig.audio.playhead = VoiceMediaStamp(generation: 1, micros: 500)
+        #expect(avatar.picture() != nil)
+        #expect(avatar.showing)
+        socket.deliver(#"{"type":"clear","gen":1}"#)
+        rig.audio.playhead = nil
+        rig.avatarNow += 0.03
+        #expect(avatar.picture() == nil)
+        #expect(!avatar.showing, "no idle picture yet: the assistant's own, at once")
+        // No answer within 2 s: the cut reply's tail all along, hidden.
+        for step in 1...50 {
+            decoder.picture(VoiceMediaStamp(generation: 1, micros: Int64(step) * 40000))
+            rig.avatarNow += 0.04
+            #expect(avatar.picture() == nil)
+        }
+        #expect(!avatar.showing)
+        // The reply that waited, as PCM in reply frames of its own: it plays, with the assistant's own picture.
+        socket.deliver(#"{"type":"reply","state":"start"}"#)
+        socket.deliver(data: Data([0x01, 0x07, 0x00]))
+        rig.audio.emit(.playing(true))
+        #expect(rig.audio.played.last == Data([0x07, 0x00]), "the PCM reply after the clear plays")
+        decoder.picture(VoiceMediaStamp(generation: 0, micros: 2_100_000))
+        rig.avatarNow += 0.2
+        _ = avatar.picture()
+        #expect(!avatar.showing, "the assistant's own picture while it plays")
+        socket.deliver(#"{"type":"reply","state":"end"}"#)
+        rig.audio.emit(.playing(false))
+        decoder.picture(VoiceMediaStamp(generation: 0, micros: 2_300_000))
+        rig.avatarNow += 0.2
+        #expect(avatar.picture() != nil)
+        #expect(avatar.showing, "the idle video again once it played")
         call.end(.user)
     }
 

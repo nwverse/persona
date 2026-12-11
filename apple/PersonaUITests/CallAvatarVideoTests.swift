@@ -17,7 +17,7 @@ final class CallAvatarVideoTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        if let hub = try? hub { _ = try? get(hub, "/mock/voice2?avatar=off&avatar_video=on&avatar_reply=off") }
+        if let hub = try? hub { _ = try? get(hub, "/mock/voice2?avatar=off&avatar_video=on&avatar_reply=off&avatar_answer=200") }
     }
 
     private var hub: String {
@@ -130,8 +130,8 @@ final class CallAvatarVideoTests: XCTestCase {
     }
 
     /// The avatar on a call: negotiated (Show Avatar on the call screen, on), its idle face as it comes, its speaking face
-    /// while the voice speaks, nothing of the cut reply after Interrupt Voice (the mock sends three more of its pictures
-    /// after the clear), the assistant's own picture when the pictures stop and again with Show Avatar off, and the video
+    /// while the voice speaks, its last idle face at once after Interrupt Voice and nothing of the cut reply (the mock
+    /// sends its pictures on until 300 ms after the avatar's answer to the clear), the assistant's own picture when the pictures stop and again with Show Avatar off, and the video
     /// asked for only while the call screen shows (minimised: `avatar_view` off).
     @MainActor func testTheAvatarsVideoOnACall() throws {
         let hub = try hub
@@ -149,7 +149,9 @@ final class CallAvatarVideoTests: XCTestCase {
         try get(hub, "/mock/voice2?avatar_reply=on")
         XCTAssertTrue(wait(for: .speaking, app, timeout: 8), "no speaking face")
         shot("avatar-speaking", app)
-        // Interrupt Voice: the avatar is a button while the voice speaks.
+        // Interrupt Voice: the avatar is a button while the voice speaks. The avatar answers the clear 1.5 s later, and
+        // its cut reply's pictures come until 300 ms after that (5.13): hidden, while its last idle picture shows.
+        try get(hub, "/mock/voice2?avatar_answer=1500")
         element(app, "call-avatar").tap()
         let cut = Date.now
         var after: [String] = []
@@ -157,10 +159,11 @@ final class CallAvatarVideoTests: XCTestCase {
             let seen = face(app)
             after.append(seen.rawValue)
             if Date.now.timeIntervalSince(cut) > 0.6 {
-                XCTAssertNotEqual(seen, .speaking, "the cut reply still shows \(Int(Date.now.timeIntervalSince(cut) * 1000)) ms after the clear: \(after)")
+                XCTAssertEqual(seen, .idle, "not the idle face \(Int(Date.now.timeIntervalSince(cut) * 1000)) ms after the clear, its cut reply's pictures still coming: \(after)")
             }
             Thread.sleep(forTimeInterval: 0.1)
         }
+        try get(hub, "/mock/voice2?avatar_answer=200")
         XCTAssertTrue(wait(for: .idle, app, timeout: 5), "the idle face did not come back after the clear")
         shot("avatar-after-clear", app)
         var log = try get(hub, "/mock/voice2")

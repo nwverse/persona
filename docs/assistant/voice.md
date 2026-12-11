@@ -1561,6 +1561,7 @@ The iPhone's side of 5.13; the call screen's behaviour is in `docs/apple/calls.m
 - **Video**: `/avatar/ws?token=<ready.avatar.token>` only while the call screen shows it (`avatar_view`), the assistant's
   own picture whenever the avatar is not `live` and while a reply comes as PCM, H.264 decoded by VideoToolbox (every unit, also one hidden by `gen`), shown in an
   `AVSampleBufferDisplayLayer` by that clock (`VoiceAvatarSchedule`). `clear{gen}` drops the cut reply's pictures with its
-  voice.
+  voice, its tail included (hidden until the avatar answered the clear and 300 ms after); the avatar's last idle
+  picture shows at once meanwhile.
 - **Mock**: `scripts/mock/voice_mock.py` has the avatar on demand (`/mock/voice2?avatar=on`; `avatar_video=stop|on`,
-  `avatar_reply=on|off|pcm|late`, `avatar_state=lost`, `avatar_loss=1`, `avatar=failed`), from `scripts/mock/avatar/fixture.bin` (a made-up face and hum, `make_fixture.sh`).
+  `avatar_reply=on|off|pcm|late`, `avatar_answer=<ms>|none`, `avatar_state=lost`, `avatar_loss=1`, `avatar=failed`), from `scripts/mock/avatar/fixture.bin` (a made-up face and hum, `make_fixture.sh`).

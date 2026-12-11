@@ -47,8 +47,11 @@ What it adds, under /api/v1/extensions and the old /api/v1/plugins alike:
                                                replaced) gets the made-up face (scripts/mock/avatar/fixture.bin,
                                                make_fixture.sh) once the app said avatar_view{on:true}, from a keyframe:
                                                teal idle pictures (gen 0) between replies, orange speech pictures with
-                                               the reply's gen while the voice speaks. A clear says the cut gen and three
-                                               more pictures of it follow on the video socket (late ones the app drops).
+                                               the reply's gen while the voice speaks. A clear says the cut gen; the
+                                               cut reply's pictures go on with that gen until the avatar answers the
+                                               clear (?avatar_answer=<ms>, default 200; none: no answer, 2 s) and for
+                                               300 ms after it (the app drops them), and a reply begun meanwhile starts
+                                               at the answer (with no answer: as PCM, in reply frames of its own).
                                                ?avatar_video=stop|on stops and restarts the pictures (the socket stays);
                                                ?avatar_reply=on|off|pcm|late has every call with an avatar speak or
                                                stop now (pcm: a reply the avatar did not answer in time, as PCM, its
@@ -89,7 +92,7 @@ LOG = {"starts": [], "texts": [], "interrupts": 0, "resends": [], "audio": 0, "a
        "speaks": [], "talks_ignored": 0, "holds": [],
        "avatar_views": [], "avatar_sockets": 0, "avatar_sent": {"idle": 0, "speech": 0, "stale": 0, "voice": 0, "pcm": 0, "late": 0}, "avatar_clears": []}
 # The talking-head avatar (#29298): whether the extension has one (off: as before it), and whether its pictures flow.
-AVATAR = {"mode": "off", "video": "on"}
+AVATAR = {"mode": "off", "video": "on", "answer": 200}
 AVATAR_MODES = ("off", "on", "failed")
 # voice_meeting_mock.py once install loaded it: the meeting calls (#3862 phase 4).
 MEETING = None
@@ -203,6 +206,14 @@ def install(hub):
             video_how = (q.get("avatar_video") or [None])[0]
             if video_how in ("on", "stop"):
                 AVATAR["video"] = video_how
+            answer_how = (q.get("avatar_answer") or [None])[0]
+            if answer_how == "none":
+                AVATAR["answer"] = None
+            elif answer_how is not None:
+                try:
+                    AVATAR["answer"] = max(0, min(2000, int(answer_how)))
+                except ValueError:
+                    pass
             reply_how = (q.get("avatar_reply") or [None])[0]
             state_how = (q.get("avatar_state") or [None])[0]
             loss = (q.get("avatar_loss") or [None])[0] == "1"
@@ -812,7 +823,11 @@ class Media:
         self.tick = 0
         self.speech_at = 0  # the reply's tick count, 0 at its start
         self.idle_at = 0
-        self.stale = []  # pictures of a cut reply still to send after its clear
+        self.tail_gen = 0  # a cut reply's gen, on its pictures until tail_until (the clear's answer + 300 ms)
+        self.tail_until = 0
+        self.answer_at = 0  # the tick the avatar answers the last clear; until then no reply starts
+        self.answered = True  # whether that answer comes (False: none within 2 s)
+        self.held = False  # a reply asked for while the clear's answer was awaited, started at it
         self.last_speech = -1  # the speech loop's index of the last speech picture sent
         self.running = False
         self.pcm_next = False  # the next reply is one the avatar does not answer in time: PCM, its gen used up
@@ -836,6 +851,9 @@ class Media:
         """A reply begins or ends, reply{start} and reply{end} paired around it as the extension sends them."""
         edge = None
         with self.lock:
+            if self.tick < self.answer_at:  # the clear's answer first: a reply begun meanwhile waits for it
+                self.held = on
+                return
             if on and not (self.replying or self.as_pcm):
                 self.gen += 1  # used up even when the avatar does not answer it
                 if self.pcm_next or self.lost:
@@ -870,22 +888,24 @@ class Media:
     def clear(self):
         """The voice cut off: clear with its gen at once, three more pictures of it in flight, then idle."""
         with self.lock:
-            gen, at, was = self.gen, self.speech_at, self.replying or self.as_pcm
-            stale = self.replying and not self.late
-            self.replying, self.as_pcm, self.late, self.idle_at = False, False, False, 0
-            speech = fixture()["S"]
-            # the next three of the cut reply's pictures, as they were on their way
-            self.stale = [(gen, speech[(self.last_speech + 1 + k) % len(speech)]) for k in range(3)] if stale else []
+            gen, was = self.gen, self.replying or self.as_pcm
+            showing = self.replying and not self.late
+            self.replying, self.as_pcm, self.late, self.idle_at, self.held = False, False, False, 0, False
+            answer = AVATAR["answer"]
+            self.answered = answer is not None
+            self.answer_at = self.tick + (int(answer / 1000 / self.TICK) if self.answered else int(2 / self.TICK))
+            # the media the avatar had queued for the cut reply still comes, with its gen, until the answer + 300 ms
+            self.tail_gen = gen if showing else 0
+            self.tail_until = self.answer_at + (self.LEAD if self.answered else 0)
         LOG["avatar_clears"].append(gen)
         self.call.say({"type": "clear", "gen": gen})
         if was:
             self.call.say({"type": "reply", "state": "end"})
 
     def view(self, on):
-        """avatar_view: on starts a new run at a keyframe; off drops the video still queued for the socket."""
+        """avatar_view: on starts a new run at a keyframe; off sends nothing more (nothing is queued here)."""
         with self.lock:
             self.viewing = on
-            self.stale = []
             if on:
                 self.need_key = True
 
@@ -893,7 +913,7 @@ class Media:
         """A newer video socket closes the older one (1000, replaced)."""
         with self.lock:
             old, self.socket = self.socket, sock
-            self.need_key, self.stale = True, []
+            self.need_key = True
         if old is not None:
             old.close(b"replaced")
 
@@ -917,19 +937,34 @@ class Media:
                 except OSError:
                     return
             pts = self.tick * int(self.TICK * 1_000_000)
+            start = None
             with self.lock:
+                if self.held and self.tick >= self.answer_at:
+                    # the clear's answer (or 2 s without one): the reply that waited starts now, as PCM without one
+                    self.held, self.gen = False, self.gen + 1
+                    if self.answered and not self.lost:
+                        self.replying, self.speech_at = True, 0
+                    else:
+                        self.as_pcm = True
+                    start = {"type": "reply", "state": "start"}
                 if self.replying and self.late and self.speech_at >= self.LATE:
                     # no audio back from the avatar: cleared there (no clear to the app), the reply goes on as PCM
                     # inside the same reply frame, and the pictures go on with gen 0
                     self.replying, self.late, self.as_pcm, self.idle_at = False, False, True, 0
                 replying, gen, sock, viewing = self.replying, self.gen, self.socket, self.viewing
                 as_pcm, lost, late = self.as_pcm, self.lost, self.late
+                tail = self.tail_gen if self.tick < self.tail_until else 0
                 if replying:
                     at = self.speech_at
                     self.speech_at += 1
                 else:
                     at = self.idle_at
                     self.idle_at += 1
+            if start is not None:
+                try:
+                    self.call.say(start)
+                except OSError:
+                    return
             if as_pcm:  # the extension's own voice: 20 ms of 24 kHz PCM16 with its type byte
                 try:
                     self.call.frame(0x2, b"\x01" + bytes(960))
@@ -948,10 +983,18 @@ class Media:
             # video only once live, viewed and on an open socket
             if self.tick % 2 or self.tick < live_at or lost or sock is None or not viewing or AVATAR["video"] != "on":
                 continue
-            with self.lock:
-                stale, self.stale = self.stale, []
-            for old_gen, (key, unit) in stale:
-                self.send(sock, video_frame(old_gen, pts, key, unit), "stale")
+            if tail and not replying:  # the cut reply's queued pictures, its gen on them
+                speech = f["S"]
+                with self.lock:
+                    self.last_speech = (self.last_speech + 1) % len(speech)
+                    key, unit = speech[self.last_speech]
+                    # the idle loop after the tail starts at its keyframe: its pictures refer to its own, not to these
+                    self.idle_at = 0
+                    if self.need_key and not key:
+                        continue
+                    self.need_key = False
+                self.send(sock, video_frame(tail, pts, key, unit), "stale")
+                continue
             # a reply waiting for the avatar's audio: the avatar does not speak yet, its pictures carry the reply's gen
             loop = f["S"] if replying and not late else f["I"]
             index = (at // 2) % len(loop)

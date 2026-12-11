@@ -182,15 +182,19 @@ as before: no Show Avatar, no second socket, the binary frames are the extension
   played out (the player plays in order: the avatar's next reply, sent while that PCM still plays, shows once its voice
   is heard; without a `reply{end}`, once nothing plays and none came for 3 s), the idle pictures kept current behind
   it; before the first picture; more than a second without a new one (a packet lost on its way ends the run and nothing
-  comes until the next keyframe: the last picture holds meanwhile); from 300 ms after a cut-off until an idle picture
-  shows; with Reduce Motion or Low Power Mode; and with Show Avatar off. While the video shows the shared bounce and
+  comes until the next keyframe: the last picture holds meanwhile; a picture hidden by a cut-off counts as one coming);
+  at a cut-off before any idle picture showed; with Reduce Motion or Low Power Mode; and with Show Avatar off. While the video shows the shared bounce and
   ripples rest (the video moves its own mouth); the ring still follows the voice.
 - **A cut-off** (`clear{gen}`): the player drops the voice as before, the Opus decoder starts the next reply afresh, and
   the schedule drops every picture of the cut reply, queued or still on its way on the video socket (its generation is
-  the clear's or older); idle pictures (generation 0) show again at once.
+  the clear's or older). That tail comes until the avatar answered the clear and 300 ms after (up to 2.3 s, 5.13), so
+  the idle look does not wait for video: at the display's next step the avatar's last idle picture shows again
+  (`VoiceAvatar.restPicture`; the assistant's own picture when none showed yet), and idle pictures (generation 0) take
+  over as they come. A reply the avatar did not answer in time after a clear (no answer in 2 s) comes as PCM in reply
+  frames of its own and plays as any PCM reply, with the assistant's own picture.
 - **The log** (numbers only, design 7.3): `avatar: reply first frame shown at audio position <ms> ms (offset <ms> ms)` once
-  per reply, `avatar: clear → idle in <ms> ms` once per cut-off (with "no idle picture yet" when the assistant's own picture
-  had to stand in), the video socket's opening and closing with how many pictures showed and how many came late.
+  per reply, `avatar: clear → idle in <ms> ms` once per cut-off ("its last idle picture", or "no idle picture yet" when the
+  assistant's own picture had to stand in), the video socket's opening and closing with how many pictures showed and how many came late.
 
 ## One name for the main conversation (#9887)
 

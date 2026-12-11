@@ -404,8 +404,12 @@ class VoiceMockTests(unittest.TestCase):
             # what was already on its way, the cut reply's tail, then idle pictures again
             gens, deadline = [], time.monotonic() + 5
             while 0 not in gens and time.monotonic() < deadline:
-                gens.append(struct.unpack(">I", video.frame()[1][2:6])[0])
+                op, frame = video.frame()
+                gens.append(struct.unpack(">I", frame[2:6])[0])
             self.assertIn(0, gens, "idle pictures after the clear: %s" % gens)
+            self.assertEqual(frame[1] & 1, 1, "the idle pictures after the tail start at a keyframe")
+            # the tail lasts until the avatar answered the clear (200 ms here) and 300 ms after: a dozen pictures
+            self.assertGreaterEqual(gens.count(spoken), 8, "the cut reply's tail: %s" % gens)
             ws.send({"type": "avatar_view", "on": False})
             log = self.get("/mock/voice2")
             self.assertEqual(log["avatar_views"][-2:], [True, False])
@@ -451,6 +455,19 @@ class VoiceMockTests(unittest.TestCase):
             self.get("/mock/voice2?avatar_reply=off")
             ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=5)
             self.assertGreater(self.get("/mock/voice2")["avatar_sent"]["late"], 0)
+            # the clear's answer: a reply begun before it waits for it; with none in 2 s it comes as PCM, in reply
+            # frames of its own
+            self.get("/mock/voice2?avatar_answer=none&avatar_reply=on")
+            ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=5)
+            ws.send({"type": "interrupt"})
+            ws.until(lambda f: f["type"] == "clear", timeout=5)
+            cut_at = time.monotonic()
+            self.get("/mock/voice2?avatar_reply=on")
+            ws.until(lambda f: f["type"] == "reply" and f["state"] == "start", timeout=5)
+            self.assertGreater(time.monotonic() - cut_at, 1.5, "the reply did not wait for the clear's answer")
+            self.assertEqual(ws.until_binary(timeout=5)[0], 0x01, "no answer: the waiting reply as PCM")
+            self.get("/mock/voice2?avatar_reply=off&avatar_answer=200")
+            ws.until(lambda f: f["type"] == "reply" and f["state"] == "end", timeout=5)
             # a packet lost: the run ends, the next picture is a keyframe
             self.get("/mock/voice2?avatar_loss=1")
             kind, frame = video.frame()

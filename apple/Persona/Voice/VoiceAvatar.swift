@@ -45,17 +45,16 @@ nonisolated enum VoiceAvatarPreference {
 ///   keyframe); otherwise `avatar_view{on:false}` and the socket closes. A socket that drops while seen is opened again.
 /// - **Shown by the voice**: pictures decode in order and wait in `VoiceAvatarSchedule`, which picks the one whose time
 ///   the voice has reached; between replies the idle pictures show as they come.
+/// - **A clear** shows the avatar's last idle picture at once (`restPicture`): the cut reply's own pictures still come
+///   until the avatar answered the clear and 300 ms after (up to 2.3 s, 5.13), hidden by their generation, so the idle
+///   look never waits for them. Before any idle picture showed, the assistant's own picture shows instead.
 /// - **The assistant's own picture otherwise** (`showing` false): whenever the avatar is not live, while a reply comes as
-///   the extension's PCM, before the first picture, after `stallAfter` without a new one, and from `idleWithin` after a
-///   clear until an idle picture shows.
+///   the extension's PCM, before the first picture, and after `stallAfter` without a new one.
 @MainActor @Observable final class VoiceAvatar {
     nonisolated static let log = Logger(subsystem: "persona", category: "voice")
 
     /// Without a new picture this long, the assistant's own picture shows instead.
     static let stallAfter: TimeInterval = 1
-    /// After a clear, the cut reply's last picture stays at most this long; then the assistant's own picture shows until
-    /// an idle one does.
-    static let idleWithin: TimeInterval = 0.3
     /// A reply as PCM whose end never came (an extension that does not mark its replies) is taken as over once nothing
     /// plays and none of it came for this long.
     static let pcmQuiet: TimeInterval = 3
@@ -90,10 +89,12 @@ nonisolated enum VoiceAvatarPreference {
     @ObservationIgnored private var retry: Task<Void, Never>?
     @ObservationIgnored private var decoder: (any VoiceAvatarDecoding)?
     @ObservationIgnored private(set) var schedule = VoiceAvatarSchedule<VoiceAvatarPicture>()
-    /// When the newest accepted picture came, and when one was last shown.
+    /// When the newest picture came, shown or hidden: the video is alive.
     @ObservationIgnored private var pictureAt: TimeInterval?
-    /// When the last clear came, until a picture shows or the assistant's own does.
+    /// When the last clear came, until the idle look shows (at the next step of the display's clock).
     @ObservationIgnored private var clearedAt: TimeInterval?
+    /// The avatar's last idle picture (generation 0) shown on this socket: what shows at a clear.
+    @ObservationIgnored private var restPicture: VoiceAvatarPicture?
     /// The reply whose first picture was logged.
     @ObservationIgnored private var loggedReply: UInt32?
     /// Pictures dropped for being late since the socket opened (for its closing line).
@@ -142,6 +143,7 @@ nonisolated enum VoiceAvatarPreference {
             if state != next { state = next }
             // A new connection is a new session on a timeline of its own.
             schedule.reset()
+            restPicture = nil
         }
         update()
     }
@@ -167,7 +169,10 @@ nonisolated enum VoiceAvatarPreference {
         guard negotiated else { return }
         Self.log.notice("avatar: \(String(describing: status.state), privacy: .public)\(status.reason.map { " (\($0))" } ?? "", privacy: .public)")
         // A session starting again (after `off`) is a new timeline: nothing of the last one's pictures goes by it.
-        if status.state == .starting, state != .starting { schedule.reset() }
+        if status.state == .starting, state != .starting {
+            schedule.reset()
+            restPicture = nil
+        }
         if state != status.state { state = status.state }
         update()
     }
@@ -206,7 +211,7 @@ nonisolated enum VoiceAvatarPreference {
     }
 
     /// The voice was cut off (`clear`, its reply's generation when the extension says it): the cut reply's pictures go,
-    /// queued or still on their way; idle ones show next.
+    /// queued or still on their way; the avatar's last idle picture shows at the next step, then idle ones as they come.
     func clear(generation: UInt32?) {
         guard negotiated else { return }
         voiceAsPCM = false
@@ -258,6 +263,7 @@ nonisolated enum VoiceAvatarPreference {
             if showing { showing = false }
             return decision.show?.picture
         }
+        if let show = decision.show, show.stamp.generation == VoiceAvatarWire.idleGeneration { restPicture = show.picture }
         if let show = decision.show {
             shownCount += 1
             if case .voice(let voice) = decision.clock, show.stamp.generation != VoiceAvatarWire.idleGeneration,
@@ -273,9 +279,16 @@ nonisolated enum VoiceAvatarPreference {
             }
             if !showing { showing = true }
         }
-        if let clearedAt, now - clearedAt >= Self.idleWithin {
+        if let clearedAt {
+            // No idle picture is due yet: the cut reply's tail is still coming, hidden, until the avatar answered the
+            // clear and 300 ms after. Its last idle picture shows now, whenever the video comes back.
             self.clearedAt = nil
             let ms = Int(((now - clearedAt) * 1000).rounded())
+            if let restPicture {
+                Self.log.notice("avatar: clear → idle in \(ms, privacy: .public) ms (its last idle picture)")
+                if !showing { showing = true }
+                return restPicture
+            }
             Self.log.notice("avatar: clear → idle in \(ms, privacy: .public) ms (no idle picture yet: the assistant's own)")
             if showing { showing = false }
         }
@@ -319,6 +332,7 @@ nonisolated enum VoiceAvatarPreference {
         self.decoder = decoder
         schedule.reset()
         pictureAt = nil
+        restPicture = nil
         lateDrops = 0
         shownCount = 0
         Self.log.notice("avatar: video socket opening\(self.attempt == 0 ? "" : ", try \(self.attempt + 1)", privacy: .public)")
@@ -353,9 +367,10 @@ nonisolated enum VoiceAvatarPreference {
     }
 
     private func decoded(_ stamp: VoiceMediaStamp, _ picture: VoiceAvatarPicture) {
-        guard schedule.add(stamp, picture) else { return }
+        // A picture a clear hides still says the video is alive: the stall rule is for pictures that stop coming.
         pictureAt = deps.now()
         attempt = 0
+        schedule.add(stamp, picture)
     }
 
     private func scheduleRetry() {
@@ -383,6 +398,7 @@ nonisolated enum VoiceAvatarPreference {
         decoder = nil
         schedule.reset()
         pictureAt = nil
+        restPicture = nil
         clearedAt = nil
         Self.log.notice("avatar: video socket closed here (\(reason, privacy: .public)); \(self.shownCount, privacy: .public) shown, \(self.lateDrops, privacy: .public) late")
     }
