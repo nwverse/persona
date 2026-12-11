@@ -9217,13 +9217,14 @@ if MOCK_TASKS:
             dict(_task_todo("todo_task_skeleton", "首页加骨架屏", "", "macbook", "", "/Users/me/code/weather", 1, "plan_mock_2"), agents=[]),
         ]
     elif _dock == "mentions":
-        # Their Agents are the mock's own sessions, so each row has a computer and a folder and a state of its own; every
-        # fifth title is long (its row truncates it), every seventh task is done (the @ list leaves it out until a typed
-        # word matches it).
-        _places = [("macbook", REVIEW, "/Users/me/code/weather"), ("studio", BLOG, "/Users/me/code/blog"),
-                   ("server", ORDERS, "/home/me/code/shop-api"), ("studio", PHOTOS, "/Users/me/code/photo-sync")]
+        # Their Agents are the mock's own sessions, so each row has a computer and a folder: the idle PR review's and the
+        # finished blog move's, and task 12 the photo sync's (needs you), task 24 the /orders one's (working). Every fifth
+        # title is long (its row truncates it), every seventh task is done (the @ list leaves it out until a typed word
+        # matches it).
+        _places = [("macbook", REVIEW, "/Users/me/code/weather"), ("studio", BLOG, "/Users/me/code/blog")]
         for _i in range(1, 41):
-            _mid, _sid, _cwd = _places[_i % len(_places)]
+            _mid, _sid, _cwd = {12: ("studio", PHOTOS, "/Users/me/code/photo-sync"),
+                                24: ("server", ORDERS, "/home/me/code/shop-api")}.get(_i, _places[_i % len(_places)])
             _title = f"Agent task {_i:02d}" + (": move settings sync to the new store and keep the old one readable" if _i % 5 == 0 else "")
             _t = _task_todo(f"todo_task_mention_{_i:02d}", _title, "", _mid, _sid, _cwd, 60 + _i, "plan_mock_2")
             if _i % 7 == 0:

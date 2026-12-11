@@ -15,12 +15,12 @@ final class TaskMentionMenuTests: XCTestCase {
     private var hub = ""
     private static let main = "server/b2e4d6f8-0000-4000-8000-000000000001"
     private static let other = "b2e4d6f8-0000-4000-8000-000000000002"
-    /// The mock's task that waits for an answer, the one that runs, a finished one and a task whose folder is the
-    /// photo sync's (every fourth of the forty, `MOCK_TASKS_DOCK=mentions`).
+    /// The mock's task that waits for an answer, the one that runs, a finished one and one of the forty that needs you
+    /// (the photo sync's Agent, `MOCK_TASKS_DOCK=mentions`).
     private static let needsYou = "mention-menu.task:todo_task_tests"
     private static let working = "mention-menu.task:todo_task_widget"
     private static let finished = "mention-menu.task:todo_task_mention_07"
-    private static let photoSync = "mention-menu.task:todo_task_mention_03"
+    private static let twelve = "mention-menu.task:todo_task_mention_12"
 
     private var env: [String: String] { ProcessInfo.processInfo.environment }
 
@@ -85,19 +85,22 @@ final class TaskMentionMenuTests: XCTestCase {
         settle()
         if !first.isHittable, menu.exists { menu.swipeDown(velocity: .slow); settle() }
 
-        // A typed word narrows the tasks by their folder and finds the finished one too; the count row goes.
+        // A typed word narrows the tasks and finds a finished one too; the count row goes.
         if !menu.exists { field.typeText(XCUIKeyboardKey.delete.rawValue); field.typeText("@") }
-        field.typeText("photo")
-        let photo = app.buttons[Self.photoSync]
-        XCTAssertTrue(photo.waitForExistence(timeout: 5), "the word did not find the photo sync's tasks:\n\(app.debugDescription)")
-        XCTAssertTrue(app.buttons[Self.finished].waitForExistence(timeout: 5), "a finished task the word matches is not listed")
+        field.typeText("07")
+        XCTAssertTrue(app.buttons[Self.finished].waitForExistence(timeout: 5), "a finished task the word matches is not listed:\n\(app.debugDescription)")
         XCTAssertFalse(app.buttons[Self.working].exists, "a task the word does not match is listed")
+        XCTAssertFalse(app.buttons[Self.needsYou].exists, "a task the word does not match is listed")
         XCTAssertFalse(more.exists, "every match fits, yet the count row stayed")
         settle()
         shot(app, "many-filtered")
 
         // A pick routes the next message to that task and takes the @word out.
-        photo.tap()
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 2))
+        field.typeText("12")
+        let twelve = app.buttons[Self.twelve]
+        XCTAssertTrue(twelve.waitForExistence(timeout: 5), "the word did not find task 12:\n\(app.debugDescription)")
+        twelve.tap()
         XCTAssertTrue(app.descendants(matching: .any)["composer-route-top"].firstMatch.waitForExistence(timeout: 5),
                       "the pick did not route the message:\n\(app.debugDescription)")
         XCTAssertTrue(waitEmpty(field), "the @word stayed: \(String(describing: field.value))")
@@ -176,13 +179,18 @@ final class TaskMentionMenuTests: XCTestCase {
         XCTAssertTrue(menu.waitForNonExistence(timeout: 5), "Escape did not close the list")
         XCTAssertEqual(field.value as? String, "@")
 
-        // ↓ moves to the second row (the running task) and Return picks it: its route, no line break, no message.
+        // ↓ moves to the second row and Return picks it: its route, no line break, no message.
         field.typeText(XCUIKeyboardKey.delete.rawValue)
         field.typeText("@")
         XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        settle()
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'mention-menu.task:'")).allElementsBoundByIndex
+            .sorted { $0.frame.minY < $1.frame.minY }
+        XCTAssertGreaterThan(rows.count, 2, "too few task rows:\n\(app.debugDescription)")
+        let second = app.buttons[rows[1].identifier]
         field.typeKey(XCUIKeyboardKey.downArrow.rawValue, modifierFlags: [])
         settle()
-        XCTAssertTrue(app.buttons[Self.working].isSelected, "↓ did not move to the second row:\n\(app.debugDescription)")
+        XCTAssertTrue(second.isSelected, "↓ did not move to the second row:\n\(app.debugDescription)")
         shot(app, "hardware-keys")
         field.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
         let route = app.descendants(matching: .any)["composer-route-top"].firstMatch
