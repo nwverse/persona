@@ -193,7 +193,9 @@ printf '%s' "$HOME" > ` + home
 						t.Errorf("missing Antigravity setting %q", setting)
 					}
 				}
-				if read("home") != filepath.Join(cwd, "agy-home") {
+				// The fake reports its working directory as found on disk and HOME as it was handed over: compare them
+				// with links resolved (/var is /private/var on macOS).
+				if home, want := read("home"), filepath.Join(cwd, "agy-home"); home == "" || evalPath(home) != evalPath(want) {
 					t.Fatal("Antigravity ran outside its disposable home")
 				}
 			} else if catalog := read("settings"); !strings.Contains(catalog, `"experimental_supported_tools":[]`) ||
@@ -246,5 +248,21 @@ func TestWebBundleReviewRejectsToolEventsFromCodexAndAgy(t *testing.T) {
 		if got := test.parse([]byte(test.raw)); got.Failure != extwire.ReviewIsolation {
 			t.Fatalf("verdict from a tool-enabled stream: %+v", got)
 		}
+	}
+}
+
+// evalPath is path with the links of its deepest existing ancestor resolved: the fake's directory is gone by the
+// time the test reads what it recorded.
+func evalPath(path string) string {
+	path = filepath.Clean(path)
+	rest := ""
+	for dir := path; ; dir = filepath.Dir(dir) {
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(r, rest)
+		}
+		if filepath.Dir(dir) == dir {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
 	}
 }
