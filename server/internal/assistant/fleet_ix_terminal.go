@@ -7,6 +7,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -164,7 +165,7 @@ func nonFinalApprovalResult(it proto.Item) bool {
 // permissionCall finds the only call that can be this hook's request. Tool input, not timing alone, supplies the identity
 // PermissionRequest omitted. A repeated transcript entry with the same id is one call; two different ids are ambiguous.
 func permissionCall(ix proto.Interaction, items []proto.Item) (string, int) {
-	want, err := canonicalOwnerAction(ix.ToolInput)
+	want, err := ownercard.CanonicalAction(ix.ToolInput)
 	if err != nil {
 		return "", 0
 	}
@@ -174,7 +175,7 @@ func permissionCall(ix proto.Interaction, items []proto.Item) (string, int) {
 			it.TS.IsZero() || it.TS.After(ix.CreatedAt) || ix.CreatedAt.Sub(it.TS) > 30*time.Second {
 			continue
 		}
-		got, err := canonicalOwnerAction(it.ToolInput)
+		got, err := ownercard.CanonicalAction(it.ToolInput)
 		if err != nil || !bytes.Equal(got, want) {
 			continue
 		}
