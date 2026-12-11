@@ -31,6 +31,7 @@ import { agentRowKey, agentRowLabel, agentRowMark, agentRowTone } from "../../li
 import { taskSubtaskMeter } from "../../lib/task-cards";
 import { usageLimitLabel } from "../../lib/usage-limit";
 import { href, navigate, type Route } from "../../lib/router";
+import { inDesktopApp, openInNewTabLabel } from "../../lib/open-in-tab";
 import { resolveTodoOriginConversation, sessionRelationRoute } from "../../lib/session-relations";
 import { t } from "../../i18n";
 import { startInFlight, useFeed } from "../../lib/feed";
@@ -45,9 +46,11 @@ import { projectTasksBoardToolbar, TASKS_OPEN_DETAIL } from "../tasks/tasks-boar
 const ShellQuestion = lazy(() => import("../ShellQuestionCard"));
 const TaskPanelDetails = lazy(() => import("./TaskPanelDetails"));
 
-/** ⋯'s "Open in new window": the page the panel shows, as its own tab (⌘-click on the link does the same). */
+/** ⋯'s "Open in new tab" (in the desktop app "Open in new window"): the page the panel shows, on its own (⌘-click on the
+ *  link does the same). */
 function openInWindow(to: Route): MenuItem {
-  return /* ui-placement-ok: opens the panel's route in a new browser tab */ { key: "open-window", label: t("assistant-taskpanel.open_in_new_window"), icon: "external", onSelect: () => void window.open(href(to), "_blank", "noopener") };
+  const label = inDesktopApp() ? t("assistant-taskpanel.open_in_new_window") : openInNewTabLabel();
+  return /* ui-placement-ok: opens the panel's route in a new browser tab */ { key: "open-window", label, icon: "external", onSelect: () => void window.open(href(to), "_blank", "noopener") };
 }
 
 export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string; manager?: string; agent?: TaskPanelAgent; onClose: () => void }) {

@@ -43,6 +43,7 @@ import { useFullText } from "./FullText";
 import { LazyFileCards, LazyReplyFiles } from "./LazyFileCards";
 import { LazyReplyPorts, LazyTurnChanges, LazyTurnImages } from "./LazyTurnExtras";
 import { MessageActions } from "./MessageActions";
+import { replyTranslationId } from "../../lib/reply-translation-memory";
 import { useChatActions, type ChatActions } from "./chat-actions";
 import { skillEditText } from "../../lib/skill-mentions";
 import { contextXML } from "../../lib/context-xml";
@@ -477,6 +478,7 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, 
       starSource={!live && mid && sid && item?.id ? { mid, sid, item: item.id, seq: item.seq, fingerprint: item.source_fingerprint } : undefined}
       pinSource={!live && mid && sid && item?.id ? { mid, sid, id: item.id, lineId, role: "assistant", ts: item.ts } : undefined}
       textLang={item?.text_lang}
+      translationId={!live && mid && sid && item?.id ? replyTranslationId(mid, sid, item.id, item.source_fingerprint) : undefined}
       translationSource={item?.full_size ? {
         key: JSON.stringify([mid, sid, item.id, item.text, item.full_size, item.source_fingerprint, Boolean(stripCloseout)]),
         load: async () => {

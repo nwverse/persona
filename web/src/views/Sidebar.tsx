@@ -708,8 +708,9 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
               </>
             }
           >
-            {/* A flat list starts at the title's edge. Pinned directions, tags and Recent sit a level in; 等你回复 alone moves nothing in. */}
-            <div className={indented ? "sidebar-indent" : undefined}>
+            {/* A flat list starts at the title's edge. Pinned directions, tags and Recent sit a level in; 等你回复 alone moves nothing in.
+                Keep {...arrange} on the shared container so hold-arrange drag-and-drop works across tag groups and Recent (#25940). */}
+            <div className={indented ? "sidebar-indent" : undefined} {...arrange}>
               {convPlacement.sectionOrder.map((sectionId) => {
                 if (sectionId === NAV_CONVERSATION_PINNED_SECTION) {
                   return showPinnedSection ? (
@@ -720,7 +721,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                 }
                 if (sectionId === NAV_CONVERSATION_TAG_GROUPS) {
                   return showTagGroupsSection ? (
-                    <div key={sectionId} data-ui-placement={sectionId} {...arrange}>
+                    <div key={sectionId} data-ui-placement={sectionId}>
                       <Suspense fallback={null}>
                         <SidebarTagGroups
                           groups={pinnedTagGroups}
@@ -740,7 +741,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                 }
                 if (sectionId === NAV_CONVERSATION_WAITING_SECTION) {
                   return showWaitingSection ? (
-                    <div key={sectionId} data-ui-placement={sectionId} data-waiting-chats {...arrange}>
+                    <div key={sectionId} data-ui-placement={sectionId} data-waiting-chats>
                       <SubHeading label={t("sidebar.waiting_chats")} />
                       <div className={indented ? "sidebar-indent" : undefined}>
                         {waitingChats.map((c) => conversationRow(c, waitingSlots, true))}
@@ -753,7 +754,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                   if (!showRecentSection) return null;
                   if (hasRecentGroup) {
                     return (
-                      <div key={sectionId} data-ui-placement={sectionId} {...arrange}>
+                      <div key={sectionId} data-ui-placement={sectionId}>
                         <div data-arrange-group-head={showTagGroupsSection && canGroup ? "" : undefined} className="rounded-control">
                           <SubHeading
                             label={t("sidebar.recent_chats")}
@@ -773,7 +774,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                   }
                   if (recent.length > 0) {
                     return (
-                      <div key={sectionId} data-ui-placement={sectionId} {...arrange}>
+                      <div key={sectionId} data-ui-placement={sectionId}>
                         <InGroupFill.Provider value>
                           <div className={GROUP_FILL} data-arrange-group="">
                             {recentContent}

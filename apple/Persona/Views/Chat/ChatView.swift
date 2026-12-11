@@ -2904,13 +2904,31 @@ struct ChatView: View {
                     .padding(.top, style == .dev ? chrome.height - min(chrome.collapse, chrome.maxCollapse) : 0)
             } else { chatPane.stackSegment() }
         // Files and Git come in from the right (a swipe to the left), the chat back from the left.
-        case .git: GitPane(machineID: key.machineID, group: key.group, cwd: session?.cwd ?? "", status: sharedGit, review: openReview,
-                        commentKey: session?.canSend == false ? nil : key).padding(.top, headerRoom)
-            .transition(.move(edge: .trailing))
-        case .files: FilesPane(machineID: key.machineID, group: key.group, cwd: session?.cwd ?? "", git: git, key: key,
-                                     reloadGit: { await loadGit() }, reveal: $filesReveal, transfers: folderTransfers).padding(.top, headerRoom)
-            .transition(.move(edge: .trailing))
+        case .git: gitWorkspacePane()
+        case .files: fileWorkspacePane()
         }
+    }
+
+    @inline(never) private func gitWorkspacePane() -> AnyView {
+        GitPane(machineID: key.machineID, group: key.group, cwd: session?.cwd ?? "", status: sharedGit, review: openReview,
+                commentKey: session?.canSend == false ? nil : key)
+            #if os(iOS)
+            .safeAreaInset(edge: .top, spacing: Theme.Space.flush) { workspaceShortcuts() }
+            #endif
+            .padding(.top, headerRoom)
+            .transition(.move(edge: .trailing))
+            .stackSegment()
+    }
+
+    @inline(never) private func fileWorkspacePane() -> AnyView {
+        FilesPane(machineID: key.machineID, group: key.group, cwd: session?.cwd ?? "", git: git, key: key,
+                  reloadGit: { await loadGit() }, reveal: $filesReveal, transfers: folderTransfers)
+            #if os(iOS)
+            .safeAreaInset(edge: .top, spacing: Theme.Space.flush) { workspaceShortcuts() }
+            #endif
+            .padding(.top, headerRoom)
+            .transition(.move(edge: .trailing))
+            .stackSegment()
     }
 
     /// Typing on the terminal folds the header to its slim bar, so the rows over the keyboard go to the terminal; the
@@ -5504,6 +5522,31 @@ struct ChatView: View {
 
     #if os(iOS)
     private var conversationPlacements: UIPlacementProjection? { model.link(key.group)?.uiPlacementProjection }
+    private var workspaceLayout: SecondaryLayout<FileWorkspacePlacement> { SecondaryLayout(model.link(key.group)) }
+
+    @ViewBuilder private func workspaceShortcuts() -> some View {
+        let showFiles = !sideBars && pane == .git && panes.contains(.files) && workspaceLayout.choice(.workspaceBrowser) == .pinned
+        let showGit = !sideBars && pane != .git && panes.contains(.git) && workspaceLayout.choice(.workspaceGit) == .pinned
+        let review = pane == .files && workspaceLayout.choice(.workspaceReview) == .pinned ? openReview : nil
+        if showFiles || showGit || review != nil {
+            HStack(spacing: Theme.Space.s) {
+                if showFiles { workspaceTab(.files) }
+                if showGit { workspaceTab(.git) }
+                if let review {
+                    Button { review(nil) } label: { Label("Review Changes", systemImage: Theme.Icon.reviewChanges) }
+                }
+            }
+            .labelStyle(.iconOnly)
+            .padding(.bottom, Theme.Space.s)
+        }
+    }
+
+    private func workspaceTab(_ target: SessionPane) -> some View {
+        Button { withAnimation(Theme.Motion.standard) { pane = target } } label: {
+            Label(target.title, systemImage: target.symbol)
+        }
+        .themedButton()
+    }
 
     private func headerVisibility(_ action: ConversationHeaderPlacement) -> UIPlacementVisibility? {
         conversationPlacements?.visibility(of: action.id)
@@ -5833,13 +5876,16 @@ struct ChatView: View {
         var all: [SessionPane] = pane != .chat ? [.chat] : []
         #if os(iOS)
         let terminalOnBar = (headerVisibility(.terminal) ?? .pinned) == .pinned
-        let filesOnBar = (headerVisibility(.files) ?? .pinned) == .pinned
+        let filesOnBar = ((pane == .git ? workspaceLayout.choice(.workspaceBrowser) : nil)
+                          ?? headerVisibility(.files) ?? .pinned) == .pinned
+        let gitOnBar = workspaceLayout.shows(.workspaceGit)
         #else
         let terminalOnBar = true
         let filesOnBar = true
+        let gitOnBar = true
         #endif
         if session?.canTerminal == true, terminalOnBar { all.append(.terminal) }
-        all += panes.filter { ($0 == .git || ($0 == .files && filesOnBar)) && $0 != pane }
+        all += panes.filter { (($0 == .git && gitOnBar) || ($0 == .files && filesOnBar)) && $0 != pane }
         let back = !hidesBack
         return Array(all.prefix(TabSwitchLayout.pageButtons(all.count, back: back, room: sideColumn?.room)))
     }
