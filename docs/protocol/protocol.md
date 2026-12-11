@@ -59,6 +59,40 @@ There is no protocol-floor change; older hubs ignore the optional capability and
 keep the conservative behavior for older nodes.
 
 
+### Typed to-do conditions
+
+The full-credential owner surface supports one closed-set condition per open task:
+
+| Method | Route | Result |
+| --- | --- | --- |
+| GET | `/api/v1/todos/{id}/condition` | The saved binding and latest evaluation; 404 when no binding exists. |
+| PUT | `/api/v1/todos/{id}/condition` | Validate and replace the binding, then evaluate immediately. |
+| POST | `/api/v1/todos/{id}/condition/evaluate` | Evaluate the existing binding against the latest node sample. |
+
+All three routes require full credentials, including reads. Agent and extension credentials are refused.
+The PUT body is `{"kind":"machine_disk","machine_id":"m-example","mount":"/data","comparison":"lt","free_bytes":10737418240}`.
+Exactly one threshold is required: nonnegative integer `free_bytes` or finite `used_percent` in [0, 100].
+Comparisons `lt`, `lte`, `gt` and `gte` describe the **adverse premise**; a true predicate is `active`,
+not permission to act. Mounts match exactly, without path-prefix or system-disk fallback. Used percentage is
+`100 * (total - free) / total`. Unknown fields, multiple objects and invalid values are rejected.
+
+Responses contain `todo_id`, `condition`, `generation`, `revision`, `state` (`active|cleared|inconclusive`),
+`armed`, `crossing`, `sample_at`, `checked_at`, and optional `proposal_id`. An identical PUT preserves
+crossing identity. A changed binding starts a new generation and requires a fresh active observation before clearing.
+Missing, duplicate-mount, invalid, future or older-than-30-second samples are inconclusive; a missing exact mount is
+also inconclusive. Older or same-timestamp samples cannot reverse a newer observation. An inconclusive observation
+preserves arming but cannot create evidence; a newly reopened task must re-arm in its current open round.
+
+The existing lifecycle/reconcile sweep evaluates bindings in repair/auto mode; off/observe mode does not write them.
+One fresh active-to-cleared crossing atomically creates a durable, fingerprinted `condition_cleared` reconcile proposal.
+Its grade is A (measured evidence), but it is **not completion evidence**: neither aggressive auto-close nor
+`POST /api/v1/todos/{id}/reconcile/confirm` may close from it. Confirmation returns 409 before recording any answer.
+No owner decision is inferred, replaced or removed, including `todo_ask_*` and `todo_od_*` tasks.
+The existing dismissal route suppresses that crossing; only a later fresh active-to-cleared crossing can create a
+new proposal. Pending evidence appears in the existing detail projection. Only the current cleared, undismissed
+crossing appears as a concise deduplicated line in the aged-decision briefing; the existing daily feed identity
+remains the delivery limit. No metric-triggered push is added.
+
 ## Authentication
 
 - Tell Health (#14714) adds only `POST /api/v1/assistant/health/tell` to the watch's `answer` allowlist. Full devices may also call it; no extension scope opens it. Neighboring paths and other methods remain forbidden to the watch. See "Tell Health".
