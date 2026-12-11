@@ -3546,13 +3546,21 @@ the comments come back to the Review Center. The screens follow 4.9's patterns a
   (send all open comments to an AI conversation) and a ⋯ menu for the rest (open the source file, the previous version,
   the digest, read-only lock, revoke through `askConfirm`). Comments sit in `Tabs`; the document and its comments go
   side by side only when the pane is at least 56rem wide (a container query), and stack with the comments first when
-  narrower. Comment cards have no border; reply visibility and resolution status are segmented choices. Invites are one
-  component (`ReviewInvites.tsx`) for the dialog and the Review Center.
+  narrower. Threads read like the public page's, as a divided list: author, time and status on one line, the quote on
+  one line that scrolls the document to the passage and flashes it, the fix note as a green line with a tick; reply
+  visibility and resolution status are segmented choices. Invites are one component (`ReviewInvites.tsx`) for the
+  dialog and the Review Center.
 - **The public page** (`web/public-review/`) is a separate bundle that may import only its own files, the share tokens
   and its locale files (`vite.review.config.ts`), so it redraws the app's look in its own CSS from the same palette
-  roles: the button tiers (ink primary, hairline secondary, quiet), filled fields with the accent focus ring, the
-  comment panel as a raised surface with comments as a list, tinted badges, and one centred card with a mark for the
-  password, expired, revoked, error and unavailable states. It shows nothing about the owner beyond the snapshot.
+  roles: the button tiers (ink primary, hairline secondary, quiet), filled fields with the accent focus ring, tinted
+  badges, and one centred card with a mark for the password, expired, revoked, error and unavailable states. Reading
+  comes first: a 46rem text column with a gutter of comment counts beside it. Selecting text raises one dark Comment
+  button above the selection (below it on touch, clear of the system menu); a highlight is one continuous tint across
+  lines, never a box per piece. A highlight opens its thread and a thread's one-line quote scrolls back to the passage,
+  each flashing its target. The panel opens on all comments in document order; a paragraph's view has its threads with
+  replies indented and the reply box opened in place. A first comment asks for the name inside the comment box, not in
+  a modal. Below 60rem the panel is a bottom sheet opened from a floating count. It shows nothing about the owner
+  beyond the snapshot.
 
 ### 4.10 Web workspace selection and management
 
