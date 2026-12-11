@@ -1,19 +1,28 @@
-package convworkadapt_test
+package convworkapply_test
 
 import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkadapt"
+	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func decorate(t *testing.T, sessions []proto.Session, facts []convworkadapt.Record, now time.Time) {
+type fact struct {
+	origin      string
+	doneAt      *time.Time
+	startError  string
+	waitState   *assistantwire.TaskWaitState
+	doneBy      string
+	cancelledAt *time.Time
+}
+
+func decorate(t *testing.T, sessions []proto.Session, facts []fact, now time.Time) {
 	t.Helper()
-	convworkadapt.Decorate(sessions, now, func(yield func(convworkadapt.Record)) {
-		for _, fact := range facts {
-			yield(fact)
+	convworkapply.DecorateAt(sessions, now, func(yield func(string, *time.Time, string, *assistantwire.TaskWaitState, string, *time.Time)) {
+		for _, f := range facts {
+			yield(f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt)
 		}
 	})
 }
@@ -22,15 +31,15 @@ func TestDecorateAggregatesEverySourceOnce(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	recent := now.Add(-time.Hour)
 	old := now.Add(-25 * time.Hour)
-	facts := []convworkadapt.Record{
-		{Origin: "conv"},
-		{Origin: "conv", WaitState: &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitUser}},
-		{Origin: "conv", StartError: "start failed"},
-		{Origin: "conv", DoneAt: &recent},
-		{Origin: "conv", DoneAt: &old},
-		{Origin: "conv", DoneAt: &recent, CancelledAt: &recent},
-		{Origin: "conv", WaitState: &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal}},
-		{Origin: "other"},
+	facts := []fact{
+		{origin: "conv"},
+		{origin: "conv", waitState: &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitUser}},
+		{origin: "conv", startError: "start failed"},
+		{origin: "conv", doneAt: &recent},
+		{origin: "conv", doneAt: &old},
+		{origin: "conv", doneAt: &recent, cancelledAt: &recent},
+		{origin: "conv", waitState: &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal}},
+		{origin: "other"},
 	}
 	sessions := []proto.Session{
 		{
@@ -97,9 +106,9 @@ func TestDoneRecentWindowBoundary(t *testing.T) {
 	at := now.Add(-24 * time.Hour)
 	justPast := at.Add(-time.Nanosecond)
 	sessions := []proto.Session{{SessionID: "conv"}, {SessionID: "conv2"}}
-	facts := []convworkadapt.Record{
-		{Origin: "conv", DoneAt: &at},
-		{Origin: "conv2", DoneAt: &justPast},
+	facts := []fact{
+		{origin: "conv", doneAt: &at},
+		{origin: "conv2", doneAt: &justPast},
 	}
 	decorate(t, sessions, facts, now)
 	if sessions[0].Work == nil || sessions[0].Work.DoneRecent != 1 {

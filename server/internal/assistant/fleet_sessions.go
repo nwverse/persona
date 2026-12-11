@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
-	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkadapt"
+	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
@@ -878,11 +878,10 @@ func (s *Service) decorateTodos(mid string, list []proto.Session) {
 	fleetinventory.DecorateTodoLinks(mid, list, r.links, r.completed, r.quiet)
 	r.mu.RUnlock()
 	s.todos.mu.RLock()
-	convworkadapt.Decorate(list, time.Now(), func(yield func(convworkadapt.Record)) {
+	convworkapply.Decorate(list, func(yield func(string, *time.Time, string, *assistantwire.TaskWaitState, string, *time.Time)) {
 		for _, t := range s.todos.todos {
 			if t != nil {
-				yield(convworkadapt.Record{Origin: t.Origin, DoneAt: t.DoneAt, StartError: t.StartError,
-					WaitState: t.WaitState, DoneBy: t.DoneBy, CancelledAt: t.CancelledAt})
+				yield(t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt)
 			}
 		}
 	})

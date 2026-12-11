@@ -1,9 +1,10 @@
-package convworkadapt
+package convworkapply
 
 import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convwork"
+	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -11,31 +12,35 @@ import (
 // recentWindow is how long a finished todo, workflow or subagent stays in done_recent.
 const recentWindow = 24 * time.Hour
 
-// Record is the part of a manager todo the summary reads. Origin is the conversation that opened it. DoneAt nil is
-// an open todo. WaitState classifies a user versus external/dependency/timed wait. CancelledAt/DoneBy mark cancelled
-// work, and StartError a failed start.
-type Record struct {
-	Origin      string
-	DoneAt      *time.Time
-	StartError  string
-	WaitState   *assistantwire.TaskWaitState
-	DoneBy      string
-	CancelledAt *time.Time
+// todoFact is the part of a manager todo the summary reads.
+type todoFact struct {
+	origin      string
+	doneAt      *time.Time
+	startError  string
+	waitState   *assistantwire.TaskWaitState
+	doneBy      string
+	cancelledAt *time.Time
 }
 
-// Decorate fills each session's Work counts from the todos whose origin is that session and from the session's own
-// subagents, workflows, background tasks and children. Todos are read synchronously through the callback; it may be
-// nil when only session-native sources should be recounted. The row's existing triage WorkState is copied, never
-// shared.
-func Decorate(sessions []proto.Session, now time.Time, todos func(func(Record))) {
+// Decorate fills the rows at the manager's current time.
+func Decorate(sessions []proto.Session, todos func(func(string, *time.Time, string, *assistantwire.TaskWaitState, string, *time.Time))) {
+	DecorateAt(sessions, time.Now(), todos)
+}
+
+// DecorateAt is Decorate with an explicit clock for tests and deterministic callers.
+func DecorateAt(sessions []proto.Session, now time.Time,
+	todos func(func(string, *time.Time, string, *assistantwire.TaskWaitState, string, *time.Time))) {
 	byOrigin := map[string]convwork.Totals{}
 	if todos != nil {
-		todos(func(t Record) {
-			if t.Origin == "" {
+		todos(func(origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
+			doneBy string, cancelledAt *time.Time) {
+			t := todoFact{origin: origin, doneAt: doneAt, startError: startError, waitState: waitState,
+				doneBy: doneBy, cancelledAt: cancelledAt}
+			if t.origin == "" {
 				return
 			}
 			if b, ok := todoBucket(t, now); ok {
-				byOrigin[t.Origin] = byOrigin[t.Origin].Add(b)
+				byOrigin[t.origin] = byOrigin[t.origin].Add(b)
 			}
 		})
 	}
@@ -60,12 +65,23 @@ func Decorate(sessions []proto.Session, now time.Time, todos func(func(Record)))
 				totals = totals.Add(b)
 			}
 		}
+		children := direct[s.SessionID]
 		if s.Hierarchy != nil && s.Hierarchy.Children != nil {
-			totals = addChildren(totals, *s.Hierarchy.Children)
-		} else {
-			totals = addTotals(totals, direct[s.SessionID])
+			children = *s.Hierarchy.Children
 		}
-		apply(s, totals)
+		totals = addChildren(totals, children)
+		wire := &convworkadapt.Work{}
+		totals.Accept(wire)
+		counts := wire.Counts()
+		if s.Work == nil && counts.Running == 0 && counts.NeedsYou == 0 && counts.Failed == 0 && counts.DoneRecent == 0 {
+			continue
+		}
+		next := proto.WorkState{}
+		if s.Work != nil {
+			next = *s.Work
+		}
+		next.Running, next.NeedsYou, next.Failed, next.DoneRecent = counts.Running, counts.NeedsYou, counts.Failed, counts.DoneRecent
+		s.Work = &next
 	}
 }
 
@@ -77,24 +93,24 @@ func noBucket() (convwork.Bucket, bool) {
 
 // todoBucket classifies one todo, or returns false for work that contributes no count (cancelled, parked externally
 // or older than the recent window).
-func todoBucket(t Record, now time.Time) (convwork.Bucket, bool) {
-	if t.CancelledAt != nil || t.DoneBy == "cancelled" {
+func todoBucket(t todoFact, now time.Time) (convwork.Bucket, bool) {
+	if t.cancelledAt != nil || t.doneBy == "cancelled" {
 		return noBucket()
 	}
-	if t.DoneAt != nil {
-		if !recent(*t.DoneAt, now) {
+	if t.doneAt != nil {
+		if !recent(*t.doneAt, now) {
 			return noBucket()
 		}
-		if t.StartError != "" {
+		if t.startError != "" {
 			return convwork.BucketFailed(), true
 		}
 		return convwork.BucketDoneRecent(), true
 	}
-	if t.StartError != "" {
+	if t.startError != "" {
 		return convwork.BucketFailed(), true
 	}
-	if t.WaitState != nil {
-		switch t.WaitState.WaitingOn {
+	if t.waitState != nil {
+		switch t.waitState.WaitingOn {
 		case assistantwire.WaitUser:
 			return convwork.BucketNeedsYou(), true
 		case assistantwire.WaitExternal, assistantwire.WaitDependency, assistantwire.WaitDate:
@@ -162,23 +178,23 @@ func backgroundBucket(t proto.BackgroundTask, s *proto.Session) (convwork.Bucket
 }
 
 // childTotals rolls direct child rows up by ParentSessionID for a list that has not been folded yet.
-func childTotals(sessions []proto.Session) map[string]convwork.Totals {
-	out := map[string]convwork.Totals{}
+func childTotals(sessions []proto.Session) map[string]proto.SessionChildren {
+	out := map[string]proto.SessionChildren{}
 	for _, child := range sessions {
 		parent := child.ParentSessionID
 		if parent == "" || parent == child.SessionID {
 			continue
 		}
-		var b convwork.Bucket
+		counts := out[parent]
 		switch {
 		case child.State == proto.StateNeedsYou || child.PendingInteractions > 0:
-			b = convwork.BucketNeedsYou()
+			counts.NeedsYou++
 		case child.State == proto.StateWorking || child.BackgroundWorking:
-			b = convwork.BucketRunning()
+			counts.Working++
 		default:
 			continue
 		}
-		out[parent] = out[parent].Add(b)
+		out[parent] = counts
 	}
 	return out
 }
@@ -192,51 +208,6 @@ func addChildren(totals convwork.Totals, c proto.SessionChildren) convwork.Total
 		totals = totals.Add(convwork.BucketNeedsYou())
 	}
 	return totals
-}
-
-// addTotals adds a direct-child rollup one bucket at a time through its visitor.
-func addTotals(dst, src convwork.Totals) convwork.Totals {
-	v := &adder{totals: dst}
-	src.Accept(v)
-	return v.totals
-}
-
-// adder adds a source count to a destination total.
-type adder struct{ totals convwork.Totals }
-
-func (a *adder) VisitRunning(c convwork.Count)  { a.add(c, convwork.BucketRunning()) }
-func (a *adder) VisitNeedsYou(c convwork.Count) { a.add(c, convwork.BucketNeedsYou()) }
-func (a *adder) VisitFailed(c convwork.Count)   { a.add(c, convwork.BucketFailed()) }
-func (a *adder) VisitDoneRecent(c convwork.Count) {
-	a.add(c, convwork.BucketDoneRecent())
-}
-func (a *adder) add(c convwork.Count, b convwork.Bucket) {
-	for range c.Wire() {
-		a.totals = a.totals.Add(b)
-	}
-}
-
-// totalsWire reads the four counts for the wire.
-type totalsWire struct{ running, needsYou, failed, doneRecent int }
-
-func (w *totalsWire) VisitRunning(c convwork.Count)    { w.running = c.Wire() }
-func (w *totalsWire) VisitNeedsYou(c convwork.Count)   { w.needsYou = c.Wire() }
-func (w *totalsWire) VisitFailed(c convwork.Count)     { w.failed = c.Wire() }
-func (w *totalsWire) VisitDoneRecent(c convwork.Count) { w.doneRecent = c.Wire() }
-
-// apply writes the counts without sharing the previous WorkState. A row with no triage state and no work stays nil.
-func apply(s *proto.Session, totals convwork.Totals) {
-	var w totalsWire
-	totals.Accept(&w)
-	if s.Work == nil && w.running == 0 && w.needsYou == 0 && w.failed == 0 && w.doneRecent == 0 {
-		return
-	}
-	next := proto.WorkState{}
-	if s.Work != nil {
-		next = *s.Work
-	}
-	next.Running, next.NeedsYou, next.Failed, next.DoneRecent = w.running, w.needsYou, w.failed, w.doneRecent
-	s.Work = &next
 }
 
 // recent reports whether at is inside the trailing window. A zero timestamp is not evidence of recent completion; a
