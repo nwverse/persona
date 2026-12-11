@@ -296,39 +296,6 @@ func (s *Service) a2aExpireDelivery(ctx context.Context, st a2aStore, t *a2aTask
 	return true, s.a2aSave(keep, st, t)
 }
 
-// a2aWaitOrExpireUnlistedResult starts a grace period on the first authoritative absence and expires only after that
-// continuous wait. The caller must have probed the live node; an unlisted/reconnecting cache never reaches this helper.
-func (s *Service) a2aWaitOrExpireUnlistedResult(ctx context.Context, st a2aStore, t *a2aTask, i int) (bool, error) {
-	e := &t.Events[i]
-	if e.Kind == "message" || e.Delivery != a2aQueued {
-		return false, nil
-	}
-	if e.WaitingSince.IsZero() {
-		e.WaitingSince = time.Now().UTC()
-		keep, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		return true, s.a2aSave(keep, st, t)
-	}
-	if time.Since(e.WaitingSince) < a2aConfirmFor {
-		return false, nil
-	}
-	e.Delivery = a2aExpired
-	keep, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
-	return true, s.a2aSave(keep, st, t)
-}
-
-func (s *Service) a2aClearUnlistedWaiting(ctx context.Context, st a2aStore, t *a2aTask, i int) (bool, error) {
-	e := &t.Events[i]
-	if e.Kind == "message" || e.WaitingSince.IsZero() {
-		return false, nil
-	}
-	e.WaitingSince = time.Time{}
-	keep, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
-	return true, s.a2aSave(keep, st, t)
-}
-
 func (t *a2aTask) fail(message string, wake bool) {
 	for i := range t.Events {
 		switch t.Events[i].Delivery {
@@ -525,10 +492,8 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, cfg assistantwire
 		return s.a2aExpireDelivery(ctx, st, t, i)
 	}
 	sess, ok, err := s.sessionNow(ctx, to.Machine, to.Session)
-	if err == nil && ok && e.Kind != "message" {
-		if changed, clearErr := s.a2aClearUnlistedWaiting(ctx, st, t, i); changed || clearErr != nil {
-			return true, clearErr
-		}
+	if err == nil && ok && e.Kind != "message" && relaypriority.ClearUnlistedWait(&e.WaitingSince) {
+		return true, s.a2aSave(ctx, st, t)
 	}
 	if err != nil || !ok {
 		if errors.Is(err, apierr.ErrOffline) {
@@ -536,8 +501,12 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, cfg assistantwire
 				return false, setErr
 			}
 		} else if err == nil && !ok && e.Kind != "message" && s.probeUnlistedSession(ctx, to.Machine, to.Session, false).absent {
-			if changed, expireErr := s.a2aWaitOrExpireUnlistedResult(ctx, st, t, i); changed || expireErr != nil {
-				return changed, expireErr
+			started, expired := relaypriority.NoteUnlistedWait(&e.WaitingSince, time.Now(), a2aConfirmFor)
+			if expired {
+				e.Delivery = a2aExpired
+			}
+			if started || expired {
+				return true, s.a2aSave(ctx, st, t)
 			}
 		}
 		return deferOrExpire()
