@@ -1459,6 +1459,10 @@ that ended minutes ago sank under sessions seen days ago. Why after the work sti
 above, what still runs comes before what is done. The web and Android (#9786; there the dot is Unread's, as Awaiting
 reply's) have it; Apple and HarmonyOS follow in their own issues and show these rows as Seen until then.
 
+#### Lists held still under the pointer (web)
+
+A sidebar list that orders itself by activity (the Agents list's activity order, #13727; Persona chats' Recent and 等你回复, the user's 2026-12-11 ask) does not move while the pointer is over the sidebar, keyboard focus is in it, or a keyboard walk through its rows is under way: states, counts, times and titles update in place, a row that comes to need the user stays where it is, and a new chat waits (the one the user just opened excepted). Once the pointer and focus have left, the list takes the latest order and the rows that moved glide there (`MOVE_MS`, none under reduced motion). The user's own edits (dragging, groups, pins, Show more) apply at once. Why: a click landed on another row when an update re-sorted the list under the pointer. Touch has no hover and is not held (`docs/web/web.md` "Opt-in activity order").
+
 #### Rows read during a visit
 
 Reading a queue of finished Agents is open, read, back, the next one (#12514; web #12585; Android #12584). On iPhone, iPad, Android and the web every row the Agents
