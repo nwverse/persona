@@ -104,6 +104,16 @@ func (d ExecDecl) catalogView(machine string, lang i18n.Lang) []assistantwire.La
 
 func (d ExecDecl) executionCatalog(machine string, lang i18n.Lang) proto.ExecutionCatalog {
 	out := d.catalog(machine)
+	// Assistant offers Antigravity through its launcher catalog. A synthetic
+	// passthrough provider would expose every gateway recommendation as runnable.
+	if d.purpose == "assistant" {
+		for i := range out.Channels {
+			ch := &out.Channels[i]
+			if ch.Kind == proto.ChannelManaged && proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) == proto.ModelPolicyPassthrough && slices.Contains(ch.Runtimes, "agy") {
+				ch.Runtimes = slices.DeleteFunc(slices.Clone(ch.Runtimes), func(r string) bool { return r == "agy" })
+			}
+		}
+	}
 	if machine != "" {
 		out.Verdicts = d.Verdicts(machine, lang)
 	}

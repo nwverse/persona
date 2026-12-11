@@ -646,6 +646,10 @@ func availablePickerLauncherNames(ctx context.Context, c *Component, machine str
 // its agent takes no model, or its channel uses a fixed model policy and does not offer model (returning a structured
 // model_not_offered rpc.Error with available_models). Passthrough channels accept typed models (#1644).
 func (c *Component) PickedModelRefusal(ctx context.Context, machine, launcher, model string) error {
+	return c.pickedModelRefusal(ctx, machine, launcher, model, nil)
+}
+
+func (c *Component) pickedModelRefusal(ctx context.Context, machine, launcher, model string, params map[string]any) error {
 	ctx = WithLauncherPurpose(ctx, "assistant")
 	if proto.IsExternalLauncher(launcher) {
 		e, err := c.ExternalTarget(ctx, machine, launcher)
@@ -658,6 +662,24 @@ func (c *Component) PickedModelRefusal(ctx context.Context, machine, launcher, m
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	res, err := c.AskLauncherModels(cctx, machine, launcher, false) // the node keeps its list a while
+	// A gateway spelling is not an ACP model ID. Use the same concrete rows as
+	// the picker and the same wire ID as the node. Only a miss warrants discovery.
+	if err == nil && res.Agent == "agy" && res.Locked == "" {
+		turn, _ := params["exec"].(proto.ExecTurn)
+		wire := cmp.Or(turn.WireModel, model)
+		offers := func(row proto.AgentModel) bool { return row.ID == wire }
+		if slices.ContainsFunc(res.Models, offers) {
+			return nil
+		}
+		res, err = c.AskLauncherModels(cctx, machine, launcher, true)
+		// A failed probe follows the ordinary fixed-channel policy below.
+		if err == nil && res.Locked == "" {
+			if !slices.ContainsFunc(res.Models, offers) {
+				return c.modelNotOfferedError(ctx, machine, launcher, wire, availableAgentModelIDs(res.Models))
+			}
+			return nil
+		}
+	}
 	if err != nil || (res.Locked == "" && res.Agent == "" && len(res.Models) == 0) {
 		return c.managedFixedChannelModelRefusal(ctx, machine, launcher, model)
 	}
@@ -808,7 +830,7 @@ func (c *Component) ApplyAndCheckPickFor(ctx context.Context, machine, purpose s
 			return err
 		}
 	}
-	return c.PickedModelRefusal(ctx, machine, cmp.Or(used, pick.Launcher), pick.Model)
+	return c.pickedModelRefusal(ctx, machine, cmp.Or(used, pick.Launcher), pick.Model, p)
 }
 
 func (c *Component) fixedChannelModelRefusal(ctx context.Context, machine, launcher, chName, model string) error {
@@ -982,7 +1004,7 @@ func (c *Component) FinishLogicalSendPick(ctx context.Context, machine, sid, exe
 		if turn, ok := p["exec"].(proto.ExecTurn); ok && turn.WireEffort == "" && turn.Spec.Model != "" {
 			checkModel = turn.Spec.Model
 		}
-		if err := c.PickedModelRefusal(ctx, execMachine, launcher, checkModel); err != nil {
+		if err := c.pickedModelRefusal(ctx, execMachine, launcher, checkModel, p); err != nil {
 			return err
 		}
 	}
@@ -1105,12 +1127,10 @@ func (c *Component) CheckPickedStartModel(ctx context.Context, machine, launcher
 		return nil
 	}
 	turn, _ := params["exec"].(proto.ExecTurn)
-	var err error
-	if !proto.IsExternalLauncher(launcher) && c.launcherIsAgy(ctx, machine, launcher, turn.Spec.Runtime) {
-		err = c.agyStartModelRefusal(ctx, machine, launcher, cmp.Or(turn.WireModel, model))
-	} else if model == askedModel {
-		err = c.PickedModelRefusal(ctx, machine, launcher, model)
+	if model != askedModel && !c.launcherIsAgy(ctx, machine, launcher, turn.Spec.Runtime) {
+		return nil
 	}
+	err := c.pickedModelRefusal(ctx, machine, launcher, model, params)
 	if err == nil {
 		return nil
 	}
@@ -1119,28 +1139,6 @@ func (c *Component) CheckPickedStartModel(ctx context.Context, machine, launcher
 		return err
 	}
 	return RefusePick(http.StatusBadRequest, err)
-}
-
-// Antigravity accepts concrete IDs from its own catalog. A previous picker snapshot or a
-// saved provider row can outlive an ID. Check the settled launcher's current rows before
-// starting a session, without adding aliases or models from other sources.
-func (c *Component) agyStartModelRefusal(ctx context.Context, machine, launcher, model string) error {
-	ctx, cancel := context.WithTimeout(WithLauncherPurpose(ctx, "assistant"), 10*time.Second)
-	defer cancel()
-	res, err := c.LauncherModelRows(ctx, machine, launcher, true)
-	if err != nil {
-		return err
-	}
-	if res.Locked != "" {
-		return i18n.Err("assistant-model_pick.err_locked", i18n.Args{"launcher": launcher})
-	}
-	res = c.ApplyChannelModelEdges(ctx, launcher, res)
-	for _, row := range res.Models {
-		if row.ID == model {
-			return nil
-		}
-	}
-	return c.modelNotOfferedError(ctx, machine, launcher, model, availableAgentModelIDs(res.Models))
 }
 
 // CheckAskedSendLauncher verifies an explicit launcher picked on a message send exists on machine and matches the
@@ -1161,7 +1159,7 @@ func (c *Component) FinishAndCheckSendModel(ctx context.Context, machine, purpos
 	if pickedModel {
 		if model, _ := p["model"].(string); model != "" {
 			used, _ := p["launcher"].(string)
-			return c.PickedModelRefusal(ctx, machine, used, model)
+			return c.pickedModelRefusal(ctx, machine, used, model, p)
 		}
 	}
 	return nil

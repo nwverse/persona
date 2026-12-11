@@ -8,60 +8,101 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func TestAgyStartUsesCurrentAssistantCatalog(t *testing.T) {
+func TestAgyPickerAndExplicitTurnsUseRuntimeIDs(t *testing.T) {
+	const name, extra, current, added = "example-agy", "gemini-test-extra", "gemini-test-current", "gemini-test-added"
+	ch := StoredChannel{Name: "example", Models: []proto.ChannelModel{{Canonical: extra}, {Canonical: current}}}
+	alias := ch.Alias(ChannelRun{ChannelAliasName: ChannelAliasName{Name: name, Runtime: "agy"}, Protocol: proto.ProtocolGeminiNative, BaseURL: "https://gateway.example.com"})
+	ctx := context.WithValue(WithLauncherPurpose(t.Context(), "assistant"), ManagedSnapshotKey{}, []StoredLauncher{alias})
 	c, h, _ := modelService(t)
-	const retired, current = "gemini-test-retired", "gemini-test-current"
+	h.launcherList = []proto.Launcher{{Name: "agy", Agent: "agy", Source: "builtin", Assistant: true, BuiltinCompanion: true}}
+	if !c.managedChannelOffersModel(ctx, name, extra) {
+		t.Fatal("fixture must advertise the gateway-only model")
+	}
+	var calls []bool
+	var empty, failRead, failRefresh bool
 	h.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {
 		var req struct {
 			Name, Purpose string
 			Refresh       bool
 		}
-		if err := json.Unmarshal(raw, &req); err != nil || req.Name != "agy" || req.Purpose != "assistant" {
-			t.Fatalf("unexpected catalog request %s: %v", raw, err)
+		if err := json.Unmarshal(raw, &req); err != nil || req.Name != name || req.Purpose != "assistant" {
+			t.Fatalf("catalog request %s: %v", raw, err)
 		}
-		id := retired
+		calls = append(calls, req.Refresh)
+		if failRead || (req.Refresh && failRefresh) {
+			return nil, context.DeadlineExceeded
+		}
+		rows := []proto.AgentModel{{ID: current}}
 		if req.Refresh {
-			id = current
+			rows = append(rows, proto.AgentModel{ID: added})
+		} else if empty {
+			rows = nil
 		}
-		return proto.LauncherModels{Agent: "agy", Models: []proto.AgentModel{{ID: id}}}, nil
+		return proto.LauncherModels{Agent: "agy", Models: rows}, nil
 	})
-	ctx := WithLauncherPurpose(context.Background(), "assistant")
-	before, err := c.AskLauncherModels(ctx, "server", "agy", false)
-	if err != nil || !ListsModel(before, retired) {
-		t.Fatalf("initial catalog: %+v, %v", before, err)
+	picker, err := c.AskLauncherModels(ctx, "server", name, false)
+	if err != nil || len(picker.Models) != 1 || picker.Models[0].ID != current || picker.ModelPolicy != proto.ModelPolicyFixed {
+		t.Fatalf("picker: %+v, %v", picker, err)
 	}
-	check := func(id string) error {
-		return c.CheckPickedStartModel(ctx, "server", "agy", id, map[string]any{"model": id})
+	for _, send := range []bool{false, true} {
+		check := func(model, wire string, refuse bool, want ...bool) {
+			t.Helper()
+			calls = nil
+			p := map[string]any{"launcher": name, "model": model, "exec": proto.ExecTurn{Spec: proto.ExecutionSpec{Runtime: "agy", Model: model}, WireModel: wire}}
+			var err error
+			if send {
+				err = c.FinishAndCheckSendModel(ctx, "server", PurposeMain, p, true, true)
+			} else {
+				err = c.CheckPickedStartModel(ctx, "server", name, model, p)
+			}
+			if !slices.Equal(calls, want) {
+				t.Fatalf("send=%v model=%q wire=%q refresh calls %v, want %v: %v", send, model, wire, calls, want, err)
+			}
+			if !refuse {
+				if err != nil {
+					t.Fatalf("send=%v model=%q wire=%q: %v", send, model, wire, err)
+				}
+				return
+			}
+			var re *rpc.Error
+			if !errors.As(err, &re) || re.Code != proto.CodeModelNotOffered {
+				t.Fatalf("send=%v model=%q: %v", send, model, err)
+			}
+			var data struct {
+				Available []string `json:"available_models"`
+				Delivered string
+			}
+			if json.Unmarshal(re.Data, &data) != nil || data.Delivered != "none" || !slices.Equal(data.Available, []string{current, added}) {
+				t.Fatalf("refusal: %s", re.Data)
+			}
+		}
+		check(current, "", false, false)
+		check(extra, current, false, false)
+		check(current, extra, true, false, true)
+		check(extra, "", true, false, true)
+		check("route/"+current, "", true, false, true)
+		check(added, "", false, false, true)
+		empty = true
+		check(current, "", false, false, true)
+		failRefresh = true
+		check(current, "", false, false, true)
+		empty, failRefresh = false, false
+		failRead = true
+		check(current, "", false, false)
+		failRead = false
 	}
-	for _, id := range []string{retired, "route/" + current} {
-		err := check(id)
-		var refusal *rpc.Error
-		if !errors.As(err, &refusal) || refusal.Code != proto.CodeModelNotOffered {
-			t.Fatalf("start with %q: %v", id, err)
-		}
-		var data struct {
-			Available []string `json:"available_models"`
-			Delivered string
-		}
-		if json.Unmarshal(refusal.Data, &data) != nil || data.Delivered != "none" || !slices.Equal(data.Available, []string{current}) {
-			t.Fatalf("refusal: %s", refusal.Data)
-		}
-	}
-	if err := check(current); err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		canonical, wire string
-		valid           bool
-	}{{retired, current, true}, {current, retired, false}} {
-		params := map[string]any{"model": tc.canonical, "exec": proto.ExecTurn{Spec: proto.ExecutionSpec{Runtime: "agy"}, WireModel: tc.wire}}
-		err := c.CheckPickedStartModel(ctx, "server", "agy", tc.canonical, params)
-		if (err == nil) != tc.valid {
-			t.Fatalf("canonical %q, wire %q: %v", tc.canonical, tc.wire, err)
-		}
+}
+
+func TestAssistantCatalogLeavesAgyPicksToLauncher(t *testing.T) {
+	ch := proto.ChannelSupply{Name: "example", Kind: proto.ChannelManaged, Runtimes: []string{"agy", "codex"}, ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough}}
+	d := ExecDecl{purpose: "assistant", Channels: map[string]proto.ChannelSupply{ch.Name: ch}}
+	got := d.executionCatalog("", i18n.En)
+	if len(got.Channels) != 1 || !slices.Equal(got.Channels[0].Runtimes, []string{"codex"}) || !slices.Equal(ch.Runtimes, []string{"agy", "codex"}) {
+		t.Fatalf("channels: %+v, source: %+v", got.Channels, ch)
 	}
 }
