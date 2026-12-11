@@ -101,4 +101,36 @@ describe("ComposerStagedArea", () => {
     expect(area.className).toContain("overflow-y-auto");
     expect(area.hasAttribute("data-fold-scroll")).toBe(true);
   });
+
+  it("scrolls a newly added item into its view once the area scrolls, and leaves the page alone", async () => {
+    const observers: InstantObserver[] = [];
+    class HeldObserver extends InstantObserver {
+      constructor(cb: ResizeObserverCallback) { super(cb); observers.push(this); }
+    }
+    vi.stubGlobal("ResizeObserver", HeldObserver);
+    // each staged item 100 px tall in a 280 px area
+    layout((el) => (el.matches("[data-composer-staged-area]") ? { client: 280, scroll: el.firstElementChild!.childElementCount * 100 } : { offset: el.childElementCount * 100 }));
+    const items = (n: number) => Array.from({ length: n }, (_, i) => <div key={i} data-quote-bar>{`item ${i}`}</div>);
+    act(() => root.render(<ComposerStagedArea>{items(2)}</ComposerStagedArea>));
+    const area = host.querySelector<HTMLElement>("[data-composer-staged-area]")!;
+    let top = 0;
+    Object.defineProperty(area, "scrollTop", { configurable: true, get: () => top, set: (v: number) => { top = v; } });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 300, 280));
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === area) return new DOMRect(0, 0, 300, 280);
+      const i = [...(this.parentElement?.children ?? [])].indexOf(this);
+      return new DOMRect(0, i * 100 - top, 300, 100);
+    });
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+    expect(area.className).not.toContain("overflow-y-auto");
+
+    // a fourth item: the area now scrolls, and shows it (its bottom at 400 px, the area's at 280)
+    act(() => root.render(<ComposerStagedArea>{items(4)}</ComposerStagedArea>));
+    await act(async () => { await Promise.resolve(); });
+    act(() => observers.forEach((o) => o.observe()));
+    expect(area.className).toContain("overflow-y-auto");
+    expect(top).toBe(120);
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  });
 });
