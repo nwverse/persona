@@ -42,7 +42,12 @@ import (
 // owner left out (a blocked folder or herdr session never reaches the list; with "Persona-started sessions only" on,
 // only those). Each carries its masked text, whether the transcript counts it as a typed turn, the marks the line
 // itself has about its sender (ownerMarks) and, for a line Persona's send route wrote, the client_msg_id the node's
-// echo ties it to. A typed line with none of these is looked up with the node's one sender matcher (findSenders,
+// echo ties it to. A line Claude Code wrote for a one-shot run of its command line (`claude -p`: the line's own
+// entrypoint is "sdk-cli", transcript.ClaudeOneShot) is a program's prompt and goes marked program (#29255), unless its
+// session is one where that entrypoint is the owner's: a runtime's row (Paseo runs the command line itself), the desktop
+// app's (New Agent starts with it, #15522), one Persona started or forked, or a transcript a runtime names as its own
+// (oneShotIsProgram, the exceptions the offline list makes, claude_oneshot.go). The offline list leaves such runs out, but
+// only when it finds their entrypoint near the transcript's end, which a run still being written may not have there. A typed line with none of these is looked up with the node's one sender matcher (findSenders,
 // senders.go, #22324): the session whose tool call carried its words just before it. The query holds only the runs of
 // the line's words the matcher compares (proto.LineSenderQueryFor, from the text before masking; a line under six runes,
 // an owner's "ok", whole, against the calls that may have gone to its session, #28730), and only until the line
@@ -124,17 +129,20 @@ type ownerTailMark struct {
 	Seen  time.Time `json:"seen"`
 }
 
-// ownerRow is one listed session whose transcript grew.
+// ownerRow is one listed session whose transcript grew. program: a line a one-shot run of Claude Code wrote here is a
+// program's (oneShotIsProgram).
 type ownerRow struct {
 	session, path                             string
 	runtime, workspace, tab, cwd, title, pane string
+	program                                   bool
 }
 
 // ownerHeld is a line read in one round and queued in the next.
 type ownerHeld struct {
-	row   ownerRow
-	item  proto.Item
-	typed bool // the transcript counts it as a typed turn
+	row     ownerRow
+	item    proto.Item
+	typed   bool // the transcript counts it as a typed turn
+	program bool // a program's one-shot run of Claude Code wrote it (ownerRow.program and the line's entrypoint)
 }
 
 // ownerTail reads one transcript as it grows.
@@ -332,7 +340,7 @@ func (r *ownerLineReport) read(round *ownerRound, now time.Time) []ownerHeld {
 			continue
 		}
 		off := t.off
-		items := t.readNew()
+		items, oneShot := t.readNew()
 		if t.off != off {
 			t.seen = now
 		}
@@ -353,7 +361,8 @@ func (r *ownerLineReport) read(round *ownerRound, now time.Time) []ownerHeld {
 				it.TS.IsZero() || !it.TS.After(after) {
 				continue
 			}
-			held = append(held, ownerHeld{row: row, item: it, typed: typed[ownerItemStem(it.ID)]})
+			stem := ownerItemStem(it.ID)
+			held = append(held, ownerHeld{row: row, item: it, typed: typed[stem], program: row.program && oneShot[stem]})
 		}
 	}
 	return held
@@ -430,7 +439,7 @@ func (r *ownerLineReport) line(h ownerHeld) assistantwire.OwnerLine {
 	return assistantwire.OwnerLine{
 		SessionID: wireids.SessionID(h.row.session), Item: assistantwire.TranscriptItemID(it.ID), At: it.TS.UTC(),
 		Runtime: h.row.runtime, Workspace: h.row.workspace, Tab: h.row.tab, Cwd: h.row.cwd, Title: h.row.title,
-		Text: text, Clipped: clipped, TypedTurn: h.typed, Marks: ownerMarks(it), From: it.From,
+		Text: text, Clipped: clipped, TypedTurn: h.typed, Marks: ownerMarks(it, h.program), From: it.From,
 		ClientMsgID: wireids.ClientMsgID(it.ClientMsgID),
 	}
 }
@@ -624,15 +633,16 @@ func ownerLineSize(l assistantwire.OwnerLine) int {
 // readNew parses what was appended since the last read (at most ownerLinesReadMost of it), starting over when the
 // file was rewritten or replaced. A cold reader starts at most ownerLinesColdBytes before the end, counting the lines
 // before it so that a line's seq (and the id of a line that has none) is what the session's own reader gives it.
-func (t *ownerTail) readNew() []proto.Item {
+// oneShot holds the item stems of the lines Claude Code wrote for a one-shot run (their own entrypoint "sdk-cli").
+func (t *ownerTail) readNew() (out []proto.Item, oneShot map[string]bool) {
 	fh, err := os.Open(t.path)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer fh.Close()
 	st, err := fh.Stat()
 	if err != nil || !st.Mode().IsRegular() {
-		return nil
+		return nil, nil
 	}
 	size := st.Size()
 	if t.off > 0 && (size < t.off || t.head != 0 && firstLineHash(fh) != t.head) {
@@ -641,22 +651,21 @@ func (t *ownerTail) readNew() []proto.Item {
 	if t.cold && t.off == 0 && size > ownerLinesColdBytes {
 		lines, at, ok := countLinesBefore(fh, size-ownerLinesColdBytes)
 		if !ok {
-			return nil
+			return nil, nil
 		}
 		t.off, t.lines, t.head = at, lines, firstLineHash(fh)
 	}
 	if size == t.off {
-		return nil
+		return nil, nil
 	}
 	end := min(size, t.off+ownerLinesReadMost)
 	buf := make([]byte, end-t.off)
 	n, err := fh.ReadAt(buf, t.off)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return nil
+		return nil, nil
 	}
 	data := append(t.partial, buf[:n]...)
 	t.off += int64(n)
-	var out []proto.Item
 	for {
 		i := bytes.IndexByte(data, '\n')
 		if i < 0 {
@@ -671,13 +680,21 @@ func (t *ownerTail) readNew() []proto.Item {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		out = append(out, transcript.ParseLine(t.lines, line, &t.meta)...)
+		t.meta.Entrypoint = "" // only this line's own entrypoint counts
+		items := transcript.ParseLine(t.lines, line, &t.meta)
+		if len(items) > 0 && items[0].Role == "user" && transcript.ClaudeOneShot(t.meta.Entrypoint) {
+			if oneShot == nil {
+				oneShot = map[string]bool{}
+			}
+			oneShot[ownerItemStem(items[0].ID)] = true
+		}
+		out = append(out, items...)
 	}
 	t.partial = append([]byte(nil), data...)
 	if len(t.partial) > ownerLinesReadMost { // a line this long is no turn: let go
 		t.partial = nil
 	}
-	return out
+	return out, oneShot
 }
 
 // countLinesBefore counts the lines that end before start and returns them with where the line after them begins.
@@ -716,8 +733,8 @@ func firstLineHash(fh *os.File) uint32 {
 	return crc32.ChecksumIEEE(buf[:n])
 }
 
-// ownerMarks are the marks a line carries about its sender.
-func ownerMarks(it proto.Item) []assistantwire.OwnerLineMark {
+// ownerMarks are the marks a line carries about its sender; program: a program's one-shot run of Claude Code wrote it.
+func ownerMarks(it proto.Item, program bool) []assistantwire.OwnerLineMark {
 	var out []assistantwire.OwnerLineMark
 	add := func(ok bool, m assistantwire.OwnerLineMark) {
 		if ok {
@@ -733,6 +750,7 @@ func ownerMarks(it proto.Item) []assistantwire.OwnerLineMark {
 	add(it.Botmux != nil, assistantwire.OwnerLineMarkBot)
 	add(it.ClientMsgID != "", assistantwire.OwnerLineMarkSendRoute)
 	add(it.Queued, assistantwire.OwnerLineMarkQueued)
+	add(program, assistantwire.OwnerLineMarkProgram)
 	return out
 }
 
@@ -784,6 +802,14 @@ func (n *Node) feedOwnerLines(list []proto.Session, pass *codexListPass) {
 		}
 	}
 	var rows []ownerRow
+	var unlisted, forked map[string]bool
+	var persona []string
+	programs := sync.OnceFunc(func() { // read only when a row is handed on
+		unlisted, persona = n.runtimes.unlistedTranscripts(), n.personaProjectDirs()
+		n.mu.Lock()
+		forked = maps.Clone(n.forked)
+		n.mu.Unlock()
+	})
 	for i := range list {
 		s := &list[i]
 		id := s.SessionID
@@ -803,8 +829,9 @@ func (n *Node) feedOwnerLines(list []proto.Session, pass *codexListPass) {
 		if path == "" {
 			continue
 		}
+		programs()
 		rows = append(rows, ownerRow{session: id, path: path, runtime: s.Agent, workspace: s.SpaceName, tab: s.SlotName,
-			cwd: s.Cwd, title: s.Title, pane: s.PaneID})
+			cwd: s.Cwd, title: s.Title, pane: s.PaneID, program: n.oneShotIsProgram(s, path, unlisted, forked, persona)})
 	}
 	peer := n.peer
 	r.feed(&ownerRound{
