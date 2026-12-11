@@ -104,12 +104,7 @@ func completeGapReviewCriteriaError(doneWhen []string, checks []assistantwire.Re
 	return taskapp.CompleteReviewCriteriaError(doneWhen, proof)
 }
 
-// === Accept-landing guards wiring (G1/G2/G3; rules in internal/assistant/acceptlanding) ===
-// Acceptance landing guards (#issue pending): the rule bodies live in the
-// leaf component package internal/assistant/acceptlanding so the assistant root
-// package keeps shrinking (archguard assistant-root). This file only supplies
-// root-owned inputs (settings, brief, attribution, delivery refs) and turns
-// rule outcomes into review errors.
+// === Accept-landing guards: thin root wiring; rules in acceptlanding ===
 
 func (s *Service) acceptGoalLandingCheckOn(ctx context.Context) bool {
 	v := s.settings(ctx).AcceptGoalLandingCheck
@@ -126,65 +121,11 @@ func (s *Service) handoffStructureRequiredOn(ctx context.Context) bool {
 	return v != nil && *v
 }
 
-// reviewHasLandingEvidence reports whether the review already cites an external
-// landing artifact (PR/review URL or pr/deploy criterion artifact). Merge/live
-// state is still enforced by the delivery gate; this is existence only.
-func reviewHasLandingEvidence(t Todo, link string, links []visualLink, checks []ReviewCheck) bool {
-	if strings.TrimSpace(t.PRURL) != "" {
-		return true
-	}
-	if link != "" && (ciPRURL.MatchString(link) || otherReviewLink(link)) {
-		return true
-	}
-	for _, l := range links {
-		u := strings.TrimSpace(l.URL)
-		if u != "" && (ciPRURL.MatchString(u) || otherReviewLink(u)) {
-			return true
-		}
-	}
-	for _, c := range checks {
-		for _, art := range c.Artifacts {
-			switch art.Kind {
-			case assistantwire.CriterionArtifactKindPr, assistantwire.CriterionArtifactKindDeploy:
-				if strings.TrimSpace(art.URL) != "" || art.Build != "" {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-// closeoutWeakArtifact reads the structured work report's Artifact fields and
-// reports a local-only or draft/doc artifact with no merged/deployed claim.
-func closeoutWeakArtifact(report string) (weak bool, phrase string) {
-	if report == "" {
-		return false, ""
-	}
-	c, artifacts, ok := closeout.Parse(report)
-	if !ok {
-		return false, ""
-	}
-	if c.Merged == proto.CloseoutYes || c.Deployed == proto.CloseoutYes {
-		return false, ""
-	}
-	for _, art := range artifacts {
-		if art.Kind == proto.WorkArtifactCommit || art.Kind == proto.WorkArtifactDoc || art.Kind == "branch" {
-			return true, clip(string(art.Kind)+" "+art.Ref, 80)
-		}
-	}
-	return false, ""
-}
-
-// attributedFinalReport reads the current attributed agent's final answer and
-// returns its work report text when a closeout form is present.
 func (s *Service) attributedFinalReport(ctx context.Context, t Todo) string {
 	report, _ := s.attributedTurnReportAndItems(ctx, t)
 	return report
 }
 
-// attributedTurnReportAndItems returns the attributed final closeout report and
-// the turn items (used to verify structural handoff tool calls).
 func (s *Service) attributedTurnReportAndItems(ctx context.Context, t Todo) (string, []proto.Item) {
 	for _, agent := range t.Agents {
 		if agent.ReleasedAt != nil || agent.DismissedAt != nil {
@@ -209,87 +150,36 @@ func (s *Service) attributedTurnReportAndItems(ctx context.Context, t Todo) (str
 	return "", nil
 }
 
-// acceptedGoalLandingError is G1. It refuses a bare accepted when the goal or
-// completion mode demands landing and no external landing evidence or linked
-// follow-up is present.
+func (s *Service) landingFacts(ctx context.Context, t Todo, a taskReviewArgs, checks []ReviewCheck, report string, items []proto.Item, codeContext bool) acceptlanding.ReviewFacts {
+	brief, _ := s.committedBriefOfTodo(t.ID)
+	links := make([]string, 0, len(a.Links))
+	for _, l := range a.Links {
+		links = append(links, l.URL)
+	}
+	return acceptlanding.ReviewFacts{
+		TaskID: t.ID, Goal: brief.Goal, CompletionMode: brief.CompletionModeNow, TaskPRURL: t.PRURL,
+		Link: a.Link, Links: links, Checks: checks, Note: a.Note, Reason: a.Reason,
+		DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, Report: report, TurnItems: items,
+		CodeContext: codeContext, PRURLPattern: ciPRURL.MatchString, OtherReviewLink: otherReviewLink, Clip: clip,
+	}
+}
+
 func (s *Service) acceptedGoalLandingError(ctx context.Context, t Todo, a taskReviewArgs, checks []ReviewCheck) error {
-	if !s.acceptGoalLandingCheckOn(ctx) {
-		return nil
-	}
-	brief, _ := s.committedBriefOfTodo(t.ID)
-	demand, phrase := acceptlanding.GoalDemand(brief.Goal, brief.CompletionModeNow)
-	if !demand {
-		return nil
-	}
-	if reviewHasLandingEvidence(t, a.Link, a.Links, checks) {
-		return nil
-	}
-	if a.FollowUpTodoID != "" && a.DeferredScope != "" {
-		// The write-boundary guard validates that the follow-up exists, is open
-		// and linked; a named deferral is the "create a landing child" remedy.
-		return nil
-	}
-	return fmt.Errorf("accepted refused: goal landing not evidenced — the brief goal requires landing (%q) but the delivery has no pull request, merge or deploy evidence (only a local branch/commit or report). A local commit does not meet this goal. Either create a landing child to-do under this task and pass its id as follow_up_todo_id with deferred_scope, use verdict=rework to push the branch and open/finish the PR, or use verdict=needs_user to ask the owner whether the landing goal is dropped or changed. Nothing was written", clip(phrase, 120))
+	return acceptlanding.G1Refusal(s.landingFacts(ctx, t, a, checks, "", nil, false), s.acceptGoalLandingCheckOn(ctx))
 }
 
-// acceptedUnlandedFollowupError is G2. It refuses acceptance of a weak local /
-// draft / proposal delivery unless a linked follow-up covers the remaining work.
 func (s *Service) acceptedUnlandedFollowupError(ctx context.Context, t Todo, a taskReviewArgs, checks []ReviewCheck, report string) error {
-	if !s.acceptUnlandedFollowupOn(ctx) {
-		return nil
-	}
-	if reviewHasLandingEvidence(t, a.Link, a.Links, checks) {
-		return nil
-	}
-	if a.FollowUpTodoID != "" && a.DeferredScope != "" {
-		return nil
-	}
-	brief, _ := s.committedBriefOfTodo(t.ID)
-	codeContext := s.taskHasCodeContext(ctx, t, brief)
-	if sig := acceptlanding.LocalOnlySignal(a.Note, a.Reason, report); sig != "" {
-		return unlandedFollowupRefusal(t.ID, "local-only delivery ("+sig+")")
-	}
-	if weak, art := closeoutWeakArtifact(report); weak {
-		return unlandedFollowupRefusal(t.ID, "weak closeout artifact ("+art+")")
-	}
-	if ok, phrase := acceptlanding.ProposalSignal(brief.Goal, a.Note, a.Reason, report, codeContext); ok {
-		return unlandedFollowupRefusal(t.ID, "draft/proposal/report deliverable ("+phrase+")")
-	}
-	return nil
+	codeContext := s.taskHasCodeContext(ctx, t)
+	return acceptlanding.G2Refusal(s.landingFacts(ctx, t, a, checks, report, nil, codeContext), s.acceptUnlandedFollowupOn(ctx))
 }
 
-func unlandedFollowupRefusal(taskID, why string) error {
-	return fmt.Errorf("accepted refused: unlanded delivery needs a follow-up — %s on task %s has no PR, merge or deploy evidence and no linked follow_up_todo_id. Create a landing child to-do (todo_create with part_of=%s or todo_split), then retry task_review with follow_up_todo_id and deferred_scope, use verdict=rework to finish pushing and opening the PR, or use verdict=needs_user to ask the owner. Nothing was written", why, taskID, taskID)
-}
-
-// acceptedStructuredHandoffError is G3. When the review prose or the attributed
-// final report delegates the remaining closeout to the main/another
-// conversation, bare accepted is refused unless the handoff is structural: a
-// linked follow-up, a successful agent_transfer / todo_update transfer, or an
-// agent_send handoff in the same turn.
 func (s *Service) acceptedStructuredHandoffError(ctx context.Context, t Todo, a taskReviewArgs) error {
-	if !s.handoffStructureRequiredOn(ctx) {
-		return nil
-	}
-	if a.FollowUpTodoID != "" && a.DeferredScope != "" {
-		return nil
-	}
 	report, items := s.attributedTurnReportAndItems(ctx, t)
-	text := a.Note + "\n" + a.Reason + "\n" + report
-	phrase := acceptlanding.HandoffPhrase(text)
-	if phrase == "" {
-		return nil
-	}
-	if acceptlanding.TurnHasStructuredHandoff(items) {
-		return nil
-	}
-	return fmt.Errorf("accepted refused: cross-conversation handoff is only a chat statement (%q). Closeout responsibility must be handed over structurally: create a linked landing child to-do (todo_create with part_of=%s or todo_split) and pass it as follow_up_todo_id with deferred_scope, call agent_transfer or todo_update with transfer_supervision=true to move supervision to the receiving conversation, or use agent_send with a handoff object. A sentence such as \"the main conversation handles PR/CI\" does not create a to-do and the work can be dropped. Nothing was written", clip(phrase, 160), t.ID)
+	return acceptlanding.G3Refusal(s.landingFacts(ctx, t, a, nil, report, items, false), s.handoffStructureRequiredOn(ctx))
 }
 
-// taskHasCodeContext decides whether a task is code work for G2's proposal
-// branch: repository/PR bindings, a code-like brief goal, or code-ish criteria.
-func (s *Service) taskHasCodeContext(ctx context.Context, t Todo, brief TaskBrief) bool {
-	if acceptlanding.CodeWorkPattern.MatchString(brief.Goal) {
+func (s *Service) taskHasCodeContext(ctx context.Context, t Todo) bool {
+	if acceptlanding.CodeWorkPattern.MatchString(s.briefGoal(t.ID)) {
 		return true
 	}
 	if t.Supervision != nil {
@@ -306,4 +196,9 @@ func (s *Service) taskHasCodeContext(ctx context.Context, t Todo, brief TaskBrie
 		return true
 	}
 	return false
+}
+
+func (s *Service) briefGoal(id string) string {
+	b, _ := s.committedBriefOfTodo(id)
+	return b.Goal
 }

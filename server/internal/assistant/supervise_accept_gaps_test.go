@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -469,42 +468,6 @@ func TestAcceptanceGapsDeclineRequiresRationale(t *testing.T) {
 }
 
 // === Accept-landing guard integration tests (G1/G2/G3) ===
-func TestReviewHasLandingEvidence(t *testing.T) {
-	checks := []ReviewCheck{{Criterion: "c", Met: true}}
-	if reviewHasLandingEvidence(Todo{}, "", nil, checks) {
-		t.Fatal("empty delivery must have no landing evidence")
-	}
-	if !reviewHasLandingEvidence(Todo{PRURL: "https://github.com/o/r/pull/7"}, "", nil, checks) {
-		t.Fatal("task PRURL must count")
-	}
-	if !reviewHasLandingEvidence(Todo{}, "https://github.com/o/r/pull/8", nil, checks) {
-		t.Fatal("review link PR must count")
-	}
-	withArtifact := []ReviewCheck{{Criterion: "c", Met: true, Artifacts: []assistantwire.CriterionArtifact{{
-		Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/o/r/pull/9",
-	}}}}
-	if !reviewHasLandingEvidence(Todo{}, "", nil, withArtifact) {
-		t.Fatal("pr criterion artifact must count")
-	}
-	deployArtifact := []ReviewCheck{{Criterion: "c", Met: true, Artifacts: []assistantwire.CriterionArtifact{{
-		Kind: assistantwire.CriterionArtifactKindDeploy, Build: "b-1",
-	}}}}
-	if !reviewHasLandingEvidence(Todo{}, "", nil, deployArtifact) {
-		t.Fatal("deploy criterion artifact must count")
-	}
-}
-
-func TestCloseoutWeakArtifact(t *testing.T) {
-	report := gapReport("Artifact", "commit abc1234")
-	if weak, phrase := closeoutWeakArtifact(report); !weak {
-		t.Fatalf("commit artifact must be weak, phrase=%q", phrase)
-	}
-	prReport := "The PR is merged.\n\n### Persona 工作报告\n\n- Status: done\n- Merged: yes\n- Deployed: n/a\n- Artifact: pr https://github.com/o/r/pull/1\n\n---" // i18n-ignore: fixture report
-	if weak, _ := closeoutWeakArtifact(prReport); weak {
-		t.Fatal("merged PR artifact must not be weak")
-	}
-}
-
 // setBriefGoal mutates the task's existing committed brief in place, the same
 // way scope/goal edits reach it in tests (putTaskBrief cannot relink a todo
 // that already has a brief).
