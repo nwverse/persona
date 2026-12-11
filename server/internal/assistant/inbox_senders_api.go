@@ -132,10 +132,6 @@ func extractInboxOutboundSpec(it *InboxItem) (inboxOutboundSpec, bool) {
 	}
 }
 
-func optionMatchesSourceAccount(optionKey, account string) bool {
-	return outboundvoice.OptionMatchesSourceAccount(optionKey, account)
-}
-
 func enforceCrossChannelThreadGuard(opts []assistantwire.InboxOutboundOption, sourceChannel string, replyInThread bool, lang i18n.Lang) {
 	outboundvoice.EnforceCrossChannelThreadGuard(opts, sourceChannel, replyInThread, lang)
 }
@@ -315,16 +311,6 @@ func (s *Service) resolveSelectedInboxSender(ctx context.Context, spec inboxOutb
 }
 
 type validatedInboxMention = outboundtext.ValidatedInboxMention
-
-func hasInboxFormatControlRune(s string) bool { return outboundtext.HasInboxFormatControlRune(s) }
-
-func validateInboxMentions(mentions []InboxMention) ([]validatedInboxMention, error) {
-	return outboundtext.ValidateInboxMentions(mentions)
-}
-
-func scanInboxProseMentions(rawText string, validated []validatedInboxMention, emitLarkXML bool) (string, []connectorwire.OutboundMention, error) {
-	return outboundtext.ScanInboxProseMentions(rawText, validated, emitLarkXML)
-}
 
 func inboxMentionsForPrepareDetail(text string, mentions []InboxMention) ([]connectorwire.OutboundMention, []string) {
 	return outboundtext.InboxMentionsForPrepareDetail(text, mentions)

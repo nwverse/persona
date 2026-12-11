@@ -11,7 +11,7 @@ import { api } from "../lib/api";
 import { classifyConnection } from "../lib/connection-failure";
 import { useScopedAgentSessions, useScopedInteractions, useScopedMachines, useScopedTodos } from "../lib/current-assistant";
 import { loadFeed, loadToday, useFeed, type TodayBody } from "../lib/feed";
-import { homeNeedsYouDecisions } from "../lib/home-needs-you";
+import { homeNeedsYouDecisions, partitionDecisionTodos } from "../lib/home-needs-you";
 import { homeTasks } from "../lib/home-tasks";
 import { lazyPage } from "../lib/lazy-page";
 import { disconnectExpected } from "../lib/machine-connection-state";
@@ -38,6 +38,7 @@ import { AttentionCard } from "./overview/attention/AttentionCard.lazy";
 import { OverviewDigest } from "./overview/digest/OverviewDigest";
 
 const OverviewNeedsYouDecisions = lazyPage(() => import("./OverviewNeedsYouDecisions").then((m) => m.default));
+const DecisionRevalidationGroup = lazyPage(() => import("./OverviewNeedsYouDecisions").then((m) => m.DecisionRevalidationGroup));
 
 function greeting(now: Date) {
   const h = now.getHours();
@@ -61,7 +62,8 @@ function useRoutines(): Task[] | null {
 }
 
 export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
-  const now = new Date(useNow(60_000));
+  const nowMs = useNow(60_000);
+  const now = new Date(nowMs);
   const machines = useScopedMachines();
   const todos = useScopedTodos();
   const agentSessions = useScopedAgentSessions();
@@ -69,8 +71,14 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const interactions = useScopedInteractions();
   const ownerInteractions = useMemo(() => userCards(interactions), [interactions]);
   const decisionTodos = useMemo(() => homeNeedsYouDecisions(todos, ownerInteractions), [todos, ownerInteractions]);
-  // An Agent's question already contributes to the interaction count.
-  const needs = ownerInteractions.length + decisionTodos.filter((todo) => todo.view?.reason !== "agent_asks").length;
+  // Split the same selected rows into urgent current decisions and a lower revalidation group. Nothing is removed
+  // or closed; the partition only changes presentation and the urgent count.
+  const decisionGroups = useMemo(() => partitionDecisionTodos(decisionTodos, nowMs), [decisionTodos, nowMs]);
+  const currentDecisions = decisionGroups.current;
+  const recheckDecisions = decisionGroups.recheck;
+  // An Agent's question already contributes to the interaction count. Only current (fresh) decisions feed the
+  // headline; stale/expired-source rows have their own separate revalidation count.
+  const needs = ownerInteractions.length + currentDecisions.filter((todo) => todo.view?.reason !== "agent_asks").length;
   const routines = useRoutines();
   const main = useStore((s) => s.assistant?.main);
 
@@ -106,7 +114,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const done = recap.filter((r) => r.ok).length;
   const failed = recap.length - done;
   const meetings = agenda.filter((r) => r.kind === "meeting").length;
-  const pressing = failed > 0 || decisionTodos.length > 0 || follow.rows.some((r) => r.due === "today" || r.due === "overdue");
+  const pressing = failed > 0 || currentDecisions.length > 0 || follow.rows.some((r) => r.due === "today" || r.due === "overdue");
   // the page's light takes the colour of what matters most this morning: something to see to, else all calm
   const glow = pressing ? "var(--attention)" : "var(--green)";
 
@@ -144,13 +152,18 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 <section data-overview-needs-you>
                   <Rule
                     title={t("lib-state-labels.needs_you")}
-                    count={decisionTodos.length}
+                    count={currentDecisions.length}
                     tone="text-status-needs-ink"
                     link={overviewHeaderPlacement.showFollowAll ? { to: { name: "todos" }, label: t("overview-morning.follow_all"), placementId: OVERVIEW_FOLLOW_ALL } : undefined}
                   />
                   <div className="flex flex-col gap-1.5">
                     <Suspense fallback={null}>
-                      <OverviewNeedsYouDecisions todos={decisionTodos} interactions={ownerInteractions} />
+                      {currentDecisions.length > 0 && (
+                        <OverviewNeedsYouDecisions todos={currentDecisions} interactions={ownerInteractions} />
+                      )}
+                      {recheckDecisions.length > 0 && (
+                        <DecisionRevalidationGroup todos={recheckDecisions} interactions={ownerInteractions} />
+                      )}
                     </Suspense>
                   </div>
                 </section>

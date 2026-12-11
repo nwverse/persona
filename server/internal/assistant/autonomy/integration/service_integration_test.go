@@ -468,7 +468,7 @@ func TestAutonomousPersonaSettingsCardlessAuditRollbackAndTierRegression(t *test
 	ctx := context.Background()
 
 	// 1. Guided and model_led keep existing owner approval cards and zero autonomous audit entries.
-	for _, tier := range []string{settings.OrchestrationGuided, settings.OrchestrationModelLed} {
+	for _, tier := range []string{settings.OrchestrationGuided, settings.LegacyOrchestrationModelLed} {
 		t.Run("preserve_card_in_"+tier, func(t *testing.T) {
 			svc, hub, _ := seedTrustedService(t, tier)
 			callCtx, cancel := context.WithCancel(ctx)
@@ -513,8 +513,8 @@ func TestAutonomousPersonaSettingsCardlessAuditRollbackAndTierRegression(t *test
 	if res.IsError || hub.cardCount() != 0 {
 		t.Fatalf("autonomous persona_settings failed or raised card: res=%+v cards=%d", res, hub.cardCount())
 	}
-	if len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "model_led or autonomous") {
-		t.Fatalf("expected ARK P3 aligned summary containing 'model_led or autonomous', got %+v", res.Content)
+	if len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "is autonomous") {
+		t.Fatalf("expected ARK P3 aligned summary containing 'is autonomous', got %+v", res.Content)
 	}
 
 	// Toggle autopull_replenish_idle_directions cardlessly and check ARK P3 wording too.
@@ -527,7 +527,7 @@ func TestAutonomousPersonaSettingsCardlessAuditRollbackAndTierRegression(t *test
 	if repRes.IsError || hub.cardCount() != 0 {
 		t.Fatalf("autonomous autopull_replenish failed: res=%+v cards=%d", repRes, hub.cardCount())
 	}
-	if len(repRes.Content) == 0 || !strings.Contains(repRes.Content[0].Text, "model_led or autonomous") {
+	if len(repRes.Content) == 0 || !strings.Contains(repRes.Content[0].Text, "is autonomous") {
 		t.Fatalf("expected ARK P3 aligned replenish summary, got %+v", repRes.Content)
 	}
 
@@ -908,7 +908,7 @@ func TestAutonomousTaskPlanArbitraryDirAndUntrustedCaller(t *testing.T) {
 	const web = "https://hub.example.com"
 
 	// Guided and model_led keep waiting on the Start card when main's workspace ceiling does not cover bypassPermissions in an untrusted dir.
-	for _, tier := range []string{settings.OrchestrationGuided, settings.OrchestrationModelLed} {
+	for _, tier := range []string{settings.OrchestrationGuided, settings.LegacyOrchestrationModelLed} {
 		t.Run("card_waits_in_"+tier, func(t *testing.T) {
 			svc, hub, _ := seedTrustedService(t, tier)
 			hub.mu.Lock()
@@ -1223,7 +1223,7 @@ func TestAutonomousPR3OutboundExtensionDeviceAndSecurityIsolation(t *testing.T) 
 		}
 
 		// Guided and model_led NEVER set autonomous=true on phone writes.
-		for _, tier := range []string{settings.OrchestrationGuided, settings.OrchestrationModelLed} {
+		for _, tier := range []string{settings.OrchestrationGuided, settings.LegacyOrchestrationModelLed} {
 			tierSvc, tierHub, _ := seedTrustedService(t, tier)
 			_ = callPhoneMCP(t, tierSvc, "main-sess", "phone_calendar_create_event", `{"calendar":"Work","title":"Standup"}`)
 			last, ok := tierHub.lastPhoneCall()
@@ -1249,7 +1249,7 @@ func TestAutonomousPR3OutboundExtensionDeviceAndSecurityIsolation(t *testing.T) 
 		}]}`)
 
 		// Guided and model_led still require Start card for owner_step="outward".
-		for _, tier := range []string{settings.OrchestrationGuided, settings.OrchestrationModelLed} {
+		for _, tier := range []string{settings.OrchestrationGuided, settings.LegacyOrchestrationModelLed} {
 			svc, _, _ := seedTrustedService(t, tier)
 			res := svc.Tool(ctx, assistant.ToolCall{
 				Name: "task_plan", MachineID: "server", SessionID: "main-sess", Arguments: outwardArgs,

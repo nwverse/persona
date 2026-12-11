@@ -396,8 +396,8 @@ func TestSessionsSearchBudgetExhaustionReportsPartialAndSearchedBackTo(t *testin
 	if !reply.Partial {
 		t.Fatalf("Partial = false, want true: %+v", reply)
 	}
-	if reply.SearchedBackTo == nil {
-		t.Fatal("SearchedBackTo is nil, want the oldest candidate actually searched")
+	if reply.SearchedBackTo.IsZero() {
+		t.Fatal("SearchedBackTo is zero, want the oldest candidate actually searched")
 	}
 }
 
@@ -421,19 +421,11 @@ func TestSessionsSearchNewCallSupersedesOldOne(t *testing.T) {
 		errc <- err
 	}()
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	waitFor(t, "the first search to become the node's active one", func() bool {
 		n.searchMu.Lock()
-		active := n.searchActive
-		n.searchMu.Unlock()
-		if active != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the first search never became the node's active one")
-		}
-		time.Sleep(time.Millisecond)
-	}
+		defer n.searchMu.Unlock()
+		return n.searchActive != nil
+	})
 
 	if _, err := n.sessionsSearch(context.Background(), devicewire.SessionsSearchParams{Query: "ordinary"}); err != nil {
 		var re *rpc.Error

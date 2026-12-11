@@ -107,6 +107,8 @@ ZStack {
                 }
                 SectionTitle(text: l10n("Layout.Title"))
                 Card {
+                    Row(title: l10n("Layout.Header"))
+
                     HStack(spacing: 10) {
                         Text(l10n("Layout.Terminal")).grow()
                         Segments(titles: [l10n("Layout.pinned"), l10n("Layout.more"), l10n("Layout.hidden")],
@@ -157,6 +159,13 @@ ZStack {
                         Row(title: l10n("Layout.NoSavedPrompts"))
                     } else {
                         Text(l10n("Layout.FindPrompts")).font(.caption).color(.secondary).padding(h: 14, v: 8)
+                    }
+                    if savedPromptLayout.hasOverride == true {
+                        HStack {
+                            Spacer()
+                            Button(l10n("Layout.RestoreAll")) { emit("editSavedPrompt", "", "restoreAll", savedPromptLayout.generation) }
+                                .disabled(savedPromptLayout.status != "ready").id("restore-saved-prompt-layout")
+                        }.padding(h: 14, v: 8)
                     }
                     if savedPromptLayout.canRetry {
                         HStack {

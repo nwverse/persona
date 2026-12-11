@@ -10,8 +10,10 @@
   "tier_noise": "折りたたみ",
   "triaged": "仕分け：{tier}",
   "triaged_urgent": "仕分け：{tier}（急ぎ）",
+  "triaged_notify_only": "仕分け：{tier}（通知のみ）",
   "triaged_detail": "{tier} · {reason}",
   "handling": "アシスタントが対応",
+  "handling_reused": "同チャットのAI分身文脈を引き継ぎ",
   "sent_lark": "Lark メッセージを送信",
   "sent_mail": "メールを送信",
   "sent_comment": "コメントを投稿",
@@ -79,6 +81,7 @@
   "task_event_failed_start": "関連タスクの開始に失敗しました。後続対応を確認してください",
   "task_event_blocked": "関連タスクがブロックされています。後続対応を確認してください",
   "task_event_needs_owner": "関連タスクがあなたの確認を待っています",
+  "task_event_resumed": "関連タスクが再開しました。引き続きフォローします",
   "done_superseded": "新しい状態に置き換わったため処理済みにしました",
   "entity_event_terminal": "フォロー中の項目が{state}になりました。後続対応を確認してください"
 }

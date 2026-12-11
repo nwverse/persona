@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
+import { FOREGROUND_LIMIT_MS, PROBE_MS, unknownOutcomeText } from '../lib/work-progress.js'
 import { readTranscript } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 
@@ -126,9 +127,14 @@ rl.on('line', (line) => {
 
 // The native prompt stays open for the entire test, including when a second input is steered into it.
 function holdPrompt({ msg, idx, send, ctx }) {
-  if (idx !== 0) return
   const sessionId = msg.params.sessionId
-  const { chunk, ask } = ctx.scenario
+  const { chunk, ask, heartbeat } = ctx.scenario
+  if (idx !== 0) {
+    if (heartbeat) send({ method: 'session/update', params: {
+      sessionId, update: { sessionUpdate: 'session_info_update', title: 'Heartbeat received' },
+    } })
+    return
+  }
   if (chunk) send({ method: 'session/update', params: {
     sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } },
   } })
@@ -168,19 +174,17 @@ function backgroundFromEarlierTurn({ msg, idx, send, ctx }) {
 const input = (step_index, content = 'check') => ({ step_index, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content })
 const reply = (step_index, content = REPLY) => ({ step_index, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content })
 
-async function startHeldPrompt(t, { chunk, ask, rewound, quietSettleMs = QUIET_MS } = {}) {
+async function startHeldPrompt(t, { chunk, ask, heartbeat, rewound, quietSettleMs = QUIET_MS, probe = 0, log, promptHandler = holdPrompt } = {}) {
+  let elapsed = 0
   const fx = await setupRuntime(t, {
-    promptHandler: holdPrompt, scenario: { chunk, ask }, rewound,
-    options: { bgWaitGraceMs: 5_000, quietSettleMs, promptInactivityMs: 0 },
+    promptHandler, scenario: { chunk, ask, heartbeat }, rewound,
+    options: { bgWaitGraceMs: 5_000, quietSettleMs, promptInactivityMs: probe, workClock: () => elapsed, ...(log && { log }) },
   })
   const { node, row, calls, transcriptPath, completionPath } = fx
   if (ask) node.resolve = () => new Promise(() => {})
   await node.peer.call('session.watch', { session_id: SESSION, since_seq: 0 })
   // Drive the export poll and silence threshold after ACP has accepted the input and delivered any stream or ask.
   t.mock.timers.enable({ apis: ['setInterval'] })
-  const now = Date.now
-  let elapsed = 0
-  t.mock.method(Date, 'now', () => now() + elapsed)
   const send = (text, steer = false) => node.peer.call('session.send', { session_id: SESSION, text, steer })
   await send('check')
   await until('ACP is holding the first prompt', () => calls().includes('session/prompt'))
@@ -219,6 +223,97 @@ async function startHeldPrompt(t, { chunk, ask, rewound, quietSettleMs = QUIET_M
   }
   return { ...fx, send, statuses, poll, exportSteps, exportReply, receipt, assertWaiting }
 }
+
+function shellStart(fx, stepIndex, task, bytes = '', daemon = false) {
+  const tasks = join(fx.brainDir, '.system_generated', 'tasks')
+  mkdirSync(tasks, { recursive: true })
+  const log = join(tasks, task + '.log')
+  writeFileSync(log, bytes)
+  fx.exportSteps(
+    { step_index: stepIndex, type: 'PLANNER_RESPONSE', status: 'DONE',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'example-check', IsDaemon: daemon } }] },
+    { step_index: stepIndex + 1, type: 'GENERIC', status: 'RUNNING',
+      content: `Tool is running as a background task with task id: ${RAW}/${task}\nTask logs are available at: ${log}` },
+  )
+  return log
+}
+
+test('112 identical silent-shell observations release the foreground at 16 minutes without a cancel', async (t) => {
+  const logs = []
+  const fx = await startHeldPrompt(t, { probe: PROBE_MS, log: line => logs.push(line) })
+  fx.exportSteps(input(2))
+  const log = shellStart(fx, 3, 'task-4140')
+  fx.poll(PROBE_MS)
+  assert.equal(fx.receipt(), '')
+  assert.equal(fx.row()?.status, 'working')
+  await until('the owned shell is sampled once', () => logs.some(line => line.includes('"bytes":0')))
+  const probe = logs.map(line => line.includes('"event":"agy_prompt_wait"') ? JSON.parse(line) : null).find(Boolean)
+  assert.equal(probe.task, RAW + '/task-4140')
+  fx.poll(PROBE_MS)
+  await until('the unknown result releases the foreground', () => fx.row()?.status === 'idle' && fx.row().turn_error)
+  assert.equal(fx.row().turn_error, unknownOutcomeText())
+  assert.equal(fx.row().turn_error_kind, 'user', 'the manager cannot automatically retry an unknown result')
+  assert.equal(fx.receipt(), '', 'an unknown result cannot be recorded as a reply')
+  for (let sample = 2; sample < 112; sample++) fx.poll(PROBE_MS)
+  assert.equal(statSync(log).size, 0)
+  assert.deepEqual(fx.statuses(), ['working', 'idle'])
+  assert.equal(logs.filter(line => line.includes('"event":"agy_prompt_wait"')).length, 1)
+  assert.equal(fx.calls().filter(method => method === 'initialize').length, 1)
+  assert.ok(!fx.calls().includes('session/cancel'))
+})
+
+test('with probes disabled, log growth, a steer write and a transport heartbeat leave the hard limit in place', async (t) => {
+  const fx = await startHeldPrompt(t, { probe: 0, quietSettleMs: 0, heartbeat: true })
+  fx.exportSteps(input(2))
+  const log = shellStart(fx, 3, 'task-4140')
+  fx.poll(FOREGROUND_LIMIT_MS - 1)
+  appendFileSync(log, 'background output\n')
+  await fx.send('steer near deadline', true)
+  await until('the ACP heartbeat was processed', () => fx.row()?.title === 'Heartbeat received')
+  assert.equal(fx.row()?.status, 'working')
+  fx.poll(1)
+  await until('the prompt releases with an unknown result', () => fx.row()?.status === 'idle' && fx.row().turn_error)
+  assert.ok(!fx.calls().includes('session/cancel'))
+})
+
+// The first ACP prompt never returns. The native process records later inputs only after they arrive over ACP.
+function deliverAfterSilentShell({ msg, idx, text, send, ctx }) {
+  if (!idx) return
+  const step = (step_index, type, content) => ctx.appendFileSync(ctx.transcriptPath, JSON.stringify({
+    step_index, type, content, status: 'DONE', created_at: new Date().toISOString(),
+  }) + '\n')
+  step(6 + idx * 2, 'USER_INPUT', text)
+  const response = 'Received ' + text
+  step(7 + idx * 2, 'PLANNER_RESPONSE', response)
+  send({ method: 'session/update', params: { sessionId: ctx.rawId,
+    update: { sessionUpdate: 'agent_message_chunk', content: { text: response } } } })
+  ctx.appendFileSync(ctx.transcriptPath.replace('logs/transcript_full.jsonl', 'tasks/task-2.log'), 'still running\n')
+  send({ id: msg.id, result: { stopReason: 'end_turn' } })
+}
+
+test('verified reply releases ordinary and supervision messages on the same ACP with healthy background work', async (t) => {
+  const fx = await startHeldPrompt(t, { probe: PROBE_MS, promptHandler: deliverAfterSilentShell })
+  fx.exportSteps(input(2))
+  shellStart(fx, 3, 'task-4140')
+  const healthy = shellStart(fx, 5, 'task-2', 'started\n', true)
+  const send = (text, id) => fx.node.peer.call('session.send', { session_id: SESSION, text, client_msg_id: id })
+  assert.equal((await send('ordinary relay', 'ordinary-receipt')).queued, true)
+  fx.exportSteps(reply(7))
+  fx.poll(QUIET_MS)
+  assert.ok(fx.receipt(), 'verified final export settles the original foreground')
+  await until('the queued input is processed by native ACP', () => fx.row()?.last_text === 'Received ordinary relay')
+  assert.equal(fx.row().status, 'done')
+  assert.equal((await send('supervision digest', 'supervision-receipt')).queued, undefined)
+  await until('the supervision input is processed by native ACP', () => fx.row()?.last_text === 'Received supervision digest')
+  const { items } = await fx.node.peer.call('session.items', { session_id: SESSION })
+  for (const [id, text] of [['ordinary-receipt', 'ordinary relay'], ['supervision-receipt', 'supervision digest']]) {
+    assert.deepEqual(items.filter(item => item.client_msg_id === id).map(item => item.text), [text])
+  }
+  assert.match(readFileSync(healthy, 'utf8'), /started\nstill running\nstill running\n/)
+  assert.equal(fx.calls().filter(method => method === 'initialize').length, 1)
+  assert.equal(fx.calls().filter(method => method === 'session/prompt').length, 3)
+  assert.ok(!fx.calls().includes('session/cancel'))
+})
 
 const truncated = `${REPLY.slice(0, 12)}<truncated ${Buffer.byteLength(REPLY.slice(12, -12))} bytes>${REPLY.slice(-12)}`
 for (const { name, chunk, exported = reply(5), quick = false } of [
@@ -283,7 +378,11 @@ test('a final reply from an abandoned export branch cannot settle the held promp
 for (const ask of ['permission', 'question']) test(`an open ${ask} keeps a held prompt blocked`, { timeout: 15_000 }, async (t) => {
   const fx = await startHeldPrompt(t, { chunk: REPLY, ask })
   fx.exportReply()
-  fx.assertWaiting('blocked')
+  fx.poll(FOREGROUND_LIMIT_MS * 2)
+  await fx.node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(fx.row()?.status, 'blocked')
+  assert.equal(fx.receipt(), '')
+  assert.ok(!fx.calls().includes('session/cancel'))
 })
 
 test('new tool work after the candidate reply keeps the held prompt working', { timeout: 15_000 }, async (t) => {

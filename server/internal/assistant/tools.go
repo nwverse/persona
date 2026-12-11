@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -228,6 +229,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolEntries(ctx, machine, self, name, args)
 	case "rulebook_read":
 		return s.rulebooks().ToolRead(ctx, machine, self, args, time.Now()) // rulebooks/rulebook_tool.go
+	case spacereview.ToolName: // an isolated space's conversations only, opt-in (spacereview)
+		return spacereview.New(secondOpinionHost{s: s}).Call(ctx, machine, self, args)
 	case spaceStateTool: // a space track's conversations only (track_space_md.go)
 		return s.toolSpaceStateUpdate(ctx, machine, self, args)
 	case "health_intake", "health_strength":
@@ -1055,6 +1058,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Machine           string             `json:"machine"`
 			Cwd               string             `json:"cwd"`
 			Prompt            string             `json:"prompt"`
+			AgentNotes        []string           `json:"agent_notes"`
 			DistinctFrom      []TaskDistinctFrom `json:"distinct_from"`
 			SkipProjectMemory bool               `json:"skip_project_memory"`
 			ModelAliases      proto.ModelAliases `json:"model_aliases"`
@@ -1341,6 +1345,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			a.Cwd = wt.Path
 			params["cwd"], params["workspace_id"] = wt.Path, wt.WorkspaceID
 			note = fmt.Sprintf(" It runs in a new worktree on branch %s.", wt.Branch) + note
+		}
+		if s.settings(sctx).NotesEnabled() && self != "" {
+			if _, guest, err := s.guestOf(sctx, machine, self); err == nil && !guest {
+				params["prompt"] = s.withAgentNotes(sctx, am, a.Cwd, a.AgentNotes, params["prompt"].(string))
+			}
 		}
 		// The user's attachments, after any detour: to the machine the agent starts on (#2437).
 		if mentioned := s.mentionedAttachments(ctx, machine, self, a.Prompt, atts); len(atts)+len(mentioned) > 0 {
@@ -1765,6 +1774,9 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	now := time.Now()
 	a, da, deadline, err := parseAskUserArgs(args, now)
 	if err != nil {
+		return "", err
+	}
+	if err := s.maybeRedirectTaskAcceptanceAsk(ctx, sessionID, a, da); err != nil {
 		return "", err
 	}
 	if a.DecisionScope == "internal" && s.justMeNow(machine, sessionID) {
@@ -2800,6 +2812,9 @@ func (s *Service) healthTools(ctx context.Context, machine, session string) []pr
 }
 
 type askUserCall struct {
+	// TodoID optionally links an owner-facing acceptance/verification question to its task.
+	// It never grants task access; an unauthorized or unknown id keeps ordinary ask_user behavior.
+	TodoID    string `json:"todo_id,omitempty"`
 	Questions []struct {
 		Question    string                 `json:"question"`
 		Body        string                 `json:"body,omitempty"`

@@ -57,6 +57,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
@@ -117,6 +118,9 @@ type Options struct {
 	// RemoteImageCache is where the remote image route keeps the pictures it fetched (remote_image.go; a cache the
 	// directory of which may be deleted at any time); "" keeps them in no file (tests).
 	RemoteImageCache string
+	// DecisionScratchRoot is the manager-host directory whose images a decision may read when the request targets
+	// this manager. Production sets it under HostDataDir; "" disables the scratch allowance.
+	DecisionScratchRoot string
 	// Modules are the feature modules to load (modules.go): nil, the built-in ones compiled into this binary
 	// (internal/modules/all); empty, none.
 	Modules []modapi.Module
@@ -245,6 +249,9 @@ type Service struct {
 	// viewsComponent is the views component (views_wire.go: viewsComp() reads it, and makes it for a Service a test
 	// builds as a literal).
 	viewsComponent atomic.Pointer[views.Component]
+	// todoCategoriesComponent is Smart Categories, optional to-do organization metadata (todocategories_wire.go:
+	// todoCategories() reads it, and makes it for a Service a test builds as a literal).
+	todoCategoriesComponent atomic.Pointer[categories.Component]
 	// Background components are shared by their loops, routes and recovery, including on a zero-value Service.
 	backgroundComponents struct {
 		schedule    atomic.Pointer[schedule.Component]
@@ -316,7 +323,7 @@ type Service struct {
 	// backlogHintNow is the clock wait-state backlog hint dedup reads (orchestration_policy.go; nil: time.Now, tests set it).
 	backlogHintNow func() time.Time
 	backlogHints   backlogHintBook
-	autopull       autopull.Book // orchestration_autopull.go: opt-in model_led idle direction autopull
+	autopull       autopull.Book // orchestration_autopull.go: opt-in idle direction autopull under autonomous
 	// driftCheckNow is the clock stage drift checks read (supervise_drift.go; nil: time.Now, tests set it).
 	driftCheckNow   func() time.Time
 	driftCheckModel driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
@@ -512,11 +519,10 @@ type Service struct {
 	tview             todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
 	trevision         todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
 	todoListResponses todoListResponseCache
-	categories        todoCategoryBook // optional to-do organization metadata
-	offers            routeBook        // route.go: the directions offered for New chats
-	fleetUp           atomic.Bool      // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
-	inbox             inboxBook        // inbox_book.go
-	board             boardBook        // workspace_board.go: the workspace board
+	offers            routeBook   // route.go: the directions offered for New chats
+	fleetUp           atomic.Bool // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
+	inbox             inboxBook   // inbox_book.go
+	board             boardBook   // workspace_board.go: the workspace board
 
 	devs          Devices // the computers (devices.go); nil: no fleet
 	devicesList   *devicelist.Cache[devicesListReply]
@@ -612,7 +618,8 @@ func New(o Options) *Service {
 	o.ModulesOff = modapi.WithImpliedOff(o.ModulesOff)
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig,
-		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
+		decisionScratchRoot: o.DecisionScratchRoot,
+		machineHandoffWake:  make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
 		devicesList: devicelist.New[devicesListReply](time.Now)}
 	s.knowledge = newKnowledge(s, o.KB) // the knowledge base (knowledge_wire.go); it opens when first needed
 	s.relays.now = o.RelayNow

@@ -28,9 +28,16 @@ type fakeAvatar struct {
 	block    chan struct{}
 	dials    int
 	sessions chan *fakeAvatarSession
+	pl       *Plugin // whose calls dial it (attach)
 }
 
 func newFakeAvatar() *fakeAvatar { return &fakeAvatar{sessions: make(chan *fakeAvatarSession, 8)} }
+
+// attach has pl's calls dial their avatar sessions here.
+func (f *fakeAvatar) attach(pl *Plugin) {
+	f.pl = pl
+	pl.avatarDial = f.dial
+}
 
 func (f *fakeAvatar) dial(ctx context.Context, ep AvatarEndpoint, rate int, ev avatarEvents, _ func(string, ...any)) (avatarLink, error) {
 	f.mu.Lock()
@@ -58,16 +65,38 @@ func (f *fakeAvatar) dialCount() int {
 	return f.dials
 }
 
-// session waits for the next session the call dials.
+// session waits for the next session the call dials, and for the call to take it: the dial returns before the call
+// takes its session (avatarJoined), and what the session says before that is not the call's yet (avatarCurrent): a
+// test's one keyframe sent then would be dropped, and the avatar never come up.
 func (f *fakeAvatar) session(t *testing.T) *fakeAvatarSession {
 	t.Helper()
 	select {
 	case s := <-f.sessions:
+		f.joined(t)
 		return s
 	case <-time.After(10 * time.Second):
 		t.Fatal("no avatar session was dialed")
 		return nil
 	}
+}
+
+// joined waits until no call of the fake's plugin is dialing: the session it dialed is taken, or was stopped meanwhile.
+func (f *fakeAvatar) joined(t *testing.T) {
+	t.Helper()
+	if f.pl == nil {
+		t.Fatal("the fake avatar is not attached to a plugin")
+	}
+	waitForWithin(t, 10*time.Second, "the call took the avatar session it dialed", func() bool {
+		dialing := false
+		f.pl.open.Range(func(k, _ any) bool {
+			c := k.(*conversation)
+			c.mu.Lock()
+			dialing = dialing || (c.av != nil && c.av.dialing)
+			c.mu.Unlock()
+			return true
+		})
+		return !dialing
+	})
 }
 
 // fakeOp is one thing the call did to its session.
@@ -255,7 +284,7 @@ func newAvatarCall(t *testing.T, configured, ask bool, samples int, fake *fakeAv
 		}
 	})
 	if fake != nil {
-		pl.avatarDial = fake.dial
+		fake.attach(pl)
 	}
 	more := map[string]any{}
 	if ask {
@@ -757,7 +786,7 @@ func TestAvatarSpeaksUpstreamAudio(t *testing.T) {
 	withAvatar(&cfg)
 	pl := testPlugin(t, cfg, agentHub(t).server(t))
 	fake := newFakeAvatar()
-	pl.avatarDial = fake.dial
+	fake.attach(pl)
 	a := dialApp(t, pl, boundStart("a1", avatarStartMore))
 	a.until(ofType("ready"))
 	conn := <-conns

@@ -175,8 +175,8 @@ func (h modelsHost) SupervisionPickerLaunchers(list []ConfiguredLauncher, unavai
 	return h.s.supervisionPickerLaunchers(list, unavailable, lang)
 }
 
-func (h modelsHost) TaskModelBaseline(ctx context.Context, machine string) (ModelBinding, error) {
-	return h.s.schedule().TaskModelBaseline(ctx, machine)
+func (h modelsHost) TaskModelOn(ctx context.Context, machine string, inherited ModelBinding) (ModelBinding, error) {
+	return h.s.schedule().TaskModelOn(ctx, machine, inherited)
 }
 
 func (h modelsHost) TaskTierCandidates(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error) {

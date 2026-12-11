@@ -317,7 +317,8 @@ describe("Persona's main row", () => {
     const html = renderToStaticMarkup(<PersonaRow {...props} active={false} waiting={2} />);
     expect(link(html)).toContain(`aria-label="${t("sidebar.main_waiting_badge_title", { count: 2 })}"`);
     expect(link(html)).toContain('data-main-waiting="2"');
-    expect(html).toMatch(/<span aria-hidden="true" class="[^"]*text-status-needs-ink[^"]*">2<\/span>/);
+    expect(html).toContain('data-main-compact-badge="true" aria-hidden="true"');
+    expect(html).toContain(">2</span>");
   });
   it.each([true, false])("keeps the direct waiting badge and describes its unread result (row: %s)", (row) => {
     const main: Session = { ...session, assistant: true, status: "done", state: "needs_you", unseen_result: true };

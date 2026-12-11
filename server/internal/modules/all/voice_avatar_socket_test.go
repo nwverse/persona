@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -44,7 +45,17 @@ func TestAvatarVideoSocketThroughTheManager(t *testing.T) {
 		t.Fatalf("config: %v, avatar %v", err, cfg.HasAvatar())
 	}
 	pl := voice.New(cfg, sessionHub(t).URL, "hub-token", log.New(logs, "voice: ", 0))
-	sock := filepath.Join(t.TempDir(), "voice.sock")
+	// A unix socket path stays short: t.TempDir() on macOS is past the about 104 bytes bind accepts.
+	dir := t.TempDir()
+	if runtime.GOOS != "windows" {
+		short, err := os.MkdirTemp("/tmp", "av-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(short) })
+		dir = short
+	}
+	sock := filepath.Join(dir, "voice.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)

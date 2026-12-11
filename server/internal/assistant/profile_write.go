@@ -113,6 +113,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.ConversationTopicsAuto != nil ||
+		in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.AgentBackgroundSearch != nil ||
 		in.TodosV2 != nil || in.RestartAutoResume != nil || in.TasksKernel != nil || jsonHasKey(raw, "tasks_kernel") || in.SettingsV2.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
@@ -322,6 +323,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if m := in.IdleAutoCompactMinutes; m != nil && (*m < minIdleAutoCompactMinutes || *m > maxIdleAutoCompactMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_idle_auto_compact_minutes"))
+		return
+	}
+	if err := settings.ValidateAgentNotesDispatchBytes(in.AgentNotesDispatchBytes); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
 	if err := validateIdleAutoRotate(in.Settings); err != nil {
@@ -592,11 +597,11 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.OwnerAliases = knowledge.OwnerAliases(in.OwnerAliases)
 		}
 		settings.ApplyOptionalBools(
-			settings.BoolPtrPair{Dst: &v.MainTasksQuiet, Src: in.MainTasksQuiet},
-			settings.BoolPtrPair{Dst: &v.SupervisedTasksQuietUnread, Src: in.SupervisedTasksQuietUnread},
-			settings.BoolPtrPair{Dst: &v.ApprovalPlainExplain, Src: in.ApprovalPlainExplain},
-			settings.BoolPtrPair{Dst: &v.PromptWorkerSlim, Src: in.PromptWorkerSlim},
-			settings.BoolPtrPair{Dst: &v.ApprovalMirrorMain, Src: in.ApprovalMirrorMain},
+			settings.CopyBool(&v.MainTasksQuiet, in.MainTasksQuiet),
+			settings.CopyBool(&v.SupervisedTasksQuietUnread, in.SupervisedTasksQuietUnread),
+			settings.CopyBool(&v.ApprovalPlainExplain, in.ApprovalPlainExplain),
+			settings.CopyBool(&v.PromptWorkerSlim, in.PromptWorkerSlim),
+			settings.CopyBool(&v.ApprovalMirrorMain, in.ApprovalMirrorMain),
 		)
 		if in.ApprovalMirrorTools != nil {
 			tools := cleanApprovalMirrorTools(*in.ApprovalMirrorTools)
@@ -678,10 +683,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.MaxReworkRounds = &n
 		}
 		settings.ApplyOptionalBools(
-			settings.BoolPtrPair{Dst: &v.SentinelRecovery, Src: in.SentinelRecovery},
-			settings.BoolPtrPair{Dst: &v.AutopullIdleDirections, Src: in.AutopullIdleDirections},
-			settings.BoolPtrPair{Dst: &v.AutopullReplenishIdleDirections, Src: in.AutopullReplenishIdleDirections},
-			settings.BoolPtrPair{Dst: &v.PrioritizeOwnerRequests, Src: in.PrioritizeOwnerRequests},
+			settings.CopyBool(&v.SentinelRecovery, in.SentinelRecovery),
+			settings.CopyBool(&v.AutopullIdleDirections, in.AutopullIdleDirections),
+			settings.CopyBool(&v.AutopullReplenishIdleDirections, in.AutopullReplenishIdleDirections),
+			settings.CopyBool(&v.PrioritizeOwnerRequests, in.PrioritizeOwnerRequests),
 		)
 		if in.SentinelRecoveryMaxNudges != nil {
 			n := *in.SentinelRecoveryMaxNudges
@@ -706,19 +711,26 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.MinutesDays = in.MinutesDays
 		}
 		settings.ApplyOptionalBools(
-			settings.BoolPtrPair{Dst: &v.KBTopics, Src: in.KBTopics},
-			settings.BoolPtrPair{Dst: &v.Dashboards, Src: in.Dashboards},
-			settings.BoolPtrPair{Dst: &v.MainBackgroundFolded, Src: in.MainBackgroundFolded},
-			settings.BoolPtrPair{Dst: &v.FoldRoutineRelayReplies, Src: in.FoldRoutineRelayReplies},
-			settings.BoolPtrPair{Dst: &v.MainBackgroundHoldsTurn, Src: in.MainBackgroundHoldsTurn},
-			settings.BoolPtrPair{Dst: &v.WorkGuide, Src: in.WorkGuide},
-			settings.BoolPtrPair{Dst: &v.PromptRuntimeSlim, Src: in.PromptRuntimeSlim},
-			settings.BoolPtrPair{Dst: &v.ConversationTopicsContext, Src: in.ConversationTopicsContext},
-			settings.BoolPtrPair{Dst: &v.ConversationTopicsAuto, Src: in.ConversationTopicsAuto},
-			settings.BoolPtrPair{Dst: &v.RestartAutoResume, Src: in.RestartAutoResume},
+			settings.CopyBool(&v.KBTopics, in.KBTopics),
+			settings.CopyBool(&v.Dashboards, in.Dashboards),
+			settings.CopyBool(&v.MainBackgroundFolded, in.MainBackgroundFolded),
+			settings.CopyBool(&v.FoldRoutineRelayReplies, in.FoldRoutineRelayReplies),
+			settings.CopyBool(&v.MainBackgroundHoldsTurn, in.MainBackgroundHoldsTurn),
+			settings.CopyBool(&v.WorkGuide, in.WorkGuide),
+			settings.CopyBool(&v.PromptRuntimeSlim, in.PromptRuntimeSlim),
+			settings.CopyBool(&v.ConversationTopicsContext, in.ConversationTopicsContext),
+			settings.CopyBool(&v.ConversationTopicsAuto, in.ConversationTopicsAuto),
+			settings.CopyBool(&v.RestartAutoResume, in.RestartAutoResume),
 		)
 		if in.MainCompactWindow != nil {
 			v.MainCompactWindow = in.MainCompactWindow
+		}
+		settings.ApplyOptionalBools(
+			settings.CopyBool(&v.AgentNotesDispatch, in.AgentNotesDispatch),
+			settings.CopyBool(&v.AgentBackgroundSearch, in.AgentBackgroundSearch),
+		)
+		if in.AgentNotesDispatchBytes != nil {
+			v.AgentNotesDispatchBytes = in.AgentNotesDispatchBytes
 		}
 		if in.TodosV2AutoSeen != "" {
 			v.TodosV2AutoSeen = in.TodosV2AutoSeen
@@ -736,13 +748,13 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.setAttentionDigest(*in.TodosV2DigestWindowMinutes, false)
 		}
 		settings.ApplyOptionalBools(
-			settings.BoolPtrPair{Dst: &v.TodosV2FoldChildren, Src: in.TodosV2FoldChildren},
-			settings.BoolPtrPair{Dst: &v.AgentsHighlights, Src: in.AgentsHighlights},
-			settings.BoolPtrPair{Dst: &v.TimelineHighlights, Src: in.TimelineHighlights},
-			settings.BoolPtrPair{Dst: &v.CollaborationRoles, Src: in.CollaborationRoles},
-			settings.BoolPtrPair{Dst: &v.WorktreeBuildCache, Src: in.WorktreeBuildCache},
-			settings.BoolPtrPair{Dst: &v.SidebarDerivedNav, Src: in.SidebarDerivedNav},
-			settings.BoolPtrPair{Dst: &v.RecentTaskChats, Src: in.RecentTaskChats},
+			settings.CopyBool(&v.TodosV2FoldChildren, in.TodosV2FoldChildren),
+			settings.CopyBool(&v.AgentsHighlights, in.AgentsHighlights),
+			settings.CopyBool(&v.TimelineHighlights, in.TimelineHighlights),
+			settings.CopyBool(&v.CollaborationRoles, in.CollaborationRoles),
+			settings.CopyBool(&v.WorktreeBuildCache, in.WorktreeBuildCache),
+			settings.CopyBool(&v.SidebarDerivedNav, in.SidebarDerivedNav),
+			settings.CopyBool(&v.RecentTaskChats, in.RecentTaskChats),
 		)
 		settings.ApplyVisualAnswers(&v.VisualAnswersDensity, &v.IntelligentUIV1, &v.VisualAnswersLane2B, in.VisualAnswersDensityRaw, in.VisualAnswersDensity, in.IntelligentUIV1, in.VisualAnswersLane2B)
 		if in.MemoryExtensionStandingBytes != nil {
@@ -1028,7 +1040,11 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	apierr.WriteJSON(w, s.view(ctx, false))
+	out := s.view(ctx, false)
+	if notice := settings.OrchestrationPolicyNotice(in.OrchestrationPolicyRaw); notice != "" {
+		out.OrchestrationPolicyNotice = notice // model_led was written and saved as guided: the client tells the owner once
+	}
+	apierr.WriteJSON(w, out)
 }
 
 // checkLauncher: the assistant runs Claude Code (claude -p), Codex (codex app-server) or an agent runtime that says it

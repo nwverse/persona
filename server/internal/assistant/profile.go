@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -116,7 +117,9 @@ type Settings struct {
 	// dispatched supervised task sessions (agent_start / task_plan) are treated as digested by their supervisor and
 	// stay out of Unread and finished-turn pushes unless escalated (needs_you) or replied to directly by the owner.
 	SupervisedTasksQuietUnread *bool `json:"supervised_tasks_quiet_unread,omitempty"`
-	PromptWorkerSlim           *bool `json:"prompt_worker_slim,omitempty"`
+	// PromptWorkerSlim: slim first instructions for newly started task workers. An unset preference is off;
+	// autonomous turns it on whatever is saved, without rewriting it (promptWorkerSlimOn).
+	PromptWorkerSlim *bool `json:"prompt_worker_slim,omitempty"`
 	// ApprovalMirrorMain shows eligible non-main assistant permission cards in Main too. Nil is on;
 	// changing it applies to new cards, and every existing copy still resolves with its authoritative card.
 	ApprovalMirrorMain   *bool `json:"approval_mirror_main,omitempty"`
@@ -159,15 +162,15 @@ type Settings struct {
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
 	// ExtensionInstructionsMode controls how extension instructions are injected ("inline" default, "indexed" opt-in).
 	ExtensionInstructionsMode string `json:"extension_instructions_mode,omitempty"`
-	// OrchestrationPolicy selects the autonomy tier: "guided" (conservative default),
-	// "model_led" (balanced), or "autonomous" (opt-in full autonomy, owner Settings REST only).
+	// OrchestrationPolicy selects the autonomy tier: "guided" (the default) or "autonomous" (opt-in full autonomy,
+	// owner Settings REST only). The retired "model_led" reads as guided (retireModelLedPolicy rewrites it once).
 	OrchestrationPolicy string `json:"orchestration_policy,omitempty"`
 
 	// These prompt overrides are saved through the owner-approved settings tool.
 	LeaderAcceptancePrompt string `json:"leader_acceptance_prompt,omitempty"`
 	AutoReviewFocusPrompt  string `json:"auto_review_focus_prompt,omitempty"`
 	// MaxReworkRounds configures the stalled/low-ROI rework cap per task before
-	// escalating to needs_user (and the model_led rework ROI reminder threshold).
+	// escalating to needs_user (and the autonomous rework ROI reminder threshold).
 	// Nil / <= 0 defaults to maxReworkRounds (2). Always bounded by [1, maxTotalReworkRounds].
 	MaxReworkRounds *int `json:"max_rework_rounds,omitempty"`
 	// SentinelRecovery enables bounded automatic resume nudges (default on) when a supervised task's turn ends on the
@@ -176,12 +179,12 @@ type Settings struct {
 	// SentinelRecoveryMaxNudges caps the automatic resume nudges per recovery episode (default 2, clamped to [1,3]).
 	SentinelRecoveryMaxNudges *int `json:"sentinel_recovery_max_nudges,omitempty"`
 	// AutopullIdleDirections is opt-in (nil/false by default): active when
-	// orchestration_policy is "model_led" or "autonomous", auto_supervision_mode is
+	// orchestration_policy is "autonomous", auto_supervision_mode is
 	// "all" or "outcomes", and this flag is true; periodically wakes idle direction
 	// leaders with open capacity and unattended-eligible ready to-dos.
 	AutopullIdleDirections *bool `json:"autopull_idle_directions,omitempty"`
 	// AutopullReplenishIdleDirections is opt-in (nil/false by default): only when
-	// orchestration_policy is "model_led" or "autonomous", auto_supervision_mode == "all",
+	// orchestration_policy is "autonomous", auto_supervision_mode == "all",
 	// autopull_idle_directions == true, and this flag is true, Persona quietly wakes
 	// idle repo-bound directions with zero active agents and zero unattended-eligible
 	// ready to-dos (at most once per 24h per direction, with quality backoff) to run
@@ -233,8 +236,13 @@ type Settings struct {
 	ConversationGroups []assistantwire.ConversationGroup `json:"conversation_groups"`
 	// WorkGuide enables the on-demand work guide and tools. Nil defaults to on.
 	WorkGuide *bool `json:"work_guide,omitempty"`
-	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off.
+	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off; autonomous turns it
+	// on whatever is saved, without rewriting it (promptRuntimeSlimOn).
 	PromptRuntimeSlim *bool `json:"prompt_runtime_slim,omitempty"`
+	// AgentNotesDispatch, AgentNotesDispatchBytes and AgentBackgroundSearch are unset by default: off, 8 KiB, off.
+	AgentNotesDispatch      *bool `json:"agent_notes_dispatch,omitempty"`
+	AgentNotesDispatchBytes *int  `json:"agent_notes_dispatch_bytes,omitempty"`
+	AgentBackgroundSearch   *bool `json:"agent_background_search,omitempty"`
 	// ConversationTopicsContext adds the conversation's open topics to <persona-context> and to compaction recovery
 	// (#24589). The topic board itself does not depend on it. An unset preference is off.
 	ConversationTopicsContext *bool `json:"conversation_topics_context,omitempty"`
@@ -334,6 +342,8 @@ type Settings struct {
 	TaskLessons *bool `json:"task_lessons,omitempty"`
 	// WaitUntil lets an execution Agent yield on a durable external condition instead of polling. nil is off.
 	WaitUntil *bool `json:"wait_until,omitempty"`
+	// SpaceLocalReview is spacereview.SettingKey: an isolated space's tool-free draft review. nil is off.
+	SpaceLocalReview *bool `json:"space_local_review_enabled,omitempty"`
 	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into
 	// dreaming.md (memory_dream.go). nil falls back to manager.json's assistant.memory_dreaming (default off).
 	MemoryDreaming *bool `json:"memory_dreaming,omitempty"`
@@ -467,6 +477,7 @@ type Settings struct {
 	// SupervisionTriage is opt-in: eligible routine signals use the Sorting model before waking a supervisor.
 	SupervisionTriage *bool `json:"supervision_triage,omitempty"`
 	// PromptContextDedup enables grouped supervision entries and omits the About Me notes from compaction recovery.
+	// autonomous turns it on whatever is saved, without rewriting it (promptContextDedupOn).
 	PromptContextDedup *bool `json:"prompt_context_dedup,omitempty"`
 	// SupervisionBatchMinutes independently batches routine supervision per final recipient, anchored at its first
 	// routine signal. Nil or 0 preserves the legacy shared gather and spacing. Immediate signals bypass the batch.
@@ -551,6 +562,9 @@ type settingsBook struct {
 	gen         uint64 // counts the changes saved: a read begun before one does not replace what it saved
 	mcpLanguage string
 	autonomy    *autonomy.Engine
+	// modelLedRetired: this manager moved a stored model_led to guided (retireModelLedPolicy), so the settings view
+	// carries orchestration_policy_notice for the clients to tell the owner once.
+	modelLedRetired atomic.Bool
 }
 
 // savedSettings are the settings as saved (zero when never written); false when they could not be read.
@@ -705,11 +719,26 @@ func (v Settings) hasTaskWorkspaceSettings() bool {
 		v.todosV2DigestWindowMinutes() != todosV2DefaultDigestWindowMinutes || v.todosV2QuietHours() != ""
 }
 
-func (v Settings) promptContextDedupOn() bool { return settings.BoolOn(v.PromptContextDedup) }
 func (v Settings) restartAutoResumeOn() bool  { return settings.BoolOn(v.RestartAutoResume) }
 func (v Settings) agentsHighlightsOn() bool   { return settings.BoolOn(v.AgentsHighlights) }
 func (v Settings) timelineHighlightsOn() bool { return settings.BoolOn(v.TimelineHighlights) }
 func (v Settings) collaborationRolesOn() bool { return settings.BoolOn(v.CollaborationRoles) }
+
+// promptContextDedupOn groups supervision entries and leaves About me out of compaction recovery: when saved on, or
+// under autonomous (autonomy.PromptSlimSetting).
+func (v Settings) promptContextDedupOn() bool {
+	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptContextDedup)
+}
+
+// promptRuntimeSlimOn selects runtime-specific Assistant instructions: when saved on, or under autonomous.
+func (v Settings) promptRuntimeSlimOn() bool {
+	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptRuntimeSlim)
+}
+
+// promptWorkerSlimOn gives newly started task workers their slim first instruction: when saved on, or under autonomous.
+func (v Settings) promptWorkerSlimOn() bool {
+	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptWorkerSlim)
+}
 
 func (s *Service) collaborationRolesEnabled(ctx context.Context) bool {
 	v, _ := s.settingsLastGood(ctx)
@@ -1301,6 +1330,7 @@ type assistantView struct {
 	ReadonlyMode                    string `json:"readonly_mode"`
 	ExtensionInstructionsMode       string `json:"extension_instructions_mode"`
 	OrchestrationPolicy             string `json:"orchestration_policy"`
+	OrchestrationPolicyNotice       string `json:"orchestration_policy_notice,omitempty"` // model_led_retired: model_led was moved to guided
 	MaxReworkRounds                 int    `json:"max_rework_rounds"`
 	AutopullIdleDirections          bool   `json:"autopull_idle_directions"`
 	AutopullReplenishIdleDirections bool   `json:"autopull_replenish_idle_directions"`
@@ -1326,6 +1356,9 @@ type assistantView struct {
 	RecentTaskChats              bool     `json:"recent_task_chats"`
 	WorkGuide                    bool     `json:"work_guide"`
 	PromptRuntimeSlim            bool     `json:"prompt_runtime_slim"`
+	AgentNotesDispatch           bool     `json:"agent_notes_dispatch"`
+	AgentNotesDispatchBytes      int      `json:"agent_notes_dispatch_bytes"`
+	AgentBackgroundSearch        bool     `json:"agent_background_search"`
 	ConversationTopicsContext    bool     `json:"conversation_topics_context"`
 	ConversationTopicsAuto       bool     `json:"conversation_topics_auto"`
 	TasksKernel                  bool     `json:"tasks_kernel"`
@@ -1476,7 +1509,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		InternalFleetAutonomy: s.hello(ctx).Assistant.InternalFleetAutonomy,
 		TodoReadMetadata:      todoReadMetadataOf(v),
 		ApprovalPlainExplain:  v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
-		PromptWorkerSlim:      autonomy.BoolSetting(v.OrchestrationPolicy, settings.PromptWorkerSlimKey, v.PromptWorkerSlim),
+		PromptWorkerSlim:      v.promptWorkerSlimOn(),
 		ApprovalMirrorMain:    quietOn(v.ApprovalMirrorMain),
 		ApprovalMirrorTools:   approvalMirrorToolNames(v),
 		StartRequestedTasks:   quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
@@ -1500,6 +1533,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ReadonlyMode:                    readonlyModeOf(v),
 		ExtensionInstructionsMode:       settings.NormalizeExtensionInstructionsMode(v.ExtensionInstructionsMode),
 		OrchestrationPolicy:             orchestrationPolicyOf(v),
+		OrchestrationPolicyNotice:       s.modelLedRetiredNotice(),
 		MaxReworkRounds:                 maxReworkRoundsOf(v),
 		AutopullIdleDirections:          autopullIdleDirectionsOf(v),
 		AutopullReplenishIdleDirections: autopullReplenishIdleDirectionsOf(v),
@@ -1508,7 +1542,10 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		FoldRoutineRelayReplies:         v.foldRoutineRelayReplies(),
 		MainBackgroundHoldsTurn:         v.mainBackgroundHoldsTurn(),
 		WorkGuide:                       v.workGuideOn(),
-		PromptRuntimeSlim:               autonomy.BoolSetting(v.OrchestrationPolicy, "assistant.prompt_runtime_slim", v.PromptRuntimeSlim),
+		PromptRuntimeSlim:               v.promptRuntimeSlimOn(),
+		AgentNotesDispatch:              v.NotesEnabled(),
+		AgentNotesDispatchBytes:         v.NotesBudget(),
+		AgentBackgroundSearch:           settings.BoolOn(v.AgentBackgroundSearch),
 		ConversationTopicsContext:       settings.BoolOn(v.ConversationTopicsContext),
 		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),
 		TasksKernel:                     true,
@@ -1714,7 +1751,7 @@ func (s *Service) profileRoutes() {
 	s.handle(assistantwire.RoutePatchAssistantSettings, s.putSettings)
 	admissionapi.RegisterRoutes(s.handle, admissionAPIHost{s})
 	settings.CopyRoutes(s.handle, settingsHost{s, s})
-	settings.ModelLedBundleRoutes(s.handle, settingsHost{s, s})
+	settings.ModelLedBundleRoutes(s.handle)
 	s.autonomyRoutes()
 	s.approvalExplanationRoute()
 	// warm: the app opened the chat tab; get a process ready so the first message skips claude's startup, and say what

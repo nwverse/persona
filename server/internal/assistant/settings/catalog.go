@@ -13,13 +13,24 @@ import (
 )
 
 const (
-	AutoFreshSegmentKey     = "assistant.auto_fresh_segment"
-	DiscoveredOptInKey      = "execution.discovered_opt_in"
-	PromptWorkerSlimKey     = "assistant.prompt_worker_slim"
-	ParkWatchAutoApproveKey = "assistant.park_watch_auto_approve"
-	CapabilityPinningKey    = "assistant.capability_pinning"
-	CapabilityUsageKey      = "assistant.capability_usage"
+	AutoFreshSegmentKey        = "assistant.auto_fresh_segment"
+	DiscoveredOptInKey         = "execution.discovered_opt_in"
+	PromptWorkerSlimKey        = "assistant.prompt_worker_slim"
+	PromptRuntimeSlimKey       = "assistant.prompt_runtime_slim"
+	PromptContextDedupKey      = "assistant.prompt_context_dedup"
+	ParkWatchAutoApproveKey    = "assistant.park_watch_auto_approve"
+	CapabilityPinningKey       = "assistant.capability_pinning"
+	CapabilityUsageKey         = "assistant.capability_usage"
+	AgentNotesDispatchKey      = "assistant.agent_notes_dispatch"
+	AgentNotesDispatchBytesKey = "assistant.agent_notes_dispatch_bytes"
+	AgentBackgroundSearchKey   = "assistant.agent_background_search"
+	// CrossSpaceBorrowKey lets the main conversation read a private space (spaceborrow.Key). Its on or off value shows on
+	// the approval card, and under Autonomous the card still waits for the owner (autonomy's settings gate).
+	CrossSpaceBorrowKey = "assistant.cross_space_borrow_enabled"
 )
+
+// promptSlimTierNote ends the catalog entry of each prompt-slimming switch (autonomy.PromptSlimSetting).
+const promptSlimTierNote = " Always in effect while assistant.orchestration_policy is autonomous, which turns it on together with it whatever is stored; a tier change never rewrites the stored value, and under guided the stored value applies. get shows the effective value, its source and the stored value; set changes the stored value"
 
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
 func ManagerEntry(key string, actions []string) assistantwire.Setting {
@@ -36,6 +47,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.wait_until": {
 			Title: "Let Agents wait for external results",
 			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
+			Value: "true or false (default false)",
+		},
+		AgentNotesDispatchKey:      LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchKey}, i18n.En),
+		AgentNotesDispatchBytesKey: LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchBytesKey}, i18n.En),
+		AgentBackgroundSearchKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentBackgroundSearchKey}, i18n.En),
+		"assistant.space_local_review_enabled": {
+			Title: "Quick draft review in private spaces",
+			About: "off (the default): nothing changes. on: conversations inside an isolated space (the health space, or one whose information stays out of the knowledge base and is confirmed before it leaves) may ask the plan review model for one stateless, tool-free second look at a draft they pass, only in a turn the user sent; nothing else is sent, nothing is stored, and no outbound confirmation is raised because the draft never leaves the space",
 			Value: "true or false (default false)",
 		},
 		"assistant.agent_communication": {
@@ -75,9 +94,10 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "what Persona knows about the user (" + i18n.T(i18n.Default, "assistant-settings_tool.label_notes_path") + "), Markdown appended to the assistant's instructions; new conversations read it",
 			Value: "a string (Markdown; the whole text)",
 		},
-		"assistant.prompt_runtime_slim": {
+		PromptRuntimeSlimKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_runtime_slim"),
-			About: "off by default; enable shorter Assistant instructions tailored to the active runtime. Applies when the conversation loads its instructions again",
+			About: "off by default; enable shorter Assistant instructions tailored to the active runtime. Applies when the conversation loads its instructions again." +
+				promptSlimTierNote,
 			Value: "true or false",
 		},
 		ExtensionInstructionsModeKey: {
@@ -129,7 +149,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		PromptWorkerSlimKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_worker_slim"),
-			About: "Off by default. When on, newly started task workers receive shorter instructions tailored to their assignment.",
+			About: "Off by default. When on, newly started task workers receive shorter instructions tailored to their assignment." +
+				promptSlimTierNote,
 			Value: "true or false",
 		},
 		"assistant.start_requested_tasks": {
@@ -224,15 +245,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.orchestration_policy": {
 			Title: "Task orchestration policy",
-			About: "three-tier autonomy level: guided (conservative default) keeps step-by-step workflow instructions and strict ceremony checks; " +
-				"model_led (balanced) keeps all safety, ownership, delivery-gate, and anti-runaway guardrails while replacing " +
+			About: "two tiers. guided (Default) keeps step-by-step workflow instructions and strict ceremony checks. autonomous " +
+				"(full autonomy, opt-in) keeps all safety, ownership, delivery-gate, and anti-runaway guardrails while replacing " +
 				"tactical workflow scripts with concise principles, softening non-safety ceremony refusals into advisories, " +
-				"and surfacing unstarted backlog after task closeout; autonomous (full autonomy, opt-in) can only be enabled by " +
-				"the owner directly in App or Web Settings with explicit confirmation and can never be escalated via persona_settings " +
-				"or any AI/MCP tool. When switching to model_led, read assistant.model_led_bundle to preview recommended companion " +
-				"settings and bound project directories for tasks.trust, then submit the owner's chosen subset in one atomic changes " +
-				"batch card. Switching down to model_led or guided takes effect immediately",
-			Value: "guided, model_led, or autonomous (persona_settings may only set guided or model_led)",
+				"and surfacing unstarted backlog after task closeout; only the owner can enable it, directly in App or Web Settings " +
+				"with explicit confirmation, and it can never be escalated via persona_settings or any AI/MCP tool. Switching down " +
+				"to guided takes effect immediately. autonomous also turns on assistant.prompt_runtime_slim, assistant.prompt_context_dedup " +
+				"and assistant.prompt_worker_slim whatever they store, without rewriting them; under guided each applies as stored. " +
+				"The retired balanced tier model_led is accepted on write and saved as guided",
+			Value: "guided or autonomous (persona_settings may only set guided)",
 		},
 		CapabilityPinningKey: {
 			Title: i18n.T(i18n.Default, "assistant-capabilities.pinning_title"),
@@ -249,25 +270,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "use the compact tool catalog in the main conversation; owner approval is required and an explicit manager.json value takes precedence",
 			Value: `"legacy" (default) or "compact"; get reports the configured and effective modes`,
 		},
-		ModelLedBundleKey: {
-			Title: "Model-led recommended enablement bundle",
-			About: "read-only preview of recommended companion settings (agent_card_supervision=supervised, task_lessons=true, " +
-				"auto_supervision_mode=all, autopull_idle_directions=true, supervision_batch_minutes=15) and unbound project " +
-				"directories for tasks.trust when switching to or tuning the balanced assistant.orchestration_policy=model_led tier " +
-				"(never escalates to autonomous). Already-met settings and already-trusted directories are automatically skipped. " +
-				"Submit selected changes via persona_settings changes (action=\"batch\") so the owner confirms them on one atomic approval card",
-			Value: "read-only (action=\"get\")",
-		},
 		"assistant.max_rework_rounds": {
 			Title: "Maximum rework rounds",
 			About: "how many consecutive stalled or low-ROI rework rounds a task may take before escalating to needs_user, " +
-				"and the round at which model_led begins adding rework ROI reminders. 2 by default; always capped at 10 (the " +
+				"and the round at which autonomous begins adding rework ROI reminders. 2 by default; always capped at 10 (the " +
 				"hard overall rework safety valve). Applies to subsequent task reviews",
 			Value: "a whole number from 1 to 10",
 		},
 		"assistant.autopull_idle_directions": {
 			Title: "Idle direction autopull",
-			About: "off by default (false). Active only when assistant.orchestration_policy is model_led or autonomous and " +
+			About: "off by default (false). Active only when assistant.orchestration_policy is autonomous and " +
 				"auto_supervision_mode is all or outcomes: periodically scans " +
 				"active directions with open capacity and quietly wakes idle direction leaders that have unattended-eligible " +
 				"ready to-dos. Skips during usage-limit cooldowns or when execution nodes lack headroom, stays quiet during " +
@@ -276,7 +288,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.autopull_replenish_idle_directions": {
 			Title: "Idle direction autopull replenishment",
-			About: "off by default (false). Active only when assistant.orchestration_policy is model_led or autonomous, " +
+			About: "off by default (false). Active only when assistant.orchestration_policy is autonomous, " +
 				"auto_supervision_mode is all, and assistant.autopull_idle_directions is true: quietly wakes " +
 				"idle repo-bound direction leaders with zero active agents and zero unattended-eligible ready to-dos " +
 				"(at most once per 24h per direction, with exponential quality backoff) to run a read-only repo scan " +
@@ -608,9 +620,10 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies to new decisions as soon as the owner approves the change",
 			Value: "true or false",
 		},
-		"assistant.prompt_context_dedup": {
+		PromptContextDedupKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_context_dedup"),
-			About: "off by default. On groups follow-up signals for the same task and skips repeating About Me notes when recovering after compaction",
+			About: "off by default. On groups follow-up signals for the same task and skips repeating About Me notes when recovering after compaction." +
+				promptSlimTierNote,
 			Value: "true or false",
 		},
 		"assistant.auto_supervision_messages": {
@@ -949,10 +962,13 @@ func DirectionAutoReviewPolicyID(key string) (string, bool) {
 
 // CardTitleKeys maps static persona_settings keys to assistant-settings_tool i18n title keys.
 var CardTitleKeys = map[string]string{
+	AgentNotesDispatchKey:                           "title_agent_notes_dispatch",
+	AgentNotesDispatchBytesKey:                      "title_agent_notes_dispatch_bytes",
+	AgentBackgroundSearchKey:                        "title_agent_background_search",
 	"modules":                                       "title_modules",
 	"assistant.standing_authorizations":             "title_standing_authorizations",
 	"assistant.notes":                               "title_notes",
-	"assistant.prompt_runtime_slim":                 "title_prompt_runtime_slim",
+	PromptRuntimeSlimKey:                            "title_prompt_runtime_slim",
 	ExtensionInstructionsModeKey:                    "title_extension_instructions_mode",
 	"assistant.conversation_topics_context":         "title_conversation_topics_context",
 	"assistant.conversation_topics_auto":            "title_conversation_topics_auto",
@@ -1001,6 +1017,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.claude_interactive":                  "title_claude_interactive",
 	"assistant.agent_tasks":                         "title_agent_tasks",
 	"assistant.wait_until":                          "title_wait_until",
+	"assistant.space_local_review_enabled":          "title_space_local_review",
 	"assistant.task_lessons":                        "title_task_lessons",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
@@ -1029,7 +1046,7 @@ var CardTitleKeys = map[string]string{
 	"model_profiles.tiers":                          "title_model_tiers",
 	DiscoveredOptInKey:                              "title_execution_discovered_opt_in",
 	"assistant.supervision_triage":                  "title_supervision_triage",
-	"assistant.prompt_context_dedup":                "title_prompt_context_dedup",
+	PromptContextDedupKey:                           "title_prompt_context_dedup",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",
 	"assistant.cross_space_borrow_enabled":          "title_cross_space_borrow",
 	PromptWorkerSlimKey:                             "title_prompt_worker_slim",
@@ -1050,4 +1067,25 @@ var CardTitleKeys = map[string]string{
 	"assistant.admission":                           "title_admission",
 	"tasks.trust":                                   "title_task_trust",
 	"assistant.dashboards":                          "title_dashboards",
+}
+
+func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) assistantwire.Setting {
+	const prefix = "assistant-settings_tool."
+	switch entry.Key {
+	case AgentNotesDispatchKey:
+		entry.Title = i18n.T(lang, prefix+"title_agent_notes_dispatch")
+		entry.About = i18n.T(lang, prefix+"about_agent_notes_dispatch")
+	case AgentNotesDispatchBytesKey:
+		entry.Title = i18n.T(lang, prefix+"title_agent_notes_dispatch_bytes")
+		entry.About = i18n.T(lang, prefix+"about_agent_notes_dispatch_bytes")
+		entry.Value = i18n.T(lang, prefix+"value_agent_notes_dispatch_bytes")
+		return entry
+	case AgentBackgroundSearchKey:
+		entry.Title = i18n.T(lang, prefix+"title_agent_background_search")
+		entry.About = i18n.T(lang, prefix+"about_agent_background_search")
+	default:
+		return entry
+	}
+	entry.Value = i18n.T(lang, prefix+"agent_knowledge_boolean")
+	return entry
 }

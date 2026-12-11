@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { Writable } from 'node:stream'
 import { test } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
 import { AgyAcpClient } from '../lib/acp.js'
 import { selectForegroundCompletion } from '../lib/turn-lifecycle.js'
+import { createWorkProgress, FOREGROUND_LIMIT_MS, PROBE_MS, promptProbeMs } from '../lib/work-progress.js'
 
 // Focused coverage for the "foreground reply finished, only a non-daemon background task keeps
 // session/prompt open" state. Every predicate case is fail-closed; T1-T5 map to the RCA fix matrix.
@@ -22,7 +22,7 @@ function fixture(over = {}) {
   const turn = {
     streamingText: REPLY,
     startedAt: NOW - 60_000,
-    lastSessionUpdateAt: NOW - 10_000, // 10 s of silence > 5 s grace
+    foregroundAt: NOW - 10_000, // 10 s of silence > 5 s grace
     activeThoughtStep: null,
     pendingThought: '',
     liveSteps: [],
@@ -40,8 +40,8 @@ function fixture(over = {}) {
     ],
     ...over.exported,
   }
-  const tasks = over.tasks ?? { running: [{ id: `${RAW}/task-1`, kind: 'shell', started_at: iso(NOW - 5_000) }] }
-  const options = { now: NOW, graceMs: 5_000, quietMs: 0, since: turn.startedAt, blocked: false, tasks: () => tasks, ...over.options }
+  const tasks = over.tasks ?? { runningAll: [{ id: `${RAW}/task-1`, kind: 'shell', started_at: iso(NOW - 5_000) }] }
+  const options = { now: NOW, graceMs: 5_000, quietMs: 0, since: turn.startedAt, tasks: () => tasks, ...over.options }
   return { turn, exported, options }
 }
 
@@ -49,48 +49,13 @@ function completion({ turn, exported, options }) {
   return selectForegroundCompletion(turn, exported, options)
 }
 
-/** An AgyAcpClient backed by an in-memory child process (no spawn) with a short watchdog. */
-function memoryAcp(inactivityMs = 120) {
-  const acp = new AgyAcpClient({ bin: 'agy', promptInactivityMs: inactivityMs, log() {} })
-  const writes = []
-  const stdin = new Writable({ write(chunk, _enc, cb) { writes.push(String(chunk)); cb() } })
-  acp.proc = { pid: 4321, stdin, exitCode: 0, signalCode: null }
-  const cancelCount = () => writes.filter((line) => line.includes('"method":"session/cancel"')).length
-  const update = (sessionId = RAW) => acp._onMessage({ method: 'session/update', params: { sessionId } }, acp.proc)
-  return { acp, writes, cancelCount, update, stop: () => acp.stop() }
-}
-
 test('T1 positive: a completed reply with fresh background work can settle before the quiet deadline', () => {
   const good = fixture()
   const result = completion(good)
   assert.equal(result?.index, 11)
   assert.equal(result.replyText, REPLY)
-  assert.equal(result.quiet, false)
   good.turn.bgSettledIndex = result.index
   assert.equal(completion(good), undefined, 'the settled turn needs a wake before it can settle again')
-})
-
-test('T2 wake re-arms: a session/update resumes the watchdog and a later real stall still ends the wait', async () => {
-  const mem = memoryAcp(120)
-  try {
-    const outcome = mem.acp._rawCall('session/prompt', { sessionId: RAW }, 0)
-    const settled = outcome.then(() => 'resolved', (error) => ({ inactive: error.promptInactive === true, message: error.message }))
-    await delay(20)
-    mem.acp.setPromptPaused(RAW, true)
-    await delay(260)
-    assert.equal(mem.cancelCount(), 0, 'paused before the wake: no cancel')
-
-    // Background task finishes and wakes the model: any session/update leaves backgroundWaiting and re-arms.
-    mem.update()
-    await delay(300) // a fresh 120 ms window elapses with no further activity
-    assert.equal(mem.cancelCount(), 0, 'the re-armed watchdog ends the wait without session/cancel (#19389)')
-    const result = await Promise.race([settled, delay(500).then(() => 'still-pending')])
-    assert.notEqual(result, 'still-pending', 'the re-armed watchdog must reject the prompt')
-    assert.equal(result.inactive, true)
-    assert.match(result.message, /prompt inactive for 120ms/)
-  } finally {
-    await mem.stop()
-  }
 })
 
 test('T3 long-thinking / no completed disk reply never pauses (mutation M1 guard)', () => {
@@ -107,104 +72,103 @@ test('T3 long-thinking / no completed disk reply never pauses (mutation M1 guard
   assert.equal(completion(mismatch), undefined)
 
   // A fresh update inside the grace window also waits for more streaming.
-  const fresh = fixture({ turn: { lastSessionUpdateAt: NOW - 500 } })
+  const fresh = fixture({ turn: { foregroundAt: NOW - 500 } })
   assert.equal(completion(fresh), undefined)
 })
 
 test('T4 no running background task never pauses (mutation M2 guard)', () => {
-  const none = fixture({ tasks: { running: [], ended: [] } })
+  const none = fixture({ tasks: { runningAll: [], ended: [] } })
   assert.equal(completion(none), undefined)
 
   // An only-ended task list is equally insufficient.
-  const endedOnly = fixture({ tasks: { running: [], ended: [{ id: `${RAW}/task-9`, ended_at: iso(NOW - 1000) }] } })
+  const endedOnly = fixture({ tasks: { runningAll: [], ended: [{ id: `${RAW}/task-9`, ended_at: iso(NOW - 1000) }] } })
   assert.equal(completion(endedOnly), undefined)
 
-  // A malformed task extraction fails closed rather than throwing.
-  const malformed = fixture()
-  malformed.options.tasks = () => ({ running: 'not-an-array' })
-  assert.equal(completion(malformed), undefined)
+  // Presentation can omit a working task. The full inventory still proves it belongs to the worker.
+  const hidden = fixture({ tasks: { running: [], runningAll: [{ started_at: iso(NOW - 2_000) }] } })
+  assert.equal(completion(hidden)?.index, 11)
 })
 
 test('T5 stale ghost background task from before this turn never pauses (mutation M4 time bound)', () => {
   const ghost = fixture({
-    tasks: { running: [{ id: `${RAW}/task-old`, kind: 'shell', started_at: iso(NOW - 3_600_000) }] }, // 1 h ago, << turn.startedAt
+    tasks: { runningAll: [{ id: `${RAW}/task-old`, kind: 'shell', started_at: iso(NOW - 3_600_000) }] }, // 1 h ago, << turn.startedAt
   })
   assert.equal(completion(ghost), undefined)
 
   // A task with an unparseable timestamp cannot prove it belongs to this turn/process.
-  const badTime = fixture({ tasks: { running: [{ id: `${RAW}/task-x`, started_at: 'not-a-date' }] } })
+  const badTime = fixture({ tasks: { runningAll: [{ id: `${RAW}/task-x`, started_at: 'not-a-date' }] } })
   assert.equal(completion(badTime), undefined)
 
-  // Condition 6: an open permission / rewind / cancel block suppresses the settle even with all five signals.
-  const blocked = fixture({ options: { blocked: true } })
-  assert.equal(completion(blocked), undefined)
+
 })
 
 test('a previous prompt in the same ACP worker can own the only remaining background task', () => {
   const older = fixture({
-    tasks: { running: [{ id: `${RAW}/task-2`, started_at: iso(NOW - 90_000) }] },
+    tasks: { runningAll: [{ id: `${RAW}/task-2`, started_at: iso(NOW - 90_000) }] },
     options: { since: NOW - 120_000 },
   })
   assert.equal(completion(older)?.index, 11)
 })
 
 test('fast and quiet settlement both require a reply after the wake boundary', () => {
-  for (const boundary of ['lastBgReplyIndex', 'backgroundReportIndex', 'wakeCheckedMax']) {
+  for (const boundary of ['lastBgReplyIndex', 'wakeCheckedMax']) {
     const stale = fixture({ turn: { [boundary]: 11 }, options: { quietMs: 8_000 } })
     assert.equal(completion(stale), undefined, boundary)
   }
 })
 
-// #19389: background work registered in an EARLIER turn must keep the watchdog from ending the prompt, and the watchdog
-// never sends session/cancel (agy kills every background task, subagent and cron on cancel).
-function sessionWrites(inactivityMs, hasLiveBackground) {
-  const logs = []
-  const acp = new AgyAcpClient({ bin: 'agy', promptInactivityMs: inactivityMs, hasLiveBackground, log: (line) => logs.push(line) })
-  const writes = []
-  const stdin = new Writable({ write(chunk, _enc, cb) { writes.push(String(chunk)); cb() } })
-  acp.proc = { pid: 4321, stdin, exitCode: 0, signalCode: null }
-  const cancels = () => writes.filter((line) => line.includes('"method":"session/cancel"')).length
-  return { acp, logs, cancels }
-}
+test('the hard limit accepts an authoritative reply after a stale live tool', () => {
+  const liveSteps = [{ step_index: 10, type: 'PLANNER_RESPONSE', status: 'RUNNING', tool_calls: [{ name: 'run_command' }] }]
+  const oldTool = fixture({ turn: { liveSteps }, options: { forceAfter: NOW - 30_000 } })
+  assert.equal(completion(oldTool)?.replyText, REPLY)
+  const newerWork = fixture({ turn: { liveSteps }, options: { forceAfter: NOW - 10_000 } })
+  assert.equal(completion(newerWork), undefined, 'the export predates attributable foreground work')
+})
 
-test('a background task from a previous turn keeps the watchdog from ending the prompt', async () => {
-  let live = true
-  const { acp, logs, cancels } = sessionWrites(60, () => live)
-  try {
-    let settled = false
-    const outcome = acp._rawCall('session/prompt', { sessionId: RAW }, 0)
-    outcome.catch(() => {}).finally(() => { settled = true })
-    await delay(250) // several watchdog windows with no foreground output
-    assert.equal(settled, false, 'the prompt wait survives while the session has live background work')
-    assert.equal(cancels(), 0)
-    assert.equal(acp.pending.size, 1)
-    assert.ok(logs.some((line) => line.includes('live background work')))
-    live = false // the background work finished: the watchdog may now end the wait
-    await assert.rejects(outcome, /prompt inactive for 60ms/)
-    assert.equal(cancels(), 0, 'the watchdog ends only the hub-side wait, it never sends session/cancel')
-    assert.equal(acp.pending.size, 0)
-  } finally { await acp.stop() }
+test('an unchanged observation cannot earn a second probe or extend the same deadline', () => {
+  for (const probe of [PROBE_MS, 0]) {
+    const work = createWorkProgress('', () => false, { probe, limit: FOREGROUND_LIMIT_MS }, () => {})
+    const turn = { foregroundAt: 0 }
+    let firstRelease
+    let probes = 0
+    for (let tick = 1; tick <= 112; tick++) {
+      const elapsed = tick * PROBE_MS
+      const phase = work.phase(turn, elapsed)
+      if (phase === 'probe') {
+        probes++
+        turn.workProbed = true
+      }
+      if (phase === 'expired') firstRelease ??= elapsed
+    }
+    assert.equal(probes, probe ? 1 : 0)
+    assert.equal(firstRelease, FOREGROUND_LIMIT_MS)
+  }
 })
 
 test('every session/cancel logs the path that sent it', async () => {
-  const { acp, logs, cancels } = sessionWrites(0)
+  const writes = []
+  const logs = []
+  const acp = new AgyAcpClient({ log: line => logs.push(line) })
+  const stdin = new Writable({ write(chunk, _enc, done) { writes.push(JSON.parse(String(chunk))); done() } })
+  acp.proc = { pid: 4321, stdin, exitCode: 0, signalCode: null }
   try {
     await acp.cancel(RAW, 'cancel_turn')
-    assert.equal(cancels(), 1)
+    assert.deepEqual(writes.map(({ method }) => method), ['session/cancel'])
     assert.ok(logs.some((line) => line.includes('session/cancel') && line.includes('path=cancel_turn')))
   } finally { await acp.stop() }
 })
 
-test('promptInactivityMs reads PERSONA_AGY_PROMPT_INACTIVITY_MS and an explicit option wins', async () => {
+test('the runtime probe reads PERSONA_AGY_PROMPT_INACTIVITY_MS, including zero', async () => {
   const saved = process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS
   try {
     process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS = '1234'
-    assert.equal(new AgyAcpClient({ bin: 'agy' }).promptInactivityMs, 1234)
-    assert.equal(new AgyAcpClient({ bin: 'agy', promptInactivityMs: 5 }).promptInactivityMs, 5)
+    assert.equal(promptProbeMs(), 1234)
+    process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS = '0'
+    assert.equal(promptProbeMs(), 0)
     process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS = 'nope'
-    assert.equal(new AgyAcpClient({ bin: 'agy' }).promptInactivityMs, 8 * 60_000)
+    assert.equal(promptProbeMs(), 8 * 60_000)
     delete process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS
-    assert.equal(new AgyAcpClient({ bin: 'agy' }).promptInactivityMs, 8 * 60_000)
+    assert.equal(promptProbeMs(), 8 * 60_000)
   } finally {
     if (saved === undefined) delete process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS
     else process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS = saved

@@ -109,7 +109,7 @@ func newDriftTestLeaderServiceOn(t *testing.T, st Store, now time.Time) (*Servic
 	f.mu.Unlock()
 
 	setSettings(t, s, func(v *Settings) {
-		v.OrchestrationPolicy = orchestrationModelLed
+		v.OrchestrationPolicy = orchestrationAutonomous
 		v.Leaders = []string{"lead1"}
 	})
 
@@ -871,7 +871,7 @@ func TestDriftCheckFailureBackoffAndSharedMultiRecipientBudget(t *testing.T) {
 		})
 		f.mu.Unlock()
 		setSettings(t, s, func(v *Settings) {
-			v.OrchestrationPolicy = orchestrationModelLed
+			v.OrchestrationPolicy = orchestrationAutonomous
 			v.Leaders = []string{"lead1", "lead2"}
 		})
 
