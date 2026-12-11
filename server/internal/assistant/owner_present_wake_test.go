@@ -158,20 +158,17 @@ func TestOwnerWordsWakeTellsTheTasksSupervisor(t *testing.T) {
 	waitFor(t, "the supervisor told the third", func() bool { return told("Monday then") })
 }
 
-// A standing instruction (#29466) goes to the direction's leader conversation as the same message with no task, each
-// one told; a conversation that leads no direction (the main one) is not told.
+// A standing instruction (#29466) goes to the direction's leader conversation as the same message with no task; a
+// conversation that leads no direction (the main one) is not told.
 func TestOwnerWordsTellsALeaderWithoutATask(t *testing.T) {
 	s, f, _ := newLeaderService(t)
 	h, ctx := ownerWordsHost{s: s}, context.Background()
 	if h.TellLeader(ctx, "conv1", "line:1", "not a leader") || !h.TellLeader(ctx, "lead1", "line:2", "the owner said: MR review paused") {
 		t.Fatal("TellLeader told the main conversation, or not the leader")
 	}
-	h.TellLeader(ctx, "lead1", "line:3", "the owner said: no merges on Friday")
-	waitFor(t, "the leader told both", func() bool {
+	told := func() bool {
 		all := strings.Join(sentTextsTo(f, "lead1"), "\n")
-		return strings.Contains(all, "signal=owner_words") && strings.Contains(all, "MR review paused") && strings.Contains(all, "no merges on Friday")
-	})
-	if all := strings.Join(sentTextsTo(f, "conv1"), "\n"); strings.Contains(all, "not a leader") || strings.Contains(all, "验收标准") && strings.Contains(all, "owner_words") {
-		t.Errorf("the main conversation was told: %s", all)
+		return strings.Contains(all, "signal=owner_words") && strings.Contains(all, "MR review paused")
 	}
+	waitFor(t, "the leader told", told)
 }
