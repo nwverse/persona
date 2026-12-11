@@ -193,8 +193,8 @@ describe("subscription quotas", () => {
   it("groups the accounts by provider under its mark, the tightest group first, and marks each model pool's windows", async () => {
     const pool = (label: string, minutes: number, used: number, model: string) => ({ label, window_minutes: minutes, used_percent: used, model });
     hub.accounts = [
-      { ...account("ultra", [pool("5h", 300, 0, "Claude and GPT models"), pool("5h", 300, 9, "Gemini Models"), pool("7d", 10080, 50, "Claude and GPT models")]), provider: "agy" },
-      { ...account("codex-pro", [{ label: "7d", window_minutes: 10080, used_percent: 3 }]), provider: "codex" },
+      { ...account("ultra", [pool("5h", 300, 0, "Claude and GPT models"), pool("5h", 300, 9, "Gemini Models"), pool("7d", 10080, 50, "Claude and GPT models")]), provider: "agy", account_label: "me@example.com" },
+      { ...account("codex-pro", [{ label: "7d", window_minutes: 10080, used_percent: 3 }]), provider: "codex", account_label: "you@example.com" },
       { ...account("ultra-2", [pool("7d", 10080, 86, "Gemini Models")]), provider: "agy" },
     ];
     await show([], []);
@@ -203,7 +203,10 @@ describe("subscription quotas", () => {
     // several accounts: the provider's name and their count over their names; one: its own name beside the mark
     expect(groups[0].querySelector(".rs-group-head")?.textContent).toBe("Antigravity2 个账号");
     expect([...groups[0].querySelectorAll("[data-rs-account]")].map((a) => a.getAttribute("data-rs-account"))).toEqual(["ultra-2", "ultra"]);
-    expect(groups[1].querySelector(".rs-group-head")?.textContent).toBe("codex-pro");
+    expect(groups[1].querySelector(".rs-group-head")?.textContent).toBe("codex-proyou@example.com");
+    // the account's identity beside its name (the name is the plan for some providers, #29085)
+    expect(host.querySelector("[data-rs-account=ultra] [data-rs-account-label]")?.textContent).toBe("me@example.com");
+    expect(host.querySelector("[data-rs-account=ultra-2] [data-rs-account-label]")).toBeNull();
     expect(groups[0].querySelector(".rs-group-head [data-agent-mark]")).not.toBeNull();
     // a pool's windows together, each with the pool's mark and its span; the pool's whole name on hover
     const rows = [...host.querySelectorAll<HTMLElement>("[data-rs-account=ultra] .rs-window")];

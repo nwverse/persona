@@ -24,8 +24,12 @@ vi.mock("../../lib/api", async (orig) => {
         if (!hub.dayParts) return Promise.reject(new real.ApiError(404, "not found", {}));
         const date = new URLSearchParams(path.split("?")[1]).get("date")!;
         const tokens = { cache_read: 900_000_000 };
+        // the 16th ran on six computers: four slices and Other
+        const machines = date === "2026-11-16"
+          ? ["Studio", "Server", "Laptop", "Mini", "Pi", "Box"].map((name, i) => ({ key: name, name, tokens: { cache_read: 600_000_000 - i * 100_000_000 } }))
+          : [{ key: "a", name: "Studio", tokens }];
         return Promise.resolve({
-          usage: { date, zone: "UTC", stored: true, total: tokens, machines: [{ key: "a", name: "Studio", tokens }], models: [{ key: "claude-opus-5-5", tokens }] },
+          usage: { date, zone: "UTC", stored: true, total: tokens, machines, models: [{ key: "claude-opus-5-5", tokens }] },
         });
       }
       if (path === "/launchers") return Promise.resolve({ launchers: [{ name: "claude-max", display_name: "Anthropic 订阅" }, { name: "kimi" }] });
@@ -289,10 +293,14 @@ describe("the calendar on the page", () => {
     expect(panel().textContent).toContain("5.83B");
     expect(panel().textContent).toContain("缓存读取");
     expect(panel().querySelector("[data-day-hour='9']")).not.toBeNull(); // one of the page's 7 days by the hour
-    expect(panel().querySelector("[data-tc-panel-parts]")?.textContent).toContain("Studio");
-    act(() => [...panel().querySelectorAll("button")].find((b) => b.textContent === "按模型")!.click());
-    expect(panel().querySelector("[data-tc-panel-parts]")?.getAttribute("data-tc-panel-parts")).toBe("models");
-    expect(panel().querySelector("[data-tc-panel-parts]")?.textContent).toContain("Opus 5.5");
+    // by computer and by model: two rings side by side, no switch; each names its parts with their shares
+    const machines = panel().querySelector("[data-tc-donut=machines]")!;
+    const models = panel().querySelector("[data-tc-donut=models]")!;
+    expect(machines.textContent).toContain("Studio");
+    expect([...machines.querySelectorAll(".tc-donut-row")].map((r) => r.textContent)).toEqual(["Studio600M", "Server500M", "Laptop400M", "Mini300M", "其他300M"]);
+    expect(machines.querySelectorAll("circle[data-slice]")).toHaveLength(5);
+    expect(models.textContent).toContain("Opus 5.5");
+    expect(panel().querySelectorAll("button")).toHaveLength(0);
   });
 
   it("leaves out computers and models from a hub without the day's parts, with no error", async () => {

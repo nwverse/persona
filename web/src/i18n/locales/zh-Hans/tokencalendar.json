@@ -7,6 +7,7 @@
   "day_requests_other": "{n} 次请求",
   "day_cache_hit": "缓存命中 {percent}",
   "day_failed": "没读到这一天按电脑和模型的明细。",
+  "day_other": "其他",
   "kinds": "输入 {input} · 输出 {output} · 缓存写 {write} · 缓存读 {read}",
   "grid": "每日 token 用量，可使用方向键选择日期。",
   "read_day": "{day}：{tokens} token",

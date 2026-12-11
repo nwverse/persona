@@ -8,6 +8,7 @@
   "day_requests_other": "{n} requests",
   "day_cache_hit": "Cache hits {percent}",
   "day_failed": "Couldn't read this day's computers and models.",
+  "day_other": "Other",
   "kinds": "Input {input} · Output {output} · Cache write {write} · Cache read {read}",
   "grid": "Tokens a day. Arrow keys pick a day.",
   "read_day": "{day}: {tokens} tokens",

@@ -494,6 +494,9 @@ function QuotaCard({ accounts, onSection }: { accounts: UsageAccount[]; onSectio
   const now = Date.now();
   const shown = accounts.slice(0, QUOTA_ACCOUNTS);
   const age = (a: UsageAccount) => (a.stale ? <span className="rs-meta">· {sampleAge(a.sampled_at, now)}</span> : null);
+  // the account's own identity (an email, a login) beside its name, which for some providers is the plan (#29085)
+  const label = (a: UsageAccount) =>
+    a.account_label ? <span className="rs-account-label" data-rs-account-label title={a.account_label}>{a.account_label}</span> : null;
   return (
     <section className="rs-card rs-quotas" aria-labelledby="rs-quotas-title">
       <CardTitle title={t("machines.res_quotas")} section="quotas" onSection={onSection} end={<span className="rs-meta">{t("machines.res_left")}</span>} />
@@ -505,14 +508,16 @@ function QuotaCard({ accounts, onSection }: { accounts: UsageAccount[]; onSectio
             <div key={g.provider} className="rs-group" data-rs-provider={g.provider}>
               <div className="rs-group-head">
                 <AgentMark agent={g.provider} label={providerTitle(g.provider)} size={14} decorative />
-                <span className="truncate">{single ? single.name : providerTitle(g.provider)}</span>
+                <span className="rs-name">{single ? single.name : providerTitle(g.provider)}</span>
+                {single && label(single)}
                 {single ? age(single) : <span className="rs-meta">{t("usage.provider_accounts", { count: g.accounts.length })}</span>}
               </div>
               {g.accounts.map((a) => (
                 <div key={a.id} className="rs-account" data-rs-account={a.id}>
                   {!single && (
                     <div className="rs-account-name">
-                      <span className="truncate">{a.name}</span>
+                      <span className="rs-name">{a.name}</span>
+                      {label(a)}
                       {age(a)}
                     </div>
                   )}
