@@ -180,7 +180,16 @@ input, never a rule.
   included, and a round the ones done since its lines; each by a short id of the batch's,
   `t1`…, which the model copies back reliably where it miscopied a task's own hex id, #24292) with their notes, project,
   when each was made and, if finished, when (#25154: a line about a to-do's matter belongs to it however long it has been open, and a line about a task's matter is attached even when its conversation settled it), latest three lines and Agents' sessions; their projects; the lanes; and the owner's ten latest corrections.
-- **The answer** (prompt version 8 since #29254, which shows a terminal line the reply before it; the answer's shape is
+- **Directions** (#29256): a line from a session the owner filed under a direction (`personad file-session`, the book
+  `assistant.direction_sessions`; not a session a direction's leader conversation opened) is shown that direction's
+  name, and the batch offers that direction's open tasks besides the 80 (`todos.direction_id`, at most 20 each, the
+  most recently updated, none twice), so one no one touched for weeks is still in view. Every task offered shows the
+  direction it belongs to. A direction that ended, a filing taken back and an unfiled session give none. The prompt
+  says a line most likely belongs to its direction's tasks and to look there first, but that it is only a hint: a
+  line about another task's matter goes to that task. The directions are read from the settings each batch, as the
+  dry run reads them (`triage/directions.go`); when they cannot be read, the batch is sorted without them.
+- **The answer** (prompt version 9 since #29256, which shows the directions; 8 since #29254, which shows a terminal
+  line the reply before it; the answer's shape is
   version 7's, #25964): `{"lines": {<line id>: {"decision": "attach" | "new" | "not_task" |
   "unsure", "reason", …}}}`, each line under its own id with exactly the fields its outcome takes: an attach's
   `task` (an open task, or `new:<line>` to join the new task another line of the batch opens), a new task's `title`,

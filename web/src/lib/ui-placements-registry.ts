@@ -19,7 +19,7 @@ type Region = { id: StableID } & (
     migratedHosts?: readonly string[];
   }
   | { kind: "ordered_items"; access: "editable"; owner: "navigation"; field: "overview"; entries: readonly Entry[] }
-  | { kind: "content_surface"; access: "editable"; views: "authorized" }
+  | { kind: "content_surface"; access: "editable"; views: "authorized"; migratedHosts?: readonly string[] }
   | { kind: "content_surface"; access: "host_protected" }
 );
 
@@ -94,48 +94,76 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/composer.attachment-redo", "core/composer.attachment-remove-pasted-text"),
   ],
   "conversation.composer-actions": [
-    items("core/composer.actions", "core/composer.open-attachments", "core/composer.permission-mode",
-      managed("core/composer.model", "settings-v2.cat_models", { category: "models" }, "source_manager"),
-      managed("module/voice/dictation", "settings-assistantsettings.dictation_engine",
-        { category: "integrations", integrationSub: "builtin_module:voice", anchor: "voice-dictation" }, "source_manager"),
-      "core/composer.context-meter", "core/composer.expand", "core/composer.recall-history"),
+    {
+      ...items("core/composer.actions", "core/composer.open-attachments", "core/composer.permission-mode",
+        managed("core/composer.model", "settings-v2.cat_models", { category: "models" }, "source_manager"),
+        managed("module/voice/dictation", "settings-assistantsettings.dictation_engine",
+          { category: "integrations", integrationSub: "builtin_module:voice", anchor: "voice-dictation" }, "source_manager"),
+        "core/composer.context-meter", "core/composer.expand", "core/composer.recall-history"),
+      migratedHosts: [
+        "web/src/views/chat/Composer.tsx",
+        "web/src/views/chat/ComposerPanel.tsx",
+        "web/src/views/chat/ContextMeter.tsx",
+      ],
+    },
     protectedSurface("core/composer.input-and-delivery"),
   ],
   "conversation.header-actions": [
-    // The overflow row below owns the actions that also appear in the toolbar. Tasks has a single live binding.
-    items("core/conversation.header-actions", "core/conversation.locate-in-sidebar", "core/conversation.session-overview",
-      "core/conversation.team", "core/conversation.screen", "core/conversation.new-chat", "core/conversation.open-spatial"),
+    // Remaining host-owned header controls; the 12 core/conversation.header entries live in the migrated region below.
+    items("core/conversation.header-actions", "core/conversation.team", "core/conversation.screen", "core/conversation.open-spatial"),
     surface("core/conversation.header-title"),
   ],
   "conversation.header-overflow": [
     items("core/conversation.header-overflow", "core/conversation.panel-open-window", "core/conversation.panel-remove-task",
       "core/conversation.mark-read", "core/conversation.space-agents",
       "core/conversation.assistant-profile",
-      managed("core/conversation.knowledge", "settings-v2.cat_knowledge", { category: "knowledge" }, "source_manager"),
       "core/conversation.assistant-info-copy", "core/conversation.compact", "core/conversation.clear",
-      "core/conversation.new-main", "core/conversation.share", "core/conversation.manage-reviews",
+      "core/conversation.new-main", "core/conversation.manage-reviews",
       "core/conversation.todo-detail", "core/conversation.link-todo", "core/conversation.relink-todo",
       "core/conversation.unlink-todo", "core/conversation.move-direction", "core/conversation.attach-live",
-      "core/conversation.side-sessions", "core/conversation.ask-on-side", "core/conversation.terminal",
+      "core/conversation.side-sessions", "core/conversation.terminal",
       "core/conversation.resume-terminal", "core/conversation.take-over", "core/conversation.continue-takeover",
-      "core/conversation.files", "core/conversation.git", "core/conversation.review-changes", "core/conversation.review-session",
+      "core/conversation.git", "core/conversation.review-changes", "core/conversation.review-session",
       "core/conversation.review-session-with", "core/conversation.compare-runs", "core/conversation.preview",
-      "core/conversation.open-in-lark", "core/conversation.background-activity", "core/conversation.find",
-      "core/conversation.important-turns", "core/conversation.export", "core/conversation.session-info",
-      "core/conversation.rename", "core/conversation.rename-space", "core/conversation.mute", "core/conversation.pin",
+      "core/conversation.open-in-lark", "core/conversation.background-activity",
+      "core/conversation.important-turns", "core/conversation.session-info",
+      "core/conversation.rename-space", "core/conversation.mute", "core/conversation.pin",
       "core/conversation.copy-session-id", "core/conversation.copy-folder", "core/conversation.copy-resume-command",
-      "core/conversation.archive", "core/conversation.restore", "core/conversation.close", "core/conversation.delete"),
+      "core/conversation.restore", "core/conversation.close", "core/conversation.delete"),
   ],
   "conversation.header-tasks-placement": [
-    { ...items("core/conversation.header", "core/conversation.tasks"), migratedHosts: ["web/src/views/chat/ChatHeaderActions.tsx"] },
+    {
+      ...items(
+        "core/conversation.header",
+        "core/conversation.tasks",
+        "core/conversation.locate-in-sidebar",
+        "core/conversation.session-overview",
+        "core/conversation.files",
+        "core/conversation.new-chat",
+        "core/conversation.share",
+        "core/conversation.find",
+        managed("core/conversation.knowledge", "settings-v2.cat_knowledge", { category: "knowledge" }, "source_manager"),
+        "core/conversation.ask-on-side",
+        "core/conversation.rename",
+        "core/conversation.export",
+        "core/conversation.archive",
+      ),
+      migratedHosts: ["web/src/views/chat/ChatHeaderActions.tsx"],
+    },
   ],
   "conversation.interactive-cards": [
     protectedSurface("core/conversation.interactive-cards"),
   ],
   "conversation.message-footer": [
-    items("core/message.footer", "core/message.copy", "core/message.quote", "core/message.edit",
-      "core/message.translate", "core/message.select-text", "core/message.fork", "core/message.scroll-to-top",
-      "core/message.turn-usage"),
+    {
+      ...items("core/message.footer", "core/message.copy", "core/message.quote", "core/message.edit",
+        "core/message.translate", "core/message.select-text", "core/message.fork", "core/message.scroll-to-top",
+        "core/message.turn-usage"),
+      migratedHosts: [
+        "web/src/views/chat/MessageActions.tsx",
+        "web/src/views/chat/ReplyBar.tsx",
+      ],
+    },
   ],
   "conversation.message-overflow": [
     items("core/message.more", "core/message.forward", "core/message.use-as-context", "core/message.share-image",
@@ -145,11 +173,16 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/message.delete", "core/message.edit-comment", "core/message.remove-comment", "core/message.jump-to-comment"),
   ],
   "conversation.message-selection": [
-    items("core/message.selection-toolbar", "core/message.selection-copy", "core/message.selection-comment",
-      "core/message.selection-share", "core/message.selection-translate", "core/message.selection-copy-translation",
-      "core/message.selection-lookup", "core/message.selection-forward", "core/message.selection-export-image",
-      "core/message.selection-jump-to-source", "core/message.selection-ask-on-side", "core/message.selection-add-image",
-      "core/message.selection-delete-comment"),
+    {
+      ...items("core/message.selection-toolbar", "core/message.selection-copy", "core/message.selection-comment",
+        "core/message.selection-share", "core/message.selection-translate", "core/message.selection-copy-translation",
+        "core/message.selection-lookup", "core/message.selection-forward", "core/message.selection-export-image",
+        "core/message.selection-jump-to-source", "core/message.selection-ask-on-side", "core/message.selection-add-image",
+        "core/message.selection-delete-comment"),
+      migratedHosts: [
+        "web/src/views/chat/CommentBar.tsx",
+      ],
+    },
   ],
   "conversation.overlay-and-side-chat": [
     surface("core/conversation.overlay"),
@@ -207,9 +240,12 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   ],
   "files.preview-surface": [
     surface("core/files.preview"),
-    items("core/files.preview-toolbar", "core/files.view-mode", "core/files.edit", "core/files.review-comments",
-      "core/files.publish-review", "core/files.preview-reload", "core/files.preview-history",
-      "core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter"),
+    {
+      ...items("core/files.preview-toolbar", "core/files.view-mode", "core/files.edit", "core/files.review-comments",
+        "core/files.publish-review", "core/files.preview-reload", "core/files.preview-history",
+        "core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter"),
+      migratedHosts: ["web/src/views/session/files/FileView.tsx"],
+    },
   ],
   "files.workspace-tabs-and-git": [
     items("core/files.workspace-tabs", "core/files.workspace-browser", "core/files.workspace-git", "core/files.workspace-changes",
@@ -223,8 +259,11 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/inbox.reply-delivery"),
   ],
   "inbox.list-toolbar-and-selection": [
-    items("core/inbox.list-toolbar", "core/inbox.search", "core/inbox.filters", "core/inbox.folders",
-      "core/inbox.source-scopes", "core/inbox.history", "core/inbox.history-refresh", "core/inbox.selection-actions"),
+    {
+      ...items("core/inbox.list-toolbar", "core/inbox.search", "core/inbox.filters", "core/inbox.folders",
+        "core/inbox.source-scopes", "core/inbox.history", "core/inbox.history-refresh", "core/inbox.selection-actions"),
+      migratedHosts: ["web/src/views/inbox/Inbox.tsx", "web/src/views/inbox/InboxList.tsx"],
+    },
   ],
   "knowledge.browser-toolbar-and-content": [
     items("core/knowledge.toolbar", "core/knowledge.search", "core/knowledge.filter-kind", "core/knowledge.map",
@@ -253,10 +292,16 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/messages.thread"),
   ],
   "navigation.mobile-tab-bar": [
-    items("core/navigation.mobile-tab-bar", "core/navigation.phone-messages", "core/navigation.phone-external-chats"),
+    {
+      ...items("core/navigation.mobile-tab-bar", "core/navigation.phone-messages", "core/navigation.phone-external-chats"),
+      migratedHosts: ["web/src/views/PhoneTabBar.tsx"],
+    },
   ],
   "navigation.sidebar-conversation-content": [
-    surface("core/navigation.sidebar-conversations"),
+    {
+      ...surface("core/navigation.sidebar-conversations"),
+      migratedHosts: ["web/src/views/Sidebar.tsx"],
+    },
   ],
   "navigation.sidebar-conversation-menu": [
     items("core/navigation.sidebar-conversation-menu", "core/navigation.conversation-create", "core/navigation.conversation-archive",
@@ -268,9 +313,12 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/navigation.conversation-todo-stage"),
   ],
   "navigation.sidebar-header": [
-    items("core/navigation.sidebar-header", "core/navigation.switch-assistant", "core/navigation.new-assistant",
-      managed("core/navigation.manage-assistants", "sidebar.manage_assistants", { category: "assistant", anchor: "managers" }),
-      "core/navigation.search-chats", "core/navigation.open-split", "core/navigation.theme", "core/navigation.fullscreen"),
+    {
+      ...items("core/navigation.sidebar-header", "core/navigation.switch-assistant", "core/navigation.new-assistant",
+        managed("core/navigation.manage-assistants", "sidebar.manage_assistants", { category: "assistant", anchor: "managers" }),
+        "core/navigation.search-chats", "core/navigation.open-split", "core/navigation.theme", "core/navigation.fullscreen"),
+      migratedHosts: ["web/src/views/Sidebar.tsx", "web/src/views/AssistantSwitcherMenu.tsx"],
+    },
   ],
   "navigation.sidebar-pages": [
     { id: "core/navigation.sidebar-pages", kind: "grouped_nav", access: "editable", owner: "navigation", field: "pages", entries: [

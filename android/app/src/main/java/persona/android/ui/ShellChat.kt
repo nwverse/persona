@@ -148,6 +148,9 @@ internal fun ShellChat(route: ChatRoute, session: ShellSession, navigator: Navig
         persona.feature.chat.LocalUsageRead provides wiring?.usage,
         persona.feature.chat.LocalHostAbilities provides hostAbilities,
         persona.core.moduleapi.LocalUIPlacementState provides wiring?.uiPlacements?.state,
+        persona.feature.chat.LocalSavedPromptDraftOwner provides metadata?.let {
+            persona.feature.chat.savedPromptDraftOwner(wiring?.scope?.hubId, it.manager?.takeIf(String::isNotBlank) ?: managerChoice.defaultId)
+        },
     ) {
         Box(Modifier.fillMaxSize()) {
             // Keep the composer and conversation mounted while browsing the session directory.

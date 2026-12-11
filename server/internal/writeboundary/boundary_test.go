@@ -336,3 +336,112 @@ func TestRecursiveCopyDestinationTreeHardlink(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckCommandReadOnlyAndSedFalsePositives(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"sed -nE '1,20p' README.md",
+		"sed -nr 's/foo/bar/g' README.md",
+		"sed --quiet --regexp-extended '1,5p' README.md",
+		"sed --silent '1,5p' README.md",
+		"sed -e's/a/b/g' README.md",
+		"sed --expression='s/a/b/g' README.md",
+		"sed 's|http://old|https://new|g' README.md",
+		"sed 's#old/path#new/path#g' README.md",
+		"sed 's@a\\@b@c@g' README.md",
+		"sed --in-place= 's|old|new|g' " + f.assistant + "/notes.md",
+		"command -p git status",
+		"command -pv jq",
+		"command -p -v jq",
+		"command -pV -- jq",
+		"nice -n 19 git status",
+		"nice -n19 git log -n 5",
+		"nice --adjustment=10 git diff",
+		"nice --adjustment 10 -- git status",
+		"git -P status",
+		"git shortlog -sn",
+		"git show-ref --heads",
+		"git name-rev HEAD",
+		"git for-each-ref",
+		"git diff-tree --no-commit-id --name-only -r HEAD",
+		"git diff-index --quiet HEAD",
+		"git diff-files",
+		"git cherry main",
+		"sort --version-sort file.txt",
+		"sort --human-numeric-sort --ignore-case --stable file.txt",
+		"sort --check --zero-terminated file.txt",
+		"tree --dirsfirst --noreport --gitignore --prune -L 2",
+		"date --rfc-2822",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []string{
+		"sed 's|a|b|e' README.md",
+		"sed 's|a|b|w " + f.repo + "/out.txt' README.md",
+		"sed --in-place=.bak 's/a/b/g' " + f.assistant + "/notes.md",
+		"sed --in-place= 's/a/b/g' " + f.repo + "/notes.md",
+		"sed 's/a/b/g; w " + f.repo + "/out.txt' README.md",
+		"command -p git push",
+		"nice -n 19 git push",
+		"nice -n bad git status",
+		"git -P push",
+		"sort --version-sort --output=" + f.repo + "/out.txt file.txt",
+		"tree --dirsfirst -o " + f.repo + "/out.txt",
+	}
+	for _, cmd := range refused {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
+
+func TestCheckCommandSedCombinedInPlaceFlags(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"sed -ni 's/a/b/p' " + f.assistant + "/notes.md",
+		"sed -Ei 's/a/b/g' " + f.assistant + "/notes.md",
+		"sed -ri 's/a/b/g' " + f.assistant + "/notes.md",
+		"sed -ui 's/a/b/g' " + f.assistant + "/notes.md",
+		"sed -nEi '' 's/a/b/p' " + f.assistant + "/notes.md",
+		"sed -Ei '' -e 's/a/b/g' " + f.assistant + "/notes.md",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []struct {
+		cmd  string
+		kind string
+	}{
+		{"sed -ni 's/a/b/p' " + f.repo + "/notes.md", "shell write outside writable roots"},
+		{"sed -Ei '' 's/a/b/g' " + f.repo + "/notes.md", "shell write outside writable roots"},
+		{"sed -in 's/a/b/p' " + f.assistant + "/notes.md", "unverified sed backup path"},
+		{"sed -ie 's/a/b/g' " + f.assistant + "/notes.md", "unverified sed backup path"},
+		{"sed -ni.bak 's/a/b/p' " + f.assistant + "/notes.md", "unverified sed backup path"},
+		{"sed -Eibak 's/a/b/g' " + f.assistant + "/notes.md", "unverified sed backup path"},
+		{`sed -nEi "$EXT" 's/a/b/p' ` + f.assistant + "/notes.md", "unverified sed arguments"},
+	}
+	for _, tc := range refused {
+		t.Run("refuse/"+tc.cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, tc.cmd); got.Action() != Deny || got.kind != tc.kind {
+				t.Errorf("%q should be denied with kind %q, got %+v", tc.cmd, tc.kind, got)
+			}
+		})
+	}
+}
