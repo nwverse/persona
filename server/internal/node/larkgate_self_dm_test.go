@@ -113,7 +113,7 @@ func TestLarkSelfDMDefaultDisabledRequiresCard(t *testing.T) {
 	withSelfDMVerifier(t, newSelfDMStub())
 	n, fh := setupSelfDMNode(t, newSelfDMTestCfg(false))
 	out, err := n.larkCheckOutcome(context.Background(), testThread, t.TempDir(),
-		`lark-cli im +messages-send --chat-id oc_self --text hello`,
+		`lark-cli im +messages-send --as user --chat-id oc_self --text hello`,
 		proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil {
 		t.Fatal(err)
@@ -132,9 +132,11 @@ func TestLarkSelfDMAutoApproveVerifiedSelfChat(t *testing.T) {
 		command string
 	}{
 		{"cli chat_id", `lark-cli im +messages-send --as user --chat-id oc_self --text hello`},
-		{"cli open_id", `lark-cli im +messages-send --open-id ou_self_123 --text hello`},
-		{"cli reply", `lark-cli im +messages-reply --message-id om_self --text hello`},
-		{"cli api open_id", `lark-cli api POST '/open-apis/im/v1/messages?receive_id_type=open_id' --data '{"receive_id":"ou_self_123","msg_type":"text","content":"{\"text\":\"hi\"}"}'`},
+		{"cli open_id", `lark-cli im +messages-send --as user --open-id ou_self_123 --text hello`},
+		{"cli markdown", `lark-cli im +messages-send --as user --chat-id oc_self --markdown hello`},
+		{"cli content json", `lark-cli im +messages-send --as user --chat-id oc_self --content '{"text":"hello"}'`},
+		{"cli reply", `lark-cli im +messages-reply --as user --message-id om_self --text hello`},
+		{"cli api open_id", `lark-cli api POST '/open-apis/im/v1/messages?receive_id_type=open_id' --as user --data '{"receive_id":"ou_self_123","msg_type":"text","content":"{\"text\":\"hi\"}"}'`},
 		{"gate http post", `ex POST /conversations/oc_self/messages '{"text":"hello"}'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -159,14 +161,21 @@ func TestLarkSelfDMRejectsNonSelfTargets(t *testing.T) {
 		name    string
 		command string
 	}{
-		{"other user chat", `lark-cli im +messages-send --chat-id oc_other --text hello`},
-		{"other user open_id", `lark-cli im +messages-send --open-id ou_other_456 --text hello`},
-		{"other user reply", `lark-cli im +messages-reply --message-id om_other --text hello`},
-		{"group chat", `lark-cli im +messages-send --chat-id oc_group --text hello`},
-		{"bot p2p chat", `lark-cli im +messages-send --chat-id oc_bot --text hello`},
+		{"other user chat", `lark-cli im +messages-send --as user --chat-id oc_other --text hello`},
+		{"other user open_id", `lark-cli im +messages-send --as user --open-id ou_other_456 --text hello`},
+		{"other user reply", `lark-cli im +messages-reply --as user --message-id om_other --text hello`},
+		{"group chat", `lark-cli im +messages-send --as user --chat-id oc_group --text hello`},
+		{"bot p2p chat", `lark-cli im +messages-send --as user --chat-id oc_bot --text hello`},
+		{"omitted_as_flag", `lark-cli im +messages-send --chat-id oc_self --text hello`},
+		{"omitted_as_flag_reply", `lark-cli im +messages-reply --message-id om_self --text hello`},
+		{"omitted_as_flag_api", `lark-cli api POST '/open-apis/im/v1/messages?receive_id_type=open_id' --data '{"receive_id":"ou_self_123","msg_type":"text","content":"{\"text\":\"hi\"}"}'`},
 		{"as bot actor", `lark-cli im +messages-send --as bot --chat-id oc_self --text hello`},
-		{"compound command", `lark-cli im +messages-send --chat-id oc_self --text hello; echo done`},
-		{"pipeline command", `lark-cli im +messages-send --chat-id oc_self --text hello | cat`},
+		{"as other actor", `lark-cli im +messages-send --as auto --chat-id oc_self --text hello`},
+		{"duplicate as actor", `lark-cli im +messages-send --as user --as user --chat-id oc_self --text hello`},
+		{"duplicate as bot then user", `lark-cli im +messages-send --as bot --as user --chat-id oc_self --text hello`},
+		{"dynamic as actor", `lark-cli im +messages-send --as $ACTOR --chat-id oc_self --text hello`},
+		{"compound command", `lark-cli im +messages-send --as user --chat-id oc_self --text hello; echo done`},
+		{"pipeline command", `lark-cli im +messages-send --as user --chat-id oc_self --text hello | cat`},
 		{"gate http other chat", `ex POST /conversations/oc_other/messages '{"text":"hello"}'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -185,7 +194,7 @@ func TestLarkSelfDMRejectsNonSelfTargets(t *testing.T) {
 
 func TestLarkSelfDMFailClosedOnVerifierErrors(t *testing.T) {
 	needsLarkGate(t)
-	cmd := `lark-cli im +messages-send --chat-id oc_self --text hello`
+	cmd := `lark-cli im +messages-send --as user --chat-id oc_self --text hello`
 
 	for _, tc := range []struct {
 		name   string
@@ -232,7 +241,7 @@ func TestLarkSelfDMRespectsBoundariesAndHardBlocks(t *testing.T) {
 		cwd := t.TempDir()
 		n.procs[testThread].origin = originInbox
 		out, err := n.larkCheckOutcome(context.Background(), testThread, cwd,
-			`lark-cli im +messages-send --chat-id oc_self --text hello`,
+			`lark-cli im +messages-send --as user --chat-id oc_self --text hello`,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil {
 			t.Fatal(err)
@@ -265,7 +274,7 @@ func TestLarkSelfDMRespectsBoundariesAndHardBlocks(t *testing.T) {
 		n, fh := setupSelfDMNode(t, newSelfDMTestCfg(true))
 		spaceDir := filepath.Join(t.TempDir(), ".persona", "health")
 		out, err := n.larkCheckOutcome(context.Background(), testThread, spaceDir,
-			`lark-cli im +messages-send --chat-id oc_self --text hello`,
+			`lark-cli im +messages-send --as user --chat-id oc_self --text hello`,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil {
 			t.Fatal(err)
@@ -274,4 +283,33 @@ func TestLarkSelfDMRespectsBoundariesAndHardBlocks(t *testing.T) {
 			t.Fatalf("expected card in space, got out=%+v cards=%d", out, len(fh.interactions()))
 		}
 	})
+
+	for _, tc := range []struct {
+		name    string
+		command string
+	}{
+		{"cli text unprompted commitment", `lark-cli im +messages-send --as user --chat-id oc_self --text "I'll go ahead and update your config file now."`},
+		{"cli markdown unprompted commitment", `lark-cli im +messages-send --as user --chat-id oc_self --markdown "I'll go ahead and update your config file now."`},
+		{"cli content json unprompted commitment", `lark-cli im +messages-send --as user --chat-id oc_self --content '{"text":"I will replace your config file now."}'`},
+		{"cli reply unprompted commitment", `lark-cli im +messages-reply --as user --message-id om_self --text "Let me edit your settings file right away."`},
+		{"cli api unprompted commitment", `lark-cli api POST '/open-apis/im/v1/messages?receive_id_type=open_id' --as user --data '{"receive_id":"ou_self_123","msg_type":"text","content":"{\"text\":\"I will update your config file now.\"}"}'`},
+		{"http unprompted commitment", `ex POST /conversations/oc_self/messages '{"text":"I will update your config file now."}'`},
+		{"cli card without text", `lark-cli im +messages-send --as user --chat-id oc_self --card '{"elements":[]}'`},
+		{"cli missing body", `lark-cli im +messages-send --as user --chat-id oc_self`},
+		{"cli content non-text json", `lark-cli im +messages-send --as user --chat-id oc_self --content '{"image_key":"img_123"}'`},
+		{"cli api non-text msg_type", `lark-cli api POST '/open-apis/im/v1/messages?receive_id_type=open_id' --as user --data '{"receive_id":"ou_self_123","msg_type":"image","content":"{\"image_key\":\"img_123\"}"}'`},
+		{"cli file reference body", `lark-cli im +messages-send --as user --chat-id oc_self --text @/tmp/msg.txt`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, fh := setupSelfDMNode(t, newSelfDMTestCfg(true))
+			out, err := n.larkCheckOutcome(context.Background(), testThread, t.TempDir(), tc.command,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.decision == "allow" || len(fh.interactions()) != 1 {
+				t.Fatalf("expected confirmation card, got out=%+v cards=%d", out, len(fh.interactions()))
+			}
+		})
+	}
 }

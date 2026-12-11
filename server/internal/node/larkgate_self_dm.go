@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/voicelint"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -73,6 +74,13 @@ func (n *Node) tryAutoApproveLarkSelfDM(
 		return larkCheckOutcome{}, false
 	}
 	if c.unverified || c.queryUnknown || c.dataInQuery || c.fileBody || c.opaqueBody || c.relFile {
+		return larkCheckOutcome{}, false
+	}
+	text, ok := extractLarkMessageText(c)
+	if !ok || strings.TrimSpace(text) == "" {
+		return larkCheckOutcome{}, false
+	}
+	if len(voicelint.LintMessage(text, voicelint.WithHardBlocksOnly()).HardBlocks) > 0 {
 		return larkCheckOutcome{}, false
 	}
 	if !n.verifyLarkSelfDM(ctx, cfg, c) {
@@ -145,7 +153,7 @@ func (n *Node) verifyLarkSelfDM(ctx context.Context, cfg proto.AssistantLark, c 
 
 func extractLarkSelfDMTarget(c larkCall) (kind, openID, chatID, messageID string, ok bool) {
 	if c.CLI {
-		if as := flagValue(c.Args, "--as"); as != "" && as != "user" {
+		if !hasExplicitLarkCLIUserActor(c.Args) {
 			return "", "", "", "", false
 		}
 		switch c.Path {
@@ -229,6 +237,131 @@ func extractOpenAPIMessageTarget(cleanPath, query, body string) (kind, openID, c
 		}
 	}
 	return "", "", "", "", false
+}
+
+func hasExplicitLarkCLIUserActor(args []string) bool {
+	if flagValue(args, "--as") != "user" {
+		return false
+	}
+	count := 0
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--as" || strings.HasPrefix(a, "--as=") {
+			count++
+		}
+	}
+	return count == 1
+}
+
+func extractLarkMessageText(c larkCall) (string, bool) {
+	if c.CLI {
+		return extractLarkCLIMessageText(c)
+	}
+	return extractLarkHTTPMessageText(c)
+}
+
+func extractLarkHTTPMessageText(c larkCall) (string, bool) {
+	if kind, _, _ := larkMessageTarget(c); kind != "" {
+		if _, text, ok := editableTextFields(c.Body); ok && strings.TrimSpace(text) != "" {
+			return text, true
+		}
+	}
+	cleanPath := "/" + strings.Trim(c.Path, "/")
+	if c.Method == "POST" && isOpenAPIMessagePath(cleanPath) {
+		return extractOpenAPITextContent(c.Body)
+	}
+	return "", false
+}
+
+func extractLarkCLIMessageText(c larkCall) (string, bool) {
+	switch c.Path {
+	case "/im/+messages-send", "/im/+messages-reply":
+		return extractLarkCLIShortcutText(c.Args)
+	}
+	if c.Method == "POST" && isOpenAPIMessagePath(c.Path) {
+		return extractOpenAPITextContent(c.Body)
+	}
+	return "", false
+}
+
+func isOpenAPIMessagePath(cleanPath string) bool {
+	if cleanPath == "/open-apis/im/v1/messages" {
+		return true
+	}
+	if strings.HasPrefix(cleanPath, "/open-apis/im/v1/messages/") && strings.HasSuffix(cleanPath, "/reply") {
+		rest := strings.TrimPrefix(cleanPath, "/open-apis/im/v1/messages/")
+		mid := strings.TrimSuffix(rest, "/reply")
+		return !strings.Contains(mid, "/") && safeGatePathID(mid) && strings.HasPrefix(mid, "om_")
+	}
+	return false
+}
+
+func extractOpenAPITextContent(body string) (string, bool) {
+	if !inspectableJSONObject([]byte(body)) {
+		return "", false
+	}
+	var payload struct {
+		MsgType string          `json:"msg_type"`
+		Content json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal([]byte(body), &payload) != nil {
+		return "", false
+	}
+	if payload.MsgType != "text" || len(payload.Content) == 0 {
+		return "", false
+	}
+	var contentJSON string
+	if json.Unmarshal(payload.Content, &contentJSON) != nil {
+		return "", false
+	}
+	_, text, ok := editableTextFields(contentJSON)
+	if !ok || strings.TrimSpace(text) == "" {
+		return "", false
+	}
+	return text, true
+}
+
+func extractLarkCLIShortcutText(args []string) (string, bool) {
+	var bodyFlag string
+	bodyCount := 0
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") {
+			continue
+		}
+		key, _, _ := strings.Cut(a, "=")
+		switch key {
+		case "--card", "--post", "--image", "--image-key", "--file", "--file-key",
+			"--audio", "--video", "--media", "--sticker", "--share-chat", "--share-user",
+			"--interactive", "--data", "--body":
+			return "", false
+		case "--text", "--markdown", "--content":
+			bodyFlag = key
+			bodyCount++
+		}
+	}
+	if bodyCount != 1 {
+		return "", false
+	}
+	if msgType := flagValue(args, "--msg-type"); msgType != "" && msgType != "text" && msgType != "markdown" {
+		return "", false
+	}
+	val := flagValue(args, bodyFlag)
+	if strings.TrimSpace(val) == "" || strings.HasPrefix(val, "@") {
+		return "", false
+	}
+	if bodyFlag == "--content" && strings.HasPrefix(strings.TrimSpace(val), "{") {
+		_, text, ok := editableTextFields(val)
+		if !ok || strings.TrimSpace(text) == "" {
+			return "", false
+		}
+		return text, true
+	}
+	return val, true
 }
 
 func validLarkOpenID(id string) bool {

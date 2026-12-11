@@ -914,13 +914,20 @@ func larkCallHasVoiceHardBlocks(cfg proto.AssistantLark, c larkCall) bool {
 	if cfg.OutboundVoiceGate != proto.OutboundVoiceGateModeStrict {
 		return false
 	}
-	if c.CLI || c.Gate < 0 || c.Gate >= len(cfg.Gates) || cfg.Gates[c.Gate].Auth == nil || c.relFile || c.fileBody || c.dataInQuery || c.queryUnknown {
+	if c.relFile || c.fileBody || c.dataInQuery || c.queryUnknown || c.unverified || c.opaqueBody {
 		return false
 	}
-	if kind, _, _ := larkMessageTarget(c); kind == "" {
+	if c.CLI {
+		text, ok := extractLarkCLIMessageText(c)
+		if !ok || strings.TrimSpace(text) == "" {
+			return false
+		}
+		return len(voicelint.LintMessage(text, voicelint.WithHardBlocksOnly()).HardBlocks) > 0
+	}
+	if c.Gate < 0 || c.Gate >= len(cfg.Gates) || cfg.Gates[c.Gate].Auth == nil {
 		return false
 	}
-	_, text, ok := editableTextFields(c.Body)
+	text, ok := extractLarkHTTPMessageText(c)
 	if !ok || strings.TrimSpace(text) == "" {
 		return false
 	}
