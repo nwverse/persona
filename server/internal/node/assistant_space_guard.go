@@ -1,6 +1,7 @@
 package node
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 
@@ -52,7 +53,7 @@ func spaceRootAt(path string) string {
 		return ""
 	}
 	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
-		if identity.SpaceOf(p) != "" {
+		if identity.SpaceOf(p) != "" || spaceMarkerDir(p) {
 			return p
 		}
 		parent := filepath.Dir(p)
@@ -60,4 +61,11 @@ func spaceRootAt(path string) string {
 			return ""
 		}
 	}
+}
+
+// spaceMarkerDir recognizes a prepared Space even when its custom track directory is not in the current identity
+// registry (for example while a node is restarting). .space is created only by assistant.prepare.
+func spaceMarkerDir(path string) bool {
+	st, err := os.Stat(filepath.Join(path, ".space"))
+	return err == nil && st.IsDir()
 }

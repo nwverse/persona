@@ -8,13 +8,13 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// RecentWindow is how long a finished todo, workflow or subagent stays in done_recent.
-const RecentWindow = 24 * time.Hour
+// recentWindow is how long a finished todo, workflow or subagent stays in done_recent.
+const recentWindow = 24 * time.Hour
 
-// TodoFact is the part of a manager todo the summary reads. Origin is the conversation that opened it. DoneAt nil is
+// Record is the part of a manager todo the summary reads. Origin is the conversation that opened it. DoneAt nil is
 // an open todo. WaitState classifies a user versus external/dependency/timed wait. CancelledAt/DoneBy mark cancelled
 // work, and StartError a failed start.
-type TodoFact struct {
+type Record struct {
 	Origin      string
 	DoneAt      *time.Time
 	StartError  string
@@ -27,10 +27,10 @@ type TodoFact struct {
 // subagents, workflows, background tasks and children. Todos are read synchronously through the callback; it may be
 // nil when only session-native sources should be recounted. The row's existing triage WorkState is copied, never
 // shared.
-func Decorate(sessions []proto.Session, now time.Time, todos func(func(TodoFact))) {
+func Decorate(sessions []proto.Session, now time.Time, todos func(func(Record))) {
 	byOrigin := map[string]convwork.Totals{}
 	if todos != nil {
-		todos(func(t TodoFact) {
+		todos(func(t Record) {
 			if t.Origin == "" {
 				return
 			}
@@ -71,7 +71,7 @@ func Decorate(sessions []proto.Session, now time.Time, todos func(func(TodoFact)
 
 // todoBucket classifies one todo, or returns false for work that contributes no count (cancelled, parked externally
 // or older than the recent window).
-func todoBucket(t TodoFact, now time.Time) (convwork.Bucket, bool) {
+func todoBucket(t Record, now time.Time) (convwork.Bucket, bool) {
 	if t.CancelledAt != nil || t.DoneBy == "cancelled" {
 		return convwork.Bucket{}, false
 	}
@@ -239,5 +239,5 @@ func recent(at, now time.Time) bool {
 	if at.IsZero() {
 		return false
 	}
-	return now.Sub(at) <= RecentWindow
+	return now.Sub(at) <= recentWindow
 }

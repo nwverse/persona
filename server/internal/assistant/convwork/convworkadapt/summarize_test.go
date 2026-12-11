@@ -9,9 +9,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func decorate(t *testing.T, sessions []proto.Session, facts []convworkadapt.TodoFact, now time.Time) {
+func decorate(t *testing.T, sessions []proto.Session, facts []convworkadapt.Record, now time.Time) {
 	t.Helper()
-	convworkadapt.Decorate(sessions, now, func(yield func(convworkadapt.TodoFact)) {
+	convworkadapt.Decorate(sessions, now, func(yield func(convworkadapt.Record)) {
 		for _, fact := range facts {
 			yield(fact)
 		}
@@ -22,7 +22,7 @@ func TestDecorateAggregatesEverySourceOnce(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	recent := now.Add(-time.Hour)
 	old := now.Add(-25 * time.Hour)
-	facts := []convworkadapt.TodoFact{
+	facts := []convworkadapt.Record{
 		{Origin: "conv"},
 		{Origin: "conv", WaitState: &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitUser}},
 		{Origin: "conv", StartError: "start failed"},
@@ -94,10 +94,10 @@ func TestDecoratePreservesTriageAndLeavesEmptyRowsUnset(t *testing.T) {
 
 func TestDoneRecentWindowBoundary(t *testing.T) {
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
-	at := now.Add(-convworkadapt.RecentWindow)
+	at := now.Add(-24 * time.Hour)
 	justPast := at.Add(-time.Nanosecond)
 	sessions := []proto.Session{{SessionID: "conv"}, {SessionID: "conv2"}}
-	facts := []convworkadapt.TodoFact{
+	facts := []convworkadapt.Record{
 		{Origin: "conv", DoneAt: &at},
 		{Origin: "conv2", DoneAt: &justPast},
 	}

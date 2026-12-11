@@ -795,10 +795,8 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 
 func reconcileFoldedEffort(row *proto.Session) { models.ReconcileFoldedEffort(row) }
 
-// decoratedSession is one of the machine's sessions as the apps get it. Each row is decorated on its own, so the one
-// the node lists is decorated alone (listedSession, as readinessMain does), not the machine's whole list for each
-// finished turn; one the node does not list may still be an archived row (archivedSessions), read from its record
-// alone (archivedRow): the records only grow, and the whole list carries every one of them.
+// decoratedSession decorates one row alone: a live row via listedSession, or an archived row from its growing record
+// (archivedRow), rather than rebuilding the machine's whole list for each finished turn.
 func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 	if row, ok, err := s.deletedConversation(context.Background(), machine, sid); err == nil && ok {
 		return s.deletedRow(context.Background(), row), true
@@ -879,12 +877,13 @@ func (s *Service) decorateTodos(mid string, list []proto.Session) {
 	r.mu.RLock()
 	convworkadapt.DecorateLinks(mid, list, r.links, r.completed, r.quiet)
 	r.mu.RUnlock()
-	now := time.Now()
 	s.todos.mu.RLock()
-	convworkadapt.Decorate(list, now, func(yield func(convworkadapt.TodoFact)) {
+	convworkadapt.Decorate(list, time.Now(), func(yield func(convworkadapt.Record)) {
 		for _, t := range s.todos.todos {
-			yield(convworkadapt.TodoFact{Origin: t.Origin, DoneAt: t.DoneAt, StartError: t.StartError,
-				WaitState: t.WaitState, DoneBy: t.DoneBy, CancelledAt: t.CancelledAt})
+			if t != nil {
+				yield(convworkadapt.Record{Origin: t.Origin, DoneAt: t.DoneAt, StartError: t.StartError,
+					WaitState: t.WaitState, DoneBy: t.DoneBy, CancelledAt: t.CancelledAt})
+			}
 		}
 	})
 	s.todos.mu.RUnlock()
