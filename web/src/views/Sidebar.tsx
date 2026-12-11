@@ -7,7 +7,7 @@ import {
 import { pendingPlanCounts } from "../lib/pending-plan-counts";
 import { loadFeed, useFeed } from "../lib/feed";
 import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowStyle, shareGrouping, useAgentSort, useAgentsDisplay, useBotmuxHidden, useHideAgentIntroducedUnread, useHubGrouping, type AgentSort, type AgentsDisplay } from "../lib/agents-display";
-import { activityOrder, priorityOrder, priorityTrees, useActivityDates, useActivityRanks } from "../lib/agent-sort";
+import { activityOrder, priorityOrder, priorityTrees, useActivityDates, useActivityPhases, useActivityRanks } from "../lib/agent-sort";
 import { smartAgentOrder, smartPriorityTrees, useSmartFocusRevision } from "../lib/smart-agent-sort";
 import { endSplitDrag, startSplitDrag } from "../lib/split-drag";
 import { useSpaceOrder } from "../lib/space-order";
@@ -71,6 +71,7 @@ import { agentGroupLabel, agentTreeState, buildTodoTree, shareTree, worstTreeSta
 import { openTodoFromTag, sortTodos, TODO_STATUS_INFO, TODO_TONE_CLASS, type TodoStatus } from "../lib/todos";
 import type { Machine, Session } from "../lib/types";
 import { Collapse, cx, Menu, SidebarFoldChevron, useMenu, useNow, type MenuItem } from "../ui/atoms";
+import { useReorderGlide } from "../ui/motion";
 import { StateTally, StatusMark } from "../ui/StatusMark";
 import { Icon, type IconName } from "../ui/icons";
 import { HubNoticeLine as HubNoticeLineContent } from "./agents/HubNoticeRow";
@@ -126,6 +127,7 @@ import { usePendingWorkSessions } from "./sidebar-pending-sessions";
 import { mainDirectionCounts, useMainWaiting } from "./assistant/use-main-waiting";
 import { ShellLive } from "../core/ShellSlots";
 import { personaChatOrder, sidebarLeaders } from "./sidebar-persona-order";
+import { useHeldPersonaChats } from "./use-held-persona-chats";
 import { agentRowOrder } from "../lib/agent-row-order";
 import { orderedReg } from "../lib/sidebar-order";
 import { SidebarOrderMark, SidebarOrderScope } from "./SidebarOrderMark";
@@ -376,10 +378,17 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   // sits, which takes none of those places (#28535); the rest are one click away under All chats, with its count: no
   // Show more row repeating what that row says. Pinned-tag chats render in their groups while ungrouped chats stay
   // capped to recentCount, so header counts only see rows actually drawn in the sidebar.
+  // held still while the pointer is over the sidebar or keyboard focus is in it, as the Agents list is (the user,
+  // 2026-12-11): states, times and words update in place, the order once both have left (use-held-persona-chats.ts)
+  const sidebarRoot = useRef<HTMLElement>(null);
+  const personaBlock = useRef<HTMLDivElement>(null);
+  const chatsHeld = useSidebarEngaged(sidebarRoot);
+  const heldChats = useHeldPersonaChats(allConversations, chatsHeld, mutes, activeKey?.startsWith("j:") ? activeKey.slice(2) : undefined, treeRunningIds);
+  useReorderGlide(personaBlock, chatsHeld);
   const chatOrder = useMemo(
-    () => personaChatOrder({ assistant, conversations: allConversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, treeRunningIds, sections: convPlacement }),
+    () => personaChatOrder({ assistant, conversations: heldChats.conversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, treeRunningIds, sections: convPlacement, timeOf: heldChats.timeOf, kindOf: heldChats.kindOf }),
     // directionNames and baseCounts re-run when direction tree / leaders metadata refreshes directionExternal.
-    [assistant, allConversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, directionNames, baseCounts, treeRunningIds, convPlacement],
+    [assistant, heldChats, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, directionNames, baseCounts, treeRunningIds, convPlacement],
   );
   const { directions, own: ownChats, chats: shownChats, groupList, tagGroups: pinnedTagGroups, ungrouped: ungroupedChats, plan } = chatOrder;
   const [groupEditor, setGroupEditor] = useState<{ anchor: HTMLElement; chat?: Session; tag?: string } | null>(null);
@@ -591,7 +600,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     <SidebarLocateContext.Provider value={locate.contextValue}>
     <SidebarConversationsPlacementContext.Provider value={convPlacement}>
     <InSidebarRoot.Provider value>
-    <aside data-sidebar-root data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"} className="@container flex h-full w-full flex-col bg-canvas">
+    <aside ref={sidebarRoot} data-sidebar-root data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"} className="@container flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
         {/* the head: the assistant, then search (⌘K) as an icon beside it, then the fold to the rail; the main chat is
             Persona chats' first row (a phone's drawer keeps its icon here, where the rows are further down) */}
@@ -669,7 +678,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
 
         {chats && (
           // a rule over each top-level section (Persona chats, Agents) parts them from what is above
-          <div className="mt-2 border-t border-line pt-2">
+          <div ref={personaBlock} className="mt-2 border-t border-line pt-2">
           <Section
             top
             // the rule above gives the room: no section gap over it
@@ -1630,6 +1639,8 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const rowStyle = useAgentRowStyle();
   const engaged = useSidebarEngaged(groupsRef);
   const byUpdate = sort === "updated" && grouping !== "state";
+  // every order that follows activity holds still (the user, 2026-12-11), priority and smart as well as the latest update
+  const activitySorted = sort !== "structural" && grouping !== "state";
   const listMenu = useMenu();
   const machineOrder = useMemo(() => machines.map((m) => m.id), [machines]);
   // smart / priority ordering: keep comparator identity stable across session clicks so open GroupedSessions never
@@ -1692,14 +1703,14 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     foldScope: AGENTS_FOLD,
     rowOrder: byUpdate ? undefined : rowOrder,
     byUpdate,
-    hold: engaged,
+    hold: engaged && activitySorted,
     filters: narrowed,
     bar: null,
     query: listQuery,
     // the to-dos' failure under the chips, lined up with the list's own errors below (the chips' row is padded)
     chips: <><PagedFilterChips filters={dimFilters} machines={machines} />{filter === "unread" && agentIntroducedUnread > 0 && <Suspense fallback={null}><AgentIntroducedUnreadControl count={agentIntroducedUnread} showing={showHiddenAgentIntroduced} onToggleShowing={() => setShowHiddenAgentIntroduced((v) => !v)} /></Suspense>}{todosUnread && <div className="-mx-1"><TodosUnread /></div>}</>,
     heldSeen: pagedHeld,
-  }), [grouping, todoNames, groupings, chooseGrouping, quick, rowOrder, byUpdate, engaged, narrowed, listQuery, dimFilters, machines, filter, agentIntroducedUnread, showHiddenAgentIntroduced, todosUnread, pagedHeld]);
+  }), [grouping, todoNames, groupings, chooseGrouping, quick, rowOrder, byUpdate, engaged, activitySorted, narrowed, listQuery, dimFilters, machines, filter, agentIntroducedUnread, showHiddenAgentIntroduced, todosUnread, pagedHeld]);
   const trimmedQuery = listQuery.trim();
   const quickSelect = quick?.select ?? SHOW_ALL;
   const quickExclude = quick?.exclude ?? SHOW_ALL;
@@ -2042,6 +2053,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const byUpdate = sort === "updated" && shownGrouping !== "state";
   const activityDates = useActivityDates(agents, engaged);
   const activityRanks = useActivityRanks(agents, engaged);
+  const activityPhases = useActivityPhases(agents, engaged);
   const activity = useMemo(() => activityOrder(activityDates), [activityDates]);
   const byPriority = useMemo(() => priorityOrder(activityRanks, activityDates), [activityRanks, activityDates]);
   // By status keeps its own order; smart / priority sort every other grouping (#18750): rows and sections inside each
@@ -2156,8 +2168,9 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const groups = useMemo(() => {
     if (shownGrouping === "space" || shownGrouping === "repo" || shownGrouping === "machine") return [];
     if (shownGrouping === "todo") return [];
-    return buildAgentGroups(unpinned, machines, "state", mutes, undefined, heldOrder);
-  }, [unpinned, machines, shownGrouping, mutes, todos, rowOrder, heldOrder]);
+    // By status holds still under the pointer too (the user, 2026-12-11): sections, ranks and times as of the hold
+    return buildAgentGroups(unpinned, machines, "state", mutes, activity.byUpdated, heldOrder, { phaseOf: activityPhases, rankOf: activityRanks });
+  }, [unpinned, machines, shownGrouping, mutes, todos, rowOrder, heldOrder, activity, activityPhases, activityRanks]);
   // by todo waits for the first GET /todos: the socket pushes the sessions before it answers, and a tree drawn without
   // the todos puts every agent under No to-do for a moment, then moves them under their todos (#2812); the chat list's
   // rows are drawn at once
