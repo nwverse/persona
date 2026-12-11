@@ -123,8 +123,8 @@ func (s *Service) correctTodoCategory(ctx context.Context, id string, categoryID
 	if err != nil {
 		return out, errTodoCategoriesUnavailable
 	}
-	todo, ok := s.todoNow(id)
-	if !ok || todo.isConcern() {
+	todo, ok := s.categorizedTodoNow(id)
+	if !ok || todo.Concern() {
 		return out, db.ErrTodoNotFound
 	}
 	category, known := cfg.Category(categoryID)
@@ -136,7 +136,7 @@ func (s *Service) correctTodoCategory(ctx context.Context, id string, categoryID
 		return assistantwire.TodoCategoryCorrection{}, errTodoCategoriesUnavailable
 	}
 	if known && !category.Paused {
-		if signals, err := s.todoCategorySignals(ctx, todo); err == nil {
+		if signals, err := todo.Signals(ctx); err == nil {
 			out.Rule = signals.SuggestedRule()
 		}
 	}
@@ -153,8 +153,8 @@ func (s *Service) learnTodoCategory(ctx context.Context, id string, categoryID a
 	if err != nil {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoriesUnavailable
 	}
-	todo, ok := s.todoNow(id)
-	if !ok || todo.isConcern() {
+	todo, ok := s.categorizedTodoNow(id)
+	if !ok || todo.Concern() {
 		return assistantwire.TodoCategorySettings{}, db.ErrTodoNotFound
 	}
 	category, ok := cfg.Category(categoryID)
@@ -168,7 +168,7 @@ func (s *Service) learnTodoCategory(ctx context.Context, id string, categoryID a
 	if a := rows[id]; a.CategorySource != assistantwire.TodoCategoryManual || a.CategoryID != categoryID {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoryRuleGone
 	}
-	signals, err := s.todoCategorySignals(ctx, todo)
+	signals, err := todo.Signals(ctx)
 	if err != nil {
 		return assistantwire.TodoCategorySettings{}, errTodoCategoriesUnavailable
 	}

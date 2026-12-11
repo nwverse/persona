@@ -148,7 +148,7 @@ func (s *Service) todoCategoryJobMatches(ctx context.Context, job todoCategoryJo
 	}
 	ctx, cancel := context.WithTimeout(ctx, todoCategoryStoreWait)
 	defer cancel()
-	todo, ok := s.todoNow(job.id)
+	todo, ok := s.categorizedTodoNow(job.id)
 	if !ok {
 		return false
 	}
@@ -156,7 +156,7 @@ func (s *Service) todoCategoryJobMatches(ctx context.Context, job todoCategoryJo
 	if err != nil || rows[job.id].CategorySource != "" {
 		return false
 	}
-	signals, err := s.todoCategorySignals(ctx, todo)
+	signals, err := todo.Signals(ctx)
 	return err == nil && job.signals.Equal(signals)
 }
 
