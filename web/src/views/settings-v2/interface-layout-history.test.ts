@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { setPairedToken } from "../../lib/api";
+import { clearFeedCache, feedCacheScope, scopedKey } from "../../lib/feed-cache";
 import {
   uIPlacementID,
   uIPlacementManagerID,
@@ -25,6 +27,7 @@ import {
   LAYOUT_HISTORY_COOLDOWN_MS,
   LAYOUT_HISTORY_MAX_ENTRIES,
   LAYOUT_HISTORY_STORAGE_PREFIX,
+  layoutHistoryStore,
   summarizeLayoutPayload,
   type LayoutHistoryPayload,
 } from "./interface-layout-history";
@@ -552,5 +555,56 @@ describe("interface-layout-history store & anti-churn coalescing", () => {
       hasOverviewCustom: true,
       regionIds: ["core/conversation.header", "core/navigation.sidebar-header"],
     });
+  });
+
+  it("partitions persisted layout history per sign-in and clears it on sign-out or account switch", () => {
+    localStorage.clear();
+    clearFeedCache();
+
+    // Signed out: reads return empty and writes do not persist to shared localStorage.
+    expect(layoutHistoryStore.getEntries("web:regular")).toEqual([]);
+    expect(
+      layoutHistoryStore.captureBeforeAction("web:regular", makePayload("signed-out"), "before_restore"),
+    ).toBe(false);
+    expect(localStorage.length).toBe(0);
+
+    // Account A signs in, starts an edit session, and captures snapshots under feedCacheScope/scopedKey.
+    setPairedToken("token-account-a");
+    const scopeA = feedCacheScope();
+    expect(scopeA).not.toBeNull();
+    const expectedKeyA = scopedKey(scopeA, `${LAYOUT_HISTORY_STORAGE_PREFIX}web:regular`);
+    expect(expectedKeyA).not.toBeNull();
+
+    expect(
+      layoutHistoryStore.recordEdit("web:regular", makePayload("account-a-base"), makePayload("account-a-pending"))
+        .capturedBaseline,
+    ).toBe(true);
+    expect(layoutHistoryStore.hasActiveSession("web:regular")).toBe(true);
+    expect(layoutHistoryStore.getEntries("web:regular")).toHaveLength(1);
+    expect(localStorage.getItem(expectedKeyA!)).not.toBeNull();
+
+    // Account B signs in on the same browser: Account A's snapshots and pending session are fenced and cleared.
+    setPairedToken("token-account-b");
+    expect(layoutHistoryStore.hasActiveSession("web:regular")).toBe(false);
+    expect(layoutHistoryStore.getEntries("web:regular")).toEqual([]);
+    expect(localStorage.getItem(expectedKeyA!)).toBeNull();
+    // Sealing after account switch must not leak Account A's pending state into Account B.
+    expect(layoutHistoryStore.sealSession("web:regular")).toBe(false);
+    expect(layoutHistoryStore.getEntries("web:regular")).toEqual([]);
+
+    // Account B saves its own snapshot cleanly.
+    expect(
+      layoutHistoryStore.captureBeforeAction("web:regular", makePayload("account-b-only"), "before_restore"),
+    ).toBe(true);
+    const scopeB = feedCacheScope();
+    const expectedKeyB = scopedKey(scopeB, `${LAYOUT_HISTORY_STORAGE_PREFIX}web:regular`);
+    expect(layoutHistoryStore.getEntries("web:regular")).toHaveLength(1);
+    expect(localStorage.getItem(expectedKeyB!)).not.toBeNull();
+
+    // Sign-out calls clearFeedCache(): removes Account B's persisted layout history immediately.
+    localStorage.removeItem("persona.token");
+    clearFeedCache();
+    expect(localStorage.getItem(expectedKeyB!)).toBeNull();
+    expect(layoutHistoryStore.getEntries("web:regular")).toEqual([]);
   });
 });

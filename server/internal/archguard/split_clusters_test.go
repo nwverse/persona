@@ -325,6 +325,11 @@ var movedClusters = []struct {
 	// tools.go, fleet_tools.go, fleet_ix.go and fleet_routes.go call) matches neither prefix; the root's integration
 	// tests keep their files' names, and secret_fill.go and secret_handoff.go (the hand-off types) stay in the root.
 	{"assistant", "assistant/secrets", []string{"secret_store", "secret_run"}, nil},
+	// The built-in manager's own database (#7891): where it runs, the provisioning of its database, the one move of its
+	// data with the free-space check, the share a manager on the hub's database holds and drop-shared-tables' drop, a
+	// leaf package with no Host that main.go calls. owndb_wire.go (drop-shared-tables' command, which reads hub.json)
+	// matches no prefix; the root's owndb_test.go keeps the database kit its tests share.
+	{"assistant", "assistant/owndb", []string{"owndb.go", "drop_shared", "freespace_"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
