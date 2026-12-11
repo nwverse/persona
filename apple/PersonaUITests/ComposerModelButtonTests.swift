@@ -1,10 +1,12 @@
 import XCTest
 
 /// The composer's model button is drawn in a view graph of its own (`ComposerModesMenu` in a `MenuIsland`, #29052), which
-/// holds the traits the page hands down: what the page sets on the composer reaches it only as the island's root carries
-/// it. Disabled while the conversation cannot take a message (a view-only session, its manager offline), enabled again
-/// once it can, and in the style's font design (Clay's rounded words; the button's width and the screenshot say it).
-/// Against scripts/mock/mock_hub.py with the default managers (工作 has the MacBook; `/mock/session_send`,
+/// holds the traits the page hands down, and with them the page's environment as it was when the island appeared: what
+/// the page changes on the composer later reaches it only as the island's root carries it. Disabled while the
+/// conversation cannot take a message (a view-only session, its manager offline), enabled again once it can, also in a
+/// chat opened while it could not and left a moment meanwhile, and in the style's font design (Clay's rounded words; the
+/// button's width and the screenshot say it).
+/// Against scripts/mock/mock_hub.py with the default managers (`m-3fa21c` has the MacBook; `/mock/session_send`,
 /// `/mock/manager_online`):
 ///   PORT=<port> MOCK_AGENTS=1 python3 scripts/mock/mock_hub.py &
 ///   TEST_RUNNER_PERSONA_COMPOSER_HUB=http://127.0.0.1:<port> xcodebuild test … -only-testing:PersonaUITests/ComposerModelButtonTests
@@ -14,7 +16,7 @@ final class ComposerModelButtonTests: XCTestCase {
     private var app: XCUIApplication!
     private static let widget = "macbook/a1f3c2d4-0000-4000-8000-000000000001"
     private static let widgetSession = "a1f3c2d4-0000-4000-8000-000000000001"
-    /// 工作, the manager the MacBook is on.
+    /// The manager the MacBook is on.
     private static let work = "m-3fa21c"
 
     override func setUpWithError() throws {
@@ -95,6 +97,32 @@ final class ComposerModelButtonTests: XCTestCase {
         try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: dir).appendingPathComponent(file))
     }
 
+    /// A draft typed while the chat takes messages, left for the next launch (drafts are kept per conversation): it keeps
+    /// the composer open, its model button showing, when the chat opens again and cannot take messages.
+    @MainActor private func leaveDraft() {
+        launch()
+        _ = openComposer()
+        sleep(2) // drafts are saved a moment later
+        app.terminate()
+    }
+
+    /// The chat opened again, its composer open with the draft; the field cannot be tapped while the chat is disabled.
+    @MainActor private func reopenWithDraft() -> XCUIElement {
+        launch()
+        let modes = app.buttons["shell-composer-modes"]
+        XCTAssertTrue(modes.waitForExistence(timeout: 20), "the composer's model button, kept by the draft:\n\(app.debugDescription)")
+        return modes
+    }
+
+    /// Out of the app and back, as the user leaves it a moment: on the way the island takes its traits again, and the
+    /// page's environment with them, while the chat still cannot take messages; back in front the app connects again and
+    /// reads the manager list.
+    @MainActor private func leaveAndComeBack() {
+        XCUIDevice.shared.press(.home)
+        sleep(3)
+        app.activate()
+    }
+
     /// The draft goes, so the next run starts without it (drafts are kept per conversation).
     @MainActor private func clearDraft() {
         let field = app.descendants(matching: .any)["shell-composer-field"].firstMatch
@@ -125,7 +153,7 @@ final class ComposerModelButtonTests: XCTestCase {
     @MainActor func testTheModelButtonComesBackWithItsManager() {
         launch()
         let modes = openComposer()
-        XCTAssertTrue(becomes(modes, enabled: true), "the model button while 工作 is online")
+        XCTAssertTrue(becomes(modes, enabled: true), "the model button while its manager is online")
         mock("manager_online?id=\(Self.work)&online=0")
         let disabled = becomes(modes, enabled: false, within: 15)
         keep("manager-offline")
@@ -135,6 +163,46 @@ final class ComposerModelButtonTests: XCTestCase {
         keep("manager-back")
         print("TRUTH composer model button, manager back online: \(modes.isEnabled ? "enabled" : "disabled")")
         XCTAssertTrue(enabled, "the model button is enabled again once the manager is back")
+        clearDraft()
+    }
+
+    // Opened while the session is view-only (a draft kept from before keeps the composer open), the model button is
+    // disabled, and enabled once the session takes messages again, also after the user left the app a moment meanwhile:
+    // the island took the page's environment, disabled, with its traits, and only its root can enable it again.
+    @MainActor func testAChatOpenedViewOnlyEnablesTheModelButtonLater() {
+        leaveDraft()
+        mock("session_send?mid=macbook&sid=\(Self.widgetSession)&send=0")
+        let modes = reopenWithDraft()
+        let disabled = becomes(modes, enabled: false)
+        keep("opened-view-only")
+        XCTAssertTrue(disabled, "the model button of a chat opened view-only is disabled")
+        leaveAndComeBack()
+        XCTAssertTrue(becomes(modes, enabled: false), "still disabled back in the app")
+        mock("session_send?mid=macbook&sid=\(Self.widgetSession)&send=1")
+        let enabled = becomes(modes, enabled: true, within: 15)
+        keep("opened-view-only-then-sends")
+        print("TRUTH composer model button, opened view-only, then takes messages: \(modes.isEnabled ? "enabled" : "disabled")")
+        XCTAssertTrue(enabled, "enabled once the session takes messages")
+        clearDraft()
+    }
+
+    // Opened while its manager is offline, the model button is disabled, and enabled once the manager is back. The chat
+    // learns that from the manager list, which the app reads again when it connects: here as it comes back to the front
+    // after the user left it a moment (against the mock, the `managers` event alone did not have it read the list again).
+    @MainActor func testAChatOpenedWhileItsManagerIsOfflineEnablesTheModelButtonLater() {
+        leaveDraft()
+        mock("manager_online?id=\(Self.work)&online=0")
+        let modes = reopenWithDraft()
+        let disabled = becomes(modes, enabled: false, within: 15)
+        keep("opened-manager-offline")
+        XCTAssertTrue(disabled, "the model button of a chat opened while its manager is offline is disabled")
+        mock("manager_online?id=\(Self.work)&online=1")
+        leaveAndComeBack()
+        let enabled = becomes(modes, enabled: true, within: 20)
+        keep("opened-manager-offline-then-back")
+        let field = app.descendants(matching: .any)["shell-composer-field"].firstMatch
+        print("TRUTH composer model button, opened with the manager offline, then back: \(modes.isEnabled ? "enabled" : "disabled") (the field: \(field.isEnabled ? "enabled" : "disabled"))")
+        XCTAssertTrue(enabled, "enabled once the manager is back")
         clearDraft()
     }
 
