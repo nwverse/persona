@@ -2074,32 +2074,6 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		return t, nil
 	}
 
-	var noticeBefore string
-	if approveNotice {
-		proposal := args
-		if a.ID != "" {
-			prev, ok := s.ScheduledTask(ctx, a.ID)
-			if !ok || prev.Space != space {
-				return "", fmt.Errorf("no task %q (list_followups lists them)", a.ID)
-			}
-			noticeBefore = prev.NoticeBasis()
-			proposal, _ = json.Marshal(map[string]any{"changes": args, "saved_title": prev.Title, "saved_prompt": prev.Prompt})
-		}
-		askedAt := time.Now().UTC()
-		answer, err := s.host.Ask(ctx, proto.Interaction{
-			ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission,
-			ToolName: "schedule_routine", ToolInput: proposal, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection,
-			Summary:   "Allow this routine to send its briefing even in low-distraction mode?",
-			CreatedAt: askedAt, ExpiresAt: askedAt.Add(s.host.SettingCardWait()),
-		})
-		if err != nil {
-			return "", err
-		}
-		if !answer.UserAllowed() {
-			return "The owner did not approve the briefing notification. The routine was not changed.", nil
-		}
-	}
-
 	// Prepare and validate the candidate task before showing any confirmation card
 	// so invalid arguments, missing IDs, or owner-only restrictions fail immediately.
 	mayBeMain := s.mayBeMainNow(ctx)
@@ -2154,6 +2128,9 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		}
 	}
 	if hasOld && old.Space != space {
+		if approveNotice { // the briefing notice is granted only to a routine of the caller's own space
+			return "", fmt.Errorf("no task %q (list_followups lists them)", a.ID)
+		}
 		if err := s.host.ConfirmOutboundOrErr(ctx, machine, self, "", "", "schedule_routine", strings.TrimSpace(a.Title+"\n"+a.Prompt), "update routine "+textfmt.FirstNonEmpty(title, old.Title, old.ID), args, "the routine was not changed"); err != nil {
 			return "", err
 		}
@@ -2200,7 +2177,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				sc.Mu.Unlock()
 				return "", errors.New("page_id: retry updating this dashboard routine")
 			}
-			if approveNotice && prev.NoticeBasis() != noticeBefore {
+			if approveNotice && prev.NoticeBasis() != old.NoticeBasis() {
 				sc.Mu.Unlock()
 				if checkStale {
 					return "", approvalops.ErrStale
@@ -2345,19 +2322,6 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	touchesRecurring := !hasOld || old.Repeat != RepeatOnce || candidate.Repeat != RepeatOnce
 	needsConsent := touchesRecurring && !isPurePause && !isDraftPage && !isNoOpEdit
 
-	if !needsConsent {
-		if runIf != nil && !unchangedRunIf {
-			approved, err := s.ApproveRoutineCheck(ctx, machine, self, runIf)
-			if err != nil {
-				return "", err
-			}
-			if !approved {
-				return "The owner did not approve the pre-run command. The routine was not changed.", nil
-			}
-		}
-		return commitRoutine(ctx, false)
-	}
-
 	action := recurringConsentCreate
 	var prevCopy *Task
 	var targetTitle string
@@ -2383,7 +2347,18 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		Previous:      prevCopy,
 		NewRunIf:      newRunIf,
 	}
-	if s.ownerExplicitlyRequestedRecurring(ctx, consentReq) {
+	// One server-side reading of this turn answers both cards below: a change the owner asked for in so many words
+	// (the check user_requested needs to skip the consent card) needs neither, and push "every" then records the
+	// low-distraction notice grant as an approved card would (applyRoutineArgs).
+	ownerAsked := (needsConsent || approveNotice) && s.ownerExplicitlyRequestedRecurring(ctx, consentReq)
+	if approveNotice && !ownerAsked {
+		if allowed, err := s.askBriefingNotice(ctx, machine, self, args, prevCopy); err != nil {
+			return "", err
+		} else if !allowed {
+			return "The owner did not approve the briefing notification. The routine was not changed.", nil
+		}
+	}
+	if !needsConsent || ownerAsked {
 		if newRunIf != nil {
 			approved, err := s.ApproveRoutineCheck(ctx, machine, self, runIf)
 			if err != nil {
@@ -2407,6 +2382,23 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	return s.confirmRecurringTask(ctx, consentReq, func(applyCtx context.Context, _ proto.Resolution) (string, error) {
 		return commitRoutine(applyCtx, true)
 	})
+}
+
+// askBriefingNotice asks the owner on a card whether a routine set to push "every" may send its briefing even in
+// low-distraction mode; prev is the saved routine an edit changes (nil for a new one).
+func (s *Component) askBriefingNotice(ctx context.Context, machine, self string, args json.RawMessage, prev *Task) (bool, error) {
+	proposal := args
+	if prev != nil {
+		proposal, _ = json.Marshal(map[string]any{"changes": args, "saved_title": prev.Title, "saved_prompt": prev.Prompt})
+	}
+	askedAt := time.Now().UTC()
+	answer, err := s.host.Ask(ctx, proto.Interaction{
+		ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission,
+		ToolName: "schedule_routine", ToolInput: proposal, SessionTitle: "Persona", DecisionClass: proto.DecisionDirection,
+		Summary:   "Allow this routine to send its briefing even in low-distraction mode?",
+		CreatedAt: askedAt, ExpiresAt: askedAt.Add(s.host.SettingCardWait()),
+	})
+	return err == nil && answer.UserAllowed(), err
 }
 
 var launcherName = lazyre.New(`^[A-Za-z_][A-Za-z0-9_-]*$`)

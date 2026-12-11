@@ -24,8 +24,8 @@ func TestScheduleToolsTakePush(t *testing.T) {
 	tool := func(session, name string, args map[string]any) (string, error) {
 		attestScheduleOwner(t, h, "server", session)
 		args["user_requested"] = true
-		raw, _ := json.Marshal(args)
-		return h.runTool(ctx, "server", session, name, raw)
+		res := awaitConsentResult(t, startConsentToolCall(t.Context(), h, "server", session, name, args)) // no card waits
+		return res.out, res.err
 	}
 	only := func(prefix string) schedule.Task {
 		t.Helper()
@@ -43,19 +43,10 @@ func TestScheduleToolsTakePush(t *testing.T) {
 		}
 		return found[0]
 	}
-	setEvery := func(id string, allow bool) (string, error) {
-		t.Helper()
-		shown := make(chan proto.Interaction, 1)
-		go answerArchiveCard(t, h, allow, shown)
-		ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		defer cancel()
-		attestScheduleOwner(t, h, "server", "main")
-		raw, _ := json.Marshal(map[string]any{"id": id, "push": "every", "user_requested": true})
-		out, err := h.runTool(ctx, "server", "main", "schedule_routine", raw)
-		if card := <-shown; card.ToolName != "schedule_routine" || card.Kind != proto.IxPermission {
-			t.Fatalf("briefing approval card: %+v", card)
-		}
-		return out, err
+	// The owner asks for push every in this turn: the notice is granted with no card (the card's own tests are the
+	// schedule component's TestScheduleRoutineNotice*).
+	setEvery := func(id string) (string, error) {
+		return tool("main", "schedule_routine", map[string]any{"id": id, "push": "every"})
 	}
 
 	out, err := tool("main", "schedule_routine", map[string]any{"title": "日报", "prompt": "有要紧的才告诉我", "time": "18:00", "push": "asked"})
@@ -69,10 +60,7 @@ func TestScheduleToolsTakePush(t *testing.T) {
 	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "enabled": false}); err != nil || only("rt_").Push != schedule.PushAsked {
 		t.Fatalf("a change without push keeps it: %v %+v", err, only("rt_"))
 	}
-	if out, err := setEvery(rt.ID, false); err != nil || !strings.Contains(out, "did not approve") || only("rt_").EveryRunNotice {
-		t.Fatalf("denied briefing approval was saved: %q %v %+v", out, err, only("rt_"))
-	}
-	if _, err := setEvery(rt.ID, true); err != nil || only("rt_").Push != schedule.PushEvery || !only("rt_").ScheduledBriefingAllowed() {
+	if _, err := setEvery(rt.ID); err != nil || only("rt_").Push != schedule.PushEvery || !only("rt_").ScheduledBriefingAllowed() {
 		t.Fatalf("push every: %v %+v", err, only("rt_"))
 	}
 	if _, err := tool("main", "schedule_routine", map[string]any{"id": rt.ID, "enabled": true}); err != nil ||
@@ -116,7 +104,7 @@ func TestScheduleToolsTakePush(t *testing.T) {
 		t.Fatal(err)
 	}
 	// schedule_routine with an id changes any task's push, and only that.
-	if _, err := setEvery(fu.ID, true); err != nil {
+	if _, err := setEvery(fu.ID); err != nil {
 		t.Fatal(err)
 	}
 	if got := only("fu_"); got.Push != schedule.PushEvery || got.Repeat != schedule.RepeatInterval || got.EveryMinutes != 5 || !got.ScheduledBriefingAllowed() {
@@ -157,12 +145,11 @@ func TestNewRecurringTasksDefaultToPushAsked(t *testing.T) {
 		t.Helper()
 		attestScheduleOwner(t, h, "server", session)
 		args["user_requested"] = true
-		raw, _ := json.Marshal(args)
-		out, err := h.runTool(ctx, "server", session, name, raw)
-		if err != nil {
-			t.Fatalf("%s(%v): %v", name, args, err)
+		res := awaitConsentResult(t, startConsentToolCall(t.Context(), h, "server", session, name, args)) // no card waits
+		if res.err != nil {
+			t.Fatalf("%s(%v): %v", name, args, res.err)
 		}
-		return out
+		return res.out
 	}
 	byTitle := func(title string) schedule.Task {
 		t.Helper()
@@ -241,7 +228,7 @@ func TestNewRecurringTasksDefaultToPushAsked(t *testing.T) {
 	if strings.Contains(out, "notify_user") {
 		t.Fatalf("daily routine with push=every should push every run: %q", out)
 	}
-	if got := byTitle("daily-explicit"); got.Repeat != schedule.RepeatDaily || got.Push != schedule.PushEvery {
+	if got := byTitle("daily-explicit"); got.Repeat != schedule.RepeatDaily || got.Push != schedule.PushEvery || !got.ScheduledBriefingAllowed() {
 		t.Fatalf("daily routine with push=every: %+v", got)
 	}
 }
