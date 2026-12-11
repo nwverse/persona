@@ -66,14 +66,14 @@ func (f *hubST) answerNode(method string, answer func(machine string, params jso
 	f.nodes[method] = answer
 }
 
-// setDevices is the root fake's devices: the hub lists these machines instead of one online machine per machine it
-// has sessions on. The machines' sessions and calls stay the hub's.
+// setDevices is the root fake's devices: from now on the hub lists these machines instead of one online machine per
+// machine it has sessions on, also after its sessions, locale or machine change and to a Service made on it later.
+// The machines' sessions and calls stay the hub's.
 func (f *hubST) setDevices(devices ...assistantwire.Device) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, b := range f.bases {
-		b.SetDevices(devices...)
-	}
+	f.devices = append([]assistantwire.Device{}, devices...)
+	f.syncLocked()
 }
 
 // call is the root fake's DeviceCall: a machine the hub does not have is no device; then a test's own answer; then
