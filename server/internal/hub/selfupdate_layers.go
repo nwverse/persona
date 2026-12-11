@@ -34,7 +34,7 @@ func (u *updater) layersLocked(now time.Time, managers []updatelayers.ManagerInp
 	}
 	var busy []assistantwire.SwitchRef
 	for _, b := range u.busy {
-		busy = append(busy, assistantwire.SwitchRef{Kind: "conversation", ID: assistantwire.SwitchRefID(b.SessionID), Title: b.Title})
+		busy = append(busy, assistantwire.SwitchRef{Kind: assistantwire.SwitchRefConversation, ID: assistantwire.SwitchRefID(b.SessionID), Title: b.Title})
 	}
 	hub := updatelayers.NewHubInput(u.state, assistantwire.SwitchVersion{Version: u.h.version, Build: u.h.build.Number}, to, busy, nil)
 	l := updatelayers.Build(now, "", 0, to, hub, managers, nodes)

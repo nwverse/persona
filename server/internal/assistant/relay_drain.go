@@ -1300,7 +1300,7 @@ func (s *Service) sweepRelayQueueAlerts(ctx context.Context, now time.Time) {
 	}
 	threshold := time.Duration(mins) * time.Minute
 	type alertItem struct {
-		to, from, excerpt               string
+		to, from, excerpt, attemptWait  string
 		idx, pos, total                 int
 		queuedAt                        time.Time
 		waited                          time.Duration
@@ -1327,7 +1327,7 @@ func (s *Service) sweepRelayQueueAlerts(ctx context.Context, now time.Time) {
 			}
 			m.QueueAlerted = true
 			alerts = append(alerts, alertItem{
-				to: to, from: m.From, excerpt: clip(oneLine(m.Text), 120),
+				to: to, from: m.From, excerpt: clip(oneLine(m.Text), 120), attemptWait: m.attemptWaitKey(),
 				idx: j, pos: j + 1, total: len(q), queuedAt: m.queuedSince(), waited: now.Sub(m.queuedSince()),
 				ownerTurn: ownerTurn, ownerPres: ownerPres, rateLimit: m.Due.After(now),
 			})
@@ -1362,7 +1362,7 @@ func (s *Service) sweepRelayQueueAlerts(ctx context.Context, now time.Time) {
 		}
 		text := supervisequeue.RenderRelayQueueTimeout(
 			lang, promptLang, loc, a.to, name, a.excerpt, a.queuedAt, a.waited,
-			running, starting, a.ownerTurn, a.ownerPres, a.rateLimit, offline, a.pos, a.total,
+			running, starting, a.ownerTurn, a.ownerPres, a.rateLimit, offline, a.pos, a.total, a.attemptWait,
 		)
 		s.relayOrQueue(ctx, a.from, relayMsg{From: a.to, FromTitle: name, Tool: relaypriority.RelayAlertTool, Text: text, At: now.UTC()})
 	}

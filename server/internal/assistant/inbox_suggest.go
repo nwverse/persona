@@ -258,6 +258,11 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		b.mu.Unlock()
 		return "", nil, nil, false, nil, errSuggestion{"this inbox item is not eligible for task links"}
 	}
+	if err := inboxautoagent.CheckAgentTierAdmission(it.ResponseTier, in.Kind, in.Text, in.Session, in.Cwd,
+		in.Handback, from != nil, it.ReplyInstruction != nil || chainReplyInstruction(it.Chain) != nil); err != nil {
+		b.mu.Unlock()
+		return "", nil, nil, false, nil, errSuggestion{err.Error()}
+	}
 	if in.Reported != nil && !it.open() {
 		b.mu.Unlock()
 		return "", nil, nil, false, nil, errReportedFiled
@@ -555,7 +560,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 	}
 	var card *MessageCard
 	var handed *handoffCard
-	stop, autoStartNow, autoNotifyReady := false, false, false
+	stop, autoStartNow, autoStartFuture, autoNotifyReady := false, false, false, false
 	autoNotifyTrigger := 0
 	if from == nil && in.Kind == "" && in.Follow == nil && it.open() && it.Handling != nil && it.Handling.State == HandlingLooking &&
 		(in.TaskLink == nil || strings.TrimSpace(in.Recap) != "" || in.Reported != nil) {
@@ -620,8 +625,8 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 				lastAuto = it.Agent.AutoStartOf
 			}
 			if b.policyTwin(it) != TwinNever {
-				g.AutoStartAt, g.AutoStartPaused = inboxautoagent.PlanSchedule(
-					cfg.Agent, b.policyAutoAgent(it), in.Kind, in.Handback, from != nil, it.open(), it.Last, lastAuto, now, loc)
+				g.AutoStartAt, g.AutoStartPaused = inboxautoagent.PlanScheduleForTier(
+					cfg.Agent, b.policyAutoAgent(it), it.ResponseTier, in.Kind, in.Handback, from != nil, it.open(), it.Last, lastAuto, now, loc)
 			}
 		}
 		if in.Kind == SuggestHandoff {
@@ -640,6 +645,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		it.SuggestSeq++
 		it.Suggestion = g
 		autoStartNow = g.AutoStartAt != nil && !g.AutoStartAt.After(now)
+		autoStartFuture = g.AutoStartAt != nil && g.AutoStartAt.After(now)
 		if from == nil && it.Agent != nil && it.Agent.AutoAgentNotify != nil && it.Agent.AutoAgentNotify.AgentStopped {
 			if inboxautoagent.ShouldNotifyOnSuggestion(in.Kind, in.Outcome, in.Handback) {
 				autoNotifyReady, autoNotifyTrigger = true, it.Agent.AutoAgentNotify.TriggerVersion
@@ -694,7 +700,7 @@ suggestionKept:
 		}
 	}
 	if from == nil && it.Agent != nil {
-		it.Agent.RecoveryAttempts = 0
+		it.Agent.RecoveryAttempts, it.Agent.TurnRetries = 0, 0
 	}
 	id := it.ID
 	version := it.SuggestSeq
@@ -714,6 +720,8 @@ suggestionKept:
 	}
 	if autoStartNow {
 		go checkInboxAutoAgents(context.WithoutCancel(ctx), s, time.Now())
+	} else if autoStartFuture {
+		syncInboxAutoStartWake(s, cfg.Agent, time.Now())
 	}
 	if card != nil {
 		s.messageCard(ctx, id, *card)

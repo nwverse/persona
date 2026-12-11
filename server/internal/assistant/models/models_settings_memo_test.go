@@ -177,8 +177,8 @@ func TestModelConfigMemoChangesNoAnswer(t *testing.T) {
 		if p.ID == "kb" && (p.Effective.Provider != "launcher.api2" || p.Effective.Model != "large") {
 			t.Fatalf("kb: %+v", p.Effective)
 		}
-		if p.ID == "inbox.triage" && p.Effective.Provider != "launcher.api1" {
-			t.Fatalf("inbox.triage falls back past the hidden api0: %+v", p.Effective)
+		if p.ID == "inbox.triage" && (p.Effective.Provider != "launcher.api2" || p.Effective.Model != "large") {
+			t.Fatalf("inbox.triage follows the explicit KB binding: %+v", p.Effective)
 		}
 	}
 }
@@ -221,8 +221,8 @@ func TestModelConfigMemoEndsWithItsRequest(t *testing.T) {
 		}
 		return out.Providers, triage
 	}
-	if _, triage := page(); triage.Provider != "launcher.api1" {
-		t.Fatalf("inbox.triage did not fall back past the hidden api0: %+v", triage)
+	if _, triage := page(); triage.Provider != "launcher.api1" || triage.Model != "small" {
+		t.Fatalf("inbox.triage did not follow the edited KB binding: %+v", triage)
 	}
 	if r := request(s, "PUT", "/api/v1/launchers/api1", `{"kind":"api","base_url":"https://api1.example.com","model":"newer"}`); r.Code != 200 {
 		t.Fatalf("%d %s", r.Code, r.Body.String())
@@ -230,6 +230,9 @@ func TestModelConfigMemoEndsWithItsRequest(t *testing.T) {
 	providers, _ := page()
 	if i := slices.IndexFunc(providers, func(p ModelProvider) bool { return p.ID == "launcher.api1" }); i < 0 || providers[i].Model != "newer" {
 		t.Fatalf("the next page kept the old provider: %+v", providers)
+	}
+	if r := modelRequest(s, "PUT", "kb", fmt.Sprintf(`{"revision":%d,"provider":null}`, put.Purpose.Revision)); r.Code != 200 {
+		t.Fatalf("restore automatic KB selection: %d %s", r.Code, r.Body.String())
 	}
 	if r := request(s, "POST", "/api/v1/launchers/api0/restore", ""); r.Code != 200 {
 		t.Fatalf("%d %s", r.Code, r.Body.String())

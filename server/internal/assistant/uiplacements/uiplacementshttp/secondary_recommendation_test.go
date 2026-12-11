@@ -1,6 +1,7 @@
 package uiplacementshttp
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"strings"
@@ -120,16 +121,231 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 					t.Errorf("%s placements = %v, want %v", projection.scope, got, projection.want)
 				}
 			}
-			for _, bucket := range state.Effective {
-				if bucket.RegionID != tc.region {
-					continue
+		})
+	}
+}
+
+func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, nil, nil)
+	state := response[assistantwire.UIPlacementState](t,
+		uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath, "example-hub", "full", nil), http.StatusOK)
+
+	// Compare the full scope projection so an unsupported control fails alongside a wrong default.
+	for _, tc := range []struct {
+		region                       assistantwire.UIPlacementRegionID
+		android, harmony, ios, macos string
+		harmonyRegular               *string
+	}{
+		{
+			region:  "core/inbox.list-toolbar",
+			android: "filters=pinned search=pinned source-scopes=pinned selection-actions=pinned",
+			harmony: `
+				filters=pinned search=pinned folders=pinned source-scopes=pinned history=pinned
+				history-refresh=pinned selection-actions=pinned`,
+			ios: `
+				filters=pinned search=pinned folders=pinned source-scopes=pinned history=pinned
+				selection-actions=pinned`,
+			macos: "history=pinned",
+		},
+		{
+			region:  "core/inbox.detail-toolbar",
+			android: "hand-off=pinned detail-status=pinned reply-quote=pinned",
+			harmony: "create-todo=pinned hand-off=pinned detail-status=pinned reply-quote=pinned",
+			ios:     "create-todo=more open-source=pinned hand-off=pinned detail-status=more reply-quote=more",
+		},
+		{
+			region:  "core/tasks.board-toolbar",
+			android: "board-find=pinned open-detail=pinned",
+			harmony: "board-find=pinned open-detail=pinned",
+			ios:     "board-find=pinned open-detail=pinned",
+		},
+		{
+			region:  "core/tasks.detail-toolbar",
+			android: "done-check=pinned quiet=more delete=more",
+			harmony: "done-check=pinned quiet=pinned delete=pinned open-deliverables=pinned handoff=pinned",
+			ios:     "quiet=more delete=more handoff=pinned",
+		},
+		{
+			region: "core/agents.directory-actions",
+			android: `
+				directory-search=more directory-filters=pinned directory-grouping=pinned directory-sort=more
+				directory-style=more directory-new-agent=pinned directory-terminal-history=more
+				directory-new-in-group=pinned directory-group-actions=more`,
+			harmony: `
+				directory-search=more directory-filters=pinned directory-grouping=pinned directory-style=more
+				directory-new-agent=pinned directory-new-in-group=more directory-group-actions=more`,
+			ios: `
+				directory-search=hidden directory-filters=pinned directory-grouping=more directory-sort=more
+				directory-style=more directory-new-agent=pinned directory-shell=more directory-new-in-group=pinned
+				directory-group-actions=more`,
+			macos: "directory-search=pinned directory-filters=pinned",
+			harmonyRegular: new(`
+				directory-search=pinned directory-filters=pinned directory-grouping=more directory-new-agent=pinned
+				directory-new-in-group=more directory-group-actions=more`),
+		},
+		{
+			region: "core/agents.row-menu",
+			android: `
+				row-seen=more row-attach=more row-pin=more row-rename=more row-mute=more row-hand-off=more
+				row-link-todo=more row-unlink-todo=more row-copy-folder=more row-copy-resume=more row-archive=more
+				row-close=more row-delete=more`,
+			harmony: "row-seen=more row-pin=more row-rename=more row-mute=more row-close=more row-delete=more",
+			ios: `
+				row-seen=more row-attach=more row-pin=more row-rename=more row-mute=more row-hand-off=more
+				row-link-todo=more row-unlink-todo=more row-move-direction=more row-copy-folder=more
+				row-copy-resume=more row-close=more row-delete=more`,
+		},
+		{
+			region: "core/agents.worktree-actions",
+			android: `
+				worktree-new-child=more worktree-rename=more worktree-copy-name=more worktree-copy-path=more
+				worktree-delete=more`,
+			harmony: `
+				worktree-open=more worktree-new-agent=more worktree-new-child=more worktree-rename=more
+				worktree-copy-name=more worktree-copy-path=more worktree-parent=more worktree-delete=more
+				worktree-close-space=more`,
+			ios: `
+				worktree-open=more worktree-new-agent=more worktree-new-child=more worktree-rename=more
+				worktree-copy-name=more worktree-copy-path=more worktree-parent=more worktree-delete=more`,
+		},
+		{
+			region: "core/agents.history-actions",
+			android: `
+				history-filter=pinned history-resume=pinned history-refresh=pinned history-restore=pinned
+				history-compare-runs=more`,
+			harmony: "history-filter=pinned history-restore=pinned",
+			ios:     "history-restore=pinned",
+		},
+		{
+			region:  "core/agents.workspace-board-toolbar",
+			android: "board-select=pinned board-move=more board-pin=more board-rename=more board-reorder=more",
+		},
+		{
+			region:  "core/terminal.history-and-pane-actions",
+			android: "new=pinned wrap=more settings=pinned",
+			harmony: "new=pinned history=pinned rename-tab=pinned close-tab=pinned shortcuts=pinned",
+			ios: `
+				new=pinned history=pinned rename-tab=more close-tab=more shortcuts=pinned wrap=pinned
+				settings=pinned reconnect=pinned`,
+		},
+		{
+			region:  "core/files.preview-toolbar",
+			android: "view-mode=more preview-reload=more",
+			harmony: `
+				view-mode=pinned edit=pinned preview-port=pinned archive-entry-download=pinned
+				archive-filter=pinned`,
+			ios: `
+				view-mode=more edit=more preview-reload=more preview-port=pinned archive-entry-download=more
+				archive-filter=pinned`,
+		},
+		{
+			region:  "core/files.browser-toolbar",
+			android: "hidden-files=more download=more rename=more move=more copy-path=more delete=more",
+			harmony: `
+				hidden-files=more new-folder=more new-text=more upload=more open=more download=more rename=more
+				move=more copy-to=more copy-path=more delete=more`,
+			ios: `
+				hidden-files=more new-folder=more new-text=more upload=more download=more rename=more move=more
+				copy-to=more copy-path=more delete=more`,
+		},
+		{
+			region:         "core/files.workspace-tabs",
+			android:        "workspace-browser=pinned workspace-git=pinned git-refresh=pinned git-history=pinned",
+			harmony:        "workspace-browser=more workspace-git=more git-refresh=more git-history=pinned",
+			harmonyRegular: new("workspace-browser=pinned workspace-git=pinned git-refresh=more git-history=pinned"),
+			ios: `
+				workspace-browser=more workspace-git=more workspace-review=pinned git-history=pinned
+				diff-scope=pinned review-commit=pinned`,
+		},
+		{
+			region:  "core/web-and-document-preview.toolbar",
+			android: "copy-link=more open-tab=more",
+			ios:     "copy-link=more open-tab=more",
+		},
+
+		{region: "core/overview.header"},
+		{region: "core/schedules.automation-toolbar"},
+		{region: "core/devices.actions"},
+		{region: "core/projects.spaces-actions"},
+		{region: "core/messages.workspace-toolbar"},
+	} {
+		t.Run(tc.region.String(), func(t *testing.T) {
+			harmonyRegular := tc.harmony
+			if tc.harmonyRegular != nil {
+				harmonyRegular = *tc.harmonyRegular
+			}
+			for _, projection := range []struct {
+				scope assistantwire.UIPlacementScope
+				want  string
+			}{
+				{"android:compact", tc.android}, {"android:regular", tc.android},
+				{"harmony:compact", tc.harmony}, {"harmony:regular", harmonyRegular},
+				{"ios:compact", tc.ios}, {"ios:regular", tc.ios}, {"macos:regular", tc.macos},
+			} {
+				host, _, _ := strings.Cut(projection.scope.String(), ":")
+				namespace, _, _ := strings.Cut(tc.region.String(), ".")
+				want := strings.Fields(projection.want)
+				for i, entry := range want {
+					want[i] = namespace + "." + entry
 				}
-				for _, entry := range bucket.Entries {
-					if entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, []string{"web"}) {
-						t.Errorf("%s %s binding = %+v, want Web only", bucket.Scope, entry.ID, entry.Binding)
-					}
+				got := placementsOn(state.Effective, projection.scope, tc.region, host)
+				if !slices.Equal(got, want) {
+					t.Errorf("%s placements = %v, want %v", projection.scope, got, want)
 				}
 			}
 		})
+	}
+}
+
+func TestPublicRecommendationInheritsSecondaryPageScopes(t *testing.T) {
+	store := &platformtest.MemStore{}
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil)
+	get := func() assistantwire.UIPlacementState {
+		return response[assistantwire.UIPlacementState](t,
+			uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath, "example-hub", "full", nil), http.StatusOK)
+	}
+	before := get()
+	const region assistantwire.UIPlacementRegionID = "core/agents.directory-actions"
+	const id assistantwire.UIPlacementID = "core/agents.directory-search"
+	patch := assistantwire.UIPlacementPatch{
+		Owner: before.Layout.Owner, Revision: before.Layout.Revision,
+	}
+	for _, change := range []struct {
+		scope      assistantwire.UIPlacementScope
+		visibility assistantwire.UIPlacementVisibility
+	}{
+		{"global", "hidden"},
+		{"compact", "more"},
+		{"harmony:compact", "pinned"},
+	} {
+		patch.Operations = append(patch.Operations, assistantwire.UIPlacementOp{
+			Op:         assistantwire.UIPlacementOpSetVisibility,
+			Target:     &assistantwire.UIPlacementTarget{Scope: change.scope, RegionID: region, ID: id},
+			Visibility: change.visibility,
+		})
+	}
+	response[assistantwire.UIPlacementReceipt](t,
+		uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath, "example-hub", "full", encode(t, patch)), http.StatusOK)
+
+	after := get()
+	if after.Recommendation.Digest != before.Recommendation.Digest {
+		t.Fatal("editing the layout changed the recommendation digest")
+	}
+	for _, tc := range []struct {
+		scope assistantwire.UIPlacementScope
+		want  string
+	}{
+		{"harmony:compact", "pinned"},
+		{"android:compact", "more"}, {"ios:compact", "more"}, {"web:compact", "more"},
+		{"harmony:regular", "hidden"}, {"android:regular", "hidden"}, {"ios:regular", "hidden"}, {"macos:regular", "hidden"},
+	} {
+		host, _, _ := strings.Cut(tc.scope.String(), ":")
+		got := placementsOn(after.Effective, tc.scope, region, host)
+		if !slices.Contains(got, id.String()+"="+tc.want) {
+			t.Errorf("%s search should be %s in %v", tc.scope, tc.want, got)
+		}
 	}
 }

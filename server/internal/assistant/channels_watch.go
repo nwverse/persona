@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -219,11 +220,11 @@ func noteRunItems(l i18n.Lang, r *channel.Run, lp *chanLive, items []proto.Item,
 	for _, it := range items {
 		lp.upTo = it.Seq
 		lp.liveNote(l, it, now)
-		if st := botStep(l, it); st != "" {
+		if st := turnread.BotStep(l, it); st != "" {
 			lp.steps = append(lp.steps, st)
 			lp.dirty = true
 		}
-		if cotItem(it) && len(lp.items) < cotItemsMost {
+		if turnread.CotItem(it) && len(lp.items) < cotItemsMost {
 			lp.items = append(lp.items, it)
 			lp.dirty = true
 		}

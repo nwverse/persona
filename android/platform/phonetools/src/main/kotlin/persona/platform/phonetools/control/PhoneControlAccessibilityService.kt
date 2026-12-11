@@ -40,21 +40,39 @@ class PhoneControlAccessibilityService : AccessibilityService() {
             }
         }
         _instance.value = this
+        TaskStatusOverlay.recheckActiveWindow()
     }
 
-    // Screens are read on demand when a call asks; events are never processed.
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    // Screens are read on demand when a call asks. The only event used is a change in the window list, after which the
+    // task status overlay checks that Android did not remove its window.
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) TaskStatusOverlay.recheckActiveWindow()
+    }
 
     override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: Intent?): Boolean {
         val _ = _instance.compareAndSet(this, null)
+        TaskStatusOverlay.recheckActiveWindow()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         val _ = _instance.compareAndSet(this, null)
         super.onDestroy()
+    }
+
+    /**
+     * Whether one of this app's accessibility overlay windows (the task status overlay) is on the default display's
+     * window list, or null when the list cannot be read.
+     */
+    fun ownOverlayWindowShown(): Boolean? {
+        if (!PhoneControlGateState.isMasterEnabled()) return null
+        return runCatching {
+            windows.any { window ->
+                window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && window.root?.packageName == packageName
+            }
+        }.getOrNull()
     }
 
     fun windowsOnDisplay(displayId: Int): List<AccessibilityWindowInfo> {

@@ -1035,7 +1035,7 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
   the channels' runs, their finishing, folding and dropping, and the hub's transport; `chat_fake_test.go`: the chat's
   host methods as the core answers the plain case); the assistant's tests of the turns through the channels' pipeline
   stay in `internal/assistant` and skip without the module (`needsLarkLayer`), and its tests of the chat hand it the
-  owner's messages and presses as the hub does (`server/internal/assistant/lark_chat_test.go`); its tests of the
+  owner's messages and presses as the hub does (`server/internal/assistant/lark_test.go`); its tests of the
   agents' cards drive the interaction port with the real core behind it
   (`server/internal/assistant/lark_asks_test.go`).
 - **With the module absent** (`persona_without_lark`, `persona_core_only`) the port is `larkhost.None`, a bot switched

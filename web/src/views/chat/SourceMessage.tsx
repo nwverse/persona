@@ -5,9 +5,11 @@ import type { UserMessage } from "../../lib/turns";
 import { getState } from "../../lib/store";
 import { navigate } from "../../lib/router";
 import { conversationPage } from "../../lib/conversation-page";
+import { clock } from "../../lib/format";
+import { useCollaborationRole } from "../../lib/use-collaboration-role";
 import { t } from "../../i18n";
 import { cx } from "../../ui/atoms";
-import { CollaborationHeader, roleActivityBinding } from "./CollaborationHeader";
+import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
 import { readSupervisionPrompt, supervisionFallbackText, supervisionTriggerLabel } from "./supervision-prompt";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
@@ -77,13 +79,14 @@ function supervisionWords(text: string): string {
 }
 
 function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { activity: NonNullable<SourceProps["roleActivity"]> }) {
-  const { scope } = useChatContext();
+  const { scope, manager } = useChatContext();
   const detail = useId();
   const [open, setOpen] = useExpanded(`${scope}source:${msg.id}`);
   const input = msg.injected?.detail || msg.rawInput?.find((item) => item.kind === "text")?.text || msg.text;
   const prompt = useMemo(() => readSupervisionPrompt(input), [input]);
   const task = prompt?.tasks[0];
-  const name = t("chat-messages.source_supervision");
+  const builtInName = t("chat-messages.source_supervision");
+  const role = useCollaborationRole(true, { handle: "supervise", builtInName, engine: activity.launcher }, manager);
   // A stored digest may list only its first tasks: the title counts them all.
   const title = prompt && prompt.count > 1 ? t("chat-supervision.activity_tasks", { count: prompt.count })
     : task ? (task.signal === "review" ? t("chat-supervision.activity_review", { title: task.title })
@@ -97,9 +100,9 @@ function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { ac
     setOpen(true);
     return () => setOpen(false);
   });
-  return <section className="min-w-0 overflow-hidden rounded-card bg-surface shadow-card" data-role-activity-card data-message-source="supervision" data-items={ids.join(" ")}>
-    <CollaborationHeader kind="role" roleActivity name={name} title={title} running={activity.live} failed={activity.failed}
-      binding={roleActivityBinding(activity.launcher, activity.model)} open={open} controls={detail} onToggle={() => setOpen((value) => !value)} />
+  return <section className={cx("min-w-0 overflow-hidden", ROLE_ACTIVITY_SURFACE)} data-role-activity-card data-message-source="supervision" data-items={ids.join(" ")}>
+    <CollaborationHeader kind="role" roleActivity name={role.name} title={title} running={activity.live} failed={activity.failed}
+      binding={roleActivityBinding(role.engine, activity.model)} meta={clock(msg.ts)} open={open} controls={detail} onToggle={() => setOpen((value) => !value)} />
     <div id={detail} hidden={!open} className="flex min-w-0 flex-col gap-2 border-t border-line px-3.5 py-2.5">
       {open && <>
         <Suspense fallback={null}>
@@ -108,7 +111,7 @@ function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { ac
             : <MarkdownOnDemand text={keepLineBreaks(supervisionWords(input || msg.injected?.line || ""))} mid={mid} small />}
         </Suspense>
         {conversation && <button type="button" className="self-start text-label text-accent-ink hover:underline"
-          onClick={() => openSourceConversation(conversation)}>{t("chat-messages.open_source_conversation", { name })}</button>}
+          onClick={() => openSourceConversation(conversation)}>{t("chat-messages.open_source_conversation", { name: role.name ?? builtInName })}</button>}
         {contexts.length > 0 && <ContextGroup contexts={contexts} align="start" />}
         {msg.images.length > 0 && <div className="flex flex-wrap gap-1.5">{msg.images.map((image) => <Thumb key={image.id} item={image} mid={mid} sid={sid} />)}</div>}
         {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
