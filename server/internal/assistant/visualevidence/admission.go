@@ -15,9 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 )
 
-// MaxScreenshots is the number of screenshot slots admitted on one decision.
-const MaxScreenshots = 4
-
 const (
 	CodeInvalidPath       = "invalid_path"
 	CodeInvalidFormat     = "invalid_format"
@@ -44,6 +41,16 @@ var deterministicCodes = map[string]bool{
 // Deterministic reports whether code names a caller-fixable evidence error rather than a
 // transient node, read-stream or Feishu outage.
 func Deterministic(code string) bool { return deterministicCodes[strings.TrimSpace(code)] }
+
+// DisplayReadCode preserves the legacy card marker for local file failures.
+func DisplayReadCode(code string) string {
+	switch code {
+	case CodeNotFound, CodeLocalUnreadable:
+		return "read_failed"
+	default:
+		return code
+	}
+}
 
 // AdmissionShot is the normalized fields needed for one screenshot. previewURL is accepted
 // only after the caller's normal URL validation.

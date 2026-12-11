@@ -1,4 +1,5 @@
 {
+  "condition_cleared": "条件已解除；仍需你复核决定。",
   "acceptance_recheck_stale": "请复核最新交付，并带上最新复核请求的 delivery_review_key 再提交 accepted。",
   "manual_terminal_resume": "请打开 Agent 的终端并点「恢复」。这个决定仍待处理。",
   "title": "任务进展：{n} 件",
@@ -120,6 +121,7 @@
   "decision_from_hub": "Persona 于 {date} 在{where}发起",
   "decision_stands": "现状：{stands}",
   "decision_option": "{n}. {label}：{leads_to}",
+  "decision_executes": "授权以 default 权限模式继续执行，可写入工作区。",
   "decision_option_short": "{n}. {label}",
   "decision_option_recommended": "{n}. 推荐：{label} — {leads_to}",
   "decision_option_recommended_short": "{n}. 推荐：{label}",
@@ -144,6 +146,7 @@
   "decision_visual_screenshot_default": "截图 {n}",
   "decision_visual_screenshot_fallback_link": "卡片暂无法内嵌此图 — 点击查看预览：{link}",
   "decision_visual_screenshot_unavailable": "截图暂不可预览（请打开任务详情核对）",
+  "decision_visual_screenshot_unavailable_badge": "图片不可用",
   "decision_visual_links_heading": "**预览与录屏链接**",
   "decision_visual_link_kind_preview": "预览",
   "decision_visual_link_kind_recording": "录屏",

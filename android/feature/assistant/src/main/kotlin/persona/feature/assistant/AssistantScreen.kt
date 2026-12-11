@@ -1,6 +1,13 @@
 package persona.feature.assistant
 
 import persona.core.moduleapi.serves
+import persona.feature.chat.ConversationHeaderAction as HeaderAction
+import persona.feature.chat.ConversationHeaderPlacement
+import persona.feature.chat.ConversationTopicsBadge
+import persona.feature.chat.ConversationTopicsEntryButton
+import persona.feature.chat.ConversationTopicsUiState
+import persona.feature.chat.rememberConversationHeaderPlacement
+import persona.feature.chat.toBadge
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -67,11 +74,13 @@ import persona.core.domain.sort.isForegroundWorking
 import persona.feature.chat.ChatComposerState
 import persona.feature.chat.ChatDraftEditor
 import persona.feature.chat.LargeWindowComposer
+import persona.feature.chat.LocalSavedPromptDraftOwner
 import persona.feature.chat.MentionFolders
 import persona.feature.chat.MentionRoles
 import persona.feature.chat.StarterQuoteCards
 import persona.feature.chat.rememberChatComposerState
 import persona.feature.chat.rememberStarterMentions
+import persona.feature.chat.savedPromptDraftOwner
 import persona.feature.chat.starterMentionSource
 import persona.core.navigation.AppTab
 import persona.core.navigation.InboxRoute
@@ -890,19 +899,20 @@ private fun AssistantScreenContent(inputs: AssistantScreenInputs) {
         )
         return
     }
+    val headerActions = assistantHeaderActions(ctx)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         if (sharedSidebar != null) {
-            AssistantBodyPane(ctx, wide = false)
+            AssistantBodyPane(ctx, headerActions, wide = false)
         } else if (maxWidth >= Tokens.Android.Size.assistantSplitMin) {
             Row(Modifier.fillMaxSize()) {
                 if (view.sidebarVisible.value) Box(Modifier.width(Tokens.Size.box300).fillMaxHeight()) {
                     PageBackdrop()
                     Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) { AssistantSidebarPane(ctx) }
                 }
-                Box(Modifier.weight(1f)) { AssistantBodyPane(ctx, wide = true) }
+                Box(Modifier.weight(1f)) { AssistantBodyPane(ctx, headerActions, wide = true) }
             }
         } else {
-            AssistantBodyPane(ctx, wide = false)
+            AssistantBodyPane(ctx, headerActions, wide = false)
             if (view.drawerOpen.value) JSheet(
                 onDismiss = { view.drawerOpen.value = false },
                 title = stringResource(R.string.assistant_conversation_list),
@@ -911,7 +921,7 @@ private fun AssistantScreenContent(inputs: AssistantScreenInputs) {
             }
         }
     }
-    AssistantOverlaysAndDialogs(ctx)
+    AssistantOverlaysAndDialogs(ctx, headerActions)
 }
 
 @Composable
@@ -1160,7 +1170,7 @@ private fun AssistantSidebarPane(ctx: AssistantPageContext) {
 
 @Composable
 @NonRestartableComposable
-private fun AssistantBodyPane(ctx: AssistantPageContext, wide: Boolean) {
+private fun AssistantBodyPane(ctx: AssistantPageContext, headerActions: AssistantHeaderActions, wide: Boolean) {
     val inputs = ctx.inputs
     val active = ctx.active
     val hasComposer = active == null || !ctx.hasChat || inputs.demo
@@ -1179,8 +1189,12 @@ private fun AssistantBodyPane(ctx: AssistantPageContext, wide: Boolean) {
             JPage(
                 title = ctx.assistantName,
                 modifier = Modifier.fillMaxSize().imePadding(),
-                topBar = { AssistantTopBar(ctx, wide) },
-                bottomBar = if (hasComposer) ({ AssistantBottomBar(ctx, shellLines, needsFade) }) else null,
+                topBar = { AssistantTopBar(ctx, headerActions, wide) },
+                bottomBar = if (hasComposer) ({
+                    CompositionLocalProvider(LocalSavedPromptDraftOwner provides savedPromptDraftOwner(ctx.managerChoice.hubId, ctx.managerChoice.shown)) {
+                        AssistantBottomBar(ctx, shellLines, needsFade)
+                    }
+                }) else null,
                 edges = !(active != null && ctx.hasChat),
                 scrollEdgeStyle = ScrollEdgeStyle.Gradient,
             ) { padding ->
@@ -1197,7 +1211,7 @@ private fun AssistantBodyPane(ctx: AssistantPageContext, wide: Boolean) {
 
 @Composable
 @NonRestartableComposable
-private fun AssistantTopBar(ctx: AssistantPageContext, wide: Boolean) {
+private fun AssistantTopBar(ctx: AssistantPageContext, headerActions: AssistantHeaderActions, wide: Boolean) {
     val inputs = ctx.inputs
     val view = ctx.view
     val flags = ctx.flags
@@ -1213,14 +1227,14 @@ private fun AssistantTopBar(ctx: AssistantPageContext, wide: Boolean) {
             title = assistantTopBarTitle(ctx.conversationIdentity, ctx.assistantName), subtitle = inputs.connectionLabel,
             titleBusy = !inputs.connectionLabel.isNullOrBlank(), onTitleClick = { flags.menu.value = true },
             actions = {
-                val health = ctx.onHealthChat || ctx.healthPage
-                val inSpace = ctx.frontSpace.takeUnless { health }
                 val chatSpace = ctx.onSpaceChat
                 val homeSpace = ctx.homeSpace
                 if (chatSpace != null && active != null && ctx.spacesApi != null && !inputs.demo) {
                     ConversationCategoriesChip(active, ctx.spacesApi)
                 }
-                AssistantTopicsTopBarAction(ctx.topicsController) { view.info.value = AssistantInfo.Session }
+                if (HeaderAction.Topics in headerActions.pinned) {
+                    ConversationTopicsEntryButton(headerActions.topics, onClick = headerActions.actions.getValue(HeaderAction.Topics).onClick)
+                }
                 if (ctx.spacePage && ctx.spacesApi != null && ctx.spaces?.track(homeSpace.orEmpty())?.builtin == false) Box {
                     JIconButton(PersonaIcons.more, stringResource(R.string.assistant_spaces_actions), { flags.spaceMenu.value = true })
                     JMenu(flags.spaceMenu.value, { flags.spaceMenu.value = false }, listOf(
@@ -1232,24 +1246,10 @@ private fun AssistantTopBar(ctx: AssistantPageContext, wide: Boolean) {
                         },
                     ))
                 }
-                if (health || inSpace != null || LocalHomeChrome.current?.showSwitch != false) {
-                    JIconButton(
-                        PhIcons.NotePencil,
-                        stringResource(
-                            when {
-                                health -> R.string.assistant_health_new
-                                inSpace != null -> R.string.assistant_spaces_new_chat
-                                else -> R.string.assistant_new_conversation
-                            },
-                        ),
-                        {
-                            if (health) ctx.startHealthConversation()
-                            else if (inSpace != null) ctx.startSpaceConversation(inSpace)
-                            else ctx.startNewConversation()
-                        },
-                        enabled = !ctx.composerState.sendState.sending.value && ctx.managers.offline == null &&
-                            (active != null || view.viewingMainQueue.value),
-                    )
+                for (action in headerActions.pinned) {
+                    if (action == HeaderAction.Topics) continue
+                    val item = headerActions.actions.getValue(action)
+                    JIconButton(action.icon, item.label, item.onClick, enabled = item.enabled)
                 }
                 if (LocalHomeChrome.current == null) JIconButton(PhIcons.UserCircle, stringResource(R.string.assistant_profile), {
                     if (ctx.pageManagement != null) view.settingsOpen.value = true else view.info.value = AssistantInfo.Settings
@@ -1257,6 +1257,61 @@ private fun AssistantTopBar(ctx: AssistantPageContext, wide: Boolean) {
             },
         )
     }
+}
+
+private class AssistantHeaderActions(
+    private val placement: ConversationHeaderPlacement,
+    val topics: ConversationTopicsBadge,
+    val actions: Map<HeaderAction, JAction>,
+    room: Int,
+) {
+    val pinned = placement.pinned(actions.keys, room)
+    fun inMore(action: HeaderAction) = action in actions && placement.inMore(action, pinned)
+}
+
+@Composable
+private fun assistantHeaderActions(ctx: AssistantPageContext): AssistantHeaderActions {
+    val placement = rememberConversationHeaderPlacement()
+    val topics = (ctx.topicsController?.state?.collectAsStateWithLifecycle()?.value ?: ConversationTopicsUiState.Hidden).toBadge()
+    val health = ctx.onHealthChat || ctx.healthPage
+    val inSpace = ctx.frontSpace.takeUnless { health }
+    val showNew = health || inSpace != null || LocalHomeChrome.current?.showSwitch != false
+    val views = persona.core.moduleapi.LocalModulePlaces.current
+    val actions = buildMap {
+        if (topics.shown) {
+            put(HeaderAction.Topics, JAction(stringResource(HeaderAction.Topics.label), HeaderAction.Topics.icon) {
+                ctx.view.info.value = AssistantInfo.Session
+            })
+        }
+        if (showNew) {
+            put(HeaderAction.NewChat, JAction(
+                stringResource(when {
+                    health -> R.string.assistant_health_new
+                    inSpace != null -> R.string.assistant_spaces_new_chat
+                    else -> R.string.assistant_new_conversation
+                }),
+                HeaderAction.NewChat.icon,
+                enabled = !ctx.composerState.sendState.sending.value && ctx.managers.offline == null &&
+                    (ctx.active != null || ctx.view.viewingMainQueue.value),
+            ) {
+                if (health) ctx.startHealthConversation()
+                else if (inSpace != null) ctx.startSpaceConversation(inSpace)
+                else ctx.startNewConversation()
+            })
+        }
+        if (ctx.active != null) {
+            put(HeaderAction.Overview, JAction(stringResource(R.string.assistant_info_session), HeaderAction.Overview.icon) {
+                ctx.view.info.value = AssistantInfo.Session
+            })
+        }
+        if (views.serves(persona.core.navigation.KnowledgeRoute::class)) {
+            put(HeaderAction.Knowledge, JAction(stringResource(R.string.assistant_info_knowledge), HeaderAction.Knowledge.icon) {
+                ctx.inputs.onKnowledge?.invoke() ?: run { ctx.view.info.value = AssistantInfo.Knowledge }
+            })
+        }
+    }
+    val room = if (LocalWindowLayout.current.regular) actions.size else 2
+    return AssistantHeaderActions(placement, topics, actions, room)
 }
 
 @Composable
@@ -1585,7 +1640,7 @@ private fun AssistantMainBodyContent(
 
 @Composable
 @NonRestartableComposable
-private fun AssistantOverlaysAndDialogs(ctx: AssistantPageContext) {
+private fun AssistantOverlaysAndDialogs(ctx: AssistantPageContext, headerActions: AssistantHeaderActions) {
     val inputs = ctx.inputs
     val view = ctx.view
     val flags = ctx.flags
@@ -1611,7 +1666,7 @@ private fun AssistantOverlaysAndDialogs(ctx: AssistantPageContext) {
             inputs.composerService, inputs.demo, inputs.connection, ctx.mainActions, inputs.moduleActions,
             ctx.mainConversation, ctx.copy, ctx.scope,
             onDismiss = { flags.menu.value = false },
-            onKnowledge = { if (inputs.onKnowledge != null) inputs.onKnowledge.invoke() else view.info.value = AssistantInfo.Knowledge },
+            onKnowledge = headerActions.actions[HeaderAction.Knowledge]?.takeIf { headerActions.inMore(HeaderAction.Knowledge) }?.onClick,
             onDetails = { if (pageManagement != null) view.settingsOpen.value = true else view.info.value = AssistantInfo.Settings },
             onInfo = { view.info.value = it },
             onOpenConversation = { ctx.openConversation(it) },
@@ -1623,6 +1678,8 @@ private fun AssistantOverlaysAndDialogs(ctx: AssistantPageContext) {
             onConnectionDetails = openConnectionDetails,
             canDelete = canDeleteActive,
             onDelete = if (deleteSupported) ctx.history::requestDelete else null,
+            showSessionInfo = headerActions.inMore(HeaderAction.Overview),
+            extraActions = listOf(HeaderAction.NewChat, HeaderAction.Topics).filter(headerActions::inMore).map(headerActions.actions::getValue),
         )
     }
     AssistantPageDialogs(

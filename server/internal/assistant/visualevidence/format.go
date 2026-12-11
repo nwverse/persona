@@ -10,7 +10,6 @@ import (
 )
 
 const (
-	LabelMaxRunes       = 60
 	MetricValueMaxRunes = 36
 	MetricDeltaMaxRunes = 24
 )

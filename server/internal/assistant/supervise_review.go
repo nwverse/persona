@@ -119,10 +119,11 @@ type taskReviewArgs struct {
 	// conclusion card or push, its decision card closed as superseded (never recorded as the owner's choice).
 	WithdrawNeedsUser bool `json:"withdraw_needs_user"`
 	// parked (parked.go): until when it waits (a duration or a time; reason says for what), and on what kind of thing.
-	Until     string         `json:"until"`
-	WaitingOn string         `json:"waiting_on"`
-	Evidence  *ParkEvidence  `json:"evidence"`
-	Findings  *findingReview `json:"findings_review"`
+	Until      string         `json:"until"`
+	WaitingOn  string         `json:"waiting_on"`
+	Evidence   *ParkEvidence  `json:"evidence"`
+	RecheckURL *string        `json:"recheck_url_if_approval_required,omitempty"`
+	Findings   *findingReview `json:"findings_review"`
 }
 
 // taskReviewCall is a task_review call that passed every check which needs no data: the arguments read, the owner's
@@ -231,6 +232,8 @@ func readTaskReviewArgs(args json.RawMessage, modelLed bool, now time.Time) (tas
 			return taskReviewCall{}, err
 		}
 		park = p
+	} else if a.RecheckURL != nil {
+		return taskReviewCall{}, errors.New("recheck_url_if_approval_required applies to parked only")
 	} else if strings.TrimSpace(a.Until) != "" || strings.TrimSpace(a.WaitingOn) != "" || a.Evidence != nil {
 		return taskReviewCall{}, fmt.Errorf("until, waiting_on and evidence apply to parked only")
 	}
@@ -529,11 +532,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return "", errors.New("evidence.pr_event: no registered observer reads this external MR; use evidence.kind watch, or omit pr_event and give an explicit until recheck")
 			}
 		}
-		if park.Evidence != nil && park.Evidence.Watch != nil {
-			ask := parkWatchAsk{Todo: t, Session: self, Target: park.Evidence.Target, Wake: park.Evidence.Wake, Reason: park.Reason}
-			if err := s.approveParkWatch(ctx, ask, park.Evidence.Watch); err != nil {
-				return "", err
-			}
+		ask := parkWatchAsk{Todo: t, Session: self}
+		if err := s.approveParkWatchOrRecheck(ctx, ask, &park, a.RecheckURL, park.Evidence.Target, a.Until); err != nil {
+			return "", err
 		}
 		if park.Evidence != nil && park.Evidence.WakeOn != nil {
 			var sentAt time.Time
@@ -684,7 +685,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				if cur.DoneAt != nil {
 					return true
 				}
-				if verdict == reviewAccepted && !a.UserCheck && (cur.InboxItem != t.InboxItem || cur.PlanID != t.PlanID || !ownerDelivery.current(s, cur)) {
+				if verdict == reviewAccepted && !a.UserCheck &&
+					(cur.InboxItem != t.InboxItem || cur.PlanID != t.PlanID || cur.Audience != t.Audience || !ownerDelivery.current(s, cur)) {
 					ownerResultChanged = true
 					return false
 				}
@@ -1091,6 +1093,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			conclusion.RaisedBy = self // told when it is pushed, whoever the task's ledger names by then
 		}
 		carded := s.askConclusion(ctx, t, conclusion)
+		// #28548: name dropped screenshots in the tool result; empty when nothing was rejected.
+		visualNotice := s.taskReviewVisualRejectionNotice(ctx, t, decision.VisualEvidence)
 		if parkDelayConsent {
 			return fmt.Sprintf("Task %s: the requested internal postponement until %s was NOT parked. The owner was asked whether to "+
 				"postpone it, with options to agree or do it now. Only explicit agreement parks it; no answer and no deadline never "+
@@ -1146,7 +1150,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			return fmt.Sprintf("Task %s%s waits for the user (needs_user), and its decision can wait (can_wait): no push and no card went out. "+
 				"It is in their Needs you now, and %s. Don't ask them or push it yourself; review it once the agent stops.%s",
-				t.ID, was, where, pushed) + waitBacklogHint, nil
+				t.ID, was, where, pushed) + waitBacklogHint + visualNotice, nil
 		}
 		if notHeld != "" {
 			pushed += " can_wait was ignored (" + notHeld + "): it is pushed as usual."
@@ -1164,9 +1168,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			if over {
 				return fmt.Sprintf("Task %s%s waits for the user (needs_user): %s. Don't ask them "+
-					"again; review it once the agent stops.%s", t.ID, overLabel(), said, pushed) + waitBacklogHint, nil
+					"again; review it once the agent stops.%s", t.ID, overLabel(), said, pushed) + waitBacklogHint + visualNotice, nil
 			}
-			return fmt.Sprintf("Task %s waits for the user: %s. Don't ask them again; review it once the agent stops.%s", t.ID, said, pushed) + waitBacklogHint, nil
+			return fmt.Sprintf("Task %s waits for the user: %s. Don't ask them again; review it once the agent stops.%s", t.ID, said, pushed) + waitBacklogHint + visualNotice, nil
 		}
 		if background {
 			// No card went out, and the main conversation was told (escalateToMain above). A round lists no ask_user
@@ -1181,15 +1185,15 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				tell = "Don't push it again"
 			}
 			return fmt.Sprintf("Task %s%s waits for the user (needs_user), and the main conversation was told. %s; review it again once "+
-				"they decide (that also ends the decision the briefing lists for it).%s", t.ID, was, tell, pushed), nil
+				"they decide (that also ends the decision the briefing lists for it).%s", t.ID, was, tell, pushed) + visualNotice, nil
 		}
 		if over {
 			return fmt.Sprintf("Task %s%s waits for the user (needs_user). Tell the user what is "+
 				"still missing and ask how to go on (ask_user or in your answer); review it again once they decide (that also ends the decision "+
-				"the briefing lists for it).%s", t.ID, overLabel(), pushed) + waitBacklogHint, nil
+				"the briefing lists for it).%s", t.ID, overLabel(), pushed) + waitBacklogHint + visualNotice, nil
 		}
 		return fmt.Sprintf("Task %s waits for the user. Ask them (ask_user, or in your answer, pushed with notify_user if they are away); "+
-			"review it again once they decide (that also ends the decision the briefing lists for it).%s", t.ID, pushed) + waitBacklogHint, nil
+			"review it again once they decide (that also ends the decision the briefing lists for it).%s", t.ID, pushed) + waitBacklogHint + visualNotice, nil
 	case reviewParked:
 		if !ledgerChanged {
 			return "", errors.New("task changed before parking was recorded; review it again")
@@ -1211,6 +1215,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		if !background {
 			ans += s.supervisorBacklogHintOnWait(ctx, self, t.ID, reviewParked)
+		}
+		if park.Evidence.isScheduledRecheck() {
+			return watchRecheckAnswer(t.ID, park.Until, assistantwire.WaitRecheckParked, ans), nil
 		}
 		return ans, nil
 	}

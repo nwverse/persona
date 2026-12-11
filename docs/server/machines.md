@@ -787,7 +787,7 @@ runs (#10671).
 | --- | --- |
 | Read-only local facade over the five diagnostic domains | `server/internal/node/machine_ops.go` |
 | Read-only ops CLI and on-demand stdio MCP server (`personad ops` / `persona-node ops`) | `server/internal/machineops/` (`ops.go`, `cli.go`, `mcp.go`) |
-| Opt-in built-in skill (`persona-machine-ops`) and managed installer | `server/internal/assistantskills/builtin/persona-machine-ops/` (`SKILL.md`, `ops.sh`, `references/*.md`), `server/internal/assistantskills/embed.go` |
+| Opt-in built-in skill (`persona-machine-ops`) and managed installer | `server/internal/assistantskills/builtin/persona-machine-ops/` (`SKILL.md`, `references/*.md`; its entry script is `server/internal/assistantskills/builtin/persona-machine-ops/scripts/ops.sh`), `server/internal/assistantskills/embed.go` |
 
 ### Read-only domains covered (#12349–#12353)
 

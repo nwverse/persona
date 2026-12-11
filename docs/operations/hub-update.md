@@ -656,7 +656,7 @@ releases retain their separate publishing workflow.
 ## Implementation progress
 
 - **Step 1 (one binary and a version manifest) done** (the "Current state" below this section describes things before work started):
-  - Skills out of the binary: `internal/assistantskills` only holds built-in skills (currently empty); node runs `Sync` every time it starts the assistant: it links the user's skills in `~/.persona/skills/`,
+  - User skills out of the binary; built-in skills stay embedded: `internal/assistantskills/builtin` holds the five redistributable built-in skills (`persona-work`, `persona-office`, `persona-settings`, `persona-views`, `persona-machine-ops`), embedded into every release binary; node runs `Sync` every time it starts the assistant: it links the user's skills in `~/.persona/skills/`,
     deletes broken links, and automatically moves skills an older version installed into the assistant directory (`TestSyncMovesTheOldCopy`); the gate command only appears when a skill that carries it exists (`TestGatedCommandOnlyWithTheSkill`);
     without it, the assistant's CLAUDE.md only covers MCP's `lark_*` (golden `assistant_claude_md.bare`); the hub asks node via `skills.list`;
     `GET /api/v1/skills` is the read-only list for the App. The copy of the Lark gateway skill was moved under the repo's `skills/` at the time (#1571 deleted that copy and its sync script; the skill is now provided by the Lark extension).
@@ -681,10 +681,10 @@ releases retain their separate publishing workflow.
 - hub:
   - `GET /api/v1/health` returns `{ok, version, features}`; the WebSocket `hello` carries `server_version`;
   - when a node's version differs from the hub's, the machine list marks it and offers **Redeploy** (`devices/deploy.go`, using binaries in `~/.persona/bin/nodes/` on the hub machine).
-- The **only difference** between the full build and the public build is `-tags public`:
-  - the full build embeds the Lark gateway skill into the binary with `go:embed` (`internal/assistantskills`, copied from upstream, not redistributable);
-  - when node starts the assistant process, it installs it into the assistant directory's `.claude/skills/` and puts its command on PATH (`node/larkgate_env.go`);
-  - the public build does not include it.
+- The full/public build difference described during the rollout no longer exists:
+  - the interim full build embedded the non-redistributable Lark gateway skill with `go:embed` (`internal/assistantskills`, copied from upstream) and installed it from `node/larkgate_env.go`;
+  - the public build did not include it;
+  - the embedding difference was removed when the full/public split was dropped (`files_public.go` / `files_bundled.go` merged into one embed); #1571 later deleted the interim Lark copy and its sync script, and the Lark skill is now provided by the Lark extension. One embed carries the five redistributable built-in skills in every build (`TestOneBuild`). The `public` build tag survives only as a marker for the privacy scan, not as a skill difference.
 - Publishing: `publish.sh` builds the public build for four platforms, gzips them and, together with `SHA256SUMS` and `VERSION`, uploads them with wrangler to `dl/` under `publish.site_url` (Cloudflare Workers static assets),
   keeping only the latest version. wrangler uses an OAuth login that expires after about an hour, so it cannot run unattended.
 - `install.sh` only installs the binary (`~/.persona/bin/personad`), not a service; the resulting hub machine has no `~/.persona/bin/nodes`, so tapping **Redeploy** on the public build fails.
@@ -696,7 +696,7 @@ releases retain their separate publishing workflow.
 
 ## Principles
 
-1. **Only one binary**: skills are not in the binary; every hub (ours included) runs the same release build and can update automatically.
+1. **Only one binary**: user and extension skills live outside the binary; the five registered redistributable built-in skills are embedded in the one release build, and every hub (ours included) runs the same build and can update automatically.
 2. The user's skills live in their own space, and updates never touch them.
 3. The publisher releases manually (`publish.sh`); each hub (ours included) updates itself when idle, then updates its own nodes only when `auto_update_nodes` is explicitly enabled. When a change on `main` is urgently needed, it can be deployed directly and will not be downgraded by an older public release.
 4. Check sha256 before installing and have the new binary self-test; if any step fails, the current binary is left alone.
@@ -714,15 +714,14 @@ releases retain their separate publishing workflow.
   1. For each skill under `~/.persona/skills/`, create a symlink at `<assistant dir>/.claude/skills/<name>`.
      When the user edits a skill, it takes effect the next time the assistant starts; Claude Code only reads skill files, so symlinks are fine.
   2. Delete links that point into `~/.persona/skills/` but whose target is gone; real directories the user placed directly in `.claude/skills/` are not touched.
-  3. Built-in skills shipped in the binary (only ones we may redistribute; currently none) are still copied in by version stamp; a same-named skill in the user space wins.
+  3. Built-in skills shipped in the binary (the five `Redistributable` skills listed above) are still copied in by version stamp; a same-named skill in the user space wins.
   4. The gate command is only put on PATH when a skill that carries it is installed; the section about it in the assistant's prompt (`prompts/assistant/claude_md.md`) is also only written in when it is installed.
 - **Migration**: two ways, each done only once.
   - **Automatic**: when node starts the assistant, each real directory under `<assistant dir>/.claude/skills/` installed by an old personad (with a `.persona-skills` version stamp next to it) that has no same-named entry in `~/.persona/skills/` yet
     is moved to `~/.persona/skills/<name>`, replaced in place with a symlink, and one log line is written; if a same-named user skill already exists, the user's wins.
   - **Manual** (on our hub, done by the main session): copy from the assistant directory's `.claude/skills/<name>` to `~/.persona/skills/<name>`.
     (Since #1571 such skills are provided by the Lark extension, see the top of `docs/extensions/lark-agent.md`; no more manual copying.)
-  - That way the assistant still has its original skills when the new version starts. The copy of the upstream skill was moved under the repo's `skills/` at the time (the upstream sync script stayed, now writing there), and does not go into any binary;
-    it does not matter that the public build lacks it: users put it (or their own skills) in `~/.persona/skills/`.
+  - That way the assistant still has its original skills when the new version starts. The interim copy of the upstream Lark skill and its sync script were deleted in #1571; the Lark skill is now provided by the Lark extension and never goes into the binary. Users put their own skills in `~/.persona/skills/`.
 - **Drop `-tags public`**: there is no difference between the two anymore; `files_public.go` / `files_bundled.go` merge into one embed holding only built-in skills.
   - The privacy scan before release stays, and also checks that every skill in the binary is registered as redistributable (`assistantskills.Redistributable`);
   - A test guards it: the built-in skills directory may only contain skills registered as redistributable.
@@ -1362,7 +1361,7 @@ scenario follows the Hub's rebuilt package index through a standalone Manager's 
 | POST | `/api/v1/hub/update` | Start update. On Web development, `{"target": "latest"}` resolves the latest commit under reservation. `{"now": true}` is **Update Now** after the second confirmation, skipping the idle wait |
 | PUT | `/api/v1/hub/update/settings` | `{auto}`; `{auto_notice_seen: true}`; `{auto_update_nodes: true\|false}` |
 | GET | `/api/v1/hub/update/history` | Update history, newest first |
-| GET | `/api/v1/skills` | Skills on the machine running the assistant: `[{name, description, source: user\|builtin}]` |
+| GET | `/api/v1/skills` | Skills on the machine running the assistant: `[{name, description, source: user\|builtin\|plugin}]` |
 | WS event | `hub_update` | Shared status with the public fields below, pushed to open clients when state or progress changes |
 
 `state`: `idle` / `checking` / `resolving` / `available` / `downloading` / `waiting_idle` / `restarting` / `confirming` / `updated` / `rolled_back` / `failed`.

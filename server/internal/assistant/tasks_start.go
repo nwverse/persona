@@ -211,7 +211,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				if providerSwitch && task.Permission == "plan" {
 					task.Readonly = true
 				}
-				if err := s.checkContinuationBlockers(ctx, prevTodo, task.Permission, task.Readonly, providerSwitch, task.ReadonlyOwnerApproved); err != nil {
+				if err := s.checkContinuationBlockers(ctx, prevTodo, task.Machine, task.Permission, task.Readonly, providerSwitch, task.ReadonlyOwnerApproved); err != nil {
 					return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
 				}
 				if providerSwitch && task.HandoffOperationID == "" {
@@ -642,22 +642,14 @@ func automaticStartFailureText(lang i18n.Lang, err error) string {
 
 // applyTaskDispatchDefaults fills in the task direction and audience from its supervisor and origin.
 func (s *Service) applyTaskDispatchDefaults(ctx context.Context, conversation, supervisor string, t *PlanTask, existing *Todo) {
-	effSup := supervisor
-	if effSup == "" {
-		effSup = cmp.Or(t.Supervisor, conversation)
-	}
+	effSup := cmp.Or(supervisor, t.Supervisor, conversation)
 	isLeaderSup := effSup != "" && s.isLeader(ctx, effSup)
 	if t.DirectionID == "" && (existing == nil || existing.DirectionID == "") && isLeaderSup {
 		t.DirectionID = effSup
 	}
-	if t.Audience == "" && (existing == nil || existing.Audience == "") {
-		partOf := t.PartOf
-		if partOf == "" && existing != nil {
-			partOf = existing.PartOf
-		}
-		if isLeaderSup || !t.UserRequested || partOf != "" || t.Parent != "" {
-			t.Audience = db.AudienceAutonomous
-		}
+	subtask := t.PartOf != "" || t.Parent != "" || existing != nil && existing.PartOf != ""
+	if t.Audience == "" && (existing == nil || existing.Audience == "") && (isLeaderSup || !t.UserRequested || subtask) {
+		t.Audience = db.AudienceAutonomous
 	}
 }
 

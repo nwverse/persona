@@ -218,9 +218,15 @@ var movedClusters = []struct {
 	{"assistant", "assistant/pageroutine", []string{"pages_routine"}, nil},
 	// The Core Task's record tools (#7891; step 1 of the move plan on #19908): task_gates, task_links, task_decisions
 	// and task_external_run. records_wire.go (the Host and the forwarders that task_tools.go, which #19908's lane owns,
-	// calls) is the root's side and matches no prefix; the rest of the Core Task's reads, writes, links and stages
-	// (task_reads.go, task_writes.go, task_links.go, task_stages.go, task_stage_kind.go) stays in the root.
+	// calls) is the root's side and matches no prefix; the Core Task's reads and stages (task_reads.go, task_stages.go,
+	// task_stage_kind.go) stay in the root.
 	{"assistant", "assistant/task/records", []string{"task_tool_records"}, nil},
+	// The Core Task's write routes (#7891; step 1 of the move plan on #19908): the task's write routes behind the
+	// kernel's setting and an extension's scope, the quiet write, the owner's check, a missing task's 404 and the link
+	// routes' errors. taskroutes_wire.go (the Host, the forwarders that service.go, bus.go and #19908's to-do and task
+	// files call, and the root's own part of the writes and links) matches no prefix; the root's integration tests keep
+	// their files' names.
+	{"assistant", "assistant/task/routes", []string{"task_writes", "task_links"}, nil},
 	// Tell Health (#7891, #14714): the receipt route, the training chat's pointer and the single worker that delivers
 	// the sentences in order. healthtell_wire.go (the Host, the failure push with its card source and the routes'
 	// forwarder service.go calls) matches no prefix, and health_layer.go and health_deep.go (the Health module's
@@ -234,6 +240,25 @@ var movedClusters = []struct {
 	// rule for hiding a session, and the forwarders service.go and bus.go call) matches no prefix; the root's
 	// integration tests keep their file's name.
 	{"assistant", "assistant/entitylinks", []string{"entity_links"}, nil},
+	// The Task Workspace board's projection (#7891; step 2 of the move plan on #19908): the status groups with goal
+	// folding, the direction groups, the sidebar tree and counts, the project groups and a to-do's effective direction.
+	// todo_board_rows.go (the listed rows as the projection reads them, and the one-line functions the rest of the root
+	// calls) and todo_board_contract.go stay in the root and match no prefix.
+	{"assistant", "assistant/task/workspace", []string{"todo_board_projection"}, nil},
+	// The execution gates' rules that read no to-do (#7891; step 3 of the move plan on #19908): the shared blockers, a
+	// PR reference's normal form, the blocked_by_pr list, the order of resolutions and the delivery gate over a task's
+	// target repositories. gates_wire.go (projectRepoGate, the gate states' root names and the forwarders the files of
+	// #19908's lane call) and the rest of the gates (todo_blockers_reconcile.go, todo_blocker_pr_watch.go,
+	// todo_blockers_routes.go, todo_readiness.go) stay in the root and match neither prefix; the root's integration
+	// tests keep their files' names.
+	{"assistant", "assistant/task/gates", []string{"todo_blockers_engine", "todo_repo_gate"}, nil},
+	// The supervised task's restart recovery (#7891, #16099; step 4 of the move plan on #19908): the checkpoint of a
+	// working supervised Agent, its reset, and the sweep that resumes or reports a task a restart interrupted.
+	// taskrecovery_wire.go (the Host, what it reads of the to-do book, the boot epoch, and the forwarders that the
+	// supervision sweep, the task starts, the reviews and the to-do tools call) is the root's side and matches no
+	// prefix; the root's integration tests keep their files' names. The rest of step 4 (the delivery outbox, the PR
+	// delivery, the context handoff and snapshot, the plan recovery and the continuation guards) stays in the root.
+	{"assistant", "assistant/task/recovery", []string{"todo_recovery"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

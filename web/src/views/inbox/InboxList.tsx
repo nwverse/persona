@@ -24,6 +24,8 @@ import { subscriptionsHref, useInboxSourcesShown, useSubscriptionsShown } from "
 import { type Manager } from "../../lib/managers";
 import { scoped, useScope, useScoped } from "../../lib/current-assistant";
 import { useStore, useLarkOn } from "../../lib/store";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { NARROW, useMedia } from "../../lib/viewport";
 import { browserStorage } from "../../lib/compatibility";
 import { hubServes, moduleFeature, useModuleStates } from "../../core/module-host";
 import { inboxSourceVisibility, visibleInboxKinds } from "../../lib/inbox-source-availability";
@@ -64,6 +66,7 @@ import { CheckMark } from "../settings/ProviderFields";
 import { InboxBar } from "./InboxBar";
 import { groupClear, type GroupClear } from "./group-clear";
 import { OfflineState, useShownOffline } from "../ManagerParts";
+import { INBOX_FILTERS, INBOX_FOLDERS, INBOX_SEARCH, projectInboxListToolbar } from "./inbox-list-toolbar-placements";
 
 function useStored(key: string): [string, (v: string) => void] {
   const [v, setV] = useState(() => {
@@ -202,9 +205,16 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
     });
     if (searching(value) !== searching(query)) setLanding(null);
   };
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const toolbarPlacement = useMemo(
+    () => projectInboxListToolbar(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   const foldersShown = useFoldersShown(all);
-  // folders hidden (turned off, nothing filed): a folder picked before does not filter what can't be seen
-  const folder = foldersShown ? storedFolder : "";
+  const foldersVisible = foldersShown && toolbarPlacement.showFolders;
+  // folders hidden (turned off, nothing filed, or hidden via placements): a folder picked before does not filter what can't be seen
+  const folder = foldersVisible ? storedFolder : "";
   // The agents waiting, picked in the store: the list holds the store's own interaction objects, so a sessions or
   // machines push that leaves them as they were keeps the same array (useStore compares it item by item) and the list,
   // with every row in it, does not render again. Under a scope, only the cards of the Agent session it stands for (none
@@ -618,6 +628,30 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const whole = ready && empty && (failed || away || Boolean(unconnected));
   const emptyCleared = emptyKind === "filtered" || emptyKind === "no_match";
 
+  // Host-protected Inbox toolbar actions (bulk cleanup + overflow menu for Muted / Rules / Folders / Subscriptions):
+  // rendered inline beside the Source/Kind filters when filters are visible, and on their own right-aligned row when
+  // `core/inbox.filters` is hidden so Inbox settings and cleanup remain reachable.
+  const protectedToolbarActions = (
+    <div className="flex shrink-0 items-center gap-1.5" data-ui-protected="true" data-inbox-protected-actions>
+      <button
+        type="button"
+        disabled={cleanAllDisabled}
+        title={scope ? t("inbox-inboxlist.clean_all_scope", { scope }) : undefined}
+        onClick={runBulk}
+        data-clean-all
+        className={cx(
+          "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 text-label whitespace-nowrap text-ink-2 shadow-btn transition-colors duration-150 hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-45",
+          toolbarPlacement.showFilters && "max-sm:hidden @max-[520px]/inbox-list:hidden",
+        )}
+      >
+        <Icon name="check" size={12} stroke={2.6} />
+        {t("inbox-inboxlist.clean_all")}
+        {scope && <span className="text-ink-3">{scope}</span>}
+      </button>
+      <IconButton icon="more" label={t("inbox-inboxlist.more")} onClick={more.open} active={Boolean(more.anchor)} />
+    </div>
+  );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
     {/* the section bar stays in sight over the list's scroller, with the counts of the choices not shown, in the list's
@@ -632,35 +666,44 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         clips that overflow instead, and is not a scroll container, so `scrollIntoView` above cannot shift it either. */}
     <div ref={listBox} className="@container/inbox-list min-h-0 flex-1 overflow-y-auto overflow-x-clip" data-picking={picking || undefined} data-inbox-list-scroll>
       <div className="mx-auto max-w-[760px] px-3 pt-2.5 pb-16 sm:px-4">
-        <label className="flex h-8 items-center gap-2 rounded-control bg-surface px-2.5 shadow-btn focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
-          <Icon name="search" size={13} stroke={2} className="shrink-0 text-ink-3" />
-          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("inbox-inboxlist.search_placeholder")} aria-label={t("inbox-inboxlist.search_label")} className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-3" />
-          {query && <IconButton icon="x" label={t("inbox-inboxlist.clear")} size={20} iconSize={11} onClick={() => setQuery("")} />}
-        </label>
-        {/* The filters (R1 / B, 2026-12): two menus of one width, Source and Kind, each saying its choice and tinted while
-            it narrows the list, on a phone too; then Clean up all (hidden in narrow split panes, where it stays first in the
-            ⋯ menu) and ⋯. The section bar above owns the sections' All. A list with no source to choose has no Source
-            menu, unless one is still chosen, so it can be cleared. */}
-        <div ref={filtersRow} role="group" aria-label={t("inbox-inboxlist.filters")} className="mt-2 flex items-center gap-1.5" data-inbox-filters>
-        <div className="grid min-w-0 flex-1 grid-cols-2 gap-1.5">
-          {(hasSources || source) && (
-            <FilterMenu id="source" icon="inbox" header={t("inbox-inboxlist.source_header")} name={sourceName} label={t("inbox-inboxlist.filter_source", { name: sourceName })} on={Boolean(source)} items={sourceItems} />
+        <div className="flex flex-col gap-2" data-inbox-toolbar>
+          {toolbarPlacement.listOrder.map((controlId) => {
+            if (controlId === INBOX_SEARCH) {
+              return (
+                <label key={controlId} data-ui-placement={INBOX_SEARCH} className="flex h-8 items-center gap-2 rounded-control bg-surface px-2.5 shadow-btn focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
+                  <Icon name="search" size={13} stroke={2} className="shrink-0 text-ink-3" />
+                  <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("inbox-inboxlist.search_placeholder")} aria-label={t("inbox-inboxlist.search_label")} className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-3" />
+                  {query && <IconButton icon="x" label={t("inbox-inboxlist.clear")} size={20} iconSize={11} onClick={() => setQuery("")} />}
+                </label>
+              );
+            }
+            if (controlId === INBOX_FILTERS) {
+              return (
+                /* The filters (R1 / B, 2026-12): two menus of one width, Source and Kind, each saying its choice and tinted while
+                   it narrows the list, on a phone too; then Clean up all (hidden in narrow split panes, where it stays first in the
+                   ⋯ menu) and ⋯. The section bar above owns the sections' All. A list with no source to choose has no Source
+                   menu, unless one is still chosen, so it can be cleared. */
+                <div key={controlId} ref={filtersRow} role="group" aria-label={t("inbox-inboxlist.filters")} className="flex items-center gap-1.5" data-inbox-filters data-ui-placement={INBOX_FILTERS}>
+                  <div className="grid min-w-0 flex-1 grid-cols-2 gap-1.5">
+                    {(hasSources || source) && (
+                      <FilterMenu id="source" icon="inbox" header={t("inbox-inboxlist.source_header")} name={sourceName} label={t("inbox-inboxlist.filter_source", { name: sourceName })} on={Boolean(source)} items={sourceItems} />
+                    )}
+                    <FilterMenu id="kind" icon="filter" header={t("inbox-inboxlist.kind_header")} name={kindName} label={t("inbox-inboxlist.filter_kind", { name: kindName })} on={Boolean(kind)} items={kindItems} />
+                  </div>
+                  {protectedToolbarActions}
+                </div>
+              );
+            }
+            if (controlId === INBOX_FOLDERS && foldersVisible) {
+              return <FolderBar key={controlId} className="mt-0.5" items={inFilters} folder={folder} onPick={setFolder} />;
+            }
+            return null;
+          })}
+          {!toolbarPlacement.showFilters && (
+            <div className="flex items-center justify-end gap-1.5">
+              {protectedToolbarActions}
+            </div>
           )}
-          <FilterMenu id="kind" icon="filter" header={t("inbox-inboxlist.kind_header")} name={kindName} label={t("inbox-inboxlist.filter_kind", { name: kindName })} on={Boolean(kind)} items={kindItems} />
-        </div>
-        <button
-          type="button"
-          disabled={cleanAllDisabled}
-          title={scope ? t("inbox-inboxlist.clean_all_scope", { scope }) : undefined}
-          onClick={runBulk}
-          data-clean-all
-          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 text-label whitespace-nowrap text-ink-2 shadow-btn transition-colors duration-150 hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-45 max-sm:hidden @max-[520px]/inbox-list:hidden"
-        >
-          <Icon name="check" size={12} stroke={2.6} />
-          {t("inbox-inboxlist.clean_all")}
-          {scope && <span className="text-ink-3">{scope}</span>}
-        </button>
-        <IconButton icon="more" label={t("inbox-inboxlist.more")} onClick={more.open} active={Boolean(more.anchor)} />
         </div>
         {more.anchor && (
           <Menu anchor={more.anchor} onClose={more.close} align="right" width={240}
@@ -678,7 +721,6 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         {mutesOpen && <MutesDialog onClose={() => setMutesOpen(false)} />}
         {rulesOpen && <RulesDialog onClose={() => setRulesOpen(false)} />}
         {foldersOpen && <FolderSettingsDialog onClose={() => setFoldersOpen(false)} />}
-        {foldersShown && <FolderBar items={inFilters} folder={folder} onPick={setFolder} />}
         <BulkConfirm confirm={confirm} onClose={() => setConfirm(null)} />
         <StaleActionConfirm confirm={staleConfirm} now={now} onClose={() => setStaleConfirm(null)} />
 

@@ -56,6 +56,7 @@ type visualEvidence struct {
 // ImgKey renders directly as a Feishu Card JSON 2.0 img element inside the collapsed panel;
 // Path triggers a bounded, fail-open upload to Feishu before card send; PreviewURL serves as
 // both an optional web preview link and the graceful fallback link when upload is unavailable.
+// Rejection policy/path hygiene live in internal/assistant/visualevidence (#28548).
 type visualScreenshot struct {
 	Label       string `json:"label,omitempty"`
 	Caption     string `json:"caption,omitempty"`
@@ -107,6 +108,59 @@ type todoVisualScreenshot struct {
 	Caption    string `json:"caption,omitempty"`
 	ImgKey     string `json:"img_key,omitempty"`
 	PreviewURL string `json:"preview_url,omitempty"`
+	// Unavailable marks a screenshot whose bytes are deterministically rejected (path outside the
+	// allowed roots, unreadable, too large or wrong type): clients render an "image unavailable"
+	// marker instead of an empty image slot. It never carries a path or machine id.
+	Unavailable bool `json:"unavailable,omitempty"`
+}
+
+// taskReviewVisualRejectionNotice names deterministic rejects; the stored ask wins, and an unprepared clone is classified read-only.
+func (s *Service) taskReviewVisualRejectionNotice(ctx context.Context, t Todo, fallback *visualEvidence) string {
+	ve := fallback
+	var askedAt time.Time
+	if a, ok := s.askCopy(t.ID); ok && a.VisualEvidence != nil {
+		ve = a.VisualEvidence
+		askedAt = a.AskedAt
+	}
+	if ve == nil {
+		return ""
+	}
+	if n := visualevidence.RejectionNotice(len(ve.Screenshots), func(i int) (string, string, string) {
+		ss := ve.Screenshots[i]
+		return ss.Label, ss.ImgKey, ss.UploadError
+	}); n != "" {
+		return n
+	}
+	probe := ve.Clone()
+	s.classifyUnresolvedVisualEvidence(ctx, t, probe, askedAt)
+	return visualevidence.RejectionNotice(len(probe.Screenshots), func(i int) (string, string, string) {
+		ss := probe.Screenshots[i]
+		return ss.Label, ss.ImgKey, ss.UploadError
+	})
+}
+
+// classifyUnresolvedVisualEvidence runs the component classifier behind the privacy gate.
+func (s *Service) classifyUnresolvedVisualEvidence(ctx context.Context, t Todo, ve *visualEvidence, askedAt time.Time) bool {
+	if ve == nil || len(ve.Screenshots) == 0 || s.askPolicyBlocked(ctx, t, &acceptAsk{VisualEvidence: ve}) {
+		return false
+	}
+	return visualevidence.ClassifyUnresolved(ctx, len(ve.Screenshots),
+		func(i int) (string, string, string) {
+			ss := ve.Screenshots[i]
+			if len(ss.preflightData) > 0 {
+				return ss.ImgKey, "", ss.UploadError
+			}
+			return ss.ImgKey, ss.Path, ss.UploadError
+		},
+		func(ctx context.Context, i int) (string, error) {
+			if len(visualevidence.ReadCommittedImage(ctx, s.store(), t.ID, askedAt, i)) > 0 {
+				return "", nil
+			}
+			_, _, code, err := s.readVisualScreenshotBytes(ctx, t, ve.Screenshots[i])
+			return code, err
+		},
+		func(i int, code string) { ve.Screenshots[i].UploadError = visualevidence.DisplayReadCode(code) },
+		visualEvidencePerImageTimeout, visualEvidenceTotalTimeout)
 }
 
 // HasAny reports whether ve carries at least one screenshot, metric comparison row, or valid link.
@@ -186,10 +240,12 @@ func (ve *visualEvidence) ToTodoView() *todoVisualEvidence {
 		if u, ok := botcard.NormalizeVisualURL(strings.TrimSpace(ss.PreviewURL)); ok {
 			item.PreviewURL = u
 		}
-		if ss.Path != "" || ss.EvidenceID != "" {
-			item.FileIndex = i + 1
+		source := ss.Path
+		if source == "" {
+			source = ss.EvidenceID
 		}
-		if item.FileIndex > 0 || item.Label != "" || item.Caption != "" || item.ImgKey != "" || item.PreviewURL != "" {
+		item.Unavailable, item.FileIndex = visualevidence.ViewPlacement(ss.ImgKey, ss.UploadError, source, i)
+		if item.Unavailable || item.FileIndex > 0 || item.Label != "" || item.Caption != "" || item.ImgKey != "" || item.PreviewURL != "" {
 			out.Screenshots = append(out.Screenshots, item)
 		}
 	}
@@ -271,7 +327,7 @@ func validateVisualEvidence(in *visualEvidence) (*visualEvidence, error) {
 			item.PreviewURL = norm
 		}
 		if item.Path != "" {
-			cleanPath, err := validateVisualImagePathSyntax(item.Path)
+			cleanPath, err := visualevidence.ValidateImagePathSyntax(item.Path)
 			if err != nil {
 				return nil, fmt.Errorf("visual_evidence.screenshots[%d].path: %w", idx, err)
 			}
@@ -637,7 +693,7 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptAs
 			name, data, code, readErr = s.readVisualScreenshotBytes(imgCtx, t, *ss)
 			if readErr != nil {
 				imgCancel()
-				ss.UploadError = code
+				ss.UploadError = visualevidence.DisplayReadCode(code)
 				changed = true
 				s.logf("task %s: visual evidence screenshot[%d] degraded (%s): %v", t.ID, i, code, readErr)
 				continue
@@ -748,7 +804,7 @@ func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss visu
 		}
 		return name, data, "", nil
 	}
-	cleanPath, syntaxErr := validateVisualImagePathSyntax(ss.Path)
+	cleanPath, syntaxErr := visualevidence.ValidateImagePathSyntax(ss.Path)
 	if syntaxErr != nil {
 		return "", nil, "invalid_path", syntaxErr
 	}
@@ -998,10 +1054,16 @@ func visualScreenshotElements(l i18n.Lang, ve *visualEvidence, withHeading bool)
 		if caption != "" {
 			line += " — " + botcard.EscapeMarkdownSafe(caption)
 		}
+		if visualevidence.RejectCode(ss.ImgKey, ss.UploadError) != "" {
+			// Deterministically rejected bytes (#28548): a short "Image unavailable" marker next
+			// to the label, never a path or machine id. A valid preview link still offers a way
+			// to inspect the capture.
+			line += " · " + botcard.EscapeMarkdownSafe(i18n.T(l, "assistant-reports.decision_visual_screenshot_unavailable_badge"))
+		}
 		if hasPreview {
 			linkMD := "[" + botcard.EscapeMarkdownSafe(label) + "](" + safePreview + ")"
 			line += " · " + i18n.T(l, "assistant-reports.decision_visual_screenshot_fallback_link", i18n.Args{"link": linkMD})
-		} else {
+		} else if visualevidence.RejectCode(ss.ImgKey, ss.UploadError) == "" {
 			line += " · " + botcard.EscapeMarkdownSafe(i18n.T(l, "assistant-reports.decision_visual_screenshot_unavailable"))
 		}
 		pendingLines = append(pendingLines, line)
@@ -1204,6 +1266,9 @@ func formatVisualEvidencePlain(l i18n.Lang, ve *visualEvidence) string {
 		line := "- " + label
 		if capText := clipWordSafe(oneLine(ss.Caption), visualEvidenceCaptionMaxRunes); capText != "" {
 			line += ": " + capText
+		}
+		if visualevidence.RejectCode(ss.ImgKey, ss.UploadError) != "" {
+			line += " — " + i18n.T(l, "assistant-reports.decision_visual_screenshot_unavailable_badge")
 		}
 		if safeURL, ok := botcard.NormalizeVisualURL(strings.TrimSpace(ss.PreviewURL)); ok {
 			line += " (" + safeURL + ")"

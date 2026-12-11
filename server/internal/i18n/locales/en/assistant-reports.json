@@ -1,4 +1,5 @@
 {
+  "condition_cleared": "Condition cleared; owner review is still required.",
   "acceptance_recheck_stale": "Read the latest supervisor review request and include its delivery_review_key before accepting.",
   "manual_terminal_resume": "Open the Agent’s terminal and use Resume there. The decision is still open.",
   "title": "Task progress: {n}",
@@ -120,6 +121,7 @@
   "decision_from_hub": "Started by Persona itself on {date}, in {where}",
   "decision_stands": "Now: {stands}",
   "decision_option": "{n}. {label}: {leads_to}",
+  "decision_executes": "Authorizes continuing with write access in default mode.",
   "decision_option_short": "{n}. {label}",
   "decision_option_recommended": "{n}. Recommended: {label} — {leads_to}",
   "decision_option_recommended_short": "{n}. Recommended: {label}",
@@ -144,6 +146,7 @@
   "decision_visual_screenshot_default": "Screenshot {n}",
   "decision_visual_screenshot_fallback_link": "Image preview unavailable in card — open link: {link}",
   "decision_visual_screenshot_unavailable": "Image preview unavailable (open task to inspect)",
+  "decision_visual_screenshot_unavailable_badge": "Image unavailable",
   "decision_visual_links_heading": "**Previews & recordings**",
   "decision_visual_link_kind_preview": "Preview",
   "decision_visual_link_kind_recording": "Recording",

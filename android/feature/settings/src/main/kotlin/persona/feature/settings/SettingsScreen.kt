@@ -734,7 +734,10 @@ private fun SettingsPageContent(
         "style" -> JListPage(title = stringResource(R.string.settings_style_title), onBack = back) {
             item { AppearanceSettings(agentsDisplay = services.agentsDisplay) }
             services.uiPlacements?.let { editor ->
-                item("conversation-search-placement") { ConversationSearchPlacementSettings(editor) }
+                item("conversation-header-placement") { ConversationHeaderPlacementSettings(editor) }
+            }
+            item("saved-prompt-placement") {
+                SavedPromptPlacementSettings(assistant.roster.assistantDisplayName(assistant.id, LocalPersonaName.current))
             }
             item { deviceFeedback() }
         }
