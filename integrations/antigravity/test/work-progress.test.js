@@ -4,9 +4,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { extractBackground } from '../lib/background.js'
-import { createWorkProgress, exportProgress, ownedTasks } from '../lib/work-progress.js'
+import { createWorkProgress, exportProgress, ownedTasks, unknownOutcomeText } from '../lib/work-progress.js'
 
 const SESSION = '11111111-2222-4333-8444-555555555555'
+
+test('recovery guidance uses the companion locale', () => {
+  assert.equal(unknownOutcomeText('en-US'), 'Result unconfirmed. Check the conversation before retrying.')
+  assert.equal(unknownOutcomeText('zh-Hans'), '结果尚未确认。请先查看对话，再重试。')
+  assert.equal(unknownOutcomeText('ja-JP'), '結果を確認できません。再試行の前に会話を確認してください。')
+})
 
 test('worker protection considers owned tasks beyond the display limit', () => {
   const now = Date.now()
@@ -36,8 +42,8 @@ test('foreground evidence reads only the current suffix of a 130,000-step export
     return Reflect.get(target, key)
   } })
   const turn = {
-    exportedBaseMax: base, exportBranch: '', exportBaseInputs: 10_000, inputCount: 10_001,
-    foregroundAt: 0, wakeCheckedMax: base,
+    exportedBaseMax: base, exportBranch: '', inputCount: 10_001,
+    foregroundAt: 0, wakeCheckedMax: base, wakeScan: { exportedInputs: 10_001 },
   }
   const exportView = { branch: '', steps: guarded }
   const epoch = Date.parse('2026-12-01T00:00:00Z')
@@ -53,7 +59,7 @@ test('an attributable native subagent protects its worker across the foreground 
   const other = '12345678-1234-4234-8234-123456789012'
   const dir = mkdtempSync(join(tmpdir(), 'agy-progress-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const work = createWorkProgress(dir, state => state?.status === 'RUNNING', {})
+  const work = createWorkProgress(dir, state => state?.status === 'RUNNING', {}, () => {})
   const worker = { proc: {}, startedAt: now, loadedSessions: new Map(), isSessionLoaded: id => id === SESSION }
   const at = new Date(now).toISOString()
   const old = new Date(now - 60_000).toISOString()

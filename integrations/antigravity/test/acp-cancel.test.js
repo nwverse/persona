@@ -12,6 +12,7 @@ import { MCP_SERVER_NAMES } from '../../runtime-sdk/lib/compat.js'
 import { AgyAcpClient } from '../lib/acp.js'
 import { toPersonaId } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
+import { unknownOutcomeText } from '../lib/work-progress.js'
 
 const FAKE = fileURLToPath(new URL('./fake-acp-cancel.mjs', import.meta.url))
 const SESSION = '0c7d2c4e-5b1a-4f3e-9a6d-2f8b1c3d4e5f' // the session the fake agent opens
@@ -403,7 +404,7 @@ test('a wedged prompt releases its foreground and preserves its ACP process', as
   const { n, record, start } = await agyRuntime(t, { runtime: { foregroundLimitMs: 350, log: (line) => logs.push(line) } })
   const pid = await start('ignore-cancel')
   const row = () => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === pid)
-  await until('timeout published', () => row()?.turn_error?.includes('could not confirm the turn result'), SLOW)
+  await until('timeout published', () => row()?.turn_error === unknownOutcomeText(), SLOW)
   assert.notEqual(row().status, 'working')
   await n.peer.call('session.send', { session_id: pid, text: 'reply' })
   await until('next prompt completes', () => row()?.last_text === 'Finished.', SLOW)
@@ -441,7 +442,7 @@ test('a wedged prompt preserves background work in a different session of the sa
   await until('the shared worker has loaded the other session and its background task', () =>
     idle() && row(otherPid)?.background?.some((entry) => entry.id === task), SLOW)
   const pid = await start('ignore-cancel')
-  await until('timeout published', () => row(pid)?.turn_error?.includes('could not confirm the turn result'), SLOW)
+  await until('timeout published', () => row(pid)?.turn_error === unknownOutcomeText(), SLOW)
   assert.equal(row(pid)?.status, 'idle')
 
   await n.peer.call('session.send', { session_id: otherPid, text: 'reply' })
@@ -463,7 +464,7 @@ test('a wedged prompt leaves the shared worker running while another session has
   await until('another session is waiting for permission', () => n.asked.length === 1, SLOW)
   const pid = await start('ignore-cancel')
   await until('only the stalled prompt reports an error', () => n.last('runtime.sessions')?.sessions.some((session) =>
-    session.session_id === pid && session.turn_error?.includes('could not confirm the turn result')), SLOW)
+    session.session_id === pid && session.turn_error === unknownOutcomeText()), SLOW)
   assert.equal(received(record).filter((msg) => msg.started).length, 1)
   assert.equal((await n.peer.call('session.interrupt', { session_id: otherPid })).settled, true)
   await until('the other prompt settles on the original worker', () => n.last('runtime.sessions')?.sessions.some(

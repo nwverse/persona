@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { toPersonaId } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
-import { FOREGROUND_LIMIT_MS, PROBE_MS } from '../lib/work-progress.js'
+import { FOREGROUND_LIMIT_MS, PROBE_MS, unknownOutcomeText } from '../lib/work-progress.js'
 
 // #29258: a coordinator parked in swarm_wait sends no ACP updates while its native Swarm workers run in the same
 // agy acp process. The coordinator can release its foreground while that worker continues to report.
@@ -121,7 +121,6 @@ test('an explicitly awaited Swarm keeps running and reports after the foreground
   advance(FOREGROUND_LIMIT_MS - PROBE_MS)
   await until('foreground was handed back', () => row(pid)?.status === 'idle', SLOW)
   assert.equal(row(pid).turn_error, undefined)
-  assert.equal(has('foreground background'), 1)
 
   // The late result arrives through the same resident worker and can open another model response.
   workerStep()
@@ -149,9 +148,8 @@ for (const scenario of ['static running', 'idle worker', 'no dependency', 'unrea
     if (scenario === 'unreadable roster') writeFileSync(swarm.roster, '{')
     swarm.advance(FOREGROUND_LIMIT_MS)
     await until('the coordinator releases the foreground', () => swarm.row(pid)?.status === 'idle' && swarm.row(pid)?.turn_error, SLOW)
-    assert.match(swarm.row(pid).turn_error, /could not confirm/)
+    assert.equal(swarm.row(pid).turn_error, unknownOutcomeText())
     assert.equal(swarm.received().filter(m => m.started).length, 1)
     assert.equal(swarm.received().filter(m => m.method === 'session/cancel').length, 0)
-    assert.equal(swarm.has('foreground background'), 0)
   })
 }

@@ -78,23 +78,22 @@ export function lastRelevantStep(steps: readonly TurnStep[], after = -Infinity):
 
 function truncatedReply(step: TurnStep, content: string) {
   if (!step.truncated_fields?.includes("content")) return;
-  const [head, tail, extra] = content.split(/<truncated \d+ bytes>/);
-  const omitted = /<truncated (\d+) bytes>/.exec(content)?.[1];
-  if (head === undefined || tail === undefined || extra !== undefined || !omitted ||
-      head.trimEnd().length < 8 || tail.trimStart().length < 8) return;
-  return {
-    bytes: Buffer.byteLength(head) + Number(omitted) + Buffer.byteLength(tail),
-    prefix: head.trimEnd().slice(0, 8),
-    suffix: tail.trimStart().slice(-8),
-  };
+  const [head, omitted, tail, extra] = content.split(/<truncated (\d+) bytes>/);
+  if (tail === undefined || extra !== undefined) return;
+  return { bytes: Buffer.byteLength(head!) + Number(omitted) + Buffer.byteLength(tail), head: head!.trimEnd(), tail: tail.trimStart() };
 }
 
-export function replyMatchesStep(step: TurnStep, reply: string): boolean {
-  const content = String(step.content ?? "").trim();
+export function replyMatchesStep(step: TurnStep, reply: string, displayOnly = false): boolean {
+  const raw = String(step.content ?? "");
+  const content = raw.trim();
   if (content === reply) return true;
-  const truncated = truncatedReply(step, content);
-  return !!truncated && truncated.bytes === Buffer.byteLength(reply) &&
-    reply.startsWith(truncated.prefix) && reply.endsWith(truncated.suffix);
+  const truncated = truncatedReply(step, displayOnly ? raw : content);
+  if (!truncated) return false;
+  const { bytes, head, tail } = truncated;
+  // Compact exports can omit a longer display span than their marker says. This match is only used to replace an overlay.
+  if (displayOnly) return reply.startsWith(head) && reply.endsWith(tail);
+  return head.length >= 8 && tail.length >= 8 && bytes === Buffer.byteLength(reply) &&
+    reply.startsWith(head.slice(0, 8)) && reply.endsWith(tail.slice(-8));
 }
 
 function hasForegroundWork(turn: TurnActivity): boolean {
@@ -188,6 +187,7 @@ interface WakeScan {
   baseInputs: number;
   deferred: number;
   inputCount: number;
+  exportedInputs: number;
   wakes: LiveWake[];
 }
 
@@ -234,7 +234,7 @@ export function scanLiveWakes(turn: {
       delivered = completedReply(step) ? step : null;
     }
   }
-  turn.wakeScan = { steps: new WeakRef(steps), isPrompt, checked: turn.wakeCheckedMax, baseInputs, deferred, inputCount: turn.inputCount, wakes };
+  turn.wakeScan = { steps: new WeakRef(steps), isPrompt, checked: turn.wakeCheckedMax, baseInputs, deferred, inputCount: turn.inputCount, exportedInputs: inputs, wakes };
   return wakes;
 }
 
@@ -267,8 +267,8 @@ export function turnCompletionEvidence(history: string, last: TurnStep | undefin
   const text = last.content.trim();
   const full = replyHash(history, index, text);
   const truncated = truncatedReply(last, text);
-  return truncated
-    ? { full, edges: edgeHash(history, index, truncated.bytes, truncated.prefix, truncated.suffix) }
+  return truncated && truncated.head.length >= 8 && truncated.tail.length >= 8
+    ? { full, edges: edgeHash(history, index, truncated.bytes, truncated.head.slice(0, 8), truncated.tail.slice(-8)) }
     : { full };
 }
 

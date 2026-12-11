@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { FOREGROUND_LIMIT_MS, PROBE_MS } from '../lib/work-progress.js'
+import { FOREGROUND_LIMIT_MS, PROBE_MS, unknownOutcomeText } from '../lib/work-progress.js'
 import { readTranscript } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 
@@ -251,14 +251,13 @@ test('112 identical silent-shell observations release the foreground at 16 minut
   assert.equal(probe.task, RAW + '/task-4140')
   fx.poll(PROBE_MS)
   await until('the unknown result releases the foreground', () => fx.row()?.status === 'idle' && fx.row().turn_error)
-  assert.match(fx.row().turn_error, /Check the conversation before retrying/)
+  assert.equal(fx.row().turn_error, unknownOutcomeText())
   assert.equal(fx.row().turn_error_kind, 'user', 'the manager cannot automatically retry an unknown result')
   assert.equal(fx.receipt(), '', 'an unknown result cannot be recorded as a reply')
   for (let sample = 2; sample < 112; sample++) fx.poll(PROBE_MS)
   assert.equal(statSync(log).size, 0)
   assert.deepEqual(fx.statuses(), ['working', 'idle'])
   assert.equal(logs.filter(line => line.includes('"event":"agy_prompt_wait"')).length, 1)
-  assert.equal(logs.filter(line => line.includes('foreground unknown')).length, 1)
   assert.equal(fx.calls().filter(method => method === 'initialize').length, 1)
   assert.ok(!fx.calls().includes('session/cancel'))
 })

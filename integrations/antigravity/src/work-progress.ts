@@ -33,16 +33,21 @@ interface NativeState {
 export const PROBE_MS = 8 * 60_000;
 export const FOREGROUND_LIMIT_MS = 16 * 60_000;
 
+const unknownOutcome = {
+  en: "Result unconfirmed. Check the conversation before retrying.",
+  "zh-Hans": "结果尚未确认。请先查看对话，再重试。",
+  ja: "結果を確認できません。再試行の前に会話を確認してください。",
+};
+
+export function unknownOutcomeText(locale = process.env.PERSONA_LANG || Intl.DateTimeFormat().resolvedOptions().locale) {
+  const lang = locale.slice(0, 2).toLowerCase();
+  return unknownOutcome[lang === "zh" ? "zh-Hans" : lang === "ja" ? "ja" : "en"];
+}
+
 export function promptProbeMs() {
   const raw = process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS;
   const value = Number(raw);
   return raw && Number.isFinite(value) && value >= 0 ? Math.floor(value) : PROBE_MS;
-}
-
-export function waitPhase(elapsed: number, limit: number, probe: number, probed: boolean) {
-  if (elapsed >= limit) return "expired";
-  if (probe > 0 && elapsed >= probe && !probed) return "probe";
-  return "";
 }
 
 function workFloor(worker: Worker, id: string) {
@@ -82,35 +87,24 @@ type ForegroundTurn = Parameters<typeof selectForegroundCompletion>[0] & Foregro
 
 interface Foreground {
   exportedBaseMax: number;
-  exportBaseInputs: number;
   exportBranch: string;
   inputCount: number;
   foregroundAt: number;
   wakeCheckedMax: number;
   bgSettledIndex?: number;
   exportProgressIndex?: number;
-}
-
-function currentExport(turn: Foreground, { branch, steps }: Export) {
-  if (branch !== turn.exportBranch) return false;
-  let inputs = turn.inputCount - turn.exportBaseInputs;
-  for (let i = steps.length - 1; i >= 0; i--) {
-    const step = steps[i]!;
-    if ((step.step_index ?? i) <= turn.exportedBaseMax) break;
-    if (explicitInput(step)) inputs--;
-  }
-  return inputs === 0;
+  wakeScan?: { exportedInputs: number };
 }
 
 export function exportProgress(turn: Foreground, exported: Export, now: number, epoch: number): number | undefined {
-  if (exported.branch !== turn.exportBranch) return;
+  if (exported.branch !== turn.exportBranch || turn.wakeScan?.exportedInputs !== turn.inputCount) return;
   const last = lastRelevantStep(exported.steps, turn.exportProgressIndex ?? turn.exportedBaseMax);
   if (last?.type !== "PLANNER_RESPONSE" || last.step_index === undefined) return;
   turn.exportProgressIndex = last.step_index;
   const woke = turn.bgSettledIndex !== undefined && turn.wakeCheckedMax > turn.bgSettledIndex;
   if (completedReply(last) && !woke) return;
   const at = Math.min(now, Date.parse(last.created_at ?? "") - epoch);
-  return at > turn.foregroundAt && currentExport(turn, exported) ? at : undefined;
+  return at > turn.foregroundAt ? at : undefined;
 }
 
 function waitsForSwarm(steps: readonly Step[], after: number) {
@@ -132,13 +126,19 @@ function isSwarmWait(call: unknown) {
 
 type ForegroundDecision =
   | { kind: "done"; reply: NonNullable<ReturnType<typeof selectForegroundCompletion>> }
-  | { kind: "probe"; diagnostic: object }
   | { kind: "background" | "unknown" };
 
 export function createWorkProgress(dir: string, nativeWorking: (state?: NativeState) => boolean, timing: {
   grace: number; quiet: number; probe: number; limit: number; epoch: number;
-}) {
+}, log: (line: string) => void) {
   const generated = (id: string, ...parts: string[]) => join(dir, "brain", id, ".system_generated", ...parts);
+
+  function phase(turn: ForegroundTurn, now: number) {
+    const elapsed = now - turn.foregroundAt;
+    if (elapsed >= timing.limit) return "expired";
+    if (timing.probe > 0 && elapsed >= timing.probe && !turn.workProbed) return "probe";
+    return "";
+  }
 
   function writtenAt(id: string, requireContent: boolean) {
     const db = join(dir, "conversations", `${id}.db`);
@@ -186,27 +186,25 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
 
   function foreground(worker: Worker, id: string, turn: ForegroundTurn, exported: Export, now: number,
     states: () => ReadonlyMap<string, NativeState>, tasks: () => Inventory): ForegroundDecision | undefined {
-    const phase = waitPhase(now - turn.foregroundAt, timing.limit, timing.probe, !!turn.workProbed);
+    const stage = phase(turn, now);
     const reply = selectForegroundCompletion(turn, exported, {
       now, graceMs: timing.grace, quietMs: timing.quiet, since: workFloor(worker, id), tasks,
-      forceAfter: phase === "expired" ? timing.epoch + turn.foregroundAt : undefined,
+      forceAfter: stage === "expired" ? timing.epoch + turn.foregroundAt : undefined,
     });
     if (reply) return { kind: "done", reply } as const;
-    if (!phase || turn.yielded) return;
-    const waiting = (waitsForSwarm(turn.liveSteps, turn.baseMaxIndex) ||
-      waitsForSwarm(exported.steps, turn.exportedBaseMax)) && currentExport(turn, exported);
+    if (!stage || turn.yielded) return;
+    const waiting = exported.branch === turn.exportBranch && turn.wakeScan?.exportedInputs === turn.inputCount &&
+      (waitsForSwarm(turn.liveSteps, turn.baseMaxIndex) || waitsForSwarm(exported.steps, turn.exportedBaseMax));
     const background = waiting && swarmProgress(worker, id, states());
-    if (phase === "expired") return { kind: background ? "background" : "unknown" } as const;
+    if (stage === "expired") return { kind: background ? "background" : "unknown" } as const;
     turn.workProbed = true;
     const shell = shellSample(worker, id, tasks());
-    if (shell || background) return { kind: "probe", diagnostic: {
-      event: "agy_prompt_wait", session: id, ...shell, swarm: background,
-    } };
+    if (shell || background) log(JSON.stringify({ event: "agy_prompt_wait", session: id, ...shell, swarm: background }));
     return undefined;
   }
 
   return {
-    protectsWorker, foreground,
+    protectsWorker, foreground, phase,
     quiet(id: string) {
       const at = writtenAt(id, false);
       return at > 0 && Date.now() - at >= 60_000;
