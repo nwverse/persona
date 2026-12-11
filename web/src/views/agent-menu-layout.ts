@@ -11,7 +11,7 @@ import { CONVERSATION_TASKS } from "./chat/conversation-header-placements";
 // item listed, in a tidy order"). The frequent actions come first; then this conversation (Share… first, #26515), what
 // it opens, the terminal, organizing it, the developer's copies; the ways out last, Close… at the very end. An item the
 // inventory does not know joins what the conversation opens, so every item offered is drawn once.
-const AGENT_PRIMARY = ["back-to-chat", "stop", "seen", "rename", "pin"];
+const AGENT_PRIMARY = ["open-tab", "back-to-chat", "stop", "seen", "rename", "pin"];
 const AGENT_SECTIONS: { heading: string; keys: string[] }[] = [
   { heading: "agentmenus.section_conversation", keys: ["share", "search", "side-chat", "export", "clear", "important-turns", "session-review", "session-review-with", "review-shares"] },
   { heading: "agentmenus.section_view", keys: ["files", "git", "review", "preview", "background-activity", "sides", "space-agents", "compare", "feishu", "open-split", "open-spatial"] },

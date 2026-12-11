@@ -640,6 +640,13 @@ function ConversationRowMenuBody({
     if (baseItems[0]) baseItems[0] = { ...baseItems[0], divider: true };
     baseItems.unshift(...groupItems);
   }
+  // "Open in new tab" heads the menu, above the groups; the direction's details, another way to open, stay beside it
+  const tabAt = baseItems.findIndex((it) => it.key === "open-tab");
+  if (tabAt > 0) {
+    const [tab] = baseItems.splice(tabAt, 1);
+    baseItems.unshift(tab);
+    baseItems[1] = { ...baseItems[1], divider: baseItems[1].key !== "direction-detail" };
+  }
   if (orderItems.length && !builtIn) {
     // before the destructive end, set off by a hairline
     const at = baseItems.findIndex((it) => it.danger);
