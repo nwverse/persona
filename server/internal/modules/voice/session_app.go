@@ -70,7 +70,7 @@ func (c *conversation) readApp() {
 				c.ttsCutLocked(now, false) // clear and closeReply happen right below
 			}
 			c.closeAsst()
-			c.sendApp(map[string]any{"type": "clear"})
+			c.clearApp()
 			c.closeReply(true)
 			c.mu.Unlock()
 		case "text":
@@ -99,6 +99,8 @@ func (c *conversation) readApp() {
 			}
 		case "talk":
 			c.talkFrame(msg.On) // a Talk span opens or closes (meeting.go)
+		case "avatar_view":
+			c.avatarView(msg.On) // the app shows the avatar's video or stops (avatar_stage.go)
 		case "hold":
 			c.holdFrame(msg.On) // the call goes on hold or comes back (suspend.go, #9290)
 		case "resend":
@@ -201,7 +203,7 @@ func (c *conversation) cutIn(now time.Time, voiced bool, n int) {
 	c.dropAudio, c.lastAudio, c.cutAt = true, now, now
 	c.pace.playEnd = now // the app drops what it had not played
 	c.closeAsst()
-	c.sendApp(map[string]any{"type": "clear"})
+	c.clearApp()
 	c.closeReply(true)
 }
 

@@ -1,0 +1,842 @@
+package voice
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+// A call's avatar stage (docs/assistant/voice.md "Avatar", #29340): a live talking-head avatar after the call's speech.
+// While the avatar is live each reply's PCM (the TTS bridge's frames, or the upstream's own audio) goes only to the
+// avatar, one lk.audio_stream per reply, and what the call counts as played is counted as the avatar's audio is relayed
+// to the app (speakOut). Its video goes to the app's video socket (GET /avatar/ws). Whenever the avatar cannot speak a
+// reply in time the call speaks it as before: a call without the avatar is the call it always was.
+//
+// Everything here is under conversation.mu, but the avatar session's network work (avatarSender) and the video
+// socket's writes (avatarVideoOut), which never wait on it.
+
+// The stage's timings (variables for tests).
+var (
+	avatarCreateMost     = 10 * time.Second        // creating the room, joining it and the dialect's start, together
+	avatarFirstVideoMost = 5 * time.Second         // from the join to the session's first video frame
+	avatarAnswerMost     = 1500 * time.Millisecond // a reply's push (or its turn at the avatar) to its first audio back
+	avatarDrain          = 300 * time.Millisecond  // lk.playback_finished to the reply's end: its last audio is on its way
+	avatarClearAckMost   = 2 * time.Second         // lk.clear_buffer to lk.playback_finished{interrupted}, the old reply's tail
+	avatarKeyEvery       = 200 * time.Millisecond  // keyframe requests at most this often
+)
+
+// The avatar's states (the avatar frame, ready.avatar).
+const (
+	avatarStarting = "starting"
+	avatarLive     = "live"
+	avatarOff      = "off"
+)
+
+// Why the avatar went off (the avatar frame's reason).
+const (
+	avatarCreateFailed  = "create_failed"
+	avatarCreateTimeout = "create_timeout"
+	avatarJoinFailed    = "join_failed"
+	avatarNoVideo       = "no_video"
+	avatarLost          = "lost"
+	avatarPaused        = "paused"
+)
+
+// avatarAsk is start.avatar: the codecs the app takes.
+type avatarAsk struct {
+	Video []string `json:"video"`
+	Audio []string `json:"audio"`
+}
+
+// takes: the app takes what the extension relays (H.264 video, Opus audio).
+func (a *avatarAsk) takes() bool {
+	return a != nil && slices.Contains(a.Video, "h264") && slices.Contains(a.Audio, "opus")
+}
+
+// avatarStage is a call's avatar (conversation.av, nil unless the call negotiated it).
+type avatarStage struct {
+	token   string // names the call's video socket (ready.avatar.token)
+	state   string
+	reason  string
+	session int // the current session; a callback of an earlier one is dropped
+	dialing bool
+	link    avatarLink
+	send    *avatarSender
+	joined  time.Time
+	video1  bool // the session's first video frame came
+	first   *time.Timer
+	// gen is the last reply generation begun; cut the watermark (no audio of a generation ≤ cut is relayed). After a
+	// clear, video frames carry tail until the avatar acknowledges it (lk.playback_finished{interrupted}) or tailUntil,
+	// and no reply's window opens on audio alone before tailUntil (the cut reply's tail could pass for it). clearAt: the
+	// last clear, for the log.
+	gen, cut, tail     uint32
+	tailUntil, clearAt time.Time
+	// turns are the replies pushed and not over at the avatar, oldest first; cur is the one whose audio is relayed (its
+	// window is open; turns[0]). up is the upstream's reply being pushed (a call without TTS), upDirect: that reply
+	// fell back and plays as PCM to its end, upLast its last push.
+	turns    []*avatarTurn
+	cur      *avatarTurn
+	up       *avatarTurn
+	upDirect bool
+	upLast   time.Time
+	// startedSeen: the avatar sends lk.playback_started (a reply's window then opens only on it).
+	startedSeen bool
+	// relaying: the open reply is the avatar's (its log line says "avatar audio").
+	relaying bool
+	view     bool            // the app shows the video (avatar_view)
+	out      *avatarVideoOut // the app's video socket
+	lastKey  time.Time
+}
+
+// avatarTurn is one reply pushed to the avatar.
+type avatarTurn struct {
+	gen   uint32
+	tts   uint64 // its TTS bridge turn; 0: the upstream's own audio
+	rate  int
+	first time.Time // its first push
+	// pushed is how many bytes went to the avatar; held is what of it the call keeps until its first audio comes back,
+	// to play it as PCM if it does not.
+	pushed   int
+	held     [][]byte
+	ended    bool      // its stream was closed (all of it was pushed, or a clear)
+	done     bool      // its source has no more of it (the TTS turn or the upstream's reply is over)
+	started  time.Time // the avatar's lk.playback_started for it
+	relayed  time.Time // its first audio relayed: its window opened
+	finished time.Time // the avatar's lk.playback_finished
+	answer   *time.Timer
+	drain    *time.Timer
+	// For its log line.
+	firstVideo            time.Time
+	frames, dropped       int
+	pushAudio, pushTook   time.Duration
+	pushedLogged, settled bool
+}
+
+// newAvatarStage is the stage of a call that negotiated the avatar.
+func newAvatarStage() *avatarStage {
+	return &avatarStage{token: randomHex(16), state: avatarStarting}
+}
+
+// randomHex is n random bytes in hex.
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// readyFrame is ready.avatar.
+func (a *avatarStage) readyFrame() map[string]any {
+	f := map[string]any{"state": a.state, "token": a.token}
+	if a.state == avatarOff && a.reason != "" {
+		f["reason"] = a.reason
+	}
+	return f
+}
+
+// avatarLive: replies go to the avatar now (mu held).
+func (c *conversation) avatarLive() bool {
+	return c.av != nil && c.av.state == avatarLive && c.av.send != nil
+}
+
+// avatarOwnsReplies: the reply frames of a call without TTS follow the avatar's playback (mu held).
+func (c *conversation) avatarOwnsReplies() bool {
+	return c.av != nil && (c.avatarLive() || c.av.cur != nil || len(c.av.turns) > 0)
+}
+
+// avatarSpeaking: a reply pushed to the avatar is not over yet (mu held): the barge-in rule stays armed for it.
+func (c *conversation) avatarSpeaking() bool {
+	return c.av != nil && (c.av.cur != nil || len(c.av.turns) > 0)
+}
+
+// avatarState sets the avatar's state and, once the app has its ready, tells it (mu held).
+func (c *conversation) avatarState(state, reason string) {
+	a := c.av
+	if state != avatarOff {
+		reason = ""
+	}
+	if a.state == state && a.reason == reason {
+		return
+	}
+	a.state, a.reason = state, reason
+	if !c.started {
+		return // ready says it
+	}
+	f := map[string]any{"type": "avatar", "state": state}
+	if reason != "" {
+		f["reason"] = reason
+	}
+	c.sendApp(f)
+}
+
+// avatarBeginLocked starts an avatar session in the background (mu held): at the call's start, in parallel with the
+// upstream's connect, and again at a wake.
+func (c *conversation) avatarBeginLocked() {
+	a := c.av
+	if a == nil || c.closed || a.dialing || a.send != nil {
+		return
+	}
+	a.session++
+	s := a.session
+	a.dialing, a.video1, a.startedSeen = true, false, false
+	c.avatarState(avatarStarting, "")
+	ep := c.pl.cfg.Avatar()
+	rate := ttsDefaultRate
+	if c.tts != nil {
+		rate = c.ttsOutRate
+	}
+	ev := c.avatarEventsFor(s)
+	dial := c.pl.avatarDial
+	go func() {
+		ctx, cancel := context.WithTimeout(c.ctx, avatarCreateMost)
+		defer cancel()
+		began := time.Now()
+		link, err := dial(ctx, ep, rate, ev, c.logf)
+		if err != nil && ctx.Err() == context.DeadlineExceeded {
+			err = &avatarDialError{step: avatarStepCreate, err: context.DeadlineExceeded}
+		}
+		c.avatarJoined(s, began, link, ev, err)
+	}()
+}
+
+// avatarJoined takes the session the dialer opened (or why it did not).
+func (c *conversation) avatarJoined(s int, began time.Time, link avatarLink, ev avatarEvents, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	a := c.av
+	if c.closed || a.session != s { // the call ended, or its avatar was stopped meanwhile
+		if link != nil {
+			go link.close()
+		}
+		return
+	}
+	a.dialing = false
+	took := logDur(time.Since(began))
+	if err != nil {
+		reason := avatarCreateFailed
+		var de *avatarDialError
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			reason = avatarCreateTimeout
+		case errors.As(err, &de) && de.step != avatarStepCreate:
+			reason = avatarJoinFailed
+		}
+		c.logf("avatar: session %d did not start after %v (%s): %v", s, took, reason, err)
+		if link != nil {
+			go link.close()
+		}
+		c.avatarState(avatarOff, reason)
+		return
+	}
+	a.link, a.send, a.joined = link, newAvatarSender(link, ev, c.logf), time.Now()
+	a.first = time.AfterFunc(avatarFirstVideoMost, func() { c.avatarNoVideo(s) })
+	c.logf("avatar: session %d joined in %v", s, took)
+}
+
+// avatarEventsFor are session s's callbacks.
+func (c *conversation) avatarEventsFor(s int) avatarEvents {
+	return avatarEvents{
+		started:  func() { c.avatarStarted(s) },
+		finished: func(pos time.Duration, interrupted bool) { c.avatarFinished(s, pos, interrupted) },
+		audio:    func(pkt []byte, pts, dur time.Duration) { c.avatarAudio(s, pkt, pts, dur) },
+		video:    func(au []byte, key bool, pts time.Duration) { c.avatarVideo(s, au, key, pts) },
+		gone:     func(why string) { c.avatarGone(s, why) },
+		pushed:   func(t *avatarTurn, audio, took time.Duration) { c.avatarPushed(t, audio, took) },
+		cleared: func(t *avatarTurn, took time.Duration, failed bool) {
+			if failed {
+				c.logf("avatar turn %d: lk.clear_buffer failed after %v", t.gen, logDur(took))
+			}
+		},
+	}
+}
+
+// avatarCurrent: session s is the call's current one, up (mu held).
+func (c *conversation) avatarCurrent(s int) bool {
+	return !c.closed && c.av != nil && c.av.session == s && c.av.send != nil
+}
+
+// avatarStopLocked ends the current session (mu held), saying why to the app unless reason is "" (the call ends).
+// flush: the replies it had not begun to play are played as PCM, and a reply's TTS turn still going is spoken as
+// before from now on (the avatar went away mid-call); without it they are dropped (the call pauses or ends, and its
+// TTS was cancelled).
+func (c *conversation) avatarStopLocked(reason string, flush bool) {
+	a := c.av
+	if a == nil {
+		return
+	}
+	a.session++ // its callbacks are stale from now
+	a.dialing, a.video1 = false, false
+	if a.first != nil {
+		a.first.Stop()
+		a.first = nil
+	}
+	now := time.Now()
+	turns := a.turns
+	cur := a.cur
+	a.turns, a.cur, a.up, a.upDirect = nil, nil, nil, false
+	for _, t := range turns {
+		t.stopTimers()
+		if t == cur {
+			c.avatarTurnLog(t, now, "the avatar went away")
+			if flush {
+				if tt := c.ttsTurnLocked(t.tts); tt != nil && t.tts != 0 {
+					tt.avatar, tt.opened = false, false // the rest of it is spoken as before, in a reply of its own
+				}
+			}
+			c.closeReply(true)
+			continue
+		}
+		if flush {
+			c.avatarFallBack(now, t, "the avatar went away")
+		} else {
+			c.avatarTurnLog(t, now, "dropped")
+		}
+	}
+	if a.send != nil {
+		a.send.add(avatarOp{kind: opClose})
+		a.send, a.link = nil, nil
+	}
+	if reason != "" {
+		c.avatarState(avatarOff, reason)
+	}
+}
+
+// avatarNoVideo: session s has shown no video avatarFirstVideoMost after its join.
+func (c *conversation) avatarNoVideo(s int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.avatarCurrent(s) || c.av.video1 {
+		return
+	}
+	c.logf("avatar: session %d sent no video %v after its join: voice only", s, avatarFirstVideoMost)
+	c.avatarStopLocked(avatarNoVideo, true)
+}
+
+// avatarGone: session s's avatar or room went away.
+func (c *conversation) avatarGone(s int, why string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.avatarCurrent(s) {
+		return
+	}
+	c.logf("avatar: session %d ended: %s; voice only", s, why)
+	c.avatarStopLocked(avatarLost, true)
+}
+
+// turnFor is the reply pushed for TTS turn tts, or the upstream's reply being pushed (tts 0).
+func (a *avatarStage) turnFor(tts uint64) *avatarTurn {
+	if tts == 0 {
+		return a.up
+	}
+	for _, t := range a.turns {
+		if t.tts == tts {
+			return t
+		}
+	}
+	return nil
+}
+
+// avatarPush sends a reply's PCM (of TTS turn tts, or the upstream's reply: 0) to the avatar (mu held); false when
+// the avatar is not live, and the PCM is to be played as before.
+func (c *conversation) avatarPush(tts uint64, pcm []byte, now time.Time) bool {
+	if !c.avatarLive() || len(pcm) == 0 {
+		return false
+	}
+	a := c.av
+	t := a.turnFor(tts)
+	if t != nil && t.ended {
+		return false // its stream is closed: nothing more goes to it
+	}
+	if t == nil {
+		a.gen++
+		t = &avatarTurn{gen: a.gen, tts: tts, rate: c.outRate, first: now}
+		a.turns = append(a.turns, t)
+		if tts == 0 {
+			a.up = t
+		}
+		a.send.add(avatarOp{kind: opOpen, turn: t, rate: t.rate})
+	}
+	b := bytes.Clone(pcm)
+	t.held = append(t.held, b)
+	t.pushed += len(b)
+	a.send.add(avatarOp{kind: opWrite, turn: t, pcm: b})
+	if tts == 0 {
+		a.upLast = now
+	}
+	c.avatarArm()
+	return true
+}
+
+// avatarEnd: all of the reply's PCM (TTS turn tts, or the upstream's reply: 0) was pushed (mu held): its stream closes,
+// and the avatar plays it out.
+func (c *conversation) avatarEnd(tts uint64) {
+	a := c.av
+	if a == nil {
+		return
+	}
+	t := a.turnFor(tts)
+	if tts == 0 {
+		a.up = nil
+	}
+	if t == nil || t.done {
+		return
+	}
+	t.done = true
+	if t.ended {
+		return
+	}
+	t.ended = true
+	if a.send != nil {
+		a.send.add(avatarOp{kind: opEnd, turn: t})
+	}
+}
+
+// avatarArm starts the first-audio check of the reply that is next at the avatar, once it has audio and nothing plays
+// before it (mu held): a reply queued behind a long one is not late while that one plays.
+func (c *conversation) avatarArm() {
+	a := c.av
+	if a.cur != nil || len(a.turns) == 0 {
+		return
+	}
+	h := a.turns[0]
+	if h.answer != nil || !h.relayed.IsZero() || h.pushed == 0 {
+		return
+	}
+	s := a.session
+	h.answer = time.AfterFunc(avatarAnswerMost, func() { c.avatarUnanswered(s, h) })
+}
+
+// avatarUnanswered: reply t had no audio back avatarAnswerMost after it could start: it, and what was pushed after it,
+// is cleared at the avatar and played as PCM. The next reply goes to the avatar again.
+func (c *conversation) avatarUnanswered(s int, t *avatarTurn) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	a := c.av
+	if !c.avatarCurrent(s) || a.cur != nil || len(a.turns) == 0 || a.turns[0] != t || !t.relayed.IsZero() {
+		return
+	}
+	c.logf("avatar turn %d: no audio back %v after it could start: voice for it", t.gen, avatarAnswerMost)
+	c.avatarClear(time.Now(), true)
+}
+
+// avatarClear cuts every reply not over at the avatar (mu held): the watermark goes up to the last generation begun,
+// their streams close and lk.clear_buffer follows them. fallback (a reply the avatar did not answer): they are played
+// as PCM; otherwise (an interrupt: the app drops what it has) they are dropped, and video frames carry the cut
+// generation until the avatar acknowledges the clear.
+func (c *conversation) avatarClear(now time.Time, fallback bool) {
+	a := c.av
+	turns := a.turns
+	a.turns, a.cur = nil, nil
+	if a.up != nil {
+		a.up = nil
+		a.upDirect = fallback
+	}
+	if len(turns) == 0 {
+		return
+	}
+	a.cut = a.gen
+	a.tailUntil, a.clearAt = now.Add(avatarClearAckMost), now
+	if !fallback {
+		a.tail = a.gen
+	}
+	for _, t := range turns {
+		t.stopTimers()
+		if !t.ended {
+			t.ended = true
+			if a.send != nil {
+				a.send.add(avatarOp{kind: opEnd, turn: t})
+			}
+		}
+	}
+	if a.send != nil {
+		a.send.add(avatarOp{kind: opClear, turn: turns[len(turns)-1]})
+	}
+	for _, t := range turns {
+		if fallback {
+			c.avatarFallBack(now, t, "voice instead")
+		} else {
+			c.avatarTurnLog(t, now, "cut")
+		}
+	}
+}
+
+// avatarFallBack plays reply t's PCM held so far as before, and makes the rest of it go the same way (mu held).
+func (c *conversation) avatarFallBack(now time.Time, t *avatarTurn, why string) {
+	var tt *ttsCallTurn
+	if t.tts != 0 {
+		if tt = c.ttsTurnLocked(t.tts); tt != nil {
+			tt.avatar = false // its next frames are spoken as before
+		}
+	} else if !t.done {
+		c.av.upDirect = true
+	}
+	for _, pcm := range t.held {
+		c.speakDirectLocked(tt, pcm, now)
+	}
+	t.held = nil
+	if (t.tts != 0 && tt == nil) || (t.tts == 0 && t.done) {
+		c.closeReply(false) // the reply had all its audio: its end is now
+	}
+	c.avatarTurnLog(t, now, why)
+}
+
+// speakDirectLocked plays one piece of PCM of a reply the avatar did not speak (mu held), as a TTS frame or the
+// upstream's audio would have been, without waiting for room in the app's queue (a full one drops it).
+func (c *conversation) speakDirectLocked(tt *ttsCallTurn, pcm []byte, now time.Time) {
+	if tt != nil {
+		if !tt.opened {
+			tt.opened = true
+			c.openReply(firstNonZero(tt.startedAt, now))
+		}
+		tt.voiced = true
+		c.ttsCutAt = time.Time{}
+	} else if !c.replyOpen {
+		c.openReply(now)
+	}
+	c.speakOut(now, len(pcm))
+	select {
+	case c.out <- outFrame{audio: pcm}:
+	default:
+		c.logf("avatar: the app's queue is full: %v of voice dropped", logDur(pcmDuration(len(pcm), c.outRate)))
+	}
+}
+
+func firstNonZero(t, or time.Time) time.Time {
+	if t.IsZero() {
+		return or
+	}
+	return t
+}
+
+// clearApp tells the app to drop the speech it has not played (mu held). On a call that negotiated the avatar the
+// avatar is cut first, and the frame says the last generation begun (docs/assistant/voice.md "Avatar").
+func (c *conversation) clearApp() {
+	if c.av == nil {
+		c.sendApp(map[string]any{"type": "clear"})
+		return
+	}
+	c.avatarClear(time.Now(), false)
+	c.sendApp(map[string]any{"type": "clear", "gen": c.av.gen})
+}
+
+// avatarStarted is the avatar's lk.playback_started: the reply next in line began to play.
+func (c *conversation) avatarStarted(s int) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.avatarCurrent(s) {
+		return
+	}
+	a := c.av
+	if !a.startedSeen && a.cur != nil && a.cur.started.IsZero() {
+		a.startedSeen = true
+		a.cur.started = now // the reply whose window its audio opened
+		return
+	}
+	a.startedSeen = true
+	for _, t := range a.turns {
+		if t.started.IsZero() {
+			t.started = now
+			break
+		}
+	}
+	if a.cur == nil {
+		c.avatarWindowOpen(now, false)
+	}
+}
+
+// avatarFinished is the avatar's lk.playback_finished.
+func (c *conversation) avatarFinished(s int, _ time.Duration, interrupted bool) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.avatarCurrent(s) {
+		return
+	}
+	a := c.av
+	if interrupted {
+		if !a.clearAt.IsZero() {
+			c.logf("avatar: clear → finished{interrupted} in %v", logDur(now.Sub(a.clearAt)))
+			a.clearAt = time.Time{}
+		}
+		a.tail, a.tailUntil = 0, now // the cut reply's tail is over
+		return
+	}
+	t := a.cur
+	if t == nil || !t.finished.IsZero() {
+		t = nil
+		for _, x := range a.turns {
+			if !x.started.IsZero() && x.finished.IsZero() {
+				t = x
+				break
+			}
+		}
+	}
+	if t == nil {
+		return
+	}
+	t.finished = now
+	if t != a.cur {
+		if a.cur != nil {
+			return // a short one behind the reply still draining: its own drain starts as its window opens
+		}
+		// It played nothing that came here: the user heard none of it. It and what follows it are spoken as before.
+		c.logf("avatar turn %d: finished with no audio relayed: voice for it", t.gen)
+		c.avatarClear(now, true)
+		return
+	}
+	t.drain = time.AfterFunc(avatarDrain, func() { c.avatarDrained(s, t) })
+}
+
+// avatarDrained: reply t's last audio has passed (avatarDrain after lk.playback_finished).
+func (c *conversation) avatarDrained(s int, t *avatarTurn) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.avatarCurrent(s) || c.av.cur != t {
+		return
+	}
+	now := time.Now()
+	c.avatarWindowEnd(now)
+	c.avatarWindowOpen(now, false)
+	c.avatarArm()
+}
+
+// avatarWindowOpen opens the relay window of the reply next at the avatar when it began to play (its
+// lk.playback_started), or, from a service that does not send that, when audio that is not silence comes for it after
+// a clear's tail (mu held). It sends reply{start}.
+func (c *conversation) avatarWindowOpen(now time.Time, voiced bool) *avatarTurn {
+	a := c.av
+	if a.cur != nil || len(a.turns) == 0 {
+		return a.cur
+	}
+	h := a.turns[0]
+	if h.started.IsZero() && (a.startedSeen || !voiced || h.pushed == 0 || now.Before(a.tailUntil)) {
+		return nil
+	}
+	a.cur = h
+	h.relayed = now
+	if h.answer != nil {
+		h.answer.Stop()
+		h.answer = nil
+	}
+	h.held = nil
+	c.openReply(now)
+	a.relaying = true
+	if !h.finished.IsZero() {
+		s := a.session
+		h.drain = time.AfterFunc(avatarDrain, func() { c.avatarDrained(s, h) })
+	}
+	return h
+}
+
+// avatarWindowEnd closes the open window (mu held): reply{end}.
+func (c *conversation) avatarWindowEnd(now time.Time) {
+	a := c.av
+	t := a.cur
+	if t == nil {
+		return
+	}
+	a.cur = nil
+	a.turns = slices.DeleteFunc(a.turns, func(x *avatarTurn) bool { return x == t })
+	t.stopTimers()
+	c.avatarTurnLog(t, now, "over")
+	c.closeReply(false)
+}
+
+// avatarAudio relays one Opus packet of the avatar's audio: inside a reply's window only.
+func (c *conversation) avatarAudio(s int, pkt []byte, pts, dur time.Duration) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.avatarCurrent(s) {
+		return
+	}
+	a := c.av
+	t := a.cur
+	if t != nil && !t.finished.IsZero() && now.Sub(t.finished) >= avatarDrain {
+		c.avatarWindowEnd(now)
+		t = nil
+	}
+	if t == nil {
+		if t = c.avatarWindowOpen(now, len(pkt) > opusSilentMost); t == nil {
+			return // between replies: nothing (no idle or comfort noise)
+		}
+	}
+	if t.gen <= a.cut {
+		return
+	}
+	c.speakOut(now, pcmBytes(dur, c.outRate))
+	select {
+	case c.out <- outFrame{audio: opusFrame(t.gen, pts, pkt), typed: true}:
+	default:
+		t.dropped++ // the app's socket is stuck: audio is not queued without bound
+	}
+}
+
+// avatarVideo takes one access unit of the avatar's video: its first makes the avatar live; it goes to the app's
+// video socket while the app shows it.
+func (c *conversation) avatarVideo(s int, au []byte, key bool, pts time.Duration) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.avatarCurrent(s) {
+		return
+	}
+	a := c.av
+	if !a.video1 {
+		a.video1 = true
+		if a.first != nil {
+			a.first.Stop()
+			a.first = nil
+		}
+		c.logf("avatar: session %d first video %v after its join", s, logDur(now.Sub(a.joined)))
+		c.avatarState(avatarLive, "")
+		c.avatarRun(now)
+	}
+	var gen uint32
+	switch {
+	case a.cur != nil:
+		gen = a.cur.gen
+		a.cur.frames++
+		if a.cur.firstVideo.IsZero() {
+			a.cur.firstVideo = now
+		}
+	case a.tail != 0 && now.Before(a.tailUntil):
+		gen = a.tail
+	}
+	if a.out == nil || !a.view {
+		return
+	}
+	if a.out.offer(gen, key, pts, au) {
+		c.avatarKeyframe(now)
+	}
+}
+
+// avatarRun starts a video run at the next keyframe when the app is to get video (mu held): a new socket, avatar_view
+// on, the avatar live.
+func (c *conversation) avatarRun(now time.Time) {
+	a := c.av
+	if a.out == nil || !a.view || a.state != avatarLive {
+		return
+	}
+	a.out.restart()
+	c.avatarKeyframe(now)
+}
+
+// avatarKeyframe asks the avatar's video for a keyframe (mu held), at most every avatarKeyEvery.
+func (c *conversation) avatarKeyframe(now time.Time) {
+	a := c.av
+	if a.link == nil || now.Sub(a.lastKey) < avatarKeyEvery {
+		return
+	}
+	a.lastKey = now
+	go a.link.requestKeyframe()
+}
+
+// avatarView takes the app's avatar_view frame.
+func (c *conversation) avatarView(on bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	a := c.av
+	if a == nil || a.view == on {
+		return
+	}
+	a.view = on
+	if on {
+		c.avatarRun(time.Now())
+	}
+}
+
+// avatarAttach makes out the call's video socket (a newer one replaces the older); false when the call is over.
+func (c *conversation) avatarAttach(out *avatarVideoOut) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	a := c.av
+	if c.closed || a == nil {
+		return false
+	}
+	if old := a.out; old != nil {
+		old.close(websocket.StatusNormalClosure, "replaced")
+	}
+	a.out = out
+	c.avatarRun(time.Now())
+	return true
+}
+
+// avatarDetach: out, the call's video socket, closed.
+func (c *conversation) avatarDetach(out *avatarVideoOut) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.av != nil && c.av.out == out {
+		c.av.out = nil
+	}
+}
+
+// avatarPushed: reply t's stream was written and closed, audio of it in took.
+func (c *conversation) avatarPushed(t *avatarTurn, audio, took time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t.pushAudio, t.pushTook = audio, took
+	if t.settled && !t.pushedLogged { // its line went before the sender had closed its stream
+		t.pushedLogged = true
+		c.logf("avatar turn %d: pushed %dms of audio in %dms", t.gen, durMS(audio), durMS(took))
+	}
+}
+
+// avatarShutdown ends the stage with the call (mu held).
+func (c *conversation) avatarShutdown() {
+	a := c.av
+	if a == nil {
+		return
+	}
+	c.avatarStopLocked("", false)
+	if a.out != nil {
+		a.out.close(websocket.StatusNormalClosure, "voice session ended")
+		a.out = nil
+	}
+	c.pl.avatarCalls.Delete(a.token)
+}
+
+func (t *avatarTurn) stopTimers() {
+	if t.answer != nil {
+		t.answer.Stop()
+		t.answer = nil
+	}
+	if t.drain != nil {
+		t.drain.Stop()
+		t.drain = nil
+	}
+}
+
+// avatarTurnLog is reply t's one line (docs/assistant/voice.md "Avatar", "Log"): numbers only, from its first push.
+func (c *conversation) avatarTurnLog(t *avatarTurn, now time.Time, outcome string) {
+	if t.settled {
+		return
+	}
+	t.settled = true
+	since := func(at time.Time) string {
+		if at.IsZero() {
+			return "-"
+		}
+		return fmt.Sprintf("+%dms", durMS(at.Sub(t.first)))
+	}
+	pushed := "-"
+	if t.pushTook > 0 || t.pushAudio > 0 {
+		t.pushedLogged = true
+		pushed = fmt.Sprintf("%dms in %dms", durMS(t.pushAudio), durMS(t.pushTook))
+	}
+	videoDropped := 0
+	if c.av != nil && c.av.out != nil {
+		_, videoDropped = c.av.out.counts()
+	}
+	c.logf("avatar turn %d: first audio pushed 0, playback_started %s, first video %s, first audio relayed %s, "+
+		"frames %d, dropped %d audio/%d video so far, pushed %s, lasted %dms, %s",
+		t.gen, since(t.started), since(t.firstVideo), since(t.relayed), t.frames, t.dropped, videoDropped, pushed,
+		durMS(now.Sub(t.first)), outcome)
+}
