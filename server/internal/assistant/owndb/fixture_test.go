@@ -15,7 +15,7 @@ import (
 )
 
 // The parts of the root's database kit (its owndb_test.go) the moved tests use. The root keeps the kit for its
-// integration tests.
+// other tests.
 
 // newDatabase is a database of its own next to the test's, dropped at the end.
 func newDatabase(t *testing.T) string {

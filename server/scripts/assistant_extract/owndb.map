@@ -12,13 +12,16 @@
 # owndb_test.go is split by hand (below), so no test-only name is exported. Then the hand edits, which the move's
 # commit lists:
 # - Delete the owndb/host.go it writes (a leaf has none). owndb_wire.go exists from the preparation commit, so the
-#   rewrite only points DropSharedCommand at owndb.DropShared.
-# - main.go (live PRs) comes back from the commit before the move (git checkout) and keeps the root's names, which
-#   owndb_wire.go forwards with one call each: builtinDatabase, provisionOwn, movedOut and holdShare.
+#   rewrite only points DropSharedCommand at owndb.DropShared; by hand, its comments name the package.
+# - main.go: the rewrite points its four calls at the package (owndb.BuiltinDatabase with owndb.ProvisionOwn,
+#   owndb.MovedOut, owndb.HoldShare); by hand, its three comments that named owndb.go name internal/assistant/owndb.
+#   The move's commit kept main.go as it was, with one-line forwarders in owndb_wire.go; the commit after it gives
+#   main.go the rewrite's calls and drops the forwarders. Comments elsewhere that named the root's old names follow:
+#   search_reindex.go, docs/assistant/assistant.md and internal/update/webdev.py.
 # - owndb/owndb.go: the package doc (the comment that opened owndb.go), the layer (application: it reads the
 #   environment and opens databases) and doc comments on the exported names; drop_shared.go's DropShared gets one.
-#   provisioner becomes Provisioner, BuiltinDatabase's parameter type, which the root's forwarder names (the rewrite
-#   exports only what the rest of the package uses, and the root passes provisionOwn without naming the type).
+#   provisioner becomes Provisioner, the parameter type of the exported BuiltinDatabase (the rewrite exports only what
+#   the root uses, and main.go passes owndb.ProvisionOwn without naming the type).
 # - hooks.go: OwnDatabaseName, for the root's TestOwnDatabaseNames.
 # - The tests: TestDatabaseMovedAt, TestManagerContainerID and TestManagerContainerRefusedBeforeDocker need no root
 #   code, and the database tests (TestTheBuiltinManagerMovesItsData, TestDropSharedTables,
@@ -31,14 +34,13 @@
 #   scripts/compatibility-identifiers.json registers for its legacy name, and reads ownDatabaseName through hooks.go.
 #   The root's database kit stays in owndb_test.go: 60 and more root test files use it.
 # - scripts/ci/server.sh's connector step runs -run "...|Builtin|..." on the root: it names ./internal/assistant/owndb/
-#   too, so TestTheBuiltinManagerMovesItsData still runs there.
+#   too, so TestTheBuiltinManagerMovesItsData is still selected there. It skips there without a database, as it did in
+#   the root: that step runs before the Postgres fixture's.
 #
 # What stays in the root, and why: owndb_wire.go, with DropSharedCommand (internal/managercli calls it, and it reads
-# hub.json through main.go's readHubConfig and hubConfig) and the forwarders main.go calls. The debt: those four
-# forwarders, until main.go (live PRs) calls the package itself, and main.go's three comments that name owndb.go (at
-# builtinDatabase's call, at the move's lock share, and at the share's release).
+# hub.json through main.go's readHubConfig and hubConfig). main.go calls the package itself, so no forwarder is left.
 
-# The names main.go calls the set by.
+# The names main.go calls the set by (the package's names in main.go after the rewrite).
 export builtinDatabase BuiltinDatabase
 export provisionOwn ProvisionOwn
 export movedOut MovedOut

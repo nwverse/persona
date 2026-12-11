@@ -2231,9 +2231,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (`freespace_unix.go`, `freespace_other.go`, with their build constraints) moved with the codemod
   (`server/scripts/assistant_extract/owndb.map` has the replay command and the hand edits). It uses no `Service`
   member, so it has no `Host`, no wire adapter and no `Service` field; it declares `application` because it reads the
-  environment and opens databases. The root keeps `owndb_wire.go`: `DropSharedCommand`, which `internal/managercli`
-  calls and which reads `hub.json` through `main.go`'s `readHubConfig`, and the forwarders `main.go` calls
-  (`builtinDatabase`, `provisionOwn`, `movedOut`, `holdShare`), so `main.go` compiles unchanged. The package's tests,
+  environment and opens databases. `main.go` calls it itself. The root keeps `owndb_wire.go`: `DropSharedCommand`,
+  which `internal/managercli` calls and which reads `hub.json` through `main.go`'s `readHubConfig`. The package's tests,
   the database ones included, are its own, on a fixture with the parts of the root's database kit they use; the root's
   `owndb_test.go` keeps that kit, which its other tests share, and the second database's name test, which reads
   `ownDatabaseName` through `hooks.go` because the legacy name it checks is registered for that path only.
