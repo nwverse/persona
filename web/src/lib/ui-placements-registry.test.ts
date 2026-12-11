@@ -3,17 +3,22 @@ import { describe, expect, it } from "vitest";
 import { agentRowMenuPlacementBinding } from "../views/agents/agent-row-menu-placements";
 import { agentsDirectoryPlacementBinding } from "../views/agents/agents-directory-placements";
 import { agentsHistoryPlacementBinding } from "../views/agents/agents-history-placements";
+import { schedulesAutomationToolbarPlacementBinding } from "../views/assistant/schedules-automation-placements";
 import { composerActionsPlacementBinding } from "../views/chat/composer-actions-placements";
 import { conversationHeaderPlacementBinding } from "../views/chat/conversation-header-placements";
 import { messageFooterPlacementBinding } from "../views/chat/message-footer-placements";
 import { selectionToolbarPlacementBinding } from "../views/chat/selection-toolbar-placements";
 import { inboxDetailToolbarPlacementBinding } from "../views/inbox/inbox-detail-toolbar-placements";
 import { inboxListToolbarPlacementBinding } from "../views/inbox/inbox-list-toolbar-placements";
+import { webPreviewToolbarPlacementBinding } from "../views/link/web-preview-toolbar-placements";
+import { devicesActionsPlacementBinding } from "../views/machines/devices-actions-placements";
+import { messagesWorkspaceToolbarPlacementBinding } from "../views/messages/messages-workspace-placements";
 import { overviewHeaderPlacementBinding } from "../views/overview-header-placements";
 import { mobileTabBarPlacementBinding } from "../views/phone-tab-bar-placements";
 import { filePreviewToolbarPlacementBinding } from "../views/session/files/file-preview-toolbar-placements";
 import { sidebarConversationMenuPlacementBinding } from "../views/sidebar-conversation-menu-placements";
 import { sidebarConversationsPlacementBinding, sidebarHeaderPlacementBinding } from "../views/sidebar-placements";
+import { projectsSpacesActionsPlacementBinding } from "../views/spaces/spaces-actions-placements";
 import { tasksBoardToolbarPlacementBinding } from "../views/tasks/tasks-board-toolbar-placements";
 import { tasksDetailToolbarPlacementBinding } from "../views/tasks/tasks-detail-toolbar-placements";
 import { workspaceBoardPlacementBinding } from "../views/workspace-board/workspace-board-placements";
@@ -59,6 +64,11 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/composer.actions:web/src/views/chat/ComposerPinnedTool.tsx": composerActionsPlacementBinding,
   "core/composer.actions:web/src/views/chat/ContextMeter.tsx": composerActionsPlacementBinding,
   "core/conversation.header:web/src/views/chat/ChatHeaderActions.tsx": conversationHeaderPlacementBinding,
+  "core/devices.actions:web/src/views/ConnectionPill.tsx": devicesActionsPlacementBinding,
+  "core/devices.actions:web/src/views/Machines.tsx": devicesActionsPlacementBinding,
+  "core/devices.actions:web/src/views/machines/AddComputer.tsx": devicesActionsPlacementBinding,
+  "core/devices.actions:web/src/views/machines/AddComputerEntry.tsx": devicesActionsPlacementBinding,
+  "core/devices.actions:web/src/views/settings/Devices.tsx": devicesActionsPlacementBinding,
   "core/files.preview-toolbar:web/src/views/session/files/FileView.tsx": filePreviewToolbarPlacementBinding,
   "core/inbox.detail-toolbar:web/src/views/inbox/ConnectorThread.tsx": inboxDetailToolbarPlacementBinding,
   "core/inbox.detail-toolbar:web/src/views/inbox/InboxBar.tsx": inboxDetailToolbarPlacementBinding,
@@ -75,6 +85,8 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/message.footer:web/src/views/chat/ReplyTranslationButton.tsx": messageFooterPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/CommentBar.tsx": selectionToolbarPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/PinnedMessagePanel.tsx": selectionToolbarPlacementBinding,
+  "core/messages.workspace-toolbar:web/src/views/messages/CollabThread.tsx": messagesWorkspaceToolbarPlacementBinding,
+  "core/messages.workspace-toolbar:web/src/views/messages/Messages.tsx": messagesWorkspaceToolbarPlacementBinding,
   "core/navigation.mobile-tab-bar:web/src/views/PhoneTabBar.tsx": mobileTabBarPlacementBinding,
   "core/navigation.sidebar-conversation-menu:web/src/views/ConversationMenu.tsx": sidebarConversationMenuPlacementBinding,
   "core/navigation.sidebar-conversation-menu:web/src/views/ConversationMenuItems.tsx": sidebarConversationMenuPlacementBinding,
@@ -90,6 +102,13 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/navigation.sidebar-header:web/src/views/SidebarRail.tsx": sidebarHeaderPlacementBinding,
   "core/overview.header:web/src/views/Home.tsx": overviewHeaderPlacementBinding,
   "core/overview.header:web/src/views/extensions/OverviewArrange.tsx": overviewHeaderPlacementBinding,
+  "core/projects.spaces-actions:web/src/views/SpaceMenu.tsx": projectsSpacesActionsPlacementBinding,
+  "core/projects.spaces-actions:web/src/views/SpacePage.tsx": projectsSpacesActionsPlacementBinding,
+  "core/projects.spaces-actions:web/src/views/spaces/Space.tsx": projectsSpacesActionsPlacementBinding,
+  "core/schedules.automation-toolbar:web/src/views/assistant/ExternalWatches.tsx": schedulesAutomationToolbarPlacementBinding,
+  "core/schedules.automation-toolbar:web/src/views/assistant/Routines.tsx": schedulesAutomationToolbarPlacementBinding,
+  "core/schedules.automation-toolbar:web/src/views/subscriptions/SourcesGraph.tsx": schedulesAutomationToolbarPlacementBinding,
+  "core/schedules.automation-toolbar:web/src/views/subscriptions/SubscriptionsPage.tsx": schedulesAutomationToolbarPlacementBinding,
   "core/tasks.board-toolbar:web/src/core/TasksSlots.tsx": tasksBoardToolbarPlacementBinding,
   "core/tasks.board-toolbar:web/src/views/assistant/TaskPanel.tsx": tasksBoardToolbarPlacementBinding,
   "core/tasks.board-toolbar:web/src/views/assistant/TaskWorkspace.tsx": tasksBoardToolbarPlacementBinding,
@@ -102,6 +121,7 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/tasks.detail-toolbar:web/src/views/assistant/TaskWatchInfo.tsx": tasksDetailToolbarPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/tasks/TaskDetailHeaderContext.tsx": tasksDetailToolbarPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/tasks/TaskDetailView.tsx": tasksDetailToolbarPlacementBinding,
+  "core/web-and-document-preview.toolbar:web/src/views/link/LinkPanel.tsx": webPreviewToolbarPlacementBinding,
 };
 
 describe("Web placement composition root", () => {

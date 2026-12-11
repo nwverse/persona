@@ -470,15 +470,13 @@
     }
   },
   "devices.actions-and-status": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/Machines.tsx",
         "web/src/views/machines/AddComputer.tsx",
         "web/src/views/machines/AddComputerEntry.tsx",
         "web/src/views/settings/Devices.tsx",
-        "web/src/views/settings-v2/SystemIntegrationsPages.tsx",
-        "web/src/views/NodeMenu.tsx",
         "web/src/views/ConnectionPill.tsx"
       ],
       "ios": [
@@ -769,13 +767,11 @@
     }
   },
   "messages.workspace-toolbar": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/messages/Messages.tsx",
-        "web/src/views/messages/MessagingThread.tsx",
-        "web/src/views/messages/CollabThread.tsx",
-        "web/src/views/StarredMessages.tsx"
+        "web/src/views/messages/CollabThread.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Messages/MessagesViews.swift"
@@ -947,15 +943,12 @@
     }
   },
   "projects-and-spaces.actions": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/SpacePage.tsx",
         "web/src/views/spaces/Space.tsx",
-        "web/src/views/spaces/entries/SpaceEntriesSection.tsx",
-        "web/src/views/spaces/ConversationCategories.tsx",
-        "web/src/views/SpaceMenu.tsx",
-        "web/src/views/knowledge/ProjectTree.tsx"
+        "web/src/views/SpaceMenu.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Assistant/AssistantSidebar.swift",
@@ -988,12 +981,11 @@
     }
   },
   "schedules.automation-toolbar": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
         "web/src/views/assistant/Routines.tsx",
         "web/src/views/assistant/ExternalWatches.tsx",
-        "web/src/views/settings-v2/AutomationPage.tsx",
         "web/src/views/subscriptions/SubscriptionsPage.tsx",
         "web/src/views/subscriptions/SourcesGraph.tsx"
       ],
@@ -1279,14 +1271,10 @@
     }
   },
   "web-and-document-preview.toolbar": {
-    "status": "pending",
+    "status": "migrated",
     "hosts": {
       "web": [
-        "web/src/views/link/LinkPanel.tsx",
-        "web/src/views/link/DocContent.tsx",
-        "web/src/views/link/DocComments.tsx",
-        "web/src/modules/office/OfficeView.tsx",
-        "web/src/modules/office/OfficePreview.tsx"
+        "web/src/views/link/LinkPanel.tsx"
       ],
       "ios": [
         "apple/Persona/Views/Link/Preview.swift",
