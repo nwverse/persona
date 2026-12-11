@@ -22,6 +22,9 @@ class Hub:
     def __init__(self):
         self.ITEMS = {self.ASK3: []}
 
+    def assistant_state(self, space="", archived=False):
+        return {"machine_id": "server"}
+
     def it(self, role, kind, at, **kw):
         return {"role": role, "kind": kind, "at": at, **kw}
 
@@ -39,7 +42,9 @@ class Domain:
         self.helps.append(line)
 
 
-def registered(mode):
+def registered(mode, rounds=None):
+    if rounds:
+        os.environ["MOCK_SUPERVISION_STORED_ROUND"] = rounds
     if mode is None:
         os.environ.pop("MOCK_SUPERVISION_STORED", None)
     else:
@@ -51,6 +56,7 @@ def registered(mode):
         return d
     finally:
         os.environ.pop("MOCK_SUPERVISION_STORED", None)
+        os.environ.pop("MOCK_SUPERVISION_STORED_ROUND", None)
         importlib.reload(m)
 
 
@@ -93,6 +99,16 @@ class SupervisionStoredMockTest(unittest.TestCase):
         self.assertNotIn("event_id", grouped)
         self.assertIn("（todo_task_release，来源对话：", grouped)
         self.assertEqual(grouped.count("\n   - signal="), 2)
+
+    def test_roles_adds_the_same_rounds_and_turns_collaboration_roles_on(self):
+        self.assertEqual(len(registered("roles").hub.ITEMS[Hub.ASK3]), len(registered("1").hub.ITEMS[Hub.ASK3]))
+        self.assertTrue(registered("roles").hub.assistant_state()["collaboration_roles"])
+        self.assertNotIn("collaboration_roles", registered("1").hub.assistant_state())
+
+    def test_a_round_alone(self):
+        texts = [i["text"] for i in registered("1", "2").hub.ITEMS[Hub.ASK3] if i["kind"] == "text"]
+        self.assertEqual(len(texts), 1)
+        self.assertIn("priority=high", texts[0])
 
     def test_each_round_ends_quietly(self):
         items = registered("1").hub.ITEMS[Hub.ASK3]

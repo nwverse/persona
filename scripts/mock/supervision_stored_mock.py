@@ -6,14 +6,19 @@ digests were too long to deliver whole, so the conversation holds what the hub s
 (server/internal/assistant/event_payload_relay.go budgetSupervisionEvent): a provenance block with the relay id, the
 digest's header, and a one-line system-event summary whose excerpt is the first 512 bytes of the rest. The first
 excerpt holds one whole task of two; the second's task line has a field no client reads. The third is a whole digest with
-one task's two signals grouped (prompt_context_dedup). Synthetic text, reserved example names only.
+one task's two signals grouped (prompt_context_dedup). =roles also turns on collaboration roles
+(GET /api/v1/assistant `collaboration_roles`), so the clients draw each round as the Supervision role's card.
+MOCK_SUPERVISION_STORED_ROUND=<n>[,<n>…] keeps only those rounds (1-based), so a phone screen can show one opened round
+at the conversation's end. Synthetic text, reserved example names only.
 """
 import json
 import os
 
-HELP = ("MOCK_SUPERVISION_STORED=1  The dinner-plan Persona conversation ends with stored supervision digests: one that reads "
-        "as tasks, one with a task line no client reads, and a grouped digest (#29529)")
-ON = os.environ.get("MOCK_SUPERVISION_STORED") == "1"
+HELP = ("MOCK_SUPERVISION_STORED=1|roles  The dinner-plan Persona conversation ends with stored supervision digests: one that "
+        "reads as tasks, one with a task line no client reads, and a grouped digest (#29529); =roles with collaboration roles on")
+MODE = os.environ.get("MOCK_SUPERVISION_STORED", "")
+ON = MODE in ("1", "roles")
+ROUNDS = {int(n) for n in os.environ.get("MOCK_SUPERVISION_STORED_ROUND", "").split(",") if n.strip().isdigit()}
 
 HEADER = ("📋 督办：你派出去的任务有 {count} 个要你处理\n"  # i18n-ignore: the hub's digest frame (assistant/supervise.md)
           "（这是 Persona 的督办消息，不是用户发的。你督办自己派出的任务。）\n"  # i18n-ignore
@@ -80,6 +85,7 @@ def items(hub):
         ("relay-mock-stored-2", stored("relay-mock-stored-2", "event_" + "2" * 32, 1, UNREADABLE), "进度已记下。"),  # i18n-ignore
         ("relay-mock-grouped", GROUPED, "两条进展都看过了。"),  # i18n-ignore
     ]
+    rounds = [r for n, r in enumerate(rounds, 1) if not ROUNDS or n in ROUNDS]
     for i, (_, text, summary) in enumerate(rounds):
         at = 0.9 - i * 0.25
         out.append(hub.it("user", "text", at, text=text, source={"kind": "supervision"},
@@ -90,9 +96,24 @@ def items(hub):
     return out
 
 
+def with_roles(hub):
+    """GET /api/v1/assistant says collaboration roles are on, as the hub's assistant response does when they are."""
+    state = hub.assistant_state
+    if getattr(state, "_supervision_roles", False):
+        return
+
+    def assistant_state(space="", archived=False):
+        return {**state(space, archived), "collaboration_roles": True}
+
+    assistant_state._supervision_roles = True
+    hub.assistant_state = assistant_state
+
+
 def register(d):
     d.help(HELP)
     if not ON:
         return
     hub = d.hub
     hub.ITEMS[hub.ASK3] = hub.ITEMS[hub.ASK3] + items(hub)
+    if MODE == "roles":
+        with_roles(hub)
