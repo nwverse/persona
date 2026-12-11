@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -449,4 +451,27 @@ func (c *transcriptChat) page(turns int) []proto.Item {
 	defer c.mu.Unlock()
 	items, _, _ := c.file.PageTurns(0, turns, 2000)
 	return items
+}
+
+// routesL4 is the schedule on hub f with st as its database (nil: none) and its task routes, as the root's Service
+// served them (tagsTestHost answers the route-only Host methods, briefingOwnerHost the owner's requests), and a request
+// to one of them.
+func routesL4(t *testing.T, f *hubL4, st platform.Store) (*Component, func(method, path, body string) *httptest.ResponseRecorder) {
+	t.Helper()
+	c := newServiceOnL4(t, f, st)
+	base := c.host.(*hostL4).FakeBase
+	c.host.(*hostL4).models = models.New(&tagsModelHost{&modelsTestHost{base: base}})
+	c.host = &briefingOwnerHost{&tagsTestHost{c.host.(*hostL4)}}
+	c.ScheduleRoutes()
+	return c, func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		pattern := method + " " + path
+		if id, ok := strings.CutPrefix(path, "/api/v1/assistant/tasks/"); ok {
+			r.SetPathValue("id", id)
+			pattern = method + " /api/v1/assistant/tasks/{id}"
+		}
+		rec := httptest.NewRecorder()
+		base.Route(pattern)(rec, r)
+		return rec
+	}
 }

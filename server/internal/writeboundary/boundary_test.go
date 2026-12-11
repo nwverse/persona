@@ -445,3 +445,69 @@ func TestCheckCommandSedCombinedInPlaceFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckCommandGitRefListFlags(t *testing.T) {
+	f := setup(t)
+	b := f.boundary(ModeEnforce)
+
+	allowed := []string{
+		"git branch --sort=-committerdate",
+		"git branch --sort -committerdate",
+		"git branch --format='%(refname:short)'",
+		"git branch --format '%(refname:short)'",
+		"git branch --color=never",
+		"git branch --color",
+		"git branch --no-color",
+		"git branch --sort=-committerdate --",
+		"git branch --sort=-committerdate -a",
+		"git branch --sort=-committerdate --list 'fix/*'",
+		"git branch --merged",
+		"git branch --merged main",
+		"git branch --no-merged=main",
+		"git branch --contains HEAD",
+		"git branch --no-contains HEAD",
+		"git branch --points-at HEAD",
+		"git tag --sort=-v:refname",
+		"git tag --sort -v:refname",
+		"git tag --format='%(refname:short)'",
+		"git tag --color=never",
+		"git tag --contains HEAD",
+		"git tag --points-at=HEAD",
+		"git tag --merged main",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Pass {
+				t.Errorf("%q should pass, got %+v", cmd, got)
+			}
+		})
+	}
+
+	refused := []string{
+		"git branch newbranch",
+		"git branch --sort=-committerdate newbranch",
+		"git branch --sort -committerdate newbranch",
+		"git branch --format='%(refname:short)' newbranch",
+		"git branch --format -l newbranch",
+		"git branch --sort -a newbranch",
+		"git branch --color=never newbranch",
+		"git branch --color always",
+		"git branch --no-color newbranch",
+		"git branch --sort=-committerdate -- newbranch",
+		"git branch --sort",
+		"git branch --format",
+		"git branch --merged -D oldbranch",
+		"git tag v1.0",
+		"git tag --sort=-v:refname v1.0",
+		"git tag --format='%(refname:short)' v1.0",
+		"git tag --sort",
+		"git tag -d v1.0",
+	}
+	for _, cmd := range refused {
+		t.Run("refuse/"+cmd, func(t *testing.T) {
+			if got := b.CheckCommand(f.repo, cmd); got.Action() != Deny {
+				t.Errorf("%q should be denied, got %+v", cmd, got)
+			}
+		})
+	}
+}
