@@ -14,7 +14,7 @@ import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 import type { IconName } from "../../ui/icons";
 
 export type WorkbenchDomainId = "navigation" | "chat" | "workspace" | "agents";
-export type WorkbenchScene = "chat" | "files" | "terminal" | "inbox" | "overview" | "agents";
+export type WorkbenchScene = "chat" | "files" | "terminal" | "inbox" | "overview" | "tasks" | "agents";
 export type WorkbenchPlatform = "web" | "ios" | "android" | "harmony" | "macos";
 export type WorkbenchContainerKind = "grouped_nav" | "overview_cards" | "ordered_with_more" | "ordered_pinned" | "content_surface";
 
@@ -1034,6 +1034,125 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/inbox.search", titleKey: "settings-ui-layout.item_inbox_search", descKey: "settings-ui-layout.item_inbox_search_desc", icon: "search", defaultVisibility: "pinned" },
       { id: "core/inbox.folders", titleKey: "settings-ui-layout.item_inbox_folders", descKey: "settings-ui-layout.item_inbox_folders_desc", icon: "folder", defaultVisibility: "pinned" },
       { id: "core/inbox.source-scopes", titleKey: "settings-ui-layout.item_inbox_sources", descKey: "settings-ui-layout.item_inbox_sources_desc", icon: "layers", defaultVisibility: "pinned", management: { labelKey: "settings-ui-layout.link_notifications", route: { category: "notifications" } } },
+      { id: "core/inbox.history", titleKey: "settings-ui-layout.item_inbox_history", descKey: "settings-ui-layout.item_inbox_history_desc", icon: "history", defaultVisibility: "pinned" },
+      { id: "core/inbox.history-refresh", titleKey: "settings-ui-layout.item_inbox_history_refresh", descKey: "settings-ui-layout.item_inbox_history_refresh_desc", icon: "retry", defaultVisibility: "pinned" },
+      { id: "core/inbox.selection-actions", titleKey: "settings-ui-layout.item_inbox_selection_actions", descKey: "settings-ui-layout.item_inbox_selection_actions_desc", icon: "checklist", defaultVisibility: "pinned" },
+      {
+        id: "protected/inbox.cleanup",
+        hostProtected: true,
+        protectedReasonKey: "settings-ui-layout.protected_inbox_cleanup_reason",
+        titleKey: "settings-ui-layout.item_inbox_cleanup",
+        descKey: "settings-ui-layout.item_inbox_cleanup_desc",
+        icon: "check",
+        defaultVisibility: "pinned",
+      },
+    ],
+  },
+  {
+    id: "core/inbox.detail-toolbar",
+    domain: "workspace",
+    scene: "inbox",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_inbox_detail_toolbar",
+    descKey: "settings-ui-layout.slot_inbox_detail_toolbar_desc",
+    icon: "mail",
+    clients: ["web", "ios", "android", "harmony"],
+    variants: [
+      { id: "default", titleKey: "settings-ui-layout.variant_inbox_detail_default", descKey: "settings-ui-layout.variant_inbox_detail_default_desc", thumb: "standard" },
+    ],
+    items: [
+      { id: "core/inbox.link-task", titleKey: "settings-ui-layout.item_inbox_link_task", descKey: "settings-ui-layout.item_inbox_link_task_desc", icon: "link", defaultVisibility: "pinned", compactVisibility: "more" },
+      { id: "core/inbox.create-todo", titleKey: "settings-ui-layout.item_inbox_create_todo", descKey: "settings-ui-layout.item_inbox_create_todo_desc", icon: "todo", defaultVisibility: "pinned", compactVisibility: "more" },
+      { id: "core/inbox.open-source", titleKey: "settings-ui-layout.item_inbox_open_source", descKey: "settings-ui-layout.item_inbox_open_source_desc", icon: "external", defaultVisibility: "more" },
+      { id: "core/inbox.hand-off", titleKey: "settings-ui-layout.item_inbox_hand_off", descKey: "settings-ui-layout.item_inbox_hand_off_desc", icon: "hand", defaultVisibility: "more" },
+      { id: "core/inbox.detail-status", titleKey: "settings-ui-layout.item_inbox_detail_status", descKey: "settings-ui-layout.item_inbox_detail_status_desc", icon: "flag", defaultVisibility: "pinned" },
+      { id: "core/inbox.reply-quote", titleKey: "settings-ui-layout.item_inbox_reply_quote", descKey: "settings-ui-layout.item_inbox_reply_quote_desc", icon: "quote", defaultVisibility: "pinned" },
+      {
+        id: "protected/inbox.reply-delivery",
+        hostProtected: true,
+        protectedReasonKey: "settings-ui-layout.protected_inbox_reply_reason",
+        titleKey: "settings-ui-layout.item_inbox_reply_delivery",
+        descKey: "settings-ui-layout.item_inbox_reply_delivery_desc",
+        icon: "send",
+        defaultVisibility: "pinned",
+      },
+    ],
+  },
+  {
+    id: "core/overview.header",
+    domain: "workspace",
+    scene: "overview",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_overview_header",
+    descKey: "settings-ui-layout.slot_overview_header_desc",
+    icon: "grid",
+    clients: ["web", "ios", "android", "harmony"],
+    variants: [
+      { id: "default", titleKey: "settings-ui-layout.variant_overview_default", descKey: "settings-ui-layout.variant_overview_default_desc", thumb: "standard" },
+    ],
+    items: [
+      { id: "core/overview.follow-all", titleKey: "settings-ui-layout.item_overview_follow_all", descKey: "settings-ui-layout.item_overview_follow_all_desc", icon: "eye", defaultVisibility: "pinned" },
+      {
+        id: "protected/overview.arrange",
+        hostProtected: true,
+        protectedReasonKey: "settings-ui-layout.protected_overview_arrange_reason",
+        titleKey: "settings-ui-layout.item_overview_arrange",
+        descKey: "settings-ui-layout.item_overview_arrange_desc",
+        icon: "sliders",
+        defaultVisibility: "pinned",
+      },
+    ],
+  },
+  {
+    id: "core/tasks.board-toolbar",
+    domain: "workspace",
+    scene: "tasks",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_tasks_board_toolbar",
+    descKey: "settings-ui-layout.slot_tasks_board_toolbar_desc",
+    icon: "todo",
+    clients: ["web", "ios", "android", "harmony"],
+    variants: [
+      { id: "default", titleKey: "settings-ui-layout.variant_tasks_board_default", descKey: "settings-ui-layout.variant_tasks_board_default_desc", thumb: "standard" },
+    ],
+    items: [
+      { id: "core/tasks.board-find", titleKey: "settings-ui-layout.item_tasks_board_find", descKey: "settings-ui-layout.item_tasks_board_find_desc", icon: "search", defaultVisibility: "pinned" },
+      { id: "core/tasks.open-detail", titleKey: "settings-ui-layout.item_tasks_open_detail", descKey: "settings-ui-layout.item_tasks_open_detail_desc", icon: "external", defaultVisibility: "pinned" },
+    ],
+  },
+  {
+    id: "core/tasks.detail-toolbar",
+    domain: "workspace",
+    scene: "tasks",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_tasks_detail_toolbar",
+    descKey: "settings-ui-layout.slot_tasks_detail_toolbar_desc",
+    icon: "checklist",
+    clients: ["web", "ios", "android", "harmony"],
+    variants: [
+      { id: "default", titleKey: "settings-ui-layout.variant_tasks_detail_default", descKey: "settings-ui-layout.variant_tasks_detail_default_desc", thumb: "standard" },
+    ],
+    items: [
+      { id: "core/tasks.done-check", titleKey: "settings-ui-layout.item_tasks_done_check", descKey: "settings-ui-layout.item_tasks_done_check_desc", icon: "check", defaultVisibility: "more" },
+      { id: "core/tasks.quiet", titleKey: "settings-ui-layout.item_tasks_quiet", descKey: "settings-ui-layout.item_tasks_quiet_desc", icon: "bellOff", defaultVisibility: "more" },
+      { id: "core/tasks.refresh", titleKey: "settings-ui-layout.item_tasks_refresh", descKey: "settings-ui-layout.item_tasks_refresh_desc", icon: "retry", defaultVisibility: "more" },
+      { id: "core/tasks.delete", titleKey: "settings-ui-layout.item_tasks_delete", descKey: "settings-ui-layout.item_tasks_delete_desc", icon: "trash", defaultVisibility: "more" },
+      { id: "core/tasks.open-deliverables", titleKey: "settings-ui-layout.item_tasks_open_deliverables", descKey: "settings-ui-layout.item_tasks_open_deliverables_desc", icon: "file", defaultVisibility: "pinned" },
+      { id: "core/tasks.handoff", titleKey: "settings-ui-layout.item_tasks_handoff", descKey: "settings-ui-layout.item_tasks_handoff_desc", icon: "hand", defaultVisibility: "pinned" },
+      { id: "core/tasks.watch-info", titleKey: "settings-ui-layout.item_tasks_watch_info", descKey: "settings-ui-layout.item_tasks_watch_info_desc", icon: "eye", defaultVisibility: "pinned" },
+      {
+        id: "protected/tasks.toggle-done",
+        hostProtected: true,
+        protectedReasonKey: "settings-ui-layout.protected_tasks_done_reason",
+        titleKey: "settings-ui-layout.item_tasks_toggle_done",
+        descKey: "settings-ui-layout.item_tasks_toggle_done_desc",
+        icon: "check",
+        defaultVisibility: "pinned",
+      },
     ],
   },
   {

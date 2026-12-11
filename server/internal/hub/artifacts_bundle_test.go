@@ -127,11 +127,11 @@ func TestExtractArtifactZipSkipsDotSlashMacOSXAndDirEntry(t *testing.T) {
 
 	t.Run("root archive with dot-slash macosx metadata and root dir entry", func(t *testing.T) {
 		raw := buildArtifactTestZip(t, map[string]string{
-			"./":                     "",
-			"./index.html":           "<!doctype html><html><body>ok</body></html>",
-			"./__MACOSX/":            "",
+			"./":                      "",
+			"./index.html":            "<!doctype html><html><body>ok</body></html>",
+			"./__MACOSX/":             "",
 			"./__MACOSX/._index.html": "appledouble",
-			"./.DS_Store":            "ds",
+			"./.DS_Store":             "ds",
 		})
 		extracted, err := extractArtifactZip(raw, limits)
 		if err != nil {
@@ -148,8 +148,8 @@ func TestExtractArtifactZipSkipsDotSlashMacOSXAndDirEntry(t *testing.T) {
 
 	t.Run("single top-level folder unwraps despite dot-slash macosx sibling", func(t *testing.T) {
 		raw := buildArtifactTestZip(t, map[string]string{
-			"./dist/index.html":           "<!doctype html><html><body>ok</body></html>",
-			"./dist/app.js":               "console.log(1);",
+			"./dist/index.html":            "<!doctype html><html><body>ok</body></html>",
+			"./dist/app.js":                "console.log(1);",
 			"./__MACOSX/dist/._index.html": "appledouble",
 		})
 		extracted, err := extractArtifactZip(raw, limits)

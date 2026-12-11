@@ -366,11 +366,15 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(28);
+    expect(WORKBENCH_REGIONS.length).toBe(32);
     for (const id of [
       "core/files.browser-toolbar",
       "core/files.workspace-tabs",
       "core/terminal.history-and-pane-actions",
+      "core/inbox.detail-toolbar",
+      "core/overview.header",
+      "core/tasks.board-toolbar",
+      "core/tasks.detail-toolbar",
       "core/schedules.automation-toolbar",
       "core/devices.actions",
       "core/projects.spaces-actions",
@@ -571,13 +575,24 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       host.querySelector<HTMLButtonElement>('[data-scene-btn="inbox"]')!.click();
     });
     await flush();
+    expect(host.querySelector('[data-testid="uil-preview-inbox"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/inbox.detail-toolbar"]')).not.toBeNull();
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-scene-btn="overview"]')!.click();
     });
     await flush();
     expect(host.querySelector('[data-testid="uil-preview-overview"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/overview.header"]')).not.toBeNull();
     expect(host.querySelectorAll("[data-overview-preview-card]")).toHaveLength(4);
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scene-btn="tasks"]')!.click();
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="uil-preview-tasks"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/tasks.board-toolbar"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/tasks.detail-toolbar"]')).not.toBeNull();
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-scene-btn="agents"]')!.click();
@@ -900,10 +915,12 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    // Non-fullscreen Feed shows all 28 public regions + 1 assistant-private Saved Prompts region;
-    // filter to "agents" narrows to 5 regions, and "workspace" narrows to 11 regions
-    // (Overview Cards, File Browser, Workspace Tabs, File Toolbar, File Preview, Terminal Actions, Inbox Filter Bar, Schedules, Devices, Spaces, Web Preview)
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(29);
+    // Non-fullscreen Feed shows all 32 public regions + 1 assistant-private Saved Prompts region;
+    // filter to "agents" narrows to 5 regions, and "workspace" narrows to 15 regions
+    // (Overview Cards, Overview Header, File Browser, Workspace Tabs, File Toolbar, File Preview,
+    // Terminal Actions, Inbox Filter Bar, Inbox Detail Toolbar, Tasks Board Toolbar, Task Detail Toolbar,
+    // Schedules, Devices, Spaces, Web Preview)
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(33);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
     });
@@ -913,7 +930,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="workspace"]')!.click();
     });
     await flush();
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(11);
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(15);
 
     // Click an item in preview -> opens Notion 36px FloatBar portaled to document.body
     const kbNavBtn = host.querySelector<HTMLButtonElement>('[data-ui-placement="nav:kb"]')!;

@@ -149,7 +149,8 @@ function makeMenuItems(
       entry.item.id === "core/conversation.archive" ||
       entry.item.id === "core/conversation.delete" ||
       entry.item.id === "core/message.rewind-code" ||
-      entry.item.id === "core/message.delete",
+      entry.item.id === "core/message.delete" ||
+      entry.item.id === "core/tasks.delete",
     onSelect: () => onSelectItem(regionId, entry.item.id, triggerAnchor),
   }));
 }
@@ -175,6 +176,8 @@ export function InterfaceLayoutPreview({
   const fileBrowserMoreMenu = useMenu();
   const workspaceTabsMoreMenu = useMenu();
   const fileMoreMenu = useMenu();
+  const inboxDetailMoreMenu = useMenu();
+  const tasksDetailMoreMenu = useMenu();
   const terminalMoreMenu = useMenu();
 
   const sidebarHeaderRegion = regionsById.get("core/navigation.sidebar-header")!;
@@ -194,6 +197,10 @@ export function InterfaceLayoutPreview({
   const filePreviewRegion = regionsById.get("core/files.preview")!;
   const terminalRegion = regionsById.get("core/terminal.history-and-pane-actions")!;
   const inboxRegion = regionsById.get("core/inbox.list-toolbar")!;
+  const inboxDetailRegion = regionsById.get("core/inbox.detail-toolbar")!;
+  const overviewHeaderRegion = regionsById.get("core/overview.header")!;
+  const tasksBoardRegion = regionsById.get("core/tasks.board-toolbar")!;
+  const tasksDetailRegion = regionsById.get("core/tasks.detail-toolbar")!;
   const agentsDirRegion = regionsById.get("core/agents.directory-actions");
   const agentsRowMenuRegion = regionsById.get("core/agents.row-menu");
   const agentsWorktreeRegion = regionsById.get("core/agents.worktree-actions");
@@ -1148,9 +1155,26 @@ export function InterfaceLayoutPreview({
     </div>
   );
 
-  // ── Inbox Scene Preview (Real InboxBar) ────────────────
-  const inboxPane = (
-    <div className="uil-real-inbox-pane">
+  // ── Inbox Scene Preview (Real InboxBar + Inbox Detail Toolbar) ──
+  const inboxDetailHeaderCandidates = inboxDetailRegion.items.filter(
+    (e) =>
+      !e.item.hostProtected &&
+      e.item.id !== "core/inbox.detail-status" &&
+      e.item.id !== "core/inbox.reply-quote",
+  );
+  const inboxDetailSplit = visibleForBar(inboxDetailHeaderCandidates, showHidden);
+  const inboxDetailMoreItems = makeMenuItems(
+    "core/inbox.detail-toolbar",
+    inboxDetailSplit.overflow,
+    onSelectItem,
+    inboxDetailMoreMenu.anchor,
+  );
+  const inboxDetailStatusEntry = inboxDetailRegion.items.find((e) => e.item.id === "core/inbox.detail-status");
+  const inboxDetailQuoteEntry = inboxDetailRegion.items.find((e) => e.item.id === "core/inbox.reply-quote");
+  const inboxReplyProtected = inboxDetailRegion.items.find((e) => e.item.id === "protected/inbox.reply-delivery");
+
+  const inboxListCard = (
+    <div className="flex min-w-0 flex-1 flex-col gap-3">
       <PreviewZone
         regionId="core/inbox.list-toolbar"
         activeRegionId={activeRegionId}
@@ -1177,6 +1201,7 @@ export function InterfaceLayoutPreview({
                   type="button"
                   className="uil-preview-action-btn"
                   data-ui-placement={entry.item.id}
+                  data-ui-protected={entry.item.hostProtected ? "true" : undefined}
                   data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
                   data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
                   onClick={pickItem("core/inbox.list-toolbar", entry.item.id)}
@@ -1330,7 +1355,126 @@ export function InterfaceLayoutPreview({
     </PreviewZone>
   ) : null;
 
-  // ── Overview Scene Preview (live from overview-cards.ts, zero fetches) ──
+  const inboxDetailCard = (
+    <PreviewZone
+      regionId="core/inbox.detail-toolbar"
+      activeRegionId={activeRegionId}
+      focusedItemId={focusedItemId}
+      onSelectZone={onSelectZone}
+      className="flex min-w-0 flex-1 flex-col gap-3 rounded-card border border-line bg-surface p-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
+        <span className="truncate text-meta font-semibold text-ink">{t("settings-ui-layout.sample_inbox_title_1")}</span>
+        <div className="flex flex-wrap items-center gap-1">
+          {inboxDetailSplit.exposed.map((entry) => (
+            <button
+              key={entry.item.id}
+              type="button"
+              className="uil-preview-action-btn"
+              data-ui-placement={entry.item.id}
+              data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+              data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+              onClick={pickItem("core/inbox.detail-toolbar", entry.item.id)}
+            >
+              <Icon name={entry.item.icon} size={12} />
+              <span>{t(entry.item.titleKey)}</span>
+            </button>
+          ))}
+          {inboxDetailMoreItems.length > 0 && (
+            <>
+              <IconButton
+                icon="more"
+                label={t("settings-ui-layout.item_header_more")}
+                size={24}
+                iconSize={13}
+                active={Boolean(inboxDetailMoreMenu.anchor)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectZone("core/inbox.detail-toolbar");
+                  inboxDetailMoreMenu.open(e);
+                }}
+              />
+              {inboxDetailMoreMenu.anchor && (
+                <Menu
+                  anchor={inboxDetailMoreMenu.anchor}
+                  onClose={inboxDetailMoreMenu.close}
+                  align="right"
+                  width={196}
+                  items={inboxDetailMoreItems}
+                />
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-label text-ink-2">
+        <span className="min-w-0 flex-1">{t("settings-ui-layout.sample_assistant_lead")}</span>
+        <div className="flex items-center gap-1">
+          {inboxDetailStatusEntry && (inboxDetailStatusEntry.visibility !== "hidden" || showHidden) && (
+            <button
+              type="button"
+              className="uil-preview-action-btn"
+              data-ui-placement={inboxDetailStatusEntry.item.id}
+              data-ui-focused={focusedItemId === inboxDetailStatusEntry.item.id ? "true" : undefined}
+              data-ui-ghost={showHidden && inboxDetailStatusEntry.visibility === "hidden" ? "true" : undefined}
+              onClick={pickItem("core/inbox.detail-toolbar", inboxDetailStatusEntry.item.id)}
+            >
+              <Icon name={inboxDetailStatusEntry.item.icon} size={12} />
+              <span>{t(inboxDetailStatusEntry.item.titleKey)}</span>
+            </button>
+          )}
+          {inboxDetailQuoteEntry && (inboxDetailQuoteEntry.visibility !== "hidden" || showHidden) && (
+            <button
+              type="button"
+              className="uil-preview-action-btn"
+              data-ui-placement={inboxDetailQuoteEntry.item.id}
+              data-ui-focused={focusedItemId === inboxDetailQuoteEntry.item.id ? "true" : undefined}
+              data-ui-ghost={showHidden && inboxDetailQuoteEntry.visibility === "hidden" ? "true" : undefined}
+              onClick={pickItem("core/inbox.detail-toolbar", inboxDetailQuoteEntry.item.id)}
+            >
+              <Icon name={inboxDetailQuoteEntry.item.icon} size={12} />
+              <span>{t(inboxDetailQuoteEntry.item.titleKey)}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {inboxReplyProtected && (
+        <div className="mt-auto flex items-center justify-between gap-2 rounded-control border border-line bg-inset px-2.5 py-1.5">
+          <span className="truncate text-label text-ink-3">{t("settings-ui-layout.sample_inbox_reply_placeholder")}</span>
+          <button
+            type="button"
+            className="uil-preview-action-btn"
+            data-ui-placement={inboxReplyProtected.item.id}
+            data-ui-protected="true"
+            data-ui-focused={focusedItemId === inboxReplyProtected.item.id ? "true" : undefined}
+            onClick={pickItem("core/inbox.detail-toolbar", inboxReplyProtected.item.id)}
+          >
+            <Icon name={inboxReplyProtected.item.icon} size={12} />
+            <span>{t(inboxReplyProtected.item.titleKey)}</span>
+          </button>
+        </div>
+      )}
+    </PreviewZone>
+  );
+
+  const inboxPane = (
+    <div className="uil-real-inbox-pane" data-testid="uil-preview-inbox">
+      {formFactor === "regular" ? (
+        <div className="grid min-h-0 flex-1 grid-cols-2 gap-3">
+          {inboxListCard}
+          {inboxDetailCard}
+        </div>
+      ) : activeRegionId === "core/inbox.detail-toolbar" ? (
+        inboxDetailCard
+      ) : (
+        inboxListCard
+      )}
+    </div>
+  );
+
+  // ── Overview Scene Preview (`core/overview.header` + live `core/overview.cards-and-sections`) ──
   const overviewMetricKeyFor = (id: string): string => {
     switch (id) {
       case "core/overview.computers":
@@ -1348,10 +1492,37 @@ export function InterfaceLayoutPreview({
   );
   const overviewPane = (
     <div className="uil-real-overview-pane" data-testid="uil-preview-overview">
-      <div className="uil-real-overview-head">
-        <h3 className="m-0 text-base font-semibold text-ink">{t("settings-ui-layout.overview_preview_greeting")}</h3>
-        <p className="m-0 text-label text-ink-2">{t("settings-ui-layout.overview_preview_summary")}</p>
-      </div>
+      <PreviewZone
+        regionId="core/overview.header"
+        activeRegionId={activeRegionId}
+        focusedItemId={focusedItemId}
+        onSelectZone={onSelectZone}
+        className="uil-real-overview-head flex flex-wrap items-center justify-between gap-2"
+      >
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <h3 className="m-0 text-base font-semibold text-ink">{t("settings-ui-layout.overview_preview_greeting")}</h3>
+          <p className="m-0 text-label text-ink-2">{t("settings-ui-layout.overview_preview_summary")}</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {overviewHeaderRegion.items
+            .filter((e) => e.visibility !== "hidden" || showHidden)
+            .map((entry) => (
+              <button
+                key={entry.item.id}
+                type="button"
+                className="uil-preview-action-btn"
+                data-ui-placement={entry.item.id}
+                data-ui-protected={entry.item.hostProtected ? "true" : undefined}
+                data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+                data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+                onClick={pickItem("core/overview.header", entry.item.id)}
+              >
+                <Icon name={entry.item.icon} size={12} />
+                <span>{t(entry.item.titleKey)}</span>
+              </button>
+            ))}
+        </div>
+      </PreviewZone>
       <PreviewZone
         regionId="core/overview.cards-and-sections"
         activeRegionId={activeRegionId}
@@ -1386,6 +1557,177 @@ export function InterfaceLayoutPreview({
           ))
         )}
       </PreviewZone>
+    </div>
+  );
+
+  // ── Tasks Scene Preview (`core/tasks.board-toolbar` + `core/tasks.detail-toolbar`) ──
+  const tasksDetailHeaderCandidates = tasksDetailRegion.items.filter(
+    (e) =>
+      !e.item.hostProtected &&
+      e.item.id !== "core/tasks.open-deliverables" &&
+      e.item.id !== "core/tasks.watch-info",
+  );
+  const tasksDetailSplit = visibleForBar(tasksDetailHeaderCandidates, showHidden);
+  const tasksDetailMoreItems = makeMenuItems(
+    "core/tasks.detail-toolbar",
+    tasksDetailSplit.overflow,
+    onSelectItem,
+    tasksDetailMoreMenu.anchor,
+  );
+  const tasksDeliverablesEntry = tasksDetailRegion.items.find((e) => e.item.id === "core/tasks.open-deliverables");
+  const tasksWatchInfoEntry = tasksDetailRegion.items.find((e) => e.item.id === "core/tasks.watch-info");
+  const tasksDoneProtected = tasksDetailRegion.items.find((e) => e.item.id === "protected/tasks.toggle-done");
+
+  const tasksBoardCard = (
+    <div className="flex min-w-0 flex-1 flex-col gap-3">
+      <PreviewZone
+        regionId="core/tasks.board-toolbar"
+        activeRegionId={activeRegionId}
+        focusedItemId={focusedItemId}
+        onSelectZone={onSelectZone}
+        className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-line bg-surface px-3 py-2"
+      >
+        <span className="text-meta font-semibold text-ink">{t("settings-ui-layout.scene_tasks")}</span>
+        <div className="flex flex-wrap items-center gap-1">
+          {tasksBoardRegion.items
+            .filter((e) => e.visibility !== "hidden" || showHidden)
+            .map((entry) => (
+              <button
+                key={entry.item.id}
+                type="button"
+                className="uil-preview-action-btn"
+                data-ui-placement={entry.item.id}
+                data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+                data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+                onClick={pickItem("core/tasks.board-toolbar", entry.item.id)}
+              >
+                <Icon name={entry.item.icon} size={12} />
+                <span>{t(entry.item.titleKey)}</span>
+              </button>
+            ))}
+        </div>
+      </PreviewZone>
+      <div className="uil-real-inbox-list">
+        <div className="uil-real-inbox-card">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-meta font-medium text-ink">{t("settings-ui-layout.sample_header_title")}</span>
+            <Pill tone="accent">Active</Pill>
+          </div>
+          <span className="text-label text-ink-2">{t("settings-ui-layout.sample_assistant_bullet_1")}</span>
+        </div>
+      </div>
+    </div>
+  );
+
+  const tasksDetailCard = (
+    <PreviewZone
+      regionId="core/tasks.detail-toolbar"
+      activeRegionId={activeRegionId}
+      focusedItemId={focusedItemId}
+      onSelectZone={onSelectZone}
+      className="flex min-w-0 flex-1 flex-col gap-3 rounded-card border border-line bg-surface p-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
+        <span className="truncate text-meta font-semibold text-ink">{t("settings-ui-layout.sample_header_title")}</span>
+        <div className="flex flex-wrap items-center gap-1">
+          {tasksDoneProtected && (
+            <button
+              type="button"
+              className="uil-preview-action-btn"
+              data-ui-placement={tasksDoneProtected.item.id}
+              data-ui-protected="true"
+              data-ui-focused={focusedItemId === tasksDoneProtected.item.id ? "true" : undefined}
+              onClick={pickItem("core/tasks.detail-toolbar", tasksDoneProtected.item.id)}
+            >
+              <Icon name={tasksDoneProtected.item.icon} size={12} />
+              <span>{t(tasksDoneProtected.item.titleKey)}</span>
+            </button>
+          )}
+          {tasksDetailSplit.exposed.map((entry) => (
+            <button
+              key={entry.item.id}
+              type="button"
+              className="uil-preview-action-btn"
+              data-ui-placement={entry.item.id}
+              data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
+              data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+              onClick={pickItem("core/tasks.detail-toolbar", entry.item.id)}
+            >
+              <Icon name={entry.item.icon} size={12} />
+              <span>{t(entry.item.titleKey)}</span>
+            </button>
+          ))}
+          {tasksDetailMoreItems.length > 0 && (
+            <>
+              <IconButton
+                icon="more"
+                label={t("settings-ui-layout.item_header_more")}
+                size={24}
+                iconSize={13}
+                active={Boolean(tasksDetailMoreMenu.anchor)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectZone("core/tasks.detail-toolbar");
+                  tasksDetailMoreMenu.open(e);
+                }}
+              />
+              {tasksDetailMoreMenu.anchor && (
+                <Menu
+                  anchor={tasksDetailMoreMenu.anchor}
+                  onClose={tasksDetailMoreMenu.close}
+                  align="right"
+                  width={196}
+                  items={tasksDetailMoreItems}
+                />
+              )}
+            </>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        {tasksDeliverablesEntry && (tasksDeliverablesEntry.visibility !== "hidden" || showHidden) && (
+          <button
+            type="button"
+            className="uil-preview-action-btn"
+            data-ui-placement={tasksDeliverablesEntry.item.id}
+            data-ui-focused={focusedItemId === tasksDeliverablesEntry.item.id ? "true" : undefined}
+            data-ui-ghost={showHidden && tasksDeliverablesEntry.visibility === "hidden" ? "true" : undefined}
+            onClick={pickItem("core/tasks.detail-toolbar", tasksDeliverablesEntry.item.id)}
+          >
+            <Icon name={tasksDeliverablesEntry.item.icon} size={12} />
+            <span>{t(tasksDeliverablesEntry.item.titleKey)}</span>
+          </button>
+        )}
+        {tasksWatchInfoEntry && (tasksWatchInfoEntry.visibility !== "hidden" || showHidden) && (
+          <button
+            type="button"
+            className="uil-preview-action-btn"
+            data-ui-placement={tasksWatchInfoEntry.item.id}
+            data-ui-focused={focusedItemId === tasksWatchInfoEntry.item.id ? "true" : undefined}
+            data-ui-ghost={showHidden && tasksWatchInfoEntry.visibility === "hidden" ? "true" : undefined}
+            onClick={pickItem("core/tasks.detail-toolbar", tasksWatchInfoEntry.item.id)}
+          >
+            <Icon name={tasksWatchInfoEntry.item.icon} size={12} />
+            <span>{t(tasksWatchInfoEntry.item.titleKey)}</span>
+          </button>
+        )}
+      </div>
+    </PreviewZone>
+  );
+
+  const tasksPane = (
+    <div className="uil-real-inbox-pane" data-testid="uil-preview-tasks">
+      {formFactor === "regular" ? (
+        <div className="grid min-h-0 flex-1 grid-cols-2 gap-3">
+          {tasksBoardCard}
+          {tasksDetailCard}
+        </div>
+      ) : activeRegionId === "core/tasks.detail-toolbar" ? (
+        tasksDetailCard
+      ) : (
+        tasksBoardCard
+      )}
     </div>
   );
 
@@ -1460,6 +1802,8 @@ export function InterfaceLayoutPreview({
           ? inboxPane
           : scene === "overview"
             ? overviewPane
+            : scene === "tasks"
+              ? tasksPane
             : scene === "agents"
               ? agentsPane
               : chatPane;
