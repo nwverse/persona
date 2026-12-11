@@ -6,6 +6,9 @@
 import { createContext, lazy, Suspense } from "react";
 import { openAgent, openTask } from "../../lib/handoff";
 import { collaborationAgentName, isMarked, markId, providerAgent, sessionAgent } from "../../lib/agent-kind";
+import { roleMention } from "../../lib/collaboration-roles";
+import { useCollaborationRole } from "../../lib/use-collaboration-role";
+import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { field, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { startFailureCardLine } from "../../lib/start-failure";
 import { interruption, isSupersededFailedStart, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoAgent, type TodoStatus } from "../../lib/todos";
@@ -20,6 +23,7 @@ import type { Session } from "../../lib/types";
 import { cx, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
+import { ROLE_ACTIVITY_CHIP, ROLE_ACTIVITY_ROW, ROLE_ACTIVITY_SURFACE, RoleActivityContent } from "../chat/CollaborationHeader";
 import { t } from "../../i18n";
 
 // The hand-off list and its summary copy load with the first task in the transcript.
@@ -97,6 +101,7 @@ export interface Handoff {
   agentTitle?: string;
   preset?: string;
   presetDisplayName?: string;
+  manager?: string;
   agentKind?: string;
   launcher?: string;
   /** The to-do the task is, once there is one. */
@@ -128,11 +133,12 @@ export interface Handoff {
   taskStatus?: TodoStatus;
 }
 
-type HandoffPlan = Pick<Handoff, "key" | "title" | "preset" | "presetDisplayName" | "agentKind" | "launcher" |
+type HandoffPlan = Pick<Handoff, "key" | "title" | "preset" | "presetDisplayName" | "manager" | "agentKind" | "launcher" |
   "placementWait" | "quotaNote" | "waitingPrerequisites" | "waitingPrerequisiteLine" | "waitingPrerequisiteTitles" | "startingFromQueue"> & {
   error?: string;
   todoId?: string;
   superseded?: boolean;
+  excludeSpawned?: boolean;
   coveredBy?: { id?: string; title?: string };
 };
 
@@ -143,13 +149,14 @@ type HandoffPlan = Pick<Handoff, "key" | "title" | "preset" | "presetDisplayName
  *  allowing Agents linked just before a standalone task line. */
 export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | undefined, wake: HandoffWake, plans: Record<string, TaskPlan>, loaded = true, since?: string, slack = 0): Handoff[] {
   // a task made of a running Agent, or resumed: its Agent may be linked before the line; one a plan started never is
-  const shown = handoffAgents(todo?.agents ?? [], since, wake === "active" || wake === "resumed" || Boolean(planned?.superseded), slack);
-  const { preset, presetDisplayName, agentKind, launcher } = planned ?? {};
+  const linked = (todo?.agents ?? []).filter((agent) => !planned?.excludeSpawned || agent.source !== "spawned");
+  const shown = handoffAgents(linked, since, wake === "active" || wake === "resumed" || Boolean(planned?.superseded), slack);
+  const { preset, presetDisplayName, manager, agentKind, launcher } = planned ?? {};
   if (todo && shown.length > 0) {
     return shown.map((a) => ({
       key: `${a.machine_id}/${a.session_id}`, title: todo.title, wake, mid: a.machine_id, sid: a.session_id,
       agentTitle: a.title, todo: todo.id, quotaNote: planned?.quotaNote,
-      preset, presetDisplayName, agentKind: a.agent || agentKind, launcher,
+      preset, presetDisplayName, manager, agentKind: a.agent || agentKind, launcher,
     }));
   }
   const viewSuperseded = Boolean(todo && isSupersededFailedStart(todo));
@@ -174,7 +181,7 @@ export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | unde
     title: todo?.title ?? planned?.title ?? "",
     wake: wake === "started" ? "created" : wake,
     todo: todo?.id,
-    preset, presetDisplayName, agentKind, launcher,
+    preset, presetDisplayName, manager, agentKind, launcher,
     failure: failure || undefined,
     ended: ended || undefined,
     placementWait: !ended && !failure ? planned?.placementWait : undefined,
@@ -215,7 +222,9 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   const agent = mid && sid ? { mid, sid } : undefined;
   const session = useStore((s) => (agent ? sessionIn(s, agent.mid, agent.sid) : undefined));
   const todoItem = useStore((s) => (todo ? s.todos.find((x) => x.id === todo) : undefined));
-  const rolesEnabled = useStore((s) => s.assistant?.collaboration_roles === true);
+  const shown = useShownManager();
+  const manager = handoff.manager ?? todoItem?.manager ?? session?.manager ?? shown;
+  const rolesEnabled = useStore((s) => s.assistant?.collaboration_roles === true && sameManager(s.assistant.manager, manager));
   const covered = !agent && Boolean(handoff.covered || (todoItem && isSupersededFailedStart(todoItem)));
   const coveredTargetId = covered ? (handoff.coveredTodoId || todoItem?.view?.line?.args?.todo_id?.trim() || undefined) : undefined;
   const coveredFallbackTitle = useStore((s) =>
@@ -234,15 +243,18 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   // name, is in the row's tooltip and on the Agent's page
   const agentTitle = session?.title?.trim() || handoff.agentTitle?.trim() || "";
   const title = handoff.title?.trim() || agentTitle || t("assistant-tasks.task_fallback");
-  const role = rolesEnabled && handoff.preset && (handoff.presetDisplayName?.trim() || handoff.preset);
   const launcherKind = handoff.launcher && markId(handoff.launcher);
   const knownKind = handoff.agentKind && handoff.agentKind !== "unknown" ? handoff.agentKind
     : launcherKind && (isMarked(launcherKind) || launcherKind === "omp") ? launcherKind : undefined;
   const runningAgent = session && sessionAgent(session);
-  const executionAgent = runningAgent && (runningAgent.agent || runningAgent.label || !knownKind)
-    ? collaborationAgentName(runningAgent.agent, runningAgent.label)
-    : knownKind && collaborationAgentName(providerAgent(knownKind, handoff.launcher));
-  const binding = carriedOver || covered ? "" : [role && `@${role}`, executionAgent].filter(Boolean).join(" · ");
+  const hasRunningAgent = runningAgent && (runningAgent.agent || runningAgent.label || !knownKind);
+  const recordedEngine = hasRunningAgent ? runningAgent.agent : knownKind && providerAgent(knownKind, handoff.launcher);
+  const role = useCollaborationRole(rolesEnabled && Boolean(handoff.preset), {
+    handle: handoff.preset, presetDisplayName: handoff.presetDisplayName, engine: recordedEngine,
+  }, manager);
+  const engine = rolesEnabled ? role.engine : recordedEngine;
+  const executionAgent = hasRunningAgent || engine ? collaborationAgentName(engine ?? "", runningAgent?.label) : undefined;
+  const binding = carriedOver || covered ? "" : [rolesEnabled && role.name && roleMention(role.name), executionAgent].filter(Boolean).join(" · ");
   const interactive = Boolean(agent || (covered ? (coveredTargetId || todo) : todo));
   // the chip says only where the Agent came from (P6 N2, the owner 2026-12-06): it was running already, or it carries
   // on a task. New, Started and Resumed said what the state column says, so they are gone.
@@ -343,40 +355,27 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
     wordState = reason === "rest" ? "not_started" : "starting";
   }
   const body = (
-    <>
-      <span data-handoff-mark className="flex size-5 shrink-0 items-center justify-center">{mark}</span>
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="flex min-w-0 items-center gap-2">
-          <span className="min-w-0 truncate text-meta leading-5 font-medium text-ink">{title}</span>
-          {badge && (
-            // the design system's quiet chip (an outlined, upper-case black pill read as an alarm, the owner 2026-12-04)
-            <span data-handoff-wake={wake} className="shrink-0 rounded-chip bg-field px-1.5 py-px text-submeta font-medium whitespace-nowrap text-ink-2">
-              {badge}
-            </span>
-          )}
-        </span>
-        {(binding || (sub && (carriedOver || !result))) && (
-          <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-label leading-4 text-ink-2">
-            {binding && <span data-handoff-binding title={binding} className="min-w-0 max-w-full truncate rounded-chip bg-field px-1.5 font-medium">{binding}</span>}
-            {sub && (carriedOver || !result) && sub}
-          </span>
-        )}
-        {handoff.quotaNote && <span className="break-words text-label text-ink-2">{handoff.quotaNote}</span>}
-      </span>
-      {word && <span data-handoff-state={wordState} className={cx("max-w-[40%] shrink-0 truncate text-label", wordTone)}>{word}</span>}
-      {interactive && (
+    <RoleActivityContent title={title} mark={<span data-handoff-mark className="flex size-5 shrink-0 items-center justify-center">{mark}</span>}
+      badge={badge && <span data-handoff-wake={wake} className="shrink-0 rounded-chip bg-field px-1.5 py-px text-submeta font-medium whitespace-nowrap text-ink-2">{badge}</span>}
+      chip={binding && <span data-handoff-binding data-role-activity-binding={rolesEnabled || undefined} title={binding} className={ROLE_ACTIVITY_CHIP}>{binding}</span>}
+      meta={(carriedOver || !result) && sub}
+      extra={handoff.quotaNote && <span className="break-words text-label text-ink-2">{handoff.quotaNote}</span>}
+      status={word && <span data-handoff-state={wordState} className={cx("max-w-[40%] shrink-0 truncate text-label", wordTone)}>{word}</span>}
+      trailing={interactive && (
         <span data-handoff-slot className="flex size-5 shrink-0 items-center justify-center">
           <Icon name={finished ? "check" : "chevronRight"} size={14} stroke={2.2} className={finished ? "text-green" : "text-ink-3 transition-colors group-hover:text-ink"} />
         </span>
-      )}
-    </>
+      )} />
   );
   // one row: in a group's card a hairline between rows (HandoffGroup.tsx); alone, the same row in a card of its own
   const look = cx(
-    "flex min-h-11 w-full min-w-0 items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-hover",
-    !row && "rounded-card bg-surface shadow-card",
+    ROLE_ACTIVITY_ROW,
+    !row && ROLE_ACTIVITY_SURFACE,
   );
-  const data = { "data-handoff-card": agent ? `${agent.mid}/${agent.sid}` : todo ? `todo:${todo}` : handoff.key };
+  const data = {
+    "data-handoff-card": agent ? `${agent.mid}/${agent.sid}` : todo ? `todo:${todo}` : handoff.key,
+    "data-role-activity-card": rolesEnabled || undefined,
+  };
   if (!interactive) return <div {...data} className={look}>{body}</div>;
   const card = (
     // ui-placement-ok: opens the linked Agent session or task from its chat hand-off card

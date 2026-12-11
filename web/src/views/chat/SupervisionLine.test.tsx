@@ -66,6 +66,7 @@ beforeEach(async () => {
 afterEach(async () => {
   act(() => root.unmount());
   host.remove();
+  vi.unstubAllGlobals();
   reset();
   resetDirectionNames();
   await initI18n(language);
@@ -104,13 +105,19 @@ describe("quiet supervision rendering", () => {
 
   it("shows the role activity mark, engine, outcome, and inline disclosure for a folded round", async () => {
     const lines = chatLines(initial, { live: false });
-    act(() => root.render(<ChatContext.Provider value={{ tasks: emptyTaskIndex(), subagents: [], scope, collaborationRoles: true }}>
+    const fetchCatalog = vi.fn(async () => Response.json({ roles: { supervise: { display_name: "Project guide" } } }));
+    vi.stubGlobal("fetch", fetchCatalog);
+    await act(async () => root.render(<ChatContext.Provider value={{ tasks: emptyTaskIndex(), subagents: [], scope, collaborationRoles: true, manager: "fictional-assistant" }}>
       <ChatLineView line={lines[0]} mid="fictional-machine" sid="fictional-chat" launcher="agy" assistant expandFold={async () => {}} />
     </ChatContext.Provider>));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(host.querySelector("[data-supervision][data-role-activity-card]")).not.toBeNull();
     expect(toggle().querySelector('[data-state="done"]')).not.toBeNull();
     expect(toggle().querySelector("span:last-child svg path")).not.toBeNull();
-    expect(toggle().querySelector("[data-role-activity-binding]")?.textContent).toBe(`@${t("chat-messages.source_supervision")} · Agy`);
+    expect(toggle().querySelector("[data-role-activity-binding]")?.textContent).toBe("@Project guide · Agy");
+    expect(toggle().textContent).toContain(t("chat-supervision.activity_title"));
     expect(toggle().textContent).toContain("Fictional result");
+    expect(toggle().textContent).toContain(t("chat-supervision.activity_done"));
     expect(toggle().getAttribute("aria-expanded")).toBe("false");
     await openTrace();
     expect(toggle().getAttribute("aria-expanded")).toBe("true");
