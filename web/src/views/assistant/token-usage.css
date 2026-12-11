@@ -24,3 +24,8 @@
   .tc-day { margin-left: 0; text-align: left; min-height: 34px; }
   .tc-day-head { justify-content: flex-start; }
 }
+
+/* By project / By model rows (TokenProjects.tsx): a button across the card, lit under the pointer a little past the
+   text's edges */
+.tu-row { width: calc(100% + 16px); margin-inline: -8px; padding-inline: 8px; border-radius: var(--radius-control); }
+.tu-row:hover { background: var(--hover); }

@@ -6,13 +6,14 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const hub = vi.hoisted(() => ({ calls: [] as string[], agents: true, projects: true, models: true }));
+const hub = vi.hoisted(() => ({ calls: [] as string[], agents: true, projects: true, models: true, down: false, idle: false }));
 vi.mock("../../lib/api", async (orig) => {
   const real = await orig<typeof import("../../lib/api")>();
   return {
     ...real,
     api: (path: string) => {
       hub.calls.push(path);
+      if (hub.down) return Promise.reject(new Error("hub unreachable"));
       if (path === "/usage/projects") {
         if (!hub.projects) return Promise.reject(new real.ApiError(404, "not found", {}));
         if (!hub.models) return Promise.resolve({ usage: { zone: "UTC", stored: true, ranges: PROJECT_RANGES_FIXTURE.map(({ models: _, ...r }) => r) } });
@@ -21,10 +22,12 @@ vi.mock("../../lib/api", async (orig) => {
       if (path.startsWith("/usage/projects/detail")) return Promise.resolve({ usage: PROJECT_DETAIL_FIXTURE });
       if (path === "/launchers") return Promise.resolve({ launchers: [{ name: "claude-max", display_name: "Anthropic 订阅" }, { name: "kimi" }] });
       if (path.startsWith("/usage/days")) {
-        const days = [
-          { date: "2026-11-16", in: 1, out: 2_000_000, cache_write: 30_000_000, cache_read: 5_800_000_000 },
-          { date: "2026-11-17", cache_read: 3_200_000_000 },
-        ];
+        const days = hub.idle
+          ? [{ date: "2026-11-16" }, { date: "2026-11-17" }]
+          : [
+              { date: "2026-11-16", in: 1, out: 2_000_000, cache_write: 30_000_000, cache_read: 5_800_000_000 },
+              { date: "2026-11-17", cache_read: 3_200_000_000 },
+            ];
         return Promise.resolve({ usage: { zone: "UTC", stored: true, days } });
       }
       const hours = [
@@ -135,6 +138,8 @@ beforeEach(() => {
   hub.agents = true;
   hub.projects = true;
   hub.models = true;
+  hub.down = false;
+  hub.idle = false;
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -207,6 +212,37 @@ describe("TokenUsagePage", () => {
     expect(host.textContent).not.toContain("900M token");
     act(() => busy.click());
     expect(host.textContent).toContain("900M token");
+  });
+});
+
+describe("Token usage's states", () => {
+  it("shows the finished layout's shapes while it loads, not a spinner", async () => {
+    act(() => root.render(<TokenUsage />));
+    expect(host.querySelector("[data-token-skeleton]")?.getAttribute("role")).toBe("status");
+    await act(async () => {});
+    expect(host.querySelector("[data-token-skeleton]")).toBeNull();
+  });
+
+  it("says it could not reach the hub in a card with Retry, and reads again on it", async () => {
+    hub.down = true;
+    await show(<TokenUsage />);
+    const card = host.querySelector("[data-token-failed]")!;
+    expect(card.textContent).toContain("无法连接 Persona 服务器");
+    hub.down = false;
+    hub.calls = [];
+    await act(async () => [...card.querySelectorAll("button")].find((b) => b.textContent === "重试")!.click());
+    await act(async () => {});
+    expect(hub.calls).toContain("/usage/days?days=371");
+    expect(host.querySelector("[data-token-failed]")).toBeNull();
+    expect(host.querySelector('[data-tu="days"]')).not.toBeNull();
+  });
+
+  it("says Each day has nothing yet inside its card when no day used any", async () => {
+    hub.idle = true;
+    await show(<TokenUsage />);
+    const days = host.querySelector('[data-tu="days"]')!;
+    expect(days.querySelector("[data-token-days-none]")?.textContent).toBe("这一年还没有 token 用量");
+    expect(days.querySelector("[data-token-calendar]")).toBeNull();
   });
 });
 

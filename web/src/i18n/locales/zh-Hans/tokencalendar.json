@@ -1,5 +1,6 @@
 {
   "title": "Token 用量",
+  "loading": "正在加载 token 用量",
   "line": "今天 {today} token · 近 30 天 {month}",
   "day_line": "{day} · {tokens} token",
   "kinds": "输入 {input} · 输出 {output} · 缓存写 {write} · 缓存读 {read}",
@@ -10,6 +11,7 @@
   "last_7": "近 7 天",
   "last_30": "近 30 天",
   "each_day": "每天",
+  "days_none": "这一年还没有 token 用量",
   "by_hour": "最近 7 天 · 每小时",
   "by_computer": "按电脑 · 最近 7 天",
   "by_agent": "按 Agent · 最近 7 天",
@@ -23,6 +25,7 @@
   "hour_line": "{day} {hour} · {tokens} token",
   "count_note": "由输入、输出、缓存写入与缓存读取四项合计，与本页顶部「今日 Token」的统计一致。",
   "failed": "无法连接 Persona 服务器，恢复连接后页面将自动刷新。",
+  "retry": "重试",
   "by_project": "按项目",
   "days_3": "近 3 天",
   "days_7": "近 7 天",

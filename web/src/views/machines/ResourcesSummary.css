@@ -97,3 +97,11 @@
   .rs-tokens [data-tu="computers"] { order: 4; grid-column: 1; }
   .rs-tokens [data-tu="agents"] { order: 5; grid-column: 2; }
 }
+
+/* the token section loading (TokenSkeleton.tsx): its finished shapes, the cards as the sections' */
+.rs-skel span { display: block; }
+.rs-skel-head { display: flex; align-items: center; min-height: 32px; margin: 20px 4px 6px; }
+.rs-skel-card { border-radius: var(--radius-card); background: var(--surface); box-shadow: var(--shadow-card); padding: 12px 16px 16px; }
+.rs-skel-stats { display: flex; gap: 28px; }
+.rs-skel-pair { display: grid; grid-template-columns: 1fr; column-gap: 12px; }
+@container (min-width: 820px) { .rs-skel-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

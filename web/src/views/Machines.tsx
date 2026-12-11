@@ -47,6 +47,7 @@ export { Spark } from "./machines/MachineMetricsSummary";
 import { useScopedMachines, useScopedTodos } from "../lib/current-assistant";
 import { t } from "../i18n";
 import { ResourcesSummary, type ResourcesSection } from "./machines/ResourcesSummary";
+import { TokenSkeleton } from "./machines/TokenSkeleton";
 import { scrollBehavior } from "../ui/stream/motion";
 
 const MachineDetail = lazyPage(() => import("./machines/MachineDetail").then(m => m.MachineDetail));
@@ -246,7 +247,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
         <div className="rs-section" id="resources-tokens">
           <h2>{t("tokencalendar.title")}</h2>
         </div>
-        <Suspense fallback={<Loading />}><TokenSection /></Suspense>
+        <Suspense fallback={<TokenSkeleton />}><TokenSection /></Suspense>
         <div className="rs-section" id="resources-computers">
           <h2>{t("machines.res_computers")}</h2>
           {machines.length > 0 && <span className="rs-meta">{t("machines.res_online", { online: machines.filter((m) => m.online).length, total: machines.length })}</span>}

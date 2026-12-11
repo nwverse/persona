@@ -36,6 +36,7 @@ import { Loading } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { SHEET_QUERY } from "../../ui/overlay";
 import { Segmented } from "./parts";
+import { UsageFailed } from "./TokenFailed";
 
 const KINDS: UsageKind[] = ["cache_read", "cache_write", "out", "in"];
 /** How many of a group's projects show before "Show N more". */
@@ -112,9 +113,10 @@ interface RowParts {
 }
 
 /** The two row layouts: fixed number columns on a wide screen, two lines at phone width (the name and the numbers,
- *  then the bar), so every row's edges line up whatever the names' widths. */
-const ROW_WIDE = "grid w-full items-center gap-x-3 py-1.5 text-left";
-const ROW_PHONE = "block w-full py-1.5 text-left";
+ *  then the bar), so every row's edges line up whatever the names' widths; a row lights up under the pointer, its
+ *  hover reaching a little past the card's text edge (`tu-row`, token-usage.css). */
+const ROW_WIDE = "tu-row grid items-center gap-x-3 py-1.5 text-left";
+const ROW_PHONE = "tu-row block py-1.5 text-left";
 
 /** A row's insides, for a button of ROW_WIDE (with COLUMNS) or ROW_PHONE. */
 function RowCells({ parts, phone }: { parts: RowParts; phone: boolean }) {
@@ -634,6 +636,7 @@ function useLauncherNames(): Record<string, string> {
 export function ProjectDetail({ project, range, onRange }: { project: UsageProject; range: number; onRange: (i: number) => void }) {
   const [detail, setDetail] = useState<UsageProjectDetail | null>(null);
   const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const phone = useMedia(SHEET_QUERY);
   const launcherNames = useLauncherNames();
   useEffect(() => {
@@ -654,8 +657,12 @@ export function ProjectDetail({ project, range, onRange }: { project: UsageProje
       live = false;
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [project.key]);
-  if (!detail) return failed ? <p className="py-10 text-center text-meta text-ink-3">{t("tokencalendar.failed")}</p> : <Loading />;
+  }, [project.key, attempt]);
+  const retry = () => {
+    setFailed(false);
+    setAttempt((n) => n + 1);
+  };
+  if (!detail) return failed ? <UsageFailed onRetry={retry} /> : <Loading />;
   const b = detail.ranges[range] ?? detail.ranges[detail.ranges.length - 1];
   const p = detail.project;
   const all = Math.max(1, projectTotal(b.total));
