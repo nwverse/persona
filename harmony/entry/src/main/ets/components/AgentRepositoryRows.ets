@@ -2,9 +2,17 @@ import { AgentWorkspace } from '../models/AgentWorkspace';
 import { ClientModel } from '../models/ClientModel';
 import { WorkingPeerOrder } from '../core/WorkingPeerOrder';
 import { PersonaProject, ProjectCatalog, ProjectWorktree } from '../models/ProjectCatalog';
-import { ResourceRow } from '../models/Wire';
-import { WorktreeChange } from '../models/WorktreeActions';
+import { ResourceRow, Wire } from '../models/Wire';
+import { WorktreeActions, WorktreeChange } from '../models/WorktreeActions';
 import { ProjectsPage } from './ProjectsPage';
+import { Colors } from '../design/Colors';
+import { tr, trError } from '../design/Strings';
+import { Tokens } from '../design/Tokens';
+import { nativeEnvironment } from '../platform/NativeEnvironment';
+import type { WorkspaceStorageItem } from '../core/AgentWorktree';
+import { reclaimBlockerKey } from '../core/AgentWorktree';
+import { PersonaStatusPill } from '../design/NormalizedPrimitives';
+import { phoneWhenText } from '../core/PhoneDate';
 
 @ComponentV2
 export struct AgentRepositoryRows {
@@ -32,6 +40,14 @@ export struct AgentRepositoryRows {
     const selected = this.workspace.machineFilter;
     return !selected || selected === JSON.stringify([group,manager,machine]) || selected === machine ||
       selected === [group,manager,machine].join('|') || selected === [manager,machine].join('|') || selected === [group,machine].join('|');
+  }
+
+  @Computed get reclaimMachines(): ResourceRow[] {
+    if (!this.workspace.isBoundTo(this.model) || this.workspace.search.trim() || this.workspace.quickFilter !== 'all') return [];
+    return this.model.directoryMachines.filter((row: ResourceRow) => {
+      const owner = this.model.directoryOwnerFor(row);
+      return !!owner && owner.connected && !owner.demo && row.state !== 'offline' && this.admits(row.group, row.manager, row.id);
+    });
   }
 
   private workingOrder: WorkingPeerOrder | undefined;
@@ -76,6 +92,165 @@ export struct AgentRepositoryRows {
   build() {
     ForEach([this.filterIdentity],(identity:string) => {
       this.repositoryList()
+      ForEach(this.reclaimMachines, (machine: ResourceRow) => {
+        ListItem() {
+          MachineWorkspaceReclaim({ owner: this.model.directoryOwnerFor(machine)!, machine: machine,
+            onReclaimed: () => { void this.catalog.refresh(this.model); } })
+        }
+      }, (machine: ResourceRow): string => machine.key() + ':' + machine.title)
     },(identity:string):string => identity)
+  }
+}
+
+@ComponentV2
+struct MachineWorkspaceReclaim {
+  @Require @Param owner: ClientModel;
+  @Require @Param machine: ResourceRow;
+  @Event onReclaimed: () => void = () => {};
+  @Local private expanded: boolean = false;
+  @Local private busy: boolean = false;
+  @Local private items: WorkspaceStorageItem[] = [];
+  @Local private partial: boolean = false;
+  @Local private preview: WorkspaceStorageItem | undefined = undefined;
+  @Local private retention: string = '';
+  @Local private error: string = '';
+  @Local private receipt: string = '';
+  private ownsPreview?: () => boolean;
+  private alive: boolean = false;
+  private sequence: number = 0;
+
+  aboutToAppear(): void { this.alive = true; }
+  aboutToDisappear(): void { this.alive = false; this.reset(); }
+
+  @Monitor('owner', 'owner.profile', 'owner.connected', 'machine')
+  reset(): void {
+    this.sequence++; this.ownsPreview = undefined;
+    this.expanded = false; this.busy = false; this.items = []; this.preview = undefined;
+    this.retention = ''; this.error = ''; this.partial = false; this.receipt = '';
+  }
+
+  private ticket(): () => boolean {
+    const seq = ++this.sequence, model = this.owner, scope = model.scope(), generation = model.connectionGeneration();
+    const target = this.machine.key();
+    return (): boolean => this.alive && this.expanded && seq === this.sequence && this.owner === model &&
+      model.connected && model.owns(generation, scope) && this.machine.key() === target;
+  }
+
+  private async load(): Promise<void> {
+    this.busy = true; this.error = ''; this.preview = undefined;
+    const current = this.ticket(), owner = this.owner, machine = this.machine.id;
+    try {
+      const inventory = await WorktreeActions.workspaceInventory(owner, machine, false);
+      if (!current()) return;
+      this.items = inventory.items; this.partial = inventory.partial;
+      const settings = await owner.repo().call('/api/v1/assistant', 'GET', {}, '', current);
+      if (current() && Wire.text(settings, 'manager') === owner.profile.manager) {
+        this.retention = Wire.text(settings, 'workspace_cleanup_retention');
+      }
+    } catch (e) {
+      if (current()) this.error = (e as Error).message;
+    } finally { if (current()) this.busy = false; }
+  }
+
+  private async prepare(item: WorkspaceStorageItem): Promise<void> {
+    if (this.busy || !this.expanded || !this.items.some((row: WorkspaceStorageItem) => row.id === item.id && row.path === item.path && row.eligible) || !item.eligible) return;
+    this.busy = true; this.error = ''; this.preview = undefined;
+    const current = this.ticket();
+    try {
+      const fresh = await WorktreeActions.workspaceInventory(this.owner, this.machine.id, true);
+      if (!current()) return;
+      this.items = fresh.items; this.partial = fresh.partial;
+      const target = fresh.items.find((row: WorkspaceStorageItem) => row.id === item.id);
+      if (!target || !target.eligible || !target.previewToken || target.path !== item.path || target.kind !== item.kind) {
+        this.error = 'tree_preview_changed'; return;
+      }
+      this.ownsPreview = current; this.preview = target;
+    } catch (e) { if (current()) this.error = (e as Error).message; }
+    finally { if (current()) this.busy = false; }
+  }
+
+  private async confirm(item: WorkspaceStorageItem): Promise<void> {
+    if (!this.alive || this.busy || !this.expanded || !this.preview || !this.ownsPreview?.() ||
+        this.preview.id !== item.id || this.preview.previewToken !== item.previewToken) return;
+    this.preview = undefined; this.busy = true; this.error = '';
+    const current = this.ticket();
+    try {
+      const blocker = await WorktreeActions.confirmWorkspaceReclaim(this.owner, this.machine.id, item);
+      if (!current()) return;
+      if (blocker) {
+        this.receipt = this.blockerText(blocker);
+      } else {
+        // The wire reports removal without a server timestamp. Date the acknowledgement explicitly.
+        this.receipt = tr('w44c_reclaimed').replace('{target}', item.title)
+          .replace('{when}', phoneWhenText(Date.now(), Date.now(), this.owner.language));
+        this.onReclaimed();
+      }
+      await this.load();
+    } catch (e) {
+      if (current()) { this.items = []; this.error = (e as Error).message; }
+    } finally { if (current()) this.busy = false; }
+  }
+
+  private blockerText(code: string): string {
+    const key = reclaimBlockerKey(code);
+    return key === 'w44c_retained' && code ? tr(key) + ' · ' + code : tr(key);
+  }
+
+  private retentionText(): string {
+    if (this.retention === 'off') return tr('w44c_retention_off');
+    if (this.retention === 'immediate') return tr('w44c_retention_immediate');
+    return tr('w44c_retention').replace('{duration}', this.retention);
+  }
+
+  @Builder note(value: string) {
+    Text(value).fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+      .fontColor(Colors.secondary).width('100%')
+  }
+
+  @Builder action(label: string, run: () => void) {
+    Button(label, { type: ButtonType.Capsule })
+      .fontSize(Tokens.typeSize('buttonSecondary', nativeEnvironment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+      .constraintSize({ minHeight: Tokens.touch }).accessibilityText(label).enabled(!this.busy).onClick(run)
+  }
+
+  build() {
+    Column({ space: Tokens.gap }) {
+      this.action(tr('w44c_workspace_cleanup').replace('{machine}', this.machine.title || this.machine.id), () => {
+        if (this.expanded) this.reset();
+        else { this.expanded = true; void this.load(); }
+      })
+      if (this.expanded) {
+        if (this.retention) this.note(this.retentionText())
+        if (this.receipt) this.note(this.receipt)
+        if (this.busy) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol)
+        if (this.error) {
+          this.note(trError(this.error))
+          this.action(tr('retry'), () => { void this.load(); })
+        }
+        if (this.partial) this.note(tr('project_catalog_partial'))
+        if (!this.busy && !this.error && !this.partial && !this.items.length) this.note(tr('w44c_no_workspaces'))
+        ForEach(this.items, (item: WorkspaceStorageItem) => {
+          Column({ space: Tokens.spaceXs }) {
+            this.note(item.title || item.path)
+            if (item.path !== item.title) this.note(item.path)
+            PersonaStatusPill({ label: item.eligible ? tr('w44c_eligible') : this.blockerText(item.blocker),
+              tone: item.eligible ? 'teal' : 'neutral' })
+            if (item.eligible) {
+              if (this.preview?.id === item.id) {
+                this.note(tr('w44c_confirm_reclaim').replace('{path}', item.path))
+                this.action(tr('cancel'), () => { this.preview = undefined; })
+                this.action(tr('w44c_reclaim'), () => { void this.confirm(item); })
+              } else {
+                this.action(tr('w44c_preview'), () => { void this.prepare(item); })
+              }
+            }
+          }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.inset)
+            .backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard)
+        }, (item: WorkspaceStorageItem): string => [item.id, item.title, item.path, item.blocker,
+          String(item.eligible), String(this.sequence)].map((part: string) => part.length + ':' + part).join(''))
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.inset)
   }
 }

@@ -1081,7 +1081,7 @@ export struct AssistantCards {
 
   private todoFixedResponses(todo: Record<string, Object>): string[] {
     const ask = Wire.object(todo, 'ask');
-    return Wire.strings(ask, 'fixed_responses');
+    return Array.isArray(ask['responses']) ? Wire.strings(ask, 'responses') : Wire.strings(ask, 'fixed_responses');
   }
 
   private fixedResponseLabel(code: string): string {
@@ -2869,10 +2869,17 @@ export struct AssistantCards {
                   this.feed.decisionReplyState(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))) !== 'sending'
                 )
                 .onClick(() => {
+                  if (!this.model.canApprove()) return;
                   const ask = Wire.object(todo, 'ask');
                   const askedAt = Wire.text(ask, 'asked_at');
                   const roundKey = this.feed.decisionRoundKey(entry.id, askedAt);
                   const blocker = this.feed.decisionBlocker(roundKey);
+                  // A refreshed blocked ask carries the only option the Hub accepts for this round.
+                  const kept = resolveBlockedDecisionRound(Wire.text(ask, 'delivery'), Wire.text(ask, 'chosen'));
+                  if (kept.blocked && kept.chosen) {
+                    void this.feed.answerTodoDecision(entry.id, askedAt, kept.chosen);
+                    return;
+                  }
                   if (blocker?.customReply) {
                     const askId = blocker.askId || Wire.text(ask, 'id') || Wire.text(ask, 'ask_id');
                     const origin = blocker.origin || Wire.text(todo, 'origin') || this.feed.conversationId;
@@ -2889,6 +2896,7 @@ export struct AssistantCards {
                   const choice = this.blockedChoiceFor(todo);
                   void this.feed.answerTodoDecision(entry.id, askedAt, choice);
                 })
+                .accessibilityText(tr('w44c_resend_answer').replace('{answer}', this.blockedChoiceFor(todo)))
                 .id('tray.decision.blocked_resend.' + entry.id)
               if (this.hasBlockedTerminalTarget(todo)) {
                 Button(tr('screen_view_terminal'), { type: ButtonType.Capsule })

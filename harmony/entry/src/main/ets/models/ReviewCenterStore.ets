@@ -457,9 +457,23 @@ export class ReviewCenterStore {
     this.mutationError = '';
     try {
       const repo = model.repo();
-      const raw = await this.requestJson(repo, reviewSharePath(cleanId), 'GET', {}, admit);
+      let raw: Record<string, Object>;
+      try {
+        const response = await repo.transport.requestBytes(reviewSharePath(cleanId), 'GET');
+        if (!admit()) return undefined;
+        if (response.data.byteLength > MAX_REVIEW_BODY_BYTES) throw new HttpFailure(0, 'response_too_large');
+        const text = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(new Uint8Array(response.data));
+        raw = Wire.record(JSON.parse(text) as Object);
+      } catch (error) {
+        // Some repository adapters expose this GET only through the JSON interface.
+        const message = error instanceof Error ? error.message : '';
+        if (error instanceof HttpFailure) throw error;
+        if (message !== 'not_found' && message !== 'unsupported') throw new Error(message || 'request_failed');
+        raw = await this.requestJson(repo, reviewSharePath(cleanId), 'GET', {}, admit);
+      }
       if (!admit()) return undefined;
       const bundle = parseReviewDetailResponse(raw);
+      if (bundle.review.id !== cleanId) throw new HttpFailure(0, 'response_invalid');
       this.detail = bundle;
       this.setSummaryList(replaceSummaryInList(this.reviews, bundle.review));
       if (bundle.review.unread_comment_count > 0) {

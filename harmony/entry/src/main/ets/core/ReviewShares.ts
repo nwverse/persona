@@ -1345,7 +1345,7 @@ export function classifyReviewError(error: Object | undefined | null): string {
   if (status === 423 || code === 'locked' || code === 'review_locked') {
     return 'review_share_error_locked';
   }
-  if (code === 'request_too_large' || code === 'asset_limit' || code === 'invalid_markdown' || code === 'invalid_asset' || message === 'request_too_large') {
+  if (code === 'request_too_large' || code === 'response_too_large' || code === 'asset_limit' || code === 'invalid_markdown' || code === 'invalid_asset' || message === 'request_too_large') {
     return 'review_share_error_too_large';
   }
   if (code === 'invalid_title') return 'review_share_title_required';

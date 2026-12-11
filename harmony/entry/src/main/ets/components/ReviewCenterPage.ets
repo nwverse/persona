@@ -214,7 +214,8 @@ export struct ReviewCenterPage {
   }
 
   private confirmRevoke(snapshot: ReviewSnapshotSummary): void {
-    if (this.store.mutating) return;
+    if (!this.alive || this.store.mutating || this.store.selectedId !== snapshot.id) return;
+    const model = this.model, generation = model.connectionGeneration(), scope = model.scope(), lease = this.releaseStore;
     try {
       this.getUIContext().showAlertDialog({
         title: tr('review_share_revoke_action'),
@@ -229,12 +230,14 @@ export struct ReviewCenterPage {
           value: tr('review_share_revoke_action'),
           fontColor: Colors.danger,
           action: () => {
-            void this.store.revokeShare(snapshot.id, this.model);
+            if (!this.alive) return;
+            if (this.releaseStore !== lease || this.model !== model || !model.owns(generation, scope) || this.store.selectedId !== snapshot.id) return;
+            void this.store.revokeShare(snapshot.id, model);
           }
         }
       });
     } catch (_) {
-      void this.store.revokeShare(snapshot.id, this.model);
+      toastCenter.error(tr('review_share_confirm_required'));
     }
   }
 
@@ -1204,7 +1207,7 @@ export struct ReviewCenterPage {
 
       if (this.detailTab === 'open' || this.detailTab === 'all' || this.detailTab === 'resolved') {
         Row({ space: Tokens.spaceS }) {
-          SymbolGlyph($r('sys.symbol.lock_shield')).fontSize('15vp').fontColor([Colors.needs]).accessibilityLevel('no')
+          SymbolGlyph($r('sys.symbol.lock_shield')).fontSize(Tokens.cappedFontVp('secondary', this.env.fontScale, this.env.isCompactSlab)).fontColor([Colors.needs]).accessibilityLevel('no')
           Text(tr('review_share_untrusted_warning'))
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))

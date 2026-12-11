@@ -1,0 +1,29 @@
+{
+  "string": [
+    {"name": "w44c_workspace_cleanup", "value": "Workspace cleanup on {machine}"},
+    {"name": "w44c_eligible", "value": "Ready to reclaim"},
+    {"name": "w44c_preview", "value": "Review cleanup"},
+    {"name": "w44c_reclaim", "value": "Reclaim workspace"},
+    {"name": "w44c_confirm_reclaim", "value": "Reclaim the workspace at {path}?"},
+    {"name": "w44c_reclaimed", "value": "Removal of {target} confirmed {when}"},
+    {"name": "w44c_no_workspaces", "value": "There are no managed workspaces on this computer."},
+    {"name": "w44c_retention", "value": "Closed workspaces are kept for {duration}."},
+    {"name": "w44c_retention_off", "value": "Automatic reclaim is off."},
+    {"name": "w44c_retention_immediate", "value": "Closed workspaces have no retention delay."},
+    {"name": "w44c_retention_pending", "value": "Still within the retention period"},
+    {"name": "w44c_task_open", "value": "Task is still open"},
+    {"name": "w44c_retained", "value": "Retained"},
+    {"name": "w44c_memory_context_title", "value": "Lessons from accepted tasks ({count})"},
+    {"name": "w44c_leader_candidate", "value": "Eligible for the project leader’s context"},
+    {"name": "w44c_older_lesson", "value": "No longer shared with agents"},
+    {"name": "w44c_retry_memory", "value": "Reload project lessons"},
+    {"name": "w44c_audit_task", "value": "Task handoff"},
+    {"name": "w44c_audit_plan", "value": "Task plan"},
+    {"name": "w44c_audit_message", "value": "Message"},
+    {"name": "w44c_audit_notice", "value": "Notice"},
+    {"name": "w44c_audit_routed", "value": "Routed message"},
+    {"name": "w44c_audit_answered", "value": "Recorded answer"},
+    {"name": "w44c_event_details", "value": "Show details"},
+    {"name": "w44c_resend_answer", "value": "Send “{answer}” again"}
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "string": [
+    {"name": "w44c_workspace_cleanup", "value": "清理 {machine} 上的工作区"},
+    {"name": "w44c_eligible", "value": "可回收"},
+    {"name": "w44c_preview", "value": "查看回收预览"},
+    {"name": "w44c_reclaim", "value": "回收工作区"},
+    {"name": "w44c_confirm_reclaim", "value": "回收位于 {path} 的工作区？"},
+    {"name": "w44c_reclaimed", "value": "{when}已确认回收 {target}"},
+    {"name": "w44c_no_workspaces", "value": "这台电脑上没有托管工作区。"},
+    {"name": "w44c_retention", "value": "已关闭的工作区保留 {duration}。"},
+    {"name": "w44c_retention_off", "value": "自动回收已关闭。"},
+    {"name": "w44c_retention_immediate", "value": "工作区关闭后无需等待保留期。"},
+    {"name": "w44c_retention_pending", "value": "仍在保留期内"},
+    {"name": "w44c_task_open", "value": "任务尚未关闭"},
+    {"name": "w44c_retained", "value": "已保留"},
+    {"name": "w44c_memory_context_title", "value": "来自已验收任务的经验（{count}）"},
+    {"name": "w44c_leader_candidate", "value": "可供项目负责人参考"},
+    {"name": "w44c_older_lesson", "value": "已停止提供给智能体"},
+    {"name": "w44c_retry_memory", "value": "重新加载项目经验"},
+    {"name": "w44c_audit_task", "value": "任务交接"},
+    {"name": "w44c_audit_plan", "value": "任务计划"},
+    {"name": "w44c_audit_message", "value": "消息"},
+    {"name": "w44c_audit_notice", "value": "通知"},
+    {"name": "w44c_audit_routed", "value": "转发的消息"},
+    {"name": "w44c_audit_answered", "value": "已记录的回答"},
+    {"name": "w44c_event_details", "value": "查看详情"},
+    {"name": "w44c_resend_answer", "value": "再次发送“{answer}”"}
+  ]
+}

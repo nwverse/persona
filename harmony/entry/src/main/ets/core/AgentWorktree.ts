@@ -253,3 +253,65 @@ export function worktreeErrorKey(code: string): string {
     default: return code || 'failed';
   }
 }
+
+/** The manager computes eligibility using ownership, retention and the node's live Git checks. */
+export interface WorkspaceStorageItem {
+  readonly id: string;
+  readonly kind: string;
+  readonly title: string;
+  readonly path: string;
+  readonly eligible: boolean;
+  readonly blocker: string;
+  readonly previewToken: string;
+}
+
+export interface WorkspaceInventory {
+  readonly items: WorkspaceStorageItem[];
+  readonly partial: boolean;
+}
+
+export function parseWorkspaceInventory(raw: Record<string, Object>, machine: string): WorkspaceInventory {
+  if (!machine || asStr(raw, 'machine_id') !== machine || asStr(raw, 'unavailable') || !Array.isArray(raw['managed_worktrees'])) {
+    throw new Error('project_catalog_unavailable');
+  }
+  const items: WorkspaceStorageItem[] = [];
+  const seen = new Set<string>();
+  for (const value of raw['managed_worktrees'] as Object[]) {
+    const row = asObj(value), id = asStr(row, 'resource_id'), kind = asStr(row, 'resource_kind');
+    if (!id || !['managed_worktree', 'empty_workspace', 'unknown_worktree'].includes(kind)) continue;
+    if (seen.has(id)) throw new Error('tree_preview_changed');
+    seen.add(id);
+    const path = asStr(row, 'path') || asStr(row, 'workspace_path');
+    const blocker = asStr(row, 'skip_reason');
+    const eligible = kind !== 'unknown_worktree' && asBool(row, 'can_reclaim') && !blocker && !!path;
+    items.push({ id, kind, path, title: asStr(row, 'task_title') || asStr(row, 'repo_id') || path,
+      eligible, blocker, previewToken: eligible ? asStr(row, 'preview_token') : '' });
+  }
+  return { items, partial: asBool(raw, 'partial') };
+}
+
+/** A 200 response can mean skipped or indeterminate. Require the selected item's own removal receipt. */
+export function parseWorkspaceRemoval(raw: Record<string, Object>, machine: string, id: string, kind: string): string {
+  const items = raw['items'];
+  if (asStr(raw, 'machine_id') !== machine || !Array.isArray(items) || items.length !== 1) throw new Error('result_unknown');
+  const item = asObj(items[0]);
+  if (asStr(item, 'resource_id') !== id || asStr(item, 'resource_kind') !== kind) {
+    throw new Error('result_unknown');
+  }
+  const blocker = asStr(item, 'skip_reason');
+  if (blocker && item['removed'] === false) return blocker;
+  if (blocker || !asBool(item, 'removed')) throw new Error('result_unknown');
+  return '';
+}
+
+export function reclaimBlockerKey(code: string): string {
+  switch (code) {
+    case 'retention_pending': return 'w44c_retention_pending';
+    case 'task_open': return 'w44c_task_open';
+    case 'dirty_files': case 'worktree_dirty': case 'ignored_files': case 'worktree_ignored_files': return 'tree_changed_files';
+    case 'worktree_in_use': case 'worktree_terminal_open': case 'worktree_busy_process': case 'busy_process': return 'worktree_error_in_use';
+    case 'worktree_unmerged': case 'unpushed_commits': return 'worktree_error_unmerged';
+    case 'unknown_ownership': return 'worktree_error_not_ours';
+    default: return 'w44c_retained';
+  }
+}

@@ -7,6 +7,7 @@ import { resolveBackgroundStallPresentation } from '../core/HomeTerminal';
 import type { TranscriptItem } from '../core/Domain';
 import { i18n } from '@kit.LocalizationKit';
 import { phoneWhenText } from '../core/PhoneDate';
+import { isMeaningfulTime, parseTimeMs } from '../core/TimeRule';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { PersonaSheetHeader } from '../design/NormalizedPrimitives';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
@@ -34,6 +35,34 @@ const VERDICT_LABELS = new Map<string, string>([
   ['cancelled', 'phone_todo_row_cancelled']
 ]);
 
+interface BackgroundRecord {
+  key: string;
+  at: number;
+  round?: BoundRow<BackgroundRound>;
+  event?: BoundRow<Record<string, Object>>;
+}
+
+function auditSummary(item: Record<string, Object>): string {
+  const body = Wire.object(item, 'body');
+  const kind = Wire.text(item, 'kind');
+  if (kind === 'plan') {
+    const plan = Wire.object(item, 'plan');
+    const tasks = Wire.rows(plan, 'tasks').map((task: Record<string, Object>) => Wire.text(task, 'title')).filter(Boolean);
+    if (tasks.length) return tasks.join(' · ');
+  }
+  if (kind === 'message') {
+    const words = Wire.text(Wire.object(item, 'sent'), 'text') || Wire.text(body, 'draft');
+    if (words) return words;
+  }
+  const lines = new Set<string>();
+  for (const field of ['title', 'question', 'answer', 'summary', 'text', 'message', 'reason']) {
+    const value = Wire.text(body, field).trim();
+    if (value) lines.add(value);
+    if (lines.size === 3) break;
+  }
+  return Array.from(lines).join(' · ');
+}
+
 @ComponentV2
 export struct PhoneBackgroundActivity {
   @Require @Param model: ClientModel;
@@ -54,6 +83,7 @@ export struct PhoneBackgroundActivity {
   @Local viewport: number = 0;
   @Local rounds: BoundRow<BackgroundRound>[] = [];
   @Local feed: Record<string, Object>[] = [];
+  @Local private eventRows: BoundRow<Record<string, Object>>[] = [];
   @Local opened: string[] = [];
   @Local more: boolean = false;
   @Local cursor: string = '';
@@ -122,7 +152,7 @@ export struct PhoneBackgroundActivity {
     this.transcript?.close(); this.transcript = undefined;
     this.generation = this.model.connectionGeneration(); this.scope = this.model.scope(); this.target = this.model.target(this.row);
     this.taskRows = this.model.todos;
-    this.busy = true; this.error = ''; this.more = false; this.cursor = ''; this.feed = []; this.rounds = []; this.opened = [];
+    this.busy = true; this.error = ''; this.more = false; this.cursor = ''; this.feed = []; this.eventRows = []; this.rounds = []; this.opened = [];
     try {
       this.transcript = this.model.readActivityTranscript(this.row, (items: readonly TranscriptItem[], more: boolean): void => {
         if (!this.current(ticket)) return;
@@ -151,11 +181,14 @@ export struct PhoneBackgroundActivity {
     const page = await this.model.repo().call(path);
     if (!this.current(ticket)) return;
     const items = new Map<string, Record<string, Object>>();
-    for (const item of this.feed.concat(Wire.rows(page, 'items'))) {
+    for (const item of this.feed) items.set(Wire.text(item, 'id'), item);
+    for (const item of Wire.rows(page, 'items')) {
       const id = Wire.text(item, 'id');
-      if (id) items.set(id, item);
+      if (id && (!cursor || !items.has(id))) items.set(id, item);
     }
     this.feed = Array.from(items.values());
+    this.eventRows = reconcileBoundRows(this.eventRows, this.feed, (item: Record<string, Object>) => Wire.text(item, 'id'),
+      this.model, this.model, this.scope, this.scope);
     const next = Wire.text(page, 'next_cursor');
     this.cursor = next !== cursor ? next : '';
   }
@@ -192,11 +225,53 @@ export struct PhoneBackgroundActivity {
     } catch (error) { if (this.current(ticket)) this.error = (error as Error).message; }
   }
 
-  private roundFeed(round: BackgroundRound): Record<string, Object>[] {
-    return this.feed.filter((item: Record<string, Object>): boolean =>
-      activityFeedRound([round], Wire.text(item, 'kind'), Date.parse(Wire.text(item, 'at'))) === round.id)
-      .sort((left: Record<string, Object>, right: Record<string, Object>): number =>
-        Date.parse(Wire.text(left, 'at')) - Date.parse(Wire.text(right, 'at')));
+  @Computed get records(): BackgroundRecord[] {
+    const records: BackgroundRecord[] = this.rounds.map((round: BoundRow<BackgroundRound>): BackgroundRecord => {
+      let at = round.value.start;
+      for (const item of round.value.items) {
+        const rawTime = item.ts;
+        const time = typeof rawTime === 'number' ? (rawTime < 100000000000 ? rawTime * 1000 : rawTime) :
+          typeof rawTime === 'string' ? parseTimeMs(rawTime) : Number.NaN;
+        if (isMeaningfulTime(time) && (!isMeaningfulTime(at) || time > at)) at = time;
+      }
+      return { key: round.key, at, round };
+    });
+    const rounds = this.rounds.map((binding: BoundRow<BackgroundRound>) => binding.value);
+    for (const binding of this.eventRows) {
+      const event = binding.value, kind = Wire.text(event, 'kind'), at = Date.parse(Wire.text(event, 'at'));
+      if (!['plan', 'task', 'notice', 'message', 'routed', 'answered'].includes(kind)) continue;
+      if (kind === 'routed' && Wire.text(Wire.object(event, 'body'), 'from') !== 'assistant' &&
+          !activityFeedRound(rounds, kind, at)) continue;
+      records.push({ key: binding.key, at, event: binding });
+    }
+    return records.sort((left: BackgroundRecord, right: BackgroundRecord) =>
+      (isMeaningfulTime(right.at) ? right.at : 0) - (isMeaningfulTime(left.at) ? left.at : 0));
+  }
+
+  private auditWhen(at: number): string {
+    const locale = this.model.language && this.model.language !== 'default' ? this.model.language : i18n.getSystemLanguage();
+    return isMeaningfulTime(at) ? phoneWhenText(at, Date.now(), locale) : '';
+  }
+
+  @Builder auditRecord(item: Record<string, Object>, at: number) {
+    Column({ space: Tokens.spaceXs }) {
+      Text(tr('w44c_audit_' + Wire.text(item, 'kind')))
+        .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(Colors.ink)
+      if (auditSummary(item)) {
+        Text(auditSummary(item)).fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink)
+      }
+      if (this.auditWhen(at)) {
+        Text(this.auditWhen(at)).fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
+      }
+      if (['task', 'routed', 'answered'].includes(Wire.text(item, 'kind'))) {
+        this.disclosure(tr('w44c_event_details'), 'event-details:' + Wire.text(item, 'id'), 'activity.event.details.' + Wire.text(item, 'id'))
+        if (this.opened.includes('event-details:' + Wire.text(item, 'id'))) this.feedRow(item)
+      }
+    }.width('100%').padding(Tokens.inset).alignItems(HorizontalAlign.Start)
+      .backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard)
   }
 
   private transcriptLabel(item: TranscriptItem): string {
@@ -378,6 +453,7 @@ export struct PhoneBackgroundActivity {
         if (this.task(item)) { SymbolGlyph($r('sys.symbol.arrow_up_right')).fontSize('13vp').fontColor([Colors.secondary]).accessibilityLevel('no') }
       }.width('100%').padding(12).constraintSize({ minHeight: 64 })
     }.width('100%').padding(0).backgroundColor(Colors.styleCard || $r('app.color.activity_task_card')).border({ width: 0.5, color: $r('app.color.activity_card_edge'), radius: 15 })
+      .accessibilityText(this.titleFor(item, agent) + ' · ' + this.status(item, agent))
       .enabled(!!this.task(item)).onClick(() => this.follow(item, agent))
       .id('dispatch.task.' + Wire.text(item, 'ref') + (disambiguate && agent ? '.' + agent.sessionId : ''))
   }
@@ -397,6 +473,7 @@ export struct PhoneBackgroundActivity {
         }.padding({ left: 11, right: 11, top: 5, bottom: 5 }).constraintSize({ minHeight: 28 })
       }.padding(0).backgroundColor($r('app.color.activity_answer_chip')).constraintSize({ maxWidth: '100%' })
         .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
+        .accessibilityText(this.taskTitle(item) + ' · ' + tr('activity_answered'))
         .accessibilitySelected(this.opened.includes(Wire.text(item,'id'))).onClick(() => this.toggle(Wire.text(item, 'id'))).id('answered-line')
       if (this.opened.includes(Wire.text(item, 'id'))) {
         Column({ space: 6 }) {
@@ -438,7 +515,7 @@ export struct PhoneBackgroundActivity {
         }
       }.padding(0).backgroundColor(Color.Transparent)
         .constraintSize({ minHeight: Tokens.controlBar })
-        .enabled(!!this.task(item)).onClick(() => this.follow(item)).id('activity.routed.task')
+        .accessibilityText(this.taskTitle(item)).enabled(!!this.task(item)).onClick(() => this.follow(item)).id('activity.routed.task')
       Text(Wire.text(Wire.object(item, 'body'), 'text')).width('100%').textAlign(TextAlign.Start)
         .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('bodyReading'))
@@ -477,7 +554,7 @@ export struct PhoneBackgroundActivity {
     return label ? label + ' · ' + outcome : outcome;
   }
 
-  @Builder activity(binding: BoundRow<BackgroundRound>) {
+  @Builder activity(binding: BoundRow<BackgroundRound>, at: number) {
     Column({ space: 16 }) {
       if (binding.value.supervisionActivity && this.rolesEnabled()) {
         SupervisionRoleActivity({
@@ -495,6 +572,10 @@ export struct PhoneBackgroundActivity {
         })
       } else {
         this.disclosure(this.recordLabel(binding.value), binding.value.id, 'supervision-record')
+      }
+      if (this.auditWhen(at)) {
+        Text(this.auditWhen(at)).fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
       }
       if (this.opened.includes(binding.value.id)) {
         if (!binding.value.supervisionActivity || !this.rolesEnabled()) {
@@ -520,7 +601,7 @@ export struct PhoneBackgroundActivity {
                 .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('buttonSecondary'))
                 .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-                .onClick(() => this.changeFold(item)).id('activity.fold.' + item.id)
+                .accessibilityText(tr('activity_expand')).onClick(() => this.changeFold(item)).id('activity.fold.' + item.id)
             } else if (this.transcriptLabel(item)) {
               Text(this.transcriptLabel(item)).width('100%')
                 .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
@@ -531,7 +612,7 @@ export struct PhoneBackgroundActivity {
           }, (item: TranscriptItem) => item.id)
         }
       }
-      ForEach(this.roundFeed(binding.value), (item: Record<string, Object>) => { this.feedRow(item) }, (item: Record<string, Object>) => Wire.text(item, 'id'))
+
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
@@ -573,13 +654,13 @@ export struct PhoneBackgroundActivity {
           .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('buttonSecondary'))
           .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-          .onClick(() => this.load()).id('activity.retry')
+          .accessibilityText(tr('retry')).onClick(() => this.load()).id('activity.retry')
       }
-      if (!this.rounds.length && this.busy) {
+      if (!this.records.length && this.busy) {
         Blank()
         LoadingProgress().width(32).height(32)
         Blank()
-      } else if (!this.rounds.length && !this.more && !this.cursor && !this.error) {
+      } else if (!this.records.length && !this.more && !this.cursor && !this.error) {
         Blank()
         SymbolGlyph($r('sys.symbol.clock')).fontSize('38vp').fontColor([Colors.secondary])
         Text(tr('activity_empty'))
@@ -596,17 +677,19 @@ export struct PhoneBackgroundActivity {
       } else {
         Scroll() {
           Column({ space: 16 }) {
+            ForEach(this.records, (record: BackgroundRecord) => {
+              if (record.round) this.activity(record.round, record.at)
+              else if (record.event) this.auditRecord(record.event.value, record.at)
+            }, (record: BackgroundRecord): string => record.key)
             if (this.more || this.cursor) {
               Button(tr('load_more'))
                 .constraintSize({ minHeight: Tokens.controlBar })
                 .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('buttonSecondary'))
                 .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-                .enabled(!this.busy).onClick(() => this.older()).id('activity.older')
+                .accessibilityText(tr('load_more')).enabled(!this.busy).onClick(() => this.older()).id('activity.older')
             }
-            ForEach(this.rounds, (binding: BoundRow<BackgroundRound>) => { this.activity(binding) },
-              (binding: BoundRow<BackgroundRound>) => binding.key)
-          }.width('100%').constraintSize({ minHeight: this.viewport }).justifyContent(FlexAlign.End)
+          }.width('100%').constraintSize({ minHeight: this.viewport }).justifyContent(FlexAlign.Start)
             .padding({ left: 16, right: 16, top: 12, bottom: 82 })
         }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
           .onAreaChange((_old: Area, area: Area) => { this.viewport = Number(area.height); }).id('activity.scroll')

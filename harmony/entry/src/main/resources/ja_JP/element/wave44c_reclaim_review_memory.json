@@ -1,0 +1,29 @@
+{
+  "string": [
+    {"name": "w44c_workspace_cleanup", "value": "{machine} のワークスペースを整理"},
+    {"name": "w44c_eligible", "value": "回収可能"},
+    {"name": "w44c_preview", "value": "回収内容を確認"},
+    {"name": "w44c_reclaim", "value": "ワークスペースを回収"},
+    {"name": "w44c_confirm_reclaim", "value": "{path} のワークスペースを回収しますか？"},
+    {"name": "w44c_reclaimed", "value": "{when}に {target} の回収を確認しました"},
+    {"name": "w44c_no_workspaces", "value": "このコンピュータに管理対象のワークスペースはありません。"},
+    {"name": "w44c_retention", "value": "終了したワークスペースは {duration} 保持されます。"},
+    {"name": "w44c_retention_off", "value": "自動回収はオフです。"},
+    {"name": "w44c_retention_immediate", "value": "ワークスペースの終了後に保持期間はありません。"},
+    {"name": "w44c_retention_pending", "value": "保持期間内"},
+    {"name": "w44c_task_open", "value": "タスクが未完了"},
+    {"name": "w44c_retained", "value": "保持中"},
+    {"name": "w44c_memory_context_title", "value": "承認済みタスクからの学び（{count} 件）"},
+    {"name": "w44c_leader_candidate", "value": "プロジェクトリーダーの参照候補"},
+    {"name": "w44c_older_lesson", "value": "エージェントへの共有は終了"},
+    {"name": "w44c_retry_memory", "value": "プロジェクトの学びを再読み込み"},
+    {"name": "w44c_audit_task", "value": "タスクの引き継ぎ"},
+    {"name": "w44c_audit_plan", "value": "タスク計画"},
+    {"name": "w44c_audit_message", "value": "メッセージ"},
+    {"name": "w44c_audit_notice", "value": "通知"},
+    {"name": "w44c_audit_routed", "value": "転送メッセージ"},
+    {"name": "w44c_audit_answered", "value": "記録済みの回答"},
+    {"name": "w44c_event_details", "value": "詳細を表示"},
+    {"name": "w44c_resend_answer", "value": "「{answer}」を再送信"}
+  ]
+}
