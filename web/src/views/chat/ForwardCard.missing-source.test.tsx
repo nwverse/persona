@@ -43,7 +43,7 @@ describe("a forward whose chat is not on this page", () => {
     vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) { return this.hasAttribute("data-reference-text") ? 200 : 0; });
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) { return this.hasAttribute("data-reference-text") ? 40 : 0; });
     const onRemove = vi.fn();
-    act(() => root.render(<ForwardBar forward={gone} onRemove={onRemove} />));
+    act(() => root.render(<ForwardBar forward={{ title: gone.title ?? "", text: gone.text, attrs: gone.attrs }} onRemove={onRemove} />));
     const bar = host.querySelector("[data-forward-bar]")!;
     expect(bar.querySelector("[data-reference-heading]")?.textContent).toContain("Release checks");
     const toggle = bar.querySelector<HTMLButtonElement>("[data-reference-toggle]")!;
