@@ -611,7 +611,6 @@
   "item_tray_bar_desc": "显示或隐藏输入框上方的整个助手任务托盘条。",
   "item_tray_finished": "已完成",
   "item_tray_finished_desc": "在任务托盘中显示近期已完成的任务胶囊。",
-  "item_tray_needs": "需要你",
   "item_tray_needs_desc": "在任务托盘中显示等待你决策或回复的胶囊。",
   "item_tray_parked": "暂缓",
   "item_tray_parked_desc": "在任务托盘中显示已暂缓的任务胶囊。",
