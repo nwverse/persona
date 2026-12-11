@@ -8,6 +8,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -15,7 +16,6 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -28,12 +28,14 @@ import java.util.concurrent.atomic.AtomicReference
  * - `device_state`: the switch, permissions, lock state and active task.
  * - `observe`: the element table, prompt summary, optional screenshot, the passive safety verdict and verification-code
  *   metadata (never the code).
- * - `action`: one UI action, after the [SafetyGatePolicy] (a `tap_xy` is checked against the element under the point).
+ * - `action`: one UI action, after the [SafetyGatePolicy] (a `tap_xy` is checked against the element under the point,
+ *   on a freshly read screen when no `observe` came first).
  *   A gated action does nothing and answers `gated: true` with `waiting_for`; `launch_app` never accepts `://`.
  * - `session`: task id, step and status; `done` / `failed` / `cancelled` end the task.
  * - `otp_consume`: hands one verification code to the caller, once, while OTP auto-login is allowed.
  *
- * Every call is refused with `control_disabled` while the switch is off. `observe` and `action` run one at a time;
+ * Every call is refused with `control_disabled` while the switch is off, and an object or array where an argument must
+ * be a primitive with `invalid_params`. `observe` and `action` run one at a time;
  * `action` and `otp_consume` are idempotent per `idempotency_key` (or call id) through [PhoneControlCallGate].
  */
 class PhoneControlExecutor(
@@ -43,6 +45,7 @@ class PhoneControlExecutor(
     private val deviceStateProvider: DeviceControlStateProvider,
     private val onSessionLifecycle: (active: Boolean, terminal: Boolean) -> Unit = { _, _ -> },
     private val callGate: PhoneControlCallGate = PhoneControlCallGate(),
+    private val handedOutCodes: () -> Set<String> = { emptySet() },
 ) {
     private val gate = SafetyGatePolicy(safetyPolicyProvider)
     private val screenRef = AtomicReference<ScreenPort?>(null)
@@ -122,29 +125,31 @@ class PhoneControlExecutor(
     private suspend fun observe(body: JsonObject): JsonObject {
         ensureAccessibilityReady()
         val taskId = body.string("task_id")
-        val includeScreenshot = body["include_screenshot"]?.jsonPrimitive?.booleanOrNull ?: false
-        val maxEdge = (body["screenshot_max_edge"]?.jsonPrimitive?.intOrNull ?: ScreenshotEncoder.DEFAULT_MAX_EDGE)
+        val includeScreenshot = body.bool("include_screenshot") ?: false
+        val maxEdge = (body.int("screenshot_max_edge") ?: ScreenshotEncoder.DEFAULT_MAX_EDGE)
             .coerceIn(ScreenshotEncoder.MIN_MAX_EDGE, ScreenshotEncoder.MAX_MAX_EDGE)
-        val quality = (body["screenshot_quality"]?.jsonPrimitive?.intOrNull ?: ScreenshotEncoder.DEFAULT_QUALITY)
+        val quality = (body.int("screenshot_quality") ?: ScreenshotEncoder.DEFAULT_QUALITY)
             .coerceIn(ScreenshotEncoder.MIN_QUALITY, ScreenshotEncoder.MAX_QUALITY)
-        val includeOtpMeta = body["include_otp_meta"]?.jsonPrimitive?.booleanOrNull
-            ?: body["include_notifications"]?.jsonPrimitive?.booleanOrNull
+        val includeOtpMeta = body.bool("include_otp_meta")
+            ?: body.bool("include_notifications")
             ?: true
         val appHint = body.string("app_hint")
-        val sinceMs = body["since_ms"]?.jsonPrimitive?.longOrNull ?: 0L
+        val sinceMs = body.long("since_ms") ?: 0L
 
         if (taskId != null) {
             ensureSessionTaskId(taskId)
-            rememberStep(body["step"]?.jsonPrimitive?.intOrNull ?: lastKnownStep)
+            rememberStep(body.int("step") ?: lastKnownStep)
             onSessionLifecycle(true, false)
         }
 
-        val snap = screen().captureSnapshot(
+        val captured = screen().captureSnapshot(
             includeScreenshot = includeScreenshot,
             screenshotMaxEdge = maxEdge,
             screenshotQuality = quality,
         )
-        lastSnapshot = snap
+        lastSnapshot = captured
+        // A code already read or filled stays on screen (in the field it was typed into); it is not sent again.
+        val snap = captured.maskingCodes(handedOutCodes())
 
         val policy = safetyPolicyProvider()
         val otpMeta = if (includeOtpMeta && policy.allowNotificationOtpAutoLogin) {
@@ -224,15 +229,17 @@ class PhoneControlExecutor(
         }
         if (taskId != null) {
             ensureSessionTaskId(taskId)
-            rememberStep(body["step"]?.jsonPrimitive?.intOrNull ?: lastKnownStep)
+            rememberStep(body.int("step") ?: lastKnownStep)
             onSessionLifecycle(true, false)
         }
 
-        val snap = lastSnapshot
+        // With no screen held, a tap_xy would be checked against nothing (no package, label or visible text) and pass
+        // every gate, payment blocking included. Read the screen first so the gate sees what the point lands on.
+        val snap = lastSnapshot ?: if (action == "tap_xy") captureForGate() else null
         val app = snap?.topPackage
         val ref = params.string("ref")
-        val tapX = params["x"]?.jsonPrimitive?.intOrNull
-        val tapY = params["y"]?.jsonPrimitive?.intOrNull
+        val tapX = params.int("x")
+        val tapY = params.int("y")
         val targetEl = when {
             ref != null -> snap?.findRef(ref)
             action == "tap_xy" && tapX != null && tapY != null -> snap?.findElementAt(tapX, tapY)
@@ -279,21 +286,21 @@ class PhoneControlExecutor(
             "double_tap" -> port.doubleTapRef(ref ?: return actionFailed("double_tap requires params.ref", app), sid)
             "long_press" -> port.longPressRef(ref ?: return actionFailed("long_press requires params.ref", app), sid)
             "swipe" -> {
-                fun coord(name: String) = params[name]?.jsonPrimitive?.intOrNull
+                fun coord(name: String) = params.int(name)
                 port.swipe(
                     coord("x1") ?: return actionFailed("swipe requires params.x1", app),
                     coord("y1") ?: return actionFailed("swipe requires params.y1", app),
                     coord("x2") ?: return actionFailed("swipe requires params.x2", app),
                     coord("y2") ?: return actionFailed("swipe requires params.y2", app),
-                    (params["duration_ms"]?.jsonPrimitive?.intOrNull ?: 320).coerceIn(50, 2000).toLong(),
+                    (params.int("duration_ms") ?: 320).coerceIn(50, 2000).toLong(),
                 )
             }
             "scroll" -> port.scroll(ref, sid.ifBlank { null }, down = !params.string("direction").equals("up", ignoreCase = true))
             "input_text" -> port.inputText(
                 ref,
                 sid.ifBlank { null },
-                params["text"]?.jsonPrimitive?.contentOrNull ?: return actionFailed("input_text requires params.text", app),
-                params["clear_first"]?.jsonPrimitive?.booleanOrNull ?: true,
+                params.rawString("text") ?: return actionFailed("input_text requires params.text", app),
+                params.bool("clear_first") ?: true,
             )
             "press_back" -> port.pressBack()
             "press_home" -> port.pressHome()
@@ -318,7 +325,7 @@ class PhoneControlExecutor(
                 ActionOutcome.Ok("Listed ${listed.size} launchable apps", uiChanged = false)
             }
             "wait" -> {
-                val ms = (params["ms"]?.jsonPrimitive?.intOrNull ?: 1500).coerceIn(200, 10_000).toLong()
+                val ms = (params.int("ms") ?: 1500).coerceIn(200, 10_000).toLong()
                 port.waitMs(ms)
                 ActionOutcome.Ok("Waited ${ms}ms", uiChanged = false)
             }
@@ -327,12 +334,12 @@ class PhoneControlExecutor(
                 snapshotId = sid.ifBlank { null },
                 otpId = params.string("otp_id"),
                 appHint = params.string("app_hint"),
-                sinceMs = params["since_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
-                clearFirst = params["clear_first"]?.jsonPrimitive?.booleanOrNull ?: true,
+                sinceMs = params.long("since_ms") ?: 0L,
+                clearFirst = params.bool("clear_first") ?: true,
             )
             "read_verification_code" -> {
                 val found = port.consumeOtp(
-                    sinceMs = params["since_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    sinceMs = params.long("since_ms") ?: 0L,
                     appHint = params.string("app_hint"),
                     otpId = params.string("otp_id"),
                     consume = true,
@@ -353,6 +360,9 @@ class PhoneControlExecutor(
         }
     }
 
+    private suspend fun captureForGate(): ScreenSnapshot =
+        screen().captureSnapshot(includeScreenshot = false).also { lastSnapshot = it }
+
     private suspend fun consumeOtp(body: JsonObject): JsonObject {
         if (!safetyPolicyProvider().allowNotificationOtpAutoLogin) {
             return buildJsonObject {
@@ -362,10 +372,10 @@ class PhoneControlExecutor(
                 put("reason", "Notification OTP auto-login is disabled on phone")
             }
         }
-        val consume = body["consume"]?.jsonPrimitive?.booleanOrNull ?: true
+        val consume = body.bool("consume") ?: true
         val found = screen().consumeOtp(
-            windowMs = (body["window_ms"]?.jsonPrimitive?.longOrNull ?: 180_000L).coerceIn(1_000L, 600_000L),
-            sinceMs = body["since_ms"]?.jsonPrimitive?.longOrNull ?: 0L,
+            windowMs = (body.long("window_ms") ?: 180_000L).coerceIn(1_000L, 600_000L),
+            sinceMs = body.long("since_ms") ?: 0L,
             appHint = body.string("app_hint"),
             otpId = body.string("otp_id"),
             consume = consume,
@@ -393,8 +403,8 @@ class PhoneControlExecutor(
         val taskId = body.string("task_id") ?: throw PhoneControlException("invalid_params", "task_id is required")
         val status = body.string("status")?.lowercase().orEmpty()
         ensureSessionTaskId(taskId)
-        rememberStep(body["step"]?.jsonPrimitive?.intOrNull ?: lastKnownStep)
-        if (body["clear_flags"]?.jsonPrimitive?.booleanOrNull == true) {
+        rememberStep(body.int("step") ?: lastKnownStep)
+        if (body.bool("clear_flags") == true) {
             _controlState.value = OverlayControlState(taskId = taskId)
         }
         val control = _controlState.value
@@ -477,8 +487,39 @@ class PhoneControlExecutor(
         put("overlay_control", _controlState.value.toJson())
     }
 
+    private fun ScreenSnapshot.maskingCodes(codes: Set<String>): ScreenSnapshot {
+        if (codes.isEmpty()) return this
+        fun mask(text: String): String = codes.fold(text) { acc, code -> OtpExtractor.redactCode(acc, code) }
+        return copy(
+            elements = elements.map { e ->
+                val name = mask(e.name)
+                val placeholder = e.placeholder?.let(::mask)
+                if (name == e.name && placeholder == e.placeholder) e else e.copy(name = name, placeholder = placeholder)
+            },
+            visibleTexts = visibleTexts.map(::mask),
+        )
+    }
+
+    /**
+     * The primitive argument [key], or null when it is absent or JSON null. An object or array where a primitive belongs
+     * is the caller's mistake and answers `invalid_params` instead of failing the whole relay call.
+     */
+    private fun JsonObject.primitive(key: String): JsonPrimitive? = when (val value = this[key]) {
+        null, JsonNull -> null
+        is JsonPrimitive -> value
+        else -> throw PhoneControlException("invalid_params", "$key must be a string, number or boolean")
+    }
+
+    private fun JsonObject.bool(key: String): Boolean? = primitive(key)?.booleanOrNull
+
+    private fun JsonObject.int(key: String): Int? = primitive(key)?.intOrNull
+
+    private fun JsonObject.long(key: String): Long? = primitive(key)?.longOrNull
+
+    private fun JsonObject.rawString(key: String): String? = primitive(key)?.contentOrNull
+
     private fun JsonObject.string(key: String): String? =
-        this[key]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        rawString(key)?.trim()?.takeIf { it.isNotEmpty() }
 
     internal companion object {
         const val MAX_ELEMENTS = 100
