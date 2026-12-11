@@ -275,8 +275,9 @@ input, never a rule.
   ids in `assistant.leaders` other than the main conversation, each with a direction record that has not ended and has
   a name: `triage/directions.go`), as `d1`…, with their names and projects (`prompts.OwnerWordsTriageDirection`), and
   the answer lists under `standing` each line that is such an instruction, with the one direction whose work it governs
-  (the service, project, ticket or task it names, the turn before it, the direction of the task it belongs to; not
-  merely the conversation it was typed in) and a reason. A question, an answer for the matter in hand, a step in the
+  (the service, project, ticket, MRs or task it names, the turn before it, the direction of the task it belongs to; not
+  merely the conversation it was typed in, and a direction that carries other directions' matters to the owner, such as
+  an approval desk, only for an instruction about its own way of working) and a reason. A question, an answer for the matter in hand, a step in the
   conversation's own flow ("next one", "the two most urgent first", "what needs me today") or a one-off request is not
   one, and a line no one direction plainly fits is not one. It is apart from the line's outcome: the line is still
   attached, suggested, `not_task` or unsure, and a line attached to a task waiting on the owner still wakes its
