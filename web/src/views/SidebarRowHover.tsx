@@ -10,7 +10,7 @@ import { lazyOverlay } from "./LazyOverlay";
 import { projectSidebarConversations } from "./sidebar-placements";
 
 export type RowHoverDetail = { title: string } & (
-  | { session: Session; titleDetail?: string; draft?: ReturnType<typeof draftLine>; working?: boolean; tab?: string }
+  | { session: Session; titleDetail?: string; draft?: ReturnType<typeof draftLine>; working?: boolean; tab?: string; directionId?: string }
   | { agent: AgentSession }
 );
 export type RowHover = { row: HTMLElement; sidebar: HTMLElement; detail: RowHoverDetail };

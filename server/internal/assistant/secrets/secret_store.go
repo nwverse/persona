@@ -1,4 +1,4 @@
-package assistant
+package secrets
 
 import (
 	"bytes"
@@ -73,7 +73,10 @@ type storePending struct {
 	machine, session, by string
 	until                time.Time
 }
-type storeApprovals struct {
+
+// Approvals are the 1Password writes the user approved on a card and the Agent has yet to commit, by the key the
+// provider prepared for each: one commit each, from the session that asked, within two minutes, at most 128 at a time.
+type Approvals struct {
 	mu      sync.Mutex
 	pending map[string]storePending
 }
@@ -97,11 +100,12 @@ func decodeStore(raw []byte, v any) error {
 	}
 	return nil
 }
-func (s *Service) toolSecretStore(ctx context.Context, machine, session string, raw json.RawMessage) proto.ToolResult {
-	return s.toolSecretStoreFor(ctx, machine, session, raw, false)
-}
 
-func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session string, raw json.RawMessage, asAssistant bool) proto.ToolResult {
+// Store is the secret_store tool, which machine's session (an Agent's, or the assistant's own conversation when
+// asAssistant) calls with raw: prepare puts the target on a card and, once a device the hub vouched for approved it,
+// has the provider prepare the one write; commit hands the provider the sealed fields of that write and answers only
+// the fields' op:// references.
+func (c *Component) Store(ctx context.Context, machine, session string, raw json.RawMessage, asAssistant bool) proto.ToolResult {
 	bad := func(msg string) proto.ToolResult { return proto.TextResult(msg, true) }
 	if len(raw) > wire.SecretStoreSealedMost*2 {
 		return bad("secret storage request too large")
@@ -110,13 +114,13 @@ func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session strin
 	if decodeStore(raw, &a) != nil || a.Target.Validate() != nil {
 		return bad("invalid secret storage metadata; use personad tool secret_store --from-file with field files")
 	}
-	hs, ok := s.refs.(secretStorage)
-	if !ok || !s.hello(ctx).SecretHandoffGate || s.devs == nil || !s.devs.Has(machine) {
+	hs, ok := c.host.Refs().(secretStorage)
+	if !ok || !c.host.Hello(ctx).SecretHandoffGate || !c.host.KnowsMachine(machine) {
 		return proto.ErrorResult(proto.ToolErrorUnavailable, "secret storage is unavailable on this manager or computer", 0)
 	}
-	row, known := s.listedSession(machine, session)
-	if !known && asAssistant && session != "" && s.assistantCaller(ctx, machine, session) {
-		if r, ok := s.session(ctx, machine, session); ok {
+	row, known := c.host.ListedSession(machine, session)
+	if !known && asAssistant && session != "" && c.host.AssistantCaller(ctx, machine, session) {
+		if r, ok := c.host.Session(ctx, machine, session); ok {
 			row = r
 		}
 		known = true
@@ -124,7 +128,7 @@ func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session strin
 	if !known {
 		return bad("secret storage requires a known local Agent session")
 	}
-	if _, guest, err := s.guestOf(ctx, machine, session); err != nil || guest {
+	if guest, err := c.host.IsGuestSession(ctx, machine, session); err != nil || guest {
 		return bad("secret storage is unavailable in this session")
 	}
 	prov, on := hs.SecretProviderOf("op://store/target/field")
@@ -156,18 +160,18 @@ func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session strin
 		if in.Target.Item != "" {
 			itemLabel += " (" + in.Target.Item + ")"
 		}
-		l := s.lang(ctx)
+		l := c.host.Lang(ctx)
 		operation := i18n.T(l, "assistant-secret_store."+in.Target.Operation)
-		input := proto.SecretHandoffInput{Agent: agent, MachineName: s.machineName(machine), StoreOperation: in.Target.Operation, Prompt: i18n.T(l, "assistant-secret_store.note")}
+		input := proto.SecretHandoffInput{Agent: agent, MachineName: c.host.MachineName(machine), StoreOperation: in.Target.Operation, Prompt: i18n.T(l, "assistant-secret_store.note")}
 		for _, f := range in.Target.Fields {
 			input.Variables = append(input.Variables, proto.SecretHandoffVariable{Name: f.Name, Provider: prov.Extension, ProviderName: prov.Name, Title: operation + " › " + vaultLabel + " › " + itemLabel})
 		}
 		cardRaw, _ := json.Marshal(input)
 		now := time.Now().UTC()
 		ix := proto.Interaction{ID: "ix_" + randomHex(12), MachineID: machine, SessionID: session, SessionTitle: row.Title, Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool, ToolTitle: i18n.T(l, "assistant-secret_store.title"), ToolInput: cardRaw,
-			Summary: i18n.T(l, "assistant-secret_store.summary", i18n.Args{"agent": agent, "machine": s.machineName(machine), "operation": operation, "item": itemLabel, "vault": vaultLabel, "count": len(in.Target.Fields)}), CreatedAt: now, ExpiresAt: now.Add(ownerCardMaxWait), SeenTTLSeconds: secondsCeil(handoffCardWait)}
-		r, err := s.ask(withCard(ctx, cardSecretForm), ix)
-		claim, vouched := s.takeHandoffClaim(ix.ID)
+			Summary: i18n.T(l, "assistant-secret_store.summary", i18n.Args{"agent": agent, "machine": c.host.MachineName(machine), "operation": operation, "item": itemLabel, "vault": vaultLabel, "count": len(in.Target.Fields)}), CreatedAt: now, ExpiresAt: now.Add(c.host.OwnerCardMaxWait()), SeenTTLSeconds: secondsCeil(c.host.HandoffCardWait())}
+		r, err := c.host.AskSecretForm(ctx, ix)
+		approver, vouched := c.host.HandoffApprover(ix.ID)
 		if err != nil {
 			return proto.ErrorResult(proto.ToolErrorUnanswered, "secret storage approval interrupted; nothing was written", 0)
 		}
@@ -178,7 +182,7 @@ func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session strin
 			}
 			return proto.ErrorResult(kind, "secret storage was not explicitly approved on its card; nothing was written", 0)
 		}
-		by = "device:" + claim.approver.DeviceID
+		by = "device:" + approver
 		in.Phase = "prepare"
 		out, err := hs.StoreSecret(ctx, prov, in, by)
 		if err != nil {
@@ -193,7 +197,7 @@ func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session strin
 		if !bytes.Equal(before, after) {
 			return bad("secret storage target changed after approval")
 		}
-		book := &s.storeApprovals
+		book := c.book
 		book.mu.Lock()
 		defer book.mu.Unlock()
 		if book.pending == nil {
@@ -211,7 +215,7 @@ func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session strin
 		b, _ := json.Marshal(out)
 		return proto.TextResult(string(b), false)
 	case "commit":
-		book := &s.storeApprovals
+		book := c.book
 		book.mu.Lock()
 		p, found := book.pending[a.KeyID]
 		// Another session cannot consume or invalidate the owner's pending operation.

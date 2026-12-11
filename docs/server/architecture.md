@@ -2205,6 +2205,37 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run an upload through a
   whole `Service` and reach its write through `hooks.go`; the validation tests, and those of the upload on a
   `platformtest.FakeBase`, are the component's.
+- **The secret cards** are `assistant/secrets` (#7891): the password card (`secret_run`), whose commands the target
+  computer's node runs with the password the user typed into it, and the 1Password store (`secret_store`), one write
+  of sealed fields the user approved on a card, prepared and then committed by the Agent's CLI
+  (`docs/assistant/assistant.md` "Password card"). `secret_run.go` and `secret_store.go` moved with the codemod
+  (`server/scripts/assistant_extract/secrets.map` has the replay command, which runs after the commit that prepared the
+  root's side, and the hand edits). Its one state is the approved writes: the `Service`'s `storeApprovals` keeps its
+  name, its type being the root's alias of the component's `Approvals`, which `New` is handed, so the `Service` gains
+  no field and `service.go` is not edited. The root makes it at each use through `s.secretCards()`
+  (`secrets_wire.go`, with its `Host` over `platform.Base`). The `Host` asks in its own words: the ask on the manager's
+  own secret or form card (the card's source stays tagged in the root, where `card_layers_test.go` reads it), the
+  device the hub vouched for on a hand-off card's claim (the claim stays in the root), the three card waits the root's
+  tests shorten, the machines, the sessions and the provider values. `secretRunCardWait` stays in the wire file, where
+  `owner_card_expiry.go` reads it, and so does `errSecretRunEnv`, which only `fleet_ix.go` and `fleet_routes.go` read.
+  `tools.go`, `fleet_tools.go`, `fleet_ix.go` and `fleet_routes.go` compile unchanged, `tools.go` and `fleet_tools.go`
+  through one-line forwarders in the wire file. The root's integration tests run the cards through a whole `Service`
+  (the fleet rig, the hand-off rig) and reach the outcome's shape, its statuses and the store's arguments through
+  `hooks.go`; the checks before the card, the card's summary, its endings and the approved writes kept across the
+  component's uses are the component's own tests, on a `platformtest.FakeBase`.
+- **The built-in manager's own database** is the leaf `assistant/owndb` (#7891): where the built-in manager runs (its
+  own database once its data moved there, else the hub's), the provisioning of that database (a second database in the
+  hub's Postgres server or a container of its own), the one move of its data with its free-space check, the share a
+  manager on the hub's database holds, and `drop-shared-tables`' drop of the stale copy (`docs/server/server.md` "The
+  default manager's own database"). `owndb.go`, `drop_shared.go`'s drop and the OS-split free-space check
+  (`freespace_unix.go`, `freespace_other.go`, with their build constraints) moved with the codemod
+  (`server/scripts/assistant_extract/owndb.map` has the replay command and the hand edits). It uses no `Service`
+  member, so it has no `Host`, no wire adapter and no `Service` field; it declares `application` because it reads the
+  environment and opens databases. `main.go` calls it itself. The root keeps `owndb_wire.go`: `DropSharedCommand`,
+  which `internal/managercli` calls and which reads `hub.json` through `main.go`'s `readHubConfig`. The package's tests,
+  the database ones included, are its own, on a fixture with the parts of the root's database kit they use; the root's
+  `owndb_test.go` keeps that kit, which its other tests share, and the second database's name test, which reads
+  `ownDatabaseName` through `hooks.go` because the legacy name it checks is registered for that path only.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

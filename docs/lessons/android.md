@@ -449,6 +449,8 @@ Pitfalls in the new multi-module Android App (`android/`, `docs/android/android.
 - `am start -W` can exit successfully while reporting `Status: timeout` (#21885). Check the launch report before resetting frame counters or swiping, so frames from another screen do not enter the requested scenario's report.
 - Validate every name in a performance capture's `ONLY` filter before contacting ADB (#23366). The build comparison offers
   `chat` only with a `CHAT` session. A silently skipped scenario can make an old report look like a new measurement.
+  Validate the entire ordered style list before ADB as well (#29766). An invalid later style can leave a partial
+  report and stop the app after earlier styles have already run.
 - A page-wait loop cannot bound a blocking `uiautomator dump` on its own (#23182). Pass the remaining wait time to the ADB subprocess so a stalled dump cannot outlive the wait or supply a late observation.
 - Several causes of Android page-switch flicker (isolated frame by frame 2026-11-01): ① Nav3 `NavDisplay` composes only the current tab; changing `key(selected)` rebuilds the whole page, flashing empty state, spinner,
   and "No messages yet" in sequence. Keep visited tabs composed but unplaced while hidden, and disable their back handling with `rememberNavigationEventDispatcherOwner(enabled = false)`.

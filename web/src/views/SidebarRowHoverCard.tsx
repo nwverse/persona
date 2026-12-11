@@ -5,6 +5,7 @@ import { agentId, agentName } from "../lib/agent-kind";
 import { awaitsReply, justFinished, replyAsk, sessionSource, sourceName } from "../lib/agent-groups";
 import { fetchMessages, mergeMessages, personalAgentDraftKey, providerLabel, type AgentSession } from "../lib/agents";
 import { sessionHarnessLabel } from "../lib/agent-chatlist-filter";
+import { agentRef, conversationDirections, DIRECTION_STATE_TONE, directionStateName, hasConversationHomes, hasDirectionChildren, taskAgents, useDirectionTree } from "../lib/direction-tree";
 import { storedPageDraft } from "../lib/drafts";
 import { backgroundWaiting, sessionCan, sessionPreview, sourceSubtitle, stateOf } from "../lib/format";
 import { executionMachineId, machineWithHub } from "../lib/mesh";
@@ -14,6 +15,7 @@ import { exactTime, relativeTime } from "../lib/relative-time";
 import { draftLine, rowLine } from "../lib/row-line";
 import { modelLabel } from "../lib/session-models";
 import { stateName } from "../lib/state-labels";
+import { useSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
 import { useStore } from "../lib/store";
 import { rowCards } from "../lib/supervisor-held";
 import type { Session } from "../lib/types";
@@ -56,14 +58,61 @@ function Activity({ at }: { at?: string }) {
   </Detail>;
 }
 
-function CardContent({ title, titleDetail, preview, chips, children }: { title: string; titleDetail?: string; preview?: string; chips?: ReactNode; children: ReactNode }) {
+function CardContent({ title, titleDetail, preview, chips, progress, children }: { title: string; titleDetail?: string; preview?: string; chips?: ReactNode; progress?: ReactNode; children: ReactNode }) {
   return <>
     <p className="wrap-anywhere text-sm font-semibold leading-snug text-ink">{title}</p>
     {titleDetail && <p className="mt-1 wrap-anywhere text-submeta text-ink-3">{titleDetail}</p>}
     {preview && <p data-sidebar-hover-preview className="mt-2 line-clamp-3 wrap-anywhere text-meta leading-snug text-ink-2">{preview}</p>}
     {chips && <div data-sidebar-hover-chips className="mt-3 flex flex-wrap gap-1.5 text-submeta">{chips}</div>}
+    {progress}
     <dl className="mt-3 flex flex-col gap-1.5 border-t border-line pt-3 text-submeta leading-snug">{children}</dl>
   </>;
+}
+
+const PROGRESS_STATES = ["needs_you", "working", "review"] as const;
+type ProgressState = (typeof PROGRESS_STATES)[number];
+
+function progressState(states: string[]): ProgressState | undefined {
+  return PROGRESS_STATES.find((state) => states.includes(state));
+}
+
+function ConversationProgress({ id }: { id: string }) {
+  const tree = useDirectionTree();
+  const enabled = useSidebarConversationTreeEnabled();
+  const direction = tree?.directions.find((d) => d.id === id);
+  const pinned = direction && !direction.secretary;
+  const node = pinned ? direction : enabled && hasConversationHomes(tree)
+    ? direction ?? conversationDirections(tree).find((d) => d.id === id)
+    : undefined;
+  if (!hasDirectionChildren(node)) return null;
+
+  const tasks = node.tasks ?? [];
+  const sessions = node.sessions ?? [];
+  const taskSessions = new Set(tasks.flatMap(taskAgents).map(agentRef));
+  const standalone = sessions.filter((session) => !taskSessions.has(agentRef(session)));
+  const agentCount = new Set([...taskSessions, ...standalone.map(agentRef)]).size;
+  const summary = [
+    tasks.length ? t("sidebar-row-hover.task_count", { count: tasks.length }) : "",
+    agentCount ? t("sidebar.agent_count", { count: agentCount }) : "",
+  ].filter(Boolean).join(" · ");
+  const items = [
+    ...tasks.map((task) => ({ key: task.id, title: task.title, state: progressState([task.state, ...taskAgents(task).map((a) => a.state)]) })),
+    ...standalone.map((session) => ({ key: agentRef(session), title: session.title, state: progressState([session.state]) })),
+  ];
+  const shown = PROGRESS_STATES.flatMap((state) => items.filter((item) => item.state === state).map((item) => ({ ...item, state }))).slice(0, 2);
+  const label = t("sidebar-row-hover.background_work");
+  return <section aria-label={label} data-sidebar-hover-progress className="mt-3 border-t border-line pt-3 text-submeta leading-snug">
+    <div className="flex items-baseline justify-between gap-2">
+      <span className="font-semibold text-ink-2">{label}</span>
+      <span className="text-right text-ink-3 tabular-nums">{summary}</span>
+    </div>
+    {shown.length > 0 && <ul className="mt-1.5 flex flex-col gap-1">
+      {shown.map(({ key, title, state }) => <li key={key} className="flex min-w-0 items-baseline justify-between gap-2">
+        <span className="min-w-0 truncate text-ink-2">{title || t("lib-format.untitled_session")}</span>
+        <span className={`shrink-0 ${DIRECTION_STATE_TONE[state]}`}>{directionStateName(state)}</span>
+      </li>)}
+    </ul>}
+  </section>;
 }
 
 function Launcher({ session, launcher, tool }: { session: Session; launcher: string; tool: string }) {
@@ -79,10 +128,11 @@ function SessionDetails({ detail, row }: { detail: Extract<RowHoverDetail, { ses
   const { machine, ix, awaiting, finished } = useStore((store) => {
     const runningMachineId = executionMachineId(s);
     const machine = runningMachineId ? machineWithHub(runningMachineId, store.machines) : "";
-    const { ix } = rowCards(store.interactions, s.machine_id, s.session_id);
+    const { ix: rowAsk } = rowCards(store.interactions, s.machine_id, s.session_id);
+    const ix = detail.directionId && (rowAsk?.session_id !== s.session_id || rowAsk?.machine_id !== s.machine_id || rowAsk.mirror_of) ? undefined : rowAsk;
     return { machine, ix, awaiting: awaitsReply(s, store.mutes), finished: justFinished(s, store.mutes) };
   });
-  const state = s.view ? stateOf(s) : ix ? "needs_you" : detail.working ? "working" : stateOf(s);
+  const state = s.view ? stateOf(s) : ix ? "needs_you" : !detail.directionId && detail.working ? "working" : stateOf(s);
   const waiting = backgroundWaiting(s);
   const status = state === "idle" && awaiting ? "awaits_reply" : state === "idle" && finished ? "just_finished" : state === "working" && waiting ? "bg_waiting" : state;
   const draft = detail.draft ?? draftLine({ text: storedPageDraft(`${s.machine_id}/${s.session_id}`), quoted: false });
@@ -107,7 +157,7 @@ function SessionDetails({ detail, row }: { detail: Extract<RowHoverDetail, { ses
   </>;
   // where it runs, on one line: the tab, then where it came from
   const where = [detail.tab, sourceDetail].filter(Boolean).join(" · ");
-  return <CardContent title={detail.title} titleDetail={detail.titleDetail} preview={preview} chips={chips}>
+  return <CardContent title={detail.title} titleDetail={detail.titleDetail} preview={preview} chips={chips} progress={detail.directionId && <ConversationProgress id={detail.directionId} />}>
     <Activity at={s.updated_at} />
     <Detail label={t("sidebar-row-hover.computer")} icon="machine">{machine}</Detail>
     <Detail label={t("sidebar-row-hover.workspace")} icon="folder">{workspace}</Detail>
