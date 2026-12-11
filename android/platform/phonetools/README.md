@@ -94,8 +94,10 @@ tap or type while a task runs. It is off by default and needs the app's accessib
   service, so it needs no extra permission and is never part of the screen the task reads): status and step, and when
   opened the latest summary with Pause / Resume, Take over and Stop. It opens by itself when the task needs the person
   (`waiting_on_phone`), offering Hand back and Stop, can be dragged up and down, and fades out after the task ends. It is
-  hidden for each screenshot and lets dispatched gestures through. A `waiting_on_phone` request is also posted as a
-  notification with Take over and Stop (`control/PhoneControlNotifications`).
+  hidden for each screenshot and lets dispatched gestures through. Android can remove the window without telling the app
+  (a UI automation client connecting unbinds and reconnects the accessibility service); while the task runs, the capsule
+  is attached again when the service reconnects or unbinds, or the window list stops showing it. A `waiting_on_phone`
+  request is also posted as a notification with Take over and Stop (`control/PhoneControlNotifications`).
 - Handover: a `waiting_on_phone` request opens the capsule with Take over and Stop (`handover_phase`
   `pending_attention`). Taking over hands the phone to the person in place (`inline`): the capsule offers Hand back,
   Full screen and Stop, and nothing else moves. Only hardware and system limits (a locked screen, a fingerprint or face
