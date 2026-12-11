@@ -400,7 +400,12 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	} else {
 		environment, releaseEnv, bindEnv = n.assistantEnvForRuntimeLease(h, cwd, id)
 	}
+	environment, releaseCache, bindCache, restartCache := n.agyCacheWarmEnvironment(ctx, h, id, launcher, agyChannel, environment, isGuest || origin == originInbox)
+	defer releaseCache()
 	turn := map[string]any{"assistant": true}
+	if restartCache {
+		turn["restart_worker"] = true
+	}
 	if main && isAgy {
 		writeProfile.apply(turn, h)
 	}
@@ -576,6 +581,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			st.AutoDegraded = true
 		}
 		id = s.SessionID
+		bindCache(id)
 		if localAgy && id != "" {
 			defer n.typing.lock(id)()
 		}
@@ -932,6 +938,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			n.setAutoDegraded(id, false)
 		}
 	}
+	bindCache(id)
 	n.state.clearStopAfterAssistantInput(id, previousStopAt)
 	if h.agent() == agyAgent {
 		n.clearAgyStopped(id, sentAt)

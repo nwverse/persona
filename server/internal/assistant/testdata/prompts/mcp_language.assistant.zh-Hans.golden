@@ -3763,7 +3763,7 @@
   },
   {
     "name": "task_review",
-    "description": "Review criteria, findings and uncovered scope. Waits: evidence.wake_on or watch/timer. Rules: persona-work references/task-review.md. 方案/建议：开落地子待办或发卡问是否落地。",
+    "description": "Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/timer. See persona-work references/task-review.md. 方案/建议：开落地子待办或发卡问是否落地。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3873,7 +3873,7 @@
             "properties": {
               "criterion": {
                 "type": "string",
-                "description": "Exact text or unique prefix ending in … or ..."
+                "description": "Exact text or unique prefix + …/..."
               },
               "index": {
                 "type": "integer",
@@ -3931,7 +3931,7 @@
         },
         "note": {
           "type": "string",
-          "description": "rework: Agent instructions (Chinese); else note"
+          "description": "Rework instructions in Chinese; else note"
         },
         "outcome": {
           "type": "string",
@@ -4027,6 +4027,10 @@
                 "type": "string",
                 "maxLength": 80
               },
+              "grants_execute": {
+                "type": "boolean",
+                "description": "Owner card choice allows default writes."
+              },
               "follow_up_message": {
                 "type": "object",
                 "required": [
@@ -4054,8 +4058,7 @@
                   "text": {
                     "type": "string"
                   }
-                },
-                "description": "bot send"
+                }
               }
             }
           },
@@ -4090,7 +4093,7 @@
         },
         "delivery_review_key": {
           "type": "string",
-          "description": "Latest changed-delivery review request key; preserves owner Pass"
+          "description": "Latest changed-delivery key; keeps owner Pass"
         },
         "user_check": {
           "type": "boolean",
@@ -4099,7 +4102,7 @@
         "deferred_scope": {
           "type": "string",
           "maxLength": 600,
-          "description": "Accepted only. No follow-up: keep open needs_user unless user_check; otherwise guided rejects, model-led advises."
+          "description": "Accepted only. No follow-up: leave needs_user unless user_check. Guided rejects; model-led advises."
         },
         "follow_up_todo_id": {
           "type": "string"
@@ -4272,8 +4275,7 @@
                     "sent"
                   ]
                 }
-              },
-              "description": "sent"
+              }
             },
             "ready": {
               "type": "boolean",
@@ -4361,7 +4363,7 @@
               "description": "exact lark-cli ids"
             }
           },
-          "description": "parked: watch polls; wake_on for replies"
+          "description": "Parked: poll watch, wake_on replies"
         }
       }
     },
@@ -4369,7 +4371,7 @@
   },
   {
     "name": "task_scope",
-    "description": "The supervisor can change title, criteria, modes or estimate. This log keeps the original brief and records changes and reasons for the owner's next digest, including criteria edits via agent_supervise or agent_send. Give the full done_when list; removed criteria appear at completion. For an owner-only step, ask via ask_user or task_review needs_user and retry in the owner's reply turn. Notify the Agent via agent_send. Scope resets overdue; a new estimate also resets estimate_due. A finished task past the settle window without an owner card needs task_review first; use needs_user or accepted with user_check when the owner must act.",
+    "description": "Revise title, criteria, modes or estimate. The owner digest keeps the original brief, edits (including agent_supervise and agent_send), and reasons. Give all done_when criteria; removed criteria appear at completion. For owner-only steps, use ask_user or task_review needs_user; retry in the owner's reply turn. Tell the Agent via agent_send. Scope resets overdue; estimates reset estimate_due. After the settle window, use task_review first if done without an owner card. Use needs_user or accepted with user_check if the owner must act.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -4380,15 +4382,15 @@
       "properties": {
         "todo_id": {
           "type": "string",
-          "description": "the task's todo id (todo_…)"
+          "description": "Task todo ID."
         },
         "inbox_item": {
           "type": "string",
-          "description": "Inbox ID to link to the task and its Agents; omit to skip."
+          "description": "Inbox ID to link to task and Agents."
         },
         "title": {
           "type": "string",
-          "description": "New task title; omit to keep."
+          "description": "New title; omit to keep."
         },
         "change": {
           "type": "string",
@@ -4406,6 +4408,10 @@
             "coordinate"
           ],
           "description": "New work mode; omit to keep."
+        },
+        "decision_id": {
+          "type": "string",
+          "description": "Bind the owner's grants_execute choice for default-mode execute."
         },
         "completion_mode": {
           "type": "string",
@@ -4425,7 +4431,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Full criteria list after the change; omit to keep."
+          "description": "Full revised criteria; omit to keep."
         },
         "expect_minutes": {
           "type": "integer",

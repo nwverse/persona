@@ -333,6 +333,7 @@ assistant.start_defaults GET /api/v1/assistant/worker-presets
 -                    GET /api/v1/bots/feishu
 -                    GET /api/v1/bots/feishu/group-access
 bots.feishu.identity GET /api/v1/bots/feishu/identity
+decisions.raise      GET /api/v1/bots/feishu/todo-confirmations/{id}
 -                    GET /api/v1/channels
 -                    GET /api/v1/channels/{id}
 -                    GET /api/v1/collab/groups
@@ -872,6 +873,7 @@ bots.feishu.handoff  POST /api/v1/bots/feishu/handoffs
 -                    POST /api/v1/bots/feishu/meetings/configure
 -                    POST /api/v1/bots/feishu/pair
 -                    POST /api/v1/bots/feishu/test
+decisions.raise      POST /api/v1/bots/feishu/todo-confirmations
 -                    POST /api/v1/channels/{id}/bind
 -                    POST /api/v1/channels/{id}/test
 -                    POST /api/v1/collab/groups
@@ -1164,6 +1166,7 @@ todos.write          POST /api/v1/tasks/{id}/decisions
 todos.write          POST /api/v1/todos
 -                    POST /api/v1/todos/accept-verifications
 -                    POST /api/v1/todos/decisions/batch
+todos.write          POST /api/v1/todos/from-source
 -                    POST /api/v1/todos/import/reminders
 -                    POST /api/v1/todos/reorganize
 -                    POST /api/v1/todos/retitle

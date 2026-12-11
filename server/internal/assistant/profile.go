@@ -133,18 +133,19 @@ type Settings struct {
 	// MainAutoCompactTurnEnd is opt-in (nil is off, preserving existing settle delay and relay queue behavior):
 	// when true alongside idle_auto_compact, an over-threshold main conversation compacts shortly after turn end
 	// and ahead of preemptible unattended supervision wakes.
-	MainAutoCompactTurnEnd    *bool `json:"main_auto_compact_turn_end,omitempty"`
-	IdleAutoRotate            *bool `json:"idle_auto_rotate,omitempty"`
-	IdleAutoRotateMinutes     *int  `json:"idle_auto_rotate_minutes,omitempty"`
-	IdleAutoRotateTurns       *int  `json:"idle_auto_rotate_turns,omitempty"`
-	IdleAutoRotateDays        *int  `json:"idle_auto_rotate_days,omitempty"`
-	AgyIdleAutoCompact        *bool `json:"agy_idle_auto_compact,omitempty"`
-	AgyIdleAutoCompactMinutes *int  `json:"agy_idle_auto_compact_minutes,omitempty"`
-	AgyIdleAutoCompactTokens  *int  `json:"agy_idle_auto_compact_tokens,omitempty"`
-	CacheKeepalive            *bool `json:"cache_keepalive,omitempty"`
-	CacheKeepaliveMinutes     *int  `json:"cache_keepalive_minutes,omitempty"`
-	CacheKeepaliveMax         *int  `json:"cache_keepalive_max,omitempty"`
-	IdleReleaseMinutes        *int  `json:"idle_release_minutes,omitempty"` // #12008, idle_compact_settings.go
+	MainAutoCompactTurnEnd    *bool                            `json:"main_auto_compact_turn_end,omitempty"`
+	IdleAutoRotate            *bool                            `json:"idle_auto_rotate,omitempty"`
+	IdleAutoRotateMinutes     *int                             `json:"idle_auto_rotate_minutes,omitempty"`
+	IdleAutoRotateTurns       *int                             `json:"idle_auto_rotate_turns,omitempty"`
+	IdleAutoRotateDays        *int                             `json:"idle_auto_rotate_days,omitempty"`
+	AgyIdleAutoCompact        *bool                            `json:"agy_idle_auto_compact,omitempty"`
+	AgyIdleAutoCompactMinutes *int                             `json:"agy_idle_auto_compact_minutes,omitempty"`
+	AgyIdleAutoCompactTokens  *int                             `json:"agy_idle_auto_compact_tokens,omitempty"`
+	CacheKeepalive            *bool                            `json:"cache_keepalive,omitempty"`
+	CacheKeepaliveMinutes     *int                             `json:"cache_keepalive_minutes,omitempty"`
+	CacheKeepaliveMax         *int                             `json:"cache_keepalive_max,omitempty"`
+	CacheKeepaliveCloudCode   assistantwire.CloudCodeKeepalive `json:"cache_keepalive_cloud_code,omitempty"`
+	IdleReleaseMinutes        *int                             `json:"idle_release_minutes,omitempty"` // #12008, idle_compact_settings.go
 	// AutoFreshSegment overrides only the fields the owner saves in Settings.
 	AutoFreshSegment *autoFreshSegmentPatch `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks: a task_plan task the user asked for in so many words starts without the card's "Start"
@@ -1277,27 +1278,28 @@ type assistantView struct {
 	SupervisedTasksQuietUnread bool               `json:"supervised_tasks_quiet_unread"`
 	// InternalFleetAutonomy is manager.json's assistant.internal_fleet_autonomy in effect (read only: the settings
 	// page shows the switch's state here, and only PUT /api/v1/settings/fleet-autonomy changes it).
-	InternalFleetAutonomy     bool     `json:"internal_fleet_autonomy"`
-	ApprovalPlainExplain      bool     `json:"approval_plain_explain"`
-	PromptWorkerSlim          bool     `json:"prompt_worker_slim"`
-	ApprovalMirrorMain        bool     `json:"approval_mirror_main"`
-	ApprovalMirrorTools       []string `json:"approval_mirror_tools"`
-	IdleAutoCompact           bool     `json:"idle_auto_compact"`
-	IdleAutoCompactMinutes    int      `json:"idle_auto_compact_minutes"`
-	IdleAutoCompactTokens     int      `json:"idle_auto_compact_tokens"`
-	MainAutoCompactTokens     int      `json:"main_auto_compact_tokens"`
-	MainAutoCompactTurnEnd    bool     `json:"main_auto_compact_turn_end"`
-	IdleAutoRotate            bool     `json:"idle_auto_rotate"`
-	IdleAutoRotateMinutes     int      `json:"idle_auto_rotate_minutes"`
-	IdleAutoRotateTurns       int      `json:"idle_auto_rotate_turns"`
-	IdleAutoRotateDays        int      `json:"idle_auto_rotate_days"`
-	AgyIdleAutoCompact        bool     `json:"agy_idle_auto_compact"`
-	AgyIdleAutoCompactMinutes int      `json:"agy_idle_auto_compact_minutes"`
-	AgyIdleAutoCompactTokens  int      `json:"agy_idle_auto_compact_tokens"`
-	CacheKeepalive            bool     `json:"cache_keepalive"`
-	CacheKeepaliveMinutes     int      `json:"cache_keepalive_minutes"`
-	CacheKeepaliveMax         int      `json:"cache_keepalive_max"`
-	IdleReleaseMinutes        int      `json:"idle_release_minutes"`
+	InternalFleetAutonomy     bool                             `json:"internal_fleet_autonomy"`
+	ApprovalPlainExplain      bool                             `json:"approval_plain_explain"`
+	PromptWorkerSlim          bool                             `json:"prompt_worker_slim"`
+	ApprovalMirrorMain        bool                             `json:"approval_mirror_main"`
+	ApprovalMirrorTools       []string                         `json:"approval_mirror_tools"`
+	IdleAutoCompact           bool                             `json:"idle_auto_compact"`
+	IdleAutoCompactMinutes    int                              `json:"idle_auto_compact_minutes"`
+	IdleAutoCompactTokens     int                              `json:"idle_auto_compact_tokens"`
+	MainAutoCompactTokens     int                              `json:"main_auto_compact_tokens"`
+	MainAutoCompactTurnEnd    bool                             `json:"main_auto_compact_turn_end"`
+	IdleAutoRotate            bool                             `json:"idle_auto_rotate"`
+	IdleAutoRotateMinutes     int                              `json:"idle_auto_rotate_minutes"`
+	IdleAutoRotateTurns       int                              `json:"idle_auto_rotate_turns"`
+	IdleAutoRotateDays        int                              `json:"idle_auto_rotate_days"`
+	AgyIdleAutoCompact        bool                             `json:"agy_idle_auto_compact"`
+	AgyIdleAutoCompactMinutes int                              `json:"agy_idle_auto_compact_minutes"`
+	AgyIdleAutoCompactTokens  int                              `json:"agy_idle_auto_compact_tokens"`
+	CacheKeepalive            bool                             `json:"cache_keepalive"`
+	CacheKeepaliveMinutes     int                              `json:"cache_keepalive_minutes"`
+	CacheKeepaliveMax         int                              `json:"cache_keepalive_max"`
+	CacheKeepaliveCloudCode   assistantwire.CloudCodeKeepalive `json:"cache_keepalive_cloud_code"`
+	IdleReleaseMinutes        int                              `json:"idle_release_minutes"`
 
 	AutoFreshSegment *autoFreshSegmentView `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks is in effect, like MainTasksQuiet.
@@ -1494,7 +1496,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IdleAutoRotate: rotation.enabled, IdleAutoRotateMinutes: rotation.minutes, IdleAutoRotateTurns: rotation.turns, IdleAutoRotateDays: rotation.days,
 		AutoFreshSegment:   s.autoFreshSegmentView(v.AutoFreshSegment),
 		AgyIdleAutoCompact: agyIdleAutoCompactOf(v), AgyIdleAutoCompactMinutes: agyIdleAutoCompactMinutesOf(v), AgyIdleAutoCompactTokens: agyIdleAutoCompactTokensOf(v),
-		CacheKeepalive: cacheKeepaliveOf(v).Enabled, CacheKeepaliveMinutes: cacheKeepaliveOf(v).IntervalMinutes, CacheKeepaliveMax: cacheKeepaliveOf(v).MaxRequests,
+		CacheKeepalive: cacheKeepaliveOf(v).Enabled, CacheKeepaliveMinutes: cacheKeepaliveOf(v).IntervalMinutes, CacheKeepaliveMax: cacheKeepaliveOf(v).MaxRequests, CacheKeepaliveCloudCode: v.CacheKeepaliveCloudCode,
 		IdleReleaseMinutes: s.idleReleaseMinutes(ctx), MeetingAttendanceDefault: meetingAttendanceOf(v), KBTopics: quietOn(v.KBTopics),
 		Dashboards:                  v.Dashboards != nil && *v.Dashboards,
 		MeetingTranscriptionDefault: meetingTranscriptionDefaultOf(v), MeetingGlossary: meetingGlossaryOf(v),

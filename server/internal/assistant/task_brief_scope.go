@@ -156,6 +156,7 @@ type scopeChange struct {
 	DoneWhen              []string
 	Expect                int
 	Approval              *BriefRequest
+	DecisionID            string
 	preservePendingAnchor bool   // anchor legacy pending_review tasks with PendingSince==nil to their prior UpdatedAt (#12648)
 	eventID               string // in-memory identity of an aborted continuation's own event
 	afterCommit           func() // test synchronization after the brief commit and before ledger propagation; nil in production
@@ -202,6 +203,20 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 	titleChanged := nextTitle != "" && nextTitle != t.Title
 	if titleChanged {
 		titleFrom, titleTo = t.Title, nextTitle
+	}
+	scopeAt := time.Now().UTC()
+	if c.DecisionID != "" {
+		if c.WorkMode != assistantwire.WorkModeExecute {
+			return TaskBrief{}, errors.New("decision_id requires work_mode=execute")
+		}
+		pred, ok := s.todoPredecessor(ctx, t)
+		if !ok || pred.permission() != "plan" || !s.validContinuationDecision(ctx, t, pred, c.DecisionID, scopeAt) {
+			return TaskBrief{}, handoffBlockerError{
+				code: "permission_escalation",
+				msg:  "permission_escalation: decision_id must name a current owner card decision granting execution after this to-do's read-only predecessor started",
+			}
+		}
+		contract.WorkMode = c.WorkMode
 	}
 	next := brief.Criteria
 	if c.DoneWhen != nil {
@@ -264,7 +279,7 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 	if expect > 0 && brief.EstimateSourceNow != "" {
 		estimateSource = briefEstimateOverride
 	}
-	evAt := time.Now().UTC()
+	evAt := scopeAt
 	if kind == briefEventScope {
 		if prev := brief.scopeRevision(); !evAt.After(prev) {
 			evAt = prev.Add(time.Nanosecond)
@@ -272,13 +287,16 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 	}
 	ev := BriefEvent{taskContract: contract, At: evAt, Kind: kind, Todo: t.ID, By: c.By, Change: clip(oneLine(c.Change), 300),
 		Why: clip(oneLine(c.Why), 300), TitleFrom: titleFrom, TitleTo: titleTo, Added: added, Dropped: dropped, ExpectMinutes: expect, EstimateSource: estimateSource, eventID: c.eventID}
+	if c.DecisionID != "" {
+		ev.DecisionID, ev.ScopeRevision = c.DecisionID, evAt
+	}
 	if criteriaChanged {
 		ev.DoneWhen = next
 		if ev.DoneWhen == nil {
 			ev.DoneWhen = []string{}
 		}
 	}
-	if len(risk) > 0 { // the owner's message that allowed it stays on the entry
+	if len(risk) > 0 {
 		ev.Approval = c.Approval
 	}
 	brief, _, err = s.changeBriefLocked(ctx, brief.ID, func(tb *taskBrief) bool {
@@ -407,6 +425,7 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 		DoneWhen      *[]string `json:"done_when"`
 		ExpectMinutes int       `json:"expect_minutes"`
 		InboxItem     string    `json:"inbox_item"`
+		DecisionID    string    `json:"decision_id"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
@@ -479,6 +498,7 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 		Why:                   a.Why,
 		Title:                 nextTitle,
 		Expect:                a.ExpectMinutes,
+		DecisionID:            strings.TrimSpace(a.DecisionID),
 		preservePendingAnchor: findingsExempt,
 	}
 	if a.DoneWhen != nil {
