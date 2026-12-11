@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-var allPolicies = []string{"", settings.OrchestrationGuided, settings.OrchestrationModelLed, settings.OrchestrationAutonomous, "unknown_future_value"}
+var allPolicies = []string{"", settings.OrchestrationGuided, settings.LegacyOrchestrationModelLed, settings.OrchestrationAutonomous, "unknown_future_value"}
 
 func isAutonomous(policy string) bool { return policy == settings.OrchestrationAutonomous }
 
@@ -166,10 +166,9 @@ func TestEffectiveDefaultsInAssistantView(t *testing.T) {
 	if got := read(map[string]any{}); !viewEqual(got, old) {
 		t.Fatalf("default = %+v, want %+v", got, old)
 	}
-	modelLed := old
-	modelLed.OrchestrationPolicy = settings.OrchestrationModelLed
-	if got := read(map[string]any{"orchestration_policy": "model_led"}); !viewEqual(got, modelLed) {
-		t.Fatalf("model_led = %+v, want %+v", got, modelLed)
+	// A stored retired model_led reads as guided, with guided's defaults.
+	if got := read(map[string]any{"orchestration_policy": "model_led"}); !viewEqual(got, old) {
+		t.Fatalf("model_led = %+v, want %+v", got, old)
 	}
 	auto := effectiveDefaultsView{OrchestrationPolicy: settings.OrchestrationAutonomous, MaxReworkRounds: 5,
 		PREventsRouteToAgent: true, PromptRuntimeSlim: true, PromptWorkerSlim: true}

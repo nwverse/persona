@@ -244,6 +244,18 @@ func (s *Service) allOwnSettings() []ownSetting {
 			set: s.setNotes},
 		s.offByDefaultBoolSetting("assistant.wait_until", "assistant-settings_tool.change_wait_until", getSet,
 			func(v *Settings) **bool { return &v.WaitUntil }),
+		s.offByDefaultBoolSetting(settings.AgentNotesDispatchKey, "assistant-settings_tool.change_agent_notes_dispatch", getSet,
+			func(v *Settings) **bool { return &v.AgentNotesDispatch }),
+		{Setting: settings.ManagerEntry(settings.AgentNotesDispatchBytesKey, getSet),
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.settings(ctx).NotesBudget()), nil },
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				return s.setIntSetting(ctx, raw, settings.ValidAgentNotesDispatchBytes,
+					"assistant-settings_tool.bad_agent_notes_dispatch_bytes", s.settings(ctx).NotesBudget(), true,
+					"assistant-settings_tool.unchanged_agent_notes_dispatch_bytes", "assistant-settings_tool.change_agent_notes_dispatch_bytes", false,
+					func(v *Settings) **int { return &v.AgentNotesDispatchBytes }, "assistant-settings_tool.saved_agent_notes_dispatch_bytes")
+			}},
+		s.offByDefaultBoolSetting(settings.AgentBackgroundSearchKey, "assistant-settings_tool.change_agent_background_search", getSet,
+			func(v *Settings) **bool { return &v.AgentBackgroundSearch }),
 		s.offByDefaultBoolSetting("assistant.prompt_runtime_slim", "assistant-settings_tool.change_prompt_runtime_slim", getSet,
 			func(v *Settings) **bool { return &v.PromptRuntimeSlim }),
 		{Setting: settings.ManagerEntry(settings.ExtensionInstructionsModeKey, getSet),
@@ -326,14 +338,6 @@ func (s *Service) allOwnSettings() []ownSetting {
 		}, set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 			return adaptSettingsChange(settings.SetToolSurface(ctx, raw, s))
 		}, cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-capabilities.tool_surface_title") }},
-		{Setting: settings.ManagerEntry(settings.ModelLedBundleKey, []string{"get"}),
-			get: func(ctx context.Context) (string, error) {
-				snap, err := s.readModelLedBundleSnapshot(ctx)
-				if err != nil {
-					return "", err
-				}
-				return settings.FormatModelLedBundleToolPreview(settings.BuildModelLedBundlePreview(snap))
-			}},
 		s.supervisionPromptSetting(leaderAcceptancePromptKey, "Lead acceptance guidance",
 			"how direction leads divide verification work; acceptance and delivery requirements still apply",
 			"assistant-settings_tool.effect_leader_acceptance_prompt", getSet,
@@ -691,6 +695,9 @@ func (s *Service) batchSettingsHooks(call ToolCall) settings.BatchHooks {
 }
 
 func (s *Service) missingManagedSettingErr(key string) error {
+	if key == settings.RetiredModelLedBundleKey {
+		return settings.ErrModelLedBundleRetired
+	}
 	if _, ok := directionPromptSettingID(key); ok {
 		return errNoDirection
 	}
@@ -766,6 +773,9 @@ func (s *Service) runBatchPersonaSettings(ctx context.Context, call ToolCall, re
 
 // managedSettingTool binds the settings tool to the manager's setters and exact owner grants.
 func (s *Service) managedSettingTool(ctx context.Context, call ToolCall, a personaSettingsInput) (proto.ToolResult, bool) {
+	if a.Key == settings.RetiredModelLedBundleKey { // retired with model_led: say so, store nothing
+		return proto.TextResult(settings.ErrModelLedBundleRetired.Error(), true), true
+	}
 	var execution *ownerActionExecution
 	if a.Action == "set" || a.Action == "add" || a.Action == "remove" {
 		var err error

@@ -1,6 +1,7 @@
 package persona.platform.phonetools.control
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -14,7 +15,9 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -174,6 +177,145 @@ class TaskStatusOverlayTest {
         idle()
         assertFalse(overlay.isShowing)
         assertNull(overlay.currentParams)
+    }
+
+    private fun handedOver() = running(summary = "Confirm the payment")
+        .copy(status = "waiting_on_phone", takenOver = true, handoverPhase = HandoverPhase.INLINE)
+
+    private fun recheckAndSettle(overlay: TaskStatusOverlay) {
+        overlay.recheckWindow()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(TaskStatusOverlay.RECHECK_DELAY_MS * 3))
+    }
+
+    @Test
+    fun putsTheWindowBackWhenAndroidRemovesItDuringAHandover() {
+        var shown: Boolean? = true
+        val overlay = TaskStatusOverlay(context, actions, accessibilityHost = { context }, canDrawOverlays = { false }, overlayWindowShown = { shown })
+        overlay.update(handedOver())
+        idle()
+        val first = overlay.currentView!!
+        recheckAndSettle(overlay)
+        assertSame("a window on the list stays", first, overlay.currentView)
+
+        // An accessibility state change removed the window; the app got no callback, only a window list change.
+        shown = false
+        recheckAndSettle(overlay)
+        val second = overlay.currentView!!
+        assertNotSame(first, second)
+        assertFalse("the old window is gone", first.isAttachedToWindow)
+        assertEquals(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, overlay.currentParams!!.type)
+        assertEquals("You have control · Step 4", second.titleText.toString())
+        assertEquals(listOf(OverlayButton.HandBack, OverlayButton.FullScreen, OverlayButton.Stop), second.shownButtons)
+        second.press(OverlayButton.HandBack)
+        assertEquals(listOf("hand_back"), pressed)
+
+        // The new window has not shown on the list yet, so its absence proves nothing: no loop of reattaching.
+        recheckAndSettle(overlay)
+        assertSame(second, overlay.currentView)
+        overlay.close()
+        idle()
+    }
+
+    @Test
+    fun aWindowListThatNeverShowsTheWindowOrAMomentaryGapChangesNothing() {
+        var shown: Boolean? = false
+        val overlay = TaskStatusOverlay(context, actions, accessibilityHost = { context }, canDrawOverlays = { false }, overlayWindowShown = { shown })
+        overlay.update(running())
+        idle()
+        val view = overlay.currentView!!
+        repeat(3) { recheckAndSettle(overlay) }
+        assertSame(view, overlay.currentView)
+
+        // Seen once, then missing on a single check only (the list lagging behind a screenshot): kept.
+        shown = true
+        recheckAndSettle(overlay)
+        shown = false
+        overlay.recheckWindow()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(TaskStatusOverlay.RECHECK_DELAY_MS + 10))
+        shown = true
+        recheckAndSettle(overlay)
+        assertSame(view, overlay.currentView)
+
+        shown = null
+        recheckAndSettle(overlay)
+        assertSame("an unreadable list proves nothing", view, overlay.currentView)
+        overlay.close()
+        idle()
+    }
+
+    @Test
+    fun notJudgedWhileHiddenForAScreenshot() = runTest {
+        var shown: Boolean? = true
+        val overlay = TaskStatusOverlay(context, actions, accessibilityHost = { context }, canDrawOverlays = { false }, overlayWindowShown = { shown })
+        overlay.update(running())
+        idle()
+        val view = overlay.currentView!!
+        recheckAndSettle(overlay)
+        TaskStatusOverlay.hidingActive {
+            shown = false
+            recheckAndSettle(overlay)
+            recheckAndSettle(overlay)
+        }
+        shown = true
+        recheckAndSettle(overlay)
+        assertSame(view, overlay.currentView)
+        assertEquals(View.VISIBLE, view.visibility)
+        overlay.close()
+        idle()
+    }
+
+    @Test
+    fun followsTheAccessibilityServiceWhenItUnbindsAndConnectsAgain() {
+        var service: Context? = ContextWrapper(context)
+        val overlay = TaskStatusOverlay(context, actions, accessibilityHost = { service }, canDrawOverlays = { true }, overlayWindowShown = { null })
+        overlay.update(handedOver())
+        idle()
+        val onService = overlay.currentView!!
+        assertEquals(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, overlay.currentParams!!.type)
+
+        // Unbound: its windows are dead, so the capsule moves to an app overlay ("Display over other apps").
+        service = null
+        recheckAndSettle(overlay)
+        assertFalse(onService.isAttachedToWindow)
+        assertEquals(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, overlay.currentParams!!.type)
+        assertEquals("You have control · Step 4", overlay.currentView!!.titleText.toString())
+
+        // Connected again (a new service instance): back to the service's window.
+        service = ContextWrapper(context)
+        recheckAndSettle(overlay)
+        assertEquals(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, overlay.currentParams!!.type)
+        val reconnected = overlay.currentView!!
+
+        // Another instance without an unbind in between is also a new host.
+        service = ContextWrapper(context)
+        recheckAndSettle(overlay)
+        assertNotSame(reconnected, overlay.currentView)
+        assertTrue(overlay.isShowing)
+        overlay.close()
+        idle()
+    }
+
+    @Test
+    fun attachesWhenTheServiceConnectsDuringATaskAndNeverAfterItEndsOrCloses() {
+        var service: Context? = null
+        val overlay = TaskStatusOverlay(context, actions, accessibilityHost = { service }, canDrawOverlays = { false }, overlayWindowShown = { null })
+        overlay.update(running())
+        idle()
+        assertFalse("nowhere to show it yet", overlay.isShowing)
+        service = context
+        recheckAndSettle(overlay)
+        assertTrue(overlay.isShowing)
+
+        overlay.update(OverlayTaskSummary.Idle)
+        idle()
+        recheckAndSettle(overlay)
+        assertFalse("no task, no window", overlay.isShowing)
+
+        overlay.update(running())
+        idle()
+        overlay.close()
+        recheckAndSettle(overlay)
+        assertFalse("a closed overlay stays closed", overlay.isShowing)
     }
 
     @Test

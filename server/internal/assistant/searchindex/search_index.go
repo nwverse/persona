@@ -427,7 +427,7 @@ func (s *Component) searchRead(ctx context.Context, st searchStore, c proto.Sess
 		// moves past it.
 		items := spaceborrow.Without(c.SessionID, page.Items)
 		rows, _, _ := aisearch.IndexRows(items, page.CommittedToSeq)
-		_, last, live := aisearch.IndexRows(page.Items, page.CommittedToSeq)
+		last, live := searchMark(page.Items, page.CommittedToSeq)
 		after := max(cur.afterSeq, last)
 		history := page.History
 		if history == "" {
@@ -459,6 +459,19 @@ func (s *Component) searchRead(ctx context.Context, st searchStore, c proto.Sess
 		}
 	}
 	return cur, false, nil
+}
+
+// searchMark is the last and live of aisearch.IndexRows over a whole page, skipped turns included, without building
+// its rows: last is the highest committed seq, live whether any item is past committed.
+func searchMark(items []proto.Item, committed *int) (last int, live bool) {
+	for _, it := range items {
+		if committed != nil && it.Seq > *committed {
+			live = true
+			continue
+		}
+		last = max(last, it.Seq)
+	}
+	return last, live
 }
 
 // searchFetch is one page of a conversation's items after a seq: unfolded, without image data.
