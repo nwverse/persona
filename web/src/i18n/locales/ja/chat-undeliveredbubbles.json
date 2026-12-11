@@ -24,5 +24,11 @@
   "background_tasks_fallback_other": "バックグラウンドタスク {count} 件が実行中（{tasks}）— 終了すると自動で送信されます",
   "background_tasks_fallback_no_desc_one": "バックグラウンドタスク {count} 件が実行中 — 終了すると自動で送信されます",
   "background_tasks_fallback_no_desc_other": "バックグラウンドタスク {count} 件が実行中 — 終了すると自動で送信されます",
-  "stop_background_and_send": "バックグラウンドタスクを停止して送信"
+  "stop_background_and_send": "バックグラウンドタスクを停止して送信",
+  "send_now": "今すぐ送信",
+  "send_now_title": "このメッセージを今すぐ送信しますか？",
+  "send_now_body": "現在のターンを先に中断し（実行中のコマンドも停止します）、その後すぐにこのメッセージを送信します。",
+  "send_now_confirm": "中断して送信",
+  "wait_activity": "{activity}（{duration}）",
+  "waited": "{duration}待機中"
 }
