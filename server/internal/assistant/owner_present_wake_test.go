@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,9 +46,7 @@ func TestOwnerPresentWakesSupervisorOnAppOnlineAndDedupes(t *testing.T) {
 		t.Fatal("FleetEvent(EventClients) not handled")
 	}
 
-	waitFor(t, "supervisor woken on app online", func() bool {
-		return len(sentTextsTo(f, "sup1")) == 1
-	})
+	waitFor(t, "supervisor woken on app online", func() bool { return len(sentTextsTo(f, "sup1")) == 1 })
 	first := sentTextsTo(f, "sup1")[0]
 	if !strings.Contains(first, "<persona-supervision") || !strings.Contains(first, "重新发卡") {
 		t.Fatalf("unexpected wake message: %q", first)
@@ -59,7 +58,6 @@ func TestOwnerPresentWakesSupervisorOnAppOnlineAndDedupes(t *testing.T) {
 	s.FleetEvent(context.Background(), assistantwire.EventClients, onlineRaw)
 	s.ownerAppeared(context.Background(), "user_spoke", "other_chat")
 	<-time.After(100 * time.Millisecond)
-
 	if got := len(sentTextsTo(f, "sup1")); got != 1 {
 		t.Fatalf("supervisor nudged %d times for the same matter, want 1", got)
 	}
@@ -87,9 +85,7 @@ func TestOwnerPresentWakesSupervisedTaskOnUserSpokeAndDedupes(t *testing.T) {
 	// User speaks in an unrelated conversation.
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "other_chat"})
 
-	waitFor(t, "supervisor receives owner_present supervision message", func() bool {
-		return len(sentTextsTo(f, "conv1")) == before+1
-	})
+	waitFor(t, "supervisor receives owner_present supervision message", func() bool { return len(sentTextsTo(f, "conv1")) == before+1 })
 	sent := sentTextsTo(f, "conv1")
 	msg := sent[len(sent)-1]
 	if !strings.Contains(msg, "signal=owner_present") || !strings.Contains(msg, todo.ID) {
@@ -100,7 +96,6 @@ func TestOwnerPresentWakesSupervisedTaskOnUserSpokeAndDedupes(t *testing.T) {
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "other_chat"})
 	s.ownerAppeared(ctx, "app_online", "")
 	<-time.After(150 * time.Millisecond)
-
 	if got := len(sentTextsTo(f, "conv1")); got != before+1 {
 		t.Fatalf("supervisor got %d messages for same task wait, want %d", got, before+1)
 	}
@@ -142,18 +137,23 @@ func TestOwnerPresentSkipsWhenLiveOwnerCardAlreadyPending(t *testing.T) {
 }
 
 // The triage's wake (ownerwords/triage/wake.go, #29394) goes to the task's supervisor as a supervision message with its
-// text; each one is its own entry, so a second one waiting with the first does not replace it.
+// text; each one is its own entry, so a second one waiting with the first does not replace it, and a later one is told
+// although the task's Agent said nothing new meanwhile.
 func TestOwnerWordsWakeTellsTheTasksSupervisor(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
-	h, ctx := ownerWordsHost{s: s}, context.Background()
+	h, ctx, a := ownerWordsHost{s: s}, context.Background(), todo.Agents[0]
 	if got := h.Supervisor(ctx, todo.ID); got != "conv1" || h.Supervisor(ctx, "todo_none") != "" {
 		t.Fatalf("Supervisor = %q, want conv1, and none for a task it does not have", got)
 	}
-	before := len(sentTextsTo(f, "conv1"))
+	f.setSessions(a.MachineID, proto.Session{SessionID: a.SessionID, MachineID: a.MachineID, Agent: "claude", Status: proto.StatusWorking,
+		State: proto.StateWorking, LastText: "Still on the login page", UpdatedAt: time.Now()})
+	told := func(words ...string) bool {
+		all := strings.Join(sentTextsTo(f, "conv1"), "\n")
+		return strings.Contains(all, "signal=owner_words") && !slices.ContainsFunc(words, func(w string) bool { return !strings.Contains(all, w) })
+	}
 	h.WakeSupervisor(todo.ID, "line:1", "the owner said: go ahead")
 	h.WakeSupervisor(todo.ID, "line:2", "the owner said: not on Friday")
-	waitFor(t, "the supervisor told both", func() bool {
-		all := strings.Join(sentTextsTo(f, "conv1")[before:], "\n")
-		return strings.Contains(all, "signal=owner_words") && strings.Contains(all, "go ahead") && strings.Contains(all, "not on Friday")
-	})
+	waitFor(t, "the supervisor told both", func() bool { return told("go ahead", "not on Friday") })
+	h.WakeSupervisor(todo.ID, "line:3", "the owner said: Monday then")
+	waitFor(t, "the supervisor told the third", func() bool { return told("Monday then") })
 }
