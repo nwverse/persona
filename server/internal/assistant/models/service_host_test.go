@@ -893,14 +893,15 @@ func launcherTestService(t *testing.T) (*Component, http.Handler) {
 	return s, h
 }
 
-// modelRequest is the root's modelRequest: method on the model configuration, or on its purpose id.
+// modelRequest is the root's modelRequest: method on the model configuration, or on its purpose id (on serviceHost,
+// or on a host a test wrapped around it).
 func modelRequest(s *Component, method, id, body string) *httptest.ResponseRecorder {
 	path := "/api/v1/model-config"
 	if id != "" {
 		path += "/purposes/" + id
 	}
 	r := httptest.NewRecorder()
-	s.host.(*serviceHost).ServeHTTP(r, httptest.NewRequest(method, path, strings.NewReader(body)))
+	s.host.(http.Handler).ServeHTTP(r, httptest.NewRequest(method, path, strings.NewReader(body)))
 	return r
 }
 

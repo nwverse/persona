@@ -3,12 +3,14 @@ package models
 import (
 	"context"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// What the tests of the start routes (start_preset_routes_test.go and session_start_options_test.go, moved here from
-// the root package for #7891) need beyond serviceHost: copies of the root's test fixtures they used, each saying what
-// of the root's it is. They carry the suffix SR so that tests moved here by another change at the same time cannot
-// declare the same name twice.
+// What the tests of the start routes (start_preset_routes_test.go and session_start_options_test.go) and the models
+// tests in models_moved_sr_test.go, moved here from the root package for #7891, need beyond serviceHost: copies of
+// the root's test fixtures they used, each saying what of the root's it is. They carry the suffix SR so that tests
+// moved here by another change at the same time cannot declare the same name twice.
 
 // saveTiersSR is the root's saveTiers (testkit_conversation): a model profile with these tiers in use.
 func saveTiersSR(t *testing.T, s *Component, tiers map[string]ModelTier) {
@@ -44,4 +46,15 @@ func guestServiceSR(t *testing.T) (*serviceHost, *Component) {
 	t.Helper()
 	f := newFakeHub().withMachine()
 	return f, newTestService(t, f)
+}
+
+// readonlyTaskServiceSR is the root's readonlyTaskService (testkit_task): the hub with the machine box, whose launcher
+// list names Claude Code, and the component on it with no database.
+func readonlyTaskServiceSR(t *testing.T) (*Component, *serviceHost) {
+	t.Helper()
+	f := newFakeHub()
+	f.sessions["box"] = nil
+	f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude"}}
+	f.ownModels = true
+	return newStorelessService(t, f), f
 }
