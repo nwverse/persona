@@ -1054,8 +1054,11 @@ chat's progress, each Agent's last words, to-do conclusions) and chat summaries,
   30–40 tokens a second (#4350: with 12 KB and 25 points a third of the calls ran out of the 3 minutes they had then). The input starts with the
   owner's today (in their zone), which the prompt reads dates without a year against (a chat's summary writes "12-04"), and each candidate's `when`
   is kept between the source's earliest day (a project stretch's first line, a chat's oldest day file) and today (`distillWhen`): a date after
-  today goes a year back and one before the source whole years forward when that lands it in range; any other date out of range, like a
-  missing one, becomes today. A point dated a year early would otherwise sort as old and be the first to go when a topic is over its limit. A project call that ran out of time, or whose answer did not fit even in twice the room, is tried
+  today goes a year back when that lands it in range. A date before the source goes whole years forward the same way only when the text the
+  call sent does not write its year and month together ("2025-03-10", "2025/3/10", "2025.03", or the CJK year and month marks): then the year was the model's guess. One the
+  text writes out stays as it is, because the earliest day may be later than the source's real first day (text retention, `kb.text_days`,
+  removes a chat's oldest day files). Any other date out of range, like a missing one, becomes today. A point dated a year early would
+  otherwise sort as old and be the first to go when a topic is over its limit. A project call that ran out of time, or whose answer did not fit even in twice the room, is tried
   again (after the usual wait) with half the lines it carried, at least 2, halving again while it keeps failing; a success lifts the cap. A name matching a topic's name or alias (`normName`, as projects match) files it there; a new name opens a topic, at most 4 a call and 150 in all (the
   rest of that call's points for new topics are dropped and logged). How far a source was read is its mark, `.topics.json` in its directory: a project's line count and the size of
   `log.md` when it read to the end (an unchanged size means nothing new, and the timeline is not read again), a chat's summary hash. The first pass over existing timelines is the

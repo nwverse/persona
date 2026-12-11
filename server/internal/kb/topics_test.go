@@ -126,24 +126,36 @@ func TestDistillFilesCandidatesUnderTopics(t *testing.T) {
 // A candidate's date is kept inside what its source supports: between the source's earliest day and today.
 func TestDistillWhen(t *testing.T) {
 	const today, floor = "2026-12-11", "2026-11-22"
-	for _, c := range []struct{ when, floor, want string }{
-		{"2026-12-04", floor, "2026-12-04"}, // in range: as written
-		{"", floor, today},                  // unknown: today, as before
-		{"2025-12-04", floor, "2026-12-04"}, // "12-04" put a year early
-		{"2024-12-04", floor, "2026-12-04"}, // two years early
-		{"2025-11-10", floor, today},        // no year lands it in range
-		{"2026-12-30", floor, today},        // after today, a year back is before the source
-		{"2026-12-30", "", "2025-12-30"},    // after today, no earliest day known: a year back
-		{"2027-01-02", "2026-01-01", "2026-01-02"},
-		{"2025-12-04", "", "2025-12-04"}, // no earliest day: an old date stays
-		{"2023-02-28", "2024-02-01", "2024-02-28"},
+	for _, c := range []struct{ when, floor, text, want string }{
+		{"2026-12-04", floor, "", "2026-12-04"},           // in range: as written
+		{"", floor, "", today},                            // unknown: today, as before
+		{"2025-12-04", floor, "12-04 测了搜索", "2026-12-04"}, // "12-04" put a year early
+		{"2024-12-04", floor, "", "2026-12-04"},           // two years early
+		{"2025-11-10", floor, "", today},                  // no year lands it in range
+		{"2026-12-30", floor, "", today},                  // after today, a year back is before the source
+		{"2026-12-30", "", "", "2025-12-30"},              // after today, no earliest day known: a year back
+		{"2026-12-30", "", "2026-12-30 定的", "2025-12-30"}, // after today: written out or not, never kept
+		{"2027-01-02", "2026-01-01", "", "2026-01-02"},
+		{"2025-12-04", "", "", "2025-12-04"}, // no earliest day: an old date stays
+		{"2023-02-28", "2024-02-01", "", "2024-02-28"},
+		// The chat's oldest day files were cleaned up (text retention), so floor is later than its first day: an old
+		// date the summary writes out with its year is believed, in any of the usual forms.
+		{"2025-03-10", "2026-01-15", "2025-03-10 定了每轮最多重写 3 个项目", "2025-03-10"},
+		{"2025-03-10", "2026-01-15", "2025年3月10日定的", "2025-03-10"},
+		{"2025-03-10", "2026-01-15", "定于 2025/3/10", "2025-03-10"},
+		{"2025-03-10", "2026-01-15", "03-10 定了每轮最多重写 3 个项目", "2026-03-10"}, // no year written: corrected
+		// One date written out does not shield a yearless one next to it, nor does the year inside another number.
+		{"2025-12-04", floor, "2025-03-10 定了 X；12-04 测了搜索", "2026-12-04"},
+		{"2025-12-04", floor, "端口 120251 12-04 改的", "2026-12-04"},
+		// A project's stretch: its lines carry full dates, so a date in a year and month they write stays.
+		{"2025-12-20", "2025-12-28", "- 2025-12-20 10:00 · Agent · 定了 X\n- 2026-01-02 09:00 · Agent · 测了 Y", "2025-12-20"},
 	} {
-		if got := distillWhen(c.when, today, c.floor); got != c.want {
-			t.Errorf("distillWhen(%q, %q, %q) = %q, want %q", c.when, today, c.floor, got, c.want)
+		if got := distillWhen(c.when, today, distillBounds{floor: c.floor, text: c.text}); got != c.want {
+			t.Errorf("distillWhen(%q, %q, floor %q, text %q) = %q, want %q", c.when, today, c.floor, c.text, got, c.want)
 		}
 	}
 	// A leap day moved into a year without one is not a day the source can have meant.
-	if got := distillWhen("2024-02-29", "2026-03-10", "2025-01-01"); got != "2026-03-10" {
+	if got := distillWhen("2024-02-29", "2026-03-10", distillBounds{floor: "2025-01-01"}); got != "2026-03-10" {
 		t.Errorf("leap day = %q", got)
 	}
 }
@@ -154,7 +166,8 @@ func TestDistillCorrectsAChatsYearlessDates(t *testing.T) {
 	m := &topicModel{replies: []string{`{"points":[
 		{"topic":"知识库","kind":"fact","text":"热搜索约 85 毫秒","when":"2025-12-04"},
 		{"topic":"知识库","kind":"decision","text":"每轮最多重写 3 个项目","when":"2027-01-01"},
-		{"topic":"知识库","kind":"practice","text":"先看索引再改","when":"2026-11-30"}
+		{"topic":"知识库","kind":"practice","text":"先看索引再改","when":"2025-03-10"},
+		{"topic":"知识库","kind":"question","text":"索引要不要分片","when":"2026-11-30"}
 	]}`}}
 	e := testEngine(t, m)
 	e.SetClock(func() time.Time { return time.Date(2026, 12, 11, 4, 0, 0, 0, time.UTC) })
@@ -163,7 +176,7 @@ func TestDistillCorrectsAChatsYearlessDates(t *testing.T) {
 	}
 	putTopic(t, e, &Topic{Slug: "kb", Name: "知识库"}, topicFile{})
 	seedDistillChat(t, e.Store, &Chat{ID: "c", Kind: "group", Name: "群", People: []string{"someone"}},
-		"12-04 测了搜索：热搜索 85ms", nil)
+		"2025-03-10 定了先看索引再改；12-04 测了搜索：热搜索 85ms", nil)
 	for _, day := range []string{"2026-11-22", "2026-12-04"} {
 		if err := writeFile(e.Store.path(KindChat, "c", "messages", day+".md"), []byte("- 10:00 someone: 搜索\n")); err != nil {
 			t.Fatal(err)
@@ -182,7 +195,9 @@ func TestDistillCorrectsAChatsYearlessDates(t *testing.T) {
 			t.Errorf("%q: sources %+v, want one dated %s", p.Text, p.Sources, p.When)
 		}
 	}
-	want := map[string]string{"热搜索约 85 毫秒": "2026-12-04", "每轮最多重写 3 个项目": "2026-12-11", "先看索引再改": "2026-11-30"}
+	// The day files start 2026-11-22 (older ones cleaned up): the summary's own "2025-03-10" stays.
+	want := map[string]string{"热搜索约 85 毫秒": "2026-12-04", "每轮最多重写 3 个项目": "2026-12-11", "先看索引再改": "2025-03-10",
+		"索引要不要分片": "2026-11-30"}
 	if !maps.Equal(got, want) {
 		t.Errorf("dates = %v, want %v", got, want)
 	}
