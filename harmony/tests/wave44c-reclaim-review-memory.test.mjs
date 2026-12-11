@@ -76,13 +76,14 @@ test('an indeterminate removal clears the preview and offers a read-only invento
   const machine = 'machine-a';
   const resource = {resource_id: id, resource_kind: 'managed_worktree', path: '/work/a', can_reclaim: true};
   const calls = [];
+  let previews = 0;
   const repo = {
     async requestDirect(path, method, payload) {
       calls.push([method, path, payload]);
       if (payload.confirm) return {machine_id: machine, items: [{
         resource_id: id, resource_kind: resource.resource_kind, removed: false, skip_reason: 'operation_unknown'
       }]};
-      return {machine_id: machine, managed_worktrees: [{...resource, preview_token: payload.dry_run ? 'fresh' : ''}]};
+      return {machine_id: machine, managed_worktrees: [{...resource, preview_token: payload.dry_run ? 'preview-' + ++previews : ''}]};
     },
     async call() { return {manager: 'owner', workspace_cleanup_retention: '24h'}; }
   };
@@ -97,11 +98,18 @@ test('an indeterminate removal clears the preview and offers a read-only invento
   assert.equal(panel.receipt, '');
   assert.equal(panel.preview, undefined);
   assert.deepEqual(panel.items, []);
+  await panel.confirm(approved);
   await panel.load();
+  assert.deepEqual(calls.map(call => call[2]), [
+    {}, {dry_run: true}, {confirm: true, selections: [{resource_id: id, preview_token: 'preview-1'}]}, {}
+  ]);
   await panel.prepare(panel.items[0]);
+  await panel.confirm(approved);
   await panel.confirm(panel.preview);
-  assert.deepEqual(calls.map(call => call[0]), ['GET', 'POST', 'GET', 'POST']);
-  assert.deepEqual(calls[3][2], {confirm: true, selections: [{resource_id: id, preview_token: 'fresh'}]});
+  assert.deepEqual(calls.map(call => call[0]), ['GET', 'POST', 'POST', 'GET', 'POST', 'POST']);
+  assert.deepEqual(calls.slice(4).map(call => call[2]), [
+    {dry_run: true}, {confirm: true, selections: [{resource_id: id, preview_token: 'preview-2'}]}
+  ]);
   assert.match(source, /'w44c_reclaim_unknown' \? 'refresh' : 'retry'\), \(\) => \{ void this\.load\(\)/);
 });
 
@@ -127,8 +135,9 @@ test('openShare reads a 4 MiB Markdown snapshot and preserves its comments and e
   const markdown = 'a'.repeat(4 * 1024 * 1024 - 4) + '🌿';
   const response = bytes({review:{id:'abc',markdown}, comments:[{id:'c',body:'é'}], events:[{id:'e',event_kind:'status_change'}]});
   assert.ok(response.data.byteLength > Wire.maxBytes);
-  const client = reviewClient(async (path, method) => {
+  const client = reviewClient(async (path, method, _body, _type, _opId, _uploadLimit, responseLimit) => {
     assert.equal(path,'/api/v1/review-shares/abc'); assert.equal(method,'GET');
+    assert.equal(responseLimit, MAX_REVIEW_BODY_BYTES);
     return response;
   });
   const store = new ReviewCenterStore();
@@ -226,8 +235,28 @@ test('mixed background records use the last activity of each round and put zero 
   page.rounds=[{key:'round',value:{id:'r',start,until:start+10000,items:[{ts:start/1000+8}]}}];
   page.eventRows=[{key:'old',value:{kind:'message',at:'0001-01-01T00:00:00Z'}},
     {key:'new',value:{kind:'notice',at:new Date(start+9000).toISOString()}},
+    {key:'custom',value:{kind:'vendor_event',at:new Date(start+9000).toISOString()}},
+    {key:'report',value:{kind:'report',at:new Date(start+4000).toISOString()}},
     {key:'mid',value:{kind:'plan',at:new Date(start+2000).toISOString()}}];
-  assert.deepEqual(page.records.map(item=>item.key), ['new','round','mid','old']);
+  assert.deepEqual(page.records.map(item=>item.key), ['new','custom','round','report','mid','old']);
+});
+
+test('unrecognized audit kinds keep their label and a read-only summary of display fields', () => {
+  const source = read('components/PhoneBackgroundActivity.ets');
+  const helpers = between(source, 'function auditTitle(', '@ComponentV2');
+  const { auditTitle, auditSummary } = new Function('Wire', 'tr',
+    stripTypeScriptTypes(helpers) + '\nreturn {auditTitle, auditSummary}')(Wire, key => key);
+  const custom = {kind:'vendor_event', body:{label:'Published page', title:'Release', summary:'Release',
+    message:'Ready', status:'Approved', state:'Hidden fourth line', internal_id:'not displayed'}};
+  assert.equal(auditTitle(custom), 'Published page');
+  assert.equal(auditSummary(custom), 'Release · Ready · Approved');
+  assert.equal(auditTitle({kind:'receipt'}), 'receipt');
+  assert.equal(auditTitle({kind:'plan'}), 'w44c_audit_plan');
+  assert.equal(auditTitle({}), 'activity_record');
+  assert.equal(auditSummary({kind:'future',body:{title:{value:'internal'}, internal_id:'ignore'}}), '');
+  const card = between(source, '@Builder auditRecord(', '  private transcriptLabel(');
+  assert.match(card, /Text\(auditTitle\(item\)\)/);
+  assert.match(card, /if \(\['task', 'routed', 'answered'\]\.includes\(Wire\.text\(item, 'kind'\)\)\) \{\s*this\.disclosure/);
 });
 
 test('background activity reads plan references and the edited text actually sent from a manager feed page', async () => {

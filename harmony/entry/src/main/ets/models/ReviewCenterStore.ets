@@ -474,7 +474,8 @@ export class ReviewCenterStore {
       const repo = model.repo();
       let raw: Record<string, Object>;
       try {
-        const response = await repo.transport.requestBytes(reviewSharePath(cleanId), 'GET');
+        const response = await repo.transport.requestBytes(reviewSharePath(cleanId), 'GET', undefined,
+          'application/json', '', undefined, MAX_REVIEW_BODY_BYTES);
         if (!admit()) return undefined;
         if (response.data.byteLength > MAX_REVIEW_BODY_BYTES) throw new HttpFailure(0, 'response_too_large');
         const text = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(new Uint8Array(response.data));

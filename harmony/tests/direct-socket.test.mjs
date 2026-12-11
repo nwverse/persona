@@ -134,6 +134,37 @@ test('chat sends and photo uploads use their own outgoing limits and keep the no
   assert.deepEqual(calls, []);
 });
 
+test('a bounded binary GET cancels in the native destination on the first excess byte', async () => {
+  const client = transport(), rcp = globalThis.socketTestKit.rcp;
+  client.clientMetadata = () => ({platform:'harmony', version:'1', build:'1', os:{}});
+  const chunk = new ArrayBuffer(12 * 1024 * 1024), limit = chunk.byteLength * 2;
+  const path = '/api/v1/review-shares/abc';
+  let overflow = false, cancelled = 0, closed = 0;
+  rcp.Request = class {};
+  rcp.createSession = () => ({
+    close() { closed++; },
+    cancel() { cancelled++; },
+    async fetch(request) {
+      request.destination(chunk);
+      request.destination(chunk);
+      assert.equal(cancelled, 0);
+      if (overflow) {
+        request.destination(new ArrayBuffer(1));
+        assert.equal(cancelled, 1);
+        request.destination(chunk); // A callback already queued by the native adapter.
+        throw Error('cancelled');
+      }
+      return {statusCode:200, headers:{}};
+    }
+  });
+  const get = () => client.requestBytes(path, 'GET', undefined, 'application/json', '', undefined, limit);
+  assert.equal((await get()).data.byteLength, limit);
+  overflow = true;
+  await assert.rejects(get(), error => error.code === 'response_too_large' && !error.resultUnknown);
+  assert.equal(cancelled, 1);
+  assert.equal(closed, 2);
+});
+
 test('only an explicit old-hub refusal of the attachment destination permits a temp-file retry', async () => {
   const client = transport(), rcp = globalThis.socketTestKit.rcp;
   client.clientMetadata = () => ({platform: 'harmony', version: '1', build: '1', os: {}});

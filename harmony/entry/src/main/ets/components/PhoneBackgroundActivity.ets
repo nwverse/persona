@@ -43,6 +43,13 @@ interface BackgroundRecord {
   event?: BoundRow<Record<string, Object>>;
 }
 
+function auditTitle(item: Record<string, Object>): string {
+  const kind = Wire.text(item, 'kind').trim();
+  if (['plan', 'task', 'notice', 'message', 'routed', 'answered'].includes(kind)) return tr('w44c_audit_' + kind);
+  const label = Wire.text(Wire.object(item, 'body'), 'label').trim();
+  return label || kind || tr('activity_record');
+}
+
 function auditSummary(item: Record<string, Object>): string {
   const body = Wire.object(item, 'body');
   const kind = Wire.text(item, 'kind');
@@ -59,7 +66,7 @@ function auditSummary(item: Record<string, Object>): string {
     if (words) return words;
   }
   const lines = new Set<string>();
-  for (const field of ['title', 'question', 'answer', 'summary', 'text', 'message', 'reason']) {
+  for (const field of ['title', 'question', 'answer', 'summary', 'text', 'message', 'reason', 'status', 'state']) {
     const value = Wire.text(body, field).trim();
     if (value) lines.add(value);
     if (lines.size === 3) break;
@@ -243,7 +250,6 @@ export struct PhoneBackgroundActivity {
     const rounds = this.rounds.map((binding: BoundRow<BackgroundRound>) => binding.value);
     for (const binding of this.eventRows) {
       const event = binding.value, kind = Wire.text(event, 'kind'), at = Date.parse(Wire.text(event, 'at'));
-      if (!['plan', 'task', 'notice', 'message', 'routed', 'answered'].includes(kind)) continue;
       if (kind === 'routed' && Wire.text(Wire.object(event, 'body'), 'from') !== 'assistant' &&
           !activityFeedRound(rounds, kind, at)) continue;
       records.push({ key: binding.key, at, event: binding });
@@ -259,7 +265,7 @@ export struct PhoneBackgroundActivity {
 
   @Builder auditRecord(item: Record<string, Object>, at: number) {
     Column({ space: Tokens.spaceXs }) {
-      Text(tr('w44c_audit_' + Wire.text(item, 'kind')))
+      Text(auditTitle(item))
         .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(Colors.ink)
       if (auditSummary(item)) {

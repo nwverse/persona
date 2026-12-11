@@ -622,7 +622,13 @@ export class HubTransport {
     const chunks: Uint8Array[] = []; let received = 0, overLimit = false, dispatched = false;
     let retryUncachedAssistantGet = false;
     request.destination = (chunk: ArrayBuffer): void => {
-      if (received + chunk.byteLength > limit) { overLimit = true; session.cancel(request); return; }
+      if (overLimit) return;
+      if (received + chunk.byteLength > limit) {
+        overLimit = true;
+        chunks.length = 0;
+        session.cancel(request);
+        return;
+      }
       received += chunk.byteLength; chunks.push(new Uint8Array(chunk).slice());
     };
     try {
@@ -743,9 +749,11 @@ export class HubTransport {
     try { return utf8String(new Uint8Array(response.data), true); }
     catch (_) { throw new HttpFailure(0, 'response_invalid', true); }
   }
-  async requestBytes(path: string, method: string = 'GET', body?: ArrayBuffer, contentType: string = 'application/octet-stream', opId: string = '', requestLimit: number = MAX_BINARY_BYTES): Promise<BytesResponse> {
+  async requestBytes(path: string, method: string = 'GET', body?: ArrayBuffer, contentType: string = 'application/octet-stream',
+    opId: string = '', requestLimit: number = MAX_BINARY_BYTES, responseLimit: number = MAX_BINARY_BYTES): Promise<BytesResponse> {
     if (body && body.byteLength > requestLimit) throw new HttpFailure(0, 'request_too_large');
-    return this.requestData(path, method, body, contentType, MAX_BINARY_BYTES, opId);
+    if (!Number.isSafeInteger(responseLimit) || responseLimit < 0) throw new HttpFailure(0, 'invalid_response_limit');
+    return this.requestData(path, method, body, contentType, Math.min(responseLimit, MAX_BINARY_BYTES), opId);
   }
   async putMeetingGap(path:string,data:ArrayBuffer):Promise<string>{
     if(!this.streamNetwork || !/^\/api\/v1\/recordings\/[0-9a-f-]{36}\/audio\?at=\d+(?:\.\d+)?$/.test(path) || !data.byteLength || data.byteLength%2 || data.byteLength>64000)
