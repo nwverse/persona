@@ -2113,13 +2113,13 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (recording the policy's verdict on the signal itself), and its `Host` asks only for a to-do's title and priority and
   the small model, so no root type is in its signatures. The policy in effect stays the root's record
   (`supervisionDigestPolicy`), filled from `PolicyOf`'s values, so the component exports no record. The digest, its
-  gate, the signals, the dedup and the settings compile unchanged through one-line forwarders in the wire file. The rest of step 5 stays in the root for now: the
-  gate and the batch hold and release the supervise book's signals under its lock, the signals declare
-  `superviseSignal` and the supervise book that the root's other supervise, task and to-do files use directly, the
-  dedup and the queue reserve and requeue those signals in the relay book, the duplicate hints read the to-do book and
-  the plan, and the review delivery is held by `supervise_review.go`, which waits for #24898. The root's integration
-  tests run the policy through a whole `Service` and stay in the root; the component's own tests run on a
-  `platformtest.FakeBase` with fake notices.
+  gate, the signals, the dedup and the settings compile unchanged through one-line forwarders in the wire file. The rest
+  of step 5 stays in the root for now: the gate and the batch hold and release the supervise book's signals under its
+  lock, the signals declare `superviseSignal` and the supervise book that the root's other supervise, task and to-do
+  files use directly, the dedup and the queue reserve and requeue those signals in the relay book, the duplicate hints
+  read the to-do book and the plan, and the review delivery is held by `supervise_review.go`, which waits for #24898.
+  The root's integration tests run the policy through a whole `Service` and stay in the root; the component's own tests
+  run on a `platformtest.FakeBase` with fake notices.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
