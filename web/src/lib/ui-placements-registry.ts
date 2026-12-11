@@ -236,23 +236,46 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/extensions.published-sign-out", "core/extensions.published-delete"),
   ],
   "files.browser-toolbar-and-menu": [
-    items("core/files.browser-toolbar", "core/files.tree", "core/files.hidden-files", "core/files.new-folder",
-      "core/files.new-text", "core/files.upload", "core/files.open", "core/files.download", "core/files.rename",
-      "core/files.move", "core/files.copy-to", "core/files.copy-path", "core/files.delete"),
+    {
+      ...items("core/files.browser-toolbar", "core/files.tree", "core/files.hidden-files", "core/files.new-folder",
+        "core/files.new-text", "core/files.upload", "core/files.open", "core/files.download", "core/files.rename",
+        "core/files.move", "core/files.copy-to", "core/files.copy-path", "core/files.delete"),
+      migratedHosts: [
+        "web/src/views/session/FilesPanel.tsx",
+        "web/src/views/session/files/FileView.tsx",
+        "web/src/views/session/files/FileOps.tsx",
+        "web/src/views/session/files/FileSelection.tsx",
+        "web/src/views/FileOpenPage.tsx",
+      ],
+    },
   ],
   "files.preview-surface": [
     surface("core/files.preview"),
     {
       ...items("core/files.preview-toolbar", "core/files.view-mode", "core/files.edit", "core/files.review-comments",
-        "core/files.publish-review", "core/files.preview-reload", "core/files.preview-history"),
-      migratedHosts: ["web/src/views/session/files/FileView.tsx"],
-      pendingEntries: ["core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter"],
+        "core/files.publish-review", "core/files.preview-reload", "core/files.preview-history",
+        "core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter"),
+      migratedHosts: [
+        "web/src/views/session/files/FileView.tsx",
+        "web/src/views/session/PreviewPanel.tsx",
+        "web/src/views/session/files/ArchiveView.tsx",
+      ],
     },
   ],
   "files.workspace-tabs-and-git": [
-    items("core/files.workspace-tabs", "core/files.workspace-browser", "core/files.workspace-git", "core/files.workspace-changes",
-      "core/files.workspace-review", "core/files.git-refresh", "core/files.git-history", "core/files.diff-scope",
-      "core/files.diff-view", "core/files.review-commit", "core/files.worktree-menu"),
+    {
+      ...items("core/files.workspace-tabs", "core/files.workspace-browser", "core/files.workspace-git", "core/files.workspace-changes",
+        "core/files.workspace-review", "core/files.git-refresh", "core/files.git-history", "core/files.diff-scope",
+        "core/files.diff-view", "core/files.review-commit", "core/files.worktree-menu"),
+      migratedHosts: [
+        "web/src/views/session/GitPanel.tsx",
+        "web/src/views/session/ChangesPanel.tsx",
+        "web/src/views/session/ReviewPanel.tsx",
+        "web/src/views/session/FilesPanel.tsx",
+        "web/src/views/SidePanel.tsx",
+        "web/src/views/WorktreeActions.tsx",
+      ],
+    },
   ],
   "inbox.detail-toolbar-and-reply": [
     items("core/inbox.detail-toolbar", "core/inbox.link-task", "core/inbox.create-todo", "core/inbox.open-source",
@@ -420,9 +443,18 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/tasks.detail-content"),
   ],
   "terminal.history-and-pane-actions": [
-    items("core/terminal.history-and-pane-actions", "core/terminal.new", "core/terminal.history", "core/terminal.rename-tab",
-      "core/terminal.close-tab", "core/terminal.shortcuts", "core/terminal.wrap", "core/terminal.files",
-      "core/terminal.settings", "core/terminal.reconnect", "core/terminal.pane-actions"),
+    {
+      ...items("core/terminal.history-and-pane-actions", "core/terminal.new", "core/terminal.history", "core/terminal.rename-tab",
+        "core/terminal.close-tab", "core/terminal.shortcuts", "core/terminal.wrap", "core/terminal.files",
+        "core/terminal.settings", "core/terminal.reconnect", "core/terminal.pane-actions"),
+      migratedHosts: [
+        "web/src/views/terminal/TerminalPage.tsx",
+        "web/src/views/terminal/ShellPage.tsx",
+        "web/src/views/terminal/ShellTabs.tsx",
+        "web/src/views/session/TerminalPanel.tsx",
+        "web/src/views/session/terminal/PaneActions.tsx",
+      ],
+    },
     protectedSurface("core/terminal.active-pane"),
   ],
   "todos.detail-and-selection-actions": [
