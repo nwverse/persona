@@ -1,4 +1,4 @@
-package assistant
+package owndb
 
 import (
 	"context"
@@ -11,7 +11,12 @@ import (
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
-func dropShared(ctx context.Context, home, shared string, yes bool, out io.Writer) error {
+// DropShared is drop-shared-tables' work (the root's DropSharedCommand reads hub.json for shared): once the built-in
+// manager's data moved into its own database, the hub's database at shared still has the manager's tables as they were
+// then, for a build from before switched back. It lists them on out and drops them only with yes, and only when its own
+// database has the data, the two databases are not one, and both are at a migration baseline this build knows.
+// manager_moved stays.
+func DropShared(ctx context.Context, home, shared string, yes bool, out io.Writer) error {
 	own := managerconf.ReadOwnDatabase(home)
 	if own.Moved.IsZero() || (own.URL == "" && own.Name == "") {
 		return errors.New("the built-in manager's data has not moved into its own database: its tables in the hub's database are the ones in use")
