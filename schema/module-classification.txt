@@ -309,6 +309,7 @@ go server/internal/assistant/spaceprofile/spaceprofileadapt core
 go server/internal/assistant/startdefaults core
 go server/internal/assistant/startfailure core
 go server/internal/assistant/startops core
+go server/internal/assistant/suggestnext core
 go server/internal/assistant/supervisequeue core
 go server/internal/assistant/supervisequeue/integration core
 go server/internal/assistant/supervisionrole core

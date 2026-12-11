@@ -2089,6 +2089,19 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `info_use.go`'s `infoTagTurnStart`. The root's integration tests run the tagging through a whole `Service` and reach
   the turn's budget and a direct tagging through `hooks.go`; the failure text and the budget's default are the
   component's own tests, on a `platformtest.FakeBase`.
+- **The next-message suggestion** is `assistant/suggestnext` (#7891): when a turn ends, the next step the agent's
+  final work report offers, or for an opted-in chat an app has open, one line the small model proposes; kept per
+  session until a new turn or a message takes it away, and shown on the session lists with the fill-only treatment of
+  a risky suggestion. `suggest_next.go` moved with the codemod (`server/scripts/assistant_extract/suggestnext.map`
+  has the replay command and the hand edits). The suggestions' book is the component's; the root reaches it through
+  `s.suggestNext()` (`suggestnext_wire.go`, with its `Host` over `platform.Base`), which makes it on first use in the
+  `Service` field that held the book, so the `Service` gains no field and `service.go` changes only that line. Its
+  `Host` asks in its own words: whether the switch is on (so `Settings` stays out of it), whether an app has the
+  session open, whether the turn failed, the last turn of a list, one item whole, and the reply's final work record;
+  the root's helpers behind them stay in their files, so nothing is copied. The risky words the work agents share
+  reach `Decorate` as a func value from the root. `fleet_sessions.go` and `service.go` compile unchanged through
+  one-line forwarders in the wire file. The root's integration tests run the suggestion through a whole `Service` and
+  reach it through `hooks.go`; the pure tests, and those of the book on a `platformtest.FakeBase`, are the component's.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

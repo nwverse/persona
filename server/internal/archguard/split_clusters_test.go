@@ -269,6 +269,11 @@ var movedClusters = []struct {
 	// that service.go, memory_assemble_entry.go, the extensions' trust and the exit tagging call) matches no prefix;
 	// info_use.go (the uses of what was tagged) and the root's integration tests keep their files' names.
 	{"assistant", "assistant/infotag", []string{"info_tag"}, nil},
+	// The next-message suggestion (#7891): each session's suggestion after a turn, from the agent's final work report
+	// or the small model, and how the session lists show it. suggestnext_wire.go (the accessor, the Host and the
+	// forwarders fleet_sessions.go and service.go call) matches no prefix; the root's integration tests keep their
+	// file's name.
+	{"assistant", "assistant/suggestnext", []string{"suggest_next"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
