@@ -51,12 +51,8 @@ type Host interface {
 	HistoryRewound(machine string, sid string)
 	// Hub is the hub's device calls; nil when the assistant runs without a hub.
 	Hub() ports.Hub
-	// InputPreviews is a logical conversation's user-input previews, read across its segments.
-	InputPreviews(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, raw json.RawMessage) (json.RawMessage, error)
 	// IsMain says whether machine's session sid is the main conversation (machine "": on any machine).
 	IsMain(ctx context.Context, machine string, sid string) bool
-	// ItemsWindow is a logical conversation's window of items around a position, read across its segments.
-	ItemsWindow(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, raw json.RawMessage) (json.RawMessage, error)
 	// ListedSession is machine's session sid as it lists it, marked an assistant's by its machine; false when the
 	// machine lists none.
 	ListedSession(ctx context.Context, machine string, sid string) (proto.Session, bool)
