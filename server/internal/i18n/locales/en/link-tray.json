@@ -57,7 +57,7 @@
   "passive_cannot_listen": "Can't listen",
   "starting": "Starting…",
   "service_missing": "The background service isn't installed",
-  "service_missing_hint": "Click Install background service. It starts when you sign in to Windows and keeps this computer connected.",
+  "service_missing_hint": "Click Install background service. It starts when you sign in to Windows and keeps this computer connected to the Persona server.",
   "link_not_running": "Persona Link isn't running",
   "link_not_running_hint": "The background service restarts it within seconds. If this stays, click Restart background service.",
   "task_state": "Background service: {state}",
