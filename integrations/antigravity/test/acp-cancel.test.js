@@ -269,38 +269,9 @@ test('cancel with no agy running starts none and resolves', async (t) => {
   assert.deepEqual(received(record), [], 'no agy process was started')
 })
 
-test('prompt inactivity resets only on updates for the active session', async (t) => {
+test('ACP leaves a native prompt open for its owner to cancel', async (t) => {
   const { record } = scratch(t)
-  const acp = new AgyAcpClient({ bin: process.execPath, args: [FAKE, '--record', record, 'acp'], promptInactivityMs: 350 })
-  t.after(() => acp.stop())
-  assert.deepEqual(await acp.prompt(SESSION, [{ type: 'text', text: 'updates' }]), { stopReason: 'end_turn' })
-  await assert.rejects(acp.prompt(SESSION, [{ type: 'text', text: 'unrelated-updates' }]), /prompt inactive for 350ms/)
-  // The watchdog only ends the hub-side wait: session/cancel would kill the session's background work (#19389).
-  await delay(150)
-  assert.equal(received(record).some((m) => m.method === 'session/cancel'), false)
-  assert.equal(acp.pending.size, 0)
-})
-
-test('prompt inactivity pauses for permission and resumes after the answer', async (t) => {
-  const { record } = scratch(t)
-  let answerPermission
-  const acp = new AgyAcpClient({ bin: process.execPath, args: [FAKE, '--record', record, 'acp'], promptInactivityMs: 350,
-    onPermissionRequest: () => new Promise((resolve) => { answerPermission = resolve }) })
-  t.after(() => acp.stop())
-  const prompt = acp.prompt(SESSION, [{ type: 'text', text: 'ask' }])
-  const rejected = assert.rejects(prompt, /prompt inactive for 350ms/)
-  await until('permission request received', () => answerPermission, SLOW)
-  await delay(500)
-  assert.equal(acp.pending.size, 1)
-  assert.equal(received(record).some((m) => m.method === 'session/cancel'), false)
-  answerPermission(cancelled)
-  await rejected
-  assert.equal(acp.pending.size, 0)
-})
-
-test('a disabled prompt watchdog leaves cancellation to the caller', async (t) => {
-  const { record } = scratch(t)
-  const acp = new AgyAcpClient({ bin: process.execPath, args: [FAKE, '--record', record, 'acp'], promptInactivityMs: 0 })
+  const acp = new AgyAcpClient({ bin: process.execPath, args: [FAKE, '--record', record, 'acp'] })
   t.after(() => acp.stop())
   const prompt = acp.prompt(SESSION, [{ type: 'text', text: 'hold' }])
   await until('prompt reached the agent', () => received(record).some((m) => m.method === 'session/prompt'), SLOW)
@@ -427,19 +398,19 @@ test('start with empty image entries opens an idle session without prompting', a
   assert.equal(received(record).some((message) => message.method === 'session/prompt'), false)
 })
 
-test('a wedged prompt surfaces an error and recycles an otherwise idle ACP', async (t) => {
+test('a wedged prompt releases its foreground and preserves its ACP process', async (t) => {
   const logs = []
-  const { n, record, start, idle } = await agyRuntime(t, { runtime: { promptInactivityMs: 350, log: (line) => logs.push(line) } })
+  const { n, record, start } = await agyRuntime(t, { runtime: { foregroundLimitMs: 350, log: (line) => logs.push(line) } })
   const pid = await start('ignore-cancel')
   const row = () => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === pid)
-  await until('timeout published', () => row()?.turn_error?.includes('prompt inactive'), SLOW)
+  await until('timeout published', () => row()?.turn_error?.includes('could not confirm the turn result'), SLOW)
   assert.notEqual(row().status, 'working')
-  await until('isolated stalled worker is replaced immediately', () => logs.some((line) => line.includes('replacing the process')), SLOW)
-  await until('timed-out turn finishes recycling ACP', idle, SLOW)
   await n.peer.call('session.send', { session_id: pid, text: 'reply' })
   await until('next prompt completes', () => row()?.last_text === 'Finished.', SLOW)
   assert.equal(row().turn_error, undefined)
-  assert.equal(received(record).filter((m) => m.started).length, 2)
+  assert.equal(received(record).filter((m) => m.started).length, 1)
+  assert.equal(received(record).some(m => m.method === 'session/cancel'), false)
+  assert.equal(logs.some(line => line.includes('replacing the process')), false)
 })
 
 test('a wedged prompt preserves background work in a different session of the same ACP', async (t) => {
@@ -453,7 +424,7 @@ test('a wedged prompt preserves background work in a different session of the sa
       mkdirSync(logsDir, { recursive: true })
       transcript = join(logsDir, 'transcript.jsonl')
     },
-    runtime: { promptInactivityMs: 550, log: (line) => logs.push(line) },
+    runtime: { foregroundLimitMs: 550, log: (line) => logs.push(line) },
   })
   const row = (pid) => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === pid)
   const otherPid = toPersonaId(other)
@@ -470,11 +441,11 @@ test('a wedged prompt preserves background work in a different session of the sa
   await until('the shared worker has loaded the other session and its background task', () =>
     idle() && row(otherPid)?.background?.some((entry) => entry.id === task), SLOW)
   const pid = await start('ignore-cancel')
-  await until('timeout published', () => row(pid)?.turn_error?.includes('prompt inactive'), SLOW)
-  await until('timed-out turn finishes', idle, SLOW)
+  await until('timeout published', () => row(pid)?.turn_error?.includes('could not confirm the turn result'), SLOW)
+  assert.equal(row(pid)?.status, 'idle')
 
   await n.peer.call('session.send', { session_id: otherPid, text: 'reply' })
-  await until('the other session can still finish a turn', () => idle() &&
+  await until('the other session can still finish a turn', () =>
     received(record).filter((msg) => msg.method === 'session/prompt' && msg.params.sessionId === other).length === 2, SLOW)
   assert.equal(received(record).filter((msg) => msg.started).length, 1, 'both recovery paths must preserve the shared worker')
   assert.equal(logs.some((line) => line.includes('replacing the process')), false)
@@ -483,19 +454,20 @@ test('a wedged prompt preserves background work in a different session of the sa
 
 test('a wedged prompt leaves the shared worker running while another session has a permission request', async (t) => {
   const other = '22222222-3333-4444-8555-666666666667'
-  const { n, record, start, idle } = await agyRuntime(t, {
+  const { n, record, start } = await agyRuntime(t, {
     beforeStart: (agyDir) => mkdirSync(join(agyDir, 'brain', other), { recursive: true }),
-    runtime: { promptInactivityMs: 550 },
+    runtime: { foregroundLimitMs: 550 },
   })
   const otherPid = toPersonaId(other)
   await n.peer.call('session.send', { session_id: otherPid, text: 'ask' })
   await until('another session is waiting for permission', () => n.asked.length === 1, SLOW)
   const pid = await start('ignore-cancel')
   await until('only the stalled prompt reports an error', () => n.last('runtime.sessions')?.sessions.some((session) =>
-    session.session_id === pid && session.turn_error?.includes('prompt inactive')), SLOW)
+    session.session_id === pid && session.turn_error?.includes('could not confirm the turn result')), SLOW)
   assert.equal(received(record).filter((msg) => msg.started).length, 1)
   assert.equal((await n.peer.call('session.interrupt', { session_id: otherPid })).settled, true)
-  await until('the other prompt settles on the original worker', idle, SLOW)
+  await until('the other prompt settles on the original worker', () => n.last('runtime.sessions')?.sessions.some(
+    row => row.session_id === otherPid && row.status !== 'blocked' && row.status !== 'working'), SLOW)
   assert.equal(received(record).filter((msg) => msg.started).length, 1)
 })
 
@@ -530,7 +502,11 @@ test('interrupt does not answer settled when agy never ends the cancelled turn',
   const res = await n.peer.call('session.interrupt', { session_id: pid })
   assert.notEqual(res?.settled, true)
   assert.ok(received(record).some((m) => m.method === 'session/cancel'), 'the cancel was sent')
-  await until('the row is still working', () => status(pid) === 'working', SLOW)
+  await until('the local wait releases without a native cancel receipt', () => status(pid) !== 'working', SLOW)
+  await n.peer.call('session.send', { session_id: pid, text: 'reply' })
+  await until('next prompt actually reaches ACP', () => received(record).filter(m => m.method === 'session/prompt').length === 2, SLOW)
+  assert.equal(received(record).filter(m => m.method === 'session/cancel').length, 1)
+  assert.equal(received(record).filter(m => m.started).length, 1)
 })
 
 // #11108: agy's summary can still say running right after a confirmed cancel; that alone is not work. A new native

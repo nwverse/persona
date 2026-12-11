@@ -1,10 +1,12 @@
-import { statSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { nonDaemonShell } from "./background.js";
+import { completedReply } from "./map.js";
+import { explicitInput, lastRelevantStep, selectForegroundCompletion } from "./turn-lifecycle.js";
 
 interface Worker {
   proc: object | null;
   startedAt: number;
-  promptInactivityMs: number;
   loadedSessions: ReadonlyMap<string, { loadedAt?: number }>;
   isSessionLoaded(id: string): boolean;
 }
@@ -14,6 +16,7 @@ interface Task {
   kind: string;
   started_at?: string;
   command?: string;
+  [nonDaemonShell]?: true;
 }
 
 interface Inventory {
@@ -30,7 +33,19 @@ interface NativeState {
 export const PROBE_MS = 8 * 60_000;
 export const FOREGROUND_LIMIT_MS = 16 * 60_000;
 
-export function workFloor(worker: Worker, id: string) {
+export function promptProbeMs() {
+  const raw = process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS;
+  const value = Number(raw);
+  return raw && Number.isFinite(value) && value >= 0 ? Math.floor(value) : PROBE_MS;
+}
+
+export function waitPhase(elapsed: number, limit: number, probe: number, probed: boolean) {
+  if (elapsed >= limit) return "expired";
+  if (probe > 0 && elapsed >= probe && !probed) return "probe";
+  return "";
+}
+
+function workFloor(worker: Worker, id: string) {
   return Math.max(worker.startedAt, worker.loadedSessions.get(id)?.loadedAt ?? 0) - 2_000;
 }
 
@@ -57,7 +72,72 @@ function swarmWorkers(file: string, coordinator: string): string[] {
   }
 }
 
-export function createWorkProgress(dir: string, nativeWorking: (state?: NativeState) => boolean) {
+type Export = Parameters<typeof selectForegroundCompletion>[1];
+type Step = Export["steps"][number];
+type ForegroundTurn = Parameters<typeof selectForegroundCompletion>[0] & Foreground & {
+  baseMaxIndex: number;
+  workProbed?: boolean;
+  yielded?: boolean;
+};
+
+interface Foreground {
+  exportedBaseMax: number;
+  exportBaseInputs: number;
+  exportBranch: string;
+  inputCount: number;
+  foregroundAt: number;
+  wakeCheckedMax: number;
+  bgSettledIndex?: number;
+  exportProgressIndex?: number;
+}
+
+function currentExport(turn: Foreground, { branch, steps }: Export) {
+  if (branch !== turn.exportBranch) return false;
+  let inputs = turn.inputCount - turn.exportBaseInputs;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i]!;
+    if ((step.step_index ?? i) <= turn.exportedBaseMax) break;
+    if (explicitInput(step)) inputs--;
+  }
+  return inputs === 0;
+}
+
+export function exportProgress(turn: Foreground, exported: Export, now: number, epoch: number): number | undefined {
+  if (exported.branch !== turn.exportBranch) return;
+  const last = lastRelevantStep(exported.steps, turn.exportProgressIndex ?? turn.exportedBaseMax);
+  if (last?.type !== "PLANNER_RESPONSE" || last.step_index === undefined) return;
+  turn.exportProgressIndex = last.step_index;
+  const woke = turn.bgSettledIndex !== undefined && turn.wakeCheckedMax > turn.bgSettledIndex;
+  if (completedReply(last) && !woke) return;
+  const at = Math.min(now, Date.parse(last.created_at ?? "") - epoch);
+  return at > turn.foregroundAt && currentExport(turn, exported) ? at : undefined;
+}
+
+function waitsForSwarm(steps: readonly Step[], after: number) {
+  const last = lastRelevantStep(steps, after);
+  if (last?.step_index === undefined) return false;
+  if (last.type === "PLANNER_RESPONSE") return last.tool_calls?.some(isSwarmWait);
+  if (last.type !== "GENERIC" || !["PENDING", "RUNNING"].includes(last.status ?? "")) return false;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i]!;
+    if ((step.step_index ?? i) <= after || explicitInput(step)) break;
+    if (step.type === "PLANNER_RESPONSE") return isSwarmWait(step.tool_calls?.[last.step_index - (step.step_index ?? i) - 1]);
+  }
+  return false;
+}
+
+function isSwarmWait(call: unknown) {
+  return (call as { name?: string } | undefined)?.name === "swarm_wait";
+}
+
+type ForegroundDecision =
+  | { kind: "done"; reply: NonNullable<ReturnType<typeof selectForegroundCompletion>> }
+  | { kind: "probe"; diagnostic: object }
+  | { kind: "background" | "unknown" };
+
+export function createWorkProgress(dir: string, nativeWorking: (state?: NativeState) => boolean, timing: {
+  grace: number; quiet: number; probe: number; limit: number; epoch: number;
+}) {
   const generated = (id: string, ...parts: string[]) => join(dir, "brain", id, ".system_generated", ...parts);
 
   function writtenAt(id: string, requireContent: boolean) {
@@ -76,14 +156,13 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
   }
 
   function swarmProgress(worker: Worker, id: string, states: ReadonlyMap<string, NativeState>) {
-    const since = Math.max(Date.now() - (worker.promptInactivityMs || PROBE_MS), workFloor(worker, id));
+    const since = Math.max(Date.now() - (timing.probe || PROBE_MS), workFloor(worker, id));
     return swarmWorkers(generated(id, "swarm", "members.json"), id.toLowerCase()).some(child =>
-      nativeWorking(states.get(child)) && writtenAt(child, false) >= since);
+      nativeWorking(states.get(child)) && writtenAt(child, true) >= since);
   }
 
   // The worker can own tasks left by another turn, including one in a different loaded session.
   function protectsWorker(worker: Worker, id: string, states: ReadonlyMap<string, NativeState>, inventory: Inventory, finite: boolean) {
-    if (states.get(id)?.killed || !worker.isSessionLoaded(id)) return false;
     if (ownedTasks(worker, id, inventory).some(task => !finite || task.command || task.kind === "workflow" || task.kind === "agent")) return true;
     const floor = workFloor(worker, id);
     for (const [child, at] of inventory.invokedSubagents ?? []) {
@@ -92,8 +171,42 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
     return swarmProgress(worker, id, states);
   }
 
+  function shellSample(worker: Worker, id: string, inventory: Inventory) {
+    const floor = workFloor(worker, id);
+    const task = ownedTasks(worker, id, inventory).find(task =>
+      task[nonDaemonShell] && Date.parse(task.started_at ?? "") >= floor);
+    if (!task) return;
+    let bytes;
+    try {
+      const stat = lstatSync(generated(id, "tasks", task.id.slice(id.length + 1) + ".log"));
+      if (stat.isFile()) bytes = stat.size;
+    } catch {}
+    return { task: task.id, bytes };
+  }
+
+  function foreground(worker: Worker, id: string, turn: ForegroundTurn, exported: Export, now: number,
+    states: () => ReadonlyMap<string, NativeState>, tasks: () => Inventory): ForegroundDecision | undefined {
+    const phase = waitPhase(now - turn.foregroundAt, timing.limit, timing.probe, !!turn.workProbed);
+    const reply = selectForegroundCompletion(turn, exported, {
+      now, graceMs: timing.grace, quietMs: timing.quiet, since: workFloor(worker, id), tasks,
+      forceAfter: phase === "expired" ? timing.epoch + turn.foregroundAt : undefined,
+    });
+    if (reply) return { kind: "done", reply } as const;
+    if (!phase || turn.yielded) return;
+    const waiting = (waitsForSwarm(turn.liveSteps, turn.baseMaxIndex) ||
+      waitsForSwarm(exported.steps, turn.exportedBaseMax)) && currentExport(turn, exported);
+    const background = waiting && swarmProgress(worker, id, states());
+    if (phase === "expired") return { kind: background ? "background" : "unknown" } as const;
+    turn.workProbed = true;
+    const shell = shellSample(worker, id, tasks());
+    if (shell || background) return { kind: "probe", diagnostic: {
+      event: "agy_prompt_wait", session: id, ...shell, swarm: background,
+    } };
+    return undefined;
+  }
+
   return {
-    protectsWorker, swarmProgress,
+    protectsWorker, foreground,
     quiet(id: string) {
       const at = writtenAt(id, false);
       return at > 0 && Date.now() - at >= 60_000;
