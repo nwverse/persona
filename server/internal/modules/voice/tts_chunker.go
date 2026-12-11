@@ -17,9 +17,16 @@ import (
 // before a sentence end cuts it, later ones laterMinUnits, so a speech endpoint that charges a
 // fixed cost per request (and may synthesize slower than real time) gets fewer, longer pieces once
 // the first audio is on its way. An upper length bound splits cleanly at the last sentence end,
-// else on a weak pause, word boundary, or character boundary. Decimals, numeric punctuation,
-// common abbreviations, and URLs are not split, and light Markdown cleanup keeps syntax
-// characters from being read aloud.
+// else on a weak pause, word boundary, or character boundary, never inside a word or number.
+// Decimals, numeric punctuation, common abbreviations, and URLs are not split, and light Markdown
+// cleanup keeps syntax characters from being read aloud.
+//
+// For an endpoint that answers whole pieces (whole: nothing plays until a piece is synthesized in
+// full, so the first piece's length is the wait before the first sound), the first piece is
+// smaller, cut at the first weak pause after about 4 CJK characters or 2 words and at most about
+// 10 CJK characters or 5 words, and the second grows from it, to about 1.5 times its weight, so the
+// endpoint ramps up without the first audio waiting on a long piece. An endpoint that streams
+// audio within a piece keeps the shape above.
 
 // ttsChunkerConfig tunes streaming text-to-sentence boundaries.
 // Speech units count 1 per CJK character and 2 per non-CJK word so Chinese and English
@@ -42,6 +49,16 @@ type ttsChunkerConfig struct {
 	laterMaxUnits int
 	// maxRunes is the hard rune cap for subsequent pieces.
 	maxRunes int
+
+	// For an endpoint that answers whole pieces (ttsChunker.whole):
+	// wholeFirstWeakMinUnits is the speech weight before a weak pause cuts the first piece (default 4).
+	wholeFirstWeakMinUnits int
+	// wholeFirstMaxUnits is the most speech weight the first piece holds without a pause (default 10:
+	// 10 CJK characters or 5 words); the piece ends before the character or word that would pass it.
+	wholeFirstMaxUnits int
+	// wholeSecondPercent is the second piece's weight, in percent of the first's, before a sentence end
+	// or weak pause cuts it (default 150).
+	wholeSecondPercent int
 }
 
 const (
@@ -59,6 +76,10 @@ func defaultTTSChunkerConfig() ttsChunkerConfig {
 		laterMinUnits:     30,
 		laterMaxUnits:     90,
 		maxRunes:          240,
+
+		wholeFirstWeakMinUnits: 4,
+		wholeFirstMaxUnits:     10,
+		wholeSecondPercent:     150,
 	}
 }
 
@@ -88,16 +109,27 @@ func (c ttsChunkerConfig) normalized() ttsChunkerConfig {
 	if c.laterMaxUnits <= 0 {
 		c.laterMaxUnits = max(def.laterMaxUnits, c.maxUnits)
 	}
+	if c.wholeFirstWeakMinUnits <= 0 {
+		c.wholeFirstWeakMinUnits = def.wholeFirstWeakMinUnits
+	}
+	if c.wholeFirstMaxUnits <= 0 {
+		c.wholeFirstMaxUnits = def.wholeFirstMaxUnits
+	}
+	if c.wholeSecondPercent <= 0 {
+		c.wholeSecondPercent = def.wholeSecondPercent
+	}
 	return c
 }
 
 // ttsChunker accumulates streamed text deltas and emits speakable sentences.
 // Not safe for concurrent use; callers (ttsBridge) serialize calls under a lock.
 type ttsChunker struct {
-	cfg       ttsChunkerConfig
-	buf       strings.Builder
-	emitted   int
-	lineStart bool // whether the start of buf begins a new line
+	cfg        ttsChunkerConfig
+	whole      bool // the endpoint answers whole pieces: a smaller first piece, a second grown from it
+	buf        strings.Builder
+	emitted    int
+	firstUnits int  // speech weight of the turn's first piece
+	lineStart  bool // whether the start of buf begins a new line
 }
 
 func newTTSChunker(cfg ttsChunkerConfig) *ttsChunker {
@@ -124,6 +156,7 @@ func (c *ttsChunker) Flush() []string {
 func (c *ttsChunker) Reset() {
 	c.buf.Reset()
 	c.emitted = 0
+	c.firstUnits = 0
 	c.lineStart = true
 }
 
@@ -152,6 +185,9 @@ func (c *ttsChunker) drain(eof bool) []string {
 		c.buf.Reset()
 		c.buf.WriteString(rest)
 		if piece != "" {
+			if c.emitted == 0 {
+				c.firstUnits = ttsSpeechUnits(piece)
+			}
 			out = append(out, piece)
 			c.emitted++
 		}
@@ -164,8 +200,18 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 		return len(s)
 	}
 	first := c.emitted == 0
+	firstWeakMin, firstMaxUnits := c.cfg.firstWeakMinUnits, c.cfg.firstMaxUnits
+	if c.whole {
+		firstWeakMin, firstMaxUnits = c.cfg.wholeFirstWeakMinUnits, c.cfg.wholeFirstMaxUnits
+	}
 	minUnits, maxUnits := 0, c.cfg.maxUnits
+	// secondWeak: the second piece for an endpoint that answers whole pieces also ends at a weak pause
+	// once it has grown to its share of the first, so it stays near that size.
+	secondWeak := false
 	switch {
+	case c.emitted == 1 && c.whole:
+		minUnits = max(1, (c.firstUnits*c.cfg.wholeSecondPercent+99)/100)
+		secondWeak = true
 	case c.emitted == 1:
 		minUnits = c.cfg.secondMinUnits
 	case c.emitted > 1:
@@ -175,6 +221,7 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 	units := 0
 	runes := 0
 	inWord := false
+	wordStart := 0 // byte index where the current word began (while inWord)
 	inLinkTarget := false
 	linkLabelEnd := -1
 	urlEnd := -1
@@ -182,6 +229,31 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 	lastWeak := -1
 	atLineStart := c.lineStart
 	lineStartIdx := 0
+
+	// hardCut is where a piece that outgrew its bound without a pause ends at the rune s[i:next]: never
+	// inside a word or number (before the word and any symbols stuck to its front, such as "$" or an
+	// opening bracket), else after the rune, or before it with before set (the piece then holds at most
+	// its bound).
+	hardCut := func(i, next int, before bool) int {
+		if inWord {
+			cut := wordStart
+			for cut > 0 {
+				pr, psz := utf8.DecodeLastRuneInString(s[:cut])
+				if unicode.IsSpace(pr) || unicode.IsLetter(pr) || unicode.IsDigit(pr) || isCJK(pr) || isStrongPunct(pr) || isWeakPunct(pr) {
+					break
+				}
+				cut -= psz
+			}
+			if cut > 0 {
+				return cut
+			}
+			return next
+		}
+		if before && i > 0 {
+			return i
+		}
+		return next
+	}
 
 	for i := 0; i < len(s); {
 		r, sz := utf8.DecodeRuneInString(s[i:])
@@ -271,6 +343,7 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 			if !inWord {
 				units += 2
 				inWord = true
+				wordStart = i
 			}
 		case (r == '\'' || r == '-' || r == '\u2019' || r == '.' || r == ',' || r == ':') && inWord && next < len(s):
 			nr, _ := utf8.DecodeRuneInString(s[next:])
@@ -290,7 +363,7 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 		}
 
 		if unicode.IsSpace(r) {
-			if (!first && units >= 10) || (first && units >= c.cfg.firstWeakMinUnits) {
+			if (!first && units >= 10) || (first && units >= firstWeakMin) {
 				lastSpace = next
 			}
 		}
@@ -315,7 +388,10 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 				continue
 			}
 			end := consumeClosers(s, next)
-			if first && units >= c.cfg.firstWeakMinUnits {
+			if first && units >= firstWeakMin {
+				return end
+			}
+			if secondWeak && units >= minUnits {
 				return end
 			}
 			if (first && units >= 4) || (!first && units >= 12) {
@@ -323,14 +399,14 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 			}
 		}
 
-		if first && (units > c.cfg.firstMaxUnits || runes >= c.cfg.firstMaxRunes) {
+		if first && (units > firstMaxUnits || runes >= c.cfg.firstMaxRunes) {
 			if lastWeak > 0 {
 				return lastWeak
 			}
 			if lastSpace > 0 {
 				return lastSpace
 			}
-			return next
+			return hardCut(i, next, c.whole)
 		}
 		if !first && (units > maxUnits || runes >= c.cfg.maxRunes) {
 			if lastStrong > 0 {
@@ -342,7 +418,7 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 			if lastSpace > 0 {
 				return lastSpace
 			}
-			return next
+			return hardCut(i, next, false)
 		}
 
 		i = next

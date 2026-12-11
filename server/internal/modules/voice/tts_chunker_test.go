@@ -363,3 +363,143 @@ func TestTTSChunkerLaterPiecesGrow(t *testing.T) {
 		t.Fatalf("pieces %q: the over-long piece should end at its last sentence end", long)
 	}
 }
+
+// TestTTSChunkerWholePieceShape: for an endpoint that answers whole pieces, the first piece ends at the first weak
+// pause after 4 units and holds at most 10 (10 CJK characters or 5 words), never inside a word or number, and the
+// second grows to about 1.5 times the first; an endpoint that streams keeps today's shape. Fed one character at a
+// time, as a model streams, and all at once.
+func TestTTSChunkerWholePieceShape(t *testing.T) {
+	cases := []struct {
+		name   string
+		in     string
+		whole  []string
+		stream []string
+	}{
+		{
+			name:   "chinese: a hard cut at 10 characters, the rest is the second piece",
+			in:     "好的，我已经把会议纪要发到群里了。",
+			whole:  []string{"好的，我已经把会议纪要", "发到群里了。"},
+			stream: []string{"好的，我已经把会议纪要发到群里了。"},
+		},
+		{
+			name:   "chinese: the first weak pause after 4 characters, the second to 1.5 times",
+			in:     "我看了一下，明天上午十点有一个产品评审会，在三楼的大会议室，大概开一个小时。",
+			whole:  []string{"我看了一下，", "明天上午十点有一个产品评审会，", "在三楼的大会议室，大概开一个小时。"},
+			stream: []string{"我看了一下，明天上午十点有一个产品评审会，", "在三楼的大会议室，大概开一个小时。"},
+		},
+		{
+			name:   "chinese: a pause under 4 characters does not cut",
+			in:     "好的，马上查。明天上午十点有一个产品评审会。",
+			whole:  []string{"好的，马上查。", "明天上午十点有一个产品评审会。"},
+			stream: []string{"好的，马上查。", "明天上午十点有一个产品评审会。"},
+		},
+		{
+			name:   "english: five words at most, cut between words",
+			in:     "Sure, I checked the build on every machine and all of the tests passed. The report is in your inbox.",
+			whole:  []string{"Sure, I checked the build", "on every machine and all of the tests passed.", "The report is in your inbox."},
+			stream: []string{"Sure, I checked the build on every machine and all of the", "tests passed. The report is in your inbox."},
+		},
+		{
+			name:   "english: a number with its symbol stays whole",
+			in:     "This month we spent about $12,345.67 on servers, which is less than before.",
+			whole:  []string{"This month we spent about", "$12,345.67 on servers, which is less than before."},
+			stream: []string{"This month we spent about $12,345.67 on servers,", "which is less than before."},
+		},
+		{
+			name:   "mixed: a Latin word that fits stays in the first piece",
+			in:     "这个服务现在跑在Kubernetes上面，重启以后一切正常。",
+			whole:  []string{"这个服务现在跑在Kubernetes", "上面，重启以后一切正常。"},
+			stream: []string{"这个服务现在跑在Kubernetes上面，", "重启以后一切正常。"},
+		},
+		{
+			name:   "mixed: the cut falls before a Latin word, not inside it",
+			in:     "这个服务现在跑在了Kubernetes集群上，重启以后一切正常。",
+			whole:  []string{"这个服务现在跑在了", "Kubernetes集群上，重启以后一切正常。"},
+			stream: []string{"这个服务现在跑在了Kubernetes集群上，", "重启以后一切正常。"},
+		},
+		{
+			name:   "mixed: the cut falls before a number and its symbol, not inside them",
+			in:     "这个月服务器一共花了$12,345.67，比上个月少。",
+			whole:  []string{"这个月服务器一共花了", "$12,345.67，比上个月少。"},
+			stream: []string{"这个月服务器一共花了$12,345.67，", "比上个月少。"},
+		},
+		{
+			name:   "mixed: a decimal is never split",
+			in:     "这个数字是3.14159，后面还有很多位。",
+			whole:  []string{"这个数字是3.14159，", "后面还有很多位。"},
+			stream: []string{"这个数字是3.14159，", "后面还有很多位。"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, whole := range []bool{true, false} {
+				want := tc.stream
+				if whole {
+					want = tc.whole
+				}
+				byRune := newTTSChunker(defaultTTSChunkerConfig())
+				byRune.whole = whole
+				var got []string
+				for _, r := range tc.in {
+					got = append(got, byRune.Push(string(r))...)
+				}
+				got = append(got, byRune.Flush()...)
+				if !slices.Equal(got, want) {
+					t.Errorf("whole %v, one character at a time: pieces %q, want %q", whole, got, want)
+				}
+				atOnce := newTTSChunker(defaultTTSChunkerConfig())
+				atOnce.whole = whole
+				if got := feedChunker(atOnce, tc.in); !slices.Equal(got, want) {
+					t.Errorf("whole %v, all at once: pieces %q, want %q", whole, got, want)
+				}
+			}
+		})
+	}
+
+	// A new turn starts over: its first piece is small again.
+	c := newTTSChunker(defaultTTSChunkerConfig())
+	c.whole = true
+	feedChunker(c, "好的，我已经把会议纪要发到群里了。")
+	c.Reset()
+	if got, want := feedChunker(c, "我看了一下，明天上午十点有一个产品评审会。"), []string{"我看了一下，", "明天上午十点有一个产品评审会。"}; !slices.Equal(got, want) {
+		t.Fatalf("after Reset: pieces %q, want %q", got, want)
+	}
+}
+
+// TestTTSChunkerHardCutNeverSplitsAWord: a piece that outgrows its bound with no space or pause to cut at ends before
+// the word it reached, for every bound, so Latin words and numbers inside unspaced CJK text stay whole.
+func TestTTSChunkerHardCutNeverSplitsAWord(t *testing.T) {
+	in := "我们的服务在Kubernetes集群里跑了12345个小时再加上3.75天总共用掉$1,280.50的预算然后迁到了OpenStack上面继续跑"
+	words := []string{"Kubernetes", "12345", "3.75", "$1,280.50", "OpenStack"}
+	for _, whole := range []bool{true, false} {
+		for _, cfg := range []ttsChunkerConfig{
+			defaultTTSChunkerConfig(),
+			{firstMaxUnits: 7, wholeFirstMaxUnits: 7, maxUnits: 9, laterMaxUnits: 9},
+			{firstMaxUnits: 8, wholeFirstMaxUnits: 8, maxUnits: 11, laterMaxUnits: 11},
+			{firstMaxUnits: 12, wholeFirstMaxUnits: 12, maxUnits: 6, laterMaxUnits: 6},
+		} {
+			c := newTTSChunker(cfg)
+			c.whole = whole
+			var got []string
+			for _, r := range in {
+				got = append(got, c.Push(string(r))...)
+			}
+			got = append(got, c.Flush()...)
+			if strings.Join(got, "") != in {
+				t.Fatalf("whole %v, %+v: pieces %q lost text", whole, cfg, got)
+			}
+			if len(got) < 2 {
+				t.Fatalf("whole %v, %+v: pieces %q: the bounds should have cut the text", whole, cfg, got)
+			}
+			at := 0
+			for _, p := range got[:len(got)-1] {
+				at += len(p)
+				for _, w := range words {
+					if start := strings.Index(in, w); start < at && at < start+len(w) {
+						t.Fatalf("whole %v, %+v: pieces %q cut %q", whole, cfg, got, w)
+					}
+				}
+			}
+		}
+	}
+}
