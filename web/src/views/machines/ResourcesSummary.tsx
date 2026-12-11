@@ -30,6 +30,7 @@ import {
 import { useWidth } from "../../lib/use-width";
 import { documentPage, visiblePoll } from "../../lib/visible-poll";
 import { GaugeFace } from "../../ui/GaugeFace";
+import { Icon } from "../../ui/icons";
 import "./ResourcesSummary.css";
 
 /** The sections below the cards, each card's title going to its own. */
@@ -153,10 +154,25 @@ function TodayCard({ machines, metrics, onSection }: { machines: Machine[]; metr
   );
 }
 
+/** A polyline's value at `h`, straight between its points (flat before the first and after the last). */
+function along(pts: [number, number][], h: number): number | undefined {
+  if (!pts.length) return undefined;
+  if (h <= pts[0][0]) return pts[0][1];
+  for (let i = 1; i < pts.length; i++) {
+    const [a, va] = pts[i - 1];
+    const [b, vb] = pts[i];
+    if (h <= b) return b === a ? vb : va + ((h - a) / (b - a)) * (vb - va);
+  }
+  return pts[pts.length - 1][1];
+}
+
 /** Today so far as a curve over the day's 24 hours, the hours on the clock it has drawn, with the hub's pace: the usual
- *  day's curve (dotted) and today's on from now to the projection (dashed), shaped as the usual rest of the day. */
+ *  day's curve (dotted) and today's on from now to the projection (dashed), shaped as the usual rest of the day. A
+ *  pointer over it (or the arrow keys once it has focus) reads the curves at that hour: used so far up to now, the
+ *  projection after it, and the usual day's. */
 function TodayChart({ hours, today, used }: { hours: UsageHours; today: UsageHours["hours"]; used: number }) {
   const [ref, width] = useWidth<HTMLDivElement>();
+  const [at, setAt] = useState<number | null>(null);
   const pace = hours.pace;
   const height = 112;
   const last = today.at(-1);
@@ -190,9 +206,44 @@ function TodayChart({ hours, today, used }: { hours: UsageHours; today: UsageHou
     ? Array.from({ length: 25 - Math.ceil(now) }, (_, i) => Math.ceil(now) + i).map((h) => [h, used + (rest > 0 ? ((usualAt(h) - usualAt(now)) / rest) * (pace.projected - used) : ((h - now) / (24 - now || 1)) * (pace.projected - used))])
     : [];
   if (pace) projPts.unshift([now, used]);
-  const label = (v: number, kind: "res_now" | "res_projected_end" | "res_usual_end") => t(`machines.${kind}`, { tokens: formatTokens(v) });
+  const label = (v: number, kind: "res_now" | "res_projected_end" | "res_usual_end" | "res_used_at") => t(`machines.${kind}`, { tokens: formatTokens(v) });
+  // the two end labels: the larger value's above its point and the smaller's below its own, so they never cross
+  // (both used to sit on the same side and covered each other when the projection and a usual day were close)
+  const high = pace ? pace.projected >= usualDay : true;
+  const endTop = (v: number, above: boolean) => Math.min(height - 20, Math.max(-12, above ? y(v) - 22 : y(v) + 6));
+  // the hour read out: today's curve up to now, the projection after it, the usual day's beside it
+  const read = at === null ? null : {
+    h: at,
+    mine: at <= now ? along(todayPts, at) : along(projPts, at),
+    mineKind: at <= now ? ("res_used_at" as const) : ("res_projected_end" as const),
+    usual: pace ? usualAt(at) : undefined,
+  };
+  const pick = (clientX: number, box: DOMRect) => setAt(Math.round(Math.min(24, Math.max(0, ((clientX - box.left) / Math.max(1, box.width)) * 24))));
+  const step = (by: number) => setAt((h) => Math.min(24, Math.max(0, (h ?? Math.round(now)) + by)));
+  const tipLeft = read ? x(read.h) : 0;
+  const tipAlign = tipLeft < 70 ? "start" : tipLeft > width - 70 ? "end" : "middle";
   return (
-    <div className="rs-chart" ref={ref} role="img" aria-label={t("machines.res_chart_label")} style={{ height }}>
+    <div
+      className="rs-chart"
+      ref={ref}
+      role="group"
+      tabIndex={0}
+      aria-label={t("machines.res_chart_label")}
+      style={{ height }}
+      onPointerMove={(e) => pick(e.clientX, e.currentTarget.getBoundingClientRect())}
+      onPointerLeave={() => setAt(null)}
+      onBlur={() => setAt(null)}
+      onKeyDown={(e) => {
+        const by = ({ ArrowLeft: -1, ArrowRight: 1 } as Record<string, number>)[e.key];
+        if (by) {
+          e.preventDefault();
+          step(by);
+        } else if (e.key === "Home" || e.key === "End") {
+          e.preventDefault();
+          setAt(e.key === "Home" ? 0 : 24);
+        } else if (e.key === "Escape") setAt(null);
+      }}
+    >
       {width > 0 && (
         <svg width={width} height={height} aria-hidden>
           <defs>
@@ -210,17 +261,35 @@ function TodayChart({ hours, today, used }: { hours: UsageHours; today: UsageHou
           <line x1={x(now)} x2={x(now)} y1={y(used)} y2={height} stroke="var(--accent)" strokeOpacity={0.35} />
           <circle cx={x(now)} cy={y(used)} r={4.5} fill="var(--accent)" stroke="var(--surface)" strokeWidth={2} />
           {pace && <circle cx={x(24)} cy={y(pace.projected)} r={3} fill="var(--surface)" stroke="var(--accent)" strokeWidth={1.5} />}
+          {read && (
+            <g data-rs-read={read.h}>
+              <line x1={x(read.h)} x2={x(read.h)} y1={0} y2={height} stroke="var(--ink-3)" strokeOpacity={0.5} />
+              {read.usual !== undefined && <circle cx={x(read.h)} cy={y(read.usual)} r={3} fill="var(--surface)" stroke="var(--ink-3)" strokeWidth={1.5} />}
+              {read.mine !== undefined && <circle cx={x(read.h)} cy={y(read.mine)} r={3.5} fill="var(--accent)" stroke="var(--surface)" strokeWidth={1.5} />}
+            </g>
+          )}
         </svg>
       )}
-      {width > 0 && (
+      {width > 0 && !read && (
         <>
           {/* now's count over the curve, while it has room before the projection's at the end (the card's figure says it too) */}
           {width >= 420 && x(now) < width - 200 && (
             <span className="rs-mark rs-mark-now" style={{ left: x(now), top: y(used) - 24 }}>{label(used, "res_now")}</span>
           )}
-          {pace && <span className="rs-mark rs-mark-end" style={{ top: y(pace.projected) - 22 }}>{label(pace.projected, "res_projected_end")}</span>}
-          {pace && <span className="rs-mark rs-mark-usual" style={{ top: y(usualDay) + 6 }}>{label(usualDay, "res_usual_end")}</span>}
+          {pace && <span className="rs-mark rs-mark-end" data-rs-end="projected" style={{ top: endTop(pace.projected, high) }}>{label(pace.projected, "res_projected_end")}</span>}
+          {pace && <span className="rs-mark rs-mark-usual" data-rs-end="usual" style={{ top: endTop(usualDay, !high) }}>{label(usualDay, "res_usual_end")}</span>}
         </>
+      )}
+      {width > 0 && read && (
+        <div className="rs-tip" data-align={tipAlign} style={{ left: tipLeft }} aria-live="polite">
+          <div className="rs-tip-time">{`${read.h}:00`}</div>
+          {read.mine !== undefined && (
+            <div className="rs-tip-row"><i aria-hidden style={{ background: "var(--accent)" }} />{label(read.mine, read.mineKind)}</div>
+          )}
+          {read.usual !== undefined && (
+            <div className="rs-tip-row"><i aria-hidden style={{ background: "var(--ink-3)" }} />{label(read.usual, "res_usual_end")}</div>
+          )}
+        </div>
       )}
       <div className="rs-axis" aria-hidden>
         {[0, 6, 12, 18, 24].map((h) => <span key={h}>{`${h}:00`}</span>)}
@@ -310,13 +379,21 @@ function ComputersCard({ machines, metrics, onSection, onMachine }: { machines: 
       ) : (
         <p className="rs-empty">{t("machines.res_no_numbers")}</p>
       )}
+      {f.exceptions.length === 0 && (f.cpu !== undefined || f.mem !== undefined) && (
+        <div className="rs-flags">
+          <div className="rs-flag rs-ok" data-rs-all-normal>
+            <Icon name="check" size={13} stroke={2.4} className="shrink-0 text-green" />
+            <span className="text-ink-2">{t("machines.res_all_normal")}</span>
+          </div>
+        </div>
+      )}
       {f.exceptions.length > 0 && (
         <div className="rs-flags">
           {f.exceptions.map((e) => (
             <button key={e.id} type="button" className="rs-flag" onClick={() => onMachine(e.id)} data-rs-exception={e.level}>
               <i aria-hidden style={{ background: LEVEL_COLOR[e.level] }} />
               <span className={e.level === "offline" ? "text-ink-3" : "text-ink"}>{e.name}</span>
-              {e.detail && <span className="rs-meta">{e.detail}</span>}
+              {e.detail && <span className="rs-meta rs-flag-detail">{e.detail}</span>}
               <span className="rs-flag-end" style={{ color: LEVEL_COLOR[e.level] }}>
                 {t(e.level === "offline" ? "machines.res_offline" : e.level === "critical" ? "machines.res_busy" : "machines.res_high")}
               </span>

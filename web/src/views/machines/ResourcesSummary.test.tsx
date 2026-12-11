@@ -80,6 +80,14 @@ describe("computers together", () => {
     for (const id of ["rs-today-title", "rs-computers-title"]) act(() => host.querySelector<HTMLButtonElement>(`#${id}`)!.click());
     expect(sections).toEqual(["tokens", "computers"]);
   });
+
+  it("says all is normal when no computer is busy or offline, and not beside an exception", async () => {
+    await show([machine("a")], [metric("a", 10, 2 * GB)]);
+    expect(host.querySelector("[data-rs-all-normal]")?.textContent).toBe("一切正常");
+    await show([machine("a"), machine("b", false)], [metric("a", 10, 2 * GB)]);
+    expect(host.querySelector("[data-rs-all-normal]")).toBeNull();
+    expect(host.querySelector('[data-rs-exception="offline"]')).not.toBeNull();
+  });
 });
 
 describe("today's tokens", () => {
@@ -104,6 +112,49 @@ describe("today's tokens", () => {
     const ahead = host.querySelector("[data-rs-ahead]")!;
     expect(ahead.getAttribute("data-rs-ahead")).toBe("20");
     expect(ahead.textContent).toContain("比平时同一时刻多 20%");
+  });
+
+  describe("drawn at a width", () => {
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+    const top = (sel: string) => parseFloat(host.querySelector<HTMLElement>(sel)!.style.top);
+
+    it("puts the larger end value's label above its point and the smaller's below, so the two never cover each other", async () => {
+      // a usual day larger than today's projection: its label goes above, the projection's below
+      hub.hours = hours({ today: 1_000_000, usual_by_now: 1_200_000, usual_day: 3_300_000, projected: 3_200_000, days: 7, usual_hours: Array(24).fill(137_500) });
+      await show([machine("a")], [metric("a", 10, 2 * GB)]);
+      expect(top('[data-rs-end="usual"]')).toBeLessThan(top('[data-rs-end="projected"]') - 14);
+      // and the other way round (a new page: the hours are read when it opens)
+      act(() => root.unmount());
+      root = createRoot(host);
+      hub.hours = hours({ today: 1_200_000, usual_by_now: 1_000_000, usual_day: 3_000_000, projected: 3_100_000, days: 7, usual_hours: Array(24).fill(125_000) });
+      await show([machine("a")], [metric("a", 10, 2 * GB)]);
+      expect(top('[data-rs-end="projected"]')).toBeLessThan(top('[data-rs-end="usual"]') - 14);
+    });
+
+    it("reads the curves at the hour under the pointer, and with the arrow keys once it has focus", async () => {
+      hub.hours = hours({ today: 1_000, usual_by_now: 1_000, usual_day: 24_000, projected: 24_000, days: 7, usual_hours: Array(24).fill(1_000) });
+      await show([machine("a")], [metric("a", 10, 2 * GB)]);
+      const chart = host.querySelector<HTMLElement>(".rs-chart")!;
+      chart.getBoundingClientRect = () => ({ left: 0, top: 0, width: 600, height: 112, right: 600, bottom: 112, x: 0, y: 0, toJSON() {} });
+      expect(host.querySelector(".rs-tip")).toBeNull();
+      act(() => chart.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 300 })));
+      // noon is after now (the hours end at 2:00): the projection's value (shaped as a usual rest of the day) and a usual day's
+      expect(host.querySelector("[data-rs-read]")?.getAttribute("data-rs-read")).toBe("12");
+      expect(host.querySelector(".rs-tip")?.textContent).toBe("12:00预计 11.5K平时 12K");
+      expect(host.querySelector("[data-rs-end]")).toBeNull(); // the end labels step aside
+      act(() => chart.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Home" })));
+      expect(host.querySelector(".rs-tip")?.textContent).toBe("0:00已用 0平时 0");
+      act(() => chart.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "ArrowRight" })));
+      expect(host.querySelector("[data-rs-read]")?.getAttribute("data-rs-read")).toBe("1");
+      act(() => chart.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" })));
+      expect(host.querySelector(".rs-tip")).toBeNull();
+      expect(host.querySelector("[data-rs-end]")).not.toBeNull();
+    });
   });
 
   it("without a pace (an older hub): today's hours added up, no projection", async () => {

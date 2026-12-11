@@ -1,11 +1,12 @@
 // Token usage (#10042, the iPhone's TokenUsagePage; docs/web/web.md): the Resources page's token section (#21789,
-// machines/TokenSection.tsx; the token calendar's line opens it). Today's, the last 7 and the last 30 days' tokens; the calendar again
-// (only a picked day's line over it); the last 7 days by the hour; by computer, by agent and by kind over those 7
-// days; the line that says what the count is: input, output, cache write and cache read added up, the same count as
-// today's tokens on the Machines page; under the totals, by project (#16530, TokenProjects.tsx), whose picked project
-// replaces the page. Read when it opens and when the tab comes back to the front, never on a timer.
-// Each section says where it goes on the page's wide layout (`data-tu`, machines/ResourcesSummary.css); its strings
-// are the calendar's namespace.
+// machines/TokenSection.tsx; the token calendar's line opens it). The calendar again, with the last 7 and 30 days'
+// tokens over it and the day under the pointer or picked beside them (today's is the summary card's above); by project
+// (#16530, TokenProjects.tsx), whose picked project replaces the page; the last 7 days by the hour with by kind under
+// it; by computer and by agent over those 7 days. What a square of the hours is and what the count is (input, output,
+// cache write and cache read added up, the same count as today's tokens at the top) are ⓘ tips by their titles.
+// Read when it opens and when the tab comes back to the front, never on a timer.
+// Each section says where it goes on the page's wide layout (`data-tu`, machines/ResourcesSummary.css); its own
+// styles are token-usage.css; its strings are the calendar's namespace.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatDate, formatNumber, t } from "../../i18n";
 import { agentName } from "../../lib/agent-kind";
@@ -15,7 +16,6 @@ import {
   fetchUsageDays,
   fetchUsageHours,
   hourLayout,
-  lastDays,
   type UsageAgentShare,
   type UsageDays,
   type UsageHours,
@@ -23,13 +23,17 @@ import {
 import { fetchUsageProjects, type UsageProject, type UsageProjects } from "../../lib/usage-projects";
 import { AgentMark } from "../../ui/AgentMark";
 import { Loading } from "../../ui/atoms";
+import { InfoTip } from "../../ui/InfoTip";
 import TokenCalendar from "./TokenCalendar";
 import { ProjectDetail, ProjectsSection } from "./TokenProjects";
+import "./token-usage.css";
 
 /** What the page reads: a year of days (as many weeks as the page shows), and the last 7 days by the hour. */
 const YEAR = 53 * 7;
-// The squares of the hours (the calendar's look), their steps' strength over the theme color, inline as the calendar's.
+// The squares of the hours (the calendar's look, a little taller so the days' names have room), their steps' strength
+// over the theme color, inline as the calendar's; the legend's squares are the calendar's 12 px.
 const CELL = 12;
+const HOUR_ROW = 14;
 const GAP = 3;
 const RADIUS = 2.5;
 const STEPS = [28, 50, 75, 100];
@@ -76,11 +80,16 @@ function useUsage(): { days: UsageDays | null; hours: UsageHours | null; project
   return { days, hours, projects, failed };
 }
 
-/** area: where the section goes on the Resources page's wide layout (ResourcesSummary.css, `data-tu`). */
-function Section({ title, area, children }: { title: string; area: string; children: React.ReactNode }) {
+/** area: where the section goes on the Resources page's wide layout (ResourcesSummary.css, `data-tu`); tip: what it
+ *  shows, behind an ⓘ by the title. Every section's title row is as tall as By project's (its range picker), so the
+ *  cards side by side start on one line. */
+function Section({ title, area, tip, children }: { title: string; area: string; tip?: string; children: React.ReactNode }) {
   return (
     <section className="mt-5" data-tu={area}>
-      <h2 className="mb-1.5 px-1 text-label font-medium text-ink-3">{title}</h2>
+      <div className="tu-head">
+        <h2 className="text-label font-medium text-ink-3">{title}</h2>
+        {tip && <InfoTip name={title} text={tip} />}
+      </div>
       <div className="rounded-card bg-surface px-4 py-3 shadow-card">{children}</div>
     </section>
   );
@@ -119,26 +128,34 @@ function agentRowName(a: UsageAgentShare): React.ReactNode {
 function HourGrid({ hours }: { hours: UsageHours }) {
   const layout = useMemo(() => hourLayout(hours.hours), [hours]);
   const [picked, setPicked] = useState<[number, number] | null>(null);
+  const [hovered, setHovered] = useState<[number, number] | null>(null);
   const today = layout.dates.length - 1;
   const dayName = (r: number) =>
     r === today ? t("tokencalendar.today") : formatDate(utc(layout.dates[r]), { month: "short", day: "numeric", weekday: "short", timeZone: "UTC" });
+  // a row's name beside the squares: the weekday and the day of the month (the line over them says the month too)
+  const rowName = (r: number) =>
+    r === today ? t("tokencalendar.today") : formatDate(utc(layout.dates[r]), { day: "numeric", weekday: "short", timeZone: "UTC" });
+  const shown = hovered ?? picked;
   const move = (dr: number, dc: number) => {
     const [r, c] = picked ?? [today, 0];
     const nr = Math.min(today, Math.max(0, r + dr));
     const nc = Math.min(23, Math.max(0, c + dc));
-    if (layout.levels[nr]?.[nc] !== undefined && layout.levels[nr][nc] >= 0) setPicked([nr, nc]);
+    if (layout.levels[nr]?.[nc] !== undefined && layout.levels[nr][nc] >= 0) {
+      setHovered(null);
+      setPicked([nr, nc]);
+    }
   };
   return (
     <div>
       <div className="mb-2 text-meta text-ink-2" aria-live="polite" style={{ minHeight: "1.25em" }}>
-        {picked &&
-          t("tokencalendar.hour_line", { day: dayName(picked[0]), hour: hourName(picked[1]), tokens: formatTokens(layout.tokens[picked[0]][picked[1]]) })}
+        {shown &&
+          t("tokencalendar.hour_line", { day: dayName(shown[0]), hour: hourName(shown[1]), tokens: formatTokens(layout.tokens[shown[0]][shown[1]]) })}
       </div>
       <div className="flex gap-2 text-submeta text-ink-3">
-        <div aria-hidden className="grid shrink-0 text-right" style={{ gridTemplateRows: `repeat(${layout.dates.length}, ${CELL}px)`, rowGap: GAP }}>
+        <div aria-hidden className="grid shrink-0 text-right" style={{ gridTemplateRows: `repeat(${layout.dates.length}, ${HOUR_ROW}px)`, rowGap: GAP }}>
           {layout.dates.map((d, r) => (
-            <span key={d} className="whitespace-nowrap" style={{ lineHeight: `${CELL}px` }}>
-              {dayName(r)}
+            <span key={d} className={r === today ? "whitespace-nowrap text-ink-2" : "whitespace-nowrap"} style={{ lineHeight: `${HOUR_ROW}px` }}>
+              {rowName(r)}
             </span>
           ))}
         </div>
@@ -146,6 +163,8 @@ function HourGrid({ hours }: { hours: UsageHours }) {
           <div
             role="img"
             tabIndex={0}
+            className="tu-grid"
+            onMouseLeave={() => setHovered(null)}
             aria-label={t("tokencalendar.hour_grid")}
             onKeyDown={(e) => {
               const by = ({ ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] } as Record<string, [number, number]>)[e.key];
@@ -154,19 +173,23 @@ function HourGrid({ hours }: { hours: UsageHours }) {
                 move(by[0], by[1]);
               } else if (e.key === "Escape") setPicked(null);
             }}
-            style={{ display: "grid", gridTemplateColumns: "repeat(24, minmax(0, 1fr))", gridAutoRows: `${CELL}px`, gap: GAP, outline: "none" }}
+            style={{ display: "grid", gridTemplateColumns: "repeat(24, minmax(0, 1fr))", gridAutoRows: `${HOUR_ROW}px`, gap: GAP }}
           >
             {layout.levels.map((row, r) =>
               row.map((level, c) => (
                 <span
                   key={`${r}-${c}`}
-                  title={level < 0 ? undefined : `${dayName(r)} ${hourName(c)} · ${formatTokens(layout.tokens[r][c])}`}
+                  data-hour={level < 0 ? undefined : `${r}-${c}`}
+                  data-tokens={level < 0 ? undefined : formatTokens(layout.tokens[r][c])}
                   onClick={() => level >= 0 && setPicked(picked && picked[0] === r && picked[1] === c ? null : [r, c])}
+                  onMouseEnter={() => setHovered(level < 0 ? null : [r, c])}
                   style={{
                     background: fill(level),
                     borderRadius: RADIUS,
                     cursor: level < 0 ? undefined : "pointer",
-                    boxShadow: picked && picked[0] === r && picked[1] === c ? "0 0 0 2px var(--ink)" : undefined,
+                    boxShadow: picked && picked[0] === r && picked[1] === c
+                      ? "0 0 0 2px var(--ink)"
+                      : hovered && hovered[0] === r && hovered[1] === c ? "0 0 0 1.5px var(--ink-2)" : undefined,
                   }}
                 />
               )),
@@ -182,7 +205,6 @@ function HourGrid({ hours }: { hours: UsageHours }) {
         </div>
       </div>
       <Legend />
-      <p className="mt-2 text-label text-ink-3">{t("tokencalendar.hour_note")}</p>
     </div>
   );
 }
@@ -252,32 +274,23 @@ export default function TokenUsage({ project, onProject }: { project?: UsageProj
     <div ref={top} data-token-usage-page>
           {days && (
             <>
-              <div className="grid grid-cols-3 gap-3 rounded-card bg-surface px-4 py-3 shadow-card" data-tu="tiles">
-                {(
-                  [
-                    ["today", 1],
-                    ["last_7", 7],
-                    ["last_30", 30],
-                  ] as const
-                ).map(([key, n]) => (
-                  <div key={key} className="min-w-0">
-                    <div className="truncate text-label text-ink-3">{t(`tokencalendar.${key}`)}</div>
-                    <div className="truncate text-card-title font-semibold text-ink tabular-nums">{formatTokens(lastDays(days.days, n))}</div>
-                  </div>
-                ))}
-              </div>
-              {projects && onProject && <div data-tu="projects"><ProjectsSection data={projects} range={range} onRange={setRange} onOpen={onProject} /></div>}
               <Section title={t("tokencalendar.each_day")} area="days">
                 <TokenCalendar days={days} page />
                 <Legend />
               </Section>
+              {projects && onProject && <div data-tu="projects"><ProjectsSection data={projects} range={range} onRange={setRange} onOpen={onProject} /></div>}
             </>
           )}
           {hours && (
             <>
-              <Section title={t("tokencalendar.by_hour")} area="hours">
-                <HourGrid hours={hours} />
-              </Section>
+              <div data-tu="side">
+                <Section title={t("tokencalendar.by_hour")} area="hours" tip={t("tokencalendar.hour_note")}>
+                  <HourGrid hours={hours} />
+                </Section>
+                <Section title={t("tokencalendar.by_kind")} area="kinds" tip={t("tokencalendar.count_note")}>
+                  <Kinds total={hours.total} />
+                </Section>
+              </div>
               {machines.length > 0 && (
                 <Section title={t("tokencalendar.by_computer")} area="computers">
                   <Shares
@@ -294,10 +307,6 @@ export default function TokenUsage({ project, onProject }: { project?: UsageProj
                   <Shares rows={agents.map((a) => ({ key: a.agent || "-", name: agentRowName(a), total: dayTotal({ ...a, date: "" }) }))} />
                 </Section>
               )}
-              <Section title={t("tokencalendar.by_kind")} area="kinds">
-                <Kinds total={hours.total} />
-              </Section>
-              <p className="mt-3 px-1 text-label text-ink-3" data-tu="note">{t("tokencalendar.count_note")}</p>
             </>
           )}
           {!days && !hours && (failed ? <p className="py-10 text-center text-meta text-ink-3">{t("tokencalendar.failed")}</p> : <Loading />)}

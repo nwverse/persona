@@ -57,7 +57,7 @@ vi.mock("../../lib/api", async (orig) => {
 });
 
 import TokenUsage from "./TokenUsagePage";
-import TokenCalendar from "./TokenCalendar";
+import TokenCalendar, { pageCell } from "./TokenCalendar";
 import TokenSection from "../machines/TokenSection";
 
 // Today's, the last 3 and the last 7 days' projects (#16530): one repository on two computers, one without a remote,
@@ -161,8 +161,11 @@ describe("TokenUsagePage", () => {
     expect(hub.calls.sort()).toEqual(["/usage/days?days=371", "/usage/hours?days=7", "/usage/projects"]);
     const page = host.querySelector("[data-token-usage-page]")!;
     const text = page.textContent ?? "";
-    // the tests run in Chinese
-    for (const s of ["今天", "近 7 天", "近 30 天", "每天", "最近 7 天 · 每小时", "按电脑 · 最近 7 天", "按 Agent · 最近 7 天", "按类别 · 最近 7 天"]) {
+    // the tests run in Chinese; today's total is the summary card's above, not a tile here again
+    expect(page.querySelector('[data-tu="tiles"]')).toBeNull();
+    expect(page.querySelector('[data-tc-stat="last_7"]')?.textContent).toContain("近 7 天");
+    expect(page.querySelector('[data-tc-stat="last_30"]')?.textContent).toContain("近 30 天");
+    for (const s of ["今天", "每天", "最近 7 天 · 每小时", "按电脑 · 最近 7 天", "按 Agent · 最近 7 天", "按类别 · 最近 7 天"]) {
       expect(text).toContain(s);
     }
     expect(text).toContain("Studio");
@@ -173,7 +176,17 @@ describe("TokenUsagePage", () => {
     expect(page.querySelectorAll("[data-agent-mark]")).toHaveLength(2); // the not-split row has no mark
     // the calendar on the page has no totals line, only a picked day's
     expect(page.querySelector("[data-token-calendar-line]")).toBeNull();
-    expect(text).toContain("与本页顶部「今日 Token」的统计一致");
+    // what the count is and what an hour's square is: behind an ⓘ by their titles, not lines on the page
+    expect(text).not.toContain("与本页顶部「今日 Token」的统计一致");
+    expect(text).not.toContain("每个方格代表");
+    const tip = page.querySelector<HTMLButtonElement>('[data-tu="kinds"] button[aria-label]')!;
+    expect(tip.getAttribute("aria-label")).toContain("按类别");
+    await act(async () => tip.click());
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(document.body.textContent).toContain("与本页顶部「今日 Token」的统计一致");
+    });
+    expect(page.querySelector('[data-tu="hours"] button[aria-label]')).not.toBeNull();
   });
 
   it("has no By agent from an older hub", async () => {
@@ -184,12 +197,40 @@ describe("TokenUsagePage", () => {
     expect(text).not.toContain("按 Agent");
   });
 
-  it("an hour clicked says its tokens", async () => {
+  it("an hour under the pointer or clicked says its tokens", async () => {
     await show(<TokenUsage />);
-    const busy = [...host.querySelectorAll<HTMLElement>("span[title]")].find((s) => s.title.includes("900M"))!;
+    const busy = [...host.querySelectorAll<HTMLElement>("span[data-tokens]")].find((s) => s.dataset.tokens === "900M")!;
     expect(busy).toBeDefined();
+    act(() => busy.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
+    expect(host.textContent).toContain("900M token");
+    act(() => busy.parentElement!.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: host })));
+    expect(host.textContent).not.toContain("900M token");
     act(() => busy.click());
     expect(host.textContent).toContain("900M token");
+  });
+});
+
+describe("the calendar on the page", () => {
+  it("sizes its squares to a year of weeks across, within 12 to 18 px", () => {
+    expect(pageCell(0)).toBe(12);
+    expect(pageCell(500)).toBe(12); // a narrow card shows fewer weeks instead
+    expect(pageCell(1000)).toBe(15);
+    expect(pageCell(2400)).toBe(18);
+  });
+
+  it("shows the day under the pointer beside the totals, and keeps a clicked one", async () => {
+    await show(<TokenUsage />);
+    const day = host.querySelector<HTMLElement>("[data-token-calendar] [data-day]")!;
+    const panel = () => host.querySelector(".tc-day");
+    expect(panel()?.getAttribute("data-tc-day")).toBeNull();
+    act(() => day.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
+    expect(panel()?.getAttribute("data-tc-day")).toBe(day.dataset.day);
+    expect(panel()?.textContent).toMatch(/输入 .* · 输出 .* · 缓存写 .* · 缓存读 /);
+    act(() => day.closest("[role=img]")!.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: host })));
+    expect(panel()?.getAttribute("data-tc-day")).toBeNull();
+    act(() => day.click());
+    act(() => day.closest("[role=img]")!.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: host })));
+    expect(panel()?.getAttribute("data-tc-day")).toBe(day.dataset.day);
   });
 });
 
@@ -218,7 +259,7 @@ describe("By project (#16530)", () => {
     const page = host.querySelector("[data-token-usage-page]")!;
     const text = page.textContent ?? "";
     expect(text).toContain("按项目");
-    expect(text.indexOf("按项目")).toBeLessThan(text.indexOf("每天")); // under the totals, before the calendar
+    expect(text.indexOf("每天")).toBeLessThan(text.indexOf("按项目")); // under the calendar and its totals
     for (const s of ["开发", "非开发", "acme/app", "scratch", "Trip", "主目录", "未区分（更新前）", "50%"]) expect(text).toContain(s);
     // the repository ran on two computers: a count with its words, the others none
     expect(page.querySelector('[title="2 台电脑"]')).not.toBeNull();

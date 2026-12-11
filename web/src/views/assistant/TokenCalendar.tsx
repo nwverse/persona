@@ -4,7 +4,9 @@
 // arrow keys on the grid) shows that day's tokens and four kinds. Read when the page opens and when the tab comes back
 // to the front, never on a timer. Not on the first screen: a lazy import, its strings the namespace `tokencalendar`.
 // The line opens the Resources page at its token usage (#21789; it was a dialog, #10042), where Token usage
-// (TokenUsagePage.tsx) draws the calendar again with only a picked day's line (`page`).
+// (TokenUsagePage.tsx) draws the calendar again (`page`): its squares sized to fill the card's width (12 to 18 px), every
+// weekday named when the rows have room, the last 7 and 30 days' tokens over it on the left, and on the right the day
+// under the pointer or picked (a click, the arrow keys) with its four kinds.
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatDate, t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
@@ -26,8 +28,20 @@ function fill(level: number): string {
   return level >= STEPS.length ? "var(--accent)" : `color-mix(in srgb, var(--accent) ${STEPS[level - 1]}%, transparent)`;
 }
 
+/** The page's squares: as large as fit a year of weeks across, within these. */
+const PAGE_CELL = { min: 12, max: 18 };
+/** From this square size the page names all seven weekdays (short names), below it Monday, Wednesday and Friday. */
+const ALL_WEEKDAYS_FROM = 14;
+const YEAR_WEEKS = 53;
+
 const utc = (date: string) => new Date(`${date}T00:00:00Z`);
 const dayName = (date: string) => formatDate(utc(date), { month: "short", day: "numeric", weekday: "short", timeZone: "UTC" });
+
+/** The page's square size for the room it has: a year of weeks across, within PAGE_CELL. */
+export function pageCell(width: number, gap = GAP): number {
+  if (width <= 0) return CELL;
+  return Math.max(PAGE_CELL.min, Math.min(PAGE_CELL.max, Math.floor((width + gap) / YEAR_WEEKS) - gap));
+}
 
 /** The days, read on mount and when the tab comes back to the front. */
 export function useUsageDays(enabled = true): UsageDays | null {
@@ -52,6 +66,7 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
   const data = days !== undefined ? days : own;
   const [width, setWidth] = useState(0);
   const [picked, setPicked] = useState<string | null>(null);
+  const [hovered, setHovered] = useState<string | null>(null);
   // The squares' room, measured where they are drawn: a narrower window shows fewer weeks.
   const measure = useCallback((el: HTMLDivElement | null) => {
     if (!el) return;
@@ -59,24 +74,63 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-  const weeks = weeksThatFit(width, CELL, GAP);
+  const size = page ? pageCell(width) : CELL;
+  const weeks = weeksThatFit(width, size, GAP);
   const layout = useMemo(() => calendarLayout(data?.days ?? [], weeks), [data, weeks]);
   const byDate = useMemo(() => new Map((data?.days ?? []).map((d) => [d.date, d])), [data]);
   const shown = useMemo(() => layout.columns.flat().flatMap((c) => (c.date ? [c.date] : [])), [layout]);
+  const allWeekdays = page && size >= ALL_WEEKDAYS_FROM;
   const weekdays = useMemo(
-    () => [0, 2, 4].map((r) => ({ r, name: formatDate(Date.UTC(2024, 0, 1 + r), { weekday: "narrow", timeZone: "UTC" }) })),
-    [],
+    () =>
+      (allWeekdays ? [0, 1, 2, 3, 4, 5, 6] : [0, 2, 4]).map((r) => ({
+        r,
+        name: formatDate(Date.UTC(2024, 0, 1 + r), { weekday: allWeekdays ? "short" : "narrow", timeZone: "UTC" }),
+      })),
+    [allWeekdays],
   );
   if (!data || !data.days.some((d) => dayTotal(d) > 0)) return null; // an older hub, or no usage yet
   const day: UsageDay | undefined = picked ? byDate.get(picked) : undefined;
-  const step = CELL + GAP;
+  const step = size + GAP;
+  const shownDate = page ? hovered ?? picked : picked;
+  const shownDay: UsageDay | undefined = shownDate ? byDate.get(shownDate) ?? { date: shownDate } : undefined;
   const move = (by: number) => {
     const at = picked ? shown.indexOf(picked) : shown.length - 1;
+    setHovered(null);
     setPicked(shown[Math.min(shown.length - 1, Math.max(0, at + by))] ?? null);
   };
 
   return (
-    <div className={page ? "text-left" : "mt-4 rounded-[10px] px-3 py-3 text-left shadow-hairline"} data-token-calendar>
+    <div className={page ? "tc-page text-left" : "mt-4 rounded-[10px] px-3 py-3 text-left shadow-hairline"} data-token-calendar>
+      {page ? (
+        <div className="tc-top">
+          <div className="tc-stats">
+            {(
+              [
+                ["last_7", 7],
+                ["last_30", 30],
+              ] as const
+            ).map(([key, n]) => (
+              <div key={key} className="tc-stat" data-tc-stat={key}>
+                <div className="tc-stat-label">{t(`tokencalendar.${key}`)}</div>
+                <div className="tc-stat-value">{formatTokens(lastDays(data.days, n))}</div>
+              </div>
+            ))}
+          </div>
+          <div className="tc-day" aria-live="polite" data-tc-day={shownDate ?? undefined}>
+            {shownDate && shownDay && (
+              <>
+                <div className="tc-day-head">
+                  <span className="tc-day-name">{dayName(shownDate)}</span>
+                  <span className="tc-day-total">{formatTokens(dayTotal(shownDay))}</span>
+                </div>
+                <div className="tc-day-kinds">
+                  {t("tokencalendar.kinds", { input: formatTokens(shownDay.in ?? 0), output: formatTokens(shownDay.out ?? 0), write: formatTokens(shownDay.cache_write ?? 0), read: formatTokens(shownDay.cache_read ?? 0) })}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      ) : (
       <div className="text-meta text-ink-2" aria-live="polite">
         {day && picked ? (
           <>
@@ -85,7 +139,7 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
               {t("tokencalendar.kinds", { input: formatTokens(day.in ?? 0), output: formatTokens(day.out ?? 0), write: formatTokens(day.cache_write ?? 0), read: formatTokens(day.cache_read ?? 0) })}
             </div>
           </>
-        ) : page ? null : (
+        ) : (
           <button type="button" onClick={() => navigate({ name: "machines" }, false, { resourcesSection: "tokens" })} title={t("tokencalendar.open_page")} className="text-left hover:underline" data-token-calendar-line>
             {tRich("tokencalendar.line", {
               today: <b className="font-semibold text-ink">{formatTokens(lastDays(data.days, 1))}</b>,
@@ -94,11 +148,12 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
           </button>
         )}
       </div>
-      <div className="mt-2 flex gap-1 text-submeta text-ink-3">
-        <div aria-hidden style={{ display: "grid", gridTemplateRows: `${CELL + 13}px repeat(7, ${CELL}px)`, rowGap: GAP }}>
+      )}
+      <div className={page ? "tc-body flex gap-1.5 text-submeta text-ink-3" : "mt-2 flex gap-1 text-submeta text-ink-3"}>
+        <div aria-hidden style={{ display: "grid", gridTemplateRows: `${CELL + 13}px repeat(7, ${size}px)`, rowGap: GAP }}>
           <span />
           {Array.from({ length: 7 }, (_, r) => (
-            <span key={r} style={{ lineHeight: `${CELL}px` }}>{weekdays.find((w) => w.r === r)?.name ?? ""}</span>
+            <span key={r} style={{ lineHeight: `${size}px` }}>{weekdays.find((w) => w.r === r)?.name ?? ""}</span>
           ))}
         </div>
         <div ref={measure} className="min-w-0 flex-1">
@@ -112,6 +167,8 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
           <div
             role="img"
             tabIndex={0}
+            className={page ? "tc-grid" : undefined}
+            onMouseLeave={page ? () => setHovered(null) : undefined}
             aria-label={picked && day ? t("tokencalendar.read_day", { day: dayName(picked), tokens: formatTokens(dayTotal(day)) }) : t("tokencalendar.grid")}
             onKeyDown={(e) => {
               const by = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: -7, ArrowRight: 7 }[e.key];
@@ -120,7 +177,7 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
                 move(by);
               } else if (e.key === "Escape") setPicked(null);
             }}
-            style={{ display: "grid", gridAutoFlow: "column", gridTemplateRows: `repeat(7, ${CELL}px)`, gridAutoColumns: `${CELL}px`, gap: GAP, outline: "none" }}
+            style={{ display: "grid", gridAutoFlow: "column", gridTemplateRows: `repeat(7, ${size}px)`, gridAutoColumns: `${size}px`, gap: GAP, outline: page ? undefined : "none" }}
           >
             {layout.columns.map((column, c) =>
               column.map((cell, r) =>
@@ -129,15 +186,19 @@ export default function TokenCalendar({ days, page }: { days?: UsageDays | null;
                 ) : (
                   <span
                     key={cell.date}
-                    title={`${dayName(cell.date)} · ${formatTokens(dayTotal(byDate.get(cell.date) ?? { date: cell.date }))}`}
+                    title={page ? undefined : `${dayName(cell.date)} · ${formatTokens(dayTotal(byDate.get(cell.date) ?? { date: cell.date }))}`}
+                    data-day={cell.date}
                     onClick={() => setPicked(picked === cell.date ? null : cell.date)}
+                    onMouseEnter={page ? () => setHovered(cell.date) : undefined}
                     style={{
                       background: fill(cell.level),
                       borderRadius: RADIUS,
                       cursor: "pointer",
                       boxShadow: cell.date === picked
                         ? "0 0 0 2px var(--ink)"
-                        : layout.today && layout.today[0] === c && layout.today[1] === r ? "inset 0 0 0 1.5px var(--ink)" : undefined,
+                        : page && cell.date === hovered
+                          ? "0 0 0 1.5px var(--ink-2)"
+                          : layout.today && layout.today[0] === c && layout.today[1] === r ? "inset 0 0 0 1.5px var(--ink)" : undefined,
                     }}
                   />
                 ),
