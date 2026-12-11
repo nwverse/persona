@@ -4743,7 +4743,7 @@ struct Index {
       ListItemGroup() {
       ListItem() {
         SidebarDirectionEntry({ model: this.model, tree: this.sidebarDirectionTree, home: 'main', selected: this.isMainChatSelected(),
-          onActivate: () => this.openMain(), onTarget: (row: ResourceRow) => this.openSidebarTreeTarget(row), content: this.wideSidebarMainLabel,
+          onActivate: () => this.openMain(), onTarget: (row: ResourceRow) => this.openSidebarTreeTarget(row), content: () => { this.wideSidebarMainLabel(); },
           onHeaderVisibility: (visible: boolean, ratio: number) => { this.mainRowVisible = visible ? ratio : 0; this.visibilityEpoch++; } })
       }.borderRadius(10).backgroundColor(this.isMainChatSelected() ? Colors.control : Color.Transparent)
         .selectable(true).selected(this.isMainChatSelected()).id('persona.main')
