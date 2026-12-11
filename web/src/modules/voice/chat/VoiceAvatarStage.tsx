@@ -1,9 +1,13 @@
 // Collapsible large square live talking-head avatar stage above the chat transcript (docs/assistant/voice.md 5.13).
-// Renders a 1:1 rounded square (matching 512x512 aspect-fit video) with an in-place opacity cross-fade between
-// the decoded H.264 canvas and a decorative VoiceOrb fallback so transitions (including avatar state `off`) never jump
-// the layout without user action. On narrow screens while a waiting card or on-screen keyboard needs vertical space,
-// smoothly shrinks to a compact square without hiding or stopping video.
-// Closes `/avatar/ws` and sends `avatar_view{on:false}` whenever collapsed, page-hidden, tab-switched, or with reduced motion.
+// Renders a 1:1 rounded tile on the page itself (no band or rule behind it, no outline) whose lower part dissolves into
+// the page on an eased curve, so the picture's lower edge blends into the page whatever the portrait ends in, in either
+// theme; the picture itself is never recoloured. Inside, the decoded H.264 canvas cross-fades in place over
+// the avatar's poster (5.13 "Poster"), or, without one, over the decorative VoiceOrb: transitions (including avatar
+// state `off`) never jump the layout without user action. With a poster known the orb never shows: the tile's plain
+// backdrop while the picture loads, then the poster. On narrow screens while a waiting card or on-screen keyboard needs
+// vertical space, smoothly shrinks to a compact square without hiding or stopping video.
+// Closes `/avatar/ws` and sends `avatar_view{on:false}` whenever collapsed, page-hidden, tab-switched, or with reduced
+// motion; under reduced motion the stage shows only the still poster, and without one it is not shown.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useChatStageHost } from "../../../core/ChatSlots";
@@ -14,6 +18,7 @@ import { Icon } from "../../../ui/icons";
 import type { OrbPhase } from "../bar-line";
 import { useVoiceSnapshot } from "../calls";
 import type { VoiceConversation } from "../conversation";
+import { AVATAR_TILE_FADE, AvatarPoster } from "./AvatarPoster";
 import { avatarFallbackBackdrop, VoiceOrb } from "./VoiceBar";
 
 function useReducedMotion(call: VoiceConversation): boolean {
@@ -83,9 +88,12 @@ export function VoiceAvatarStage({ call, phase, statusText }: {
   const lastGeomRef = useRef<{ w: number; pad: number } | null>(null);
   const animRafRef = useRef<number | null>(null);
 
-  // Keep the stage mounted (with the orb inside when not live) while negotiated, enabled and reduced motion is off,
-  // including when avatarState goes "off" (lost, no_video, paused on hold/wake) so the transcript never jumps unprompted.
-  const stageMounted = Boolean(snap && snap.avatarNegotiated && snap.avatarEnabled && !reducedMotion);
+  // Keep the stage mounted (with the poster or the orb inside when not live) while negotiated and enabled, including
+  // when avatarState goes "off" (lost, no_video, paused on hold/wake) so the transcript never jumps unprompted. Under
+  // reduced motion there is no video: the stage shows the still poster, and without one it is not shown (as before).
+  const posterState = snap?.avatarPosterState ?? "none";
+  const posterURL = posterState === "ready" ? (snap?.avatarPoster ?? null) : null;
+  const stageMounted = Boolean(snap && snap.avatarNegotiated && snap.avatarEnabled && (!reducedMotion || posterURL));
   const stageVisible = stageMounted && !collapsed && chatVisible && pageVisible;
   const compact = Boolean(hostCompact) || (narrow && kbOpen);
 
@@ -179,8 +187,11 @@ export function VoiceAvatarStage({ call, phase, statusText }: {
   if (!snap || !stageMounted) return null;
 
   const showing = snap.avatarShowing;
-  const speaking = phase === "speaking";
   const dim = phase === "muted" || phase === "paused" || phase === "ended";
+  // The orb is the call's own avatar: only without a poster (none, or one that did not load).
+  const orbShown = !showing && (posterState === "none" || posterState === "failed");
+  // Behind a picture fitted aspect-fit: its own edge colour, so a picture that is not square shows no bars.
+  const backdrop = orbShown ? null : (snap.avatarBackdrop ?? null);
 
   const content = collapsed ? (
     <div
@@ -218,7 +229,8 @@ export function VoiceAvatarStage({ call, phase, statusText }: {
       data-avatar-showing={showing ? "true" : "false"}
       data-avatar-state={snap.avatarState}
       data-avatar-compact={compact ? "true" : "false"}
-      className="relative z-10 border-b border-line bg-canvas/60"
+      data-avatar-poster={posterState}
+      className="relative z-10 bg-page"
     >
       <div
         ref={wrapRef}
@@ -232,18 +244,21 @@ export function VoiceAvatarStage({ call, phase, statusText }: {
             ref={frameRef}
             data-testid="voice-avatar-frame"
             className={cx(
-              "relative aspect-square shrink-0 overflow-clip rounded-card border bg-inset shadow-raised transition-colors duration-200 ease-out motion-reduce:transition-none",
+              "relative aspect-square shrink-0 overflow-clip rounded-stage transition-shadow duration-200 ease-out motion-reduce:transition-none",
               compact ? "w-[min(112px,22dvh)]" : "w-[min(304px,36dvh,72vw)]",
-              speaking && showing ? "border-ai/60" : "border-line",
+              backdrop ? null : "bg-inset",
+              // A picture's tile dissolves into the page at its bottom; the orb's tile keeps its lift.
+              orbShown ? "shadow-raised" : AVATAR_TILE_FADE,
             )}
+            style={backdrop ? { backgroundColor: backdrop } : undefined}
           >
             {/* Fallback orb layer occupies the exact same square footprint so switching never jumps the layout. */}
             <div
               data-testid="voice-avatar-fallback"
-              aria-hidden={showing || undefined}
+              aria-hidden={!orbShown || undefined}
               className={cx(
                 "absolute inset-0 flex items-center justify-center transition-opacity duration-200 ease-out motion-reduce:transition-none",
-                showing ? "pointer-events-none opacity-0" : "opacity-100",
+                orbShown ? "opacity-100" : "pointer-events-none opacity-0",
               )}
               style={{ background: avatarFallbackBackdrop(dim) }}
             >
@@ -251,6 +266,10 @@ export function VoiceAvatarStage({ call, phase, statusText }: {
                 <VoiceOrb call={call} phase={phase} variant="stage" decorative />
               </div>
             </div>
+            {/* The avatar's poster, fitted as the video is: the video fades in over it and out to it, nothing moving. */}
+            {posterURL && (
+              <AvatarPoster url={posterURL} hidden={showing} testID="voice-avatar-poster" onBroken={(u) => call.avatarPosterBroken?.(u)} />
+            )}
             {/* Live 512x512 H.264 canvas drawn aspect-fit; fades cleanly over the orb once frames arrive. */}
             <canvas
               ref={setCanvasEl}

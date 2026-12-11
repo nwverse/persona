@@ -106,3 +106,45 @@ struct SettingsApprovalDiffView: View {
         }
     }
 }
+
+/// A settings approval's change in a pending card (#29904), folded as a command or a plan is (`CardCode`, `CardMarkdown`):
+/// at most `lines` caption lines of it, fewer when the card is short (`CardBodyStack`), the last one fading, and Details
+/// opening the whole change in a sheet where it scrolls. A change that fits is drawn whole, with nothing under it. It was
+/// drawn whole in the card's scroll area, cut off at its bottom with no sign that more followed.
+struct CardSettingsDiff: View {
+    let diff: SettingsApprovalPresentation
+    /// The sheet's title: the tool, as the command card's is.
+    var title: String
+    var lines = CardSettingsDiff.lines
+    @State private var showsAll = false
+
+    /// The change's lines before Details, when the card has the room: a command's and a plan's (#6605).
+    static let lines = 8
+
+    var body: some View {
+        CardFold(lines: lines, font: Theme.Font.caption, box: .none, kind: .details, id: "settings-approval-diff",
+                 open: { showsAll = true }) {
+            SettingsApprovalDiffView(diff: diff)
+        }
+        .sheet(isPresented: $showsAll) { SettingsApprovalDiffSheet(diff: diff, title: title) { showsAll = false } }
+        .givesCardRoom()
+    }
+}
+
+/// The whole settings change, as the card's Details open it: the same rows, the model IDs' fold with them.
+struct SettingsApprovalDiffSheet: View {
+    let diff: SettingsApprovalPresentation
+    var title: String
+    var done: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                SettingsApprovalDiffView(diff: diff).padding()
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { SheetClose { done() } }
+        }
+    }
+}
