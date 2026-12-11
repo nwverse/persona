@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistant/toolstep"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -27,12 +26,6 @@ var (
 	// (fleetview.InteractionDetail).
 	ixToolName      = textfmt.ToolName
 	toolDisplayName = textfmt.ToolDisplayName
-)
-
-// Channel progress wording lives in toolstep; these aliases keep the root's call sites and tests stable.
-var (
-	botStep      = toolstep.BotStep
-	botStepParts = toolstep.BotStepParts
 )
 
 // cmpOr is s, or fallback when s is blank.

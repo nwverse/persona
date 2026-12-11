@@ -1,9 +1,12 @@
-package toolstep
+package turnread_test
+
+// The progress-card wording of a tool call (step_wording.go); the test lived in the assistant root before (#7891).
 
 import (
 	"encoding/json"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -40,12 +43,12 @@ func TestBotStepLines(t *testing.T) {
 		{"mcp__github__github_read", `{"url":"https://example.com/x"}`, "github_read `https://example.com/x`"},
 	} {
 		it := proto.Item{Kind: proto.KindToolUse, ToolName: c.tool, ToolInput: json.RawMessage(c.in)}
-		if got := BotStep("", it); got != c.want {
+		if got := turnread.BotStep("", it); got != c.want {
 			t.Errorf("%s %s: %q, want %q", c.tool, c.in, got, c.want)
 		}
 	}
 	// The agent message's titles keep the (verb, detail) split.
-	verb, detail := BotStepParts(i18n.En, proto.Item{Kind: proto.KindToolUse, ToolName: "Read", ToolInput: json.RawMessage(`{"file_path":"/a/x.go","offset":1,"limit":10}`)})
+	verb, detail := turnread.BotStepParts(i18n.En, proto.Item{Kind: proto.KindToolUse, ToolName: "Read", ToolInput: json.RawMessage(`{"file_path":"/a/x.go","offset":1,"limit":10}`)})
 	if verb != "Read" || detail != "x.go lines 1–10" {
 		t.Fatalf("%q %q", verb, detail)
 	}
@@ -59,7 +62,7 @@ func TestBotStepLines(t *testing.T) {
 		// An unknown tool goes by its name: one separator in the agent message's title.
 		{"", "mcp__x__github_read_file", `{"path":"abc_def"}`, "github_read_file · abc_def"},
 	} {
-		verb, detail := BotStepParts(c.l, proto.Item{Kind: proto.KindToolUse, ToolName: c.tool, ToolInput: json.RawMessage(c.in)})
+		verb, detail := turnread.BotStepParts(c.l, proto.Item{Kind: proto.KindToolUse, ToolName: c.tool, ToolInput: json.RawMessage(c.in)})
 		if got := verb + " · " + detail; got != c.want { // as cotEvents joins them
 			t.Errorf("%s: %q, want %q", c.tool, got, c.want)
 		}

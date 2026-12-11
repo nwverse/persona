@@ -94,8 +94,10 @@ tap or type while a task runs. It is off by default and needs the app's accessib
   service, so it needs no extra permission and is never part of the screen the task reads): status and step, and when
   opened the latest summary with Pause / Resume, Take over and Stop. It opens by itself when the task needs the person
   (`waiting_on_phone`), offering Hand back and Stop, can be dragged up and down, and fades out after the task ends. It is
-  hidden for each screenshot and lets dispatched gestures through. A `waiting_on_phone` request is also posted as a
-  notification with Take over and Stop (`control/PhoneControlNotifications`).
+  hidden for each screenshot and lets dispatched gestures through. Android can remove the window without telling the app
+  (a UI automation client connecting unbinds and reconnects the accessibility service); while the task runs, the capsule
+  is attached again when the service reconnects or unbinds, or the window list stops showing it. A `waiting_on_phone`
+  request is also posted as a notification with Take over and Stop (`control/PhoneControlNotifications`).
 - Handover: a `waiting_on_phone` request opens the capsule with Take over and Stop (`handover_phase`
   `pending_attention`). Taking over hands the phone to the person in place (`inline`): the capsule offers Hand back,
   Full screen and Stop, and nothing else moves. Only hardware and system limits (a locked screen, a fingerprint or face
@@ -115,7 +117,10 @@ tap or type while a task runs. It is off by default and needs the app's accessib
 - Verification codes (`control/PhoneControlNotificationListener`): once the person grants notification access, the
   listener keeps recent notifications in memory (at most 64, never on disk, Persona's own skipped) while Remote screen
   control and "Verification codes from notifications" (on by default) are both on; turning either off clears them.
-  `fill_verification_code` types a code into a field on the phone without returning it; `read_verification_code` and
+  `fill_verification_code` types a code into a field on the phone without returning it. Like `input_text`, it writes
+  only into the field its `ref` names (or an editable field inside it): when that element cannot take text, the action
+  fails and the code stays unconsumed for a retry, never typed into another field such as a browser's address bar;
+  only a call without a `ref` uses the focused field, then the first editable one. `read_verification_code` and
   `otp_consume` hand one code to the caller, once. `observe` only reports that a code is available (`otp_meta`, with
   the code masked in its preview), and masks a code already handed out where it shows on screen again, in the
   screenshot too: covered over the bounds of the elements that show it (`screenshot_redacted`), or the screenshot is

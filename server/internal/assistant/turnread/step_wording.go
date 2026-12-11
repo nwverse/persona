@@ -1,7 +1,4 @@
-// Package toolstep renders tool calls as short localized progress lines for chat channels.
-//
-//persona:layer library
-package toolstep
+package turnread
 
 import (
 	"encoding/json"
@@ -14,7 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
-// botStep is one line of the progress card for a tool call, in l: the verb, then what it works on (code when it is a
+// BotStep is one line of the progress card for a tool call, in l: the verb, then what it works on (code when it is a
 // command, file or pattern) and a note.
 func BotStep(l i18n.Lang, it proto.Item) string {
 	s := stepOf(l, it)
@@ -29,7 +26,7 @@ func BotStep(l i18n.Lang, it proto.Item) string {
 	return withNote(line, botcard.EscapeMarkdown(s.note))
 }
 
-// botStepParts is what a tool call did, in l: the verb ("" when it is no tool call) and what it did it to.
+// BotStepParts is what a tool call did, in l: the verb ("" when it is no tool call) and what it did it to.
 func BotStepParts(l i18n.Lang, it proto.Item) (string, string) {
 	s := stepOf(l, it)
 	return s.verb, strings.TrimSpace(withNote(s.target, s.note))
@@ -204,4 +201,15 @@ func stepNow(in map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// CotItem: it is part of a turn's process.
+func CotItem(it proto.Item) bool {
+	switch it.Kind {
+	case proto.KindThinking, proto.KindText:
+		return it.Role == "assistant" && strings.TrimSpace(it.Text) != ""
+	case proto.KindToolUse, proto.KindToolResult:
+		return true
+	}
+	return false
 }

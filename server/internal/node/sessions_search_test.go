@@ -33,6 +33,25 @@ func searchTestNode(t *testing.T) *Node {
 	return n
 }
 
+// listCodexUntil runs the node's session list, as a running node does every second, until it lists Codex thread
+// thread, and returns the session id it lists it under. One pass is not always enough: while the node still indexes
+// the Codex home in the background, a pass lists the App's chats from its last read of the App database, which is
+// empty at first.
+func listCodexUntil(t *testing.T, n *Node, thread string) string {
+	t.Helper()
+	var id string
+	waitFor(t, "the node to list Codex thread "+thread, func() bool {
+		for _, s := range n.codexSessions(map[string]bool{}) {
+			if s.SourceThreadID == thread {
+				id = s.SessionID
+				return true
+			}
+		}
+		return false
+	})
+	return id
+}
+
 // searchParent is a line's "parentUuid" field: null for the first line of a chain, else the quoted parent uuid —
 // the same convention internal/transcript/branch_test.go's tline uses for the same shapes.
 func searchParent(p string) string {
@@ -278,6 +297,8 @@ func TestSessionsSearchFindsHitsInACodexAppChatWithNoRollout(t *testing.T) {
 	writeCodexApp(t, home, project, codexAppSchema+codexAppRow(appChat, "", project, "App chat", updated, 0))
 	writeCodexHistory(t, home, []historyTurn{{thread: appChat, id: "turn-1", status: "completed", ordinal: 1,
 		items: [][2]string{userItem("u1", "marmowave appears only in the app chat's own history")}}})
+	// The node's session list (every second on a running node) registers the chat before any search can ask for it.
+	listCodexUntil(t, n, appChat)
 
 	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "marmowave"})
 	if err != nil {

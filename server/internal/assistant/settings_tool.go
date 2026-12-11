@@ -266,6 +266,8 @@ func (s *Service) allOwnSettings() []ownSetting {
 			set: s.setApprovalMirrorMain},
 		s.offByDefaultBoolSetting(approvalPlainExplainKey, "assistant-settings_tool.change_approval_plain_explain", getSet,
 			func(v *Settings) **bool { return &v.ApprovalPlainExplain }),
+		s.offByDefaultBoolSetting("assistant.cross_space_borrow_enabled", "assistant-settings_tool.change_cross_space_borrow", getSet,
+			func(v *Settings) **bool { return &v.CrossSpaceBorrow }),
 		sidebarDerivedNavSetting(s, getSet),
 		{Setting: settings.ManagerEntry(settings.PromptWorkerSlimKey, getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.promptWorkerSlimOn(ctx)), nil },

@@ -122,6 +122,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "Off by default. When on, the Sorting model receives the tool name and arguments of hard-to-summarize Web approvals to explain their effects.",
 			Value: "true or false",
 		},
+		"assistant.cross_space_borrow_enabled": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_cross_space_borrow"),
+			About: "Off by default. When on, the user's own turn in the main conversation may read a private space's conversation (such as health) once, read-only, after a fresh confirmation on the phone each time; the turn that holds it is skipped by memory dreaming and chat search, and it cannot write the shared knowledge base",
+			Value: "true or false (default false)",
+		},
 		PromptWorkerSlimKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_worker_slim"),
 			About: "Off by default. When on, newly started task workers receive shorter instructions tailored to their assignment.",
@@ -1026,6 +1031,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.supervision_triage":                  "title_supervision_triage",
 	"assistant.prompt_context_dedup":                "title_prompt_context_dedup",
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",
+	"assistant.cross_space_borrow_enabled":          "title_cross_space_borrow",
 	PromptWorkerSlimKey:                             "title_prompt_worker_slim",
 	"assistant.load_all_tools":                      "title_load_all_tools",
 	"assistant.tool_folding":                        "title_tool_folding",

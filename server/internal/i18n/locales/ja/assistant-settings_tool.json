@@ -448,5 +448,7 @@
   "change_discovered_opt_in_disable": "{machine} で検出された外部ランチャー {launcher}（{details}）を無効にします。タスク計画、Agent の起動、ヘルスチェックで使用されなくなります。",
   "discovered_opt_in_source_runtime_socket": "ランタイムソケット",
   "discovered_opt_in_source_shell_path": "シェル/PATH",
-  "discovered_opt_in_source_desktop_app": "デスクトップアプリ"
+  "discovered_opt_in_source_desktop_app": "デスクトップアプリ",
+  "title_cross_space_borrow": "メイン会話がプライベートスペースを一時参照できるようにする",
+  "change_cross_space_borrow": "メイン会話がプライベートスペースを一時参照できるようにする：{before} → {after}"
 }
