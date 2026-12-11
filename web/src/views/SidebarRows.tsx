@@ -662,9 +662,10 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
   // item at the row's end gives way first (`asideItemsGiveWay` below), and the machine capsule shrinks. Without a floor
   // a title sized `flex-1 … min-w-0` (basis 0) was squeezed to 0px — a blank row — by the shrink-0 capsule, counts and
   // time, even at the default width when a row ran on another computer (the owner's screenshot, 2026-12-07).
-  const titleMin = ROW_TITLE_MIN;
-  // The tab's name gives way before the session title does.
-  const titleFirst = tail ? "basis-auto" : undefined;
+  const compactChatHint = !showState && Boolean(hintFull && hint);
+  const titleMin = cx(ROW_TITLE_MIN, compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:min-w-8");
+  // A narrow drawer keeps actionable words intact and lets a long title take the remaining room.
+  const titleFirst = tail ? cx("basis-auto", compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:basis-0") : undefined;
   const heldCards = heldOnly || (s.view?.reason?.kind === "cards" && s.view.reason.held);
   const result = pendingCount > 0 && st === "needs_you" && !heldCards && s.unseen_result;
   const stateMark = <StatusMark state={leadActive ? "working" : phase === "error" ? "error" : usageLimitLabel(s) && st === "unread" ? "idle" : st} awaiting={awaiting} finished={finished} waiting={backgroundWaiting(s)} />;
@@ -969,7 +970,13 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       )}
       {(!isConvRow || rowDisplay.originMark) && origin && <OriginMark origin={origin} size={16} className={cx(aside, asideItemsGiveWay)} session={s} />}
       {/* the row's ⋯ takes the end on hover: what is there steps aside instead of showing half under it */}
-      {(!isConvRow || rowDisplay.secondaryHints) && tail && <span className={cx(hintFull ? "min-w-0 shrink-[20] truncate tabular-nums" : "max-w-[72px] min-w-6 shrink-[20] truncate", "text-[11px] text-ink-3", hintAside, asideItemsGiveWay)}>{tail}</span>}
+      {(!isConvRow || rowDisplay.secondaryHints) && tail && (
+        <span data-conversation-hint={compactChatHint || undefined} className={cx(
+          hintFull ? "min-w-0 shrink-[20] truncate tabular-nums" : "max-w-[72px] min-w-6 shrink-[20] truncate",
+          compactChatHint && "[@media(pointer:coarse)_and_(width<64rem)]:max-w-3/5 [@media(pointer:coarse)_and_(width<64rem)]:shrink-0",
+          "text-[11px] text-ink-3", hintAside, asideItemsGiveWay,
+        )}>{tail}</span>
+      )}
       {/* the row's end says one thing (S-D4): what waits on you when something does (a count, or Awaiting reply, its mark the
           same green), else when it last moved, by the one time rule (<When>, DESIGN_SYSTEM.md "5.8 Times": "Just now",
           minutes, hours within today, the date before it; the exact time on hover), as the phone's list does;
@@ -983,7 +990,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
           {pendingBadge}
         </span>
       ) : pendingBadge}
-      {rowDisplay.timestamp && chatRow && !tail && s.updated_at && <When at={s.updated_at} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3", aside, timeGiveWay)} />}
+      {rowDisplay.timestamp && chatRow && !tail && s.updated_at && <When at={s.updated_at} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3 [@media(pointer:coarse)_and_(width<64rem)]:hidden", aside, timeGiveWay)} />}
     </RowTag>
   );
   // 常驻 rows keep their counts on hover (#6214): the ⋯ lives in a reserved end slot that fades in instead of an
@@ -997,7 +1004,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       tabIndex={-1}
       onClick={(e) => onMenu!(s, e.currentTarget.parentElement ?? e.currentTarget, undefined, readSource)}
       className={inFlow
-        ? cx("touch-hit relative z-20 flex size-(--sidebar-inline-menu-size) shrink-0 items-center justify-center self-center rounded-[5px] text-ink-3 transition-[opacity,background-color,color] hover:text-ink",
+        ? cx("touch-hit relative z-20 flex size-(--sidebar-inline-menu-size) shrink-0 items-center justify-center self-center rounded-[5px] text-ink-3 transition-[opacity,background-color,color] hover:text-ink [@media(pointer:coarse)_and_(width<64rem)]:h-11",
           active ? "opacity-100 hover:bg-hover" : "opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 hover:bg-hover-2 [@media(hover:none)]:opacity-100")
         : cx("absolute top-1/2 right-1 z-20 size-6 -translate-y-1/2 items-center justify-center rounded-chip text-ink-3 hover:text-ink group-hover/row:flex [@media(hover:none)]:right-0 [@media(hover:none)]:flex [@media(hover:none)]:size-11 [@media(hover:none)]:bg-transparent", active ? "flex hover:bg-hover" : "hidden hover:bg-hover-2")}
     >

@@ -664,6 +664,10 @@ body {
 @utility sidebar-row { min-height: var(--sidebar-row); padding-block: var(--sidebar-row-pad); line-height: 18px; }
 :root { --sidebar-inline-menu-size: --spacing(5); }
 @media (hover: none) { :root { --sidebar-inline-menu-size: --spacing(11); } }
+/* Keep the narrow drawer's text clear of the overflow icon. Its touch-hit extension still covers 44px. */
+@media (pointer: coarse) and (width < 64rem) {
+  [data-sidebar-root] { --sidebar-inline-menu-size: --spacing(7); }
+}
 /* Match the direction's trailing text: its link padding plus the wrapper padding and the in-flow menu, when present.
    Both unpinned/single headers (direct child) and drag-wrapped pinned headers (inside [data-direction-drag-handle])
    share the header edge without matching nested rows inside <Collapse>. */
