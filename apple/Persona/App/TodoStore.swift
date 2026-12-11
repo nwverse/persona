@@ -563,7 +563,7 @@ final class TodoStore {
             guard readAt != readBefore, !Task.isCancelled, byID[id] == nil else { return }
             legacyRefetchDone.insert(id)
             legacyRefetchVersion &+= 1
-            guard writeSeq == nil else { return }
+            guard writeSeq == nil || syncedWriteSeq == 0 else { return }
             let waited = Date().timeIntervalSince(missingFirstSeen[id] ?? Date())
             if waited < DispatchedTasks.todoLegacyGrace {
                 try? await Task.sleep(for: .seconds(DispatchedTasks.todoLegacyGrace - waited))

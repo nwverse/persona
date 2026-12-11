@@ -210,7 +210,9 @@ struct DispatchHandoffCard: View {
     /// sequences uses the explicit refetch and grace window instead; a non-empty cached list is never enough.
     nonisolated static func confirmedMissing(entry: DispatchedTasks.Entry, sync: MissingTodoSync) -> Bool {
         guard sync.loaded, !sync.refreshing, let id = entry.todoID, !id.isEmpty else { return false }
-        if let seq = entry.todoWriteSeq, seq > 0 { return sync.syncedWriteSeq >= seq }
+        if let seq = entry.todoWriteSeq, seq > 0, sync.syncedWriteSeq > 0 {
+            return sync.syncedWriteSeq >= seq
+        }
         return sync.legacyRefetchDone && sync.legacyElapsed >= DispatchedTasks.todoLegacyGrace
     }
 

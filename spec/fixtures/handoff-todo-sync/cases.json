@@ -114,6 +114,20 @@
       "expected": {"state": "starting", "gone": false}
     },
     {
+      "name": "mixed-fleet-without-list-watermark-uses-legacy-proof",
+      "input": {
+        "todo_id": "todo_example",
+        "entry_write_seq": 11,
+        "placement_wait": null,
+        "loaded": true,
+        "synced_write_seq": 0,
+        "refresh_pending": false,
+        "legacy_refetch_done": true,
+        "legacy_elapsed_ms": 2000
+      },
+      "expected": {"state": "gone", "gone": true}
+    },
+    {
       "name": "legacy-without-explicit-refetch",
       "input": {
         "todo_id": "todo_example",

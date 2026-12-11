@@ -2413,7 +2413,7 @@ export function ensureTodo(id: string, writeSeq?: number): Promise<void> {
         for (const [missing, seq] of ids) {
           if (!read || state.todos.some((todo) => todo.id === missing)) continue;
           set({ todoRefetchDone: { ...state.todoRefetchDone, [missing]: Date.now() } });
-          if (!seq && !todoEnsureTimers.has(missing) && !legacySecondRead.has(missing)) {
+          if ((!seq || state.todoWriteSeq === 0) && !todoEnsureTimers.has(missing) && !legacySecondRead.has(missing)) {
             legacySecondRead.add(missing);
             scheduleLegacyEnsure(missing, seq);
           }

@@ -35,8 +35,8 @@ export function missingTodoState(input: MissingTodoInput): MissingTodoState {
   if (input.placementWait?.trim()) return "placementWait";
   const { sync } = input;
   if (!input.todoId || !sync.loaded || sync.refreshPending) return "starting";
-  if (input.entryWriteSeq) {
-    return (sync.syncedWriteSeq ?? 0) >= input.entryWriteSeq ? "gone" : "starting";
+  if (input.entryWriteSeq && sync.syncedWriteSeq) {
+    return sync.syncedWriteSeq >= input.entryWriteSeq ? "gone" : "starting";
   }
   if (sync.legacyRefetchDone && (sync.legacyElapsedMs ?? 0) >= HANDOFF_TODO_LEGACY_GRACE_MS) return "gone";
   return "starting";

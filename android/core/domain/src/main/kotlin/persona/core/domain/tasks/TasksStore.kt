@@ -409,7 +409,7 @@ class TasksStore(
                 val answered = withTimeoutOrNull(15_000) { todoReadVersion.first { it > readBefore } } != null
                 if (!answered || _todos.value.any { it.id == id }) return@launch
                 markLegacyRefetch(id)
-                if (writeSeq != null) return@launch
+                if (writeSeq != null && _todoWriteSeq.value > 0) return@launch
                 val wait = (HANDOFF_TODO_LEGACY_GRACE_MS - missingElapsedMs(id)).coerceAtLeast(0)
                 delay(wait)
                 if (_todos.value.any { it.id == id }) return@launch

@@ -65,7 +65,7 @@ fun missingTodoState(
 ): MissingTodoState {
     if (!placementWait.isNullOrBlank()) return MissingTodoState.PlacementWait
     if (todoId.isNullOrBlank() || !sync.loaded || sync.refreshPending) return MissingTodoState.Starting
-    if (entryWriteSeq != null && entryWriteSeq > 0) {
+    if (entryWriteSeq != null && entryWriteSeq > 0 && sync.syncedWriteSeq > 0) {
         return if (sync.syncedWriteSeq >= entryWriteSeq) MissingTodoState.Gone else MissingTodoState.Starting
     }
     return if (sync.legacyRefetchDone && sync.legacyElapsedMs >= HANDOFF_TODO_LEGACY_GRACE_MS) {
