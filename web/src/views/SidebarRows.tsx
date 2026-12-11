@@ -806,8 +806,8 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
         !unified && inFill && !active && !onMenu && "hover:bg-hover",
         // room for "N agents" and the ⋯ beside it (instead of the ⋯'s own)
         endRoom ? "pr-[108px] [@media(hover:none)]:pr-[120px]" : keepTrailing
-          // the ⋯ is an in-flow slot of its own, so the anchor itself leaves no room for an overlay
-          ? "pr-1 [@media(hover:none)]:pr-1"
+          // The narrow drawer leaves more room outside the menu's hit area and less padding inside the link.
+          ? "pr-1 [@media(pointer:coarse)_and_(width<64rem)]:pr-0.5"
           : unified
             ? "pr-0"
             : cx(onMenu && (active ? "pr-8" : "group-hover/row:pr-8"), onMenu && "[@media(hover:none)]:pr-11"),
@@ -1022,7 +1022,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
         className={cx(
           "group/row relative z-10 flex w-full items-center rounded-row",
           leading ? "pl-1.5" : "pl-2",
-          onMenu ? "pr-1.5" : "pr-2",
+          onMenu ? "pr-1.5 [@media(pointer:coarse)_and_(width<64rem)]:pr-2" : "pr-2",
           active && CURRENT_ROW,
           inFill && "transition-colors",
           inFill && !active && "hover:bg-hover",
