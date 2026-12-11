@@ -220,7 +220,6 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
     }
     SideEffect { store?.observe(displayed) }
     var thread by remember(route.feedId) { mutableStateOf<LarkMessage?>(null) }
-    var more by remember { mutableStateOf(false) }
     var profilePerson by remember { mutableStateOf<LarkPersonRef?>(null) }
     var reactionPickerMessage by remember { mutableStateOf<LarkMessage?>(null) }
     var forwardedDetail by remember { mutableStateOf<LarkPart.MergeForward?>(null) }
@@ -446,9 +445,7 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
                 }
             })
     }
-    val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.InboxDetail)
     val haptics = rememberHaptics()
-    val statusLabel = stringResource(if (record?.item?.isDone == true) R.string.inbox_move_back else R.string.inbox_done)
     val changeStatus: (() -> Unit)? = if (record == null) null else ({
             markingDone = true
             haptics(doneHaptic(!record.item.isDone, single = true))
@@ -459,14 +456,6 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
                 finally { markingDone = false }
             }
     })
-    if (more) JActionSheet(title = stringResource(R.string.inbox_lark_actions), onDismiss = { more = false }, actions = buildList {
-        if (changeStatus != null && placement.more(InboxStatus)) {
-            add(JAction(statusLabel, PersonaIcons.success, enabled = !markingDone, onClick = changeStatus))
-        }
-        navigation.mention?.let { mention -> add(JAction(res.getString(R.string.inbox_lark_jump_mention), PhIcons.At) { jumpTo(mention) }) }
-        add(JAction(res.getString(R.string.inbox_lark_pins_title), PhIcons.PushPin) { showingPins = true })
-        add(JAction(res.getString(R.string.inbox_lark_refresh), PhIcons.ArrowClockwise, enabled = !refreshing) { refreshConversation() })
-    })
     val title = conversation.title.ifBlank { stringResource(R.string.inbox_lark_conversation) }
     val connectionDetails = rememberConnectionDetails(connection, { navigator.navigate(ConnectionSettingsRoute) }, onRetry = { refreshConversation() })
     JPage(title = title, topBar = {
@@ -475,10 +464,15 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
             busy = connection in setOf(ConnectionState.Connecting, ConnectionState.Updating),
             onTitleClick = if (connection == ConnectionState.Online) null else connectionDetails,
             actions = {
-                if (changeStatus != null && placement.pinned(InboxStatus)) {
-                    JIconButton(PersonaIcons.success, statusLabel, changeStatus, enabled = !markingDone)
-                }
-                JIconButton(PhIcons.DotsThree, stringResource(R.string.inbox_more), { more = true })
+                LarkConversationActions(
+                    isDone = record?.item?.isDone == true,
+                    markingDone = markingDone,
+                    onChangeStatus = changeStatus,
+                    onJumpToMention = navigation.mention?.let { mention -> { jumpTo(mention) } },
+                    onShowPins = { showingPins = true },
+                    onRefresh = { refreshConversation() },
+                    refreshing = refreshing,
+                )
             })
     }, bottomBar = {
         LarkConversationBottomBar(
@@ -591,6 +585,34 @@ private fun LarkConversationScreen(repository: InboxRepository, route: LarkRoute
                     bottom = padding.calculateBottomPadding() + Tokens.Space.s))
         } }
     } }
+}
+
+
+@Composable
+private fun LarkConversationActions(
+    isDone: Boolean,
+    markingDone: Boolean,
+    onChangeStatus: (() -> Unit)?,
+    onJumpToMention: (() -> Unit)?,
+    onShowPins: () -> Unit,
+    onRefresh: () -> Unit,
+    refreshing: Boolean,
+) {
+    val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.InboxDetail)
+    val statusLabel = stringResource(if (isDone) R.string.inbox_move_back else R.string.inbox_done)
+    var more by remember { mutableStateOf(false) }
+    if (onChangeStatus != null && placement.pinned(InboxStatus)) {
+        JIconButton(PersonaIcons.success, statusLabel, onChangeStatus, enabled = !markingDone)
+    }
+    JIconButton(PersonaIcons.moreMenu, stringResource(R.string.inbox_more), { more = true })
+    if (more) JActionSheet(title = stringResource(R.string.inbox_lark_actions), onDismiss = { more = false }, actions = buildList {
+        if (onChangeStatus != null && placement.more(InboxStatus)) {
+            add(JAction(statusLabel, PersonaIcons.success, enabled = !markingDone, onClick = onChangeStatus))
+        }
+        if (onJumpToMention != null) add(JAction(stringResource(R.string.inbox_lark_jump_mention), PhIcons.At, onClick = onJumpToMention))
+        add(JAction(stringResource(R.string.inbox_lark_pins_title), PhIcons.PushPin, onClick = onShowPins))
+        add(JAction(stringResource(R.string.inbox_lark_refresh), PersonaIcons.retry, enabled = !refreshing, onClick = onRefresh))
+    })
 }
 
 @Composable
