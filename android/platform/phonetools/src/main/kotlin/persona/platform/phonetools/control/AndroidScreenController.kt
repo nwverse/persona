@@ -179,14 +179,10 @@ internal class AndroidScreenController(
         val a11y = requireA11y()
         val node = resolveEditableNode(ref, snapshotId)
             ?: return@withContext ActionOutcome.Failed("No editable field found for verification code")
-        val otp = notifications.consumeOtp(sinceMs = sinceMs, appHint = appHint, otpId = otpId, consume = true)
-            ?: return@withContext ActionOutcome.Failed("No unconsumed verification code found in notifications")
-        val ok = a11y.setNodeText(node, otp.code, clearFirst)
-        delay(TEXT_SETTLE_MS)
-        if (ok) {
-            ActionOutcome.Ok("Filled verification code from ${otp.senderOrTitle} (${otp.packageName})")
-        } else {
-            ActionOutcome.Failed("Failed to fill verification code into target field")
+        fillOtpThenConsume(notifications, otpId = otpId, appHint = appHint, sinceMs = sinceMs) { code ->
+            val ok = a11y.setNodeText(node, code, clearFirst)
+            delay(TEXT_SETTLE_MS)
+            ok
         }
     }
 
@@ -335,4 +331,25 @@ internal class AndroidScreenController(
         const val TEXT_SETTLE_MS = 180L
         const val LAUNCH_SETTLE_MS = 700L
     }
+}
+
+/**
+ * Fills the newest matching verification code through [setText] and marks it consumed only once the fill succeeded:
+ * segmented or custom code boxes often reject `ACTION_SET_TEXT`, and the code must stay available for a retry then.
+ * Duplicate in-flight retries are already folded by [PhoneControlCallGate].
+ */
+internal suspend fun fillOtpThenConsume(
+    notifications: NotificationBuffer,
+    otpId: String?,
+    appHint: String?,
+    sinceMs: Long,
+    setText: suspend (code: String) -> Boolean,
+): ActionOutcome {
+    val otp = notifications.findLatestOtp(sinceMs = sinceMs, appHint = appHint, otpId = otpId)
+        ?: return ActionOutcome.Failed("No unconsumed verification code found in notifications")
+    if (!setText(otp.code)) {
+        return ActionOutcome.Failed("Failed to fill verification code into target field")
+    }
+    val _ = notifications.markConsumed(otp.otpId)
+    return ActionOutcome.Ok("Filled verification code from ${otp.senderOrTitle} (${otp.packageName})")
 }
