@@ -318,9 +318,9 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 		"merge-base", "describe", "ls-tree", "grep", "rev-list", "shortlog", "show-ref", "name-rev", "for-each-ref", "cherry":
 		return true
 	case "branch":
-		return refList(args, []string{"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current"})
+		return refList(args, "arvl", []string{"--all", "--remotes", "--verbose", "--show-current"})
 	case "tag":
-		return refList(args, nil)
+		return refList(args, "l", nil)
 	case "worktree":
 		return len(args) > 0 && args[0] == "list"
 	case "stash":
@@ -329,7 +329,19 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 	return false
 }
 
-func refList(args, extras []string) bool {
+func allShortFlagsIn(arg, allowed string) bool {
+	if allowed == "" || len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(arg); i++ {
+		if strings.IndexByte(allowed, arg[i]) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func refList(args []string, shortListChars string, extras []string) bool {
 	list := false
 	hasPositional := false
 	for i := 0; i < len(args); i++ {
@@ -349,7 +361,7 @@ func refList(args, extras []string) bool {
 			}
 			i++
 		default:
-			if slices.Contains(extras, arg) {
+			if allShortFlagsIn(arg, shortListChars) || slices.Contains(extras, arg) {
 				list = true
 				continue
 			}
@@ -397,7 +409,8 @@ func readOnlyUtility(command string, args []shellWord) bool {
 	case "cat", "head", "tail", "ls", "pwd", "wc", "nl", "cut", "tr", "basename", "dirname", "realpath",
 		"stat", "file", "uname", "whoami", "id", "which", "whereis", "type", "readlink", "diff", "cmp",
 		"sha1sum", "sha256sum", "sha512sum", "shasum", "md5sum", "md5", "cksum",
-		"paste", "hexdump", "od", "nproc", "uptime", "free", "df", "du", "ps", "pgrep":
+		"paste", "hexdump", "od", "nproc", "uptime", "free", "df", "du", "ps", "pgrep",
+		"column", "fold", "expand", "unexpand", "fmt", "rev", "strings", "tac", "comm":
 		return true
 	case "date":
 		return safeDate(args)
@@ -421,6 +434,18 @@ func readOnlyUtility(command string, args []shellWord) bool {
 		return ok && len(paths) <= 1
 	case "find":
 		return lacksOptionPrefix(values, "-delete", "-exec", "-ok", "-fprint", "-fprintf", "-fls")
+	case "fd", "fdfind":
+		_, ok := fileOperandsWithArgs(args, "HIusigFalLp01q", "dteEScj", []string{
+			"--hidden", "--no-ignore", "--no-ignore-vcs", "--no-ignore-parent", "--unrestricted",
+			"--case-sensitive", "--ignore-case", "--glob", "--fixed-strings", "--absolute-path",
+			"--list-details", "--follow", "--full-path", "--print0", "--quiet", "--prune",
+			"--strip-cwd-prefix", "--one-file-system", "--show-errors",
+		}, []string{
+			"--max-depth", "--min-depth", "--exact-depth", "--type", "--extension", "--exclude",
+			"--size", "--changed-within", "--changed-before", "--color", "--threads", "--max-results",
+			"--format", "--path-separator", "--ignore-file", "--search-path", "--base-directory",
+		})
+		return ok
 	case "jq":
 		return lacksOptionPrefix(values, "--run-tests")
 	case "tree":
@@ -428,8 +453,6 @@ func readOnlyUtility(command string, args []shellWord) bool {
 			"--dirsfirst", "--noreport", "--gitignore", "--prune",
 		})
 		return ok
-	case "column", "fold", "expand", "unexpand", "fmt", "rev", "strings", "tac", "comm":
-		return true
 	}
 	return false
 }

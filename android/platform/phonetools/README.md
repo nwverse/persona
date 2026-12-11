@@ -106,7 +106,9 @@ tap or type while a task runs. It is off by default and needs the app's accessib
 - `session` carries `status`, `step`, `summary`, `waiting_for`, `app`, `requires_foreground`, `handover_hint`; a call with only `task_id` reads the person's
   choices without changing anything, and `clear_flags` resets them. They come back as `overlay_control` (`paused`,
   `takeover_requested`, `stop_requested`, `resumed_from_phone`, `user_cancelled`, `handover_phase`), and an `action` is refused while the
-  task is paused (`paused_on_phone`), taken over (gated, `manual_takeover`) or stopped (`cancelled_on_phone`).
+  task is paused (`paused_on_phone`), taken over (gated, `manual_takeover`) or stopped (`cancelled_on_phone`). After a
+  stop only a terminal `status` (`done`, `failed`, `cancelled`) is taken; other updates, `clear_flags` included, are
+  ignored, so the capsule and the notification stay stopped and `stop_requested` stays set until the hub ends the task.
 - Safety gates (`control/SafetyGatePolicy`) stop before payments and transfers (switchable, on by default), and always
   before biometric prompts and puzzle or slider checks. A gated action is not performed: the call returns it as gated,
   and the extension waits for the person to finish that step on the phone (until its own timeout).
@@ -115,7 +117,9 @@ tap or type while a task runs. It is off by default and needs the app's accessib
   control and "Verification codes from notifications" (on by default) are both on; turning either off clears them.
   `fill_verification_code` types a code into a field on the phone without returning it; `read_verification_code` and
   `otp_consume` hand one code to the caller, once. `observe` only reports that a code is available (`otp_meta`, with
-  the code masked in its preview), and masks a code already handed out where it shows on screen again. Nothing logs
-  the notification text or a code. With verification codes off, these actions return as gated
-  (`login_verification`) and the task waits for the person.
+  the code masked in its preview), and masks a code already handed out where it shows on screen again, in the
+  screenshot too: covered over the bounds of the elements that show it (`screenshot_redacted`), or the screenshot is
+  left out (`screenshot_omitted_reason` `verification_code_on_screen`) when the code cannot be located there or
+  covering fails. Nothing logs the notification text or a code. With verification codes off, these actions return as
+  gated (`login_verification`) and the task waits for the person.
 - Not here yet: a virtual display (tasks run on the screen in front of the person).

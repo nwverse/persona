@@ -41,6 +41,22 @@ func BoolOn(v *bool) bool {
 	return v != nil && *v
 }
 
+// BoolPtrPair binds an optional boolean destination pointer to a parsed patch pointer.
+type BoolPtrPair struct {
+	Dst **bool
+	Src *bool
+}
+
+// ApplyOptionalBools copies each non-nil source boolean onto its destination pointer as a fresh heap copy.
+func ApplyOptionalBools(pairs ...BoolPtrPair) {
+	for _, p := range pairs {
+		if p.Src != nil {
+			b := *p.Src
+			*p.Dst = &b
+		}
+	}
+}
+
 // VisualAnswersTouched reports whether a settings write modifies any visual-answers or intelligent-UI Labs field.
 func VisualAnswersTouched(densityRaw json.RawMessage, intelligentUI, lane2B *bool) bool {
 	return densityRaw != nil || intelligentUI != nil || lane2B != nil

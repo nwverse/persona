@@ -1788,7 +1788,7 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `server/scripts/assistant_extract/notifylog.map`, whose header says why the codemod's rewrite does not fit: the log
   shares the `Service`'s `notifs` book with root code that stays. The book keeps the log's lock and records
   (`notifylog_wire.go`), and `New` is handed both, because the delivery follow-ups (`push_delivery_followup.go`), the
-  owner quotes (`notify_decision_gate.go`) and the snapshot's read (`notified_snapshot.go`) take the same lock, the
+  owner quotes (`notifygate_wire.go`) and the snapshot's read (`notified_snapshot.go`) take the same lock, the
   follow-ups mark records in place, and a test of #19908's lane reads the records; the log's own state (what it read,
   the acknowledged and reopened runs, the early delivery failures and the lock-free view) is the component's, so the
   `Service` gains no field. The root reaches it through `s.notifyLog()`, with its `Host` over `platform.Base` and
@@ -2057,6 +2057,51 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   task plan's centre file. The root's integration tests (`todo_recovery_test.go`) run the recovery through a whole
   `Service` and stay in the root, reaching the delivery's session check through `hooks.go`; the component's own tests
   run on a `platformtest.FakeBase`.
+- **The notify decision gate** is `assistant/notifygate` (#7891): the decision-rights gate that says which
+  `notify_user` and `phone_notify` calls may ring the phone (an owner-subscribed scheduled or watch task, a one-time
+  `owner_quote` verified against the owner's own recent words, an uncapped P0), the same gate under push grading and
+  attention mode for `phone_notify`, the conversations whose scheduled tasks are internal, the gate's arguments in the
+  phone's `phone_notify` schema and the answer a held `phone_notify` gives. `notify_decision_gate.go` moved with the
+  codemod (`server/scripts/assistant_extract/notifygate.map` has the replay command and the hand edits). It holds no
+  state, so the `Service` gains no field: the root makes it at each use through `s.notifyGate()`
+  (`notifygate_wire.go`, with its `Host` over `platform.Base`). Its `Host` asks in its own words, so no root type is
+  in its signatures: the task a conversation was opened for rather than the origin book, the main and supervisor
+  conversations rather than the settings, and whether an owner quote was used up. The quotes used up stay in the
+  root, in the wire file, because they live on the notifications book under its lock (`notifylog_wire.go`).
+  `card_layers.go`'s two card sources (its test parses that file by name) and `fleet_push.go`'s `reportLead` are
+  handed to `New`, and `track_attention.go`'s level cap (#19908's file) is reached through the `Host`, so none is
+  copied. `fleet_tools.go` and `tools.go` compile unchanged through one-line forwarders in the wire file, and the
+  schedule's adapter asks the component for the internal callers. The root's integration tests run the gate through
+  a whole `Service` (the tools, the schedule's live rounds, the tracks' caps, the notifications log) and reach one
+  unexported step through `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
+- **The information tagging** is `assistant/infotag` (#7891): a conversation's information categories (its track's
+  floor and what was tagged since, which only the user takes away), the tagging of each turn after it ends and of a
+  text on its way out by the `info.tag` use, and the reads of those categories. `info_tag.go` moved with the codemod
+  (`server/scripts/assistant_extract/infotag.map` has the replay command and the hand edits). It holds no state of its
+  own: the kept answers with their failure book (`infotagcap`) and the turns waiting to be tagged (`infotagwait`) stay
+  the `Service`'s fields, which its `Host` hands over, so the `Service` gains no field and `service.go` is not edited.
+  The root makes it at each use through `infoTagOf(s)` (`infotag_wire.go`, with its `Host` over `platform.Base` and
+  `platform.SessionLookup`). The `Host` asks in its own words: the categories the manager knows with their version, a
+  conversation's track, a track's floor and its focus (two values of the registry's entry rather than the entry), the
+  models and the two books. The root keeps its own normalization of categories (`normalCategories`, which a dozen of
+  its files call, `start.go` and `track_kinds.go` among them) and the uses of what was tagged (`info_use.go`);
+  `service.go` and `memory_assemble_entry.go` compile unchanged through one-line forwarders, in the wire file and
+  `info_use.go`'s `infoTagTurnStart`. The root's integration tests run the tagging through a whole `Service` and reach
+  the turn's budget and a direct tagging through `hooks.go`; the failure text and the budget's default are the
+  component's own tests, on a `platformtest.FakeBase`.
+- **The next-message suggestion** is `assistant/suggestnext` (#7891): when a turn ends, the next step the agent's
+  final work report offers, or for an opted-in chat an app has open, one line the small model proposes; kept per
+  session until a new turn or a message takes it away, and shown on the session lists with the fill-only treatment of
+  a risky suggestion. `suggest_next.go` moved with the codemod (`server/scripts/assistant_extract/suggestnext.map`
+  has the replay command and the hand edits). The suggestions' book is the component's; the root reaches it through
+  `s.suggestNext()` (`suggestnext_wire.go`, with its `Host` over `platform.Base`), which makes it on first use in the
+  `Service` field that held the book, so the `Service` gains no field and `service.go` changes only that line. Its
+  `Host` asks in its own words: whether the switch is on (so `Settings` stays out of it), whether an app has the
+  session open, whether the turn failed, the last turn of a list, one item whole, and the reply's final work record;
+  the root's helpers behind them stay in their files, so nothing is copied. The risky words the work agents share
+  reach `Decorate` as a func value from the root. `fleet_sessions.go` and `service.go` compile unchanged through
+  one-line forwarders in the wire file. The root's integration tests run the suggestion through a whole `Service` and
+  reach it through `hooks.go`; the pure tests, and those of the book on a `platformtest.FakeBase`, are the component's.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against
