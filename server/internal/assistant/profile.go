@@ -342,6 +342,16 @@ type Settings struct {
 	TaskLessons *bool `json:"task_lessons,omitempty"`
 	// WaitUntil lets an execution Agent yield on a durable external condition instead of polling. nil is off.
 	WaitUntil *bool `json:"wait_until,omitempty"`
+	// AcceptGoalLandingCheck (accept-landing guard G1): task_review accepted is refused when the brief goal or
+	// completion mode demands a merge/release/deploy but the delivery has no landing evidence or linked follow-up.
+	// nil is off (preserves historical behavior).
+	AcceptGoalLandingCheck *bool `json:"accept_goal_landing_check,omitempty"`
+	// AcceptUnlandedFollowupRequired (G2): a local-commit/draft/proposal-only delivery must carry a linked
+	// follow_up_todo_id before accepted closes the task. nil is off.
+	AcceptUnlandedFollowupRequired *bool `json:"accept_unlanded_followup_required,omitempty"`
+	// HandoffRequiresStructure (G3): a cross-conversation closeout handoff must be a structured to-do handoff or
+	// successor, not a chat sentence. nil is off.
+	HandoffRequiresStructure *bool `json:"handoff_requires_structure,omitempty"`
 	// SpaceLocalReview is spacereview.SettingKey: an isolated space's tool-free draft review. nil is off.
 	SpaceLocalReview *bool `json:"space_local_review_enabled,omitempty"`
 	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into
@@ -1421,6 +1431,10 @@ type assistantView struct {
 	TaskLessons bool `json:"task_lessons"`
 	// WaitUntil is in effect for execution-agent MCP discovery and calls.
 	WaitUntil bool `json:"wait_until"`
+	// AcceptLandingGuards are the three accept-landing safeguards in effect (all default off).
+	AcceptGoalLandingCheck         bool `json:"accept_goal_landing_check"`
+	AcceptUnlandedFollowupRequired bool `json:"accept_unlanded_followup_required"`
+	HandoffRequiresStructure       bool `json:"handoff_requires_structure"`
 	// MemoryDreaming is in effect (saved setting, else manager.json's assistant.memory_dreaming; default false).
 	MemoryDreaming bool `json:"memory_dreaming"`
 	// OutboundVoiceGate is in effect (saved setting, else manager.json's assistant.outbound_voice_gate; default off).
@@ -1584,6 +1598,9 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AgentTasks:                     v.AgentTasks != nil && *v.AgentTasks,
 		TaskLessons:                    v.TaskLessons != nil && *v.TaskLessons,
 		WaitUntil:                      v.WaitUntil != nil && *v.WaitUntil,
+		AcceptGoalLandingCheck:         v.AcceptGoalLandingCheck != nil && *v.AcceptGoalLandingCheck,
+		AcceptUnlandedFollowupRequired: v.AcceptUnlandedFollowupRequired != nil && *v.AcceptUnlandedFollowupRequired,
+		HandoffRequiresStructure:       v.HandoffRequiresStructure != nil && *v.HandoffRequiresStructure,
 		MemoryDreaming:                 s.memoryDreamingOn(ctx, v),
 		OutboundVoiceGate:              outboundvoice.ResolveGateMode(v.OutboundVoiceGate, s.hello(ctx).Assistant.OutboundVoiceGate),
 		CloseEndedTerminals:            v.CloseEndedTerminals != nil && *v.CloseEndedTerminals,

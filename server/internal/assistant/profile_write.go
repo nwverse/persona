@@ -837,6 +837,15 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.WaitUntil != nil {
 			v.WaitUntil = in.WaitUntil
 		}
+		if in.AcceptGoalLandingCheck != nil {
+			v.AcceptGoalLandingCheck = in.AcceptGoalLandingCheck
+		}
+		if in.AcceptUnlandedFollowupRequired != nil {
+			v.AcceptUnlandedFollowupRequired = in.AcceptUnlandedFollowupRequired
+		}
+		if in.HandoffRequiresStructure != nil {
+			v.HandoffRequiresStructure = in.HandoffRequiresStructure
+		}
 		if in.MemoryDreaming != nil {
 			v.MemoryDreaming = in.MemoryDreaming
 		}
