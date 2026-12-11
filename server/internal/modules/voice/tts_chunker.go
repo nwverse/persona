@@ -24,9 +24,9 @@ import (
 // For an endpoint that answers whole pieces (whole: nothing plays until a piece is synthesized in
 // full, so the first piece's length is the wait before the first sound), the first piece is
 // smaller, cut at the first weak pause after about 4 CJK characters or 2 words and at most about
-// 10 CJK characters or 5 words, and the second grows from it, to about 1.5 times its weight, so the
-// endpoint ramps up without the first audio waiting on a long piece. An endpoint that streams
-// audio within a piece keeps the shape above.
+// 10 CJK characters or 5 words, and the second grows from it, to about 1.5 times its weight but
+// never under about 8 CJK characters, so the endpoint ramps up without the first audio waiting on
+// a long piece. An endpoint that streams audio within a piece keeps the shape above.
 
 // ttsChunkerConfig tunes streaming text-to-sentence boundaries.
 // Speech units count 1 per CJK character and 2 per non-CJK word so Chinese and English
@@ -59,6 +59,10 @@ type ttsChunkerConfig struct {
 	// wholeSecondPercent is the second piece's weight, in percent of the first's, before a sentence end
 	// or weak pause cuts it (default 150).
 	wholeSecondPercent int
+	// wholeSecondMinUnits is the least weight the second piece reaches before a sentence end or weak
+	// pause cuts it (default 8), so a very short first piece ("OK.", a heading) is not followed by a
+	// fragment that costs a request of its own and leaves the third piece to carry the rest.
+	wholeSecondMinUnits int
 }
 
 const (
@@ -80,6 +84,7 @@ func defaultTTSChunkerConfig() ttsChunkerConfig {
 		wholeFirstWeakMinUnits: 4,
 		wholeFirstMaxUnits:     10,
 		wholeSecondPercent:     150,
+		wholeSecondMinUnits:    8,
 	}
 }
 
@@ -117,6 +122,9 @@ func (c ttsChunkerConfig) normalized() ttsChunkerConfig {
 	}
 	if c.wholeSecondPercent <= 0 {
 		c.wholeSecondPercent = def.wholeSecondPercent
+	}
+	if c.wholeSecondMinUnits <= 0 {
+		c.wholeSecondMinUnits = def.wholeSecondMinUnits
 	}
 	return c
 }
@@ -210,7 +218,8 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 	secondWeak := false
 	switch {
 	case c.emitted == 1 && c.whole:
-		minUnits = max(1, (c.firstUnits*c.cfg.wholeSecondPercent+99)/100)
+		grown := (c.firstUnits*c.cfg.wholeSecondPercent + 99) / 100
+		minUnits = min(maxUnits, max(c.cfg.wholeSecondMinUnits, grown))
 		secondWeak = true
 	case c.emitted == 1:
 		minUnits = c.cfg.secondMinUnits
@@ -230,29 +239,28 @@ func (c *ttsChunker) findCut(s string, eof bool) int {
 	atLineStart := c.lineStart
 	lineStartIdx := 0
 
-	// hardCut is where a piece that outgrew its bound without a pause ends at the rune s[i:next]: never
-	// inside a word or number (before the word and any symbols stuck to its front, such as "$" or an
-	// opening bracket), else after the rune, or before it with before set (the piece then holds at most
-	// its bound).
+	// hardCut is where a piece that outgrew its bound without a pause ends at the rune s[i:next]. It is
+	// never inside a word or number (glued ones such as "foo_bar", "2026/12/11" or "a@b.com" included),
+	// never between a word and the symbols stuck to it (an opening bracket or quote, "$" or "#" before
+	// it; a closing bracket or quote or "%" after it) and never inside an emoji sequence. A word in
+	// progress ends the piece before it; else the piece ends before the rune with before set (it then
+	// holds at most its bound), or after it, once what follows the rune has arrived (0: not yet).
 	hardCut := func(i, next int, before bool) int {
-		if inWord {
-			cut := wordStart
-			for cut > 0 {
-				pr, psz := utf8.DecodeLastRuneInString(s[:cut])
-				if unicode.IsSpace(pr) || unicode.IsLetter(pr) || unicode.IsDigit(pr) || isCJK(pr) || isStrongPunct(pr) || isWeakPunct(pr) {
-					break
-				}
-				cut -= psz
+		cut := forwardOverTrailing(s, next)
+		switch {
+		case inWord:
+			if c := backOverLeading(s, gluedWordStart(s, wordStart)); c > 0 {
+				cut = c
 			}
-			if cut > 0 {
-				return cut
+		case before && i > 0:
+			if c := backOverLeading(s, i); c > 0 {
+				cut = c
 			}
-			return next
 		}
-		if before && i > 0 {
-			return i
+		if cut = graphemeEnd(s, cut); cut >= len(s) {
+			return 0 // a closing bracket or a joined emoji may still come with the next delta
 		}
-		return next
+		return cut
 	}
 
 	for i := 0; i < len(s); {
@@ -484,9 +492,13 @@ func shouldSkipDot(s string, i, next, lineStartIdx int, bufAtLineStart, afterURL
 	return false
 }
 
-// shouldSkipWeakPunct skips ',' or ':' inside numbers/times (1,000, 14:30) and ':' before "//".
+// shouldSkipWeakPunct skips ',' or ':' inside numbers/times (1,000, 14:30), ':' before "//", and
+// the ':' of a streamed URL scheme that has not reached "//" yet ("https:" or "https:/" at the end).
 func shouldSkipWeakPunct(s string, i, next int, r rune) bool {
 	if r == ':' && strings.HasPrefix(s[next:], "//") {
+		return true
+	}
+	if r == ':' && (next == len(s) || s[next:] == "/") && isURLSchemeColon(s, i) {
 		return true
 	}
 	if r != ',' && r != ':' {
@@ -505,6 +517,114 @@ func shouldSkipWeakPunct(s string, i, next int, r rune) bool {
 	}
 	nr, _ := utf8.DecodeRuneInString(s[next:])
 	return unicode.IsDigit(nr)
+}
+
+// isURLSchemeColon reports whether the ':' at i ends a URL scheme ("http", "https" or "ftp", in any
+// case, not the end of a longer word), so a streamed "https:" or "https:/" may still become a URL.
+func isURLSchemeColon(s string, i int) bool {
+	for _, scheme := range []string{"https", "http", "ftp"} {
+		start := i - len(scheme)
+		if start < 0 || !strings.EqualFold(s[start:i], scheme) {
+			continue
+		}
+		if start == 0 {
+			return true
+		}
+		pr, _ := utf8.DecodeLastRuneInString(s[:start])
+		return !isASCIILetterOrDigit(pr)
+	}
+	return false
+}
+
+func isASCIILetterOrDigit(r rune) bool {
+	return r < utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsDigit(r))
+}
+
+// isWordRune is a rune of a non-CJK word or number.
+func isWordRune(r rune) bool { return (unicode.IsLetter(r) || unicode.IsDigit(r)) && !isCJK(r) }
+
+// gluedWordStart is where the word starting at start begins when the words before it are glued to
+// it with no space ("foo_bar", "2026/12/11", "a@b.com", "v1.2"), so a hard cut keeps them together.
+func gluedWordStart(s string, start int) int {
+	for start > 0 {
+		gr, gsz := utf8.DecodeLastRuneInString(s[:start])
+		if !strings.ContainsRune("_/@.,:-'\u2019", gr) || start-gsz <= 0 {
+			return start
+		}
+		pr, _ := utf8.DecodeLastRuneInString(s[:start-gsz])
+		if !isWordRune(pr) {
+			return start
+		}
+		start -= gsz
+		for start > 0 {
+			pr, psz := utf8.DecodeLastRuneInString(s[:start])
+			if !isWordRune(pr) {
+				break
+			}
+			start -= psz
+		}
+	}
+	return start
+}
+
+// backOverLeading moves a cut at pos back over the symbols stuck to the front of what follows it (an
+// opening bracket or quote, a currency sign, "#", "@", "+", "-" or "~"), so they stay with it.
+func backOverLeading(s string, pos int) int {
+	for pos > 0 {
+		pr, psz := utf8.DecodeLastRuneInString(s[:pos])
+		if !isLeadingSymbol(s, pos-psz, pr) {
+			break
+		}
+		pos -= psz
+	}
+	return pos
+}
+
+// forwardOverTrailing moves a cut at pos forward over the symbols stuck to the end of what precedes it
+// (a closing bracket or quote, "%" or "‰") that have already arrived.
+func forwardOverTrailing(s string, pos int) int {
+	for pos < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[pos:])
+		if !unicode.Is(unicode.Pe, r) && !unicode.Is(unicode.Pf, r) && r != '%' && r != '‰' && (r != '"' || !quoteCloses(s, pos)) {
+			break
+		}
+		pos += sz
+	}
+	return pos
+}
+
+func isLeadingSymbol(s string, i int, r rune) bool {
+	switch {
+	case unicode.Is(unicode.Ps, r), unicode.Is(unicode.Pi, r), unicode.Is(unicode.Sc, r):
+		return true
+	case r == '"':
+		return !quoteCloses(s, i)
+	}
+	return strings.ContainsRune("#@+-~", r)
+}
+
+// quoteCloses says whether the straight double quote at i closes a quotation: an odd number of them
+// come before it.
+func quoteCloses(s string, i int) bool { return strings.Count(s[:i], `"`)%2 == 1 }
+
+// graphemeEnd moves a cut at pos forward past what still belongs to the character before it: a
+// zero-width joiner and the character it joins, variation selectors, emoji modifiers, combining marks
+// and emoji tags, so an emoji sequence is never split.
+func graphemeEnd(s string, pos int) int {
+	for pos > 0 && pos < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[pos:])
+		pr, _ := utf8.DecodeLastRuneInString(s[:pos])
+		switch {
+		case pr == '\u200d':
+			pos += sz // the character a joiner joins
+		case r == '\u200d' || (r >= '\ufe00' && r <= '\ufe0f') || (r >= 0x1f3fb && r <= 0x1f3ff) ||
+			(r >= 0xe0020 && r <= 0xe007f) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r):
+			pos += sz
+		default:
+			return pos
+		}
+	}
+	return pos
 }
 
 func isLineStartListDot(s string, lineStart, dotIdx int) bool {
@@ -549,16 +669,22 @@ func matchListMarkerPrefix(s string, lineStart int) int {
 
 func isURLStart(s string, i int) bool {
 	if i > 0 {
+		// A URL may follow CJK text with no space ("打开https://…"), not the end of a longer word.
 		pr, _ := utf8.DecodeLastRuneInString(s[:i])
-		if unicode.IsLetter(pr) || unicode.IsDigit(pr) {
+		if isASCIILetterOrDigit(pr) {
 			return false
 		}
 	}
 	rest := s[i:]
-	return strings.HasPrefix(rest, "https://") ||
-		strings.HasPrefix(rest, "http://") ||
-		strings.HasPrefix(rest, "ftp://") ||
-		strings.HasPrefix(rest, "www.")
+	return hasPrefixFold(rest, "https://") ||
+		hasPrefixFold(rest, "http://") ||
+		hasPrefixFold(rest, "ftp://") ||
+		hasPrefixFold(rest, "www.")
+}
+
+// hasPrefixFold is strings.HasPrefix ignoring case, for ASCII prefixes.
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 // scanURLEnd returns the exclusive byte end of the URL starting at start.

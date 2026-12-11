@@ -503,3 +503,128 @@ func TestTTSChunkerHardCutNeverSplitsAWord(t *testing.T) {
 		}
 	}
 }
+
+// chunkDeltas cuts text as a turn's chunker would, fed in the given deltas.
+func chunkDeltas(whole bool, deltas ...string) []string {
+	c := newTTSChunker(defaultTTSChunkerConfig())
+	c.whole = whole
+	var out []string
+	for _, d := range deltas {
+		out = append(out, c.Push(d)...)
+	}
+	return append(out, c.Flush()...)
+}
+
+// splitEvery cuts s into deltas of n characters, as a model streams.
+func splitEvery(s string, n int) []string {
+	var out []string
+	runes := []rune(s)
+	for i := 0; i < len(runes); i += n {
+		out = append(out, string(runes[i:min(i+n, len(runes))]))
+	}
+	return out
+}
+
+// TestTTSChunkerStreamedURLStaysWhole: a URL streamed in small deltas is never cut after its scheme ("https:" or
+// "https:/" at the end of what has arrived), or at a dot, also right after CJK text, in either shape.
+func TestTTSChunkerStreamedURLStaysWhole(t *testing.T) {
+	for _, in := range []string{"Visit https://example.com/docs today.", "打开https://example.com/docs看看吧。", "Please visit HTTP://example.com/a.b now."} {
+		url := in[strings.Index(strings.ToLower(in), "http"):]
+		url = url[:strings.IndexFunc(url, func(r rune) bool { return r == ' ' || r > 0x7f })]
+		feeds := map[string][]string{"one character": splitEvery(in, 1), "three characters": splitEvery(in, 3)}
+		if at := strings.Index(in, "://"); at > 0 {
+			feeds["after the colon"] = []string{in[:at+1], in[at+1 : at+2], in[at+2:]}
+			feeds["after the first slash"] = []string{in[:at+2], in[at+2:]}
+		}
+		for name, deltas := range feeds {
+			for _, whole := range []bool{true, false} {
+				got := chunkDeltas(whole, deltas...)
+				if strings.Join(got, " ") != in && strings.Join(got, "") != in {
+					t.Fatalf("%q by %s, whole %v: pieces %q lost text", in, name, whole, got)
+				}
+				for _, p := range got {
+					if strings.Contains(url, p) || !strings.Contains(p, url) && strings.Contains(p, url[:4]) {
+						t.Errorf("%q by %s, whole %v: pieces %q split the URL %q", in, name, whole, got, url)
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestTTSChunkerWholeSecondPieceFloor: after a very short first piece ("好。", a heading), the second piece of a
+// whole-piece voice still reaches 8 units before a pause cuts it, instead of a 2-4 unit fragment that costs a request
+// of its own and leaves the third piece the rest.
+func TestTTSChunkerWholeSecondPieceFloor(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want []string
+	}{
+		{
+			in:   "好。是的，明天上午十点有一个产品评审会，在三楼的大会议室，大概开一个小时。下午两点你约了客户的电话，对方会先发一份报价单过来。",
+			want: []string{"好。", "是的，明天上午十点有一个产品评审会，", "在三楼的大会议室，大概开一个小时。下午两点你约了客户的电话，对方会先发一份报价单过来。"},
+		},
+		{
+			in:   "## 结论\n先说结果，明天上午十点的评审会照常开，地点在三楼。",
+			want: []string{"结论", "先说结果，明天上午十点的评审会照常开，", "地点在三楼。"},
+		},
+		{
+			in:   "OK. So, the build passed on every machine, and the report is ready.",
+			want: []string{"OK.", "So, the build passed on every machine,", "and the report is ready."},
+		},
+	} {
+		for name, deltas := range map[string][]string{"one character": splitEvery(tc.in, 1), "all at once": {tc.in}} {
+			if got := chunkDeltas(true, deltas...); !slices.Equal(got, tc.want) {
+				t.Errorf("%q, %s: pieces %q, want %q", tc.in, name, got, tc.want)
+			}
+		}
+	}
+}
+
+// TestTTSChunkerHardCutKeepsWhatIsStuckToAWord: a hard cut never moves a closing bracket, quote or "%" to the next
+// piece, never leaves an opening bracket or quote at the end of a piece, never splits a word glued with "_", "/" or
+// "@", and never splits an emoji sequence, however the text arrives.
+func TestTTSChunkerHardCutKeepsWhatIsStuckToAWord(t *testing.T) {
+	cases := []struct {
+		in    string
+		whole bool
+		want  []string
+	}{
+		{"一二三四五六七八九（甲）Kubernetes稳定运行", true, []string{"一二三四五六七八九（甲）", "Kubernetes稳定运行"}},
+		{"一二三四五六七八50%abc测试一下", true, []string{"一二三四五六七八50%", "abc测试一下"}},
+		{"一二三四五六七八九十（说明）后续内容", true, []string{"一二三四五六七八九十", "（说明）后续内容"}},
+		{"一二三四五六七八九十《三体》后续内容", true, []string{"一二三四五六七八九十", "《三体》后续内容"}},
+		{"一二三四五六七八九十「你好」后续内容", true, []string{"一二三四五六七八九十", "「你好」后续内容"}},
+		{`一二三四五六七八九十"你好"后续内容`, true, []string{"一二三四五六七八九十", `"你好"后续内容`}},
+		{"一二三四五六七八foo_bar后续内容", true, []string{"一二三四五六七八", "foo_bar后续内容"}},
+		{"一二三四五六七八2026/12/11后续内容", true, []string{"一二三四五六七八", "2026/12/11后续内容"}},
+		{"一二三四五六七八a@b.com后续内容", true, []string{"一二三四五六七八", "a@b.com后续内容"}},
+		// A streaming voice's first piece is cut after the character that passes 24 units: what closes it comes along.
+		{strings.Repeat("一二三四五六七八", 3) + "（甲）后续内容", false, []string{strings.Repeat("一二三四五六七八", 3) + "（甲）", "后续内容"}},
+		{strings.Repeat("一二三四五六七八", 3) + "九十%后续内容", false, []string{strings.Repeat("一二三四五六七八", 3) + "九", "十%后续内容"}},
+	}
+	for _, tc := range cases {
+		for name, deltas := range map[string][]string{"one character": splitEvery(tc.in, 1), "three characters": splitEvery(tc.in, 3), "all at once": {tc.in}} {
+			if got := chunkDeltas(tc.whole, deltas...); !slices.Equal(got, tc.want) {
+				t.Errorf("%q, whole %v, %s: pieces %q, want %q", tc.in, tc.whole, name, got, tc.want)
+			}
+		}
+	}
+
+	// The 120-character cap of a first piece falls inside an emoji sequence (a family: four people joined by U+200D).
+	family := "👨‍👩‍👧‍👦"
+	in := strings.Repeat("好"+family+family+family, 8) + "。"
+	for _, whole := range []bool{true, false} {
+		for name, deltas := range map[string][]string{"one character": splitEvery(in, 1), "all at once": {in}} {
+			got := chunkDeltas(whole, deltas...)
+			if len(got) < 2 {
+				t.Fatalf("whole %v, %s: pieces %q: the cap should have cut the text", whole, name, got)
+			}
+			for _, p := range got {
+				if rest := strings.ReplaceAll(p, family, ""); strings.ContainsAny(rest, "‍👨👩👧👦") {
+					t.Errorf("whole %v, %s: piece %q splits an emoji sequence", whole, name, p)
+				}
+			}
+		}
+	}
+}

@@ -19,12 +19,16 @@ import (
 
 // serialTTS synthesizes one request at a time: each costs fixed plus perAudio times its audio, and the audio (perUnit
 // per speech unit, a steady tone at 24 kHz) comes back whole once done, or in three parts as they are synthesized
-// with stream set.
+// with stream set, or clause by clause with clauses set.
 type serialTTS struct {
 	fixed    time.Duration
 	perAudio float64 // synthesis seconds per second of audio
 	perUnit  time.Duration
 	stream   bool
+	// clauses: the endpoint streams by punctuation. It splits the text after each punctuation mark, synthesizes the
+	// clauses in order and sends each as soon as it is done, in chunks of at most 0.5 s of audio; a text of one clause
+	// comes whole.
+	clauses bool
 
 	mu        sync.Mutex
 	busyUntil time.Time
@@ -71,6 +75,9 @@ func (s *serialTTS) RoundTrip(req *http.Request) (*http.Response, error) {
 			return req.Context().Err()
 		}
 	}
+	if s.clauses {
+		return s.clauseResponse(req, in.Input, start, header, wait)
+	}
 	if !s.stream {
 		if err := wait(start.Add(synth)); err != nil {
 			return nil, err
@@ -101,6 +108,81 @@ func (s *serialTTS) RoundTrip(req *http.Request) (*http.Response, error) {
 		pw.Close()
 	}()
 	return &http.Response{StatusCode: http.StatusOK, Header: header, Body: pr, Request: req}, nil
+}
+
+// clauseResponse answers text clause by clause (serialTTS.clauses): the response starts when the first clause is
+// done, and each later clause follows when it is.
+func (s *serialTTS) clauseResponse(req *http.Request, text string, start time.Time, header http.Header, wait func(time.Time) error) (*http.Response, error) {
+	type part struct {
+		at  time.Time
+		pcm []byte
+	}
+	var parts []part
+	done := start.Add(s.fixed)
+	for _, clause := range ttsClauses(text) {
+		audio := time.Duration(ttsSpeechUnits(clause)) * s.perUnit
+		done = done.Add(time.Duration(float64(audio) * s.perAudio))
+		pcm := make([]byte, int(audio.Seconds()*24000)*2)
+		for i := 0; i+1 < len(pcm); i += 2 {
+			pcm[i], pcm[i+1] = 0xe8, 0x03
+		}
+		for len(pcm) > 0 {
+			n := min(len(pcm), 24000) // 0.5 s at 24 kHz, 16 bits
+			parts = append(parts, part{at: done, pcm: pcm[:n]})
+			pcm = pcm[n:]
+		}
+	}
+	if len(parts) == 0 {
+		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(nil)), Request: req}, nil
+	}
+	if err := wait(parts[0].at); err != nil {
+		return nil, err
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		for _, p := range parts {
+			if err := wait(p.at); err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+			if _, err := pw.Write(p.pcm); err != nil {
+				return
+			}
+		}
+		pw.Close()
+	}()
+	return &http.Response{StatusCode: http.StatusOK, Header: header, Body: pr, Request: req}, nil
+}
+
+// ttsClauses splits text after each punctuation mark not inside a number or word ("3.14", "1,000"), as an endpoint
+// that streams by punctuation does; a clause with nothing to say joins the one before it.
+func ttsClauses(text string) []string {
+	var out []string
+	runes := []rune(text)
+	from := 0
+	for i, r := range runes {
+		if !isStrongPunct(r) && !isWeakPunct(r) {
+			continue
+		}
+		if i+1 < len(runes) && isWordRune(runes[i+1]) && i > 0 && isWordRune(runes[i-1]) {
+			continue
+		}
+		clause := string(runes[from : i+1])
+		if ttsSpeechUnits(clause) == 0 && len(out) > 0 {
+			out[len(out)-1] += clause
+		} else {
+			out = append(out, clause)
+		}
+		from = i + 1
+	}
+	if rest := string(runes[from:]); rest != "" {
+		if ttsSpeechUnits(rest) == 0 && len(out) > 0 {
+			out[len(out)-1] += rest
+		} else {
+			out = append(out, rest)
+		}
+	}
+	return out
 }
 
 func (s *serialTTS) take() []serialTTSRequest {
@@ -155,11 +237,17 @@ type ttsSim struct {
 	mu     sync.Mutex
 	frames []time.Time
 	logs   []string
-	done   chan ttsDoneEvent
+	done   chan ttsSimDone
+}
+
+// ttsSimDone is the bridge saying a turn is over, and when.
+type ttsSimDone struct {
+	ttsDoneEvent
+	at time.Time
 }
 
 func newTTSSim(t *testing.T, s *serialTTS, cfg ttsBridgeConfig) *ttsSim {
-	sim := &ttsSim{t: t, s: s, done: make(chan ttsDoneEvent, 4)}
+	sim := &ttsSim{t: t, s: s, done: make(chan ttsSimDone, 4)}
 	cfg.client = newTTSClient(ttsClientConfig{speechURL: "http://tts.invalid/v1/audio/speech", httpClient: &http.Client{Transport: s}})
 	cfg.outputRate = 24000
 	cfg.onFrame = func(uint64, []byte) {
@@ -168,7 +256,7 @@ func newTTSSim(t *testing.T, s *serialTTS, cfg ttsBridgeConfig) *ttsSim {
 		sim.mu.Unlock()
 	}
 	cfg.onDone = func(gen uint64, cancelled bool, err error) {
-		sim.done <- ttsDoneEvent{gen: gen, cancelled: cancelled, err: err}
+		sim.done <- ttsSimDone{ttsDoneEvent{gen: gen, cancelled: cancelled, err: err}, time.Now()}
 	}
 	cfg.logf = func(format string, args ...any) {
 		sim.mu.Lock()
@@ -204,11 +292,13 @@ func (sim *ttsSim) speak(text string, cancelAt time.Duration) ttsTurnRun {
 		sim.b.Feed(gen, string(runes[i:min(i+3, len(runes))]))
 	}
 	sim.b.EndText(gen)
-	var ev ttsDoneEvent
+	timer := time.NewTimer(5 * time.Minute)
+	defer timer.Stop()
+	var ev ttsSimDone
 	select {
 	case ev = <-sim.done:
-		run.doneAt = time.Now()
-	case <-time.After(5 * time.Minute):
+		run.doneAt = ev.at // when the bridge said so, even if that was before all text was fed (a barge-in)
+	case <-timer.C:
 		sim.t.Fatal("the turn never finished")
 	}
 	synctest.Wait() // the turn's requests have wound down
@@ -394,7 +484,7 @@ func TestTTSHoldBudgetWithRecheck(t *testing.T) {
 func TestTTSPieceShapeFollowsTheEndpoint(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			clearTTSSpeeds(t)
+			clearTTSSpeeds(t) // before the test too: another test may have measured the same address
 			s := &serialTTS{fixed: 100 * time.Millisecond, perAudio: 0.5, perUnit: 270 * time.Millisecond, stream: stream}
 			first := newTTSSim(t, s, ttsBridgeConfig{sharedSpeed: true})
 			if got, want := first.speak(ttsSimLongReply, 0).pieces(), chunkLikeSim(ttsSimLongReply, false); !slices.Equal(got, want) {
@@ -415,17 +505,208 @@ func TestTTSPieceShapeFollowsTheEndpoint(t *testing.T) {
 	}
 }
 
+// TestTTSSynthStatsAnswersWhole: the measured speed says a voice answers whole pieces only once the fixed cost per
+// request is known (pieces of different lengths), a piece with a pause inside it came whole, and net of that cost the
+// first audio waited on most of a slow enough synthesis. A fast endpoint whose round trip dwarfs its synthesis never
+// counts, and once a piece streamed the voice never counts again.
 func TestTTSSynthStatsAnswersWhole(t *testing.T) {
+	type piece struct {
+		audio, first float64 // seconds of audio; share of synthesis (net of the fixed cost) before the first audio
+		paused       bool    // a pause inside the piece
+	}
+	measure := func(s *ttsSynthStats, fixed, perAudio float64, pieces ...piece) {
+		for _, p := range pieces {
+			synth := perAudio * p.audio
+			busy := time.Duration((fixed + synth) * float64(time.Second))
+			first := time.Duration((fixed + p.first*synth) * float64(time.Second))
+			if s.add(time.Duration(p.audio*float64(time.Second)), busy, first, int(p.audio/0.27)) {
+				s.shape(busy, first, p.paused)
+			}
+		}
+	}
 	var none ttsSynthStats
 	if none.answersWhole() {
 		t.Fatal("nothing measured counts as whole pieces")
 	}
-	var whole, streamed ttsSynthStats
-	for _, sec := range []time.Duration{2 * time.Second, 4 * time.Second} {
-		whole.add(sec, sec/2, sec/2, 10)    // the first audio at the end
-		streamed.add(sec, sec/2, sec/6, 10) // the first audio a third of the way through
+
+	var whole ttsSynthStats
+	measure(&whole, 0.1, 0.5, piece{4, 1, true})
+	if whole.answersWhole() {
+		t.Fatal("one piece: the fixed cost is not known yet")
 	}
-	if !whole.answersWhole() || streamed.answersWhole() {
-		t.Fatalf("whole %v, streamed %v", whole.answersWhole(), streamed.answersWhole())
+	measure(&whole, 0.1, 0.5, piece{2, 1, true}, piece{8, 1, true})
+	if !whole.answersWhole() {
+		t.Fatal("a slow endpoint whose pieces come whole")
 	}
+
+	var oneClause ttsSynthStats // an endpoint that streams by clause answers a piece of one clause whole
+	measure(&oneClause, 0.1, 0.45, piece{4, 1, false}, piece{2, 1, false}, piece{3, 1, false})
+	if oneClause.answersWhole() {
+		t.Fatal("only pieces without a pause came whole")
+	}
+
+	for _, fixed := range []float64{0.25, 0.3} { // a fast cloud voice that streams in three parts, a long round trip
+		var fast ttsSynthStats
+		measure(&fast, fixed, 0.05, piece{1.89, 1.0 / 3, true})
+		if fast.answersWhole() {
+			t.Fatalf("fixed %v: one short piece of a fast streaming endpoint counted as whole", fixed)
+		}
+		measure(&fast, fixed, 0.05, piece{4, 1.0 / 3, true}, piece{1.35, 1.0 / 3, true}, piece{8, 1.0 / 3, true})
+		if fast.answersWhole() {
+			t.Fatalf("fixed %v: a fast streaming endpoint counted as whole", fixed)
+		}
+	}
+
+	var fastWhole ttsSynthStats // whole, but synthesis is quick: a smaller first piece would barely be heard sooner
+	measure(&fastWhole, 0.3, 0.08, piece{2, 1, true}, piece{8, 1, true}, piece{4, 1, true})
+	if fastWhole.answersWhole() {
+		t.Fatal("a fast whole-piece endpoint counted as whole")
+	}
+
+	// A voice measured whole that starts to stream goes back for good, however many pieces then come whole.
+	measure(&whole, 0.1, 0.5, piece{6, 0.3, true})
+	for range 20 {
+		if measure(&whole, 0.1, 0.5, piece{3, 1, true}, piece{5, 1, true}); whole.answersWhole() {
+			t.Fatal("a voice that streamed counted as whole again")
+		}
+	}
+}
+
+// TestTTSFastStreamingEndpointKeepsItsPieces: a fast cloud voice that streams audio within a piece, with a round trip
+// longer than its synthesis, keeps today's piece shape over a call and into the next call, however short its first
+// reply was. Measured by the whole share of each piece's time, the round trip made it look whole after one short reply,
+// and its replies were then cut mid-clause.
+func TestTTSFastStreamingEndpointKeepsItsPieces(t *testing.T) {
+	for _, ep := range []struct {
+		fixed    time.Duration
+		perAudio float64
+	}{{300 * time.Millisecond, 0.05}, {250 * time.Millisecond, 0.05}, {300 * time.Millisecond, 0.08}} {
+		t.Run(fmt.Sprintf("%v per request, %.2f s per audio second", ep.fixed, ep.perAudio), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clearTTSSpeeds(t)
+				s := &serialTTS{fixed: ep.fixed, perAudio: ep.perAudio, perUnit: 270 * time.Millisecond, stream: true}
+				for call := 1; call <= 2; call++ {
+					sim := newTTSSim(t, s, ttsBridgeConfig{sharedSpeed: true})
+					for _, reply := range []string{"好的，我查了一下。", ttsSimShortReply, ttsSimShortReply, ttsSimLongReply} {
+						if got, want := sim.speak(reply, 0).pieces(), chunkLikeSim(reply, false); !slices.Equal(got, want) {
+							t.Fatalf("call %d: pieces %q, want today's %q", call, got, want)
+						}
+					}
+				}
+			})
+		})
+	}
+}
+
+// TestTTSUnmeasuredPieceKeepsTheSharedSpeed: a piece too short to measure (under 100 ms of audio) changes nothing. A
+// call that started before another one measured the voice used to store its own empty copy over that measurement when
+// such a piece ended, and to stop taking the voice's shape from it for the rest of the call.
+func TestTTSUnmeasuredPieceKeepsTheSharedSpeed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clearTTSSpeeds(t)
+		tiny := &serialTTS{fixed: 100 * time.Millisecond, perAudio: 0.5, perUnit: 40 * time.Millisecond}
+		late := newTTSSim(t, tiny, ttsBridgeConfig{sharedSpeed: true})
+		late.speak("好", 0) // its copy of the voice's speed is taken now, empty
+		measured := newTTSSim(t, &serialTTS{fixed: 100 * time.Millisecond, perAudio: 0.5, perUnit: 270 * time.Millisecond}, ttsBridgeConfig{sharedSpeed: true})
+		measured.speak(ttsSimWarmUp, 0)
+		key := measured.b.speedKey("voice-a")
+		ttsSpeeds.Lock()
+		before := ttsSpeeds.m[key]
+		ttsSpeeds.Unlock()
+		if !before.answersWhole() {
+			t.Fatal("the warm-up should have measured a whole-piece voice")
+		}
+		late.speak("好", 0)
+		ttsSpeeds.Lock()
+		after := ttsSpeeds.m[key]
+		ttsSpeeds.Unlock()
+		if after != before {
+			t.Fatalf("a 40 ms piece changed the shared speed: %+v, was %+v", after, before)
+		}
+		late.b.mu.Lock()
+		whole := late.b.answersWholeLocked("voice-a")
+		late.b.mu.Unlock()
+		if !whole {
+			t.Fatal("the call no longer takes the voice's shape from the shared speed")
+		}
+	})
+}
+
+// ttsSimSequence is a call's replies, short and long, many of one clause, for a voice that streams by punctuation.
+var ttsSimSequence = []string{
+	"我已经把会议纪要发到群里了。", "好。", "嗯，好的。", "明白。", "没问题。", "我已经把会议纪要发到群里了。",
+	ttsSimShortReply, ttsSimLongReply, "好的，我记下了。", "收到。",
+	"Sure, I sent the meeting notes to the group, and the review starts at ten tomorrow.",
+	"I sent the meeting notes to the whole group this morning.", ttsSimLongReply, ttsSimShortReply,
+}
+
+// TestTTSPunctuationStreamingVoice: a voice that streams by punctuation (it splits a text at punctuation, synthesizes
+// clause by clause and sends each clause as soon as it is done; one clause comes whole) keeps today's piece shape for
+// every reply of two calls: it never flips to the whole-piece shape and back. At the measured speed of such a voice
+// (0.1 s per request, 0.45 s per audio second) the bridge adds no wait before the first audio either: the first frame
+// plays the moment the endpoint sends the first clause of the first piece. A voice slower than real time is held for
+// pre-roll, and the hold is not released on the timer once the piece answers: the rest comes a clause at a time, not
+// evenly as the prediction takes it, and a release on the timer then stalled after the first clause.
+func TestTTSPunctuationStreamingVoice(t *testing.T) {
+	for _, perAudio := range []float64{0.45, 1.2} {
+		t.Run(fmt.Sprintf("%.2f s per audio second", perAudio), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clearTTSSpeeds(t)
+				s := &serialTTS{fixed: 100 * time.Millisecond, perAudio: perAudio, perUnit: 270 * time.Millisecond, clauses: true}
+				for call := 1; call <= 2; call++ {
+					sim := newTTSSim(t, s, ttsBridgeConfig{sharedSpeed: true})
+					for i, reply := range ttsSimSequence {
+						sim.b.mu.Lock()
+						whole := sim.b.answersWholeLocked("voice-a")
+						sim.b.mu.Unlock()
+						run := sim.speak(reply, 0)
+						if whole {
+							t.Fatalf("call %d, reply %d %q: the voice counted as whole pieces", call, i+1, reply)
+						}
+						if got, want := run.pieces(), chunkLikeSim(reply, false); !slices.Equal(got, want) {
+							t.Fatalf("call %d, reply %d: pieces %q, want today's %q", call, i+1, got, want)
+						}
+						q := run.requests[0]
+						clause := time.Duration(ttsSpeechUnits(ttsClauses(q.text)[0])) * s.perUnit
+						sent := q.start.Add(s.fixed + time.Duration(float64(clause)*perAudio))
+						if len(run.frames) == 0 || perAudio < 1 && !run.frames[0].Equal(sent) {
+							t.Fatalf("call %d, reply %d %q: first audio %v after the text, the endpoint sent it %v after", call, i+1, reply, run.firstAudio(), sent.Sub(run.start))
+						}
+						if st := run.stalled(); perAudio > 1 && st > 0 {
+							t.Fatalf("call %d, reply %d %q: first audio after %v, then playback stalled %v", call, i+1, reply, run.firstAudio(), st)
+						}
+						t.Logf("%.2f s/s, call %d, reply %2d (%3d characters): first audio %5dms, stalled %5dms, piece units %v", perAudio, call, i+1, len([]rune(reply)), run.firstAudio().Milliseconds(), run.stalled().Milliseconds(), pieceUnits(run.pieces()))
+					}
+				}
+			})
+		})
+	}
+}
+
+// TestTTSVoiceGoesBackToStreaming: a voice measured to answer whole pieces whose endpoint starts to stream by
+// punctuation (the same address now serves a streaming voice) goes back to today's shape after one reply, and stays
+// there through replies of one clause, which such an endpoint answers whole.
+func TestTTSVoiceGoesBackToStreaming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clearTTSSpeeds(t)
+		s := &serialTTS{fixed: 100 * time.Millisecond, perAudio: 0.5, perUnit: 270 * time.Millisecond}
+		sim := newTTSSim(t, s, ttsBridgeConfig{sharedSpeed: true})
+		sim.speak(ttsSimWarmUp, 0)
+		if got, want := sim.speak(ttsSimLongReply, 0).pieces(), chunkLikeSim(ttsSimLongReply, true); !slices.Equal(got, want) {
+			t.Fatalf("measured whole: pieces %q, want %q", got, want)
+		}
+		s.mu.Lock()
+		s.clauses = true
+		s.mu.Unlock()
+		sim.speak(ttsSimLongReply, 0) // still cut for whole pieces; its pieces stream
+		for i, reply := range []string{ttsSimLongReply, "我已经把会议纪要发到群里了。", "明白。", "我已经把会议纪要发到群里了。", ttsSimShortReply, ttsSimLongReply} {
+			if got, want := sim.speak(reply, 0).pieces(), chunkLikeSim(reply, false); !slices.Equal(got, want) {
+				t.Fatalf("reply %d after it streamed: pieces %q, want today's %q", i+1, got, want)
+			}
+		}
+		next := newTTSSim(t, s, ttsBridgeConfig{sharedSpeed: true})
+		if got, want := next.speak(ttsSimLongReply, 0).pieces(), chunkLikeSim(ttsSimLongReply, false); !slices.Equal(got, want) {
+			t.Fatalf("the next call: pieces %q, want today's %q", got, want)
+		}
+	})
 }
