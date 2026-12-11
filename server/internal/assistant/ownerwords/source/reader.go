@@ -141,6 +141,7 @@ type ownerTarget struct {
 	title, link                   string
 	pane                          string // the pane it runs in now, when its node says
 	persona                       bool
+	updated                       time.Time // when its list says it last changed; zero when it does not say
 }
 
 // ownerPage is a session.items page counted back from the end.
@@ -203,6 +204,7 @@ type ownerScan struct {
 	done       chan struct{}
 	cancel     context.CancelFunc
 	limited    bool
+	disordered int // items read newer than their session's frontier at the last prune (scan.go), logged once
 	bytes      int
 	// handoffUntil is the absolute end of an oversized result's short second life. Renewing its idle lease never
 	// moves this deadline. Both fields are read under Reader.mu once the scan has finished.
@@ -389,7 +391,7 @@ func (r *Reader) targets(ctx context.Context, from time.Time) []ownerTarget {
 		}
 		seen[[2]string{mid, c.SessionID}] = true
 		out = append(out, ownerTarget{machine: mid, machineName: cmp.Or(names[mid], mid), session: c.SessionID,
-			title: c.Title, link: link(mid, c.SessionID, true), persona: true})
+			title: c.Title, link: link(mid, c.SessionID, true), persona: true, updated: c.UpdatedAt})
 	}
 	for _, m := range machines {
 		for _, c := range r.host.AgentSessions(m, since) {
@@ -402,7 +404,7 @@ func (r *Reader) targets(ctx context.Context, from time.Time) []ownerTarget {
 				title = path.Base(c.Cwd)
 			}
 			out = append(out, ownerTarget{machine: m, machineName: names[m], session: c.SessionID,
-				title: title, link: link(m, c.SessionID, false), pane: c.PaneID})
+				title: title, link: link(m, c.SessionID, false), pane: c.PaneID, updated: c.UpdatedAt})
 		}
 	}
 	return out
@@ -420,6 +422,9 @@ func (r *Reader) scan(ctx context.Context, key ownerScanKey, targets []ownerTarg
 	read := ownerScanTargets(ctx, targets, key.from, key.until, r.readPage, offline, ownerPageBudget)
 	sc.lines, sc.evidence, sc.unread, sc.incomplete = read.lines, read.evidence, read.unread, read.incomplete
 	sc.limited = read.limited
+	if read.disordered > 0 {
+		r.host.Logf("assistant: owner_messages: %d item(s) were newer than their session's pruning frontier; a sender proof may be missing", read.disordered)
+	}
 	r.diskSenders(ctx, sc)
 	sortGaps(sc.unread)
 	sortGaps(sc.incomplete)

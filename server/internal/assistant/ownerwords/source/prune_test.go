@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // ownerFillerCalls are n unrelated tool calls from start on, one every five seconds, enough to make the read prune.
@@ -108,41 +110,51 @@ func TestOwnerPruneKeepsWhatLaterLinesNeed(t *testing.T) {
 	})
 }
 
-// The prune predicate on its own: a call stays while another open session may still yield a line at or after it,
-// a session's own call or one later than every open frontier goes, and dropped calls leave nothing behind in the
-// slice's spare capacity.
+// The prune predicate on its own: a call stays while another open session may still yield a line at or after it
+// (its frontier plus ownerFrontierSlack), a session's own call or one later than every open frontier goes, a Persona
+// conversation keeps nothing, and dropped calls leave nothing behind in the slice's spare capacity.
 func TestOwnerPruneDropsUnneededCallsAndClearsThem(t *testing.T) {
 	at := ownerT0
 	call := func(session string, d time.Duration) ownerCall {
 		return ownerCall{at: at.Add(d), machine: session, session: session, name: "Bash", who: session, words: strings.Repeat("w", 64)}
 	}
 	open := ownerReadState{target: ownerTarget{machine: "b", session: "b"}, oldestTS: at}
+	with := func(f func(*ownerReadState)) ownerReadState {
+		s := open
+		f(&s)
+		return s
+	}
 	for _, c := range []struct {
 		name  string
 		state ownerReadState
 		used  int
-		want  []bool // for the calls below, in order
+		want  []bool // for a's call a minute before at, a's ten minutes after, b's own a minute before
 	}{
 		{"open session with pages left", open, 0, []bool{true, false, false}},
-		{"budget spent, page still scheduled", func() ownerReadState { s := open; s.pending = true; return s }(), 1, []bool{true, false, false}},
+		{"budget spent, page still scheduled", with(func(s *ownerReadState) { s.pending = true }), 1, []bool{true, false, false}},
 		{"budget spent, nothing scheduled", open, 1, []bool{false, false, false}},
-		{"page being consumed, newer items in it", func() ownerReadState {
-			s := open
-			s.pending, s.reading, s.pageNewest = true, true, at.Add(2*time.Minute)
-			return s
-		}(), 1, []bool{true, true, false}},
-		{"page being consumed, nothing newer in it", func() ownerReadState {
-			s := open
+		{"page being consumed, newer items in it", with(func(s *ownerReadState) {
+			s.pending, s.reading, s.pageNewest = true, true, at.Add(6*time.Minute)
+		}), 1, []bool{true, true, false}},
+		{"page being consumed, nothing newer in it", with(func(s *ownerReadState) {
 			s.pending, s.reading, s.pageNewest = true, true, at.Add(-time.Hour)
-			return s
-		}(), 1, []bool{true, false, false}},
-		{"done", func() ownerReadState { s := open; s.done = true; return s }(), 0, []bool{false, false, false}},
+		}), 1, []bool{true, false, false}},
+		{"not read yet, listed as changed after the later call", with(func(s *ownerReadState) {
+			s.oldestTS, s.target.updated = time.Time{}, at.Add(6*time.Minute)
+		}), 0, []bool{true, true, false}},
+		{"not read yet, listed as changed before the later call", with(func(s *ownerReadState) {
+			s.oldestTS, s.target.updated = time.Time{}, at
+		}), 0, []bool{true, false, false}},
+		{"not read yet, no change time", with(func(s *ownerReadState) { s.oldestTS = time.Time{} }), 0, []bool{true, true, false}},
+		{"Persona conversation not read yet", with(func(s *ownerReadState) { s.oldestTS, s.target.persona = time.Time{}, true }), 0,
+			[]bool{false, false, false}},
+		{"done", with(func(s *ownerReadState) { s.done = true }), 0, []bool{false, false, false}},
 	} {
 		e := ownerEvidence{calls: make([]ownerCall, 0, 8)}
-		e.calls = append(e.calls, call("a", -time.Minute), call("a", time.Minute), call("b", -time.Minute))
+		e.calls = append(e.calls, call("a", -time.Minute), call("a", 10*time.Minute), call("b", -time.Minute))
 		retain := &ownerRetain{limit: ownerRetainBytes}
 		for _, x := range e.calls {
-			retain.chargeEvidence(ownerCallBytes(x, retain.limit))
+			retain.charge(ownerCallBytes(x, retain.limit))
 		}
 		want := map[string]bool{}
 		for i, keep := range c.want {
@@ -169,10 +181,149 @@ func TestOwnerPruneDropsUnneededCallsAndClearsThem(t *testing.T) {
 				t.Errorf("%s: spare slot %d still holds a dropped call's words (%d bytes)", c.name, i, len(x.words))
 			}
 		}
-		if want := ownerCallBytes(call("a", 0), retain.limit) * len(e.calls); retain.evidence != want {
-			t.Errorf("%s: %d evidence bytes charged for %d calls, want %d", c.name, retain.evidence, len(e.calls), want)
+		if want := ownerCallBytes(call("a", 0), retain.limit) * len(e.calls); retain.used != want {
+			t.Errorf("%s: %d bytes charged for %d calls, want %d", c.name, retain.used, len(e.calls), want)
 		}
 	}
+
+	// A slice the prune leaves mostly empty is replaced, so its spare capacity does not stay behind.
+	e := ownerEvidence{calls: make([]ownerCall, 0, 1024)}
+	for i := range 1000 {
+		e.calls = append(e.calls, call("a", 10*time.Minute+time.Duration(i)*time.Second))
+	}
+	e.calls = append(e.calls, call("a", -time.Hour))
+	retain := &ownerRetain{limit: ownerRetainBytes}
+	e.prune(nil, []ownerReadState{open}, map[string]int{"b": 0}, 1, retain)
+	if len(e.calls) != 1 || cap(e.calls) > 4*ownerEvidencePruneEvery {
+		t.Fatalf("after the prune %d calls in a slice of capacity %d", len(e.calls), cap(e.calls))
+	}
+}
+
+// The retained-result limit reached inside a computer's last budgeted page is named for what it is, not as a page
+// budget that ran out.
+func TestOwnerRetainLimitInTheLastBudgetedPage(t *testing.T) {
+	from := ownerT0
+	read := func(context.Context, string, string, int) (ownerPage, error) {
+		return ownerPage{Items: []proto.Item{ownerText(2, from.Add(time.Minute), "A retained owner line."),
+			ownerText(3, from.Add(2*time.Minute), strings.Repeat("A second, longer owner line. ", 200))}, HasMore: true}, nil
+	}
+	target := ownerTarget{machine: "one", machineName: "One", session: "a", title: "A"}
+	sc := ownerScanBounded(context.Background(), []ownerTarget{target}, from, from.Add(time.Hour), read, nil, 1, 1,
+		ownerLineWordsMax, 4096)
+	if !sc.limited || len(sc.lines) != 1 {
+		t.Fatalf("the cap was not reached inside the page: limited=%v lines=%d", sc.limited, len(sc.lines))
+	}
+	if len(sc.incomplete) != 1 || !strings.Contains(sc.incomplete[0].text, "retained-result limit ran out") {
+		t.Fatalf("gap %v", sc.incomplete)
+	}
+}
+
+// An item later than the frontier the last prune assumed for its session is counted, for the reader to log.
+func TestOwnerItemNewerThanItsFrontierIsCounted(t *testing.T) {
+	at := ownerT0.Add(time.Hour)
+	pages := map[string][]ownerPage{
+		"r": {
+			{Items: []proto.Item{ownerText(5, at, "The newest page's line.")}},
+			{Items: []proto.Item{ownerText(2, at.Add(20*time.Minute), "An older page with a later time.")}},
+		},
+		"s": {{Items: ownerFillerCalls(1, 40, at.Add(-time.Hour))}},
+	}
+	targets := []ownerTarget{{machine: "r", session: "r"}, {machine: "s", session: "s"}}
+	sc := ownerScanBounded(context.Background(), targets, ownerT0, ownerT0.Add(3*time.Hour), ownerPagedRead(pages), nil, 10, 1,
+		ownerLineWordsMax, ownerRetainBytes)
+	if sc.disordered != 1 {
+		t.Fatalf("%d items counted newer than their frontier, want 1", sc.disordered)
+	}
+}
+
+// ownerUnpruned is what a read finds with every call kept to the end: the rule the online prune must agree with.
+func ownerUnpruned(pages map[string][]ownerPage, targets []ownerTarget, from, until time.Time) *ownerScan {
+	sc := &ownerScan{}
+	for i := range targets {
+		t := &targets[i]
+		for _, p := range pages[t.machine+"/"+t.session] {
+			typed := map[int]bool{}
+			for _, pos := range transcript.UserInputPositions(p.Items) {
+				typed[pos.Seq] = true
+			}
+			for _, it := range p.Items {
+				if it.TS.Before(from.Add(-ownerLookback)) || !it.TS.Before(until) {
+					continue
+				}
+				if it.Kind == proto.KindToolUse {
+					sc.evidence.add(it, t.machine, t.session, t.machineName+" / "+t.title)
+					continue
+				}
+				if it.Role != "user" || it.TS.Before(from) {
+					continue
+				}
+				line := ownerLine{item: it, machine: t.machine, session: t.session, pane: t.pane, persona: t.persona, typedTurn: typed[it.Seq]}
+				if l, ok := newOwnerScanned(line, t, ownerLineWordsMax); ok {
+					sc.lines = append(sc.lines, l)
+				}
+			}
+		}
+	}
+	sc.evidence.sort()
+	return sc
+}
+
+// A window of hundreds of sessions, in no particular order, with Persona conversations among them: the first round
+// already prunes (frontiers come from each session's listed change time), so the read keeps under the retained cap
+// with no gap, and every row's source and why are those a read that keeps every call finds.
+func TestOwnerManySessionsFitTheRetainedCap(t *testing.T) {
+	const sessions = 300
+	end := ownerT0.Add(24 * time.Hour)
+	from, until := ownerT0, end.Add(time.Hour)
+	words := func(i int) string {
+		return fmt.Sprintf("Request %03d: rebase lane %03d, rerun the checks for %03d and post summary %03d.", i, i, i, i)
+	}
+	pages := map[string][]ownerPage{}
+	var targets []ownerTarget
+	for k := range sessions {
+		i := (k * 7) % sessions // the order the list gives them in, unrelated to their change times
+		u := end.Add(-time.Duration(i) * 2 * time.Minute)
+		machine, session := fmt.Sprintf("m%d", i%3), fmt.Sprintf("s%d", i)
+		var items []proto.Item
+		for f := range 60 {
+			items = append(items, ownerToolUse(f+1, u.Add(-30*time.Minute+time.Duration(f)*20*time.Second), "Bash",
+				map[string]any{"command": fmt.Sprintf("make check %d %d %s", i, f, strings.Repeat("z", 1024))}))
+		}
+		// Sends the next (older) session's line, a minute before it arrives.
+		items = append(items, ownerToolUse(61, u.Add(-4*time.Minute), "Bash", map[string]any{"command": "herdr prompt p1 '" + words(i+1) + "'"}))
+		line := ownerText(62, u.Add(-time.Minute), words(i))
+		line.ID = fmt.Sprintf("u%d", i)
+		items = append(items, line)
+		pages[machine+"/"+session] = []ownerPage{{Items: items}}
+		targets = append(targets, ownerTarget{machine: machine, machineName: machine, session: session, title: "T", updated: u})
+		if k%15 == 0 { // a Persona conversation the list gives no change time for
+			p := fmt.Sprintf("p%d", i)
+			pages[machine+"/"+p] = []ownerPage{{Items: []proto.Item{ownerText(1, u.Add(-time.Minute), "Persona conversation "+p+".")}}}
+			targets = append(targets, ownerTarget{machine: machine, machineName: machine, session: p, title: "P", persona: true})
+		}
+	}
+	read := func(_ context.Context, machine, session string, before int) (ownerPage, error) {
+		return ownerPagedRead(map[string][]ownerPage{machine: pages[machine+"/"+session]})(context.Background(), machine, session, before)
+	}
+	sc := ownerScanBounded(context.Background(), targets, from, until, read, nil, ownerPageBudget, ownerReaders, ownerLineWordsMax, ownerRetainBytes)
+	if sc.limited || len(sc.unread)+len(sc.incomplete) != 0 {
+		t.Fatalf("limited=%v gaps=%v / %v", sc.limited, sc.unread, sc.incomplete)
+	}
+	got, _ := json.Marshal(ownerRowsOf(sc, nil, nil, time.UTC))
+	want, _ := json.Marshal(ownerRowsOf(ownerUnpruned(pages, targets, from, until), nil, nil, time.UTC))
+	if string(got) != string(want) {
+		t.Fatalf("rows differ from an unpruned read:\n%s\n%s", got, want)
+	}
+	agents := 0
+	for _, r := range ownerRowsOf(sc, nil, nil, time.UTC) {
+		if r.Source == ownerSourceAgent {
+			agents++
+		}
+	}
+	if agents < sessions-1 || sc.disordered != 0 {
+		t.Fatalf("%d agent rows, want at least %d; %d items out of order", agents, sessions-1, sc.disordered)
+	}
+	t.Logf("%d sessions, %d calls of about 1 KiB read under a %d MiB cap", len(targets), sessions*61, ownerRetainBytes>>20)
 }
 
 // ownerBandFleet is a synthetic fleet read back in ten-minute bands: every session's page p covers the same band, with

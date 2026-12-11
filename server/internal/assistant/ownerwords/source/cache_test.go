@@ -222,14 +222,16 @@ func TestOwnerHandoffRenewalNeverExtendsPastAbsoluteAge(t *testing.T) {
 				t.Fatalf("handoff retry: %v %v", got, err)
 			}
 		}
-		time.Sleep(90 * time.Second) // minute 9.5: one more idle renewal before the absolute deadline
+		// Minute 9.5: one more idle renewal before the absolute deadline.
+		time.Sleep(90 * time.Second) // sleep-ok: advances only the synctest clock, never wall time
 		if _, err := r.scanCached(context.Background(), key, func() []ownerTarget {
 			t.Fatal("the handoff expired before its absolute age")
 			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(31 * time.Second) // just past minute 10; renewal must not move this deadline
+		// Just past minute 10; renewal must not move this deadline.
+		time.Sleep(31 * time.Second) // sleep-ok: advances only the synctest clock, never wall time
 		synctest.Wait()
 		r.mu.Lock()
 		_, kept := r.handoffs[key]

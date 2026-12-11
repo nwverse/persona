@@ -247,7 +247,9 @@ type ownerEvidence struct {
 	sorted int
 	seen   int
 	byTime []int
-	work   int // line and call pairs compared; tests bound it to show the refresh is not quadratic
+	work   int // pairs compared and elements sorted, merged or filtered; tests bound it to show pruning is linear
+	// sessions is how many sessions the read follows: a prune finds each one's frontier.
+	sessions int
 }
 
 // add keeps a tool_use item's arguments.
