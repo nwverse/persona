@@ -141,7 +141,7 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 		}
 		return waitUntilExistingAnswer(t.ID, p), nil
 	}
-	if t.Supervision.State == reviewPending || t.Supervision.State == reviewNeedsUser {
+	if workerWaitHeld(t) {
 		return "", errors.New("the task is already waiting for supervisor review or an owner decision; wait for that outcome instead of registering another external wait")
 	}
 	if r := latestAgentWaitReview(t); r != nil && s.canonical(r.AgentWait.Machine) == machine && r.AgentWait.Session == session && r.AgentWait.WakeSentAt.IsZero() && !r.AgentWait.Fallback {
@@ -283,6 +283,14 @@ func (s *Service) waitUntilPark(a waitUntilArgs, now time.Time) (Parked, error) 
 
 func waitUntilString(v string) *string { return &v }
 
+func workerWaitHeld(t Todo) bool {
+	switch t.Supervision.state(t) {
+	case reviewPending, reviewNeedsUser, reviewUserCheck:
+		return true
+	}
+	return false
+}
+
 // admitAgentWait appends one supervisor-free parked round. It deliberately skips the repeated-park reading limit:
 // each round is created by the worker's own new turn and names an observable condition.
 func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agentWaitState, now time.Time) error {
@@ -298,7 +306,7 @@ func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agent
 		if cur.DoneAt != nil || cur.AgentAborted(w.Machine, w.Session) {
 			return false
 		}
-		if cur.Supervision != nil && (cur.Supervision.parking() != nil || cur.Supervision.State == reviewPending || cur.Supervision.State == reviewNeedsUser) {
+		if workerWaitHeld(cur) || cur.Supervision.parking() != nil {
 			return false
 		}
 		targetErr = verifyParkTarget(cur, target)

@@ -1,5 +1,9 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- Owner presence is a recovery trigger for a missing card. Check both the task's decision ledger and the fleet's
+  pending deliveries. A worker's wait or completion judgment must recheck the decision under the ledger write lock.
+  Recheck queued stuck reminders against current owner verification before letting them wake a supervisor.
+
 - Sidebar totals must not turn every assistant snapshot into an inventory read (#29223). Read the local Fleet
   inventory only for list publication, and replay an observed total for resync. Early reads populate device and
   deletion caches before the relevant change; they also reach unrelated decoration dependencies. Deduplicate
