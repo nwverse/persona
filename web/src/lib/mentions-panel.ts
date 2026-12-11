@@ -15,9 +15,9 @@ export const EMPTY_SESSION_LIMIT = 8;
 /** Upper bound on matching sessions shown for a typed @ filter; additional matches appear in the overflow hint. */
 export const FILTER_SESSION_LIMIT = 20;
 
-/** Case- and width-insensitive search folding (handles full-width ASCII/kana and case differences). */
+/** Case-, width-, and diacritic-insensitive search folding (matching iOS MentionRows.folded). */
 export function foldSearch(value: string): string {
-  return value.normalize("NFKC").toLowerCase();
+  return value.normalize("NFKD").replace(/\p{M}+/gu, "").normalize("NFKC").toLowerCase();
 }
 
 /** A path as typed after @: relative to the session's folder when inside it. */
@@ -91,6 +91,8 @@ export interface MentionSessionOptions {
 
 export interface RankedMentionSessions {
   sessions: Session[];
+  /** Bound active sessions (tier 0: needs_you, tier 1: working) shown at the top of a bare @ list. */
+  lead: Session[];
   /** Mentionable sessions omitted from `sessions` (hidden finished/archived ones on empty query or items beyond `limit`). */
   remaining: number;
   /** Total mentionable sessions in the pool (or total matching sessions when filtering). */
@@ -126,8 +128,8 @@ function isTodoClosed(todo: Pick<Todo, "done_at" | "start_error" | "cancelled_at
 /**
  * Ranks and filters mentionable Agent sessions using the shared iOS/web rules:
  * - Empty query: bound to this conversation + needs owner, then bound + working, then recent active; finished/archived hidden.
- * - Non-empty query: case- and width-insensitive match on title, machine, and name (including finished/archived matches),
- *   active matches ahead of finished/archived, prefix matches ahead of substring matches, then relevance and recency.
+ * - Non-empty query: case-, width-, and accent-insensitive match on title, machine, folder, and Agent/slot/task names
+ *   (including finished/archived matches), active matches ahead of finished/archived, title prefix matches first, then relevance and recency.
  */
 export function rankMentionSessions(
   all: readonly Session[],
@@ -208,18 +210,18 @@ export function rankMentionSessions(
     const execMachine = s.execution_machine_id ? (machineName?.(s.execution_machine_id)?.trim() ?? "") : "";
     const folder = folderName(s.cwd);
     const agent = agentLabel(s);
-    const primary = [
+    const titleFields = [
       title,
       s.title ?? "",
-      s.slot_name ?? "",
-      s.agent_name ?? "",
       s.todo?.title ?? "",
       s.completed_todo?.title ?? "",
-      machine,
-      s.machine_id,
     ];
     const allFields = [
-      ...primary,
+      ...titleFields,
+      s.slot_name ?? "",
+      s.agent_name ?? "",
+      machine,
+      s.machine_id,
       execMachine,
       s.execution_machine_id ?? "",
       s.space_name ?? "",
@@ -235,9 +237,8 @@ export function rankMentionSessions(
       }
     }
     if (!matched) return null;
-    const prefix = primary.some((field) => field && foldSearch(field).startsWith(q))
-      || (Boolean(folder) && foldSearch(folder).startsWith(q))
-      || (Boolean(agent) && foldSearch(agent).startsWith(q));
+    // Match iOS MentionRows.taskRows: restrict the prefix boost to titles so a computer name prefix does not outrank title hits.
+    const prefix = titleFields.some((field) => field && foldSearch(field).startsWith(q));
     return { session: s, finished, prefix, tier, title };
   };
 
@@ -259,9 +260,11 @@ export function rankMentionSessions(
     return byTime(b.session.updated_at, a.session.updated_at);
   });
 
-  const shown = scored.slice(0, limit).map((entry) => entry.session);
+  const shownEntries = scored.slice(0, limit);
+  const shown = shownEntries.map((entry) => entry.session);
+  const lead = q ? [] : shownEntries.filter((entry) => entry.tier <= 1).map((entry) => entry.session);
   const total = q ? scored.length : candidates.length;
-  return { sessions: shown, remaining: Math.max(0, total - shown.length), total };
+  return { sessions: shown, lead, remaining: Math.max(0, total - shown.length), total };
 }
 
 /** Other agents' sessions, ranked for the @ picker, at most `limit` (PromptItems.sessions). */
@@ -275,12 +278,15 @@ export function otherSessions(
   return rankMentionSessions(all, query, { ...options, except, limit }).sessions;
 }
 
+/** Secondary label for a session row: "computer · folder" (matching iOS TaskPlace.line), falling back to "runtime · folder" when no computer name is known. */
 export function sessionDetail(s: Session, machineName?: (id: string) => string): string {
   const folder = folderName(s.cwd);
   const machine = machineName?.(s.machine_id)?.trim() ?? "";
-  const parts = [agentLabel(s), folder];
-  if (machine && machine !== folder) parts.push(machine);
-  return parts.filter(Boolean).join(" · ");
+  if (machine) {
+    const second = folder && folder !== machine ? folder : (!folder ? agentLabel(s) : "");
+    return [machine, second].filter(Boolean).join(" · ");
+  }
+  return [agentLabel(s), folder].filter(Boolean).join(" · ");
 }
 
 /** The quote for a picked session, sent as a <persona-context> before the message (PromptItems.quote). */

@@ -29,5 +29,8 @@
   "repo_context_purpose": "Purpose: {purpose}",
   "search_skills": "Search skills, files and sessions",
   "roles": "Collaboration roles",
-  "more_type_to_filter": "{count} more — type to filter"
+  "more_type_to_filter": "{count} more — type to filter",
+  "more_keep_typing": "{count} more — keep typing to narrow",
+  "announce_shown_more": "{shown} shown, {more} more",
+  "announce_shown": "{shown} shown"
 }

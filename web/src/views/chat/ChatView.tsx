@@ -5815,7 +5815,7 @@ export const Header = memo(function Header({
           <TimelineHighlightsMenuItem onItem={setImportantItems} onOpen={onImportantTurns} />
         </Suspense>
       )}
-      <header ref={headerRef} className="@container relative z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
+      <header ref={headerRef} data-chat-header className="@container relative z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
       <div className={headerSlot(Boolean(topCenter), "start")}>
         {onToggleSidebar && <ChatSidebarButton session={session} counted={!topCenter} onClick={onToggleSidebar} />}
         {chrome && panelHeader.backButton}

@@ -14,9 +14,11 @@ import { SkillDetail, SkillRow } from "./SkillRow";
 import { SkillCatalogStatus } from "./SkillCatalogStatus";
 import type { FsListing } from "../../lib/files";
 import { stateOf } from "../../lib/format";
+import { rowKey } from "../../lib/child-sessions";
 import { displayTitle } from "../../lib/mentions";
 import { browseTarget, byPrefix, EMPTY_SESSION_LIMIT, foldSearch, nameMatches, pageSessions, rankMentionSessions, relPath, sessionDetail, sessionQuote } from "../../lib/mentions-panel";
 import { machineWithHub } from "../../lib/mesh";
+import { stateName } from "../../lib/state-labels";
 import type { ContextRef } from "../../lib/links";
 import type { RepositoryMentionRow } from "../../lib/mentions-repositories";
 import type { ModelRoles } from "../../lib/model-profiles";
@@ -98,6 +100,8 @@ export interface ComposerPanelProps {
   listId?: string;
   /** Called when the active option's DOM ID changes (for `aria-activedescendant` on the composer input). */
   onActiveOptionChange?: (optionId: string | undefined) => void;
+  /** Called with a localized polite live-region summary when the `@` list count changes. */
+  onStatusChange?: (announcement: string) => void;
   /** Static directory listings keyed by folder path; skips `/fs` reads when supplied. */
   directoryListings?: Readonly<Record<string, FsListing | null>>;
   /** Custom directory listing loader replacing `GET /machines/:mid/fs` when `rows` is omitted. */
@@ -152,7 +156,7 @@ export type MentionRow =
   | { kind: "workspace"; id: string; name: string; detail: string; workspace: Workspace; toContext: () => MentionContext }
   | { kind: "direction"; id: string; name: string; detail: string; toContext: () => MentionContext }
   | RepositoryMentionRow
-  | { kind: "session"; id: string; name: string; detail: string; session: Session; toContext: () => MentionContext };
+  | { kind: "session"; id: string; name: string; detail: string; session: Session; lead?: boolean; toContext: () => MentionContext };
 
 /** The panel's own rows: the box's file picker and the session's Plan mode. */
 export type PanelAction = "attach" | "plan";
@@ -197,7 +201,7 @@ function useMentionRowsCore(
   candidateSessions: readonly Session[],
   skills?: MentionSkill[],
   assistant?: AssistantMentions,
-  options?: Pick<MentionRowsOptions, "directoryListings" | "loadDirectory" | "todos" | "machines">,
+  options?: Pick<MentionRowsOptions, "directoryListings" | "loadDirectory" | "todos" | "machines"> & { from?: "at" | "plus" },
 ): { rows: MentionRow[]; loading: boolean; hiddenCount: number } {
   // Composer remounts this panel when the execution environment changes.
   const cache = useRef(new Map<string, FsListing | null>());
@@ -276,6 +280,7 @@ function useMentionRowsCore(
   const listing = hasStaticDir ? staticListing : cacheKey ? cache.current.get(cacheKey) : undefined;
   const todos = options?.todos;
   const machines = options?.machines ?? NO_MACHINES;
+  const panelFrom = options?.from ?? "at";
   const resolveMachineName = useMemo(
     () => makeMachineResolver(machines, assistant?.machineName),
     [machines, assistant?.machineName],
@@ -294,10 +299,8 @@ function useMentionRowsCore(
         dir: e.dir,
       }));
       const repoRows = assistant?.browsingRows ? assistant.browsingRows(query) : [];
-      const combined = [...fileRows, ...repoRows];
-      const shown = combined.slice(0, MAX_ROWS);
-      const hidden = Math.max(0, ordered.length - fileRows.length) + (combined.length - shown.length);
-      return { rows: shown, hiddenCount: hidden };
+      const shown = [...fileRows, ...repoRows].slice(0, MAX_ROWS);
+      return { rows: shown, hiddenCount: 0 };
     }
     const q = foldSearch(query);
     const out: MentionRow[] = [];
@@ -317,22 +320,36 @@ function useMentionRowsCore(
     if (assistant) {
       out.push(...assistant.rows(query));
     }
+    const sessionCap = panelFrom === "at" ? EMPTY_SESSION_LIMIT : EMPTY_PER_GROUP;
     const rankedSessions = source.sessions === false
-      ? { sessions: [], remaining: 0, total: 0 }
-      : rankMentionSessions(candidateSessions, query, { except: source.self, todos, machineName: resolveMachineName });
+      ? { sessions: [], lead: [], remaining: 0, total: 0 }
+      : rankMentionSessions(candidateSessions, query, {
+          except: source.self,
+          todos,
+          machineName: resolveMachineName,
+          limit: !q.trim() && panelFrom === "plus" ? EMPTY_PER_GROUP : undefined,
+        });
+    const leadKeys = new Set(rankedSessions.lead.map((s) => rowKey(s.machine_id, s.session_id)));
     for (const s of rankedSessions.sessions) {
-      out.push({ kind: "session", id: `session:${s.machine_id}/${s.session_id}`, name: displayTitle(s), detail: sessionDetail(s, resolveMachineName), session: s, toContext: () => ({ kind: "context", ...sessionQuote(s) }) });
+      out.push({
+        kind: "session",
+        id: `session:${s.machine_id}/${s.session_id}`,
+        name: displayTitle(s),
+        detail: sessionDetail(s, resolveMachineName),
+        session: s,
+        lead: leadKeys.has(rowKey(s.machine_id, s.session_id)) || undefined,
+        toContext: () => ({ kind: "context", ...sessionQuote(s) }),
+      });
     }
     // A large skill inventory must not crowd the existing resource groups out of the empty panel.
     const matches: MentionRow[] = matchingSkills(skills ?? [], q).map(skill => ({ kind: "skill", id: `skill:${skill.id}`, skill }));
     const roleRows = out.filter((row) => row.kind === "role");
     const resources = out.filter((row) => row.kind !== "role");
-    const limited = q.trim() ? resources : firstOfEach(resources);
+    const limited = q.trim() ? resources : firstOfEach(resources, sessionCap);
     const capped = limited.slice(0, MAX_ROWS);
-    const hidden = rankedSessions.remaining + Math.max(0, orderedTop.length - 12) + (resources.length - limited.length) + (limited.length - capped.length);
-    return { rows: [...roleRows, ...matches, ...capped], hiddenCount: hidden };
+    return { rows: [...roleRows, ...matches, ...capped], hiddenCount: panelFrom === "at" ? rankedSessions.remaining : 0 };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, source, listing, candidateSessions, cwd, files, assistant, skills, todos, resolveMachineName]);
+  }, [query, source, listing, candidateSessions, cwd, files, assistant, skills, todos, resolveMachineName, panelFrom]);
 
   const loading = Boolean(cacheKey && loadingReq?.key === cacheKey && !listing);
   return { rows, loading: Boolean(loading || assistant?.loading), hiddenCount };
@@ -367,11 +384,11 @@ export function useMentionRows(
 }
 
 /** With an empty query, a few of each resource: files, workspaces, directions, repositories, and top-ranked sessions. */
-function firstOfEach(rows: MentionRow[]): MentionRow[] {
+function firstOfEach(rows: MentionRow[], sessionCap: number): MentionRow[] {
   const seen = new Map<string, number>();
   return rows.filter((r) => {
     const group = r.id.split(":", 1)[0];
-    const cap = group === "session" ? EMPTY_SESSION_LIMIT : EMPTY_PER_GROUP;
+    const cap = group === "session" ? sessionCap : EMPTY_PER_GROUP;
     const n = seen.get(group) ?? 0;
     seen.set(group, n + 1);
     return n < cap;
@@ -542,6 +559,7 @@ function ControlledMentionRowsBridge({
       loadDirectory: props.loadDirectory,
       todos: candidateTodos,
       machines: candidateMachines,
+      from: props.from,
     },
   );
   return (
@@ -570,6 +588,7 @@ function ComposerPanelView({
   handle,
   listId,
   onActiveOptionChange,
+  onStatusChange,
   closeOnBack = true,
   menuPlacements,
   overflowControls,
@@ -650,8 +669,12 @@ function ComposerPanelView({
       : filteredRows;
     const resources: Extract<Entry, { kind: "row" }>[] = orderedRows.map((row) => ({ kind: "row", row }));
     if (browsing) return resources;
-    if (rolesFirst) {
-      return [...resources.filter(({ row }) => row.kind === "role"), ...actions, ...resources.filter(({ row }) => row.kind !== "role")];
+    if (from === "at" && empty) {
+      // Match iOS #29922: on a bare @, bound active Agents (needs_you / working) lead the list ahead of actions, skills and files.
+      const leadSessions = resources.filter(({ row }) => row.kind === "session" && row.lead);
+      const roles = resources.filter(({ row }) => row.kind === "role");
+      const rest = resources.filter(({ row }) => !(row.kind === "session" && row.lead) && row.kind !== "role");
+      return [...leadSessions, ...roles, ...actions, ...rest];
     }
     if (empty) return [...actions, ...resources];
     // a typed query is a resource first: an Add row comes after them, and only when a word of it starts with the query,
@@ -662,7 +685,19 @@ function ComposerPanelView({
       return l.startsWith(lq) || l.split(/[\s…]+/).some((w) => w.startsWith(lq));
     };
     return [...resources, ...actions.filter((a) => starts(a.label))];
-  }, [attach, plan, rows, empty, browsing, q, rolesFirst, plusPlacements]);
+  }, [attach, plan, rows, empty, browsing, q, from, plusPlacements]);
+
+  const statusText = useMemo(() => {
+    if (from !== "at") return "";
+    if (hiddenCount > 0) return t("chat-composerpanel.announce_shown_more", { shown: entries.length, more: hiddenCount });
+    if (entries.length > 0) return t("chat-composerpanel.announce_shown", { shown: entries.length });
+    return "";
+  }, [from, entries.length, hiddenCount]);
+  const reportStatus = useRef(onStatusChange);
+  reportStatus.current = onStatusChange;
+  useEffect(() => {
+    if (from === "at") reportStatus.current?.(statusText);
+  }, [from, statusText]);
 
   const fallbackListId = useId();
   const resolvedListId = listId ?? fallbackListId;
@@ -774,9 +809,12 @@ function ComposerPanelView({
     const folder = r.kind === "file" && r.dir;
     const sessionPhase = r.kind === "session" ? stateOf(r.session) : undefined;
     const activeStatus = sessionPhase === "needs_you" || sessionPhase === "working" ? sessionPhase : undefined;
+    const optionAriaLabel = r.kind === "session"
+      ? [r.name, activeStatus ? stateName(activeStatus) : undefined, r.detail].filter(Boolean).join(", ")
+      : r.detail ? `${r.name}, ${r.detail}` : undefined;
     return (
       // ui-placement-ok: picks a resource within the composer picker
-      <button key={r.id} {...common} title={r.detail ? `${r.name} · ${r.detail}` : r.name} className="relative flex h-9 w-full items-center gap-2 rounded-control px-2.5 text-left text-sm text-ink [@media(pointer:coarse)]:h-11"
+      <button key={r.id} {...common} aria-label={optionAriaLabel} title={r.detail ? `${r.name} · ${r.detail}` : r.name} className="relative flex h-9 w-full items-center gap-2 rounded-control px-2.5 text-left text-sm text-ink [@media(pointer:coarse)]:h-11"
         aria-keyshortcuts={folder ? "ArrowRight" : undefined}
         onClick={(event) => {
           if (folder && (event.target as Element).closest("[data-browse-folder]")) browse(r.insert);
@@ -789,8 +827,10 @@ function ComposerPanelView({
         ) : (
           <Icon name={r.kind === "session" || r.kind === "direction" ? "chat" : r.kind === "repository" ? "git" : r.kind === "workspace" || r.dir ? "folder" : "file"} size={16} className="shrink-0 text-ink-3" />
         )}
-        <span className="min-w-0 flex-1 truncate">{r.name}</span>
-        {r.detail && <span className="ml-auto max-w-[min(240px,50%)] shrink-0 truncate pl-2 text-[12px] text-ink-3">{r.detail}</span>}
+        <span className="flex min-w-0 flex-1 items-center gap-2 [@media(pointer:coarse)]:flex-col [@media(pointer:coarse)]:items-stretch [@media(pointer:coarse)]:gap-0.5">
+          <span data-picker-title className="min-w-0 flex-1 truncate [@media(pointer:coarse)]:flex-none [@media(pointer:coarse)]:leading-tight">{r.name}</span>
+          {r.detail && <span className="ml-auto max-w-[min(240px,40%)] shrink-0 truncate text-xs text-ink-3 [@media(pointer:coarse)]:ml-0 [@media(pointer:coarse)]:max-w-none [@media(pointer:coarse)]:leading-tight">{r.detail}</span>}
+        </span>
         {folder && <span data-browse-folder title={t("chat-composerpanel.browse_folder")} aria-hidden className="-mr-2 flex h-full w-11 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover-2"><Icon name="chevronRight" size={14} /></span>}
       </button>
     );
@@ -854,7 +894,7 @@ function ComposerPanelView({
           />
         </div>
       )}
-      empty={!entries.length && !(from === "plus" && empty && overflowControls) && !(empty && hiddenCount > 0) && skillStatus !== "loading" && (
+      empty={!entries.length && !(from === "plus" && empty && overflowControls) && !(from === "at" && empty && hiddenCount > 0) && skillStatus !== "loading" && (
         <div className="flex h-9 items-center justify-center text-meta text-ink-3">
           {loading ? t("chat-composerpanel.reading_folder") :
             browsing ? t("chat-composerpanel.no_match_in_folder") : t("chat-composerpanel.no_match")}
@@ -867,9 +907,9 @@ function ComposerPanelView({
           </div>
         )}
         <SkillCatalogStatus status={skillStatus} />
-        {hiddenCount > 0 ? (
-          <div data-picker-more-hint role="status" className="mt-1 shrink-0 truncate border-t border-line px-2.5 pt-1.5 pb-1 text-xs text-ink-3">
-            {t("chat-composerpanel.more_type_to_filter", { count: hiddenCount })}
+        {from === "at" && hiddenCount > 0 ? (
+          <div data-picker-more-hint className="mt-1 shrink-0 truncate border-t border-line px-2.5 pt-1.5 pb-1 text-xs text-ink-3">
+            {t(empty ? "chat-composerpanel.more_type_to_filter" : "chat-composerpanel.more_keep_typing", { count: hiddenCount })}
           </div>
         ) : from === "at" && empty && !rolesFirst && entries.length > 0 ? (
           <div className="mt-1 shrink-0 truncate border-t border-line px-2.5 pt-1.5 pb-1 text-xs text-ink-3">{searchLabel}</div>

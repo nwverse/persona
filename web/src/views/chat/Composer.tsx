@@ -318,6 +318,16 @@ export const Composer = memo(function Composer({
   const [plusOpen, setPlusOpen] = useState(false);
   const atListId = useId();
   const [atActiveId, setAtActiveId] = useState<string | undefined>();
+  const [mentionAnnouncement, setMentionAnnouncement] = useState("");
+  const mentionAnnouncedOpen = useRef(false);
+  const mentionAnnouncedText = useRef("");
+  const mentionAnnounceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const clearMentionAnnounceTimer = useCallback(() => {
+    if (mentionAnnounceTimer.current !== undefined) {
+      clearTimeout(mentionAnnounceTimer.current);
+      mentionAnnounceTimer.current = undefined;
+    }
+  }, []);
   const panel = useRef<ComposerPanelHandle>(null);
   // `dock`: the composer's height where it sits, read before the stage lifts it (and the expanded box grows): the
   // placeholder keeps exactly that room, so the chat above neither jumps when the stage opens nor when it goes
@@ -821,11 +831,38 @@ export const Composer = memo(function Composer({
   }
 
   // @: the token just before the caret (lib/mentions.ts)
-  const atToken = !disabled && mention && focused && !dismissed && shownKey.current === draftKey && !recall && query === null && caret >= 0 && caret <= draft.length ? mentionAt(draft, caret) : null;
+  const canMention = Boolean(mention && !disabled);
+  const atToken = canMention && focused && !dismissed && shownKey.current === draftKey && !recall && query === null && caret >= 0 && caret <= draft.length ? mentionAt(draft, caret) : null;
   const token = atToken && (!ime.composing || menusShown.current.at) ? atToken : null;
   const mOpen = Boolean(token);
   const activeMentionId = mOpen ? atActiveId : undefined;
   menusShown.current = { slash: slashOpen, at: mOpen };
+  useEffect(() => {
+    if (!mOpen) {
+      clearMentionAnnounceTimer();
+      mentionAnnouncedOpen.current = false;
+      mentionAnnouncedText.current = "";
+      setMentionAnnouncement("");
+    }
+    return clearMentionAnnounceTimer;
+  }, [mOpen, clearMentionAnnounceTimer]);
+  const reportMentionStatus = useCallback((next: string) => {
+    clearMentionAnnounceTimer();
+    if (!next) return;
+    if (!mentionAnnouncedOpen.current) {
+      mentionAnnouncedOpen.current = true;
+      mentionAnnouncedText.current = next;
+      setMentionAnnouncement(next);
+      return;
+    }
+    if (next === mentionAnnouncedText.current) return;
+    mentionAnnounceTimer.current = setTimeout(() => {
+      mentionAnnounceTimer.current = undefined;
+      if (next === mentionAnnouncedText.current) return;
+      mentionAnnouncedText.current = next;
+      setMentionAnnouncement(next);
+    }, 300);
+  }, [clearMentionAnnounceTimer]);
   useEffect(() => {
     const picking = mOpen || slashSkillActive || plusOpen;
     if (picking) preloadInlineField();
@@ -896,8 +933,13 @@ export const Composer = memo(function Composer({
   };
   const closeAt = useCallback((refocus: boolean) => {
     setDismissed(true);
-    if (refocus) input.current?.focus({ preventScroll: true });
-  }, []);
+    if (refocus) {
+      input.current?.focus({ preventScroll: true });
+    } else if (document.activeElement !== input.current?.element) {
+      setFocused(false);
+      onFocusChange?.(false);
+    }
+  }, [onFocusChange]);
   const closePlus = useCallback((refocus: boolean) => {
     setPlusOpen(false);
     if (refocus) input.current?.focus({ preventScroll: true });
@@ -1290,7 +1332,7 @@ export const Composer = memo(function Composer({
 
       {token && (
         <Suspense fallback={null}>
-          <MentionPanel key={skillEnvironment} memory={catalogMemory} from="at" query={token.query} source={mention} machineId={machineId} attach={disabled || editor ? undefined : machineId ? "files" : "images"} plan={planMode} listId={atListId} onActiveOptionChange={setAtActiveId} onPick={(p) => pickPanel(p, token)} onClose={closeAt} handle={panel} />
+          <MentionPanel key={skillEnvironment} memory={catalogMemory} from="at" query={token.query} source={mention} machineId={machineId} attach={disabled || editor ? undefined : machineId ? "files" : "images"} plan={planMode} listId={atListId} onActiveOptionChange={setAtActiveId} onStatusChange={reportMentionStatus} onPick={(p) => pickPanel(p, token)} onClose={closeAt} handle={panel} />
         </Suspense>
       )}
       {plusOpen && !disabled && (
@@ -1423,9 +1465,10 @@ export const Composer = memo(function Composer({
           disabled={disabled}
           {...ime.handlers}
           readOnly={loadingDraft || dictating}
-          aria-haspopup={mOpen ? "listbox" : undefined}
-          aria-autocomplete={mOpen ? "list" : undefined}
-          aria-expanded={mOpen ? true : undefined}
+          role={canMention ? "combobox" : undefined}
+          aria-haspopup={canMention ? "listbox" : undefined}
+          aria-autocomplete={canMention ? "list" : undefined}
+          aria-expanded={canMention ? mOpen : undefined}
           aria-controls={mOpen ? atListId : undefined}
           aria-activedescendant={activeMentionId}
           onFocus={() => {
@@ -1869,6 +1912,11 @@ export const Composer = memo(function Composer({
         <Suspense fallback={null}>
           <ComposerOverlay confirm={{ ...confirmState, onConfirm: () => confirmCommand(confirmState) }} onClose={closeConfirmation} />
         </Suspense>
+      )}
+      {canMention && (
+        <div aria-live="polite" aria-atomic="true" className="sr-only" data-mention-live>
+          {mentionAnnouncement}
+        </div>
       )}
       </div>
     </>

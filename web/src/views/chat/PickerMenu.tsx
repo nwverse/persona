@@ -4,6 +4,11 @@ import { placePickerCard } from "../../ui/overlay";
 
 const CARD_WIDTH = 280;
 const EDGE = 8;
+// Compact @ popover cap matching iOS MentionMenu (5.5 rows + chrome, never more than 40% of available space):
+// - Fine pointer: 5.5 × 36px rows + 24px heading + 34px footer + 12px padding = 268px (fallback room: 268 / 0.4 = 670px)
+// - Coarse pointer: 5.5 × 44px rows + 24px heading + 30px chrome = 296px (fallback room: 296 / 0.4 = 740px)
+const AT_PANEL_MAX_H = "max-h-[min(268px,calc(var(--kb-h)*0.4),calc(var(--picker-room,670px)*0.4))] [@media(pointer:coarse)]:max-h-[min(296px,calc(var(--kb-h)*0.4),calc(var(--picker-room,740px)*0.4))]";
+const DEFAULT_PANEL_MAX_H = "max-h-[min(400px,calc(var(--kb-h)*0.5),var(--picker-room,400px))]";
 type Place = { side: "inside" | "left" | "right"; top: number; height: number; clippedTitle: boolean };
 export type PickerButton = ComponentProps<"button">;
 
@@ -66,6 +71,14 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
         bottom: rect.bottom - Number.parseFloat(cs.borderBottomWidth || "0"),
       };
     };
+    let lastSig = "";
+    const findPaneHeader = (): Element | null => {
+      for (let cur: Element | null = anchor; cur && cur !== document.documentElement; cur = cur.parentElement) {
+        const hit = cur.querySelector("[data-chat-header]");
+        if (hit) return hit;
+      }
+      return document.querySelector("[data-chat-header], header");
+    };
     const fit = () => {
       const box = anchor.getBoundingClientRect();
       const view = window.visualViewport;
@@ -86,16 +99,20 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
         }
         node = node.parentElement;
       }
-      const headerEl = document.querySelector("header")?.getBoundingClientRect();
+      const headerEl = findPaneHeader()?.getBoundingClientRect();
       if (headerEl && headerEl.height > 0 && headerEl.bottom <= box.top && headerEl.right > box.left && headerEl.left < box.right) {
         ceiling = Math.max(ceiling, headerEl.bottom);
       }
       const above = (mode === "plus" ? box.bottom : box.top - EDGE) - ceiling - EDGE;
       const below = floor - box.bottom - 2 * EDGE;
       const flip = mode !== "plus" && above < 144 && below > above;
+      const nextRoom = `${Math.max(1, flip ? below : above)}px`;
+      const sig = `${nextRoom}|${flip}|${Math.round(box.left)}|${Math.round(box.width)}|${window.innerWidth}`;
+      if (sig === lastSig) return;
+      lastSig = sig;
       popup.style.bottom = flip ? "auto" : "";
       popup.style.top = flip ? "calc(100% + 8px)" : "";
-      p.style.setProperty("--picker-room", Math.max(1, flip ? below : above) + "px");
+      p.style.setProperty("--picker-room", nextRoom);
       measure();
     };
     const scroll = (event: Event) => { if (!(event.target instanceof Node && p.contains(event.target))) fit(); };
@@ -152,47 +169,64 @@ export function PickerMenu<T>({ items, current, label, itemKey, group, renderRow
   });
 
   const inside = place.side === "inside";
+  const showDetailCard = Boolean(detail || (inside && hasDetails && mode !== "at"));
+  // Group contiguous items with the same heading so ARIA listbox sections use role="group" + aria-labelledby
+  // without introducing a positioned ancestor that would change option offsetTop relative to the listbox.
+  const sections: Array<{ heading?: string; items: Array<{ item: T; index: number }> }> = [];
+  items.forEach((item, index) => {
+    const heading = group?.(item) || undefined;
+    const prev = sections.at(-1);
+    if (prev && prev.heading === heading) prev.items.push({ item, index });
+    else sections.push({ heading, items: [{ item, index }] });
+  });
+  const listMinHeight = mode === "at" && inside && detail
+    ? (items.length > 1 ? "min-h-[4.5rem]" : "min-h-11")
+    : "min-h-0";
   return (
     <div ref={root} data-composer-panel={mode === "slash" ? undefined : mode} data-slash-palette={mode === "slash" || undefined}
       className={`absolute left-0 z-20 max-w-full ${mode === "plus" ? "bottom-0" : "bottom-full mb-2"}`}
       style={{ width, animation: `fade-in 150ms ${EASE} both` }}
       onBlur={onBlur} onKeyDown={onKeyDown} onMouseDown={e => { if (!(e.target as Element).closest("input")) e.preventDefault(); }}>
       {/* the card's corner (14 px) less its hairline and padding (7 px) is about the rows' 8 px, so a lit row follows it */}
-      <div ref={panel} className={mode === "at"
-        ? "relative flex max-h-[min(268px,calc(var(--kb-h)*0.4),calc(var(--picker-room,670px)*0.4))] flex-col rounded-card border border-line bg-surface p-1.5 shadow-overlay [@media(pointer:coarse)]:max-h-[min(296px,calc(var(--kb-h)*0.4),calc(var(--picker-room,740px)*0.4))]"
-        : "relative flex max-h-[min(400px,calc(var(--kb-h)*0.5),var(--picker-room,400px))] flex-col rounded-card border border-line bg-surface p-1.5 shadow-overlay"}>
+      <div ref={panel} className={`relative flex ${mode === "at" ? AT_PANEL_MAX_H : DEFAULT_PANEL_MAX_H} flex-col rounded-card border border-line bg-surface p-1.5 shadow-overlay`}>
         {header}
         {items.length > 0 && (
-          <div ref={list} id={resolvedListId} role="listbox" aria-label={label} onScroll={detail && !inside ? measure : undefined} className="relative min-h-0 overflow-y-auto overscroll-contain">
+          <div ref={list} id={resolvedListId} role="listbox" aria-label={label} onScroll={detail && !inside ? measure : undefined} className={`relative ${listMinHeight} overflow-y-auto overscroll-contain`}>
             <span ref={glide} aria-hidden className="pointer-events-none absolute inset-x-0 top-0 rounded-control bg-hover transition-transform motion-reduce:transition-none"
               style={{ transitionDuration: "160ms", transitionTimingFunction: EASE }} />
-            {items.map((item, i) => {
-              const heading = group?.(item);
-              const key = itemKey(item);
-              return <Fragment key={key}>
-                {heading && (i === 0 || heading !== group?.(items[i - 1])) && (
-                  <div data-picker-group className="flex h-6 items-center px-2.5 text-xs font-medium text-ink-3">{heading}</div>
-                )}
-                {renderRow(item, {
-                  id: `${resolvedListId}-opt-${i}`,
-                  ref: i === current ? active : undefined, type: "button", role: "option",
-                  "aria-selected": i === current, "aria-describedby": describedBy?.(item, i) ?? (detail && i === current ? detailId : undefined),
-                  onMouseMove: event => hover(event, i, key), onClick: () => onPick(item),
-                })}
-              </Fragment>;
+            {sections.map((section, sectionIndex) => {
+              const headingId = section.heading ? `${resolvedListId}-grp-${sectionIndex}` : undefined;
+              const rowsNode = section.items.map(({ item, index: i }) => {
+                const key = itemKey(item);
+                return <Fragment key={key}>
+                  {renderRow(item, {
+                    id: `${resolvedListId}-opt-${i}`,
+                    ref: i === current ? active : undefined, type: "button", role: "option", tabIndex: -1,
+                    "aria-selected": i === current, "aria-describedby": describedBy?.(item, i) ?? (detail && i === current ? detailId : undefined),
+                    onMouseMove: event => hover(event, i, key), onClick: () => onPick(item),
+                  })}
+                </Fragment>;
+              });
+              if (!section.heading) return <Fragment key={sectionIndex}>{rowsNode}</Fragment>;
+              return (
+                <div key={headingId} role="group" aria-labelledby={headingId}>
+                  <div id={headingId} data-picker-group className="flex h-6 items-center px-2.5 text-xs font-medium text-ink-3">{section.heading}</div>
+                  {rowsNode}
+                </div>
+              );
             })}
           </div>
         )}
         {empty}
-        {/* Keep room for details below the list even when the focused row has none. The card can also sit beside it. */}
-        {(detail || (inside && hasDetails)) && (
+        {/* Keep room for details below the list in + / slash modes; in compact @ mode only show detail when focused so skills never crush rows to 0px on phones. */}
+        {showDetailCard && (
           <div ref={card} id={detail ? detailId : undefined} data-picker-detail={detail ? true : undefined}
             data-slash-card={detail && mode === "slash" ? true : undefined}
             className={inside
-              ? "mt-1 max-h-[min(8rem,18dvh,calc(var(--picker-room,400px)*0.34))] shrink-0 overflow-y-auto overscroll-contain border-t border-line px-2.5 pt-2 pb-1 text-meta leading-normal [overflow-wrap:anywhere]"
+              ? `mt-1 max-h-[min(8rem,18dvh,calc(var(--picker-room,400px)*0.34))] ${mode === "at" ? "min-h-0 shrink" : "shrink-0"} overflow-y-auto overscroll-contain border-t border-line px-2.5 pt-2 pb-1 text-meta leading-normal [overflow-wrap:anywhere]`
               : "absolute overflow-y-auto overscroll-contain rounded-card border border-line bg-surface p-3.5 shadow-overlay [overflow-wrap:anywhere]"}
             style={inside
-              ? { height: "8rem", visibility: detail ? undefined : "hidden" }
+              ? (mode === "at" ? undefined : { height: "8rem", visibility: detail ? undefined : "hidden" })
               : { width: CARD_WIDTH, left: place.side === "right" ? (panel.current?.offsetWidth || width) + EDGE : -(CARD_WIDTH + EDGE), top: place.top, maxHeight: place.height }}>
             {inside ? <>
               {place.clippedTitle && <div className="font-medium text-ink">{title}</div>}
