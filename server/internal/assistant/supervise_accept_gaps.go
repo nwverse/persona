@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Older agents used a translated Missing label; the rule lives in acceptlanding.
 var acceptanceReportLabels = acceptlanding.ReportLabels
 
 // acceptedGapError guards concrete unfinished-work signals even when model-led review
@@ -94,7 +93,6 @@ func completeGapReviewCriteriaError(doneWhen []string, checks []assistantwire.Re
 	return taskapp.CompleteReviewCriteriaError(doneWhen, proof)
 }
 
-// Accept-landing guards G1-G3; rules live in internal/assistant/acceptlanding.
 func (s *Service) acceptLandingGuards(ctx context.Context, t Todo, a taskReviewArgs, checks []ReviewCheck) error {
 	cfg := s.settings(ctx)
 	on := func(p *bool) bool { return p != nil && *p }
@@ -135,7 +133,6 @@ func (s *Service) acceptLandingGuards(ctx context.Context, t Todo, a taskReviewA
 	return nil
 }
 
-// landingReportItems returns the attributed final closeout report and turn items.
 func (s *Service) landingReportItems(ctx context.Context, t Todo) (string, []proto.Item) {
 	for _, ag := range t.Agents {
 		if ag.ReleasedAt != nil || ag.DismissedAt != nil {
