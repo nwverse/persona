@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -400,7 +401,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	verdict, note := a.Verdict, clip(a.Note, 2000)
 	checkSource := scheduledCheckOf(ctx)
-	parkDelayConsent := parkRequested && internalParkDelay(park)
+	autonomousDelay := parkRequested && internalParkDelay(park) && s.autonomousParkDelay(ctx, self, t, &park)
+	parkDelayConsent := parkRequested && internalParkDelay(park) && !autonomousDelay
 	if parkDelayConsent {
 		// An internal date delay is not admitted silently. Turn this same call into a needs_user consent decision;
 		// the original park is kept on the review and appended only after the owner explicitly agrees.
@@ -1204,7 +1206,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		} else if p != nil && p.Evidence != nil && p.Evidence.WakeOn != nil {
 			s.schedule().WatchWakeOn(p.Evidence.WakeOn)
 		}
-		ans := parkedAnswerForPolicy(t.ID, park, s.location(ctx), modelLed)
+		ans := parkedAnswerForPolicy(t.ID, park, s.location(ctx), modelLed) + parkconsent.AutonomousNote(autonomousDelay)
 		if waitReading == nil && modelLed && park.Count > maxReparks {
 			left := max(0, 1+reparkLimitForPolicy(true)-park.Count)
 			if left > 0 {

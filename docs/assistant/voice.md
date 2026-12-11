@@ -1482,9 +1482,9 @@ before the upgrade. The call's token is a capability for its video: no log carri
   the client set to relay-only, or active ICE/TCP with loopback candidates, which the SDK does not expose
   (`docs/lessons/voice.md`, "Avatar"). The avatar runs only where the extension's process is not confined to the
   egress proxy (the built-in never is; a sandboxed package cannot reach the room).
-- **Not in v1**: hosted services' dialects (bitHuman, Beyond Presence, Anam, Simli, Tavus, D-ID), the web and Android
-  clients, `playback_position` sent on to an upstream that truncates, and the official package (5.12) until it is
-  ported from this revision. A crashed extension leaves its room until the room's 4-hour timeout.
+- **Not in v1**: hosted services' dialects (bitHuman, Beyond Presence, Anam, Simli, Tavus, D-ID), the Android client,
+  `playback_position` sent on to an upstream that truncates, and the official package (5.12) until it is ported from
+  this revision. A crashed extension leaves its room until the room's 4-hour timeout.
 
 ## 6. iOS design
 
