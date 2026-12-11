@@ -448,6 +448,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
           {!hideCollapse && headerPlacement.barOrder.map((id) => {
             if (id === NAV_SEARCH_CHATS) {
               return (
+                // ui-placement-ok: projected sidebar search
                 <button key={id} type="button" data-ui-placement={id} onClick={onSearch} aria-label={t("sidebar.search_sessions")} title={`${t("sidebar.search_sessions")} ${searchHint}`} className="touch-hit flex size-7 shrink-0 items-center justify-center rounded-control text-ink-2 transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]">
                   <Icon name="search" size={16} stroke={1.8} />
                 </button>
@@ -455,6 +456,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
             }
             if (id === NAV_OPEN_SPLIT) {
               return (
+                // ui-placement-ok: projected split-view action
                 <button
                   key={id}
                   type="button"
@@ -861,6 +863,7 @@ function NavGrid({ showHubNotice, pages, more = [], activeKey, go, onNavigate }:
         );
       })}
       {more.length > 0 && (
+        // ui-placement-ok: keeps tucked navigation pages reachable
         <button
           type="button"
           onClick={(e) => setMenuEl(menuEl ? null : e.currentTarget)}
@@ -882,6 +885,7 @@ function NavGrid({ showHubNotice, pages, more = [], activeKey, go, onNavigate }:
         </div>
       )}
       {menuEl && (
+        // ui-placement-ok: lists the tucked navigation pages
         <Menu anchor={menuEl} onClose={() => setMenuEl(null)} align="right" width={220} header={t("sidebar.more_pages")} items={morePagesMenu(more, activeKey, onNavigate)} />
       )}
     </nav>
@@ -919,6 +923,7 @@ function CampSegments<T extends string>({ options, value, onChange, label, class
       {options.map((o, i) => {
         const on = o.id === value;
         return (
+          // ui-placement-ok: switches tabs within the current sidebar view
           <button
             key={o.id}
             type="button"

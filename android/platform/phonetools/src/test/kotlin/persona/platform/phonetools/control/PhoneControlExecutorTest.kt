@@ -596,6 +596,96 @@ class PhoneControlExecutorTest {
         assertTrue("other text is kept", body.contains("Enter code"))
     }
 
+    /** A fake cover that records what it was asked to hide and returns a recognisable image. */
+    private class RecordingRedactor(private val result: ScreenshotPayload? = coveredShot) : ScreenshotRedactor {
+        val calls = mutableListOf<List<PixelRect>>()
+
+        override fun cover(shot: ScreenshotPayload, rects: List<PixelRect>, quality: Int): ScreenshotPayload? {
+            val _ = calls.add(rects)
+            return result
+        }
+    }
+
+    /** Fills the code from a notification, then shows [screen] (with a screenshot) to the next observe. */
+    private suspend fun observeAfterFilling(screen: ScreenSnapshot, redactor: ScreenshotRedactor): JsonObject {
+        val fake = FakeScreenPort()
+        val executor = PhoneControlExecutor(
+            screenFactory = { fake },
+            masterEnabledProvider = { true },
+            safetyPolicyProvider = { SafetyGateConfig() },
+            deviceStateProvider = sampleDeviceState(),
+            handedOutCodes = fake.notifications::consumedCodes,
+            screenshotRedactor = redactor,
+        )
+        fake.notifications.record(
+            NotificationEntry("sms-8", "com.android.mms", "ShopApp", "Your login code is 640512", postedAtMs = System.currentTimeMillis()),
+        )
+        val fill = executor.execute(
+            testCall(
+                callId = "fill-8",
+                op = "action",
+                args = buildJsonObject {
+                    put("action", "fill_verification_code")
+                    putJsonObject("params") { put("otp_id", "sms-8") }
+                },
+            ),
+        )
+        assertTrue(fill.result!!["ok"]!!.jsonPrimitive.boolean)
+        fake.snapshot = screen
+        val obs = executor.execute(testCall("obs-8", "observe", buildJsonObject { put("include_screenshot", true) }))
+        assertTrue(obs.ok)
+        return obs.result!!
+    }
+
+    private fun withCodeField(texts: List<String> = listOf("Cart", "640512")) = sampleSnapshot().copy(
+        elements = sampleSnapshot().elements + UiElement(
+            ref = "@e2",
+            role = "edit",
+            name = "640512",
+            centerX = 500,
+            centerY = 900,
+            bounds = listOf(100, 850, 900, 950),
+            editable = true,
+        ),
+        visibleTexts = texts,
+        screenshot = capturedShot,
+    )
+
+    @Test
+    fun observeCoversAHandedOutCodeInTheScreenshot() = runTest {
+        val redactor = RecordingRedactor()
+        val res = observeAfterFilling(withCodeField(), redactor)
+        assertEquals(1, redactor.calls.size)
+        assertEquals(listOf(PixelRect(32, 416, 464, 480)), redactor.calls.single())
+        assertEquals(coveredShot.dataBase64, res["screenshot"]!!.jsonObject["data_base64"]!!.jsonPrimitive.content)
+        assertTrue(res["screenshot_redacted"]!!.jsonPrimitive.boolean)
+        assertEquals(JsonNull, res["screenshot_omitted_reason"])
+    }
+
+    @Test
+    fun observeOmitsTheScreenshotWhenTheCodeCannotBeLocatedOrCovered() = runTest {
+        // Shown in text that no element with bounds carries.
+        val unplaced = observeAfterFilling(withCodeField(listOf("Cart", "640512", "Code 640512 sent")), RecordingRedactor())
+        assertEquals(JsonNull, unplaced["screenshot"])
+        assertEquals(OtpScreenshotGuard.OMIT_REASON, unplaced["screenshot_omitted_reason"]!!.jsonPrimitive.content)
+        assertFalse(unplaced["screenshot_redacted"]!!.jsonPrimitive.boolean)
+
+        // Located, but the image could not be covered: never sent uncovered.
+        val failed = observeAfterFilling(withCodeField(), RecordingRedactor(result = null))
+        assertEquals(JsonNull, failed["screenshot"])
+        assertEquals(OtpScreenshotGuard.OMIT_REASON, failed["screenshot_omitted_reason"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun observeReturnsTheScreenshotAsCapturedWhenNoHandedOutCodeIsOnScreen() = runTest {
+        val redactor = RecordingRedactor()
+        val res = observeAfterFilling(sampleSnapshot().copy(screenshot = capturedShot), redactor)
+        assertTrue("nothing to cover", redactor.calls.isEmpty())
+        assertEquals(capturedShot.dataBase64, res["screenshot"]!!.jsonObject["data_base64"]!!.jsonPrimitive.content)
+        assertFalse(res["screenshot_redacted"]!!.jsonPrimitive.boolean)
+        assertEquals(JsonNull, res["screenshot_omitted_reason"])
+    }
+
     @Test
     fun idempotencyDeduplicatesActionRetries() = runTest {
         val fake = FakeScreenPort()
@@ -732,6 +822,10 @@ class PhoneControlExecutorTest {
             deadlineMs = deadlineMs,
             args = args,
         )
+        /** A 1080x2400 screen sent at half size. */
+        val capturedShot = ScreenshotPayload("image/jpeg", 540, 1200, 2.0, 2.0, 4, "Y2FwdHVyZWQ=")
+        val coveredShot = ScreenshotPayload("image/jpeg", 540, 1200, 2.0, 2.0, 4, "Y292ZXJlZA==")
+
         fun sampleSnapshot() = ScreenSnapshot(
             snapshotId = "snap-1",
             displayId = 0,

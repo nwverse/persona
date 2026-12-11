@@ -379,6 +379,7 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   const data = { "data-handoff-card": agent ? `${agent.mid}/${agent.sid}` : todo ? `todo:${todo}` : handoff.key };
   if (!interactive) return <div {...data} className={look}>{body}</div>;
   const card = (
+    // ui-placement-ok: opens the linked Agent session or task from its chat hand-off card
     <button
       type="button"
       {...data}

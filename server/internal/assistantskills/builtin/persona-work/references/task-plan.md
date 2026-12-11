@@ -50,6 +50,7 @@ When the matter is unclear, call `task_plan` with the proposed tasks and `previe
 - `why`: one line on the machine, directory and model choice.
 - `due`: a date, RFC 3339, or `2h`/`3d`; omit to keep or auto-set. `expect_minutes` overrides the expected minutes (0 or omitted: automatic or 60 minutes).
 - `attachments`: up to 8 absolute paths of chat files (Claude or app); they are copied and mentions updated.
+- `agent_notes`: notes supplied to the assigned Agent.
 - `project`: an existing `kb_list` projects slug or name; never a near-duplicate. `audience`: `human` or `autonomous`. `direction_id`: the direction.
 
 ## Overlap, continuations and pieces

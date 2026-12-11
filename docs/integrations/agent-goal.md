@@ -83,7 +83,22 @@ one, is more specific).
   a task whose agent reported to the supervisor after the plan last changed shows only the report.
 - **Web**: the task card has a line "3/5 · current" under the step (`data-plan-line`, `lib/plan.ts`) unless a newer
   `supervision.progress` stands; an agent row (sidebar, Agents page) has the same line while the agent works or items
-  are left. iOS and Android follow separately.
+  are left. iOS and Android follow separately. In the chat, the plan card and pill (#5156, #29276) draw the plan the
+  hub sends with each plan call that changed it (`plan_snapshot`, below); the web folds no calls itself. An exchange's
+  card sits at its latest call that changed the plan, and the plan draws a card or the pill only with two or more items.
+  The newest such call decides the pill: a plan of fewer than two items is no plan, and an older one does not come
+  back. From an older node (no snapshot) a task call stays a row and draws no card, and the pill shows `Session.plan`;
+  a `TodoWrite` draws its own list as before. The iOS chat still draws only a `TodoWrite`'s list (#29276).
+- **Snapshot per call** (#29553, `proto.PlanSnapshot`, `schema/wire/plan-snapshot.schema.json`): `Meta.trackPlan`
+  returns the plan as each successful plan call's result left it, and the parser puts it on that result as
+  `Item.PlanSnapshot` (`plan_snapshot`): every item (at most 100, each text at most 400 characters), and `done`, `total`
+  and `current` counted by the same `planCounts` as `Meta.Plan`, so the chat says what the sidebar says. The order is
+  the plan's own: the order the items were made, a `TodoWrite`'s items after the task items once it rewrites them. A
+  folded run carries its last one (`Fold.PlanSnapshot`). A big transcript opened cold from a window at its end
+  (`transcript/window.go`) is seeded with the plan as a full read has it at the window's first line (`planSeed`): the
+  line scan also notes the plan calls' lines, with markers that do not start with a quote (a quoted marker made the cold
+  scan of a 96 MB transcript 55–95% slower; these add a few percent), and the seed parses those lines and the
+  results that answer them. A call whose result does not come within 2,000 lines counts as unanswered there.
 - Not persisted: it is read from the transcript on each scan, and after a node restart by the first full scan.
 
 ## A goal set at the start

@@ -49,6 +49,7 @@ type Node struct {
 	readonlyReports          map[string]readonlyReportGrant
 	cacheWarm                *assistantCachePool
 	pollExists               pollExistsCache
+	pollDirNames             pollDirNamesCache
 	agyOutside               agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
 	agyModelPool             *agyModelRunPool
 	segmentStarts            segmentStarts
@@ -280,6 +281,8 @@ type Node struct {
 	lastList            string                            // serialized last sessions.changed payload
 	sessionProbeList    []proto.Session                   // latest complete visible list, for sessions.exists
 	sessionProbeAt      time.Time                         // when sessionProbeList finished building
+	searchMu            sync.Mutex                        // one sessions.search scan per node at a time (sessions_search.go)
+	searchActive        *searchSlot                       // the scan a new call cancels and replaces
 	gateClosedSince     time.Time                         // when sessionListingPending was armed on this connection
 	gateDropLogAt       time.Time                         // last rate-limited closed-gate drop log
 	gateDropCount       int                               // suppressed publishes since last closed-gate log

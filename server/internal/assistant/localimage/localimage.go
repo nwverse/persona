@@ -121,6 +121,14 @@ func resolveRelUnderRoot(cleanRoot, realRoot, relOrAbs string) (string, bool) {
 			return rel, true
 		}
 	}
+	// The path may name the real directory through another alias of one of its parents (on macOS, /var for
+	// /private/var while root is a link to that directory): compare its parent's real path too. The file itself is
+	// left unresolved, and os.Root still refuses a link that leads out.
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(cleaned)); err == nil {
+		if rel, err := filepath.Rel(realRoot, filepath.Join(dir, filepath.Base(cleaned))); err == nil && isStrictRel(rel) {
+			return rel, true
+		}
+	}
 	return "", false
 }
 

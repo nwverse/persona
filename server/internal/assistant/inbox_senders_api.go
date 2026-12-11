@@ -316,8 +316,6 @@ func (s *Service) resolveSelectedInboxSender(ctx context.Context, spec inboxOutb
 
 type validatedInboxMention = outboundtext.ValidatedInboxMention
 
-func validInboxMentionRef(raw string) bool { return outboundtext.ValidInboxMentionRef(raw) }
-
 func hasInboxFormatControlRune(s string) bool { return outboundtext.HasInboxFormatControlRune(s) }
 
 func validateInboxMentions(mentions []InboxMention) ([]validatedInboxMention, error) {
