@@ -17,7 +17,7 @@ type Region = { id: StableID } & (
   | {
     kind: "ordered_items"; access: "editable"; owner: "ui_placements"; entries: readonly Entry[];
     migratedHosts?: readonly string[];
-    pendingEntries?: readonly StableID[];
+    pendingEntries?: readonly Entry[];
   }
   | { kind: "ordered_items"; access: "editable"; owner: "navigation"; field: "overview"; entries: readonly Entry[] }
   | { kind: "content_surface"; access: "editable"; views: "authorized"; entries?: readonly Entry[]; migratedHosts?: readonly string[] }
@@ -112,7 +112,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/composer.input-and-delivery"),
   ],
   "conversation.header-actions": [
-    // Remaining host-owned header controls; the 22 core/conversation.header entries live in the migrated region below.
+    // Remaining host-owned header controls; the 12 core/conversation.header entries live in the migrated region below.
     items("core/conversation.header-actions", "core/conversation.team", "core/conversation.screen", "core/conversation.open-spatial"),
     surface("core/conversation.header-title"),
   ],
@@ -120,18 +120,19 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     items("core/conversation.header-overflow", "core/conversation.panel-open-window", "core/conversation.panel-remove-task",
       "core/conversation.mark-read", "core/conversation.space-agents",
       "core/conversation.assistant-profile",
-      "core/conversation.assistant-info-copy", "core/conversation.manage-reviews",
+      "core/conversation.assistant-info-copy", "core/conversation.compact", "core/conversation.clear",
+      "core/conversation.new-main", "core/conversation.manage-reviews",
       "core/conversation.todo-detail", "core/conversation.link-todo", "core/conversation.relink-todo",
       "core/conversation.unlink-todo", "core/conversation.move-direction", "core/conversation.attach-live",
-      "core/conversation.side-sessions",
+      "core/conversation.side-sessions", "core/conversation.terminal",
       "core/conversation.resume-terminal", "core/conversation.take-over", "core/conversation.continue-takeover",
-      "core/conversation.review-session",
+      "core/conversation.git", "core/conversation.review-changes", "core/conversation.review-session",
       "core/conversation.review-session-with", "core/conversation.compare-runs", "core/conversation.preview",
       "core/conversation.open-in-lark", "core/conversation.background-activity",
       "core/conversation.important-turns", "core/conversation.session-info",
-      "core/conversation.rename-space",
-      "core/conversation.copy-folder", "core/conversation.copy-resume-command",
-      "core/conversation.restore", "core/conversation.close"),
+      "core/conversation.rename-space", "core/conversation.mute", "core/conversation.pin",
+      "core/conversation.copy-session-id", "core/conversation.copy-folder", "core/conversation.copy-resume-command",
+      "core/conversation.restore", "core/conversation.close", "core/conversation.delete"),
   ],
   "conversation.header-tasks-placement": [
     {
@@ -149,16 +150,6 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.rename",
         "core/conversation.export",
         "core/conversation.archive",
-        "core/conversation.terminal",
-        "core/conversation.compact",
-        "core/conversation.clear",
-        "core/conversation.new-main",
-        "core/conversation.pin",
-        "core/conversation.mute",
-        "core/conversation.git",
-        "core/conversation.review-changes",
-        "core/conversation.copy-session-id",
-        "core/conversation.delete",
       ),
       migratedHosts: ["web/src/views/chat/ChatHeaderActions.tsx"],
     },
@@ -170,10 +161,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/message.footer", "core/message.copy", "core/message.fork", "core/message.quote",
         "core/message.translate", "core/message.turn-usage", "core/message.pin", "core/message.forward",
-        "core/message.share-image", "core/message.star", "core/message.save-as-prompt",
-        "core/message.edit", "core/message.select-text", "core/message.scroll-to-top",
-        "core/message.use-as-context", "core/message.rewind-conversation", "core/message.rewind-code",
-        "core/message.delete"),
+        "core/message.share-image", "core/message.star", "core/message.save-as-prompt"),
       migratedHosts: [
         "web/src/views/chat/MessageActions.tsx",
         "web/src/views/chat/ReplyBar.tsx",
@@ -182,11 +170,11 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
   ],
   "conversation.message-overflow": [
-    items("core/message.more",
+    items("core/message.more", "core/message.edit", "core/message.select-text", "core/message.use-as-context",
       "core/message.send-to-parent", "core/message.promote-side-question", "core/message.read-side-threads",
       "core/message.publish-review",
-      "core/message.pick-for-forward",
-      "core/message.edit-comment", "core/message.remove-comment", "core/message.jump-to-comment"),
+      "core/message.pick-for-forward", "core/message.rewind-conversation", "core/message.rewind-code",
+      "core/message.delete", "core/message.edit-comment", "core/message.remove-comment", "core/message.jump-to-comment"),
   ],
   "conversation.message-selection": [
     {
@@ -267,16 +255,25 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/files.diff-view", "core/files.review-commit", "core/files.worktree-menu"),
   ],
   "inbox.detail-toolbar-and-reply": [
-    items("core/inbox.detail-toolbar", "core/inbox.link-task", "core/inbox.create-todo", "core/inbox.open-source",
-      "core/inbox.hand-off", "core/inbox.knowledge", "core/inbox.detail-status", "core/inbox.reply-quote",
-      "core/inbox.reply-attachment", "core/inbox.reply-mention"),
+    {
+      ...items("core/inbox.detail-toolbar", "core/inbox.link-task", "core/inbox.create-todo", "core/inbox.open-source",
+        "core/inbox.hand-off", "core/inbox.detail-status", "core/inbox.reply-quote"),
+      pendingEntries: ["core/inbox.knowledge", "core/inbox.reply-attachment", "core/inbox.reply-mention"],
+      migratedHosts: [
+        "web/src/views/inbox/InboxBar.tsx",
+        "web/src/views/inbox/InboxDetail.tsx",
+        "web/src/views/inbox/InboxParts.tsx",
+        "web/src/views/inbox/ConnectorThread.tsx",
+        "web/src/views/inbox/LarkComposer.tsx",
+        "web/src/views/inbox/InboxHandOff.tsx",
+      ],
+    },
     protectedSurface("core/inbox.reply-delivery"),
   ],
   "inbox.list-toolbar-and-selection": [
     {
       ...items("core/inbox.list-toolbar", "core/inbox.search", "core/inbox.filters", "core/inbox.folders",
-        "core/inbox.source-scopes"),
-      pendingEntries: ["core/inbox.history", "core/inbox.history-refresh", "core/inbox.selection-actions"],
+        "core/inbox.source-scopes", "core/inbox.history", "core/inbox.history-refresh", "core/inbox.selection-actions"),
       migratedHosts: [
         "web/src/views/inbox/Inbox.tsx",
         "web/src/views/inbox/InboxFolders.tsx",
@@ -388,7 +385,13 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/overview.card-content"),
   ],
   "overview.header-and-arrangement": [
-    items("core/overview.header", "core/overview.follow-all"),
+    {
+      ...items("core/overview.header", "core/overview.follow-all"),
+      migratedHosts: [
+        "web/src/views/Home.tsx",
+        "web/src/views/extensions/OverviewArrange.tsx",
+      ],
+    },
     protectedSurface("core/overview.arrangement-editor"),
   ],
   "projects-and-spaces.actions": [
@@ -433,15 +436,39 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/shell.palette-runtime-search", "core/shell.palette-ai-search", "core/shell.palette-shortcuts"),
   ],
   "tasks.board-toolbar-and-modes": [
-    items("core/tasks.board-toolbar", "core/tasks.board-find", "core/tasks.open-detail",
-      managed("module/task-workspace/board-mode", "settings-labs.task_workspace_module_title",
-        { category: "integrations", integrationSub: "builtin_module:task-workspace" }, "source_manager"),
-      "module/task-workspace/select-workspace", "module/task-workspace/select-branch", "module/task-workspace/open-window"),
+    {
+      ...items("core/tasks.board-toolbar", "core/tasks.board-find", "core/tasks.open-detail"),
+      pendingEntries: [
+        managed("module/task-workspace/board-mode", "settings-labs.task_workspace_module_title",
+          { category: "integrations", integrationSub: "builtin_module:task-workspace" }, "source_manager"),
+        "module/task-workspace/select-workspace",
+        "module/task-workspace/select-branch",
+        "module/task-workspace/open-window",
+      ],
+      migratedHosts: [
+        "web/src/views/tasks/TasksBasicPage.tsx",
+        "web/src/views/tasks/TasksViewSwitcher.tsx",
+        "web/src/views/assistant/TaskWorkspaceControls.tsx",
+        "web/src/views/assistant/TaskWorkspace.tsx",
+        "web/src/views/assistant/TaskPanel.tsx",
+        "web/src/core/TasksSlots.tsx",
+      ],
+    },
     surface("core/tasks.board-content"),
   ],
   "tasks.detail-toolbar-and-handoff": [
-    items("core/tasks.detail-toolbar", "core/tasks.done-check", "core/tasks.quiet", "core/tasks.refresh",
-      "core/tasks.delete", "core/tasks.open-deliverables", "core/tasks.handoff", "core/tasks.watch-info"),
+    {
+      ...items("core/tasks.detail-toolbar", "core/tasks.done-check", "core/tasks.quiet", "core/tasks.refresh",
+        "core/tasks.delete", "core/tasks.open-deliverables", "core/tasks.handoff", "core/tasks.watch-info"),
+      migratedHosts: [
+        "web/src/views/tasks/TaskDetailView.tsx",
+        "web/src/views/tasks/TaskDetailHeaderContext.tsx",
+        "web/src/views/assistant/TaskDeliverables.tsx",
+        "web/src/views/assistant/Handoff.tsx",
+        "web/src/views/assistant/TaskWatchInfo.tsx",
+        "web/src/core/TasksSlots.tsx",
+      ],
+    },
     surface("core/tasks.detail-content"),
   ],
   "terminal.history-and-pane-actions": [
@@ -475,5 +502,5 @@ export type WebUIPlacementRegion = (typeof WEB_UI_PLACEMENT_REGISTRY)[WebUIPlace
 export type WebUIPlacementRegionID = WebUIPlacementRegion["id"];
 type WebUIPlacementEntry =
   | Extract<WebUIPlacementRegion, { entries: readonly Entry[] }>["entries"][number]
-  | Extract<WebUIPlacementRegion, { pendingEntries: readonly StableID[] }>["pendingEntries"][number];
+  | Extract<WebUIPlacementRegion, { pendingEntries: readonly Entry[] }>["pendingEntries"][number];
 export type WebUIPlacementEntryID = Exclude<WebUIPlacementEntry, ManagedEntry> | Extract<WebUIPlacementEntry, ManagedEntry>["id"];
