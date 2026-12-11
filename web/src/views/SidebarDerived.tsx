@@ -68,6 +68,16 @@ import { sidebarPending } from "./sidebar-pending";
 import { usePendingWorkSessions } from "./sidebar-pending-sessions";
 import { useMainWaiting } from "./assistant/use-main-waiting";
 import { ShellLive } from "../core/ShellSlots";
+import { usePublicUIPlacements } from "../lib/ui-placements-client";
+import {
+  NAV_CONVERSATION_DISPLAY,
+  NAV_FULLSCREEN,
+  NAV_OPEN_SPLIT,
+  NAV_SEARCH_CHATS,
+  projectSidebarConversations,
+  projectSidebarHeader,
+} from "./sidebar-placements";
+import { SidebarFullscreenButton } from "./SidebarFullscreenButton";
 
 // Secondary derived sidebar helpers are lazy-loaded when the Labs flag is active.
 const SidebarSpacesLazy = lazy(() => import("./SidebarSpaces").then((m) => ({ default: m.SidebarSpaces })));
@@ -193,7 +203,18 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   }, []);
   const listedChats = useMemo(() => allConversations.filter((c) => c.session_id !== assistant?.main), [allConversations, assistant?.main]);
   const chatRoute = useCallback((c: Session) => conversationPage(c.session_id, c.machine_id, c.manager), []);
-  const recentCount = useRecentCount();
+  const publicPlacements = usePublicUIPlacements();
+  const localRecentCount = useRecentCount();
+  const placementFormFactor = narrow ? "compact" : "regular";
+  const headerPlacement = useMemo(
+    () => projectSidebarHeader(publicPlacements, placementFormFactor),
+    [publicPlacements, placementFormFactor],
+  );
+  const convPlacement = useMemo(
+    () => projectSidebarConversations(publicPlacements, placementFormFactor, localRecentCount),
+    [publicPlacements, placementFormFactor, localRecentCount],
+  );
+  const recentCount = convPlacement.recentLimit;
   const ownChats = recentConversations(mainline, assistant?.main, leaders, background, false, assistant?.conversation_order);
   // the conversation groups (#25940), as in Sidebar.tsx
   const canGroup = groupsSupported(assistant);
@@ -387,31 +408,43 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     <aside data-sidebar-root className="flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
         <div className={cx("flex items-center gap-0.5", hideCollapse ? "mb-1" : "mb-2")}>
-          <div className="min-w-0 flex-1"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
-          {!hideCollapse && (
-            <button type="button" onClick={onSearch} aria-label={t("sidebar.search_sessions")} title={`${t("sidebar.search_sessions")} ${searchHint}`} className="touch-hit flex size-7 shrink-0 items-center justify-center rounded-control text-ink-2 transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]">
-              <Icon name="search" size={16} stroke={1.8} />
-            </button>
-          )}
-          {!hideCollapse && (
-            <button
-              type="button"
-              data-sidebar-split-btn
-              aria-label={t("sidebar.open_split")}
-              aria-current={route.name === "split" ? "page" : undefined}
-              title={t("sidebar.open_split")}
-              onClick={() => {
-                navigate({ name: "split" });
-                onNavigate?.();
-              }}
-              className={cx(
-                "touch-hit flex size-7 shrink-0 items-center justify-center rounded-control transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]",
-                route.name === "split" ? "bg-hover text-ink" : "text-ink-2",
-              )}
-            >
-              <Icon name="grid" size={15} stroke={1.8} />
-            </button>
-          )}
+          <div className="min-w-0 flex-1" data-ui-placement="core/navigation.switch-assistant" data-ui-protected="true"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
+          {!hideCollapse && headerPlacement.barOrder.map((id) => {
+            if (id === NAV_SEARCH_CHATS) {
+              return (
+                <button key={id} type="button" data-ui-placement={id} onClick={onSearch} aria-label={t("sidebar.search_sessions")} title={`${t("sidebar.search_sessions")} ${searchHint}`} className="touch-hit flex size-7 shrink-0 items-center justify-center rounded-control text-ink-2 transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]">
+                  <Icon name="search" size={16} stroke={1.8} />
+                </button>
+              );
+            }
+            if (id === NAV_OPEN_SPLIT) {
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  data-sidebar-split-btn
+                  data-ui-placement={id}
+                  aria-label={t("sidebar.open_split")}
+                  aria-current={route.name === "split" ? "page" : undefined}
+                  title={t("sidebar.open_split")}
+                  onClick={() => {
+                    navigate({ name: "split" });
+                    onNavigate?.();
+                  }}
+                  className={cx(
+                    "touch-hit flex size-7 shrink-0 items-center justify-center rounded-control transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]",
+                    route.name === "split" ? "bg-hover text-ink" : "text-ink-2",
+                  )}
+                >
+                  <Icon name="grid" size={15} stroke={1.8} />
+                </button>
+              );
+            }
+            if (id === NAV_FULLSCREEN) {
+              return <SidebarFullscreenButton key={id} placementId={id} />;
+            }
+            return null;
+          })}
           {!chats && <PersonaRow {...mainChat} />}
           {!narrow && !hideCollapse && <CollapseButton collapsed={false} chord={bindings["left-sidebar"]} />}
         </div>
@@ -449,8 +482,13 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                     <SidebarMainChatTasks id={assistant?.main} row={(leading) => <PersonaRow {...mainChat} row leading={leading} />} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
                   )}
                 </div>
-                <SidebarRowDisplayButton />
-                <SectionAdd icon="compose" label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} />
+                {convPlacement.actions.map((id) =>
+                  id === NAV_CONVERSATION_DISPLAY ? (
+                    <SidebarRowDisplayButton key={id} placementId={id} />
+                  ) : (
+                    <SectionAdd key={id} placementId={id} icon="compose" label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} />
+                  ),
+                )}
               </div>
             )}
 

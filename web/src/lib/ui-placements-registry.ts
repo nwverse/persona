@@ -19,7 +19,7 @@ type Region = { id: StableID } & (
     migratedHosts?: readonly string[];
   }
   | { kind: "ordered_items"; access: "editable"; owner: "navigation"; field: "overview"; entries: readonly Entry[] }
-  | { kind: "content_surface"; access: "editable"; views: "authorized" }
+  | { kind: "content_surface"; access: "editable"; views: "authorized"; migratedHosts?: readonly string[] }
   | { kind: "content_surface"; access: "host_protected" }
 );
 
@@ -222,9 +222,12 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   ],
   "files.preview-surface": [
     surface("core/files.preview"),
-    items("core/files.preview-toolbar", "core/files.view-mode", "core/files.edit", "core/files.review-comments",
-      "core/files.publish-review", "core/files.preview-reload", "core/files.preview-history",
-      "core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter"),
+    {
+      ...items("core/files.preview-toolbar", "core/files.view-mode", "core/files.edit", "core/files.review-comments",
+        "core/files.publish-review", "core/files.preview-reload", "core/files.preview-history",
+        "core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter"),
+      migratedHosts: ["web/src/views/session/files/FileView.tsx"],
+    },
   ],
   "files.workspace-tabs-and-git": [
     items("core/files.workspace-tabs", "core/files.workspace-browser", "core/files.workspace-git", "core/files.workspace-changes",
@@ -238,8 +241,11 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     protectedSurface("core/inbox.reply-delivery"),
   ],
   "inbox.list-toolbar-and-selection": [
-    items("core/inbox.list-toolbar", "core/inbox.search", "core/inbox.filters", "core/inbox.folders",
-      "core/inbox.source-scopes", "core/inbox.history", "core/inbox.history-refresh", "core/inbox.selection-actions"),
+    {
+      ...items("core/inbox.list-toolbar", "core/inbox.search", "core/inbox.filters", "core/inbox.folders",
+        "core/inbox.source-scopes", "core/inbox.history", "core/inbox.history-refresh", "core/inbox.selection-actions"),
+      migratedHosts: ["web/src/views/inbox/Inbox.tsx", "web/src/views/inbox/InboxList.tsx"],
+    },
   ],
   "knowledge.browser-toolbar-and-content": [
     items("core/knowledge.toolbar", "core/knowledge.search", "core/knowledge.filter-kind", "core/knowledge.map",
@@ -268,10 +274,16 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     surface("core/messages.thread"),
   ],
   "navigation.mobile-tab-bar": [
-    items("core/navigation.mobile-tab-bar", "core/navigation.phone-messages", "core/navigation.phone-external-chats"),
+    {
+      ...items("core/navigation.mobile-tab-bar", "core/navigation.phone-messages", "core/navigation.phone-external-chats"),
+      migratedHosts: ["web/src/views/PhoneTabBar.tsx"],
+    },
   ],
   "navigation.sidebar-conversation-content": [
-    surface("core/navigation.sidebar-conversations"),
+    {
+      ...surface("core/navigation.sidebar-conversations"),
+      migratedHosts: ["web/src/views/Sidebar.tsx"],
+    },
   ],
   "navigation.sidebar-conversation-menu": [
     items("core/navigation.sidebar-conversation-menu", "core/navigation.conversation-create", "core/navigation.conversation-archive",
@@ -283,9 +295,12 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/navigation.conversation-todo-stage"),
   ],
   "navigation.sidebar-header": [
-    items("core/navigation.sidebar-header", "core/navigation.switch-assistant", "core/navigation.new-assistant",
-      managed("core/navigation.manage-assistants", "sidebar.manage_assistants", { category: "assistant", anchor: "managers" }),
-      "core/navigation.search-chats", "core/navigation.open-split", "core/navigation.theme", "core/navigation.fullscreen"),
+    {
+      ...items("core/navigation.sidebar-header", "core/navigation.switch-assistant", "core/navigation.new-assistant",
+        managed("core/navigation.manage-assistants", "sidebar.manage_assistants", { category: "assistant", anchor: "managers" }),
+        "core/navigation.search-chats", "core/navigation.open-split", "core/navigation.theme", "core/navigation.fullscreen"),
+      migratedHosts: ["web/src/views/Sidebar.tsx", "web/src/views/AssistantSwitcherMenu.tsx"],
+    },
   ],
   "navigation.sidebar-pages": [
     { id: "core/navigation.sidebar-pages", kind: "grouped_nav", access: "editable", owner: "navigation", field: "pages", entries: [

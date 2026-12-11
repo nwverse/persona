@@ -108,7 +108,7 @@ func (n *Node) readonlyReportRPC(ctx context.Context, req sockRequest) any {
 	grant, exists := n.readonlyReports[req.ReadonlyReportToken]
 	bound := grant.session != "" && n.panes[grant.pane] == grant.session
 	n.mu.Unlock()
-		if req.Kind == "mcp.tools" {
+	if req.Kind == "mcp.tools" {
 		if !exists || grant.session != "" && !bound {
 			return assistantwire.MCPLocalToolsReply{MCPToolsReply: assistantwire.MCPToolsReply{Error: "invalid read-only report grant"}}
 		}

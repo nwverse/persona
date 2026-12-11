@@ -5,7 +5,7 @@
 // hand-offs' toasts sit over the pane the page shows (InboxHandOff.tsx). The header's Inbox | History switch (#22964)
 // shows instead the History tab (InboxHistory.tsx, `/inbox?view=history`): what Persona told you, which had a page of its
 // own (Notifications) before.
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { TodoDialogHost } from "./InboxTodoDialog";
 import { InboxTaskDialogsHost } from "./InboxTaskDialogsHost";
 import { useInbox, refreshInbox, loadRoutedItem, needFullInbox, type InboxItem } from "../../lib/inbox";
@@ -32,7 +32,10 @@ import { HandOffToasts } from "./InboxHandOff";
 import { InboxShortcutsHost, openInboxShortcuts } from "./InboxShortcuts";
 import { inboxKey } from "../../lib/inbox-keys";
 import { reloadScoped, useInboxScopePolling } from "../../lib/inbox-scopes";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { NARROW, useMedia } from "../../lib/viewport";
 import { ScopeMenu, useScopeSessionPick } from "./InboxScopes";
+import { projectInboxListToolbar } from "./inbox-list-toolbar-placements";
 
 const BackgroundActivity = lazyDialog(() => import("../chat/BackgroundActivity").then((m) => m.default));
 // The History tab: a chunk of its own, fetched when it is opened
@@ -65,6 +68,12 @@ export function routedItem(items: InboxItem[], id: string | undefined, manager: 
 
 export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?: string; manager?: string; view?: "history"; focus?: string; onToggleSidebar: () => void }) {
   useLayoutEffect(needFullInbox, []);
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const toolbarPlacement = useMemo(
+    () => projectInboxListToolbar(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   // the History tab: never with an item open (an item's address is the list's)
   const history = tab === "history" && !id;
   // its refresh, from the header's button
@@ -181,7 +190,7 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <h1 className="sr-only">{t("inbox-inbox.title")}</h1>
           {!picking && <div className={cx("shrink-0", id && "@max-3xl:hidden")}><InboxViews history={history} /></div>}
-          {!history && <ScopeMenu className={cx(id && "@max-3xl:hidden")} />}
+          {!history && toolbarPlacement.showSourceScopes && <ScopeMenu className={cx(id && "@max-3xl:hidden")} />}
         </div>
         {history ? (
           <IconButton icon="retry" label={t("inbox-inbox.refresh_history")} onClick={() => setHistoryReload((n) => n + 1)} />
