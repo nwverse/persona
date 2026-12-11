@@ -162,8 +162,6 @@ private class RoutedAssistantManagement(
     override suspend fun modelRoles() = api().modelRoles()
     override suspend fun saveModelRole(id: String, input: ModelRoleSaveInput) = api().saveModelRole(id, input)
     override suspend fun deleteModelRole(id: String, revision: Long) = api().deleteModelRole(id, revision)
-    override suspend fun modelLedBundlePreview() = api().modelLedBundlePreview()
-    override suspend fun applyModelLedBundle(request: ModelLedBundleApplyRequest) = api().applyModelLedBundle(request)
     override suspend fun launchers(machineId: String) = api().launchers(machineId)
     override suspend fun assistantLaunchers(machineId: String) = api().assistantLaunchers(machineId)
     override suspend fun assistantLauncherList(machineId: String) = api().assistantLauncherList(machineId)

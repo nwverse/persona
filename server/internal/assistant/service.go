@@ -57,6 +57,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
@@ -248,6 +249,9 @@ type Service struct {
 	// viewsComponent is the views component (views_wire.go: viewsComp() reads it, and makes it for a Service a test
 	// builds as a literal).
 	viewsComponent atomic.Pointer[views.Component]
+	// todoCategoriesComponent is Smart Categories, optional to-do organization metadata (todocategories_wire.go:
+	// todoCategories() reads it, and makes it for a Service a test builds as a literal).
+	todoCategoriesComponent atomic.Pointer[categories.Component]
 	// Background components are shared by their loops, routes and recovery, including on a zero-value Service.
 	backgroundComponents struct {
 		schedule    atomic.Pointer[schedule.Component]
@@ -319,7 +323,7 @@ type Service struct {
 	// backlogHintNow is the clock wait-state backlog hint dedup reads (orchestration_policy.go; nil: time.Now, tests set it).
 	backlogHintNow func() time.Time
 	backlogHints   backlogHintBook
-	autopull       autopull.Book // orchestration_autopull.go: opt-in model_led idle direction autopull
+	autopull       autopull.Book // orchestration_autopull.go: opt-in idle direction autopull under autonomous
 	// driftCheckNow is the clock stage drift checks read (supervise_drift.go; nil: time.Now, tests set it).
 	driftCheckNow   func() time.Time
 	driftCheckModel driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
@@ -515,11 +519,10 @@ type Service struct {
 	tview             todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
 	trevision         todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
 	todoListResponses todoListResponseCache
-	categories        todoCategoryBook // optional to-do organization metadata
-	offers            routeBook        // route.go: the directions offered for New chats
-	fleetUp           atomic.Bool      // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
-	inbox             inboxBook        // inbox_book.go
-	board             boardBook        // workspace_board.go: the workspace board
+	offers            routeBook   // route.go: the directions offered for New chats
+	fleetUp           atomic.Bool // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
+	inbox             inboxBook   // inbox_book.go
+	board             boardBook   // workspace_board.go: the workspace board
 
 	devs          Devices // the computers (devices.go); nil: no fleet
 	devicesList   *devicelist.Cache[devicesListReply]
@@ -532,7 +535,7 @@ type Service struct {
 	switchQ       switchQueue               // agents_switch's switches waiting for their agents' turns to end (agents_switch.go)
 	fleet         fleetBook                 // what comes from the nodes (fleet.go)
 	convAttention convAttentionComponentRef // the main conversation's silent-round unread cache (convattention_wire.go)
-	nextSug       nextSuggestBook           // suggest_next.go: the hub-made next-message suggestions
+	nextSug       suggestNextRef            // the hub-made next-message suggestions (suggestnext_wire.go)
 	askUp         escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
 	qTimeout      asktimeout.Book           // due questions left waiting for the owner (ask_timeout.go)
 	// convswitchComponent is the conversation switch book's component, the Assistant's conversation batch switches

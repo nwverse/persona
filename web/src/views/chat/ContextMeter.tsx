@@ -182,6 +182,7 @@ export function ContextMeter({
   return (
     <>
       {showInline ? (
+        // ui-placement-ok: renders the projected inline context meter
         <button
           ref={buttonRef}
           type="button"
