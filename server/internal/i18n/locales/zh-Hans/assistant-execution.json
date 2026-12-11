@@ -59,6 +59,8 @@
   "refusal_alternatives": "其他可运行组合：{alternatives}。",
   "refusal_effort_conflict": "模型 {model} 与显式指定的思考等级 {effort} 冲突。",
   "refusal_effort_unsupported": "「{runtime}」不支持思考等级 {effort}（支持：{supported}）。",
+  "tier_effort_fallback": "有候选模型不支持所需的思考等级，已选用 {launcher} / {model}（思考等级：{effort}）。",
+  "tier_effort_none": "已选用 {launcher} / {model}（思考等级：{effort}）。此模型仅支持关闭思考。",
   "refusal_speed_unsupported": "「{runtime}」不支持速度档位「{speed}」。",
   "refusal_capability_exceeded": "请求的能力等级「{requested}」超出调用方上限「{ceiling}」。",
   "refusal_readonly_unsupported": "{machine} 上的「{runtime}」无法强制只读模式。",

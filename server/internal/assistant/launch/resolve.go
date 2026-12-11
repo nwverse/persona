@@ -457,7 +457,10 @@ func Resolve(draft LaunchDraft, facts LaunchFacts) (out outcome.Of[ResolvedLaunc
 				supported = EffortList{}
 			}
 			unsupportedLevel := len(supported.effortList) > 0 && !containsEffort(supported.effortList, eff)
-			if noEffortSupport || unsupportedLevel {
+			if noEffortSupport && eff == EffortNone() && effortSrc == SourcePreset() {
+				// A preset can explicitly select no reasoning on a model with no effort parameter.
+				wireEffort = opt.None[Effort]()
+			} else if noEffortSupport || unsupportedLevel {
 				switch {
 				case requireSupported || rtDecl.effortPolicy == EffortPolicyRefuseExplicit() && isExplicitSource(effortSrc):
 					return out.Err(effortUnsupportedFailure{

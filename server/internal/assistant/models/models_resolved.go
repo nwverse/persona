@@ -1039,7 +1039,7 @@ func (c *Component) resolveTierCandidatesDisplay(ctx context.Context, machine st
 		rawModel := cand.Model
 		model, effort := c.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(cand), true, stored)
 		cand.Model = cmp.Or(model, rawModel)
-		cand.Effort = effort
+		cand.Effort = decl.tierDisplayEffort(machine, cand, cand.Model, effort)
 		return cand
 	}
 	if len(tier.Candidates) > 1 {
@@ -1053,6 +1053,39 @@ func (c *Component) resolveTierCandidatesDisplay(ctx context.Context, machine st
 	}
 	tier.SetFirst(resolveCand(tier.First()))
 	return tier
+}
+
+// tierModelEfforts uses the model's declaration when present. An unknown catalog cannot rule out a portable profile.
+func (d ExecDecl) tierModelEfforts(machine string, cand TierCandidate, model string) (levels []string, defaultEffort string) {
+	alias, _ := d.Alias(cand.Launcher)
+	channel := d.channelOn(cmp.Or(cand.Channel, alias.Spec.Channel), machine)
+	runtime := cmp.Or(cand.Runtime, alias.Spec.Runtime)
+	if rc, ok := d.Runtimes[runtime]; ok && rc.EffortVia == proto.EffortNone {
+		return []string{"none"}, "none"
+	}
+	row, _, ok := FindModel(channel, cmp.Or(model, alias.Spec.Model))
+	if !ok {
+		return nil, ""
+	}
+	if row.EffortWire != nil && row.EffortWire.Via == proto.EffortNone {
+		return []string{"none"}, "none"
+	}
+	levels = row.Efforts
+	if len(levels) == 0 {
+		levels = d.catalogEfforts(runtime, row.Canonical)
+	}
+	return levels, row.DefaultEffort
+}
+
+func (d ExecDecl) tierDisplayEffort(machine string, cand TierCandidate, model, effort string) string {
+	levels, fallback := d.tierModelEfforts(machine, cand, model)
+	if len(levels) == 0 || slices.Contains(levels, effort) {
+		return effort
+	}
+	if slices.Contains(levels, fallback) {
+		return fallback
+	}
+	return ""
 }
 
 func formatResolvedCandidateSummary(cand TierCandidate, model, effort string) string {

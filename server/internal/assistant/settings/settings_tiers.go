@@ -556,13 +556,13 @@ func ListModelTiers(ctx context.Context, h tierHost) (string, error) {
 		b.WriteByte('\n')
 	}
 
-	b.WriteString("Effort levels: " + strings.Join(proto.EffortLevels, ", ") + ".")
+	b.WriteString("Effort levels depend on the model. Use none where supported, or an empty value for the default.")
 	return b.String(), nil
 }
 
 // ModelTiersValue is the shape of model_profiles.tiers' set value, as the setting's list entry says it.
 const ModelTiersValue = `{"tier": a name (lowercase letters, digits, _ -), "launcher": a launcher name, "model": a model id ("" the launcher's default), ` +
-	`"effort": a level ("" the launcher's), "speed": standard | fast | ultrafast ("" the launcher's), ` +
+	`"effort": a model-supported level (including "none" where supported, "" for the default), "speed": standard | fast | ultrafast ("" the launcher's), ` +
 	`"host": agy or an enabled engine such as herdr ("" clears the tier host), ` +
 	`"permission_mode": default | acceptEdits | plan | auto | bypassPermissions ("" the launcher's), "display_name": optional label (at most 80 characters), "description": when to use or avoid it (one line, at most 500 characters), "prompt": optional role instruction (at most 2000 characters), ` +
 	`"candidate_policy": pace | ordered ("" or "pace" is the default linear pacing; "ordered" prefers the declared order while every window is above its reserve), ` +
