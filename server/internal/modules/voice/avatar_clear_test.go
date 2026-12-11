@@ -190,18 +190,18 @@ func TestAvatarPauseForgetsTheClears(t *testing.T) {
 	setVar(t, &avatarDrain, 50*time.Millisecond)
 	ac, s := liveAvatarCall(t, 480*200)
 	ac.pushed(t, s, "r1", "A long answer.")
-	s.ev.started()
-	ac.replyStarts(time.Second)
-	ac.relayOne(t, s, 0)
-	ac.interrupt(t)                   // never acknowledged
-	ac.a.within(time.Second, "reply") // r1's end
+	ac.interrupt(t) // before its start was seen (one may still come), and never acknowledged
 	ac.a.send(map[string]any{"type": "hold", "on": true})
 	ac.a.until(func(f map[string]any) bool { return f["type"] == "avatar" && f["state"] == avatarOff })
 	ac.a.send(map[string]any{"type": "hold", "on": false})
 	s2 := ac.fake.session(t)
 	s2.ev.video(keyAU(), true, 0)
-	ac.a.until(func(f map[string]any) bool { return f["type"] == "avatar" && f["state"] == avatarLive })
-	ac.a.until(func(f map[string]any) bool { return f["type"] == "link" && f["state"] == linkLive })
+	var avatarUp, linkUp bool // in either order: the wake and the new session run side by side
+	ac.a.until(func(f map[string]any) bool {
+		avatarUp = avatarUp || (f["type"] == "avatar" && f["state"] == avatarLive)
+		linkUp = linkUp || (f["type"] == "link" && f["state"] == linkLive)
+		return avatarUp && linkUp
+	})
 	ac.conn = <-ac.conns // the woken upstream session
 	ac.pushed(t, s2, "r2", "After the wake.")
 	s2.ev.started()
