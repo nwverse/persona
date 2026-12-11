@@ -647,6 +647,9 @@ func (c *Component) resolveBindingFacts(
 	case override.Model != "":
 		out.OriginKind = "explicit"
 		out.OriginLabel = Mc(l, "origin_explicit", i18n.Args{"purpose": cmp.Or(name, id)})
+		if backgroundModelChild(id) && inheritedFrom != "" {
+			out.JumpTarget = "purpose:" + parent
+		}
 	case inheritedFrom != "" && override.Provider == "":
 		out.OriginKind = "purpose"
 		out.OriginLabel = inheritedFrom
@@ -887,7 +890,7 @@ func (e modelEvaluator) resolveProfilePurposeBinding(l i18n.Lang, id string, pro
 		return nil
 	}
 	p.Override, p.Effective = result.record.Binding, result.effective
-	p.InheritedFrom = inheritedLabel(l, p, result.base, result.from, providers)
+	p.InheritedFrom = inheritedLabel(l, p, result, providers)
 	supportsEffort := p.Kind == "launcher"
 	if p.Kind == "api" {
 		p.MachineID = e.c.host.Settings(e.ctx).machineID
