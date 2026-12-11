@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A supervisor's own date postponement (next_actor "internal") becomes a needs_user consent card (#24561). Under
@@ -21,6 +22,7 @@ import (
 type dateParkTodo struct {
 	id, supervisor string
 	due            *time.Time
+	unsupervised   bool // no supervision record
 }
 
 func newDateParkService(t *testing.T, policy string, todos ...dateParkTodo) *assistant.Service {
@@ -37,6 +39,9 @@ func newDateParkService(t *testing.T, policy string, todos ...dateParkTodo) *ass
 			Origin: td.supervisor, DueAt: td.due, CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatal(err)
 		}
+		if td.unsupervised {
+			continue
+		}
 		if err := store.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: td.id, Supervisor: td.supervisor,
 			SupervisorSource: "manual", DoneWhen: []string{"Done"}, Reviews: json.RawMessage(`[]`), UpdatedAt: now}); err != nil {
 			t.Fatal(err)
@@ -49,17 +54,22 @@ func newDateParkService(t *testing.T, policy string, todos ...dateParkTodo) *ass
 // the wake condition to the hub.
 func postpone(t *testing.T, svc *assistant.Service, supervisor, todoID string, ahead time.Duration, reason, wake string) string {
 	t.Helper()
+	res := postponeCall(t, svc, supervisor, todoID, ahead, reason, wake)
+	if res.IsError || len(res.Content) == 0 {
+		t.Fatalf("task_review(parked) for %s failed: %+v", todoID, res.Content)
+	}
+	return res.Content[0].Text
+}
+
+func postponeCall(t *testing.T, svc *assistant.Service, supervisor, todoID string, ahead time.Duration, reason, wake string) proto.ToolResult {
+	t.Helper()
 	evidence := map[string]any{"kind": "date", "next_actor": "internal"}
 	if wake != "" {
 		evidence["wake"] = wake
 	}
 	raw, _ := json.Marshal(map[string]any{"todo_id": todoID, "verdict": "parked", "waiting_on": "date",
 		"until": time.Now().UTC().Add(ahead).Format(time.RFC3339), "reason": reason, "evidence": evidence})
-	res := svc.Tool(t.Context(), assistant.ToolCall{MachineID: "dev-box", SessionID: supervisor, Name: "task_review", Arguments: raw})
-	if res.IsError || len(res.Content) == 0 {
-		t.Fatalf("task_review(parked) for %s failed: %+v", todoID, res.Content)
-	}
-	return res.Content[0].Text
+	return svc.Tool(t.Context(), assistant.ToolCall{MachineID: "dev-box", SessionID: supervisor, Name: "task_review", Arguments: raw})
 }
 
 type dateParkView struct {
@@ -169,4 +179,35 @@ func TestGuidedOwnDatePostponementStillAsks(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A task with no supervision record (#29739 follow-up): the main conversation's date postponement of it under
+// autonomous answers exactly as under guided, refused as before, and never reaches the autonomous limits.
+func TestAutonomousPostponementOfUnsupervisedTaskAnswersAsGuided(t *testing.T) {
+	answer := map[string]proto.ToolResult{}
+	for _, policy := range []string{settings.OrchestrationGuided, settings.OrchestrationAutonomous} {
+		svc := newDateParkService(t, policy, dateParkTodo{id: "t_bare", supervisor: "main-chat", unsupervised: true})
+		answer[policy] = postponeCall(t, svc, "main-chat", "t_bare", 12*time.Hour, overnight, "")
+		if v := dateParkTodoViewAny(t, svc, "t_bare"); v.Supervision != nil {
+			t.Fatalf("%s: the refused postponement left supervision: %+v", policy, v.Supervision)
+		}
+	}
+	g, a := answer[settings.OrchestrationGuided], answer[settings.OrchestrationAutonomous]
+	if len(g.Content) == 0 || len(a.Content) == 0 || g.IsError != a.IsError || g.Content[0].Text != a.Content[0].Text {
+		t.Fatalf("autonomous answer differs from guided:\n guided     %+v\n autonomous %+v", g, a)
+	}
+}
+
+func dateParkTodoViewAny(t *testing.T, svc *assistant.Service, id string) dateParkView {
+	t.Helper()
+	list := request[struct {
+		Todos []dateParkView `json:"todos"`
+	}](t, svc, "GET", "/api/v1/todos", "full", nil, 200)
+	for _, td := range list.Todos {
+		if td.ID == id {
+			return td
+		}
+	}
+	t.Fatalf("to-do %s not listed", id)
+	return dateParkView{}
 }

@@ -8449,10 +8449,13 @@ the current Manager cannot serve the contract.
   quota below the composer alongside the existing context meter. `core/conversation.chrome` covers the navigation
   rail, session relation, topics, pinned message, goal, running status and queued messages. The assistant task tray
   and its capsules are in `core/conversation.task-tray`. `core/usage.popover` covers the refresh, view and scale
-  controls, pinned accounts bar, reset timeline and unconnected providers. `core/message.process-blocks` covers
-  thinking, work steps, turn sources and changed files. Web keeps tool execution collapsed by default and shows changed
-  files according to the existing Changed files after each reply setting.
+  controls, pinned accounts bar, reset timeline and unconnected providers.
   These entries bind only Web and default to `pinned` at both widths.
+  `core/message.process-blocks` recommends thinking, work steps, the answer body, turn sources and changed files in
+  that order. All five default to `pinned` at both widths. Web has all five blocks. iOS and iPadOS have thinking,
+  work steps, the answer body and changed files. The native macOS transcript has the answer body.
+  Clients use the answer body's placement for ordering and keep the reply visible under host protection. They keep
+  tool execution collapsed by default and apply the existing Changed files after each reply setting.
   New entries and host bindings appear in the recommendation. An existing owner's accepted baseline gains them
   only through a confirmed `adopt_recommendation` operation.
 - PATCH takes a `UIPlacementPatch` with the owner's reference, the revision read by the client and up to 64 named
