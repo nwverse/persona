@@ -2217,7 +2217,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   own secret or form card (the card's source stays tagged in the root, where `card_layers_test.go` reads it), the
   device the hub vouched for on a hand-off card's claim (the claim stays in the root), the three card waits the root's
   tests shorten, the machines, the sessions and the provider values. `secretRunCardWait` stays in the wire file, where
-  `owner_card_expiry.go` reads it. `tools.go`, `fleet_tools.go`, `fleet_ix.go` and `fleet_routes.go` compile unchanged
+  `owner_card_expiry.go` reads it, and so does `errSecretRunEnv`, which only `fleet_ix.go` and `fleet_routes.go` read.
+  `tools.go`, `fleet_tools.go`, `fleet_ix.go` and `fleet_routes.go` compile unchanged, `tools.go` and `fleet_tools.go`
   through one-line forwarders in the wire file. The root's integration tests run the cards through a whole `Service`
   (the fleet rig, the hand-off rig) and reach the outcome's shape, its statuses and the store's arguments through
   `hooks.go`; the checks before the card, the card's summary, its endings and the approved writes kept across the

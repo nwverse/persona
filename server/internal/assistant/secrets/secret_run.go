@@ -26,10 +26,6 @@ import (
 // The password lives only in this call while it waits on the node: it is never logged, put in an error, kept for
 // another try (askOnPhone) or written to the history (redacted), and the byte slice handed to the node is zeroed.
 
-// ErrEnvElsewhere refuses an approval of an env delivery card whose client did not prove it rendered the env warning
-// (the root's answer path returns it).
-var ErrEnvElsewhere = i18n.Err("assistant-secret_run.env_elsewhere")
-
 const (
 	secretRunDefaultTimeout = 300 * time.Second
 	secretRunCheckTimeout   = 30 * time.Second

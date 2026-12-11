@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,9 +24,9 @@ type storeApprovals = secrets.Approvals
 // owner_card_expiry.go reads it too).
 var secretRunCardWait = 10 * time.Minute
 
-// errSecretRunEnv is the cards' refusal of an env delivery approval whose client did not prove it rendered the env
-// warning (fleet_ix.go, fleet_routes.go).
-var errSecretRunEnv = secrets.ErrEnvElsewhere
+// errSecretRunEnv refuses an approval of an env delivery password card whose client did not prove it rendered the env
+// warning (fleet_ix.go returns it, fleet_routes.go answers it with 403); the cards themselves never read it.
+var errSecretRunEnv = i18n.Err("assistant-secret_run.env_elsewhere")
 
 // secretCards is the Service's secret cards (internal/assistant/secrets). Their one state is the Service's
 // storeApprovals, which New is handed, so each use makes them on the Service, a Service a test builds as a literal too.
