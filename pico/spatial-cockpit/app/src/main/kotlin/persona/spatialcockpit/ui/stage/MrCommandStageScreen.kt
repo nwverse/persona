@@ -1,0 +1,176 @@
+package persona.spatialcockpit.ui.stage
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import persona.spatialcockpit.R
+import persona.spatialcockpit.spatial.ecs.AgentOrbConstellationView
+import persona.spatialcockpit.ui.components.SpatialPalette
+import persona.spatialcockpit.ui.components.resolve
+import persona.spatialcockpit.ui.components.tonalButtonColors
+import persona.spatialcockpit.ui.viewmodel.CockpitCoordinator
+import com.pico.spatial.ui.design.Button
+import com.pico.spatial.ui.design.ButtonDefaults
+import com.pico.spatial.ui.design.Slider
+import com.pico.spatial.ui.design.Text
+import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
+import com.pico.spatial.ui.platform.containers.closeStage
+import kotlinx.coroutines.launch
+
+@Composable
+fun MrCommandStageScreen(
+    coordinator: CockpitCoordinator = CockpitCoordinator.instance
+) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val banner by coordinator.lastActionBanner.collectAsState()
+    val gazeMatch by coordinator.gazeMatch.collectAsState()
+    val simulatedYaw by coordinator.simulatedYawDeg.collectAsState()
+    val pending by coordinator.pendingConfirmationsFlow.collectAsState()
+    val voiceState by coordinator.voiceState.collectAsState()
+
+    LaunchedEffect(Unit) {
+        coordinator.ensureStarted()
+    }
+
+    // Leaving the stage must not leave the microphone listening.
+    DisposableEffect(coordinator) {
+        onDispose { coordinator.stopVoice() }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        AgentOrbConstellationView(
+            isFullStage = true,
+            coordinator = coordinator,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 36.dp)
+                .width(960.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(SpatialPalette.DeepSpaceBg)
+                .border(1.dp, SpatialPalette.GlassBorder, RoundedCornerShape(20.dp))
+                .padding(20.dp)
+        ) {
+            Text(
+                text = stringResource(R.string.ui_stage_title, pending.size),
+                fontSize = 20.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = SpatialPalette.TextPrimary
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = gazeMatch?.let { stringResource(R.string.ui_stage_gaze_locked, it.agentName) }
+                    ?: banner.resolve(),
+                fontSize = 17.sp,
+                color = SpatialPalette.AmberWaiting
+            )
+
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.ui_sim_yaw_short, simulatedYaw.toInt()),
+                    fontSize = 15.sp,
+                    color = SpatialPalette.TextSecondary
+                )
+                Slider(
+                    value = ((simulatedYaw + 60f) / 120f).coerceIn(0f, 1f),
+                    onValueChange = { norm -> coordinator.updateSimulatedHeadYaw(norm * 120f - 60f) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                // One filled action (approve); reject is tinted and kept DestructiveGap away.
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(SpatialPalette.DestructiveGap),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SpatialPalette.EmeraldCompleted,
+                            contentColor = SpatialPalette.InkOnBright
+                        ),
+                        onClick = { coordinator.simulateGazePinchDecision(approve = true) }
+                    ) {
+                        Text(stringResource(R.string.ui_right_pinch_approve), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    }
+
+                    Button(
+                        modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
+                        colors = tonalButtonColors(SpatialPalette.CoralFailed, SpatialPalette.CoralText),
+                        onClick = { coordinator.simulateGazePinchDecision(approve = false) }
+                    ) {
+                        Text(stringResource(R.string.ui_left_pinch_reject), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                Button(
+                    modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
+                    colors = tonalButtonColors(SpatialPalette.TealAccent),
+                    onClick = {
+                        if (voiceState.isListening) coordinator.stopVoice()
+                        else coordinator.startVoiceForTarget(context, null)
+                    }
+                ) {
+                    Text(
+                        stringResource(if (voiceState.isListening) R.string.ui_voice_listening else R.string.ui_voice_command),
+                        fontSize = 16.sp
+                    )
+                }
+
+                Button(
+                    modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SpatialPalette.NeutralStrongFill,
+                        contentColor = Color.White
+                    ),
+                    onClick = {
+                        coroutineScope.launch { closeStage() }
+                    }
+                ) {
+                    Text(stringResource(R.string.ui_back_to_windows), fontSize = 16.sp)
+                }
+            }
+        }
+    }
+}

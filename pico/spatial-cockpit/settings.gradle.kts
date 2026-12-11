@@ -3,25 +3,32 @@ pluginManagement {
         google {
             content {
                 includeGroupByRegex("com\\.android.*")
-                includeGroupByRegex("com\\.google.*")
-                includeGroupByRegex("androidx.*")
+                includeGroupByRegex("androidx\\..*")
+                includeGroup("com.google.testing.platform")
             }
         }
         mavenCentral()
         gradlePluginPortal()
-        maven {
-            url = uri("https://artifact.bytedance.com/repository/Volcengine")
-        }
     }
 }
 
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        google()
+        google {
+            content {
+                includeGroupByRegex("com\\.android.*")
+                includeGroupByRegex("androidx\\..*")
+                includeGroup("com.google.testing.platform")
+            }
+        }
         mavenCentral()
+        // PICO Spatial SDK artifacts only.
         maven {
             url = uri("https://artifact.bytedance.com/repository/Volcengine")
+            content {
+                includeGroupByRegex("com\\.pico\\..*")
+            }
         }
     }
 }

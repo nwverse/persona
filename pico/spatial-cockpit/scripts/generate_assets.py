@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Pure-Python stdlib generator (zero external dependencies) for Persona Spatial Cockpit WAV & 3D PNG assets."""
+"""Regenerates the cockpit's alert sounds (WAV) and layered 3D launcher icon (PNG) with the Python standard library.
+
+    python3 pico/spatial-cockpit/scripts/generate_assets.py
+
+The output is deterministic: the WAV files come out byte for byte and the PNGs pixel for pixel (their compressed
+bytes can differ between zlib builds).
+"""
 import math
 import struct
 import wave
@@ -11,9 +17,6 @@ ASSETS_AUDIO_DIR = PROJECT_ROOT / "app/src/main/assets/audio"
 RES_DRAWABLE_DIR = PROJECT_ROOT / "app/src/main/res/drawable"
 RES_MIPMAP_DIR = PROJECT_ROOT / "app/src/main/res/mipmap-xxxhdpi"
 
-ASSETS_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-RES_DRAWABLE_DIR.mkdir(parents=True, exist_ok=True)
-RES_MIPMAP_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def write_mono_wav(filepath: Path, samples: list[float], sample_rate: int = 44100) -> None:
@@ -205,6 +208,8 @@ def generate_icons_stdlib(size: int = 512) -> None:
 
 
 if __name__ == "__main__":
+    for directory in (ASSETS_AUDIO_DIR, RES_DRAWABLE_DIR, RES_MIPMAP_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
     write_mono_wav(ASSETS_AUDIO_DIR / "confirm_ping.wav", synth_confirm_ping())
     write_mono_wav(ASSETS_AUDIO_DIR / "approve_chime.wav", synth_approve_chime())
     write_mono_wav(ASSETS_AUDIO_DIR / "reject_low.wav", synth_reject_low())

@@ -1,0 +1,114 @@
+package persona.spatialcockpit.ui.volume
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import persona.spatialcockpit.R
+import persona.spatialcockpit.spatial.ecs.AgentOrbConstellationView
+import persona.spatialcockpit.ui.components.SpatialPalette
+import persona.spatialcockpit.ui.components.tonalButtonColors
+import persona.spatialcockpit.ui.viewmodel.CockpitCoordinator
+import com.pico.spatial.ui.design.Button
+import com.pico.spatial.ui.design.ButtonDefaults
+import com.pico.spatial.ui.design.Text
+import com.pico.spatial.ui.design.windows.Toolbar
+import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
+import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
+import com.pico.spatial.ui.platform.containers.WindowContainerScope
+
+@Composable
+fun WindowContainerScope.OrbRadarVolumeScreen(
+    modifier: Modifier = Modifier,
+    coordinator: CockpitCoordinator = CockpitCoordinator.instance
+) {
+    val spatialNavigator = LocalSpatialNavigator.current
+    val gazeMatch by coordinator.gazeMatch.collectAsState()
+    val isAmbientOn by coordinator.isAmbientAudioEnabled.collectAsState()
+    val isSpatialAudioOn by coordinator.isSpatialAudioEnabled.collectAsState()
+
+    LaunchedEffect(Unit) {
+        // The system can restore this volume on its own; the coordinator start is idempotent.
+        coordinator.ensureStarted()
+    }
+
+    DisposableEffect(coordinator) {
+        coordinator.markOrbVolumeOpen(true)
+        onDispose {
+            coordinator.markOrbVolumeOpen(false)
+        }
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        AgentOrbConstellationView(
+            isFullStage = false,
+            coordinator = coordinator,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        Toolbar(cornerSize = 28.dp) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = gazeMatch?.let { stringResource(R.string.ui_volume_gaze, it.agentName) }
+                        ?: stringResource(R.string.ui_volume_hint),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SpatialPalette.TextPrimary
+                )
+                // Ambient sound follows the spatial-audio master switch, so the toggle is off while that is off.
+                Button(
+                    modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
+                    enabled = isSpatialAudioOn,
+                    colors = tonalButtonColors(if (isAmbientOn) SpatialPalette.CyanRunning else SpatialPalette.TextSecondary),
+                    onClick = { coordinator.toggleAmbientAudio(!isAmbientOn) }
+                ) {
+                    Text(
+                        stringResource(if (isAmbientOn) R.string.ui_ambient_on else R.string.ui_ambient_off),
+                        fontSize = 16.sp
+                    )
+                }
+                Button(
+                    modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SpatialPalette.EmeraldCompleted,
+                        contentColor = SpatialPalette.InkOnBright
+                    ),
+                    onClick = { coordinator.simulateGazePinchDecision(approve = true) }
+                ) {
+                    Text(stringResource(R.string.ui_pinch_approve), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SpatialPalette.NeutralStrongFill,
+                        contentColor = Color.White
+                    ),
+                    onClick = {
+                        coordinator.markOrbVolumeOpen(false)
+                        spatialNavigator.closeWindowContainer()
+                    }
+                ) {
+                    Text(stringResource(R.string.ui_close_volume), fontSize = 16.sp)
+                }
+            }
+        }
+    }
+}
