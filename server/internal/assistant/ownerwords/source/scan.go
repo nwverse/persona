@@ -392,7 +392,7 @@ func (e *ownerEvidence) prune(lines []ownerScanned, states []ownerReadState, use
 				continue // a session does not prove its own lines
 			}
 			closed := s.done || s.err != nil || s.pageTooLarge || (used[s.target.machine] >= pageLimit && !s.reading)
-			if !closed && (s.oldestTS.IsZero() || !s.oldestTS.Before(c.at)) {
+			if !closed && (s.reading || s.oldestTS.IsZero() || !s.oldestTS.Before(c.at)) {
 				needed = true
 				break
 			}
