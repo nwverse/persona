@@ -107,7 +107,7 @@ func (service handler) ring(ctx context.Context, request wire.AppointmentRingPar
 	if err != nil {
 		return result, err
 	}
-	if !extwire.ValidReviewWeek(string(row.Ref)) || len(request.Brief) > 16000 ||
+	if !extwire.ValidReviewWeek(string(row.Ref)) ||
 		(request.Mode == wire.AppointmentRingModeAutomatic && request.ApprovalID != "") {
 		return result, invalid
 	}
