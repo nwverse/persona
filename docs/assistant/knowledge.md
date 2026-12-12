@@ -641,11 +641,22 @@ assistant's `kb_history_*` tools control it. It is **off by default**.
   same batch after the older window), and it lands on the right day when a gap spans days. The filter buffers at most the largest configured span, and its state is saved with the chat's
   progress, so an import resumes mid-window (the current window's anchor class is part of the state). Sources that can search for anchors build the windows by position instead and write the gaps with `OmissionLine` ("What is read" below).
 - **Progress** (`Store.HistoryState` / `PutHistoryState`): one `history/state/<chat id>.json` per chat (mode, cursor, read and written counts, state `running` / `done` /
-  `paused` / `error` / `unreadable`, last error, the anchor filter's state, the position windows read), written atomically after every page; a crash between writing a page and
+  `paused` / `error` / `deferred` / `unreadable`, last error, the anchor filter's state, the position windows read), written atomically after every page; a crash between writing a page and
   saving its state rereads the page, which adds nothing. A temporary failure (pacing) is `paused`, a chat the source refuses `error`, and a conversation the account left or
   that was dissolved `unreadable`: skipped for good, not a failure. A page that answers `deferred` (a range unavailable in the source's current read mode) makes the chat
   `deferred`: its cursor, positions and filter are kept, it is not done, and it leaves the active queue until the source's reported `history_fill` changes or
   `kb_history_resume` is called with `requeue_deferred: true`. Search, lists and cleanup ignore `history/`; forgetting a source removes its chats' states.
+- A deferred page with `retry` keeps the same query and yields to other conversations. A positive decrease from the
+  previous `remaining` resets the stall count, even after a restart raised the estimate. The first observation,
+  a missing estimate or a non-decrease costs one stall. Wait 5, 10, 20, 40 and 60 minutes respectively. Six stalls
+  in a row or 256 retry answers at one checkpoint enter `deferred` with a `stalled:` reason. Deadlines and both
+  budgets survive restarts. When all chats wait, the run keeps its backup and checks STOP every 30 seconds.
+  `retry_chats` counts active retries and `error_chats` counts failures. A failed chat prevents a completed source label.
+- Ordinary deferrals keep the cursor, covered positions and buffered context. The next page must pass the visibility
+  check before the filter can write. Only `visibility_excluded` discards that checkpoint on release and starts a fresh
+  backward read under the approved selection. Existing archive lines stay in place.
+  Restored coverage alone cannot authorize writing omission lines. An empty anchor window needs an explicit
+  continuous deleted interval containing the anchor before the reader can mark any part of the gap covered.
 - Page sizes are not exact (around a position a source may return more than asked for), so readers go on from the returned cursor or position, never from a count.
 
 #### When it runs
@@ -734,7 +745,8 @@ again. A change that reads less needs no approval and applies from the next page
      `AnchorFilter`, starting below the oldest window already read in a newer year when there is one. Years before the conversation began are skipped: unless a window
      reached position 0, one page `around` position 0 says when it began. Without it, a long `text_days` would make every empty year stream the whole chat below its
      windows, the cost a personal read is there to avoid.
-  5. A chat that cannot be read any more (`unreadable`, or the code `not_found`) keeps only the search hits' own messages (`HistoryAnchor.message`).
+  5. A legacy `unreadable` page can keep only hits returned again by one paced search for that chat at known positions.
+     Cached bodies, prior deferrals and error responses cannot supply this fallback.
   A chat whose positions are not numbers is read backwards through the filter.
 - **not read**: never asked for.
 
@@ -828,9 +840,9 @@ start. Then only the newest three are kept: the oldest by the time in the name a
 | Tool | What it does |
 | --- | --- |
 | `kb_history_plan` | Without `set` or `back_days`: refreshes the plan from the source's list (not while the import runs, is stopped, or is in a rest or pause) and lists it by what the selection reads (whole / only the owner's messages and mentions / not read), largest first, compact for a phone, with ids and per-item settings. The list call is treated as the driver's: the chat turn ending does not cancel it, and a timeout, a closed connection or an unknown code stops the whole import (STOP, a push). With `{"source", "set": [{"chat": "<id or exact name>", "read", "store", "days"} \| {"chat", "reset": true}], "back_days": <days or null>}`: changes the selection's per-item settings and the source's `back_days`, all or nothing (a name two chats share is refused with their ids, one no chat has gets close names); a change that reads more takes the approval back |
-| `kb_history_status` | Per source: state, approval, chats done / to go / paused / deferred / in error / unreadable with messages read and written and deferred page counts, calls and messages in the last hour, last slowdown, pause and stop, last call; deferred chat counts by default, every chat's counts with `chats: true` |
+| `kb_history_status` | Per source: state, approval, chats done / to go / paused / deferred / retrying / in error / unreadable with messages read and written and deferred page counts, calls and messages in the last hour, last slowdown, pause and stop, last call; deferred chat counts by default, every chat's counts with `chats: true` |
 | `kb_history_stop` | Writes `STOP` (with a reason) and logs it |
-| `kb_history_resume` | `{"source", "slow", "requeue_deferred"}`: approves the plan as the selection reads it now (the fingerprint), removes `STOP`, with `slow` holds the slowest pace for the first two hours, and with `requeue_deferred` puts deferred chats back at their preserved cursors |
+| `kb_history_resume` | `{"source", "slow", "requeue_deferred"}`: approves the plan as the selection reads it now (the fingerprint), removes `STOP`, with `slow` holds the slowest pace for the first two hours, and with `requeue_deferred` resumes deferred chats at their preserved cursors except for visibility exclusions, which require a fresh read |
 
 The flow the tool descriptions ask for: list the plan, show it, apply the owner's exceptions, show the result, and call `kb_history_resume` only when the owner says to start.
 Replies go through `server/internal/i18n/locales/*/assistant-kb_history.json`; with `kb.history` off the tools say so and ask no connector anything. In the health space only
