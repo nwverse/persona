@@ -1003,7 +1003,8 @@ export class ReviewCenterStore {
     const generation = model.connectionGeneration();
     const scope = model.scope();
     const epoch = this.scopeEpoch;
-    const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
+    const inOriginalView = this.captureDetailVisit(cleanId, model);
+    if (!inOriginalView() || this.detail?.review.status === 'revoked' || this.detail?.review.status === 'expired') return undefined;
 
     this.detailMutationVersion++;
     this.mutating = true;
@@ -1015,8 +1016,8 @@ export class ReviewCenterStore {
         bypass_passcode: bypassPasscode,
         expires_in_hours: expiresInHours > 0 ? expiresInHours : undefined
       });
-      const raw = await this.requestJson(repo, reviewShareInvitesPath(cleanId), 'POST', payload, admit);
-      if (!admit()) return undefined;
+      const raw = await this.requestJson(repo, reviewShareInvitesPath(cleanId), 'POST', payload, inOriginalView);
+      if (!inOriginalView()) return undefined;
       const invite = parseReviewInviteSummary(asRecord(raw['invite']));
       if (invite.id && this.detail && this.detail.review.id === cleanId) {
         const nextInvites = [invite].concat(
@@ -1026,7 +1027,7 @@ export class ReviewCenterStore {
       }
       return invite.id ? invite : undefined;
     } catch (error) {
-      if (this.isScopeCurrent(model, generation, scope, epoch)) {
+      if (inOriginalView()) {
         this.mutationError = classifyReviewError(error as Object);
       }
       return undefined;
