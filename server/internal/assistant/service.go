@@ -1127,7 +1127,8 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			p.ShareDelegation = &d
 		}
 	}
-	if a, ok := ctx.Value(channelStartKey{}).(channelStartAttempt); ok && method == DeviceAssistantSend {
+	a, channelStart := ctx.Value(channelStartKey{}).(*channelStartAttempt)
+	if channelStart && method == DeviceAssistantSend {
 		if device != a.machine {
 			return beforeNodeWrite(method, errors.New("the channel start's computer changed"))
 		}
@@ -1144,6 +1145,9 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		}
 	}
 	cctx, cancel, bounded := s.toolNodeContext(ctx, method) // a model's tool waits for a silent node only so long (tool_node_wait.go)
+	if channelStart && method == DeviceAssistantSend {
+		a.issued = true
+	}
 	res, err := s.callDevice(cctx, p)
 	if err != nil && sessionSend {
 		if sent, ok := params.(map[string]any); ok {
