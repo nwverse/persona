@@ -1885,7 +1885,9 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	if handled, err := s.logicalSendModel(ctx, machine, sid, p); handled {
 		return err
 	}
-	followsSetting := p["is_main"] == true || s.isTaskConversation(ctx, machine, sid) || s.startedByTask(sid) || supervisor
+	// A conversation Switch all models made follow the defaults does too, until a model is picked for it again.
+	followsSetting := p["is_main"] == true || s.isTaskConversation(ctx, machine, sid) || s.startedByTask(sid) || supervisor ||
+		s.models().FollowsDefaults(ctx, machine, sid)
 	inheritedLarkModel, _ := p[larkAgentInheritedModelKey].(bool)
 	delete(p, larkAgentInheritedModelKey)
 	askedEffort, _ := p["effort"].(string)

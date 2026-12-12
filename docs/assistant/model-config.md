@@ -428,6 +428,13 @@ samples live in `schema/wire/model-switch-all.schema.json` and `spec/fixtures/mo
   runs on a model of its own drops it and follows the defaults from its next turn. A conversation whose defaults
   run another kind of agent (Claude Code and Codex, say) keeps its own agent and is listed as `keeps_its_agent`.
   Undo does not give conversations their old model back. Without `follow_defaults`, no conversation is touched.
+  Each conversation it made follow is marked in `assistant.follow_defaults` (`models_switch_follow_book.go`): without
+  the mark an ordinary conversation with no pick would keep the launcher and model it already runs. A marked
+  conversation follows Model configuration on every message, as the main conversation does, until a model is picked
+  for it again.
+- **No model means the source's default.** A request without `model` switches to the source's own default model: a
+  row pinned to another model of that source changes whatever its effort, and counts as `already_matches` only when it
+  already runs the source's default (or, when the default cannot be told, names no model either).
 - `GET /api/v1/model-config/conversation-picks` lists the conversations with a model of their own (`role`
   `main`, `supervisor` or `other`, `picked_at`, `launcher_change`, `other_engine`) and the scheduled tasks with
   their own model fields, so a client can show what following the defaults would mean before the switch.

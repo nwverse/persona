@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -98,6 +99,13 @@ func (c *Component) followDefaults(ctx context.Context, out *assistantwire.Model
 		kept = append(kept, pick)
 	}
 	out.Conversations = kept
+	marks := make(map[string]string, len(kept))
+	for _, pick := range kept {
+		marks[string(pick.SessionID)] = string(pick.MachineID)
+	}
+	if err := c.markFollowDefaults(ctx, marks, time.Now()); err != nil {
+		c.host.Logf("switch all: mark the conversations following the defaults: %v", err)
+	}
 }
 
 func (c *Component) serveConversationPicks(w http.ResponseWriter, r *http.Request) {
