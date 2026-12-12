@@ -1844,9 +1844,11 @@ A real sign-in attempt through ego lite ran into four walls in a row:
 - **Snapshot refs do not carry across `browser_run` calls.** ego-browser answers `Stale ref` for a ref taken in an earlier
   call, even when the page has not changed. Take `page.snapshot()` in the same call that uses its refs, or target by CSS
   or text (#30247).
-- **A secret fill is same-origin, not same-site.** A field in a frame of another origin is refused, even on the same site.
-  Apple's web sign-in serves its form from its own sign-in host inside an iframe on every Apple site, so it cannot be
-  filled with `page.fill({secret})` today (#30246; relaxing it needs the owner's approval and a threat model).
+- **A secret fill is same-origin, not same-site.** A field in a frame of another origin was refused, even on the same site.
+  Apple's web sign-in serves its form from its own sign-in host inside an iframe on every Apple site, so it could not be
+  filled with `page.fill({secret})`. Since #30246 such a field is filled when the frame's own origin is on every item's
+  websites and the frame is in the page's renderer (the same site); a frame of another site is still refused, and the
+  fill resets the page's snapshot refs (`docs/extensions/secret-providers.md`, "Filling a page in the browser").
 - **`only an <input> field takes a secret` can mean focus went elsewhere.** The fill marks the element that has focus
   after focusing the target. If focus lands on a label, a button or a shadow host, that element is refused. Target the
   `<input>` itself (#30247).

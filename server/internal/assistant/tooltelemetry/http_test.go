@@ -19,6 +19,14 @@ import (
 )
 
 func capabilityHTTP(c *Component, changed func(context.Context)) *http.ServeMux {
+	catalog, sensitivity := testCapabilityCatalog()
+	mux := http.NewServeMux()
+	register := func(pattern string, handle http.HandlerFunc) { mux.HandleFunc(pattern, handle) }
+	c.Routes(register, func(context.Context) Catalog { return catalog }, sensitivity, changed, Inventory{})
+	return mux
+}
+
+func testCapabilityCatalog() (Catalog, func() func(string) toolfold.Sensitivity) {
 	tools := []proto.Tool{
 		{Name: "ask_user", Description: "Ask a question.\nWait for the answer.", InputSchema: json.RawMessage(`{"type":"object"}`)},
 		{Name: "inbox_move", InputSchema: json.RawMessage(`{"type":"object"}`)},
@@ -30,13 +38,9 @@ func capabilityHTTP(c *Component, changed func(context.Context)) *http.ServeMux 
 		assistantwire.ToolRoleOrdinary: {Denylist: []string{"ask_user"}},
 		assistantwire.ToolRoleLeader:   {Allowlist: []string{"inbox_move"}},
 	}}
-	catalog := NewCatalog(tools, tools[:3], visibility, true, false, "exclude", tools[3:])
-	mux := http.NewServeMux()
-	register := func(pattern string, handle http.HandlerFunc) { mux.HandleFunc(pattern, handle) }
-	c.Routes(register, func(context.Context) Catalog { return catalog }, func() func(string) toolfold.Sensitivity {
+	return NewCatalog(tools, tools[:3], visibility, true, false, "exclude", tools[3:]), func() func(string) toolfold.Sensitivity {
 		return foldadapt.SensitivityFromDeclarations(map[string]string{"example_high": "high"})
-	}, changed, Inventory{})
-	return mux
+	}
 }
 
 func apiRequest(mux http.Handler, method, path, body string) *httptest.ResponseRecorder {

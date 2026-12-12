@@ -236,7 +236,7 @@ func TestHistoryRetryStopAndReload(t *testing.T) {
 	}
 	// Discard transient scheduling state and even the status mirror before reloading.
 	ht.d.sleep = ht.clock.Sleep
-	ht.d.pacer = nil
+	ht.d.remotePacer, ht.d.localPacer = nil, nil
 	if err := os.Remove(historyStatusPath(ht.data)); err != nil {
 		t.Fatal(err)
 	}

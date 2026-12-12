@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
-	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 func newUUID() string {
@@ -433,6 +432,13 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	mcpPolicy = n.withResolvedConfigFile(ctx, mcpPolicy, launcher, execution.ConfigDir)
 	spec := claudeLaunch{Source: execution.Source, Launcher: launcher, ConfigDir: execution.ConfigDir, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks), Model: modelArg, Effort: effort, managed: managedRestart,
 		Plugins: n.claudeLoadsPlugins(ctx), TaskInstructionFile: instructionFile, Cwd: cwd, MCPPolicy: mcpPolicy}
+	// A managed Space task runs in a sibling isolation directory: authorize its Space data root and exclude the
+	// Space assistant instructions and control tree. Ordinary cwds return unchanged.
+	var spaceSettingsErr error
+	spec.Settings, spec.AdditionalDirs, spaceSettingsErr = n.applySpaceClaudeLaunch(ctx, launcher, cwd, spec.Settings, spec.AdditionalDirs)
+	if spaceSettingsErr != nil {
+		return nil, spaceSettingsErr
+	}
 	if backend := backendLaunchFrom(ctx); backend != nil && mode != "plan" {
 		for _, repo := range backend.executor.journal.Repositories {
 			spec.AdditionalDirs = append(spec.AdditionalDirs, repo.CommonDir)
@@ -440,7 +446,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	lineSpec := spec
 	if execution.FastMode {
-		lineSpec.Settings, err = n.claudeFastModeSettings(ctx, launcher, settings, cwd)
+		lineSpec.Settings, err = n.claudeFastModeSettings(ctx, launcher, lineSpec.Settings, cwd)
 		if err != nil {
 			return nil, speedRefusal("agent_speed_unsupported", "Claude Code fast mode settings could not be prepared without replacing the launcher's settings; nothing started")
 		}
@@ -779,7 +785,7 @@ func (n *Node) checkStart(cwd, launcher, resume, mode, effort, agentType string)
 	if launcher == "" {
 		launcher = "claude"
 	}
-	if !shellcmd.NameRe.MatchString(launcher) {
+	if !validNodeLauncherName(launcher) {
 		return "", "", fmt.Errorf("invalid launcher %q", launcher)
 	}
 	if resume != "" && !validID(resume) {
@@ -788,6 +794,9 @@ func (n *Node) checkStart(cwd, launcher, resume, mode, effort, agentType string)
 	kind := agentType
 	if kind == "" {
 		kind = launcherAgentType(launcher)
+		if strings.HasPrefix(launcher, agyProfilePrefix) {
+			kind = agyAgent
+		}
 	}
 	if err := validModesFor(kind, mode, effort); err != nil {
 		return "", "", err

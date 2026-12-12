@@ -39,7 +39,7 @@ type Host interface {
 	AssistantDefaultLauncher(ctx context.Context) string
 	// AssistantID is Service.id.
 	AssistantID() string
-	// BotmuxOwnerNodeCall is Service.botmuxOwnerNodeCall.
+	// BotmuxOwnerNodeCall is the botmuxowner component's NodeCall.
 	BotmuxOwnerNodeCall(ctx context.Context, machine string) (devicewire.NodeCall, bool)
 	// Canonical is Service.canonical.
 	Canonical(machine string) string

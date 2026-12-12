@@ -405,6 +405,20 @@ var movedClusters = []struct {
 	// the forwarders under the old names), so the row has no prefix. It lists the set's own top-level names that left;
 	// the rest were Service methods, which the check does not read, or names the root keeps as forwarders.
 	{"assistant", "assistant/sharedresources", nil, []string{"resourceDB", "resourceParams"}},
+	// The BotMux Owner Union ID (#7891): its read and save, the hand-over to the nodes and the suggestions' route, a
+	// component on platform.Base whose accessor and Host adapter are in agents_display.go, beside the display settings
+	// the id is kept with. The row lists the set's own top-level names, which the package keeps unexported (the
+	// refusal is its ErrUnionID); the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/botmuxowner", []string{"agents_botmux_owner"}, []string{"agentsBotmuxOwnerKey",
+		"errBotmuxOwnerUnionID", "botmuxOwnerPush", "botmuxOwnerCandidate", "botmuxOwnerCandidates",
+		"botmuxOwnerCandidatesWait", "botmuxOwnerCandidatesMax"}},
+	// The question rail's read marks (#7891, #13021): GET and POST /api/v1/sessions/{mid}/{sid}/question-reads, a
+	// component on platform.Base. The root keeps the file's name, question_reads.go, for its side (the question cancel's
+	// error, the accessor, the Host adapter and the routes' forwarder), so the row has no prefix. It lists the set's own
+	// top-level names that left, which the package keeps unexported; the rest were Service methods, which the check
+	// does not read.
+	{"assistant", "assistant/questionreads", nil, []string{"questionReadsPerPost", "questionReadMaxLen",
+		"questionReadStore", "errNoQuestionReads", "validQuestionReads"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

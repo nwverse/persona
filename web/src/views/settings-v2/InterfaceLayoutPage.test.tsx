@@ -757,13 +757,14 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(exposedBefore).toContain(CONVERSATION_TASKS);
     expect(host.querySelector(`[data-ui-placement="${CONVERSATION_TASKS}"]`)).not.toBeNull();
 
-    // Zoom all the way up to 100%
+    // Zoom all the way up past 100% to the 200% ceiling (MAX_SCALE = 2.0)
     const zoomIn = host.querySelector<HTMLButtonElement>('[data-testid="uil-zoom-in"]')!;
-    for (let i = 0; i < 12 && !zoomIn.disabled; i++) {
+    for (let i = 0; i < 20 && !zoomIn.disabled; i++) {
       await act(async () => zoomIn.click());
     }
     await flush();
-    expect(canvas.dataset.zoom).toBe("100");
+    expect(canvas.dataset.zoom).toBe("200");
+    expect(zoomIn.disabled).toBe(true);
 
     const headerAfter = host.querySelector<HTMLElement>('[data-testid="uil-preview-chat-header"]')!;
     expect(headerAfter.dataset.logicalWidth).toBe(logicalBefore);
@@ -796,9 +797,16 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       },
     ]);
 
-    // 2. Switch perspective to Phone -> default writes to web:compact
+    // 2. Switch preview viewport to Phone -> editingScope stays web:regular until user clicks explicit switch (#28869 Phase 12-4)
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click();
+    });
+    await flush();
+    expect(scopeBtn.dataset.activeScope).toBe("web:regular");
+    const switchBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-switch-editing-scope-btn"]')!;
+    expect(switchBtn.dataset.suggestedScope).toBe("web:compact");
+    await act(async () => {
+      switchBtn.click();
     });
     await flush();
     expect(scopeBtn.dataset.activeScope).toBe("web:compact");
@@ -833,7 +841,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       visibility: "pinned",
     });
 
-    // 4. One-click Copy to another scope ("web:compact", which differs from "global")
+    // 4. Copy to another scope ("web:compact") opens diff confirmation dialog before firing atomic PATCH (#28869 Phase 12-5)
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="uil-copy-scope-trigger"]')!.click();
     });
@@ -845,6 +853,13 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(host.querySelector('[data-copy-target="harmony:regular"]')?.textContent).toBe("HarmonyOS · All Large Screens");
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-copy-target="web:compact"]')!.click();
+    });
+    await flush();
+    expect(patches).toHaveLength(3);
+    const confirmBtn = document.querySelector<HTMLButtonElement>('[data-testid="uil-copy-diff-confirm"]')!;
+    expect(confirmBtn).not.toBeNull();
+    await act(async () => {
+      confirmBtn.click();
     });
     await flush();
     expect(patches).toHaveLength(4);
@@ -1611,6 +1626,15 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       host.querySelector<HTMLButtonElement>('[data-copy-target="web:compact"]')!.click();
     });
     await flush();
+    const copyConfirmBtn = document.querySelector<HTMLButtonElement>('[data-testid="uil-copy-diff-confirm"]');
+    if (copyConfirmBtn && !copyConfirmBtn.disabled) {
+      await act(async () => copyConfirmBtn.click());
+      await flush();
+    } else {
+      const cancelBtn = document.querySelector<HTMLButtonElement>('[data-testid="uil-copy-diff-cancel"]');
+      if (cancelBtn) await act(async () => cancelBtn.click());
+      await flush();
+    }
     for (const patch of patches) {
       for (const op of patch.operations) {
         if ("target" in op) {
@@ -1757,6 +1781,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       await flush();
       if (region === tabsRegion) {
         await act(async () => host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click());
+        await flush();
+        await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-switch-editing-scope-btn"]')!.click());
         await flush();
       }
       const card = host.querySelector<HTMLElement>(`[data-feed-slot="${region}"]`)!;
