@@ -1051,6 +1051,14 @@ A shallow `blob:none` fetch still downloads the commit's trees. Fetch the SHA ca
 and read its committer date with `git log -1 --format=%cI <sha>`. Even `git show -s` can ask the promisor remote for a
 missing tree. Check the metadata repository's object store after the timestamp read to catch either source of tree downloads.
 
+## Recheck the artifact the owner approved (#30273)
+
+A development commit is not a compatibility declaration. Read the compiled contract from the built binary,
+retain the verified packages across a client warning, and never resolve the moving branch on confirmation.
+Compare affected credential identities and reported versions, not counts or display names. A new device can
+replace another without changing the count. Recheck after the backup too: a cancelled check is a cancellation,
+not evidence that the candidate failed.
+
 ## Model connection tests must match the runtime (#1732)
 
 A successful connection probe can still hide a request the model server will reject: exercise the same output-token field and its narrowly scoped fallback as the runtime. Parse SSE events rather than individual `data:` lines, including multiline events and CRLF, and test empty, truncated, refused, and errored replies separately.

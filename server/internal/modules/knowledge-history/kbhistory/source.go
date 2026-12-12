@@ -321,6 +321,15 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 	}
 	d.localPaceUsed = status.LocalPace != nil || info.HistoryFill == "local"
 	d.dualTrack = false
+	d.verifiedChats = map[string]bool{}
+	d.droppedMentions = map[string]map[int64]bool{}
+	d.unreadableDuringSearch = map[string]bool{}
+	defer func() {
+		d.dualTrack = false
+		d.verifiedChats = nil
+		d.droppedMentions = nil
+		d.unreadableDuringSearch = nil
+	}()
 	// Do not clear RequeueDeferred or replace status.HistoryFill here: an interruption during the wait or
 	// state loading must leave the release evidence for the next round. They are committed only after
 	// every deferred chat below has been saved as running.
@@ -384,11 +393,14 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 	var search *historyAnchorSearch
 	if anchors != nil && days > 0 {
 		anchors.reach(d.now(), e.CutoffFor(days), e.Store.Zone())
-		personal := func(w historyWork) bool { return !w.need.Whole }
 		if !anchors.Done {
 			search = &historyAnchorSearch{cache: anchors, zone: e.Store.Zone()}
-			// Keep the full status mirror, but only schedule independent reads.
-			work = slices.DeleteFunc(work, personal)
+			// Keep the full status mirror, scheduling whole chats plus personal chats that already have unread
+			// numeric anchor windows. Personal chats without ready anchors wait for stepAnchors to feed them or
+			// for finishSearch once the anchor search completes.
+			work = slices.DeleteFunc(work, func(w historyWork) bool {
+				return !w.need.Whole && !d.personalReadyDuringSearch(e, w, anchors)
+			})
 		} else {
 			if err := d.addUnlisted(ctx, anchors); err != nil {
 				return err
@@ -396,7 +408,6 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 		}
 	}
 	d.rng.Shuffle(len(work), func(i, j int) { work[i], work[j] = work[j], work[i] })
-	defer func() { d.dualTrack = false }()
 	anchorTurn := false
 	finishSearch := func() ([]historyWork, error) {
 		if err := d.addUnlisted(ctx, search.cache); err != nil {
@@ -415,7 +426,28 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 		d.rng.Shuffle(len(reloaded), func(i, j int) { reloaded[i], reloaded[j] = reloaded[j], reloaded[i] })
 		return reloaded, nil
 	}
-	for i := 0; len(work) > 0 || search != nil; {
+	i := 0
+	advanceAnchors := func() error {
+		if err := d.stepAnchors(ctx, search); err != nil {
+			return err
+		}
+		if search.cache.Done {
+			work, err = finishSearch()
+			if err != nil {
+				return err
+			}
+			i = 0
+			return nil
+		}
+		if touched := search.takeTouched(); len(touched) > 0 {
+			work, err = d.enqueueReadyPersonalChats(e, work, anchors, touched)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for len(work) > 0 || search != nil {
 		// Dual-track scheduling: when local archive.history and remote anchor search run side by side, each track
 		// runs on its own pacer so remote rests/quiet periods never stall local reads, and local rests never stall
 		// remote anchor searches.
@@ -445,24 +477,30 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 				}
 				continue
 			case remoteHold == "" && (workHold != "" || !remoteAt.After(now) || remoteAt.Before(workAt)):
-				if err := d.stepAnchors(ctx, search); err != nil {
+				if err := advanceAnchors(); err != nil {
 					return err
-				}
-				if search.cache.Done {
-					work, err = finishSearch()
-					if err != nil {
-						return err
-					}
-					i = 0
 				}
 				continue
 			default:
 				i = next
 				w := &work[i]
 				c, need, ok := d.chatNeed(ctx, w.chat.ID)
-				if !ok || !need.Read || !need.Whole {
+				if !ok || !need.Read {
 					work = append(work[:i], work[i+1:]...)
 					continue
+				}
+				if !need.Whole {
+					if anchors != nil && !anchors.covers(e.CutoffFor(need.Days)) && e.CutoffFor(need.Days).Before(anchors.since()) {
+						if err := d.gate(ctx); err != nil {
+							return err
+						}
+						anchors.reach(d.now(), e.CutoffFor(need.Days), e.Store.Zone())
+						search = &historyAnchorSearch{cache: anchors, zone: e.Store.Zone()}
+					}
+					if !d.personalReadyDuringSearch(e, historyWork{chat: c, id: w.id, need: need}, anchors) {
+						work = append(work[:i], work[i+1:]...)
+						continue
+					}
 				}
 				w.chat, w.need = c, need
 				done, err := d.step(ctx, w, anchors)
@@ -486,17 +524,10 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 			next, delay = nextHistoryWork(work, i, d.now())
 		}
 		if search != nil && (anchorTurn || len(work) == 0 || delay > 0) {
-			if err := d.stepAnchors(ctx, search); err != nil {
+			if err := advanceAnchors(); err != nil {
 				return err
 			}
 			anchorTurn = false
-			if search.cache.Done {
-				work, err = finishSearch()
-				if err != nil {
-					return err
-				}
-				i = 0
-			}
 			continue
 		}
 		if delay > 0 {
@@ -518,21 +549,30 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 		for n := 0; n < pages && !gone; n++ {
 			// What is read comes from the selection as it is now: the owner may change it while the import runs.
 			c, need, ok := d.chatNeed(ctx, w.chat.ID)
-			if !ok || !need.Read || search != nil && !need.Whole {
+			if !ok || !need.Read {
 				gone = true
 				break
 			}
 			// A narrower selection can turn a whole chat into a personal
 			// read whose cutoff the original search did not have to cover.
 			if anchors != nil && !need.Whole && !anchors.covers(e.CutoffFor(need.Days)) {
-				if err := d.gate(ctx); err != nil {
-					return err
+				restartedSearch := false
+				if search == nil || e.CutoffFor(need.Days).Before(anchors.since()) {
+					if err := d.gate(ctx); err != nil {
+						return err
+					}
+					anchors.reach(d.now(), e.CutoffFor(need.Days), e.Store.Zone())
+					search = &historyAnchorSearch{cache: anchors, zone: e.Store.Zone()}
+					anchorTurn = true
+					restartedSearch = true
 				}
-				anchors.reach(d.now(), e.CutoffFor(need.Days), e.Store.Zone())
-				search = &historyAnchorSearch{cache: anchors, zone: e.Store.Zone()}
-				anchorTurn = true
-				gone = true
-				break
+				if !d.personalReadyDuringSearch(e, historyWork{chat: c, id: w.id, need: need}, anchors) {
+					gone = true
+					break
+				}
+				if restartedSearch {
+					break
+				}
 			}
 			w.chat, w.need = c, need
 			wasLocal := d.useLocalHistoryPace()
@@ -631,6 +671,50 @@ func (d *historyDriver) sourceWork(ctx context.Context, e *kb.Engine, anchors *h
 func chatProgress(st kb.HistoryState) historyChatStatus {
 	return historyChatStatus{State: OrText(st.State, "pending"), Read: st.Read, Written: st.Written, Deferred: st.Deferred,
 		RetryWaiting: st.Retries > 0 && st.State == kb.HistoryRunning, Reason: st.DeferredReason, UpdatedAt: st.UpdatedAt}
+}
+
+// enqueueReadyPersonalChats appends approved personal chats from touched that now have unread numeric anchor
+// windows and are not already active in work. Unlisted chats are intentionally ignored until anchors.Done triggers
+// addUnlisted.
+func (d *historyDriver) enqueueReadyPersonalChats(e *kb.Engine, work []historyWork, anchors *historyAnchorsCache, touched []string) ([]historyWork, error) {
+	if anchors == nil || len(touched) == 0 {
+		return work, nil
+	}
+	p, ok, err := LoadPlan(d.data, d.source)
+	if err != nil || !ok {
+		return work, nil
+	}
+	inWork := make(map[string]bool, len(work))
+	for _, w := range work {
+		inWork[w.chat.ID] = true
+	}
+	sel, ret := Selection(e)
+	for _, chatID := range touched {
+		if inWork[chatID] {
+			continue
+		}
+		c := chatOf(p, chatID)
+		if c == nil {
+			continue // unlisted chats wait for addUnlisted at anchors.Done
+		}
+		need := Need(sel, ret, d.source, *c)
+		if !need.Read || need.Whole {
+			continue
+		}
+		w := historyWork{chat: *c, id: kb.ChatID(c.FiledAs, c.ID), need: need}
+		st, err := d.loadState(e, w)
+		if err != nil {
+			return nil, halt(true, "state_unreadable", "chat", historyHash(d.key, w.chat.FiledAs, w.chat.ID))
+		}
+		if !d.personalStateReadyDuringSearch(e, w, st, anchors) {
+			continue
+		}
+		w.retryAt = st.RetryAt
+		w.verified = d.verifiedChats[w.id]
+		work = append(work, w)
+		inWork[chatID] = true
+	}
+	return work, nil
 }
 
 // chatNeed is the plan's chat and what the selection reads of it now; false when the plan no longer has it.

@@ -64,6 +64,20 @@ export const conversationHeaderPlacementBinding = {
 
 const { region, entries: placements } = conversationHeaderPlacementBinding;
 export type PlacementID = keyof typeof placements;
+export type ConversationHeaderVariant = "icon" | "icon-label";
+
+const HEADER_VARIANT_IDS = new Set<PlacementID>([
+  CONVERSATION_TASKS,
+  CONVERSATION_LOCATE_IN_SIDEBAR,
+  CONVERSATION_SESSION_OVERVIEW,
+  CONVERSATION_FILES,
+  CONVERSATION_NEW_CHAT,
+  CONVERSATION_TERMINAL,
+]);
+
+export function normalizeConversationHeaderVariant(id: PlacementID, variant?: string): ConversationHeaderVariant {
+  return variant === "icon-label" && HEADER_VARIANT_IDS.has(id) ? "icon-label" : "icon";
+}
 
 /** Shipped online order when no Hub layout is available or entries are not yet adopted in a frozen baseline. */
 const BUNDLED_HEADER_ORDER: readonly PlacementID[] = [
@@ -173,6 +187,7 @@ export interface ChatHeaderAction {
   ariaDescription?: string;
   ariaControls?: string;
   badgeCount?: number;
+  variant?: ConversationHeaderVariant;
   onSelect: () => void;
 }
 
@@ -198,12 +213,14 @@ export interface ChatHeaderOfferedAction {
   ariaDescription?: string;
   ariaControls?: string;
   badgeCount?: number;
+  variant?: ConversationHeaderVariant;
   onSelect: () => void;
 }
 
 export interface ProjectedHeaderEntry {
   id: PlacementID;
   visibility: UIPlacementVisibility;
+  variant?: ConversationHeaderVariant;
 }
 
 export interface ProjectedHeaderFormFactor {
@@ -219,7 +236,8 @@ export function projectHeaderBucket(bucket: UIPlacementBucket | undefined): Proj
   const entries: ProjectedHeaderEntry[] = [];
   for (const entry of bucket?.entries ?? []) {
     if (!entry.binding?.hosts.includes("web") || !entry.visibility || !isHeaderPlacementID(entry.id)) continue;
-    entries.push({ id: entry.id, visibility: entry.visibility });
+    const variant = normalizeConversationHeaderVariant(entry.id, entry.variant);
+    entries.push(variant === "icon-label" ? { id: entry.id, visibility: entry.visibility, variant } : { id: entry.id, visibility: entry.visibility });
   }
   return { entries, limit: bucket?.limit };
 }
@@ -227,11 +245,14 @@ export function projectHeaderBucket(bucket: UIPlacementBucket | undefined): Proj
 export function projectConversationHeaderPlacements(
   layout: UIPlacementLayout,
   recommendation: UIPlacementRecommendation,
+  effective?: readonly UIPlacementBucket[],
 ): ProjectedConversationHeader {
   const forFormFactor = (formFactor: UIPlacementFormFactor): ProjectedHeaderFormFactor => {
-    const bucket = projectUIPlacements(layout, recommendation, webUIPlacementScope(formFactor))
-      .find((item) => item.region_id === region);
-    return projectHeaderBucket(bucket);
+    const scope = webUIPlacementScope(formFactor);
+    const sheet = effective
+      ? effective.filter((item) => item.scope === scope)
+      : projectUIPlacements(layout, recommendation, scope);
+    return projectHeaderBucket(sheet.find((item) => item.region_id === region));
   };
   return { compact: forFormFactor("compact"), regular: forFormFactor("regular") };
 }
@@ -311,7 +332,7 @@ export function resolveConversationHeaderPlacements(
     if (entry.visibility === "hidden") {
       hiddenIds.add(entry.id);
     } else if (entry.visibility === "pinned") {
-      projectedPinned.push(action);
+      projectedPinned.push(entry.variant === "icon-label" ? { ...action, variant: "icon-label" } : action);
     } else {
       projectedMore.push(action);
     }
@@ -322,7 +343,9 @@ export function resolveConversationHeaderPlacements(
   const toolbar: ChatHeaderAction[] = toolbarLimit !== undefined
     ? projectedPinned.slice(0, toolbarLimit)
     : [...projectedPinned];
-  const spilled = toolbarLimit !== undefined ? projectedPinned.slice(toolbarLimit) : [];
+  const spilled = toolbarLimit !== undefined
+    ? projectedPinned.slice(toolbarLimit).map(({ variant: _v, ...rest }) => rest)
+    : [];
   const overflow: ChatHeaderAction[] = [...spilled, ...projectedMore];
 
   // Unadopted entries (no Hub layout, old Hub, or frozen pre-Phase-3 baseline) retain their shipped online defaults.
