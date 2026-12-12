@@ -770,8 +770,8 @@ drawn afresh, and the chat order is shuffled each run; after 20–200 pages (dra
 `local` is for an explicitly local-only read that does not call a remote rate-limited API. An empty `profile` automatically uses it when the source reports
 `history_fill: "local"`; an explicit `standard`, `careful` or `local` always wins. STOP, `pace.stop` and the source's disk gate keep their highest priority in every
 profile. Every value can be overridden per source (`kb.history` in `docs/operations/config.md`). Images are each a call of their own (`connectors.archive_media`); a source that
-hands an image over in chunks paces those itself (the hub returns the whole image). Set `media: false` on a source to skip history attachment fetches entirely; omitted or
-`true` keeps downloading them when the connector offers media.
+hands an image over in chunks paces those itself (the hub returns the whole image). Set `media: "off"` on a source to skip history attachment fetches entirely; omitted or
+`"on"` keeps downloading them when the connector offers media.
 
 **Slowness**: each method's baseline is the median of a day's first 20 calls (images apart from pages), recomputed daily. A call is slow above max(3 × baseline, 2 s). A
 page, list or anchor search is very slow above 5 s whatever its baseline (well under the 8 s a source's main-queue timeout trips at, so a source that is slow from the start

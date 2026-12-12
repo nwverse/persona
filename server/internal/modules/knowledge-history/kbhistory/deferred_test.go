@@ -139,15 +139,14 @@ func TestHistoryStopWinsOverDeferred(t *testing.T) {
 	}
 }
 
-// media: false skips attachment fetches for that source without changing the connector's media capability.
+// media: "off" skips attachment fetches for that source without changing the connector's media capability.
 func TestHistoryMediaDisabledPerSource(t *testing.T) {
 	msgs := historyConv("a", 20, recentStart(20, time.Hour), time.Hour)
 	msgs[5].Type, msgs[5].Media = "IMAGE", []string{"img-5"}
 	src := &fakeHistory{info: assistantwire.ArchiveSource{ID: testSource, History: true, Media: true},
 		chats: []connectorwire.HistoryChat{{ID: "a", Kind: "dm"}}, convs: map[string][]kb.SourceMessage{"a": msgs}}
 	ht := newHistoryTest(t, src)
-	off := false
-	ht.cfg.Sources[0].Media = &off
+	ht.cfg.Sources[0].Media = assistantwire.KBHistoryMediaOff
 	ht.e.AttachmentDaysBySource = map[string]int{testSource: 3650}
 	ht.plan(true, nil)
 	ht.run()

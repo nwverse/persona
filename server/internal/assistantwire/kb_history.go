@@ -18,6 +18,19 @@ type KBHistory struct {
 	Sources []KBHistorySource `json:"-"`
 }
 
+// KBHistoryMedia says whether a source's history pages may download and store their attachments. The zero value is
+// unset, which keeps the connector's capability, as before the setting existed; "on" is the same. Only "off" skips
+// every history image and attachment fetch for the source, so a value outside the set never turns them off.
+type KBHistoryMedia string
+
+const (
+	KBHistoryMediaOn  KBHistoryMedia = "on"
+	KBHistoryMediaOff KBHistoryMedia = "off"
+)
+
+// Allows reports whether the setting lets the source fetch history attachments: every value but "off" does.
+func (m KBHistoryMedia) Allows() bool { return m != KBHistoryMediaOff }
+
 // KBHistorySource is one connector's entry in kb.history.sources: its pacing profile and overrides. Every range is
 // [least, most], drawn afresh each time; a field left out keeps the profile's.
 type KBHistorySource struct {
@@ -27,9 +40,8 @@ type KBHistorySource struct {
 	// NeedsSearchIndex (default true): the source waits for the knowledge base's persistent search index, since its
 	// history is large enough to make search too slow without one. false runs it before the index exists.
 	NeedsSearchIndex *bool `json:"needs_search_index,omitempty"`
-	// Media: whether history pages' attachments may be downloaded and stored. Nil keeps the connector's capability
-	// and the existing behavior; false skips every history image/attachment fetch for this source.
-	Media *bool `json:"media,omitempty"`
+	// Media: whether history pages' attachments may be downloaded and stored (KBHistoryMedia).
+	Media KBHistoryMedia `json:"media,omitempty"`
 	// PageLimit is the page size asked for (a hint: a source may return more or fewer).
 	PageLimit int `json:"page_limit,omitempty"`
 	// SlowFactor (≥ 1; 0 or 1: none) multiplies every interval and rest, e.g. 2 after a stop the import caused.
