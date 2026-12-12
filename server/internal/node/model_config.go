@@ -131,6 +131,10 @@ type modelExecution struct {
 	InPane string `json:"-"`
 	// taskSpace carries task placement into an asynchronous start; it is not execution or model state.
 	taskSpace *taskSpace `json:"-"`
+	// launcherGuessed: resumeLauncher found nothing that says which launcher the session ran on and fell back to plain
+	// claude. The sign-in gate then says so rather than only blaming sign-in (claude_start_signin.go, #30251). Per
+	// start, never part of a fingerprint.
+	launcherGuessed bool
 }
 
 // supervisionDeliveryKey marks a send that is the manager's own supervision message (message_source "supervision").
