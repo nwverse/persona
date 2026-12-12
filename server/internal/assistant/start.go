@@ -171,7 +171,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 		nonClaude = instprep.RenderInstructionVariants(d, workGuide)
 		sum := sha256.Sum256([]byte(own))
 		pluginParams["base_digest"] = hex.EncodeToString(sum[:16])
-		if d.Direct { // the node writes it beside the instructions (prompts.SupervisionReferenceFile)
+		if d.Direct || d.PromptRuntimeSlim && !settings.autonomousOn() {
 			supervisionRef = prompts.RenderSupervisionReference(settings.supervisionParts(supervisionrole.RoleMain()))
 		}
 	}
@@ -246,8 +246,11 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	if len(skillPins.Names) > 0 {
 		params["pinned_skills"] = skillPins
 	}
-	if supervisionRef != "" { // the direct prompt profile (docs/assistant/assistant.md "Prompt profiles")
-		params["prompt_profile"], params["supervision_reference"] = assistantsettings.PromptProfileDirect, supervisionRef
+	if supervisionRef != "" {
+		params["supervision_reference"] = supervisionRef
+		if settings.directPromptOn() {
+			params["prompt_profile"] = assistantsettings.PromptProfileDirect
+		}
 	}
 	// Older nodes read only claude_md, so they retain every complete instruction. New nodes select each compact
 	// guide only after its managed skill is ready; views_guide_md is the final form when all requested guides are ready.
@@ -322,7 +325,7 @@ type preparedState struct {
 	categoriesKnown               bool
 	// spaceMD is the digest of the SPACE.md a track's instructions ended with, as the node read it.
 	spaceMD string
-	// supervisionRef: the direct prompt profile's supervision_reference, "" under the standard profile.
+	// supervisionRef is the complete main policy prepared for direct or slim guided instructions.
 	supervisionRef string
 }
 

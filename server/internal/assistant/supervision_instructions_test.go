@@ -696,3 +696,30 @@ func TestStyleInstructionsNeverInBriefsRelaysOrA2A(t *testing.T) {
 		t.Errorf("the woken main chat's system layer lacks its owner card (the control) or took the outward one: %v", p.Style)
 	}
 }
+
+func TestGuidedSlimPreparesMainPolicyWithoutChangingAuthority(t *testing.T) {
+	s, f, _ := newSupervisedService(t)
+	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
+	ctx := t.Context()
+	for _, slim := range []bool{false, true, false} {
+		setSettings(t, s, func(v *Settings) {
+			v.Main, v.MachineID, v.OrchestrationPolicy = "conv1", "server", orchestrationGuided
+			v.PromptRuntimeSlim = &slim
+		})
+		if _, err := s.prepare(ctx, "server"); err != nil {
+			t.Fatal(err)
+		}
+		params := f.prepared[len(f.prepared)-1]
+		ref, ok := params["supervision_reference"].(string)
+		full := s.settings(ctx).supervisionPolicyFor(supervisionrole.RoleMain())
+		if ok != slim || slim && ref != full || params["prompt_profile"] != nil {
+			t.Fatalf("guided slim %v: reference %d bytes, profile %v", slim, len(ref), params["prompt_profile"])
+		}
+		if err := s.call(ctx, "server", DeviceAssistantSend, map[string]any{"session_id": "conv1", "text": "status check"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := f.lastSend(t)["supervision_instructions"].(string); got != full || strings.Contains(got, prompts.SupervisionReferenceFile) {
+			t.Fatalf("guided policy got %d bytes, want full %d", len(got), len(full))
+		}
+	}
+}

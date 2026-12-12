@@ -3959,7 +3959,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// processes get as PERSONA_CATEGORIES (categories_env.go); nil from a manager that does not say them.
 			Categories *[]string `json:"categories"`
 			// PromptProfile is "direct" for the manager's direct prompt profile (direct_prompt.go); "" is standard.
-			// SupervisionReference is the main conversation's complete supervision policy under it.
+			// SupervisionReference carries the complete policy for direct and slim guided main conversations.
 			PromptProfile        string `json:"prompt_profile"`
 			SupervisionReference string `json:"supervision_reference"`
 		}
@@ -4016,7 +4016,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if n.assistantPrepared == nil {
 			n.assistantPrepared = map[string]assistantPrepareState{}
 		}
-		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
+		var guidedReference string
+		if a.Space == nil && a.PromptProfile == "" {
+			guidedReference = a.SupervisionReference
+		}
+		n.assistantPrepared[key] = assistantPrepareState{guidedReference: guidedReference, connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
 			settingsV2: a.SettingsV2, trackKind: trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts,
 			direct: a.Space == nil && a.PromptProfile == promptProfileDirect}
 		n.mu.Unlock()
@@ -4084,7 +4088,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		if err := writeSupervisionReference(dir, a.PromptProfile, a.SupervisionReference); err != nil {
-			return nil, err
+			if guidedReference == "" {
+				return nil, err
+			}
+			n.logf("assistant: guided supervision reference unavailable, keeping inline instructions: %v", err)
 		}
 		if err := writeAssistantInstructionFiles(dir, a.ClaudeMD, nonClaudeMD); err != nil {
 			return nil, err

@@ -400,6 +400,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		main = st.IsMain
 	}
 	main = main && !isGuest && origin != originInbox
+	if main && localAgy && supportsPolicy {
+		system = joinInstructionRemainderAndPolicy(n.guidedMainPolicy(cwd, role, policy), style)
+	}
 	writeProfile, boundaryErr := n.runtimeWriteBoundary(ctx, h, cwd, main)
 	if boundaryErr != nil {
 		return "", boundaryErr

@@ -458,7 +458,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
 		"--include-partial-messages"}
 	// One system-layer text: the supervision policy, then the tone card (a second flag would not add to the first).
-	if system := execution.systemLayer(); system != "" && !guest {
+	if system := n.localSystemLayer(cwd, execution); system != "" && !guest {
 		args = append(args, "--append-system-prompt", system)
 	}
 	// Persona's hooks: a plugin, or in --settings for a claude that loads none (hooksplugin.go).

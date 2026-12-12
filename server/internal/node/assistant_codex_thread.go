@@ -100,7 +100,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		memoryPrompt = codexMemoryPrompt(c.memDir)
 	}
 	if dev := prompts.RenderCodexInstructions(memoryPrompt,
-		joinInstructionRemainderAndPolicy(remainder, c.p.model.systemLayer())); dev != "" {
+		joinInstructionRemainderAndPolicy(remainder, n.localSystemLayer(cwd, c.p.model))); dev != "" {
 		params["developerInstructions"] = dev
 	}
 	var res struct {

@@ -260,6 +260,14 @@ This replaces #26381's rule for these switches ("an unset switch is on under `au
 
 ### Prompt profiles
 
+In guided mode with slim runtime instructions enabled, the manager still sends the full main supervision policy
+and prepares the same text in `.persona-supervision.md`. Native Codex, Claude and local Antigravity use a short
+reminder when the prepared policy, role and file match. It keeps the authority boundary inline and requires reading
+the file before supervising work. Older nodes and other runtimes keep the full policy. A missing or changed file
+also keeps it inline at launch. This does not change the tool set, the live snapshot or any approval rule.
+Turning off slim instructions restores the inline policy on the next launch.
+
+
 **Audience: owners who have handed Persona the most autonomy** (RFC #30022). Under `autonomous` the main conversation runs on the direct prompt profile: Persona is only the medium between the model and the owner's phone, computers and data, and leaves how to handle a request to the model. It is bound to the tier (`autonomy.PromptDirectSetting`): under `guided` every conversation is standard whatever is stored, byte for byte as before (`TestStandardPromptProfileParity` against `assistant/testdata/prompt_profile`, recorded from the build before the profile, plus the untouched standard goldens). Under `autonomous`, `assistant.prompt_direct` stored `false` keeps the standard profile; unset or `true` is direct. `persona_settings` `get` answers in the slimming switches' form (`true (effective: true, source: orchestration_policy=autonomous, stored: unset)`), and `set` changes the stored value only. The model still cannot raise the tier (`ValidateOrchestrationPolicyToolWrite`), so it cannot move itself onto the direct profile either.
 
 Under the direct profile the main conversation gets:

@@ -21,11 +21,11 @@ const promptProfileDirect = "direct"
 // directBuiltinTools is --tools under the direct profile: every Claude Code built-in tool.
 const directBuiltinTools = "default"
 
-// writeSupervisionReference keeps the main conversation's complete supervision policy beside its instructions under
-// the direct profile (prompts.SupervisionReferenceFile, which the supervision pointer names), and removes it otherwise.
+// writeSupervisionReference keeps the full main policy for direct and slim guided instructions.
+// An empty reference removes a previous profile's file.
 func writeSupervisionReference(dir, profile, reference string) error {
 	path := filepath.Join(dir, prompts.SupervisionReferenceFile)
-	if profile == promptProfileDirect && reference != "" {
+	if (profile == promptProfileDirect || profile == "") && reference != "" {
 		return writeIfChanged(path, []byte(reference))
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
