@@ -76,6 +76,17 @@ export function copyUIPlacementRegion(
   const desiredOrder = entries.map(({ id }) => id);
   const common = new Set(desiredOrder);
   const currentOrder = [...destinationEntries.keys()].filter((id) => common.has(id));
+  operations.push(...placementOrderEdits(region_id, currentOrder, desiredOrder));
+  return { scope: to, operations };
+}
+
+export function placementOrderEdits(
+  region_id: UIPlacementRegionID,
+  current: readonly UIPlacementID[],
+  desiredOrder: readonly UIPlacementID[],
+): UIPlacementEdit[] {
+  const currentOrder = [...current];
+  const operations: UIPlacementEdit[] = [];
   // Place the suffix first so that each anchor already precedes the entries that should follow it.
   for (let i = desiredOrder.length - 2; i >= 0; i--) {
     const id = desiredOrder[i];
@@ -86,7 +97,7 @@ export function copyUIPlacementRegion(
     currentOrder.splice(currentOrder.indexOf(before_id), 0, id);
     operations.push({ op: "move_before", target: { region_id, id }, before_id });
   }
-  return { scope: to, operations };
+  return operations;
 }
 
 type LeafEdit = Exclude<UIPlacementOp, UIPlacementAdoptRecommendation>;

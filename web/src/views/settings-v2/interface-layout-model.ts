@@ -14,7 +14,7 @@ import {
 import { changeEntry, entriesOf, moveEntry, written } from "../../lib/overview-edit";
 import type { SavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
 import type { PrivatePlacements, PublicPlacements } from "../../lib/ui-placements-client";
-import { copyUIPlacementRegion, placementHostsMatchScope, type UIPlacementEdit } from "../../lib/ui-placements-edits";
+import { copyUIPlacementRegion, placementHostsMatchScope, placementOrderEdits, type UIPlacementEdit } from "../../lib/ui-placements-edits";
 import { bundledConversationTasks } from "../../lib/ui-placements-legacy-compat";
 import {
   projectUIPlacements,
@@ -238,6 +238,18 @@ function overrideBucketsAt(
   );
 }
 
+function overrideState(buckets: readonly UIPlacementBucket[]) {
+  const overriddenEntryIds = new Set<UIPlacementID>();
+  for (const bucket of buckets) {
+    for (const { id, visibility } of bucket.entries ?? []) {
+      if (visibility !== undefined && UIPLACEMENT_VISIBILITIES.includes(visibility)) overriddenEntryIds.add(id);
+    }
+  }
+  const modified = overriddenEntryIds.size > 0 || buckets.some((bucket) =>
+    bucket.order?.length || bucket.limit !== undefined || bucket.variant !== undefined);
+  return { overriddenEntryIds, modified };
+}
+
 /** Resolve one workbench region against the canonical PublicPlacements snapshot (or bundled defaults when absent). */
 export function resolveWorkbenchRegion(
   region: WorkbenchRegionDef,
@@ -251,10 +263,7 @@ export function resolveWorkbenchRegion(
     : undefined;
   const recommended = recommendedEntriesAt(snapshot, regionId, scope);
   const offeredVariants = offeredVariantsAt(snapshot, regionId, scope);
-  const scopeOverrides = overrideBucketsAt(snapshot, regionId, scope);
-  const overriddenEntryIds = new Set(
-    scopeOverrides.flatMap((b) => b.entries?.map((e) => e.id) ?? []),
-  );
+  const { overriddenEntryIds, modified } = overrideState(overrideBucketsAt(snapshot, regionId, scope));
 
   const liveById = new Map<string, UIPlacementVisibility>();
   const liveOrder: UIPlacementID[] = [];
@@ -346,14 +355,6 @@ export function resolveWorkbenchRegion(
     Boolean(snapshot) &&
     (liveOrder.length > 0 || hasAdoptable || offeredVariants.length > 0);
 
-  const modified = scopeOverrides.some(
-    (b) =>
-      (b.entries?.length ?? 0) > 0 ||
-      (b.order?.length ?? 0) > 0 ||
-      b.limit !== undefined ||
-      b.variant !== undefined,
-  );
-
   const limit = projectedBucket?.limit ?? region.limitConfig?.defaultLimit;
   const variant = projectedBucket?.variant ?? region.variants[0]?.id ?? "default";
 
@@ -377,6 +378,16 @@ export function buildReorderOps(
   toId: UIPlacementID,
   position: "before" | "after" = "before",
 ): UIPlacementEdit[] {
+  const desired = reorderedIds(currentOrder, fromId, toId, position);
+  return placementOrderEdits(regionId, currentOrder, desired);
+}
+
+function reorderedIds(
+  currentOrder: readonly UIPlacementID[],
+  fromId: UIPlacementID,
+  toId: UIPlacementID,
+  position: "before" | "after",
+): UIPlacementID[] {
   if (fromId === toId) return [];
   const fromIdx = currentOrder.indexOf(fromId);
   const toIdx = currentOrder.indexOf(toId);
@@ -386,21 +397,7 @@ export function buildReorderOps(
   const insertAt = desired.indexOf(toId) + (position === "after" ? 1 : 0);
   desired.splice(insertAt, 0, fromId);
 
-  if (desired.every((id, i) => id === currentOrder[i])) return [];
-
-  const working = [...currentOrder];
-  const ops: UIPlacementEdit[] = [];
-  // Mirror copyUIPlacementRegion's suffix-first anchor algorithm so every move_before uses a live anchor.
-  for (let i = desired.length - 2; i >= 0; i--) {
-    const id = desired[i]!;
-    const before_id = desired[i + 1]!;
-    const idx = working.indexOf(id);
-    if (working[idx + 1] === before_id) continue;
-    working.splice(idx, 1);
-    working.splice(working.indexOf(before_id), 0, id);
-    ops.push({ op: "move_before", target: { region_id: regionId, id }, before_id });
-  }
-  return ops;
+  return desired.every((id, index) => id === currentOrder[index]) ? [] : desired;
 }
 
 /** Build `clear_override` operations for recognized overrides in `regionId` at `scope` (unknown entries stay untouched). */
@@ -528,6 +525,15 @@ export function buildScopeResetPlan(opts: {
   };
 }
 
+function adoptBindings(snapshot: PublicPlacements, regionId: UIPlacementRegionID, ids: readonly UIPlacementID[]): UIPlacementEdit {
+  return {
+    op: "adopt_recommendation",
+    revision: snapshot.layout.revision,
+    recommendation_digest: snapshot.recommendation.digest,
+    confirmed: ids.map((id) => ({ target: { region_id: regionId, id }, leaf: "binding" })),
+  };
+}
+
 /** Build an atomic adoption batch for a newly recommended entry (with optional explicit visibility). */
 export function buildAdoptEntryOps(
   snapshot: PublicPlacements,
@@ -535,14 +541,7 @@ export function buildAdoptEntryOps(
   entryId: UIPlacementID,
   desiredVisibility?: UIPlacementVisibility,
 ): UIPlacementEdit[] {
-  const ops: UIPlacementEdit[] = [
-    {
-      op: "adopt_recommendation",
-      revision: snapshot.layout.revision,
-      recommendation_digest: snapshot.recommendation.digest,
-      confirmed: [{ target: { region_id: regionId, id: entryId }, leaf: "binding" }],
-    },
-  ];
+  const ops = [adoptBindings(snapshot, regionId, [entryId])];
   if (desiredVisibility !== undefined) {
     ops.push({ op: "set_visibility", target: { region_id: regionId, id: entryId }, visibility: desiredVisibility });
   }
@@ -559,17 +558,16 @@ export function buildAdoptAndReorderOps(
   toId: UIPlacementID,
   position: "before" | "after" = "before",
 ): UIPlacementEdit[] {
-  const moveOps = buildReorderOps(regionId, currentOrder, fromId, toId, position);
-  if (!moveOps.length) return [];
-  if (!adoptableIds.length) return moveOps;
+  const pending = new Set(adoptableIds);
+  const participants = currentOrder.filter((id) => !pending.has(id) || id === fromId || id === toId);
+  const desired = reorderedIds(participants, fromId, toId, position);
+  if (!desired.length) return [];
+  const needed = participants.filter((id) => pending.has(id));
+  if (!needed.length) return placementOrderEdits(regionId, participants, desired);
+  const afterAdoption = [...participants.filter((id) => !pending.has(id)), ...needed];
   return [
-    {
-      op: "adopt_recommendation",
-      revision: snapshot.layout.revision,
-      recommendation_digest: snapshot.recommendation.digest,
-      confirmed: adoptableIds.map((id) => ({ target: { region_id: regionId, id }, leaf: "binding" })),
-    },
-    ...moveOps,
+    adoptBindings(snapshot, regionId, needed),
+    ...placementOrderEdits(regionId, afterAdoption, desired),
   ];
 }
 
@@ -659,10 +657,7 @@ export function resolvePrivateSavedPromptsRegion(
   const projectedBucket = projectUIPlacements(snapshot.layout, snapshot.recommendation, scope)
     .find((b) => b.region_id === regionId);
   const recommended = recommendedEntriesAt(snapshot, regionId, scope);
-  const scopeOverrides = overrideBucketsAt(snapshot, regionId, scope);
-  const overriddenEntryIds = new Set(
-    scopeOverrides.flatMap((b) => b.entries?.map((e) => e.id) ?? []),
-  );
+  const { overriddenEntryIds, modified } = overrideState(overrideBucketsAt(snapshot, regionId, scope));
 
   const recommendedOrder: { id: UIPlacementID; promptId: string; visibility: UIPlacementVisibility }[] = [];
   for (const [rawId, rec] of recommended) {
@@ -740,14 +735,6 @@ export function resolvePrivateSavedPromptsRegion(
       overridden: false,
     };
   });
-
-  const modified = scopeOverrides.some(
-    (b) =>
-      (b.entries?.length ?? 0) > 0 ||
-      (b.order?.length ?? 0) > 0 ||
-      b.limit !== undefined ||
-      b.variant !== undefined,
-  );
 
   return {
     items,
