@@ -99,9 +99,7 @@ import {
   COPY_TARGET_OPTIONS,
   hasRecommendedPrivateSavedPrompts,
   resolveEffectiveScope,
-  resolveOverviewWorkbenchRegion,
   resolvePrivateSavedPromptsRegion,
-  resolveWorkbenchRegion,
   type ResolvedSavedPromptPlacement,
   type ResolvedWorkbenchItem,
   type ResolvedWorkbenchRegion,
@@ -119,6 +117,12 @@ import {
   type LayoutHistoryPayload,
   type LayoutSnapshotReason,
 } from "./interface-layout-history";
+import {
+  createWorkbenchProjection,
+  selectFeedDomains,
+  withNavigationPreferences,
+  type FeedFilter,
+} from "./layout-workbench/projection";
 import "./interface-layout.css";
 
 export interface InterfaceLayoutPageProps {
@@ -143,8 +147,6 @@ interface FloatBarCoords {
   left: number;
   top: number;
 }
-
-type FeedFilter = "all" | "navigation" | "chat" | "workspace" | "agents" | "modified" | "hidden";
 
 const EMBEDDED_DESKTOP_MAX_SCALE = 0.64;
 const EMBEDDED_PHONE_MAX_HEIGHT = 430;
@@ -572,36 +574,14 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
 
   const sidebarNavModified = useMemo(() => chosen(sidebarPrefs), [sidebarPrefs]);
 
-  // Project all workbench regions against canonical PublicPlacements, sidebar-pages.ts, and overview-cards.ts.
-  const resolvedRegions = useMemo<ResolvedWorkbenchRegion[]>(
-    () =>
-      WORKBENCH_REGIONS.map((region) => {
-        if (region.id === "core/overview.cards-and-sections") {
-          return resolveOverviewWorkbenchRegion(region, overviewPrefs);
-        }
-        const res = resolveWorkbenchRegion(region, snapshot, effectiveScope, formFactor);
-        if (region.id === "core/navigation.sidebar-pages") {
-          return { ...res, modified: sidebarNavModified };
-        }
-        return res;
-      }),
-    [effectiveScope, formFactor, overviewPrefs, sidebarNavModified, snapshot],
+  const projectScope = useMemo(() => createWorkbenchProjection(snapshot), [snapshot]);
+  const projected = projectScope(effectiveScope, formFactor);
+  const projection = useMemo(
+    () => withNavigationPreferences(projected, overviewPrefs, sidebarNavModified),
+    [projected, overviewPrefs, sidebarNavModified],
   );
-
-  const overviewModified = useMemo(
-    () => resolvedRegions.find((r) => r.region.id === "core/overview.cards-and-sections")?.modified ?? false,
-    [resolvedRegions],
-  );
-
-  const regionsById = useMemo(
-    () => new Map<string, ResolvedWorkbenchRegion>(resolvedRegions.map((r) => [r.region.id, r])),
-    [resolvedRegions],
-  );
-
-  const activeResolved = useMemo(
-    () => regionsById.get(activeRegionId) ?? resolvedRegions[0]!,
-    [activeRegionId, regionsById, resolvedRegions],
-  );
+  const { resolvedRegions, regionsById, overviewModified } = projection;
+  const activeResolved = projection.activeRegion(activeRegionId);
   const activeRegion = activeResolved.region;
 
   // Local Layout History snapshot, fingerprint, and anti-churn session lifecycle (per scope).
@@ -3385,25 +3365,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   );
 
   // ── Non-Fullscreen Full-Site UI Components Vertical Feed ──
-  const feedDomains = useMemo(() => {
-    return WORKBENCH_DOMAINS.filter(
-      (domain) =>
-        feedFilter === "all" ||
-        feedFilter === "modified" ||
-        feedFilter === "hidden" ||
-        feedFilter === domain.id,
-    )
-      .map((domain) => {
-        const domainRegions = resolvedRegions.filter((res) => {
-          if (res.region.domain !== domain.id) return false;
-          if (feedFilter === "modified") return res.modified;
-          if (feedFilter === "hidden") return res.items.some((e) => e.visibility === "hidden");
-          return true;
-        });
-        return { domain, regions: domainRegions };
-      })
-      .filter((g) => g.regions.length > 0);
-  }, [feedFilter, resolvedRegions]);
+  const feedDomains = useMemo(() => selectFeedDomains(resolvedRegions, feedFilter), [feedFilter, resolvedRegions]);
 
   const showPrivateSavedPromptsInFeed =
     feedFilter === "all" ||
