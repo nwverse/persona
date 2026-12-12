@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -48,29 +49,12 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 			writeBodyErr(w, err, err)
 			return
 		}
-		params := normalizedOpParams(raw)
-		object, _ := params.(map[string]any)
 		if !clientOpUUID.MatchString(id) {
 			writeErr(w, http.StatusBadRequest, errors.New("operation id must be a UUID"))
 			return
 		}
 		id = strings.ToLower(id)
-		if kind == "message" && (object != nil || len(bytes.TrimSpace(raw)) == 0) {
-			if object == nil {
-				object = map[string]any{}
-			}
-			object["client_msg_id"] = id
-			params = object
-			raw, _ = json.Marshal(object)
-		}
-		if kind == "clarify" && object != nil && len(bytes.TrimSpace(raw)) != 0 {
-			if clientMsgID, _ := object["client_msg_id"].(string); strings.TrimSpace(clientMsgID) == "" {
-				// A retry after uncertain delivery must keep the manager's dedupe ID even though its receipt was forgotten.
-				object["client_msg_id"] = "approval-question-" + id
-				params = object
-				raw, _ = json.Marshal(object)
-			}
-		}
+		raw, params := clientop.Prepare(kind, id, raw)
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		r.ContentLength = int64(len(raw))
 		if h.store == nil {
@@ -78,7 +62,7 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 			return
 		}
 		query := r.URL.Query()
-		groupWrite := conversationGroupOpKindIs(kind)
+		groupWrite := clientop.IsGroup(kind)
 		if groupWrite {
 			// Query credentials do not reach the manager (relayQuery); do not persist them in its receipt target.
 			query.Del("token")
@@ -95,7 +79,7 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 			target = devicewire.ClientOpTargetWithOccurrence(r.URL.Path, query.Encode(), occurrence)
 		}
 		valid := len(bytes.TrimSpace(raw)) == 0 || json.Valid(raw)
-		digest := devicewire.ClientOpDigest(kind, target, valid, opDigestParams(kind, raw, params))
+		digest := devicewire.ClientOpDigest(kind, target, valid, params)
 		var timing *sendTiming
 		if kind == "message" {
 			timing = &sendTiming{hub: h, id: proto.SendTraceID(id), start: started}
@@ -125,36 +109,26 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 	}
 }
 
-// opDigestParams are the params a receipt's digest covers: params, but for a card's answer (resolve) its body as the
-// hub and the manager read it (proto.Resolution: field names in any case), each filled-in value replaced by its key,
-// and one fixed body for any that is not one. The digest is stored, and the sha256 of a short password in it could be
-// guessed offline.
-func opDigestParams(kind string, raw []byte, params any) any {
-	if kind != "resolve" {
-		return params
+// conversationGroupWrite resolves ownership before entering withClientOp. This preserves the route's existing manager
+// admission and role checks, and lets the receipt digest bind to the effective manager rather than an untrusted header.
+func (h *Hub) conversationGroupWrite(kind string, by ownerOf) http.HandlerFunc {
+	receipt := h.withClientOp(kind, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Persona-Op-Id") != "" {
+			// The app disconnecting does not cancel the write. Losing the manager's reply after dispatch is a
+			// different failure: keep the unknown outcome, since the manager may already have committed.
+			r = r.WithContext(context.WithoutCancel(r.Context()))
+			h.forwardSend(w, r, managerOfContext(r))
+			return
+		}
+		h.forwardHTTP(w, r, managerOfContext(r))
+	})
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := h.owner(w, r, by)
+		if !ok {
+			return
+		}
+		receipt(w, withManager(r, id))
 	}
-	var r proto.Resolution
-	if json.Unmarshal(raw, &r) != nil {
-		return "not a resolution"
-	}
-	for k := range r.Values {
-		r.Values[k] = k
-	}
-	return r
-}
-
-func normalizedOpParams(raw []byte) any {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return map[string]any{}
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var value, extra any
-	if dec.Decode(&value) == nil && errors.Is(dec.Decode(&extra), io.EOF) {
-		return value
-	}
-	// Invalid JSON still gets a stable digest, allowing a deterministic 400 to be replayed.
-	return raw
 }
 
 type clientOpWriter struct {
@@ -231,7 +205,7 @@ func assistantStartOpIDSupported(ctx context.Context) bool {
 }
 
 func clientOpRetryFor(ctx context.Context, kind string, capture *clientOpWriter) bool {
-	if conversationGroupOpKindIs(kind) {
+	if clientop.IsGroup(kind) {
 		return capture.managerNotDispatched
 	}
 	body := capture.body.Bytes()
@@ -271,7 +245,7 @@ func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id s
 	capture := &clientOpWriter{header: make(http.Header), lang: i18n.OfWriter(w)}
 	next(capture, r)
 	capture.WriteHeader(http.StatusOK)
-	state = clientOpState(kind, capture.status, capture.body.Bytes())
+	state = clientop.State(kind, capture.status, capture.body.Bytes())
 	saved := clientOpResult{Status: capture.status, Body: capture.body.Bytes(), ContentType: capture.header.Get("Content-Type")}
 	if kind == todoAnswerOp || kind == todoRouteOp { // read as its final todo_send_state is (todo_receipts.go)
 		state = todoReceiptState(capture.status, capture.body.Bytes())
@@ -303,24 +277,6 @@ func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id s
 	writeClientOpResultForKind(w, kind, saved)
 }
 
-func clientOpState(kind string, status int, body []byte) string {
-	var reply struct {
-		Delivered string `json:"delivered"`
-	}
-	_ = json.Unmarshal(body, &reply)
-	if reply.Delivered == "unknown" || reply.Delivered == "yes" && status >= 400 {
-		return "unknown"
-	}
-	if status >= 200 && status < 300 {
-		return "done"
-	}
-	if status == http.StatusBadRequest || status == http.StatusConflict ||
-		conversationGroupOpKindIs(kind) && (status == http.StatusNotFound || status == http.StatusGone) {
-		return "failed"
-	}
-	return "unknown"
-}
-
 func writeClientOpResult(w http.ResponseWriter, result clientOpResult) {
 	writeClientOpResultForKind(w, "", result)
 }
@@ -330,7 +286,7 @@ func writeClientOpResultForKind(w http.ResponseWriter, kind string, result clien
 		w.Header().Set("Content-Type", result.ContentType)
 	}
 	localized := result.Body
-	if !conversationGroupOpKindIs(kind) {
+	if !clientop.IsGroup(kind) {
 		localized = i18n.InboxJSON(i18n.OfWriter(w), result.Body)
 	}
 	if (kind == "modes" || kind == "message") && result.Status >= 400 {
@@ -359,7 +315,7 @@ func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.Client
 			writeClientOpResultForKind(w, op.Kind, result)
 			return
 		case "unknown":
-			if clientOpMayStillFinish(op, time.Now()) {
+			if clientop.MayStillFinish(op, time.Now()) {
 				break // the slot switched away from may still write its outcome: wait for it like a pending one
 			}
 			// Start, checkout and reply retries must not repeat side effects or replace a recorded HTTP outcome.
@@ -367,7 +323,7 @@ func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.Client
 			// follow-up call, and an answer or a message to a to-do, replay what they answered, a definite failure
 			// too (meeting_receipts.go, todo_receipts.go).
 			if op.Kind == "start" || op.Kind == "assistant_start" || op.Kind == "worktree_create" || op.Kind == "lark_send" || op.Kind == "inbox_reply" || op.Kind == "inbox_handoff" || op.Kind == "lark_thread_reply" ||
-				op.Kind == meetingJustMeOp || op.Kind == meetingFollowupOp || op.Kind == todoAnswerOp || op.Kind == todoRouteOp || op.Kind == todoCreateOp || conversationGroupOpKindIs(op.Kind) {
+				op.Kind == meetingJustMeOp || op.Kind == meetingFollowupOp || op.Kind == todoAnswerOp || op.Kind == todoRouteOp || op.Kind == todoCreateOp || clientop.IsGroup(op.Kind) {
 				var result clientOpResult
 				if json.Unmarshal(op.Result, &result) == nil && result.Status >= 200 && result.Status <= 599 {
 					writeClientOpResultForKind(w, op.Kind, result)
@@ -394,19 +350,6 @@ func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.Client
 			op = fresh
 		}
 	}
-}
-
-// clientOpLateFinish is how long after this hub's start made a receipt unknown (db.RecoverClientOps) a retry still
-// waits for the outcome from the hub it took over from: behind the hub edge the slot switched away from finishes the
-// requests it had (hubedge), and writes their outcome over the unknown (db.FinishClientOp). A switch takes under 2 s;
-// past this the executor is taken as gone and the receipt stays unknown, as after any restart.
-const clientOpLateFinish = 30 * time.Second
-
-// clientOpMayStillFinish: the receipt is unknown only because a hub's start recovered it, recently enough for its
-// executor to still write the outcome.
-func clientOpMayStillFinish(receipt *db.ClientOp, now time.Time) bool {
-	return receipt.State == "unknown" && len(receipt.Result) == 0 && receipt.RecoveredAt != nil &&
-		now.Sub(*receipt.RecoveredAt) < clientOpLateFinish
 }
 
 func (h *Hub) getClientOp(w http.ResponseWriter, r *http.Request) {
