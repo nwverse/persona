@@ -2,7 +2,7 @@ import XCTest
 
 /// Assistant Profile › Agent Follow-Up (#7005) against scripts/mock/mock_hub.py (PERSONA_MOCK_HUB): the profile's row on its
 /// Activity pane, the page with the hub's defaults, a menu choice, the session-name rows saved to the hub, and the
-/// new-conversation permission under Settings › Automation & Security. A mock without the settings
+/// new-conversation permission under Settings › Automation & Safety. A mock without the settings
 /// (MOCK_LEGACY_HUB) skips. With PERSONA_SHOTS set it writes what it saw there (PERSONA_SHOTS_APPEARANCE names the
 /// appearance, PERSONA_SHOTS_DEVICE the device; PERSONA_SHOTS_SIZE, a content size category such as
 /// UICTContentSizeCategoryXXXL, launches at that text size).
@@ -181,14 +181,14 @@ final class AgentFollowUpUITests: XCTestCase {
         try await prepare()
         let app = launch()
         // The iPhone's Settings home is the categorized one (#27981), with no Advanced row; the new-conversation
-        // permission is under Automation & Security › Default Permissions, and the Agents page there no longer repeats it.
+        // permission is under Automation & Safety › Default Permissions, and the Agents page there no longer repeats it.
         let automation = element(app, "settings-v2-category-automation")
         reveal(automation, in: app)
-        XCTAssertTrue(automation.waitForExistence(timeout: 10), "the Settings home has no Automation & Security row:\n\(app.debugDescription)")
+        XCTAssertTrue(automation.waitForExistence(timeout: 10), "the Settings home has no Automation & Safety row:\n\(app.debugDescription)")
         automation.tap()
         let permissions = element(app, "settings-default-permissions")
         reveal(permissions, in: app)
-        XCTAssertTrue(permissions.waitForExistence(timeout: 10), "Automation & Security has no Default Permissions row:\n\(app.debugDescription)")
+        XCTAssertTrue(permissions.waitForExistence(timeout: 10), "Automation & Safety has no Default Permissions row:\n\(app.debugDescription)")
         permissions.tap()
         let picker = element(app, "default-permission-mode")
         XCTAssertTrue(picker.waitForExistence(timeout: 10), "Settings › Default Permissions has no new-conversation permission control:\n\(app.debugDescription)")

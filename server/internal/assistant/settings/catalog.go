@@ -151,9 +151,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_direct"),
 			About: "Only has an effect while assistant.orchestration_policy is autonomous, where unset means on: the main conversation gets the direct prompt " +
 				"(a minimal instruction file, a short pointer to its supervision policy, which is kept in a file beside the instructions, and each turn's " +
-				"context cut to the time and what needs the owner; the rest comes from tools and the persona-work skill). Store false to keep the standard " +
-				"prompt under autonomous. Under guided the standard prompt always applies, whatever is stored. The main conversation changes prompt when it " +
-				"next restarts while idle. get shows the effective value, its source and the stored value; set changes the stored value",
+				"context cut to the time and what needs the owner; the rest comes from tools and the persona-work skill). Direction leaders get the direct " +
+				"per-turn context too (their role, the time, what needs the owner, and the owner's rulebooks and decisions) while their complete " +
+				"supervision policy and direction notes stay in their system prompt. Store false to keep the standard " +
+				"prompt under autonomous. Under guided the standard prompt always applies, whatever is stored. The main conversation and the leaders change prompt when they " +
+				"next restart while idle. get shows the effective value, its source and the stored value; set changes the stored value",
 			Value: "true or false (unset: on under autonomous)",
 		},
 		PromptWorkerSlimKey: {
