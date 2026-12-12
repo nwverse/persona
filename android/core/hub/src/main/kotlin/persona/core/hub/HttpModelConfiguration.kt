@@ -16,8 +16,12 @@ import okhttp3.Response
 class HttpModelConfiguration internal constructor(
     private val request: suspend (String, String, RequestBody?, Long?) -> Response,
 ) : ModelConfiguration {
+    // A configuration scoped to an assistant (forManager) names it in the header as well as the query: the hub relays a
+    // model write (Switch all models, its preview, Undo) only on the header (server/internal/hub/assistant_models.go),
+    // and the Manager checks it there too. Both carry the same id, so routing is unchanged.
     constructor(connection: OkHttpHubConnection) : this({ path, method, body, timeout ->
-        connection.request(path, method, body, readTimeoutSeconds = timeout)
+        val named = kotlinx.coroutines.currentCoroutineContext()[persona.core.contracts.api.RequestManager]?.id?.takeIf { it.isNotBlank() }
+        connection.request(path, method, body, headers = named?.let { mapOf(ManagerHeader to it) }.orEmpty(), readTimeoutSeconds = timeout)
     })
 
     override suspend fun catalog(): ModelCatalog = try {
@@ -135,6 +139,30 @@ class HttpModelConfiguration internal constructor(
         }
     }
 
+    override suspend fun directionPins(): persona.core.contracts.generated.ModelDirectionPins = try {
+        JsonCodec.decodeFromString(call(path() + "/direction-pins", "GET"))
+    } catch (failure: HubFailure) {
+        throw if (failure.status == 404) ModelConfigurationUnsupported() else failure
+    }
+
+    override suspend fun putDirectionPin(direction: String, pin: persona.core.contracts.generated.ModelDirectionPinRequest):
+        persona.core.contracts.generated.ModelDirectionPin {
+        require(direction.isNotBlank())
+        val body = JsonCodec.encodeToJsonElement(persona.core.contracts.generated.ModelDirectionPinRequest.serializer(), pin) as JsonObject
+        return JsonCodec.decodeFromString(call(pinPath(direction), "PUT", body))
+    }
+
+    override suspend fun deleteDirectionPin(direction: String) {
+        require(direction.isNotBlank())
+        val _ = call(pinPath(direction), "DELETE")
+    }
+
+    override suspend fun conversationPicks(): persona.core.contracts.generated.ModelConversationPicks = try {
+        JsonCodec.decodeFromString(call(path() + "/conversation-picks", "GET"))
+    } catch (failure: HubFailure) {
+        throw if (failure.status == 404) ModelConfigurationUnsupported() else failure
+    }
+
     /** A hub without model configuration answers 404 from its router, without the JSON error of a missing purpose. */
     private fun missing(failure: HubFailure): Exception = when {
         failure.status != 404 -> failure
@@ -152,6 +180,9 @@ class HttpModelConfiguration internal constructor(
         .addPathSegments("api/v1/model-config").apply {
             purpose.forEach { addPathSegment("purposes").addPathSegment(it) }
         }.build().encodedPath
+
+    private fun pinPath(direction: String) = HttpUrl.Builder().scheme("https").host("example.com")
+        .addPathSegments("api/v1/model-config/direction-pins").addPathSegment(direction).build().encodedPath
 
     private fun profilePath(vararg segments: String) = HttpUrl.Builder().scheme("https").host("example.com")
         .addPathSegments("api/v1/model-profiles").apply {

@@ -49,6 +49,12 @@ interface ModelConfiguration {
                 kotlinx.coroutines.withContext(owner) { source.switchAll(request) }
             override suspend fun restoreOverrides(receipt: persona.core.contracts.generated.ModelOverrideUndoReceipt) =
                 kotlinx.coroutines.withContext(owner) { source.restoreOverrides(receipt) }
+            override suspend fun directionPins() = kotlinx.coroutines.withContext(owner) { source.directionPins() }
+            override suspend fun putDirectionPin(direction: String, pin: persona.core.contracts.generated.ModelDirectionPinRequest) =
+                kotlinx.coroutines.withContext(owner) { source.putDirectionPin(direction, pin) }
+            override suspend fun deleteDirectionPin(direction: String) =
+                kotlinx.coroutines.withContext(owner) { source.deleteDirectionPin(direction) }
+            override suspend fun conversationPicks() = kotlinx.coroutines.withContext(owner) { source.conversationPicks() }
         }
     }
 
@@ -103,6 +109,22 @@ interface ModelConfiguration {
     /** `POST /api/v1/model-config/overrides/restore` with a switch's receipt: 409 and 410 (expired) are outcomes. */
     suspend fun restoreOverrides(receipt: persona.core.contracts.generated.ModelOverrideUndoReceipt): ModelRestoreOutcome =
         throw ModelConfigurationUnsupported()
+
+    /**
+     * `GET /api/v1/model-config/direction-pins`: the direction pins and, from a server that lists them, every direction
+     * lead (docs/assistant/model-config.md "Direction pins"). [ModelConfigurationUnsupported] from an older hub.
+     */
+    suspend fun directionPins(): persona.core.contracts.generated.ModelDirectionPins = throw ModelConfigurationUnsupported()
+
+    /** `PUT /api/v1/model-config/direction-pins/{direction}`: pins a direction lead and the Agents it starts. */
+    suspend fun putDirectionPin(direction: String, pin: persona.core.contracts.generated.ModelDirectionPinRequest):
+        persona.core.contracts.generated.ModelDirectionPin = throw ModelConfigurationUnsupported()
+
+    /** `DELETE /api/v1/model-config/direction-pins/{direction}`: the direction follows the defaults again. */
+    suspend fun deleteDirectionPin(direction: String): Unit = throw ModelConfigurationUnsupported()
+
+    /** `GET /api/v1/model-config/conversation-picks`: the conversations with a model of their own, each saying whether it is pinned. */
+    suspend fun conversationPicks(): persona.core.contracts.generated.ModelConversationPicks = throw ModelConfigurationUnsupported()
 }
 
 /** What [ModelConfiguration.switchAll] answered. */

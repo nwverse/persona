@@ -13,6 +13,35 @@ internal class SwitchAllFakeHub(var revision: String = "rev-1") : ModelConfigura
         else ModelSwitchAllOutcome.Done(switchResult(request.dryRun))
     }
     var restoreAnswer: ModelRestoreOutcome = ModelRestoreOutcome.Restored
+    /** Null: an older hub without direction pins or conversation picks (Unsupported). */
+    var pins: MutableList<ModelDirectionPin>? = null
+    var leads: List<ModelDirectionLead> = emptyList()
+    var picks: List<ModelConversationPick>? = null
+    val pinCalls = mutableListOf<String>()
+    /**
+     * Each pin read waits two frames first, as a network call does, so a screen recomposes in the middle of a save.
+     * Only for calls made from a composition's scope, which has the frame clock.
+     */
+    var framesOnPinRead = false
+
+    override suspend fun directionPins(): ModelDirectionPins {
+        if (framesOnPinRead) repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+        return ModelDirectionPins(pins?.toList() ?: throw ModelConfigurationUnsupported(), leads = leads)
+    }
+    override suspend fun putDirectionPin(direction: String, request: ModelDirectionPinRequest): ModelDirectionPin {
+        pinCalls += "PUT $direction ${request.provider} ${request.model}"
+        val pin = ModelDirectionPin(SessionID(direction), request.provider, request.model, request.effort)
+        val list = pins ?: throw ModelConfigurationUnsupported()
+        list.removeAll { it.directionId.raw == direction }
+        list += pin
+        return pin
+    }
+    override suspend fun deleteDirectionPin(direction: String) {
+        pinCalls += "DELETE $direction"
+        pins?.removeAll { it.directionId.raw == direction }
+    }
+    override suspend fun conversationPicks(): ModelConversationPicks =
+        ModelConversationPicks(picks ?: throw ModelConfigurationUnsupported(), emptyList())
 
     override suspend fun catalog(): ModelCatalog {
         catalogReads++
@@ -58,3 +87,6 @@ internal fun switchResult(dryRun: Boolean) = ModelSwitchAllResult(
     undoReceipt = if (dryRun) null else ModelOverrideUndoReceipt("receipt-1"),
 )
 
+
+internal fun conversationPick(id: String, title: String, pinned: Boolean, role: ModelConversationRole = ModelConversationRole.Other) =
+    ModelConversationPick(SessionID(id), MachineID("pro"), title, ModelSwitchBinding("launcher.codex", "Codex", "codex-model"), role, pinned = pinned)

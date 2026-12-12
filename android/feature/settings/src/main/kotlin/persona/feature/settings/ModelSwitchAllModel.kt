@@ -7,6 +7,11 @@ import kotlinx.coroutines.flow.update
 import persona.core.contracts.api.ModelConfiguration
 import persona.core.contracts.api.ModelRestoreOutcome
 import persona.core.contracts.api.ModelSwitchAllOutcome
+import persona.core.contracts.generated.ModelConversationPicks
+import persona.core.contracts.generated.ModelDirectionLead
+import persona.core.contracts.generated.ModelDirectionPin
+import persona.core.contracts.generated.ModelDirectionPinRequest
+import persona.core.contracts.generated.ModelDirectionPins
 import persona.core.contracts.generated.ModelSwitchAllRequest
 import persona.core.contracts.generated.ModelSwitchAllResult
 import persona.core.contracts.generated.ModelSwitchSource
@@ -34,6 +39,48 @@ internal class ModelSwitchAllModel(
             mutable.update { it.copy(sources = sources, error = null) }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { mutable.update { it.copy(error = ResText.of(R.string.settings_src_read_failed, failureReasonText(error))) } }
+    }
+
+    /**
+     * The direction pins and the conversations pinned to their own model (docs/assistant/model-config.md "Direction
+     * pins", "Pinning a conversation's model"), so the entry and the page can say how many a switch leaves alone. An
+     * older hub has neither: nothing about pins is shown then.
+     */
+    suspend fun loadPins() {
+        val pins = try { api.directionPins() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+        val picks = try { api.conversationPicks() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+        mutable.update { it.copy(pins = pins, picks = picks) }
+    }
+
+    fun editPin(draft: ModelPinDraft?) = mutable.update { it.copy(pinDraft = draft) }
+
+    /** Saves the open pin draft; answers what to say ("Pinned “X” to Y"), or null when it failed (said on the page). */
+    suspend fun savePin(sourceName: (String) -> String): ResText? {
+        val draft = state.value.pinDraft ?: return null
+        if (state.value.pinBusy != null || draft.provider.isBlank()) return null
+        mutable.update { it.copy(pinBusy = draft.direction, error = null) }
+        return try {
+            val pin = api.putDirectionPin(draft.direction, ModelDirectionPinRequest(provider = draft.provider, model = draft.model.ifBlank { null }))
+            loadPins()
+            mutable.update { it.copy(pinDraft = null, preview = null) }
+            ResText.of(R.string.settings_switch_all_direction_pin_saved, draft.name, pinText(pin, sourceName))
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) { mutable.update { it.copy(error = ResText.of(R.string.settings_src_read_failed, failureReasonText(error))) }; null }
+        finally { mutable.update { it.copy(pinBusy = null) } }
+    }
+
+    /** Returns [lead] to the defaults; answers what to say ("“X” now follows the global defaults"), or null on failure. */
+    suspend fun clearPin(lead: ModelDirectionLead): ResText? {
+        if (state.value.pinBusy != null) return null
+        mutable.update { it.copy(pinBusy = lead.directionId.raw, error = null) }
+        return try {
+            api.deleteDirectionPin(lead.directionId.raw)
+            mutable.update { it.copy(pinDraft = it.pinDraft?.takeUnless { d -> d.direction == lead.directionId.raw }, preview = null) }
+            loadPins()
+            ResText.of(R.string.settings_switch_all_direction_pin_cleared, lead.title)
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) { mutable.update { it.copy(error = ResText.of(R.string.settings_src_read_failed, failureReasonText(error))) }; null }
+        finally { mutable.update { it.copy(pinBusy = null) } }
     }
 
     /** A change to the choice: the preview no longer answers it. */
@@ -103,6 +150,13 @@ internal class ModelSwitchAllModel(
 
 internal enum class ModelSwitchAllBusy { Preview, Apply, Undo }
 
+/** A direction pin being set: the lead, its title, the launcher source and an optional model ("" is the source's default). */
+internal data class ModelPinDraft(val direction: String, val name: String, val provider: String, val model: String = "")
+
+/** "Claude Code · claude-small · high": a pin as the page says it. */
+internal fun pinText(pin: ModelDirectionPin, sourceName: (String) -> String): String =
+    listOfNotNull(sourceName(pin.provider), pin.model, pin.effort).filter(String::isNotBlank).joinToString(" · ")
+
 /** What the person chose; every option is off until they turn it on. */
 internal data class ModelSwitchAllChoice(
     val provider: String = "",
@@ -131,7 +185,24 @@ internal data class ModelSwitchAllState(
     val error: ResText? = null,
     /** Said on the banner, where Undo is. */
     val undoError: ResText? = null,
+    /** The direction pins (and every lead, from a server that lists them); null on an older hub. */
+    val pins: ModelDirectionPins? = null,
+    /** The conversations with a model of their own, each saying whether it is pinned; null on an older hub. */
+    val picks: ModelConversationPicks? = null,
+    val pinDraft: ModelPinDraft? = null,
+    /** The direction whose pin is being written. */
+    val pinBusy: String? = null,
 ) {
+    /** Directions with a pin: Switch all models skips each one. */
+    val pinnedDirections: Int get() = pins?.pins.orEmpty().map { it.directionId }.toSet().size
+    /** Conversations (not direction leads) pinned to their own model: following the defaults skips each one. */
+    val pinnedConversations: Int get() {
+        val leads = pins?.pins.orEmpty().map { it.directionId }.toSet()
+        return picks?.conversations.orEmpty().count { it.pinned == true && it.sessionId !in leads }
+    }
+    /** Launcher sources a direction can be pinned to (the server refuses the rest). */
+    val pinSources: List<ModelSwitchSource> get() =
+        sources.orEmpty().filter { it.provider.startsWith("launcher.") && it.health != persona.core.contracts.generated.ModelSwitchSourceHealth.Down }
     val source: ModelSwitchSource? get() = sources?.firstOrNull { it.provider == choice.provider }
     val efforts: List<String> get() = source?.models?.firstOrNull { it.id == choice.model }?.efforts.orEmpty()
     val canApply: Boolean get() = busy == null && preview != null && (preview.changes.isNotEmpty() || preview.conversations.isNotEmpty())

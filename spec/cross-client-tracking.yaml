@@ -1864,8 +1864,8 @@ items:
         status: gap
         note: Generated PersonaWire contract only.
       android:
-        status: gap
-        note: Model panel pin switch, direction pins and pinned counts on the Switch all models page are in review.
+        status: shipped
+        note: "`android/feature/chat/.../ChatModelPill.kt` (pin switch) and `android/feature/settings/.../ModelSwitchAllPage.kt` (direction pins, pinned counts, will-skip line, pinned skips in the preview)."
       harmony:
         status: n/a
         note: No Harmony reader uses the model catalog yet.
