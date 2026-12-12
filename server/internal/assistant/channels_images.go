@@ -94,3 +94,10 @@ func (s *Service) channelImage(ctx context.Context, id, address string) (channel
 	}
 	return channel.Blob{}, false
 }
+
+// remoteImageRoutes binds the remote image route (remote_image.go) on s.handle, fetching through s.remoteImages, the
+// fetcher the channel pictures share; service.go's New calls it by this name.
+func (s *Service) remoteImageRoutes() { bindRemoteImageRoute(s.handle, s.remoteImages, s.logf) }
+
+// remoteImageDoH is that fetcher's DoH: remote_images.doh in s.repositoryConfig, read when one is needed.
+func (s *Service) remoteImageDoH() string { return remoteImageDoHIn(s.repositoryConfig) }
