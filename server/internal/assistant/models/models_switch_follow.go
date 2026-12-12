@@ -24,8 +24,9 @@ type SwitchAllConversationHost interface {
 	SwitchAllConversation(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
 }
 
-// FollowAcrossAgentsHost says whether assistant.follow_defaults_across_agents is on: a conversation whose defaults run
-// another kind of agent then follows them too, handed off on its next message. A host without it keeps it off.
+// FollowAcrossAgentsHost says whether a conversation whose defaults run another kind of agent can follow them too,
+// handed off on its next message: assistant.follow_defaults_across_agents is on and conversation segments are enabled
+// (a handoff is a segment switch, so without segments none would start). A host without it keeps it off.
 type FollowAcrossAgentsHost interface {
 	FollowAcrossAgents(ctx context.Context) bool
 }
