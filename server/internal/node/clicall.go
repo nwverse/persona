@@ -126,7 +126,7 @@ func (n *Node) runtimeWorkerBoundToSession(h *runtimeConn, session string) bool 
 	if h == nil || !h.assistant() || session == "" {
 		return false
 	}
-	if isGuest, _, _, tools, _ := n.guestSessionInfo(session, ""); isGuest {
+	if isGuest, _, kind, tools, _ := n.guestSessionInfo(session, ""); isGuest {
 		if !runtimeSessionID(session) {
 			return false
 		}
@@ -138,7 +138,7 @@ func (n *Node) runtimeWorkerBoundToSession(h *runtimeConn, session string) bool 
 		if known && owner != h {
 			return false
 		}
-		if checkGuestTools(tools) == nil {
+		if checkGuestToolsForKind(kind, tools) == nil {
 			return owner == h && n.runtimeSupportsGuest(h)
 		}
 		return true
@@ -625,8 +625,8 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 					return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: not connected", 0)
 				}
 				var res proto.ToolResult
-				isGuest, _, _, guestTools, _ := n.guestSessionInfo(auth.sessionID, n.mcpCallerCwd(c, auth.sessionID))
-				if isGuest && (checkGuestTools(guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
+				isGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(auth.sessionID, n.mcpCallerCwd(c, auth.sessionID))
+				if isGuest && (checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
 					return toolVisibilityDenied()
 				}
 				mcpSID := auth.sessionID
@@ -686,9 +686,9 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 				return toolVisibilityDenied()
 			}
 			var res proto.ToolResult
-			isGuest, _, _, guestTools, _ := n.guestSessionInfo(session, n.mcpCallerCwd(c, session))
+			isGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(session, n.mcpCallerCwd(c, session))
 			paneGuest := !isAsstCaller && req.SessionID == "" && req.Pane != "" && session == n.paneCaller(req.Pane)
-			if isGuest && ((!isAsstCaller && !paneGuest) || checkGuestTools(guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
+			if isGuest && ((!isAsstCaller && !paneGuest) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
 				return toolVisibilityDenied()
 			}
 			mcpSID := session

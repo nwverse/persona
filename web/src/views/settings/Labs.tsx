@@ -19,6 +19,7 @@ import { SIDEBAR_DERIVED_NAV_ID, sidebarDerivedNavLabsSource } from "../../lib/l
 import { VERIFY_DRAWER_LABS_ID, verifyDrawerLabsSource } from "../../lib/labs-verify-drawer";
 import { todoDetailLayoutLabsSource } from "../../lib/labs-todo-detail-layout";
 import { reviewReportLabsSource } from "../../lib/labs-review-report";
+import { sessionInsightsLabsSource } from "../../lib/labs-session-insights";
 import { readableWorkRowsLabsSource } from "../../lib/labs-readable-work-rows";
 import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
 import { normalizeVisualAnswersDensity, visualAnswersLabsSource } from "../../lib/labs-visual-answers";
@@ -43,6 +44,7 @@ const codeProjects = codeProjectsLabsSource();
 const verifyDrawer = verifyDrawerLabsSource();
 const todoDetail = todoDetailLayoutLabsSource();
 const reviewReport = reviewReportLabsSource();
+const sessionInsights = sessionInsightsLabsSource();
 const assistantSources = {
   timeline_highlights: timelineHighlightsLabsSource,
   collaboration_roles: collaborationRolesLabsSource,
@@ -119,6 +121,7 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
       <div key={`${SIDEBAR_DERIVED_NAV_ID}:${manager}`} className="mb-6"><ConfigurationForm source={sidebarDerivedNavLabsSource(manager)} tocTitle={labTocTitle} /></div>
       <div key={VERIFY_DRAWER_LABS_ID} data-settings-group="verify-drawer-lab" className="mb-6"><ConfigurationForm source={verifyDrawer} tocTitle={labTocTitle} /></div>
       <div key={reviewReport.key} data-settings-group="review-report-lab" className="mb-6"><ConfigurationForm source={reviewReport} tocTitle={labTocTitle} /></div>
+      <div key={sessionInsights.key} data-settings-group="session-insights-lab" className="mb-6"><ConfigurationForm source={sessionInsights} tocTitle={labTocTitle} /></div>
     </>
   );
 }

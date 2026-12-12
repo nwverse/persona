@@ -144,5 +144,7 @@
   "sidebar_conversation_tree_preview_recent": "周末徒步计划",
   "sidebar_conversation_tree_preview_plain": "参观图书馆",
   "sidebar_conversation_tree_preview_task": "选个集合时间",
-  "sidebar_conversation_tree_preview_agent": "查天气预报"
+  "sidebar_conversation_tree_preview_agent": "查天气预报",
+  "assistant_token_speed": "在助手对话中显示生成速度 (TPS)",
+  "assistant_token_speed_hint": "在 Persona 对话输入框上方显示实时与上一轮生成速度（tok/s），点击可查看速度详情。Agent 会话默认始终显示。仅保存在当前浏览器。"
 }

@@ -823,6 +823,48 @@ func TestFleetAutonomyModelProfileClearCaptureDeactivate(t *testing.T) {
 	}
 }
 
+func TestModelTierEffortSettingRoundTrip(t *testing.T) {
+	s, hub, store, _, _, _ := newFleetHarness(t, true)
+	ctx := t.Context()
+	if err := store.PutSetting(ctx, models.LaunchersManagedKey, []models.StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{
+		Name: "gateway", Kind: "launcher", Agent: "claude", Model: "example-no-thinking", BaseURL: "https://api.example.com",
+		Models: []proto.ProviderModel{{ID: "example-no-thinking", NoEffort: true}},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	profiles := models.ModelProfiles{Revision: 1, Profiles: []models.ModelProfile{
+		{ID: "economy", Name: "Economy", Tiers: map[string]models.ModelTier{"core": {Launcher: "gateway", Model: "example-no-thinking"}}},
+		{ID: "performance", Name: "Performance", Tiers: map[string]models.ModelTier{"core": {Launcher: "claude", Effort: "legacy-invalid"}}},
+	}}
+	if err := store.PutSetting(ctx, models.ModelProfilesKey, profiles); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: "economy"}); err != nil {
+		t.Fatal(err)
+	}
+	call := assistant.ToolCall{MachineID: "server", SessionID: "main-1", Name: "persona_settings"}
+	call.Arguments = json.RawMessage(`{"action":"set","key":"model_profiles.tiers","value":{"tier":"core","effort":"low","profiles":["economy"]}}`)
+	if res, _, card := runToolWithCardDeny(t, s, hub, call); !res.IsError || card {
+		t.Fatalf("unsupported effort reached approval: %+v", res)
+	}
+	call.Arguments = json.RawMessage(`{"action":"set","key":"model_profiles.tiers","value":{"tier":"core","effort":"none","profiles":["economy"]}}`)
+	if res, _, card := runToolWithCardDeny(t, s, hub, call); res.IsError || card {
+		t.Fatalf("persona_settings refused none: %+v", res)
+	}
+	var saved models.ModelProfiles
+	if ok, err := store.Setting(ctx, models.ModelProfilesKey, &saved); err != nil || !ok {
+		t.Fatalf("read saved profiles: found %v, error %v", ok, err)
+	}
+	if len(saved.Profiles) != 2 || saved.Profiles[0].ID != "economy" || saved.Profiles[0].Tiers["core"].Effort != "none" ||
+		saved.Profiles[1].ID != "performance" || saved.Profiles[1].Tiers["core"].Effort != "legacy-invalid" {
+		t.Fatalf("saved profiles = %+v", saved)
+	}
+	call.Arguments = json.RawMessage(`{"action":"get","key":"model_profiles.tiers"}`)
+	if res := s.Tool(ctx, call); res.IsError || !strings.Contains(toolText(res), "example-no-thinking · none") {
+		t.Fatalf("get omitted the saved effort: %+v", res)
+	}
+}
+
 func TestFleetAutonomyPayloadGuardsEndToEnd(t *testing.T) {
 	s, hub, store, _, _, _ := newFleetHarness(t, true)
 

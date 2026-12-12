@@ -3875,8 +3875,8 @@ type Avatar struct {
 	Path string `json:"path,omitempty"`
 }
 
-// Thumbnail: A small picture at the row's start: an https image the app loads without any credentials, or (UI version
-// 6) a ref the extension serves (ui.image) through the hub; exactly one of url and ref.
+// Thumbnail: A small picture at the start of a row or header: an https image the app loads without any credentials,
+// or (UI version 6) a ref the extension serves (ui.image) through the hub; exactly one of url and ref.
 type Thumbnail struct {
 	URL    string `json:"url,omitempty"`
 	Aspect string `json:"aspect,omitempty"`
