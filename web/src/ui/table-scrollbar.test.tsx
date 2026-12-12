@@ -48,6 +48,7 @@ const wideTable = ["| Path | Finding | Link |", "| --- | --- | --- |", "| a | b 
 let host: HTMLDivElement;
 let chat: HTMLDivElement;
 let root: Root;
+let finePointer = true;
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -55,6 +56,13 @@ beforeEach(() => {
   FakeIntersection.all = [];
   vi.stubGlobal("ResizeObserver", FakeResize);
   vi.stubGlobal("IntersectionObserver", FakeIntersection);
+  finePointer = true;
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(pointer: fine)" && finePointer,
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   host = document.createElement("div");
   host.style.position = "relative";
@@ -127,6 +135,8 @@ describe("pinned table scrollbar", () => {
   });
 
   it("shows the bar while the table crosses the bottom edge, and removes it once the table's own bar is on screen", () => {
+    // the chat sits on a page or panel of its own color; the scroll box itself is see-through
+    host.style.backgroundColor = "rgb(247, 247, 249)";
     const [table] = render(wideTable);
     size(table, 1200, 600);
     laidOut(table);
@@ -145,6 +155,8 @@ describe("pinned table scrollbar", () => {
     expect(bar.style.width).toBe("600px");
     expect((bar.firstElementChild as HTMLElement).style.width).toBe("1200px");
     expect(bar.className).toContain("overflow-x-auto");
+    // its band hides the cut-off row under the thumb, in the color behind the chat
+    expect(bar.style.backgroundColor).toBe("rgb(247, 247, 249)");
     // a pointer aid only: hidden from screen readers, out of the tab order
     expect(bar.getAttribute("aria-hidden")).toBe("true");
     expect(bar.tabIndex).toBe(-1);
@@ -258,6 +270,14 @@ describe("pinned table scrollbar", () => {
     size(table, 1200, 700);
     act(() => chatSize!.report([], chatSize as unknown as ResizeObserver));
     expect(bars()[0].style.width).toBe("700px");
+  });
+
+  it("adds nothing under a touch screen, which swipes the table itself", () => {
+    finePointer = false;
+    const [table] = render(wideTable);
+    size(table, 1200, 600);
+    laidOut(table);
+    expect(FakeIntersection.all).toHaveLength(0);
   });
 
   it("leaves tables outside a chat, and in a box of their own inside one, alone", () => {

@@ -12,8 +12,9 @@
 // the bar, and one chat shows one bar even so (a table in another table's cell crosses with it). A crossing shorter
 // than PIN_DELAY shows nothing: a streaming table growing past the edge before the chat follows it, a jump gliding by.
 //
-// The bar is the browser's own scrollbar, the same thin themed one as the table's, on an empty box as wide as the table
-// that scrolls as far, so a drag, a click on the track and a sideways wheel work as on the table. It is a pointer aid:
+// The bar is the browser's own scrollbar (drawn to show without a scroll first: styles.css) on an empty box as wide as
+// the table that scrolls as far, so a drag, a click on the track and a sideways wheel work as on the table. It is for a
+// mouse or a trackpad (a fine pointer); a touch screen swipes the table itself. It is a pointer aid:
 // hidden from screen readers, out of the tab order and never taking the focus (the composer keeps it); the table keeps
 // its keyboard scrolling. It sits in the chat's scroll box after the messages, on a sticky line of no height: a wheel or
 // a swipe over it still scrolls the chat, the floating pills stay over it, and a copy, a share image or an export of a
@@ -33,10 +34,21 @@ export interface TableScrollbarPin {
   stop(): void;
 }
 
-/** Watches a table in a chat; undefined for a table elsewhere (a document, a card's own scroll box, a fold). */
+/** The first background color behind an element that is not see-through, read as a bar shows. */
+function backdrop(from: Element): string {
+  for (let el: Element | null = from; el; el = el.parentElement) {
+    const color = getComputedStyle(el).backgroundColor;
+    if (color && color !== "transparent" && !/^rgba\(.*,\s*0\)$|\/\s*0\)$/.test(color)) return color;
+  }
+  return "";
+}
+
+/** Watches a table in a chat; undefined for a table elsewhere (a document, a card's own scroll box, a fold) or under a touch screen. */
 export function pinTableScrollbar(table: HTMLTableElement): TableScrollbarPin | undefined {
   const chat = table.parentElement?.closest(SCROLL_BOXES);
   if (!chat?.hasAttribute("data-chat-scroll") || typeof IntersectionObserver === "undefined") return undefined;
+  // a touch screen swipes the table itself, and draws scrollbars only while they scroll
+  if (!globalThis.matchMedia?.("(pointer: fine)").matches) return undefined;
   let watch: IntersectionObserver | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let line: HTMLDivElement | undefined;
@@ -81,6 +93,8 @@ export function pinTableScrollbar(table: HTMLTableElement): TableScrollbarPin | 
     const run = document.createElement("div");
     run.className = "h-px";
     bar.append(run);
+    // the band under the thumb hides the cut-off row under it, in the color the chat sits on (a page, a panel, a dialog)
+    bar.style.backgroundColor = backdrop(chat);
     line.append(bar);
     chat.append(line);
     place();
