@@ -24,9 +24,10 @@ func TestFoldFleetCountsCrossMachineTodoLinkedChildOnce(t *testing.T) {
 	if got := fold.TodoLinked()["conv"].Working; got != 1 {
 		t.Fatalf("cross-machine todo-linked = %+v, want one working", fold.TodoLinked())
 	}
-	fold.Apply([]proto.Session{parent})
-	if parent.Children().Working != 1 {
-		t.Fatalf("folded children = %+v, want the cross-machine child", parent.Children())
+	rows := []proto.Session{parent}
+	fold.Apply(rows)
+	if rows[0].Children().Working != 1 {
+		t.Fatalf("folded children = %+v, want the cross-machine child", rows[0].Children())
 	}
 }
 
