@@ -36,10 +36,14 @@ func codexHookBinary(path string) bool {
 	return name == "persona-node" || name == "personad"
 }
 
-func codexHookCommandLine(dir, bin string) string {
-	return codexHookCommandLineFor(dir, bin, CodexHookCommand)
+func codexHookHandlerBinary(path string) bool {
+	name := strings.TrimSuffix(strings.ToLower(crossBaseName(path)), ".exe")
+	name = strings.TrimSuffix(name, ".cmd")
+	return codexHookBinary(name) || name == codexHookLauncherBase
 }
 
+// codexHookCommandLineFor builds the session-scoped write-boundary hook command. Its declaration and trust are scoped
+// to one Codex session; the persistent observation hooks use codexHookCommandLine's stable launcher instead.
 func codexHookCommandLineFor(dir, bin, command string) string {
 	name := "persona-node"
 	if runtime.GOOS == "windows" {
@@ -65,7 +69,14 @@ func (n *Node) ensureCodexHooks(homes []string) {
 	if !codexHookBinary(n.bin) {
 		return
 	}
-	command := codexHookCommandLine(n.dir, n.bin)
+	command, err := codexHookCommandLine(n.home, n.dir, n.bin)
+	if err != nil {
+		n.logf("codex hook launcher: %v", err)
+		return
+	}
+	if command == "" {
+		return
+	}
 	install := func(home string) []string {
 		path := filepath.Join(home, "hooks.json")
 		if real, err := filepath.EvalSymlinks(path); err == nil {
@@ -97,7 +108,7 @@ func personaCodexHook(raw json.RawMessage) bool {
 	if len(words) > 0 && (words[0] == "exec" || words[0] == "&") {
 		words = words[1:]
 	}
-	if len(words) < 2 || !codexHookBinary(words[0]) {
+	if len(words) < 2 || !codexHookHandlerBinary(words[0]) {
 		return false
 	}
 	if words[1] == CodexHookCommand {

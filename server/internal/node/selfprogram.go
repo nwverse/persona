@@ -10,8 +10,10 @@ import (
 
 // The node knows its own program two ways (#10365). exe is the file itself, links followed: what an update replaces
 // (never a link to it) and what macOS attributes Full Disk Access to. bin is how the processes the node starts are
-// told to run it: a managed launcher's typed command, codex-start and tab-start lines, the generated hooks, settings
-// and MCP configs, and the companions it supervises (`--personad-bin`). A terminal can run somewhere that sees the
+// told to run it: a managed launcher's typed command, codex-start and tab-start lines, the generated Claude and other
+// hooks, settings and MCP configs, and the companions it supervises (`--personad-bin`). Codex observation hooks instead
+// name a stable launcher that forwards to bin (codexhook_launcher.go), because their command is also a trust identity.
+// A terminal can run somewhere that sees the
 // home only as $HOME names it, such as a container that
 // mounts the home at /home/me while the host reaches it through /home/me -> /data/home/me: there the resolved file's
 // path does not exist ("No such file or directory"), though the data directory, where the start files are, does.
