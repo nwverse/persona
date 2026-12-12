@@ -78,6 +78,37 @@ func TestClientCompatibilityPausesAutomaticUpdates(t *testing.T) {
 	}
 }
 
+func TestClientCompatibilityNotifiesOnlyForNewImpact(t *testing.T) {
+	server, _, _ := compatibilityHub(t)
+	updater := server.upd
+	var notices int
+	updater.notify = func(string, string) { notices++ }
+	old := server.apps.byCred["tablet"]
+	old.MinHubProtocol = proto.Protocol + 1
+	server.apps.byCred["tablet"] = old
+	check := func(wantNotices int) {
+		t.Helper()
+		if _, err := updater.check(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		updater.noteHeld(t.Context())
+		if notices != wantNotices || updater.wantsAuto() != (wantNotices == 0) {
+			t.Fatalf("unexpected automatic decision: notices=%d, status=%+v", notices, updater.view().Upgrade)
+		}
+	}
+	check(0)
+	if view := updater.view(); view.ConfirmClientCompat != "" || view.Upgrade.PreviouslyIncompatibleCount != 1 {
+		t.Fatal("an already incompatible app prompted for confirmation")
+	}
+	old.MinHubProtocol = 0
+	server.apps.byCred["first"] = old
+	check(1)
+	check(1)
+	server.apps.byCred["second"] = old
+	check(2)
+	check(2)
+}
+
 func TestClientCompatibilityConfirmationScope(t *testing.T) {
 	server, _, execs := compatibilityHub(t)
 	updater := server.upd

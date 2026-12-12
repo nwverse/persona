@@ -17,7 +17,7 @@ import (
 )
 
 func TestDevelopmentCompatibility(t *testing.T) {
-	for _, scenario := range []string{"latest", "automatic", "new commit", "backup failed", "new device during backup", "restore"} {
+	for _, scenario := range []string{"latest", "automatic", "new commit", "self-check failed", "backup failed", "new device during backup", "restore"} {
 		t.Run(scenario, func(t *testing.T) {
 			server, target, execs := compatibilityHub(t)
 			updater := server.upd
@@ -118,8 +118,20 @@ func TestDevelopmentCompatibility(t *testing.T) {
 				}
 				return
 			}
+			if scenario == "self-check failed" {
+				if err := os.WriteFile(filepath.Join(stage, "reject-preflight"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			postCompatibility(t, updater, confirm, http.StatusOK)
+			wantBackups := 1
 			switch scenario {
+			case "self-check failed":
+				wantBackups = 0
+				waitForUpdate(t, updater, "candidate refusal", func() bool { return updater.view().State == "failed" })
+				if refused := updater.view(); refused.CanUpdate || refused.ConfirmClientCompat != "" || refused.Upgrade.Risk != proto.HubUpgradeRiskHardBlock {
+					t.Fatal("confirmation bypassed a failed self-check")
+				}
 			case "backup failed":
 				waitForUpdate(t, updater, "backup refusal", func() bool { return updater.view().State == "failed" })
 			case "new device during backup":
@@ -134,10 +146,10 @@ func TestDevelopmentCompatibility(t *testing.T) {
 					t.Fatalf("wrong confirmed adoption: %+v, %v", pending.Development, err)
 				}
 			}
-			if builds != 1 || resolutions != before || backups != 1 {
+			if builds != 1 || resolutions != before || backups != wantBackups {
 				t.Fatalf("confirmed stage was not reused: builds=%d resolves=%d (was %d) backups=%d", builds, resolutions, before, backups)
 			}
-			if scenario == "backup failed" || scenario == "new device during backup" {
+			if scenario == "self-check failed" || scenario == "backup failed" || scenario == "new device during backup" {
 				if data, err := os.ReadFile(target); err != nil || !strings.Contains(string(data), "echo old") || len(execs()) != 0 || update.HasPendingRecovery(updater.dir) {
 					t.Fatal("unsafe switch after backup", err)
 				}
@@ -158,6 +170,7 @@ func developmentCompatibilityFixture(dir string, input map[string]any, result an
 	}
 	program := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = hub ]; then
+    [ ! -f "${0%%/*}/reject-preflight" ] || exit 1
     read -r request || :
     case "$request" in *'"protocol":%d'*'"clients":['*) ;; *) exit 1 ;; esac
     echo '{"format":1,"checks":[{"category":"client","severity":"blocking","code":"client_incompatible","next_step":"update_client"}]}'
