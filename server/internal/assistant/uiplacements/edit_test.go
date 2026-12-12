@@ -59,7 +59,6 @@ func TestClientEditsRequireAcceptedAndRecommendedHosts(t *testing.T) {
 		{"inapplicable move", webOnly, both, uiplacements.NewMoveBefore(compact, model), "invalid invalid_operation order"},
 		{"inapplicable anchor", both, webOnly, uiplacements.NewMoveBefore(target("ios:compact", model), meter), "conflict anchor_unavailable"},
 		{"inapplicable adoption", webOnly, webOnly, adopt, "invalid invalid_operation confirmation"},
-		{"inapplicable reset", both, webOnly, uiplacements.NewClearOverride(uiplacements.NewConfirmation(compact, uiplacements.ParseLeaf("visibility"))), "invalid invalid_operation override"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := domaintest.Fails(t, decide(test.accepted, test.recommended, test.command)); got != test.want {
@@ -71,4 +70,13 @@ func TestClientEditsRequireAcceptedAndRecommendedHosts(t *testing.T) {
 		domaintest.Ok(t, decide(webOnly, both, hide(target(scope, meter))))
 	}
 	domaintest.Ok(t, decide(webOnly, both, adopt, hide(compact), uiplacements.NewMoveBefore(compact, model)))
+
+	t.Run("reset can remove a previously supported anchor", func(t *testing.T) {
+		moved := domaintest.Ok(t, decide(both, both, uiplacements.NewMoveBefore(target("ios:compact", model), meter)))
+		clearOrder := uiplacements.NewClearOverride(uiplacements.NewConfirmation(compact, uiplacements.ParseLeaf("order")))
+		batch := uiplacements.NewBatch(owner, fresh, []uiplacements.Command{clearOrder})
+		rec := uiplacements.NewRecommendation(digest, webOnly, nil)
+		next := domaintest.Ok(t, uiplacements.ParseRevision("reset"))
+		domaintest.Ok(t, uiplacements.Decide(moved, rec, batch, next))
+	})
 }

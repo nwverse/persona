@@ -518,6 +518,9 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     expect(buildAdoptAndReorderOps(snapshot, region, order, pending, TASKS_ID, share, "after")).toEqual([
       ...buildAdoptEntryOps(snapshot, region, share), move(share, TASKS_ID),
     ]);
+    expect(buildAdoptAndReorderOps(snapshot, region, order, pending, share, files, "after")).toEqual([
+      ...buildAdoptEntryOps(snapshot, region, share), move(files, share), move(TASKS_ID, files),
+    ]);
     expect(buildAdoptAndReorderOps(snapshot, region, order, pending, files, TASKS_ID)).toEqual([move(files, TASKS_ID)]);
     expect(buildAdoptAndReorderOps(snapshot, region, order, pending, share, TASKS_ID, "after")).toEqual([]);
   });

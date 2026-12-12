@@ -230,7 +230,7 @@ func (c Confirmation) valid(r Recommendation) bool {
 	}
 	switch c.leaf.leaf {
 	case "binding", "visibility", "order":
-		return !t.key.IsNone() && t.location.scope.allowsBinding(t.active(r).entry(t.entryID()).binding)
+		return !t.key.IsNone() && !t.active(r).entry(t.entryID()).binding.IsNone()
 	case "limit", "variant":
 		return t.key.IsNone()
 	}
@@ -298,6 +298,9 @@ func (c adoption) edit(l *Layout, r Recommendation) Fail {
 func adoptLeaf(l *Layout, r Recommendation, c Confirmation) Fail {
 	t := c.target
 	recommended := t.active(r)
+	if !t.key.IsNone() && !t.location.scope.allowsBinding(recommended.entry(t.entryID()).binding) {
+		return bad("confirmation")
+	}
 	bucket := l.baseline.at(t.location)
 	before := combine(t.location, l.baseline.layers(t.location))
 	switch c.leaf.leaf {

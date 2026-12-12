@@ -14,7 +14,7 @@ import {
 import { changeEntry, entriesOf, moveEntry, written } from "../../lib/overview-edit";
 import type { SavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
 import type { PrivatePlacements, PublicPlacements } from "../../lib/ui-placements-client";
-import { copyUIPlacementRegion, placementHostsMatchScope, placementOrderEdits, type UIPlacementEdit } from "../../lib/ui-placements-edits";
+import { copyUIPlacementRegion, placementOrderEdits, type UIPlacementEdit } from "../../lib/ui-placements-edits";
 import { bundledConversationTasks } from "../../lib/ui-placements-legacy-compat";
 import {
   projectUIPlacements,
@@ -407,10 +407,18 @@ export function buildResetRegionOps(
   scope: UIPlacementScope,
   recognizedEntryIds: ReadonlySet<string>,
 ): UIPlacementEdit[] {
-  const layers = scopeLayers(scope);
-  if (!snapshot.recommendation.baseline.some((bucket) => bucket.region_id === regionId && layers.includes(bucket.scope))) return [];
-  const recommended = recommendedEntriesAt(snapshot, regionId, scope);
-  const active = (id: UIPlacementID) => recognizedEntryIds.has(id) && placementHostsMatchScope(scope, recommended.get(id)?.hosts ?? []);
+  const layers = new Set(scopeLayers(scope));
+  const recBuckets = snapshot.recommendation.baseline.filter(
+    (bucket) => bucket.region_id === regionId && layers.has(bucket.scope),
+  );
+  if (!recBuckets.length) return [];
+
+  const activeEntryIds = new Set<string>();
+  for (const bucket of recBuckets) {
+    for (const entry of bucket.entries ?? []) {
+      if (entry.binding !== undefined) activeEntryIds.add(entry.id);
+    }
+  }
   const allowedVariants = new Set(offeredVariantsAt(snapshot, regionId, scope));
 
   const ops: UIPlacementEdit[] = [];
@@ -425,7 +433,8 @@ export function buildResetRegionOps(
       if (
         entry.visibility !== undefined &&
         UIPLACEMENT_VISIBILITIES.includes(entry.visibility) &&
-        active(entry.id) &&
+        recognizedEntryIds.has(entry.id) &&
+        activeEntryIds.has(entry.id) &&
         !clearedVis.has(entry.id)
       ) {
         clearedVis.add(entry.id);
@@ -433,7 +442,7 @@ export function buildResetRegionOps(
       }
     }
     for (const entryId of bucket.order ?? []) {
-      if (active(entryId) && !clearedOrder.has(entryId)) {
+      if (recognizedEntryIds.has(entryId) && activeEntryIds.has(entryId) && !clearedOrder.has(entryId)) {
         clearedOrder.add(entryId);
         ops.push({ op: "clear_override", target: { region_id: regionId, id: entryId }, leaf: "order" });
       }
@@ -564,10 +573,10 @@ export function buildAdoptAndReorderOps(
   if (!desired.length) return [];
   const needed = participants.filter((id) => pending.has(id));
   if (!needed.length) return placementOrderEdits(regionId, participants, desired);
-  const afterAdoption = [...participants.filter((id) => !pending.has(id)), ...needed];
+  const liveOrder = participants.filter((id) => !pending.has(id));
   return [
     adoptBindings(snapshot, regionId, needed),
-    ...placementOrderEdits(regionId, afterAdoption, desired),
+    ...placementOrderEdits(regionId, liveOrder, desired),
   ];
 }
 

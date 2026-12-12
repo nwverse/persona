@@ -24,7 +24,7 @@ export function scopePlacementEdit(edit: UIPlacementEdit, scope: UIPlacementScop
 
 type CanonicalState = { layout: UIPlacementLayout; recommendation: UIPlacementRecommendation };
 
-export function placementHostsMatchScope(scope: UIPlacementScope, hosts: readonly string[]): boolean {
+function placementHostsMatchScope(scope: UIPlacementScope, hosts: readonly string[]): boolean {
   const separator = scope.indexOf(":");
   return separator < 0 ? hosts.length > 0 : hosts.includes(scope.slice(0, separator));
 }
@@ -92,9 +92,10 @@ export function placementOrderEdits(
     const id = desiredOrder[i];
     const before_id = desiredOrder[i + 1];
     const index = currentOrder.indexOf(id);
-    if (currentOrder[index + 1] === before_id) continue;
-    currentOrder.splice(index, 1);
-    currentOrder.splice(currentOrder.indexOf(before_id), 0, id);
+    if (index >= 0 && currentOrder[index + 1] === before_id) continue;
+    if (index >= 0) currentOrder.splice(index, 1);
+    const anchor = currentOrder.indexOf(before_id);
+    if (anchor >= 0) currentOrder.splice(anchor, 0, id);
     operations.push({ op: "move_before", target: { region_id, id }, before_id });
   }
   return operations;
