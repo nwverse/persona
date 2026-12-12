@@ -24,6 +24,7 @@ import { launcherBlock } from "../../lib/launcher-health";
 import { providersPath } from "../../lib/readiness";
 import { settingsHref } from "../settings/nav";
 import { NewAgentModel } from "../NewAgentModel";
+import { Segmented } from "../assistant/parts";
 import { refreshAssistant, useStore } from "../../lib/store";
 import type { Launcher, Machine, Session } from "../../lib/types";
 import { agentTarget, storedConversationPath } from "../../lib/handoff-memory";
@@ -104,8 +105,6 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
   const box = useRef<HTMLTextAreaElement>(null);
   const focused = useRef(false);
   const mounted = useRef(true);
-  const quickTabRef = useRef<HTMLButtonElement>(null);
-  const agentTabRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     mounted.current = true;
@@ -275,18 +274,6 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
     setDraftMode(next);
   };
 
-  const onTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (e.key === "ArrowLeft" || e.key === "Home") {
-      e.preventDefault();
-      switchMode("quick");
-      quickTabRef.current?.focus();
-    } else if (e.key === "ArrowRight" || e.key === "End") {
-      e.preventDefault();
-      switchMode("agent");
-      agentTabRef.current?.focus();
-    }
-  };
-
   const startAgentDraft = async () => {
     if (!canStartAgent) return;
     setAgentSubmitting(true);
@@ -377,39 +364,22 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
       }
     >
       {!readOnly && (
-        <div role="tablist" className="mb-3 inline-flex rounded-control bg-field p-0.5 text-xs" data-testid="draft-mode-tabs">
-          <button
-            ref={quickTabRef}
-            id="draft-tab-quick"
-            type="button"
-            role="tab"
-            aria-selected={draftMode === "quick"}
-            aria-controls="draft-panel-quick"
-            tabIndex={draftMode === "quick" ? 0 : -1}
-            onClick={() => switchMode("quick")}
-            onKeyDown={onTabKeyDown}
-            className={cx("rounded-[6px] px-2.5 py-1 font-medium transition-colors", draftMode === "quick" ? "bg-surface text-ink shadow-hairline" : "text-ink-3 hover:text-ink")}
-          >
-            {t("inbox-inboxdialogs.mode_quick")}
-          </button>
-          <button
-            ref={agentTabRef}
-            id="draft-tab-agent"
-            type="button"
-            role="tab"
-            aria-selected={draftMode === "agent"}
-            aria-controls="draft-panel-agent"
-            tabIndex={draftMode === "agent" ? 0 : -1}
-            onClick={() => switchMode("agent")}
-            onKeyDown={onTabKeyDown}
-            className={cx("rounded-[6px] px-2.5 py-1 font-medium transition-colors", draftMode === "agent" ? "bg-surface text-ink shadow-hairline" : "text-ink-3 hover:text-ink")}
-          >
-            {t("inbox-inboxdialogs.mode_agent")}
-          </button>
+        <div className="mb-3 inline-flex">
+          <Segmented
+            label={t("inbox-inboxdialogs.mode_label")}
+            value={draftMode}
+            onChange={switchMode}
+            options={[
+              { v: "quick", label: t("inbox-inboxdialogs.mode_quick"), testId: "draft-mode-quick" },
+              { v: "agent", label: t("inbox-inboxdialogs.mode_agent"), testId: "draft-mode-agent" },
+            ]}
+            compact
+            testId="draft-mode-tabs"
+          />
         </div>
       )}
       {draftMode === "agent" ? (
-        <div id="draft-panel-agent" role="tabpanel" aria-labelledby="draft-tab-agent">
+        <div id="draft-panel-agent">
           {agentStarted ? (
             <div role="status" className="rounded-[10px] bg-accent-tint px-3.5 py-3 text-xs leading-relaxed text-ink" data-testid="draft-agent-started">
               <p className="font-medium text-accent-ink"><Spark />{t("inbox-inboxdialogs.agent_started")}</p>
@@ -491,7 +461,7 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
           )}
         </div>
       ) : (
-        <div id="draft-panel-quick" role="tabpanel" aria-labelledby="draft-tab-quick">
+        <div id="draft-panel-quick">
           {agentText && agent && (agent.note || agent.session_id) && (
             <div className="mb-3 rounded-[10px] bg-accent-tint px-3 py-2.5">
               {agent.note && <p className="text-[12px] leading-relaxed text-ink-2"><Spark />{agent.note}</p>}
