@@ -1378,7 +1378,7 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 		operation = c.Switch.OperationID
 	}
 	startupRefused := outcome == "rejected" && logicalStartupRefused(sendErr)
-	if startupRefused && operation == "" {
+	if startupRefused {
 		outcome = db.ConversationDeliveryStartupRefused
 	}
 	if err = delivery.ResolveClaimedConversationDelivery(ctx, c.MachineID, c.SessionID, c.Epoch, *input, operation, outcome); err != nil {
@@ -1390,7 +1390,7 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 			return err
 		}
 		s.logicalRebind(ctx, next)
-		if operation != "" && outcome == "rejected" && clearIntent(c.Switch) == nil {
+		if operation != "" && (outcome == "rejected" || startupRefused) && clearIntent(c.Switch) == nil {
 			detail := "first turn refused"
 			if sendErr != nil {
 				if text := strings.TrimSpace(logicalSwitchErrorText(sendErr)); text != "" {
