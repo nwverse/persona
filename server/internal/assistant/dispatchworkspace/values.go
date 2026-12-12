@@ -55,7 +55,7 @@ func directoryRule(parts []fail.Invalid, raw string) []fail.Invalid {
 // Wire is the directory as the wire carries it. Adapters only.
 func (x Directory) Wire() string { return x.directory }
 
-// Subpath is a clean relative path inside a Space. The zero Subpath means the Space's default output directory.
+// Subpath is a clean relative path inside a Space. The zero Subpath is the Space's default output directory.
 type Subpath struct{ subpath string }
 
 // ParseSubpath validates raw as the relative path a task may write below its Space. Empty selects the default output
