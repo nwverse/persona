@@ -128,9 +128,8 @@ func ObserveWatch(w db.ParkWatchCondition, prev db.ParkWatchObservation, result 
 		runErr = errInvalidWatchResult
 	}
 	if runErr != nil {
-		terminal := errors.Is(runErr, errInvalidWatchResult)
 		next.Failure = &assistantwire.TodoWaitWatchFailure{Code: watchFailureCode(runErr), Message: watchFailureMessage(runErr, result, "")}
-		next.FailureTerminal = terminal
+		next.FailureTerminal = errors.Is(runErr, errInvalidWatchResult)
 		next.Failures++
 		return next
 	}
@@ -192,4 +191,60 @@ func PreflightWatch(w db.ParkWatchCondition, result proto.RoutineCheckResult, ru
 		return errors.New("watch preflight failed")
 	}
 	return fmt.Errorf("watch preflight failed: %s", observed.Failure.Message)
+}
+
+// CheckCall is the node RPC used to run one watch command.
+type CheckCall func(ctx context.Context, machine, method string, params, out any) error
+
+// RunWatchCheck executes one observation through the node path with the same timeout as polling. available reports
+// whether an announced node supports command watches. It never executes on the hub.
+func RunWatchCheck(ctx context.Context, w *db.ParkWatchCondition, call CheckCall, available bool) (proto.RoutineCheckResult, error) {
+	if !available {
+		return proto.RoutineCheckResult{}, ErrWatchUnavailable
+	}
+	cctx, cancel := context.WithTimeout(ctx, time.Duration(w.Timeout+3)*time.Second)
+	defer cancel()
+	var result proto.RoutineCheckResult
+	err := call(cctx, w.Machine, proto.MethodWatchCheck,
+		proto.RoutineCheckParams{Command: w.Command, Timeout: w.Timeout, Match: w.Match}, &result)
+	return result, err
+}
+
+// EpisodeDecision is the caller's row/park action after one observation.
+type EpisodeDecision struct {
+	Alert        bool
+	TerminalStop bool
+	FailedWait   bool
+	WakeKey      string
+}
+
+// DecideEpisode maps an observation and the previous ledger to the poll row action. agentWait marks an AgentWait
+// whose outcome is still open; the fixed threshold is shared with the three-failure alert.
+func DecideEpisode(o, prev db.ParkWatchObservation, agentWait bool) EpisodeDecision {
+	d := EpisodeDecision{FailedWait: agentWait && o.Failures >= 3}
+	if o.Hit {
+		d.WakeKey = "hit@" + o.Result.OutputHash
+	}
+	if o.Failures >= 3 && !prev.FailureTold {
+		d.Alert = true
+		if d.WakeKey == "" {
+			d.WakeKey = "failures"
+		}
+	}
+	if d.FailedWait {
+		d.WakeKey = ""
+	} else if o.Failures >= 3 && o.FailureTerminal {
+		d.TerminalStop = true
+	}
+	return d
+}
+
+// FailureAlertDetail renders the one supervisor signal detail for a failed episode.
+func FailureAlertDetail(o db.ParkWatchObservation, threshold int, limit int) string {
+	if o.Hit || o.Failures < threshold {
+		return ""
+	}
+	return textfmt.Clip(fmt.Sprintf(
+		"Watch command failed %d consecutive times and cannot satisfy the wait; the command may be broken. Last diagnostic: %s",
+		o.Failures, o.FailureMessage()), limit)
 }

@@ -99,10 +99,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 	if err != nil {
 		return err
 	}
-	if approved {
-		return s.preflightParkWatch(ctx, w)
-	}
-	if s.tryAutonomousParkWatch(ctx, ask, w) {
+	if approved || s.tryAutonomousParkWatch(ctx, ask, w) {
 		return s.preflightParkWatch(ctx, w)
 	}
 	if ask.Session == "" {
@@ -213,33 +210,21 @@ func parkWatchPendingError(id string, agent bool) error {
 	return fmt.Errorf("watch pending approval %s; not parked; retry after approval, or withdraw it with ask_user_withdraw (interaction_id %s) if it is no longer needed", id, id)
 }
 
-// runParkWatchCheck executes one watch observation through the same capability and node path as polling. It never
-// runs on the hub. A missing or unsupported node is reported as routinecheck.ErrWatchUnavailable.
 func (s *Service) runParkWatchCheck(ctx context.Context, w *parkWatch) (proto.RoutineCheckResult, error) {
-	cctx, cancel := context.WithTimeout(ctx, time.Duration(w.Timeout+3)*time.Second)
-	defer cancel()
 	call := s.call
 	if s.devs != nil {
 		call = s.nodeCall
 	}
-	var result proto.RoutineCheckResult
-	nodes, announced := s.physicalDevices().(nodeAnnouncer)
-	if !announced || !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatch) {
-		return result, routinecheck.ErrWatchUnavailable
-	}
-	err := call(cctx, w.Machine, proto.MethodWatchCheck, proto.RoutineCheckParams{Command: w.Command, Timeout: w.Timeout, Match: w.Match}, &result)
-	return result, err
+	nodes, ok := s.physicalDevices().(nodeAnnouncer)
+	return routinecheck.RunWatchCheck(ctx, w, call, ok && nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatch))
 }
 
-// preflightParkWatch proves an approved command is runnable before the task is parked. A transport/timeout/
-// unavailable error is not evidence that the command is broken (the node returns exit status as a normal result),
-// so admission proceeds and the poll ledger classifies the transient failure.
 func (s *Service) preflightParkWatch(ctx context.Context, w *parkWatch) error {
-	result, err := s.runParkWatchCheck(ctx, w)
+	r, err := s.runParkWatchCheck(ctx, w)
 	if err != nil {
 		return nil
 	}
-	return routinecheck.PreflightWatch(*w, result, nil)
+	return routinecheck.PreflightWatch(*w, r, nil)
 }
 
 // sweepParkWatches reconstructs jobs from the review ledger and claims due jobs from durable storage.
@@ -313,27 +298,17 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 	s.logf("task %s: watch observation park=%s checked=%s baseline=%t hit=%t failures=%d terminal=%t error=%q", row.TodoID,
 		row.ParkAt.Format(time.RFC3339Nano), next.CheckedAt.Format(time.RFC3339Nano), next.Baseline != "", next.Hit, next.Failures, next.FailureTerminal, next.FailureMessage())
 	agentWaitFailure := next.Failures >= 3 && p.AgentWait != nil && p.AgentWait.Outcome == ""
-	// A command that cannot be fixed by retrying (parse/usage/invalid result) stops polling this episode after the
-	// threshold; the supervisor is woken once and can correct the command and register a fresh park round.
-	terminalWatchFailure := next.Failures >= 3 && next.FailureTerminal
-	wake := ""
-	if next.Hit {
-		wake = "hit@" + result.OutputHash
-	}
-	if next.Failures >= 3 && !prev.FailureTold {
-		wake = "failures"
+	decision := routinecheck.DecideEpisode(next, prev, agentWaitFailure)
+	if decision.Alert {
 		next.FailureTold = true
 	}
-	if agentWaitFailure {
-		row.Stopped = true
-		wake = ""
-	} else if terminalWatchFailure {
+	if decision.FailedWait || decision.TerminalStop {
 		row.Stopped = true
 	}
 	row.NextAt = time.Now().UTC().Add(time.Duration(w.Interval) * time.Second)
 	row.Observation, _ = json.Marshal(next)
-	if wake != "" && row.WakeKey == "" {
-		row.WakeKey = wake
+	if decision.WakeKey != "" && row.WakeKey == "" {
+		row.WakeKey = decision.WakeKey
 	}
 	changed, err := st.FinishParkWatch(ctx, row)
 	if err != nil || !changed {
@@ -353,9 +328,6 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 			p.AgentWait.Outcome = agentWaitOutcomeFailed
 			p.AgentWait.Failure = next.FailureMessage()
 		}
-		// A terminal command failure stops the durable poll row (row.Stopped above) but must not set
-		// p.WatchStopped here: the same round still has to move to reviewPending so wakeParkWatch can deliver the
-		// one supervisor alert. The park/until ledger remains as audit for the supervisor's correction.
 		return true
 	})
 	s.todos.writing.Unlock()
@@ -390,11 +362,7 @@ func (s *Service) wakeParkWatch(ctx context.Context, row db.ParkWatchRow, o park
 	if changed {
 		s.logf("task %s: watch requested review park=%s hit=%t failures=%d terminal=%t", row.TodoID, row.ParkAt.Format(time.RFC3339Nano), o.Hit, o.Failures, o.FailureTerminal)
 		signal := superviseSignal{Todo: row.TodoID, Kind: sigReview, Key: reviewKey(&v), ParkWake: true}
-		if !o.Hit && o.Failures >= 3 {
-			signal.Detail = clip(fmt.Sprintf(
-				"Watch command failed %d consecutive times and cannot satisfy the wait; the command may be broken. Last diagnostic: %s",
-				o.Failures, o.FailureMessage()), 600)
-		}
+		signal.Detail = routinecheck.FailureAlertDetail(o, 3, 600)
 		s.signal(signal)
 	}
 }
