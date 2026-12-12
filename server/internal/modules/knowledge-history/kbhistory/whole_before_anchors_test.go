@@ -63,9 +63,9 @@ func TestWholeWritesBeforeAnchorsFinish(t *testing.T) {
 	record := func(call string) {
 		t.Helper()
 		if len(calls) == 0 {
-			pacer, lock = ht.d.pacer, ht.d.lock
+			pacer, lock = ht.d.remotePacer, ht.d.lock
 		}
-		if lock == nil || pacer == nil || ht.d.pacer != pacer || ht.d.lock != lock || ht.clock.Now().Sub(previous) < 3*time.Second {
+		if lock == nil || pacer == nil || ht.d.remotePacer != pacer || ht.d.lock != lock || ht.clock.Now().Sub(previous) < 3*time.Second {
 			t.Fatalf("lease or pacing changed on %s after %v", call, calls)
 		}
 		previous = ht.clock.Now()
@@ -235,7 +235,7 @@ func TestWholeAndAnchorCheckpointsResumeTogether(t *testing.T) {
 			if files, err := os.ReadDir(historyBackupDir(ht.data)); err != nil || len(files) != 1 {
 				t.Fatalf("expected one backup before resume: %d, %v", len(files), err)
 			}
-			ht.d.pacer = nil
+			ht.d.remotePacer, ht.d.localPacer = nil, nil
 			resumesAt(t, ht, "30", 45)
 			ht.run()
 			if !slices.Equal(cursors, []string{"", "second", "last"}) || ht.src.pages != 4 || ht.d.status(testSource).State != "done" ||
