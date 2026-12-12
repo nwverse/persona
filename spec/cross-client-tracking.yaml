@@ -1,5 +1,38 @@
 schema_version: 1
 items:
+  - id: scheduled-run-outcomes
+    title: Distinguish scheduled run receipts from execution outcomes
+    priority: P1
+    kind: sync-fix
+    client_changes:
+      - Read run_states when present, otherwise runs. Only a confirmed phase earns a success mark.
+      - Keep the execution chat or explicitly identified source chat accessible while the outcome is unknown.
+    impact: People can check progress without assuming a receipt is success or repeating work after a timeout.
+    rollout: Optional execution phases and a complete history alongside the legacy list. No automatic resend for uncertain outcomes.
+    clients:
+      server:
+        status: experiment
+        note: Emits phases, retains the watch across restarts and correlates a late end by the scheduled input.
+      web:
+        status: experiment
+        note: History, task editor and overview presentation are tracked separately in issue 30117.
+      ios:
+        status: gap
+        note: The profile, settings, history and Inbox need native phase handling and simulator verification.
+      android:
+        status: gap
+        note: Check native history and unknown phase handling before rollout.
+      harmony:
+        status: gap
+        note: Verify support for the additive history and summary fields.
+    exit_bar: Verify receipt, delayed completion, failure, uncertainty and chat navigation with mixed client versions.
+    evidence:
+      issues: [30116, 30117]
+      paths:
+        - server/internal/assistant/schedule/schedule_lifecycle.go
+        - server/internal/assistant/schedule/schedule_lifecycle_test.go
+        - server/internal/assistantwire/schedule_phase.go
+        - docs/protocol/protocol.md
   - id: scheduled-task-tags
     title: Scheduled task tags and tag filtering
     priority: P2

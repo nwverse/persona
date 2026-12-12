@@ -19,6 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [scheduled-run-outcomes](#scheduled-run-outcomes) | `P1` | `sync-fix` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [scheduled-task-tags](#scheduled-task-tags) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [progressive-context-inspector](#progressive-context-inspector) | `P2` | `feature` | `gap` | `experiment` | `gap` | `gap` | `gap` |
 | [persona-chat-total](#persona-chat-total) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
@@ -69,6 +70,26 @@
 | [cursor-agent-acp-runtime](#cursor-agent-acp-runtime) | `P1` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
 
 ## Item profiles
+
+### scheduled-run-outcomes
+
+**Title:** Distinguish scheduled run receipts from execution outcomes · **Priority:** `P1` · **Kind:** `sync-fix`
+
+1. **Client changes** (`sync-fix`):
+   - Read run_states when present, otherwise runs. Only a confirmed phase earns a success mark.
+   - Keep the execution chat or explicitly identified source chat accessible while the outcome is unknown.
+2. **Impact**: People can check progress without assuming a receipt is success or repeating work after a timeout.
+3. **Rollout**: Optional execution phases and a complete history alongside the legacy list. No automatic resend for uncertain outcomes.
+4. **Client status**:
+   - **Server** (`experiment`): Emits phases, retains the watch across restarts and correlates a late end by the scheduled input.
+   - **Web** (`experiment`): History, task editor and overview presentation are tracked separately in issue 30117.
+   - **iOS** (`gap`): The profile, settings, history and Inbox need native phase handling and simulator verification.
+   - **Android** (`gap`): Check native history and unknown phase handling before rollout.
+   - **Harmony** (`gap`): Verify support for the additive history and summary fields.
+5. **Exit bar**: Verify receipt, delayed completion, failure, uncertainty and chat navigation with mixed client versions.
+6. **Evidence**:
+   - Issues: [#30116](https://github.com/nwverse/persona/issues/30116), [#30117](https://github.com/nwverse/persona/issues/30117)
+   - Paths: `server/internal/assistant/schedule/schedule_lifecycle.go`, `server/internal/assistant/schedule/schedule_lifecycle_test.go`, `server/internal/assistantwire/schedule_phase.go`, `docs/protocol/protocol.md`
 
 ### scheduled-task-tags
 
