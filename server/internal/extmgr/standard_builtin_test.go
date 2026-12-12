@@ -27,10 +27,15 @@ const standardID = "fixture-standard"
 const standardModule = "fixture-module"
 
 func standardFixture() builtinext.StandardExtension {
-	return builtinext.StandardExtension{}.
-		WithProgram("run-fixture", "Run fixture", standard.Run).
-		WithPackage(standard.Manifest, map[string][]byte{"ja": []byte(`{"name":"Fixture JA","ui":{"home":"Home JA"}}`)}).
-		WithModule(standardModule).EnabledByDefault()
+	return builtinext.StandardExtension{
+		Module:           standardModule,
+		Subcommand:       "run-fixture",
+		Summary:          "Run fixture",
+		Manifest:         standard.Manifest,
+		Locales:          map[string][]byte{"ja": []byte(`{"name":"Fixture JA","ui":{"home":"Home JA"}}`)},
+		Run:              standard.Run,
+		EnabledByDefault: true,
+	}
 }
 
 func TestStandardBuiltinValidation(t *testing.T) {
@@ -40,22 +45,36 @@ func TestStandardBuiltinValidation(t *testing.T) {
 		{`"version"`, `"unknown"`}, {`"string"`, `"invalid-schema"`},
 		{`"extension_protocol": 1`, `"extension_protocol": 99`}, {`"command": "fixture"`, `"command": "../fixture"`},
 	} {
-		manifest := bytes.Replace(standard.Manifest, []byte(invalid.old), []byte(invalid.replacement), 1)
-		desc := standardFixture().WithPackage(manifest, nil)
+		desc := standardFixture()
+		desc.Manifest = bytes.Replace(desc.Manifest, []byte(invalid.old), []byte(invalid.replacement), 1)
 		if err := manager.addStandardBuiltin(registry, desc); err == nil {
 			t.Errorf("accepted %s", invalid.replacement)
 		}
 	}
-	desc := standardFixture().WithPackage(standard.Manifest, map[string][]byte{"ja": []byte(`{"name":1}`)})
+	desc := standardFixture()
+	desc.Locales["ja"] = []byte(`{"name":1}`)
 	if err := manager.addStandardBuiltin(registry, desc); err == nil || registry.Get(standardID) != nil {
 		t.Fatal("invalid translations left a partial registration")
 	}
-	desc = standardFixture().AllowBuiltinHandoff(false)
+	desc = standardFixture()
+	desc.DisableBuiltinHandoff = true
 	if err := manager.addStandardBuiltin(registry, desc); err != nil || registry.CanHandoffBuiltin(standardID) {
 		t.Fatalf("handoff opt-out: %v", err)
 	}
 	if err := manager.addStandardBuiltin(registry, standardFixture()); err == nil || registry.CanHandoffBuiltin(standardID) {
 		t.Fatal("duplicate registration changed the original handoff policy")
+	}
+}
+
+func TestStandardBuiltinDefaults(t *testing.T) {
+	manager := newTestManager(t)
+	registry := extension.NewRegistry(t.TempDir(), nil, nil, 0)
+	desc := builtinext.StandardExtension{Subcommand: "run-fixture", Manifest: standard.Manifest, Run: standard.Run}
+	if err := manager.addStandardBuiltin(registry, desc); err != nil {
+		t.Fatal(err)
+	}
+	if installed := registry.Get(standardID); installed == nil || installed.Record.Enabled || !registry.CanHandoffBuiltin(standardID) {
+		t.Fatal("a standard built-in should start disabled and allow official handoff")
 	}
 }
 
