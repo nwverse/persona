@@ -6,19 +6,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
-	"sort"
-	"strings"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"slices"
+	"sort"
+	"strings"
+	"time"
 )
 
 // ---- the assistant's task_review tool ----
@@ -137,6 +139,33 @@ type taskReviewCall struct {
 	park                   Parked
 	deadline               time.Time
 	recommendedHasFollowUp bool
+}
+
+// checkTaskReviewParkAdmission applies the stricter supervisor-park gates. Agent-owned wait_until and old persisted
+// evidence do not pass through this entry point. A running turn is refused rather than awaited inside the review.
+func (s *Service) checkTaskReviewParkAdmission(ctx context.Context, t Todo, p Parked) error {
+	if p.Evidence == nil || !strings.EqualFold(p.Evidence.NextActor, nextActorExternal) {
+		return errors.New("parked is refused: evidence.next_actor must be external; use needs_user for owner action or rework for internal work")
+	}
+	if !parkEvidenceHasExternalObject(p.Evidence) {
+		return errors.New("parked is refused: no observable external object; name a source URL, sent contact, PR/deploy/event binding or runnable watch, not only a target label and clock")
+	}
+	for _, a := range t.Agents {
+		if a.ReleasedAt != nil || a.DismissedAt != nil || a.SessionID == "" {
+			continue
+		}
+		row, stopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
+		if listErr != nil {
+			return fmt.Errorf("parked is refused: cannot confirm that Agent %s is not executing (%v); retry when its computer is reachable", short(a.SessionID), listErr)
+		}
+		if listed && !stopped && dispatchguard.Executing(row) {
+			return fmt.Errorf("parked is refused: Agent %s on %s is still executing a turn or background work; wait for it to stop and submit task_review again", short(a.SessionID), a.MachineID)
+		}
+		if !listed && !s.todoAgentConfirmedMissing(ctx, a) {
+			return fmt.Errorf("parked is refused: cannot confirm that Agent %s is stopped; retry when its computer is reachable", short(a.SessionID))
+		}
+	}
+	return nil
 }
 
 // readTaskReviewArgs is every check on a task_review call that needs neither the database nor the task: what the hub
@@ -277,9 +306,29 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if !ok {
 		return "", fmt.Errorf("no task %q", a.TodoID)
 	}
+	var prAdmissionWarn string
+	// Only a brand-new wait gets the draft/closed admission fact check. Reparking an existing round is the
+	// supervisor correcting a captured wait; the PR sweep fence owns terminal facts there and must not be refused.
+	if parkRequested && park.Evidence != nil && t.Supervision.parking() == nil {
+		warn, admitErr := s.admitPRWait(ctx, park.Evidence)
+		if admitErr != nil {
+			return "", admitErr
+		}
+		prAdmissionWarn = warn
+	}
 	s.reviewDismissals.actions.acquire(t.ID)
 	defer s.reviewDismissals.actions.release(t.ID)
 	t, _ = s.todoNow(t.ID)
+	terminationAt, terminating := ctx.Value(chatTerminationRoundKey{}).(time.Time)
+	if terminating {
+		ask, err := s.askRound(ctx, t.ID, terminationAt.Format(timeKeyLayout))
+		if err != nil {
+			return "", err
+		}
+		if ask == nil || !terminationRoundCurrent(t, terminationAt) {
+			return "", errAskStale
+		}
+	}
 	run, err := s.readTodoRun(ctx, t.ID)
 	if err != nil {
 		return "", err
@@ -381,7 +430,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", reworkCapError(t.ID, safetyCap, count, reworkCap)
 		}
 	}
-
 	returned := t.Supervision != nil && slices.ContainsFunc(t.Supervision.Criteria, func(c db.TodoCriterion) bool { return c.ReturnPending })
 	if returned && a.Verdict == reviewAccepted && !a.UserCheck {
 		return "", fmt.Errorf("owner-returned criteria require owner verification; use user_check")
@@ -448,8 +496,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var ownerDelivery *ownerResultDelivery
 	deliveryNote := ""
 	var delivery *reviewDelivery
+	gapDisposition := s.acceptanceGapDisposition(doneWhen, a.DeferredScope, a.FollowUpTodoID)
 	if verdict == reviewAccepted && a.Outcome != outcomeCannot && !a.UserCheck && t.DoneAt == nil {
-		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID); err != nil {
+		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, gapDisposition); err != nil {
 			return "", err
 		}
 	}
@@ -464,7 +513,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			if modelLed {
 				err = taskapp.ModelLedReviewCriteriaError(t.Supervision.DoneWhen, note, a.Checks)
 			} else if !a.UserCheck {
-				err = completeGapReviewCriteriaError(t.Supervision.DoneWhen, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID)
+				err = completeGapReviewCriteriaError(t.Supervision.DoneWhen, a.Checks, note, a.Reason, gapDisposition)
 			} else {
 				err = taskapp.CompleteReviewCriteriaError(t.Supervision.DoneWhen, a.Checks)
 			}
@@ -528,9 +577,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", fmt.Errorf("task %s is supervised by a task leader agent: parking applies to tasks a conversation supervises", t.ID)
 	}
 	var target parkTarget
+	var mrTimedRecheck bool
 	if parkRequested {
 		if e := park.Evidence; e != nil && e.PREvent != "" && githubParkPRURL(e.URL) == "" {
-			if host, _ := s.codeHostFor(ctx, e.URL); host == nil {
+			host, _ := s.codeHostFor(ctx, e.URL)
+			if schedule.BareMergeRequestURL(e.URL) && (host == nil || e.PREvent == prEventTerminalOrReview) {
+				e.PREvent, mrTimedRecheck = "", true
+			} else if host == nil {
 				return "", errors.New("evidence.pr_event: no registered observer reads this external MR; use evidence.kind watch, or omit pr_event and give an explicit until recheck")
 			}
 		}
@@ -547,12 +600,20 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return "", err
 			}
 		}
-		if err := s.verifyParkInteraction(t, park.Evidence); err != nil {
+		if err := s.verifyParkInteraction(ctx, t, self, park.Evidence); err != nil {
 			return "", err
 		}
 		target, err = s.resolveParkTarget(ctx, t, park.Evidence)
 		if err != nil {
 			return "", err
+		}
+		if !internalParkDelay(park) {
+			if err := verifyParkTarget(t, target); err != nil {
+				return "", err
+			}
+			if err := s.checkTaskReviewParkAdmission(ctx, t, park); err != nil {
+				return "", err
+			}
 		}
 	}
 	var priorReply *decisionAgentReply
@@ -658,6 +719,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		var guard func(Todo) bool
 		if selectorsResolved || a.FollowUpTodoID != "" || verdict == reviewParked || verdict == reviewAccepted || verdict == reviewCancelled {
 			guard = func(cur Todo) bool {
+				if terminating && !terminationRoundCurrent(cur, terminationAt) {
+					criteriaErr = errAskStale
+					return false
+				}
 				if !criteriaCurrent(cur) {
 					criteriaErr = criteriaChanged
 					return false
@@ -670,6 +735,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					if followUpInvalid {
 						return false
 					}
+					gapDisposition.followUp = followUp
+					gapDisposition.followUpKnown = true
 				}
 				if verdict != reviewParked && verdict != reviewAccepted && verdict != reviewCancelled {
 					return true
@@ -709,6 +776,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return findingErr == nil
 			}
 		}
+		reviewEvidence := (*assistantwire.DeliveryVerification)(nil)
+		if (verdict == reviewAccepted || verdict == reviewRework) && t.Supervision != nil {
+			reviewEvidence = reviewDeliveryEvidence(ctx, s, t)
+		}
 		v, ledgerChanged, err = s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
 			if deliveryRecheckGuard != nil {
 				pending := pendingDeliveryRecheck(v)
@@ -736,10 +807,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return false
 			}
 			if verdict == reviewAccepted && a.Outcome != outcomeCannot {
+				gapDisposition.doneWhen = v.DoneWhen
 				if modelLed {
 					criteriaErr = taskapp.ModelLedReviewCriteriaError(v.DoneWhen, note, a.Checks)
 				} else if !a.UserCheck {
-					criteriaErr = completeGapReviewCriteriaError(v.DoneWhen, a.Checks, note, a.Reason, a.DeferredScope, a.FollowUpTodoID)
+					criteriaErr = completeGapReviewCriteriaError(v.DoneWhen, a.Checks, note, a.Reason, gapDisposition)
 				} else {
 					criteriaErr = taskapp.CompleteReviewCriteriaError(v.DoneWhen, a.Checks)
 				}
@@ -783,6 +855,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			r := TaskReview{Link: validWebURL(a.Link), Links: append([]visualLink(nil), a.Links...), At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, UserCheck: a.UserCheck,
 				DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, WithdrewNeedsUser: withdraw}
+			r.DeliveryVerification = reviewEvidence
 			if verdict == reviewAccepted && t.DoneAt == nil {
 				r.UnconfirmedOwnerInstructions = v.unconfirmedOwnerInstructions(t.Agents)
 			}
@@ -978,6 +1051,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				ag := lastAgent(cur)
 				s.askAcceptanceRound(cur, ag.MachineID, ag.SessionID, reviewReply(note, checks), true)
 			}
+			// Delivered advisory (#29998): ordinary after dependents may learn the work is delivered and awaiting
+			// owner verification now; this never resolves blockers or auto-starts anything.
+			s.evaluateTodoDeliveredDependents(ctx, t.ID)
 			return fmt.Sprintf("Task %s is accepted by you and remains open awaiting the owner's verification (user_check). "+
 				"Its Agent stays available. The owner's \"Pass\" completes it; change feedback returns it to ongoing work. "+
 				"They can find it in the main conversation's Pending acceptance filter (also labeled To verify). Do not direct them to Needs you, the Inbox or Overview for this acceptance. Don't ask them again. Terminal cleanup: skipped.", t.ID) + result.words() + deliveryNote + deferredScopeAdvisory, nil
@@ -1207,6 +1283,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			s.schedule().WatchWakeOn(p.Evidence.WakeOn)
 		}
 		ans := parkedAnswerForPolicy(t.ID, park, s.location(ctx), modelLed) + parkconsent.AutonomousNote(autonomousDelay)
+		if prAdmissionWarn != "" {
+			ans += " " + prAdmissionWarn
+		}
+		if mrTimedRecheck {
+			ans += " The provider has no source for the requested MR event. A timed recheck is registered for the deadline above."
+		}
 		if waitReading == nil && modelLed && park.Count > maxReparks {
 			left := max(0, 1+reparkLimitForPolicy(true)-park.Count)
 			if left > 0 {
@@ -1455,7 +1537,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 			return nil, nil, errOwnerResultNeedsReview
 		}
 		d.notice.At = now
-		item := db.FeedRow(*d.notice)
+		item := feedwindow.FeedRowOfItem(*d.notice)
 		notice = &item
 	}
 	if persisted {
@@ -1512,12 +1594,12 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 	}
 	if notice != nil && !persisted {
 		s.tasks.mu.Lock()
-		s.tasks.feed[notice.Conversation] = append(s.tasks.feed[notice.Conversation], FeedItem(*notice))
+		s.tasks.feed[notice.Conversation] = append(s.tasks.feed[notice.Conversation], feedwindow.FeedItemOfRow(*notice))
 		s.tasks.mu.Unlock()
 	}
 	return &row, func() {
 		if notice != nil {
-			s.broadcastFeedItem(ctx, notice.Conversation, FeedItem(*notice))
+			s.broadcastFeedItem(ctx, notice.Conversation, feedwindow.FeedItemOfRow(*notice))
 		}
 		s.todoRowSet(ctx, doneKeys)
 		if before.failedStart() {
@@ -1553,9 +1635,6 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 			}
 		}
 		s.onTodoWorkspaceReleased(ctx, before, accepted)
-		if accepted && row.DoneAt != nil {
-			s.evaluateTodoAfterDependents(ctx, id)
-		}
 		if s.supervisedTaskRecoveryEnabled(ctx) {
 			if recErr := s.ResetSupervisedTaskRecovery(ctx, id); recErr != nil {
 				s.logf("task %s: reset restart recovery: %v", id, recErr)
@@ -1567,6 +1646,7 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 		}
 	}
 	if row.DoneAt != nil && (before.DoneAt == nil || before.failedStart()) {
+		s.evaluateTodoAfterDependents(ctx, id)
 		s.evaluateParentCloseoutForChild(ctx, id)
 	}
 }

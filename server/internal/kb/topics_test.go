@@ -451,7 +451,10 @@ func goldenTopics(t *testing.T, language string) {
 	m := &captureModel{reply: `{"points":[]}`}
 	e := testEngine(t, m)
 	setKnowledgeLanguage(e, m, language)
-	e.SetClock(func() time.Time { return time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC) }) // "Today" in the distill input
+	// Noon in the store's zone (testEngine leaves it time.Local), so the input's Today is 2026-11-10 on a machine in
+	// any zone: a UTC instant would render as the next day at UTC+12 and later (docs/lessons/server.md, tests must not
+	// depend on the machine's zone).
+	e.SetClock(func() time.Time { return time.Date(2026, 11, 10, 12, 0, 0, 0, time.Local) })
 	putTopic(t, e, &Topic{Slug: "kb", Name: "知识库", Aliases: []string{"KB"}, Note: "知识库怎么整理"}, topicFile{})
 	quietProject(t, e, "p", "定下每轮最多重写 3 个项目", "测了搜索：热搜索 85ms")
 	e.DistillTopics(context.Background(), 1)

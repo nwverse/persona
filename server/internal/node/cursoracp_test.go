@@ -979,7 +979,8 @@ func TestCursorACPStartEnvPermissionsAlwaysAllowAndRefusal(t *testing.T) {
 		switch e["event"] {
 		case "spawn":
 			sawSpawn = true
-			if e["cwd"] != workDir {
+			// The fake reports its own working directory, which is the physical path (/private/var on macOS for /var).
+			if cwd, _ := e["cwd"].(string); resolved(t, cwd) != resolved(t, workDir) {
 				t.Errorf("cmd.Dir = %v, want %q", e["cwd"], workDir)
 			}
 			if e["model_flag"] != "claude-4.5-sonnet-high" {

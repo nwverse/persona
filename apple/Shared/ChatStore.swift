@@ -89,23 +89,25 @@ nonisolated enum ToolStep: Identifiable, Hashable, Sendable {
     case call(ToolCall)
     case thought(Item)
     case folded(Item)
+    /// A plan result whose tool call is outside the loaded work. It has no visible tool row.
+    case planResult(Item)
 
     var id: String {
         switch self {
         case .call(let c): c.id
-        case .thought(let i), .folded(let i): i.id
+        case .thought(let i), .folded(let i), .planResult(let i): i.id
         }
     }
     var firstTS: Date? {
         switch self {
         case .call(let c): c.use.ts
-        case .thought(let i), .folded(let i): i.ts
+        case .thought(let i), .folded(let i), .planResult(let i): i.ts
         }
     }
     var lastTS: Date? {
         switch self {
         case .call(let c): c.result?.ts ?? c.use.ts
-        case .thought(let i): i.ts
+        case .thought(let i), .planResult(let i): i.ts
         case .folded(let i): i.fold?.until ?? i.ts
         }
     }
@@ -113,13 +115,13 @@ nonisolated enum ToolStep: Identifiable, Hashable, Sendable {
     var tools: Int {
         switch self {
         case .call: 1
-        case .thought: 0
+        case .thought, .planResult: 0
         case .folded(let i): i.fold?.tools ?? 0
         }
     }
     var thoughts: Int {
         switch self {
-        case .call: 0
+        case .call, .planResult: 0
         case .thought: 1
         case .folded(let i): i.fold?.thoughts ?? 0
         }
@@ -394,11 +396,18 @@ nonisolated extension Item {
         }
     }
 
+    var foldStartSeq: Int { fold?.retainedFromSeq ?? seq }
+    var foldRequestID: String { "\(foldStartSeq)/\(fold?.throughID ?? "")" }
+
     /// This fold's range holds `other` (by line, then block).
     func folds(_ other: Item) -> Bool {
         guard let f = fold else { return false }
         return (other.seq, other.part) >= (seq, part) && (other.seq, other.part) <= (f.throughSeq, Self.part(of: f.throughID))
     }
+}
+
+nonisolated extension Fold {
+    var endPosition: (Int, Int) { (throughSeq, Item.part(of: throughID)) }
 }
 
 /// Transcript items and live state of one session, shared by every view showing it.
@@ -1095,10 +1104,47 @@ final class ChatStore {
         let retained = retainingPromotion(items)
         var changed = deduplicated || retained != items
         if changed { items = retained; settled = nil }
-        let promoted = newestCopies(retainingPromotion(new))
+        var promoted = newestCopies(retainingPromotion(new))
+        let incomingFolds = promoted.filter { $0.fold != nil }
+        if !incomingFolds.isEmpty {
+            let folds = items.filter { $0.fold != nil } + incomingFolds
+            let plans = folds.filter { $0.fold?.planSnapshot != nil }
+            if !plans.isEmpty {
+                func merged(_ item: Item) -> Item? {
+                    guard let fold = item.fold else { return item }
+                    if plans.contains(where: { Self.earlierFold(item, overlaps: $0) }) { return nil }
+                    let matching = plans.filter { $0.fold?.throughID == fold.throughID }
+                        .min { $0.foldStartSeq < $1.foldStartSeq }
+                    guard let snapshot = fold.planSnapshot ?? matching?.fold?.planSnapshot else { return item }
+                    var retained = fold
+                    retained.planSnapshot = snapshot
+                    let starts = folds.lazy.filter { Self.earlierFold($0, overlaps: item) }.map(\.foldStartSeq)
+                    let first = min(starts.min() ?? item.foldStartSeq, matching?.foldStartSeq ?? item.foldStartSeq, item.foldStartSeq)
+                    retained.retainedFromSeq = first < item.seq ? first : nil
+                    var merged = item
+                    merged.fold = retained
+                    return merged
+                }
+                let existing = items.compactMap(merged)
+                if existing != items {
+                    items = existing
+                    ids = Set(items.map(\.id))
+                    settled = nil
+                    changed = true
+                }
+                promoted = promoted.compactMap(merged)
+            }
+        }
         let batchWork = promoted.filter { $0.isWork && $0.kind != .fold }
+        // A partial overlap cannot replace the last plan in a fold. Keep the fold (and its open action) until its
+        // complete work arrives. A complete range fetched by unfoldNative removes the fold before merging it.
+        let retainedPlanFolds = partialPlanFolds(in: items, incoming: promoted, overlappedBy: batchWork)
         let fresh = promoted.filter { it in
-            !stillOpen(it) && !(it.kind == .fold && batchWork.contains { it.folds($0) })
+            guard !stillOpen(it) else { return false }
+            if it.kind == .fold {
+                return retainedPlanFolds.contains(where: { $0.id == it.id }) || !batchWork.contains { it.folds($0) }
+            }
+            return !it.isWork || !retainedPlanFolds.contains { $0.folds(it) }
         }
         if dropFolded(by: fresh) { changed = true }
         if dropOverlappingFolds(by: fresh) { changed = true }
@@ -1211,6 +1257,29 @@ final class ChatStore {
         if !fallback { scheduleSave() }
     }
 
+    /// An overlap can carry an older end of a known plan-bearing fold and a start that was previously unloaded.
+    private static func earlierFold(_ older: Item, overlaps newer: Item) -> Bool {
+        guard let olderEnd = older.fold?.endPosition, let newerEnd = newer.fold?.endPosition else { return false }
+        guard (newer.foldStartSeq, newer.part) <= olderEnd, (older.foldStartSeq, older.part) <= newerEnd else { return false }
+        return olderEnd < newerEnd || (olderEnd == newerEnd && (newer.seq, newer.part) < (older.seq, older.part))
+    }
+
+    private func partialPlanFolds(in items: [Item], incoming: [Item], overlappedBy work: [Item]) -> [Item] {
+        guard !work.isEmpty else { return [] }
+        let candidates = items.filter { $0.fold?.planSnapshot != nil } + incoming.filter { $0.fold?.planSnapshot != nil }
+        guard !candidates.isEmpty else { return [] }
+        let positions = work.lazy.map { ($0.seq, $0.part) }
+        guard let start = positions.min(by: { $0 < $1 }), let end = positions.max(by: { $0 < $1 }) else { return [] }
+        return candidates.filter { item in
+            guard let fold = item.fold else { return false }
+            let first = (item.foldStartSeq, item.part)
+            let last = fold.endPosition
+            guard start <= last, first <= end else { return false }
+            let overlapping = work.count(where: item.folds)
+            return overlapping > 0 && (first < start || end < last || overlapping < fold.items)
+        }
+    }
+
     /// A fold stands for the work in its range: what is here of that work (steps, or the same fold over a shorter
     /// range from an older page) gives way to it.
     private func dropFolded(by new: [Item]) -> Bool {
@@ -1250,6 +1319,11 @@ final class ChatStore {
 
     func unfoldNative(_ fold: Item, into work: [Item]) {
         guard let i = items.firstIndex(where: { $0.id == fold.id }) else { return }
+        let current = items[i]
+        if let request = fold.fold, let latest = current.fold, latest.planSnapshot != nil,
+           request.endPosition < latest.endPosition || current.foldStartSeq < fold.foldStartSeq {
+            return // The work row now requests the longer fold.
+        }
         let retained = items.remove(at: i)
         ids.remove(fold.id)
         opened[fold.id] = retained // the caller may hold an older copy without the latest promotion
@@ -1610,7 +1684,8 @@ final class ChatStore {
         // Pushes that came in while the page was on its way, past what it holds, stay (the next push finds the hole
         // between, if any). Not after another history: those seqs belong to the old file.
         let keep = span.history == nil || span.history == history ? items.filter {
-            $0.seq > (span.to ?? .max) || (showingEarlierHistory && $0.seq <= (clearFloorSeq ?? 0))
+            let through = $0.fold?.planSnapshot != nil ? $0.fold?.throughSeq ?? $0.seq : $0.seq
+            return through > (span.to ?? .max) || (showingEarlierHistory && $0.seq <= (clearFloorSeq ?? 0))
         } : []
         resets += 1
         items = []
@@ -1765,10 +1840,17 @@ final class ChatStore {
         let items = compactions(picturesAfterTheirText(items.contains(where: \.isWithdrawn) ? items.filter { !$0.isWithdrawn } : items))
         var results: [String: [Item]] = [:]
         var images: [String: [ImagePayload]] = [:]
+        var unpairedPlans: Set<String> = []
         for it in items {
             guard let tid = it.toolUseID else { continue }
-            if it.kind == .toolResult { results[tid, default: []].append(it) }
+            if it.kind == .toolResult {
+                results[tid, default: []].append(it)
+                if it.planSnapshot != nil { unpairedPlans.insert(tid) }
+            }
             if it.kind == .image, let img = it.image { images[tid, default: []].append(img) }
+        }
+        if !unpairedPlans.isEmpty {
+            unpairedPlans.subtract(items.lazy.filter { $0.kind == .toolUse }.compactMap(\.toolUseID))
         }
         var rows: [ChatRow] = []
         var run: [ToolStep] = []
@@ -1800,6 +1882,9 @@ final class ChatStore {
                 flushThoughts(asRows: run.isEmpty)
                 run.append(.folded(it))
             case .toolResult:
+                if it.planSnapshot != nil, (it.toolUseID.map(unpairedPlans.contains) ?? true) {
+                    run.append(.planResult(it))
+                }
                 if it.task?.kind == "agent", it.wake == true {
                     flushThoughts(asRows: run.isEmpty)
                     flushRun()
@@ -2107,8 +2192,9 @@ nonisolated enum ChatCache {
     /// v23: Codex image generation completions are Read items; older copies keep their notices without the image strip.
     /// v24: tool_result and fold items carry out-of-band tool_views (interactive maps, etc.); older copies omit them.
     /// v25: folds retain `changes` for completed Agent turn Changed Files cards (#12016); older copies lacked `changes`.
+    /// v26: tool results and folds retain the plan snapshots that came with them.
     /// Bump it whenever the item structure or the text the hub gives an item changes.
-    static let folder = "chats-v25"
+    static let folder = "chats-v26"
 
     /// Once per launch, before the first copy is read or written (a static let runs once, on whichever thread asks first).
     private static let dropOlder: Void = {

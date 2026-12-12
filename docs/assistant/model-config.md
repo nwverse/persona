@@ -331,6 +331,164 @@ only the prompt and the answer travel.
   "Send through" (#4775) belongs to HTTP connections and is not involved; the upstream rate-limit gate does not apply
   (the CLI's own subscription limits do).
 
+## Model inheritance catalog
+
+Settings clients can request `GET /api/v1/model-config?view=inheritance` to show where a purpose's model comes from
+and what it would use after clearing an override. The selected Assistant Manager computes the response. Version 1
+adds `layout_version`, an opaque `overrides_revision` scoped to that Manager, and `counts` to the catalog. The
+revision covers the listed purposes, record revisions and the configuration their defaults depend on. Usage,
+health and localized text are excluded.
+
+Each listed purpose includes `inheritance`, and `GET /api/v1/model-config/purposes/{id}` includes the same
+projection. The `kind` is `root`, `child`, `independent` or `read_only`. `root_id` and `parent_id` describe
+the model tree. The legacy `parent` and `category_id` still serve existing clients and profiles. Lark /agent
+follows `assistant` for its model and `agent.new` for its permission mode. Information screening follows `kb`.
+Question delegation, translation and owner-words triage follow information screening directly.
+
+`model_state` is `overridden` when a purpose saves any of the four `overridden_fields` (`provider`, `model`,
+`effort`, `orchestrator`). Other rows report `inherited` when they follow a model parent, `disabled` for an
+unconfigured plan reviewer, or `default` when they use their own default. `counts.total` adds up `counts.by_root`
+for `assistant`, `agent.new` and `kb`. Each writable child with an explicit model field contributes one, even
+when it explicitly selects a value it already inherits. The three roots, independent reviewers, read-only uses,
+permission-only changes, extension candidate chains and role text contribute zero. The view includes eligible voice
+plugins and existing tasks with model overrides. `counts.plugins` counts voice plugin overrides separately.
+
+A child or voice plugin with a model override carries `reset`. Its `target_kind` and `target_id` name the direct
+parent purpose or the plugin's own default. `effective_resolved` previews the actual model after the purpose's
+policy runs, such as translation's Haiku and question delegation's Opus on a Claude Messages connection. Compatibility
+uses the execution computer's saved capability facts. `compatible` is `true`, `false` or `null` when the facts
+cannot confirm it. `reason_code` identifies the reason and `reason` uses the request language (English, Simplified
+Chinese or Japanese). The compatibility check makes no node or model probes. It checks guest isolation for meeting
+rooms, Inbox support for the AI twin, and background execution for Lark /agent. A desktop default can fall back to
+Claude Code, which is shown as the target provider. The preview also identifies the supervision role's speed and
+fallback choices that a reset would clear when those choices are saved.
+
+An unqualified catalog GET retains the original six category slots and their order, grouping and field presence.
+Older Managers omit `layout_version` even when asked for the inheritance view, so clients can use their legacy
+catalog. A detail request with `?view=inheritance` also reads the existing launcher and local default snapshots for
+its other fields. The shared types and compatibility samples live in `schema/wire/model-inheritance.schema.json`
+and `spec/fixtures/model-inheritance/catalogs.json`.
+
+### Reset and undo model overrides
+
+The inheritance catalog includes `override_writes: true` when both the Hub and the selected Manager support reset
+and undo. Settings clients use a full device credential and name the Manager in `X-Persona-Manager` on both writes.
+
+- `POST /api/v1/model-config/overrides/reset` takes `scope`, `expected_revision` from the inheritance catalog, and
+  `dry_run`. A scope of `all` covers visible overrides across the three everyday defaults. Use `root` with a root
+  `id` for one group, `purpose` with a purpose `id` for one use, or `plugins` for independent voice plugins. The
+  everyday default rows and both independent review models stay outside these scopes.
+- The Manager evaluates parents first and keeps any override whose replacement is incompatible or unverified. Bulk
+  resets also keep overrides whose replacement would require a desktop-to-Claude-Code fallback. The response lists
+  `planned`, `applied`, `skipped` and `unchanged` rows. A dry run returns projected counts and an empty `applied`
+  list. A committed change returns its new revision and an `undo_receipt`. A dry run or no-op keeps the current
+  revision and omits the receipt.
+- Reset clears the model override fields, retaining permission mode, configuration directory, execution pool, and
+  extension candidate settings. Supervision also clears its saved speed and fallbacks while retaining the role text.
+  If a parent change would leave a retained use incompatible, or information screening would stop working for an
+  enabled plugin, the Manager returns `422`. An unreadable screening dependency list returns `503`.
+- `POST /api/v1/model-config/overrides/restore` takes the same `undo_receipt` within ten minutes. The Manager
+  authenticates it, resolves the earlier choices against the current configuration, and returns the new revision,
+  restored rows and counts. A changed row, stale catalog revision or reused receipt returns `409`. An expired
+  receipt returns `410`. A choice that cannot be restored returns `422`. Both commands write all accepted
+  rows in one revision-checked transaction.
+
+### Switch all models
+
+Settings › Models offers one **Switch all models** action when the inheritance catalog includes `switch_all: true`
+(both the Hub and the selected Manager support it). It changes the **defaults only**: the three everyday defaults
+(`assistant`, `agent.new`, `kb`), and on request the explicit overrides under them, the scheduled tasks' own model
+fields and the active profile's Agent presets. Uses that inherit follow without a write. Voice plugins, the
+independent review models and per-conversation picks are never written by the switch itself. The shared types and
+samples live in `schema/wire/model-switch-all.schema.json` and `spec/fixtures/model-switch-all/commands.json`.
+
+- `GET /api/v1/model-config/switch-sources` lists the sources the switch can name, grouped as `launcher` (a launcher
+  on your computers), `managed` (a launcher or channel added in Persona) and `api` (a direct API or extension
+  connection), with each source's models and thinking levels. `health` comes from the provider's saved status only;
+  nothing is probed.
+- `POST /api/v1/model-config/switch-all` takes `provider`, an optional `model` and `effort`, `include_overrides`,
+  `include_tiers`, `tiers_mode`, `follow_defaults`, `clear_routine_overrides`, `dry_run` and `expected_revision`
+  from the inheritance catalog. It uses the same full device credential and `X-Persona-Manager` header as the
+  override commands. Each target is checked the way a single edit is (the model ID, the final screening binding,
+  the connection) and then with the override reset's compatibility evaluator. A target that fails is listed in
+  `skipped` with a localized reason (`already_matches`, `incompatible`, `read_only`, `triage_in_use`,
+  `launcher_required`, `invalid_model`, `no_active_profile`, `balanced_kept`, `keeps_its_agent`). A default whose
+  change would leave an inheriting use unable to run, or break a plugin that needs information screening, is
+  skipped rather than failing the switch. A dry run writes nothing and returns the projected revision.
+- **Thinking levels are kept.** With no `effort`, each target keeps its own level when the new model takes it, else
+  gets its rung of a ladder (core deepest, dev medium or high, economy light). core, dev and economy never collapse
+  into one level, and every preset level passes the tier check before it is written.
+- **Balanced presets** (several candidates paced by quota headroom) are kept as they are unless `tiers_mode` is
+  `all`, which replaces them with the single target.
+- **One write, one Undo.** The accepted purpose rows and the model profile catalog are written in one
+  revision-checked transaction under the model lock. A committed switch returns the same ten-minute
+  `undo_receipt` as an override reset; `POST /api/v1/model-config/overrides/restore` puts back every row and
+  preset it wrote (`restored_presets` names the presets) if nothing changed them since, else returns `409`.
+- **Following the defaults is a separate choice, off by default.** With `follow_defaults`, every conversation that
+  runs on a model of its own drops it and follows the defaults from its next turn. A conversation whose defaults
+  run another kind of agent (Claude Code and Codex, say) keeps its own agent and is listed as `keeps_its_agent`,
+  unless `assistant.follow_defaults_across_agents` is on (below).
+  Undo does not give conversations their old model back. Without `follow_defaults`, no conversation is touched.
+  Each conversation it made follow is marked in `assistant.follow_defaults` (`models_switch_follow_book.go`): without
+  the mark an ordinary conversation with no pick would keep the launcher and model it already runs. A marked
+  conversation follows Model configuration on every message, as the main conversation does, until a model is picked
+  for it again.
+- **No model means the source's default.** A request without `model` switches to the source's own default model: a
+  row pinned to another model of that source changes whatever its effort, and counts as `already_matches` only when it
+  already runs the source's default (or, when the default cannot be told, names no model either).
+- `GET /api/v1/model-config/conversation-picks` lists the conversations with a model of their own (`role`
+  `main`, `supervisor` or `other`, `picked_at`, `launcher_change`, `other_engine`) and the scheduled tasks with
+  their own model fields, so a client can show what following the defaults would mean before the switch.
+- **Clients.** The web offers it on the Everyday models card (`web/e2e/switch-all-models.mjs`). Android offers it in
+  Settings › Model configuration under what runs now (`ModelSwitchAllPage.kt`, shots in `ModelSwitchAllShotsTest`).
+  Both show the hub's changes and skipped rows before applying, keep every option off by default, read the catalog again
+  after a `409` so the next preview carries the new revision, and say a failed Undo where Undo was, taking Undo away
+  when the receipt expired (`410`) or the rows changed since (`409`). An older Hub or Manager hides the entry.
+
+### Direction pins
+
+A direction lead can pin the model it runs and the Agents it starts (`server/internal/assistant/models/direction_pins.go`).
+Pins live in their own settings key, `assistant.direction_model_pins`, which is empty until someone sets one; without
+a pin nothing below runs.
+
+- `PUT /api/v1/model-config/direction-pins/{direction}` with `{"provider", "model"?, "effort"?}` pins a launcher
+  (`launcher.<name>`, one the server knows and does not hide). Only a direction lead conversation can be pinned (400
+  otherwise); only full credentials can write (403). `DELETE` on the same path returns the direction to the
+  defaults; `GET /api/v1/model-config/direction-pins` lists the pins.
+- **Agents of the direction.** An Agent the lead starts, or a plan task of its direction (its `direction_id`, else the
+  supervisor it counts against when that is a lead), that names no preset, launcher, model, runtime or channel starts on the pin, ahead
+  of the space's dispatch defaults, the `agent.new` default and a balanced pool. A start that chose any of them keeps
+  its choice.
+- **The lead itself.** A message from the lead with no model picked runs on the pin when the conversation has no model
+  of its own and the pin runs the same kind of agent it already runs. A pin on another kind of agent applies to the
+  Agents it starts only: moving the lead would take a handoff, which pins never do.
+- **Switch all models** lists each pinned lead as skipped (`pinned_direction`) and never changes it, and
+  `follow_defaults` leaves its own model alone.
+- A pin of a conversation that is no longer a lead is kept but not applied.
+
+### Handing off to another kind of agent
+
+A conversation that follows Model configuration on every message (the main conversation, the supervisors, a scheduled
+task's conversation, one Switch all models made follow) cannot move by itself when the defaults go to another kind of
+agent: Claude Code cannot resume a Codex session. By default it keeps its own agent. The setting
+`assistant.follow_defaults_across_agents` (`follow_defaults_across_agents` in `GET/PUT /api/v1/assistant`, off by
+default) hands such a conversation off on its next message instead (`server/internal/assistant/follow_handoff.go`):
+
+- The handoff is the conversation switch, begun for the defaults' launcher with `follows_default`; the message waits
+  in the switch's queue and goes as the new agent's first turn. The new segment has no model of its own, so it keeps
+  following the defaults' model and effort on that launcher.
+- It runs only for a message that says something (not one that only asks what it would run on) and that picked no
+  model, and only with conversation segments enabled. It never interrupts: a turn under way, a queue or another
+  switch leaves it for a later message.
+- A handoff that cannot begin, or ends without taking over, is not tried again for the same launcher for 30 minutes;
+  the conversation stays on its agent, where its queued messages go. A move of the defaults to another launcher is
+  tried at once.
+- With the setting on and conversation segments enabled, Switch all models with `follow_defaults` lists a
+  conversation on another kind of agent in `conversations` (`other_engine: true`) instead of skipping it, and marks it
+  to follow. With segments off no handoff could start, so it stays skipped as `keeps_its_agent`, as with the setting off
+  (`Service.followHandoffOn` answers both).
+- A conversation already switched by hand (a later segment) keeps the agent it was switched to.
+
 ## Editing and inheritance
 
 The web model, profile and scheduled task editors group launcher models when at least two catalog IDs share a base
@@ -450,7 +608,10 @@ conversation that answers the questions asked there ([meeting-minutes.md](meetin
 Before #7980 the minutes ran as `kb.compress`, together with translation, titles and knowledge organization, and the room on
 the main chat's launcher and model, so moving either one meant moving the rest with it. Each is now a purpose set apart
 from its category like Lark /agent and the AI twin: a record and revision of its own, sparse `provider`, `model` and
-`effort`, empty = follow the category (including later changes there), and one step back to following it.
+`effort`, empty = follow the category (including later changes there), and one step back to following it. For
+`meeting.room`, when `effort` is left empty, its inherited default effort is `low` (visible in Model settings) whenever
+the inherited model supports `low` effort, so live in-meeting answers stay responsive while explicit overrides still win
+and models that take no effort keep effort empty.
 
 | | Meeting minutes | In-meeting conversation |
 | --- | --- | --- |
@@ -701,7 +862,7 @@ The model panel of a Persona chat switches that conversation to another launcher
 - **Shell launchers' private profiles** (#11694): a conversation whose newest transcript is in another, non-managed launcher's private profile (`<PERSONA_HOME>/profiles/<launcher>`, for example a shell function that sets a gateway and its token in its environment) resumes on a selected launcher that sets no profile of its own only where that launcher is signed in. When `claude auth status`, run as the start runs it, says the launcher is signed out of that profile, the node copies the transcript and its directory (subagents, tool results) into the first profile where it says signed in, Persona's own profile of the launcher, then the user's own setup (`claude_start_dir`, the service's or login shell's `CLAUDE_CONFIG_DIR`, else `~/.claude`), and resumes there. The original copy stays, so picking the previous launcher again resumes the newest copy as any switch does. Signed in where it is, a state Claude Code can't tell, no signed-in profile, or a live process that has the conversation keep the resume where it is. Answers are kept per launcher and profile (10 minutes signed in, otherwise a minute). Code: `server/internal/node/assistant_resume_signin.go`.
 - **Which conversations** (#9248): every assistant conversation may have a pick: the main one, a leader, the background supervisor, a scheduled task's and a one-off conversation (#6911 had limited it to the main one so that a pick nobody saw could not lock a leader onto a small model; the pick is now published as `model_pick` on its conversation, so what the apps show is what runs). A conversation that is no assistant conversation (an Agent, an unknown id) is refused (`err_not_assistant`). A pick an older build had stored for a side conversation applies again, and shows. The web draws the picker on all of them. Without a pick it shows what the next message runs on: Model configuration › Main chat for the main conversation, a leader and every conversation a scheduled task started (origin `task`; the hub follows Main chat for all of them, also once the task moved on to a new one, `startedByTask`); the background supervisor's own purpose (`assistant.supervise`, read with `?purpose=assistant.supervise`) for the supervisor, which the hub uses for a message typed to it as for the ones it relays; what it started with for the others. The hub's own messages to a conversation (supervision, notices, another conversation's) run on its pick like typed ones (`relayOnPick`); one the pick can't run is sent on what the conversation ran last and the reason goes to the log. iOS and Android still draw it on the main chat only (not yet changed).
 - **Kept on the hub side** (`assistant/models/model_pick.go`): `PUT /api/v1/assistant/conversations/{id}/model` `{launcher, model?, effort?}` keeps the pick in the manager's settings `assistant.model_picks` (Postgres, by session id with its computer; at most 512, the oldest go first but never the main conversation's; a change is computed under the book's lock and written outside it, so reading the picks never waits on the database); `DELETE` on the same path goes back to the default. Assistant conversations are never deleted (they archive, and `DELETE /api/v1/sessions/{mid}/{sid}` refuses them), so an archived one keeps its pick for when it comes back. Every device sees it as `model_pick` on the conversation (absent: it follows the default), so a client can tell "the default" from "picked for this chat" and offer a reset. Feature `assistant_model_pick`; an older hub keeps nothing, and the apps send the pick with each message there as before. API details: `docs/protocol/protocol.md`, "REST (App → hub)".
-- **Picked when the conversation starts**: `POST /api/v1/assistant/conversations` takes `launcher`, `model` and `effort` for the first message, checked like a message's pick (a model ID, typed ones kept; refused for a launcher that sets its own model or takes none, before anything starts), and keeps what was named as the new conversation's pick when it named a launcher, a model or a runtime and channel, under a purpose too (#26324: an extension's `lark.agent` conversation keeps the model it opened with; under a purpose an effort alone counts as well). A guest conversation and a scheduled task's run keep none, and so does a start that names nothing (the inbox's own `inbox.agent` conversations, for example). A bare `effort` does not override model configuration or create a pick: older iOS builds send their saved effort without a launcher or model, and the hub cannot tell that apart from an intentional override. The Apple starter keeps effort only for the current draft. A launcher that isn't on the computer follows the bounded recovery rule above: it can run again after fresh discovery, use an explicitly configured substitute, or fail; it never silently falls back to built-in `claude`, and no pick is kept when the start fails. An older app that sends only `launcher` now gets that launcher kept for the conversation too. The apps name nothing when nothing was picked: the web's new-conversation panel and, since #11472, the iOS starter's model menu (a model picked under a launcher goes as `launcher` + `model`, its Default entry as `launcher` alone).
+- **Picked when the conversation starts**: `POST /api/v1/assistant/conversations` takes `launcher`, `model` and `effort` for the first message, checked like a message's pick (a model ID, typed ones kept; refused for a launcher that sets its own model or takes none, before anything starts), and keeps what was named as the new conversation's pick when it named a launcher, a model or a runtime and channel, under a purpose too (#26324: an extension's `lark.agent` conversation keeps the model it opened with; under a purpose an effort alone counts as well). A guest conversation and a scheduled task's run keep none, and so does a start that names nothing (the inbox's own `inbox.agent` conversations, for example). Exception: when a scheduled task starts a **new** conversation and the task itself pins launcher / model / effort (its `task.<id>` model record) or runs a tier, the hub seeds that conversation's pick with the binding the start actually settled on, so the composer shows the task's model and a manual reply in the chat keeps it; the task's own scheduled rounds still send the explicit `task.<id>` binding and are not changed by the pick. A task without its own binding keeps following Main chat as above, and an existing pick (an owner choice or a reconciled start) is never overwritten. A task's source conversation (one that continues the conversation it was created from) is not seeded. A bare `effort` does not override model configuration or create a pick: older iOS builds send their saved effort without a launcher or model, and the hub cannot tell that apart from an intentional override. The Apple starter keeps effort only for the current draft. A launcher that isn't on the computer follows the bounded recovery rule above: it can run again after fresh discovery, use an explicitly configured substitute, or fail; it never silently falls back to built-in `claude`, and no pick is kept when the start fails. An older app that sends only `launcher` now gets that launcher kept for the conversation too. The apps name nothing when nothing was picked: the web's new-conversation panel and, since #11472, the iOS starter's model menu (a model picked under a launcher goes as `launcher` + `model`, its Default entry as `launcher` alone).
 - **Applied to every message that picks nothing** (`sendModel`, `sendOnPick`, `applyPick`): the pick's launcher, model and effort, checked and fingerprinted like a message's pick (`applyPickedModel`); an effort sent with the message wins over the pick's. A pick without a model runs what its start ran: Model configuration › Main chat's model when the launcher is the one configured there (and that model's later changes), else the launcher's own default (`applyModel`). An effort the apps set later through `POST …/modes` (#2416) becomes the pick's effort (the manager sees the hub's `session.modes` call go through, `nodeCallDone`), so the next message doesn't put the old one back. A launcher or model sent with the message (an older app, an extension) wins for that message. It also becomes the conversation's pick from then on when the conversation already has one, is an extension's `lark.agent` conversation (#26324, #26454) or was switched to another engine (its active part keeps it); otherwise it is for that message only, so the main conversation and a scheduled task's follow Main chat again on the next one. A scheduled task's follow-up into the conversation and a rich view's message run on the pick too, and `POST /api/v1/assistant/warm` with no launcher warms the main conversation's pick, on the main conversation's machine.
 - **Clearing and new main chats**: `/clear` ("Clear context", #5095) starts the main conversation over under a new session id; its pick goes with it (`mainHandoff.pick`, kept when `/clear` comes again before a new main conversation started): the next main conversation starts on it and keeps it, unless that start names its own launcher, model or execution route. The carried pick supplies the first turn's effort too; it does not turn a bare `effort` from the client into a pick. That start is held to what a message on the pick is held to: a pick that can't run there any more refuses it once with the same codes (409 `launcher_out_of_scope` / `launcher_own_service` / `launcher_missing`, 400 when the launcher can't run assistant chats or its model can't reach the agent) and is dropped, so the next start runs on the default; it never falls back silently. `POST /api/v1/assistant/warm` with no launcher warms the carried pick until then. "New main chat" (`POST /api/v1/assistant/main/new`) is a fresh start: the new main conversation follows Model configuration › Main chat, the old one keeps its pick in the archive, and after `/clear` it drops the carried pick.
 - **An existing main chat on the other agent kind** (#4662, web): changing Model configuration › Main chat does not migrate its transcript. With no conversation pick, the launcher list loaded, both the configured and actual launchers known, and their agent kinds different, the main chat's model pill and setup name the session's actual launcher, model and effort rather than presenting the new default as already running. A notice above the composer explains that a new main chat uses the configured launcher and opens the existing **New main chat…** dialog; the Main chat editor shows the same explanation and updates it as the provider draft changes. Another launcher of the same kind, an unloaded list, an unknown default and a conversation's own pick keep their existing behavior and show no mismatch notice.

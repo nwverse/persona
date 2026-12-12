@@ -5,7 +5,7 @@ import { SidebarRowDisplayButton } from "./SidebarDisplayControls";
 import { storedValue, storeValue } from "../lib/compatibility";
 // Beautiful UI's Sidebar Nav: workspace row, quick search, sections, one gliding highlight. Persona's main conversation
 // is the first entry (the app opens on the assistant); a new conversation and a new agent are the "+" of their sections (#1239).
-import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
 import { NARROW, useMedia } from "../lib/viewport";
 import { reportBoundary } from "../lib/error-hook";
@@ -85,19 +85,20 @@ import {
   NAV_SIDEBAR_AGENTS_SECTION,
   NAV_SIDEBAR_HISTORY,
   NAV_SIDEBAR_TERMINAL,
+  NAV_THEME,
   projectSidebarAgents,
   projectSidebarConversations,
   projectSidebarFooter,
   projectSidebarHeader,
   type ProjectedSidebarAgents,
 } from "./sidebar-placements";
-import { SidebarFullscreenButton } from "./SidebarFullscreenButton";
+import { SidebarFullscreenButton, SidebarThemeButton } from "./SidebarFullscreenButton";
 
 // Secondary derived sidebar helpers are lazy-loaded when the Labs flag is active.
 const SidebarSpacesLazy = lazy(() => import("./SidebarSpaces").then((m) => ({ default: m.SidebarSpaces })));
 /** A lazy part of the sidebar drawn only once its chunk is in, never suspending (see HerdrNotices above). */
-function drawnWhenIn(Content: LazyPageComponent<object>, report: string) {
-  return memo(function DrawnWhenIn() {
+function drawnWhenIn<P extends object>(Content: LazyPageComponent<P>, report: string) {
+  return memo(function DrawnWhenIn(props: P) {
     const [ready, setReady] = useState(Content.ready);
     useEffect(() => {
       if (ready) return;
@@ -110,7 +111,7 @@ function drawnWhenIn(Content: LazyPageComponent<object>, report: string) {
         live = false;
       };
     }, [ready]);
-    return ready ? <Content /> : null;
+    return ready ? <Content {...props} /> : null;
   });
 }
 const HubNoticeLine = memo(HubNoticeLineContent);
@@ -160,7 +161,6 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   const extensionPages = useMemo(() => gridPages.filter((p) => p.k.startsWith("p:")), [gridPages]);
   // a wide screen lists the pages in groups, as Lark does (SidebarPageList); a phone's drawer keeps the icons
   const pageList = useMemo(() => arrangePageList(sections, gridMore, order), [sections, gridMore, order]);
-  const pageNotice = useMemo(() => (active ? <HubNoticeLine /> : null), [active]);
   const mainWaiting = useMainWaiting(active ? mainConversation : undefined);
   const directionTree = useDirectionTree();
   const conversationTreeEnabled = useSidebarConversationTreeEnabled();
@@ -482,20 +482,35 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     <SidebarLocateContext.Provider value={locate.contextValue}>
     <SidebarConversationsPlacementContext.Provider value={convPlacement}>
     <InSidebarRoot.Provider value>
-    <aside data-sidebar-root data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"} className="flex h-full w-full flex-col bg-canvas">
+    <aside data-sidebar-root data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"} className="@container flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
-        <div className={cx("flex items-center gap-0.5", hideCollapse ? "mb-1" : "mb-2")}>
+        <div className={cx("flex items-center gap-0.5", headerPlacement.barOrder.some((id) => headerPlacement.variants[id] === "icon-label") && "flex-wrap", hideCollapse ? "mb-1" : "mb-2")}>
           <div className="min-w-0 flex-1" data-ui-placement="core/navigation.switch-assistant" data-ui-protected="true"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
           {!hideCollapse && headerPlacement.barOrder.map((id) => {
             if (id === NAV_SEARCH_CHATS) {
+              const labeled = headerPlacement.variants[NAV_SEARCH_CHATS] === "icon-label";
               return (
                 // ui-placement-ok: projected sidebar search
-                <button key={id} type="button" data-ui-placement={id} onClick={onSearch} aria-label={t("sidebar.search_sessions")} title={`${t("sidebar.search_sessions")} ${searchHint}`} className="touch-hit flex size-7 shrink-0 items-center justify-center rounded-control text-ink-2 transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]">
-                  <Icon name="search" size={16} stroke={1.8} />
+                <button
+                  key={id}
+                  type="button"
+                  data-ui-placement={id}
+                  data-ui-variant={labeled ? "icon-label" : undefined}
+                  onClick={onSearch}
+                  aria-label={t("sidebar.search_sessions")}
+                  title={`${t("sidebar.search_sessions")} ${searchHint}`}
+                  className={cx(
+                    "touch-hit flex shrink-0 items-center justify-center rounded-control text-ink-2 transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]",
+                    labeled ? "h-7 gap-1 px-1.5 text-label font-medium whitespace-nowrap" : "size-7",
+                  )}
+                >
+                  <Icon name="search" size={labeled ? 14 : 16} stroke={1.8} className="shrink-0" />
+                  {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.search_sessions")}</span>}
                 </button>
               );
             }
             if (id === NAV_OPEN_SPLIT) {
+              const labeled = headerPlacement.variants[NAV_OPEN_SPLIT] === "icon-label";
               return (
                 // ui-placement-ok: projected split-view action
                 <button
@@ -503,6 +518,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                   type="button"
                   data-sidebar-split-btn
                   data-ui-placement={id}
+                  data-ui-variant={labeled ? "icon-label" : undefined}
                   aria-label={t("sidebar.open_split")}
                   aria-current={route.name === "split" ? "page" : undefined}
                   title={t("sidebar.open_split")}
@@ -511,16 +527,21 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                     onNavigate?.();
                   }}
                   className={cx(
-                    "touch-hit flex size-7 shrink-0 items-center justify-center rounded-control transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]",
+                    "touch-hit flex shrink-0 items-center justify-center rounded-control transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]",
+                    labeled ? "h-7 gap-1 px-1.5 text-label font-medium whitespace-nowrap" : "size-7",
                     route.name === "split" ? "bg-hover text-ink" : "text-ink-2",
                   )}
                 >
-                  <Icon name="grid" size={15} stroke={1.8} />
+                  <Icon name="grid" size={labeled ? 14 : 15} stroke={1.8} className="shrink-0" />
+                  {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.open_split")}</span>}
                 </button>
               );
             }
+            if (id === NAV_THEME) {
+              return <SidebarThemeButton key={id} placementId={id} />;
+            }
             if (id === NAV_FULLSCREEN) {
-              return <SidebarFullscreenButton key={id} placementId={id} />;
+              return <SidebarFullscreenButton key={id} placementId={id} variant={headerPlacement.variants[NAV_FULLSCREEN]} />;
             }
             return null;
           })}
@@ -535,7 +556,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
         {highlight}
         {narrow ? (
           <>
-            <NavGrid showHubNotice={active} pages={builtInPages} more={gridMore} activeKey={activeKey} go={go} onNavigate={onNavigate} />
+            <NavGrid pages={builtInPages} more={gridMore} activeKey={activeKey} go={go} onNavigate={onNavigate} />
             {extensionPages.length > 0 && (
               <div className="mb-1 flex flex-col gap-px">
                 {extensionPages.map((p) => <NavRow key={p.k} {...p} reg={reg} hover={hover} active={activeKey === p.k} go={go} />)}
@@ -543,12 +564,12 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
             )}
           </>
         ) : (
-          <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} notice={pageNotice} />
+          <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} />
         )}
-        {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} /></Suspense>}
+        {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} onNavigate={onNavigate} variant={footerPlacement.spacesVariant} /></Suspense>}
         {narrow && sections
           .filter((g) => g.id && g.pages.length > 0)
-          .map((g) => <PageGroup showHubNotice={active} key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}
+          .map((g) => <PageGroup key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}
 
         {(chats || showWorkTabs) && (
           <div data-sidebar-workspace className="mt-2 border-t border-line pt-2">
@@ -806,8 +827,10 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
       })()}
       {/* what a module keeps live away from its page (a voice call, #20622): nothing is drawn while nothing is */}
       <ShellLive place="sidebar" />
+      {/* hub update notice (#30097): quiet single-line footer strip, outside every fold */}
+      {active && <HubNoticeLine onNavigate={onNavigate} />}
       {/* subscription rate-limit windows (#2432): nothing is drawn without data */}
-      {footerPlacement.showUsage && <SidebarUsage />}
+      {footerPlacement.showUsage && <SidebarUsage variant={footerPlacement.usageVariant} />}
     </aside>
     </InSidebarRoot.Provider>
     </SidebarConversationsPlacementContext.Provider>
@@ -885,15 +908,12 @@ export function AgentsListDerived({ route, onNewAgent, workspaceActions }: { rou
   );
 }
 
-function PageGroup({ showHubNotice, group, reg, hover, activeKey, go }: { showHubNotice: boolean; group: PageSection<NavPage>; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
+function PageGroup({ group, reg, hover, activeKey, go }: { group: PageSection<NavPage>; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
   const [folded, toggle] = useFolded(`pages:${group.id}`, false, { all: false });
   return (
     <Section top title={group.title ?? t("sidebar.pages")} folded={folded} onToggle={toggle} right={folded ? <PagesTally pages={group.pages} /> : undefined}>
       {group.pages.map((p) => (
-        <Fragment key={p.k}>
-          <NavRow {...p} reg={reg} hover={hover} active={activeKey === p.k} go={go} />
-          {showHubNotice && p.k === "settings" && <HubNoticeLine />}
-        </Fragment>
+        <NavRow key={p.k} {...p} reg={reg} hover={hover} active={activeKey === p.k} go={go} />
       ))}
     </Section>
   );
@@ -903,12 +923,11 @@ function navGridColumns(n: number): number {
   return Math.max(1, n <= 6 ? n : Math.min(6, Math.ceil(n / 2)));
 }
 
-function NavGrid({ showHubNotice, pages, more = [], activeKey, go, onNavigate }: { showHubNotice?: boolean; pages: NavPage[]; more?: NavPage[]; activeKey: string; go: GoFn; onNavigate?: () => void }) {
+function NavGrid({ pages, more = [], activeKey, go, onNavigate }: { pages: NavPage[]; more?: NavPage[]; activeKey: string; go: GoFn; onNavigate?: () => void }) {
   const [menuEl, setMenuEl] = useState<HTMLElement | null>(null);
   const moreActive = more.some((p) => p.k === activeKey);
   const moreBadge = more.find((p) => p.badge !== undefined);
   const columns = navGridColumns(pages.length + (more.length ? 1 : 0));
-  const settingsIndex = pages.findIndex((p) => p.k === "settings");
   return (
     <nav aria-label={t("sidebar.pages")} className="mb-1 grid gap-0.5" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
       {pages.map((p) => {
@@ -949,11 +968,6 @@ function NavGrid({ showHubNotice, pages, more = [], activeKey, go, onNavigate }:
           </span>
           <span className={cx("w-full truncate text-center text-submeta leading-tight", moreActive ? "font-medium text-ink" : "text-ink-2")}>{t("sidebar.more_pages")}</span>
         </button>
-      )}
-      {showHubNotice && (
-        <div className="col-span-full empty:hidden" style={settingsIndex >= 0 ? { gridRowStart: Math.floor(settingsIndex / columns) + 2 } : undefined}>
-          <HubNoticeLine onNavigate={onNavigate} />
-        </div>
       )}
       {menuEl && (
         // ui-placement-ok: lists the tucked navigation pages

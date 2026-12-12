@@ -156,8 +156,9 @@ type TaskReview struct {
 	Links     []visualLink `json:"links,omitempty"`
 	Link      string       `json:"link,omitempty"` // Deliverable named by the supervisor for owner verification.
 	// VerifiedDelivery keeps the checked delivery when acceptance is deferred to the owner's Pass.
-	VerifiedDelivery *reviewDelivery  `json:"verified_delivery,omitempty"`
-	DeliveryRecheck  *deliveryRecheck `json:"delivery_recheck,omitempty"`
+	VerifiedDelivery     *reviewDelivery                     `json:"verified_delivery,omitempty"`
+	DeliveryRecheck      *deliveryRecheck                    `json:"delivery_recheck,omitempty"`
+	DeliveryVerification *assistantwire.DeliveryVerification `json:"delivery_verification,omitempty"`
 	// UnconfirmedOwnerInstructions records the number of linked sessions with an owner instruction outside the last assignment.
 	UnconfirmedOwnerInstructions int `json:"unconfirmed_owner_instructions,omitempty"`
 	// DeferredScope and FollowUpTodoID record what an accepted review handed back or assigned separately.
@@ -196,6 +197,8 @@ type TaskReview struct {
 	DeployObservation parkDeploymentObservation `json:"deploy_observation,omitzero"`
 	// ParkEndedAt is recorded when this wait is replaced or resolved, so its time is excluded from stalled checks.
 	ParkEndedAt time.Time `json:"park_ended_at,omitzero"`
+	// ParkRestoredAt records the last unrelated turn that returned this review to waiting.
+	ParkRestoredAt time.Time `json:"park_restored_at,omitzero"`
 	// Evidence is absent on legacy parks. A new park records its external wait, inspected source receipt and
 	// recording conversation here, in the existing Reviews JSON; it needs no new state store.
 	Evidence *ParkEvidence `json:"evidence,omitempty"`
@@ -416,6 +419,58 @@ func (t *Todo) resetReopenedUserCheck(resetAt time.Time) {
 		t.Supervision.State = ""
 		t.Supervision.PendingSince = nil
 		t.Supervision.UpdatedAt = maxTime(v.UpdatedAt, resetAt)
+	}
+}
+
+func (v *Supervision) activeTimeSince(since, now time.Time) time.Duration {
+	return taskapp.ActiveTimeOutsideParks(since, now, len(v.Reviews), func(i int) (time.Time, time.Time) {
+		r := v.Reviews[i]
+		if r.Verdict != reviewParked {
+			return time.Time{}, time.Time{}
+		}
+		end := r.ParkEndedAt
+		if end.IsZero() {
+			end = v.UpdatedAt
+			if i+1 < len(v.Reviews) {
+				end = v.Reviews[i+1].At
+			}
+		}
+		return r.At, end
+	})
+}
+
+func parkedDueReminder(r *TaskReview, key string) (int, bool) {
+	if r == nil {
+		return 0, false
+	}
+	return taskapp.ParkReminderReceipt(key, parkKey(r), !r.DueAt.IsZero(), r.DueResends)
+}
+
+func (s *Service) restoreParkAfterSideTurn(ctx context.Context, id string, work time.Time) {
+	now := time.Now().UTC()
+	absorb := false
+	_, changed, err := s.updateSupervisionAt(ctx, id, now, func(v *Supervision) bool {
+		if len(v.Reviews) == 0 {
+			return false
+		}
+		r := &v.Reviews[len(v.Reviews)-1]
+		blocked := r.Verdict != reviewParked || r.AgentWait != nil || r.Handoff != nil || r.Decided != "" || r.Reply != nil ||
+			r.ExternalPR != nil && r.ExternalPR.wakes(r) || r.ExternalIssue != nil && r.ExternalIssue.State == "closed" ||
+			r.DeployObservation.Commit != "" || r.WatchObservation != nil && r.WatchObservation.Hit ||
+			r.Evidence != nil && r.Evidence.WakeOn != nil && r.Evidence.WakeOn.Woke != nil
+		var restored bool
+		restored, absorb = taskapp.RestoreParkAfterSideTurn(&v.State, r.Until, work, now, &r.ParkEndedAt, &r.ParkRestoredAt, blocked)
+		return restored
+	})
+	if err != nil {
+		s.logf("task %s: restore park after unrelated side turn: %v", id, err)
+		return
+	}
+	if changed {
+		s.logf("task %s: unrelated turn ended; restored the original park", id)
+	}
+	if absorb && s.storeTaskCheck(ctx, id, nil) {
+		s.todosChanged(ctx)
 	}
 }
 

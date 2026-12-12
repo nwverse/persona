@@ -1,5 +1,13 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- Keep pending worker reports across reconnects without changing the worker’s permissions (#30130). A missing reply
+  can follow a successful write. Reuse the same report identity for the entry and the retry, and describe a queued
+  report as pending until it has confirmation.
+
+- Owner presence is a recovery trigger for a missing card. Check both the task's decision ledger and the fleet's
+  pending deliveries. A worker's wait or completion judgment must recheck the decision under the ledger write lock.
+  Recheck queued stuck reminders against current owner verification before letting them wake a supervisor.
+
 - Sidebar totals must not turn every assistant snapshot into an inventory read (#29223). Read the local Fleet
   inventory only for list publication, and replay an observed total for resync. Early reads populate device and
   deletion caches before the relevant change; they also reach unrelated decoration dependencies. Deduplicate
@@ -247,6 +255,10 @@
   When task-review changes combine, regenerate assistant and restricted leader goldens in all three languages
   on the combined tree, retaining both schemas and shared follow-up templates; passing either PR alone does not
   establish their combined fixed-prefix or outbound budget (#22595).
+
+- When adding a second compact Assistant scene (#30172), forward the MCP peer's scene capability through the node and
+  preserve Main as the fallback for older replies. Use the same selector for discovery, usage and inspection. The
+  direction-wide usage projection uses reference limits because several direction chats can negotiate different budgets.
 
 - Include the node build in the assistant prepare cache (#24286). An independent node upgrade can change embedded
   skills while the hub's rendered instructions stay byte-for-byte the same. Reuse the refresh sweep's inventory
@@ -953,6 +965,14 @@ tied a transcript line to its id, so the owner sent it again; a send in doubt no
 after it (`inDoubt` in `web/src/lib/outbox.ts`; `isEcho` in `web/src/lib/echo.ts` allows 5 s for the clocks, not
 `CLOCK_SLACK_MS`); one whose copy arrived before the answer did was already settled while it went (`flight.echoed()`
 in ChatView). A refusal never settles by words.
+
+## A failed input can leave an idle recipient waiting (#30212)
+
+A prepared segment needs the public conversation's role and launch settings before its first input.
+Compare the effective launch environment when deciding whether to reuse it. A writer refusal can
+end delivery before a turn starts, so no turn-end event will wake queued relays. Release only the
+matching unstarted owner turn and recheck the normal delivery gates. The retained failure belongs
+to the owner's recovery history. Only waiting logical inputs count as current work.
 
 ## A node's error keeps only its words past the bus, and a call can fail after the node did it (2026-11-19, #10465)
 
@@ -1742,6 +1762,23 @@ progress. The projection now reads those rows from their runs (`unsettledStop` i
 and test the case where that event never comes. Compare a stuck view with the linked sessions (`GET /api/v1/sessions`)
 before trusting the stored state.
 
+## An unrelated turn must not spend a valid park (2026-12-10)
+
+A parked task's Agent starting *any* turn ends the park (`taskWorks` -> `supervisedWorking`), because a send
+normally means the task has work again. The same long-lived session can instead run an unrelated peer turn; its
+final reply is then classified by `taskDoneWithoutModel` as the deterministic `checkReasonSideTurn` not_done
+(the localized "last reply did not report this task"), and `superviseJudged` raised the idle stop all the way
+to the owner's Needs you even though the park's deadline and events were still pending. The fix is at the
+completion-check exit (`restoreParkAfterSideTurn` in `parked.go`, called from `applyTaskDone`), keyed only on
+that mechanical reason key (never on a model verdict or on judging relevance): when the ledger's last review is
+the park this stretch ended (`ParkEndedAt` at/after the judged `work`), its deadline is future and no observer
+trace landed, clear `ParkEndedAt`, stamp `ParkRestoredAt`, set `State=parked`, and drop the side-turn `Check`.
+Restoring the same review preserves its `At/Until/Reason/Evidence` and its original `parked_due` key and
+deadline. Agent-owned waits, handoffs, expired parks, parks an event already woke, tasks that were never parked,
+and model-judged `not_done` follow their existing paths. Verify with the full
+20:16 park -> 21:10 unrelated turn -> 21:12 check -> 22:40 parked_due timeline, plus expired and never-parked
+controls; a mutation run with the `applyTaskDone` hook removed must fail the timeline test.
+
 ## A rule in the canonical projection misses rows with no stored state (2026-12-10, #27864)
 
 #27083 taught `canonicalStepRollup` to lift a To-do parent to Just finished when a subtask's finished work is unseen.
@@ -1799,3 +1836,23 @@ quiet). Second, the merge script's `--head HEAD` form can report a false pass in
 inside a throwaway worktree where the short name resolves to the base; pass the full head SHA
 (`git rev-parse HEAD`), or run `CI_BASE_SHA=origin/main go test -run TestAssistantRootOnlyShrinks ./internal/archguard`
 in the working tree for the same merge-base verdict.
+
+## Browser sign-in: refs last one call, and an Agent's secrets do not reach ego's scripts (2026-12-12, #30246, #30247, #30256)
+
+A real sign-in attempt through ego lite ran into four walls in a row:
+
+- **Snapshot refs do not carry across `browser_run` calls.** ego-browser answers `Stale ref` for a ref taken in an earlier
+  call, even when the page has not changed. Take `page.snapshot()` in the same call that uses its refs, or target by CSS
+  or text (#30247).
+- **A secret fill is same-origin, not same-site.** A field in a frame of another origin was refused, even on the same site.
+  Apple's web sign-in serves its form from its own sign-in host inside an iframe on every Apple site, so it could not be
+  filled with `page.fill({secret})`. Since #30246 such a field is filled when the frame's own origin is on every item's
+  websites and the frame is in the page's renderer (the same site); a frame of another site is still refused, and the
+  fill resets the page's snapshot refs (`docs/extensions/secret-providers.md`, "Filling a page in the browser").
+- **`only an <input> field takes a secret` can mean focus went elsewhere.** The fill marks the element that has focus
+  after focusing the target. If focus lands on a label, a button or a shadow host, that element is refused. Target the
+  `<input>` itself (#30247).
+- **`secret_env` does not reach `ego-browser nodejs`.** ego runs the script in a Node.js runtime it manages, which does not
+  inherit the caller's environment. The value has to go in on the script's stdin (`docs/extensions/secret-providers.md`,
+  "The hand-off to one Agent run"). `secret_env` also refuses values under 16 bytes, so an account name goes in the prompt
+  (#30248, #30256).

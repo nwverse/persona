@@ -192,6 +192,12 @@ so a profile saved to the keychain by `asc auth login` never gets mixed in. The 
 An App Store Connect API key can only do what App Manager can, and cloud-managed signing needs Admin; manual signing gets around that.
 Changing Bundle ID capabilities (say, adding another capability) invalidates the old profiles; just rerun `scripts/release/asc_signing.py`.
 
+### Development-certificate capacity (#29873)
+
+The iOS release workflow archives with `xcodebuild -allowProvisioningUpdates` and an ASC API key while the runner keychain holds only the Distribution identity imported from the P12 secret. On every fresh runner Xcode therefore mints a new `Apple Development: Created via API` certificate; the private key for older API-created certificates is not on that runner, so the certificates accumulate in the team. At the account cap the archive fails in signing preparation with `Choose a certificate to revoke. Your account has reached the maximum number of certificates` and `No profiles for '…' were found` (the 2026-12-12 beta.4 incident, run 48807253808).
+
+`ios-release.yml` prunes before the profile rebuild with `python3 scripts/release/asc_signing.py --prune-ci-dev-certificates`. The selector revokes only certificates whose `certificateType` is exactly `DEVELOPMENT` and whose name is exactly `Apple Development: Created via API`; it sorts by expiration date (ASC exposes no creation date on certificates, and these certificates share a one-year lifetime) and keeps the two newest. Owner development certificates, both Distribution identities, the Mac Installer certificate and the Developer ID certificate can never match. Run `--prune-ci-dev-certificates --check` first to list what would be revoked without writes. Deletion of these CI-created certificates is pre-authorized by the owner; never run a broad `certificates` delete against the account.
+
 ## entitlements (2026-11-02)
 
 The App and its extensions hand things over through shared groups: the push relay's private key goes through a keychain group (`<team>.<bundle id>.push`, App → PersonaNotify), and the Dynamic Island avatar and avatar pack images go through the App Group (`group.<bundle id>`, App → PersonaWidgets, next section).

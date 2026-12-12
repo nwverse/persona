@@ -8,22 +8,34 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 // How fast the history import reads a source (docs/assistant/knowledge.md "History import", "Pacing"): every wait is
 // drawn afresh so nothing about it is regular, calls come in batches with rests between them, and a source that
-// slows down is read more slowly in turn. Two generic profiles, chosen per source in kb.history.sources:
+// slows down is read more slowly in turn. Each source keeps two independent pacing tracks:
+//
+//   - remote (configured per source in kb.history.sources, defaulting to careful): governs history_anchors,
+//     archive_media, history_chats, and every history page read whose fill mode is not "local".
+//   - local: governs history page reads only while the connector's active fill mode is confirmed "local", even when
+//     the source configures a careful or standard profile to protect remote calls.
+//
+// Three generic profiles:
 //
 //   - standard: 3–8 s between calls, a 2–10 minute rest every 50–150 calls (and whatever retry_after a source asks).
-//   - careful (the default): 2–6 s skewed to the short end with an occasional 10–20 s, batches of 40–120 calls,
+//   - careful (the remote default): 2–6 s skewed to the short end with an occasional 10–20 s, batches of 40–120 calls,
 //     3–15 minute rests, a 30–90 minute rest every 2–4 hours, one or two quiet periods of 1–3 hours a day drawn
 //     afresh each day, and 6–15 s between images.
+//   - local: a faster bounded read for local-only history pages that do not hit a remote rate-limited API: 0.1–0.3 s
+//     skewed to the short end, batches of 300–600 calls, 6–18 s rests, no long rest or quiet period, and a default
+//     page limit of 100. STOP, source pace hints, slow-response backoff and the disk gate still apply unchanged.
 //
-// Both move to another chat every 20–200 pages. Only one request is ever in flight.
+// All three move to another chat every 20–200 pages. Only one request is ever in flight.
 
 const (
 	historyProfileStandard = "standard"
 	historyProfileCareful  = "careful"
+	historyProfileLocal    = "local"
 
 	historySlowFloor = 2 * time.Second // a call is slow above max(3 × its baseline, this)
 	// VerySlow: a call is very slow above this, whatever its baseline (kept well under the 8 s a
@@ -59,13 +71,21 @@ type historyPace struct {
 	PageLimit     int
 }
 
-// historyPageLimit is the page size asked for unless a source's settings say (a hint: sources cap it, one at 5).
-const historyPageLimit = 50
+// historyPageLimit is the page size asked for on remote reads unless a source's settings say (a hint: sources cap it,
+// one at 5). historyLocalPageLimit is the default for local-only archive.history reads (bounded by connectorwire.HistoryMost).
+const (
+	historyPageLimit      = 50
+	historyLocalPageLimit = 100
+)
 
 func historyProfile(name string) historyPace {
 	if name == historyProfileStandard {
 		return historyPace{Profile: name, Interval: historyRange(3, 8), Skew: 1, Batch: historyRange(50, 150), Rest: historyRange(2, 10),
 			SwitchPages: historyRange(20, 200), ImageInterval: historyRange(3, 8), PageLimit: historyPageLimit}
+	}
+	if name == historyProfileLocal {
+		return historyPace{Profile: name, Interval: historyRange(0.1, 0.3), Skew: 1.5, Batch: historyRange(300, 600), Rest: historyRange(0.1, 0.3),
+			SwitchPages: historyRange(20, 200), ImageInterval: historyRange(1, 3), PageLimit: historyLocalPageLimit}
 	}
 	return historyPace{Profile: historyProfileCareful, Interval: historyRange(2, 6), Skew: 2, LongInterval: historyRange(10, 20), LongChance: 0.05,
 		Batch: historyRange(40, 120), Rest: historyRange(3, 15), LongRestEvery: historyRange(2, 4), LongRest: historyRange(30, 90), QuietPerDay: historyRange(1, 2), QuietHours: historyRange(1, 3),
@@ -73,6 +93,33 @@ func historyProfile(name string) historyPace {
 }
 
 func historyRange(a, b float64) assistantwire.KBRange { return assistantwire.KBRange{a, b} }
+
+// localPaceFor builds the local-track pace for archive.history calls when fill is "local". When the source configures
+// a remote profile (empty, careful or standard), remote interval/rest/quiet overrides stay on the remote track while
+// page_limit, switch_chat_pages and slow_factor still apply safely here. When the source explicitly configures
+// profile "local", all of its overrides apply.
+func localPaceFor(src assistantwire.KBHistorySource) historyPace {
+	if src.Profile == historyProfileLocal {
+		p := PaceFor(src)
+		if p.PageLimit > connectorwire.HistoryMost {
+			p.PageLimit = connectorwire.HistoryMost
+		}
+		return p
+	}
+	p := historyProfile(historyProfileLocal)
+	if src.SwitchChatPages != nil {
+		p.SwitchPages = *src.SwitchChatPages
+	}
+	if src.PageLimit > 0 {
+		p.PageLimit = min(src.PageLimit, connectorwire.HistoryMost)
+	}
+	if f := src.SlowFactor; f > 1 {
+		for _, r := range []*assistantwire.KBRange{&p.Interval, &p.Rest} {
+			*r = assistantwire.KBRange{r[0] * f, r[1] * f}
+		}
+	}
+	return p
+}
 
 // PaceFor is src's profile with its overrides.
 func PaceFor(src assistantwire.KBHistorySource) historyPace {
@@ -113,8 +160,11 @@ type historyPacer struct {
 	slowUntil   time.Time // the slowest pace until then (kb_history_resume with slow)
 	slowPending bool      // a slow start asked for, its two hours from the next call
 	// notBefore: no call before then (a rest or a pause under way, waiting is which), kept across a restart.
-	notBefore time.Time
-	waiting   string
+	// notBeforeLogged and nextCall are in-memory only and never persisted.
+	notBefore       time.Time
+	waiting         string
+	notBeforeLogged bool
+	nextCall        time.Time
 
 	batchLeft    int       // calls before the next rest
 	nextLongRest time.Time // zero: none
@@ -355,7 +405,8 @@ func (pc *historyPacer) snapshot() historyPaceState {
 // restore takes up a pacer's state saved earlier: never faster than it was (the multiplier, the watch), the batch
 // and long rest where they were, today's quiet periods and baseline as drawn and measured.
 func (pc *historyPacer) restore(ps historyPaceState, now time.Time) {
-	pc.notBefore, pc.waiting = ps.NotBefore, ps.Waiting
+	pc.notBefore, pc.waiting, pc.notBeforeLogged = ps.NotBefore, ps.Waiting, false
+	pc.nextCall = time.Time{}
 	if ps.Mult > 0 {
 		pc.mult = min(max(ps.Mult, pc.mult), pc.maxMult())
 	}

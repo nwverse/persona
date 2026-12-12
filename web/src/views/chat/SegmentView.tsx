@@ -68,6 +68,16 @@ import { useMessageFeedback } from "../../lib/message-send";
 import { segmentItemIds } from "../../lib/chat-search";
 import { useReveal } from "./search-reveal";
 import { inOpenedFold, useExpanded, useWorkGroupExpansion } from "./expanded";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { PHONE, useMedia } from "../../lib/viewport";
+import {
+  MESSAGE_ANSWER_BODY,
+  MESSAGE_THINKING_BLOCK,
+  MESSAGE_TURN_CHANGES,
+  MESSAGE_TURN_SOURCES,
+  MESSAGE_WORK_STEPS,
+  projectMessageProcessBlocks,
+} from "./message-process-blocks-placements";
 
 // a finished reply's Sources row (#9132): its chunk loads only for a turn that looked something up on the web
 const TurnSources = lazy(() => import("./TurnSources").then((m) => ({ default: m.TurnSources })));
@@ -512,7 +522,7 @@ const LatestAnswer = memo(function LatestAnswer({ item, streaming, mid, sid, lin
   const bar = Boolean(done && persisted);
   const stripCloseout = useCloseoutReader(Boolean(noCloseout));
   if (streaming === undefined && stripCloseout && item?.text?.trim() && !item.full_size && !stripCloseout(item.text)) return null;
-  return <div data-latest-text><Answer item={item} streaming={streaming} mid={mid} sid={sid} lineId={lineId} fade={persisted ? fresh : undefined} stripCloseout={stripCloseout} bar={bar || undefined} cut={cut} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined} replyModel={persisted ? replyModel : undefined} /></div>;
+  return <div data-latest-text data-ui-placement={MESSAGE_ANSWER_BODY} data-ui-protected="true"><Answer item={item} streaming={streaming} mid={mid} sid={sid} lineId={lineId} fade={persisted ? fresh : undefined} stripCloseout={stripCloseout} bar={bar || undefined} cut={cut} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined} replyModel={persisted ? replyModel : undefined} /></div>;
 });
 
 /** Move a running reply between its two positions without restarting streaming or discarding loaded full text. */
@@ -524,7 +534,8 @@ function LiveAnswerPosition({ target, children }: { target: RefObject<HTMLDivEle
   });
   const [ready, setReady] = useState(false);
   useLayoutEffect(() => {
-    const anchor = target.current!;
+    const anchor = target.current;
+    if (!anchor) return;
     if (host.parentNode !== anchor) anchor.append(host);
     if (!ready) setReady(true);
   });
@@ -580,6 +591,12 @@ export const SegmentView = memo(function SegmentView({
   liveLabel?: string;
 }) {
   const { subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, manager, closeoutSegment, children, windowHistory, windowDrawn, suppressWindowMount, registerJumpSettled } = useChatContext();
+  const publicPlacements = usePublicUIPlacements();
+  const phoneViewport = useMedia(PHONE);
+  const processBlocks = useMemo(
+    () => projectMessageProcessBlocks(publicPlacements, phoneViewport ? "compact" : "regular"),
+    [publicPlacements, phoneViewport],
+  );
   const turnDone = !live && !seg.turnContinues;
   const showFinishedDetails = turnDone && !trace;
   const collaborationRoles = rolesOn === true && !trace;
@@ -628,6 +645,20 @@ export const SegmentView = memo(function SegmentView({
     () => workBlocks(steps, { live, turnStart, streaming: newWords, identity, interrupted: seg.cut, collaborationRoles, isOpen: (g) => workOpen ?? inOpenedFold(scope, g.seq) }),
     [steps, live, turnStart, newWords, identity, seg.cut, collaborationRoles, workOpen, scope],
   );
+  const thinkingNodes = useMemo(() => {
+    if (processBlocks.combineThinkingAndWork || !processBlocks.showThinkingBlock) return [];
+    const thinkingSteps = steps.filter((s) => s.kind === "thinking");
+    if (!thinkingSteps.length) return [];
+    return workBlocks(thinkingSteps, { live, turnStart, identity: `${identity}:thinking`, interrupted: seg.cut, collaborationRoles, isOpen: (g) => workOpen ?? inOpenedFold(scope, g.seq) });
+  }, [processBlocks.combineThinkingAndWork, processBlocks.showThinkingBlock, steps, live, turnStart, identity, seg.cut, collaborationRoles, workOpen, scope]);
+  const workOnlyNodes = useMemo(() => {
+    if (processBlocks.combineThinkingAndWork || !processBlocks.showWorkSteps) return [];
+    const workSteps = steps.filter((s) => s.kind !== "thinking");
+    if (!workSteps.length) return [];
+    return workBlocks(workSteps, { live, turnStart, streaming: newWords, identity: `${identity}:work`, interrupted: seg.cut, collaborationRoles, isOpen: (g) => workOpen ?? inOpenedFold(scope, g.seq) });
+  }, [processBlocks.combineThinkingAndWork, processBlocks.showWorkSteps, steps, live, turnStart, newWords, identity, seg.cut, collaborationRoles, workOpen, scope]);
+  const thinkingProps = useMemo<WorkProps>(() => ({ ...p, thinkingBlock: true }), [p]);
+  const workOnlyProps = useMemo<WorkProps>(() => ({ ...p, hideThinking: true }), [p]);
   useCallSeeker(scope, nodes);
   // the pictures the agent looked at this turn, between its work and its last words
   const images = useMemo(() => turnImages(seg, getState().machines.find((m) => m.id === mid)?.name), [seg, mid]);
@@ -635,6 +666,10 @@ export const SegmentView = memo(function SegmentView({
   let cut = nodes.length;
   const tail = nodes[cut - 1];
   if (tail?.kind === "step" && tail.step.kind === "text") cut--;
+  let workOnlyCut = workOnlyNodes.length;
+  const workOnlyTail = workOnlyNodes[workOnlyCut - 1];
+  if (workOnlyTail?.kind === "step" && workOnlyTail.step.kind === "text") workOnlyCut--;
+  const activeWorkNodes = processBlocks.combineThinkingAndWork ? nodes.slice(0, cut) : workOnlyNodes.slice(0, workOnlyCut);
   const latest = nodes.at(-1);
   const lastWords = latest?.kind === "step" && latest.step.kind === "text" ? latest.step.item : undefined;
   // A decoded botmux exchange (`botmux` is only on a BotMux session's messages) whose last words are only
@@ -645,10 +680,10 @@ export const SegmentView = memo(function SegmentView({
   // The card above the transcript shows this exchange's closeout (#3612): its last words are drawn without the raw
   // block, and not at all when the block was all they said.
   const noCloseout = closeoutSegment === seg.id && streaming === undefined;
-  const working = live && (streaming === undefined || batchedWords) && !nodes.some((n) => n.kind === "group" && n.live);
+  const working = live && (streaming === undefined || batchedWords) && !activeWorkNodes.some((n) => n.kind === "group" && n.live);
   // When the dock bar already shows the foreground turn's status, skip the empty non-expandable
   // stream placeholder unless batched live text is streaming above it (#12380).
-  const liveRow = working && (!dockTurnClock || streaming !== undefined) && <WorkGroup g={{ kind: "group", id: `work-live-${seg.id}`, children: [], live: true, startedAt: Date.parse(turnStart ?? "") || undefined }} p={p} />;
+  const liveRow = processBlocks.showWorkSteps && working && (!dockTurnClock || streaming !== undefined) && <WorkGroup g={{ kind: "group", id: `work-live-${seg.id}`, children: [], live: true, startedAt: Date.parse(turnStart ?? "") || undefined }} p={processBlocks.combineThinkingAndWork ? p : workOnlyProps} />;
   const imageStrip = images.length > 0 && <LazyTurnImages images={images} mid={mid} sid={sid} cwd={getSession(mid, sid)?.cwd} />;
   const box = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
@@ -709,12 +744,12 @@ export const SegmentView = memo(function SegmentView({
   // starts inside it (no message of the user's): edits before the page would be missing from its counts
   // (and only while Settings › Agents › "Changed files after each reply" is on: off by default, lib/turn-changes-shown.ts)
   const cardOn = useTurnChangesShown();
-  const counted = cardOn && showFinishedDetails && lineStyle === "agents" && Boolean(seg.user);
+  const counted = processBlocks.showTurnChanges && cardOn && showFinishedDetails && lineStyle === "agents" && Boolean(seg.user);
   // the session's folder from the store, so the card follows it when it comes in after the transcript
   const cwd = useStore(() => (counted ? getSession(mid, sid)?.cwd : undefined));
   const changes = useMemo(() => (counted ? turnChanges(own, cwd) : null), [counted, own, cwd]);
   // the web pages the finished exchange used, in a Persona conversation and an Agent's alike (#9132)
-  const sourced = showFinishedDetails && Boolean(seg.user) && own.some(webStep);
+  const sourced = processBlocks.showTurnSources && showFinishedDetails && Boolean(seg.user) && own.some(webStep);
   // what the finished exchange used, for its reply bar (#5426): the work summary's time when it has one summary
   const usage = showFinishedDetails ? usageKey(seg.usage) : undefined;
   const groups = usage ? nodes.filter((n) => n.kind === "group") : [];
@@ -722,8 +757,11 @@ export const SegmentView = memo(function SegmentView({
   const toolViewCount = useMemo(() => trace ? 0 : estimateTurnToolViews(own), [trace, own]);
   const [toolViewsPresent, setToolViewsPresent] = useState(false);
   // Standalone response fragments, pictures and tool views stay before the words that describe them.
-  const lastWork = collaborationRoles ? nodes.findLast((n) => n.kind === "group") : nodes[cut - 1];
-  const narrationInWork = workOpen && lastWork?.kind === "group" && lastWork.live && !images.length && !toolViewsPresent;
+  const lastWork = collaborationRoles ? activeWorkNodes.findLast((n) => n.kind === "group") : activeWorkNodes[activeWorkNodes.length - 1];
+  const answerIdx = processBlocks.order.indexOf(MESSAGE_ANSWER_BODY);
+  const workIdx = processBlocks.order.indexOf(MESSAGE_WORK_STEPS);
+  const answerAfterWork = workIdx >= 0 && answerIdx > workIdx;
+  const narrationInWork = Boolean(processBlocks.showWorkSteps && answerAfterWork && workOpen && lastWork?.kind === "group" && lastWork.live && !images.length && !toolViewsPresent);
   const engineSwitch = collaborationRoles ? seg.engineSwitch : legacyEngineSwitch(seg.engineSwitch);
   const switched = Boolean(engineSwitch);
   const approvalResult = isApprovalResult(seg.user?.injected);
@@ -776,22 +814,60 @@ export const SegmentView = memo(function SegmentView({
       {/* a Persona conversation's upstream refusal says why on this line, its notice drawing nothing (#23233) */}
       {seg.modelChange?.refusal && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} refusal={seg.modelChange.refusal} />}
       {live && <Fragment key="before-words">{beforeWords}</Fragment>}
-      <WorkNodes nodes={nodes.slice(0, cut)} p={p} live={live} fade liveAnswerTarget={moveAnswer && narrationInWork ? workAnswer : undefined} />
-      {liveRow}
-      {imageStrip}
-      {toolViewCount > 0 && <Suspense key="tool-views" fallback={null}><ToolViews steps={own} mid={mid} sid={sid} onContentChange={live ? setToolViewsPresent : undefined} /></Suspense>}
-      {!live && <Fragment key="before-words">{beforeWords}</Fragment>}
-      {moveAnswer ? (
-        <>
-          <div ref={replyAnswer} className="contents" />
-          <LiveAnswerPosition target={narrationInWork ? workAnswer : replyAnswer}>{latestAnswer}</LiveAnswerPosition>
-        </>
-      ) : latestAnswer}
-      {/* the model that wrote the reply, under its words (Answer) or, with no words, under its work (#26534) */}
-      {replyModel && !latestAnswer && <ReplyModelLabel model={replyModel} />}
-      {own.some(botmuxStep) && <Suspense key="botmux-replies" fallback={null}><BotmuxPart steps={own} mid={mid} /></Suspense>}
-      {sourced && <Suspense key="turn-sources" fallback={null}><TurnSources steps={own} /></Suspense>}
-      {changes && <LazyTurnChanges key="turn-changes" changes={changes} mid={mid} sid={sid} cwd={cwd} />}
+      {processBlocks.order.map((blockId) => {
+        if (blockId === MESSAGE_THINKING_BLOCK) {
+          if (processBlocks.combineThinkingAndWork || thinkingNodes.length === 0) return null;
+          return <WorkNodes key={blockId} nodes={thinkingNodes} p={thinkingProps} live={live} />;
+        }
+        if (blockId === MESSAGE_WORK_STEPS) {
+          const workProps = processBlocks.combineThinkingAndWork ? p : workOnlyProps;
+          if (!activeWorkNodes.length && !liveRow && !imageStrip && toolViewCount === 0) return null;
+          return (
+            <Fragment key={blockId}>
+              {activeWorkNodes.length > 0 && (
+                <WorkNodes nodes={activeWorkNodes} p={workProps} live={live} fade liveAnswerTarget={moveAnswer && narrationInWork ? workAnswer : undefined} />
+              )}
+              {liveRow}
+              {imageStrip}
+              {toolViewCount > 0 && <Suspense key="tool-views" fallback={null}><ToolViews steps={own} mid={mid} sid={sid} onContentChange={live ? setToolViewsPresent : undefined} /></Suspense>}
+            </Fragment>
+          );
+        }
+        if (blockId === MESSAGE_ANSWER_BODY) {
+          const fallbackExtras = !processBlocks.showWorkSteps && (imageStrip || toolViewCount > 0);
+          const hasAnswerContent = Boolean(latestAnswer || (replyModel && !latestAnswer) || own.some(botmuxStep) || (!live && beforeWords) || fallbackExtras);
+          if (!hasAnswerContent) return null;
+          return (
+            <Fragment key={blockId}>
+              {fallbackExtras && (
+                <>
+                  {imageStrip}
+                  {toolViewCount > 0 && <Suspense key="tool-views" fallback={null}><ToolViews steps={own} mid={mid} sid={sid} onContentChange={live ? setToolViewsPresent : undefined} /></Suspense>}
+                </>
+              )}
+              {!live && <Fragment key="before-words">{beforeWords}</Fragment>}
+              {moveAnswer ? (
+                <>
+                  <div ref={replyAnswer} className="contents" />
+                  <LiveAnswerPosition target={narrationInWork ? workAnswer : replyAnswer}>{latestAnswer}</LiveAnswerPosition>
+                </>
+              ) : latestAnswer}
+              {/* the model that wrote the reply, under its words (Answer) or, with no words, under its work (#26534) */}
+              {replyModel && !latestAnswer && <ReplyModelLabel model={replyModel} />}
+              {own.some(botmuxStep) && <Suspense key="botmux-replies" fallback={null}><BotmuxPart steps={own} mid={mid} /></Suspense>}
+            </Fragment>
+          );
+        }
+        if (blockId === MESSAGE_TURN_SOURCES) {
+          if (!sourced) return null;
+          return <Suspense key="turn-sources" fallback={null}><TurnSources steps={own} /></Suspense>;
+        }
+        if (blockId === MESSAGE_TURN_CHANGES) {
+          if (!changes) return null;
+          return <LazyTurnChanges key="turn-changes" changes={changes} mid={mid} sid={sid} cwd={cwd} />;
+        }
+        return null;
+      })}
     </Fragment>
   );
   return (

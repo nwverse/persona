@@ -779,10 +779,10 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		isMain, mainWindow = st.IsMain, st.MainCompactWindow
 	}
 	// A guest conversation (assistant_guest.go): a new one asked for, or one that is.
-	guest, guestKind := st.Guest, st.GuestKind
+	guest, guestKind, guestWebRead := st.Guest, st.GuestKind, st.GuestWebRead
 	guestIsRoom := false
 	if !resume {
-		guest, guestKind = guestFrom(ctx), guestKindFrom(ctx)
+		guest, guestKind, guestWebRead = guestFrom(ctx), guestKindFrom(ctx), guestWebReadFrom(ctx)
 		if guest == nil && guestKind == "" {
 			// Refuse starting an unisolated (non-guest) assistant (Claude, Codex, etc.) inside a guest/room directory
 			// or colliding with an existing guest/meeting-room session ID via new_session_id.
@@ -802,7 +802,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		} else {
 			guestIsRoom = guestKind == guestMeeting || n.roomCwd(cwd)
-			if checkGuestTools(guest) != nil {
+			effectiveKind := guestKind
+			if guestIsRoom {
+				effectiveKind = guestMeeting
+			}
+			if checkGuestToolsForKind(effectiveKind, guest) != nil {
 				if guestIsRoom {
 					return "", errRoomRecord
 				}
@@ -815,7 +819,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			guestIsRoom = isRoom
 			// A guest (including a meeting's room or corrupted .persona/guest record) is never resumed without its
 			// validated tool list: without it its process would run with the owner assistant's built-in tools and setup.
-			if checkGuestTools(infoTools) != nil {
+			effectiveKind := infoKind
+			if isRoom {
+				effectiveKind = guestMeeting
+			}
+			if checkGuestToolsForKind(effectiveKind, infoTools) != nil {
 				if isRoom {
 					return "", errRoomRecord
 				}
@@ -1172,6 +1180,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return "", err
 	}
 	timing.mark("agent_resolved", true)
+	if agent == "codex" {
+		// Neither the Claude terminal mode nor the cache refresh proxy is used by
+		// the Codex app-server. Keep them out of both startup and reuse decisions.
+		execution.Interactive, execution.CacheKeepalive = false, nil
+	}
 	if agent == traexAgent {
 		if !traexAssistantOrigin(origin, originKnown) || (!resume && origin != originInbox && !requested.OriginKnown) {
 			return "", errTraexAssistantOrigin
@@ -1234,7 +1247,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		// Never the warm spare: it was started with the assistant's tools. Its process reads Guest from the state.
 		// Under the id the hub asked for when it gave one (a meeting's room: made once, also across a restart).
 		id = cmp.Or(newIDFrom(ctx), newUUID())
-		n.state.put(id, sessionState{Launcher: launcher, Cwd: fileCwd, Model: execution.Model, ModelFingerprint: execution.Fingerprint, ModelEffort: execution.Effort, Guest: guest, GuestKind: guestKind})
+		n.state.put(id, sessionState{Launcher: launcher, Cwd: fileCwd, Model: execution.Model, ModelFingerprint: execution.Fingerprint, ModelEffort: execution.Effort, Guest: guest, GuestKind: guestKind, GuestWebRead: guestWebRead})
 	} else if id == "" && newIDFrom(ctx) != "" && agent == "claude" {
 		id = newIDFrom(ctx) // never the spare either: it has an id of its own
 	} else if id == "" {
@@ -1298,7 +1311,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	if id == "" { // a new app-server conversation: the server picks the thread ID
 		if p, err = n.spawnAssistantAppServer(agent, "", cwd, launcher, false, false, mode, execution); err != nil {
-			return "", err
+			return "", assistantStartupRefusal(err)
 		}
 		id = p.id
 	}
@@ -1627,13 +1640,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				p.forgetTaskInventory()
 				p.stop()
 				n.rememberTasks(id, nil)
-				// The replacement spawn below reaches runnerSlots.acquireRunnerSlot, which waits bounded for this
-				// retiring runner's slot to be released (including restartForRecovery); no per-call-site wait needed.
 			} else {
 				n.stopAssistantProcessAndForgetTasks(id)
-				// The replacement spawn below reaches runnerSlots.acquireRunnerSlot, which waits bounded for this
-				// retiring runner's slot to be released (window, permission, tool-set, instruction or category
-				// restarts all go through this branch); no per-call-site wait is needed.
 			}
 			p = nil
 			for _, r := range stale {
@@ -1669,7 +1677,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				n.noteModelRouteUnavailable(id, launcher, execution.Model)
 				n.clearStalePersistedModel(id, launcher, execution.Model)
 			}
-			return "", err
+			return "", assistantStartupRefusal(err)
 		}
 	}
 	if title, preparing := ctx.Value(segmentTitleKey{}).(string); preparing && p.cx != nil {
@@ -1714,7 +1722,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		n.logf("assistant %s: starts its process (%s)", short(id), restartWhy{"cache_warm_after_compaction"})
 		p, err = n.spawnAssistantWith(id, cwd, launcher, p.agent == "codex" || n.transcriptPath(id) != "", false, round, execution)
 		if err != nil {
-			return "", err
+			return "", assistantStartupRefusal(err)
 		}
 		fresh = true
 	}
@@ -2193,15 +2201,15 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			if ev.Subtype != "background_tasks_changed" {
 				continue
 			}
-			tasks, changed, err := p.recordBackgroundTasksChanged(ev.Tasks)
+			tasks, _, err := p.recordBackgroundTasksChanged(ev.Tasks)
 			if err != nil {
 				n.logf("assistant background inventory: %v", err)
 				continue
 			}
 			n.rememberTasks(p.id, tasks)
-			if changed {
-				n.notifySessionsSoon()
-			}
+			// A subagent/background shell starting or ending must reach the hub without waiting for the next poll;
+			// notifySessionsSoon coalesces bursts (#29846).
+			n.notifySessionsSoon()
 			if p.retiring.Load() {
 				n.settleSoon(p)
 			}
@@ -2662,6 +2670,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
 				n.setBackground(&s, m)
+				s.Subagents = n.subagentsInPass(p.id, pass) // native Agent children, as in sessions.go (#29846)
 				s.ModelFallback = m.modelFallback
 				n.setModelRestore(&s, path, m)
 				untitled(&s, m)
@@ -2674,6 +2683,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		if len(liveTasks) > 0 {
 			mergeLiveBackgroundTasks(&s, liveTasks)
 		}
+		n.setBackgroundWait(&s) // bgwait.go: a background wait keeps a finished turn "waiting" in the lists (#29846)
 		// Publish persisted/acknowledged modes even before the first turn writes a transcript file
 		// (for example, an empty conversation start awaiting its first message).
 		s.PermissionMode, s.Effort = n.currentModes(p.id, m)

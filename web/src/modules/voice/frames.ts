@@ -33,7 +33,12 @@ function readyAvatar(v: unknown): VoiceAvatarReady | undefined {
   const token = nonBlank(a.token);
   const state = nonBlank(a.state);
   if (!token || !state) return undefined;
-  return { state, token, reason: nonBlank(a.reason) };
+  return { state, token, reason: nonBlank(a.reason), poster: posterVersion(a.poster) };
+}
+
+/** The avatar's poster version (docs/assistant/voice.md 5.13 "Poster"); anything else is no poster. */
+function posterVersion(v: unknown): string | undefined {
+  return typeof v === "string" && /^[0-9A-Za-z_-]{1,64}$/.test(v) ? v : undefined;
 }
 
 function target(v: unknown): VoiceTargetInfo | undefined {
@@ -117,7 +122,7 @@ export function parseFrame(text: string): VoiceFrame | null {
     }
     case "avatar": {
       const state = nonBlank(o.state);
-      return state ? { type, avatar: { state, reason: nonBlank(o.reason) } } : { type: "other", name: type };
+      return state ? { type, avatar: { state, reason: nonBlank(o.reason), poster: posterVersion(o.poster) } } : { type: "other", name: type };
     }
     case "error":
       return { type, failure: { code: nonBlank(o.code), message: str(o.message) ?? "", fatal: o.fatal === true } };

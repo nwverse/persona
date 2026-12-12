@@ -23,12 +23,13 @@ import (
 
 // fakeAvatar dials fake sessions; its next dial can fail or wait.
 type fakeAvatar struct {
-	mu       sync.Mutex
-	fail     error
-	block    chan struct{}
-	dials    int
-	sessions chan *fakeAvatarSession
-	pl       *Plugin // whose calls dial it (attach)
+	mu        sync.Mutex
+	fail      error
+	block     chan struct{}
+	dials     int
+	cancelled int // dials whose context ended while they waited (block)
+	sessions  chan *fakeAvatarSession
+	pl        *Plugin // whose calls dial it (attach)
 }
 
 func newFakeAvatar() *fakeAvatar { return &fakeAvatar{sessions: make(chan *fakeAvatarSession, 8)} }
@@ -48,6 +49,9 @@ func (f *fakeAvatar) dial(ctx context.Context, ep AvatarEndpoint, rate int, ev a
 		select {
 		case <-block:
 		case <-ctx.Done():
+			f.mu.Lock()
+			f.cancelled++
+			f.mu.Unlock()
 			return nil, ctx.Err()
 		}
 	}
@@ -63,6 +67,12 @@ func (f *fakeAvatar) dialCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.dials
+}
+
+func (f *fakeAvatar) cancelledCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cancelled
 }
 
 // session waits for the next session the call dials, and for the call to take it: the dial returns before the call
@@ -263,6 +273,12 @@ func withAvatar(c *Config) {
 // piece is speech of samples samples at 24 kHz.
 func newAvatarCall(t *testing.T, configured, ask bool, samples int, fake *fakeAvatar) *avatarCall {
 	t.Helper()
+	return newAvatarCallWith(t, configured, ask, samples, fake, nil)
+}
+
+// newAvatarCallWith is newAvatarCall with edit applied to the plugin's config after the avatar's settings.
+func newAvatarCallWith(t *testing.T, configured, ask bool, samples int, fake *fakeAvatar, edit func(*Config)) *avatarCall {
+	t.Helper()
 	ttsSrv := newMockTTSServer(t, `{"voices":["af_heart"]}`, func(w http.ResponseWriter, r *http.Request, req ttsSpeechRequest) {
 		w.Header().Set("Content-Type", "audio/pcm")
 		w.Header().Set("X-Audio-Sample-Rate", "24000")
@@ -281,6 +297,9 @@ func newAvatarCall(t *testing.T, configured, ask bool, samples int, fake *fakeAv
 		c.Providers[0].ID = "rt-avatar"
 		if configured {
 			withAvatar(c)
+		}
+		if edit != nil {
+			edit(c)
 		}
 	})
 	if fake != nil {

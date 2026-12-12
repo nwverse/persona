@@ -22,7 +22,11 @@ import (
 )
 
 func (c *Component) ModelBaseline(ctx context.Context, p ModelPurpose) (assistantwire.ModelBinding, string, error) {
-	return c.modelEvaluator(ctx).baseline(p, []string{p.ID})
+	b, from, err := c.modelEvaluator(ctx).baseline(p, []string{p.ID})
+	if from == modelDesktopFallback {
+		from = Mc(c.RequestCtxLang(ctx), from)
+	}
+	return b, from, err
 }
 
 // PermissionParent is the use whose permission mode p follows when p sets none: its parent, except Lark /agent. Since
@@ -38,6 +42,7 @@ func PermissionParent(p ModelPurpose) string {
 // modelAutoSource is (the catalog name of) what modelBaseline calls the default of an API use that runs on
 // fallbackAPIProvider's pick; "Inherited from" names the pick (inheritedLabel).
 const modelAutoSource = "source_auto"
+const modelDesktopFallback = "source_desktop_fallback"
 
 func backgroundModelChild(id string) bool {
 	return id == "inbox.triage" || id == "agent.delegate" || id == PurposeTranslate
@@ -61,8 +66,8 @@ func inheritedLabel(l i18n.Lang, p ModelPurpose, result modelEvaluation, provide
 		return Mc(l, "source_delegate_connection", i18n.Args{"provider": name}) // the model is the user's pick, or the connection's own
 	case p.ID == "agent.delegate" || p.ID == PurposeTranslate:
 		return Mc(l, "source_delegate_default", i18n.Args{"provider": name, "model": model})
-	case p.modelParent != "" && from != p.modelParent: // a use that cannot follow its category's provider (models_desktop.go)
-		return from
+	case from == modelDesktopFallback:
+		return Mc(l, from)
 	case p.modelParent != "" && ModelRecordID(p) == p.ID:
 		return PurposeName(l, p.modelParent)
 	case from == Mc(l, modelAutoSource):
@@ -227,7 +232,8 @@ func LauncherProvider(name string) string {
 
 // ApiConfig is the connection an API binding calls, with its key opened.
 func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding) (ai.Config, error) {
-	return s.apiConfig(ctx, b, true)
+	_, snapshot := inheritanceSnapshotFrom(ctx)
+	return s.apiConfig(ctx, b, !snapshot)
 }
 
 // apiConfig also resolves the stored selection without checking node availability or opening credentials.

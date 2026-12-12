@@ -878,6 +878,16 @@ function supervisionDisposition(ordered: Item[], results: ReadonlyMap<string, It
   return silent ? "silent" : undefined;
 }
 
+/** A successful explicit P1 notify_user without the owner's words: the round graded itself background news. */
+function sentBackgroundNews(ordered: readonly Item[], results: ReadonlyMap<string, Item>): boolean {
+  return ordered.some((use) => {
+    if (use.kind !== "tool_use" || !use.tool_use_id) return false;
+    const { bareName, input } = readPersonaToolCall(use);
+    const result = results.get(use.tool_use_id);
+    return bareName === "notify_user" && !!result && !result.is_error && backgroundNewsNotice(input);
+  });
+}
+
 export function supervisionVisible(ordered: Item[], results: ReadonlyMap<string, Item>, live: boolean, routineMainRelay = false, attentionReply?: string): boolean {
   const disposition = supervisionDisposition(ordered, results, live);
   return disposition === "user" || !live && hasBackgroundReply(ordered, routineMainRelay || disposition === "silent", attentionReply);
@@ -1199,7 +1209,12 @@ export function chatLines(items: Item[], opts: ChatLinesOptions = {}): ChatLine[
     // An absorbed round's final reply is the owner's answer: show it instead of folding it into Background activity.
     const answersOwner = round.absorbed && !round.live && hasBackgroundReply(round.ordered, false);
     const needsAttention = attentionReply !== undefined && round.ordered.some((i) => i.id === attentionReply);
-    if (fullFold && !round.ownerVisible && !answersOwner && !waitingOnOwner && !needsAttention && disposition !== "user") {
+    // A finished relay round whose final reply is substantive stays readable, as with push grading off, on the other
+    // clients and in the hub's finished push, unless the owner opted in to folding routine relay replies, the round
+    // settled silent, or the model itself graded it background news (docs/assistant/assistant.md "Background rounds").
+    const relayReply = relay && !round.live && !opts.foldRoutineRelayReplies && disposition === undefined &&
+      hasBackgroundReply(round.ordered, false) && !sentBackgroundNews(round.ordered, results);
+    if (fullFold && !round.ownerVisible && !answersOwner && !waitingOnOwner && !needsAttention && !relayReply && disposition !== "user") {
       // Undefined for anything fail-visible: such a round falls through to the older rules and stays open.
       const fold = backgroundFoldCategory({ items: round.ordered, source: round.source, results });
       if (fold) {

@@ -228,6 +228,9 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 	if s.isSupersededWorkspaceOrphan(ctx, machine, c) {
 		return
 	}
+	if s.supervisedWorkerLauncherFailure(ctx, c) {
+		return
+	}
 	// On the user: a card. Without the triage none: the session shows its error and the apps' Retry as before.
 	if w.On != proto.WaitUser || !sw.Enabled || !sw.Decide || v.isMuted(machine, c.SessionID) {
 		if w.On == proto.WaitUser && sw.Enabled && !sw.Decide && w.Link == nil && !v.isMuted(machine, c.SessionID) {
@@ -722,7 +725,11 @@ func (s *Service) sendWorkAnswer(ctx context.Context, ix proto.Interaction, r pr
 	}
 	if devicewire.IsOwnerAnswer(ctx) {
 		// Go directly to Devices: manager-generated context must not be promoted
-		// into the owner's own input alongside the answer they actually gave.
+		// into the owner's own input alongside the answer they actually gave. The direct path still crosses the
+		// Codex wake-recovery barrier before the write.
+		if err := s.goalWakeBeforeSend(ctx, ix.MachineID, DeviceSessionSend, params); err != nil {
+			return beforeNodeWrite(DeviceSessionSend, err)
+		}
 		return s.nodeCall(ctx, ix.MachineID, DeviceSessionSend, params, nil)
 	}
 	return s.call(ctx, ix.MachineID, DeviceSessionSend, params, nil)

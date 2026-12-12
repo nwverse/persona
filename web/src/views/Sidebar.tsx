@@ -7,7 +7,7 @@ import {
 import { pendingPlanCounts } from "../lib/pending-plan-counts";
 import { loadFeed, useFeed } from "../lib/feed";
 import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowStyle, shareGrouping, useAgentSort, useAgentsDisplay, useBotmuxHidden, useHideAgentIntroducedUnread, useHubGrouping, type AgentSort, type AgentsDisplay } from "../lib/agents-display";
-import { activityOrder, priorityOrder, priorityTrees, useActivityDates, useActivityRanks } from "../lib/agent-sort";
+import { activityOrder, priorityOrder, priorityTrees, useActivityDates, useActivityPhases, useActivityRanks } from "../lib/agent-sort";
 import { smartAgentOrder, smartPriorityTrees, useSmartFocusRevision } from "../lib/smart-agent-sort";
 import { endSplitDrag, startSplitDrag } from "../lib/split-drag";
 import { useSpaceOrder } from "../lib/space-order";
@@ -71,6 +71,7 @@ import { agentGroupLabel, agentTreeState, buildTodoTree, shareTree, worstTreeSta
 import { openTodoFromTag, sortTodos, TODO_STATUS_INFO, TODO_TONE_CLASS, type TodoStatus } from "../lib/todos";
 import type { Machine, Session } from "../lib/types";
 import { Collapse, cx, Menu, SidebarFoldChevron, useMenu, useNow, type MenuItem } from "../ui/atoms";
+import { useReorderGlide } from "../ui/motion";
 import { StateTally, StatusMark } from "../ui/StatusMark";
 import { Icon, type IconName } from "../ui/icons";
 import { HubNoticeLine as HubNoticeLineContent } from "./agents/HubNoticeRow";
@@ -126,6 +127,7 @@ import { usePendingWorkSessions } from "./sidebar-pending-sessions";
 import { mainDirectionCounts, useMainWaiting } from "./assistant/use-main-waiting";
 import { ShellLive } from "../core/ShellSlots";
 import { personaChatOrder, sidebarLeaders } from "./sidebar-persona-order";
+import { useHeldPersonaChats } from "./use-held-persona-chats";
 import { agentRowOrder } from "../lib/agent-row-order";
 import { orderedReg } from "../lib/sidebar-order";
 import { SidebarOrderMark, SidebarOrderScope } from "./SidebarOrderMark";
@@ -149,13 +151,14 @@ import {
   NAV_SIDEBAR_AGENTS_SECTION,
   NAV_SIDEBAR_HISTORY,
   NAV_SIDEBAR_TERMINAL,
+  NAV_THEME,
   projectSidebarAgents,
   projectSidebarConversations,
   projectSidebarFooter,
   projectSidebarHeader,
   type ProjectedSidebarAgents,
 } from "./sidebar-placements";
-import { SidebarFullscreenButton } from "./SidebarFullscreenButton";
+import { SIDEBAR_HEADER_BTN, SIDEBAR_HEADER_LABELED, SidebarFullscreenButton, SidebarThemeButton } from "./SidebarFullscreenButton";
 // Declared in the files split out of this one; re-exported so the files that import them from here stay as they are.
 export { useNavPages, type NavPage } from "./SidebarParts";
 export { AgentRow, PersonaRow, SessionRow, ShellRow } from "./SidebarRows";
@@ -168,8 +171,8 @@ export { SidebarRail } from "./SidebarRail";
 const HerdrNoticesContent = lazyPage(() => import("./agents/HerdrNotices").then((m) => m.HerdrNotices));
 const SidebarSpacesLazy = lazy(() => import("./SidebarSpaces").then((m) => ({ default: m.SidebarSpaces })));
 /** A lazy part of the sidebar drawn only once its chunk is in, never suspending (see HerdrNotices above). */
-function drawnWhenIn(Content: LazyPageComponent<object>, report: string) {
-  return memo(function DrawnWhenIn() {
+function drawnWhenIn<P extends object>(Content: LazyPageComponent<P>, report: string) {
+  return memo(function DrawnWhenIn(props: P) {
     const [ready, setReady] = useState(Content.ready);
     useEffect(() => {
       if (ready) return;
@@ -182,7 +185,7 @@ function drawnWhenIn(Content: LazyPageComponent<object>, report: string) {
         live = false;
       };
     }, [ready]);
-    return ready ? <Content /> : null;
+    return ready ? <Content {...props} /> : null;
   });
 }
 export const HerdrNotices = drawnWhenIn(HerdrNoticesContent, "herdr_notices");
@@ -286,7 +289,6 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const extensionPages = useMemo(() => gridPages.filter((p) => p.k.startsWith("p:")), [gridPages]);
   // a wide screen lists the pages in groups, as Lark does (SidebarPageList); a phone's drawer keeps the icons
   const pageList = useMemo(() => arrangePageList(sections, gridMore, order), [sections, gridMore, order]);
-  const pageNotice = useMemo(() => (active ? <HubNoticeLine /> : null), [active]);
   const { waiting: mainWaitingItems, ownAsks: mainOwnAsks, count: mainWaitingCount } = useMainWaiting(active ? mainConversation : undefined);
   const directionTree = useDirectionTree();
   const conversationTreeEnabled = useSidebarConversationTreeEnabled();
@@ -376,10 +378,17 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   // sits, which takes none of those places (#28535); the rest are one click away under All chats, with its count: no
   // Show more row repeating what that row says. Pinned-tag chats render in their groups while ungrouped chats stay
   // capped to recentCount, so header counts only see rows actually drawn in the sidebar.
+  // held still while the pointer is over the sidebar or keyboard focus is in it, as the Agents list is (the user,
+  // 2026-12-11): states, times and words update in place, the order once both have left (use-held-persona-chats.ts)
+  const sidebarRoot = useRef<HTMLElement>(null);
+  const personaBlock = useRef<HTMLDivElement>(null);
+  const chatsHeld = useSidebarEngaged(sidebarRoot);
+  const heldChats = useHeldPersonaChats(allConversations, chatsHeld, mutes, activeKey?.startsWith("j:") ? activeKey.slice(2) : undefined, treeRunningIds);
+  useReorderGlide(personaBlock, chatsHeld);
   const chatOrder = useMemo(
-    () => personaChatOrder({ assistant, conversations: allConversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, treeRunningIds, sections: convPlacement }),
+    () => personaChatOrder({ assistant, conversations: heldChats.conversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, treeRunningIds, sections: convPlacement, timeOf: heldChats.timeOf, kindOf: heldChats.kindOf }),
     // directionNames and baseCounts re-run when direction tree / leaders metadata refreshes directionExternal.
-    [assistant, allConversations, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, directionNames, baseCounts, treeRunningIds, convPlacement],
+    [assistant, heldChats, pendingTags, recentCount, mutes, alwaysOpen, codeProjects, directionNames, baseCounts, treeRunningIds, convPlacement],
   );
   const { directions, own: ownChats, chats: shownChats, groupList, tagGroups: pinnedTagGroups, ungrouped: ungroupedChats, plan } = chatOrder;
   const [groupEditor, setGroupEditor] = useState<{ anchor: HTMLElement; chat?: Session; tag?: string } | null>(null);
@@ -591,22 +600,34 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     <SidebarLocateContext.Provider value={locate.contextValue}>
     <SidebarConversationsPlacementContext.Provider value={convPlacement}>
     <InSidebarRoot.Provider value>
-    <aside data-sidebar-root data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"} className="@container flex h-full w-full flex-col bg-canvas">
+    <aside ref={sidebarRoot} data-sidebar-root data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"} className="@container flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
         {/* the head: the assistant, then search (⌘K) as an icon beside it, then the fold to the rail; the main chat is
             Persona chats' first row (a phone's drawer keeps its icon here, where the rows are further down) */}
-        <div className={cx("flex items-center gap-0.5", hideCollapse ? "mb-1" : "mb-2")}>
+        <div className={cx("flex items-center gap-0.5", headerPlacement.barOrder.some((id) => headerPlacement.variants[id] === "icon-label") && "flex-wrap", hideCollapse ? "mb-1" : "mb-2")}>
           <div className="min-w-0 flex-1" data-ui-placement="core/navigation.switch-assistant" data-ui-protected="true"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
           {!hideCollapse && headerPlacement.barOrder.map((id) => {
             if (id === NAV_SEARCH_CHATS) {
+              const labeled = headerPlacement.variants[NAV_SEARCH_CHATS] === "icon-label";
               return (
                 // ui-placement-ok: projected sidebar search
-                <button key={id} type="button" data-ui-placement={id} onClick={onSearch} aria-label={t("sidebar.search_sessions")} title={`${t("sidebar.search_sessions")} ${searchHint}`} className="touch-hit flex size-7 shrink-0 items-center justify-center rounded-control text-ink-2 transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]">
-                  <Icon name="search" size={16} stroke={1.8} />
+                <button
+                  key={id}
+                  type="button"
+                  data-ui-placement={id}
+                  data-ui-variant={labeled ? "icon-label" : undefined}
+                  onClick={onSearch}
+                  aria-label={t("sidebar.search_sessions")}
+                  title={`${t("sidebar.search_sessions")} ${searchHint}`}
+                  className={cx(SIDEBAR_HEADER_BTN, "text-ink-2", labeled ? SIDEBAR_HEADER_LABELED : "size-7")}
+                >
+                  <Icon name="search" size={labeled ? 14 : 16} stroke={1.8} className="shrink-0" />
+                  {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.search_sessions")}</span>}
                 </button>
               );
             }
             if (id === NAV_OPEN_SPLIT) {
+              const labeled = headerPlacement.variants[NAV_OPEN_SPLIT] === "icon-label";
               return (
                 // ui-placement-ok: projected split-view action
                 <button
@@ -614,6 +635,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                   type="button"
                   data-sidebar-split-btn
                   data-ui-placement={id}
+                  data-ui-variant={labeled ? "icon-label" : undefined}
                   aria-label={t("sidebar.open_split")}
                   aria-current={route.name === "split" ? "page" : undefined}
                   title={t("sidebar.open_split")}
@@ -621,17 +643,18 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                     navigate({ name: "split" });
                     onNavigate?.();
                   }}
-                  className={cx(
-                    "touch-hit flex size-7 shrink-0 items-center justify-center rounded-control transition-[background-color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.96]",
-                    route.name === "split" ? "bg-hover text-ink" : "text-ink-2",
-                  )}
+                  className={cx(SIDEBAR_HEADER_BTN, labeled ? SIDEBAR_HEADER_LABELED : "size-7", route.name === "split" ? "bg-hover text-ink" : "text-ink-2")}
                 >
-                  <Icon name="grid" size={15} stroke={1.8} />
+                  <Icon name="grid" size={labeled ? 14 : 15} stroke={1.8} className="shrink-0" />
+                  {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.open_split")}</span>}
                 </button>
               );
             }
+            if (id === NAV_THEME) {
+              return <SidebarThemeButton key={id} placementId={id} />;
+            }
             if (id === NAV_FULLSCREEN) {
-              return <SidebarFullscreenButton key={id} placementId={id} />;
+              return <SidebarFullscreenButton key={id} placementId={id} variant={headerPlacement.variants[NAV_FULLSCREEN]} />;
             }
             return null;
           })}
@@ -652,7 +675,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
         {narrow ? (
           <>
             {/* a phone's drawer: the built-in pages as a grid of icons, so its first screen reaches the Agents (#1996) */}
-            <NavGrid showHubNotice={active} pages={builtInPages} more={gridMore} activeKey={activeKey} go={go} onNavigate={onNavigate} />
+            <NavGrid pages={builtInPages} more={gridMore} activeKey={activeKey} go={go} onNavigate={onNavigate} />
             {extensionPages.length > 0 && (
               <div className="mb-1 flex flex-col gap-px">
                 {extensionPages.map((p) => <NavRow key={p.k} {...p} reg={reg} hover={hover} active={activeKey === p.k} go={go} />)}
@@ -660,16 +683,16 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
             )}
           </>
         ) : (
-          <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} notice={pageNotice} />
+          <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} />
         )}
-        {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} /></Suspense>}
+        {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} onNavigate={onNavigate} variant={footerPlacement.spacesVariant} /></Suspense>}
         {narrow && sections
           .filter((g) => g.id && g.pages.length > 0)
-          .map((g) => <PageGroup showHubNotice={active} key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}
+          .map((g) => <PageGroup key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}
 
         {chats && (
           // a rule over each top-level section (Persona chats, Agents) parts them from what is above
-          <div className="mt-2 border-t border-line pt-2">
+          <div ref={personaBlock} className="mt-2 border-t border-line pt-2">
           <Section
             top
             // the rule above gives the room: no section gap over it
@@ -865,8 +888,10 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
       })()}
       {/* what a module keeps live away from its page (a voice call, #20622): nothing is drawn while nothing is */}
       <ShellLive place="sidebar" />
+      {/* hub update notice (#30097): quiet single-line footer strip, outside every fold */}
+      {active && <HubNoticeLine onNavigate={onNavigate} />}
       {/* subscription rate-limit windows (#2432): nothing is drawn without data */}
-      {footerPlacement.showUsage && <SidebarUsage />}
+      {footerPlacement.showUsage && <SidebarUsage variant={footerPlacement.usageVariant} />}
     </aside>
     </InSidebarRoot.Provider>
     </SidebarConversationsPlacementContext.Provider>
@@ -959,15 +984,12 @@ function AgentsListDefault({ route, onNewAgent, workspaceActions }: AgentsListPr
 
 /** A group of pages #9071 brought (an extension's or the user's own), folding under its own title (#2524), each fold
  *  kept apart. The Pages themselves are the grid (NavGrid) and the head's menu. */
-function PageGroup({ showHubNotice, group, reg, hover, activeKey, go }: { showHubNotice: boolean; group: PageSection<NavPage>; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
+function PageGroup({ group, reg, hover, activeKey, go }: { group: PageSection<NavPage>; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
   const [folded, toggle] = useFolded(`pages:${group.id}`, false, { all: false });
   return (
     <Section top title={group.title ?? t("sidebar.pages")} folded={folded} onToggle={toggle} right={folded ? <PagesTally pages={group.pages} /> : undefined}>
       {group.pages.map((p) => (
-        <Fragment key={p.k}>
-          <NavRow {...p} reg={reg} hover={hover} active={activeKey === p.k} go={go} />
-          {showHubNotice && p.k === "settings" && <HubNoticeLine />}
-        </Fragment>
+        <NavRow key={p.k} {...p} reg={reg} hover={hover} active={activeKey === p.k} go={go} />
       ))}
     </Section>
   );
@@ -980,12 +1002,11 @@ export function navGridColumns(n: number): number {
 
 
 /** The pages as a row or two of icons, in the sidebar and a phone's drawer: one tap away like a list, a third of its height. */
-export function NavGrid({ showHubNotice, pages, more = [], activeKey, go, onNavigate }: { showHubNotice?: boolean; pages: NavPage[]; more?: NavPage[]; activeKey: string; go: GoFn; onNavigate?: () => void }) {
+export function NavGrid({ pages, more = [], activeKey, go, onNavigate }: { pages: NavPage[]; more?: NavPage[]; activeKey: string; go: GoFn; onNavigate?: () => void }) {
   const [menu, setMenu] = useState<HTMLElement | null>(null);
   const moreActive = more.some((p) => p.k === activeKey);
   const moreBadge = more.find((p) => p.badge !== undefined);
   const columns = navGridColumns(pages.length + (more.length ? 1 : 0));
-  const settingsIndex = pages.findIndex((p) => p.k === "settings");
   return (
     <nav aria-label={t("sidebar.pages")} className="mb-1 grid gap-0.5" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
       {pages.map((p) => {
@@ -1026,12 +1047,6 @@ export function NavGrid({ showHubNotice, pages, more = [], activeKey, go, onNavi
           </span>
           <span className={cx("w-full truncate text-center text-[11px] leading-tight", moreActive ? "font-medium text-ink" : "text-ink-2")}>{t("sidebar.more_pages")}</span>
         </button>
-      )}
-      {showHubNotice && (
-        // under Settings' row while Settings is in the grid, under the grid once it is in the head's menu
-        <div className="col-span-full empty:hidden" style={settingsIndex >= 0 ? { gridRowStart: Math.floor(settingsIndex / columns) + 2 } : undefined}>
-          <HubNoticeLine onNavigate={onNavigate} />
-        </div>
       )}
       {menu &&
         // ui-placement-ok: lists the tucked navigation pages
@@ -1630,6 +1645,8 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const rowStyle = useAgentRowStyle();
   const engaged = useSidebarEngaged(groupsRef);
   const byUpdate = sort === "updated" && grouping !== "state";
+  // every order that follows activity holds still (the user, 2026-12-11), priority and smart as well as the latest update
+  const activitySorted = sort !== "structural" && grouping !== "state";
   const listMenu = useMenu();
   const machineOrder = useMemo(() => machines.map((m) => m.id), [machines]);
   // smart / priority ordering: keep comparator identity stable across session clicks so open GroupedSessions never
@@ -1692,14 +1709,14 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     foldScope: AGENTS_FOLD,
     rowOrder: byUpdate ? undefined : rowOrder,
     byUpdate,
-    hold: engaged,
+    hold: engaged && activitySorted,
     filters: narrowed,
     bar: null,
     query: listQuery,
     // the to-dos' failure under the chips, lined up with the list's own errors below (the chips' row is padded)
     chips: <><PagedFilterChips filters={dimFilters} machines={machines} />{filter === "unread" && agentIntroducedUnread > 0 && <Suspense fallback={null}><AgentIntroducedUnreadControl count={agentIntroducedUnread} showing={showHiddenAgentIntroduced} onToggleShowing={() => setShowHiddenAgentIntroduced((v) => !v)} /></Suspense>}{todosUnread && <div className="-mx-1"><TodosUnread /></div>}</>,
     heldSeen: pagedHeld,
-  }), [grouping, todoNames, groupings, chooseGrouping, quick, rowOrder, byUpdate, engaged, narrowed, listQuery, dimFilters, machines, filter, agentIntroducedUnread, showHiddenAgentIntroduced, todosUnread, pagedHeld]);
+  }), [grouping, todoNames, groupings, chooseGrouping, quick, rowOrder, byUpdate, engaged, activitySorted, narrowed, listQuery, dimFilters, machines, filter, agentIntroducedUnread, showHiddenAgentIntroduced, todosUnread, pagedHeld]);
   const trimmedQuery = listQuery.trim();
   const quickSelect = quick?.select ?? SHOW_ALL;
   const quickExclude = quick?.exclude ?? SHOW_ALL;
@@ -2042,6 +2059,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const byUpdate = sort === "updated" && shownGrouping !== "state";
   const activityDates = useActivityDates(agents, engaged);
   const activityRanks = useActivityRanks(agents, engaged);
+  const activityPhases = useActivityPhases(agents, engaged);
   const activity = useMemo(() => activityOrder(activityDates), [activityDates]);
   const byPriority = useMemo(() => priorityOrder(activityRanks, activityDates), [activityRanks, activityDates]);
   // By status keeps its own order; smart / priority sort every other grouping (#18750): rows and sections inside each
@@ -2156,8 +2174,9 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const groups = useMemo(() => {
     if (shownGrouping === "space" || shownGrouping === "repo" || shownGrouping === "machine") return [];
     if (shownGrouping === "todo") return [];
-    return buildAgentGroups(unpinned, machines, "state", mutes, undefined, heldOrder);
-  }, [unpinned, machines, shownGrouping, mutes, todos, rowOrder, heldOrder]);
+    // By status holds still under the pointer too (the user, 2026-12-11): sections, ranks and times as of the hold
+    return buildAgentGroups(unpinned, machines, "state", mutes, activity.byUpdated, heldOrder, { phaseOf: activityPhases, rankOf: activityRanks });
+  }, [unpinned, machines, shownGrouping, mutes, todos, rowOrder, heldOrder, activity, activityPhases, activityRanks]);
   // by todo waits for the first GET /todos: the socket pushes the sessions before it answers, and a tree drawn without
   // the todos puts every agent under No to-do for a moment, then moves them under their todos (#2812); the chat list's
   // rows are drawn at once

@@ -4002,14 +4002,14 @@ final class AppModel {
     /// may ask together).
     func unfold(_ key: SessionKey, _ fold: Item) async throws {
         guard let api = api(key.group) else { return }
-        let id = "\(key.path)/\(fold.id)"
+        let id = "\(key.path)/\(fold.id)/\(fold.foldRequestID)"
         if let running = unfolding[id] {
             _ = try await running.value
             return
         }
         let store = chat(key)
         let history = store.history
-        let includeEarlier = store.showingEarlierHistory && fold.seq <= (store.clearFloorSeq ?? 0)
+        let includeEarlier = store.showingEarlierHistory && fold.foldStartSeq <= (store.clearFloorSeq ?? 0)
         let task = Task { try await api.foldedWork(key, fold, includeBeforeClear: includeEarlier) }
         // The transport helper returns the concatenated pages. One range event applies the same complete work to
         // both implementations, so a final empty page cannot erase the previous page in the mirror.

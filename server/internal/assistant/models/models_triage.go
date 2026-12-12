@@ -81,7 +81,9 @@ func (e *triageWriteError) Unwrap() error { return e.cause }
 // requireUsableTriage protects plugins that need screening. If the plugin inventory is unavailable the write waits
 // for a later request, when the manager can determine whether it would break those plugins.
 func (c *Component) requireUsableTriage(ctx context.Context, binding assistantwire.ModelBinding) error {
-	if c.ModelUsable(ctx, binding) {
+	// This is a write check, even when its model evaluation uses the catalog's saved launcher snapshot.
+	config, err := c.apiConfig(ctx, binding, true)
+	if err == nil && config.Configured() {
 		return nil
 	}
 	var res struct {
@@ -107,7 +109,7 @@ func (c *Component) writeTriageError(ctx context.Context, w http.ResponseWriter,
 		apierr.Write(w, http.StatusServiceUnavailable, refusal.cause)
 	} else {
 		apierr.WriteBody(w, http.StatusUnprocessableEntity, map[string]any{
-			"code": "triage_model_in_use", "plugins": refusal.plugins,
+			"code": assistantwire.ModelResetReasonTriageModelInUse, "plugins": refusal.plugins,
 			"error": i18n.Localize(refusal.cause, c.RequestCtxLang(ctx)),
 		})
 	}

@@ -1328,6 +1328,9 @@ Quota can recover before the reported reset. Skipping every on-demand probe unti
   its codex started a TUI on a pipe ("stdin is not a terminal"): put the subcommand in the launch's own arguments.
   Reproduce with a fake `personad` that is an app-server only when it gets `app-server`
   (`TestManagedCodexModelsAskTheAppServer`).
+- A PATH wrapper or bundled Codex CLI resolved to an absolute path also bypasses the shell's `codex` function
+  (#30376). Quote the discovered path and pass `app-server` once. Test the arguments received by the executable
+  because the shell script can contain the subcommand in a function that never runs.
 - Whatever the node does while `launcher.env` waits counts against the 10 seconds `personad launch` waits for the
   node (`LaunchNodeWait`), and those steps add up: finding codex can run a login shell for 15 seconds, a `codex
   --version` whose wrapper's child keeps stdout open outlives its timeout without `WaitDelay`, and the probe takes 5
@@ -1630,11 +1633,15 @@ Closing is not durable merely because the card vanished: persist the interaction
 - With an empty box and no turn running, one Esc leaves claude and the pane falls back to its shell. Esc stops a running
   turn; on an idle conversation it is "quit", not "clear the input".
 - Every place Persona sends `esc` to a Claude pane, checked 2026-11-07:
-  - `session.interrupt` (`node/node.go`, the Claude case calling `n.keys(ctx, p.SessionID, []string{"esc"}, "")`; a Codex
+  - `session.interrupt` (`node/node.go`, the Claude case resolving the pane and calling `n.sendKeys(ctx, pane, "esc")`; a Codex
     session goes to `interruptCodex` and an assistant conversation to `assistantInterrupt`, which kills the process rather
     than sending Esc): the app's stop button, the assistant's `agent_interrupt`, Feishu cards and channels all land here. It
-    does not look at the session's state first, so a stop sent on a stale "working" state, or a second stop after the turn
-    already ended, can hit an idle box and end the session.
+    used to skip checking session state, so a stop sent on a stale "working" state, or a second stop after the turn
+    already ended, could hit an idle box and end the session. Since #10827 a positively finished turn gets no Esc and answers
+    `settled` + `not_running`, or `turn_over_background` when background work still runs (#10828). Working, blocked and
+    unknown states still take Esc; idle/done must also have a transcript with no open turn, so a stale host status cannot
+    swallow a real Stop. The same guard covers host agents discovered during route refresh and outside tmux Claudes, and
+    `agent_interrupt` re-reads session status after phone confirmation.
   - Not guarded: the `/effort` picker (`node/modes.go`) sends `esc` when it could not recognize the picker within its own
     timeout (`_ = n.sendKeys(ctx, pane, "esc")` before returning "没打开思考强度的选择器…"), right after `/effort` was typed
     and submitted. On a version without `/effort` the box is idle at that moment — exactly the case above. It also sends

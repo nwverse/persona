@@ -154,10 +154,15 @@ func TestModelConfigMemoChangesNoAnswer(t *testing.T) {
 		t.Fatalf("GET model-config changed with the memo:\n got %s\nwant %s", got, want)
 	}
 	for _, id := range append(ids, "inbox.draft", "translate") {
-		p, err := s.ModelPurpose(ctx, id, providers)
+		def, err := s.ModelPurposeDef(ctx, id)
 		if err != nil {
 			t.Fatal(err)
 		}
+		p, evaluated, err := s.modelPurpose(ctx, def, providers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Inheritance = s.purposeInheritance(s.withInheritanceSnapshot(ctx), p, evaluated, providers)
 		if got, want := modelRequest(s, "GET", id, "").Body.String(), jsonBody(t, map[string]any{"purpose": p, "providers": providers, "default_permission_mode": s.host.Settings(ctx).defaultPermissionMode}); got != want {
 			t.Fatalf("GET purposes/%s changed with the memo:\n got %s\nwant %s", id, got, want)
 		}

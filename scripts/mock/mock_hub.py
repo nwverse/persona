@@ -29,6 +29,8 @@ if os.environ.get("MOCK_PASEO_NOT_LOADED"):
     os.environ.setdefault("MOCK_PASEO", "1")
 # MOCK_TEAM=1 (#5180) builds on MOCK_TAB_PANES's tab of three: it adds a worker's request, a third worker and a stopped pane.
 MOCK_TEAM = bool(os.environ.get("MOCK_TEAM"))
+# MOCK_MODEL_ROLES=1 (#30331): the live collaboration-role catalog in Settings › Models, for screenshots.
+MODEL_ROLES_FIXTURE = bool(os.environ.get("MOCK_MODEL_ROLES"))
 if MOCK_TEAM:
     os.environ.setdefault("MOCK_TAB_PANES", "1")
 NOW = datetime.now(timezone.utc)
@@ -73,7 +75,8 @@ def features():
                  ["look_uploads", "look_uploads_states"])) + (
                 [] if os.environ.get("MOCK_TODO_IMAGES") == "off" else ["todo_images"]) + (
                 # The default manager keeps the pages pinned to a phone's tab bar (#24479); not the hubs from before.
-                [] if os.environ.get("MOCK_NAVIGATION") in ("off", "no-overview") else ["navigation_tabs"])
+                [] if os.environ.get("MOCK_NAVIGATION") in ("off", "no-overview") else ["navigation_tabs"]) + (
+                ["model_roles"] if MODEL_ROLES_FIXTURE else [])
     return code_intel_mock.features(text_lookup_mock.features(base))
 
 
@@ -2416,7 +2419,7 @@ if os.environ.get("MOCK_AGENTS_SORT_BY_ACTIVITY") in ("0", "1"):
 if os.environ.get("MOCK_AGENTS_SORT") in AGENTS_SORTS:
     AGENTS_DISPLAY["sort"] = os.environ["MOCK_AGENTS_SORT"]
     AGENTS_DISPLAY["sort_by_activity"] = AGENTS_DISPLAY["sort"] == "updated"
-# GET /api/v1/agents/botmux-owner-candidates (server/internal/assistant/agents_botmux_owner.go): made-up union_ids only
+# GET /api/v1/agents/botmux-owner-candidates (server/internal/assistant/botmuxowner/agents_botmux_owner.go): made-up union_ids only
 BOTMUX_OWNER_CANDIDATES = [{"union_id": "on_0123456789abcdef0123456789abcdef", "bots": 3, "sole": 3, "machines": 1}]
 
 
@@ -3089,6 +3092,8 @@ def assistant_state(space="", archived=False):
         out.update({k: cfg[k] for k in ("meeting_quiet_minutes", "meeting_limit_minutes", "meeting_quiet_auto_end") if k in cfg})
     if MOCK_LEADERS and not space:
         out["leaders"] = MOCK_LEADERS
+    if MODEL_ROLES_FIXTURE and not space:
+        out["collaboration_roles"] = True
     return out
 
 
@@ -9191,7 +9196,9 @@ if MOCK_TASKS:
     # =pair: one task (the widget fix) and one agent opened by hand that waits for the user (the photo sync; the
     # /orders agent and the unit tests' go idle), the main conversation's dock with a task pill and an agent pill (#1113);
     # =many: four more tasks going on (working, needing you, two still opening), for a dock wider than the screen;
-    # =long: only two tasks whose titles are wider than a pill.
+    # =long: only two tasks whose titles are wider than a pill;
+    # =mentions: forty more tasks (forty-six in all, forty open) for the composer's @ list, which stays a compact list
+    # over the composer that scrolls and closes (PersonaUITests/TaskMentionMenuTests).
     # Without it the dock has the four tasks not done and, after them, the two agents opened by hand (photo sync, /orders).
     _dock = os.environ.get("MOCK_TASKS_DOCK", "")
     if _dock == "2":
@@ -9214,6 +9221,20 @@ if MOCK_TASKS:
             dict(_task_todo("todo_task_pay", "接入支付回调", "", "macbook", "", "/Users/me/code/shop-api", 1, "plan_mock_2"), agents=[]),
             dict(_task_todo("todo_task_skeleton", "首页加骨架屏", "", "macbook", "", "/Users/me/code/weather", 1, "plan_mock_2"), agents=[]),
         ]
+    elif _dock == "mentions":
+        # Their Agents are the mock's own sessions, so each row has a computer and a folder: the idle PR review's and the
+        # finished blog move's, and task 12 the photo sync's (needs you), task 24 the /orders one's (working). Every fifth
+        # title is long (its row truncates it), every seventh task is done (the @ list leaves it out until a typed word
+        # matches it).
+        _places = [("macbook", REVIEW, "/Users/me/code/weather"), ("studio", BLOG, "/Users/me/code/blog")]
+        for _i in range(1, 41):
+            _mid, _sid, _cwd = {12: ("studio", PHOTOS, "/Users/me/code/photo-sync"),
+                                24: ("server", ORDERS, "/home/me/code/shop-api")}.get(_i, _places[_i % len(_places)])
+            _title = f"Agent task {_i:02d}" + (": move settings sync to the new store and keep the old one readable" if _i % 5 == 0 else "")
+            _t = _task_todo(f"todo_task_mention_{_i:02d}", _title, "", _mid, _sid, _cwd, 60 + _i, "plan_mock_2")
+            if _i % 7 == 0:
+                _t["done_at"] = ago(minutes=30 + _i)
+            TODOS_INIT.append(_t)
     elif _dock == "long":  # only two tasks whose titles are wider than a pill, side by side (#3010: their capsules overlapped)
         TODOS_INIT[:] = [t for t in TODOS_INIT if t.get("origin") != ASK1] + [
             dict(_task_todo("todo_task_long1", "Apple 端支持后台工作流：任务卡、通知、实时活动和手表", "", "macbook", "",
@@ -15020,6 +15041,46 @@ def lark_churn(feed, rounds, ms, new=False, inbox=False):
                 pass
         LARK_CHURN["rounds"] = k + 1
 
+
+
+# MOCK_MODEL_ROLES=1 (#30331): the live collaboration roles in Settings › Models › By purpose. The roles show the
+# contract this mock is here for: a read-only role that always delegates, an ordered fallback chain, and a simple
+# writing role, alongside the built-in supervisor.
+def model_roles_catalog():
+    roles = {
+        "dev": {
+            "launcher": "claude", "model": "claude-sonnet-5-5", "effort": "high",
+            "display_name": "Development", "description": "Implements, debugs and verifies code changes.",
+            "prompt": "Work in the requested repository and return the tests you ran.",
+            "delegation_mode": "always", "readonly": True, "permission_mode": "plan",
+            "candidates": [
+                {"launcher": "claude", "model": "claude-sonnet-5-5", "effort": "high"},
+                {"launcher": "claude", "model": "claude-haiku-5-5", "effort": "medium"},
+            ],
+            "effective_resolved": {"provider": "launcher.claude", "model": "claude-sonnet-5-5", "model_name": "Claude Sonnet 5.5", "effort": "high"},
+        },
+        "review": {
+            "launcher": "codex", "model": "gpt-5.5", "candidate_policy": "ordered",
+            "display_name": "Deep review", "description": "Checks evidence and trade-offs in a change.",
+            "candidates": [
+                {"launcher": "codex", "model": "gpt-5.5"},
+                {"launcher": "claude", "model": "claude-sonnet-5-5"},
+            ],
+            "effective_resolved": {"provider": "launcher.codex", "model": "gpt-5.5", "model_name": "GPT-5.5"},
+        },
+        "writing": {
+            "launcher": "claude", "model": "claude-haiku-5-5", "effort": "medium",
+            "display_name": "Writing", "description": "Drafts and edits prose without changing code.",
+            "effective_resolved": {"provider": "launcher.claude", "model": "claude-haiku-5-5", "model_name": "Claude Haiku 5.5", "effort": "medium"},
+        },
+        "supervise": {
+            "launcher": "claude", "model": "claude-sonnet-5-5", "role_kind": "system", "built_in": True,
+            "display_name": "Supervise", "description": "Reviews work in the conversation; Persona starts it.",
+            "effective_resolved": {"provider": "launcher.claude", "model": "claude-sonnet-5-5", "model_name": "Claude Sonnet 5.5"},
+        },
+    }
+    return {"revision": 7, "default_role": "dev", "effective_default_role": "dev",
+            "roles": copy.deepcopy(roles)}
 
 
 # Unified model configuration uses only made-up providers and purposes.
@@ -28206,6 +28267,9 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(report)
             return self.send_json(assistant_state(q.get("space", [""])[0], q.get("archived", [""])[0] == "1"))
         if rule_suggestions_area(self, "GET", p): return  # the standing authorizations Always granted
+        if p == "/api/v1/model-roles":
+            if not MODEL_ROLES_FIXTURE: return self.send_json({"error": "not found"}, 404)
+            return self.send_json(model_roles_catalog())
         if p == "/api/v1/model-config": return self.send_json(listed_model_configuration(cron_lang(self.headers.get("Accept-Language"))))
         if p == "/api/v1/model-config/purposes/" + SUPERVISE_PURPOSE and (own := supervise_model_purpose()):
             return self.send_json(own)
@@ -31482,6 +31546,7 @@ def features():
             + (["inbox_sources", "inbox_sources_graph"] if SUBSCRIPTION_INBOX and SUBSCRIPTION_INBOX != "old" else []))
 
 
+MOCK_HELP.append("MOCK_MODEL_ROLES=1  Settings › Models › By purpose shows collaboration roles: a read-only, always-delegating Development role; an ordered Deep review role; a Writing role; and the built-in supervisor (#30331)")
 MOCK_HELP.append("MOCK_TASKS_CONTINUED=1|starting  (with MOCK_TASKS=1) One to-do two later plans continued: two released Agents and a running one, each plan's hand-off card its own Agent (#11854); starting: the newest Agent not linked yet")
 MOCK_HELP.append("MOCK_BG_MONITOR=1 The widget chat's Background tasks also list a running Monitor whose output file is not known yet (#10852); GET /mock/monitor_event names it, as its first event would; a watch command beside them has printed nothing yet (an empty output file, #28980)")
 MOCK_HELP.append("MOCK_SIDEBAR_GROUPS=1  (with MOCK_EXTENSIONS=1 MOCK_EXTENSION_COLUMNS=1) Today, Lark and Calendar name the sidebar group 工作台, Assets 资产 and Home devices 家里 (#9071)")

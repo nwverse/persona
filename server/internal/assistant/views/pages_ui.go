@@ -213,10 +213,11 @@ func pagePlace(id, title, icon, color string) extmgr.UIPlace {
 // it draws (p, "" the page itself), the page's version it was drawn from (v: a confirmed action on another one is
 // confirmed again) and the owner's form. Rev identifies the snapshot displayed in version history.
 type PageState struct {
-	P    string `json:"p"`
-	V    int64  `json:"v"`
-	Form string `json:"form,omitempty"`
-	Rev  int64  `json:"rev,omitempty"`
+	Exposure int64  `json:"exposure,omitempty"`
+	P        string `json:"p"`
+	V        int64  `json:"v"`
+	Form     string `json:"form,omitempty"`
+	Rev      int64  `json:"rev,omitempty"`
 }
 
 func readPageState(raw string) PageState {
@@ -417,6 +418,16 @@ func (r *pageRequest) pageResult(ctx context.Context, p *db.AssistantPageRow, su
 		v = drawBrokenPage(p, r.l)
 		if err := r.fit(&v); err != nil {
 			return extension.ActionResult{}, err
+		}
+	}
+	if state := readPageState(v.State); state.V == p.Version && state.Form == "" {
+		if store, ok := r.st.(interface {
+			RecordPageExposure(context.Context, string, int64) (int64, error)
+		}); ok {
+			if cursor, err := store.RecordPageExposure(ctx, p.ID, p.Version); err == nil {
+				state.Exposure = cursor
+				v.State = state.Encode()
+			}
 		}
 	}
 	return extension.ActionResult{View: &v, Toast: toast}, nil

@@ -92,25 +92,26 @@ type ModelPurpose struct {
 	Name       string     `json:"name"`
 	// Description is what the use is for, in a sentence in the request's language (#5086): wording only, it names no
 	// model and changes no binding. Built-in uses have one; a scheduled task's own, an extension's and a plugin's do not.
-	Description          string                     `json:"description,omitempty"`
-	Group                string                     `json:"group"`
-	Kind                 string                     `json:"kind"`
-	Launch               string                     `json:"launch,omitempty"` // derived from the purpose, never stored or edited
-	Parent               string                     `json:"parent,omitempty"`
-	MachineID            string                     `json:"machine_id,omitempty"`
-	Override             assistantwire.ModelBinding `json:"override"`
-	Effective            assistantwire.ModelBinding `json:"effective"`
-	EffectiveResolved    *resolvedBinding           `json:"effective_resolved,omitempty"`
-	EffectivePermission  *resolvedPermission        `json:"effective_permission,omitempty"`
-	Revision             int64                      `json:"revision"`
-	InheritedFrom        string                     `json:"inherited_from,omitempty"`
-	APIWarning           string                     `json:"api_warning,omitempty"`
-	Status               string                     `json:"status,omitempty"`
-	ProviderIncompatible bool                       `json:"provider_incompatible,omitempty"`
-	Limit                *ai.Pause                  `json:"limit,omitempty"` // the connection is held: quota used up or busy (ai/limit.go)
-	Fields               []string                   `json:"fields"`
-	ProviderIDs          []string                   `json:"provider_ids"`
-	ConfigDirs           []string                   `json:"config_dirs,omitempty"` // assistant only: the profiles its new conversations can start in
+	Description          string                                 `json:"description,omitempty"`
+	Group                string                                 `json:"group"`
+	Kind                 string                                 `json:"kind"`
+	Launch               string                                 `json:"launch,omitempty"` // derived from the purpose, never stored or edited
+	Parent               string                                 `json:"parent,omitempty"`
+	MachineID            string                                 `json:"machine_id,omitempty"`
+	Override             assistantwire.ModelBinding             `json:"override"`
+	Effective            assistantwire.ModelBinding             `json:"effective"`
+	EffectiveResolved    *resolvedBinding                       `json:"effective_resolved,omitempty"`
+	EffectivePermission  *resolvedPermission                    `json:"effective_permission,omitempty"`
+	Inheritance          *assistantwire.ModelPurposeInheritance `json:"inheritance,omitempty"`
+	Revision             int64                                  `json:"revision"`
+	InheritedFrom        string                                 `json:"inherited_from,omitempty"`
+	APIWarning           string                                 `json:"api_warning,omitempty"`
+	Status               string                                 `json:"status,omitempty"`
+	ProviderIncompatible bool                                   `json:"provider_incompatible,omitempty"`
+	Limit                *ai.Pause                              `json:"limit,omitempty"` // the connection is held: quota used up or busy (ai/limit.go)
+	Fields               []string                               `json:"fields"`
+	ProviderIDs          []string                               `json:"provider_ids"`
+	ConfigDirs           []string                               `json:"config_dirs,omitempty"` // assistant only: the profiles its new conversations can start in
 	// Candidates (an extension's purpose only, #10398): its candidate models as the extension sends them, and as the
 	// user keeps, switches off or replaces them (model_candidates.go).
 	Candidates *modelCandidates `json:"candidates,omitempty"`
@@ -482,7 +483,7 @@ func (c *Component) WriteModelRecord(ctx context.Context, id string, revision in
 		if id == PurposeSupervise {
 			if old.Role != nil {
 				role := *old.Role
-				if b == (assistantwire.ModelBinding{}) {
+				if len(modelOverrideFields(b)) == 0 {
 					role.Speed, role.Fallbacks = "", nil
 				} else if b.Provider != old.Binding.Provider {
 					role.Speed = ""
@@ -554,13 +555,7 @@ func (c *Component) ModelPurposeDef(ctx context.Context, id string) (ModelPurpos
 		}
 		for _, t := range tasks {
 			if id == "task."+t.ID {
-				// A task's own conversation starts on the assistant's machine (schedule.go runTask), so its override
-				// is held to that machine's launchers. A conversation it came from keeps its own launcher and does not
-				// use this purpose.
-				machine := cmp.Or(t.ExecutionMachineID, c.host.Settings(ctx).machineID, t.MachineID)
-				p := TaskModelPurpose(t.ID, machine)
-				p.Name, p.Group = t.Label, Mc(l, "group_assistant")
-				return p, nil
+				return c.catalogTaskPurpose(ctx, t), nil
 			}
 		}
 	}
@@ -570,11 +565,23 @@ func (c *Component) ModelPurposeDef(ctx context.Context, id string) (ModelPurpos
 	if strings.HasPrefix(id, "plugin.") {
 		for _, p := range c.voicePlugins(ctx) {
 			if id == "plugin."+p.ID {
-				return ModelPurpose{ID: id, Name: p.Name, Group: Mc(l, "group_extensions"), Kind: "plugin"}, nil
+				return catalogPluginPurpose(l, id, p.Name), nil
 			}
 		}
 	}
 	return ModelPurpose{}, ErrModelPurposeNotFound
+}
+
+func (c *Component) catalogTaskPurpose(ctx context.Context, t assistantwire.TaskView) ModelPurpose {
+	// A task's own conversation uses its execution machine. A conversation the task came from keeps its own launcher.
+	machine := cmp.Or(t.ExecutionMachineID, c.host.Settings(ctx).machineID, t.MachineID)
+	p := TaskModelPurpose(t.ID, machine)
+	p.Name, p.Group = t.Label, Mc(c.RequestCtxLang(ctx), "group_assistant")
+	return p
+}
+
+func catalogPluginPurpose(l i18n.Lang, id, name string) ModelPurpose {
+	return ModelPurpose{ID: id, Name: name, Group: Mc(l, "group_extensions"), Kind: "plugin"}
 }
 
 // legacyModelConfig reads the connection from the merged manager config and hello, before any purpose overrides.
