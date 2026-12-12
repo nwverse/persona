@@ -71,7 +71,7 @@ class SpatialAlertAudioEngine {
             val controllers = mutableMapOf<String, AudioPlayerController>()
             listOf(CUE_CONFIRM, CUE_APPROVE, CUE_REJECT, CUE_COMPLETE).forEach { cue ->
                 resourceCache[cue]?.let { res ->
-                    orbEntity.prepareAudio(res)?.let { ctrl ->
+                    orbEntity.prepareAudio(res).let { ctrl ->
                         controllers[cue] = ctrl
                     }
                 }
@@ -88,13 +88,13 @@ class SpatialAlertAudioEngine {
         runCatching {
             ambientEntity.components.set(AmbientAudioComponent(0.35f))
             resourceCache[CUE_AMBIENT]?.let { res ->
-                ambientEntity.prepareAudio(res)?.apply {
+                ambientEntity.prepareAudio(res).apply {
                     setLoop(true)
                     setVolume(0.25f)
                     if (isAmbientPadEnabled && isSpatialAudioEnabled) {
                         play()
                     }
-                }?.let { controller -> ambientControllers.put(owner, controller)?.let { release(it) } }
+                }.let { controller -> ambientControllers.put(owner, controller)?.let { release(it) } }
             }
         }
     }

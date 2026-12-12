@@ -12,7 +12,7 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 class AgentOrbBehaviorComponent(
-    var agentId: String,
+    var agentId: String = "",
     var statusOrdinal: Int = AgentStatus.RUNNING.ordinal,
     var isHaloRing: Boolean = false,
     var isGazeFocused: Boolean = false,

@@ -106,7 +106,7 @@ fun WindowContainerScope.OrbRadarVolumeScreen(
                         spatialNavigator.closeWindowContainer()
                     }
                 ) {
-                    Text(stringResource(R.string.ui_close_volume), fontSize = 16.sp)
+                    Text(stringResource(R.string.ui_close_orb_volume), fontSize = 16.sp)
                 }
             }
         }
