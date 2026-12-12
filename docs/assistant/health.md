@@ -106,7 +106,7 @@ Sources:
   so health chats, like assistant chats, are "assistant chats" (`assistant: true`) and use the same tools, authorization and questions.
 - **CLAUDE.md**: the Health space has its own `server/internal/prompts/assistant/health_claude_md.md` (golden: `server/internal/assistant/testdata/prompts/health_claude_md.golden`):
   talk only about health; read system data with `phone_health_summary`; log Persona water and protein with `health_intake`, and other data such as weight and sleep with `phone_health_write_sample` (confirmed on the phone); do not write to the knowledge base or send health content to other chats; when the user wants to share with someone (doctor, coach, family), help send it, with the send confirmed on the phone;
-  no diagnosis, no prescribing; on danger signs, tell the user to seek medical care first; when discussing numbers, attach a chart card by default ("Charts" below). Connector and plugin skills are installed the same way as in the assistant directory, but the instructions plugins give the assistant (`plugins.Instructions`) are not added to the health CLAUDE.md: those were written for the main chat's work scenarios, and v1 deliberately leaves them out.
+  no diagnosis, no prescribing; on danger signs, tell the user to seek medical care first; when discussing numbers, attach a `persona-view` chart by default ("Charts" below). Like the main assistant's, it comes in two forms: the full one, and a views-guide variant (`views_guide_md`) that refers to the managed `persona-views` skill instead of the inline example; the node uses the variant only once that skill is ready in the health directory (`assistantskills.ViewsGuideReady`) and the full one otherwise. Connector and plugin skills are installed the same way as in the assistant directory, but the instructions plugins give the assistant (`plugins.Instructions`) are not added to the health CLAUDE.md: those were written for the main chat's work scenarios, and v1 deliberately leaves them out.
 - **Memory**: Claude Code's auto memory is per working directory (`~/.claude/projects/<encoded dir>/memory/`). Only health chats read and write the health directory's memory; it is not in the main chat's context, and vice versa.
 - **Files** (#3282): the main chat's Claude can read files on the computer with Read / Bash; separate directories do not mean unreadable. So the main chat (not the Health space's assistant chat) starts with deny rules:
   Read and Edit may not touch the health directory or its Claude project directory (memory, transcripts), `server/internal/node/healthdeny.go`; the CLI gets them via `--disallowedTools`. This includes project directories in temporary Claude config roots that session discovery has retired as expired: root expiry must not make prior health transcripts or memory readable. The same rules cover the track directories the manager names on `assistant.prepare` (`deny_dirs`, capability `deny_dirs_v1`, #13177).
@@ -645,22 +645,26 @@ Verification image removed; see the associated PR.
 - Requests carry `?space=health` on the URL, so the hub client sends no manager header: the space is the default manager's, as on the web.
 - Tests: `HealthEntryTest`, `HealthEntryScreenTest` (feature/assistant), `InboxAssistantTransportTest.theHealthSpaceListsAndStartsItsChatsByName`, `HubManagerHeaderTest`, `SpaceConversationsTest`.
 
-## Charts (#3140)
+## Charts (#3140, #30024)
 
-Health answers are mostly a set of numbers, and a chart is faster to read than text. In the second version the Health space attaches a `persona-card` **by default** when discussing numbers (the chart cards from #886; format and rendering in `sdk/go/wire/personacard.go`), and each client draws it as best it can:
+Health answers are mostly a set of numbers, and a chart is faster to read than text. The Health space attaches a native UI v15 `persona-view` **by default** when discussing numbers (the shared View schema in `sdk/go/wire`, the same cards the main assistant draws), and each client draws it as best it can; Lark, the watch and notifications show its `fallback`:
 
-| Content | Card | Example |
+| Content | Component | Example |
 | --- | --- | --- |
-| Per-day trends over the last 7 days (or longer): steps, sleep, weight, resting heart rate | `line` | Steps over the last 7 days |
-| Calories per meal (comparing a few items, calories burned per workout) | `bar` | Calories per meal today |
-| Daily calorie breakdown (how much each part takes of one total) | `ring` (#3069; a `stacked_bar` card draws one bar and reads poorly for one day) | Today's calories: breakfast / lunch / dinner / remaining |
-| A single key metric | `stat` | Steps today |
+| Per-day trends: steps, sleep, weight, resting heart rate, up to four named series | `chart`, `kind: "line"` or `area` | This week's steps against last week's |
+| Comparing a few items: calories per meal, per workout, daily totals | `chart`, `kind: "bar"` (`stacked: true` for a breakdown per day) | Calories per meal today |
+| How one total splits (a day's calories, macronutrients) | `chart`, `kind: "donut"` with `center` | Today's calories: breakfast / lunch / dinner |
+| Progress toward a goal (steps, water, protein) | `progress` (`label`, `ratio`, `detail`) | Water today |
+| One or two key figures | `stat_grid` | Steps today |
+| Weekly or monthly check-ins, routines, trained muscle groups | `matrix_grid` or `cell_strip` | This week's workouts |
+| Overview first, then one day or one workout | root `pages` with `push.page` | |
 | Details (each food, each item on a lab report) | Markdown table | |
 
-- **Instructions**: in the Health space's CLAUDE.md (`server/internal/prompts/assistant/health_claude_md.md`, "讲数字默认配图表"): pick per the table above, put the conclusion and key numbers in the text with the card after it, at most three cards at a time, and do not fill days with no data with 0.
-  `TestHealthClaudeMDTeachesCharts` checks that all four card types (`line`, `bar`, `ring`, `stat`) have examples, that none is a `stacked_bar`, and that every example is a card all clients can draw.
-- **Web**: a health chat is the assistant's chat page (`ChatView`); code blocks are drawn as charts via `ui/AssistantCard.tsx` as before, with no separate implementation. What each client draws is governed by the cases in `schema/extension/examples/persona-card/` (web: `lib/assistant-view.test.ts`).
-- **Lark**: cards cannot draw charts, and the JSON in a code block is not an answer either, so before sending, the bot rewrites each `persona-card` as a line or two of numbers (`stat` as one bold number, `line` / `bar` as a ▁▃█ sparkline plus the individual numbers, `stacked_bar` / `ring` as a small two-column table); see `docs/extensions/bots.md` ("Cards").
+- **Instructions**: in the Health space's CLAUDE.md (`server/internal/prompts/assistant/health_claude_md.md`, "讲数字默认配图"): pick per the table above, put the conclusion and key numbers in the text and the `fallback` with the card after it, at most three cards at a time, and do not fill days with no data with 0.
+  Health data stays in native components: never in an `html` card (the views skill keeps HTML for known non-sensitive content) and never in a kept `page` dashboard, which lives outside the conversation; managed strength cards are changed only through `health_strength`.
+  `TestHealthClaudeMDTeachesCharts` checks that the components are taught, that no legacy `persona-card` shape is, and that the inline example parses as a View; `TestHealthClaudeMDViewsVariants` checks both forms keep the space's rules.
+- **Web**: a health chat is the assistant's chat page (`ChatView`); `persona-view` blocks are drawn by the same renderer as in the main chat, with no separate implementation. Older `persona-card` blocks in past messages still draw (`ui/AssistantCard.tsx`, cases in `schema/extension/examples/persona-card/`).
+- **Lark**: cards cannot draw charts, so the bot sends each card's `fallback` text; see `docs/extensions/bots.md` ("Cards").
 
 To see it: in the default mock hub (`python3 scripts/mock/mock_hub.py`, numbers are made up), the Health space's three chats "Sleep this week", "Step goal" and "What I ate today" all have charts.
 

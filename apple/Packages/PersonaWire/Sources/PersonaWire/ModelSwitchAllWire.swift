@@ -417,10 +417,11 @@ public nonisolated enum ModelSwitchSkipCode: Codable, Hashable, Sendable {
     case noActiveProfile
     case balancedKept
     case keepsItsAgent
+    case pinnedDirection
     /// A value this app does not know, kept as it came.
     case unknown(String)
 
-    public static let all: [ModelSwitchSkipCode] = [.alreadyMatches, .incompatible, .readOnly, .triageInUse, .launcherRequired, .invalidModel, .noActiveProfile, .balancedKept, .keepsItsAgent]
+    public static let all: [ModelSwitchSkipCode] = [.alreadyMatches, .incompatible, .readOnly, .triageInUse, .launcherRequired, .invalidModel, .noActiveProfile, .balancedKept, .keepsItsAgent, .pinnedDirection]
 
     public init(rawValue: String) {
         switch rawValue {
@@ -433,6 +434,7 @@ public nonisolated enum ModelSwitchSkipCode: Codable, Hashable, Sendable {
         case "no_active_profile": self = .noActiveProfile
         case "balanced_kept": self = .balancedKept
         case "keeps_its_agent": self = .keepsItsAgent
+        case "pinned_direction": self = .pinnedDirection
         default: self = .unknown(rawValue)
         }
     }
@@ -448,6 +450,7 @@ public nonisolated enum ModelSwitchSkipCode: Codable, Hashable, Sendable {
         case .noActiveProfile: "no_active_profile"
         case .balancedKept: "balanced_kept"
         case .keepsItsAgent: "keeps_its_agent"
+        case .pinnedDirection: "pinned_direction"
         case .unknown(let raw): raw
         }
     }
@@ -687,5 +690,84 @@ public nonisolated struct ModelSwitchAllResult: Codable, Hashable, Sendable {
         self.skipped = try c.decode([ModelSwitchSkipped].self, forKey: .skipped)
         self.conversations = try c.decode([ModelConversationPick].self, forKey: .conversations)
         self.undoReceipt = try c.decodeIfPresent(ModelOverrideUndoReceipt.self, forKey: .undoReceipt)
+    }
+}
+
+/// A model a direction lead pinned for itself and the Agents it starts. Switch all models never changes it.
+public nonisolated struct ModelDirectionPin: Codable, Hashable, Sendable {
+    /// The direction lead's conversation.
+    public var directionId: SessionID
+    /// A launcher provider, such as launcher.claude.
+    public var provider: String
+    public var model: String?
+    public var effort: String?
+    public var updatedAt: String?
+
+    public init(directionId: SessionID = SessionID(""), provider: String = "", model: String? = nil, effort: String? = nil, updatedAt: String? = nil) {
+        self.directionId = directionId
+        self.provider = provider
+        self.model = model
+        self.effort = effort
+        self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case directionId = "direction_id"
+        case provider
+        case model
+        case effort
+        case updatedAt = "updated_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.directionId = try c.decode(SessionID.self, forKey: .directionId)
+        self.provider = try c.decode(String.self, forKey: .provider)
+        self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+}
+
+public nonisolated struct ModelDirectionPins: Codable, Hashable, Sendable {
+    public var pins: [ModelDirectionPin]
+
+    public init(pins: [ModelDirectionPin] = []) {
+        self.pins = pins
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case pins
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.pins = try c.decode([ModelDirectionPin].self, forKey: .pins)
+    }
+}
+
+/// The body of PUT /api/v1/model-config/direction-pins/{direction}.
+public nonisolated struct ModelDirectionPinRequest: Codable, Hashable, Sendable {
+    public var provider: String
+    public var model: String?
+    public var effort: String?
+
+    public init(provider: String = "", model: String? = nil, effort: String? = nil) {
+        self.provider = provider
+        self.model = model
+        self.effort = effort
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case model
+        case effort
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.provider = try c.decode(String.self, forKey: .provider)
+        self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.effort = try c.decodeIfPresent(String.self, forKey: .effort)
     }
 }

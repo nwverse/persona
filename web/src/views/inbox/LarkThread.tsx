@@ -646,10 +646,9 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
     if (askingNow.current) return;
     askingNow.current = true;
     setAsking(true);
-    // i18n-ignore: the request to the assistant is a prompt, written in one language (docs/protocol/i18n.md "Platform mechanisms")
-    const chatTitle = chat.title || "飞书会话"; // i18n-ignore
-    const where = ol ? `，在飞书账号 ${ol}：lark_messages 传 account=${ol}` : ""; // i18n-ignore: prompt
-    const prompt = `读取我飞书会话「${chatTitle}」（飞书网关 feedId ${feed}${where}）最近的消息，总结要点，列出需要我回复或处理的事，并给出建议的回复。`; // i18n-ignore: prompt
+    const chatTitle = chat.title || t("inbox-larkthread.summary_default_title");
+    const where = ol ? t("inbox-larkthread.summary_where", { account: ol }) : "";
+    const prompt = t("inbox-larkthread.summary_prompt", { title: chatTitle, feed, where });
     toast(t("inbox-larkthread.summarizing"), "ok");
     try {
       // the chat's manager's Persona (the item's; a direct chat opened from a profile in it is the same one's)
