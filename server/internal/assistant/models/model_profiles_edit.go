@@ -304,11 +304,11 @@ func checkTierCandidate(where string, c TierCandidate, stored []StoredLauncher, 
 		}
 	}
 	if c.Effort != "" {
-		levels := proto.EffortLevels
+		levels := append([]string{"none"}, proto.EffortLevels...)
 		if !slices.Contains(levels, c.Effort) && slices.Contains(proto.CodexEffortLevels, c.Effort) {
 			launcher := profileEffortProvider(c.Launcher, "", stored, agentFor)
 			if launcher.Kind == "launcher" {
-				levels = ProviderEffortVocab("launcher", launcher.Agent)
+				levels = append([]string{"none"}, ProviderEffortVocab("launcher", launcher.Agent)...)
 			}
 		}
 		if proto.IsOrchestratorModelID(c.Model) || !slices.Contains(levels, c.Effort) {

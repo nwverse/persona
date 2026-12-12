@@ -579,7 +579,10 @@ conversation that answers the questions asked there ([meeting-minutes.md](meetin
 Before #7980 the minutes ran as `kb.compress`, together with translation, titles and knowledge organization, and the room on
 the main chat's launcher and model, so moving either one meant moving the rest with it. Each is now a purpose set apart
 from its category like Lark /agent and the AI twin: a record and revision of its own, sparse `provider`, `model` and
-`effort`, empty = follow the category (including later changes there), and one step back to following it.
+`effort`, empty = follow the category (including later changes there), and one step back to following it. For
+`meeting.room`, when `effort` is left empty, its inherited default effort is `low` (visible in Model settings) whenever
+the inherited model supports `low` effort, so live in-meeting answers stay responsive while explicit overrides still win
+and models that take no effort keep effort empty.
 
 | | Meeting minutes | In-meeting conversation |
 | --- | --- | --- |

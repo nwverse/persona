@@ -649,6 +649,10 @@ func availablePickerLauncherNames(ctx context.Context, c *Component, machine str
 // its agent takes no model, or its channel uses a fixed model policy and does not offer model (returning a structured
 // model_not_offered rpc.Error with available_models). Passthrough channels accept typed models (#1644).
 func (c *Component) PickedModelRefusal(ctx context.Context, machine, launcher, model string) error {
+	return c.pickedModelRefusal(ctx, machine, launcher, model, nil)
+}
+
+func (c *Component) pickedModelRefusal(ctx context.Context, machine, launcher, model string, params map[string]any) error {
 	ctx = WithLauncherPurpose(ctx, "assistant")
 	if proto.IsExternalLauncher(launcher) {
 		e, err := c.ExternalTarget(ctx, machine, launcher)
@@ -661,6 +665,24 @@ func (c *Component) PickedModelRefusal(ctx context.Context, machine, launcher, m
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	res, err := c.AskLauncherModels(cctx, machine, launcher, false) // the node keeps its list a while
+	// A gateway spelling is not an ACP model ID. Use the same concrete rows as
+	// the picker and the same wire ID as the node. Only a miss warrants discovery.
+	if err == nil && res.Agent == "agy" && res.Locked == "" {
+		turn, _ := params["exec"].(proto.ExecTurn)
+		wire := cmp.Or(turn.WireModel, model)
+		offers := func(row proto.AgentModel) bool { return row.ID == wire }
+		if slices.ContainsFunc(res.Models, offers) {
+			return nil
+		}
+		res, err = c.AskLauncherModels(cctx, machine, launcher, true)
+		// A failed probe follows the ordinary fixed-channel policy below.
+		if err == nil && res.Locked == "" && len(res.Models) > 0 {
+			if !slices.ContainsFunc(res.Models, offers) {
+				return c.modelNotOfferedError(ctx, machine, launcher, wire, availableAgentModelIDs(res.Models))
+			}
+			return nil
+		}
+	}
 	if err != nil || (res.Locked == "" && res.Agent == "" && len(res.Models) == 0) {
 		return c.managedFixedChannelModelRefusal(ctx, machine, launcher, model)
 	}
@@ -811,7 +833,7 @@ func (c *Component) ApplyAndCheckPickFor(ctx context.Context, machine, purpose s
 			return err
 		}
 	}
-	return c.PickedModelRefusal(ctx, machine, cmp.Or(used, pick.Launcher), pick.Model)
+	return c.pickedModelRefusal(ctx, machine, cmp.Or(used, pick.Launcher), pick.Model, p)
 }
 
 func (c *Component) fixedChannelModelRefusal(ctx context.Context, machine, launcher, chName, model string) error {
@@ -985,7 +1007,7 @@ func (c *Component) FinishLogicalSendPick(ctx context.Context, machine, sid, exe
 		if turn, ok := p["exec"].(proto.ExecTurn); ok && turn.WireEffort == "" && turn.Spec.Model != "" {
 			checkModel = turn.Spec.Model
 		}
-		if err := c.PickedModelRefusal(ctx, execMachine, launcher, checkModel); err != nil {
+		if err := c.pickedModelRefusal(ctx, execMachine, launcher, checkModel, p); err != nil {
 			return err
 		}
 	}
@@ -1104,10 +1126,14 @@ func (c *Component) CheckStartLauncher(ctx context.Context, machine, launcher st
 // refusals (e.g. model_not_offered) directly or wrapping other pick rejections as 400 PickError.
 func (c *Component) CheckPickedStartModel(ctx context.Context, machine, launcher, askedModel string, params map[string]any) error {
 	model, _ := params["model"].(string)
-	if askedModel == "" || model != askedModel {
+	if askedModel == "" || model == "" {
 		return nil
 	}
-	err := c.PickedModelRefusal(ctx, machine, launcher, model)
+	turn, _ := params["exec"].(proto.ExecTurn)
+	if model != askedModel && !c.launcherIsAgy(ctx, machine, launcher, turn.Spec.Runtime) {
+		return nil
+	}
+	err := c.pickedModelRefusal(ctx, machine, launcher, model, params)
 	if err == nil {
 		return nil
 	}
@@ -1136,7 +1162,7 @@ func (c *Component) FinishAndCheckSendModel(ctx context.Context, machine, purpos
 	if pickedModel {
 		if model, _ := p["model"].(string); model != "" {
 			used, _ := p["launcher"].(string)
-			return c.PickedModelRefusal(ctx, machine, used, model)
+			return c.pickedModelRefusal(ctx, machine, used, model, p)
 		}
 	}
 	return nil
