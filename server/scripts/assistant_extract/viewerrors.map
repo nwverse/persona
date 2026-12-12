@@ -14,9 +14,9 @@
 # left as it is. The set has no Service field of its own, so the codemod adds none and writes a zzviewerrors_wire.go
 # adapter, which the hand edits drop. Then the hand edits, which the move's commit lists:
 # - The generated zzviewerrors_wire.go goes (views_wire.go's viewsHost already answers the Base the set uses), and
-#   context.go, which the rewrite points at s.zzviewerrors, is left as it was (open PRs hold it): views_wire.go keeps
-#   the root's viewErrors and ackViewErrors as forwarders to s.viewsComp().ViewErrors and AckViewErrors. The
-#   comment in context.go that names context_view_errors.go is a follow-up.
+#   context.go, which the rewrite points at s.zzviewerrors, keeps its two calls (open PRs hold it): views_wire.go keeps
+#   the root's viewErrors and ackViewErrors as forwarders to s.viewsComp().ViewErrors and AckViewErrors. Only the
+#   comment in context.go that named context_view_errors.go changes, to name views/view_errors.go.
 # - views/context_view_errors.go is renamed views/view_errors.go; its header names views_inline.go in its own package
 #   and the root's Context that asks for the block. The package doc (views/host.go) lists the view errors.
 # - scrubViewError stays unexported (the export line below): views_inline.go calls it instead of
