@@ -133,6 +133,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	// manager's exact-call continuation fingerprint.
 	ix.ExecutionCwd = cwd
 	ix.OutwardWrite = false
+	ix.MessagePreview = nil // only the node's own parse of this command may fill it
 	cfg := n.assistantLark(ctx)
 	if slices.ContainsFunc(cfg.Gates, func(g proto.CommandGate) bool { return g.Auth != nil }) {
 		n.gates() // the proxy goes by this Node's config from now on (a resident node's next connection)
@@ -448,6 +449,7 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 			}
 			ix.WriteOperation = knownGateWrite || slices.ContainsFunc(v.calls, larkKnownWrite)
 			ix.OutwardWrite = wholeCommandOutwardWrite(cfg.Gates, v, write, title)
+			ix.MessagePreview = n.larkMessagePreviewForVerdict(ctx, cfg, v)
 			describeLarkDownloadApproval(&ix, cfg.Gates, v, command, write, i18n.From(ctx))
 			if familyScope {
 				ix.FamilyKeys = larkFamilyKeys(v.calls, staticBound)
@@ -535,7 +537,11 @@ func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command strin
 	if ix.GatedCommand.Risk == proto.GatedCommandUnknown {
 		ix.Summary = gatedCommandFallback(lang, ix.GatedCommand, command)
 	} else {
-		ix.Summary = larkSummaryWithContext(cfg.Gates, ask, n.larkCardContexts(ctx, cfg, ask), lang)
+		contexts := n.larkCardContexts(ctx, cfg, ask)
+		ix.Summary = larkSummaryWithContext(cfg.Gates, ask, contexts, lang)
+		if larkPreviewVerdictEligible(v) && len(ask) == 1 && ask[0].Gate == v.calls[0].Gate && larkPreviewCallStatic(ask[0]) {
+			ix.MessagePreview = larkMessagePreviewForCalls(cfg, ask, contexts)
+		}
 	}
 	ix.WriteOperation = slices.ContainsFunc(ask, larkKnownWrite)
 	remember := ask
@@ -618,6 +624,7 @@ func (n *Node) confirmCustomRule(
 	}
 	ix.WriteOperation = knownGateWrite || slices.ContainsFunc(v.calls, larkKnownWrite)
 	ix.OutwardWrite = wholeCommandOutwardWrite(cfg.Gates, v, write, title)
+	ix.MessagePreview = n.larkMessagePreviewForVerdict(ctx, cfg, v)
 	out, err := n.confirmLark(ctx, session, ix, nil, confirmWrites, cfg.OutboundVoiceGate == proto.OutboundVoiceGateModeStrict, title)
 	if err != nil || out.decision != "allow" {
 		return out, err

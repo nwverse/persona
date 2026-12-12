@@ -1,4 +1,4 @@
-package assistant
+package memorymerge
 
 import (
 	"context"
@@ -45,7 +45,8 @@ type memoryMergeRun struct {
 	Conflicts []memoryMergeConflict `json:"conflicts"`
 }
 
-func (s *Service) memoryMergeLoop(ctx context.Context) {
+// Loop tells the merges every ten minutes, the first a minute after it starts, until ctx ends (service_run.go).
+func (c *Component) Loop(ctx context.Context) {
 	timer := time.NewTimer(time.Minute)
 	defer timer.Stop()
 	for {
@@ -54,7 +55,7 @@ func (s *Service) memoryMergeLoop(ctx context.Context) {
 			return
 		case <-timer.C:
 			run, cancel := context.WithTimeout(ctx, 30*time.Second)
-			s.memoryMergeTell(run)
+			c.memoryMergeTell(run)
 			cancel()
 			timer.Reset(memoryMergeEvery)
 		}
@@ -63,35 +64,35 @@ func (s *Service) memoryMergeLoop(ctx context.Context) {
 
 // memoryMergeTell asks the assistant's computer for its merges and, when there is one the user has not been told
 // about, writes the report and pushes once. An older node does not know the request: nothing is told until it does.
-func (s *Service) memoryMergeTell(ctx context.Context) {
-	if s.hello(ctx).Assistant.Standby {
+func (c *Component) memoryMergeTell(ctx context.Context) {
+	if c.host.Hello(ctx).Assistant.Standby {
 		return
 	}
-	st := s.store()
+	st := c.host.Store()
 	if st == nil {
 		return
 	}
-	cfg := s.settings(ctx)
-	if cfg.MachineID == "" {
+	machine, main := c.host.MachineAndMain(ctx)
+	if machine == "" {
 		return
 	}
-	d, ok := s.device(ctx, cfg.MachineID)
+	d, ok := c.host.Device(ctx, machine)
 	if !ok || !d.Online && !d.Reachable {
 		return
 	}
-	cwd := s.spaceCwd(ctx, d, "")
+	cwd := c.host.SpaceCwd(ctx, d, "")
 	if cwd == "" {
 		return
 	}
 	var res struct {
 		Runs []memoryMergeRun `json:"runs"`
 	}
-	if err := s.call(ctx, d.ID, DeviceAssistantMemory, map[string]any{"op": "merges", "cwd": cwd}, &res); err != nil || len(res.Runs) == 0 {
+	if err := c.host.Call(ctx, d.ID, assistantwire.DeviceAssistantMemory, map[string]any{"op": "merges", "cwd": cwd}, &res); err != nil || len(res.Runs) == 0 {
 		return
 	}
 	var progress memoryMergeProgress
 	if _, err := st.Setting(ctx, memoryMergeKey, &progress); err != nil {
-		s.logf("memory merge: read progress: %v", err)
+		c.host.Logf("memory merge: read progress: %v", err)
 		return
 	}
 	told := progress.Told[d.ID]
@@ -105,10 +106,10 @@ func (s *Service) memoryMergeTell(ctx context.Context) {
 	if last == told {
 		return
 	}
-	l := s.lang(ctx)
-	report := memoryMergeReport(l, s.location(ctx), res.Runs)
-	if err := s.call(ctx, d.ID, DeviceAssistantMemory, map[string]any{"op": "write", "cwd": cwd, "name": memoryMergeReportName, "content": report}, nil); err != nil {
-		s.logf("memory merge: write the report: %v", err)
+	l := c.host.Lang(ctx)
+	report := memoryMergeReport(l, c.host.Location(ctx), res.Runs)
+	if err := c.host.Call(ctx, d.ID, assistantwire.DeviceAssistantMemory, map[string]any{"op": "write", "cwd": cwd, "name": memoryMergeReportName, "content": report}, nil); err != nil {
+		c.host.Logf("memory merge: write the report: %v", err)
 		return
 	}
 	if progress.Told == nil {
@@ -116,10 +117,10 @@ func (s *Service) memoryMergeTell(ctx context.Context) {
 	}
 	progress.Told[d.ID] = last
 	if err := st.PutSetting(ctx, memoryMergeKey, progress); err != nil {
-		s.logf("memory merge: record what was told: %v", err)
+		c.host.Logf("memory merge: record what was told: %v", err)
 		return
 	}
-	s.push(withCard(ctx, cardMemoryMerge), Notification{Subtitle: "Persona", DeviceID: d.ID, SessionID: cfg.Main, Level: assistantwire.LevelP1,
+	c.host.TellMerged(ctx, assistantwire.Notification{Subtitle: "Persona", DeviceID: d.ID, SessionID: main, Level: assistantwire.LevelP1,
 		Title: i18n.T(l, "assistant-memory.merge_push_title"),
 		Body:  i18n.T(l, "assistant-memory.merge_push_body", i18n.Args{"added": added, "conflicts": conflicts})})
 }

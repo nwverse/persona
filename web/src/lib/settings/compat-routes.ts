@@ -115,7 +115,7 @@ function tabRoute(tab: string | null): SettingsV2Route | undefined {
 /** Read a Settings address after removing the app's base path. The page still owns its detail query parameters. */
 export function resolveSettingsV2Route(
   { pathname, search, hash }: Pick<URL, "pathname" | "search" | "hash">,
-  { taskWorkspace = false } = {},
+  { taskWorkspace = false, fallbackToGeneral = true } = {},
 ): SettingsV2Route | null {
   if (pathname !== "/settings" && !pathname.startsWith("/settings/")) return null;
   const query = new URLSearchParams(search);
@@ -130,6 +130,7 @@ export function resolveSettingsV2Route(
   }
 
   const route = tabRoute(tab);
+  if (!fallbackToGeneral && !route && (tab || !anchor || !ANCHORS.has(anchor))) return null;
   const selected = route ?? { category: "general" };
   if (!anchor) return selected;
   if (tab === "task-workspace") {

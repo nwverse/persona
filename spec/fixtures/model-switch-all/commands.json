@@ -108,5 +108,13 @@
         {"task_id": "morning", "title": "Morning summary", "current": {"model": "claude-small"}}
       ]
     }
+  ],
+  "ModelDirectionPins": [
+    {"pins": [{"direction_id": "s-lead", "provider": "launcher.claude", "model": "claude-default", "effort": "high", "updated_at": "2026-12-12T04:00:00Z"}]},
+    {"pins": []}
+  ],
+  "ModelDirectionPinRequest": [
+    {"provider": "launcher.codex", "model": "codex-default", "effort": "medium"},
+    {"provider": "launcher.claude"}
   ]
 }

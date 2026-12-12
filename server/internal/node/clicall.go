@@ -567,6 +567,8 @@ type assistantPrepareState struct {
 	// said them (assistant.prepare categories): its processes' PERSONA_CATEGORIES when categoriesKnown is true.
 	categories      string
 	categoriesKnown bool
+	// direct: the manager's direct prompt profile for this directory (assistant.prepare prompt_profile, direct_prompt.go).
+	direct bool
 }
 
 // assistantPrepareDir gives prepare and running sessions the same key, including symlinked data directories.

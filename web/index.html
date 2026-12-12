@@ -32,8 +32,8 @@
         document.documentElement.classList.toggle("dark", dark);
         // Each scheme's tone (src/ui/tone.ts: persona.lightTheme / persona.darkTheme), both applied whatever the scheme.
         var canvases = {
-          light: { graphite: "#e8e8eb", dimmed: "#ebeff4", warm: "#f0ede4", midnight: "#eceef8" },
-          dark: { graphite: "#171719", dimmed: "#1c2128", warm: "#1d1c1a", midnight: "#0c0f1a" }
+          light: { graphite: "#e8e8eb", dimmed: "#ebeff4", warm: "#f0ede4", midnight: "#eceef8", oled: "#ececec", forest: "#e7efe9", lavender: "#efeaf7", paper: "#efe8d8" },
+          dark: { graphite: "#171719", dimmed: "#1c2128", warm: "#1d1c1a", midnight: "#0c0f1a", oled: "#000000", forest: "#0d1612", lavender: "#13101d", paper: "#12100d" }
         };
         ["light", "dark"].forEach(function (s) {
           var tone = localStorage.getItem("persona." + s + "Theme"), c = canvases[s];

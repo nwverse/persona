@@ -1,4 +1,4 @@
-"""The migrated-host and legacy-default guards for issue #28869."""
+"""Cross-client parity, migrated-host and legacy-default guards for issue #28869."""
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import changed_ratchets
+import ui_placement_parity as parity
 import ui_placement_ratchet as ratchet
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -86,6 +87,8 @@ class GuardTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="ui-placement-ratchet-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        for path in ratchet.parity_paths(ROOT):
+            self.write(path, (ROOT / path).read_text(encoding="utf-8"))
         self.write(HOST, "export const view = <PlacementActions ids={ids} />;\n")
         self.write(ratchet.SIDEBAR, 'export const TOP_PAGES: ReadonlySet<string> = new Set(["home", "inbox"]);\n')
         self.write(ratchet.OVERVIEW, 'export const SECTIONS = ["computers"] as const;\n'
@@ -128,6 +131,83 @@ class GuardTests(unittest.TestCase):
         self.git("add", "-A")
         self.git("-c", "user.name=CI", "-c", "user.email=ci@example.com", "commit", "-qm", title)
         return self.git("rev-parse", "HEAD")
+
+    def replace(self, path, before, after):
+        source = (self.root / path).read_text(encoding="utf-8")
+        self.assertIn(before, source)
+        self.write(path, source.replace(before, after, 1))
+
+    def test_both_gates_reject_missing_extra_and_misspelled_registrations(self):
+        self.git("init", "-qb", "main")
+        base = self.commit("Register the current public placements")
+        self.replace(parity.WEB, '"core/conversation.nav-rail",', '/* "core/conversation.nav-rail", */')
+        self.replace(parity.APPLE_PROCESS, '[.answer]', '[.answer, .workSteps]')
+        self.replace(parity.APPLE_ACTIONS, 'entries: [messages]', 'entries: []')
+        self.replace(parity.ANDROID_HEADER, 'Find("find",', 'Find("findd",')
+        self.replace(parity.HARMONY_CHAT, "{ id: TOPICS_PLACEMENT,", "{ id: 'core/conversation.extra',")
+        head = self.commit("Change registrations without updating the recommendation")
+        status, output = self.run_guard()
+        self.assertEqual(status, 1, output)
+        failures, _, _ = changed_ratchets.check(self.root, base, head)
+        for diagnostic in (
+            "web: missing registration for core/conversation.chrome: core/conversation.nav-rail",
+            "macos: no server binding for core/message.process-blocks: core/message.work-steps",
+            "ios: missing registration for core/navigation.mobile-tab-bar: core/navigation.phone-messages",
+            "android: missing registration for core/conversation.header: core/conversation.find",
+            "android: no server binding for core/conversation.header: core/conversation.findd",
+            "harmony: missing registration for core/conversation.header: core/conversation.topics",
+            "harmony: no server binding for core/conversation.header: core/conversation.extra",
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.assertIn(diagnostic, output)
+                self.assertIn(diagnostic, "\n".join(failures))
+
+    def test_server_only_change_uses_scoped_bindings_not_visibility_overrides(self):
+        self.git("init", "-qb", "main")
+        base = self.commit("Register the current public placements")
+        self.replace(parity.SERVER, 'hostedPlacement(conversationFiles, more, "harmony")',
+                     'hostedPlacement(conversationFiles, more, "ios")')
+        self.replace(parity.SERVER, 'web(ConversationTasks, pinned)',
+                     'hostedPlacement(ConversationTasks, pinned, "web", "macos")')
+        head = self.commit("Change a scoped and a global binding")
+        self.assertEqual(self.run_guard()[0], 1)
+        self.write(parity.SERVER, (ROOT / parity.SERVER).read_text(encoding="utf-8"))
+        failures, _, _ = changed_ratchets.check(self.root, base, head)
+        self.assertEqual(len(failures), 2, failures)
+        self.assertIn("harmony: no server binding for core/conversation.header: core/conversation.files", "\n".join(failures))
+        self.assertIn("macos: missing registration for core/conversation.header: core/conversation.tasks", "\n".join(failures))
+
+    def test_native_secondary_registry_and_web_runtime_bindings_are_checked(self):
+        self.replace(parity.APPLE_SECONDARY, 'self == .search || self == .filters', 'self == .search')
+        self.replace(parity.ANDROID_SECONDARY, 'SecondaryPlacementRegion.InboxList, "filters"',
+                     'SecondaryPlacementRegion.InboxDetail, "filters"')
+        self.replace(parity.HARMONY_SECONDARY, "option('core/inbox.search'", "option('core/inbox.find'")
+        self.replace("web/src/views/chat/conversation-chrome-placements.ts", '"core/conversation.nav-rail"',
+                     '"core/conversation.nav-rail-typo"')
+        status, output = self.run_guard()
+        self.assertEqual(status, 1, output)
+        self.assertIn("macos: missing registration for core/agents.directory-actions: core/agents.directory-filters", output)
+        self.assertNotIn("ios:", output)
+        self.assertIn("android: no server binding for core/inbox.detail-toolbar: core/inbox.filters", output)
+        self.assertIn("harmony: missing registration for core/inbox.list-toolbar: core/inbox.search", output)
+        self.assertIn("core/conversation.nav-rail-typo", output)
+
+    def test_merge_gate_uses_the_merged_catalog_and_requires_the_registry(self):
+        self.git("init", "-qb", "main")
+        self.commit("Register the current public placements")
+        self.git("switch", "-qc", "change")
+        self.replace(parity.APPLE_PROCESS, '[.answer]', '[.answer, .workSteps]')
+        head = self.commit("Register work steps on Mac")
+        self.git("switch", "-q", "main")
+        self.replace(parity.SERVER, '"core/message.work-steps", pinned, "web", "ios"',
+                     '"core/message.work-steps", pinned, "web", "ios", "macos"')
+        base = self.commit("Bind work steps on Mac")
+        self.assertEqual(changed_ratchets.check(self.root, base, head)[0], [])
+        (self.root / parity.ANDROID_HEADER).unlink()
+        removed = self.commit("Remove a registry")
+        failures, _, _ = changed_ratchets.check(self.root, base, removed)
+        self.assertIn(parity.ANDROID_HEADER, "\n".join(failures))
+        self.assertNotEqual(self.run_guard()[0], 0)
 
     def test_pending_region_can_activate_without_an_allowance(self):
         self.write(HOST, "const actions = <><button /><IconButton /></>;")
@@ -241,6 +321,23 @@ class GuardTests(unittest.TestCase):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_scoped_bindings_replace_instead_of_extending_inherited_hosts(self):
+        source = ratchet.source_without_comments((ROOT / parity.SERVER).read_text(encoding="utf-8"))
+        source = source.replace('{ID: ConversationTasks, Visibility: more}',
+                                '{ID: ConversationTasks, Visibility: more, '
+                                'Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"ios"}}}')
+        source = source.replace('{ID: messageCopy, Visibility: more}', 'hostedPlacement(messageCopy, more, "ios")')
+        scopes = dict(parity.server_scopes(source))
+        tasks = ("core/conversation.header", "core/conversation.tasks")
+        copy = ("core/message.footer", "core/message.copy")
+        self.assertNotIn(tasks, scopes["web:compact"])
+        self.assertIn(tasks, scopes["web:regular"])
+        self.assertIn(tasks, scopes["ios:compact"])
+        self.assertNotIn(tasks, scopes["ios:regular"])
+        self.assertIn(copy, scopes["ios:regular"])
+        self.assertNotIn(copy, scopes["harmony:regular"])
+        self.assertNotIn(copy, scopes["harmony:compact"])
+
     def test_every_recorded_region_has_live_host_sources_and_this_tree_passes(self):
         regions = ratchet.parse_regions((ROOT / ratchet.REGIONS_REL).read_text(encoding="utf-8"))
         for name, region in regions.items():

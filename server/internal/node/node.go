@@ -3957,6 +3957,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// Categories are the default information categories of the directory's track ([] for general), which its
 			// processes get as PERSONA_CATEGORIES (categories_env.go); nil from a manager that does not say them.
 			Categories *[]string `json:"categories"`
+			// PromptProfile is "direct" for the manager's direct prompt profile (direct_prompt.go); "" is standard.
+			// SupervisionReference is the main conversation's complete supervision policy under it.
+			PromptProfile        string `json:"prompt_profile"`
+			SupervisionReference string `json:"supervision_reference"`
 		}
 		if err := json.Unmarshal(params, &a); err != nil || a.Dir == "" || strings.Contains(a.Dir, "..") {
 			return nil, fmt.Errorf("bad assistant dir")
@@ -4012,7 +4016,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.assistantPrepared = map[string]assistantPrepareState{}
 		}
 		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
-			settingsV2: a.SettingsV2, trackKind: trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts}
+			settingsV2: a.SettingsV2, trackKind: trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts,
+			direct: a.Space == nil && a.PromptProfile == promptProfileDirect}
 		n.mu.Unlock()
 		var need []string
 		if a.PluginSkills != nil {
@@ -4075,6 +4080,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		if err := writeIfChanged(filepath.Join(dir, assistantInstructionMode), []byte(mode)); err != nil {
+			return nil, err
+		}
+		if err := writeSupervisionReference(dir, a.PromptProfile, a.SupervisionReference); err != nil {
 			return nil, err
 		}
 		if err := writeAssistantInstructionFiles(dir, a.ClaudeMD, nonClaudeMD); err != nil {

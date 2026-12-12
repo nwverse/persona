@@ -296,6 +296,7 @@ func (s *Service) allOwnSettings() []ownSetting {
 		sidebarDerivedNavSetting(s, getSet),
 		s.promptSlimSetting(settings.PromptWorkerSlimKey, "assistant-settings_tool.change_prompt_worker_slim", getSet,
 			func(v *Settings) **bool { return &v.PromptWorkerSlim }),
+		s.promptDirectSetting(getSet),
 		{Setting: settings.ManagerEntry("assistant.start_requested_tasks", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.startRequestedTasks(ctx)), nil },
 			set: s.setStartRequestedTasks},
@@ -1498,6 +1499,35 @@ func (s *Service) promptSlimSetting(key, changeKey string, actions []string, fie
 				}
 				return card
 			}, field, applied)
+		},
+	}
+}
+
+// promptDirectSetting is assistant.prompt_direct (docs/assistant/assistant.md "Prompt profiles"): its effective value is
+// on under autonomous unless false is stored, and off under guided (autonomy.PromptDirectSetting); get says which. set
+// works on the stored value, where unset reads as true, so storing false under guided is a real change that applies once
+// the tier is autonomous.
+func (s *Service) promptDirectSetting(actions []string) ownSetting {
+	stored := func(ctx context.Context) bool { v := s.settings(ctx); return v.PromptDirect == nil || *v.PromptDirect }
+	status := func(ctx context.Context) string {
+		v := s.settings(ctx)
+		return autonomy.PromptDirectStatus(v.OrchestrationPolicy, v.PromptDirect)
+	}
+	return ownSetting{
+		Setting: settings.ManagerEntry(settings.PromptDirectKey, actions),
+		get:     func(ctx context.Context) (string, error) { return status(ctx), nil },
+		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				return nil, errors.New("value must be true or false")
+			}
+			applied := settings.PromptDirectKey + " is stored as %v."
+			if !s.autonomousOrchestration(ctx) {
+				applied += " It has no effect until " + orchestrationPolicyKey + " is autonomous."
+			}
+			return s.setBoolSetting(ctx, raw, stored, settings.PromptDirectKey+" is unchanged ("+status(ctx)+")",
+				func(l i18n.Lang, before, after string) string {
+					return i18n.T(l, "assistant-settings_tool.change_prompt_direct", i18n.Args{"before": before, "after": after})
+				}, func(v *Settings) **bool { return &v.PromptDirect }, applied)
 		},
 	}
 }

@@ -1,14 +1,13 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -123,7 +122,15 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 	}
 	asked := s.askedInSnapshot(ctx)
 	s.todos.mu.RLock()
+	children := map[string]taskapp.SnapshotChildren{}
 	for _, row := range s.todos.todos {
+		if parentID := snapshotPartOf(*row); parentID != "" {
+			var outcome string
+			if row.DoneAt != nil || row.Cancelled() || row.StartError != "" {
+				outcome, _ = parentCloseoutChildOutcome(*row)
+			}
+			children[parentID] = children[parentID].Count(outcome)
+		}
 		t := copyTodoLocked(row)
 		if asked[t.ID] {
 			continue // questions have their own line in the snapshot
@@ -152,6 +159,7 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 	loc := zoneOf(cfg.Timezone)
 	asks := s.todoAsksInZone(ctx, loc, nil)
 	var blockersByTodo map[string][]assistantwire.TodoActiveBlocker
+	hasPrerequisites := make(map[string]bool)
 	if len(list) > 0 {
 		tmp := make([]listedTodo, len(list))
 		for i := range list {
@@ -160,6 +168,9 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 		s.populateTodoActiveBlockers(ctx, tmp)
 		blockersByTodo = make(map[string][]assistantwire.TodoActiveBlocker)
 		for i := range tmp {
+			if len(tmp[i].Prerequisites) > 0 {
+				hasPrerequisites[tmp[i].ID] = true
+			}
 			if len(tmp[i].ActiveBlockers) > 0 {
 				blockersByTodo[tmp[i].ID] = tmp[i].ActiveBlockers
 			}
@@ -249,31 +260,16 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 		}
 		rows = append(rows, snapshotRow{todo: t, agents: agents, st: st})
 	}
-	// Roll up active part_of subtasks onto an open parent that has no direct agents of its own so the snapshot does
-	// not describe an active parent goal as "not_started" while its subtasks are running or waiting.
-	childStateByParent := map[string]string{}
+	// Keep the running/waiting rollup alongside the completion count.
 	for _, row := range rows {
-		parentID := strings.TrimSpace(row.todo.PartOf)
-		if row.todo.DoneAt != nil || parentID == "" || parentID == row.todo.ID || strings.HasPrefix(row.todo.ID, "todo_od_") {
-			continue
-		}
-		var rolled string
-		switch {
-		case row.st == "working" || row.st == "awaiting_review" || row.st == "unread":
-			rolled = "working"
-		case row.st == "waiting" || row.st == "parked" || row.st == "usage_limit" || strings.HasPrefix(row.st, "pr_"):
-			rolled = "waiting"
-		}
-		if rolled == "working" || (rolled == "waiting" && childStateByParent[parentID] == "") {
-			childStateByParent[parentID] = rolled
+		if parentID := snapshotPartOf(row.todo); row.todo.DoneAt == nil && parentID != "" {
+			children[parentID] = children[parentID].RollState(row.st)
 		}
 	}
 	for _, row := range rows {
 		t, agents, st := row.todo, row.agents, row.st
-		if t.DoneAt == nil && st == "not_started" {
-			if rolled := childStateByParent[t.ID]; rolled != "" {
-				st = rolled
-			}
+		if t.DoneAt == nil {
+			st = children[t.ID].ParentState(st)
 		}
 		if t.DoneAt != nil && st == "followup" && time.Since(t.UpdatedAt) > 24*time.Hour {
 			continue
@@ -283,6 +279,18 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 		}
 		task := snapshotTask(t, st, agents, now)
 		if t.DoneAt == nil {
+			if task.Session == "" && !todoHasActiveAgent(t) {
+				children[t.ID].SetSnapshotProgress(&task)
+				if hasPrerequisites[t.ID] {
+					plan, err := s.readinessPlan(ctx, t)
+					if err == nil {
+						readiness, err := s.readTodoReadiness(ctx, t, plan, false)
+						if err == nil && len(readiness.prerequisiteIDs) > 0 {
+							task.After = taskapp.SnapshotAfter(s.todoAfterOutcomes(readiness), readiness.ready())
+						}
+					}
+				}
+			}
 			if pending := queued[t.ID]; reconnectStartPending(t, pending) {
 				task.PlacementWait = pending.Queue.Reason
 			} else {
@@ -404,6 +412,14 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 	return out
 }
 
+func snapshotPartOf(t Todo) string {
+	id := strings.TrimSpace(t.PartOf)
+	if id == t.ID || isAskTodo(t.ID) || isOutsideDecisionTodo(t.ID) {
+		return ""
+	}
+	return id
+}
+
 // todoOwner is whose task t is in the snapshot: the conversation that handed it out and the one that supervises it.
 func todoOwner(t Todo) prompts.SnapshotOwner {
 	o := prompts.SnapshotOwner{Origin: t.Origin}
@@ -416,35 +432,15 @@ func todoOwner(t Todo) prompts.SnapshotOwner {
 	return o
 }
 
-// snapshotTask is one task in the snapshot, in state st: its lead agent's (taskLead) last words, the step it is on
-// while it works (or has said nothing yet: an agent that only runs tools, #1583) and its running subagents, as the
-// task cards show them (docs/assistant/unified-entry.md "Task cards").
+// snapshotTask renders the selected Agent's last words and live activity alongside its to-do.
 func snapshotTask(t Todo, st string, agents []proto.Session, now time.Time) prompts.SnapshotTask {
 	task := prompts.SnapshotTask{ID: t.ID, Title: clip(oneLine(t.Title), 60), State: taskStateLabel(st), Owner: todoOwner(t),
 		Unstarted: st == "not_started"}
 	last := taskLead(st, agents)
-	if last.SessionID == "" {
-		return task
-	}
 	if st == "interrupted" && last.TurnErrorKind == proto.TurnErrorStopped {
-		task.State = taskStateLabel("stopped") // Persona's Stop, not the model service (silent_turns.go, #10187)
+		task.State = taskStateLabel("stopped")
 	}
-	task.Machine, task.Session = last.MachineID, short(last.SessionID)
-	task.Last = clip(oneLine(last.LastText), 80)
-	working := last.State == proto.StateWorking
-	if doing := strings.TrimSpace(last.Activity); doing != "" && (working || task.Last == "") {
-		task.Doing = clip(oneLine(doing), 80)
-		if working && last.ActivityAt != nil && now.Sub(*last.ActivityAt) >= time.Minute {
-			task.DoingFor = schedule.HumanDuration(now.Sub(*last.ActivityAt))
-		}
-	}
-	for _, sa := range last.Subagents {
-		if sa.Running && len(task.Subagents) < 3 {
-			task.Subagents = append(task.Subagents, clip(oneLine(cmp.Or(sa.Description, sa.Type, "子任务")), 40))
-		}
-	}
-	task.Workflows = runningWorkflows(last, now)
-	task.Plan = snapshotPlan(last)
+	taskapp.SetSnapshotAgent(&task, last, now)
 	return task
 }
 

@@ -886,7 +886,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 	if err := runnerSlots.acquireRunnerSlot(ctx, id, runner); err != nil {
 		return nil, err
 	}
-	release := func() { runnerSlots.release(id, runner) }
+	release := func() { runnerSlots.release(runner) }
 	cleanup := release
 	releaseGates := func() {}
 	if rec.Gate {

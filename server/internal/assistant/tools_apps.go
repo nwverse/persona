@@ -173,7 +173,10 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		if err := knowledge.DecodeParams(name, args, &a); err != nil {
 			return "", err
 		}
-		if a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
+		if err := kb.ValidateTimelineAckPayload(args); err != nil {
+			return "", err
+		}
+		if a.AckTimelineThrough == nil && a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
 			a.LockLists = new(false)
 		}
 		if check := kbWriteCheckOf(ctx); check != nil {
@@ -217,6 +220,7 @@ func writeProjectReview(b *strings.Builder, lang i18n.Lang, mode string, freshne
 		summary := &kbwire.ProjectFreshness{}
 		if freshness != nil {
 			summary.NeedsReview, summary.TimelineEnd = freshness.NeedsReview, freshness.TimelineEnd
+			summary.TimelineHash = freshness.TimelineHash
 			summary.Fields = make(map[string]kbwire.ProjectFieldFreshness, len(freshness.Fields))
 			for name, field := range freshness.Fields {
 				if field.Cutoff != nil {
