@@ -293,8 +293,8 @@ func stuckOf(t Todo, agents []proto.Session, starting bool, progressAt, now time
 	}
 	working := false
 	for _, c := range agents {
-		if c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || taskprojection.AliveBackgroundWork(c, now) {
-			return stuckCase{}, false // waits for an answer (needs_you), or has live background work
+		if c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || taskprojection.AliveBackgroundWork(c, now) || usageLimitWaiting(c, now) {
+			return stuckCase{}, false // waits for an answer (needs_you), for a usage-limit reset, or has live background work
 		}
 		clock = stuckLater(clock, taskprojection.LastSessionProgress(c))
 		working = working || c.State == proto.StateWorking
@@ -409,6 +409,9 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 	unread := map[string]bool{} // its machines could not be asked: its stretch, if any, is kept as it is
 	for _, t := range tasks {
 		open[t.ID] = true
+		if t.Supervision.state(t) == reviewUserCheck {
+			continue
+		}
 		var agents []proto.Session
 		var dispatchedAt time.Time
 		starting := false
@@ -556,7 +559,7 @@ func (s *Service) noteFailedStartWake(ctx context.Context, t Todo, now time.Time
 // has not taken up since.
 func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool {
 	t, ok := s.todoNow(g.Todo)
-	if !ok || t.Supervision == nil || t.Cancelled() {
+	if !ok || t.Supervision == nil || t.Cancelled() || t.Supervision.state(t) == reviewUserCheck {
 		return false
 	}
 	if t.DoneAt != nil && !t.failedStart() || t.Supervision.Waits != nil || s.stuckStartQueued(ctx, t) {

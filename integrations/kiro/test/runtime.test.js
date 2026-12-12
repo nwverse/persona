@@ -862,7 +862,9 @@ test('v3 sessions are not discovered and never appear in runtime sessions', asyn
       updates: [sessionText('user_message_chunk', sessionId)],
     }))
   }
-  const { rows } = await call('sessions.history', { since: new Date(0).toISOString() })
+  // The SDK's default until is now, exclusive, which leaves out a session updated in this very millisecond: pass an
+  // until just past now (the node always passes one).
+  const { rows } = await call('sessions.history', { since: new Date(0).toISOString(), until: new Date(Date.now() + 1).toISOString() })
   assert.deepEqual(rows.map((row) => row.session_id), ['kiro-native-v2'])
   await until('runtime sessions push', () =>
     (node.last('runtime.sessions')?.sessions ?? []).some((row) => row.session_id === 'kiro-native-v2'))

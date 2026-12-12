@@ -2,10 +2,10 @@ import BeautifulUI
 import MarkdownUI
 import OSLog
 import PersonaKit
+import PersonaModuleAPI
 import PhotosUI
 import SwiftUI
 #if os(iOS)
-import PersonaModuleAPI
 import UIKit
 #endif
 #if DEBUG
@@ -1144,6 +1144,7 @@ struct ChatView: View {
                                        foldRoutineRelayReplies: foldRoutineRelayReplies, latestReplyNeedsAttention: latestReplyNeedsAttention,
                                        closeout: branchView?.viewingHistory == true ? false : (shownCloseout != nil), children: childStamp, modes: modes.map { "\($0.kind)@\($0.at.timeIntervalSince1970)" },
                                        turnChanges: showsTurnChanges, cwd: showsTurnChanges ? (session?.cwd ?? "") : "",
+                                       processLayout: messageProcessLayout,
                                        botmuxMode: botmuxMode, botmuxSession: isBotmuxSession, branchStamp: branchStamp,
                                        collaborationRoles: model.collaborationRolesEnabled(for: shownKey),
                                        engineHistoryKey: engineHistoryKey, engineHistoryVersion: engineHistoryVersion)
@@ -1157,6 +1158,7 @@ struct ChatView: View {
             blocks = built.blocks
         }
         var builder = lineBuilder
+        builder.processLayout = key.processLayout
         builder.collaborationRoles = key.collaborationRoles
         var seen = model.childIndex.seen
         builder.childPlaces = ChildSessions.places(kids, seen: &seen)
@@ -1243,6 +1245,7 @@ struct ChatView: View {
         scratch.lines = lines
         scratch.planRowIDs = Dictionary(lines.compactMap { line in line.plan.map { ($0.callID, line.id) } },
                                         uniquingKeysWith: { _, newer in newer })
+        scratch.liveReplyBefore = key.processLayout == nil ? nil : lines.last(where: \.liveReplyBefore)?.id
         scratch.cardReplyPlaces = CardReplyPlacement.places(in: lines)
         scratch.linesKey = key
         ChatTrace.shared.note(shownKey, ChatTrace.screen(lines, live: key.minimalReplies ? 0 : store.liveText.count,
@@ -1284,6 +1287,18 @@ struct ChatView: View {
     private var showsTurnChanges: Bool {
         style == .dev && session?.assistant == false && viewing == nil && model.link(key.group)?.agentsDisplay.turnChangesOn == true
     }
+
+    private var messageProcessLayout: MessageProcessLayout? {
+        #if os(iOS)
+        guard let projection = model.link(shownKey.group)?.messageProcessProjection else { return nil }
+        let layout = MessageProcessLayout(projection, on: HubLink.placementScope)
+        return layout == Self.nativeMessageProcessLayout ? nil : layout
+        #else
+        return nil
+        #endif
+    }
+
+    private static let nativeMessageProcessLayout = MessageProcessLayout(nil, on: .iPhone)
 
     /// Whether the Changed Files card can open branch review for this session.
     private var canReviewTurnChanges: Bool {
@@ -2794,7 +2809,7 @@ struct ChatView: View {
         #endif
     }
 
-    /// A delta can arrive before the session reports working. In that gap the same pill takes the live text slot.
+    /// A delta can arrive before the session reports working. In that gap a quiet status takes the live text slot.
     private var showsMinimalReplyProgress: Bool {
         minimalReplies && (frozen?.minimalReplyProgress ?? (liveTurnID == nil && sendPhase == nil && store.hasLiveText))
     }
@@ -4124,7 +4139,8 @@ struct ChatView: View {
             }
                 ?? ChatLines.placeFailed(lines, activePending, writtenAt: store.writtenAt)
             let kept = editBranches.viewingHistory ? [] : keptUndelivered
-            let stackRows = ChatLines.stackRows(lines: lines, placed: placed, kept: kept, leading: transientRows(lines: lines, pending: pending))
+            let stackRows = ChatLines.stackRows(lines: lines, placed: placed, kept: kept,
+                                               leading: transientRows(lines: lines, pending: pending), liveBefore: scratch.liveReplyBefore)
             let beforeNewestID = ChatLines.rowBeforeNewestID(in: stackRows, newestLineID: newestID)
             let _ = {
                 scratch.stackRows = stackRows
@@ -4227,7 +4243,7 @@ struct ChatView: View {
         }
         // Before the turn is running, keep feedback in the same list as the work line that will replace it.
         if frozen == nil {
-            if let phase = sendPhase, phase == .sending || liveTurnID == nil {
+            if let phase = sendPhase, phase == .sending || liveTurnID == nil || scratch.linesKey?.processLayout?.shows(.workSteps) == false {
                 rows.append(.sendFeedback(phase))
             } else if startingTurn(pending) {
                 rows.append(.startingTurn)
@@ -9328,6 +9344,9 @@ struct ChatLine: Identifiable {
     var plan: ChatPlan?
     /// The first visible line of a photo-only or wake exchange (`ChatLines.flatLines`).
     var startsExchange = false
+    /// Set on the exchange's process rows before arranging them for display.
+    var processExchange: String?
+    var liveReplyBefore = false
     /// A child revealed from a folded supervision/background round; still not a visible reply for model comparison.
     var inFoldedRound = false
     #if os(iOS)
@@ -9936,7 +9955,7 @@ struct WorkLine: View, Equatable {
          compaction: SessionLiveCompactionPresentation? = nil,
          accepting: Bool = false, minimal: Bool = false, openTerminal: (() -> Void)?, toggle: @escaping () -> Void) {
         isEmpty = items.isEmpty
-        counts = WorkSummary(live && minimal ? [] : items, minimal: minimal)
+        counts = WorkSummary(items, minimal: minimal)
         self.live = live
         self.accepting = accepting
         self.start = minimal ? nil : start
@@ -9960,29 +9979,43 @@ struct WorkLine: View, Equatable {
     }
 
     private var compact: some View {
-        let progress = accepting ? String(localized: "Processing…") : String(localized: "Working…")
-        let summary = live ? progress : String(localized: "Completed \(max(1, counts.steps)) steps")
-        return Button(action: toggle) {
-            if live {
-                TypingIndicator(text: progress, compact: true)
+        let summary = if live && counts.steps > 0 {
+            String(localized: "Working · \(counts.steps) steps")
+        } else if live {
+            accepting ? String(localized: "Processing…") : String(localized: "Working…")
+        } else {
+            String(localized: "Completed \(max(1, counts.steps)) steps")
+        }
+        return Group {
+            if live && isEmpty {
+                TypingIndicator(text: summary, compact: true)
+                    .tapTargetHeight(alignment: .leading)
+                    .accessibilityIdentifier("assistant-reply-progress")
+            } else {
+                Button(action: toggle) {
+                    HStack(spacing: Theme.Space.sm) {
+                        if live {
+                            TypingIndicator(text: summary, compact: true)
+                        } else {
+                            Text(summary).lineLimit(1)
+                        }
+                        DisclosureChevron(open: open).font(Theme.Font.labelStrong)
+                    }
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: Theme.Size.tapTarget, alignment: .leading)
                     .tapTargetHeight(alignment: .leading)
                     .contentShape(.rect)
-            } else {
-                HStack(spacing: Theme.Space.sm) {
-                    Text(summary).lineLimit(1)
-                    DisclosureChevron(open: open).font(Theme.Font.labelStrong)
                 }
-                .font(Theme.Font.caption)
-                .foregroundStyle(.secondary)
-                .tapTargetHeight(alignment: .leading)
-                .contentShape(.rect)
+                .buttonStyle(.plain)
+                .disabled(isEmpty)
+                .accessibilityLabel(open ? String(localized: "Collapse steps") : String(localized: "Expand steps"))
+                .accessibilityValue(summary)
+                .accessibilityIdentifier("work-head")
             }
         }
-        .buttonStyle(.plain)
-        .disabled(isEmpty)
-        .accessibilityLabel(isEmpty ? progress : (open ? String(localized: "Collapse steps") : String(localized: "Expand steps")))
-        .accessibilityValue(isEmpty ? "" : summary)
-        .accessibilityIdentifier("work-head")
+        // Borrow from the stack's spacing on both sides while preserving the full button frame.
+        .padding(.vertical, -Theme.Space.sm)
     }
 
     /// Lets `next` through once half a second has passed since the last step shown (`WorkNow.hold`); a newer step in
@@ -10501,6 +10534,7 @@ final class ChatScratch {
     var prewarmSource = ""
     var prewarmedIDs = Set<String>()
     var revealingReply: (id: String, until: Date)?
+    var liveReplyBefore: String?
     struct LinesKey: Equatable {
         var store: String
         var version: Int
@@ -10541,6 +10575,7 @@ final class ChatScratch {
         /// Whether completed Agent exchanges emit Changed Files cards (#12016), and the folder used for display paths.
         var turnChanges = false
         var cwd = ""
+        var processLayout: MessageProcessLayout?
         var botmuxMode: BotmuxDisplayMode = .decoded
         var botmuxSession = false
         var branchStamp = ""

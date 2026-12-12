@@ -215,5 +215,17 @@
   "desc_review_plan": "タスク計画や判断事項に対する任意の独立レビュー用ダイレクト API モデルです。未設定の場合は無効になり、ツールやメインチャットの履歴を使わずに実行されます。",
   "use_review_plan": "タスク計画と判断事項の独立セカンドオピニオン",
   "err_permission_mode_review_code": "独立コードレビューは常に強制的な読み取り専用モードで実行されるため、権限モードは設定できません",
-  "claude_api_warning": "Claude API のアカウントリスク：この API リクエストは Claude Code を経由せず Persona が送信します。中継サービスの API キーや Bearer トークンの背後で Claude サブスクリプションの OAuth が使われている場合があります。この利用は Anthropic の規約に違反し、アカウントの利用制限や停止につながる可能性があります。中国本土など非対応地域からのアクセスは、プロキシ経由でも地域制限の対象です。対応地域で公式 API キー、Bedrock、Vertex を使うか、お住まいの地域で利用できる別のプロバイダーを選んでください。接続テストの成功は利用の許可を保証しません。"
+  "claude_api_warning": "Claude API のアカウントリスク：この API リクエストは Claude Code を経由せず Persona が送信します。中継サービスの API キーや Bearer トークンの背後で Claude サブスクリプションの OAuth が使われている場合があります。この利用は Anthropic の規約に違反し、アカウントの利用制限や停止につながる可能性があります。中国本土など非対応地域からのアクセスは、プロキシ経由でも地域制限の対象です。対応地域で公式 API キー、Bedrock、Vertex を使うか、お住まいの地域で利用できる別のプロバイダーを選んでください。接続テストの成功は利用の許可を保証しません。",
+  "err_switch_all_request": "モデルの提供元を選び、カタログのリビジョンとプレビューかどうかを送ってください。",
+  "err_switch_all_provider": "このモデルの提供元はこの Manager では使えません。",
+  "switch_skip_already_matches": "すでにこのモデルを使っています。",
+  "switch_skip_incompatible": "このモデルの提供元では動きません。",
+  "switch_skip_read_only": "この設定はここでは変更できません。",
+  "switch_skip_triage_in_use": "メッセージを振り分けるプラグインが今の振り分けモデルを必要としています。",
+  "switch_skip_launcher_required": "直接の API 接続ではなく、Agent のランチャーが必要です。",
+  "switch_skip_invalid_model": "このモデル名は Agent には使えません。",
+  "switch_skip_no_active_profile": "使用中のモデルプロファイルがないため、切り替える Agent プリセットはありません。",
+  "switch_skip_balanced_kept": "そのままにします。このプリセットは複数のモデルに作業を分けます。",
+  "switch_skip_keeps_its_agent": "自分の Agent のままです。デフォルトは別の種類の Agent を使います。",
+  "switch_skip_inheritor": "このデフォルトに従う「{use}」が動かなくならないよう、スキップしました。"
 }

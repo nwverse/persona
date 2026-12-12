@@ -21920,6 +21920,28 @@
         }
       }
     },
+    "Always Shown": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always Shown"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常に表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "始终显示"
+          }
+        }
+      }
+    },
     "Anyone with the link can add entries here and read them. Only you can delete them. [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -37350,6 +37372,28 @@
         }
       }
     },
+    "Assistant Reply": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Assistant Reply"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アシスタントの返信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "助手回复"
+          }
+        }
+      }
+    },
     "Assistant [Agent Search Scope]": {
       "extractionState": "manual",
       "localizations": {
@@ -44452,6 +44496,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Changed Files": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changed Files"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "変更したファイル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改动摘要"
+          }
+        }
+      }
     },
     "Changed by the assistant [Web Publishing]": {
       "extractionState": "manual",
@@ -132958,6 +133024,28 @@
         }
       }
     },
+    "Message Blocks & Order": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message Blocks & Order"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージブロックの表示順"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息过程块与回复顺序"
+          }
+        }
+      }
+    },
     "Message [Held Message]": {
       "comment": "A message Claude Code held on the computer, as its own card (the web's chat-heldmessage): the title of the whole message's sheet",
       "localizations": {
@@ -137680,6 +137768,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "这个任务完成后，它们才会开始。"
+          }
+        }
+      }
+    },
+    "Thinking Process": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thinking Process"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "思考プロセス"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "思考过程"
           }
         }
       }
@@ -284680,6 +284790,28 @@
         }
       }
     },
+    "Work Steps": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Work Steps"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作業ステップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作步骤"
+          }
+        }
+      }
+    },
     "Work [To-dos Scope]": {
       "extractionState": "manual",
       "localizations": {
@@ -285093,6 +285225,41 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Working · %lld steps": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Working · %1$lld step"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Working · %1$lld steps"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "処理中 · %1$lld ステップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在处理 · %1$lld 步"
+          }
+        }
+      }
     },
     "Working…": {
       "localizations": {
