@@ -685,7 +685,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
         ) : (
           <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} />
         )}
-        {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} variant={footerPlacement.spacesVariant} /></Suspense>}
+        {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} onNavigate={onNavigate} variant={footerPlacement.spacesVariant} /></Suspense>}
         {narrow && sections
           .filter((g) => g.id && g.pages.length > 0)
           .map((g) => <PageGroup key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}

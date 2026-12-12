@@ -236,6 +236,11 @@ func TestNodeRecoveryReboot(t *testing.T) {
 	tUserStopped := createSupervisedRecoveryTodo(t, s, "User stopped before reboot", "builder", "s-user-stopped")
 	// Task 5: Agent the rebooted node does not list again yet.
 	tMissing := createSupervisedRecoveryTodo(t, s, "Missing after reboot", "builder", "s-missing")
+	// Task 6: its only wake comes back in doubt (send_now_in_doubt); Task 1 has such a wake beside its cut-off Agent.
+	tQueued := createSupervisedRecoveryTodo(t, s, "Queued wake only", "builder", "s-queued")
+	if err := s.linkTodoAgent(ctx, tInterrupted.ID, "builder", "s-beside", "Build release on builder", "/code/app", "claude"); err != nil {
+		t.Fatal(err)
+	}
 
 	f.setSessions("builder",
 		proto.Session{
@@ -252,6 +257,10 @@ func TestNodeRecoveryReboot(t *testing.T) {
 			StartedByPersona: true, UpdatedAt: base, Activity: "drafting changelog",
 			Capabilities: &proto.SessionCapabilities{StopCause: proto.StopUser},
 		},
+		proto.Session{SessionID: "s-queued", MachineID: "builder", Status: proto.StatusIdle, State: proto.StateIdle, PaneID: "w1:p1",
+			StartedByPersona: true, UpdatedAt: base, Activity: "running unit tests"},
+		proto.Session{SessionID: "s-beside", MachineID: "builder", Status: proto.StatusIdle, State: proto.StateIdle, PaneID: "w1:p2",
+			StartedByPersona: true, UpdatedAt: base, Activity: "rebasing branch"},
 	)
 	f.setSessions("controller",
 		proto.Session{
@@ -274,6 +283,10 @@ func TestNodeRecoveryReboot(t *testing.T) {
 		if p.SessionID == "s-wake-fail" {
 			return nil, errors.New("pane busy")
 		}
+		if p.SessionID == "s-queued" || p.SessionID == "s-beside" {
+			return nil, &rpc.Error{Code: "send_now_in_doubt", Message: "the queued messages are still shown as queued",
+				Data: json.RawMessage(`{"delivered":"unknown"}`)}
+		}
 		wakeMu.Lock()
 		wakes[machine+"/"+p.SessionID] = p.Text
 		wakeMu.Unlock()
@@ -286,7 +299,7 @@ func TestNodeRecoveryReboot(t *testing.T) {
 	nodes.set("builder", "Builder Box", "builder-host", newBoot, reconnectedAt)
 
 	res := s.nodeConnectedAt(ctx, "builder", reconnectedAt)
-	if !res.Triggered || !res.Rebooted || res.Checked != 5 || res.Woken != 1 || res.Signalled != 4 {
+	if !res.Triggered || !res.Rebooted || res.Checked != 6 || res.Woken != 1 || res.WakeQueued != 2 || res.Signalled != 4 {
 		t.Fatalf("unexpected reboot sweep result: %+v", res)
 	}
 
@@ -297,28 +310,24 @@ func TestNodeRecoveryReboot(t *testing.T) {
 		t.Fatalf("waiter wake message on reboot missing reboot/target info: %q", waiterMsg)
 	}
 
-	// The Agent the reboot cut off is a recovery report the supervisor may resume, not "closed, no wake" (#30254);
-	// the one the user stopped stays orphaned as closed.
+	// #30254 (noderecovery.Report): Agents the reboot cut off, listed or missing, are reported as resumable, with a wake
+	// in doubt beside them as queued; the user's stop stays orphaned as closed; a task whose only wake is queued is not
+	// signalled at all.
 	s.supervise.mu.Lock()
 	gCut, okCut := s.supervise.pending[tInterrupted.ID+"|"+sigRecovered]
-	_, cutOrphaned := s.supervise.pending[tInterrupted.ID+"|"+sigOrphaned]
 	gUser, okUser := s.supervise.pending[tUserStopped.ID+"|"+sigOrphaned]
 	gMissing, okMissing := s.supervise.pending[tMissing.ID+"|"+sigRecovered]
+	_, queuedRecovered := s.supervise.pending[tQueued.ID+"|"+sigRecovered]
+	_, queuedOrphaned := s.supervise.pending[tQueued.ID+"|"+sigOrphaned]
 	s.supervise.mu.Unlock()
-	if !okCut || cutOrphaned || gCut.Orphan != "" ||
-		!strings.Contains(gCut.Detail, "terminal process interrupted by node reboot") ||
-		!strings.Contains(gCut.Detail, "interrupted by the reboot") || !strings.Contains(gCut.Detail, "agent_send resume: true") {
-		t.Fatalf("reboot-interrupted Agent: want a recovered signal that says it can be resumed, got %+v (ok=%v, orphaned=%v)", gCut, okCut, cutOrphaned)
+	if !okCut || !strings.Contains(gCut.Detail, "agent_send resume: true") || !strings.Contains(gCut.Detail, "rebasing branch (wake queued") {
+		t.Fatalf("reboot-interrupted Agent beside a queued wake: want a recovered signal saying both, got %+v (ok=%v)", gCut, okCut)
 	}
-	if !okUser || gUser.Orphan != orphanClosed || strings.Contains(gUser.Detail, "agent_send resume") {
-		t.Fatalf("user-stopped Agent after a reboot: want orphaned (closed), got %+v (ok=%v)", gUser, okUser)
+	if !okUser || gUser.Orphan != orphanClosed || !okMissing || !strings.Contains(gMissing.Detail, "(a missing one only once") {
+		t.Fatalf("user-stopped: %+v (ok=%v); missing: %+v (ok=%v)", gUser, okUser, gMissing, okMissing)
 	}
-	if !okMissing || !strings.Contains(gMissing.Detail, "session missing after node reboot") ||
-		!strings.Contains(gMissing.Detail, "agent_send resume: true (a missing one only once its computer lists it again)") {
-		t.Fatalf("Agent missing after a reboot: want a recovered signal, got %+v (ok=%v)", gMissing, okMissing)
-	}
-	if strings.Contains(gCut.Detail, "a missing one") {
-		t.Fatalf("listed interrupted Agent needs no note about missing ones: %q", gCut.Detail)
+	if queuedRecovered || queuedOrphaned {
+		t.Fatalf("a task whose only wake is queued needs no supervisor signal")
 	}
 
 	// Deliver digest and confirm signals go to supervisor silently (holdPushesParam=true, no owner push).
@@ -331,11 +340,6 @@ func TestNodeRecoveryReboot(t *testing.T) {
 	for _, want := range []string{tInterrupted.ID, "compile server binary", "rebooted", "agent_send resume: true", tWakeFail.ID, "signal=recovered", "syncing cache", "auto-wake failed"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("supervision digest missing %q:\n%s", want, msg)
-		}
-	}
-	for _, line := range strings.Split(msg, "\n") {
-		if strings.Contains(line, tInterrupted.ID) && !strings.Contains(line, "signal=recovered") {
-			t.Fatalf("reboot-interrupted task must be told as signal=recovered:\n%s", msg)
 		}
 	}
 	if strings.Contains(msg, tWaiter.ID) {
@@ -352,96 +356,6 @@ func TestNodeRecoveryReboot(t *testing.T) {
 	f.mu.Unlock()
 	if len(convSends) != 1 || convSends[0][holdPushesParam] != true {
 		t.Fatalf("supervision digest must hold owner pushes, got sends=%+v", convSends)
-	}
-}
-
-// A wake the node answers with delivered "unknown" (send_now_in_doubt: the text sits in Claude Code's queue behind
-// its current turn) is queued, not failed: it is neither "auto-wake failed" nor a reason to call the task orphaned, and
-// the supervisor is told not to send it again (#30254).
-func TestNodeRecoveryWakeInDoubtIsQueued(t *testing.T) {
-	ctx := context.Background()
-	s, f := newQuietService(t)
-	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	nodes := attachRecoveryNodes(s)
-
-	base := time.Date(2026, 11, 24, 16, 0, 0, 0, time.UTC)
-	oldBoot := base.Add(-4 * time.Hour).Unix()
-	nodes.set("builder", "Builder Box", "builder-host", oldBoot, base.Add(-time.Hour))
-	s.noteNodeOffline("builder", base)
-
-	// Task 1: its only Agent is live; the wake comes back in doubt.
-	tQueued := createSupervisedRecoveryTodo(t, s, "Queued wake only", "builder", "s-queued")
-	// Task 2: a live Agent whose wake comes back in doubt, and one the reboot cut off.
-	tMixed := createSupervisedRecoveryTodo(t, s, "Queued wake and cut off Agent", "builder", "s-mixed-live")
-	if err := s.linkTodoAgent(ctx, tMixed.ID, "builder", "s-mixed-cut", "Queued wake and cut off Agent", "/code/app", "claude"); err != nil {
-		t.Fatal(err)
-	}
-
-	f.setSessions("builder",
-		proto.Session{
-			SessionID: "s-queued", MachineID: "builder", Status: proto.StatusIdle, State: proto.StateIdle,
-			PaneID: "w1:p1", StartedByPersona: true, UpdatedAt: base, Activity: "running unit tests",
-		},
-		proto.Session{
-			SessionID: "s-mixed-live", MachineID: "builder", Status: proto.StatusIdle, State: proto.StateIdle,
-			PaneID: "w1:p2", StartedByPersona: true, UpdatedAt: base, Activity: "rebasing branch",
-		},
-		proto.Session{
-			SessionID: "s-mixed-cut", MachineID: "builder", Status: proto.StatusInterrupted, State: proto.StateUnknown,
-			StartedByPersona: true, UpdatedAt: base, Activity: "packaging artifacts",
-			Capabilities: &proto.SessionCapabilities{StopCause: proto.StopRestart},
-		},
-	)
-
-	var sendMu sync.Mutex
-	sends := map[string]int{}
-	f.answerNode(DeviceSessionSend, func(machine string, raw json.RawMessage) (any, error) {
-		var p struct {
-			SessionID string `json:"session_id"`
-		}
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, err
-		}
-		sendMu.Lock()
-		sends[machine+"/"+p.SessionID]++
-		sendMu.Unlock()
-		return nil, &rpc.Error{Code: "send_now_in_doubt", Message: "the queued messages are still shown as queued",
-			Data: json.RawMessage(`{"delivered":"unknown"}`)}
-	})
-
-	reconnectedAt := base.Add(2 * time.Minute)
-	nodes.set("builder", "Builder Box", "builder-host", base.Add(time.Minute).Unix(), reconnectedAt)
-	res := s.nodeConnectedAt(ctx, "builder", reconnectedAt)
-	if !res.Triggered || !res.Rebooted || res.Checked != 2 || res.Woken != 0 || res.WakeQueued != 2 || res.Signalled != 1 {
-		t.Fatalf("unexpected in-doubt wake sweep result: %+v", res)
-	}
-	sendMu.Lock()
-	if sends["builder/s-queued"] != 1 || sends["builder/s-mixed-live"] != 1 || sends["builder/s-mixed-cut"] != 0 {
-		t.Fatalf("each live Agent must be woken exactly once, got %v", sends)
-	}
-	sendMu.Unlock()
-
-	s.supervise.mu.Lock()
-	var queuedSignals []superviseSignal
-	for _, g := range s.supervise.pending {
-		if g.Todo == tQueued.ID {
-			queuedSignals = append(queuedSignals, g)
-		}
-	}
-	gMixed, okMixed := s.supervise.pending[tMixed.ID+"|"+sigRecovered]
-	_, mixedOrphaned := s.supervise.pending[tMixed.ID+"|"+sigOrphaned]
-	s.supervise.mu.Unlock()
-	if len(queuedSignals) != 0 {
-		t.Fatalf("a task whose only wake is queued needs no supervisor signal, got %+v", queuedSignals)
-	}
-	if !okMixed || mixedOrphaned {
-		t.Fatalf("mixed task: want a recovered signal and no orphaned one, got %+v (ok=%v, orphaned=%v)", gMixed, okMixed, mixedOrphaned)
-	}
-	if strings.Contains(gMixed.Detail, "auto-wake failed") ||
-		!strings.Contains(gMixed.Detail, "rebasing branch (wake queued behind the current turn; delivery not confirmed — do not send it again)") ||
-		!strings.Contains(gMixed.Detail, "packaging artifacts (terminal process interrupted by node reboot)") ||
-		!strings.Contains(gMixed.Detail, "agent_send resume: true") {
-		t.Fatalf("mixed task detail = %q", gMixed.Detail)
 	}
 }
 

@@ -162,7 +162,7 @@ describe("InterfaceLayoutPreview modular lazy scenes", () => {
       });
     };
 
-    const sceneChecks: Array<{ scene: WorkbenchScene; testId: string }> = [
+    const sceneChecks: Array<{ scene: WorkbenchScene; testId: string; regionId?: string }> = [
       { scene: "chat", testId: "uil-preview-chat-header" },
       { scene: "files", testId: "uil-real-file-sidepanel" },
       { scene: "terminal", testId: "uil-preview-terminal" },
@@ -170,11 +170,19 @@ describe("InterfaceLayoutPreview modular lazy scenes", () => {
       { scene: "overview", testId: "uil-preview-overview" },
       { scene: "tasks", testId: "uil-preview-tasks" },
       { scene: "agents", testId: "uil-preview-agents" },
+      { scene: "messages", testId: "uil-preview-messages", regionId: "core/messages.workspace-toolbar" },
+      { scene: "schedules", testId: "uil-preview-schedules", regionId: "core/schedules.automation-toolbar" },
+      { scene: "devices", testId: "uil-preview-devices", regionId: "core/devices.actions" },
+      { scene: "spaces", testId: "uil-preview-spaces", regionId: "core/projects.spaces-actions" },
+      { scene: "web_preview", testId: "uil-preview-web-preview", regionId: "core/web-and-document-preview.toolbar" },
     ];
 
-    for (const { scene, testId } of sceneChecks) {
-      await renderScene(scene);
+    for (const { scene, testId, regionId } of sceneChecks) {
+      await renderScene(scene, regionId);
       expect(host.querySelector(`[data-testid="${testId}"]`)).not.toBeNull();
+      if (regionId) {
+        expect(host.querySelector(`[data-uil-slot="${regionId}"]`)).not.toBeNull();
+      }
     }
 
     // Sidebar overlay only mounts on Chat scene when one of the 3 overlay regions is active.

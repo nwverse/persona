@@ -13,6 +13,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
@@ -21,6 +24,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -134,7 +138,7 @@ class ConversationPlacementSettingsTest {
         row("Files", "Hide").assertIsEnabled()
 
         rule.runOnIdle { regular.value = true }
-        rule.onNodeWithText("Applies to tablets and other large Android windows on this hub.", substring = true).assertExists()
+        rule.onNodeWithText("Editing the large-screen layout.", substring = true).assertExists()
         row("Files", "Show in More").assertIsEnabled()
         select("Files", "Pin to top bar")
         rule.runOnIdle {
@@ -273,7 +277,8 @@ class ConversationPlacementSettingsTest {
     private val compact = UIPlacementEntryVariantID("compact")
     private val full = UIPlacementEntryVariantID("full")
     private val model = UIPlacementTarget(phone, ComposerTool.region.id, ComposerTool.Model.id)
-    private val modelChoices = UIPlacementEntryChoices(phone, model.regionId, ComposerTool.Model.id, variants = listOf(full, compact))
+    private val modelChoices = UIPlacementEntryChoices(phone, model.regionId, ComposerTool.Model.id,
+        variants = listOf(full, compact), visibilities = UIPlacementVisibility.ALL)
 
     private fun modelSnapshot(choices: List<UIPlacementEntryChoices>?, variant: UIPlacementEntryVariantID? = null): UIPlacementSnapshot {
         val base = chatSnapshot(accepted = true)
@@ -310,7 +315,8 @@ class ConversationPlacementSettingsTest {
         val original = modelSnapshot(choices)
         showChatSections(UIPlacementEditorState(original, UIPlacementAccess.Ready))
         open("Composer tools")
-        rule.onNodeWithText("Full name").assertIsSelected()
+        rule.onNodeWithText("Full name").assertIsSelected().assert(SemanticsMatcher.expectValue(
+            SemanticsProperties.StateDescription, "Model preview: Sonnet with its name"))
         open("Compact")
         rule.runOnIdle {
             val (preview, edit) = editor.edits.single()
@@ -319,7 +325,8 @@ class ConversationPlacementSettingsTest {
             assertEquals(UIPlacementSetEntryVariant(target = model, variant = compact), patch.operations.single())
             editor.complete(modelSnapshot(choices, compact))
         }
-        rule.onNodeWithText("Compact").assertIsSelected()
+        rule.onNodeWithText("Compact").assertIsSelected().assert(SemanticsMatcher.expectValue(
+            SemanticsProperties.StateDescription, "Model preview: icon only"))
         open("Restore model display")
         rule.runOnIdle {
             val (preview, edit) = editor.edits.last()
@@ -328,6 +335,61 @@ class ConversationPlacementSettingsTest {
         }
         rule.onNodeWithText("Restore model display").assertDoesNotExist()
         rule.onNodeWithText("Full name").assertIsSelected()
+    }
+
+    @Test fun regularModelRestoresOnlyTheCurrentComposerAndKeepsTheConfirmedPreviewOnFailure() {
+        val phoneOnly = modelSnapshot(listOf(modelChoices, modelChoices.copy(scope = tablet)), compact)
+        val regularModel = model.copy(scope = tablet)
+        val regularBucket = UIPlacementBucket(tablet, model.regionId, entries = listOf(
+            UIPlacementEntry(ComposerTool.Model.id, visibility = UIPlacementVisibility.More, variant = compact)))
+        val both = phoneOnly.copy(layout = phoneOnly.layout.copy(overrides = phoneOnly.layout.overrides + regularBucket))
+        regular.value = true
+        showChatSections(UIPlacementEditorState(both, UIPlacementAccess.Ready))
+        open("Composer tools")
+        rule.onNodeWithText("Compact").assertIsSelected()
+        open("Full name")
+        rule.onNodeWithText("Compact").assertIsSelected().assertIsNotEnabled()
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.single()
+            assertEquals(UIPlacementSetEntryVariant(target = regularModel, variant = full), edit.patch(preview).operations.single())
+            editor.complete(both, UIPlacementEditResult.Failed)
+        }
+        rule.onNodeWithText("Compact").assertIsSelected().assertIsEnabled()
+        open("Restore defaults for this section")
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.last()
+            val clears = edit.patch(preview).operations.map { it as UIPlacementClearOverride }
+            assertEquals(setOf(UIPlacementLeaf.EntryVariant, UIPlacementLeaf.Visibility), clears.map { it.leaf }.toSet())
+            assertTrue(clears.all { it.target == regularModel })
+            editor.complete(phoneOnly)
+        }
+        rule.onNodeWithText("Full name").assertIsSelected()
+        rule.onNodeWithText("Restore model display").assertDoesNotExist()
+        rule.runOnIdle { regular.value = false }
+        open("Composer tools")
+        rule.onNodeWithText("Compact").assertIsSelected()
+    }
+
+    @Test fun arrowButtonsReorderOnlyPeersAndRespectBoundsAndSaving() {
+        val original = chatSnapshot(accepted = true)
+        showChatSections(UIPlacementEditorState(original, UIPlacementAccess.Ready))
+        open("Composer tools")
+        rule.onNodeWithContentDescription("Move Attach from this device up").assertIsNotEnabled()
+        val down = rule.onNodeWithContentDescription("Move Attach from this device down")
+        down.assertIsEnabled().performClick()
+        down.assertIsNotEnabled()
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.single()
+            val moves = edit.patch(preview).operations.map { it as UIPlacementMoveBefore }
+            assertEquals(ComposerTool.ReferenceFile.id, moves.last().target.id)
+            assertEquals(ComposerTool.LocalAttachment.id, moves.last().beforeId)
+            assertTrue(moves.all { it.target.scope == phone && it.target.regionId == ComposerTool.region.id })
+            editor.complete(original)
+        }
+        open("Composer tools")
+        open("Message actions")
+        rule.onNodeWithContentDescription("Move Quote up").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Move Quote down").assertDoesNotExist()
     }
 
     @Test fun modelPreviewsInAllStyles() = captureModelDisplay("standard")
@@ -440,7 +502,7 @@ class ConversationPlacementSettingsTest {
         editor.complete(secondarySnapshot("edited", overrides = changed))
         row("Search Inbox", "Move to More").assertIsEnabled()
         // A row move is scoped to one section. The page reset clears that page's visibility and order leaves.
-        select("Filter by source", "Move down")
+        rule.onNodeWithContentDescription("Move Filter by source down").assertIsEnabled().performClick()
         val moves = editor.edits.last().let { (base, edit) -> edit.patch(base).operations.filterIsInstance<UIPlacementMoveBefore>() }
         assertTrue(moves.isNotEmpty() && moves.all { it.target.regionId == inboxList && it.target.scope == phone })
         editor.complete(secondarySnapshot("reordered", overrides = changed))
