@@ -116,7 +116,8 @@ func (d *historyDriver) preparePacer(pc *historyPacer, now time.Time) (time.Time
 	if rest, why := pc.rest(now); rest > 0 {
 		end := now.Add(rest)
 		pc.notBefore, pc.waiting, pc.notBeforeLogged, pc.nextCall = end, "resting", true, time.Time{}
-		d.log(LogLine{Event: "rest", historyReason: NewReason(why, "minutes", strconv.Itoa(int(rest.Minutes())))})
+		unit, val := historyRestArg(rest)
+		d.log(LogLine{Event: "rest", historyReason: NewReason(why, unit, val)})
 		d.persistPaceStates()
 		return end, "resting"
 	}
@@ -227,7 +228,8 @@ func (d *historyDriver) paced(ctx context.Context, pc *historyPacer, image bool)
 		}
 	}
 	if rest, why := pc.rest(d.now()); rest > 0 {
-		d.log(LogLine{Event: "rest", historyReason: NewReason(why, "minutes", strconv.Itoa(int(rest.Minutes())))})
+		unit, val := historyRestArg(rest)
+		d.log(LogLine{Event: "rest", historyReason: NewReason(why, unit, val)})
 		if err := d.wait(ctx, pc, rest, "resting", historyReason{}); err != nil {
 			return err
 		}
@@ -360,7 +362,8 @@ func (d *historyDriver) after(ctx context.Context, c Call) error {
 		if pc == nil {
 			pc = d.remotePacer
 		}
-		d.log(LogLine{Event: "rest", historyReason: NewReason("slow_rest", "minutes", strconv.Itoa(int(c.rest.Minutes())))})
+		unit, val := historyRestArg(c.rest)
+		d.log(LogLine{Event: "rest", historyReason: NewReason("slow_rest", unit, val)})
 		if d.dualTrack && pc != nil {
 			// Record the rest on this pacer so workLoop can continue serving the other track while it rests.
 			d.lastOK = false
