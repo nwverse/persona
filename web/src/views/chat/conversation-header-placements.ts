@@ -29,6 +29,8 @@ export const CONVERSATION_GIT = "core/conversation.git" satisfies WebUIPlacement
 export const CONVERSATION_REVIEW_CHANGES = "core/conversation.review-changes" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_COPY_SESSION_ID = "core/conversation.copy-session-id" satisfies WebUIPlacementEntryID;
 export const CONVERSATION_DELETE = "core/conversation.delete" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_MOVE_DIRECTION = "core/conversation.move-direction" satisfies WebUIPlacementEntryID;
+export const CONVERSATION_BACKGROUND_ACTIVITY = "core/conversation.background-activity" satisfies WebUIPlacementEntryID;
 
 export const conversationHeaderPlacementBinding = {
   region: CONVERSATION_HEADER_REGION,
@@ -55,6 +57,8 @@ export const conversationHeaderPlacementBinding = {
     [CONVERSATION_REVIEW_CHANGES]: { label: () => t("chat-chatview.review_changes"), icon: "pullRequest" },
     [CONVERSATION_COPY_SESSION_ID]: { label: () => t("chat-chatview.copy_session_id"), icon: "copy" },
     [CONVERSATION_DELETE]: { label: () => t("chat-chatview.delete_chat"), icon: "trash" },
+    [CONVERSATION_MOVE_DIRECTION]: { label: () => t("agentmenus.move_to_direction"), icon: "folder" },
+    [CONVERSATION_BACKGROUND_ACTIVITY]: { label: () => t("chat-chatview.background_activity"), icon: "list" },
   },
 } as const;
 
@@ -85,6 +89,8 @@ const BUNDLED_HEADER_ORDER: readonly PlacementID[] = [
   CONVERSATION_REVIEW_CHANGES,
   CONVERSATION_COPY_SESSION_ID,
   CONVERSATION_DELETE,
+  CONVERSATION_MOVE_DIRECTION,
+  CONVERSATION_BACKGROUND_ACTIVITY,
 ];
 
 function isPlacementID(id: string): id is PlacementID {
@@ -126,6 +132,8 @@ function bundledHeaderVisibility(id: PlacementID, formFactor: UIPlacementFormFac
     case CONVERSATION_REVIEW_CHANGES:
     case CONVERSATION_COPY_SESSION_ID:
     case CONVERSATION_DELETE:
+    case CONVERSATION_MOVE_DIRECTION:
+    case CONVERSATION_BACKGROUND_ACTIVITY:
       return "more";
   }
 }

@@ -44,14 +44,16 @@ func (s *Service) previewPlanParents(ctx context.Context, machine, self string, 
 		needsLinks = needsLinks || len(links) > 0
 	}
 	if needsCandidates {
-		s.findPlanParents(ctx, machine, self, tasks, refs, needsLinks, result)
+		if err := s.findPlanParents(ctx, machine, self, tasks, refs, needsLinks, result); err != nil {
+			return "", fmt.Errorf("verify parent candidate visibility: %w; nothing was dispatched", err)
+		}
 	}
 	return dispatchmatch.ParentPreviewReceipt(result)
 }
 
-func (s *Service) findPlanParents(ctx context.Context, machine, self string, tasks []PlanTask, refs []map[string]bool, needsLinks bool, result []assistantwire.ParentPreview) {
+func (s *Service) findPlanParents(ctx context.Context, machine, self string, tasks []PlanTask, refs []map[string]bool, needsLinks bool, result []assistantwire.ParentPreview) error {
 	if self == "" {
-		return
+		return nil
 	}
 	current, _ := s.todoOfSession(ctx, machine, self)
 	request := s.briefOrigin(ctx, machine, self).Request
@@ -121,13 +123,13 @@ func (s *Service) findPlanParents(ctx context.Context, machine, self string, tas
 		}
 	}
 	if len(checkIDs) == 0 {
-		return
+		return nil
 	}
 	visible, err := s.todoVerdictsReadFor(ctx, checkIDs, nil, nil, func(policy TrackPolicy) bool {
 		return policy.DenyMainRead
 	})
 	if err != nil {
-		return
+		return err
 	}
 	for i, matches := range candidates {
 		result[i].ParentCandidates = dispatchmatch.SelectParents(matches, func(id wireids.TodoID) bool {
@@ -135,6 +137,7 @@ func (s *Service) findPlanParents(ctx context.Context, machine, self string, tas
 		})
 		result[i].ConfirmParent = len(result[i].ParentCandidates) > 0
 	}
+	return nil
 }
 
 func planParentRoot(book map[string]Todo, todo Todo) string {

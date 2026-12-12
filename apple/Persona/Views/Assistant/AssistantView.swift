@@ -1012,7 +1012,7 @@ struct AssistantView: View {
             } else if let route = value.base as? SidebarRoute {
                 sidebarPage(route)
             } else {
-                SidebarAgentsRootPage(value: value)
+                SidebarAgentsRootPage(value: value, path: navPath)
             }
         }
         .id(value)
@@ -1790,7 +1790,7 @@ struct TypingIndicator: View {
     @State private var phase = 0.0
 
     var body: some View {
-        if compact { pill } else if AppStyle.current.usesBeautifulUI { shimmer } else { dots }
+        if compact { compactStatus } else if AppStyle.current.usesBeautifulUI { shimmer } else { dots }
     }
 
     /// The BeautifulUI style: its thinking header while it works, the sparkle and the words with the shimmer across them.
@@ -1816,21 +1816,19 @@ struct TypingIndicator: View {
         }
     }
 
-    private var pill: some View {
-        Group {
-            if reduceMotion {
-                dotRow(phase: nil, ink: .secondary)
-            } else {
-                VisibleTimelineView(interval: Theme.Motion.personaFrameInterval) { now in
-                    dotRow(phase: now.timeIntervalSinceReferenceDate * .pi, ink: .secondary)
-                }
+    private var compactStatus: some View {
+        HStack(spacing: Theme.Space.sm) {
+            if !reduceMotion {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(.secondary)
+                    .accessibilityHidden(true)
             }
+            Text(text).lineLimit(1)
         }
-        .padding(.horizontal, Theme.Space.m)
-        .padding(.vertical, Theme.Space.s)
-        .background(Theme.Fill.well, in: Capsule())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(text)
+        .font(Theme.Font.caption)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .combine)
     }
 
     private func dotRow(phase: Double?, ink: Color) -> some View {
@@ -1896,6 +1894,8 @@ struct StarterComposer: View {
     @State private var attachPanel = AttachPanel()
     @State private var mentionFilter: MentionSource.Filter?
     #endif
+    /// The @ list's hardware keys, and the @word it was put away for (Escape, a swipe down; `MentionMenuKeys`).
+    @State private var mentionKeys = MentionMenuKeys()
     @State private var selection: TextSelection?
     @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var phase
@@ -1918,7 +1918,18 @@ struct StarterComposer: View {
         get { draft.quotes }
         nonmutating set { draft.quotes = newValue }
     }
-    private var textBinding: Binding<String> { Binding(get: { text }, set: { text = $0 }) }
+    /// The draft as the field edits it; a hardware Return or Tab typed right after the open @ list's word picks its row
+    /// (`MentionMenuKeys.takesTypedPick`).
+    private var textBinding: Binding<String> {
+        Binding(get: { text }, set: { new in
+            if mentionKeys.takesTypedPick(from: text, to: new, hardware: MentionMenuKeys.hardwareKeyboard,
+                                          composing: TypedText.composingFocused, keyHeld: MentionMenuKeys.lineBreakKeyHeld) {
+                MentionTypedPick.restoreField(text, over: new)
+                return
+            }
+            text = new
+        })
+    }
     private var imagesBinding: Binding<[(UIImage, ImagePayload)]> { Binding(get: { images }, set: { images = $0 }) }
     private var quotesBinding: Binding<[ContextRef]> { Binding(get: { quotes }, set: { quotes = $0 }) }
     private var files: FileAttachments { draft.held.files }
@@ -2043,6 +2054,16 @@ struct StarterComposer: View {
         return MentionToken.at(text, selection: selection)
     }
 
+    /// The @word whose list is up, unless Escape or a swipe down put it away (`MentionMenuKeys`).
+    private var mentionShown: MentionToken? {
+        mentionToken.flatMap { mentionKeys.shows($0) ? $0 : nil }
+    }
+
+    /// The field's ↑ ↓ Return and Escape while the @ list is up.
+    private var mentionListKeys: ComposerListKeys? {
+        mentionShown.map { ComposerListKeys(keys: mentionKeys, token: $0) }
+    }
+
     /// A new conversation has no files or folder yet: Persona's workspaces, the other sessions, and what a typed
     /// absolute or ~ path lists on the assistant's machine. Health and the frozen Mac/visionOS starters keep theirs.
     private var mentionSource: MentionSource {
@@ -2116,8 +2137,8 @@ struct StarterComposer: View {
             if !files.items.isEmpty { FileAttachmentsBar(files: files) }
             if !videos.items.isEmpty { VideoAttachmentsBar(videos: videos) }
             if !images.isEmpty { ComposerImages.editable(draft.held) } // a tap marks it up, as in a conversation
-            if let token = mentionToken {
-                ComposerMentionMenu(token: token, text: textBinding, selection: $selection, source: mentionSource) { ref in
+            if let token = mentionShown {
+                ComposerMentionMenu(token: token, text: textBinding, selection: $selection, source: mentionSource, keys: mentionKeys) { ref in
                     if let updated = ContextRef.addingMention(ref, to: quotes) { quotes = updated }
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -2168,6 +2189,7 @@ struct StarterComposer: View {
                 #if os(iOS)
                 .environment(\.composerPlacement, composerPlacement)
                 #endif
+                .environment(\.composerListKeys, mentionListKeys)
                 .task(id: effortSource) {
                     if await starterModels.load(machine, launcher: shell.launcher, model: shell.launcherModel, fallback: model.launcherSetting(shell),
                                                 manager: starterManager, revision: model.assistantLauncherRequestRevision) {
@@ -2218,8 +2240,11 @@ struct StarterComposer: View {
                 picks = []
             }
         }
-        .animation(Theme.Motion.standard, value: mentionToken == nil)
-        .preference(key: MentionMenuOpen.self, value: mentionToken != nil)
+        .animation(Theme.Motion.standard, value: mentionShown == nil)
+        .onChange(of: mentionToken?.start) { _, start in
+            if !TypedText.composingFocused { mentionKeys.follow(start) } // marked text keeps a list put away, away
+        }
+        .preference(key: MentionMenuOpen.self, value: mentionShown != nil)
         #if DEBUG
         .task { // `-openMentionMenu YES`: "@" with the keyboard up and its list open (#2319, screenshots)
             guard shell != nil, let draft = UserDefaults.standard.string(forKey: "openMentionMenu") else { return }
@@ -2480,6 +2505,7 @@ struct AssistantToolsRow: View {
                     switch step {
                     case .call(let c): ToolCallRow(call: c, autoExpand: false)
                     case .folded(let f): FoldedWorkRow(fold: f)
+                    case .planResult: EmptyView()
                     case .thought: EmptyView()
                     }
                 }

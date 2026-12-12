@@ -8,7 +8,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { api, setToken } from "../../lib/api";
-import { onDraftEvent, withQuoteBlock, type DraftEvent } from "../../lib/drafts";
+import { getQuotes, onDraftEvent, setQuotes, withQuoteBlock, type DraftEvent } from "../../lib/drafts";
 import type { Session } from "../../lib/types";
 import { resetSignedURLCache } from "../../lib/url-sign";
 import { mockUrlSignResponse } from "../../test/url-sign-fixture";
@@ -980,7 +980,7 @@ describe("QueuePanel quotes and comments (#27291)", () => {
     }
   });
 
-  it("still pulls a quoted message back to edit as it was queued", async () => {
+  it("pulls a quoted message back to edit as it was composed: its comments above the box, its words in it (#29430)", async () => {
     const raw = withQuoteBlock(two, "周五前提醒我");
     vi.mocked(api).mockResolvedValue({ queue: [raw] });
     const events: DraftEvent[] = [];
@@ -990,9 +990,13 @@ describe("QueuePanel quotes and comments (#27291)", () => {
       click(within(0, "[data-queue-edit]"));
       await settle();
       expect(calls()).toEqual([["/sessions/m/s/queue", { keep: [1] }]]);
-      expect(events).toEqual([{ type: "append", text: raw }]);
+      expect(events).toEqual([{ type: "append", text: "周五前提醒我" }]);
+      expect(getQuotes("qp-quotes-edit").list.map((q) => [q.text, q.comment?.body])).toEqual(two.map((q) => [q.text, q.comment.body]));
+      // sent again, it is the same message
+      expect(withQuoteBlock(getQuotes("qp-quotes-edit").list, "周五前提醒我")).toBe(raw);
     } finally {
       unsub();
+      setQuotes("qp-quotes-edit", []);
     }
   });
 });
