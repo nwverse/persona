@@ -252,6 +252,10 @@
   on the combined tree, retaining both schemas and shared follow-up templates; passing either PR alone does not
   establish their combined fixed-prefix or outbound budget (#22595).
 
+- When adding a second compact Assistant scene (#30172), forward the MCP peer's scene capability through the node and
+  preserve Main as the fallback for older replies. Use the same selector for discovery, usage and inspection. The
+  direction-wide usage projection uses reference limits because several direction chats can negotiate different budgets.
+
 - Include the node build in the assistant prepare cache (#24286). An independent node upgrade can change embedded
   skills while the hub's rendered instructions stay byte-for-byte the same. Reuse the refresh sweep's inventory
   read across directories and exercise the nested files in both managed skill copies.

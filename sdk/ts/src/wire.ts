@@ -5451,6 +5451,8 @@ export interface ConnectorManifest {
   poll_seconds?: number;
   kinds?: string[];
   archive_sources?: string[];
+  /** Optional current history read mode, for example local or ephemeral; runtime information, not a capability. */
+  history_fill?: string;
   meta_description?: string;
   cli?: string;
 }
@@ -6784,6 +6786,15 @@ export interface ConnectorHistoryPage {
   newer?: string;
   more?: boolean;
   unreadable?: boolean;
+  /**
+   * The range cannot be read in the current history mode; the caller keeps its cursor and does not mark the
+   * conversation done.
+   */
+  deferred?: boolean;
+  /** Stable machine code for a deferred page, for example local_gap. */
+  deferred_reason?: string;
+  /** The history read mode that produced this page, when reported. */
+  fill?: string;
   pace?: ConnectorPace;
 }
 

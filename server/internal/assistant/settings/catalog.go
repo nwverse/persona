@@ -289,8 +289,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		ToolSurfaceKey: {
 			Title: i18n.T(i18n.Default, "assistant-capabilities.tool_surface_title"),
-			About: "use the compact tool catalog in the main conversation; owner approval is required and an explicit manager.json value takes precedence",
-			Value: `"legacy" (default) or "compact"; get reports the configured and effective modes`,
+			About: "load common Assistant tools first in the main chat and direction chats. Owner approval is required. An explicit manager.json value takes precedence",
+			Value: `"legacy" (default) or "compact". Get reports the configured and effective modes`,
 		},
 		"assistant.max_rework_rounds": {
 			Title: "Maximum rework rounds",

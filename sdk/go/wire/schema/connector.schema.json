@@ -433,6 +433,7 @@
         "poll_seconds": {"type": "integer", "minimum": 0},
         "kinds": {"type": "array", "items": {"type": "string"}},
         "archive_sources": {"type": "array", "maxItems": 4, "items": {"type": "string"}},
+        "history_fill": {"type": "string", "description": "Optional current history read mode, for example local or ephemeral; runtime information, not a capability."},
         "meta_description": {"type": "string", "maxLength": 4000},
         "cli": {"type": "string"}
       },
@@ -1370,6 +1371,9 @@
         "newer": {"type": "string"},
         "more": {"type": "boolean"},
         "unreadable": {"type": "boolean"},
+        "deferred": {"type": "boolean", "description": "The range cannot be read in the current history mode; the caller keeps its cursor and does not mark the conversation done."},
+        "deferred_reason": {"type": "string", "description": "Stable machine code for a deferred page, for example local_gap."},
+        "fill": {"type": "string", "description": "The history read mode that produced this page, when reported."},
         "pace": {"$ref": "#/$defs/ConnectorPace"}
       }
     },
