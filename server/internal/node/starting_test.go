@@ -54,6 +54,12 @@ func TestItemsOfStartingSession(t *testing.T) {
 		if b, _ := json.Marshal(res); !strings.Contains(string(b), `"items":[]`) {
 			t.Fatalf("%s: want an empty page, got %s", what, b)
 		}
+		if what == "waiting for its first message" {
+			page, _ := res.(map[string]any)
+			if got := page["history"]; got != "unwritten:"+id {
+				t.Fatalf("reserved conversation history = %v", got)
+			}
+		}
 		res, err = n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+id+`","user_inputs":true}`))
 		if b, _ := json.Marshal(res); err != nil || !strings.Contains(string(b), `"inputs":[]`) {
 			t.Fatalf("%s: want an empty index, got %s %v", what, b, err)

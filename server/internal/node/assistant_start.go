@@ -550,9 +550,19 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 		noAskSkills = n.assistantSkillsDir()
 		noAsk = assistantskills.NoAskKey(noAskSkills)
 	}
-	mounts := n.preparedMCPMounts(cwd)
-	mcpFlags, privateMCP := n.claudeAssistantMCPFlags(id, cwd, legacyMCP, round.toolSet, procOrigin == originInbox, mounts, compaction.direct)
-	args = append(args, mcpFlags...)
+	// procOrigin is resolved above (it also feeds compaction.direct).
+	var mounts assistantwire.AssistantMCPMounts
+	privateMCP := false
+	if execution.TurnResumeToolsDisabled {
+		// The fenced continuation reuses the resumed transcript; every tool result is already in it, so the
+		// process mounts no MCP server and exposes no built-in tool (turnResumeClaudeToolArgs).
+		args = append(args, turnResumeClaudeToolArgs()...)
+	} else {
+		mounts = n.preparedMCPMounts(cwd)
+		var mcpFlags []string
+		mcpFlags, privateMCP = n.claudeAssistantMCPFlags(id, cwd, legacyMCP, round.toolSet, procOrigin == originInbox, mounts, compaction.direct)
+		args = append(args, mcpFlags...)
+	}
 	model := resolvedModel
 	if execution.Model == "" && resume && execution.Fingerprint != "" && !guest {
 		// The model configuration names none: the launcher's default, not the model the session ran on last
@@ -871,4 +881,10 @@ func (n *Node) watchClaudeExit(p *assistantProc, cmd *exec.Cmd, cacheProxy assis
 	o.recordAssistantExitError(id, p, waitErr)
 	o.emitDelta(id, "")
 	o.notifySessions()
+}
+
+// turnResumeClaudeToolArgs mounts no MCP server and exposes no built-in tool.
+// The PreToolUse deny is a second fence if profile settings re-enable one.
+func turnResumeClaudeToolArgs() []string {
+	return []string{"--mcp-config", `{"mcpServers":{}}`, "--strict-mcp-config", "--tools", "", "--disallowedTools", "*"}
 }
