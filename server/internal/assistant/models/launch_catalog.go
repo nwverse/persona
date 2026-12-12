@@ -541,6 +541,12 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 	if !rolesEnabled {
 		modelDefs = c.modelStartDefaults(ctx, req.SkipModelDefaults)
 	}
+	if !rolesEnabled {
+		// A start that chose nothing itself joins the profile's balanced pool, when it has one (balanced_default_tier.go).
+		if tier := c.autoBalancedPreset(ctx, req, draftIn, spaceDefs); tier != "" {
+			draftIn.Preset = tier
+		}
+	}
 
 	var pick *TierPick
 	var presetInput *assistantwire.LaunchPresetInput

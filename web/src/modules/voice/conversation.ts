@@ -4,6 +4,7 @@
 // fake audio and a clock they move by hand.
 import { mergeCaption, historyOf, type VoiceCaption } from "./captions";
 import { AvatarOpusDecoder, type AvatarOpusDecoding } from "./avatar-opus";
+import type { AvatarPosterFetch, AvatarPosterState } from "./avatar-poster";
 import type { AvatarPicture, AvatarVideoDecoding } from "./avatar-video";
 import {
   AVATAR_FEATURE, AVATAR_IDLE_GENERATION, AVATAR_OFFER, parseAvatarAudioFrame,
@@ -104,6 +105,12 @@ export interface VoiceSnapshot {
   avatarShowing: boolean;
   /** Persisted user preference ("Show avatar"). */
   avatarEnabled: boolean;
+  /** The avatar's poster (docs/assistant/voice.md 5.13 "Poster"): where it is and its decoded URL while ready. */
+  avatarPosterState: AvatarPosterState;
+  avatarPoster: string | null;
+  avatarPosterBackdrop: string | null;
+  /** The avatar's flat backdrop colour (the video's edge, else the poster's), behind the picture in its tile. */
+  avatarBackdrop: string | null;
 }
 
 /** The microphone and the speaker of a call (audio.ts in a browser, a fake in the tests). */
@@ -195,6 +202,10 @@ export interface VoiceDeps {
   writeAvatarEnabled?(on: boolean): void;
   /** Optional: numeric-only avatar log sink (tests). */
   avatarLog?(line: string): void;
+  /** Optional: fetches the avatar's poster through the hub (docs/assistant/voice.md 5.13 "Poster"); without it, none. */
+  fetchAvatarPoster?(): Promise<AvatarPosterFetch | null>;
+  /** Optional: decodes a poster into a displayable URL and its edge colour (tests stub it). */
+  decodeAvatarPoster?(blob: Blob): Promise<{ url: string; backdrop: string | null; release(): void }>;
 }
 
 /** 1, 4 and 10 seconds before each of the three reconnects (docs/assistant/voice.md 1.2 M). */
@@ -224,6 +235,7 @@ export class VoiceConversation {
     phase: { kind: "connecting" }, link: "live", captions: [], runs: [], askingID: null, features: [], notice: null, tools: [],
     muted: false, dismissed: [], resendable: [], mustTapToInterrupt: false,
     avatarNegotiated: false, avatarState: "starting", avatarShowing: false, avatarEnabled: true,
+    avatarPosterState: "none", avatarPoster: null, avatarPosterBackdrop: null, avatarBackdrop: null,
   };
   private listeners = new Set<() => void>();
   private readonly deps: VoiceDeps;
@@ -283,6 +295,9 @@ export class VoiceConversation {
       writeEnabled: this.deps.writeAvatarEnabled,
       log: this.deps.avatarLog,
       onChange: () => this.syncAvatarSnapshot(),
+      fetchPoster: this.deps.fetchAvatarPoster,
+      posterCacheKey: ownedSub(o.extensionID, o.manager),
+      decodePoster: this.deps.decodeAvatarPoster,
     });
     this.snap = { ...this.snap, ...this.avatar.getSnapshot() };
   }
@@ -404,6 +419,11 @@ export class VoiceConversation {
     this.audio?.clear();
     this.avatar.onClear(undefined);
     this.lastActivity = this.deps.now();
+  }
+
+  /** The page could not show the avatar's poster at `url`: the call's own avatar instead. */
+  avatarPosterBroken(url: string): void {
+    this.avatar.posterBroken(url);
   }
 
   /** Persisted Show avatar switch ("显示数字人"). */

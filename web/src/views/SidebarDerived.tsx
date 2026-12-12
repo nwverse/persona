@@ -5,7 +5,7 @@ import { SidebarRowDisplayButton } from "./SidebarDisplayControls";
 import { storedValue, storeValue } from "../lib/compatibility";
 // Beautiful UI's Sidebar Nav: workspace row, quick search, sections, one gliding highlight. Persona's main conversation
 // is the first entry (the app opens on the assistant); a new conversation and a new agent are the "+" of their sections (#1239).
-import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
 import { NARROW, useMedia } from "../lib/viewport";
 import { reportBoundary } from "../lib/error-hook";
@@ -61,7 +61,7 @@ import { SectionAdd } from "./SectionAdd";
 import { SidebarFilterSegments } from "./SidebarFilterSegments";
 import { BADGE_CLASS, DOT_CLASS, type GoFn, GROUP_FILL, HISTORY_ICON, morePagesLabel, morePagesMenu, type NavPage, pageIconStyle, pageLabel, type RegFn, type RowMenuFn, Section, TITLE_ICON_TOUCH, useActiveKey, useGo, useNavPages, useSidebarGlide } from "./SidebarParts";
 import { NavPageIcon } from "./extensions/NavPageIcon";
-import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SubHeading, unreadShown } from "./SidebarRows";
+import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SidebarConversationsPlacementContext, SubHeading, unreadShown } from "./SidebarRows";
 import type { WorkspaceTreeActions } from "./SidebarTree";
 import { CollapseButton, PagesTally } from "./SidebarRail";
 import type { PageSection } from "../lib/sidebar-pages";
@@ -75,6 +75,9 @@ import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import {
   DEFAULT_SIDEBAR_AGENTS,
   NAV_CONVERSATION_DISPLAY,
+  NAV_CONVERSATION_PINNED_SECTION,
+  NAV_CONVERSATION_RECENT_SECTION,
+  NAV_CONVERSATION_TAG_GROUPS,
   NAV_FULLSCREEN,
   NAV_OPEN_SPLIT,
   NAV_SEARCH_CHATS,
@@ -157,7 +160,6 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   const extensionPages = useMemo(() => gridPages.filter((p) => p.k.startsWith("p:")), [gridPages]);
   // a wide screen lists the pages in groups, as Lark does (SidebarPageList); a phone's drawer keeps the icons
   const pageList = useMemo(() => arrangePageList(sections, gridMore, order), [sections, gridMore, order]);
-  const pageNotice = useMemo(() => (active ? <HubNoticeLine /> : null), [active]);
   const mainWaiting = useMainWaiting(active ? mainConversation : undefined);
   const directionTree = useDirectionTree();
   const conversationTreeEnabled = useSidebarConversationTreeEnabled();
@@ -258,8 +260,8 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   };
   const arrangeDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats, canGroup ? moveToGroup : undefined);
   const { groups: pinnedTagGroups, ungrouped: ungroupedChats } = useMemo(
-    () => groupConversations(shownChats, groupList),
-    [shownChats, groupList],
+    () => (convPlacement.showTagGroups ? groupConversations(shownChats, groupList) : { groups: [], ungrouped: [...shownChats] }),
+    [convPlacement.showTagGroups, shownChats, groupList],
   );
   const hasPinnedTags = pinnedTagGroups.length > 0;
   const botmuxHidden = useBotmuxHidden();
@@ -387,9 +389,11 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   const onConvMenu = useCallback<RowMenuFn>((s, anchor, at) => setConvMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at })), []);
   const onMainMenu = useCallback<RowMenuFn>((s, anchor, at) => setConvMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at, main: true })), []);
   if (convMenu?.main && convMenu.s.session_id !== assistant?.main) setConvMenu(null);
-  const hasDirections = directions.length > 0;
-  const hasSubgroups = hasDirections || hasPinnedTags;
-  const hasMineRows = hasDirections || hasPinnedTags || recent.length > 0;
+  const hasDirections = convPlacement.showPinnedSection && directions.length > 0;
+  const showTagGroups = convPlacement.showTagGroups && hasPinnedTags;
+  const showRecent = convPlacement.showRecentSection;
+  const hasSubgroups = hasDirections || showTagGroups;
+  const hasMineRows = hasDirections || showTagGroups || (showRecent && recent.length > 0);
   const [recentFolded, toggleRecent] = useFolded("recent-chats", false, { holds: recent.some((c) => revealKey === `j:${c.session_id}`), locateGen: locate.locateGen });
   const unreadRecent = recent.filter(unreadShown).length;
   const effectiveChatSubTab: ChatSubTab = chatSubTab === "continuations" && continuations.length === 0
@@ -475,6 +479,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   return (
     <LocateGeneration.Provider value={locate.locateGen}>
     <SidebarLocateContext.Provider value={locate.contextValue}>
+    <SidebarConversationsPlacementContext.Provider value={convPlacement}>
     <InSidebarRoot.Provider value>
     <aside data-sidebar-root data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"} className="flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
@@ -529,7 +534,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
         {highlight}
         {narrow ? (
           <>
-            <NavGrid showHubNotice={active} pages={builtInPages} more={gridMore} activeKey={activeKey} go={go} onNavigate={onNavigate} />
+            <NavGrid pages={builtInPages} more={gridMore} activeKey={activeKey} go={go} onNavigate={onNavigate} />
             {extensionPages.length > 0 && (
               <div className="mb-1 flex flex-col gap-px">
                 {extensionPages.map((p) => <NavRow key={p.k} {...p} reg={reg} hover={hover} active={activeKey === p.k} go={go} />)}
@@ -537,12 +542,12 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
             )}
           </>
         ) : (
-          <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} notice={pageNotice} />
+          <SidebarPageList list={pageList} reg={reg} hover={hover} activeKey={activeKey} go={go} />
         )}
         {footerPlacement.showSpaces && <Suspense fallback={null}><SidebarSpacesLazy route={route} reg={reg} hover={hover} activeKey={activeKey} go={go} /></Suspense>}
         {narrow && sections
           .filter((g) => g.id && g.pages.length > 0)
-          .map((g) => <PageGroup showHubNotice={active} key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}
+          .map((g) => <PageGroup key={g.id} group={g} reg={reg} hover={hover} activeKey={activeKey} go={go} />)}
 
         {(chats || showWorkTabs) && (
           <div data-sidebar-workspace className="mt-2 border-t border-line pt-2">
@@ -557,7 +562,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                 </div>
                 {convPlacement.actions.map((id) =>
                   id === NAV_CONVERSATION_DISPLAY ? (
-                    <SidebarRowDisplayButton key={id} placementId={id} />
+                    <SidebarRowDisplayButton key={id} placementId={id} convPlacement={convPlacement} />
                   ) : (
                     <SectionAdd key={id} placementId={id} icon="compose" label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} />
                   ),
@@ -599,56 +604,74 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                   <>
                     {hasMineRows ? (
                       <InGroupFill.Provider value>
-                        <div className={GROUP_FILL}>
-                          <SidebarDirectionsSection
-                            directions={directions}
-                            nameOf={directionName}
-                            renderRow={directionRow}
-                            reg={reg}
-                            hover={hover}
-                            go={go}
-                            onNavigate={onNavigate}
-                            onReorder={onReorderDirections}
-                            directionTree={directionTree ?? null}
-                          />
-                          <div onPointerDown={arrangeDown} onPointerEnter={preloadHoldArrange}>
-                            {hasPinnedTags && (
-                              <Suspense fallback={null}>
-                                <SidebarTagGroups
-                                  groups={pinnedTagGroups}
-                                  isGroupFolded={isTagGroupFolded}
-                                  onToggleGroup={toggleTagGroup}
-                                  counts={counts}
-                                  isExpandable={hasConversationChildren}
-                                  renderRow={conversationRow}
-                                  editable={canGroup}
-                                  onEdit={(tag, anchor) => setGroupEditor({ tag, anchor })}
-                                  onReorder={(next) => void groupWrites().then((m) => m.saveGroups(next))}
-                                  onUngroup={(tag) => void groupWrites().then((m) => m.ungroup(tag))}
-                                />
-                              </Suspense>
-                            )}
-                            {hasSubgroups ? (
-                              recent.length > 0 && (
-                                <>
-                                  <div data-arrange-group-head={canGroup ? "" : undefined} className="rounded-control">
-                                    <SubHeading
-                                      label={t("sidebar.recent_chats")}
-                                      folded={recentFolded}
-                                      onToggle={toggleRecent}
-                                      help={t("sidebar.recent_chats_help")}
-                                      tally={recentFolded && unreadRecent > 0 ? <StateTally chats counts={{ needs_you: 0, working: 0, bg_waiting: 0, unread: unreadRecent }} /> : undefined}
+                        <div className={GROUP_FILL} onPointerDown={arrangeDown} onPointerEnter={preloadHoldArrange}>
+                          {convPlacement.sectionOrder.map((sectionId) => {
+                            if (sectionId === NAV_CONVERSATION_PINNED_SECTION) {
+                              return hasDirections ? (
+                                <div key={sectionId} data-ui-placement={sectionId}>
+                                  <SidebarDirectionsSection
+                                    directions={directions}
+                                    nameOf={directionName}
+                                    renderRow={directionRow}
+                                    reg={reg}
+                                    hover={hover}
+                                    go={go}
+                                    onNavigate={onNavigate}
+                                    onReorder={onReorderDirections}
+                                    directionTree={directionTree ?? null}
+                                  />
+                                </div>
+                              ) : null;
+                            }
+                            if (sectionId === NAV_CONVERSATION_TAG_GROUPS) {
+                              return showTagGroups ? (
+                                <div key={sectionId} data-ui-placement={sectionId}>
+                                  <Suspense fallback={null}>
+                                    <SidebarTagGroups
+                                      groups={pinnedTagGroups}
+                                      isGroupFolded={isTagGroupFolded}
+                                      onToggleGroup={toggleTagGroup}
+                                      counts={counts}
+                                      isExpandable={hasConversationChildren}
+                                      renderRow={conversationRow}
+                                      editable={canGroup}
+                                      onEdit={(tag, anchor) => setGroupEditor({ tag, anchor })}
+                                      onReorder={(next) => void groupWrites().then((m) => m.saveGroups(next))}
+                                      onUngroup={(tag) => void groupWrites().then((m) => m.ungroup(tag))}
                                     />
-                                  </div>
-                                  <Collapse open={!recentFolded} sidebarFold>
-                                    <div className="sidebar-indent" inert={recentFolded || undefined} data-arrange-group="">
-                                      {recent.map((c) => conversationRow(c, recentSlots))}
+                                  </Suspense>
+                                </div>
+                              ) : null;
+                            }
+                            if (sectionId === NAV_CONVERSATION_RECENT_SECTION) {
+                              if (!showRecent) return null;
+                              return hasSubgroups ? (
+                                recent.length > 0 ? (
+                                  <div key={sectionId} data-ui-placement={sectionId}>
+                                    <div data-arrange-group-head={canGroup ? "" : undefined} className="rounded-control">
+                                      <SubHeading
+                                        label={t("sidebar.recent_chats")}
+                                        folded={recentFolded}
+                                        onToggle={toggleRecent}
+                                        help={t("sidebar.recent_chats_help")}
+                                        tally={recentFolded && unreadRecent > 0 ? <StateTally chats counts={{ needs_you: 0, working: 0, bg_waiting: 0, unread: unreadRecent }} /> : undefined}
+                                      />
                                     </div>
-                                  </Collapse>
-                                </>
-                              )
-                            ) : recent.map((c) => conversationRow(c, recentSlots))}
-                          </div>
+                                    <Collapse open={!recentFolded} sidebarFold>
+                                      <div className="sidebar-indent" inert={recentFolded || undefined} data-arrange-group="">
+                                        {recent.map((c) => conversationRow(c, recentSlots))}
+                                      </div>
+                                    </Collapse>
+                                  </div>
+                                ) : null
+                              ) : (
+                                <div key={sectionId} data-ui-placement={sectionId}>
+                                  {recent.map((c) => conversationRow(c, recentSlots))}
+                                </div>
+                              );
+                            }
+                            return null;
+                          })}
                         </div>
                       </InGroupFill.Provider>
                     ) : (
@@ -782,10 +805,13 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
       })()}
       {/* what a module keeps live away from its page (a voice call, #20622): nothing is drawn while nothing is */}
       <ShellLive place="sidebar" />
+      {/* hub update notice (#30097): quiet single-line footer strip, outside every fold */}
+      {active && <HubNoticeLine onNavigate={onNavigate} />}
       {/* subscription rate-limit windows (#2432): nothing is drawn without data */}
       {footerPlacement.showUsage && <SidebarUsage />}
     </aside>
     </InSidebarRoot.Provider>
+    </SidebarConversationsPlacementContext.Provider>
     </SidebarLocateContext.Provider>
     </LocateGeneration.Provider>
   );
@@ -860,15 +886,12 @@ export function AgentsListDerived({ route, onNewAgent, workspaceActions }: { rou
   );
 }
 
-function PageGroup({ showHubNotice, group, reg, hover, activeKey, go }: { showHubNotice: boolean; group: PageSection<NavPage>; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
+function PageGroup({ group, reg, hover, activeKey, go }: { group: PageSection<NavPage>; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
   const [folded, toggle] = useFolded(`pages:${group.id}`, false, { all: false });
   return (
     <Section top title={group.title ?? t("sidebar.pages")} folded={folded} onToggle={toggle} right={folded ? <PagesTally pages={group.pages} /> : undefined}>
       {group.pages.map((p) => (
-        <Fragment key={p.k}>
-          <NavRow {...p} reg={reg} hover={hover} active={activeKey === p.k} go={go} />
-          {showHubNotice && p.k === "settings" && <HubNoticeLine />}
-        </Fragment>
+        <NavRow key={p.k} {...p} reg={reg} hover={hover} active={activeKey === p.k} go={go} />
       ))}
     </Section>
   );
@@ -878,12 +901,11 @@ function navGridColumns(n: number): number {
   return Math.max(1, n <= 6 ? n : Math.min(6, Math.ceil(n / 2)));
 }
 
-function NavGrid({ showHubNotice, pages, more = [], activeKey, go, onNavigate }: { showHubNotice?: boolean; pages: NavPage[]; more?: NavPage[]; activeKey: string; go: GoFn; onNavigate?: () => void }) {
+function NavGrid({ pages, more = [], activeKey, go, onNavigate }: { pages: NavPage[]; more?: NavPage[]; activeKey: string; go: GoFn; onNavigate?: () => void }) {
   const [menuEl, setMenuEl] = useState<HTMLElement | null>(null);
   const moreActive = more.some((p) => p.k === activeKey);
   const moreBadge = more.find((p) => p.badge !== undefined);
   const columns = navGridColumns(pages.length + (more.length ? 1 : 0));
-  const settingsIndex = pages.findIndex((p) => p.k === "settings");
   return (
     <nav aria-label={t("sidebar.pages")} className="mb-1 grid gap-0.5" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
       {pages.map((p) => {
@@ -924,11 +946,6 @@ function NavGrid({ showHubNotice, pages, more = [], activeKey, go, onNavigate }:
           </span>
           <span className={cx("w-full truncate text-center text-submeta leading-tight", moreActive ? "font-medium text-ink" : "text-ink-2")}>{t("sidebar.more_pages")}</span>
         </button>
-      )}
-      {showHubNotice && (
-        <div className="col-span-full empty:hidden" style={settingsIndex >= 0 ? { gridRowStart: Math.floor(settingsIndex / columns) + 2 } : undefined}>
-          <HubNoticeLine onNavigate={onNavigate} />
-        </div>
       )}
       {menuEl && (
         // ui-placement-ok: lists the tucked navigation pages

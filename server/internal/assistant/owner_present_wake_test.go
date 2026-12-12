@@ -136,6 +136,36 @@ func TestOwnerPresentSkipsWhenLiveOwnerCardAlreadyPending(t *testing.T) {
 	}
 }
 
+func TestOwnerPresentAndIdleKeepTheCurrentDecisionCard(t *testing.T) {
+	s, _, todo := newSupervisedService(t)
+	holdDigest(s)
+	args := rolloutDecision()
+	args["why_owner"] = whyOnlyOwnerKnow
+	reviewTask(t, s, todo.ID, args)
+	waitFor(t, "the decision card", func() bool { return listedAsk(t, s, todo.ID) != nil })
+	cur := todoNow(s, todo.ID)
+	key, _, ok := ownerPresentTodoWait(cur)
+	if !ok {
+		t.Fatal("fixture must be eligible for a presence reminder")
+	}
+	s.ownerAppeared(t.Context(), "app_online", "")
+	s.ownerAppeared(t.Context(), "app_online", "")
+	s.ownerWaits.mu.Lock()
+	_, notified := s.ownerWaits.notified[key]
+	s.ownerWaits.mu.Unlock()
+	if notified {
+		t.Fatal("presence claimed another wake for the current decision")
+	}
+	for _, g := range []superviseSignal{
+		{Todo: todo.ID, Kind: sigOwnerPresent, Key: key},
+		{Todo: todo.ID, Kind: sigIdle, Key: "old-stop"},
+	} {
+		if _, ok := s.digestEntryRecheck(t.Context(), g, "", true); ok {
+			t.Fatalf("queued %s can still wake the supervisor", g.Kind)
+		}
+	}
+}
+
 // The triage's wake (ownerwords/triage/wake.go, #29394) goes to the task's supervisor as a supervision message with its
 // text; each one is its own entry, so a second one waiting with the first does not replace it, and a later one is told
 // although the task's Agent said nothing new meanwhile.

@@ -53,6 +53,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     /// in the window, and touched and held, the menu of `attach` (#3225); nil: a tap opens the menu of `attach`.
     var openAttach: ((CGRect) -> Void)? = nil
     @Environment(\.composerPlacement) private var placement
+    @Environment(\.composerListKeys) private var listKeys
     /// Glow While Replying (`ComposerGlow`): the band around the bar while the assistant's reply is being written. Drawn
     /// inside the bar's animations so it follows the surface when the line grows into the card.
     var glows = false
@@ -459,6 +460,12 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                 #endif
             }
             .focused(focused)
+            // A list over the box (the @ list) moves and picks with the arrows (held, they repeat), Return and Tab, and goes
+            // with Escape. When a key does not reach this, the list's own fallbacks take it: Escape as a key command, a
+            // typed Return or Tab off the draft (`MentionMenuKeys`).
+            .onKeyPress(keys: [.upArrow, .downArrow, .return, .tab, .escape], phases: [.down, .repeat]) { press in
+                listKeys?.handle(press) ?? .ignored
+            }
             #if os(iOS)
             // Return Key Sends (#8178): what send does, never from under the full-page editor (it keeps Return a new line).
             .returnSends(text: $text, canSend: canSend, gate: gate?.action, paused: enlarged || barOn) { endDictation(then: sendTyped) }
@@ -1246,4 +1253,7 @@ private struct DictationBarOrder: Hashable {
 
 extension EnvironmentValues {
     @Entry var composerPlacement: UIPlacementProjection? = nil
+    /// A list over the composer that takes a hardware keyboard's ↑ ↓ Return, Tab and Escape (the @ list's
+    /// `MentionMenuKeys`), set only while it is up: the field hands it those keys first, and Return Key Sends waits.
+    @Entry var composerListKeys: ComposerListKeys? = nil
 }

@@ -21,6 +21,7 @@ import { t } from "../../i18n";
 import { applyFonts, fontPreference } from "../../ui/font-preference";
 import { BUILTIN_PERSONA, type PersonaInfo } from "../../lib/persona";
 import { ACCENT_PRESETS, applyLook, REPLY_HIGHLIGHT_KEY, savedPersonaAccent, setAccentChoice, setGlassTranslucency, setPersonaAccent, setReplyHighlight, setSurfaceStyle } from "../../ui/look";
+import { TONES } from "../../ui/tone";
 import { choosePersona, refreshPersonas } from "../assistant/Persona";
 import { AgentIconStyleRows, ConversationTopicsBarRow, FontRows, NavRailSideRow, ReplyHighlightRow, SurfaceStyleRow, ThemeColorPicker, ToneRow, TurnLoadingStyleRows } from "./LookSettings";
 import { setAgentEngineBadgeShown, setAgentIconBackdrop } from "../../lib/agent-avatar-style";
@@ -52,7 +53,8 @@ it("shows the light and the dark tone in the same place whatever the scheme, and
   try {
     act(() => root.render(<ToneRow />));
     const before = layout();
-    expect(before).toEqual([[t("ui-look.tone_light_label"), 5], [t("ui-look.tone_dark_label"), 5]]);
+    expect(TONES).toEqual(["default", "graphite", "dimmed", "warm", "midnight", "oled", "forest", "lavender", "paper"]);
+    expect(before).toEqual([[t("ui-look.tone_light_label"), TONES.length], [t("ui-look.tone_dark_label"), TONES.length]]);
     const inUse = () => [...host.querySelectorAll("[data-tone-scheme]")].filter((s) => s.textContent?.includes(t("ui-look.tone_in_use"))).map((s) => s.getAttribute("data-tone-scheme"));
     expect(inUse()).toEqual(["light"]);
     await act(async () => document.documentElement.classList.add("dark"));
@@ -74,7 +76,7 @@ it("picks each scheme's tone on its own and can return to Default", () => {
     act(() => root.render(<ToneRow />));
     const [light, dark] = [...host.querySelectorAll('[role="radiogroup"]')].map((g) => g.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
     expect([...light].map((radio) => radio.textContent)).toEqual(
-      ["default", "graphite", "dimmed", "warm", "midnight"].map((tone) => t(`ui-look.tone_${tone}`)),
+      TONES.map((tone) => t(`ui-look.tone_${tone}`)),
     );
     expect(light[0].getAttribute("aria-label")).toBe(t("ui-look.tone_option", { scheme: t("ui-look.tone_light_label"), name: t("ui-look.tone_default") }));
     expect([light[0], dark[0]].map((r) => r.getAttribute("aria-checked"))).toEqual(["true", "true"]);

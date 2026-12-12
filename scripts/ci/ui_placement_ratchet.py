@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep Web placement hosts on registered actions and freeze legacy defaults (#28869).
+"""Check public Core placement parity, migrated Web actions and legacy defaults (#28869).
 
 ui_placement_regions.json inventories the current hosts by region. When a Web region adopts the
 typed placement API, list the exact TSX hosts at that boundary and change its status to migrated.
@@ -23,6 +23,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ratchet_base  # noqa: E402
+import ui_placement_parity as parity  # noqa: E402
+from ui_placement_parity import PlacementError  # noqa: E402
 
 ROOT = ratchet_base.source_root(__file__)
 BASELINE_REL = "scripts/ci/ui_placement_baseline.json"
@@ -56,10 +58,6 @@ ID = r"""["']([\w:/.-]+)["']"""
 ARRAY = r"\[\s*(?:" + ID + r"\s*(?:,\s*" + ID + r"\s*)*,?)?\s*\]"
 LINE_EXEMPTION = re.compile(r"\s*//\s*ui-placement-ok:[ \t]*\S[^\n]*\n\s*")
 BLOCK_EXEMPTION = re.compile(r"\s*/\*\s*ui-placement-ok:\s*[^*\s][^*]*\*/\s*")
-
-
-class PlacementError(ValueError):
-    """A baseline, region inventory or frozen source declaration could not be read."""
 
 
 def object_json(text, path):
@@ -311,6 +309,14 @@ def scan(root, active):
     return {path: findings_for(path, (root / path).read_text(encoding="utf-8"), active) for path in sorted(paths)}
 
 
+def parity_paths(root):
+    return parity.SOURCES | {file.relative_to(root).as_posix() for file in (root / parity.WEB_VIEWS).rglob("*-placements.ts")}
+
+
+def parity_failures(sources):
+    return parity.failures({path: source_without_comments(text) for path, text in sources.items()})
+
+
 def check(root, base_ref=None, update=False):
     path = root / BASELINE_REL
     baseline = parse_baseline(path.read_text(encoding="utf-8"))
@@ -318,7 +324,7 @@ def check(root, base_ref=None, update=False):
     active = migrated_hosts(regions)
     actual = scan(root, active)
     limits = baseline
-    problems = []
+    problems = parity_failures({p: (root / p).read_text(encoding="utf-8") for p in sorted(parity_paths(root))})
     base = ratchet_base.resolve(root, base_ref)
     if base:
         previous = base.texts([BASELINE_REL, REGIONS_REL])

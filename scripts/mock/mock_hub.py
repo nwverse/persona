@@ -604,62 +604,6 @@ def metric_latest(mid):
     return out
 
 
-def machine_resources():
-    """GET /api/v1/assistant/machine-resources (#29570): each computer's load now, from the samples /metrics draws, and
-    the placement recommendations the hub ranks: the eligible computers first (more free memory, then a lower load per
-    core), then the ones it would not put work on, each with why. Summaries and reasons in the hub's words (Chinese,
-    as the mock's other answers). MOCK_RESOURCES=none: a hub before the route (404)."""
-    def gb(n):
-        return f"{n / GB:.1f} GB"
-    machines, ranked, out = [], [], []
-    for m in MACHINES:
-        mid = m["id"]
-        if not kept(mid):
-            continue
-        lat, sys_ = metric_latest(mid), SYSTEMS.get(mid, {})
-        cores = sys_.get("cores")
-        online = bool(m["online"] and lat)
-        working = sum(1 for x in SESSIONS if x.get("machine_id") == mid and x.get("status") == "working")
-        mem_total = lat["mem_total"] if lat else sys_.get("memory")
-        mem_free = (lat["mem_total"] - lat["mem_used"]) if lat else None
-        summary = {"id": mid, "name": m["name"], "state": "online" if online else "offline", "online": online,
-                   "os": sys_.get("os"), "arch": sys_.get("arch"), "cores": cores,
-                   "cpu_busy_percent": lat["cpu"] if lat else None, "load_1m": lat["load"] if lat else None,
-                   "memory_available_bytes": mem_free, "memory_total_bytes": mem_total,
-                   "disk_free_bytes": (lat["disk_total"] - lat["disk_used"]) if lat else None, "disk_total_bytes": lat["disk_total"] if lat else None,
-                   "rx_bytes_per_sec": lat["net_rx"] if lat else None, "tx_bytes_per_sec": lat["net_tx"] if lat else None,
-                   "sample_age_seconds": 4 if lat else None, "working_agents": working if online else None,
-                   "failing_launchers": [], "is_hub": mid == "server"}
-        machines.append(summary)
-        per_core = (lat["load"] / cores) if lat and cores else None
-        headroom = {"memory_available_bytes": mem_free, "memory_total_bytes": mem_total, "working_agents": working,
-                    "cores": cores, "load_1m": lat["load"] if lat else None,
-                    "load_per_core": round(per_core, 2) if per_core is not None else None}
-        why = []
-        if not online:
-            why.append({"key": "offline", "reason": "电脑离线，连不上"})
-        else:
-            if lat["cpu"] >= 90 or (per_core or 0) >= 1.5:
-                why.append({"key": "load_per_core", "reason": f"负载太高：每核 {per_core:.1f}（上限 1.5），CPU {lat['cpu']:.0f}%",
-                            "args": {"load": f"{per_core:.1f}", "limit": "1.5"}})
-            if mem_free is not None and mem_free < 8 * GB:
-                why.append({"key": "min_memory", "reason": f"可用内存 {gb(mem_free)}，低于 8.0 GB",
-                            "args": {"available": gb(mem_free), "limit": "8.0 GB"}})
-        rec = {"machine_id": mid, "name": m["name"], "eligible": not why, "is_hub": mid == "server",
-               "headroom": headroom if online else None}
-        if why:
-            rec["summary"] = "暂不建议：" + "；".join(w["reason"] for w in why)
-            rec["exclusions"] = why
-        else:
-            rec["summary"] = f"可用内存 {gb(mem_free)}，每核负载 {per_core:.1f}，{working} 个 Agent 在跑"
-        ranked.append((not rec["eligible"], -(mem_free or 0), per_core or 0, rec))
-    for i, (_, _, _, rec) in enumerate(sorted(ranked, key=lambda x: x[:3])):
-        if rec["eligible"]:
-            rec["rank"] = i + 1
-        out.append(rec)
-    return {"machines": machines, "recommendations": out, "complete": True, "excluded_count": 0}
-
-
 def machine_metrics(mid, span, step):
     m = next(x for x in MACHINES if x["id"] == mid)
     return {"machine_id": mid, "online": m["online"], "system": m.get("system"), "latest": metric_latest(mid),
@@ -9247,7 +9191,9 @@ if MOCK_TASKS:
     # =pair: one task (the widget fix) and one agent opened by hand that waits for the user (the photo sync; the
     # /orders agent and the unit tests' go idle), the main conversation's dock with a task pill and an agent pill (#1113);
     # =many: four more tasks going on (working, needing you, two still opening), for a dock wider than the screen;
-    # =long: only two tasks whose titles are wider than a pill.
+    # =long: only two tasks whose titles are wider than a pill;
+    # =mentions: forty more tasks (forty-six in all, forty open) for the composer's @ list, which stays a compact list
+    # over the composer that scrolls and closes (PersonaUITests/TaskMentionMenuTests).
     # Without it the dock has the four tasks not done and, after them, the two agents opened by hand (photo sync, /orders).
     _dock = os.environ.get("MOCK_TASKS_DOCK", "")
     if _dock == "2":
@@ -9270,6 +9216,20 @@ if MOCK_TASKS:
             dict(_task_todo("todo_task_pay", "接入支付回调", "", "macbook", "", "/Users/me/code/shop-api", 1, "plan_mock_2"), agents=[]),
             dict(_task_todo("todo_task_skeleton", "首页加骨架屏", "", "macbook", "", "/Users/me/code/weather", 1, "plan_mock_2"), agents=[]),
         ]
+    elif _dock == "mentions":
+        # Their Agents are the mock's own sessions, so each row has a computer and a folder: the idle PR review's and the
+        # finished blog move's, and task 12 the photo sync's (needs you), task 24 the /orders one's (working). Every fifth
+        # title is long (its row truncates it), every seventh task is done (the @ list leaves it out until a typed word
+        # matches it).
+        _places = [("macbook", REVIEW, "/Users/me/code/weather"), ("studio", BLOG, "/Users/me/code/blog")]
+        for _i in range(1, 41):
+            _mid, _sid, _cwd = {12: ("studio", PHOTOS, "/Users/me/code/photo-sync"),
+                                24: ("server", ORDERS, "/home/me/code/shop-api")}.get(_i, _places[_i % len(_places)])
+            _title = f"Agent task {_i:02d}" + (": move settings sync to the new store and keep the old one readable" if _i % 5 == 0 else "")
+            _t = _task_todo(f"todo_task_mention_{_i:02d}", _title, "", _mid, _sid, _cwd, 60 + _i, "plan_mock_2")
+            if _i % 7 == 0:
+                _t["done_at"] = ago(minutes=30 + _i)
+            TODOS_INIT.append(_t)
     elif _dock == "long":  # only two tasks whose titles are wider than a pill, side by side (#3010: their capsules overlapped)
         TODOS_INIT[:] = [t for t in TODOS_INIT if t.get("origin") != ASK1] + [
             dict(_task_todo("todo_task_long1", "Apple 端支持后台工作流：任务卡、通知、实时活动和手表", "", "macbook", "",
@@ -18979,10 +18939,13 @@ def port_listening(port):
 
 # MOCK_LINKS=1: links in the Persona tab's main conversation and in an inbox item, to open in the link sheet
 # (docs/android/android.md "Terminal and links"): a plain web page, a persona:// link that only navigates, and a javascript: link that is dropped.
+# The main conversation also links to /mock/app-handoff, a test page with three ways to open a maps:// URL.
 if os.environ.get("MOCK_LINKS") == "1":
+    # Use IPv4-mapped loopback so the chat opens the fixture as a webpage instead of forwarding a machine's dev port.
     ITEMS[ASK1] = ITEMS[ASK1] + [it("assistant", "text", 1, text=(
         "资料在 [示例页面](https://example.com/) 里；要看那个 Agent 就点 [这里](persona://session/macbook/" + RICH +
-        ")。这个不会打开：[脚本](javascript:alert(1))。"))]
+        ")。这个不会打开：[脚本](javascript:alert(1))。\n\n"
+        f"[App handoff test page](http://[::ffff:127.0.0.1]:{PORT}/mock/app-handoff)"))]
     INBOX.insert(0, {"id": "mail:links:1", "source": "mail", "kind": "mail", "account": "work", "account_name": "工作邮箱",
                      "title": "评审材料", "sender": "Lucy Wang", "preview": "材料在 https://example.org/ ，评审前看一下",
                      "count": 1, "started_at": ago(minutes=8), "updated_at": ago(minutes=8), "tier": "action",
@@ -27927,10 +27890,6 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"usage": usage_history_days(int(q.get("days", ["140"])[0]))})
         if p == "/api/v1/usage/hours":
             return self.send_json({"usage": usage_history_hours(int(q.get("days", ["7"])[0]))})
-        if p == "/api/v1/assistant/machine-resources":  # each computer's load and where to put work (#29570)
-            if os.environ.get("MOCK_RESOURCES") == "none":
-                return self.send_json({"error": "not found"}, 404)
-            return self.send_json(machine_resources())
         if p == "/api/v1/metrics":
             # MOCK_METRICS_FAIL=1: every /metrics fails; =after: it answers for 5 s after the first ask, then fails (the
             # page's 10 s refreshes)
@@ -28035,6 +27994,24 @@ class H(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(data)
             return True
         if p == "/mock/share-page": return self.send_share_page()
+        if p == "/mock/app-handoff":
+            page = b"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>App handoff</title></head>
+<body>
+<p id="page-state">Ready to open Maps</p>
+<p><a href="maps://?q=Cupertino"
+      onclick="document.getElementById('page-state').textContent = 'Maps link selected'">Open Maps link</a></p>
+<p><button type="button" onclick="location.href = 'maps://?q=Cupertino'">Open Maps with script</button></p>
+<p><a href="maps://?q=Cupertino" target="_blank">Open Maps in new window</a></p>
+</body>
+</html>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
         if p == "/mock/sent_to": return self.send_json({"sent": SENT_TO})
         if p == "/mock/lark_reads": return self.send_json({"reads": LARK_READS})
         if p == "/mock/mail_sent": return self.send_json({"sent": MAIL_SENT})

@@ -55,6 +55,31 @@ func PromptSlimSetting(policy string, saved *bool) bool {
 	return (saved != nil && *saved) || autonomous(policy)
 }
 
+// PromptDirectSetting is the effective value of assistant.prompt_direct, the direct prompt profile of the main
+// conversation: only under autonomous, and there on unless the owner stored false (the saved value wins, as for the
+// autonomous defaults above). Under guided it is off whatever is stored, so guided stays byte for byte the standard
+// profile.
+func PromptDirectSetting(policy string, saved *bool) bool {
+	return autonomous(policy) && (saved == nil || *saved)
+}
+
+// PromptDirectStatus is what persona_settings' get says about assistant.prompt_direct, in PromptSlimStatus' form, e.g.
+// "false (effective: false, source: orchestration_policy=guided, stored: true)".
+func PromptDirectStatus(policy string, saved *bool) string {
+	stored, source := "unset", "orchestration_policy="+settings.OrchestrationAutonomous
+	if saved != nil {
+		stored = strconv.FormatBool(*saved)
+	}
+	switch {
+	case !autonomous(policy):
+		source = "orchestration_policy=" + settings.OrchestrationGuided
+	case saved != nil:
+		source = "setting"
+	}
+	on := strconv.FormatBool(PromptDirectSetting(policy, saved))
+	return on + " (effective: " + on + ", source: " + source + ", stored: " + stored + ")"
+}
+
 // PromptSlimStatus is what persona_settings' get says about a prompt-slimming switch: the effective value first (as
 // before), then the effective value, where it comes from and what is saved, e.g.
 // "true (effective: true, source: orchestration_policy=autonomous, stored: false)".

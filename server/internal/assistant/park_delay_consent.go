@@ -140,14 +140,13 @@ func committedDue(t Todo, plan *TaskPlan, loc *time.Location) time.Time {
 	return by
 }
 
-// autonomousParkDelay reports whether self's internal date park p of t parks with no owner card: under autonomous,
-// for a trusted supervisor, within parkconsent.Autonomous's limits. It rewords a consent wake the hub filled in on p.
+// autonomousParkDelay reports whether self's internal date park p of supervised task t parks with no owner card (under
+// autonomous, for a trusted supervisor, within parkconsent.Autonomous's limits), rewording a consent wake the hub filled in.
 func (s *Service) autonomousParkDelay(ctx context.Context, self string, t Todo, p *Parked) bool {
-	if eff := s.settings(ctx); !eff.autonomousOn() || !s.isTrustedSupervisorID(ctx, eff, self) {
-		return false
+	if eff := s.settings(ctx); t.Supervision == nil || !eff.autonomousOn() || !s.isTrustedSupervisorID(ctx, eff, self) {
+		return false // an unsupervised task takes the guided path, which refuses its park
 	}
-	plan, _ := s.loadPlan(ctx, t.PlanID)
-	if !parkconsent.Autonomous(p.Until, time.Now(), committedDue(t, plan, s.location(ctx)), internalParkChain(t.Supervision)) {
+	if plan, _ := s.loadPlan(ctx, t.PlanID); !parkconsent.Autonomous(p.Until, time.Now(), committedDue(t, plan, s.location(ctx)), internalParkChain(t.Supervision)) {
 		return false
 	} else if p.Evidence != nil && p.Evidence.Wake == parkconsent.ConsentWake {
 		p.Evidence = p.Evidence.clone()
@@ -156,11 +155,12 @@ func (s *Service) autonomousParkDelay(ctx context.Context, self string, t Todo, 
 	return true
 }
 
-// internalParkChain counts the internal date parks ending v's reviews while it is still parked (no agent turn between).
+// internalParkChain counts the internal date parks ending v's reviews while it is still parked (nil v: none).
 func internalParkChain(v *Supervision) (n int) {
-	for i := len(v.Reviews) - 1; v.parking() != nil && i >= 0 && v.Reviews[i].Verdict == reviewParked &&
-		internalParkDelay(Parked{Reason: v.Reviews[i].Reason, WaitingOn: v.Reviews[i].WaitingOn, Evidence: v.Reviews[i].Evidence}); i-- {
-		n++
+	for r := v.parking(); r != nil && n < len(v.Reviews); n++ {
+		if r = &v.Reviews[len(v.Reviews)-1-n]; r.Verdict != reviewParked || !internalParkDelay(Parked{Reason: r.Reason, WaitingOn: r.WaitingOn, Evidence: r.Evidence}) {
+			break
+		}
 	}
 	return n
 }

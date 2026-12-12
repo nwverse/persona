@@ -29,7 +29,7 @@ var componentHooks = []struct {
 }{
 	{"internal/assistant/knowledge/hooks.go", 3},      // the root's iMessage, recording- and knowledge-history-module tests (#22547, #22701)
 	{"internal/assistant/models/hooks.go", 8},         // the root's integration tests that seed the models' state, and TestMain's rediscovery waits (#23574)
-	{"internal/assistant/views/hooks.go", 7},          // the root's integration tests on the views' state and retry waits (#23800)
+	{"internal/assistant/views/hooks.go", 10},         // the root's integration tests on the views' state and retry waits (#23800), and the view errors' bounds (#7891)
 	{"internal/assistant/schedule/hooks.go", 7},       // the root's integration tests that seed the schedule's state, set its two clocks and its turn poll (#23799)
 	{"internal/assistant/availability/hooks.go", 2},   // the root's integration tests that read the owner's waits through the Service (#24055)
 	{"internal/assistant/inboxtranslate/hooks.go", 2}, // the root's mail translation test that empties the translation cache, and the stream tests' two waits (#7891)
@@ -64,6 +64,14 @@ var componentHooks = []struct {
 	// the root's password card and 1Password store tests: the outcome's shape and its five statuses, the output's
 	// bound and the store's arguments (#7891)
 	{"internal/assistant/secrets/hooks.go", 8},
+	{"internal/assistant/owndb/hooks.go", 1}, // the root's second database name test, kept in its registered path (#7891)
+	// the root's review call test: how long a review call is listed at the longest, when the next call is over, and
+	// the sweep's stop (#7891)
+	{"internal/assistant/livecalls/hooks.go", 3},
+	// the root's place tests: the bound on the places the limit test fills up to, and the book a use takes (#7891)
+	{"internal/assistant/savedplaces/hooks.go", 2},
+	// the root's busy Lark /agent conversation test: the one switch it queues (#7891)
+	{"internal/assistant/larkagentmodel/hooks.go", 1},
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +

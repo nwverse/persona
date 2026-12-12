@@ -1,5 +1,9 @@
 // Local Layout History & anti-churn coalescing store for Settings v2 › Interface Layout (#28869 Phase 7-2).
 // Loaded lazily inside the InterfaceLayoutPage chunk (never imported by startup/first-screen code).
+// Persisted entries are partitioned per hub & sign-in via `scopedKey` (`feed-cache.ts`), so sign-out or
+// switching accounts clears prior snapshots and never leaks history across accounts.
+import { subscribeCredentialOwner } from "../../lib/api";
+import { feedCacheScope, scopedKey } from "../../lib/feed-cache";
 import type { OverviewEntry } from "../../lib/overview-cards";
 import { chosen, readPrefs, type SidebarPrefs } from "../../lib/sidebar-pages";
 import type { PrivatePlacements, PublicPlacements } from "../../lib/ui-placements-client";
@@ -24,7 +28,7 @@ import {
 
 export const LAYOUT_HISTORY_COOLDOWN_MS = 10 * 60 * 1000;
 export const LAYOUT_HISTORY_MAX_ENTRIES = 6;
-export const LAYOUT_HISTORY_STORAGE_PREFIX = "persona.uiLayoutHistory.v1:";
+export const LAYOUT_HISTORY_STORAGE_PREFIX = "uiLayoutHistory.v1:";
 
 export type LayoutSnapshotReason =
   | "pre_edit"
@@ -81,6 +85,8 @@ export interface LayoutHistoryStoreOptions {
   now?: () => number;
   cooldownMs?: number;
   maxEntries?: number;
+  /** Sign-in scope partitioner (defaults to `feedCacheScope` in browser mode; returns `null` when signed out). */
+  signInScope?: () => string | null;
 }
 
 export interface LayoutHistoryStore {
@@ -631,46 +637,86 @@ function defaultStorage(): Storage | null {
   }
 }
 
+const EMPTY_ENTRIES: readonly LayoutHistoryEntry[] = [];
+
 export function createLayoutHistoryStore(options?: LayoutHistoryStoreOptions): LayoutHistoryStore {
+  const browserDefault = options?.storage === undefined && options?.signInScope === undefined;
   const getStorage = () => (options?.storage !== undefined ? options.storage : defaultStorage());
   const now = options?.now ?? (() => Date.now());
   const cooldownMs = options?.cooldownMs ?? LAYOUT_HISTORY_COOLDOWN_MS;
   const maxEntries = Math.max(1, options?.maxEntries ?? LAYOUT_HISTORY_MAX_ENTRIES);
+  const authScoped = browserDefault || options?.signInScope !== undefined;
+  const readAuthScope = (): string | null => {
+    if (options?.signInScope) return options.signInScope();
+    if (browserDefault) return feedCacheScope();
+    return "__isolated__";
+  };
 
   const listeners = new Set<() => void>();
-  const cache = new Map<string, { raw: string | null; entries: readonly LayoutHistoryEntry[] }>();
+  const cache = new Map<string, { key: string | null; raw: string | null; entries: readonly LayoutHistoryEntry[] }>();
   const volatile = new Map<string, readonly LayoutHistoryEntry[]>();
   const sessions = new Map<string, ActiveEditSession>();
+  let activeAuthScope = readAuthScope();
   let seq = 0;
 
   const notify = () => {
     listeners.forEach((l) => l());
   };
 
-  function storageKey(scope: string): string {
-    return `${LAYOUT_HISTORY_STORAGE_PREFIX}${scope}`;
+  function cancelAllSessions() {
+    for (const session of sessions.values()) {
+      if (session.timer !== undefined) clearTimeout(session.timer);
+    }
+    sessions.clear();
+  }
+
+  function syncAuthScope(): string | null {
+    const currentAuth = readAuthScope();
+    if (currentAuth !== activeAuthScope) {
+      activeAuthScope = currentAuth;
+      cancelAllSessions();
+      volatile.clear();
+      cache.clear();
+    }
+    return currentAuth;
+  }
+
+  function storageKey(scope: string, authScope: string | null): string | null {
+    const name = `${LAYOUT_HISTORY_STORAGE_PREFIX}${scope}`;
+    if (!authScoped) return name;
+    if (!authScope) return null;
+    if (browserDefault) return scopedKey(authScope, name);
+    return `${authScope}:${name}`;
   }
 
   function loadScope(scope: string): readonly LayoutHistoryEntry[] {
+    const authScope = syncAuthScope();
+    if (authScoped && !authScope) return EMPTY_ENTRIES;
     const volatileEntries = volatile.get(scope);
     if (volatileEntries) return volatileEntries;
     const storage = getStorage();
+    const key = storageKey(scope, authScope);
+    if (!key) return EMPTY_ENTRIES;
     let raw: string | null = null;
     if (storage) {
       try {
-        raw = storage.getItem(storageKey(scope));
+        raw = storage.getItem(key);
       } catch {
         raw = null;
       }
     }
     const existing = cache.get(scope);
-    if (existing && existing.raw === raw) return existing.entries;
+    if (existing && existing.key === key && existing.raw === raw) return existing.entries;
     const entries = parseStoredEntries(raw, scope, maxEntries);
-    cache.set(scope, { raw, entries });
+    cache.set(scope, { key, raw, entries });
     return entries;
   }
 
   function persistScope(scope: string, next: readonly LayoutHistoryEntry[]) {
+    const authScope = syncAuthScope();
+    if (authScoped && !authScope) return;
+    const key = storageKey(scope, authScope);
+    if (!key) return;
     const capped = next.slice(0, maxEntries);
     const storage = getStorage();
     if (!storage) {
@@ -679,7 +725,6 @@ export function createLayoutHistoryStore(options?: LayoutHistoryStoreOptions): L
       notify();
       return;
     }
-    const key = storageKey(scope);
     const serialized = capped.length === 0 ? null : JSON.stringify({ version: 1, entries: capped });
     try {
       if (serialized === null) {
@@ -688,7 +733,7 @@ export function createLayoutHistoryStore(options?: LayoutHistoryStoreOptions): L
         storage.setItem(key, serialized);
       }
       volatile.delete(scope);
-      cache.set(scope, { raw: serialized, entries: capped });
+      cache.set(scope, { key, raw: serialized, entries: capped });
     } catch {
       // Quota exceeded or storage blocked: attempt trimming older entries down to 1; otherwise stay in-memory safely.
       let saved = false;
@@ -698,7 +743,7 @@ export function createLayoutHistoryStore(options?: LayoutHistoryStoreOptions): L
         try {
           storage.setItem(key, trimmedRaw);
           volatile.delete(scope);
-          cache.set(scope, { raw: trimmedRaw, entries: trimmed });
+          cache.set(scope, { key, raw: trimmedRaw, entries: trimmed });
           saved = true;
         } catch {
           // Continue trimming or fall back to in-memory cache.
@@ -718,6 +763,8 @@ export function createLayoutHistoryStore(options?: LayoutHistoryStoreOptions): L
     reason: LayoutSnapshotReason,
     timestamp: number,
   ): boolean {
+    const authScope = syncAuthScope();
+    if (authScoped && !authScope) return false;
     const canonical = canonicalizeLayoutPayload(payload);
     const fp = fingerprintLayoutPayload(canonical);
     const current = loadScope(scope);
@@ -751,6 +798,7 @@ export function createLayoutHistoryStore(options?: LayoutHistoryStoreOptions): L
     if (!session) return;
     if (session.timer !== undefined) clearTimeout(session.timer);
     session.timer = setTimeout(() => {
+      syncAuthScope();
       const active = sessions.get(scope);
       if (!active || active !== session) return;
       const elapsed = now() - active.lastEditAt;
@@ -767,6 +815,8 @@ export function createLayoutHistoryStore(options?: LayoutHistoryStoreOptions): L
     latestPayload?: LayoutHistoryPayload,
     reason: LayoutSnapshotReason = "settled",
   ): boolean {
+    const authScope = syncAuthScope();
+    if (authScoped && !authScope) return false;
     const session = cancelSession(scope);
     if (!session?.dirty) return false;
     const target = latestPayload ?? session.pendingPayload;
@@ -779,6 +829,8 @@ export function createLayoutHistoryStore(options?: LayoutHistoryStoreOptions): L
     preEditPayload: LayoutHistoryPayload,
     postEditPayload?: LayoutHistoryPayload,
   ): { capturedBaseline: boolean } {
+    const authScope = syncAuthScope();
+    if (authScoped && !authScope) return { capturedBaseline: false };
     const t = now();
     let session = sessions.get(scope);
 
@@ -820,6 +872,8 @@ export function createLayoutHistoryStore(options?: LayoutHistoryStoreOptions): L
   }
 
   function updatePending(scope: string, payload: LayoutHistoryPayload) {
+    const authScope = syncAuthScope();
+    if (authScoped && !authScope) return;
     const session = sessions.get(scope);
     if (!session?.dirty) return;
     const canonical = canonicalizeLayoutPayload(payload);
@@ -834,11 +888,15 @@ export function createLayoutHistoryStore(options?: LayoutHistoryStoreOptions): L
     currentPayload: LayoutHistoryPayload,
     reason: "before_restore" | "before_rollback",
   ): boolean {
+    const authScope = syncAuthScope();
+    if (authScoped && !authScope) return false;
     cancelSession(scope);
     return commitSnapshot(scope, currentPayload, reason, now());
   }
 
   function removeEntry(scope: string, entryId: string): boolean {
+    const authScope = syncAuthScope();
+    if (authScoped && !authScope) return false;
     const current = loadScope(scope);
     const next = current.filter((entry) => entry.id !== entryId);
     if (next.length === current.length) return false;
@@ -847,52 +905,63 @@ export function createLayoutHistoryStore(options?: LayoutHistoryStoreOptions): L
   }
 
   function clearScope(scope: string) {
+    const authScope = syncAuthScope();
     cancelSession(scope);
     volatile.delete(scope);
+    if (authScoped && !authScope) return;
     const current = loadScope(scope);
+    const key = storageKey(scope, authScope);
     if (current.length === 0) {
       const storage = getStorage();
-      if (storage) {
+      if (storage && key) {
         try {
-          storage.removeItem(storageKey(scope));
+          storage.removeItem(key);
         } catch {
           // Ignore storage removal errors.
         }
       }
-      cache.set(scope, { raw: null, entries: [] });
+      cache.set(scope, { key, raw: null, entries: EMPTY_ENTRIES });
       return;
     }
     persistScope(scope, []);
   }
 
   const onStorage = (e: StorageEvent) => {
-    if (e.key === null) {
+    if (
+      e.key === null ||
+      e.key === "persona.token" ||
+      e.key === "persona.tokenId" ||
+      e.key.includes(`:${LAYOUT_HISTORY_STORAGE_PREFIX}`) ||
+      e.key.startsWith(LAYOUT_HISTORY_STORAGE_PREFIX)
+    ) {
+      syncAuthScope();
       volatile.clear();
       cache.clear();
-      notify();
-      return;
-    }
-    if (e.key.startsWith(LAYOUT_HISTORY_STORAGE_PREFIX)) {
-      const scope = e.key.slice(LAYOUT_HISTORY_STORAGE_PREFIX.length);
-      volatile.delete(scope);
-      cache.delete(scope);
       notify();
     }
   };
 
-  if (options?.storage === undefined && typeof window !== "undefined") {
+  let unsubscribeCredential: (() => void) | undefined;
+  if (browserDefault && typeof window !== "undefined") {
     window.addEventListener("storage", onStorage);
+    unsubscribeCredential = subscribeCredentialOwner(() => {
+      activeAuthScope = readAuthScope();
+      cancelAllSessions();
+      volatile.clear();
+      cache.clear();
+      notify();
+    });
   }
 
   function dispose() {
-    for (const session of sessions.values()) {
-      if (session.timer !== undefined) clearTimeout(session.timer);
-    }
-    sessions.clear();
+    cancelAllSessions();
     volatile.clear();
-    if (options?.storage === undefined && typeof window !== "undefined") {
+    cache.clear();
+    if (browserDefault && typeof window !== "undefined") {
       window.removeEventListener("storage", onStorage);
     }
+    unsubscribeCredential?.();
+    unsubscribeCredential = undefined;
   }
 
   return {
@@ -903,7 +972,10 @@ export function createLayoutHistoryStore(options?: LayoutHistoryStoreOptions): L
         listeners.delete(listener);
       };
     },
-    hasActiveSession: (scope: string) => Boolean(sessions.get(scope)?.dirty),
+    hasActiveSession: (scope: string) => {
+      syncAuthScope();
+      return Boolean(sessions.get(scope)?.dirty);
+    },
     recordEdit,
     updatePending,
     sealSession,

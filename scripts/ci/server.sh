@@ -39,8 +39,11 @@ if [ "$lane" = all ] || [ "$lane" = build ]; then
   # loads no module, every module's program, extension and route is absent, and both stop cleanly.
   ci_run 'Core-only hub smoke' 900 python3 scripts/ci/core-only-smoke.py
   # Each module left out on its own (server/internal/modules/<id>/module.json, so a module that moves is covered with no
-  # edit here; a "-" in the id is "_" in its tag): the server builds, and the module list and the guards pass.
-  ci_run 'Builds without each module' 900 bash -c 'cd server && for m in internal/modules/*/module.json; do id="$(basename "$(dirname "$m")")" && t="persona_without_${id//-/_}" && go build -tags "$t" ./... && go test -tags "$t" -count=1 -timeout=4m ./internal/modules/all/... ./internal/archguard/... || exit 1; done'
+  # edit here; a "-" in the id is "_" in its tag): the server builds and the module list passes. The guards
+  # (internal/archguard) pass once, untagged, after the loop: no tag changes them (their test binaries hold no file a tag
+  # selects, they read the source whatever the build, and their `go list` never gets the tag), so a run per module
+  # repeated the same 76-125 s and kept the step past its 900 s with 5-9 of 21 modules done (#30089).
+  ci_run 'Builds without each module' 900 bash -c 'cd server && for m in internal/modules/*/module.json; do id="$(basename "$(dirname "$m")")" && t="persona_without_${id//-/_}" && go build -tags "$t" ./... && go test -tags "$t" -count=1 -timeout=4m ./internal/modules/all/... || exit 1; done && go test -count=1 -timeout=4m ./internal/archguard/...'
   ci_run 'Extension schema and SDK bundle' 300 bash -c 'python3 scripts/test/test_extension_schema.py && python3 scripts/test/test_module_schema.py && python3 scripts/test/test_sdk_bundle.py'
   ci_run 'Go SDK tests' 300 bash -c 'cd sdk/go && go test -count=1 -timeout=4m ./...'
   # The sample extensions' own tests: gofmt over every sample, then go vet and go test in each sample module
@@ -67,10 +70,11 @@ TEST_GOFLAGS=$(sh scripts/test/go_trimpath.sh --test)
 # Persona Core without its feature modules, one group of steps per lane so that no hosted job outgrows its 20 minutes
 # (the build lane alone ran them all and was cancelled at the limit; two lanes were still too few: core-node reached
 # 20 minutes with three of them): four shards carry one or two each. `all` runs every group.
-# Each step runs only what nothing else runs (#14412): `go build -tags persona_without_<id> ./...` and the module list and
-# guard tests per tag are 'Builds without each module' (build lane), and every package's tests with persona_core_only are
-# the core-node, core-managers and core-other lanes'. A step's own tag round recompiled internal/assistant's and
-# internal/node's test binaries, about two minutes each on a hosted runner, for tests those lanes already ran in full.
+# Each step runs only what nothing else runs (#14412): `go build -tags persona_without_<id> ./...` and the module list
+# tests per tag, then the guard tests once, are 'Builds without each module' (build lane), and every package's tests
+# with persona_core_only are the core-node, core-managers and core-other lanes'. A step's own tag round recompiled
+# internal/assistant's and internal/node's test binaries, about two minutes each on a hosted runner, for tests those
+# lanes already ran in full.
 if [ "$lane" = all ] || [ "$lane" = node ]; then
   if [ -d server/internal/modules/office ]; then
     ci_run 'Builds without the node modules' 900 bash -c 'cd server && go build -tags persona_core_only ./... && GOOS=windows go build -tags persona_core_only ./cmd/persona-node ./cmd/personad && for t in persona_without_office persona_without_screen_share persona_without_phone_extra persona_without_engines_extra; do GOOS=windows go build -tags "$t" ./cmd/persona-node ./cmd/personad && go test -tags "$t" -count=1 -timeout=6m ./internal/nodecmd/commandport/... ./internal/node/screenport/... ./internal/node/iphoneport/... ./internal/node/engineport/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=8m -run "Builtin|IPhone|PortDial|Link|EnginesExtra" ./internal/node/ || exit 1; done'
@@ -79,7 +83,7 @@ if [ "$lane" = all ] || [ "$lane" = node ]; then
   # the module list, the kernel and the assistant's tests of the briefing's paths (they skip what needs the module and
   # check the core without it) pass with the pilot left out; with every module left out they are the core lanes'. The
   # assistant runs a -run subset: its whole package takes about 9 minutes per tag, too long for this lane.
-  GOFLAGS="$TEST_GOFLAGS" ci_run 'Core-only and module-less builds' 900 bash -c 'cd server && for t in persona_without_briefing; do go test -tags "$t" -count=1 -timeout=6m ./internal/modapi/... ./internal/modules/briefing/... ./internal/assistant/kernel/... && go test -tags "$t" -count=1 -timeout=6m -run "Brief|Module|Setting|Routine|Facts|ScheduledConfiguration|NorthStar|Accept|Later|Golden" ./internal/assistant/ ./internal/assistant/convattention/ || exit 1; done'
+  GOFLAGS="$TEST_GOFLAGS" ci_run 'Core-only and module-less builds' 900 bash -c 'cd server && for t in persona_without_briefing; do go test -tags "$t" -count=1 -timeout=6m ./internal/modapi/... ./internal/modules/briefing/... ./internal/assistant/kernel/... && go test -tags "$t" -count=1 -timeout=6m -run "Brief|Module|Setting|Routine|Facts|ScheduledConfiguration|NorthStar|Accept|Later|Golden" ./internal/assistant/ ./internal/assistant/convattention/ ./internal/assistant/webfonts/ || exit 1; done'
 fi
 if [ "$lane" = all ] || [ "$lane" = node ]; then
   # Mail (docs/architecture/core-and-modules.md "Provider seams"): the extension manager reaches it through its port, so
@@ -114,7 +118,7 @@ if [ "$lane" = all ] || [ "$lane" = core-node ]; then
     # extension manager through their ports (iMessage's node side through the node's), so the core without either builds,
     # the manager registers no such connector (the connector, inbox, sent and golden tests pass; those that need the
     # module skip), the assistant's CI checks still run on githubwire and the node answers as one without Messages.
-    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the connector modules' 900 bash -c 'cd server && for t in persona_without_github persona_without_imessage; do go test -tags "$t" -count=1 -timeout=6m ./internal/githubwire/... ./internal/imessagewire/... ./internal/connector/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=6m -run "GitHub|IMessage|Connector|Inbox|Sent|Recall|Golden|Subscription|Market|Audit" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "TestCI|TestIMessage|Builtin|LocalConnector" ./internal/assistant/ ./internal/node/ || exit 1; done'
+    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the connector modules' 900 bash -c 'cd server && for t in persona_without_github persona_without_imessage; do go test -tags "$t" -count=1 -timeout=6m ./internal/githubwire/... ./internal/imessagewire/... ./internal/connector/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=6m -run "GitHub|IMessage|Connector|Inbox|Sent|Recall|Golden|Subscription|Market|Audit" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "TestCI|TestIMessage|Builtin|LocalConnector" ./internal/assistant/ ./internal/assistant/owndb/ ./internal/node/ || exit 1; done'
   fi
 fi
 

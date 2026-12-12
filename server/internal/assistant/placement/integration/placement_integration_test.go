@@ -396,6 +396,8 @@ func newIntegrationService(t *testing.T, adm map[string]any) (*assistant.Service
 		"machine_id":           "hub-box",
 		"main":                 "main-sess",
 		"orchestration_policy": "autonomous",
+		// The standard prompt profile, whose snapshot lists the model profile's tiers (the direct one leaves them to tools).
+		"prompt_direct": false,
 	}); err != nil {
 		t.Fatal(err)
 	}

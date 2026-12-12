@@ -81,8 +81,9 @@ type Host interface {
 	NewLinkedTodo(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
 	// NodeSessionsWhere is Service.nodeSessionsWhere.
 	NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
-	// OrcaChatDefault is Service.orcaChatDefault.
-	OrcaChatDefault(ctx context.Context, m assistantwire.Device, def map[string]any, host string) map[string]any
+	// OrcaChatStarts is Service.orcaChats' (the devices'): machine starts a person's New Agents as Orca chats
+	// (orca_chat_default.go); false when the Service has none.
+	OrcaChatStarts(ctx context.Context, machine string) bool
 	// PhysicalDeviceLayer is Service.physicalDevices.
 	PhysicalDeviceLayer() DeviceLayer
 	// PlacementCandidate is Service.placementCandidate.
@@ -181,6 +182,7 @@ type Component struct {
 	health             healthBook
 	lastGood           lastGoodBook
 	modelPicks         ModelPickBook
+	follow             followBook // conversations Switch all models made follow the defaults (models_switch_follow_book.go)
 	models             modelsState
 	gatewayModels      gatewayModelRefreshes
 	purposeHealth      PurposeHealthBook
