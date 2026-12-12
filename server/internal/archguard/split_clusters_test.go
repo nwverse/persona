@@ -52,12 +52,12 @@ var movedClusters = []struct {
 		"models_launchers", "models_main_", "models_presets", "models_probe", "models_quota", "models_resolve",
 		"models_room", "models_routes", "models_run", "models_tier_", "models_via", "capacity.go", "compatibility.go",
 		"profile_trial", "purpose_circuit", "schedule_view_memo", "switch_level", "tier_pick"}, nil},
-	// The views component (#23800): the cards, the pages and the timeline's highlights and importance judge. The pages'
-	// routines went to assistant/pageroutine (the row below); views_wire.go stays in the root and matches none of these
-	// prefixes.
+	// The views component (#23800): the cards, the pages and the timeline's highlights and importance judge, and the
+	// view errors a conversation's next message tells (context_view_errors.go, #7891). The pages' routines went to
+	// assistant/pageroutine (the row below); views_wire.go stays in the root and matches none of these prefixes.
 	{"assistant", "assistant/views", []string{"pages_actions", "pages_alert", "pages_events", "pages_from_view",
 		"pages_history", "pages_overview", "pages_patch", "pages_tool", "pages_ui", "pages_watch_ui", "timeline_highlights",
-		"timeline_importance", "view_actions", "views.go", "views_inline"}, nil},
+		"timeline_importance", "view_actions", "views.go", "views_inline", "context_view_errors"}, nil},
 	// The schedule component (#23799): the scheduler, its tasks, runs and delayed waits, a task's execution, delivery,
 	// grant and consent, quiet runs, streaks, failure notices and the linked to-do's assessment. The schedule_ files
 	// that stay in the root (schedule_direction_todos.go, schedule_ready.go, schedule_round_overlap.go,
