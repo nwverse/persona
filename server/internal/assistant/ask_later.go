@@ -190,7 +190,7 @@ func (s *Service) askLaterEnded(ctx context.Context, q *question, r proto.Resolu
 	told = true
 	b := &s.askLaters
 	b.Lock()
-	askround.Forget(ctx, s, b, ix.ID) // a later manager finds the card ended and tells it again if this write failed
+	_, _ = askround.Forget(ctx, s, b, ix.ID) // a later manager finds the card ended and tells it again if this write failed
 	b.Unlock()
 	return nil
 }

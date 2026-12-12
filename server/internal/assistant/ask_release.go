@@ -166,7 +166,5 @@ func (s *Service) forgetAskLater(ctx context.Context, id string) {
 	b := &s.askLaters
 	b.Lock()
 	defer b.Unlock()
-	if !askround.Forget(context.WithoutCancel(ctx), s, b, id) {
-		return
-	}
+	_, _ = askround.Forget(context.WithoutCancel(ctx), s, b, id)
 }

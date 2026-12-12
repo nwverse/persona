@@ -118,15 +118,19 @@ func Add(ctx context.Context, h Host, b *Book, rec AskLater) (full bool, err err
 	return false, nil
 }
 
-// Forget drops the record of interaction id, if any, and persists the book; reports whether one was dropped.
-func Forget(ctx context.Context, h Host, b *Book, id string) bool {
+// Forget drops the record of interaction id, if any, and persists the book; reports whether one was dropped and the
+// write's error, logged as the root always logged it (a stale durable record would replay after a restart).
+func Forget(ctx context.Context, h Host, b *Book, id string) (dropped bool, err error) {
 	n := len(b.list)
 	b.list = slices.DeleteFunc(b.list, func(a AskLater) bool { return a.Interaction.ID == id })
 	if len(b.list) == n {
-		return false
+		return false, nil
 	}
-	_ = Save(ctx, h, b)
-	return true
+	if err := Save(ctx, h, b); err != nil {
+		h.Logf("ask_user %s: forget its record: %v", id, err)
+		return true, err
+	}
+	return true, nil
 }
 
 // Spoke marks the records of session whose card is still up as one whose asker wrote in the conversation, and reports
