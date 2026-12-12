@@ -30,7 +30,7 @@ struct AgySchedulingSection: View {
                     .font(Theme.Font.label).foregroundStyle(.secondary)
             }
             if canChangeMode {
-                Picker("Antigravity scheduling mode", selection: Binding(get: { mode }, set: choose)) {
+                Picker("Antigravity scheduling mode", selection: Binding(get: { mode }, set: { choose($0) })) {
                     Text("Explicit isolation").tag(AgyPoolMode.explicit)
                     Text("Automatic account fallback").tag(AgyPoolMode.autoFallback)
                     Text("Account pooling").tag(AgyPoolMode.pooled)
