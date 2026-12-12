@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/nwverse/persona/server/internal/assistant/asidepolicy"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -44,6 +45,35 @@ func (s *Service) asideParent(ctx context.Context, machine, id string) (parent s
 		return "", false, true, true
 	}
 	return o.Ref, true, true, true
+}
+
+// promotedAsideOrigin makes side chat id an ordinary conversation (origin user) once its node promoted it (POST
+// .../aside/promote). Persist before acknowledging. If saving fails, the manager retains its read-only origin and the
+// owner can retry.
+func (s *Service) promotedAsideOrigin(ctx context.Context, machine, id string) error {
+	b := &s.origins
+	b.mu.Lock()
+	if !s.originsLocked(ctx) {
+		b.mu.Unlock()
+		return errors.New("side question origin is unavailable")
+	}
+	previous := b.m[id]
+	if previous == nil || (previous.Origin != OriginAside && previous.Origin != OriginUser) || (previous.MachineID != "" && !s.sameMachine(machine, previous.MachineID)) {
+		b.mu.Unlock()
+		return errors.New("that conversation is not a side question")
+	}
+	next := *previous
+	next.Origin, next.Ref = OriginUser, ""
+	b.m[id] = &next
+	err := s.saveOriginsLocked(ctx)
+	if err != nil {
+		b.m[id] = previous
+	}
+	b.mu.Unlock()
+	if err == nil {
+		s.publish(ctx)
+	}
+	return err
 }
 
 // isAside: conversation id is a side chat as far as the book tells (false while it cannot be read; the tool policy
