@@ -6,6 +6,7 @@ import { t } from "../../i18n";
 import { COMPACT_FEATURE } from "../../lib/compaction";
 import { setRoute } from "../../lib/feed";
 import { clearRateHistories, emptyRateHistory, recordTokens, saveRateHistory } from "../../lib/token-rate";
+import { SESSION_INSIGHTS_LAB_KEY } from "../../lib/session-insights-lab";
 import { formatTokens } from "../../lib/tokens";
 import type { Item, Session } from "../../lib/types";
 import { ContextMeter } from "./ContextMeter";
@@ -585,6 +586,48 @@ describe("progressive context inspector", () => {
     { id: "result", seq: 3, role: "user", kind: "tool_result", tool_use_id: "c", text: "<script>bad()</script>" + "x".repeat(20000) },
   ];
   const click = async (selector: string) => { await act(async () => document.querySelector<HTMLButtonElement>(selector)!.click()); };
+  it("does not show unreported categories as zero or label a partial total as dominant", async () => {
+    const session: Session = { ...baseSession, context_tokens: 40_000, context_window: 100_000,
+      context_breakdown: { source: "estimated", conversation: 3_000, tool_outputs: 37_000, free: 60_000 } };
+    await mount(<SessionInsightsPopover anchor={{ current: host }} session={session}
+      items={[{ id: "s", seq: 1, role: "system", kind: "text", text: "Recorded event" }]} onClose={() => {}} />);
+    for (const key of ["system_and_rules", "tools_and_mcp", "persona_context"]) {
+      const row = document.querySelector(`[data-breakdown-row="${key}"]`)!;
+      expect(row.textContent).toContain(t("chat-sessioninsights.breakdown_not_reported"));
+      expect(row.textContent).not.toContain("0%");
+    }
+    expect(document.querySelector("[data-breakdown-top-consumer]")).toBeNull();
+    await click('[data-breakdown-row="system_and_rules"] button');
+    expect(document.querySelector("[data-inspector-unavailable]")).not.toBeNull();
+    expect(document.querySelector('[data-inspector-segment="system"]')?.textContent).not.toContain("0%");
+  });
+
+  it("opens tool output separately in Labs and returns to the originating control on Escape", async () => {
+    localStorage.setItem(SESSION_INSIGHTS_LAB_KEY, "1");
+    const close = vi.fn();
+    try {
+      const session: Session = { ...baseSession, context_tokens: 40_000, context_window: 100_000,
+        context_breakdown: { source: "estimated", system_and_rules: 0, conversation: 3_000, tool_outputs: 37_000 } };
+      await mount(<SessionInsightsPopover anchor={{ current: host }} session={session} items={visible} onClose={close} />);
+      expect(document.querySelector('[data-breakdown-row="system_and_rules"]')?.textContent).toContain("0%");
+      expect(document.querySelector('[data-breakdown-row="tool_outputs"]')?.textContent).toContain("37K");
+      await click('[data-breakdown-row="tool_outputs"] button');
+      expect(document.activeElement).toBe(document.querySelector("[data-insights-back]"));
+      await click('[data-inspector-segment="tool"] button');
+      const payload = document.querySelector("[data-inspector-payload]")!;
+      expect(payload.textContent).toContain("<script>bad()</script>");
+      expect(payload.textContent).not.toContain("notes.txt");
+      expect(payload.querySelector("script")).toBeNull();
+      await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+      expect(close).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(document.querySelector('[data-breakdown-row="tool_outputs"] button'));
+      await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      localStorage.removeItem(SESSION_INSIGHTS_LAB_KEY);
+    }
+  });
+
   it("drills down from rows, switches all four categories, previews real text, and returns to the compact overview", async () => {
     await mount(<SessionInsightsPopover anchor={{ current: host }} session={baseSession} items={visible} onClose={() => {}} />);
     expect(document.querySelector("[data-context-inspector]")).toBeNull();

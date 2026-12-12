@@ -30,6 +30,24 @@ export function uIPlacementVariantID(raw: string): UIPlacementVariantID {
 }
 
 /**
+ * An opaque position within a region offered for an entry.
+ */
+export type UIPlacementSlotID = string;
+/** A UIPlacementSlotID from its raw string. */
+export function uIPlacementSlotID(raw: string): UIPlacementSlotID {
+  return raw;
+}
+
+/**
+ * An opaque presentation variant for one entry, independent of the region variant.
+ */
+export type UIPlacementEntryVariantID = string;
+/** A UIPlacementEntryVariantID from its raw string. */
+export function uIPlacementEntryVariantID(raw: string): UIPlacementEntryVariantID {
+  return raw;
+}
+
+/**
  * An opaque write precondition bound to the layout owner. Compare for equality.
  */
 export type UIPlacementRevision = string;
@@ -116,6 +134,8 @@ export interface UIPlacementEntry {
   id: UIPlacementID;
   binding?: UIPlacementBinding;
   visibility?: UIPlacementVisibility;
+  slot?: UIPlacementSlotID;
+  variant?: UIPlacementEntryVariantID;
 }
 
 /**
@@ -152,6 +172,19 @@ export interface UIPlacementVariantChoices {
 }
 
 /**
+ * Presentation choices offered for one entry in a region and scope. These choices contribute to the recommendation
+ * digest.
+ */
+export interface UIPlacementEntryChoices {
+  scope: UIPlacementScope;
+  region_id: UIPlacementRegionID;
+  id: UIPlacementID;
+  slots?: UIPlacementSlotID[];
+  variants?: UIPlacementEntryVariantID[];
+  visibilities?: UIPlacementVisibility[];
+}
+
+/**
  * Current recommendations and registered choices for this owner. Registered entries without a visible default appear
  * as hidden. Newly available entries and implementations have no effect on an accepted baseline until adopted.
  */
@@ -160,6 +193,7 @@ export interface UIPlacementRecommendation {
   digest: string;
   baseline: UIPlacementBucket[];
   variant_choices?: UIPlacementVariantChoices[];
+  entry_choices?: UIPlacementEntryChoices[];
 }
 
 export interface UIPlacementTarget {
@@ -171,10 +205,10 @@ export interface UIPlacementTarget {
 
 /**
  * A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry
- * has none. Order is addressed by entry. Limit and variant are addressed by region.
+ * has none. Order, slot and entry_variant are addressed by entry. Limit and variant are addressed by region.
  */
-export type UIPlacementLeaf = "binding" | "visibility" | "order" | "limit" | "variant";
-export const UIPLACEMENT_LEAFS: readonly UIPlacementLeaf[] = ["binding", "visibility", "order", "limit", "variant"];
+export type UIPlacementLeaf = "binding" | "visibility" | "order" | "limit" | "variant" | "slot" | "entry_variant";
+export const UIPLACEMENT_LEAFS: readonly UIPlacementLeaf[] = ["binding", "visibility", "order", "limit", "variant", "slot", "entry_variant"];
 
 /** A UIPlacementLeaf this app does not know, kept as it came. */
 export interface UnknownUIPlacementLeaf {
@@ -204,9 +238,11 @@ export type UIPlacementOp =
   | UIPlacementMoveBefore
   | UIPlacementSetLimit
   | UIPlacementSetVariant
+  | UIPlacementSetSlot
+  | UIPlacementSetEntryVariant
   | UIPlacementClearOverride
   | UIPlacementAdoptRecommendation;
-export const UIPLACEMENT_OP_OPS: readonly string[] = ["set_visibility", "move_before", "set_limit", "set_variant", "clear_override", "adopt_recommendation"];
+export const UIPLACEMENT_OP_OPS: readonly string[] = ["set_visibility", "move_before", "set_limit", "set_variant", "set_slot", "set_entry_variant", "clear_override", "adopt_recommendation"];
 
 /**
  * Set visibility on an accepted entry. A newly available binding can be added by confirming it in an adoption.
@@ -230,10 +266,25 @@ export interface UIPlacementSetLimit {
   limit: number;
 }
 
+/**
+ * Set the variant of a region, not an individual entry.
+ */
 export interface UIPlacementSetVariant {
   op: "set_variant";
   target: UIPlacementTarget;
   variant: UIPlacementVariantID;
+}
+
+export interface UIPlacementSetSlot {
+  op: "set_slot";
+  target: UIPlacementTarget;
+  slot: UIPlacementSlotID;
+}
+
+export interface UIPlacementSetEntryVariant {
+  op: "set_entry_variant";
+  target: UIPlacementTarget;
+  variant: UIPlacementEntryVariantID;
 }
 
 /**

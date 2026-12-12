@@ -51,6 +51,7 @@ Manifest fields:
 | kinds | Inbox item kinds; undeclared kind logs |
 | `meta_description` | Required iff meta declared; describes every event-meta field, inserted verbatim into association prompt, max 4000 characters |
 | `archive_sources` | Other archive source names besides own ID, max 4, ID format, not another connector ID. Separate one class of chats, e.g. user-related feed posts, or existing knowledge IDs before migration out of hub (“Knowledge base” below) |
+| `history_fill` | Optional current history read mode, e.g. `local` or `ephemeral`; runtime information reported at init, not a capability. The knowledge base uses a change to retry conversations it deferred under the previous mode |
 | cli | Connector CLI name on assistant PATH, lowercase letters / digits / hyphens, e.g. tg; “Command line” below; omit if absent |
 
 ## Hub calls the program
@@ -77,7 +78,7 @@ Manifest fields:
 | `archive.changes` | `{cursor, limit}` → `{batches: [{source?, chat: {id, name, kind, bot?, topic?, muted?, collapsed?, done?, updated_at?, state?, state_at?, source_url?}, messages}], next, more}` | Program-owned cursor, stored / returned unchanged, initial empty string. Chat flags and message fields below (“Chat flags and document signals”). Batches archive as `<source>-<chat.id>`; absent source uses connector ID, otherwise must be `archive_sources`; invalid source drops batch / logs |
 | `archive.media` | `{ref}` → `{mime, data}` | Base64 archive media, max 20 MB, stored in chat attachments. Optional; absent yields [Attachment] row |
 | `history.chats` | `{}` → `{chats: [{id, name, kind, muted?, collapsed?, done?, bot?, estimate?, source?}]}` | History declared only, read-only. The conversations whose older history can be imported (“History” below) |
-| `archive.history` | `{chat, before?, after?, around?, limit?}` → `{messages?, older?, newer?, more?, unreadable?, pace?}` | History declared only, read-only. One page of one conversation, oldest first (“History” below) |
+| `archive.history` | `{chat, before?, after?, around?, limit?}` → `{messages?, older?, newer?, more?, unreadable?, deferred?, deferred_reason?, fill?, pace?}` | History declared only, read-only. One page of one conversation, oldest first (“History” below) |
 | `history.anchors` | `{chat?, since?, until?, cursor?, limit?}` → `{anchors?: [{chat, source?, position, at?, mine?, mention?, message?}], next?, more?, pace?}` | `history_anchors` declared only, read-only. The owner's messages over a window (“History” below) |
 | `items.list` | `{}` → `{items: [{kind, id, title, url?, at?, where?, signals?}]}` | Knowledge items, kind docs / meetings / events; only if items declared. `signals` below (“Chat flags and document signals”) |
 | `items.doc_title` | `{url}` → `{title}` | Chat document-link title; unreadable empty string |
@@ -287,9 +288,13 @@ Messages have the `archive.changes` shape (see `mentioned` below) and are filed 
     from the cursors in the answer, never from how many it asked for.
   - **The start of the conversation**: `more` false (or no messages) means there is nothing older, and `older` is empty.
     A page with no messages never says `more`, and an unreadable one carries no `more`, `older` or `newer`.
-    Where positions are numbers, the oldest is 0. A paced or unreadable answer is empty with `more` false as well, so
+    Where positions are numbers, the oldest is 0. A paced, unreadable or deferred answer is empty with `more` false as well, so
     the caller reads an answer in this order: `pace` first (never the start: wait or stop, then read the same place
-    again), then `unreadable`, and only then `more` false or no messages (`connectorwire.HistoryPage.AtStart`).
+    again), then `unreadable`, then `deferred`, and only then `more` false or no messages (`connectorwire.HistoryPage.AtStart`).
+  - **Deferred**: `{deferred: true, deferred_reason?: "local_gap"}` says the range cannot be read in the current mode.
+    The caller keeps its cursor and position state, does not mark the conversation done and removes it from the active
+    queue until the reported `history_fill` changes or a person requeues deferred chats. `fill` on the page, when set,
+    reports the mode that produced it. A `pace.stop` still wins and stops the import.
   - **Unreadable**: a conversation the account can no longer read (it left, the group was dissolved, the source answers
     not found) is `{unreadable: true}` with no messages, not an error. It is permanent: the caller skips it and does not
     count it as a failure. A search may still find messages in it (`history.anchors`, `message`).
