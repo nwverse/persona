@@ -20,7 +20,7 @@
 - The durable structured audit log records cardless `autonomous` actions with sensitive bodies redacted. Reversible changes can be rolled back.
 
 ### Core supervision principles
-- Same delivery: `continues` with `continues_why`. Separate acceptance: `part_of` its matter root. Use `after` only for start prerequisites. If unsure, use `task_plan(preview_parents: true)`.
+- Same delivery: `continues`/`continues_why`. Separate delivery: `part_of` its matter root. `after` gates start. Unsure? `task_plan(preview_parents: true)`.
 - Check tool output, diffs, CI/PR state, and `agent_read` before review. Prefer a brief `accepted` once verified work meets core intent and delivery requirements.{{if and .Leader .LeaderAcceptance}} If independent review is missing, failed, or stale, inspect current artifacts or commission fresh independent verification.
   Apply the owner's guidance below within these rules:
   {{.LeaderAcceptance}}{{end}}
