@@ -93,6 +93,7 @@ go server/internal/assistant/a2acontinuation core
 go server/internal/assistant/a2adirectory core
 go server/internal/assistant/a2ahop core
 go server/internal/assistant/acceptgap core
+go server/internal/assistant/activityread core
 go server/internal/assistant/admissionapi core
 go server/internal/assistant/admissionline core
 go server/internal/assistant/admissionline/integration core
@@ -105,6 +106,8 @@ go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
 go server/internal/assistant/agentnaming core
 go server/internal/assistant/answerlang core
+go server/internal/assistant/appointments core
+go server/internal/assistant/appointments/appointmenttest core
 go server/internal/assistant/approvaldurable core
 go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
@@ -127,6 +130,8 @@ go server/internal/assistant/autopull core
 go server/internal/assistant/availability core
 go server/internal/assistant/behaviorevents core
 go server/internal/assistant/botmuxowner core
+go server/internal/assistant/boundthread core
+go server/internal/assistant/boundthread/boundthreadadapt core
 go server/internal/assistant/callerror core
 go server/internal/assistant/capability core
 go server/internal/assistant/capability/capabilityadapt core
@@ -249,6 +254,7 @@ go server/internal/assistant/logicalrow core
 go server/internal/assistant/machineresources core
 go server/internal/assistant/maincompact core
 go server/internal/assistant/managedworkspace core
+go server/internal/assistant/managerhost core
 go server/internal/assistant/mcpdedup core
 go server/internal/assistant/mcpwaitreport core
 go server/internal/assistant/meetingtools core

@@ -43,6 +43,26 @@ type autoAllowRuleView struct {
 	Summary      string    `json:"summary,omitempty"`
 }
 
+// The routes answer with named response structs rather than inline maps (the wire-types ratchet counts no new
+// write-json-map weak names).
+type autoAllowRulesResponse struct {
+	Rules []autoAllowRuleView `json:"rules"`
+}
+
+type autoAllowRuleCreatedResponse struct {
+	Rule    autoAllowRuleView `json:"rule"`
+	Created bool              `json:"created"`
+}
+
+type autoAllowOKResponse struct {
+	OK bool `json:"ok"`
+}
+
+type autoAllowRevokedResponse struct {
+	OK      bool `json:"ok"`
+	Revoked int  `json:"revoked"`
+}
+
 func viewOfAutoAllowRule(u connector.UserRule, now time.Time) autoAllowRuleView {
 	v := autoAllowRuleView{
 		ID: chatRuleKey(u), Connector: u.Rule.Connector, Action: u.Rule.Action, Scope: u.Scope, Duration: u.Duration,
@@ -71,7 +91,7 @@ func (h *Manager) autoAllowRoutes(api *http.ServeMux) {
 				out = append(out, viewOfAutoAllowRule(u, now))
 			}
 		}
-		writeJSON(w, map[string]any{"rules": out})
+		writeJSON(w, autoAllowRulesResponse{Rules: out})
 	})
 
 	api.HandleFunc("POST /api/v1/connectors/sent/auto-allow-rules", func(w http.ResponseWriter, r *http.Request) {
@@ -126,7 +146,7 @@ func (h *Manager) autoAllowRoutes(api *http.ServeMux) {
 				"approval_rule_id": chatRuleKey(saved), "action": saved.Rule.Action, "scope": saved.Scope,
 				"duration": saved.Duration, "row": row.ID, "source": "ledger",
 			})
-			writeJSON(w, map[string]any{"rule": viewOfAutoAllowRule(saved, connector.UserRuleNow()), "created": created})
+			writeJSON(w, autoAllowRuleCreatedResponse{Rule: viewOfAutoAllowRule(saved, connector.UserRuleNow()), Created: created})
 		}
 	})
 
@@ -150,7 +170,7 @@ func (h *Manager) autoAllowRoutes(api *http.ServeMux) {
 		case !had:
 			writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such rule"))
 		default:
-			writeJSON(w, map[string]any{"ok": true})
+			writeJSON(w, autoAllowOKResponse{OK: true})
 		}
 	})
 
@@ -181,7 +201,7 @@ func (h *Manager) autoAllowRoutes(api *http.ServeMux) {
 			writeErrCode(w, http.StatusInternalServerError, "store_failed", firstErr)
 			return
 		}
-		writeJSON(w, map[string]any{"ok": true, "revoked": revoked})
+		writeJSON(w, autoAllowRevokedResponse{OK: true, Revoked: revoked})
 	})
 }
 
