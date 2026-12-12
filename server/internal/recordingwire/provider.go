@@ -35,7 +35,7 @@ type WritersInCore interface {
 	SummarizeRecordings(ctx context.Context, max int) int
 }
 
-// EnhancementProvider is the optional write/read side behind the three explicitly scoped extension RPCs. *writers.Writers
+// EnhancementProvider is the optional write/read side behind the explicitly scoped extension RPCs. *writers.Writers
 // implements it; NoProvider and other module-off providers do not, so the assistant answers recording_unavailable
 // instead of silently doing nothing. The methods take an already validated recording id and own all path handling.
 type EnhancementProvider interface {

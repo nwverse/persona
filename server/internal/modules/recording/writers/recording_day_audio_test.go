@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -164,4 +165,22 @@ func TestDayAudioCannotConsumeMeeting(t *testing.T) {
 	if n, err := e.AudioRead(recID, 0, make([]byte, 4)); n != 4 || err != nil {
 		t.Fatalf("meeting: %d %v", n, err)
 	}
+}
+
+func TestDayAudioLostDeadline(t *testing.T) {
+	t.Setenv("PERSONA_DAY_AUDIO_STAGING", "1")
+	now := dayClock.Add(time.Hour)
+	e := dayEngine(t, nil, &now)
+	mustPut(t, e, dayID, dayUpload(1, "Text"), now)
+	if _, err := e.PutDayAudio(dayID, 0, pcmAt(0, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(audioDirOf(e, dayID), recordingwire.DayAudioDeadlineFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.PutDayAudio(dayID, 2, pcmAt(2, 2)); !errors.Is(err, ErrTranscriptionFinal) {
+		t.Fatal(err)
+	}
+	e.PruneRecordings(now)
+	assertDayAudioClosed(t, e)
 }

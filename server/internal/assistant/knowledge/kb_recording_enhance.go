@@ -154,7 +154,7 @@ func (c *Component) kbReadRecordingAudioRPC(ctx context.Context, p assistantwire
 		return nil, &rpc.Error{Code: assistantwire.CodeKBAudioNotFound,
 			Message: method + ": the stored audio could not be read as whole samples"}
 	}
-	cursor := from + float64(n/2)/recordingwire.AudioRate
+	cursor := float64(fromSample+int64(n/2)) / recordingwire.AudioRate
 	return &assistantwire.KBReadRecordingAudioResult{
 		ID:              recordingwire.ID(id),
 		Format:          "pcm_s16le",

@@ -20,8 +20,8 @@ func (w *Writers) PutDayAudio(rawID string, from int64, pcm []byte) (held [][2]f
 	if from < 0 || len(pcm) == 0 || len(pcm)%2 != 0 {
 		return nil, ErrBadAudio
 	}
-	end := from + int64(len(pcm)/2)
-	if from >= audioMost || end > audioMost {
+	n := int64(len(pcm) / 2)
+	if from >= audioMost || n > audioMost-from {
 		return nil, ErrAudioFull
 	}
 	e := w.engine()
@@ -69,7 +69,7 @@ func (w *Writers) PutDayAudio(rawID string, from int64, pcm []byte) (held [][2]f
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, rec.closeFileLocked()) }()
-	for _, m := range rec.missingLocked(from, end) {
+	for _, m := range rec.missingLocked(from, from+n) {
 		if err := rec.putLocked(st, id, m[0], pcm[(m[0]-from)*2:(m[1]-from)*2]); err != nil {
 			return nil, err
 		}

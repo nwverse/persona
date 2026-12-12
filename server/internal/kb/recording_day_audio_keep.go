@@ -17,17 +17,46 @@ func (s *Store) dayAudioDir(id recordingwire.ID) string {
 }
 
 func (s *Store) dayAudioDeadlineLocked(id recordingwire.ID) (time.Time, error) {
-	raw, err := os.ReadFile(filepath.Join(s.dayAudioDir(id), recordingwire.DayAudioDeadlineFile))
-	if os.IsNotExist(err) {
-		return time.Time{}, nil
+	dir := s.dayAudioDir(id)
+	// Never follow a linked attachment tree when staging or expiring audio.
+	for _, path := range []string{filepath.Dir(dir), dir} {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			return time.Time{}, nil
+		}
+		if err != nil {
+			return time.Time{}, err
+		}
+		if !info.IsDir() {
+			return time.Time{}, errors.New("invalid audio directory")
+		}
 	}
+	marker := filepath.Join(dir, recordingwire.DayAudioDeadlineFile)
+	info, err := os.Lstat(marker)
+	if os.IsNotExist(err) {
+		// A crash before the first durable marker cannot have committed PCM.
+		// Never extend the lifetime of orphaned chunks by starting a fresh window.
+		files, err := os.ReadDir(dir)
+		if err != nil || len(files) == 0 {
+			return time.Time{}, err
+		}
+		return time.Unix(0, 0), nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return time.Time{}, errors.New("invalid audio deadline file")
+	}
+	raw, err := os.ReadFile(marker)
 	if err != nil {
 		return time.Time{}, err
 	}
 	due, err := time.Parse(time.RFC3339Nano, string(raw))
 	if err != nil || due.IsZero() {
+		// A closed or damaged marker is already expired.
 		return time.Unix(0, 0), nil
-	} // damaged or closed
+	}
 	return due, nil
 }
 
