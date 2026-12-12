@@ -180,9 +180,13 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 	if caller != "" {
 		foreignSpace = identity.SpaceAt(cwd)
 	}
+	mainAssistant := identity.IsMainAssistantDir(cwd)
+	if workspace == workspaceScratch && hasMachine && assistantWorkspace(m, cwd) {
+		mainAssistant = true // the older scratch guard also understood a custom data directory and Space roots
+	}
 	result := dispatchworkspaceadapt.Resolve(dispatchworkspaceadapt.Record{
 		CallerSpace: caller, SpaceDir: spaceDir, Cwd: cwd, Workspace: workspace,
-		ForeignSpace: foreignSpace, MainAssistant: identity.IsMainAssistantDir(cwd),
+		ForeignSpace: foreignSpace, MainAssistant: mainAssistant,
 	})
 	switch result.Failure {
 	case "":
