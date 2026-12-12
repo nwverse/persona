@@ -77,5 +77,12 @@ People and Agents follow the same steps, each with their own GitHub account. Tem
   (`scripts/ci/changed_ratchets.py`); `python3 scripts/ci/lower_baselines.py` is tidying anyone can run
   (`docs/operations/testing.md`, "Count ratchets"). The Apple ratchets (`TokenRatchetTests`, the perf and isolation baselines) still
   fail on a fall.
+- Packaged runtime size (`TestDistBudget`, release-only tag `releasecheck`): a change under `integrations/` or
+  `server/internal/runtimepkg/` that grows the generated packages must land the measured ceiling raise in the same PR (or an
+  immediately following accounting PR before the next release column), updating the `const budget` and its dated byte-delta
+  comment in `server/internal/runtimepkg/dist_budget_test.go`. Reproduce with
+  `cd server && GOTOOLCHAIN=auto go test -tags releasecheck -count=1 -run '^TestDistBudget$' -v ./internal/runtimepkg`;
+  the PR-time `Dist budget` check runs the same `scripts/ci/dist_budget_check.sh` on every PR (its fixed check name is kept
+  path-unfiltered so it can be added to main branch protection as a required status check).
 - Releases: `docs/operations/release.md`. After `scripts/release/release.sh` uploads, run `python3 scripts/release/asc_testflight.py wait 45 <build number>`:
   it adds the build to the internal group and to the external group with Beta App Review. Report the build number and review status only after both.

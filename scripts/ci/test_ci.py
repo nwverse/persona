@@ -276,12 +276,10 @@ class ManualWorkflowTests(unittest.TestCase):
             # #28097: once a day, the full CI run with the server test shards that release selection requires.
             'ci-server-tests.yml': {'schedule': [{'cron': '15 1 * * *'}]},
             # #26618/#26617: the Dist budget preflight also runs on PRs touching the budget inputs.
-            'budget-check.yml': {'pull_request': {'paths': [
-                'integrations/**',
-                'server/internal/runtimepkg/**',
-                'scripts/ci/dist_budget_check.sh',
-                '.github/workflows/budget-check.yml',
-            ]}},
+            # #26987: the paths filter was removed so the fixed check name exists on every PR and can
+            # be required by branch protection; the gate itself is cheap (~1s). Under BaseLoader a
+            # bare `pull_request:` key parses to an empty string.
+            'budget-check.yml': {'pull_request': ''},
         }
         for workflow in workflows:
             with self.subTest(workflow=workflow.name):
