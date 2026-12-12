@@ -94,7 +94,6 @@ func decodeFacts(t *testing.T, raw json.RawMessage, sessions []proto.Session, lo
 		t.Fatal(err)
 	}
 	f.Sessions, f.Loc = sessions, loc
-	f.TodosV2 = true
 	return f
 }
 

@@ -14,7 +14,7 @@ func closeoutFacts(status proto.CloseoutStatus) Facts {
 	if status != "" {
 		work.Closeout = &proto.Closeout{Status: status, Waiting: "the release owner"}
 	}
-	return Facts{TodosV2: true, ID: "task", Title: "Check the release", Origin: "main", CreatedAt: at, UpdatedAt: at,
+	return Facts{ID: "task", Title: "Check the release", Origin: "main", CreatedAt: at, UpdatedAt: at,
 		Agents:      []Agent{{MachineID: "box", SessionID: "worker", LinkedAt: &at, Title: "Release check"}},
 		Supervision: &Supervision{State: reviewPending, UpdatedAt: at},
 		Sessions: []proto.Session{{MachineID: "box", SessionID: "worker", Title: "Release check",

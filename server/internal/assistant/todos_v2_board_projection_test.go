@@ -699,7 +699,6 @@ func TestTodosV2RepoGatePromotesBoundOpenPRToWaitingNotDraftOrRef(t *testing.T) 
 	facts := make([]projection.Facts, len(list))
 	for i, row := range list {
 		facts[i] = projectionFacts(row, nil, nil)
-		facts[i].TodosV2 = true
 	}
 	views, waits := projection.ViewsAndWaits(facts, base)
 
@@ -747,11 +746,11 @@ func TestTodosV2BoardFilesUnseenDeliveriesUnderDone(t *testing.T) {
 	}
 	accepted := &projection.Supervision{Supervisor: "conv_main", State: reviewAccepted}
 	facts := []projection.Facts{
-		{ID: "todo_recent", CreatedAt: recent, UpdatedAt: recent, DoneAt: &recent, DoneBy: db.DoneByReview, TodosV2: true,
+		{ID: "todo_recent", CreatedAt: recent, UpdatedAt: recent, DoneAt: &recent, DoneBy: db.DoneByReview,
 			Supervision: accepted, Canonical: display("todo_recent", db.TodoStateRow{Legacy: db.TodoStateLegacy{DoneAt: &recent, DoneBy: db.DoneByReview}})},
-		{ID: "todo_old", CreatedAt: old, UpdatedAt: old, DoneAt: &old, DoneBy: db.DoneByReview, TodosV2: true,
+		{ID: "todo_old", CreatedAt: old, UpdatedAt: old, DoneAt: &old, DoneBy: db.DoneByReview,
 			Supervision: accepted, Canonical: display("todo_old", db.TodoStateRow{Legacy: db.TodoStateLegacy{DoneAt: &old, DoneBy: db.DoneByReview}})},
-		{ID: "todo_decision", CreatedAt: old, UpdatedAt: askedAt, TodosV2: true,
+		{ID: "todo_decision", CreatedAt: old, UpdatedAt: askedAt,
 			Supervision: &projection.Supervision{State: reviewNeedsUser},
 			Ask:         &projection.Ask{AskedAt: askedAt, Outcome: outcomeDecide, Question: "Which date works?", Verdict: "Confirm the workshop date"},
 			Canonical: display("todo_decision", db.TodoStateRow{State: db.TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner",
@@ -794,7 +793,7 @@ func TestTodoProjectionGateAndBlockersGolden(t *testing.T) {
 	facts := make([]projection.Facts, len(rows))
 	for index, row := range rows {
 		facts[index] = projectionFacts(row, nil, time.UTC)
-		applyTodosV2FactsConfig(&facts[index], Settings{TodosV2: new(false)})
+		applyTodoProjectionSettings(&facts[index], Settings{TodosV2: new(false)})
 	}
 	views, waits := projection.ViewsAndWaits(facts, now)
 	wantGate := &assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindPrMerge, WaitingOn: "PR #42", URL: url,
@@ -816,7 +815,7 @@ func TestTodoProjectionExternalActivityGolden(t *testing.T) {
 	row := listedTodo{Todo: Todo{ID: "todo_work", CreatedAt: created, UpdatedAt: created, Quiet: true,
 		ExternalRun: &assistantwire.TodoExternalRun{Source: "workflow", RunID: "run-1", Status: assistantwire.TodoExternalRunStatusWaiting, UpdatedAt: now}}}
 	facts := projectionFacts(row, nil, time.UTC)
-	applyTodosV2FactsConfig(&facts, Settings{TodosV2: new(false)})
+	applyTodoProjectionSettings(&facts, Settings{TodosV2: new(false)})
 	for _, canonical := range []*assistantwire.TodoDisplayState{nil, {Section: "todo", Lifecycle: "open", ExecutionState: "idle"}} {
 		facts.Canonical = canonical
 		view := projection.View(facts, now)
