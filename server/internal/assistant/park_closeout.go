@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -33,9 +33,9 @@ type automaticPark struct {
 }
 
 var (
-	reportedWaitDeadline = parkwatch.ReportedWaitDeadline
-	reportedTimedAction  = parkwatch.ReportedTimedAction
-	reportedWaitIntent   = parkwatch.ReportedWaitIntent
+	reportedWaitDeadline = taskapp.ReportedWaitDeadline
+	reportedTimedAction  = taskapp.ReportedTimedAction
+	reportedWaitIntent   = taskapp.ReportedWaitIntent
 )
 var closeoutSource = lazyre.New(`https?://[^\s<>"]+`)
 var closeoutPRWait = lazyre.New(`(?i)\b(review|reviews|re-review|merge|merging)\b`)
