@@ -3,7 +3,7 @@
 // server/internal/assistant/task_read_detail.go, task_reads.go, task_writes.go,
 // and server/internal/assistantwire/task_{reads,writes,timeline}.go.
 
-import type { TodoStillRunning } from "../../lib/todo-view-wire";
+import type { TodoStillRunning, TodoSummary } from "../../lib/todo-view-wire";
 import type { BriefCriterion, TaskBrief } from "../../lib/brief";
 import type { Supervision } from "../../lib/supervision";
 import type { ExternalBinding, ExternalPolicy, ExternalRef } from "../external-sources/api";
@@ -14,7 +14,7 @@ import type {
   TaskListCounts,
   TaskManagerID,
   TaskPageCursor,
-  TaskSummary,
+  TaskSummary as WireTaskSummary,
   TaskTitle,
   UnknownCoreTaskPhase,
 } from "../../lib/task-core-wire";
@@ -52,6 +52,18 @@ export {
   taskManagerID,
   taskPageCursor,
 } from "../../lib/task-core-wire";
+export interface TaskSummary extends WireTaskSummary {
+  outside_executing?: boolean;
+  outside_option?: string;
+  waiting_kind?: string;
+  waiting_on?: string;
+  done_reason?: string;
+  merged_into?: string;
+  lifecycle_protected?: boolean;
+  root_key?: string;
+  view?: TodoSummary;
+}
+
 export type {
   CoreTaskPhase,
   TaskID,
@@ -59,7 +71,6 @@ export type {
   TaskListCounts,
   TaskManagerID,
   TaskPageCursor,
-  TaskSummary,
   TaskTitle,
   UnknownCoreTaskPhase,
 };

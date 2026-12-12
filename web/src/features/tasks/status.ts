@@ -33,8 +33,29 @@ export function taskIdleText(task: Pick<TaskSummary, "phase" | "idle">): string 
   return typeof reason === "string" ? idleWords(reason) : undefined;
 }
 
+export function isOutsideExecutingTask(
+  task: Pick<TaskSummary, "phase" | "outside_executing" | "view">,
+): boolean {
+  if (task.phase === "done" || task.phase === "cancelled") return false;
+  return Boolean(task.outside_executing || task.view?.line?.key === "outside_decided_executing");
+}
+
+export function outsideExecutingTaskLabel(
+  task: Pick<TaskSummary, "outside_executing" | "outside_option" | "waiting_on" | "view">,
+): string | undefined {
+  if (!task.outside_executing && task.view?.line?.key !== "outside_decided_executing") return undefined;
+  const waitingOn = task.waiting_on?.trim();
+  if (waitingOn) return waitingOn;
+  const option = task.outside_option?.trim() || task.view?.line?.args?.option?.trim();
+  if (option) return t("todos.outside_decided_executing", { option });
+  return t("todos.outside_decided_executing_plain");
+}
+
 /** The task's status label: why it is idle when the hub says, else its phase. */
-export function taskStatusLabel(task: Pick<TaskSummary, "phase" | "idle">): string {
+export function taskStatusLabel(task: Pick<TaskSummary, "phase" | "idle" | "outside_executing" | "outside_option" | "waiting_on" | "view">): string {
+  if (isOutsideExecutingTask(task)) {
+    return outsideExecutingTaskLabel(task) ?? t("todos.outside_decided_executing_plain");
+  }
   const idle = taskIdleText(task);
   if (idle) return idle;
   const phase = parseCoreTaskPhase(task.phase);
