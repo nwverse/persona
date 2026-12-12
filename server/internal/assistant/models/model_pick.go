@@ -673,7 +673,7 @@ func (c *Component) pickedModelRefusal(ctx context.Context, machine, launcher, m
 		}
 		res, err = c.AskLauncherModels(cctx, machine, launcher, true)
 		// A failed probe follows the ordinary fixed-channel policy below.
-		if err == nil && res.Locked == "" {
+		if err == nil && res.Locked == "" && len(res.Models) > 0 {
 			if !slices.ContainsFunc(res.Models, offers) {
 				return c.modelNotOfferedError(ctx, machine, launcher, wire, availableAgentModelIDs(res.Models))
 			}

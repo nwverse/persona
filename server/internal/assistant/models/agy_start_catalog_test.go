@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"testing"
 
@@ -104,5 +105,28 @@ func TestAssistantCatalogLeavesAgyPicksToLauncher(t *testing.T) {
 	got := d.executionCatalog("", i18n.En)
 	if len(got.Channels) != 1 || !slices.Equal(got.Channels[0].Runtimes, []string{"codex"}) || !slices.Equal(ch.Runtimes, []string{"agy", "codex"}) {
 		t.Fatalf("channels: %+v, source: %+v", got.Channels, ch)
+	}
+}
+
+func TestAgyEmptyCatalogAfterRefreshKeepsNoModelRefusal(t *testing.T) {
+	c, h, _ := modelService(t)
+	var calls []bool
+	h.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {
+		var req struct{ Refresh bool }
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		calls = append(calls, req.Refresh)
+		return proto.LauncherModels{Agent: "agy", Models: []proto.AgentModel{}}, nil
+	})
+	const model = "gemini-test-empty"
+	err := c.CheckPickedStartModel(t.Context(), "server", "agy", model, map[string]any{"model": model})
+	var pick *PickError
+	var msg *i18n.Message
+	if !errors.As(err, &pick) || pick.Status != http.StatusBadRequest || !errors.As(err, &msg) || msg.Key != "assistant-model_pick.err_no_model" {
+		t.Fatalf("empty catalog should refuse model selection with HTTP 400, got %v", err)
+	}
+	if !slices.Equal(calls, []bool{false, true}) {
+		t.Fatalf("refresh flags = %v, want [false true]", calls)
 	}
 }
