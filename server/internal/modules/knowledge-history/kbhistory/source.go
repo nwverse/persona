@@ -427,7 +427,8 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 			localAt, localHold := d.preparePacer(d.localPacer, now)
 			workAt, workHold, workWaitPacer := localAt, localHold, d.localPacer
 			if delay > 0 {
-				if retryAt := now.Add(delay); retryAt.After(workAt) {
+				retryAt := now.Add(delay)
+				if workHold == "" || retryAt.After(workAt) {
 					workAt, workHold, workWaitPacer = retryAt, "retry_wait", nil
 				}
 			}

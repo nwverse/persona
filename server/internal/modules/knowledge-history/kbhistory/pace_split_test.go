@@ -601,3 +601,88 @@ func TestHistoryFillSwitchHonorsRemoteQuietImmediately(t *testing.T) {
 		t.Fatalf("page 2 after switch to ephemeral ran at %v before remote quiet ended at %v", pageTimes[1], remoteUntil)
 	}
 }
+
+// Regression test for dual-track retry_wait when all chats are in retry backoff (delay > 0), localHold is empty,
+// and the remaining retry window is shorter than localPacer's next interval (e.g. 50 ms < 100-300 ms). The loop
+// must enter retry_wait rather than falling through to work[i] (where i may equal len(work)) or reading before retryAt.
+func TestHistoryDualTrackShortRetryWaitDoesNotPanicOrReadEarly(t *testing.T) {
+	for _, remoteState := range []string{"careful", "quiet"} {
+		t.Run(remoteState, func(t *testing.T) {
+			src := &fakeHistory{
+				info:  assistantwire.ArchiveSource{ID: testSource, History: true, HistoryAnchors: true, HistoryFill: "local"},
+				chats: []connectorwire.HistoryChat{{ID: "a", Kind: "dm"}, {ID: "g", Kind: "group"}},
+				convs: map[string][]kb.SourceMessage{
+					"a": historyConv("a", 30, recentStart(30, time.Hour), time.Hour),
+					"g": historyConv("g", 11, recentStart(11, time.Minute), time.Minute),
+				},
+			}
+			src.convs["g"][5].Mentioned = true
+
+			ht := newHistoryTest(t, src)
+			ht.cfg.Sources[0].Profile = historyProfileCareful
+			noQuiet := assistantwire.KBRange{0, 0}
+			ht.cfg.Sources[0].QuietPeriodsPerDay = &noQuiet
+			ht.selection(func(s *kb.Selection) {
+				days := 3
+				s.History = map[string]kb.HistorySelection{testSource: {BackDays: &days}}
+			})
+			ht.plan(true, nil)
+			cut, end := ht.e.CutoffFor(3), ht.clock.Now()
+			writeLegacyAnchorCache(t, ht.data, &historyAnchorsCache{
+				Source: testSource, Since: cut,
+				Years: []historyAnchorYear{{Year: end.Year(), Since: cut, Until: end,
+					Periods: []historyAnchorPeriod{{Since: cut, Until: end}}}},
+			})
+
+			var retryAt time.Time
+			var secondLocalAt time.Time
+			src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+				if q.Chat == "a" {
+					if n == 1 {
+						return connectorwire.HistoryPage{Deferred: true, Retry: true, DeferredReason: "local_gap"}, nil, true
+					}
+					if secondLocalAt.IsZero() {
+						secondLocalAt = src.clock.Now()
+					}
+				}
+				return connectorwire.HistoryPage{}, nil, false
+			}
+			src.anchorHook = func(q connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error, bool) {
+				if q.Cursor == "" {
+					retryAt = ht.state("a").RetryAt
+					if retryAt.IsZero() {
+						t.Fatal("expected chat a to have a retry deadline before anchor search")
+					}
+					// Advance to 50 ms before retryAt so delay (50 ms) < localPacer interval (100-300 ms) while
+					// workLoop's index i == len(work) == 1.
+					if gap := retryAt.Add(-50 * time.Millisecond).Sub(ht.clock.Now()); gap > 0 {
+						ht.clock.Advance(gap)
+					}
+					if remoteState == "quiet" {
+						ht.d.remotePacer.notBefore = retryAt.Add(time.Hour)
+						ht.d.remotePacer.waiting = "quiet"
+						ht.d.remotePacer.notBeforeLogged = true
+					}
+					hit := connectorwire.HistoryAnchor{Chat: "g", Position: "5", Mention: true, At: src.convs["g"][5].At}
+					return connectorwire.HistoryAnchors{Anchors: []connectorwire.HistoryAnchor{hit}, More: true, Next: "p2"}, nil, true
+				}
+				return connectorwire.HistoryAnchors{}, nil, true
+			}
+
+			ht.run()
+
+			if secondLocalAt.IsZero() {
+				t.Fatal("chat a was never retried")
+			}
+			if secondLocalAt.Before(retryAt) {
+				t.Fatalf("chat a retried early at %v before retryAt %v", secondLocalAt, retryAt)
+			}
+			if st := ht.state("a"); st.State != kb.HistoryDone {
+				t.Fatalf("chat a state %+v, want done", st)
+			}
+			if st := ht.state("g"); st.State != kb.HistoryDone {
+				t.Fatalf("chat g state %+v, want done", st)
+			}
+		})
+	}
+}
