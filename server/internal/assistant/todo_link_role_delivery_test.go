@@ -181,8 +181,19 @@ func TestReferenceReportPRDoesNotBlockThroughStage(t *testing.T) {
 	if got := todoNow(s, todo.ID).PRURL; got != foreignPR {
 		t.Fatalf("legacy stage PR = %q, want %q", got, foreignPR)
 	}
-	if _, err := acceptReview(s, todo.ID, nil); err != nil {
+	if _, err := s.qualifyDelivery(ctx, todoNow(s, todo.ID)); err != nil {
 		t.Fatalf("a reference PR tracked by the stage blocked acceptance: %v", err)
+	}
+	st := s.store().(*repositorystore.Store)
+	set, err := st.TodoRepositories(ctx, todo.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SetTodoRepositoryLinks(ctx, todo.ID, set.Repositories[0].RepoID, repository.LinksInput{ExpectedRevision: &set.Revision, Links: []repository.LinkInput{}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acceptReview(s, todo.ID, nil); err != nil {
+		t.Fatalf("a removed PR re-entered through the old stage: %v", err)
 	}
 	if todoNow(s, todo.ID).DoneAt == nil {
 		t.Fatal("task stayed open although its only reported PR was a reference")

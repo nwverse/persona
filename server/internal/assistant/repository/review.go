@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ type ReviewStatus struct {
 	State          string
 	Title          string
 	Draft          bool
+	DraftKnown     bool
 	MergeCommit    string
 	TerminalAt     time.Time // when it merged or closed, if the host supplies a timestamp
 	UpdatedAt      time.Time
@@ -61,6 +63,44 @@ func CanonicalPR(raw string) string {
 	return raw
 }
 
+func PreserveDelivery(current TaskSet, revision *int64, repoID string, edits []TaskInput) error {
+	if revision == nil || *revision != current.Revision {
+		return Problem("revision_conflict")
+	}
+	for _, row := range current.Repositories {
+		if repoID != "" && row.RepoID != repoID {
+			continue
+		}
+		index := slices.IndexFunc(edits, func(edit TaskInput) bool { return edit.RepoID == row.RepoID })
+		var next []TaskLink
+		if index >= 0 {
+			input := edits[index].Links
+			if input == nil {
+				continue
+			}
+			links, err := NormalizeLinks(row.SourceSnapshot.Identity, input)
+			if err != nil {
+				return err
+			}
+			ReconcileLinkEdits(row.Links, links, input)
+			next = links
+		}
+		for _, old := range row.Links {
+			role, _ := NormalizeLinkRole(old.Role)
+			if role != LinkRoleDelivery || old.Kind != "pull_request" && old.Kind != "issue" {
+				continue
+			}
+			if !slices.ContainsFunc(next, func(link TaskLink) bool {
+				role, _ := NormalizeLinkRole(link.Role)
+				return link.Kind == old.Kind && link.CanonicalURL == old.CanonicalURL && role == LinkRoleDelivery
+			}) {
+				return fmt.Errorf("only the owner can remove or reclassify an existing delivery: %s; keep the link or ask the owner to change it", old.CanonicalURL)
+			}
+		}
+	}
+	return nil
+}
+
 // LinkedDeliveryRefs splits saved task repository links into delivery PRs, delivery issues and excluded reference PR keys.
 func LinkedDeliveryRefs(repos []TaskRepository, prKey func(string) string) (prs []TaskLink, issues []string, referencePRs map[string]bool) {
 	referencePRs = map[string]bool{}
@@ -74,9 +114,9 @@ func LinkedDeliveryRefs(repos []TaskRepository, prKey func(string) string) (prs 
 			switch l.Kind {
 			case "pull_request":
 				role, _ := NormalizeLinkRole(l.Role)
-				if role == LinkRoleReference {
+				if role != LinkRoleDelivery {
 					referencePRs[prKey(u)] = true
-				} else if role == LinkRoleDelivery {
+				} else {
 					prs = append(prs, l)
 				}
 			case "issue":

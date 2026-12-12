@@ -182,6 +182,10 @@ func (s *Service) describeTodoRepositories(ctx context.Context, set repository.T
 	return set, nil
 }
 func (s *Service) setTodoRepositories(ctx context.Context, id string, in repository.SetInput) (repository.TaskSet, error) {
+	return s.writeTodoRepositories(ctx, id, in, false)
+}
+
+func (s *Service) writeTodoRepositories(ctx context.Context, id string, in repository.SetInput, protectDelivery bool) (repository.TaskSet, error) {
 	st, ok := s.store().(todoRepositoryStore)
 	if !ok {
 		return repository.TaskSet{}, repository.Problem("store_unavailable")
@@ -195,6 +199,11 @@ func (s *Service) setTodoRepositories(ctx context.Context, id string, in reposit
 	}
 	if err := s.resolveSetInput(ctx, id, in); err != nil {
 		return repository.TaskSet{}, err
+	}
+	if protectDelivery {
+		if err := repository.PreserveDelivery(before, in.ExpectedRevision, "", in.Repositories); err != nil {
+			return repository.TaskSet{}, err
+		}
 	}
 	set, err := st.SetTodoRepositories(ctx, id, in)
 	if err != nil {
@@ -214,6 +223,10 @@ func (s *Service) setTodoRepositories(ctx context.Context, id string, in reposit
 	return s.describeTodoRepositories(ctx, set)
 }
 func (s *Service) setTodoRepositoryLinks(ctx context.Context, id, repoID string, in repository.LinksInput) (repository.TaskSet, error) {
+	return s.writeTodoRepositoryLinks(ctx, id, repoID, in, false)
+}
+
+func (s *Service) writeTodoRepositoryLinks(ctx context.Context, id, repoID string, in repository.LinksInput, protectDelivery bool) (repository.TaskSet, error) {
 	st, ok := s.store().(todoRepositoryStore)
 	if !ok {
 		return repository.TaskSet{}, repository.Problem("store_unavailable")
@@ -227,6 +240,11 @@ func (s *Service) setTodoRepositoryLinks(ctx context.Context, id, repoID string,
 	}
 	if err := s.resolveLinksInput(ctx, id, repoID, in); err != nil {
 		return repository.TaskSet{}, err
+	}
+	if protectDelivery {
+		if err := repository.PreserveDelivery(before, in.ExpectedRevision, repoID, []repository.TaskInput{{RepoID: repoID, Links: in.Links}}); err != nil {
+			return repository.TaskSet{}, err
+		}
 	}
 	set, err := st.SetTodoRepositoryLinks(ctx, id, repoID, in)
 	if err != nil {
@@ -332,12 +350,12 @@ func (s *Service) toolTodoRepositories(ctx context.Context, machine, self, name 
 		if in.RepoID != "" || in.Links != nil {
 			return "", repository.Problem("invalid")
 		}
-		set, err = s.setTodoRepositories(ctx, todo.ID, repository.SetInput{ExpectedRevision: in.ExpectedRevision, ExpectedCatalogRevision: in.ExpectedCatalogRevision, Repositories: in.Repositories})
+		set, err = s.writeTodoRepositories(ctx, todo.ID, repository.SetInput{ExpectedRevision: in.ExpectedRevision, ExpectedCatalogRevision: in.ExpectedCatalogRevision, Repositories: in.Repositories}, todo.Supervision != nil)
 	} else {
 		if in.Repositories != nil || in.ExpectedCatalogRevision != nil || in.RepoID == "" {
 			return "", repository.Problem("invalid")
 		}
-		set, err = s.setTodoRepositoryLinks(ctx, todo.ID, in.RepoID, repository.LinksInput{ExpectedRevision: in.ExpectedRevision, Links: in.Links})
+		set, err = s.writeTodoRepositoryLinks(ctx, todo.ID, in.RepoID, repository.LinksInput{ExpectedRevision: in.ExpectedRevision, Links: in.Links}, todo.Supervision != nil)
 	}
 	if err != nil {
 		return "", s.taskRepositoryToolError(ctx, err)

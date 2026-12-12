@@ -5,6 +5,35 @@ import (
 	"testing"
 )
 
+func TestPreserveDeliveryOnlyProtectsExistingObligations(t *testing.T) {
+	for _, url := range []string{"https://github.com/example/app/pull/2", "https://github.com/example/app/issues/2"} {
+		identity, link, err := ParseTaskLink(url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := TaskRepository{RepoID: "app", SourceSnapshot: SourceSnapshot{Identity: identity}, Links: []TaskLink{link}}
+		set := TaskSet{Revision: 2, Repositories: []TaskRepository{row}}
+		for _, edit := range []struct {
+			rows    []TaskInput
+			blocked bool
+		}{
+			{[]TaskInput{}, true},
+			{[]TaskInput{{RepoID: "app", Links: []LinkInput{}}}, true},
+			{[]TaskInput{{RepoID: "app", Links: []LinkInput{{URL: url, Role: LinkRoleReference}}}}, true},
+			{[]TaskInput{{RepoID: "app"}}, false},
+			{[]TaskInput{{RepoID: "app", Links: []LinkInput{{URL: url, Title: "Edited"}}}}, false},
+		} {
+			if err := PreserveDelivery(set, &set.Revision, "", edit.rows); (err != nil) != edit.blocked {
+				t.Errorf("%s: %+v: %v", url, edit.rows, err)
+			}
+		}
+		set.Repositories[0].Links[0].Role = LinkRoleReference
+		if err := PreserveDelivery(set, &set.Revision, "app", []TaskInput{{RepoID: "app", Links: []LinkInput{}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestTaskLinkURLAndIdentityUseTheSameNormalization(t *testing.T) {
 	for _, raw := range []string{
 		"http://gitlab.example.com/Team/Api/-/issues/7",
