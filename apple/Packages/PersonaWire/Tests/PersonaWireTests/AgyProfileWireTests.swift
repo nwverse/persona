@@ -64,8 +64,11 @@ struct AgyProfileWireTests {
     }
 
     @Test func patchBodyEncodesAndFlagsConfirmation() throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+
         let explicit = AgyProfilesPatchBody(poolMode: .explicit)
-        let explicitJson = try JSONEncoder().encode(explicit)
+        let explicitJson = try encoder.encode(explicit)
         #expect(String(data: explicitJson, encoding: .utf8) == #"{"pool_mode":"explicit"}"#)
         #expect(!explicit.needsConfirmation())
 
@@ -75,7 +78,7 @@ struct AgyProfileWireTests {
         #expect(pooledRisky.needsConfirmation())
 
         let withConfirm = AgyProfilesPatchBody(poolMode: .pooled, confirmNonIsolated: true)
-        let json = try JSONEncoder().encode(withConfirm)
-        #expect(String(data: json, encoding: .utf8) == #"{"pool_mode":"pooled","confirm_non_isolated":true}"#)
+        let json = try encoder.encode(withConfirm)
+        #expect(String(data: json, encoding: .utf8) == #"{"confirm_non_isolated":true,"pool_mode":"pooled"}"#)
     }
 }
