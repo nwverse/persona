@@ -1992,8 +1992,8 @@ export interface SettingsCheckResult {
 export type HubRole = "center" | "member" | (string & {});
 export const HUB_ROLES = ["center", "member"] as const;
 
-export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | "memory_applicability" | "memory_applicability_reincluded" | "assistant_session_places" | "style_cards" | (string & {});
-export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards"] as const;
+export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | "memory_applicability" | "memory_applicability_reincluded" | "assistant_session_places" | "style_cards" | "appointments" | "model_candidate_effort" | (string & {});
+export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort"] as const;
 
 /**
  * What the hub sends first. The extension is under extension; hubs before the rename (#1844) send it as plugin, newer
@@ -9286,6 +9286,40 @@ export type ModelRole = "user" | "assistant" | (string & {});
 export const MODEL_ROLES = ["user", "assistant"] as const;
 
 /**
+ * A candidate's requested reasoning effort. off asks the provider to turn thinking off through each protocol's
+ * standard no-thinking encoding; minimal is for protocols that express it, while low through max select a level. The
+ * hub applies the model and provider catalog's compatibility rules and omits the result's effort when the requested
+ * value cannot take effect.
+ */
+export type ModelEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const MODEL_EFFORTS: readonly ModelEffort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** A ModelEffort this app does not know, kept as it came. */
+export interface UnknownModelEffort {
+  unknown: string;
+}
+
+/** A raw ModelEffort: one this app knows, or UnknownModelEffort with the raw value. */
+export function parseModelEffort(raw: string): ModelEffort | UnknownModelEffort {
+  const known = MODEL_EFFORTS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownModelEffort = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * One candidate model of model.complete with its optional reasoning effort. The models are tried in list order, as
+ * with the legacy models field.
+ */
+export interface ModelCandidate {
+  /** A model id offered by a provider the user configured in Settings › Model providers. */
+  model: string;
+  effort?: ModelEffort;
+}
+
+/**
  * model.complete (models): one answer to a conversation that starts and ends with the user's turn, the turns
  * alternating.
  */
@@ -9313,11 +9347,19 @@ export interface ModelCompleteParams {
    * data {model}, nothing sent). One candidate that fails answers with its own error; when two or more all fail the
    * error is model_candidates_failed. timeout_seconds bounds each candidate; the whole call stops at 600 seconds. The
    * user can switch these lists off (the result then has no candidate) or replace them with a list of their own
-   * (candidate names the user's model) on the extension's purpose in Settings › Model configuration. Without models
-   * the call runs on the purpose's model, as it always did; a hub older than this field answers invalid_params
+   * (candidate names the user's model) on the extension's purpose in Settings › Model configuration. Without either
+   * list or a user override the call runs on the purpose's model; a hub older than this field answers invalid_params
    * (unknown field "models").
    */
   models?: string[];
+  /**
+   * Ordered candidate models with an optional per-candidate effort (hub capability model_candidate_effort). It is
+   * mutually exclusive with models, has 1 to 8 entries, and each model id appears at most once in the list. The same
+   * failover, timeout and user candidate-mode rules as models apply. When the purpose's candidate mode is off or
+   * custom, this request list is ignored exactly as models is. A hub without model_candidate_effort answers
+   * invalid_params (unknown field "candidates"); send models instead.
+   */
+  candidates?: ModelCandidate[];
 }
 
 /**
@@ -9341,10 +9383,16 @@ export interface ModelCompleteResult {
   model: string;
   /** end_turn, or max_tokens when the answer was cut off. */
   stop_reason: string;
-  /** What the call spent; with models, every attempt's requests together. */
+  /** What the call spent; including every candidate attempt. */
   usage: ModelUsage;
-  /** With models (or the user's own list): the candidate that answered. */
+  /** The model that answered from models, candidates or the user's own list. */
   candidate?: string;
+  /**
+   * Only for a request that used candidates and whose answering candidate named an effort: the effective reasoning
+   * level for that call after the model and provider capability rules. Omitted when that candidate named no effort or
+   * the requested value could not take effect. Never added to a legacy models response.
+   */
+  effort?: ModelEffort;
   /** The candidates that failed before it, in order. */
   attempts?: ModelAttempt[];
 }
@@ -9355,6 +9403,12 @@ export interface ModelCompleteResult {
  */
 export interface ModelAttempt {
   model: string;
+  /**
+   * Only for a request that used candidates and this failed candidate named an effort: the effective reasoning level
+   * for its attempt. Omitted when it named no effort, could not be called, or the requested value could not take
+   * effect.
+   */
+  effort?: ModelEffort;
   code: string;
   message: string;
   /** model_paused: when its connection lets go, an RFC 3339 time. */
@@ -13537,6 +13591,108 @@ export interface StyleProposalStatus {
   reason?: string;
 }
 
+/**
+ * The program's reference, private to this installation.
+ */
+export type AppointmentRef = string & { readonly __brand: "AppointmentRef" };
+/** A AppointmentRef from its raw string. */
+export function appointmentRef(raw: string): AppointmentRef {
+  return raw as AppointmentRef;
+}
+
+/**
+ * Opaque host-issued booking handle, not a to-do ID.
+ */
+export type AppointmentBinding = string & { readonly __brand: "AppointmentBinding" };
+/** A AppointmentBinding from its raw string. */
+export function appointmentBinding(raw: string): AppointmentBinding {
+  return raw as AppointmentBinding;
+}
+
+/**
+ * The owner's confirmation card for this exact request.
+ */
+export type AppointmentApprovalID = string & { readonly __brand: "AppointmentApprovalID" };
+/** A AppointmentApprovalID from its raw string. */
+export function appointmentApprovalID(raw: string): AppointmentApprovalID {
+  return raw as AppointmentApprovalID;
+}
+
+export type AppointmentState = "absent" | "pending" | "booked" | "done" | "cancelled";
+export const APPOINTMENT_STATES: readonly AppointmentState[] = ["absent", "pending", "booked", "done", "cancelled"];
+
+/** A AppointmentState this app does not know, kept as it came. */
+export interface UnknownAppointmentState {
+  unknown: string;
+}
+
+/** A raw AppointmentState: one this app knows, or UnknownAppointmentState with the raw value. */
+export function parseAppointmentState(raw: string): AppointmentState | UnknownAppointmentState {
+  const known = APPOINTMENT_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAppointmentState = { unknown: raw };
+  return unknown;
+}
+
+export interface AppointmentQuery {
+  external_ref: AppointmentRef;
+}
+
+/**
+ * Local minutes after midnight, start inclusive, end exclusive. Start greater than end spans midnight.
+ */
+export interface AppointmentQuietHours {
+  start_minute: number;
+  end_minute: number;
+}
+
+/**
+ * Effective local quiet hours, other open timed to-do instants in the next seven days and this reference's current
+ * booking. No titles, accounts or to-do identifiers.
+ */
+export interface AppointmentAvailability {
+  timezone: string;
+  quiet_hours?: AppointmentQuietHours;
+  conflicts: string[];
+  booking: AppointmentBooking;
+}
+
+/**
+ * Supply title on creation only. To move, send binding and expected_due_at from the current booking instead. Repeat
+ * the same request with approval_id to redeem the owner's decision. A pending response has not changed any to-do.
+ */
+export interface AppointmentBookParams {
+  external_ref: AppointmentRef;
+  due_at: string;
+  title?: string;
+  binding?: AppointmentBinding;
+  expected_due_at?: string;
+  approval_id?: AppointmentApprovalID;
+}
+
+/**
+ * Cancel or finish only this occurrence. Refresh availability after a conflict; moving the real to-do invalidates a
+ * stale request.
+ */
+export interface AppointmentOccurrence {
+  external_ref: AppointmentRef;
+  binding: AppointmentBinding;
+  expected_due_at: string;
+}
+
+/**
+ * book returns pending with approval_id until approved. booked carries binding and due_at. A deleted or no longer
+ * timed personal to-do is cancelled.
+ */
+export interface AppointmentBooking {
+  state: AppointmentState;
+  approval_id?: AppointmentApprovalID;
+  binding?: AppointmentBinding;
+  due_at?: string;
+}
+
 /** One call or event of an extension point's protocol: who sends it, and the definitions its params and
  * its answer hold to (no result: any JSON; an event has no answer). */
 export interface Call {
@@ -13696,4 +13852,8 @@ export const CALLS: Record<string, Call> = {
   "style.current": { from: "program", params: "StyleCurrentQuery", result: "StyleSet" },
   "style.propose": { from: "program", params: "StyleProposal", result: "StyleProposalStatus" },
   "style.proposal": { from: "program", params: "StyleProposalQuery", result: "StyleProposalStatus" },
+  "appointments.availability": { from: "program", params: "AppointmentQuery", result: "AppointmentAvailability" },
+  "appointments.book": { from: "program", params: "AppointmentBookParams", result: "AppointmentBooking" },
+  "appointments.cancel": { from: "program", params: "AppointmentOccurrence", result: "AppointmentBooking" },
+  "appointments.finish": { from: "program", params: "AppointmentOccurrence", result: "AppointmentBooking" },
 };
