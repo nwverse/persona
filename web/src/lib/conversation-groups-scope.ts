@@ -50,7 +50,7 @@ export function captureGroupWrite(
   expected: readonly ConversationGroup[],
   scope: GroupWriteScope = { manager: shownManager(), owner: credentialOwner(), token: getToken(), generation },
 ): GroupWriteContext | undefined {
-  if (!groupsSupported(profile) || !profile || groupPreview(profile).profile) return;
+  if (!profile || groupPreview(profile).profile) return;
   const action = { scope, profile, expected: expected.map(({ tag, color }) => ({ tag, color })), settingsRevision: profile.settings_revision, opId: uuid() };
   if (groupWriteCurrent(action)) return action;
 }

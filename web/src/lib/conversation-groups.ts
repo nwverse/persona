@@ -48,7 +48,7 @@ export function nextGroupColor(groups: readonly Pick<ConversationGroup, "color">
     const color = GROUP_COLORS[(i + 1) % GROUP_COLORS.length];
     if (!groups.some((g) => g.color === color)) return color;
   }
-  return GROUP_COLORS[((groups.length % GROUP_COLORS.length) + 1) % GROUP_COLORS.length];
+  return GROUP_COLORS[(groups.length + 1) % GROUP_COLORS.length];
 }
 
 /** The group a chat with these tags is in: the first group in list order whose tag it carries; "" for none. */
@@ -68,10 +68,8 @@ export function groupConversations<T extends Pick<Session, "tags">>(
   const out: ConversationTagGroup<T>[] = groups.map((g) => ({ tag: g.tag, color: g.color, items: [] }));
   const ungrouped: T[] = [];
   for (const conv of conversations) {
-    const tag = groupOf(conv.tags, groups);
-    const group = tag ? out.find((g) => g.tag === tag) : undefined;
-    if (group) group.items.push(conv);
-    else ungrouped.push(conv);
+    const group = out.find((g) => conv.tags?.includes(g.tag));
+    (group?.items ?? ungrouped).push(conv);
   }
   return { groups: out, ungrouped };
 }
