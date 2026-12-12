@@ -22,8 +22,7 @@ import (
 
 func en() i18n.Lang { return i18n.Lang("en") }
 
-// needs_user is refused without each part of a decision: the refusal names what is missing and what to do when nothing
-// needs the owner, and the task is left as it was.
+// needs_user is refused without each decision part, naming what is missing; the task stays unchanged.
 func TestNeedsUserIsRefusedWithoutEachPartOfADecision(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")

@@ -1441,8 +1441,7 @@ func TestOwnerAskUserRefusesMissingDecisionBrief(t *testing.T) {
 	}
 }
 
-// ask_user's answers come back keyed by question text: two questions worded alike (after trimming) are refused before
-// any card goes on the phone, instead of one answer silently overwriting the other (#4517). Distinct wording still asks.
+// Duplicate question text is refused before a card reaches the phone because answers are keyed by that text (#4517).
 func TestAskUserRefusesDuplicateQuestionText(t *testing.T) {
 	s := newTestService(t, newFakeHub())
 	q := func(text string) map[string]any {

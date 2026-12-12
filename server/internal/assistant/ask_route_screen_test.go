@@ -97,8 +97,7 @@ func TestSupervisedCommandScreenStaysWithItsSupervisor(t *testing.T) {
 	answerOf(t, trustAnswer)
 }
 
-// allow picks a supervised dialog's Yes or No; a dialog that is the user's (a deletion Claude Code cannot rule out, a
-// folder's trust) is refused for ask_escalate, which rings the owner once.
+// A deletion dialog is the user's; the supervisor cannot allow it, and ask_escalate rings the owner once.
 func TestSupervisorScreenAllowAndTheUsersDialogs(t *testing.T) {
 	e := newRouteEnv(t, nil, false)
 	no := commandScreen("scr_no", "worker-1")

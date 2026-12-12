@@ -207,10 +207,8 @@ func reviewTask(t *testing.T, s *Service, todo string, args map[string]any) stri
 	return res
 }
 
-// asDecision fills in what a needs_user review must carry to be a decision (#3804, decision_test.go tests each part)
-// where a test about something else left it out: why only the owner decides (one that cannot be undone, so nothing is
-// taken by default unless the test sets a reversible deadline), two options with the recommended first, and what
-// waiting costs. What the test gave is kept; a review without reason or recommend is still refused.
+// asDecision fills what a needs_user review must carry where another test left it out; supplied values stay.
+// A review without reason or recommend is still refused.
 func asDecision(args map[string]any) {
 	if args["verdict"] != "needs_user" {
 		return
