@@ -253,10 +253,11 @@ describe("SidebarSpaces", () => {
       { slug: "reading", title: "Reading", icon: "book" },
       { slug: "travel", title: "Travel", icon: "map" },
     ];
-    const route: Route = { name: "persona" };
+    const route: Route = { name: "track", slug: "reading" };
+    const onNavigate = vi.fn();
     gate.openFirstScreenGate();
 
-    act(() => root.render(<SidebarSpaces route={route} reg={noopReg} hover={noopHover} activeKey="persona" go={() => () => {}} variant="icon" />));
+    act(() => root.render(<SidebarSpaces route={route} reg={noopReg} hover={noopHover} activeKey="track:reading" go={() => () => {}} onNavigate={onNavigate} variant="icon" />));
     await flush();
     const iconRoot = host.querySelector<HTMLElement>('[data-ui-placement="core/navigation.sidebar-spaces"][data-ui-variant="icon"]')!;
     expect(iconRoot).not.toBeNull();
@@ -269,12 +270,16 @@ describe("SidebarSpaces", () => {
       await vi.dynamicImportSettled();
     });
     await flush();
-    const menuItems = [...document.querySelectorAll('[role^="menuitem"]')].map((el) => el.textContent?.trim());
+    const menuRows = [...document.querySelectorAll<HTMLElement>('[role^="menuitem"]')];
+    const menuItems = menuRows.map((el) => el.textContent?.trim());
     expect(menuItems).toContain("Reading");
     expect(menuItems).toContain("Travel");
-    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    // Selecting another space triggers onNavigate so narrow drawers close even when route.name stays "track".
+    act(() => menuRows.find((el) => el.textContent?.trim() === "Travel")!.click());
+    expect(onNavigate).toHaveBeenCalledOnce();
+    expect(location.pathname).toBe("/tracks/travel");
 
-    act(() => root.render(<SidebarSpaces route={route} reg={noopReg} hover={noopHover} activeKey="persona" go={() => () => {}} variant="icon-badge" />));
+    act(() => root.render(<SidebarSpaces route={route} reg={noopReg} hover={noopHover} activeKey="track:reading" go={() => () => {}} onNavigate={onNavigate} variant="icon-badge" />));
     await flush();
     const badgeRoot = host.querySelector<HTMLElement>('[data-ui-placement="core/navigation.sidebar-spaces"][data-ui-variant="icon-badge"]')!;
     expect(badgeRoot).not.toBeNull();
