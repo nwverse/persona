@@ -30,6 +30,9 @@ func (u *updater) setUpgradeStatusLocked(candidate proto.HubUpgradeCandidateID, 
 		Epoch: epoch, Revision: revision, CandidateID: candidate, Checks: checks, Attempt: attempt,
 		Risk: installupgrade.DecideHubUpgrade(checks, attempt),
 	})
+	if u.upgradeStatus.Risk != proto.HubUpgradeRiskClientCompatWarning {
+		u.clientConfirmation = nil
+	}
 }
 
 // publicUpgradeStatus copies only declared wire vocabulary. A producer may report recovery even if corruption

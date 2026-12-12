@@ -18,8 +18,10 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
@@ -430,18 +432,18 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return "", err
 			}
 		}
-		// The Feishu bot and the channels with pushes on (channels_copies.go), unless the hub deliberately suppressed
+		// The Feishu bot and the channels with pushes on (pushgrade/copies.go), unless the hub deliberately suppressed
 		// this exact notice through grading, the default decision-rights gate, a session mute or the keyless cooldown:
 		// a copy there would interrupt where the phone does not. A suppressed notice marks no channel pushed, so a
 		// turn-end mirror goes as it would without it (#8268). no_device and filtered outcomes keep their existing
 		// channel-copy behavior.
-		var copies *copyReport
+		var copies *pushgrade.CopyReport
 		if pushgrade.SuppressesCopies(res) {
 			s.logf("assistant: notify_user suppressed (%s): no copy to the chat channels", res.Reason)
 		} else {
 			copies = s.channelsCopiedFor(notifID, machine, self, a.Title, a.Body)
 		}
-		copied := copies.answer()
+		copied := copies.Answer()
 		s.northStar().RecordNotify(ctx, machine, self, pushgrade.Missed(res)) // an interruption when a device took it (northstar/north_star.go)
 		s.recordNotification(ctx, notificationEntry{
 			id:                   notifID,
@@ -461,6 +463,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return pushgrade.AnswerText(s.lang(ctx), res, copied), nil
 	case "urgent_call":
 		return s.urgentcall().Tool(ctx, machine, self, args) // urgentcall/urgent_call_tool.go
+	case channelroute.ReplyTool:
+		return s.toolChannelReply(ctx, machine, self, args)
 	case "conversations_list":
 		return s.toolConversationsList(ctx, self, args)
 	case "conversations_switch":
@@ -1063,6 +1067,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Cwd               string             `json:"cwd"`
 			Workspace         *TaskWorkspace     `json:"workspace"`
 			Prompt            string             `json:"prompt"`
+			TodoID            string             `json:"todo_id"`
 			AgentNotes        []string           `json:"agent_notes"`
 			DistinctFrom      []TaskDistinctFrom `json:"distinct_from"`
 			SkipProjectMemory bool               `json:"skip_project_memory"`
@@ -1118,6 +1123,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return "", err
 		}
+		targetTodo, err := s.resolveAgentStartTodo(ctx, self, a.TodoID, a.Prompt)
+		if err != nil {
+			return "", err
+		}
+		a.TodoID = targetTodo.ID
+		intent.TodoID = targetTodo.ID
 		if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, []PlanTask{intent}, s.modelLedOrchestration(ctx)); err != nil {
 			return "", err
 		}
@@ -1437,22 +1448,29 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		// The to-do predates the start. If the answer is lost, the node's creation_id still links the session back to
 		// this card instead of leaving untracked work or adopting an unrelated session (#5732).
-		task, told, tracked := s.prepareAgentTask(sctx, self, am, a.Cwd, a.Prompt, params["tab_name"], origin, intent.DistinctFrom, resolved.TaskCardBody())
+		task, told, tracked := s.prepareAgentTaskForStart(sctx, self, am, a.Cwd, a.Prompt, params["tab_name"], origin, intent.DistinctFrom, resolved.TaskCardBody(), targetTodo)
 		if !tracked {
 			return "", fmt.Errorf("the task could not be recorded; no agent was started")
 		}
+		reusingTodo := targetTodo.ID != "" && task.ID == targetTodo.ID
 		var startRun *db.TodoRun
 		failBeforeStart := func(reason string) {
+			if reusingTodo {
+				s.logf("agent_start on existing task %s: %v", task.ID, reason)
+				return // never mark somebody else's open task failed
+			}
 			// The card already exists: every definite no-start exit must close it as a failed start, not leave an
 			// open task with no Agent and no explanation (#5732). Unknown start results are handled below instead.
 			if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(reason), 200), startRun); ferr != nil {
 				s.logf("task %s: pre-start failure: %v", task.ID, ferr)
 			}
 		}
-		startRun, err = s.queueTodoRun(sctx, task.ID, false, nil)
-		if err != nil {
-			failBeforeStart(err.Error())
-			return "", fmt.Errorf("the task could not be queued; no agent was started: %w", err)
+		if !reusingTodo {
+			startRun, err = s.queueTodoRun(sctx, task.ID, false, nil)
+			if err != nil {
+				failBeforeStart(err.Error())
+				return "", fmt.Errorf("the task could not be queued; no agent was started: %w", err)
+			}
 		}
 		decision.TaskID = task.ID
 		if s.supportsTodoCreationID(am) {
@@ -1541,8 +1559,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				// do not report failure (the model would start it again, duplicating the run).
 				return s.startedWithoutAnswer(ctx, decision, am, picked, fit.Snapshot, a.Cwd, note, expectID, knownIDs, task, told, params["tab_name"].(string), a.Prompt, startRun) + dups, nil
 			}
-			if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(err.Error()), 200), startRun); ferr != nil {
-				s.logf("task %s: fail: %v", task.ID, ferr)
+			if !reusingTodo {
+				if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(err.Error()), 200), startRun); ferr != nil {
+					s.logf("task %s: fail: %v", task.ID, ferr)
+				}
 			}
 			return "", err
 		}
@@ -1601,8 +1621,40 @@ var agentStartListTimeout = 15 * time.Second
 // agentStartAdoptRetry is the one wait before a second adoption list: the hub's held list can lag the node.
 var agentStartAdoptRetry = 200 * time.Millisecond
 
-// failAgentStartTodo records a definite no-start on its own bounded context. The caller may already be cancelled even
-// though the detached start has returned a definite refusal; only unknown outcomes take startedWithoutAnswer instead.
+// resolveAgentStartTodo resolves explicit association or the unambiguous prompt fallback. Inferred IDs that are
+// unknown or outside this conversation's task scope are ignored; an explicit one is an authorization/state error.
+func (s *Service) resolveAgentStartTodo(ctx context.Context, self, explicit, prompt string) (Todo, error) {
+	explicit = strings.TrimSpace(explicit)
+	if explicit != "" {
+		t, err := s.taskTodoForConversation(ctx, self, explicit)
+		if err != nil {
+			return Todo{}, fmt.Errorf("todo_id: %w; no agent was started", err)
+		}
+		if t.closedForGood() {
+			return Todo{}, fmt.Errorf("todo_id: %s is already done or cancelled; no agent was started", explicit)
+		}
+		return t, nil
+	}
+	var candidates []Todo
+	for _, id := range dispatchguard.PromptTodoIDs(prompt) {
+		if t, err := s.taskTodoForConversation(ctx, self, id); err == nil && !t.closedForGood() {
+			candidates = append(candidates, t)
+		}
+	}
+	if len(candidates) > 1 {
+		ids := make([]string, 0, len(candidates))
+		for _, t := range candidates {
+			ids = append(ids, t.ID)
+		}
+		return Todo{}, fmt.Errorf("the prompt names several accessible todos (%s); pass todo_id explicitly; no agent was started", strings.Join(ids, ", "))
+	}
+	if len(candidates) == 1 {
+		return candidates[0], nil
+	}
+	return Todo{}, nil
+}
+
+// failAgentStartTodo records a definite no-start even if the caller's context was cancelled.
 func (s *Service) failAgentStartTodo(ctx context.Context, id, reason string, run *db.TodoRun) error {
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()

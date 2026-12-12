@@ -1,4 +1,4 @@
-package assistant
+package botmuxowner
 
 import (
 	"context"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -17,18 +18,18 @@ import (
 
 // The BotMux Owner Union ID (Settings › Agents, under "Show botmux sessions"): who the computers' botmux sends speak
 // for when botmux takes actor "owner" (docs/integrations/engines.md "botmux"). The default manager keeps it with the
-// other Agents display settings (agents_display.go) and hands it to the nodes (node.configure botmux_owner_union_id):
-// on a change to every computer online, and on each new connection (nodeConnectCalls). Empty: the nodes send botmux
-// the plain external-event trigger. Suggestions come from the computers' bots.json, read-only, and are never saved
-// by themselves (GET /api/v1/agents/botmux-owner-candidates).
+// other Agents display settings (the root's agents_display.go) and hands it to the nodes (node.configure
+// botmux_owner_union_id): on a change to every computer online, and on each new connection (the models'
+// NodeConnectCalls). Empty: the nodes send botmux the plain external-event trigger. Suggestions come from the
+// computers' bots.json, read-only, and are never saved by themselves (GET /api/v1/agents/botmux-owner-candidates).
 const agentsBotmuxOwnerKey = "agents.botmux_owner_union_id"
 
-// errBotmuxOwnerUnionID is PUT display-settings' refusal of a value that is not a union_id.
-var errBotmuxOwnerUnionID = errors.New("botmux_owner_union_id must be a Feishu union_id (on_…) or empty")
+// ErrUnionID is PUT display-settings' refusal of a value that is not a union_id.
+var ErrUnionID = errors.New("botmux_owner_union_id must be a Feishu union_id (on_…) or empty")
 
-// readBotmuxOwner is the id this manager stores, "" when none is saved.
-func (s *Service) readBotmuxOwner(ctx context.Context) (proto.BotmuxOwnerUnionID, error) {
-	st := s.store()
+// Read is the id this manager stores, "" when none is saved.
+func (c *Component) Read(ctx context.Context) (proto.BotmuxOwnerUnionID, error) {
+	st := c.host.Store()
 	if st == nil {
 		return "", errors.New("Agents display settings need a database")
 	}
@@ -40,18 +41,28 @@ func (s *Service) readBotmuxOwner(ctx context.Context) (proto.BotmuxOwnerUnionID
 	return id, nil
 }
 
-// sharedBotmuxOwner is the hub-wide id, read from the default manager when this one is another (as useHerdrTabName).
+// Save keeps id as the one this manager stores, "" for none (PUT display-settings, which checked it).
+func (c *Component) Save(ctx context.Context, id proto.BotmuxOwnerUnionID) error {
+	st := c.host.Store()
+	if st == nil {
+		return errors.New("Agents display settings need a database")
+	}
+	return st.PutSetting(ctx, agentsBotmuxOwnerKey, string(id))
+}
+
+// sharedBotmuxOwner is the hub-wide id, read from the default manager when this one is another (as the root's
+// useHerdrTabName).
 // ok is false when it cannot be read: a node is then handed nothing, so it keeps what it has.
-func (s *Service) sharedBotmuxOwner(ctx context.Context) (proto.BotmuxOwnerUnionID, bool) {
-	if s.fleetOn() {
+func (c *Component) sharedBotmuxOwner(ctx context.Context) (proto.BotmuxOwnerUnionID, bool) {
+	if c.host.FleetOn() {
 		var shared struct {
 			BotmuxOwnerUnionID *string `json:"botmux_owner_union_id"`
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err := s.appCall(readCtx, assistantwire.AppSettings, assistantwire.AgentsDisplayGet, nil, &shared)
+		err := c.host.AppCall(readCtx, assistantwire.AppSettings, assistantwire.AgentsDisplayGet, nil, &shared)
 		cancel()
 		if err != nil {
-			s.logf("botmux owner: read the shared setting: %v", err)
+			c.host.Logf("botmux owner: read the shared setting: %v", err)
 			return "", false
 		}
 		if shared.BotmuxOwnerUnionID != nil { // another manager's: this one owns none
@@ -59,17 +70,18 @@ func (s *Service) sharedBotmuxOwner(ctx context.Context) (proto.BotmuxOwnerUnion
 			return id, true
 		}
 	}
-	id, err := s.readBotmuxOwner(ctx)
+	id, err := c.Read(ctx)
 	if err != nil {
-		s.logf("botmux owner: read the setting: %v", err)
+		c.host.Logf("botmux owner: read the setting: %v", err)
 		return "", false
 	}
 	return id, true
 }
 
-// botmuxOwnerNodeCall is a new connection's node.configure with the id (nodeConnectCalls); none when it cannot be read.
-func (s *Service) botmuxOwnerNodeCall(ctx context.Context, machine string) (devicewire.NodeCall, bool) {
-	id, ok := s.sharedBotmuxOwner(ctx)
+// NodeCall is a new connection's node.configure with the id (the models' NodeConnectCalls); none when it cannot be
+// read.
+func (c *Component) NodeCall(ctx context.Context, machine string) (devicewire.NodeCall, bool) {
+	id, ok := c.sharedBotmuxOwner(ctx)
 	if !ok {
 		return devicewire.NodeCall{}, false
 	}
@@ -86,31 +98,31 @@ type botmuxOwnerPush struct {
 	mu sync.Mutex
 }
 
-// syncBotmuxOwnerToNodes hands the stored id to every computer online. A computer offline, or of another manager, gets
-// it when it next connects (nodeConnectCalls).
-func (s *Service) syncBotmuxOwnerToNodes(ctx context.Context) {
-	d := s.devs
+// SyncToNodes hands the stored id to every computer online. A computer offline, or of another manager, gets it when it
+// next connects (NodeCall).
+func (c *Component) SyncToNodes(ctx context.Context) {
+	d := c.host.Nodes()
 	if d == nil {
 		return
 	}
 	for _, m := range d.List() {
-		if !m.Online || s.machinePending(ctx, m.ID) {
+		if !m.Online || c.host.MachinePending(ctx, m.ID) {
 			continue
 		}
 		machineID := m.ID
 		go func() {
-			s.botmuxOwnerPush.mu.Lock()
-			defer s.botmuxOwnerPush.mu.Unlock()
+			c.botmuxOwnerPush.mu.Lock()
+			defer c.botmuxOwnerPush.mu.Unlock()
 			cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			id, err := s.readBotmuxOwner(cctx)
+			id, err := c.Read(cctx)
 			if err != nil {
-				s.logf("[%s] botmux owner configure: %v", machineID, err)
+				c.host.Logf("[%s] botmux owner configure: %v", machineID, err)
 				return
 			}
 			raw, _ := json.Marshal(map[string]string{"botmux_owner_union_id": string(id)})
 			if _, err := d.CallNode(cctx, machineID, "node.configure", raw); err != nil {
-				s.logf("[%s] botmux owner configure: %v", machineID, err)
+				c.host.Logf("[%s] botmux owner configure: %v", machineID, err)
 			}
 		}()
 	}
@@ -135,9 +147,9 @@ const botmuxOwnerCandidatesWait = 3 * time.Second
 // readBotmuxOwnerCandidates asks every computer online for its bots.json's union_ids (proto.MethodBotmuxOwnerCandidates)
 // and merges them, the ids bots name as their only person first. A computer that does not answer in time, or whose node
 // predates the method, adds nothing.
-func (s *Service) readBotmuxOwnerCandidates(ctx context.Context) botmuxOwnerCandidates {
+func (s *Component) readBotmuxOwnerCandidates(ctx context.Context) botmuxOwnerCandidates {
 	out := botmuxOwnerCandidates{Candidates: []botmuxOwnerCandidate{}}
-	d := s.devs
+	d := s.host.Nodes()
 	if d == nil {
 		return out
 	}
@@ -149,7 +161,7 @@ func (s *Service) readBotmuxOwnerCandidates(ctx context.Context) botmuxOwnerCand
 		got = map[proto.BotmuxOwnerUnionID]*botmuxOwnerCandidate{}
 	)
 	for _, m := range d.List() {
-		if !m.Online || s.machinePending(ctx, m.ID) {
+		if !m.Online || s.host.MachinePending(ctx, m.ID) {
 			continue
 		}
 		machineID := m.ID
@@ -205,13 +217,14 @@ func (s *Service) readBotmuxOwnerCandidates(ctx context.Context) botmuxOwnerCand
 // botmuxOwnerCandidatesMax: Settings offers the first; a long list helps nobody pick.
 const botmuxOwnerCandidatesMax = 8
 
-func (s *Service) botmuxOwnerRoutes() {
+// Routes serves GET /api/v1/agents/botmux-owner-candidates, the suggestions.
+func (c *Component) Routes() {
 	// Full access only: the suggestions are ids of the people the bots answer, and only full access may save one.
-	s.handle("GET /api/v1/agents/botmux-owner-candidates", func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
+	c.host.Handle("GET /api/v1/agents/botmux-owner-candidates", func(w http.ResponseWriter, r *http.Request) {
+		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("only full access may read BotMux owner suggestions"))
 			return
 		}
-		apierr.WriteJSON(w, s.readBotmuxOwnerCandidates(r.Context()))
+		apierr.WriteJSON(w, c.readBotmuxOwnerCandidates(r.Context()))
 	})
 }

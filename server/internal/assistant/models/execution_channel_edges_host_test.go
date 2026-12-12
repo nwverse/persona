@@ -1,88 +1,19 @@
-//go:build !assistant_shard || assistant_task
-
-package assistant
+package models
 
 import (
 	"context"
 	"encoding/json"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func syntheticMultiProtocolChannel() models.StoredChannel {
-	return models.StoredChannel{
-		Name:        "relaygate",
-		DisplayName: "RelayGate",
-		BaseURL:     "https://relaygate.example.test",
-		Endpoints: []proto.ChannelEndpoint{
-			{Protocol: proto.ProtocolAnthropicMessages, API: true},
-			{Protocol: proto.ProtocolOpenAIResponses},
-			{Protocol: proto.ProtocolGeminiNative},
-		},
-		ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyPassthrough},
-		Models: []proto.ChannelModel{
-			{
-				Canonical:     "claude-opus-5-5",
-				Name:          "Claude Opus 5.5",
-				Family:        "claude",
-				Efforts:       []string{"low", "medium", "high", "xhigh", "max"},
-				DefaultEffort: "high",
-				Edges:         []proto.ChannelEdge{{Protocol: proto.ProtocolAnthropicMessages, Tier: proto.EdgeNative}},
-			},
-			{
-				Canonical:     "claude-sonnet-5-5",
-				Name:          "Claude Sonnet 5.5",
-				Family:        "claude",
-				Efforts:       []string{"low", "medium", "high"},
-				DefaultEffort: "high",
-				Edges: []proto.ChannelEdge{
-					{Protocol: proto.ProtocolAnthropicMessages, Tier: proto.EdgeNative},
-					{Protocol: proto.ProtocolOpenAIResponses, Tier: proto.EdgeBridgedExperimental},
-				},
-			},
-			{
-				Canonical:     "gpt-6.2-sol",
-				Name:          "GPT-6.2 Sol",
-				Family:        "gpt",
-				Efforts:       []string{"low", "medium", "high", "xhigh"},
-				DefaultEffort: "high",
-				Edges:         []proto.ChannelEdge{{Protocol: proto.ProtocolOpenAIResponses, Tier: proto.EdgeNative}},
-			},
-			{
-				Canonical:     "gemini-4-neon",
-				Name:          "Gemini 4 Neon",
-				Family:        "gemini",
-				Efforts:       []string{"low", "medium", "high", "xhigh"},
-				DefaultEffort: "high",
-				Edges: []proto.ChannelEdge{
-					{Protocol: proto.ProtocolGeminiNative, Tier: proto.EdgeNative},
-					{Protocol: proto.ProtocolAnthropicMessages, Tier: proto.EdgeBridgedStable},
-				},
-			},
-			{
-				Canonical: "gemini-4-argon",
-				Name:      "Gemini 4 Argon",
-				Family:    "gemini",
-				Edges:     []proto.ChannelEdge{{Protocol: proto.ProtocolGeminiNative, Tier: proto.EdgeNative}},
-			},
-		},
-		AliasNames: []models.ChannelAliasName{
-			{Runtime: "claude", Name: "relaygate"},
-			{Runtime: "codex", Name: "relaygate-codex"},
-			{Runtime: "agy", Name: "agy-relaygate"},
-			{API: "messages", Name: "relaygate_api"},
-		},
-	}
-}
-
 func TestAskLauncherModelsFiltersAndMarksChannelEdges(t *testing.T) {
-	s, f, _ := modelService(t)
+	s, f, store := modelService(t)
 	ctx := context.Background()
 	ch := syntheticMultiProtocolChannel()
-	if err := s.store().PutSetting(ctx, models.ExecChannelsKey, []models.StoredChannel{ch}); err != nil {
+	if err := store.PutSetting(ctx, ExecChannelsKey, []StoredChannel{ch}); err != nil {
 		t.Fatalf("seed channel catalog: %v", err)
 	}
 
@@ -119,7 +50,7 @@ func TestAskLauncherModelsFiltersAndMarksChannelEdges(t *testing.T) {
 		}
 	})
 
-	claudeRes, err := s.models().AskLauncherModels(ctx, "server", "relaygate", false)
+	claudeRes, err := s.AskLauncherModels(ctx, "server", "relaygate", false)
 	if err != nil {
 		t.Fatalf("askLauncherModels(relaygate): %v", err)
 	}
@@ -143,7 +74,7 @@ func TestAskLauncherModelsFiltersAndMarksChannelEdges(t *testing.T) {
 		t.Errorf("default entry should be preserved")
 	}
 
-	codexRes, err := s.models().AskLauncherModels(ctx, "server", "relaygate-codex", false)
+	codexRes, err := s.AskLauncherModels(ctx, "server", "relaygate-codex", false)
 	if err != nil {
 		t.Fatalf("askLauncherModels(relaygate-codex): %v", err)
 	}
@@ -165,9 +96,9 @@ func TestAskLauncherModelsFiltersAndMarksChannelEdges(t *testing.T) {
 }
 
 func TestApplyChannelModelEdgesUpgradesLegacyBindingsChannel(t *testing.T) {
-	s, _, _ := modelService(t)
+	s, _, store := modelService(t)
 	ctx := context.Background()
-	legacy := models.StoredChannel{
+	legacy := StoredChannel{
 		Name:        "legacy-relay",
 		DisplayName: "Legacy Relay",
 		BaseURL:     "https://legacy-relay.example.invalid",
@@ -178,10 +109,10 @@ func TestApplyChannelModelEdgesUpgradesLegacyBindingsChannel(t *testing.T) {
 			{Canonical: "claude-opus-5-5", Name: "Claude Opus 5.5", Family: "claude"},
 		},
 	}
-	if err := s.store().PutSetting(ctx, models.ExecChannelsKey, []models.StoredChannel{legacy}); err != nil {
+	if err := store.PutSetting(ctx, ExecChannelsKey, []StoredChannel{legacy}); err != nil {
 		t.Fatalf("seed legacy channel catalog: %v", err)
 	}
-	res := s.models().ApplyChannelModelEdges(ctx, "legacy-relay", proto.LauncherModels{
+	res := s.ApplyChannelModelEdges(ctx, "legacy-relay", proto.LauncherModels{
 		Agent: "claude",
 		Models: []proto.AgentModel{
 			{ID: "default", Name: "Default (recommended)", Resolved: "claude-opus-5-5", Default: true},

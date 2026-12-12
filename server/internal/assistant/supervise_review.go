@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -138,6 +139,33 @@ type taskReviewCall struct {
 	park                   Parked
 	deadline               time.Time
 	recommendedHasFollowUp bool
+}
+
+// checkTaskReviewParkAdmission applies the stricter supervisor-park gates. Agent-owned wait_until and old persisted
+// evidence do not pass through this entry point. A running turn is refused rather than awaited inside the review.
+func (s *Service) checkTaskReviewParkAdmission(ctx context.Context, t Todo, p Parked) error {
+	if p.Evidence == nil || !strings.EqualFold(p.Evidence.NextActor, nextActorExternal) {
+		return errors.New("parked is refused: evidence.next_actor must be external; use needs_user for owner action or rework for internal work")
+	}
+	if !parkEvidenceHasExternalObject(p.Evidence) {
+		return errors.New("parked is refused: no observable external object; name a source URL, sent contact, PR/deploy/event binding or runnable watch, not only a target label and clock")
+	}
+	for _, a := range t.Agents {
+		if a.ReleasedAt != nil || a.DismissedAt != nil || a.SessionID == "" {
+			continue
+		}
+		row, stopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
+		if listErr != nil {
+			return fmt.Errorf("parked is refused: cannot confirm that Agent %s is not executing (%v); retry when its computer is reachable", short(a.SessionID), listErr)
+		}
+		if listed && !stopped && dispatchguard.Executing(row) {
+			return fmt.Errorf("parked is refused: Agent %s on %s is still executing a turn or background work; wait for it to stop and submit task_review again", short(a.SessionID), a.MachineID)
+		}
+		if !listed && !s.todoAgentConfirmedMissing(ctx, a) {
+			return fmt.Errorf("parked is refused: cannot confirm that Agent %s is stopped; retry when its computer is reachable", short(a.SessionID))
+		}
+	}
+	return nil
 }
 
 // readTaskReviewArgs is every check on a task_review call that needs neither the database nor the task: what the hub
@@ -578,6 +606,14 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		target, err = s.resolveParkTarget(ctx, t, park.Evidence)
 		if err != nil {
 			return "", err
+		}
+		if !internalParkDelay(park) {
+			if err := verifyParkTarget(t, target); err != nil {
+				return "", err
+			}
+			if err := s.checkTaskReviewParkAdmission(ctx, t, park); err != nil {
+				return "", err
+			}
 		}
 	}
 	var priorReply *decisionAgentReply

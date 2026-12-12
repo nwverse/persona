@@ -530,7 +530,251 @@
   opacity: 0.55;
 }
 
+/* Cross-Scope Copy Diff Confirmation Dialog (#28869 Phase 12-5) */
+.uil-copy-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 145;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--crop-scrim);
+}
+
+.uil-copy-dialog {
+  width: min(468px, calc(100vw - 24px));
+  max-height: min(620px, calc(100dvh - 32px));
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-overlay);
+  color: var(--ink);
+  overflow: hidden;
+}
+
+.uil-copy-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.uil-copy-stat-list {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  overflow: hidden;
+}
+
+.uil-copy-stat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.uil-copy-stat-row:last-child {
+  border-bottom: none;
+}
+
+.uil-copy-stat-label {
+  font-size: var(--text-label);
+  color: var(--ink-2);
+}
+
+.uil-copy-stat-val {
+  font-size: var(--text-label);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.uil-copy-stat-val[data-tone="accent"] {
+  color: var(--accent-ink);
+}
+
+.uil-copy-stat-val[data-tone="warn"] {
+  color: var(--orange);
+}
+
+.uil-copy-stat-val[data-tone="muted"] {
+  color: var(--ink-3);
+  font-weight: 500;
+}
+
+.uil-copy-notice {
+  display: flex;
+  align-items: flex-start;
+  flex-shrink: 0;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  background: var(--field);
+  color: var(--ink-2);
+  font-size: var(--text-submeta);
+  line-height: 1.45;
+}
+
+.uil-copy-notice-warn {
+  border-color: color-mix(in srgb, var(--orange) 45%, var(--line));
+  background: color-mix(in srgb, var(--orange) 10%, var(--surface));
+  color: var(--ink);
+}
+
+.uil-copy-details {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.uil-copy-detail-group {
+  flex-shrink: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.uil-copy-detail-head {
+  padding: 5px 10px;
+  background: var(--canvas);
+  border-bottom: 1px solid var(--line);
+  font-size: var(--text-submeta);
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.uil-copy-detail-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.uil-copy-detail-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--text-submeta);
+}
+
+.uil-copy-detail-row:last-child {
+  border-bottom: none;
+}
+
+.uil-copy-detail-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.uil-copy-detail-name {
+  font-weight: 500;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.uil-copy-detail-region {
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.uil-copy-detail-change {
+  color: var(--ink-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.uil-copy-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+
+.uil-copy-dialog-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.uil-copy-confirm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: var(--accent);
+  color: var(--mark-white);
+  font-size: var(--text-submeta);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 120ms ease;
+}
+
+.uil-copy-confirm-btn:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.uil-copy-confirm-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Transient locate highlight outline (#28869 Phase 12-1) */
+@keyframes uil-locate-pulse {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  40% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 32%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+[data-locate-pulse="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  animation: uil-locate-pulse 900ms ease-out 2;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  [data-locate-pulse="true"] {
+    animation: none;
+  }
+
   .uil-region-trigger,
   .uil-scope-trigger,
   .uil-scene-tab,
@@ -555,7 +799,11 @@
   .uil-history-restore-btn,
   .uil-history-del-btn,
   .uil-pop-danger-link,
-  .uil-restore-confirm-btn {
+  .uil-restore-confirm-btn,
+  .uil-search-field,
+  .uil-search-item,
+  .uil-scope-switch-btn,
+  .uil-copy-confirm-btn {
     transition: none;
   }
 }

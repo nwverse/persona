@@ -1,17 +1,29 @@
-// Two-row studio workbench topbar (Region Picker, Scene rail, Scope/Copy/History/Restore, Zoom & X-Ray).
+// Studio workbench topbar (Global Search, Region Picker, Scene rail, Preview Device vs Editing Scope strip,
+// Copy-with-Diff Dialog, History & Restore All, Zoom & X-Ray).
+import { Suspense } from "react";
 import { t } from "../../../i18n";
-import type { UIPlacementScope } from "../../../lib/ui-placements-wire";
+import { lazyPage } from "../../../lib/lazy-page";
+import { uIPlacementScope, type UIPlacementScope } from "../../../lib/ui-placements-wire";
 import { Icon } from "../../../ui/icons";
 import { setTheme } from "../../theme";
 import { WORKBENCH_DOMAINS } from "../interface-layout-catalog";
-import { COPY_TARGET_OPTIONS, resolveEffectiveScope } from "../interface-layout-model";
+import { COPY_TARGET_OPTIONS } from "../interface-layout-model";
 import { HistoryPopover } from "./HistoryPopover";
 import { RestoreAllDialog } from "./RestoreAllDialog";
 import { MAX_SCALE, MIN_SCALE } from "./useStageScale";
 import type { WorkbenchController } from "./useWorkbenchController";
-import { scopeLabelFor } from "./useWorkbenchNavigation";
+import {
+  PREVIEW_HOST_OPTIONS,
+  previewLabelFor,
+  scopeLabelFor,
+} from "./useWorkbenchNavigation";
+import { WorkbenchSearch } from "./WorkbenchSearch";
 
 const WORKBENCH_SCENES = ["chat", "files", "terminal", "inbox", "overview", "tasks", "agents"] as const;
+
+const CopyDiffDialog = lazyPage(() =>
+  import("./CopyDiffDialog").then((m) => m.CopyDiffDialog),
+);
 
 export interface WorkbenchToolbarProps {
   controller: WorkbenchController;
@@ -32,12 +44,16 @@ export function WorkbenchToolbar({
   onStepZoom,
   onResetView,
 }: WorkbenchToolbarProps) {
-  const { navigation, layout, restore, status, history, edits } = controller;
+  const { navigation, layout, restore, status, history, copyDiff, edits } = controller;
   const {
-    formFactor,
-    setFormFactor,
-    scopeMode,
-    selectScope,
+    previewViewport,
+    setPreviewViewport,
+    previewHost,
+    selectPreviewHost,
+    editingScope,
+    selectEditingScope,
+    switchEditingToScope,
+    scopeMismatch,
     effectiveScope,
     scene,
     setScene,
@@ -53,11 +69,13 @@ export function WorkbenchToolbar({
     toggleMenu,
     closeMenu,
     locateRef,
+    previewHostRef,
     scopeRef,
     copyRef,
     historyRef,
     restoreRef,
     locateOpen,
+    previewHostOpen,
     scopeMenuOpen,
     copyMenuOpen,
     historyOpen,
@@ -86,12 +104,75 @@ export function WorkbenchToolbar({
   const { handleCopyToScope } = edits;
 
   const copyTargets = COPY_TARGET_OPTIONS.filter((opt) => opt.scope !== effectiveScope);
+  const currentWebClientScope = uIPlacementScope(`web:${previewViewport}`);
+  const altWebClientScope = uIPlacementScope(previewViewport === "regular" ? "web:compact" : "web:regular");
+  const isCustomDeviceScope =
+    editingScope !== "web:regular" &&
+    editingScope !== "web:compact" &&
+    editingScope !== "regular" &&
+    editingScope !== "compact" &&
+    editingScope !== "global";
+
+  const scopeMenuOptions: {
+    scope: UIPlacementScope;
+    modeAttr?: string;
+    label: string;
+    sub: string;
+  }[] = [
+    {
+      scope: currentWebClientScope,
+      modeAttr: "client",
+      label: scopeLabelFor(currentWebClientScope),
+      sub: t("settings-ui-layout.scope_client_sub"),
+    },
+    {
+      scope: altWebClientScope,
+      label: scopeLabelFor(altWebClientScope),
+      sub: t(
+        altWebClientScope === "web:compact"
+          ? "settings-ui-layout.scope_web_compact_sub"
+          : "settings-ui-layout.scope_web_regular_sub",
+      ),
+    },
+    {
+      scope: uIPlacementScope("regular"),
+      modeAttr: "regular",
+      label: t("settings-ui-layout.scope_all_regular"),
+      sub: t("settings-ui-layout.scope_regular_sub"),
+    },
+    {
+      scope: uIPlacementScope("compact"),
+      modeAttr: "compact",
+      label: t("settings-ui-layout.scope_all_compact"),
+      sub: t("settings-ui-layout.scope_compact_sub"),
+    },
+    {
+      scope: uIPlacementScope("global"),
+      modeAttr: "global",
+      label: t("settings-ui-layout.scope_global"),
+      sub: t("settings-ui-layout.scope_global_sub"),
+    },
+    ...(isCustomDeviceScope
+      ? [
+          {
+            scope: editingScope,
+            label: scopeLabelFor(editingScope),
+            sub: t("settings-ui-layout.scope_device_custom_sub"),
+          },
+        ]
+      : []),
+  ];
+
+  const editingLabel = scopeLabelFor(editingScope);
+  const previewLabel = previewLabelFor(previewHost, previewViewport);
 
   return (
     <div className="uil-workbench-topbar" data-testid="uil-workbench-topbar">
-      {/* Row 1 — Primary Navigation & Canvas Entry */}
+      {/* Row 1 — Global Search, Active Region Picker & Scene Rail */}
       <div className="uil-topbar-row uil-topbar-row-primary" data-testid="uil-topbar-row-primary">
         <div className="uil-topbar-primary-left">
+          <WorkbenchSearch controller={controller} />
+
           {/* Active Region Picker */}
           <div className="uil-locate-wrap" ref={locateRef}>
             <button
@@ -203,18 +284,18 @@ export function WorkbenchToolbar({
         </div>
       </div>
 
-      {/* Row 2 — Scope Context & Canvas Inspection */}
+      {/* Row 2 — Decoupled Preview Device, Explicit Editing Scope, Copy/History/Restore & Zoom */}
       <div className="uil-topbar-row uil-topbar-row-secondary" data-testid="uil-topbar-row-secondary">
         <div className="uil-topbar-secondary-left">
           <div className="uil-topbar-scope-group">
-            {/* Form-factor perspective switch */}
+            {/* Preview viewport switch (Desktop / Phone) — never mutates editingScope */}
             <div className="uil-seg" role="group" aria-label={t("settings-ui-layout.form_factor_aria")}>
               <button
                 type="button"
                 className="uil-seg-btn"
                 data-form-btn="regular"
-                aria-pressed={formFactor === "regular"}
-                onClick={() => setFormFactor("regular")}
+                aria-pressed={previewViewport === "regular"}
+                onClick={() => setPreviewViewport("regular")}
               >
                 <Icon name="monitor" size={12} />
                 <span>{t("settings-ui-layout.form_desktop")}</span>
@@ -223,15 +304,60 @@ export function WorkbenchToolbar({
                 type="button"
                 className="uil-seg-btn"
                 data-form-btn="compact"
-                aria-pressed={formFactor === "compact"}
-                onClick={() => setFormFactor("compact")}
+                aria-pressed={previewViewport === "compact"}
+                onClick={() => setPreviewViewport("compact")}
               >
                 <Icon name="phone" size={12} />
                 <span>{t("settings-ui-layout.form_phone")}</span>
               </button>
             </div>
 
-            {/* Option A Active Scope Selector */}
+            {/* Preview Host Selector (Web / iOS / Android / HarmonyOS) — never mutates editingScope */}
+            <div className="uil-locate-wrap" ref={previewHostRef}>
+              <button
+                type="button"
+                className="uil-scope-trigger uil-preview-host-trigger"
+                data-testid="uil-preview-host-trigger"
+                data-preview-host={previewHost}
+                aria-expanded={previewHostOpen}
+                aria-haspopup="listbox"
+                title={t("settings-ui-layout.preview_host_hint")}
+                onClick={() => toggleMenu("previewHost")}
+              >
+                <Icon name="web" size={12} />
+                <span>{t(`settings-ui-layout.platform_${previewHost}`)}</span>
+                <Icon name="chevron" size={10} stroke={2} />
+              </button>
+              {previewHostOpen && (
+                <div
+                  className="uil-locate-menu uil-host-menu"
+                  role="listbox"
+                  aria-label={t("settings-ui-layout.preview_host_aria")}
+                >
+                  <div className="uil-locate-group-label">{t("settings-ui-layout.preview_host_menu_title")}</div>
+                  {PREVIEW_HOST_OPTIONS.map((host) => {
+                    const selected = previewHost === host;
+                    return (
+                      <button
+                        key={host}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        data-preview-host-option={host}
+                        data-active={selected ? "true" : undefined}
+                        className="uil-locate-item"
+                        onClick={() => selectPreviewHost(host)}
+                      >
+                        <span className="uil-locate-item-label">{t(`settings-ui-layout.platform_${host}`)}</span>
+                        {selected && <Icon name="check" size={12} stroke={2.2} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Explicit Editing Scope Selector */}
             <div className="uil-locate-wrap" ref={scopeRef}>
               <button
                 type="button"
@@ -244,29 +370,25 @@ export function WorkbenchToolbar({
                 onClick={() => toggleMenu("scope")}
               >
                 <Icon name="layers" size={12} />
-                <span>{scopeLabelFor(effectiveScope)}</span>
+                <span>{editingLabel}</span>
                 <Icon name="chevron" size={10} stroke={2} />
               </button>
               {scopeMenuOpen && (
                 <div className="uil-locate-menu uil-scope-menu" role="listbox" aria-label={t("settings-ui-layout.scope_menu_aria")}>
                   <div className="uil-locate-group-label">{t("settings-ui-layout.scope_menu_title")}</div>
-                  {[
-                    { mode: "client" as const, label: scopeLabelFor(resolveEffectiveScope(formFactor, "client")), sub: t("settings-ui-layout.scope_client_sub") },
-                    { mode: "regular" as const, label: t("settings-ui-layout.scope_all_regular"), sub: t("settings-ui-layout.scope_regular_sub") },
-                    { mode: "compact" as const, label: t("settings-ui-layout.scope_all_compact"), sub: t("settings-ui-layout.scope_compact_sub") },
-                    { mode: "global" as const, label: t("settings-ui-layout.scope_global"), sub: t("settings-ui-layout.scope_global_sub") },
-                  ].map((opt) => {
-                    const selected = scopeMode === opt.mode;
+                  {scopeMenuOptions.map((opt) => {
+                    const selected = editingScope === opt.scope;
                     return (
                       <button
-                        key={opt.mode}
+                        key={opt.scope}
                         type="button"
                         role="option"
                         aria-selected={selected}
-                        data-scope-option={opt.mode}
+                        data-scope-option={opt.modeAttr}
+                        data-scope-value={opt.scope}
                         data-active={selected ? "true" : undefined}
                         className="uil-locate-item uil-scope-item"
-                        onClick={() => selectScope(opt.mode)}
+                        onClick={() => selectEditingScope(opt.scope)}
                       >
                         <span className="uil-scope-item-copy">
                           <span className="uil-locate-item-label">{opt.label}</span>
@@ -284,7 +406,7 @@ export function WorkbenchToolbar({
           <span className="uil-divider uil-topbar-secondary-divider" aria-hidden="true" />
 
           <div className="uil-topbar-actions-group">
-            {/* Copy to other device scope action */}
+            {/* Copy to other device scope action (opens CopyDiffDialog before PATCH) */}
             <div className="uil-locate-wrap" ref={copyRef}>
               <button
                 type="button"
@@ -302,7 +424,7 @@ export function WorkbenchToolbar({
               {copyMenuOpen && (
                 <div className="uil-locate-menu uil-scope-menu" role="menu" aria-label={t("settings-ui-layout.copy_scope_title")}>
                   <div className="uil-locate-group-label">
-                    {t("settings-ui-layout.copy_scope_from", { source: scopeLabelFor(effectiveScope) })}
+                    {t("settings-ui-layout.copy_scope_from", { source: editingLabel })}
                   </div>
                   {copyTargets.map((opt) => (
                     <button
@@ -369,7 +491,7 @@ export function WorkbenchToolbar({
                 aria-haspopup="dialog"
                 title={
                   resetPlan.hasAnyCustomized
-                    ? t("settings-ui-layout.restore_all_title", { scope: scopeLabelFor(effectiveScope) })
+                    ? t("settings-ui-layout.restore_all_title", { scope: editingLabel })
                     : t("settings-ui-layout.restore_all_already_default")
                 }
                 onClick={openRestoreDialog}
@@ -449,6 +571,57 @@ export function WorkbenchToolbar({
           </button>
         </div>
       </div>
+
+      {/* Explicit Editing vs Preview Status Strip (#28869 Phase 12-4) */}
+      <div
+        className="uil-scope-strip"
+        data-testid="uil-scope-strip"
+        data-mismatch={scopeMismatch ? "true" : undefined}
+        role="status"
+      >
+        <div className="uil-scope-strip-context">
+          <span className="uil-scope-strip-item" data-testid="uil-editing-scope-badge">
+            <span className="uil-scope-strip-key">{t("settings-ui-layout.status_editing_label")}</span>
+            <strong className="uil-scope-strip-val">{editingLabel}</strong>
+          </span>
+          <span className="uil-scope-strip-sep" aria-hidden="true">/</span>
+          <span className="uil-scope-strip-item" data-testid="uil-preview-target-badge">
+            <span className="uil-scope-strip-key">{t("settings-ui-layout.status_preview_label")}</span>
+            <span className="uil-scope-strip-val">{previewLabel}</span>
+          </span>
+        </div>
+
+        {scopeMismatch && (
+          <div className="uil-scope-mismatch" data-testid="uil-scope-mismatch-notice" data-mismatch-reason={scopeMismatch.reason}>
+            <span className="uil-scope-mismatch-text">
+              {t("settings-ui-layout.scope_mismatch_hint", { editing: editingLabel })}
+            </span>
+            <button
+              type="button"
+              className="uil-scope-switch-btn"
+              data-testid="uil-switch-editing-scope-btn"
+              data-suggested-scope={scopeMismatch.suggestedScope}
+              onClick={() => switchEditingToScope(scopeMismatch.suggestedScope)}
+            >
+              {t("settings-ui-layout.scope_switch_to_target", {
+                target: scopeLabelFor(scopeMismatch.suggestedScope),
+              })}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Lazy-loaded Cross-Scope Copy Diff Confirmation Dialog (#28869 Phase 12-5) */}
+      {copyDiff.plan && (
+        <Suspense fallback={null}>
+          <CopyDiffDialog
+            plan={copyDiff.plan}
+            busy={busy}
+            onConfirm={() => void copyDiff.confirmCopy()}
+            onCancel={copyDiff.cancelCopy}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

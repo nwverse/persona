@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -32,6 +33,53 @@ import (
 // ---- starting and dismissing a plan ----
 
 var errPlanNotOpen = errors.New("this plan was already started or dismissed")
+
+// errDuplicateQueuedStart suppresses a launch when the same to-do already has a live Agent. It is not a start failure:
+// the to-do stays open and the existing Agent keeps running.
+type errDuplicateQueuedStart struct {
+	detail string
+	key    string
+}
+
+func (e *errDuplicateQueuedStart) Error() string { return e.detail }
+
+// checkQueuedStartDuplicate is the final pre-launch guard. Only confirmed stopped/released links allow a replacement;
+// an unreachable machine or unknown live state fails closed. A freshly linked own start attempt is recognized by its
+// unresolved start marker and left to the existing idempotent recovery rather than reported as somebody else.
+func (s *Service) checkQueuedStartDuplicate(ctx context.Context, t *PlanTask) error {
+	if t == nil || t.TodoID == "" || t.Queue == nil || t.startAttempt != nil || t.run != nil || t.ReuseTodo != "" || t.reconnectReplay {
+		return nil
+	}
+	todo, ok := s.todoNow(t.TodoID)
+	if !ok || todo.DoneAt != nil || todo.Cancelled() {
+		return nil
+	}
+	for _, a := range todo.Agents {
+		if a.ReleasedAt != nil || a.DismissedAt != nil || a.SessionID == "" {
+			continue
+		}
+		row, stopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
+		if listErr == nil && stopped {
+			continue // a confirmed-stopped row or an authoritative absence; unknown/unreachable stays closed
+		}
+		machine, session := a.MachineID, a.SessionID
+		if listErr != nil || !listed {
+			machine, session = a.MachineID, ""
+		} else if row.SessionID != "" {
+			session = row.SessionID
+		}
+		queuedAt := t.Queue.QueuedAt.UTC().Format(time.RFC3339Nano)
+		key := dispatchguard.DuplicateSignalKey(t.planID, t.planIndex, queuedAt)
+		return &errDuplicateQueuedStart{detail: dispatchguard.DuplicateStartDetail(t.TodoID, machine, session), key: key}
+	}
+	return nil
+}
+
+func (s *Service) handleDuplicateQueuedStart(ctx context.Context, t *PlanTask, dup *errDuplicateQueuedStart) {
+	s.replaceTaskQueue(ctx, *t, nil, queueCAS)
+	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigCheck, Report: checkErrorReport,
+		Key: dup.key, Machine: t.Machine, Detail: dup.detail})
+}
 
 // planInvalid is a start the user's edits make impossible as they are (a model that is no model id): 400.
 type planInvalid struct{ error }
@@ -1504,7 +1552,25 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		s.rejectPlannedHandoff(ctx, &t, i18n.Err("assistant-tasks.request_new_plan"))
 		return
 	}
+	if !retry {
+		if err := s.checkQueuedStartDuplicate(ctx, &t); err != nil {
+			var duplicate *errDuplicateQueuedStart
+			if errors.As(err, &duplicate) {
+				s.handleDuplicateQueuedStart(ctx, &t, duplicate)
+				return
+			}
+		}
+	}
 	if err := s.queuePlanTodo(ctx, &t); err != nil {
+		if errors.Is(err, db.ErrTodoStateConflict) || errors.Is(err, db.ErrTodoRunChanged) {
+			if duplicateErr := s.checkQueuedStartDuplicate(ctx, &t); duplicateErr != nil {
+				var duplicate *errDuplicateQueuedStart
+				if errors.As(duplicateErr, &duplicate) {
+					s.handleDuplicateQueuedStart(ctx, &t, duplicate)
+					return
+				}
+			}
+		}
 		// A claimed gateway start is not swept again, so its entry has to go here once the store says the to-do no
 		// longer waits for this start: another manager on the same database closed it or linked its Agent. The
 		// refusal above comes before the start's own check (checkClaimedGatewayStart in startTaskAgent), and a
@@ -1538,6 +1604,11 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		return s.parkReconnectStart(wait, t, retry)
 	}
 	if waitForReconnect(err) {
+		return
+	}
+	var duplicate *errDuplicateQueuedStart
+	if errors.As(err, &duplicate) {
+		s.handleDuplicateQueuedStart(ctx, &t, duplicate)
 		return
 	}
 	var blocked *todoStartBlocked
@@ -1607,6 +1678,10 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		return
 	}
 	if t.reconnectReplay && errors.Is(err, db.ErrTodoCompleted) {
+		return
+	}
+	if errors.As(err, &duplicate) {
+		s.handleDuplicateQueuedStart(ctx, &t, duplicate)
 		return
 	}
 	if errors.As(err, &blocked) {
