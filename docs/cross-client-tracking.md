@@ -673,7 +673,7 @@
    - **Server** (`shipped`): Manager-scoped list, pause, resume and delete routes with localized labels and server-computed counts; mutations and matches broadcast `assistant_watches`.
    - **Web** (`shipped`): Watching for you section on `/routines` with a Settings › Assistant link.
    - **iOS** (`shipped`): Watching for You page under Assistant Profile › On Its Own and a row on Scheduled Tasks (`AssistantWatchesView`).
-   - **Android** (`gap`): No watches screen yet; follow-up issue linked from
+   - **Android** (`gap`): No watches screen yet; follow-up issue linked from #21594.
    - **Harmony** (`shipped`): `AssistantWatches.ts`, `AssistantWatchesModel.ets`, and `AssistantWatchesPage.ets` add the Watching for you screen under Settings › Assistant and next to Scheduled Tasks with sticky per-manager routing and `assistant_watches` reloads.
 5. **Exit bar**: Android and HarmonyOS list, pause, resume and delete watches against the same hub routes with the same plain-language labels.
 6. **Evidence**:
@@ -718,7 +718,7 @@
    - **Server** (`shipped`): The node's `panes.home` (the home space labelled `Persona ~/`), the listing's role and ability, sessions' `space_role`, the catalog's space role, and the hub's `home` request (#24420).
    - **Web** (`shipped`): `/shell` (`ShellPage.tsx`, `home-terminal.ts`): the sidebar row, Mod+Alt+`, ⌘K places and commands, the computer switcher, the My terminals strip, a phone bottom bar, and the sidebar shell listing's My terminals group (#24421); each tab's menu renames and closes it, and saved commands with a shell's defaults (browser-local) sit in the header or key bar (`ShellTabs.tsx`, `home-tabs.ts`, #24422); Put in terminal on chats' shell code blocks (`PutInTerminal.tsx`, `put-in-terminal.ts`, #24423).
    - **iOS** (`shipped`): Native Terminal entry and My terminals UI (`HomeTerminal.swift`, `HomeTerminalView.swift`, `MyTerminalsStrip`, `TerminalsView.swift`, `NodeActions.swift`, #25055, Refs #24425): `pane_home_space` / `abilities.home_space`-gated entries in Sidebar, More tab, Agents menu, and Machine detail; reopen-by-default via `HomeTerminalRecents` (`reuse: true`) and `+` new shell (`reuse: false`); localized My terminals workspace/session naming and dedicated strip while keeping ordinary `~` workspaces intact; clear localized status for older hubs/nodes, offline computers, and unsupported engines.
-   - **Android** (`gap`): No Terminal page or My terminals yet; the native follow-up is
+   - **Android** (`gap`): No Terminal page or My terminals yet; the native follow-up is #24425.
    - **Harmony** (`shipped`): `HomeTerminal.ts`, `HomeTerminalPage.ets`, `TerminalsSheet.ets`, `SpacesSheet.ets`, `DevicePage.ets`, and `Index.ets` (#25611, Refs #24425) gate Terminal entry on `pane_home_space` / `abilities.home_space === true`, reopen/create home shells (`POST /api/v1/machines/{mid}/panes`), localize My terminals labels, handle tab rename/close with plain-shell checks and saved commands, put chat shell code blocks into terminal, and report `409 node_outdated`, offline, and missing-engine errors cleanly.
 5. **Exit bar**: Every client opens and comes back to a shell in the home space against the hub's `pane_home_space`, shows it as My terminals, and handles an older hub or node without asking it for a shell.
 6. **Evidence**:
@@ -900,7 +900,7 @@
 3. **Rollout**: The selected Manager advertises both write routes only with a supporting Hub. The existing editors work with older peers.
 4. **Client status**:
    - **Server** (`shipped`): Plans parent first and applies or restores the accepted records in one transaction.
-   - **Web** (`gap`): The generated contract is available. Settings interaction follows in
+   - **Web** (`gap`): The generated contract is available. Settings interaction follows in #29755.
    - **iOS** (`shipped`): Generated PersonaWire contract for the new commands.
    - **Android** (`shipped`): Generated Kotlin contract for the new commands.
    - **Harmony** (`n/a`): No Harmony reader uses this catalog yet.
@@ -923,7 +923,7 @@
 3. **Rollout**: The selected Manager advertises the route only with a supporting Hub. An older Hub or Manager hides the entry (404).
 4. **Client status**:
    - **Server** (`shipped`): Plans the defaults, overrides, scheduled tasks and presets with the override evaluator and writes them in one transaction.
-   - **Web** (`shipped`): The Everyday models card previews, applies and undoes; a 409 reloads the catalog for the new revision, and a failed Undo is said on its banner (#30107,
+   - **Web** (`shipped`): The Everyday models card previews, applies and undoes; a 409 reloads the catalog for the new revision, and a failed Undo is said on its banner (#30107, #30154).
    - **iOS** (`gap`): Generated PersonaWire contract only; no Settings entry yet.
    - **Android** (`shipped`): Settings › Model configuration has a Switch all models page (source, model, thinking level, options off by default, preview, apply) and Undo on its result; a 409 reloads the catalog, and an expired or outdated receipt is said and takes Undo away.
    - **Harmony** (`n/a`): No Harmony reader uses the model catalog yet.
