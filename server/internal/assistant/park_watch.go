@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type parkWatch = db.ParkWatchCondition
@@ -148,7 +149,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 		ExpiresAt: now.Add(settingCardWait)}
 	switch {
 	case reviewer != "" && reviewer != ask.Session:
-		input.Scope, input.Requester, input.Reviewer, input.TodoID = scope, ask.Session, reviewer, ask.Todo.ID
+		input.Scope, input.Requester, input.Reviewer, input.TodoID = scope, ask.Session, reviewer, wireids.TodoID(ask.Todo.ID)
 		ix.MachineID, ix.SessionID = ask.Machine, ask.Session
 		ix.Summary = s.parkWatchSummary(ctx, ask, w, scope)
 	case !ask.Agent:
