@@ -88,6 +88,10 @@ func composerEntry(bucket assistantwire.UIPlacementBucket, id assistantwire.UIPl
 	return assistantwire.UIPlacementEntry{}
 }
 
+var mobileModelScopes = []assistantwire.UIPlacementScope{
+	"android:compact", "android:regular", "harmony:compact", "harmony:regular", "ios:compact", "ios:regular",
+}
+
 func TestComposerNegotiatedCatalog(t *testing.T) {
 	client := composerFixture(t)
 	state := client.get(t, presentationPath)
@@ -117,18 +121,74 @@ func TestComposerNegotiatedCatalog(t *testing.T) {
 		meterID: {"bar", "ring", "percent"}, modelID: {"full", "compact"}, quotaID: {"summary", "percent"},
 		workspaceID: {"workspace-branch", "branch", "compact"}, sourceID: {"label", "icon"}, "core/composer.permission-mode": {"label", "compact"},
 	}
-	if len(rec.EntryChoices) != 2*len(variants) {
-		t.Fatalf("unexpected scoped choices: %+v", rec.EntryChoices)
+	if legacy.Recommendation.EntryChoices != nil {
+		t.Fatal("V1 advertised presentation choices")
+	}
+	if want := 2*len(variants) + len(mobileModelScopes); len(rec.EntryChoices) != want {
+		t.Fatalf("got %d scoped choices, want %d", len(rec.EntryChoices), want)
+	}
+	checkChoice := func(scope assistantwire.UIPlacementScope, id assistantwire.UIPlacementID, slots ...assistantwire.UIPlacementSlotID) {
+		t.Helper()
+		want := assistantwire.UIPlacementEntryChoices{Scope: scope, RegionID: actionsRegion, ID: id,
+			Slots: slots, Variants: variants[id], Visibilities: []assistantwire.UIPlacementVisibility{pinned, more, hidden}}
+		if !slices.ContainsFunc(rec.EntryChoices, func(choice assistantwire.UIPlacementEntryChoices) bool { return reflect.DeepEqual(choice, want) }) {
+			t.Errorf("missing choice: %+v", want)
+		}
 	}
 	for _, scope := range []assistantwire.UIPlacementScope{"web:regular", "web:compact"} {
-		for id, values := range variants {
-			want := assistantwire.UIPlacementEntryChoices{Scope: scope, RegionID: actionsRegion, ID: id,
-				Slots: []assistantwire.UIPlacementSlotID{"in-composer", "bottom-bar"}, Variants: values,
-				Visibilities: []assistantwire.UIPlacementVisibility{pinned, more, hidden}}
-			if !slices.ContainsFunc(rec.EntryChoices, func(choice assistantwire.UIPlacementEntryChoices) bool { return reflect.DeepEqual(choice, want) }) {
-				t.Errorf("missing choice: %+v", want)
-			}
+		for id := range variants {
+			checkChoice(scope, id, "in-composer", "bottom-bar")
 		}
+	}
+	for _, scope := range mobileModelScopes {
+		checkChoice(scope, modelID)
+		if entry := composerEntry(composerBucket(rec.Baseline, scope, actionsRegion), modelID); entry.ID != "" {
+			t.Errorf("%s gained a model default: %+v", scope, entry)
+		}
+	}
+}
+
+func TestComposerMobileModelEdits(t *testing.T) {
+	for _, scope := range mobileModelScopes {
+		t.Run(scope.String(), func(t *testing.T) {
+			client := composerFixture(t)
+			revision := client.get(t, presentationPath).Layout.Revision
+			target := assistantwire.UIPlacementTarget{Scope: scope, RegionID: actionsRegion, ID: modelID}
+			set := func(variant assistantwire.UIPlacementEntryVariantID) assistantwire.UIPlacementOp {
+				return assistantwire.UIPlacementOp{Op: "set_entry_variant", Target: &target, EntryVariant: &variant}
+			}
+			key := settingKey(client.owner)
+			writes, raw := client.store.PutsAndRaw(key)
+			client.patch(t, legacyPath, revision, http.StatusBadRequest, set("compact"))
+			client.patch(t, presentationPath, revision, http.StatusBadRequest, set("ring"))
+			for _, slot := range []assistantwire.UIPlacementSlotID{"in-composer", "bottom-bar"} {
+				client.patch(t, presentationPath, revision, http.StatusBadRequest, set("compact"), assistantwire.UIPlacementOp{Op: "set_slot", Target: &target, Slot: slot})
+			}
+			if puts, after := client.store.PutsAndRaw(key); puts != writes || !bytes.Equal(raw, after) || len(client.events) != 0 {
+				t.Fatal("rejected edit wrote or published a partial change")
+			}
+
+			check := func(want assistantwire.UIPlacementEntryVariantID, ops ...assistantwire.UIPlacementOp) {
+				t.Helper()
+				puts, events := client.store.Puts(), len(client.events)
+				layout := client.patch(t, presentationPath, revision, http.StatusOK, ops...)
+				if client.store.Puts() != puts+1 || len(client.events) != events+1 || client.events[events].Revision != layout.Revision {
+					t.Fatal("expected one write and invalidation for the accepted batch")
+				}
+				entry := composerEntry(composerBucket(layout.Overrides, scope, actionsRegion), modelID)
+				if entry.Variant != want || entry.Visibility != more || entry.Slot != "" {
+					t.Fatalf("want variant %q with unchanged visibility and no slot, got %+v", want, entry)
+				}
+				revision = layout.Revision
+			}
+			check("full", assistantwire.UIPlacementOp{Op: "set_visibility", Target: &target, Visibility: more}, set("full"))
+			check("compact", set("compact"))
+			legacy := client.get(t, legacyPath)
+			if got := composerEntry(composerBucket(legacy.Layout.Overrides, scope, actionsRegion), modelID); got.Variant != "" || got.Visibility != more {
+				t.Fatalf("unexpected V1 override: %+v", got)
+			}
+			check("", assistantwire.UIPlacementOp{Op: "clear_override", Target: &target, Leaf: "entry_variant"})
+		})
 	}
 }
 
@@ -261,6 +321,10 @@ func TestComposerRejectsUnnegotiatedAndOutOfScopeEdits(t *testing.T) {
 	client.patch(t, presentationPath, state.Layout.Revision, http.StatusConflict, adopt)
 	slot := assistantwire.UIPlacementOp{Op: "set_slot", Target: &model, Slot: "bottom-bar"}
 	client.patch(t, legacyPath, state.Layout.Revision, http.StatusBadRequest, slot)
+	compact := assistantwire.UIPlacementEntryVariantID("compact")
+	client.patch(t, presentationPath, state.Layout.Revision, http.StatusBadRequest, assistantwire.UIPlacementOp{
+		Op: "set_entry_variant", EntryVariant: &compact, Target: &assistantwire.UIPlacementTarget{Scope: "macos:regular", RegionID: actionsRegion, ID: modelID},
+	})
 	for _, target := range []assistantwire.UIPlacementTarget{
 		{Scope: "ios:compact", RegionID: actionsRegion, ID: modelID},
 		{Scope: "global", RegionID: actionsRegion, ID: modelID},
