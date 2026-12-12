@@ -111,6 +111,16 @@ type avatarStage struct {
 	// poster is the poster's version the app was last told (ready.avatar, the avatar frame; "" none): a new one sends
 	// the avatar frame again (avatar_poster.go).
 	poster string
+	// ctl is what the current session's service declared it takes (avatar_controls.go; zero: nothing, and nothing is
+	// sent); ctlOff: it answered that it takes no controls (RPC error 1400), so none go to it any more; ctlSent: when
+	// the control messages of the last second went (at most avatarCtlPerSecond).
+	ctl     avatarControls
+	ctlOff  bool
+	ctlSent []time.Time
+	// upLead is the opening of the upstream's reply under way, as its caption says it (a call without TTS whose
+	// service marks its replies), read for its expression (avatar_expression.go); upLeadDone: enough of it came.
+	upLead     string
+	upLeadDone bool
 }
 
 // avatarTurn is one reply pushed to the avatar.
@@ -132,6 +142,10 @@ type avatarTurn struct {
 	finished time.Time // the avatar's lk.playback_finished
 	answer   *time.Timer
 	drain    *time.Timer
+	// expr is the expression chosen for it, sent right before its stream opens (avatarOpenTurn); exprSet: it was chosen
+	// (or none was), once.
+	expr    string
+	exprSet bool
 	// For its log line.
 	firstVideo            time.Time
 	frames, dropped       int
@@ -222,6 +236,7 @@ var avatarUpGap = 1500 * time.Millisecond
 func (c *conversation) avatarUpReply(now time.Time) {
 	a := c.av
 	c.avatarEnd(0)
+	a.upLead, a.upLeadDone = "", false
 	if c.avatarRoutes() {
 		a.upRoute = avatarRouteAvatar
 		return
@@ -372,6 +387,7 @@ func (c *conversation) avatarJoined(s int, began time.Time, link avatarLink, ev 
 	a.link, a.send, a.joined = link, newAvatarSender(link, ev, c.logf), time.Now()
 	a.first = time.AfterFunc(avatarFirstVideoMost, func() { c.avatarNoVideo(s) })
 	c.logf("avatar: session %d joined in %v", s, took)
+	c.avatarCtlJoined(s, link)
 }
 
 // avatarEventsFor are session s's callbacks.
@@ -417,6 +433,8 @@ func (c *conversation) avatarStopLocked(reason string, flush bool) {
 	}
 	a.clearing, a.clearTimer, a.tail, a.tailUntil, a.clearAt = 0, nil, 0, time.Time{}, time.Time{}
 	a.keyOwed, a.lastKey = false, time.Time{}
+	// The next session declares its own controls.
+	a.ctl, a.ctlOff, a.ctlSent = avatarControls{}, false, nil
 	outcome := "dropped" // the call pauses or ends
 	if flush {
 		outcome = "the avatar went away"
@@ -504,8 +522,9 @@ func (c *conversation) avatarPush(tts uint64, pcm []byte, now time.Time) bool {
 		if tts == 0 {
 			a.up = t
 		}
+		c.avatarExpressNew(t)
 		if !t.waiting {
-			a.send.add(avatarOp{kind: opOpen, turn: t, rate: t.rate})
+			c.avatarOpenTurn(t)
 		}
 	}
 	b := bytes.Clone(pcm)
@@ -677,7 +696,7 @@ func (c *conversation) avatarCleared(s int, k uint64, answered bool) {
 			continue // they all waited; one that went already must not go twice
 		}
 		t.waiting, t.first = false, now
-		a.send.add(avatarOp{kind: opOpen, turn: t, rate: t.rate})
+		c.avatarOpenTurn(t)
 		for _, b := range t.held {
 			a.send.add(avatarOp{kind: opWrite, turn: t, pcm: b})
 		}
