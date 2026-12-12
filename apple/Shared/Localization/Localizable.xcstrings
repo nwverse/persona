@@ -314001,74 +314001,50 @@
         }
       }
     },
-    "Workspace-isolated": {
-      "comment": "Shown as a chip when a launcher's isolation mode is workspace.",
+    "File-isolated": {
+      "comment": "Shown as a chip when an Antigravity launcher keeps its OAuth credentials in a file.",
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Workspace-isolated"
+            "value": "File-isolated"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "工作区隔离"
+            "value": "文件隔离"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ワークスペース分離"
+            "value": "ファイル分離"
           }
         }
       }
     },
-    "Process-isolated": {
-      "comment": "Shown as a chip when a launcher's isolation mode is process.",
+    "Keychain-isolated": {
+      "comment": "Shown as a chip when an Antigravity launcher keeps its OAuth credentials in the keychain.",
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Process-isolated"
+            "value": "Keychain-isolated"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "进程隔离"
+            "value": "钥匙串隔离"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "プロセス分離"
-          }
-        }
-      }
-    },
-    "Pooled": {
-      "comment": "Shown as a chip (orange tint) when a launcher's isolation mode is shared/none/pooled.",
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pooled"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "共享"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "プールド"
+            "value": "キーチェーン分離"
           }
         }
       }

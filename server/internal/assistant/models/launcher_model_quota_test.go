@@ -80,6 +80,47 @@ func TestAGYSessionQuotaKeepsModelAndDoesNotPoisonAccount(t *testing.T) {
 	}
 }
 
+func TestAgyProfileQuotaSurvivesMixedScopeProbeAndReplay(t *testing.T) {
+	component, _ := launcherHealthHub(t)
+	ctx := t.Context()
+	const launcher, scope = "agy@work", "agy-profile:work"
+	legacy := proto.RuntimeQuotaScope("agy", "agy")
+	now := time.Now().UTC()
+	reset := now.Add(time.Hour)
+	limited := proto.Session{Agent: "agy", Launcher: launcher, Model: "carbon", UpdatedAt: now.Add(-time.Minute),
+		TurnErrorKind: proto.TurnErrorUsageLimit, TurnError: "Individual quota reached.", TurnErrorResetsAt: &reset}
+	limited.SetQuotaScope(legacy)
+	component.RecordLauncherSessionLimit(ctx, "l4", limited)
+	limited.Model = "neon"
+	limited.SetQuotaScope(scope)
+	component.RecordLauncherSessionLimit(ctx, "l4", limited)
+	component.RecordHealth(ctx, "l4", launcher, HealthResult{Agent: "agy", Model: "carbon", Scope: scope, Ok: true, Source: HealthSourceCheck})
+	component.health.Mu.Lock()
+	component.health.Loaded = false
+	component.health.Mu.Unlock()
+	limited.SetQuotaScope(legacy)
+	component.RecordLauncherSessionLimit(ctx, "l4", limited)
+	limited.Model = "carbon"
+	component.RecordLauncherSessionLimit(ctx, "l4", limited)
+	health := healthState(component, "l4", launcher)
+	if _, blocked := health.AgyModelQuota("carbon"); blocked {
+		t.Fatal("probe did not recover carbon")
+	}
+	if _, blocked := health.AgyModelQuota("neon"); !blocked || health.QuotaScope != scope || len(health.ModelCooldowns) != 1 {
+		t.Fatalf("lost independent cooldown: %+v", health)
+	}
+	for _, model := range []string{"carbon", "neon"} {
+		component.RecordModelCapacityCooldown(ctx, "l4", launcher, legacy, model, model, "no capacity", now)
+	}
+	component.ClearModelCapacityCooldown(ctx, "l4", launcher, scope, "carbon", now)
+	if _, cooling := component.ModelCapacityCooldown(ctx, "l4", launcher, scope, "neon", now); !cooling {
+		t.Fatal("probe cleared another model's capacity cooldown")
+	}
+	if _, cooling := component.ModelCapacityCooldown(ctx, "l4", launcher, legacy, "carbon", now); cooling {
+		t.Fatal("probe did not clear the legacy capacity cooldown")
+	}
+}
+
 func TestAgyProfileCatalogReadsPendingSessionQuota(t *testing.T) {
 	s, fixture := launcherHealthHub(t)
 	devices := newFleetDevsT5()

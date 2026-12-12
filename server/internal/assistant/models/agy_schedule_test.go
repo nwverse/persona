@@ -1,11 +1,97 @@
 package models
 
 import (
+	"context"
+	"encoding/json"
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestAgyProfileHealthDetourStaysOnSelectedMachine(t *testing.T) {
+	component, host := launcherHealthHub(t)
+	ctx := t.Context()
+	host.launcherList = []proto.Launcher{{Name: "agy@work", Agent: "agy", ProfileID: "work", Source: proto.AgyProfileSource, QuotaScope: "agy-profile:work"}}
+	component.RecordHealth(ctx, "l4", "agy@work", HealthResult{Agent: "agy", Err: "unavailable", Source: HealthSourceCheck})
+	component.RecordHealth(ctx, "server", "agy@work", HealthResult{Agent: "agy", Ok: true, Source: HealthSourceCheck})
+	if alt, _, moved := component.HealthDetour(ctx, assistantwire.Device{ID: "l4"}, "agy@work"); moved || alt.ID != "l4" {
+		t.Fatalf("moved to %s", alt.ID)
+	}
+	if _, moved := component.HealthyMachine(ctx, "agy@work", "l4"); moved {
+		t.Fatal("task quota detour changed account")
+	}
+	choice := assistantwire.ResolvedLaunchWire{Machine: "l4", Runtime: "agy", LegacyLauncher: "agy@work", Channel: proto.ShellChannel("agy@work")}
+	other := choice
+	other.Machine = "server"
+	if choice.SameExplicitChoices(other) || !choice.SameExplicitChoices(choice) {
+		t.Fatal("launch comparison lost machine-local account identity")
+	}
+}
+
+func TestAgyProfileFallbackOrderAndRevalidation(t *testing.T) {
+	component, host := launcherHealthHub(t)
+	devices := newFleetDevsT5()
+	node := devices.add("l4", "l4")
+	host.setDevsT5(devices)
+	profiles := assistantwire.AgyProfiles{}
+	for _, id := range []proto.AgyProfileID{"work", "home", "spare"} {
+		profiles.Profiles = append(profiles.Profiles, assistantwire.AgyProfileView{
+			ID: id, Launcher: "agy@" + string(id), Enabled: new(true), SignedIn: new(true),
+		})
+	}
+	node.call = func(method string, _ json.RawMessage) (any, error) {
+		if method != assistantwire.AgyProfilesListRPC || profiles.PoolMode == "" {
+			return nil, context.DeadlineExceeded
+		}
+		return profiles, nil
+	}
+	current := ConversationExecution{Machine: "l4", Launcher: "agy@work"}
+	configured := []string{"claude", "agy@spare", "codex", "agy@home"}
+	for _, test := range []struct {
+		mode     assistantwire.AgyPoolMode
+		kind     string
+		expected []string
+		allowed  bool
+	}{
+		{assistantwire.AgyPoolExplicit, proto.TurnErrorUsageLimit, configured, false},
+		{assistantwire.AgyPoolAutoFallback, proto.TurnErrorUsageLimit, []string{"agy@spare", "agy@home", "claude", "codex"}, true},
+		{assistantwire.AgyPoolAutoFallback, proto.TurnErrorModelRoute, []string{"claude", "codex"}, false},
+		{assistantwire.AgyPoolAutoFallback, proto.TurnErrorTransient, []string{"claude", "codex"}, false},
+		{"", proto.TurnErrorUsageLimit, []string{"claude", "codex"}, false},
+	} {
+		profiles.PoolMode = test.mode
+		row := proto.Session{Launcher: current.Launcher, TurnError: "failed", TurnErrorKind: test.kind}
+		got := component.LimitFallbackOrder(t.Context(), current, configured, test.kind == proto.TurnErrorUsageLimit, false, 8, nil)
+		if !slices.Equal(got, test.expected) {
+			t.Errorf("%s %s: order %v, want %v", test.mode, test.kind, got, test.expected)
+		}
+		allowed, known := component.AgyFallbackStillAllowed(t.Context(), current.Machine, "agy@home", row)
+		if allowed != test.allowed || known != (test.mode != "") {
+			t.Errorf("%s %s: allowed %t, known %t", test.mode, test.kind, allowed, known)
+		}
+	}
+}
+
+func TestLimitFallbackAutonomousNativeAgy(t *testing.T) {
+	component, host := launcherHealthHub(t)
+	devices := newFleetDevsT5()
+	node := devices.add("l4", "l4")
+	host.setDevsT5(devices)
+	available := func(context.Context) ([]proto.Launcher, error) {
+		return []proto.Launcher{{Name: "agy"}, {Name: "agy@work"}, {Name: "claude"}}, nil
+	}
+	for _, profiles := range [][]assistantwire.AgyProfileView{nil, {{Launcher: "agy"}}} {
+		node.call = func(string, json.RawMessage) (any, error) {
+			return assistantwire.AgyProfiles{PoolMode: assistantwire.AgyPoolExplicit, Profiles: profiles}, nil
+		}
+		current := ConversationExecution{Machine: "l4", Launcher: "agy"}
+		if got := component.LimitFallbackOrder(t.Context(), current, nil, true, true, 8, available); !slices.Equal(got, []string{"claude"}) {
+			t.Fatalf("native AGY lost autonomous fallback: %v", got)
+		}
+	}
+}
 
 func TestAgyProfileQuotaSource(t *testing.T) {
 	for _, row := range []struct {

@@ -575,6 +575,9 @@ func (c *Component) probeLauncherWithRetry(ctx context.Context, machine, launche
 // HealthyMachine is another reachable machine that runs launcher and whose check of it did not fail: one where it
 // passed first, then one where it was never checked. Optional filters keep candidates that can host the work.
 func (c *Component) HealthyMachine(ctx context.Context, launcher, except string, suitable ...func(assistantwire.Device) bool) (assistantwire.Device, bool) {
+	if proto.IsAgyAccountLauncher(launcher) {
+		return assistantwire.Device{}, false
+	}
 	best, rank := assistantwire.Device{}, 3
 	for _, d := range c.host.DeviceList(ctx) {
 		if d.ID == except {
@@ -724,6 +727,9 @@ func (c *Component) LauncherUnusableNow(ctx context.Context, machine, launcher s
 // says it may fail. A usage limit with a known reset says when that is, and a saturated account pool (capacity.go)
 // adds the fleet-wide "no schedulable account" fact and its nearest recovery when the data is fresh.
 func (c *Component) HealthDetour(ctx context.Context, m assistantwire.Device, launcher string, suitable ...func(assistantwire.Device) bool) (assistantwire.Device, string, bool) {
+	if proto.IsAgyAccountLauncher(launcher) {
+		return m, "", false
+	}
 	r, bad := c.LauncherUnusableNow(ctx, m.ID, launcher)
 	if !bad {
 		return m, "", false

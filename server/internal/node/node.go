@@ -52,6 +52,7 @@ type Node struct {
 	pollDirNames             pollDirNamesCache
 	agyOutside               agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
 	agyModelPool             *agyModelRunPool
+	agyProfileCalls          map[string]map[chan struct{}]context.CancelFunc
 	segmentStarts            segmentStarts
 	segmentInputs            segmentInputs
 	segmentAuth              segmentAuthLocks

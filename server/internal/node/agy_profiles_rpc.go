@@ -70,7 +70,7 @@ func (n *Node) changeAgyProfiles(method string, change assistantwire.AgyProfileC
 	case assistantwire.AgyProfilesPatchRPC:
 		return patchAgyProfiles(n.home, change)
 	case assistantwire.AgyProfilesDeleteRPC:
-		return removeAgyProfile(n.home, string(change.ID), clearAgyProfileSignInAndIndex)
+		return removeAgyProfile(n.home, string(change.ID), n.drainAgyProfile, clearAgyProfileSignInAndIndex)
 	default:
 		return agyProfilesRefusal("invalid_request", "Unknown Antigravity profile operation.")
 	}
@@ -159,7 +159,7 @@ func (n *Node) agyProfilesView() (assistantwire.AgyProfiles, error) {
 	out.Profiles = append(out.Profiles, assistantwire.AgyProfileView{
 		Launcher: "agy", Enabled: &isEnabled, SignedIn: &signedIn, PoolMode: mode, IsolationMode: isolation,
 	})
-	if key := agyDuplicateBinding(identity, signedIn); key != "" {
+	if key := agyProfileBinding(identity, signedIn); key != "" {
 		seen[key] = "agy"
 	}
 	slices.SortFunc(profiles, func(a, b agyProfile) int {
@@ -174,7 +174,7 @@ func (n *Node) agyProfilesView() (assistantwire.AgyProfiles, error) {
 			SignedIn: &signedIn, PoolMode: mode, IsolationMode: "file", LoginCommand: login,
 			HeadlessLoginCommand: login + " --no-browser",
 		}
-		if key := agyDuplicateBinding(identity, signedIn); key != "" {
+		if key := agyProfileBinding(identity, signedIn); key != "" {
 			view.DuplicateOf = seen[key]
 			if view.DuplicateOf == "" {
 				seen[key] = name
@@ -196,16 +196,4 @@ func readAgyPoolMode(home string) assistantwire.AgyPoolMode {
 		}
 	}
 	return assistantwire.AgyPoolExplicit
-}
-
-func agyDuplicateBinding(identity string, signedIn bool) string {
-	if !signedIn {
-		return ""
-	}
-	if parts := strings.Split(identity, ":"); len(parts) == 3 && parts[0] == "account" {
-		if parts[1] != agySignInDigest("") {
-			return "email:" + parts[1]
-		}
-	}
-	return identity
 }

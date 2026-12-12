@@ -824,7 +824,7 @@ nonisolated struct Launcher: Codable, Identifiable, Hashable, Sendable {
     /// Agy launchers the node tracks by profile: which Antigravity account/profile this launcher runs under, if any.
     /// Older nodes and non-Agy launchers leave this out; a bare "agy" launcher also has no profile id.
     var profileID: String? = nil
-    /// How this Agy launcher's pool is isolated ("workspace", "process", or an older value the node set); nil from older nodes.
+    /// Where this Agy launcher keeps its OAuth credentials ("file" or "keychain"); nil from older nodes.
     var isolationMode: String? = nil
     /// Running Agy sessions this launcher has (quota consumption, health records, cross-account gating); nil from older nodes.
     var activeSessions: Int? = nil

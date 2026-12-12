@@ -18,6 +18,13 @@ func AgyProfileUsageSource(id AgyProfileID) string {
 	return AgyProfileSource + ":" + string(id)
 }
 
+func AgyAccountScope(launcher, fallback string) string {
+	if id, ok := strings.CutPrefix(launcher, "agy@"); ok && id != "" {
+		return AgyProfileUsageSource(AgyProfileID(id))
+	}
+	return fallback
+}
+
 func (l Launcher) IsAgyProfile() bool {
 	return l.Source == AgyProfileSource && l.Agent == "agy" && l.BaseURL == "" && l.ProfileID != "" &&
 		l.Name == "agy@"+string(l.ProfileID) && l.QuotaScope == AgyProfileUsageSource(l.ProfileID)

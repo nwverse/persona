@@ -7,13 +7,13 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { createAgyRuntime } from '../lib/runtime.js'
-import { credentialStampReader } from '../lib/sign-in.js'
+import { credentialStampReader, signInIdentity } from '../lib/sign-in.js'
 
 const fake = fileURLToPath(new URL('./fake-acp-profile.mjs', import.meta.url))
 const tokenName = 'antigravity-oauth-token'
 
-function tokenAt(dir, token) {
-  writeFileSync(join(dir, tokenName), JSON.stringify({ refresh_token: token }))
+function tokenAt(dir, token, account = token.split('-')[0]) {
+  writeFileSync(join(dir, tokenName), JSON.stringify({ id_token_email: `${account}@example.com`, refresh_token: token }))
 }
 
 function summarize(dir, rawId, title) {
@@ -143,6 +143,48 @@ test('native and two profile OAuth channels keep concurrent sessions, catalogs, 
   assert.equal(events('quota', 'alt').find(event => event.method === 'RetrieveUserQuotaSummary').pid, pids[2])
   await until('native quota report', () => node.last('usage.windows')?.account_label === 'native@example.com')
   assert.ok(node.all('usage.windows').every(report => report.account_label === 'native@example.com'))
+})
+
+test('a profile may refresh credentials but cannot resume a previous account on the same channel', async t => {
+  const { call, channels, dirOf, events, start, runtime } = await fixture(t, ['work'])
+  const channel = channels.get('work')
+  const identity = () => signInIdentity(readFileSync(join(dirOf('work'), tokenName), 'utf8'))
+  const currentRev = () => `0123456789ab:email:${identity().split(':')[1]}`
+  channel.rev = `0123456789ab:${identity()}`
+  const id = await start('work')
+  const send = channel => call('session.send', { session_id: id, text: 'continue', channel })
+  tokenAt(dirOf('work'), 'work-reissued')
+  await runtime._checkCredentials(true)
+  channel.rev = currentRev()
+  await send(channel)
+  await until('same account replies after refresh', () => events('reply', 'work').length === 1)
+  tokenAt(dirOf('work'), 'other-account')
+  await runtime._checkCredentials(true)
+  await assert.rejects(send(channel), /different account/)
+  await assert.rejects(send(), /different account/)
+  channel.rev = currentRev()
+  await assert.rejects(send(channel), /different account/)
+  const fresh = await start('work')
+  assert.notEqual(id, fresh)
+  await assert.rejects(send(channel), /different account/)
+  assert.equal(events('prompt', 'work').length, 1)
+})
+
+test('draining a removed profile stops its active worker and leaves other profiles usable', async t => {
+  const { call, channels, events, start, home } = await fixture(t, ['work', 'alt'])
+  const [work, alt] = await Promise.all([start('work'), start('alt')])
+  const send = (id, text) => call('session.send', { session_id: id, text })
+  const current = send(work, `hold:${join(home, 'held')}`).catch(() => {})
+  await until('work prompt active', () => events('prompt', 'work').length)
+  const pid = events('acp', 'work')[0].pid
+  await assert.rejects(call('runtime.profile_drain', { id: 'native' }), /Invalid/)
+  assert.deepEqual(await call('runtime.profile_drain', { id: channels.get('work').id }), { drained: true })
+  await current
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+  await assert.rejects(start('work'), /disabled/)
+  await send(alt, 'unaffected')
+  await until('other worker still running', () => events('reply', 'alt').length)
+  assert.equal(events('acp', 'alt').length, 1)
 })
 
 test('OAuth recovery failure pauses only its profile channel', async t => {

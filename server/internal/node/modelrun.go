@@ -838,6 +838,11 @@ func copyIsolatedFile(src, dst string, mode fs.FileMode) error {
 // modelRunAgy answers an Antigravity model.run request, reusing the Node's on-demand warm `agy acp` worker when all
 // zero-side-effect guardrails hold and transparently falling back to modelRunAgyCold otherwise.
 func (n *Node) modelRunAgy(ctx context.Context, p proto.ModelRunParams, builtinAgyBacked bool, timedOut error) (proto.ModelRunAnswer, error) {
+	if id, profile := strings.CutPrefix(p.Launcher, agyProfilePrefix); profile {
+		var done func()
+		ctx, done = n.trackAgyProfileCall(ctx, id)
+		defer done()
+	}
 	if !strings.HasPrefix(p.Launcher, agyProfilePrefix) && n.launcherRemoteAgent(p.Launcher) {
 		// Its agy runs on remote agents, in a terminal pane only; a one-shot request has no pane, and `agy -p` and
 		// `agy acp` refuse --remote-agent (proto.Launcher.RemoteAgent).

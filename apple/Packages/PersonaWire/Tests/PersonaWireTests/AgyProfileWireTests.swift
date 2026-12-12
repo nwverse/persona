@@ -36,8 +36,9 @@ struct AgyProfileWireTests {
         let newer = try JSONDecoder().decode(AgyProfilesList.self, from: data("""
         {"profiles":[{"id":"sandbox","display_name":"Sandbox",
           "enabled":true,"signed_in":true,"active_sessions":2,
-          "isolation_mode":"workspace","pool_mode":"explicit",
-          "gemini_5h":3.5,"claude_gpt_5h":1.2}],
+          "isolation_mode":"file","pool_mode":"explicit",
+          "gemini_5h":3.5,"claude_gpt_5h":1.2},
+         {"id":"work","launcher":"agy@work","isolation_mode":"keychain"}],
          "pool_mode":"auto_fallback"}
         """))
         #expect(newer.poolMode == .autoFallback)
@@ -45,10 +46,11 @@ struct AgyProfileWireTests {
         #expect(p.enabled == true)
         #expect(p.signedIn == true)
         #expect(p.activeSessions == 2)
-        #expect(p.isolationMode == "workspace")
+        #expect(p.isolationMode == "file")
         #expect(p.poolMode == .explicit)
         #expect(p.gemini5h == 3.5)
         #expect(p.claudeGPT5h == 1.2)
+        #expect(newer.profiles[1].isolationMode == "keychain")
     }
 
     @Test func emptyListAndNoPoolModeDefaultsGracefully() throws {

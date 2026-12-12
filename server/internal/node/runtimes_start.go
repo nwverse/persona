@@ -251,9 +251,8 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		_ = json.Unmarshal(res.Session, &row)
 	}
 	if p.Resume == "" && runtimeIDRe.MatchString(s.SessionID) {
-		if id, profile := strings.CutPrefix(p.Launcher, agyProfilePrefix); profile {
+		if strings.HasPrefix(p.Launcher, agyProfilePrefix) {
 			s.Launcher = p.Launcher
-			s.SetQuotaScope(agyProfileScope(id))
 		}
 		n.recordAgyRuntimeStart(h, &s, p)
 		if !h.isDaemon() && s.StartError == "" {
@@ -384,7 +383,7 @@ func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeSta
 // taken over keeps its own, runtimetranscript.go), taken as a list naming it would be: a watch right after the start
 // is the transcript's, and the next list naming it moves nothing (transcriptMoved).
 func (n *Node) listStarted(h *runtimeConn, started proto.Session, transcript string) (*proto.Session, error) {
-	list := normalizeRuntimeSessions(h, []proto.Session{started})
+	list := n.normalizeRuntimeSessionsWithForkDenied(h, []proto.Session{started}, nil)
 	if len(list) == 0 {
 		return nil, fmt.Errorf("%s started a session without a valid id", h.label())
 	}

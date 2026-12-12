@@ -1,4 +1,4 @@
-// Antigravity account profiles on a machine's node (docs/agy-profiles.md, server/internal/node/agy_profiles.go).
+// Antigravity account profiles on a machine's node (docs/integrations/runtimes.md, server/internal/node/agy_profiles.go).
 // Each machine can host multiple isolated AGY accounts; the hub's /api/v1/machines/{mid}/agy-profiles proxies to the node's
 // agy.profiles.* RPCs (server/internal/assistantwire/agy_profiles.go). This module owns the REST client the settings UI calls.
 import { api, enc } from "./api";

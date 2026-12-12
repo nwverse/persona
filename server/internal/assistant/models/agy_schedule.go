@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,16 +19,34 @@ func (c *Component) AgyProfiles(ctx context.Context, machine string) assistantwi
 		defer cancel()
 		if raw, err := devices.CallNode(ctx, machine, assistantwire.AgyProfilesListRPC, nil); err == nil {
 			var profiles assistantwire.AgyProfiles
-			if json.Unmarshal(raw, &profiles) == nil {
+			if json.Unmarshal(raw, &profiles) == nil && (profiles.PoolMode == assistantwire.AgyPoolExplicit || profiles.PoolMode.CrossAccount()) {
 				return profiles
 			}
 		}
 	}
-	return assistantwire.AgyProfiles{PoolMode: assistantwire.AgyPoolExplicit}
+	return assistantwire.AgyProfiles{}
 }
 
-func (c *Component) AgyLimitFallbackOrder(ctx context.Context, current ConversationExecution, configured []string) []string {
-	profiles := c.AgyProfiles(ctx, current.Machine)
+func (c *Component) LimitFallbackOrder(ctx context.Context, current ConversationExecution, configured []string, isQuota, auto bool, limit int, launchers func(context.Context) ([]proto.Launcher, error)) []string {
+	if proto.IsAgyAccountLauncher(current.Launcher) {
+		profiles := c.AgyProfiles(ctx, current.Machine)
+		if !auto || current.Launcher != "agy" || slices.ContainsFunc(profiles.Profiles, func(profile assistantwire.AgyProfileView) bool {
+			return profile.ID != "" || strings.HasPrefix(profile.Launcher, "agy@")
+		}) {
+			return c.agyLimitFallbackOrder(ctx, current, profiles, configured, isQuota)
+		}
+	}
+	if !auto {
+		return configured
+	}
+	available, _ := launchers(ctx)
+	available = slices.DeleteFunc(slices.Clone(available), func(launcher proto.Launcher) bool {
+		return strings.HasPrefix(launcher.Name, "agy@")
+	})
+	return autonomy.LimitFallbackOrder(available, current.Launcher, limit)
+}
+
+func (c *Component) agyLimitFallbackOrder(ctx context.Context, current ConversationExecution, profiles assistantwire.AgyProfiles, configured []string, isQuota bool) []string {
 	var choices, other []string
 	for _, name := range configured {
 		if !proto.IsAgyAccountLauncher(name) {
@@ -35,6 +54,9 @@ func (c *Component) AgyLimitFallbackOrder(ctx context.Context, current Conversat
 		} else if name != current.Launcher {
 			choices = append(choices, name)
 		}
+	}
+	if profiles.PoolMode == "" || profiles.PoolMode == assistantwire.AgyPoolAutoFallback && !isQuota {
+		return other
 	}
 	if profiles.PoolMode.CrossAccount() {
 		for _, profile := range profiles.Profiles {
@@ -46,21 +68,32 @@ func (c *Component) AgyLimitFallbackOrder(ctx context.Context, current Conversat
 	if len(choices) == 0 {
 		return other
 	}
-	if len(profiles.Profiles) == 0 {
-		return slices.DeleteFunc(slices.Clone(configured), func(name string) bool { return strings.HasPrefix(name, "agy@") })
-	}
 	for _, profile := range profiles.Profiles {
 		if profile.Launcher == current.Launcher && profile.DuplicateOf != "" {
 			choices = slices.DeleteFunc(choices, func(name string) bool { return name == profile.DuplicateOf })
 			break
 		}
 	}
-	return append(c.RankAgyAccounts(ctx, current.Machine, current.Model, profiles, choices), other...)
+	eligible := c.RankAgyAccounts(ctx, current.Machine, current.Model, profiles, choices)
+	if profiles.PoolMode == assistantwire.AgyPoolExplicit {
+		return slices.DeleteFunc(slices.Clone(configured), func(name string) bool {
+			return proto.IsAgyAccountLauncher(name) && !slices.Contains(eligible, name)
+		})
+	}
+	return append(eligible, other...)
 }
 
-func (c *Component) AgyFallbackStillAllowed(ctx context.Context, machine, target string) bool {
-	return slices.Contains(CleanLimitFallbacks(c.host.Settings(ctx).limitFallbacks), target) ||
-		proto.IsAgyAccountLauncher(target) && c.AgyProfiles(ctx, machine).PoolMode.CrossAccount()
+func (c *Component) AgyFallbackStillAllowed(ctx context.Context, machine, target string, row proto.Session) (allowed, known bool) {
+	switch c.AgyProfiles(ctx, machine).PoolMode {
+	case assistantwire.AgyPoolExplicit:
+		return slices.Contains(CleanLimitFallbacks(c.host.Settings(ctx).limitFallbacks), target), true
+	case assistantwire.AgyPoolAutoFallback:
+		return c.host.LimitOfTurn(row).TurnErrorKind == proto.TurnErrorUsageLimit, true
+	case assistantwire.AgyPoolPooled:
+		return true, true
+	default:
+		return false, false
+	}
 }
 
 type agyAccountRank struct {
@@ -100,10 +133,7 @@ func (c *Component) RankAgyAccounts(ctx context.Context, machine, model string, 
 			profile.Enabled == nil || !*profile.Enabled || profile.SignedIn == nil || !*profile.SignedIn || profile.DuplicateOf != "" {
 			continue
 		}
-		target := proto.Launcher{Name: name, Agent: "agy"}
-		if profile.ID != "" {
-			target.QuotaScope = proto.AgyProfileUsageSource(profile.ID)
-		}
+		target := proto.Launcher{Name: name, Agent: "agy", QuotaScope: proto.AgyAccountScope(name, "")}
 		if _, bad := c.CandidateLauncherHealth(ctx, machine, name, target.QuotaScope); bad {
 			continue
 		}

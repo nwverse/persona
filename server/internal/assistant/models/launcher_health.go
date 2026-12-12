@@ -728,6 +728,10 @@ func (s *Component) HealthLoadLocked(ctx context.Context) {
 	migrated := hasNULMapKey(stored.TransientMisses) || hasNULMapKey(stored.SignedOut)
 	for i := range stored.Records {
 		r := stored.Records[i]
+		if scope := proto.AgyAccountScope(r.Launcher, r.QuotaScope); scope != r.QuotaScope {
+			r.QuotaScope = scope
+			migrated = true
+		}
 		rawMachine := r.Machine
 		hadChannel := r.Channel != "" && r.ChannelKind != ""
 		inferStoredHealthChannel(&r)

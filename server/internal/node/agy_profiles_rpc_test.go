@@ -2,13 +2,125 @@ package node
 
 import (
 	"encoding/json"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestAgyProfileCLIRemovalDrainsBeforePurge(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("requires a private Unix socket")
+	}
+	home := shortHome(t)
+	node := &Node{home: home}
+	listener, err := node.listenOnce(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	for _, purge := range []bool{false, true} {
+		addAgyProfileFixture(t, home, "work")
+		if node.drainDisabledAgyProfile("work") {
+			t.Fatal("the local socket may not drain enabled profiles")
+		}
+		ctx, done := node.trackAgyProfileCall(t.Context(), "work")
+		go func() {
+			<-ctx.Done()
+			done()
+		}()
+		if err := RemoveAgyProfile(home, "work", purge); err != nil {
+			t.Fatal(err)
+		}
+		if ctx.Err() == nil {
+			t.Fatal("CLI removal left a request running")
+		}
+		_, err := os.Stat(agyProfileHome(home, "work"))
+		if purge && !os.IsNotExist(err) || !purge && err != nil {
+			t.Fatalf("purge %t: %v", purge, err)
+		}
+	}
+}
+
+func TestAgyProfileDeletionStopsOnlyItsWorkers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture needs a Unix shell")
+	}
+	gate, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	fixture := setupFakeAgyWarm(t, map[string]string{"FAKE_ACP_GATE_ADDR": gate.Addr().String()})
+	node := fixture.node
+	for _, id := range []string{"work", "other"} {
+		addAgyProfileFixture(t, fixture.home, id)
+		token := filepath.Join(agyProfileData(agyProfileHome(fixture.home, id)), agyProfileToken)
+		writeAgyProfileFixture(t, token, `{"refresh_token":"fixture"}`)
+		mustAgyWarmRun(t, node, proto.ModelRunParams{Launcher: "agy@" + id, Prompt: "hello"})
+	}
+	before := node.agyPool().workerPIDs()
+	finished := make(chan error, 1)
+	go func() {
+		_, err := runModelWithNode(t, node, proto.ModelRunParams{Launcher: "agy@work", Prompt: "BLOCK_GATE_1"})
+		finished <- err
+	}()
+	if err := gate.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := gate.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := node.changeAgyProfiles(assistantwire.AgyProfilesDeleteRPC, assistantwire.AgyProfileChange{ID: "work"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; err == nil {
+		t.Fatal("active request survived deletion")
+	}
+	after := node.agyPool().workerPIDs()
+	if after["agy-profile:work"] != 0 || after["agy-profile:other"] == 0 || after["agy-profile:other"] != before["agy-profile:other"] {
+		t.Fatalf("workers before %v, after %v", before, after)
+	}
+	if _, err := node.agyChannelFor(t.Context(), "agy@work"); err == nil {
+		t.Fatal("deleted profile still accepts requests")
+	}
+}
+
+func TestAgyProfileDeletionWaitsForDrainBeforeCleanup(t *testing.T) {
+	home := t.TempDir()
+	addAgyProfileFixture(t, home, "work")
+	token := filepath.Join(agyProfileData(agyProfileHome(home, "work")), agyProfileToken)
+	writeAgyProfileFixture(t, token, `{"refresh_token":"fixture"}`)
+	failed := errors.New("drain failed")
+	err := removeAgyProfile(home, "work", func(id string) error {
+		if _, err := enabledAgyProfileEnv(home, id); err == nil {
+			t.Fatal("accepted a new request while draining")
+		}
+		return failed
+	}, clearAgyProfileSignInAndIndex)
+	if !errors.Is(err, failed) {
+		t.Fatalf("drain error = %v", err)
+	}
+	if _, err := os.Stat(token); err != nil {
+		t.Fatal("deleted credentials while workers might still be running")
+	}
+	node := &Node{home: home}
+	if err := node.changeAgyProfiles(assistantwire.AgyProfilesDeleteRPC, assistantwire.AgyProfileChange{ID: "work"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(token); !os.IsNotExist(err) {
+		t.Fatalf("retry left credentials on disk: %v", err)
+	}
+}
 
 func TestAgyProfilesRPC(t *testing.T) {
 	home := t.TempDir()

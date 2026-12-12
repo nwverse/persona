@@ -393,9 +393,9 @@ extension LauncherModelPicker {
             HStack(spacing: Theme.Space.sm) {
                 if let profile = launcher.profileID, !profile.isEmpty {
                     Chip(text: String(localized: "Profile: \(profile)"), look: .neutral)
-                }
-                if let isolation = launcher.isolationMode, !isolation.isEmpty {
-                    Chip(text: isolation.isolationModeLabel, look: isolation.isolationModeChipLook)
+                    if let isolation = launcher.isolationMode, !isolation.isEmpty {
+                        Chip(text: isolation.isolationModeLabel, look: .neutral)
+                    }
                 }
                 if active > 0 {
                     Chip(text: active == 1

@@ -211,6 +211,7 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	b.Mu.Lock()
 	c.HealthLoadLocked(ctx)
 	rec, oldKey := b.RecordFor(machine, launcher, target)
+	r.Scope = proto.AgyAccountScope(launcher, r.Scope)
 	if rec != nil && oldKey != "" && oldKey != key {
 		delete(b.Recs, oldKey)
 		b.Recs[key] = rec
@@ -275,6 +276,12 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	at := now // when r happened (healthResult.at)
 	if !r.At.IsZero() && r.At.Before(now) {
 		at = r.At.UTC()
+	}
+	if agyModel && rec != nil && r.Source == HealthSourceSession && kind == ErrKindUsageLimit &&
+		strings.EqualFold(rec.Model, r.Model) && !at.After(rec.CheckedAt) {
+		if _, blocked := rec.AgyModelQuota(r.Model); !blocked {
+			return keep(false)
+		}
 	}
 	if o := r.Observed; o != nil {
 		stale := false

@@ -37,7 +37,12 @@ struct AgySchedulingSection: View {
                 }
                 .disabled(saving)
             }
-            if let failure { Text(failure).font(Theme.Font.caption).foregroundStyle(Theme.danger) }
+            if let failure {
+                Text(failure).font(Theme.Font.caption).foregroundStyle(Theme.danger)
+                if profiles == nil {
+                    Button("Retry [Components b8784c]") { Task { await load() } }.formButton().lineLimit(1)
+                }
+            }
         }
         .task { await load() }
         .alert("Enable cross-account scheduling?", isPresented: Binding(
@@ -65,7 +70,16 @@ struct AgySchedulingSection: View {
     }
 
     private func load() async {
-        profiles = try? await api.get(path, as: AgyProfilesList.self)
+        do {
+            profiles = try await api.get(path, as: AgyProfilesList.self)
+            failure = nil
+        } catch let error as APIError where error.status == 404 || error.status == 409 {
+            profiles = nil
+            failure = nil
+        } catch {
+            profiles = nil
+            failure = error.shown
+        }
     }
 
     private func save(_ next: AgyPoolMode) async {

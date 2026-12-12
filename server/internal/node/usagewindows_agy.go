@@ -229,6 +229,8 @@ func (n *Node) collectAgyWrapperUsage(
 }
 
 func (n *Node) probeAgyProfileUsage(ctx context.Context, launcher agyUsageLauncher) proto.UsageNodeAccount {
+	ctx, done := n.trackAgyProfileCall(ctx, launcher.profileID)
+	defer done()
 	var empty proto.UsageNodeAccount
 	env, err := enabledAgyProfileEnv(n.home, launcher.profileID)
 	if err != nil {

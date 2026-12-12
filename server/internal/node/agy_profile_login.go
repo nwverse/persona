@@ -86,9 +86,18 @@ func readAgyProfileSignIn(home, id string) (string, bool, error) {
 	if err != nil || len(contents) > maxTokenSize {
 		return "", false, errors.New("agy-profile: unable to read private sign-in")
 	}
-	text := string(contents)
-	_, valid := parseAgyToken(text)
-	return agySignInIdentity(text), valid, nil
+	identity, valid := parseAgyToken(string(contents))
+	return identity, valid, nil
+}
+
+func agyProfileBinding(identity string, signedIn bool) string {
+	if !signedIn {
+		return ""
+	}
+	if parts := strings.Split(identity, ":"); len(parts) == 3 && parts[0] == "account" && parts[1] != agySignInDigest("") {
+		return "email:" + parts[1]
+	}
+	return identity
 }
 
 // LoginAgyProfile invokes the installed CLI's OAuth login in the profile HOME.

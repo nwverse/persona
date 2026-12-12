@@ -926,8 +926,12 @@ The scheduler ranks eligible accounts by headroom for the selected model family,
 configured priority. Duplicate bindings are excluded from the automatic candidate pool. Changing the account for
 an existing Assistant conversation creates a new segment with a summary handoff.
 
-Profile removal clears its local credentials and private conversation index. Shared MCP configuration, skills,
-rules, and `brain/` artifacts are preserved.
+Removal first disables the profile and stops its workers. If the running node cannot confirm that the workers
+stopped, the profile stays disabled and keeps its files so you can retry.
+Removing a profile in the Hub clears its local sign-in and private conversation index. On the node,
+`personad node agy-profile remove <id>` only unregisters the profile and leaves its files on disk.
+Use `personad node agy-profile remove <id> --purge` to delete the entire private profile directory.
+All three operations preserve shared MCP configuration, skills, rules, and `brain/` artifacts.
 
 #### agy in your own terminal
 

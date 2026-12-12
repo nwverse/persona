@@ -194,13 +194,14 @@ func AddAgyProfile(home, id, name string, priority int) error {
 
 // RemoveAgyProfile unregisters a profile. Purge also removes its local data.
 func RemoveAgyProfile(home, id string, purge bool) error {
+	var cleanup func(*os.Root, string) error
 	if purge {
-		return removeAgyProfile(home, id, func(root *os.Root, id string) error { return root.RemoveAll(id) })
+		cleanup = func(root *os.Root, id string) error { return root.RemoveAll(id) }
 	}
-	return removeAgyProfile(home, id, nil)
+	return removeAgyProfile(home, id, func(id string) error { return drainLocalAgyProfile(home, id) }, cleanup)
 }
 
-func removeAgyProfile(home, id string, cleanup func(*os.Root, string) error) error {
+func removeAgyProfile(home, id string, drain func(string) error, cleanup func(*os.Root, string) error) error {
 	if !validAgyProfileID(id) {
 		return errors.New("agy-profile: invalid profile ID")
 	}
@@ -224,15 +225,25 @@ func removeAgyProfile(home, id string, cleanup func(*os.Root, string) error) err
 		return err
 	}
 	index := slices.IndexFunc(profiles, func(p agyProfile) bool { return p.ID == id })
-	if index >= 0 {
-		if err := writeAgyProfiles(root, slices.Delete(profiles, index, index+1)); err != nil {
-			return err
-		}
-	} else if cleanup == nil {
+	if index < 0 && cleanup == nil {
 		return errors.New("agy-profile: unknown profile")
 	}
+	if index >= 0 && profiles[index].Enabled {
+		profiles[index].Enabled = false
+		if err := writeAgyProfiles(root, profiles); err != nil {
+			return err
+		}
+	}
+	if err := drain(id); err != nil {
+		return err
+	}
 	if cleanup != nil {
-		return cleanup(root, id)
+		if err := cleanup(root, id); err != nil {
+			return err
+		}
+	}
+	if index >= 0 {
+		return writeAgyProfiles(root, slices.Delete(profiles, index, index+1))
 	}
 	return nil
 }

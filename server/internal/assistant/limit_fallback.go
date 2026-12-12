@@ -204,20 +204,15 @@ func (s *Service) limitFallbackEligible(ctx context.Context, machine, sid string
 // limitFallbackTarget is the first launcher of assistant.limit_fallbacks machine's conversation sid, running on
 // current, may go on with: not the one it runs on, not unusable by its launcher health there, and one the switch
 // takes for it (a registered engine; a supervision role's policy). passed says what was passed over, for the log.
-func (s *Service) limitFallbackTarget(ctx context.Context, machine, sid string, current models.ConversationExecution) (launcher, passed string) {
+func (s *Service) limitFallbackTarget(ctx context.Context, machine, sid string, current models.ConversationExecution, isQuota bool) (launcher, passed string) {
 	role, err := s.logicalRoleRequired(ctx, machine, sid)
 	if err != nil {
 		return "", err.Error()
 	}
 	var skipped []string
-	names := limitFallbacksOf(s.settings(ctx))
-	if proto.IsAgyAccountLauncher(current.Launcher) {
-		names = s.models().AgyLimitFallbackOrder(ctx, current, names)
-	} else if v := s.settings(ctx); autonomy.LimitFallbacksAuto(v.OrchestrationPolicy, v.LimitFallbacksOff, v.LimitFallbacks) {
-		ls, _ := s.launchers(ctx) // the autonomous default: the machine's other launchers, in its order
-		ls = slices.DeleteFunc(slices.Clone(ls), func(l proto.Launcher) bool { return strings.HasPrefix(l.Name, "agy@") })
-		names = autonomy.LimitFallbackOrder(ls, current.Launcher, maxLimitFallbacks)
-	}
+	settings := s.settings(ctx)
+	auto := autonomy.LimitFallbacksAuto(settings.OrchestrationPolicy, settings.LimitFallbacksOff, settings.LimitFallbacks)
+	names := s.models().LimitFallbackOrder(ctx, current, limitFallbacksOf(settings), isQuota, auto, maxLimitFallbacks, s.launchers)
 	for _, name := range names {
 		if name == current.Launcher {
 			continue
@@ -285,7 +280,7 @@ func (s *Service) limitFallbackStart(ctx context.Context, machine, sid string, n
 		return
 	}
 	current := conversationExecutionNow(machine, row, c)
-	launcher, passed := s.limitFallbackTarget(ctx, machine, sid, current)
+	launcher, passed := s.limitFallbackTarget(ctx, machine, sid, current, limitOfTurn(row).TurnErrorKind == proto.TurnErrorUsageLimit)
 	if launcher == "" {
 		s.logf("limit fallback %s/%s: no backup launcher can take it (%s)", machine, short(sid), cmp.Or(passed, "none listed but its own"))
 		return

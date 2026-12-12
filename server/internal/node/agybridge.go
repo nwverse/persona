@@ -114,11 +114,14 @@ func (n *Node) agyChannelFor(ctx context.Context, launcher string) (*agyChannelS
 		if err != nil {
 			return nil, err
 		}
-		identity, _, err := readAgyProfileSignIn(n.home, id)
+		identity, signedIn, err := readAgyProfileSignIn(n.home, id)
 		if err != nil {
 			return nil, err
 		}
-		return buildAgyChannelSpec(launcher, agyChannelEnvHash(env)+":"+identity, env), nil
+		if !signedIn {
+			return nil, errors.New("agy-profile: sign in before starting a conversation")
+		}
+		return buildAgyChannelSpec(launcher, agyChannelEnvHash(env)+":"+agyProfileBinding(identity, signedIn), env), nil
 	}
 	if n == nil || launcher == "" || shellLauncherNames()[launcher] {
 		return nil, nil

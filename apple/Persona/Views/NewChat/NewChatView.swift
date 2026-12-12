@@ -1682,9 +1682,11 @@ struct LauncherPicker: View {
             if allowDefault, l.name == selection { Chip(text: String(localized: "Just Once"), look: .tint(Theme.accent)) }
             if l.isCodex { Chip(text: "Codex", look: look) }
             if l.runtimeAgent == "agy" || l.name == "agy" || l.name.hasPrefix("agy@") {
-                if let pid = l.profileID, !pid.isEmpty { Chip(text: String(localized: "Profile: \(pid)"), look: look) }
-                if let mode = l.isolationMode, !mode.isEmpty {
-                    Chip(text: mode.isolationModeLabel, look: mode.isolationModeChipLook)
+                if let pid = l.profileID, !pid.isEmpty {
+                    Chip(text: String(localized: "Profile: \(pid)"), look: look)
+                    if let mode = l.isolationMode, !mode.isEmpty {
+                        Chip(text: mode.isolationModeLabel, look: .neutral)
+                    }
                 }
             }
             if let m = l.model, !m.isEmpty { Chip(text: m, look: look) }
@@ -1696,21 +1698,12 @@ struct LauncherPicker: View {
 }
 
 extension String {
-    /// Agy `isolation_mode` on a launcher: what we show as a chip. Unknown values pass through verbatim.
+    /// Agy `isolation_mode` on a launcher: where its OAuth credentials live. Unknown values pass through verbatim.
     nonisolated var isolationModeLabel: String {
         switch lowercased() {
-        case "workspace": return String(localized: "Workspace-isolated")
-        case "process": return String(localized: "Process-isolated")
-        case "shared", "none", "pooled": return String(localized: "Pooled")
+        case "file": return String(localized: "File-isolated")
+        case "keychain": return String(localized: "Keychain-isolated")
         default: return self
-        }
-    }
-    /// Agy risk tint: workspace/process isolated is neutral; shared/pooled/unknown isolation modes get an orange tint.
-    nonisolated var isolationModeChipLook: Chip.Look {
-        switch lowercased() {
-        case "workspace", "process": return .neutral
-        case "shared", "none", "pooled": return .tint(Theme.caution)
-        default: return .tint(Theme.caution)
         }
     }
 }

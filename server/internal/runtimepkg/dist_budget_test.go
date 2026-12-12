@@ -504,7 +504,8 @@ func TestDistBudget(t *testing.T) {
 	// Profile-scoped Antigravity OAuth recovery and conversation indexes add 3,556 B
 	// (454,923 B -> 458,479 B, measured with Go 1.27.1); follow-up multi-account profile
 	// metadata and cooldown wiring adds 129 B (458,479 B -> 458,608 B, measured on CI Go 1.27.1).
-	const budget = 458_608
+	// Antigravity account-bound resumes and profile worker draining add 1,030 B (459,638 B with Go 1.27.1).
+	const budget = 459_638
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

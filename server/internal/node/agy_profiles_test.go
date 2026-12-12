@@ -232,6 +232,29 @@ printf '{"status":"SUCCESS","command":{"name":"usage","data":{"buckets":[{"windo
 	}
 }
 
+func TestAgyProfileChannelTracksAccountAcrossRefresh(t *testing.T) {
+	home := t.TempDir()
+	addAgyProfileFixture(t, home, "work")
+	node := &Node{home: home}
+	token := filepath.Join(agyProfileData(agyProfileHome(home, "work")), agyProfileToken)
+	revision := func(account, refresh string) string {
+		t.Helper()
+		writeAgyProfileFixture(t, token, fmt.Sprintf(`{"id_token_email":"%s@example.com","token":{"refresh_token":"%s"}}`, account, refresh))
+		channel, err := node.agyChannelFor(t.Context(), "agy@work")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(channel.Rev, account) || strings.Contains(channel.Rev, refresh) {
+			t.Fatal("channel revision disclosed sign-in data")
+		}
+		return channel.Rev
+	}
+	initial := revision("first-user", "first-refresh")
+	if initial != revision("first-user", "second-refresh") || initial == revision("next-user", "second-refresh") {
+		t.Fatal("channel revision must follow the account across token rotation")
+	}
+}
+
 func TestAgyProfileLoginAndStatusRedactSecrets(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture is a Unix shell script")
