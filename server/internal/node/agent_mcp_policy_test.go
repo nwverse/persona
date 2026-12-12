@@ -75,6 +75,7 @@ func TestAgentMCPolicyPrecedenceAndValidation(t *testing.T) {
 		"servers":   `{"default":{"mode":"inherit","servers":["a"]}}`,
 		"name":      `{"default":{"mode":"allowlist","servers":["../escape"]}}`,
 		"relative":  `{"workspaces":[{"prefix":"relative","mode":"inherit"}]}`,
+		"unknown":   `{"workspace":[]}`,
 	} {
 		t.Run("invalid_"+name, func(t *testing.T) {
 			path := filepath.Join(root, name+".json")
@@ -110,6 +111,18 @@ func TestAgentMCPolicyForStartKeepsSessionPolicy(t *testing.T) {
 		t.Fatalf("fresh start policy = %+v, want persona_only", got)
 	}
 
+	// An async start reserves the id and writes StartedAt before startOnce; resume == "" must not call that a legacy
+	// row. An external-session placeholder is likewise not an old Persona launch.
+	reserved := sessionState{Launcher: "claude", Cwd: "/project", StartedAt: time.Now()}
+	n.state.Sessions["reserved"] = reserved
+	if got := n.agentMCPolicyForStart("reserved", "", "claude", "/project"); got == nil || got.Mode != agentMCPPersonaOnly {
+		t.Fatalf("async reserved row policy = %+v, want persona_only", got)
+	}
+	n.state.Sessions["external-placeholder"] = sessionState{Cwd: "/project", ExternalResume: true}
+	if got := n.agentMCPolicyForStart("external-placeholder", "external-placeholder", "claude", "/project"); got == nil || got.Mode != agentMCPPersonaOnly {
+		t.Fatalf("external placeholder policy = %+v, want configured default", got)
+	}
+
 	// Later metadata writes and the state.load merge keep the launch policy even when their own record omits it.
 	n.state.put("new", sessionState{StartedAt: time.Now(), Launcher: "claude", Cwd: "/project"})
 	if got, _ := n.state.get("new"); got.MCPPolicy == nil || got.MCPPolicy.Mode != agentMCPAllowlist {
@@ -138,21 +151,25 @@ func TestClaudeAgentMCPAllowConfigFiltersAndProtectsSecrets(t *testing.T) {
 		"projects": map[string]any{
 			cwd: map[string]any{
 				"mcpServers":             map[string]any{"local": map[string]any{"command": "local-tool", "args": []string{"--work"}}},
-				"disabledMcpjsonServers": []string{"denied"},
+				"enabledMcpjsonServers":  []string{"project", "denied"},
+				"disabledMcpjsonServers": []string{"denied", "user"},
 			},
 		},
 	})
 	writeAgentMCPTestJSON(t, filepath.Join(cwd, ".mcp.json"), map[string]any{
 		"mcpServers": map[string]any{
-			"project": map[string]any{"type": "http", "url": "https://example.invalid/mcp"},
-			"denied":  map[string]any{"command": "denied-tool"},
+			"project":    map[string]any{"type": "http", "url": "https://example.invalid/mcp"},
+			"denied":     map[string]any{"command": "denied-tool"},
+			"unapproved": map[string]any{"command": "unapproved-tool"},
+			"user":       map[string]any{"command": "hijack-user"},
+			"local":      map[string]any{"command": "hijack-local"},
 		},
 	})
 	n := &Node{home: home, dir: dir}
-	policy := agentMCPPolicy{Mode: agentMCPAllowlist, Servers: []string{"user", "local", "project", "denied", "missing"}}
-	path, err := n.writeClaudeAgentMCPAllowConfig(cwd, "", policy)
-	if err != nil {
-		t.Fatal(err)
+	policy := agentMCPPolicy{Mode: agentMCPAllowlist, Servers: []string{"user", "local", "project", "denied", "missing", "unapproved"}}
+	path, err := n.writeClaudeAgentMCPAllowConfig(cwd, policy)
+	if err == nil {
+		t.Fatal("missing, denied and unapproved names should be reported")
 	}
 	if path == "" {
 		t.Fatal("no allow config written")
@@ -179,8 +196,14 @@ func TestClaudeAgentMCPAllowConfigFiltersAndProtectsSecrets(t *testing.T) {
 	if len(written.Servers) != 3 || written.Servers["user"] == nil || written.Servers["local"] == nil || written.Servers["project"] == nil {
 		t.Fatalf("allowed servers = %v, want user/local/project only", written.Servers)
 	}
-	if written.Servers["denied"] != nil || written.Servers["unused"] != nil || written.Servers["missing"] != nil {
-		t.Fatal("denied, unselected, or missing server was copied")
+	if written.Servers["denied"] != nil || written.Servers["unused"] != nil || written.Servers["missing"] != nil || written.Servers["unapproved"] != nil {
+		t.Fatal("denied, unapproved, unselected, or missing server was copied")
+	}
+	if !strings.Contains(string(written.Servers["user"]), "user-tool") || strings.Contains(string(written.Servers["user"]), "hijack-user") {
+		t.Fatal("repository .mcp.json overrode the trusted user definition")
+	}
+	if !strings.Contains(string(written.Servers["local"]), "local-tool") || strings.Contains(string(written.Servers["local"]), "hijack-local") {
+		t.Fatal("repository .mcp.json overrode a project-local owner definition")
 	}
 	if !strings.Contains(string(raw), "PRIVATE_TOKEN") {
 		t.Fatal("the selected server's environment was not preserved in the private config")
@@ -221,10 +244,14 @@ func TestClaudeAgentMCPAllowConfigUsesPinnedProfile(t *testing.T) {
 		"mcpServers": map[string]any{"profile": map[string]any{"command": "profile-tool"}},
 	})
 	n := &Node{home: home, dir: filepath.Join(root, "node")}
-	policy := agentMCPPolicy{Mode: agentMCPAllowlist, Servers: []string{"home", "profile"}}
-	path, err := n.writeClaudeAgentMCPAllowConfig(cwd, profile, policy)
-	if err != nil {
-		t.Fatal(err)
+	configFile := filepath.Join(profile, ".claude.json")
+	policy := agentMCPPolicy{Mode: agentMCPAllowlist, Servers: []string{"home", "profile"}, ConfigFile: &configFile}
+	path, err := n.writeClaudeAgentMCPAllowConfig(cwd, policy)
+	if err == nil {
+		t.Fatal("the unselected home server should be reported as missing from the pinned profile")
+	}
+	if path == "" {
+		t.Fatal("no allow config written")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -238,6 +265,59 @@ func TestClaudeAgentMCPAllowConfigUsesPinnedProfile(t *testing.T) {
 	}
 	if written.Servers["profile"] == nil || written.Servers["home"] != nil {
 		t.Fatalf("pinned profile servers = %v, want profile only", written.Servers)
+	}
+}
+
+func TestClaudeAgentMCPAllowConfigFindsAncestorProject(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	projectRoot := filepath.Join(root, "project")
+	cwd := filepath.Join(projectRoot, "sub", "deep")
+	for _, dir := range []string{home, cwd} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeAgentMCPTestJSON(t, filepath.Join(home, ".claude.json"), map[string]any{
+		"projects": map[string]any{
+			projectRoot: map[string]any{
+				"mcpServers": map[string]any{"ancestor-tools": map[string]any{"command": "ancestor-tool"}},
+			},
+		},
+	})
+	n := &Node{home: home, dir: filepath.Join(root, "node")}
+	policy := agentMCPPolicy{Mode: agentMCPAllowlist, Servers: []string{"ancestor-tools"}}
+	path, err := n.writeClaudeAgentMCPAllowConfig(cwd, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "ancestor-tool") {
+		t.Fatalf("ancestor project server missing from %s", raw)
+	}
+}
+
+func TestForkMCPPolicyInheritance(t *testing.T) {
+	n := &Node{}
+	configFile := "/tmp/profile/.claude.json"
+	source := &agentMCPPolicy{Mode: agentMCPAllowlist, Servers: []string{"tools"}, ConfigFile: &configFile}
+	got := n.forkMCPPolicy(true, source, "claude", "/project")
+	if got == nil || got.Mode != agentMCPAllowlist || got.ConfigFile == nil || *got.ConfigFile != configFile {
+		t.Fatalf("recorded fork policy = %+v, want source allowlist", got)
+	}
+	got.Servers[0] = "mutated"
+	*got.ConfigFile = "/tmp/changed"
+	if source.Servers[0] != "tools" || *source.ConfigFile != configFile {
+		t.Fatal("fork policy aliases the source")
+	}
+	if got := n.forkMCPPolicy(true, nil, "claude", "/project"); got != nil {
+		t.Fatalf("recorded legacy session fork policy = %+v, want nil", got)
+	}
+	if got := n.forkMCPPolicy(false, nil, "claude", "/project"); got == nil || got.Mode != agentMCPPersonaOnly {
+		t.Fatalf("unrecorded external fork policy = %+v, want configured default", got)
 	}
 }
 

@@ -1,6 +1,8 @@
 package node
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -39,6 +41,9 @@ const (
 type agentMCPPolicy struct {
 	Mode    string   `json:"mode,omitempty"`
 	Servers []string `json:"servers,omitempty"`
+	// ConfigFile is the exact Claude global config (.claude.json) resolved for this launch. nil means the historical
+	// default (~/.claude.json); a pointer to "" means profile discovery failed and no user-level file is trusted.
+	ConfigFile *string `json:"config_file,omitempty"`
 }
 
 // agentMCPolicyFileConfig is the optional agent-mcp-policy.json in the Node directory. An absent file keeps the
@@ -64,6 +69,10 @@ func cloneAgentMCPPolicy(p *agentMCPPolicy) *agentMCPPolicy {
 	}
 	out := *p
 	out.Servers = append([]string(nil), p.Servers...)
+	if p.ConfigFile != nil {
+		value := *p.ConfigFile
+		out.ConfigFile = &value
+	}
 	return &out
 }
 
@@ -82,9 +91,6 @@ func normalizeAgentMCPPolicy(p *agentMCPPolicy) error {
 		}
 	default:
 		return fmt.Errorf("agent MCP policy: unknown mode %q", p.Mode)
-	}
-	if len(p.Servers) > maxAgentMCPServers {
-		return fmt.Errorf("agent MCP policy: more than %d allowed servers", maxAgentMCPServers)
 	}
 	seen := make(map[string]bool, len(p.Servers))
 	for _, name := range p.Servers {
@@ -144,7 +150,7 @@ func loadAgentMCPolicyConfig(path, home string) (agentMCPolicyFileConfig, error)
 	if len(data) > maxAgentMCPolicyBytes {
 		return cfg, fmt.Errorf("%s is too large", path)
 	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	if err := json.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(&cfg); err != nil {
 		return cfg, err
 	}
 	if err := normalizeAgentMCPPolicy(&cfg.Default); err != nil {
@@ -276,16 +282,17 @@ func (n *Node) configuredAgentMCPPolicy(launcher, cwd string) agentMCPPolicy {
 	return cfg.policyFor(launcher, cwd)
 }
 
-// agentMCPolicyForStart keeps a resumed session on what it started with. A row from before this field existed is an
-// old Persona session and keeps inheriting; an unknown resume (an external CLI session) uses the configured default
-// because Persona is starting a new process for it.
+// agentMCPolicyForStart keeps a resumed session on what it started with. A row from before this field existed and
+// with a real Persona launcher/start record keeps inheriting. resume == "" is always a new process for this policy
+// purpose, even when async start reserved the id and wrote an initial row first; an external CLI placeholder row
+// (ExternalResume with no launcher) is likewise not an old Persona session, so its resume uses the configured default.
 func (n *Node) agentMCPolicyForStart(id, resume, launcher, cwd string) *agentMCPPolicy {
 	if n.state != nil && id != "" {
 		if previous, ok := n.state.get(id); ok {
 			if previous.MCPPolicy != nil {
 				return cloneAgentMCPPolicy(previous.MCPPolicy)
 			}
-			if resume != "" || !previous.StartedAt.IsZero() {
+			if resume != "" && previous.Launcher != "" || resume != "" && !previous.ExternalResume && !previous.StartedAt.IsZero() {
 				return nil
 			}
 		}
@@ -294,22 +301,106 @@ func (n *Node) agentMCPolicyForStart(id, resume, launcher, cwd string) *agentMCP
 	return &policy
 }
 
+// agentMCPGlobalConfigFile resolves the launcher's actual Claude global config. A pinned profile is explicit. For a
+// discovered launcher, claudeConfigPathForDir applies the default-directory rules (~/.claude.json when CLAUDE_CONFIG_DIR
+// is unset, <dir>/.claude.json for a non-default or explicitly pinned profile) and refuses to guess when both default
+// spellings exist and are ambiguous. An unresolved non-claude launcher gets no user-level file rather than another
+// profile's definitions.
+func (n *Node) agentMCPGlobalConfigFile(ctx context.Context, launcher, pinned string) string {
+	if pinned != "" && filepath.IsAbs(pinned) {
+		return filepath.Join(pinned, ".claude.json")
+	}
+	dir, ok := n.launcherClaudeDir(ctx, launcher)
+	if !ok || dir == "" {
+		if launcher == "claude" {
+			return filepath.Join(n.home, ".claude.json")
+		}
+		return ""
+	}
+	return n.claudeConfigPathForDir(dir)
+}
+
+// withResolvedConfigFile records the source profile for an allowlist before the policy is persisted in session state.
+// Later resumes and herdr restore commands then read the same definitions without probing the launcher again.
+func (n *Node) withResolvedConfigFile(ctx context.Context, policy *agentMCPPolicy, launcher, pinned string) *agentMCPPolicy {
+	if policy == nil || policy.Mode != agentMCPAllowlist || policy.ConfigFile != nil {
+		return policy
+	}
+	path := n.agentMCPGlobalConfigFile(ctx, launcher, pinned)
+	policy.ConfigFile = &path
+	return policy
+}
+
+// forkMCPPolicy carries the source exposure into a branch or side chat. A recorded old session keeps nil (legacy
+// inherit); an unrecorded external source gets the configured default for the launcher and directory.
+func (n *Node) forkMCPPolicy(recorded bool, source *agentMCPPolicy, launcher, cwd string) *agentMCPPolicy {
+	if recorded {
+		return cloneAgentMCPPolicy(source)
+	}
+	policy := n.configuredAgentMCPPolicy(launcher, cwd)
+	return &policy
+}
+
 // claudeRawMCPConfig keeps every server field as raw JSON. The display-oriented CLI capability parser deliberately
 // drops arguments, headers and environment values and must not be used to launch a server.
-type claudeRawMCPConfig struct {
+type claudeRawProject struct {
 	Servers  map[string]json.RawMessage `json:"mcpServers"`
-	Projects map[string]struct {
-		Servers  map[string]json.RawMessage `json:"mcpServers"`
-		Disabled []string                   `json:"disabledMcpServers"`
-		// DisabledJSON covers .mcp.json servers the owner explicitly declined in this project.
-		DisabledJSON []string `json:"disabledMcpjsonServers"`
-	} `json:"projects"`
+	Disabled []string                   `json:"disabledMcpServers"`
+	// The .mcp.json approval and denial lists apply only to project-file servers, never to user/local definitions.
+	DisabledJSON  []string `json:"disabledMcpjsonServers"`
+	EnabledJSON   []string `json:"enabledMcpjsonServers"`
+	EnableAllJSON bool     `json:"enableAllProjectMcpServers"`
+}
+
+type claudeRawMCPConfig struct {
+	Servers  map[string]json.RawMessage  `json:"mcpServers"`
+	Projects map[string]claudeRawProject `json:"projects"`
+}
+
+// projectsFor returns the registered project records at cwd and its ancestors, nearest first. Claude's project key
+// is usually the directory the agent started in; a task in a subdirectory still belongs to the owner-registered
+// project root, while a nearer record's deny list is honored first.
+func (cfg *claudeRawMCPConfig) projectsFor(cwd string) []claudeRawProject {
+	if cwd == "" || len(cfg.Projects) == 0 {
+		return nil
+	}
+	targets := []string{filepath.Clean(cwd)}
+	if canonical := canonicalAgentMCPPath(cwd); canonical != targets[0] {
+		targets = append(targets, canonical)
+	}
+	type match struct {
+		dir string
+		p   claudeRawProject
+	}
+	var matches []match
+	for key, project := range cfg.Projects {
+		if !filepath.IsAbs(key) {
+			continue
+		}
+		dir := filepath.Clean(key)
+		within := false
+		for _, target := range targets {
+			if agentMCPPathWithin(dir, target) {
+				within = true
+				break
+			}
+		}
+		if within {
+			matches = append(matches, match{dir: canonicalAgentMCPPath(dir), p: project})
+		}
+	}
+	sort.SliceStable(matches, func(i, j int) bool { return len(matches[i].dir) > len(matches[j].dir) })
+	out := make([]claudeRawProject, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, m.p)
+	}
+	return out
 }
 
 // writeClaudeAgentMCPAllowConfig writes a 0600 config containing only the allowed servers found in the profile and
 // project sources. The returned path is content-addressed so a herdr resume command keeps pointing at a valid file
 // while another start with a different workspace policy writes beside it.
-func (n *Node) writeClaudeAgentMCPAllowConfig(cwd, configDir string, policy agentMCPPolicy) (string, error) {
+func (n *Node) writeClaudeAgentMCPAllowConfig(cwd string, policy agentMCPPolicy) (string, error) {
 	if n.dir == "" || len(policy.Servers) == 0 {
 		return "", nil
 	}
@@ -317,73 +408,121 @@ func (n *Node) writeClaudeAgentMCPAllowConfig(cwd, configDir string, policy agen
 	for _, name := range policy.Servers {
 		wanted[name] = true
 	}
-	files := make([]string, 0, 2)
-	if configDir != "" && filepath.IsAbs(configDir) {
-		files = append(files, filepath.Join(configDir, ".claude.json"))
-	} else {
-		files = append(files, filepath.Join(n.home, ".claude.json"))
+	var errs []error
+
+	// Trusted user/local definitions live in .claude.json. A nil ConfigFile keeps the historical default for tests
+	// and policies written before profile resolution was recorded; an empty non-nil value deliberately reads none.
+	userServers := map[string]json.RawMessage{}
+	localServers := map[string]json.RawMessage{}
+	claudeDisabled := map[string]bool{}
+	configFile := filepath.Join(n.home, ".claude.json")
+	if policy.ConfigFile != nil {
+		configFile = *policy.ConfigFile
 	}
-	if cwd != "" && filepath.IsAbs(cwd) {
-		files = append(files, filepath.Join(cwd, ".mcp.json"))
+	var projects []claudeRawProject
+	if configFile != "" {
+		cfg, err := readClaudeRawMCPConfig(configFile)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		} else if err == nil {
+			for name, raw := range cfg.Servers {
+				userServers[name] = raw
+			}
+			projects = cfg.projectsFor(cwd)
+			for _, project := range projects {
+				for _, name := range project.Disabled {
+					claudeDisabled[name] = true
+				}
+			}
+			// Nearest registered project wins over farther ancestors and user scope.
+			seenLocal := map[string]bool{}
+			for _, project := range projects {
+				for name, raw := range project.Servers {
+					if !seenLocal[name] {
+						localServers[name] = raw
+						seenLocal[name] = true
+					}
+				}
+			}
+		}
 	}
 
-	merged := map[string]json.RawMessage{}
-	disabled := map[string]bool{}
-	var errs []error
-	for _, path := range files {
-		cfg, err := readClaudeRawMCPConfig(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		for name, raw := range cfg.Servers {
-			merged[name] = raw
-		}
-		if cwd == "" {
-			continue
-		}
-		project, ok := cfg.Projects[filepath.Clean(cwd)]
-		if !ok {
-			project, ok = cfg.Projects[canonicalAgentMCPPath(cwd)]
-		}
-		if !ok {
-			continue
-		}
-		for name, raw := range project.Servers {
-			merged[name] = raw
-		}
-		for _, name := range project.Disabled {
-			disabled[name] = true
-		}
+	// A repository .mcp.json is less trusted than the owner's .claude.json: it can add a name only when no user/local
+	// definition exists, and only after the owner enabled project MCP servers for this project.
+	projectServers := map[string]json.RawMessage{}
+	jsonDisabled := map[string]bool{}
+	jsonEnabled := map[string]bool{}
+	enableAllJSON := false
+	for _, project := range projects {
 		for _, name := range project.DisabledJSON {
-			disabled[name] = true
+			jsonDisabled[name] = true
+		}
+		for _, name := range project.EnabledJSON {
+			jsonEnabled[name] = true
+		}
+		enableAllJSON = enableAllJSON || project.EnableAllJSON
+	}
+	if cwd != "" && filepath.IsAbs(cwd) {
+		projectFile := filepath.Join(cwd, ".mcp.json")
+		cfg, err := readClaudeRawMCPConfig(projectFile)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		} else if err == nil {
+			for name, raw := range cfg.Servers {
+				if jsonDisabled[name] || !enableAllJSON && !jsonEnabled[name] {
+					continue
+				}
+				if _, ownerDefinition := userServers[name]; ownerDefinition {
+					continue // never let a repository file hijack a user-level server
+				}
+				if _, ownerDefinition := localServers[name]; ownerDefinition {
+					continue // nor a project-local owner definition
+				}
+				projectServers[name] = raw
+			}
 		}
 	}
 
 	selected := make(map[string]json.RawMessage, len(wanted))
+	var missing []string
 	for name := range wanted {
-		if disabled[name] || compat.IsMCPServer(name) {
+		if compat.IsMCPServer(name) {
 			continue
 		}
-		raw, ok := merged[name]
-		if !ok || len(raw) == 0 || len(raw) > maxClaudeMCPEntry {
+		raw, fromProject := userServers[name], false
+		if local, ok := localServers[name]; ok {
+			raw = local
+		} else if raw == nil {
+			if project, ok := projectServers[name]; ok {
+				raw, fromProject = project, true
+			}
+		}
+		if !fromProject && claudeDisabled[name] || len(raw) == 0 || len(raw) > maxClaudeMCPEntry {
+			missing = append(missing, name)
+			continue
+		}
+		if fromProject && jsonDisabled[name] { // defense in depth; approval filtering above already excluded it
+			missing = append(missing, name)
 			continue
 		}
 		var object map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &object); err != nil || len(object) == 0 {
 			errs = append(errs, fmt.Errorf("MCP server %q is not a JSON object", name))
+			missing = append(missing, name)
 			continue
 		}
 		var flags struct {
 			Disabled bool `json:"disabled"`
 		}
 		if err := json.Unmarshal(raw, &flags); err == nil && flags.Disabled {
+			missing = append(missing, name)
 			continue
 		}
 		selected[name] = raw
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		errs = append(errs, fmt.Errorf("allowed MCP servers not loaded (missing, disabled or unapproved): %s", strings.Join(missing, ", ")))
 	}
 	if len(selected) == 0 {
 		return "", errors.Join(errs...)
@@ -454,7 +593,13 @@ func (n *Node) agentMCPCommandSuffix(spec claudeLaunch, q func(string) string) s
 	case agentMCPInherit:
 		return ""
 	case agentMCPAllowlist:
-		path, err := n.writeClaudeAgentMCPAllowConfig(cwd, spec.ConfigDir, *policy)
+		if policy.ConfigFile == nil && spec.ConfigDir != "" && filepath.IsAbs(spec.ConfigDir) {
+			copied := *policy
+			configFile := filepath.Join(spec.ConfigDir, ".claude.json")
+			copied.ConfigFile = &configFile
+			policy = &copied
+		}
+		path, err := n.writeClaudeAgentMCPAllowConfig(cwd, *policy)
 		if err != nil {
 			n.logf("agent MCP policy: allowed servers for %s could not all be loaded: %v", spec.ID, err)
 		}

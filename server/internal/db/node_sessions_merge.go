@@ -13,7 +13,7 @@ func MergeNodeSession(newer *NodeSession, older NodeSession) {
 	if len(newer.CodexGoalPause) == 0 {
 		newer.CodexGoalPause = older.CodexGoalPause
 	}
-	if len(newer.MCPPolicy) == 0 {
+	if len(jsonOrNil(newer.MCPPolicy)) == 0 {
 		newer.MCPPolicy = older.MCPPolicy
 	}
 	newer.CreationID = firstNonEmpty(newer.CreationID, older.CreationID)
