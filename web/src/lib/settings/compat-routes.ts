@@ -55,7 +55,7 @@ const ANCHORED_CATEGORIES = {
   appearance: [
     "appearance", "theme", "text-size", "surface-style", "glass-translucency", "theme-color", "extension-theme",
     "typography", "font", "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-pages",
-    "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "conversation-topics-bar", "nav-rail-side",
+    "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side",
     "recent-chats", "sidebar-usage", "sidebar-usage-alert", "usage",
   ],
   "interface-layout": ["interface-layout"],
