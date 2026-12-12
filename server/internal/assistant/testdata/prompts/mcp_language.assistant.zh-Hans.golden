@@ -3381,7 +3381,8 @@
                 "description": "default false; true: no project/direction memory in prompt"
               },
               "pool": {
-                "type": "string"
+                "type": "string",
+                "description": "id/alias"
               },
               "machine": {
                 "type": "string"
@@ -3436,7 +3437,7 @@
               },
               "cwd": {
                 "type": "string",
-                "description": "绝对路径或 ~/ 目录；空间会话可省略"
+                "description": "绝对路径或 ~/；空间可省略"
               },
               "workspace": {
                 "type": [

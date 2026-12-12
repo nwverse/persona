@@ -52,7 +52,8 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "description": "default false; true: no project/direction memory in prompt"
           },
           "pool": {
-            "type": "string"
+            "type": "string",
+            "description": "id/alias"
           },
           "machine": {
             "type": "string"
@@ -76,7 +77,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "cwd": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}absolute or ~/ dir; optional in a Space{{else if eq .Lang "ja"}}絶対パスまたは ~/。Space では省略可{{else}}绝对路径或 ~/ 目录；空间会话可省略{{end}}"
+            "description": "{{if eq .Lang "en"}}abs or ~/ dir; optional in Space{{else if eq .Lang "ja"}}絶対パスか ~/（Space は省略可）{{else}}绝对路径或 ~/；空间可省略{{end}}"
           },
           "workspace": {
             "type": ["string", "object"],
