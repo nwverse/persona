@@ -12,8 +12,8 @@ import (
 )
 
 // The calls going on now's side of the root package (#7891, internal/assistant/livecalls): the component on each use,
-// the type of the Service's calls, the Host with the apps' live_calls message, and the root's names for what
-// service.go and urgentcall_wire.go call.
+// whose routes service.go's New binds, the type of the Service's calls, the Host with the apps' live_calls message,
+// and the root's name for what urgentcall_wire.go calls.
 
 // liveCalls keeps its name and its type as the Service's field (service.go): the calls going on now on the owner's
 // devices.
@@ -24,9 +24,6 @@ type liveCalls = livecalls.Calls
 func (s *Service) liveCallsOf() *livecalls.Component {
 	return livecalls.New(livecallsHost{s, s, s}, &s.calls)
 }
-
-// liveCallRoutes serves the calls' routes (service.go).
-func (s *Service) liveCallRoutes() { s.liveCallsOf().Routes() }
 
 // reviewCallLive registers or removes review meeting call c after the device it is on reported state
 // (urgentcall_wire.go).

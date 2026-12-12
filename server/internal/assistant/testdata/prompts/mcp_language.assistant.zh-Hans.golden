@@ -5307,7 +5307,7 @@
   },
   {
     "name": "todo_complete",
-    "description": "Mark one of the user's Persona to-dos done, when the user says it is done (or asks you to close it). The user's own to-do is closed at once. A task's, or one agents work on, is confirmed on the phone first, because closing it also closes its agents once they are idle; if the user declines, nothing changes. A concern is not closed with this: report its outcome with concern_report.",
+    "description": "Close personal to-dos at the user's request. Direction leaders may close their own agentless to-dos directly when the work or all children are done. Record the outcome or reason in the notes. Phone confirmation is required for another conversation's to-dos or tasks with active Agents. If declined, nothing changes. Use concern_report for concerns.",
     "input_schema": {
       "type": "object",
       "required": [

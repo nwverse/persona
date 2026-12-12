@@ -212,7 +212,7 @@ func (s *Service) logicalSwitchRoutes() {
 				i18n.Args{"field": "auto_fresh_segment"}))
 			return
 		}
-		p.AllowOfflineSource = false
+		p.AllowOfflineSource, p.FollowsDefault = false, false
 		op, err := s.beginLogicalSwitch(r.Context(), p.SourceMachine, r.PathValue("id"), p.logicalSwitchRequest)
 		if err != nil {
 			apierr.Call(w, err)
@@ -615,6 +615,7 @@ func (s *Service) expireLogicalSwitch(ctx context.Context, st logicalSwitchStore
 		return true
 	}
 	s.logf("assistant: switch %s of %s/%s ended: %s", op.OperationID, c.MachineID, short(c.SessionID), reason)
+	s.followHandoffEnded(c, op, reason)
 	s.afterLogicalSwitchCancel(ctx, st, c.MachineID, c.SessionID)
 	if clearIntent(op) != nil {
 		s.resumeDirectionClearDeliveries(c.MachineID, c.SessionID)
@@ -720,6 +721,7 @@ func (s *Service) rejectLogicalSwitchPreparation(ctx context.Context, st logical
 			}
 		}
 		s.logicalSwitchRejectedNotice(ctx, c, op, detail)
+		s.followHandoffEnded(c, op, detail)
 	}
 	s.logicalChanged()
 	s.publishSoon()
@@ -936,6 +938,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 			if wireRole != assistantwire.SupervisionRoleNone {
 				params["supervision_role"] = string(wireRole)
 			}
+			putDirectLeader(params, wireRole == assistantwire.SupervisionRoleLeader && s.leaderDirectOn(ctx, c.SessionID))
 		}
 		// The durable claim allows one start. A saved positive receipt survives
 		// manager and node restarts. The node prepares an empty, private session
@@ -996,6 +999,9 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 		prepared.Launcher = p.Launcher
 		prepared.Model = p.Model
 		prepared.Effort = p.Effort
+		if p.FollowsDefault {
+			prepared.Model, prepared.Effort = "", "" // it follows the defaults, with no model of its own (follow_handoff.go)
+		}
 		prepared.PermissionMode = p.PermissionMode
 		if err = st.PrepareConversationSegment(ctx, c.MachineID, c.SessionID, op.OperationID, prepared, db.SegmentRoute{Runtime: p.Runtime, Channel: p.Channel}, tailSeq); err != nil {
 			return err

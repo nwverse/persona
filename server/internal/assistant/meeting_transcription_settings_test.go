@@ -526,4 +526,14 @@ func TestMeetingGuardSettings(t *testing.T) {
 	}
 	transcriptionSettingsRequest(t, s, "PUT", "", `{"meeting_quiet_minutes":0,"meeting_quiet_auto_end":false}`, 200)
 	check(get(), 0, 0, false)
+	if out := get(); out["meeting_room_web_read"] != false || (recordingHost{s: s}).MeetingRoomWebRead(context.Background()) {
+		t.Fatalf("meeting_room_web_read default = %v, want false", out["meeting_room_web_read"])
+	}
+	if out := transcriptionSettingsRequest(t, s, "PUT", "answer", `{"meeting_room_web_read":true}`, 403); out["code"] != "forbidden" {
+		t.Fatalf("answer-only meeting_room_web_read: %v", out)
+	}
+	transcriptionSettingsRequest(t, s, "PUT", "", `{"meeting_room_web_read":true}`, 200)
+	if out := get(); out["meeting_room_web_read"] != true || !(recordingHost{s: s}).MeetingRoomWebRead(context.Background()) {
+		t.Fatalf("meeting_room_web_read after PUT true = %v", out["meeting_room_web_read"])
+	}
 }

@@ -261,5 +261,8 @@
   "switch_all_skipped": "{count} 件はそのまま",
   "switch_all_done": "{count} 件を切り替えました。",
   "switch_all_undo": "元に戻す",
-  "switch_all_conflict": "プレビューの後でモデルが変わりました。もう一度プレビューしてください。"
+  "switch_all_conflict": "読み込んだ後でモデルが変わりました。最新の状態にしたので、もう一度プレビューしてください。",
+  "switch_all_undone": "切り替えを元に戻しました。",
+  "switch_all_undo_expired": "この切り替えを元に戻せる 10 分が過ぎました。",
+  "switch_all_undo_conflict": "切り替えの後でモデルが変わったため、そのままでは元に戻せません。このページで変更してください。"
 }

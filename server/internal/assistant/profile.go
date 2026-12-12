@@ -326,6 +326,7 @@ type Settings struct {
 	MeetingQuietMinutes           *int    `json:"meeting_quiet_minutes,omitempty"`
 	MeetingLimitMinutes           *int    `json:"meeting_limit_minutes,omitempty"`
 	MeetingQuietAutoEnd           *bool   `json:"meeting_quiet_auto_end,omitempty"`
+	MeetingRoomWebRead            *bool   `json:"meeting_room_web_read,omitempty"`
 	MeetingTranscriptionExtension *string `json:"meeting_transcription_extension,omitempty"`
 	// MeetingTranscriptionInstall pins MeetingTranscriptionExtension to the installation the owner named
 	// (transcribers.TranscriptionInstall): set with it on every PUT, never by the apps, never shown. Nil for the
@@ -448,6 +449,9 @@ type Settings struct {
 	// subscription's 5-hour window lasts longer in interactive use; driving the interactive program from Persona may also
 	// be read as a different kind of use than it is, so it is the owner's opt-in.
 	ClaudeInteractive *bool `json:"claude_interactive,omitempty"`
+	// FollowDefaultsAcrossAgents: a conversation that follows the defaults is handed off to their launcher when they run
+	// another kind of agent (follow_handoff.go). nil is off (the default): it keeps its own agent.
+	FollowDefaultsAcrossAgents *bool `json:"follow_defaults_across_agents,omitempty"`
 	// OwnerReplyApproval enables exact, one-shot approval of server-prepared connector batches. It never creates an
 	// Always rule. PersistentOwnerActionCards independently keeps only reconstructable proposals pending indefinitely.
 	OwnerReplyApproval         *bool `json:"owner_reply_approval,omitempty"`
@@ -1142,13 +1146,13 @@ func (s *Service) profile(ctx context.Context, tasks []TaskView, todos *TodoRepo
 	if tasks != nil && todos != nil {
 		if placed, err := s.directionKeep(ctx, v); err != nil {
 			s.logf("assistant: keep: %v", err)
-		} else {
+		} else if convs, ok := s.spaceKeep(ctx, v); ok {
 			rows, _, _ := s.logicalIndex()
 			var canon func(string) string
 			if d := s.physicalDevices(); d != nil {
 				canon = d.Canonical
 			}
-			p.Keep = logicalrow.ResolveKeep(keptSessions(v, tasks, todos.Links, s.leadSessions(ctx, v), s.spaceKeep(ctx, v), placed), rows, s.isArchived, canon)
+			p.Keep = logicalrow.ResolveKeep(keptSessions(v, tasks, todos.Links, s.leadSessions(ctx, v), convs, placed), rows, s.isArchived, canon)
 		}
 	}
 	return p
@@ -1370,6 +1374,7 @@ type assistantView struct {
 	MeetingQuietMinutes             int    `json:"meeting_quiet_minutes"`
 	MeetingLimitMinutes             int    `json:"meeting_limit_minutes"`
 	MeetingQuietAutoEnd             bool   `json:"meeting_quiet_auto_end"`
+	MeetingRoomWebRead              bool   `json:"meeting_room_web_read"`
 	DictationTranscriptionMode      string `json:"dictation_transcription_mode"`
 	DictationTranscriptionExtension string `json:"dictation_transcription_extension"`
 	DictationTranscriptionReady     bool   `json:"dictation_transcription_ready"`
@@ -1383,6 +1388,8 @@ type assistantView struct {
 	InterjectBackground bool `json:"interject_background"`
 	// ClaudeInteractive is in effect, like DoneNeedsDelivery.
 	ClaudeInteractive bool `json:"claude_interactive"`
+	// FollowDefaultsAcrossAgents is in effect, like DoneNeedsDelivery.
+	FollowDefaultsAcrossAgents bool `json:"follow_defaults_across_agents"`
 	// Exact owner-action controls are always visible with their effective values on a hub that supports them.
 	OwnerReplyApproval         bool     `json:"owner_reply_approval"`
 	PersistentOwnerActionCards bool     `json:"persistent_owner_action_cards"`
@@ -1500,7 +1507,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		Dashboards:                  v.Dashboards != nil && *v.Dashboards,
 		MeetingTranscriptionDefault: meetingTranscriptionDefaultOf(v), MeetingGlossary: meetingGlossaryOf(v),
 		MeetingTranscriptionExtension: meetingTranscriptionExtensionOf(v), MeetingTranscriptionReady: s.transcriptionReadyCached(),
-		MeetingQuietMinutes: meetingQuietMinutesOf(v), MeetingLimitMinutes: meetingLimitMinutesOf(v), MeetingQuietAutoEnd: meetingQuietAutoEndOf(v),
+		MeetingQuietMinutes: meetingQuietMinutesOf(v), MeetingLimitMinutes: meetingLimitMinutesOf(v), MeetingQuietAutoEnd: meetingQuietAutoEndOf(v), MeetingRoomWebRead: meetingRoomWebReadOf(v),
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
 		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
@@ -1553,6 +1560,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ReviewSamplePercent:            s.reviewSamplePercent(ctx),
 		InterjectBackground:            v.InterjectBackground != nil && *v.InterjectBackground,
 		ClaudeInteractive:              v.ClaudeInteractive != nil && *v.ClaudeInteractive,
+		FollowDefaultsAcrossAgents:     v.FollowDefaultsAcrossAgents != nil && *v.FollowDefaultsAcrossAgents,
 		OwnerReplyApproval:             ownerReplyApprovalOn(v),
 		PersistentOwnerActionCards:     persistentOwnerActionCardsOn(v),
 		OwnerApprovalPhrases:           ownerApprovalPhrasesForView(v),

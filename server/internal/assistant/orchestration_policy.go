@@ -265,7 +265,7 @@ func (s *Service) tryAutonomousAgentCard(ctx context.Context, ix proto.Interacti
 }
 
 func (s *Service) tryAutonomousPhoneWrite(ctx context.Context, machine, session, name string, args json.RawMessage) (*autonomyPlanAudit, bool) {
-	if !autonomy.IsPhoneWriteTool(name) {
+	if !autonomy.IsPhoneWriteTool(name) || s.isRoom(session) {
 		return nil, false
 	}
 	caller := s.autonomousCaller(ctx, machine, session)

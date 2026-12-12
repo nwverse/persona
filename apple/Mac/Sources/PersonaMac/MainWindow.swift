@@ -238,6 +238,10 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     func needsYouChanged(_ n: Int) { sidebar?.set("needsYou", .int(n)) }
 
+    func sidebarOmissionsChanged(_ keys: [String]) {
+        sidebar?.set("sidebarOmitted", .list(keys.map(Value.string)))
+    }
+
     func conversationsChanged(_ projection: Value) {
         guard projection != conversationSidebar else { return }
         conversationSidebar = projection

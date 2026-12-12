@@ -8,9 +8,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/savedplaces"
 )
 
-// The saved places' side of the root package (#7891, internal/assistant/savedplaces): the component on each use, the
-// Host it reaches the rest of the assistant through, the type of the Service's placeBook, and the root's names for
-// what service.go and tools.go call.
+// The saved places' side of the root package (#7891, internal/assistant/savedplaces): the component on each use, whose
+// routes service.go's New binds, the Host it reaches the rest of the assistant through, the type of the Service's
+// placeBook, and the root's names for what tools.go calls.
 
 // placeBook keeps its name and its type as the Service's field (service.go): the lock under which one change of the
 // saved places at a time reads, changes and writes them.
@@ -21,9 +21,6 @@ type placeBook = savedplaces.Book
 func (s *Service) savedPlaces() *savedplaces.Component {
 	return savedplaces.New(savedplacesHost{s, s}, &s.placeBook)
 }
-
-// placeRoutes serves the saved places' routes (service.go).
-func (s *Service) placeRoutes() { s.savedPlaces().Routes() }
 
 // toolListPlaces is the list_places tool (tools.go).
 func (s *Service) toolListPlaces(ctx context.Context) (string, error) {

@@ -212,7 +212,7 @@ func classifyCodexGoalFailureCode(reply assistantwire.GoalSyncReply, callErr err
 func classifyCodexGoalErrorText(msg string) assistantwire.GoalSyncErrorCode {
 	lower := strings.ToLower(msg)
 	switch {
-	case strings.Contains(lower, "terminal finished"), strings.Contains(msg, "终端已经结束"), strings.Contains(msg, "终端已结束"):
+	case strings.Contains(lower, "terminal finished"), strings.Contains(msg, "终端已经结束"), strings.Contains(msg, "终端已结束"): // i18n-ignore: the runtime's own error text, matched as it arrives
 		return assistantwire.GoalSyncErrorTerminalFinished
 	case strings.Contains(lower, "no goal exists"):
 		return assistantwire.GoalSyncErrorNoGoal
