@@ -5,6 +5,9 @@ files. The runtime home defaults to `~/.persona/` and can be set with `PERSONA_H
 resident Node, and Persona Link can share that home. An independently installed Manager or Node can use its own
 home. See the [runtime and configuration settings](config.md) and the [runtime home resolver](../../server/internal/identity/paths.go).
 
+To move one assistant's preferences, open work and knowledge to another Hub, use a
+[profile export](profile-export.md) instead of copying the runtime home or an upgrade backup.
+
 A path is **Hub-version-coupled** when a Hub or Manager upgrade can change how it is written, move it, or make an
 older program unable to use it. The upgrade backup retains files useful for recovery of that version. It archives
 the declared files and directory trees under the Hub runtime home and honors configured sources. Undeclared
