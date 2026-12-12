@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -484,7 +485,7 @@ func TestDuplicateHints(t *testing.T) {
 			t.Errorf("has %q:\n%s", not, got)
 		}
 	}
-	if refs := issueRefs("修 #12 和 #2813，见 https://github.com/o/r/pull/3001"); strings.Join(refs, ",") != "#2813,#3001" {
+	if refs := dispatchmatch.IssueRefs("修 #12 和 #2813，见 https://github.com/o/r/pull/3001"); strings.Join(refs, ",") != "#2813,#3001" {
 		t.Fatalf("refs = %q", refs)
 	}
 }

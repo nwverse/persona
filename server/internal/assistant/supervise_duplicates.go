@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,7 +20,7 @@ func duplicateHints(t PlanTask, todos []Todo, sessions []proto.Session, isHost f
 	if isHost == nil {
 		isHost = homelessHostDir
 	}
-	refs := issueRefs(t.Title + " " + t.Prompt)
+	refs := dispatchmatch.IssueRefs(t.Title + " " + t.Prompt)
 	var out []string
 	seen := map[string]bool{}
 	add := func(key, line string) {
@@ -33,15 +33,9 @@ func duplicateHints(t PlanTask, todos []Todo, sessions []proto.Session, isHost f
 		if o.DoneAt != nil {
 			continue
 		}
-		sameDir := false
-		for _, a := range o.Agents {
-			if a.ReleasedAt == nil && a.DismissedAt == nil && a.MachineID == t.Machine && sharedWorkDir(isHost, a.MachineID, a.Cwd, t.Machine, t.Cwd) {
-				sameDir = true
-			}
-		}
-		if shared := sharedRef(refs, issueRefs(o.Title+" "+o.Notes+" "+o.PRURL)); shared != "" {
+		if shared := dispatchmatch.SharedRef(refs, dispatchmatch.IssueRefs(o.Title+" "+o.Notes+" "+o.PRURL)); shared != "" {
 			add("todo:"+o.ID, fmt.Sprintf("任务「%s」（%s）也提到 %s", o.Title, o.ID, shared))
-		} else if sim := titleSimilarity(t.Title, o.Title); sim >= 0.7 || sameDir && sim >= 0.4 {
+		} else if similar, sameDir := similarPlanTodoTitle(t, o, isHost); similar {
 			add("todo:"+o.ID, fmt.Sprintf("任务「%s」（%s）标题相近%s", o.Title, o.ID, map[bool]string{true: "，在同一个目录", false: ""}[sameDir]))
 		}
 	}
@@ -52,21 +46,23 @@ func duplicateHints(t PlanTask, todos []Todo, sessions []proto.Session, isHost f
 		title := cmp.Or(c.Title, c.LastText)
 		where := fmt.Sprintf("%s 上的 Agent「%s」（session_id=%s）", c.MachineID, clip(oneLine(title), 40), short(c.SessionID))
 		sameDir := c.MachineID == t.Machine && sharedWorkDir(isHost, c.MachineID, c.Cwd, t.Machine, t.Cwd)
-		if shared := sharedRef(refs, issueRefs(c.Title+" "+c.LastText)); shared != "" {
+		if shared := dispatchmatch.SharedRef(refs, dispatchmatch.IssueRefs(c.Title+" "+c.LastText)); shared != "" {
 			add("agent:"+c.MachineID+"/"+c.SessionID, where+"也在做 "+shared)
-		} else if sim := titleSimilarity(t.Title, c.Title); sim >= 0.7 || sameDir && sim >= 0.4 {
+		} else if sim := dispatchmatch.TitleSimilarity(t.Title, c.Title); sim >= 0.7 || sameDir && sim >= 0.4 {
 			add("agent:"+c.MachineID+"/"+c.SessionID, where+"在做相近的事")
 		}
 	}
 	return out
 }
 
-var (
-	issueRefs       = dispatchguard.IssueRefs
-	sharedRef       = dispatchguard.SharedRef
-	dirsOverlap     = dispatchguard.DirsOverlap
-	titleSimilarity = dispatchguard.TitleSimilarity
-)
+func similarPlanTodoTitle(t PlanTask, todo Todo, isHost func(machine, dir string) bool) (similar, sameDir bool) {
+	sameDir = slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool {
+		return a.ReleasedAt == nil && a.DismissedAt == nil && a.MachineID == t.Machine &&
+			sharedWorkDir(isHost, a.MachineID, a.Cwd, t.Machine, t.Cwd)
+	})
+	sim := dispatchmatch.TitleSimilarity(t.Title, todo.Title)
+	return sim >= 0.7 || sameDir && sim >= 0.4, sameDir
+}
 
 // reuseHint is an active agent on an open to-do the caller opened or supervises, working in the same directory as new
 // work being planned. Unlike duplicateHints it does not rely on title similarity: a follow-up is often worded very
@@ -102,7 +98,7 @@ func (s *Service) reuseHints(ctx context.Context, self, machine, cwd string, lim
 			continue
 		}
 		for _, a := range t.Agents {
-			if !a.active() || !dirsOverlap(a.Cwd, cwd) {
+			if !a.active() || !dispatchmatch.DirsOverlap(a.Cwd, cwd) {
 				continue
 			}
 			key := a.MachineID + "/" + a.SessionID
