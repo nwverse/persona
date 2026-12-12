@@ -36,7 +36,7 @@ func TestUndeclaredCandidatePreflightDoesNoWork(t *testing.T) {
 	}
 }
 
-func TestExplicitClientFloorBlocksInitiatingDeviceAndLeavesControlsReachable(t *testing.T) {
+func TestExplicitClientFloorRequiresConfirmationAndLeavesControlsReachable(t *testing.T) {
 	t.Parallel()
 	commit := strings.Repeat("a", 40)
 	p := newPublisherWith(t, "v2.0.0", 202611021700, func(m *update.Manifest) {
@@ -46,8 +46,8 @@ func TestExplicitClientFloorBlocksInitiatingDeviceAndLeavesControlsReachable(t *
 	h.build.Commit = commit
 	u := h.upd
 	h.apps.byCred = map[string]assistantwire.ClientApp{
-		"from-request": {Platform: "ios", Version: "1.2", Build: "12"},
-		"offline":      {Platform: "android", Version: "1.1", Build: "5"},
+		"from-request": {Platform: "ios", Version: "1.2", Build: "12", SeenAt: time.Now()},
+		"offline":      {Platform: "android", Version: "1.1", Build: "5", SeenAt: time.Now()},
 	}
 	var downloads atomic.Int64
 	p.asked = func(path string) {
@@ -63,12 +63,13 @@ func TestExplicitClientFloorBlocksInitiatingDeviceAndLeavesControlsReachable(t *
 	w := httptest.NewRecorder()
 	api.ServeHTTP(w, check)
 	var v updateView
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &v) != nil || v.Upgrade == nil || v.CanUpdate || u.wantsAuto() {
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &v) != nil || v.Upgrade == nil || !v.CanUpdate ||
+		v.Upgrade.Risk != proto.HubUpgradeRiskClientCompatWarning || u.wantsAuto() {
 		t.Fatalf("active floor was not enforced: %d %s", w.Code, w.Body)
 	}
 	findings := v.Upgrade.Checks
 	if len(findings) != 2 || findings[0].Affected[0] != proto.HubUpgradeAffectedInitiatingClient ||
-		findings[0].Severity != proto.HubUpgradeSeverityBlocking || findings[1].Severity != proto.HubUpgradeSeverityWarning ||
+		findings[0].Severity != proto.HubUpgradeSeverityWarning || findings[1].Severity != proto.HubUpgradeSeverityWarning ||
 		findings[1].Affected[0] != proto.HubUpgradeAffectedOfflineClients {
 		t.Fatalf("client findings: %+v", findings)
 	}
@@ -168,11 +169,11 @@ func TestClientHelloFeedsUpdatePreflightAndCanRenegotiate(t *testing.T) {
 	hello(1)
 	const updatePath = "/api/v1/hub/update"
 	check := request(http.MethodPost, updatePath+"/check", `{"preview":true}`, http.StatusOK)
-	if check.CanUpdate || check.Upgrade == nil || len(check.Upgrade.Checks) != 1 {
+	if !check.CanUpdate || check.Upgrade == nil || check.Upgrade.Risk != proto.HubUpgradeRiskClientCompatWarning || len(check.Upgrade.Checks) != 1 {
 		t.Fatalf("older client preflight: %+v", check)
 	}
 	finding := check.Upgrade.Checks[0]
-	if finding.Code != proto.HubUpgradeCodeClientIncompatible || finding.Severity != proto.HubUpgradeSeverityBlocking ||
+	if finding.Code != proto.HubUpgradeCodeClientIncompatible || finding.Severity != proto.HubUpgradeSeverityWarning ||
 		len(finding.Affected) != 1 || finding.Affected[0] != proto.HubUpgradeAffectedInitiatingClient {
 		t.Fatalf("older client finding: %+v", finding)
 	}
@@ -322,7 +323,7 @@ func TestOptInReleaseRejectsInvalidCandidateProcessOutput(t *testing.T) {
 	}
 	found := h.upd.view().Upgrade
 	// This verified fixture answers version -v, but has no candidate preflight command.
-	if found == nil || len(found.Checks) != 1 || found.Checks[0].Code != proto.HubUpgradeCodeCheckRequired ||
+	if found == nil || found.Risk != proto.HubUpgradeRiskHardBlock || len(found.Checks) != 1 || found.Checks[0].Code != proto.HubUpgradeCodeCheckRequired ||
 		found.Checks[0].Severity != proto.HubUpgradeSeverityBlocking || h.upd.wantsAuto() || len(execs()) != 0 {
 		t.Fatalf("invalid protocol reply allowed switching: %+v", found)
 	}

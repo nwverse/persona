@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
 // setUpgradeStatusLocked publishes a snapshot from the installer for the current candidate or recovery.
@@ -27,6 +28,7 @@ func (u *updater) setUpgradeStatusLocked(candidate proto.HubUpgradeCandidateID, 
 	}
 	u.upgradeStatus = publicUpgradeStatus(&proto.HubUpgradeStatus{
 		Epoch: epoch, Revision: revision, CandidateID: candidate, Checks: checks, Attempt: attempt,
+		Risk: installupgrade.DecideHubUpgrade(checks, attempt),
 	})
 }
 
@@ -37,6 +39,9 @@ func publicUpgradeStatus(s *proto.HubUpgradeStatus) *proto.HubUpgradeStatus {
 		return nil
 	}
 	out := &proto.HubUpgradeStatus{Epoch: s.Epoch, Revision: s.Revision}
+	if s.Risk.Valid() {
+		out.Risk = s.Risk
+	}
 	if upgradeOpaqueID.MatchString(s.CandidateID.String()) {
 		out.CandidateID = s.CandidateID
 		for _, c := range s.Checks {
@@ -51,6 +56,9 @@ func publicUpgradeStatus(s *proto.HubUpgradeStatus) *proto.HubUpgradeStatus {
 				next = proto.HubUpgradeNextStepReviewUpdate
 			}
 			check := proto.HubUpgradeCheck{Category: c.Category, Severity: c.Severity, Code: code, NextStep: next}
+			if installupgrade.IsClientIncompatibility(check) {
+				check.Severity = proto.HubUpgradeSeverityWarning
+			}
 			for _, affected := range c.Affected {
 				if affected.Valid() {
 					check.Affected = append(check.Affected, affected)

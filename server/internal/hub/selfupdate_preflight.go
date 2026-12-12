@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -61,11 +60,18 @@ func migrationContractFindings(check func(db.Sets) ([]db.MigrationContractViolat
 }
 
 func preflightBlocked(checks []proto.HubUpgradeCheck) bool {
-	return slices.ContainsFunc(checks, func(c proto.HubUpgradeCheck) bool { return c.Severity == proto.HubUpgradeSeverityBlocking })
+	return installupgrade.DecideHubUpgrade(checks, nil) != ""
+}
+
+func (u *updater) candidateRiskLocked(r *update.Published) proto.HubUpgradeRisk {
+	if r != nil && r == u.upgradeFor && u.upgradeStatus != nil {
+		return u.upgradeStatus.Risk
+	}
+	return ""
 }
 
 func (u *updater) candidateBlockedLocked(r *update.Published) bool {
-	return r != nil && r == u.upgradeFor && u.upgradeStatus != nil && preflightBlocked(u.upgradeStatus.Checks)
+	return u.candidateRiskLocked(r) != ""
 }
 
 func (u *updater) setPreflightLocked(r *update.Published, checks []proto.HubUpgradeCheck, problem string) {
