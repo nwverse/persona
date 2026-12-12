@@ -30,11 +30,11 @@ func TestPersonalTodoFindsMaterialLinksInProse(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"https://docs.feishu.cn/docx/DocExample":                   "https://docs.feishu.cn/docx/DocExample?from=chat#heading",
-		"https://docs.larksuite.com/wiki/WikiExample":              "https://docs.larksuite.com/wiki/WikiExample",
-		"https://docs.larkoffice.com/minutes/MinutesExample":       "https://docs.larkoffice.com/minutes/MinutesExample",
-		"https://github.com/example/project/pull/7":                "https://github.com/example/project/pull/7/files",
-		"https://code.example.com/group/project/merge_requests/21": "https://code.example.com/group/project/merge_requests/21?tab=diff&label=(new)",
+		"https://docs.feishu.cn/docx/DocExample":                                            "https://docs.feishu.cn/docx/DocExample?from=chat#heading",
+		"https://docs.larksuite.com/wiki/WikiExample":                                       "https://docs.larksuite.com/wiki/WikiExample",
+		"https://docs.larkoffice.com/minutes/MinutesExample":                                "https://docs.larkoffice.com/minutes/MinutesExample",
+		"https://github.com/example/project/pull/7/files":                                   "https://github.com/example/project/pull/7/files",
+		"https://code.example.com/group/project/merge_requests/21?label=%28new%29&tab=diff": "https://code.example.com/group/project/merge_requests/21?tab=diff&label=(new)",
 	}
 	got := make(map[string]string, len(receipts))
 	for _, receipt := range receipts {

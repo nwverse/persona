@@ -699,7 +699,9 @@ func (c *Component) listNotifications(w http.ResponseWriter, r *http.Request) {
 
 	// Merge recent scheduled runs that have no dedicated notification record yet (e.g., historical runs or
 	// runs mirrored directly to a channel), skipping owner/condition skips, ended markers, runs that ended as nothing to
-	// report (schedule_quiet.go) and dashboard routines.
+	// report (schedule_quiet.go), dashboard routines and busy skips (RunSkipped: the occurrence never ran, and its one
+	// notice, when there is one, is a recorded schedule_skipped row with this run's id). A busy skip listed here would
+	// be a warning-sounding row nobody was ever told, so the newest page of real notices would hold nine of them.
 	var runEntries []assistantwire.NotificationRecord
 	if sc, err := c.host.LockedSchedule(ctx); err == nil {
 		pageTasks := make(map[string]bool)
@@ -710,7 +712,7 @@ func (c *Component) listNotifications(w http.ResponseWriter, r *http.Request) {
 		}
 		for i := len(sc.Runs) - 1; i >= 0; i-- {
 			run := sc.Runs[i]
-			if run.ID == "" || run.OwnerSkipped || run.ConditionSkipped || run.Ended || run.Quiet || pageTasks[run.RefID] {
+			if !RunEligible(run) || run.Quiet || pageTasks[run.RefID] {
 				continue
 			}
 			if run.SessionID == "" && run.Status != schedule.RunFailed {

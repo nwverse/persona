@@ -19,7 +19,8 @@
         "layout_version": {"type": "integer", "const": 1},
         "overrides_revision": {"type": "string", "description": "Opaque revision for this Manager's catalog membership, record revisions and the defaults the rows depend on."},
         "counts": {"$ref": "#/$defs/ModelInheritanceCounts"},
-        "override_writes": {"type": "boolean", "description": "Present and true when the Hub and selected Manager support both commands."}
+        "override_writes": {"type": "boolean", "description": "Present and true when the Hub and selected Manager support both commands."},
+        "switch_all": {"type": "boolean", "description": "Present and true when the Hub and selected Manager support Switch all models (model-switch-all.schema.json)."}
       }
     },
     "ModelInheritanceCounts": {
@@ -177,6 +178,7 @@
       "properties": {
         "revision": {"type": "string"},
         "restored": {"type": "array", "items": {"$ref": "#/$defs/ModelOverrideApplied"}},
+        "restored_presets": {"type": "array", "description": "The Agent presets of the active profile a Switch all receipt put back.", "items": {"type": "string"}},
         "counts": {"$ref": "#/$defs/ModelInheritanceCounts"}
       }
     }

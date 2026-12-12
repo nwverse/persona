@@ -393,6 +393,73 @@ and undo. Settings clients use a full device credential and name the Manager in 
   receipt returns `410`. A choice that cannot be restored returns `422`. Both commands write all accepted
   rows in one revision-checked transaction.
 
+### Switch all models
+
+Settings › Models offers one **Switch all models** action when the inheritance catalog includes `switch_all: true`
+(both the Hub and the selected Manager support it). It changes the **defaults only**: the three everyday defaults
+(`assistant`, `agent.new`, `kb`), and on request the explicit overrides under them, the scheduled tasks' own model
+fields and the active profile's Agent presets. Uses that inherit follow without a write. Voice plugins, the
+independent review models and per-conversation picks are never written by the switch itself. The shared types and
+samples live in `schema/wire/model-switch-all.schema.json` and `spec/fixtures/model-switch-all/commands.json`.
+
+- `GET /api/v1/model-config/switch-sources` lists the sources the switch can name, grouped as `launcher` (a launcher
+  on your computers), `managed` (a launcher or channel added in Persona) and `api` (a direct API or extension
+  connection), with each source's models and thinking levels. `health` comes from the provider's saved status only;
+  nothing is probed.
+- `POST /api/v1/model-config/switch-all` takes `provider`, an optional `model` and `effort`, `include_overrides`,
+  `include_tiers`, `tiers_mode`, `follow_defaults`, `clear_routine_overrides`, `dry_run` and `expected_revision`
+  from the inheritance catalog. It uses the same full device credential and `X-Persona-Manager` header as the
+  override commands. Each target is checked the way a single edit is (the model ID, the final screening binding,
+  the connection) and then with the override reset's compatibility evaluator. A target that fails is listed in
+  `skipped` with a localized reason (`already_matches`, `incompatible`, `read_only`, `triage_in_use`,
+  `launcher_required`, `invalid_model`, `no_active_profile`, `balanced_kept`, `keeps_its_agent`). A default whose
+  change would leave an inheriting use unable to run, or break a plugin that needs information screening, is
+  skipped rather than failing the switch. A dry run writes nothing and returns the projected revision.
+- **Thinking levels are kept.** With no `effort`, each target keeps its own level when the new model takes it, else
+  gets its rung of a ladder (core deepest, dev medium or high, economy light). core, dev and economy never collapse
+  into one level, and every preset level passes the tier check before it is written.
+- **Balanced presets** (several candidates paced by quota headroom) are kept as they are unless `tiers_mode` is
+  `all`, which replaces them with the single target.
+- **One write, one Undo.** The accepted purpose rows and the model profile catalog are written in one
+  revision-checked transaction under the model lock. A committed switch returns the same ten-minute
+  `undo_receipt` as an override reset; `POST /api/v1/model-config/overrides/restore` puts back every row and
+  preset it wrote (`restored_presets` names the presets) if nothing changed them since, else returns `409`.
+- **Following the defaults is a separate choice, off by default.** With `follow_defaults`, every conversation that
+  runs on a model of its own drops it and follows the defaults from its next turn. A conversation whose defaults
+  run another kind of agent (Claude Code and Codex, say) keeps its own agent and is listed as `keeps_its_agent`.
+  Undo does not give conversations their old model back. Without `follow_defaults`, no conversation is touched.
+  Each conversation it made follow is marked in `assistant.follow_defaults` (`models_switch_follow_book.go`): without
+  the mark an ordinary conversation with no pick would keep the launcher and model it already runs. A marked
+  conversation follows Model configuration on every message, as the main conversation does, until a model is picked
+  for it again.
+- **No model means the source's default.** A request without `model` switches to the source's own default model: a
+  row pinned to another model of that source changes whatever its effort, and counts as `already_matches` only when it
+  already runs the source's default (or, when the default cannot be told, names no model either).
+- `GET /api/v1/model-config/conversation-picks` lists the conversations with a model of their own (`role`
+  `main`, `supervisor` or `other`, `picked_at`, `launcher_change`, `other_engine`) and the scheduled tasks with
+  their own model fields, so a client can show what following the defaults would mean before the switch.
+
+### Direction pins
+
+A direction lead can pin the model it runs and the Agents it starts (`server/internal/assistant/models/direction_pins.go`).
+Pins live in their own settings key, `assistant.direction_model_pins`, which is empty until someone sets one; without
+a pin nothing below runs.
+
+- `PUT /api/v1/model-config/direction-pins/{direction}` with `{"provider", "model"?, "effort"?}` pins a launcher
+  (`launcher.<name>`, one the server knows and does not hide). Only a direction lead conversation can be pinned (400
+  otherwise); only full credentials can write (403). `DELETE` on the same path returns the direction to the
+  defaults; `GET /api/v1/model-config/direction-pins` lists the pins.
+- **Agents of the direction.** An Agent the lead starts, or a plan task of its direction (its `direction_id`, else the
+  supervisor it counts against when that is a lead), that names no preset, launcher, model, runtime or channel starts on the pin, ahead
+  of the space's dispatch defaults, the `agent.new` default and a balanced pool. A start that chose any of them keeps
+  its choice.
+- **The lead itself.** A message from the lead with no model picked runs on the pin when the conversation has no model
+  of its own and the pin runs the same kind of agent it already runs. A pin on another kind of agent applies to the
+  Agents it starts only: moving the lead would take a handoff, which pins never do.
+- **Switch all models** lists each pinned lead as skipped (`pinned_direction`) and never changes it, and
+  `follow_defaults` leaves its own model alone.
+- A pin of a conversation that is no longer a lead is kept but not applied.
+
 ## Editing and inheritance
 
 The web model, profile and scheduled task editors group launcher models when at least two catalog IDs share a base

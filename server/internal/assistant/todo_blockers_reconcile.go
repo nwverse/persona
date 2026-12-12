@@ -48,6 +48,7 @@ type todoBlockerReconcileSummary struct {
 	UnblockedTodoIDs []string
 	SharedGroups     []gates.SharedGroup
 	resolvedTodoIDs  []string
+	failedDependents map[string]bool
 }
 
 type todoBlockerHooks struct {
@@ -301,6 +302,7 @@ func (s *Service) observeBlockerRows(ctx context.Context, st todoBlockerStore, t
 		}
 	}
 	summary.SharedGroups = gates.SharedBlockers(remaining)
+	summary.failedDependents = s.failedTodoDependents(remaining)
 	var wakes []todoBlockerWake
 	for _, last := range lastByTodo {
 		ready, err := s.blockerUnblockStillHolds(ctx, superviseSignal{Todo: last.TodoID, Key: topology.ResolutionKey(last)})

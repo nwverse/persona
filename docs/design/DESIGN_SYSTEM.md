@@ -575,11 +575,13 @@ on-demand model panel, not the everyday Assistant home (#6887).
   Interrupt, and Persona's conversations, which have no bar, keep them. No @ or / button: typing them opens their menus. The model pill is the `trailing` slot and the
   picker the `leading` one, in an Agent chat and in a Persona chat (#5033; the new-chat page has no picker). The card is the
   `composer` container whose width sets the pill's and the picker's modes ("Model pill and unified model panel" in 3.8).
-- Web + / @ panel (#5324, `ComposerPanel.tsx`): one panel for both entries, 480 px and never wider than the composer
-  (full width on phones), 12 px corners, `line` border, raised shadow, at most 400 px tall. From the + it covers the box
-  from its bottom left with a pill search box on top. Typing @ anchors it above the box when space permits. A 24 px
-  header (12 px medium, `ink-3`) names each populated group. Rows are 36 px tall (44 px on touch), with a 16 px icon,
-  a 14 px name and 12 px secondary text. The slash menu's glide fill marks the active row. A quiet status line reports pending data while local options stay usable. An empty search shows "No matching items".
+- Web + / @ panel (#5324, #29907, `ComposerPanel.tsx`, `PickerMenu.tsx`): one panel for both entries, 480 px and never wider than the composer
+  (full width on phones), 12 px corners, `line` border, raised shadow. From the + it covers the box from its bottom left with a pill search box on top (at most 400 px tall and 50% of the visible height, keeping 3 rows per group on an empty search, newest-first sessions with `runtime · folder` labels and single-line rows).
+  Typing @ anchors a compact popover above the composer when space permits, like iOS `MentionMenu` (#29922): at most ~5.5 rows (`268 px` fine pointer, `296 px` touch) and never more than 40% of the visual viewport or room below the pane header (`data-chat-header`) above the composer, scrollable inside; it never reserves an empty detail pane inside the card when a skill catalog is loaded (an inside skill detail renders only while a skill row is active and the card has at least `220 px` available so rows and detail both stay readable; short viewports rely on `SkillRow`'s inline description and `title`).
+  A 24 px header (12 px medium, `ink-3`, wrapped in `role="group" aria-labelledby`) names each populated group with a unique heading (`"In this chat"` for this conversation's open bound Agents, `"Sessions"` for other Agents). Rows are 36 px tall (44 px on touch), with a 16 px icon or `StatusMark`, a 14 px truncating title and 12 px secondary text; fine pointers cap the secondary label at `min(240px, 40%)` on the same line, while touch (`pointer: coarse`) stacks the secondary label under the title inside the existing 44 px row so narrow phones keep readable titles. Session secondary labels use `computer · folder` (falling back to `runtime · folder` when no computer name is known).
+  Web @ ranks this conversation's bound Agent sessions (rather than iOS's task-routing list under "Where a message goes in Persona's conversations") and adds a session reference chip without setting the message route. With iOS #29922 it shares the priority tiers (`needs_you`, then `working` / `waiting` / `starting`, then other open including idle), the limits (8 with nothing typed, 20 when filtering), hiding finished items until typed, and a count row of omitted open items; definitions of bound, finished, matched fields and folding remain web-specific. With nothing typed after @, all open Agent sessions bound to the current conversation (newest first within each tier) lead under `"In this chat"` ahead of roles, actions, skills, files, workspaces and other sessions; recent open unbound sessions follow under `"Sessions"` up to 8 sessions total, hiding finished and archived sessions until a typed query matches them. Typed queries match title, computer, folder and Agent/slot/task names ignoring case, width (full-width Latin, half-width kana) and accents (NFKD diacritic stripping + NFKC lowercase), revealing finished/archived matches after open ones, keeping open bound matches first under `"In this chat"`, and title prefix matches before other matches, up to 20 sessions. A non-selectable plain-text footer counts only omitted open sessions on bare @ (`"{count} more — type to filter"`, excluding hidden finished/archived ones) and omitted matching sessions when filtering (`"{count} more — keep typing to narrow"`).
+  The @ popover closes on outside pointerdown (capture phase), Escape, deleting @, sending, blurring out of the composer, and switching conversations; Arrow keys move and Enter/Tab select while focus stays in the composer. The composer field stays a multiline `textbox` and, while mentions are enabled, exposes ARIA 1.2 `aria-haspopup="listbox"`, `aria-autocomplete="list"`, `aria-controls` (while open), and `aria-activedescendant`; option buttons use `tabIndex={-1}`, session options include title, localized state, and secondary label in `aria-label`, and a persistent visually-hidden `aria-live="polite"` region announces result counts (and empty-result `"No matching items"`) once on open and debounced after typing pauses when the announcement changes.
+  The slash menu's glide fill marks the active row. A quiet status line reports pending data while local options stay usable. An empty search shows "No matching items".
   The Assistant panel lists other directions under Directions when their conversation or linked Agent is known (#29051).
   A pick inserts the same inline chip as a session reference and sends it with the user's words and attachments to their current chat.
 - Web permission picker (#5324, `PermissionPicker.tsx`): the mode's symbol (14 px), its name (13 px, truncates) and a
@@ -1952,19 +1954,44 @@ Agent header loop and background pill (iOS `ActivityChips` in `apple/Persona/Vie
 
 The pill while a chat's model operates a Mac (iOS `ComputerActivityPill` and its face `DockPillLabel` in `apple/Modules/ScreenShare/ScreenViewer.swift` and `apple/Persona/Views/Assistant/Tasks/TaskViews.swift`; Android Glass `JDockPill` and `ChatComputerPill`, #4339 C9 and C18; `docs/extensions/computer-use.md` "App"): "Controlling MacBook · Click AC → 6 → × → 7 → =" in one neutral capsule, a small spinner before the words while the call runs, the screen icon once it ended ("Just controlled …"), which stays six seconds and fades. Caption-sized semibold words on one line that give way at `box280`. It comes from the chat's own transcript, the newest computer tool call (the assistant's `computer_run` / `computer_state` naming a Mac the app knows, or an Agent's own Cua Driver tools on its computer), not from a hub field. An Agent's chat puts it over the cards and the composer; Persona's conversation after its entries (iOS, in their row) or, on Android, on a line of its own under them, since a phone leaves it too little room beside them. A tap opens that Mac's live screen on iOS; Android has none, so a tap opens the work line that holds the call, where its steps come in as words (with no such line it is words only, as iOS's is for a Mac whose screen can't be shown). Brief and Board draw none.
 
-Where a message goes in Persona's conversations (iOS `RouteChip` and `TaskMentionList`, web `RouteChip`, Android
+Where a message goes in Persona's conversations (iOS `RouteChip`, `ComposerMentionMenu` and `TaskMentionList`, web `RouteChip`, Android
 `TaskRouteChip`; #4339 C15): while the next message goes straight to a task, one accent-tinted chip sits right above the
 composer, under the action or tray bar: the send mark, "Message “task”", and a × of its own read "Hand to Persona" that
 gives the message back to Persona. The route never shows only inside a tray. It is behaviour, so every style shows it,
 each with its own chip (Android `JChip(accent, onRemove)`). The × keeps a finger-sized target: 44 pt or more on iOS and
 48 dp on Android. An attachment while the chip is active never falls through to Persona (#18013): the route endpoint is
 text-only, so an in-app dialog offers **Send to Persona** or **Open task chat** and sends nothing until one is picked.
-@ lists the conversation's open tasks (not done or failed,
-newest first) with their state's dot and where they run, and a pick takes the @word out and sets the same route a task's
-Message sets. iOS draws them as a panel of their own above the action bar ("Message a Task", or "No tasks in this chat
-yet"); Android puts them first in the composer's one @ list under "Message a task", the files and sessions after them
-under "Mention a file or session", the typed word narrowing all of them, so the list takes no more room above the
-keyboard than before.
+On iOS, @ lists the conversation's tasks
+with their state's dot, their title on one line and where they run (computer · folder), and a pick takes the @word out
+and sets the same route a task's Message sets. With nothing typed it lists the open ones (not done or failed), those
+that need the user first, then those running, waiting or still starting, then the rest, each most recently active
+first (the task's own update or its lead Agent's last move), at most eight, and a last row says how many open ones it
+leaves out ("12 more, type to filter"). A typed word narrows them by title, computer, folder and Agent name, ignoring
+case, width (full-width Latin, half-width kana) and accents, and finds finished ones too, after the open ones; at most
+twenty, the last row then "12 more, keep typing to narrow". While the list is open its rows keep their order (a state
+dot updates in place); the next typed character ranks them again, so a row never moves under a finger or the arrows.
+The web's @ list is not this list: it lists Agent sessions, the ones bound to this conversation first, and a pick adds
+a session reference to the message without setting a route. What the two share is the tiers (needs you, then running,
+waiting or starting, then the other open ones), the limits (eight with nothing typed, twenty for a word), finished ones
+hidden until a word matches them, and the count row's words. iOS and Android put the tasks first in the composer's one
+@ list ("Message a Task" over them), the files, workspaces and sessions after them, the typed word narrowing all of
+them, so the list takes no more room above the keyboard than before; visionOS, whose composer has no @ list of its
+own, draws the same compact list above the action bar. That list (iOS `MentionMenu`) is a compact card anchored to
+the composer that moves with the keyboard: at most five and a half rows, never more than 40% of the page above the
+keyboard, and never more than the page leaves besides its header and the rest of the footer (`MentionMenu.cap`, on a
+conversation's page and on the new conversation's), so the header stays clear in landscape and at the largest text
+sizes too; it scrolls inside. While it is open the cards over the composer (the question pager, an Agent's pending
+cards) and the row of entries over them step aside, as on the new conversation's page (`MentionMenuOpen`). It closes
+with its @word (deleting the @, sending, hiding the keyboard, a tap outside, another conversation), and a swipe down
+that starts at its top, or Escape, puts it away while the @word stays (also while an input method is still composing
+in it); a new @word opens it again. With a hardware keyboard ↑ and ↓ move along its rows, wrapping at either end, and
+repeat while held (the first is marked while a keyboard is attached; the arrows stay on their row by its identity),
+Return or Tab picks, and Escape puts it away; while the keyboard is still composing, or with Shift, Option or ⌘ held,
+the keys keep their own meaning (iOS `MentionKeyStep`, a pure step the view only applies). Where the field's text view
+takes a key before SwiftUI's key handler sees it, the list has the repo's fallbacks: Escape as a key command (as
+`DecisionReply`'s), and a hardware Return or Tab that reached the draft right after the @word picks instead, the draft
+keeping what it was (as `ReturnSends` reads a Return off the draft). The software keyboard's Return is unchanged: a new
+line, or Return Key Sends' send.
 
 New chat's @ (iOS `StarterComposer` with `MentionSource(machine:)`, Android `starterMentionSource`; #4339 C16, workspaces #2599): a
 conversation that doesn't exist yet has no tasks, files or folder, so on iPhone and iPad the list offers Persona's workspaces,
@@ -4242,6 +4269,7 @@ done, not applicable, or deviated (with the reason). It is short on purpose. The
 
 **Rules**
 
+- [ ] Optional Core UI components on Web, Apple, Android and HarmonyOS are registered in `server/internal/assistant/uiplacements/uiplacementshttp/recommendation.go` and the matching client placement registry, and `python3 scripts/ci/ui_placement_ratchet.py` passes (#28869).
 - [ ] Web sidebar page arrangement: Settings remains the fixed recovery entry. More appears only while it has pages and hides automatically when empty. A legacy `more:false` record is ignored, so its pages keep their placement, quick-search presence and badges; there is no hidden-More state (principles 2, 3 and 7; `docs/web/web.md` "The sidebar's pages", #18009).
 - [ ] Only tokens and design-system components: no literal sizes, colors, fonts, SF Symbol names, `glassEffect` or lookalike components. The token ratchets did not go up (sections 1.2, 1.3).
 - [ ] Existing styles and theme colors look pixel-identical, except for a change that brings a screen in line with this document (section 1.2).
