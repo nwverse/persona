@@ -7582,10 +7582,12 @@ type KBProjectSource struct {
 }
 
 type KBProjectFreshness struct {
-	NeedsReview bool                               `json:"needs_review"`
-	TimelineEnd int64                              `json:"timeline_end"`
-	Evidence    []KBProjectEvidenceRef             `json:"evidence,omitempty"`
-	Fields      map[string]KBProjectFieldFreshness `json:"fields"`
+	NeedsReview bool  `json:"needs_review"`
+	TimelineEnd int64 `json:"timeline_end"`
+	// SHA-256 of the timeline prefix through timeline_end, when available.
+	TimelineHash string                             `json:"timeline_hash,omitempty"`
+	Evidence     []KBProjectEvidenceRef             `json:"evidence,omitempty"`
+	Fields       map[string]KBProjectFieldFreshness `json:"fields"`
 }
 
 type KBProjectFieldFreshness struct {

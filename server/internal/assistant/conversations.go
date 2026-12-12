@@ -1470,11 +1470,38 @@ func conversationName(c proto.Session, main string) string {
 	return "新对话"
 }
 
+// Former chats may have been renamed or resumed. Use replacement order and
+// intersect with the scoped inventory before returning any identifiers.
+func (s *Service) formerMainList(ctx context.Context, self string, list []proto.Session, limit int) (string, error) {
+	cfg := s.settings(ctx)
+	if self == "" || self != cfg.Main {
+		return "", errors.New("former_main is only available to the current main chat")
+	}
+	var rows []string
+	loc := s.location(ctx)
+	for _, f := range cfg.Former {
+		if len(rows) >= limit {
+			break
+		}
+		if f.SessionID == "" || f.SessionID == self || !slices.ContainsFunc(list, func(c proto.Session) bool {
+			return c.SessionID == f.SessionID && s.sameMachine(c.MachineID, f.MachineID)
+		}) || s.isAside(ctx, f.SessionID) {
+			continue
+		}
+		rows = append(rows, fmt.Sprintf("- %s · main until %s", f.SessionID, f.Until.In(loc).Format(time.RFC3339)))
+	}
+	if len(rows) == 0 {
+		return "No visible former main chats.", nil
+	}
+	return strings.Join(rows, "\n"), nil
+}
+
 func (s *Service) toolConversationsList(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		Query           string `json:"query"`
 		Tag             string `json:"tag"`
 		IncludeArchived bool   `json:"include_archived"`
+		FormerMain      bool   `json:"former_main"`
 		Limit           int    `json:"limit"`
 	}
 	_ = json.Unmarshal(args, &a)
@@ -1486,7 +1513,13 @@ func (s *Service) toolConversationsList(ctx context.Context, self string, args j
 	if err != nil {
 		return "", err
 	}
-	list, main := s.conversationsInScope(ctx, a.IncludeArchived, callerSpace, scope)
+	list, main := s.conversationsInScope(ctx, a.IncludeArchived || a.FormerMain, callerSpace, scope)
+	if a.FormerMain {
+		if a.Query != "" || a.Tag != "" {
+			return "", errors.New("omit query and tag when using former_main")
+		}
+		return s.formerMainList(ctx, self, list, a.Limit)
+	}
 	sort.SliceStable(list, func(i, j int) bool { return list[i].UpdatedAt.After(list[j].UpdatedAt) })
 	q := strings.ToLower(strings.TrimSpace(a.Query))
 	tag := strings.TrimSpace(a.Tag)

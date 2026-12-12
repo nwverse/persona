@@ -1501,7 +1501,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   The root's integration tests of the views stay in the root while they build a `Service`, reading the views' state
   through its `hooks.go`; the 19 tests that need no root code (the page events' budget, the page preview, the watch
   fixture's draws, the view replies' checks, the importance judge's payload, answers and evaluation, offline and live
-  under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`.
+  under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`. The view
+  errors a conversation's next message tells (`server/internal/assistant/views/view_errors.go`) joined the component
+  later (`server/scripts/assistant_extract/viewerrors.map`): the root's `Context` reads and acks them through two
+  forwarders in `views_wire.go`, and the test of their scrubbing is the component's too.
 - **The schedule component** is `assistant/schedule` (#23799): the scheduler, its tasks, routines, follow-ups and runs,
   the delayed waits that outlive a restart, a task's execution, delivery, grant and consent, quiet runs, streaks and
   failure notices, the `run_if` checks, the wake-ons and the linked to-do's assessment, 27 files moved with the same

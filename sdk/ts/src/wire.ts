@@ -7893,6 +7893,8 @@ export interface KBProjectSource {
 export interface KBProjectFreshness {
   needs_review: boolean;
   timeline_end: number;
+  /** SHA-256 of the timeline prefix through timeline_end, when available. */
+  timeline_hash?: string;
   evidence?: KBProjectEvidenceRef[];
   fields: Record<string, KBProjectFieldFreshness>;
 }

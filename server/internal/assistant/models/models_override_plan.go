@@ -97,6 +97,15 @@ type overridePlan struct {
 	next    modelEvaluator
 	rows    map[string]overrideRow
 	changes map[string]overrideChange
+	// profiles is a model profile catalog write that commits with the purpose rows (Switch all models' Agent presets
+	// and their undo); nil when the plan leaves the profiles alone.
+	profiles *overrideProfilesWrite
+}
+
+// overrideProfilesWrite is the model profile catalog a plan writes, checked against its database row revision.
+type overrideProfilesWrite struct {
+	revision int64
+	value    ModelProfiles
 }
 
 func (p *overridePlan) purpose(id string) (ModelPurpose, bool) {
@@ -153,11 +162,14 @@ func (p *overridePlan) readRow(id string) (overrideRow, error) {
 }
 
 func (p *overridePlan) write() error {
-	expected := make(map[string]int64, len(p.changes))
-	values := make(map[string]any, len(p.changes))
+	expected := make(map[string]int64, len(p.changes)+1)
+	values := make(map[string]any, len(p.changes)+1)
 	for id, change := range p.changes {
 		key := ModelRecordKey(id)
 		expected[key], values[key] = change.row.revision, change.row.raw
+	}
+	if p.profiles != nil {
+		expected[ModelProfilesKey], values[ModelProfilesKey] = p.profiles.revision, p.profiles.value
 	}
 	_, updated, err := p.store.CompareSettingsRevisions(p.live.ctx, expected, values)
 	if errors.Is(err, db.ErrWriterLeaseLost) || err == nil && !updated {

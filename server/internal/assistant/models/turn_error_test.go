@@ -195,3 +195,27 @@ func TestTransientErrors(t *testing.T) {
 		}
 	}
 }
+
+// A context overflow (#24951), an image limit (#13045) and a sealed compaction name a cause a "Continue" cannot fix,
+// whatever transient words come with them.
+func TestTransientErrorKeepsPermanentCauses(t *testing.T) {
+	const sealed = "This conversation was compacted natively by <account>: the compaction is sealed (encrypted) to that account and can't go to it now"
+	for _, text := range []string{
+		"API Error: 400 prompt length 1202961 exceeds max length 1040384",
+		"prompt length 1202961 exceeds max length 1040384",
+		"input length 500000 exceeds max tokens 200000",
+		"context_length_exceeded",
+		"This model's maximum context length is 200000 tokens.",
+		"context window exceeded by the request",
+		"input is too long",
+		"Request too large (max 32MB). Accumulated images and attachments in the conversation pushed the request over the limit.",
+		"API Error: 413 request_too_large: request body exceeds 32MB",
+		"API Error: an image in the conversation could not be processed and was removed.",
+		"API Error: 400 At least one of the image dimensions exceed max allowed size for many-image requests: 2000 pixels",
+		sealed, "API Error: 503 upstream: " + sealed, strings.ToUpper(sealed),
+	} {
+		if TransientError(text) {
+			t.Errorf("TransientError(%q) = true, want false", text)
+		}
+	}
+}
