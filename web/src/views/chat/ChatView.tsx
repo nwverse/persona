@@ -138,6 +138,8 @@ import {
   type ChatHeaderPlacement,
 } from "./conversation-header-placements";
 import { projectConversationChrome } from "./conversation-chrome-placements";
+import { ComposerLayout, ComposerStatus } from "./composer-layout/host";
+import { resolveComposerLayout } from "./composer-layout/resolve";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "./header";
 import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "./ModelPill";
 import { mainDefault, subscribeModelLists, switchRefused } from "../../lib/session-models";
@@ -1104,6 +1106,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // "Rewind to here" and in-place bubble editing (#2436, #18238, #22457): capability-driven across Agent and Assistant chats.
   // Live block code changes on every turn without re-rendering every message's actions; localized lazily off the first screen.
   const isAssistantChat = Boolean(assistant || session?.assistant);
+  const composerLayout = useMemo(() => resolveComposerLayout(publicPlacements, phoneViewport ? "compact" : "regular", isAssistantChat ? "assistant" : "agent"),
+    [publicPlacements, phoneViewport, isAssistantChat]);
   // the replies' shell code blocks offer Put in terminal on a hub that opens My terminals, never to a read-only link;
   // the button checks the rest (docs/web/web.md "Put in terminal")
   const homeTerminals = useStore((s) => s.features.includes(HOME_FEATURE)) && !readOnlySession;
@@ -4259,6 +4263,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const agentCompactBlocked = Boolean(composerDisabled || composerBlocked || hasTaskRoute);
   // Assistant compaction calls the hub HTTP endpoint directly, so composer send disables (e.g. offlineLine) do not gate it.
   const compactBlocked = isAssistant ? Boolean(gate.blocked) : agentCompactBlocked;
+  const childReadOnly = !footerTakeover && !assistant && !offlineLine && !refusedNoRow && session && !canCompose && childChat;
+  const showComposerControls = !readOnlySession && !readOnlyContinue && !childReadOnly;
+  const statusProps = !stoppedLine && !readOnlyTakeover && session ? {
+    session, assistant: isAssistant, items: earlier.liveItems, onJumpToItem: jumpToTopicItem, compactBlocked,
+    onCompact: isAssistant || agentCompactBlocked ? undefined : compactSession, showSource: !readOnlyContinue,
+  } : null;
   const hubSupportsAssistantCompact = useStore((s) => hubHas(s.features, COMPACT_FEATURE));
   const compactResend = compactResendSupport(session, {
     assistant,
@@ -4902,6 +4912,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             />
           </Suspense>
         )}
+        <ComposerLayout.Provider value={composerLayout}>
+        <ComposerStatus.Provider value={(entry) => statusProps && <Suspense fallback={null}><AgentStatusLine {...statusProps} entry={entry} /></Suspense>}>
         {readOnlySession ? (
           <div role="status" data-readonly-session-composer className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card bg-inset px-3 py-2 text-xs text-ink-2">
             <span className="min-w-0 flex-1 break-words">{t("chat-chatview.readonly_session_notice")}</span>
@@ -4910,7 +4922,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           <Suspense fallback={null}><ReadOnlyAgentLine session={session} onResumed={retryDetail} /></Suspense>
         ) : stoppedLine && !stoppedTakeover ? (
           <Suspense fallback={null}><StoppedAgentLine mid={mid} sid={sid} onTerminal={openTerminal} reason={session?.read_only_reason} session={session} /></Suspense>
-        ) : !footerTakeover && !assistant && !offlineLine && !refusedNoRow && session && !canCompose && childChat ? (
+        ) : childReadOnly && session ? (
           <div role="status" data-subagent-readonly-line className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card bg-inset px-3 py-2 text-xs text-ink-2">
             <span className="min-w-0 flex-1 break-words">{sourceSubtitle(session) || session.read_only_reason || t("chat-chatview.view_only")}</span>
           </div>
@@ -4966,20 +4978,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           )}
         </CollapsibleComposer>
         )}
-        {!stoppedLine && !readOnlyTakeover && session && (
+        </ComposerStatus.Provider>
+        {statusProps && (
           <Suspense fallback={null}>
-            <AgentStatusLine
-              key={draftKey}
-              session={session}
-              assistant={isAssistant}
-              items={earlier.liveItems}
-              onJumpToItem={jumpToTopicItem}
-              compactBlocked={compactBlocked}
-              onCompact={isAssistant || agentCompactBlocked ? undefined : compactSession}
-              showSource={!readOnlyContinue}
-            />
+            <AgentStatusLine key={draftKey} {...statusProps} leading={showComposerControls && leading} trailing={showComposerControls && trailing} />
           </Suspense>
         )}
+        </ComposerLayout.Provider>
         </div>
       </div>
       </ViewLayer>
