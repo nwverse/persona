@@ -210,9 +210,7 @@ func uiPackage(t *testing.T) string {
 	_ = os.WriteFile(filepath.Join(dir, "bin", "ui"), []byte("#!/bin/sh\nPERSONA_TEST_PLUGIN=ui exec "+self+" \"$@\"\n"), 0o755)
 	manifest := fmt.Sprintf(`{"manifest_version": 1, "id": "example-ui", "name": "Example UI", "version": "1.0.0",
 		"engines": {"plugin_protocol": 1}, "runtime": {"command": {%q: "bin/ui"}}, "activation_events": ["on_startup"],
-		"conversation_scopes": [{"id":"checklist","ui":["list"],"prompts":["review-list"],"operations":["read"]}],
 		"contributes": {
-			"prompts": [{"id":"review-list","kind":"quick","title":"Review","text":"Review the list."}],
 			"ui": [{"id": "home", "title": "概况", "placement": "plugin_page"},
 			       {"id": "broken", "title": "坏的", "placement": "plugin_page"},
 			       {"id": "panel", "title": "网关面板", "placement": "launcher_section", "hosts": ["127.0.0.1"]},

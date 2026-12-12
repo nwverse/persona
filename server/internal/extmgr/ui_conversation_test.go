@@ -11,11 +11,24 @@ import (
 )
 
 const listIntent = `{"scope":"checklist","object_ref":"obj_7f2a","context_ref":"ctx_91bd","prompt_id":"review-list","presentation":"adaptive"}`
+const listPrompts = `[{"id":"review-list","kind":"quick","title":"Review","text":"Review the list."}]`
+
+func listScopes(page wire.WorkspaceUIID) []wire.ConversationScope {
+	return []wire.ConversationScope{{
+		ID: "checklist", UI: []wire.WorkspaceUIID{page}, Prompts: []wire.WorkspacePromptID{"review-list"},
+		Operations: []wire.WorkspaceOperation{wire.WorkspaceOperationRead},
+	}}
+}
 
 func TestConversationHTTP(t *testing.T) {
 	manager, _ := extensionTestHub(t)
 	mux := manager.routes()
-	installDir(t, mux, manager.cfg.Token, uiPackage(t))
+	dir := uiPackage(t)
+	editManifest(t, dir, func(manifest map[string]any) {
+		manifest["conversation_scopes"] = listScopes("list")
+		manifest["contributes"].(map[string]any)["prompts"] = json.RawMessage(listPrompts)
+	})
+	installDir(t, mux, manager.cfg.Token, dir)
 	waitLong(t, "UI process ready", func() bool {
 		program := manager.extensions.get("example-ui")
 		return program != nil && program.proc != nil && program.proc.Ready()
@@ -62,8 +75,8 @@ func TestConversationHTTP(t *testing.T) {
 func TestConversationStream(t *testing.T) {
 	manager, process, _ := pageProcessManager(t)
 	installed := manager.extensions.reg.Get("example-page")
-	installed.Manifest.Contributes["prompts"] = json.RawMessage(`[{"id":"review-list","kind":"quick","title":"Review","text":"Review the list."}]`)
-	installed.Manifest.ConversationScopes = []wire.ConversationScope{{ID: "checklist", UI: []wire.WorkspaceUIID{"home"}, Prompts: []wire.WorkspacePromptID{"review-list"}, Operations: []wire.WorkspaceOperation{wire.WorkspaceOperationRead}}}
+	installed.Manifest.Contributes["prompts"] = json.RawMessage(listPrompts)
+	installed.Manifest.ConversationScopes = listScopes("home")
 	result := json.RawMessage(`{"toast":"","conversation":` + listIntent + `}`)
 	pageFixture(t, manager, "result", result)
 	for _, layout := range []string{"future", "sheet"} {
