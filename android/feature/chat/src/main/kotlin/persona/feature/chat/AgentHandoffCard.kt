@@ -174,7 +174,8 @@ private fun HandoffBindingLine(handoff: AgentHandoff, session: Session?) {
             ), catalogs)
         }
     }
-    val role = resolved?.name ?: binding?.role
+    // The role strings below already carry the leading "@"; a resolved unknown handle arrives as "@write".
+    val role = (resolved?.name ?: binding?.role)?.trim()?.removePrefix("@")?.takeIf(String::isNotEmpty)
     val reportedLauncher = binding?.takeIf { it.agent == handoff.reportedAgent }?.launcher
     val agent = when {
         session?.isCodex == true -> "Codex"
