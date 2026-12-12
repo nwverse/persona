@@ -110,7 +110,7 @@ func (s *Service) ledgerCardDecisions(ctx context.Context, ix proto.Interaction,
 		return nil
 	}
 	if ix.ID != "" && len(r.Answers) > 0 {
-		behaviorevents.RecordAnswer(ctx, s.store(), ix, r.AnsweredBy, s.logf)
+		behaviorevents.New(func() any { return s.store() }, s.logf).RecordAskBehavior(ctx, ix, r.AnsweredBy)
 	}
 	if r.AnsweredBy != "" || status != "resolved" {
 		return nil

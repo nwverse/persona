@@ -139,7 +139,7 @@ func (s *Service) listMemoryDeliveries(ctx context.Context, raw json.RawMessage)
 func (s *Service) entriesRoutes() {
 	s.handle("GET /api/v1/assistant/entries", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Has("behavior_after") {
-			behaviorevents.Serve(w, r, s.store())
+			behaviorevents.New(func() any { return s.store() }, s.logf).BehaviorEvents(w, r)
 			return
 		}
 		p, err := entriesQuery(r)

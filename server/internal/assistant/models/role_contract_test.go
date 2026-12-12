@@ -118,39 +118,3 @@ func TestRolePolicyDefaultAndUnknown(t *testing.T) {
 		t.Fatalf("unnamed role with roles off = found %v, err %v", found, err)
 	}
 }
-
-// task_plan's read-only role contract (PlanRoles.LockReadonly) and task_spawn's (RoleReadonly), moved out of the root
-// package's tasks_plan.go and task_spawn.go.
-func TestPlanRolesLockReadonlyRole(t *testing.T) {
-	s, _, _ := policyService(t)
-	ctx := context.Background()
-	readonly := policyTier("")
-	readonly.Readonly = true
-	putTierProfilesL3(t, s, "economy", map[string]ModelTier{"readonly": readonly, "writer": policyTier("")}, nil)
-	if !s.RoleReadonly(ctx, "@readonly") || s.RoleReadonly(ctx, "writer") || s.RoleReadonly(ctx, "missing") {
-		t.Fatal("RoleReadonly does not follow the roles' read-only contract")
-	}
-	switchReads := 0
-	roles := s.PlanRoles(func(context.Context) bool { switchReads++; return false })
-	for _, tc := range []struct {
-		tier, capability, permission string
-		readonly, locked, refused    bool
-	}{
-		{tier: "readonly", locked: true},
-		{tier: "readonly", permission: "plan", locked: true},
-		{tier: "readonly", capability: "workspace", refused: true},
-		{tier: "readonly", permission: "bypassPermissions", refused: true},
-		{tier: "readonly", permission: "bypassPermissions", readonly: true, locked: true},
-		{tier: "writer", permission: "bypassPermissions"},
-		{tier: "missing", capability: "full"},
-		{tier: "", permission: "bypassPermissions"},
-	} {
-		locked, err := roles.LockReadonly(ctx, tc.tier, tc.capability, tc.permission, tc.readonly)
-		if locked != tc.locked || (err != nil) != tc.refused {
-			t.Errorf("%+v: locked %v, err %v", tc, locked, err)
-		}
-	}
-	if switchReads != 1 {
-		t.Fatalf("the collaboration-roles switch was read %d times, want once (for the task naming no role)", switchReads)
-	}
-}

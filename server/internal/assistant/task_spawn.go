@@ -35,7 +35,10 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	machine = s.canonical(machine)
 	// A read-only collaboration role confines the child even when the parent session is writable: no explicit
 	// permission is part of a task_spawn, so the role's contract settles it to Plan instead of failing the handoff.
-	roleReadonly := s.models().RoleReadonly(ctx, a.Tier)
+	roleReadonly := false
+	if _, roleTier, found, err := s.models().RolePolicy(ctx, a.Tier); err == nil && found && roleTier.Readonly {
+		roleReadonly = true
+	}
 	t, ok := s.spawnTask(ctx, machine, session)
 	if !ok {
 		return "", errors.New("task_spawn requires an active Agent on an open supervised task; ask your supervisor to assign one")
