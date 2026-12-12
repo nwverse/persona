@@ -958,6 +958,11 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 		return s.takeRecordedRecommendation(ctx, id, t, &a, row, msg)
 	}
 	if a.Check == "" && a.OutsideID == "" {
+		if !a.AskedAt.IsZero() {
+			if err := s.requireUnrecordedDecision(ctx, id, a.AskedAt); err != nil {
+				return acceptResult{}, err
+			}
+		}
 		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
 		if _, err := s.relayToTask(sendCtx, cmp.Or(t.Origin, supervisorOf(t)), id, msg, a.Recommend, func(cur Todo) bool {
 			return cur.DoneAt == nil && !acceptAskStale(&a, cur)

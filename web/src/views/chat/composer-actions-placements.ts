@@ -5,7 +5,7 @@
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
-import { uIPlacementRegionID, type UIPlacementVisibility } from "../../lib/ui-placements-wire";
+import { uIPlacementRegionID, type UIPlacementBucket, type UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
 export const COMPOSER_ACTIONS_REGION = uIPlacementRegionID("core/composer.actions" satisfies WebUIPlacementRegionID);
 
@@ -163,12 +163,11 @@ function buildResolved(
   }
 
   const openVisibility = visibility["core/composer.open-attachments"];
-  const hasAnyMore = hasMoreMenuEntry || overflowToolbarOrder.length > 0;
   // Keep `+` reachable as the overflow host when `open-attachments` is `more` (not `hidden`) and
   // any `+`/overflow item is reachable, or when a toolbar control has been moved into `more`.
   const showOpenAttachments =
     openVisibility === "pinned" ||
-    (openVisibility === "more" && hasAnyMore) ||
+    (openVisibility === "more" && hasMoreMenuEntry) ||
     overflowToolbarOrder.length > 0;
 
   return {
@@ -198,6 +197,10 @@ export function resolveComposerActionsPlacements(
     placements.recommendation,
     webUIPlacementScope(formFactor),
   ).find((item) => item.region_id === COMPOSER_ACTIONS_REGION);
+  return resolveComposerActionsBucket(bucket);
+}
+
+export function resolveComposerActionsBucket(bucket: UIPlacementBucket | undefined): ResolvedComposerActionsPlacements {
   if (!bucket?.entries?.length) return BUNDLED_FALLBACK;
 
   const liveById = new Map<ComposerActionEntryID, UIPlacementVisibility>();
