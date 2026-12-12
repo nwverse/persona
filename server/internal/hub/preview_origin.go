@@ -901,6 +901,9 @@ func (h *Hub) servePreviewProxy(w http.ResponseWriter, r *http.Request, label st
 			h.writePreviewUnreachable(rw, req, http.StatusBadGateway, "bad_gateway", sess.Ancestor)
 		},
 	}
+	// Go's HTTP/1 server would close the body as the answer starts, while the proxy may still read it once more
+	// to see it end, and the answer was then cut off (#28352).
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	proxy.ServeHTTP(w, r)
 }
 
