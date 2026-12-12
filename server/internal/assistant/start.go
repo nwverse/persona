@@ -186,7 +186,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	case trackTemplateAssistant:
 		prepExt = instprep.PrepareExtensionInstructions(settings.ExtensionInstructionsMode, plugins.Instructions, plugins.InstructionBlocks)
 	case trackTemplateHealth:
-		own = s.healthClaudeMD(ctx, machine)
+		own, viewsGuide = prompts.RenderAssistantHealthClaudeMDVariants(s.healthPrompt(ctx, machine))
 	case trackTemplateSpace:
 		own = s.spaceClaudeMD(ctx, machine, track, false)
 		if settings.workGuideOn() {
@@ -1906,6 +1906,11 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	if asked {
 		if err := s.models().CheckAskedSendLauncher(ctx, machine, sid, l); err != nil {
 			return err
+		}
+	}
+	if !asked && !picked && supervisor {
+		if pin, ok := s.leadPinPick(ctx, machine, sid); ok { // a direction lead's pinned model (direction_pins_host.go)
+			return s.sendOnPick(ctx, machine, sid, p, pin, lang)
 		}
 	}
 	l, pick, hasPick, usePick, err := s.models().ResolveSendPick(ctx, machine, sid, p, l, askedEffort, asked, picked, followsSetting)

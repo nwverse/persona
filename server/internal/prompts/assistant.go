@@ -159,10 +159,25 @@ type AssistantHealthClaudeMD struct {
 	Strength       bool
 	Protein        bool
 	ItemsAvailable bool // The module can add items, including when neither intake item is added yet.
+	// ViewsSkill renders the compact form for a node whose managed persona-views skill is ready: it points there
+	// instead of carrying the inline example (the main assistant's own pair is AssistantClaudeMD.FullViewGuide).
+	ViewsSkill bool
 }
 
 func RenderAssistantHealthClaudeMD(d AssistantHealthClaudeMD) string {
 	return render("assistant/health_claude_md", d)
+}
+
+// Render is RenderAssistantHealthClaudeMD(d): the full form, as nodes without the persona-views skill use it.
+func (d AssistantHealthClaudeMD) Render() string { return RenderAssistantHealthClaudeMD(d) }
+
+// RenderAssistantHealthClaudeMDVariants renders the Health space's full CLAUDE.md and its views-guide variant, which
+// the node uses in place of the full one only once the persona-views skill is ready in the Health directory.
+func RenderAssistantHealthClaudeMDVariants(d AssistantHealthClaudeMD) (full, views string) {
+	d.ViewsSkill = false
+	full = RenderAssistantHealthClaudeMD(d)
+	d.ViewsSkill = true
+	return full, RenderAssistantHealthClaudeMD(d)
 }
 
 // AssistantGuestClaudeMD is a guest conversation's CLAUDE.md (docs/assistant/assistant.md ("Guest conversations")).

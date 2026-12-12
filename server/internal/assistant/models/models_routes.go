@@ -582,4 +582,7 @@ func (c *Component) ModelConfigRoutes() {
 	c.host.Handle(assistantwire.RouteModelSwitchAll, c.serveSwitchAll)
 	c.host.Handle(assistantwire.RouteModelSwitchSources, c.serveSwitchSources)
 	c.host.Handle(assistantwire.RouteModelConversationPicks, c.serveConversationPicks)
+	c.host.Handle(assistantwire.RouteModelDirectionPins, c.serveDirectionPins)
+	c.host.Handle(assistantwire.RouteModelDirectionPinPut, c.serveDirectionPinPut)
+	c.host.Handle(assistantwire.RouteModelDirectionPinDelete, c.serveDirectionPinDelete)
 }
