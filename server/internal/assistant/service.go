@@ -116,7 +116,7 @@ type Options struct {
 	// RepositoryConfig is this manager's operator configuration file. Only its
 	// explicit repository_trusted_targets can opt private destinations in.
 	RepositoryConfig string
-	// RemoteImageCache is where the remote image route keeps the pictures it fetched (remote_image.go; a cache the
+	// RemoteImageCache is where the remote image route keeps the pictures it fetched (remoteimagehttp; a cache the
 	// directory of which may be deleted at any time); "" keeps them in no file (tests).
 	RemoteImageCache string
 	// DecisionScratchRoot is the manager-host directory whose images a decision may read when the request targets
@@ -187,7 +187,7 @@ type Service struct {
 	herdrSessions HerdrSessions
 	// orcaChats says which computers start a person's New Agents as Orca chats (orca_chat_default.go); nil: none.
 	orcaChats OrcaChats
-	// remoteImages fetches the pictures replies name by address for the apps (remote_image.go).
+	// remoteImages fetches the pictures replies name by address for the apps (remoteimagehttp).
 	remoteImages *remoteimage.Fetcher
 	// channelPicture fetches an answer's pictures for a channel that sends them (channels_images.go): remoteImages.Get,
 	// a fake in tests.

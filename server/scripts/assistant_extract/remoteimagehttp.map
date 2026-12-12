@@ -28,9 +28,9 @@
 #   unchanged. No scripts/ci/server.sh -run regex selects any of the four.
 #
 # What stays in the root, and why: channels_images.go keeps remoteImageRoutes and remoteImageDoH, the names
-# service.go's New calls (service.go is not edited here). Debt: once New calls remoteimagehttp.Routes and
-# remoteimagehttp.DoH itself, the two forwarders go, and service.go's comments on RemoteImageCache and remoteImages
-# name remoteimagehttp rather than remote_image.go.
+# service.go's New calls (New is not edited here; a later commit of the change points service.go's comments on
+# RemoteImageCache and remoteImages at remoteimagehttp). Debt: once New calls remoteimagehttp.Routes and
+# remoteimagehttp.DoH itself, the two forwarders go.
 
 # The names the root reads the set by.
 export bindRemoteImageRoute Routes
