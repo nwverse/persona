@@ -1209,17 +1209,12 @@ func (f *fakeHub) eventTypes() string {
 
 var overrideDB, overrideRepos = platformtest.OverrideDB, platformtest.OverrideRepos // store fakes' replacements (#24085)
 
-// memStore is platformtest.MemStore (settings kept as JSON, like Postgres does; no plans or feed, as a hub without a
-// database keeps those in memory, as Service does with no store) with the tables only the root package's tests need:
-// outside directions and channel admissions (testkit_channels_ext_test.go), written with the settings they come with.
+// memStore adds the root package's outside directions to the shared in-memory settings and channel admissions.
 type memStore struct {
-	platformtest.MemStore
+	platformtest.ChannelStore
 	noPlanHistory
-	// mu guards outside and channelAdmissions; it is taken before the embedded store's lock, never after. Stores
-	// that wrap memStore guard state of their own with it too.
-	mu                sync.Mutex
-	outside           map[string]db.OutsideDirection
-	channelAdmissions map[int64]db.ChannelAdmission
+	mu      sync.Mutex
+	outside map[string]db.OutsideDirection
 }
 
 // memStoreOf is a store holding vals, raw.
