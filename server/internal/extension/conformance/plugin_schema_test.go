@@ -184,6 +184,8 @@ var goTypes = map[string]any{
 	"AssistantGateRulesParams":        wire.AssistantGateRulesParams{},
 	"AssistantGateRulesResult":        wire.AssistantGateRulesResult{},
 
+	"ActivityReadParams":      wire.ActivityReadParams{},
+	"ActivityReadResult":      wire.ActivityReadResult{},
 	"AppointmentQuery":        wire.AppointmentQuery{},
 	"AppointmentAvailability": wire.AppointmentAvailability{},
 	"AppointmentBookParams":   wire.AppointmentBookParams{},
