@@ -481,7 +481,7 @@ workLoop:
 // chatProgress is the status.json view of a chat state.
 func chatProgress(st kb.HistoryState) historyChatStatus {
 	return historyChatStatus{State: OrText(st.State, "pending"), Read: st.Read, Written: st.Written, Deferred: st.Deferred,
-		Retrying: st.Retries > 0 && st.State == kb.HistoryRunning, Reason: st.DeferredReason, UpdatedAt: st.UpdatedAt}
+		RetryWaiting: st.Retries > 0 && st.State == kb.HistoryRunning, Reason: st.DeferredReason, UpdatedAt: st.UpdatedAt}
 }
 
 // chatNeed is the plan's chat and what the selection reads of it now; false when the plan no longer has it.
