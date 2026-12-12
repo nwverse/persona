@@ -6,7 +6,7 @@
 // deprecated "mark seen" removed, single-assistant name hidden, reading-first title/notes, and
 // progressive disclosure for empty secondary sections.
 
-import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { TaskDetailSlot } from "../../core/TasksSlots";
 import { formatDate, t } from "../../i18n";
 import { ApiError, credentialOwner, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
@@ -31,7 +31,7 @@ import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { ONE_PANE, useMedia } from "../../lib/viewport";
 import { onTodoReadsChanged } from "../../lib/todo-read-changes";
 import { useTodoLookup } from "../../lib/todo-owner-needs";
-import { askOptions, askTake, laterRound, openAsk, todoAgentState, type AskResponse, type Todo, type TodoAgent, type TodoImage } from "../../lib/todos";
+import { askOptions, askTake, laterRound, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoImage } from "../../lib/todos";
 import { stateName } from "../../lib/state-labels";
 import type { AgentState } from "../../lib/types";
 import { HandoverDialog } from "../../features/tasks/lazy-task-dialog";
@@ -96,6 +96,7 @@ import {
   type TaskLinkRole,
   type TaskTimeline,
   taskStatusLabel,
+  taskCompositeKey,
 } from "../../features/tasks";
 import {
   TaskDetailHeaderContext,
@@ -105,7 +106,10 @@ import {
 } from "./TaskDetailHeaderContext";
 import { BlockerTarget, TaskBlockedBySection, TaskBlocksSection } from "./TaskBlockers";
 import { TaskStartFailureCard } from "./TaskStartFailureCard";
-import { TasksRailToggle } from "./TasksRailToggle";
+import { TasksRailToggle, TasksSessionToggle } from "./TasksRailToggle";
+import { agentRefOf, paneAgentOf, paneDotState, primaryActiveAgent as primaryOf, splitLinkedAgents } from "./task-linked-agents";
+import { TaskPanes, TaskSessionPane } from "./TaskSessionPane";
+import { setTaskSessionFolded, showTaskAgent, useShownTaskAgentRef, type TaskPaneLayout } from "./tasks-session-layout";
 import {
   DEFAULT_VISIBLE_DECISION_GROUPS,
   groupTaskDecisions,
@@ -140,9 +144,6 @@ function linkedAgentTone(state: AgentState): LinkedAgentTone {
   return state === "working" || state === "unread" ? "green" : "muted";
 }
 
-/** Which linked session the header's Open goes to first. */
-const OPEN_FIRST: readonly AgentState[] = ["needs_you", "working", "unread"];
-
 export interface TaskDetailViewProps {
   taskId: string;
   manager?: string;
@@ -162,6 +163,9 @@ export interface TaskDetailViewProps {
   railCollapsed?: boolean;
   /** Desktop left task rail collapse/expand handler (omitted on narrow screens and standalone drawers). */
   onToggleRail?: () => void;
+  /** The Tasks page's detail and session panes (#30043): the layout worked out for the room beside the tree. Omitted
+   *  (or not `available`) on phones, narrow windows and drawers, where the detail stands alone as before. */
+  panes?: TaskPaneLayout;
 }
 
 function taskDecisionReviewAt(task: TaskDetailRow | undefined): string {
@@ -525,6 +529,7 @@ export function TaskDetailView({
   onToggleSidebar,
   railCollapsed = false,
   onToggleRail,
+  panes,
 }: TaskDetailViewProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const roster = useRoster();
@@ -1403,39 +1408,26 @@ export function TaskDetailView({
     openFromPage({ name: "session", mid: agent.machine_id, sid: agent.session_id });
   };
 
-  // A linked session stays in the active list while it is still there (working, needs you, unread or seen), in link
-  // order, so a row never moves when its turn ends or the user reads it; the state is its pill. Released sessions,
-  // stopped ones, and (on a done task) everything not running go to past sessions.
-  const { activeAgents, historyAgents } = useMemo(() => {
-    const active: Array<{ agent: TodoAgent; state: AgentState }> = [];
-    const history: Array<{ agent: TodoAgent; pillLabel: string }> = [];
-    for (const ag of task?.agents ?? []) {
-      if (ag.released_at || ag.dismissed_at) {
-        history.push({ agent: ag, pillLabel: t("tasks-core.agent_released") });
-        continue;
-      }
-      const session = agentLookup(ag.machine_id, ag.session_id);
-      if (session) {
-        const st = todoAgentState(ag, session, agentLookup);
-        const running = st === "working" || st === "needs_you";
-        if (st === "offline" || (task?.done_at && !running)) history.push({ agent: ag, pillLabel: stateName(st) });
-        else active.push({ agent: ag, state: st });
-      } else if (task?.done_at) {
-        history.push({ agent: ag, pillLabel: t("tasks-core.agent_ended") });
-      } else {
-        active.push({ agent: ag, state: "unknown" });
-      }
-    }
-    return { activeAgents: active, historyAgents: history };
-  }, [task?.agents, task?.done_at, agentLookup]);
+  // A linked session stays in the active list while it is still there, in link order (task-linked-agents.ts).
+  const linkedAgents = useMemo(
+    () => splitLinkedAgents(task?.agents, task?.done_at, agentLookup),
+    [task?.agents, task?.done_at, agentLookup],
+  );
+  const { activeAgents, historyAgents } = linkedAgents;
   // The header's Open goes to the session that most needs a look, not just the first one linked.
-  const primaryActiveAgent = useMemo(() => {
-    for (const want of OPEN_FIRST) {
-      const hit = activeAgents.find((a) => a.state === want);
-      if (hit) return hit.agent;
-    }
-    return activeAgents[0]?.agent;
-  }, [activeAgents]);
+  const primaryActiveAgent = useMemo(() => primaryOf(activeAgents), [activeAgents]);
+  // The session pane beside the detail (#30043): the Agent picked with Show here while still linked, else the primary
+  // one, else the latest past one.
+  const paneOn = Boolean(panes?.available);
+  const paneTaskKey = taskCompositeKey(task?.manager || effectiveManager, taskId);
+  const pickedAgent = useShownTaskAgentRef(paneTaskKey);
+  const paneAgent = useMemo(() => (paneOn ? paneAgentOf(linkedAgents, pickedAgent) : undefined), [paneOn, linkedAgents, pickedAgent]);
+  const paneAgentRef = paneAgent ? agentRefOf(paneAgent) : undefined;
+  const paneDot = paneDotState(activeAgents.find((a) => agentRefOf(a.agent) === paneAgentRef)?.state);
+  const showAgentHere = (ag: TodoAgent) => {
+    showTaskAgent(paneTaskKey, agentRefOf(ag));
+    if (panes && !panes.session) setTaskSessionFolded(false);
+  };
   const taskTerminal = Boolean(task && isTerminalTaskPhase(task.phase));
   const canHandOffInHeader = Boolean(canWrite && task && !taskTerminal && !primaryActiveAgent);
 
@@ -1513,6 +1505,7 @@ export function TaskDetailView({
       className="task-detail-agent-row"
       data-testid="task-agent-row"
       data-agent-active={active ? "true" : "false"}
+      data-shown={paneOn && panes?.session && paneAgentRef === agentRefOf(ag) ? "true" : undefined}
     >
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
         <Icon name="agent" size={14} className={cx("shrink-0", active ? "text-ink-2" : "text-ink-3")} />
@@ -1527,15 +1520,29 @@ export function TaskDetailView({
         </span>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
-        {/* ui-placement-ok: opens a linked Agent session from core/tasks.detail-content */}
-        <Button
-          tone={active ? "secondary" : "quiet"}
-          size="sm"
-          icon="arrowUpRight"
-          onClick={() => openAgentSession(ag)}
-        >
-          {t("tasks-core.agent_open")}
-        </Button>
+        {paneOn ? (
+          // ui-placement-ok: shows a linked Agent session in the Tasks page's session pane (#30043)
+          <Button
+            tone={active ? "secondary" : "quiet"}
+            size="sm"
+            icon="chat"
+            testId="task-agent-show-here"
+            onClick={() => showAgentHere(ag)}
+            className="whitespace-nowrap"
+          >
+            {t("tasks-core.agent_show_here")}
+          </Button>
+        ) : (
+          // ui-placement-ok: opens a linked Agent session from core/tasks.detail-content
+          <Button
+            tone={active ? "secondary" : "quiet"}
+            size="sm"
+            icon="arrowUpRight"
+            onClick={() => openAgentSession(ag)}
+          >
+            {t("tasks-core.agent_open")}
+          </Button>
+        )}
         {canWrite && (
           // ui-placement-ok: unlinks an Agent session inside core/tasks.detail-content
           <Button
@@ -1620,8 +1627,36 @@ export function TaskDetailView({
     </header>
   );
 
-  if (loading && !task) {
+  // Beside the session pane (#30043): the detail and the selected task's session, with the page's pane toggles. A task
+  // still loading keeps the panes where they were, so selecting another task does not make them jump.
+  const detailPaneId = `task-detail-pane-${taskId}`;
+  const sessionPaneId = `task-session-pane-${taskId}`;
+  const withPanes = (detailNode: ReactNode) => {
+    if (!panes?.available) return detailNode;
     return (
+      <TaskPanes
+        panes={panes}
+        detailId={detailPaneId}
+        sessionId={sessionPaneId}
+        detail={detailNode}
+        session={
+          <TaskSessionPane
+            panes={panes}
+            task={task ? { id: task.id, title: task.title, manager: task.manager || targetManager } : undefined}
+            agent={paneAgent}
+            detailId={detailPaneId}
+            railCollapsed={railCollapsed}
+            onToggleRail={onToggleRail}
+            onHandOver={offersHandOver ? () => setHandingOver(true) : undefined}
+            onOpenTask={handleSlotOpenTask}
+          />
+        }
+      />
+    );
+  };
+
+  if (loading && !task) {
+    return withPanes(
       <div
         className="tasks-core-detail-pane @container"
         data-testid="task-detail-loading"
@@ -1631,7 +1666,7 @@ export function TaskDetailView({
         <div className="flex flex-1 items-center justify-center p-6">
           <Loading />
         </div>
-      </div>
+      </div>,
     );
   }
 
@@ -1746,7 +1781,7 @@ export function TaskDetailView({
       (totalExternalSourceCount === 0 && boundRepositories.length === 0 && !linkFormOpen) ||
       (!task.external_run && !extRunFormOpen));
 
-  return (
+  const detailNode = (
     <TaskDetailHeaderContext.Provider value={headerBridge}>
       <div
         className="tasks-core-detail-pane @container"
@@ -1849,17 +1884,20 @@ export function TaskDetailView({
           <div data-testid="task-detail-sticky-actions" className="ml-auto flex shrink-0 items-center gap-1.5">
             {!terminal && primaryActiveAgent ? (
               <>
-                {/* ui-placement-ok: host-protected primary action opening the task's active Agent */}
-                <Button
-                  tone="primary"
-                  size="sm"
-                  icon="terminal"
-                  testId="task-open-active-agent"
-                  onClick={() => openAgentSession(primaryActiveAgent)}
-                  className="whitespace-nowrap"
-                >
-                  {t("tasks-core.agent_open")}
-                </Button>
+                {/* beside the session pane its toggle stands for this (#30043) */}
+                {!paneOn && (
+                  // ui-placement-ok: host-protected primary action opening the task's active Agent
+                  <Button
+                    tone="primary"
+                    size="sm"
+                    icon="terminal"
+                    testId="task-open-active-agent"
+                    onClick={() => openAgentSession(primaryActiveAgent)}
+                    className="whitespace-nowrap"
+                  >
+                    {t("tasks-core.agent_open")}
+                  </Button>
+                )}
                 {canWrite && (
                   // ui-placement-ok: host-protected primary task completion action
                   <Button
@@ -1996,6 +2034,14 @@ export function TaskDetailView({
                   />
                 )}
               </>
+            )}
+            {paneOn && panes && (
+              <TasksSessionToggle
+                folded={!panes.session}
+                onToggle={() => setTaskSessionFolded(panes.session)}
+                dot={paneDot}
+                controls={sessionPaneId}
+              />
             )}
           </div>
         </header>
@@ -3624,4 +3670,5 @@ export function TaskDetailView({
       </div>
     </TaskDetailHeaderContext.Provider>
   );
+  return withPanes(detailNode);
 }

@@ -932,7 +932,7 @@ struct AssistantSidebar: View {
                         conversations(all, archived: archived)
                     } else if ui.query.isEmpty {
                         // The main conversation first, once, in every layout (#2004): never again under Pin or Recent.
-                        mainItem(all)
+                        if showsEntry("assistant") { mainItem(all) }
                         overviewItem
                         VStack { Divider() }.padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s) // a row lays a bare Divider out upright
                         actions(all)
@@ -1003,7 +1003,7 @@ struct AssistantSidebar: View {
         let out = drawer?.isOut ?? true
         let all = shownConversations
         return VStack(spacing: 0) {
-            mainItem(all)
+            if showsEntry("assistant") { mainItem(all) }
             overviewItem
             Divider().padding(.horizontal, Theme.Space.m).padding(.top, Theme.Space.s)
         }
@@ -1540,6 +1540,7 @@ extension AssistantSidebar {
         let visible = SidebarNavigationCatalog.visiblePages(
             available,
             using: nav.confirmedArrangement,
+            sidebarOmitted: nav.snapshot.sidebarOmitted,
             hiddenFallback: model.hiddenNavigationPages,
             isLoaded: nav.isLoaded
         )
@@ -1608,6 +1609,15 @@ extension AssistantSidebar {
     }
     #endif
 
+    /// Fixed rows and the compact drawer live outside the editable page catalog.
+    private func showsEntry(_ key: String) -> Bool {
+        #if os(iOS) && canImport(PersonaNavigationSchedules)
+        SidebarNavigationCatalog.showsEntry(key, omitting: SidebarNavigationController.shared.snapshot.sidebarOmitted)
+        #else
+        true
+        #endif
+    }
+
     private var phoneActions: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !usesDrawerFooter {
@@ -1616,24 +1626,24 @@ extension AssistantSidebar {
             meetingRow
             publishedPagesRow
             starredRow
-            if showsRoutines {
+            if showsRoutines, showsEntry("routines") {
                 action(String(localized: "Scheduled Tasks"), Theme.Icon.schedule, run: openRoutines)
             }
-            action(String(localized: "Knowledge"), Theme.Icon.knowledge, run: openKnowledge)
-            if let openHealth, hasHealth { action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", run: openHealth) }
+            if showsEntry("kb") { action(String(localized: "Knowledge"), Theme.Icon.knowledge, run: openKnowledge) }
+            if let openHealth, hasHealth, showsEntry("health") { action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", run: openHealth) }
             extensionRows
         }
     }
 
     @ViewBuilder private var terminalRow: some View {
-        if let openTerminal, model.supportsHomeTerminal {
+        if let openTerminal, model.supportsHomeTerminal, showsEntry("terminal") {
             action(String(localized: "Terminal"), Theme.Icon.terminal, id: "sidebar-terminal", place: .terminal, run: openTerminal)
         }
     }
 
     @ViewBuilder private var starredRow: some View {
         #if os(iOS)
-        if let openStarred, let count = StarredStore.shared.count {
+        if let openStarred, let count = StarredStore.shared.count, showsEntry("starred") {
             action(String(localized: "Starred"), Theme.Icon.starredMessage, id: "sidebar-starred", count: count,
                    badgeLook: .neutral, place: .starred, run: openStarred)
         }
@@ -1641,7 +1651,7 @@ extension AssistantSidebar {
     }
 
     @ViewBuilder private var publishedPagesRow: some View {
-        if let openPublishedPages, WebPublishingAvailability.shared.isEnabled {
+        if let openPublishedPages, WebPublishingAvailability.shared.isEnabled, showsEntry("published-pages") {
             action(String(localized: "Published Pages [Web Publishing]"), Theme.Icon.web,
                    id: "sidebar-published-pages", place: .publishedPages, run: openPublishedPages)
         }
@@ -1652,7 +1662,7 @@ extension AssistantSidebar {
     /// what (`MeetingWords.running`) and opens it.
     @ViewBuilder private var meetingRow: some View {
         #if os(iOS)
-        if let openRecordingsPage {
+        if let openRecordingsPage, showsEntry("recordings") {
             action(MeetingWords.running ?? MeetingWords.place,
                    Theme.Icon.meeting, id: "sidebar-meeting-recording", place: .recordings, run: openRecordingsPage)
         }
@@ -1664,8 +1674,10 @@ extension AssistantSidebar {
     @ViewBuilder private var extensionRows: some View {
         if let onOpenExtension, let scope = ExtensionSlots.shared.scope {
             ForEach(ExtensionSlots.shared.pages, id: \.scopedID) { p in
-                let route = ExtensionNavRoute(p, scope: scope)
-                extensionRow(p, route: route) { onOpenExtension(route) }
+                if showsEntry("p:\(p.owner)/\(p.id)") {
+                    let route = ExtensionNavRoute(p, scope: scope)
+                    extensionRow(p, route: route) { onOpenExtension(route) }
+                }
             }
         }
     }
@@ -1720,7 +1732,7 @@ extension AssistantSidebar {
     @ViewBuilder private func tabPlaceRows(_ all: [Session]) -> some View {
         if let shell {
             let places = ShellTabBar.Item.places(messages: ShellTabBar.showsMessages(on: model))
-            ForEach(places.filter { $0 != .more }, id: \.self) { item in
+            ForEach(places.filter { $0 != .more && showsEntry(ShellTabBar.id($0)) }, id: \.self) { item in
                 if item == .assistant, let tree = model.sidebarConversationTree,
                    let node = tree.secretary(model.assistantMain?.sessionID) {
                     mainItem(all, tree: tree, node: node, selected: inFront(item, shell: shell)) {
@@ -1730,7 +1742,7 @@ extension AssistantSidebar {
                     placeRow(item, shell: shell)
                 }
             }
-            ForEach(TabPins.shown(model: model)) { pin in
+            ForEach(TabPins.shown(model: model).filter { showsEntry($0.id) }) { pin in
                 tabPlaceRow(symbol: pin.symbol, title: pin.title, selected: shell.pinShown == pin.id,
                             id: "pin-" + pin.id) {
                     drawer?.close()
@@ -1902,7 +1914,7 @@ extension AssistantSidebar {
 
     /// Morning Overview (#23301): pinned right below Main Chat in the sidebar.
     @ViewBuilder private var overviewItem: some View {
-        if let onOverview {
+        if let onOverview, showsEntry("home") {
             action(
                 String(localized: "Overview [Sidebar]", defaultValue: "Overview", comment: "Sidebar entry for the morning overview page"),
                 Theme.Icon.overview,
