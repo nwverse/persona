@@ -223,7 +223,7 @@
   },
   {
     "name": "schedule_followup",
-    "description": "Wake later; `new_conversation: true`: own chat. Wakes reset hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. `every`: 5m-7d (once; never chain) or 5-field `cron` in user's zone (\u003e=5m; aliases; 0/7=Sun, day OR; check next runs). `until`: no bare clock time.\n\nInherits Main launcher/model/effort; overrides need own chat; permission mode unchanged. `fresh_each_run: true`: new chat/run + state note.\n\nLink with `todo_id` (omit=keep, \"\"=clear). Recurring runs measure progress from run 2 and ask on stalls even with `push: asked`. `stall_policy: keep_waiting` requires `waiting_kind=external` (\u003c=72h). Recurring (`every`/`cron`/promotion/edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`, server-verified) or audited in `autonomous`. One-offs record the linked run without a card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Without a task, `at` wakes a model once to recheck. On tasks prefer model-free hub watches for CI/releases/approvals/jobs. Avoid Monitor/sleep polling; Monitor only \u003c=10m, changes-only. Wakes reset hops \u003c=1/10m. `at`: RFC3339/30m/2h/1d. Repeat once via `every` (5m-7d) or 5-field `cron` (user zone, \u003e=5m, aliases, 0/7=Sun, day OR; check next runs); never chain. `until`: no bare clock time.\n\nInherit Main launcher/model/effort and permissions; overrides need `new_conversation`. `fresh_each_run`: new chat/run with state note.\n\nLink with `todo_id` (omit=keep, \"\"=clear). Recurring runs measure progress from run 2 and ask on stalls even with `push: asked`. `stall_policy: keep_waiting` requires `waiting_kind=external` (\u003c=72h). Recurring (`every`/`cron`/promotion/edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`, server-verified) or audited in `autonomous`. One-offs record the linked run without a card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -239,7 +239,7 @@
             "ask",
             "keep_waiting"
           ],
-          "description": "ask (default)/keep_waiting; needs todo_id"
+          "description": "default ask; needs todo_id"
         },
         "fresh_each_run": {
           "type": "boolean"
@@ -250,15 +250,15 @@
         },
         "at": {
           "type": "string",
-          "description": "when; every first run after one interval"
+          "description": "every starts after one interval"
         },
         "every": {
           "type": "string",
-          "description": "repeat interval, e.g. 30m"
+          "description": "e.g. 30m"
         },
         "cron": {
           "type": "string",
-          "description": "5-field cron, e.g. */30 9-18 * * 1-5"
+          "description": "e.g. */30 9-18 * * 1-5"
         },
         "prompt": {
           "type": "string"
@@ -326,7 +326,7 @@
             "worthy",
             "every"
           ],
-          "description": "off (default)/worthy/every"
+          "description": "default off"
         },
         "inbox_source": {
           "type": "string",
@@ -1105,7 +1105,7 @@
   },
   {
     "name": "agent_start",
-    "description": "Start a development Agent with a directory and first prompt. Check machines_list. Returns the session ID. A failed launcher check may move the Agent and its home-relative path. The receipt names the machine. Claude-family launchers and Paseo Auto Accept use bypassPermissions. TRAE CLI takes model and effort overrides. Omp takes no effort.\n\nSend to the existing Agent, or replace it via task_plan `continues`. Separate work needs distinct_from.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nFor parallel work, worktree.branch has the machine engine create a visible checkout; never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, one checked out elsewhere is refused.\n\nClaude Code only: `secret_env` maps variable names to secret references (`op://vault/item/field`), never values. Values under 16 bytes are refused: put non-secrets (account names) in the prompt. The owner approves first; only this Agent gets them. Tell it the names, never ask it to print values.\n\nGive `ultracode: true` for a large task (many files, or checks from several angles: design/tests/review): Claude Code then runs every substantial step as a multi-agent workflow, slower and costlier; off for small work. Never write \"ultracode\" into the prompt instead. Claude Code 2.1.284+ on a current node only; otherwise it starts without it and the answer says so. Once Claude Code confirms, agents_list shows `ultracode=on`. In a conversation an organization policy keeps read-only, the call is refused with its reason: do not retry.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.\n\n`wait_seconds` observes up to 50s after dispatch, appending `Inline observation` JSON: `completed`(this input's `reply`), `question`(pending `interaction_id`), `timeout/cancelled/unavailable/interrupted/failed`, with known input/session ids. Never answers questions, accepts tasks, resends or cancels work; `task_review` supervision applies. Older nodes may time out rather than return an unrelated reply.",
+    "description": "Start a development Agent with a directory and first prompt. Check machines_list. Returns the session ID. A failed launcher check may move the Agent and its home-relative path. The receipt names the machine. Claude-family launchers and Paseo Auto Accept use bypassPermissions. TRAE CLI takes model and effort overrides. Omp takes no effort.\n\nSend to the existing Agent, or replace it via task_plan `continues`. Separate work needs distinct_from. `todo_id` links a supervised task. A unique accessible `todo_…` in the prompt does the same.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nFor parallel work, worktree.branch has the machine engine create a visible checkout; never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, one checked out elsewhere is refused.\n\nClaude Code only: `secret_env` maps variable names to secret references (`op://vault/item/field`), never values. Values under 16 bytes are refused: put non-secrets (account names) in the prompt. The owner approves first. Only this Agent gets them, and the receipt lists grant status. Tell it the names, never ask it to print values.\n\nGive `ultracode: true` for a large task spanning many files or needing several review angles. Claude Code runs substantial steps as a multi-agent workflow: slower and costlier; off for small work. Never write \"ultracode\" into the prompt instead. Requires Claude Code 2.1.284+ on a current node; otherwise it starts without it and says so. After confirmation, agents_list shows `ultracode=on`. If organization policy keeps the conversation read-only, the call is refused: do not retry.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.\n\n`wait_seconds` observes up to 50 seconds after dispatch and appends `Inline observation` JSON: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, with known input/session ids. It never answers questions, accepts tasks, resends or cancels work; normal supervision/`task_review` applies. Older nodes may time out instead of returning an unrelated reply.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -1151,6 +1151,10 @@
         },
         "prompt": {
           "type": "string"
+        },
+        "todo_id": {
+          "type": "string",
+          "description": "existing supervised todo"
         },
         "agent_notes": {
           "type": "array",
@@ -3832,7 +3836,7 @@
   },
   {
     "name": "task_review",
-    "description": "Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/timer. See persona-work references/task-review.md. For a proposal or recommendation, add an implementation child to-do or ask the owner on a decision card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Review criteria/findings/scope; evidence.wake_on for replies. Park CI, release, approval or batch waits with evidence.watch (hub checks without a model); use changed, match_any or match_regex. Avoid Monitor/sleep polling; Monitor only for \u003c=10m with changes-only output. Rules: persona-work references/task-review.md. For a proposal or recommendation, add an implementation child to-do or ask the owner on a decision card.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -4059,7 +4063,7 @@
         },
         "until": {
           "type": "string",
-          "description": "duration/RFC3339"
+          "description": "duration/RFC3339; default 2h for unobserved external URLs, otherwise 24h"
         },
         "recheck_url_if_approval_required": {
           "type": "string",
@@ -4213,7 +4217,7 @@
                 "internal",
                 "owner"
               ],
-              "description": "owner: link card by ID or use needs_user"
+              "description": "internal date needs consent; owner: link card by ID or use needs_user"
             },
             "url": {
               "type": "string",
@@ -4262,7 +4266,9 @@
                   "enum": [
                     "exit_code",
                     "changed",
-                    "match"
+                    "match",
+                    "match_any",
+                    "match_regex"
                   ]
                 },
                 "exit_code": {
@@ -4274,7 +4280,25 @@
                 },
                 "match": {
                   "type": "string",
-                  "maxLength": 2048
+                  "maxLength": 2048,
+                  "description": "Literal substring; use match_any or match_regex for alternatives."
+                },
+                "match_any": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 32,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048
+                  },
+                  "description": "Any literal substring"
+                },
+                "match_regex": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048,
+                  "description": "Go RE2; output \u003c= 1 MiB"
                 }
               },
               "description": "read-only check"

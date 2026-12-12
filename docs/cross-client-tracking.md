@@ -30,6 +30,7 @@
 | [automatic-memory-organization](#automatic-memory-organization) | `P2` | `feature` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [agent-communication-grants](#agent-communication-grants) | `P1` | `api-migration` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [assistant-view-v15](#assistant-view-v15) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
+| [assistant-view-v17-charts](#assistant-view-v17-charts) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
 | [labeled-task-deliverables](#labeled-task-deliverables) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `gap` |
 | [settings-v2](#settings-v2) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [tasks-kernel](#tasks-kernel) | `P1` | `api-migration` | `shipped` | `shipped` | `experiment` | `shipped` | `experiment` |
@@ -68,6 +69,7 @@
 | [published-pages-owner-device-enrollment](#published-pages-owner-device-enrollment) | `P2` | `sync-fix` | `shipped` | `shipped` | `gap` | `n/a` | `gap` |
 | [meeting-bot-attendance-switch](#meeting-bot-attendance-switch) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [cursor-agent-acp-runtime](#cursor-agent-acp-runtime) | `P1` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `gap` |
+| [collaboration-role-contract](#collaboration-role-contract) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 
 ## Item profiles
 
@@ -293,6 +295,26 @@
 6. **Evidence**:
    - Issues: [#24593](https://github.com/nwverse/persona/issues/24593)
    - Paths: `schema/extension/view.schema.json`, `sdk/go/wire/contextview.go`, `server/internal/extension/ui_v15.go`, `docs/assistant/assistant-views.md`
+
+### assistant-view-v17-charts
+
+**Title:** UI v17 chart reference lines, mixed kinds, dual axes and missing points · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Draw reference lines and bands, per-series bar, line or area kinds, a right value axis with its own unit, and gaps at missing points.
+   - Advertise UI v17 when the renderer supports those fields.
+2. **Impact**: Health answers show a goal or a normal range, compare two measures on one chart, and leave days without a reading as gaps instead of zeros.
+3. **Rollout**: Optional View fields. The hub fits charts for clients below v17 by dropping missing labels and splitting mixed or dual-axis charts.
+4. **Client status**:
+   - **Server** (`shipped`): Validates the v17 chart fields, fills the value of a missing point, and fits extension views for older clients.
+   - **Web** (`gap`): Receives fitted charts until the renderer advertises UI v17.
+   - **iOS** (`gap`): Receives fitted charts until the renderer advertises UI v17.
+   - **Android** (`gap`): Receives fitted charts until the renderer advertises UI v17.
+   - **Harmony** (`gap`): Receives fitted charts until the renderer advertises UI v17.
+5. **Exit bar**: Each renderer draws the optional chart fields and verifies the fallback with older hubs before advertising UI v17.
+6. **Evidence**:
+   - Issues: [#30085](https://github.com/nwverse/persona/issues/30085)
+   - Paths: `schema/extension/view.schema.json`, `sdk/go/wire/viewcheck17.go`, `server/internal/extension/ui_v17.go`, `docs/protocol/rolling-upgrade-compatibility.md`
 
 ### labeled-task-deliverables
 
@@ -1076,3 +1098,25 @@
 6. **Evidence**:
    - Issues: [#199](https://github.com/nwverse/persona/issues/199), [#20082](https://github.com/nwverse/persona/issues/20082)
    - Paths: `server/internal/node/cursoracp_bridge.go`, `server/internal/node/cursoracp_protocol.go`, `server/internal/node/cursoracp_route.go`, `android/core/contracts/src/main/kotlin/persona/core/contracts/Models.kt`, `apple/Shared/Models.swift`
+
+### collaboration-role-contract
+
+**Title:** Configurable collaboration-role policy and runtime read-only contract · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Persist and validate `delegation_mode` (prefer/always) and `readonly` on a role or Agent preset, keeping omitted fields for older clients.
+   - Resolve a read-only role to the read-only capability and Plan mode, refusing an explicit write dispatch before start.
+   - Expose fallback strategy, delegation mode, read-only and role permission in the Web role editor, and mark non-default policies on the role list.
+   - Add native role-editor controls and run their platform verification in separate follow-up PRs.
+2. **Impact**: People can say how a role should fall back, when work should be handed to it, and be sure a read-only role cannot be widened by a dispatch.
+3. **Rollout**: Optional role fields with existing defaults; untouched roles and saved profiles keep their current behavior, and the existing Collaboration roles Labs switch still gates the UI.
+4. **Client status**:
+   - **Server** (`experiment`): Wire, live role and profile persistence, persona_settings, approval diff and the shared launch resolver enforce the contract; Go tests cover refusal, auto-lock, compatibility and ordered/pace picks.
+   - **Web** (`experiment`): Role editor and list controls with en/zh-Hans/ja strings and a non-blocking fallback-diversity hint; TypeScript, Vitest and production builds verified.
+   - **iOS** (`gap`): Native role editor and list have no delegation, read-only or fallback-strategy controls yet.
+   - **Android** (`gap`): Native role editor and list have no delegation, read-only or fallback-strategy controls yet.
+   - **Harmony** (`gap`): Native role editor and list have no delegation, read-only or fallback-strategy controls yet.
+5. **Exit bar**: Server and Web ship together; iOS, Android and HarmonyOS add and verify the same role controls in their own PRs.
+6. **Evidence**:
+   - Issues: [#30331](https://github.com/nwverse/persona/issues/30331)
+   - Paths: `server/internal/assistantwire/model_profiles.go`, `server/internal/assistant/models/tier_pick.go`, `server/internal/assistant/models/launch_catalog.go`, `server/internal/assistant/tasks_plan.go`, `server/internal/assistant/task_spawn.go`, `web/src/views/settings/CollaborationRoleEditor.tsx`, `web/src/views/settings/CollaborationRoles.tsx`, `web/src/lib/collaboration-roles.ts`, `docs/assistant/model-profiles.md`

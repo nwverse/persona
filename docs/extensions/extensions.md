@@ -134,7 +134,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `mcp_servers` (version 1) | `mcp.` | `id` (`a-z0-9_-`, cannot be `persona` or the legacy server name), `title?` (≤ 40 characters, for the contribution switch), `command`, `env?`, `args?`, `requires?`, `allow?`, `deny?` | Declarative is enough; the command is installed on the computer that runs the assistant | One more MCP server for the Claude assistant (tool names `mcp__<id>__*`), see "MCP servers" below |
 | `mcp_tools` (version 1) | `mcp_tools.` | `id` (the tool's name, prefix rule), `description`, `input_schema`, `access` (`read`/`write`), `sensitivity?` (`normal`/`outward`/`high`), `agents?` | Process speaks the protocol | Assistant tools; see "Assistant tools (`mcp_tools`, #13401)" |
 | `prompt_sections` (version 1) | `prompt_sections.` | `id`, `files` (language → an `.md` file in the package; `zh-Hans` or `en` at least; each UTF-8 and at most 6 KB), `tools?` (names of this extension's `mcp_tools`); at most 3 sections | Declarative is enough; the files exist in the package and pass the install checks | Sections rendered into the main assistant directory's `CLAUDE.md` / `AGENTS.md` in the owner's language; see "Assistant prompt sections (`prompt_sections`, #13401)" |
-| `ui` (version 16) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
+| `ui` (version 17) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
 | `agent_sources` (version 1) | `agentsrc.` | `id` (`a-z0-9_-`, also the source segment of session ids `<id>:<sessionKey>`), `name`, `providers?` (`a-z0-9_`, e.g. `grok_bot`) | Process speaks the protocol, `on_startup` | Personal Agents on the Agents page (the hub has no sources of its own; all come from extensions), see "Personal Agent sources" below |
 | `channel` (version 1) | `channel.` | `id` (`^[a-z][a-z0-9_]{0,31}$`, cannot be 8 hex digits), `name`, `kind` (`im`), `connector?` (binding and status come from this connector of the same extension), `bind?` (`qr` / `code` / `fields`), `description?`, `capabilities` (receive images / files / voice, `format`, `max_text`, `asks`, `push`, `typing`, `progress`, `threads`) | Process speaks the protocol; `on_startup` when there is no `connector` | A channel for talking to Persona: the hub runs the shared pipeline (into the chat, tracking the turn, sending the answer back, questions), and the extension only talks to the IM; see [channels.md](channels.md) |
 | `events` (version 1) | `event.` | `id`, `subscribe` (a list of event names, see "Events") | Process speaks the protocol, `on_startup` | Only tells the extension what happened on the hub, see "Events" below |
@@ -4194,7 +4194,7 @@ If you do not want to see an extension's entries and cards: disable the extensio
 
 ### Compatibility
 
-**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). Version 16 adds [header thumbnails](#ui-version-16-header-thumbnails). The hub reports version 16 in `hub.extension_points.ui` in `initialize`.
+**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). Version 16 adds [header thumbnails](#ui-version-16-header-thumbnails). Version 17 adds [chart annotations, dual axes and missing points](#ui-version-17-chart-annotations-dual-axes-and-missing-points). The hub reports version 17 in `hub.extension_points.ui` in `initialize`.
 
 `progress.style` is an unversioned drawing hint: an app that does not recognize it keeps drawing a bar, so it needs no UI version bump or downgrade. Native stream does not accept this field.
 
@@ -4997,6 +4997,37 @@ reusing `useImage` and short-lived signed hub URLs. Subtitles wrap naturally acr
 failed image falls back cleanly to a text-only header without an empty frame. Apple and Android rendering remain
 tracked in #30169.
 
+
+## UI version 17: chart annotations, dual axes and missing points
+
+A `bar`, `line` or `area` chart can carry `reference_lines` (at most 8: `value`, optional `label`, `tone` and `axis`),
+`reference_bands` (at most 6: `from` below `to`, optional `label`, `tone` and `axis`) and `right_unit`. A series can
+set its own `kind` (`bar`, `line` or `area`; the chart's kind when omitted) and `axis` (`left`, the default, or
+`right`). Series on one axis share its unit: `unit` is the left axis's, `right_unit` the right axis's, and
+`right_unit` needs a series on the right axis. A point can say `missing: true` for a label with no reading; its
+`value` stays a required number, and the hub fills in 0 when it is left out. Every series keeps at least one point
+that is not missing. Candlestick, donut and pie charts take none of these fields.
+
+```json
+{
+  "type": "chart", "kind": "bar", "title": "This week", "unit": "steps", "right_unit": "h",
+  "reference_lines": [{"value": 8000, "label": "Goal", "tone": "positive"}],
+  "series": [
+    {"name": "Steps", "points": [{"label": "Mon", "value": 9000}, {"label": "Tue", "value": 0, "missing": true}]},
+    {"name": "Sleep", "kind": "line", "axis": "right", "points": [{"label": "Mon", "value": 7.5}, {"label": "Tue", "value": 6}]}
+  ]
+}
+```
+
+Send the fields only when the hub advertises `hub.extension_points.ui` of 17 or more. For `context.ui_version` below
+17, the hub fits each chart the same way every time (`downgrade17`, `server/internal/extension/ui_v17.go`): it removes
+the new fields; it leaves out, in every series, the labels where any series has a missing point, and draws a chart
+with no label left as a text item (the title and "No data to draw"); and it splits a chart with mixed series kinds or
+a right-axis series into one chart per (axis, kind) group. The left axis's groups come first, then the right's, each
+axis's groups in the order of their first series; the right-axis charts use `right_unit`; the first chart keeps the
+title and the others add their first series' name; `detail` stays on the last chart; a key gets `#1`, `#2` in that
+order, skipping a key another item of the view already has. An action's in-place `items` holding a chart that would
+be split make an older app draw the page again. Native stream protocol 1 does not accept these fields.
 ## System-level placements (#1858)
 
 Extension content **outside the app**: Home Screen widgets, Lock Screen and Apple Watch complications (the `ui` slot `widget`), actions in Shortcuts and Siri (extension point `shortcuts`),

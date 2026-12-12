@@ -1098,7 +1098,11 @@ func (s *Service) admissionWaitDigestEntry(ctx context.Context, g superviseSigna
 	if !ok || t.Supervision == nil || t.DoneAt != nil || t.Cancelled() {
 		return prompts.SuperviseEntry{}, false, false
 	}
-	if holds, err := s.admissionWaitSignalHolds(ctx, t, g); err != nil || !holds {
+	holds, err := s.admissionWaitSignalHolds(ctx, t, g)
+	if strings.HasPrefix(g.Key, "prerequisite-wait:") {
+		holds, err = s.prerequisiteQueueSignalHolds(ctx, t, g), nil
+	}
+	if err != nil || !holds {
 		return prompts.SuperviseEntry{}, false, err != nil
 	}
 	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, DoneWhen: t.Supervision.DoneWhen,

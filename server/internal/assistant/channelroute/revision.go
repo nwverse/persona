@@ -1,4 +1,4 @@
-package assistant
+package channelroute
 
 import (
 	"crypto/sha256"
@@ -8,10 +8,9 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 )
 
-// channelRevision hashes the saved routing choices. Translated labels, live status, recent conversations and
+// Revision hashes the saved routing choices. Translated labels, live status, recent conversations and
 // effective routing hints can change independently of channel settings.
-func channelRevision(v channel.View, p channelPrefs) string {
-	target, features := p.Target, p.Features
+func Revision(v channel.View, version uint64, target *channel.Target, mode channel.ThreadMode, idleHours int, features map[string]bool) string {
 	if v.ID == channel.Feishu {
 		target = v.Target
 		features = make(map[string]bool, len(v.Features))
@@ -35,7 +34,7 @@ func channelRevision(v channel.View, p channelPrefs) string {
 		ThreadMode      channel.ThreadMode
 		ThreadIdleHours int
 		Features        map[string]bool
-	}{v.ID, p.RoutingVersion, v.Enabled, target, p.ThreadMode, p.ThreadIdleHours, features})
+	}{v.ID, version, v.Enabled, target, mode, idleHours, features})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }

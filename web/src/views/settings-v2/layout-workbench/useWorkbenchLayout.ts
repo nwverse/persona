@@ -23,7 +23,7 @@ export interface PendingPublicPreview {
 }
 
 export function useWorkbenchLayout(
-  { formFactor, scopeMode, effectiveScope, activeRegionId, feedFilter }: WorkbenchNavigation,
+  { formFactor, effectiveScope, activeRegionId, feedFilter }: WorkbenchNavigation,
   pendingPreview: PendingPublicPreview | null = null,
 ) {
   const snapshot = usePublicUIPlacements();
@@ -41,7 +41,8 @@ export function useWorkbenchLayout(
   const roster = useSyncExternalStore(onRoster, currentRoster);
   const shownManagerId = useShownManager();
   const assistantName = managerOf(roster, shownManagerId)?.name || "Persona";
-  const explicitPatchScope = scopeMode === "client" ? undefined : scopeMode;
+  // Always send explicit editingScope so changing previewViewport never reroutes writes (#28869 Phase 12-4).
+  const explicitPatchScope = effectiveScope;
 
   const publicWritable = !readOnlyReason && Boolean(snapshot);
   const privateWritable =

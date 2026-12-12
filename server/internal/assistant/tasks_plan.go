@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -29,6 +30,13 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
+
+// queuedPlanReceipt describes a task whose start was not initiated. Exact blocker IDs are resolved to titles from the
+// current to-do book; an unknown/deleted ID stays visible instead of being dropped.
+func (s *Service) queuedPlanReceipt(t PlanTask) string {
+	reason, labels := s.queuedPlanDetails(t)
+	return dispatchguard.QueuedReceipt(t.Title, reason, labels)
+}
 
 // ---- the assistant's task_plan tool ----
 
@@ -46,6 +54,51 @@ type planTaskIn struct {
 // toolTaskPlanFrom is task_plan from the conversation sessionID running on machine (where its attachments are).
 func (s *Service) toolTaskPlanFrom(ctx context.Context, machine, sessionID string, args json.RawMessage) (string, error) {
 	return s.taskPlanFrom(ctx, machine, sessionID, args, nil)
+}
+
+// rolePolicyLookup caches one plan's role lookup, so several tasks naming the same role read the catalog once.
+type rolePolicyLookup struct {
+	name  string
+	tier  models.ModelTier
+	found bool
+}
+
+// enforceReadonlyRole applies a read-only collaboration role's contract while the plan is made: a task that names a
+// write capability or permission mode is refused before a card exists, and one that names neither is locked to the
+// read-only capability. The same contract is enforced again at the start (models.resolveLaunch), so a catalog change
+// between the card and Start cannot widen it. A catalog read failure here is not made a plan failure: the start's
+// resolution reports it.
+func (s *Service) enforceReadonlyRole(ctx context.Context, t *PlanTask, cache map[string]rolePolicyLookup) error {
+	tier := strings.TrimSpace(t.Tier)
+	if tier == "" && !s.collaborationRolesEnabled(ctx) {
+		return nil
+	}
+	lookup, cached := cache[tier]
+	if !cached {
+		name, roleTier, found, err := s.models().RolePolicy(ctx, tier)
+		if err != nil {
+			return nil
+		}
+		lookup = rolePolicyLookup{name: name, tier: roleTier, found: found}
+		cache[tier] = lookup
+	}
+	if !lookup.found || !lookup.tier.Readonly {
+		return nil
+	}
+	if !t.Readonly {
+		if request := models.WriteIntent(t.Capability, t.Permission, ""); request != "" {
+			return i18n.Err("assistant-model_profiles.err_role_readonly_write", i18n.Args{
+				"tier": i18n.Verbatim(lookup.name), "request": i18n.Verbatim(request),
+			})
+		}
+	}
+	t.Tier = tier
+	t.Readonly = true
+	t.Capability = "readonly"
+	t.Permission = "plan"
+	planned := "plan"
+	t.CallerPermission = &planned
+	return nil
 }
 
 // taskPlanFrom is task_plan from sessionID: a conversation (scope nil), or the agent of the task leader's task in scope,
@@ -144,6 +197,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	reused := map[string]bool{}
 	modes := map[string]string{} // each computer's Claude Code default mode, read once for this plan
+	rolePolicies := map[string]rolePolicyLookup{}
 	dispatchSession := sessionID
 	if scope != nil && scope.task.Origin != "" {
 		dispatchSession = scope.task.Origin
@@ -161,6 +215,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		callerPermission := asked
 		t.CallerPermission = &callerPermission
+		if err := s.enforceReadonlyRole(ctx, t, rolePolicies); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
 		t.Continues, t.ContinuesWhy = strings.TrimSpace(t.Continues), clip(oneLine(t.ContinuesWhy), 300)
 		t.LauncherDefaultModel = false // the hub's: a tool call cannot import another start's native-default choice
 		t.StartPermission = ""
@@ -676,10 +733,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		for _, t := range started.Tasks {
 			if t.Error != "" {
 				fmt.Fprintf(&b, "- %s on %s: dispatch failed: %s\n", t.Title, t.Machine, t.Error)
-			} else if t.Queue != nil && t.Queue.Key == workspaceQueueKey {
-				fmt.Fprintf(&b, "- %s → todo %s on %s (queued: %s)\n", t.Title, t.TodoID, t.Machine, t.Queue.Reason)
-			} else if t.Queue != nil && t.Queue.Key == pendingPlacementQueueKey {
-				fmt.Fprintf(&b, "- %s → todo %s (pending placement)\n", t.Title, t.TodoID)
+			} else if t.Queue != nil {
+				b.WriteString(s.queuedPlanReceipt(t))
+				fmt.Fprintf(&b, " → todo %s on %s\n", t.TodoID, t.Machine)
 			} else {
 				fmt.Fprintf(&b, "- %s → todo %s on %s (dispatching)\n", t.Title, t.TodoID, t.Machine)
 			}
@@ -788,14 +844,14 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		if t.Error != "" {
 			fmt.Fprintf(&b, "- %s: automatic dispatch failed (%s) on %s: %s\n", t.Title, reason, t.Machine, t.Error)
-		} else {
-			if t.Queue != nil && t.Queue.Key == workspaceQueueKey {
-				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s on %s (queued: %s)%s\n", t.Title, reason, t.TodoID, t.Machine, t.Queue.Reason, dispatchcap.EchoTask(t.Resolved, t.Permission))
-			} else if t.Queue != nil && t.Queue.Key == pendingPlacementQueueKey {
-				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s (pending placement)%s\n", t.Title, reason, t.TodoID, dispatchcap.EchoTask(t.Resolved, t.Permission))
-			} else {
-				fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)%s\n", t.Title, reason, t.TodoID, t.Machine, dispatchcap.EchoTask(t.Resolved, t.Permission))
+		} else if t.Queue != nil {
+			b.WriteString(s.queuedPlanReceipt(t))
+			fmt.Fprintf(&b, " Automatic release: %s; todo %s on %s.%s\n", reason, t.TodoID, t.Machine, dispatchcap.EchoTask(t.Resolved, t.Permission))
+			if todo, ok := s.todoNow(t.TodoID); ok && todo.Supervision != nil {
+				supervisor = todo.Supervision.Supervisor
 			}
+		} else {
+			fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)%s\n", t.Title, reason, t.TodoID, t.Machine, dispatchcap.EchoTask(t.Resolved, t.Permission))
 			if todo, ok := s.todoNow(t.TodoID); ok && todo.Supervision != nil {
 				supervisor = todo.Supervision.Supervisor
 			}
@@ -814,7 +870,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	b.WriteString(s.planReceiptNotes(ctx, started.Tasks, reuse+dups, conflictHints))
 	links := s.planReceiptLinks(ctx, started.Tasks)
-	if wait > 0 && len(started.Tasks) == 1 && scope == nil && started.Tasks[0].Error == "" {
+	if wait > 0 && len(started.Tasks) == 1 && scope == nil && started.Tasks[0].Error == "" && started.Tasks[0].Queue == nil {
 		t := started.Tasks[0]
 		receipt := s.waitAgentReply(ctx, b.String()+links, t.WaitInputID, wait, func(ctx context.Context) (string, string, error) {
 			todo, ok, err := s.todo(ctx, t.TodoID)
