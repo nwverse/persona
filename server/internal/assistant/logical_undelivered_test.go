@@ -6,11 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -108,6 +110,146 @@ func TestLogicalQueueSettlesOnlyConfirmedStartupRefusals(t *testing.T) {
 				if !ok || first.Reason != proto.UndeliveredAwaitingReceipt || first.Deadline.Sub(first.Since) != logicalInputDeliveryDeadline {
 					t.Fatalf("uncertain attempt lost its delivery deadline: %+v", first)
 				}
+			}
+		})
+	}
+}
+
+func TestLogicalOwnerImageAfterCodexSwitch(t *testing.T) {
+	busy := &rpc.Error{Code: "codex_writer_busy", Message: "thread already has an active writer", Data: json.RawMessage(`{"delivered":"none"}`)}
+	for _, tc := range []struct {
+		name         string
+		idleAccepted bool
+		firstErr     error
+		nextSession  string
+	}{
+		{"refusal after idle switch", true, busy, "target-chat"},
+		{"refusal during first turn", false, busy, "side-chat"},
+		{"lost reply", true, context.DeadlineExceeded, "target-chat"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, d, _ := logicalPair(t, "codex")
+			ctx := t.Context()
+			now := time.Now()
+			s.logicalInputClock = func() time.Time { return now }
+			const machine, session = "server", "side-chat"
+			const first, later, words = "first-owner", "later-owner", "Check this image"
+			setSettings(t, s, func(cfg *Settings) { cfg.Leaders = []string{session} })
+			activatePair(t, d)
+			if tc.idleAccepted {
+				accepted, err := d.AcceptIdleConversationSwitch(ctx, machine, session, "operation", 1)
+				if err != nil || !accepted {
+					t.Fatalf("accept idle switch: %t %v", accepted, err)
+				}
+			}
+			images := []proto.Image{{Mime: "image/png", Data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jB9sAAAAASUVORK5CYII="}}
+			ingress := &logicalDevices{s: s, Devices: newFleetDevs()}
+			send := func(id, text string, images []proto.Image) logicalQueuedReply {
+				t.Helper()
+				params, err := json.Marshal(map[string]any{"session_id": session, "client_msg_id": id, "text": text, "images": images})
+				if err != nil {
+					t.Fatal(err)
+				}
+				request, err := json.Marshal(devicewire.NodeCall{
+					MachineID: machine, Method: DeviceSessionSend, Params: params,
+					Caller:     &devicewire.Caller{Kind: devicewire.CallerKindDevice, CredentialID: "fixture-device"},
+					Submission: &devicewire.Submission{ID: devicewire.SubmissionID(id), Kind: devicewire.SubmissionKindOwner, OriginalText: text},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, handled, err := ingress.Request(ctx, devicewire.MethodCall, request)
+				raw, ok := out.(json.RawMessage)
+				var result logicalQueuedReply
+				if err != nil || !handled || !ok || json.Unmarshal(raw, &result) != nil || result.Undelivered == nil {
+					t.Fatalf("owner send did not return an undelivered message: %t %s %v", handled, raw, err)
+				}
+				return result
+			}
+			if queued := send(first, words, images); !queued.Queued || queued.Undelivered.Images != 1 {
+				t.Fatalf("first owner message did not queue its image: %+v", queued.Undelivered)
+			}
+			send(later, "Continue", nil)
+			sends, receipts := map[string]int{}, 0
+			f.answerNode(DeviceSessionSend, func(_ string, raw json.RawMessage) (any, error) {
+				var p struct {
+					SessionID string        `json:"session_id"`
+					ClientID  string        `json:"client_msg_id"`
+					Text      string        `json:"text"`
+					Images    []proto.Image `json:"images"`
+				}
+				if err := json.Unmarshal(raw, &p); err != nil {
+					return nil, err
+				}
+				sends[p.ClientID]++
+				if p.ClientID == first {
+					if !strings.Contains(p.Text, words) || !slices.Equal(p.Images, images) {
+						t.Fatal("dispatch did not preserve the owner's text and image")
+					}
+					if sends[first] == 1 {
+						if p.SessionID != "target-chat" {
+							t.Fatalf("first turn went to %q", p.SessionID)
+						}
+						return nil, tc.firstErr
+					}
+				}
+				if p.SessionID != tc.nextSession {
+					t.Fatalf("follow-up dispatch went to %q, want %q", p.SessionID, tc.nextSession)
+				}
+				return map[string]bool{"ok": true}, nil
+			})
+			f.answerNode("assistant.segment.input", func(_ string, raw json.RawMessage) (any, error) {
+				receipts++
+				if !strings.Contains(string(raw), `"session_id":"target-chat"`) || !strings.Contains(string(raw), `"client_msg_id":"first-owner"`) {
+					t.Fatal("receipt check did not use the original dispatch identity")
+				}
+				return map[string]bool{"accepted": false}, nil
+			})
+			drain := func() {
+				t.Helper()
+				c, err := d.LogicalConversation(ctx, machine, session)
+				if err != nil || c == nil {
+					t.Fatalf("load the logical conversation: %v", err)
+				}
+				if err := s.drainLogicalInput(ctx, d, c); err != nil && !errors.Is(err, tc.firstErr) {
+					t.Fatal(err)
+				}
+			}
+			drain()
+			drain()
+			head, ok := undeliveredByID(logicalUndeliveredFor(t, s, machine, session), first)
+			if tc.firstErr != busy {
+				if !ok || head.Reason != proto.UndeliveredAwaitingReceipt || head.Deadline.Sub(head.Since) != logicalInputDeliveryDeadline ||
+					sends[first] != 1 || sends[later] != 0 || receipts != 1 {
+					t.Fatalf("uncertain owner input lost its receipt wait: %+v sends=%v receipts=%d", head, sends, receipts)
+				}
+				now = head.Deadline.Add(time.Second)
+				drain()
+				head, ok = undeliveredByID(logicalUndeliveredFor(t, s, machine, session), first)
+				if !ok || head.State != proto.UndeliveredFailed || head.Images != 1 || sends[first] != 1 || sends[later] != 1 {
+					t.Fatalf("expiry did not release later input and retain the unconfirmed message: %+v sends=%v", head, sends)
+				}
+				return
+			}
+			if !ok || head.State != proto.UndeliveredFailed || head.Text != words || head.Images != 1 || !head.Deadline.IsZero() ||
+				head.Error != i18n.T(s.lang(ctx), "assistant-undelivered.not_started") || sends[first] != 1 || sends[later] != 1 || receipts != 0 {
+				t.Fatalf("confirmed refusal did not leave one visible failure and release the next input: %+v sends=%v receipts=%d", head, sends, receipts)
+			}
+			if duplicate := send(first, words, images); !duplicate.Duplicate || duplicate.Undelivered.State != proto.UndeliveredFailed {
+				t.Fatalf("repeating the owner request replaced its failure: %+v", duplicate)
+			}
+			path := "/api/v1/assistant/conversations/" + session + "/undelivered/" + first + "/retry"
+			for _, repeated := range []bool{false, true} {
+				status, raw := conversationSwitchTestCall(t, s, "POST", path, "", "{}")
+				var reply logicalOwnerActionReply
+				if status != 200 || json.Unmarshal(raw, &reply) != nil || !reply.OK || reply.Repeated != repeated {
+					t.Fatalf("owner retry: %d %s", status, raw)
+				}
+			}
+			drain()
+			drain()
+			if sends[first] != 2 || sends[later] != 1 || receipts != 0 || len(logicalUndeliveredFor(t, s, machine, session)) != 0 {
+				t.Fatalf("owner retry did not send the original input exactly once: sends=%v receipts=%d", sends, receipts)
 			}
 		})
 	}
