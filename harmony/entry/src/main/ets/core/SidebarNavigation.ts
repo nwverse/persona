@@ -33,6 +33,7 @@ export interface SidebarPagesConfig {
 export interface HubNavigationRecord {
   readonly start?: string;
   readonly pages?: SidebarPagesConfig;
+  readonly sidebar_omitted?: string[];
   readonly overview?: Object[];
 }
 
@@ -143,6 +144,10 @@ function cleanKeyList(raw: Object | undefined): string[] {
     }
   }
   return out;
+}
+
+export function readSidebarOmitted(raw: Object | undefined): string[] {
+  return cleanKeyList(raw).filter((key: string) => key !== 'settings');
 }
 
 function cleanPageAssignments(raw: Object | undefined): Record<string, string> | undefined {
@@ -295,7 +300,19 @@ export interface NavigationPatchOptions {
   readonly resetPages?: boolean;
 }
 
-export function buildNavigationPutPayload(options: NavigationPatchOptions): Record<string, Object> {
+function navigationPassthrough(record: Record<string, Object>): Record<string, Object> {
+  const fields: Record<string, Object> = copyOtherFields(record, [
+    'type', 'manager', 'machine_id', 'main', 'main_machine_id', 'leaders', 'conversations', 'background_supervisor', 'recent_task_chats',
+    'start', 'pages', 'overview', 'tabs', 'hidden', 'hidden_pages', 'sidebar_omitted'
+  ]) || {};
+  if (Array.isArray(record['sidebar_omitted'])) fields['sidebar_omitted'] = readSidebarOmitted(record['sidebar_omitted']);
+  return fields;
+}
+
+export function buildNavigationPutPayload(
+  options: NavigationPatchOptions,
+  current: Record<string, Object> = {}
+): Record<string, Object> {
   const payload: Record<string, Object> = {};
   if (options.start !== undefined) {
     if (!isValidNavigationPageKey(options.start)) {
@@ -311,7 +328,7 @@ export function buildNavigationPutPayload(options: NavigationPatchOptions): Reco
   if (Object.keys(payload).length === 0) {
     throw new Error('navigation_empty_patch');
   }
-  return payload;
+  return { ...navigationPassthrough(current), ...payload };
 }
 
 /**
@@ -321,12 +338,11 @@ export function buildNavigationPutPayload(options: NavigationPatchOptions): Reco
  */
 export function mergeNavigationRecord(
   existing: Record<string, Object>,
-  incoming: Record<string, Object>
+  incoming: Record<string, Object>,
+  preserveLocalEdits: boolean = false
 ): Record<string, Object> {
-  const out: Record<string, Object> = {};
-  for (const key of Object.keys(existing)) {
-    out[key] = existing[key];
-  }
+  const out: Record<string, Object> = { ...existing, ...navigationPassthrough(incoming) };
+  if (preserveLocalEdits) return out;
   if (Object.keys(incoming).includes('start') && typeof incoming['start'] === 'string') {
     const startVal = incoming['start'] as string;
     if (isValidNavigationPageKey(startVal)) {
@@ -347,6 +363,7 @@ export function mergeNavigationRecord(
   if (Object.keys(incoming).includes('overview') && Array.isArray(incoming['overview'])) {
     out['overview'] = incoming['overview'];
   }
+  if (Array.isArray(incoming['tabs'])) out['tabs'] = incoming['tabs'];
   if (Object.keys(incoming).includes('hidden')) {
     out['hidden'] = incoming['hidden'];
   }
@@ -477,7 +494,8 @@ export function isCanonicalPageHidden(
 export function arrangeHarmonyNavigationPages(
   availableSpaces: readonly string[],
   pages: SidebarPagesConfig | undefined,
-  hiddenHubPages: ReadonlySet<string>
+  hiddenHubPages: ReadonlySet<string>,
+  sidebarOmitted: readonly string[] = []
 ): ArrangedHarmonyPages {
   const defaultCanon: string[] = [];
   const seenDefault = new Set<string>();
@@ -489,7 +507,9 @@ export function arrangeHarmonyNavigationPages(
     }
   }
   const canonicalOrder = (pages?.order || []).map((k: string) => canonicalSidebarPageKey(k));
-  const orderedCanon = orderNavigationKeys(defaultCanon, canonicalOrder);
+  const omitted = new Set<string>(sidebarOmitted.map(canonicalSidebarPageKey));
+  const orderedCanon = orderNavigationKeys(defaultCanon, canonicalOrder)
+    .filter((key: string) => key === 'settings' || !omitted.has(key));
   const shownExplicit = new Set<string>((pages?.shown || []).map((k: string) => canonicalSidebarPageKey(k)));
   const hiddenExplicit = new Set<string>((pages?.hidden || []).map((k: string) => canonicalSidebarPageKey(k)));
   const hiddenHubCanon = new Set<string>();

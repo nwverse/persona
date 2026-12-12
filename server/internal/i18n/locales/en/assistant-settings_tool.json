@@ -1,4 +1,6 @@
 {
+  "title_web_sans": "Shared Web interface font",
+  "title_web_mono": "Shared Web code font",
   "title_promise_check": "Check follow-up promises",
   "change_promise_check": "“Check follow-up promises”: {before} → {after}",
   "title_auto_fresh_segment": "Start new chat sections automatically",

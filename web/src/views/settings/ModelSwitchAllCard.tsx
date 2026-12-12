@@ -7,7 +7,7 @@ import { ApiError, errorText } from "../../lib/api";
 import { restoreModelOverrides } from "../../lib/model-config-execution";
 import { modelSwitchSources, switchAllModels } from "../../lib/model-switch-all";
 import type { ModelSwitchAllRequest, ModelSwitchAllResult, ModelSwitchBinding, ModelSwitchSource } from "../../lib/model-switch-all-wire";
-import { Button } from "../../ui/atoms";
+import { Button, toast } from "../../ui/atoms";
 import { pickerInputClass } from "./ModelBindingPickers";
 
 interface Options {
@@ -25,7 +25,11 @@ function bindingText(b: ModelSwitchBinding): string {
   return parts.filter(Boolean).join(" · ");
 }
 
-export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?: string; revision: string; onChanged: () => void }) {
+/**
+ * revision is the catalog's overrides_revision; onChanged reloads the catalog, so a write or a conflict brings the next
+ * revision in (the hub checks it before a preview too, so a stale one would refuse every later request).
+ */
+export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?: string; revision: string; onChanged: () => Promise<unknown> | void }) {
   const [open, setOpen] = useState(false);
   const [sources, setSources] = useState<ModelSwitchSource[] | null>(null);
   const [provider, setProvider] = useState("");
@@ -36,6 +40,7 @@ export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?:
   const [applied, setApplied] = useState<ModelSwitchAllResult | null>(null);
   const [busy, setBusy] = useState<"" | "preview" | "apply" | "undo">("");
   const [error, setError] = useState("");
+  const [undoError, setUndoError] = useState("");
 
   useEffect(() => {
     if (!open || sources) return;
@@ -57,37 +62,58 @@ export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?:
     dry_run: dry, expected_revision: rev,
   });
 
-  const fail = (e: unknown) => {
-    setError(e instanceof ApiError && e.status === 409 ? t("settings-modelconfiguration.switch_all_conflict") : errorText(e));
-    if (e instanceof ApiError && e.status === 409) setPreview(null);
+  // A 409 means the models changed since the catalog was read: reload it for the new revision, then preview again.
+  const fail = async (e: unknown) => {
+    if (e instanceof ApiError && e.status === 409) {
+      setPreview(null);
+      setError(t("settings-modelconfiguration.switch_all_conflict"));
+      await onChanged();
+      return;
+    }
+    setError(errorText(e));
   };
 
   async function runPreview() {
     setBusy("preview"); setError(""); setApplied(null);
-    try { setPreview(await switchAllModels(request(true, revision), manager)); } catch (e) { fail(e); } finally { setBusy(""); }
+    try { setPreview(await switchAllModels(request(true, revision), manager)); } catch (e) { await fail(e); } finally { setBusy(""); }
   }
 
   async function runApply() {
-    setBusy("apply"); setError("");
+    setBusy("apply"); setError(""); setUndoError("");
     try {
       const result = await switchAllModels(request(false, revision), manager);
-      setApplied(result); setPreview(null); setOpen(false); onChanged();
-    } catch (e) { fail(e); } finally { setBusy(""); }
+      setApplied(result); setPreview(null); setOpen(false); void onChanged();
+    } catch (e) { await fail(e); } finally { setBusy(""); }
   }
 
   async function runUndo() {
     if (!applied?.undo_receipt) return;
-    setBusy("undo"); setError("");
+    setBusy("undo"); setUndoError("");
     try {
       await restoreModelOverrides(applied.undo_receipt, manager);
-      setApplied(null); onChanged();
-    } catch (e) { fail(e); } finally { setBusy(""); }
+      setApplied(null);
+      toast(t("settings-modelconfiguration.switch_all_undone"), "ok");
+      void onChanged();
+    } catch (e) {
+      // Said on the banner, where Undo is: 410 (the receipt expired) takes Undo away; 409 (changed since) reloads.
+      let msg = errorText(e);
+      if (e instanceof ApiError && e.status === 410) {
+        setApplied((prev) => (prev ? { ...prev, undo_receipt: undefined } : prev));
+        msg = t("settings-modelconfiguration.switch_all_undo_expired");
+      } else if (e instanceof ApiError && e.status === 409) {
+        setApplied((prev) => (prev ? { ...prev, undo_receipt: undefined } : prev));
+        msg = t("settings-modelconfiguration.switch_all_undo_conflict");
+        void onChanged();
+      }
+      setUndoError(msg);
+      toast(msg, "error");
+    } finally { setBusy(""); }
   }
 
   if (!open) {
     return (
       <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-line pt-2">
-        {applied ? <AppliedBanner result={applied} busy={busy === "undo"} onUndo={() => void runUndo()} /> : (
+        {applied ? <AppliedBanner result={applied} error={undoError} busy={busy === "undo"} onUndo={() => void runUndo()} /> : (
           <span className="min-w-0 text-submeta text-ink-3">{t("settings-modelconfiguration.switch_all_hint")}</span>
         )}
         <Button tone="quiet" size="sm" testId="switch-all-open" onClick={() => setOpen(true)}>
@@ -208,15 +234,16 @@ function PreviewList({ result }: { result: ModelSwitchAllResult }) {
   );
 }
 
-function AppliedBanner({ result, busy, onUndo }: { result: ModelSwitchAllResult; busy: boolean; onUndo: () => void }) {
+function AppliedBanner({ result, error, busy, onUndo }: { result: ModelSwitchAllResult; error: string; busy: boolean; onUndo: () => void }) {
   return (
-    <span role="status" className="flex min-w-48 flex-1 flex-wrap items-center gap-x-2 text-submeta text-ink-2">
-      {t("settings-modelconfiguration.switch_all_done", { count: formatNumber(result.changes.length) })}
+    <span className="flex min-w-48 flex-1 flex-wrap items-center gap-x-2 text-submeta text-ink-2">
+      <span role="status">{t("settings-modelconfiguration.switch_all_done", { count: formatNumber(result.changes.length) })}</span>
       {result.undo_receipt && (
-        <Button tone="quiet" size="sm" testId="switch-all-undo" busy={busy} onClick={onUndo}>
+        <Button tone="quiet" size="sm" testId="switch-all-undo" busy={busy} disabled={busy} onClick={onUndo}>
           {t("settings-modelconfiguration.switch_all_undo")}
         </Button>
       )}
+      {error && <span role="alert" data-testid="switch-all-undo-error" className="basis-full text-red">{error}</span>}
     </span>
   );
 }

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -512,7 +513,7 @@ func (c *Component) editRole(ctx context.Context, catalog *liveRoleCatalog, id s
 		if input.CandidatePolicy == "" {
 			tier.CandidatePolicy = previous.CandidatePolicy
 		}
-		tier.Balanced = tier.Balanced || previous.Balanced // the role editor does not show balanced pools
+		tier.Balanced = tier.Balanced || keepBalanced(tier, *previous) // the role editor does not show balanced pools
 
 	}
 	if len(tier.Candidates) > 1 && tier.CandidatePolicy == "" && (previous == nil || len(previous.Candidates) < 2) {
@@ -646,7 +647,25 @@ func (c *Component) CheckSettingsRoleTiers(ctx context.Context, tiers map[string
 	}
 	if t, ok := ordinary[edited]; ok {
 		tiers[edited] = t
-		return CheckTierModel(edited, t, before)
+		if err := CheckTierModel(edited, t, before); err != nil {
+			return err
+		}
+		decl := sync.OnceValue(func() ExecDecl { return c.ExecDecl(ctx) })
+		var previous []TierCandidate
+		if before != nil {
+			previous = before.List()
+		}
+		for i, cand := range t.List() {
+			if cand.Effort == "" || slices.ContainsFunc(previous, func(old TierCandidate) bool {
+				return old.Launcher == cand.Launcher && old.Model == cand.Model && old.Runtime == cand.Runtime &&
+					old.Channel == cand.Channel && old.Effort == cand.Effort
+			}) {
+				continue
+			}
+			if levels, _ := decl().tierModelEfforts("", cand, cand.Model); len(levels) > 0 && !slices.Contains(levels, cand.Effort) {
+				return profileEffortErr(candidateWhere(edited, i), cand.Effort, levels)
+			}
+		}
 	}
 	return nil
 }

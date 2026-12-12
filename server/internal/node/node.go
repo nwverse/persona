@@ -2823,15 +2823,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if p.SessionID != "" {
 				return nil, errors.New("only a new conversation can be started as a guest")
 			}
-			if err := checkGuestTools(p.Guest.Tools); err != nil {
-				return nil, err
-			}
 			switch p.Guest.Kind {
 			case "", guestMeeting:
 			default:
 				return nil, fmt.Errorf("unknown guest kind %q", p.Guest.Kind)
 			}
-			sctx = withGuestKind(sctx, p.Guest.Tools, p.Guest.Kind)
+			if err := checkGuestToolsForKind(p.Guest.Kind, p.Guest.Tools); err != nil {
+				return nil, err
+			}
+			sctx = withGuestSpec(sctx, p.Guest.Tools, p.Guest.Kind, p.Guest.WebRead)
 		}
 		var round *roundResult
 		if p.SuperviseRound && p.SessionID != "" && p.NewSessionID == "" && p.Guest == nil {

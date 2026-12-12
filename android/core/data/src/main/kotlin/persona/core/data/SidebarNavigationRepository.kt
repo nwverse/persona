@@ -16,6 +16,7 @@ import persona.core.contracts.NavigationEvent
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.NavigationFetchResult
 import persona.core.contracts.api.NavigationPreferencesApi
+import persona.core.contracts.api.NavigationRecord
 import persona.core.contracts.api.NavigationSaveResult
 import persona.core.contracts.api.NavigationSyncStatus
 import persona.core.contracts.api.SidebarNavigationState
@@ -26,6 +27,7 @@ import java.util.concurrent.atomic.AtomicLong
 @Serializable
 private data class CachedSidebarNavigation(
     val prefs: SidebarPrefs = SidebarPrefs.Empty,
+    val sidebarOmitted: List<String> = emptyList(),
     val pendingUpload: Boolean = false,
 )
 
@@ -58,8 +60,8 @@ class SidebarNavigationRepository(
     private val restored = scope.async {
         val cached = snapshots.restore<CachedSidebarNavigation>(SNAPSHOT_KEY) ?: return@async
         pendingUpload = cached.pendingUpload
-        if (editSeq.get() == 0L) {
-            mutableState.update { it.copy(prefs = cached.prefs) }
+        mutableState.update {
+            it.copy(prefs = if (editSeq.get() == 0L) cached.prefs else it.prefs, sidebarOmitted = cached.sidebarOmitted)
         }
     }
 
@@ -72,9 +74,7 @@ class SidebarNavigationRepository(
                 conn.events.collect { event ->
                     when (event) {
                         is Hello -> if (event.resumed != true && api != null) quietly { refresh() }
-                        is NavigationEvent -> event.pages?.let { pages ->
-                            quietly { adoptPush(pages) }
-                        }
+                        is NavigationEvent -> quietly { adoptPush(event.record) }
                         else -> Unit
                     }
                 }
@@ -104,6 +104,7 @@ class SidebarNavigationRepository(
                 mutableState.update { it.copy(syncStatus = NavigationSyncStatus.LocalOnly, errorMessage = null) }
             }
             is NavigationFetchResult.Loaded -> {
+                fetched.sidebarOmitted?.let { omitted -> mutableState.update { it.copy(sidebarOmitted = omitted) } }
                 if (editSeq.get() != seqAtStart) return@withLock
                 val remotePages = fetched.pages
                 authoritativeRemote = remotePages
@@ -131,6 +132,7 @@ class SidebarNavigationRepository(
                     // authoritativeRemote stays null so a 403 ReadOnly keeps the device's cached prefs intact.
                     pushLocked(remoteApi, mutableState.value.prefs, seqAtStart)
                 } else {
+                    if (fetched.sidebarOmitted != null) saveCache(mutableState.value.prefs, pending = false)
                     mutableState.update {
                         it.copy(syncStatus = fetchStatus, errorMessage = null)
                     }
@@ -172,14 +174,24 @@ class SidebarNavigationRepository(
         mutableState.update { it.copy(errorMessage = null) }
     }
 
-    private suspend fun adoptPush(remotePrefs: SidebarPrefs) = lock.withLock {
+    private suspend fun adoptPush(record: NavigationRecord) = lock.withLock {
         restored.await()
-        if (pendingUpload || mutableState.value.saving) return@withLock
+        val remotePrefs = record.pages
+        val omitted = record.sidebarOmitted ?: mutableState.value.sidebarOmitted
+        if (remotePrefs == null || pendingUpload || mutableState.value.saving) {
+            if (record.sidebarOmitted != null) {
+                val current = mutableState.value
+                saveCache(current.prefs, pending = pendingUpload || current.saving, sidebarOmitted = omitted)
+                mutableState.update { it.copy(sidebarOmitted = omitted) }
+            }
+            return@withLock
+        }
         authoritativeRemote = remotePrefs
-        saveCache(remotePrefs, pending = false)
+        saveCache(remotePrefs, pending = false, sidebarOmitted = omitted)
         mutableState.update {
             it.copy(
                 prefs = remotePrefs,
+                sidebarOmitted = omitted,
                 syncStatus = if (it.syncStatus == NavigationSyncStatus.ReadOnly) {
                     NavigationSyncStatus.ReadOnly
                 } else {
@@ -216,12 +228,14 @@ class SidebarNavigationRepository(
         return when (result) {
             is NavigationSaveResult.Saved -> {
                 val settled = result.pages ?: prefs
+                val omitted = result.sidebarOmitted ?: mutableState.value.sidebarOmitted
                 authoritativeRemote = settled
                 pendingUpload = false
-                saveCache(settled, pending = false)
+                saveCache(settled, pending = false, sidebarOmitted = omitted)
                 mutableState.update {
                     it.copy(
                         prefs = if (editSeq.get() == seq) settled else it.prefs,
+                        sidebarOmitted = omitted,
                         syncStatus = NavigationSyncStatus.Synced,
                         saving = editSeq.get() != seq,
                         errorMessage = null,
@@ -272,8 +286,12 @@ class SidebarNavigationRepository(
         }
     }
 
-    private suspend fun saveCache(prefs: SidebarPrefs, pending: Boolean) {
-        snapshots.save(SNAPSHOT_KEY, CachedSidebarNavigation(prefs = prefs, pendingUpload = pending))
+    private suspend fun saveCache(
+        prefs: SidebarPrefs,
+        pending: Boolean,
+        sidebarOmitted: List<String> = mutableState.value.sidebarOmitted,
+    ) {
+        snapshots.save(SNAPSHOT_KEY, CachedSidebarNavigation(prefs, sidebarOmitted, pending))
     }
 
     private companion object {
