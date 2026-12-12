@@ -1,7 +1,7 @@
 import type { OverviewEntry } from "../../../lib/overview-cards";
 import type { PublicPlacements } from "../../../lib/ui-placements-client";
 import type { UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
-import type { UIPlacementScope } from "../../../lib/ui-placements-wire";
+import { uIPlacementID, type UIPlacementID, type UIPlacementScope } from "../../../lib/ui-placements-wire";
 import { WORKBENCH_DOMAINS, WORKBENCH_REGIONS, type WorkbenchDomainId } from "../interface-layout-catalog";
 import {
   resolveOverviewWorkbenchRegion,
@@ -89,4 +89,17 @@ export function selectFeedDomains(regions: readonly ResolvedWorkbenchRegion[], f
       }),
     }))
     .filter((group) => group.regions.length > 0);
+}
+
+export function reorderableOrderOf(resolved: ResolvedWorkbenchRegion) {
+  const order: UIPlacementID[] = [];
+  const adoptable: UIPlacementID[] = [];
+  for (const entry of resolved.items) {
+    if (entry.item.hostProtected) continue;
+    if (entry.source !== "live" && entry.source !== "adoptable") continue;
+    const pid = uIPlacementID(entry.item.id);
+    order.push(pid);
+    if (entry.source === "adoptable") adoptable.push(pid);
+  }
+  return { order, adoptable };
 }
