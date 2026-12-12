@@ -2824,6 +2824,12 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
 nonisolated struct WorkState: Codable, Hashable, Sendable {
     /// working / blocked / done.
     var phase: String
+    /// Unified child-work counts (#29846): managed todos, native subagents, workflows and child sessions.
+    /// A counts-only object from a newer hub keeps an empty `phase`.
+    var running: Int? = nil
+    var needsYou: Int? = nil
+    var failed: Int? = nil
+    var doneRecent: Int? = nil
     /// What a blocked one waits on: user (a decision), agent, external (a deploy, CI, a time), transient (a model error).
     var on: String? = nil
     /// One line for the lists: what it waits for, or what it concluded.
@@ -2850,12 +2856,18 @@ nonisolated struct WorkState: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case phase, on, line, wait, then, attempts, max, deferred, agent, artifacts, closeout
+        case running, failed
+        case needsYou = "needs_you", doneRecent = "done_recent"
         case wakeAt = "wake_at", resetsAt = "resets_at", justFinished = "just_finished"
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         phase = try c.decode(String.self, forKey: .phase)
+        running = try c.decodeIfPresent(Int.self, forKey: .running)
+        needsYou = try c.decodeIfPresent(Int.self, forKey: .needsYou)
+        failed = try c.decodeIfPresent(Int.self, forKey: .failed)
+        doneRecent = try c.decodeIfPresent(Int.self, forKey: .doneRecent)
         on = try c.decodeIfPresent(String.self, forKey: .on)
         line = try c.decodeIfPresent(String.self, forKey: .line)
         wait = try c.decodeIfPresent(String.self, forKey: .wait)

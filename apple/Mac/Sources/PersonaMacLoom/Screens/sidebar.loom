@@ -10,9 +10,12 @@ state link = "connecting"
 state hubName = ""
 state conversations = ["main": nil, "pinned": [], "recent": []]
 state openWork = []
+state sidebarOmitted = []
 state sidebarVisible = false
 state reduceMotion = false from motion.reduced()
 
+func showsEntry(route) = route == "settings" || (indexOf(sidebarOmitted, route) < 0 &&
+    (route != "agent-list" || indexOf(sidebarOmitted, "agents") < 0))
 func named(title, fallback) = title == "" ? l10n(fallback) : title
 func hasWork(row) = count(row.tasks) > 0 || count(row.agents) > 0
 func isOpen(id) = indexOf(openWork, id) >= 0
@@ -114,12 +117,14 @@ component ConversationRow(row, title, symbol, active, shortcut, reserveSlot = fa
 }
 
 component NavItem(route, title, symbol, badge = 0) {
-    HStack(spacing: 8) {
-        Image(symbol).frame(width: 16, height: 16).color(current == route ? .accent : .secondary)
-        Text(title).grow()
-        if badge > 0 { Pill(text: "\(badge)", tone: "orange") }
-    }.padding(h: 10, v: 7).background(current == route ? .accent : .clear, opacity: 0.14).cornerRadius(7)
-        .onTap { current = route; emit("navigate", route) }.accessibilityLabel(title).id("nav-\(route)")
+    if showsEntry(route) {
+        HStack(spacing: 8) {
+            Image(symbol).frame(width: 16, height: 16).color(current == route ? .accent : .secondary)
+            Text(title).grow()
+            if badge > 0 { Pill(text: "\(badge)", tone: "orange") }
+        }.padding(h: 10, v: 7).background(current == route ? .accent : .clear, opacity: 0.14).cornerRadius(7)
+            .onTap { current = route; emit("navigate", route) }.accessibilityLabel(title).id("nav-\(route)")
+    }
 }
 
 VStack(spacing: 2, alignment: .leading) {
@@ -129,7 +134,7 @@ VStack(spacing: 2, alignment: .leading) {
     }.padding(h: 12, top: 12, bottom: 8)
     ScrollView {
         VStack(spacing: 2, alignment: .leading) {
-            if conversations.main != nil {
+            if conversations.main != nil && showsEntry("persona") {
                 ConversationRow(row: conversations.main, title: l10n("Sidebar.MainChat"), symbol: "bubble.left.and.bubble.right",
                                 active: current == "persona" && (currentChat == "" || currentChat == conversations.main.id), shortcut: true, avatar: true)
             } else {

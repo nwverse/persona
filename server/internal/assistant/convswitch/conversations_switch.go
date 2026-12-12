@@ -198,6 +198,9 @@ type LogicalSwitchRequest struct {
 	ConfigDir          string `json:"config_dir,omitempty"`
 	AllowOfflineSource bool   `json:"allow_offline_source,omitempty"`
 	AutoFreshSegment   bool   `json:"auto_fresh_segment,omitempty"` // manager-owned receipt metadata
+	// FollowsDefault: a handoff of a conversation that follows the defaults onto their other kind of agent
+	// (follow_handoff.go). Manager-owned: the target segment then gets no model of its own.
+	FollowsDefault bool `json:"follows_default,omitempty"`
 }
 
 func (a *ConversationsSwitchArgs) validate(status bool) error {

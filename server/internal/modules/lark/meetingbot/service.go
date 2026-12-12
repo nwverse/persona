@@ -93,6 +93,8 @@ type Service struct {
 	byMeetingID        map[string]*session
 	cards              map[string]*cardRecord
 	cachedBotID        string
+	cachedBotName      string
+	botNameFailedUntil time.Time
 	pollInterval       time.Duration
 	statusPollInterval time.Duration
 	statusPollCustom   bool
@@ -621,12 +623,65 @@ func (s *Service) resolveBotOpenID(ctx context.Context, client meetingClient, ca
 		return ""
 	}
 	id := strings.TrimSpace(info.OpenID)
-	if id != "" {
+	name := strings.TrimSpace(info.Name)
+	if id != "" || name != "" {
 		s.mu.Lock()
-		s.cachedBotID = id
+		if id != "" {
+			s.cachedBotID = id
+		}
+		if name != "" {
+			s.cachedBotName = name
+		}
 		s.mu.Unlock()
 	}
 	return id
+}
+
+var (
+	botDisplayNameTimeout = 2 * time.Second
+	botDisplayNameNegTTL  = 5 * time.Minute
+)
+
+// resolveBotDisplayName returns the Feishu bot's configured display name from BotInfo, cached on Service
+// so continuous voice calls can recognize when participants address the bot by its Feishu display name.
+// Uses a short timeout and negative cache so slow or failing BotInfo calls never stall voice connects.
+func (s *Service) resolveBotDisplayName(ctx context.Context, client meetingClient) string {
+	now := s.clock()
+	s.mu.Lock()
+	cached := s.cachedBotName
+	negUntil := s.botNameFailedUntil
+	s.mu.Unlock()
+	if cached != "" || client == nil || (!negUntil.IsZero() && now.Before(negUntil)) {
+		return cached
+	}
+	infoCtx, cancel := context.WithTimeout(ctx, botDisplayNameTimeout)
+	defer cancel()
+	info, err := client.BotInfo(infoCtx)
+	if err != nil {
+		failedUntil := s.clock().Add(botDisplayNameNegTTL)
+		s.mu.Lock()
+		s.botNameFailedUntil = failedUntil
+		s.mu.Unlock()
+		return ""
+	}
+	id := strings.TrimSpace(info.OpenID)
+	name := strings.TrimSpace(info.Name)
+	var failedUntil time.Time
+	if name == "" {
+		failedUntil = s.clock().Add(botDisplayNameNegTTL)
+	}
+	s.mu.Lock()
+	if id != "" && s.cachedBotID == "" {
+		s.cachedBotID = id
+	}
+	if name != "" {
+		s.cachedBotName = name
+		s.botNameFailedUntil = time.Time{}
+	} else {
+		s.botNameFailedUntil = failedUntil
+	}
+	s.mu.Unlock()
+	return name
 }
 
 func (s *Service) resolveMeetingPreferences(ctx context.Context) (transcription, attendance string) {

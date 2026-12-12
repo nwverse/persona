@@ -1214,7 +1214,7 @@ describe("Settings v2 SkillsPage", () => {
           return json({ error: "changed" }, 409);
         }
         if (body) mode = String(body.mode);
-        return json({ configured_mode: mode, effective_mode: mode, source: "settings" });
+        return json({ configured_mode: mode, effective_mode: mode, source: "settings", includes_directions: true });
       },
     });
     history.replaceState(null, "", "/settings?tab=skills");
@@ -1227,8 +1227,12 @@ describe("Settings v2 SkillsPage", () => {
     const confirm = () => document.querySelector<HTMLButtonElement>('[data-testid="cap-surface-confirm"]')!;
 
     expect(toggle().getAttribute("aria-checked")).toBe("false");
+    expect(toggle().getAttribute("aria-label")).toBe("Compact Assistant tools");
+    expect(host.querySelector('[data-settings-row="main-tool-surface"]')?.textContent).toContain("Applies to the main chat and direction chats.");
     await act(async () => toggle().click());
-    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Change main-chat tool loading?");
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain("Change Assistant tool loading?");
+    expect(dialog?.textContent).toContain("Applies to the main chat and direction chats.");
     expect(puts()).toHaveLength(0);
     const cancel = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((button) => button.textContent === "Cancel")!;
     await act(async () => cancel.click());
@@ -1289,6 +1293,8 @@ describe("Settings v2 SkillsPage", () => {
     const surface = host.querySelector('[data-settings-row="main-tool-surface"]')!;
     expect(surface.querySelector<HTMLButtonElement>('[role="switch"]')?.disabled).toBe(true);
     expect(surface.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
+    expect(surface.textContent).toContain("Applies to the main chat.");
+    expect(surface.textContent).not.toContain("direction chats");
     expect(surface.textContent).toContain("Compact tool loading is active.");
     expect(surface.textContent).toContain("manager.json");
     const projection = host.querySelector('[data-testid="cap-budget-projection"]')!;

@@ -260,6 +260,7 @@ const (
 	StopIt                                  // stop the whole import for a person
 	historyChatError                        // this chat cannot be read as asked: error, permanent
 	historyUnreadable                       // this chat cannot be read any more: skipped, not a failure
+	historyDeferred                         // this chat waits for a read mode that can serve its next range
 )
 
 // Codes a source answers that pass by themselves (the import waits and reads the same again).

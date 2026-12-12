@@ -47,7 +47,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	// A direction leader under the same profile (leaderDirect): its role line, the direct snapshot of its own scope, and
 	// the owner's rulebooks and decisions for it; its role policy and direction notes stay in its system prompt exactly
 	// as under the standard profile.
-	leaderDirect := !background && !direct && s.settings(ctx).directPromptOn() && s.isLeader(ctx, p.SessionID)
+	leaderDirect := !background && !direct && s.leaderDirectOn(ctx, p.SessionID)
 	snapshot := ""
 	var revision int64
 	cleanRound := s.schedule().CleanRoundSession(p.SessionID)
@@ -70,7 +70,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			s.live.turnRecall.BeginTurn(p.SessionID, dedup)
 			return s.contextResult(ctx, p, text, "", false)
 		}
-		snapshot, revision = s.contextSnapshotRev(ctx, s.snapshotScope(ctx, p.SessionID), background, s.isMain(ctx, p.SessionID), mainKnown, func() string {
+		snapshot, revision = s.contextSnapshotRev(ctx, s.snapshotScope(ctx, p.SessionID), background, s.isMain(ctx, p.SessionID), leaderDirect, mainKnown, func() string {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
 		switch {
@@ -215,14 +215,15 @@ func (s *Service) contextSnapshot(ctx context.Context, scope string, background 
 }
 
 func (s *Service) contextSnapshotWithSourceSync(ctx context.Context, scope string, background, main bool, lookup func() string) string {
-	text, _ := s.contextSnapshotRev(ctx, scope, background, main, true, lookup)
+	text, _ := s.contextSnapshotRev(ctx, scope, background, main, false, true, lookup)
 	return text
 }
 
 // contextSnapshotRev is contextSnapshotWithSourceSync and the revision the snapshot's live part was read at
-// (contextRevisions). notified: the conversation is positively in the main space, so its snapshot may list the
-// notifications sent there (a conversation whose space could not be told gets none: it may be another's).
-func (s *Service) contextSnapshotRev(ctx context.Context, scope string, background, main, notified bool, lookup func() string) (string, int64) {
+// (contextRevisions). leaderDirect: a direction leader under the direct prompt profile (leaderDirectOn), which gets
+// the direct snapshot of its scope. notified: the conversation is positively in the main space, so its snapshot may
+// list the notifications sent there (a conversation whose space could not be told gets none: it may be another's).
+func (s *Service) contextSnapshotRev(ctx context.Context, scope string, background, main, leaderDirect, notified bool, lookup func() string) (string, int64) {
 	cs := &s.live
 	cs.mu.Lock()
 	snap, at, took, most, slowest := cs.snap, cs.at, cs.took, cmp.Or(cs.wait, snapshotWait), cmp.Or(cs.slowest, snapshotSlowest)
@@ -267,8 +268,9 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 			return prompts.RenderSnapshotDirect(out, out.Language), cs.rev.readLive(func() {})
 		}
 	}
-	if !main && !background && scope != "" && cfg.directPromptOn() && s.isLeader(ctx, scope) {
-		// A direction leader under the direct prompt profile: the direct snapshot of what its own scope shows.
+	if leaderDirect && !main && !background {
+		// A direction leader under the direct prompt profile (leaderDirectOn): the direct snapshot of the tasks its scope
+		// shows. Without a main conversation the scope is "" and the leader sees every task, as under the standard profile.
 		return prompts.RenderSnapshotDirect(livesnapshot.Scope(out, scope), out.Language), cs.rev.readLive(func() {})
 	}
 	if cfg.collaborationRolesOn() {
@@ -353,6 +355,15 @@ func (s *Service) snapshotScope(ctx context.Context, id string) string {
 		return ""
 	}
 	return id
+}
+
+// leaderDirectOn reports whether direction leader id takes the direct prompt profile (docs/assistant/assistant.md
+// "Prompt profiles"): the profile is on, id is a leader, and it is not the main conversation, the background supervisor,
+// a scheduled task's own conversation or an Inbox conversation, which keep the standard context. The manager's context
+// and the node's launch (direct_leader, putSupervisionInstructions) both follow it.
+func (s *Service) leaderDirectOn(ctx context.Context, id string) bool {
+	return id != "" && s.settings(ctx).directPromptOn() && s.isLeader(ctx, id) && !s.isMain(ctx, id) &&
+		!s.isBackgroundSession(ctx, id) && !s.runsScheduledTask(ctx, id) && !s.isInboxSession(ctx, id)
 }
 
 // runsScheduledTask: session is a scheduled task's own conversation (Task.RunSessionID).

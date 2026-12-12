@@ -101,7 +101,7 @@ func TestCompactUsageUsesFreshOwnedSessionBudget(t *testing.T) {
 		{"other", assistantwire.CapabilityBudgetReference, 20_000},
 		{"", assistantwire.CapabilityBudgetReference, 20_000},
 	} {
-		projection := base.WithMainSurface(component, true, tc.session, "en", nil).projectSOTAMain(nil, nil, now)
+		projection := base.WithMainSurface(component, true, tc.session, "en", nil).projectSOTASurface(toolfold.SceneMain, nil, nil, now)
 		if projection.budget.Source != tc.source || projection.state.BudgetBytes() != tc.budget {
 			t.Errorf("%q source=%s budget=%d", tc.session, projection.budget.Source, projection.state.BudgetBytes())
 		}
@@ -114,11 +114,11 @@ func TestCompactUsageUsesFreshOwnedSessionBudget(t *testing.T) {
 	}
 	client.Advertised.Session = "active"
 	component.ApplyMainSurface(t.Context(), heartbeat, assistantwire.ToolVisibilityDecision{}, "active", "en", client, nil)
-	profile := base.WithMainSurface(component, true, "active", "en", nil).projectSOTAMain(nil, nil, now).budget.Profiles[0]
+	profile := base.WithMainSurface(component, true, "active", "en", nil).projectSOTASurface(toolfold.SceneMain, nil, nil, now).budget.Profiles[0]
 	if ad := profile.LastAdvertised; ad == nil || ad.UsedBytes != 3200 || ad.RemainingBytes != 300 || ad.PromotedCount != 1 {
 		t.Fatalf("valid confirmed advertised totals were not projected: %+v", profile)
 	}
-	rolled := base.WithMainSurface(component, true, "active", "en", func(string) bool { return false }).projectSOTAMain(nil, nil, now)
+	rolled := base.WithMainSurface(component, true, "active", "en", func(string) bool { return false }).projectSOTASurface(toolfold.SceneMain, nil, nil, now)
 	if rolled.budget.Source != assistantwire.CapabilityBudgetSession || rolled.budget.Profiles[0].LastAdvertised != nil || rolled.state.BudgetBytes() != 3500 {
 		t.Fatal("the new revision lost the recent client limit or reused its old advertisement")
 	}
@@ -128,6 +128,157 @@ func TestCompactUsageUsesFreshOwnedSessionBudget(t *testing.T) {
 	}
 	if stale := component.budget.get("active", now.Add(2*mainBudgetFreshness)); stale.session != "" {
 		t.Fatal("a stale active observation escaped into the report")
+	}
+}
+
+func TestCompactMainProjectionKeepsNegotiatedDispatchSchemaAfterRevisionChange(t *testing.T) {
+	tools := prompts.WireTools([]string{"task_plan"}, true)
+	visibility := assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen}
+	base := NewCatalog(tools, nil, &assistantwire.ToolVisibilityPolicies{}, true, false, "exclude")
+	for _, tc := range []struct {
+		name       string
+		sceneAware bool
+	}{
+		{"original peer", false},
+		{"scene-aware peer", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			component := New("owner", func() Database { return nil }, t.Logf)
+			client := &assistantwire.SOTAClientBudget{Client: assistantwire.CapabilityBudgetCodex, BudgetBytes: 12_000,
+				Advertised: &assistantwire.SOTAClientAdvertisement{Session: "main", Revision: "old", UsedBytes: 7000}}
+			sampled := append([]proto.Tool{{Name: "old_catalog_only"}}, tools...)
+			reply := map[string]any{"tools": sampled, "revision": "old"}
+			if tc.sceneAware {
+				component.ApplySOTASurface(t.Context(), toolfold.SceneMain, reply, visibility, "main", "en", client, nil)
+			} else {
+				component.ApplyMainSurface(t.Context(), reply, visibility, "main", "en", client, nil)
+			}
+			if component.budget.get("main", time.Now()).advertisement == nil {
+				t.Fatal("fixture did not record the previous advertisement")
+			}
+			catalog := base.WithSOTASurface(component, true, "main", "en", func(string) bool { return false })
+			now := time.Now()
+			projection := catalog.projectSOTASurface(toolfold.SceneMain, nil, nil, now)
+			if projection.budget.Source != assistantwire.CapabilityBudgetSession || projection.state.BudgetBytes() != client.BudgetBytes || projection.budget.Profiles[0].LastAdvertised != nil {
+				t.Fatalf("fallback did not keep the negotiated limit and clear the old advertisement: %+v", projection.budget)
+			}
+			if _, found := projection.definitions["old_catalog_only"]; found {
+				t.Fatal("fallback reused the old catalog")
+			}
+			inspection, found, err := catalog.inspectCompactTool(toolfold.DispatchTool, toolfold.SceneMain, nil, nil, now)
+			if err != nil || !found || strings.Contains(inspection.InputSchema, `"todo_id"`) != tc.sceneAware {
+				t.Fatalf("fallback exposed the wrong dispatch schema: %s (%v)", inspection.InputSchema, err)
+			}
+			if inspection.Breakdown.TotalBytes != projection.sizes[toolfold.DispatchTool] {
+				t.Fatal("inspection and usage measured different dispatch schemas")
+			}
+		})
+	}
+}
+
+func TestCompactAssistantProjectionUsesScenePolicies(t *testing.T) {
+	now := time.Now()
+	tools := prompts.WireTools([]string{"task_plan", "leader_progress", "agent_send"}, true)
+	visibility := &assistantwire.ToolVisibilityPolicies{Roles: map[assistantwire.ToolVisibilityRole]assistantwire.ToolVisibilityRule{
+		assistantwire.ToolRoleLeader: {Denylist: []string{toolfold.AdvancedSendTool}},
+	}}
+	component := New("owner", func() Database { return nil }, t.Logf)
+	mainClient := &assistantwire.SOTAClientBudget{Client: assistantwire.CapabilityBudgetCodex, BudgetBytes: 12_000}
+	leaderClient := &assistantwire.SOTAClientBudget{Client: assistantwire.CapabilityBudgetAntigravity, BudgetBytes: 26_000}
+	for _, tc := range []struct {
+		scene   toolfold.Scene
+		session string
+		client  *assistantwire.SOTAClientBudget
+	}{
+		{toolfold.SceneMain, "main-session", mainClient},
+		{toolfold.SceneLeader, "leader-session", leaderClient},
+	} {
+		reply := map[string]any{"tools": tools, "revision": "r1"}
+		component.ApplySOTASurface(t.Context(), tc.scene, reply, assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen}, tc.session, "en", tc.client, nil)
+		if reply["sota_surface"] != true || reply["sota_scene"] != tc.scene.Name() {
+			t.Fatalf("discovery did not advertise compact %s: %v", tc.scene, reply)
+		}
+	}
+	base := NewCatalog(tools, nil, visibility, true, false, "exclude")
+	catalog := base.WithSOTASurface(component, true, "main-session", "en", nil)
+	p := pins{
+		{capabilityKey{assistantwire.CapabilityTool, toolfold.DispatchTool}, "main"}: assistantwire.CapabilityFolded,
+	}
+	for _, tc := range []struct {
+		sceneName, loadingScene string
+		source                  assistantwire.CapabilityBudgetSource
+		budget                  int
+		progress, dispatch      assistantwire.CapabilityLoadingState
+		advanced                assistantwire.CapabilityVisibility
+	}{
+		{"all", "main", assistantwire.CapabilityBudgetSession, 12_000, assistantwire.CapabilityStateFolded, assistantwire.CapabilityStateFolded, assistantwire.CapabilityVisibilityAllowed},
+		{"leader", "leader", assistantwire.CapabilityBudgetReference, toolfold.MainSOTABudget, assistantwire.CapabilityStateEager, assistantwire.CapabilityStateEager, assistantwire.CapabilityVisibilityDisabled},
+	} {
+		t.Run(tc.sceneName, func(t *testing.T) {
+			window, scene, err := usageWindow("7d", tc.sceneName, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := summarizeUsage(window, scene, nil, catalog, p, nil, now)
+			if report.LoadingScene != tc.loadingScene || report.BudgetProjection == nil || report.BudgetProjection.Source != tc.source || report.RecommendedBudgetBytes != tc.budget {
+				t.Fatalf("wrong scene or budget: loading_scene=%s budget=%d projection=%+v", report.LoadingScene, report.RecommendedBudgetBytes, report.BudgetProjection)
+			}
+			entries := make(map[string]assistantwire.CapabilityUsageEntry, len(report.Items))
+			for _, item := range report.Items {
+				entries[item.Name] = item
+			}
+			if entries["leader_progress"].EffectiveState != tc.progress || entries[toolfold.DispatchTool].EffectiveState != tc.dispatch || entries[toolfold.AdvancedSendTool].Visibility != tc.advanced {
+				t.Fatalf("scene rules were not applied: progress=%+v dispatch=%+v advanced=%+v", entries["leader_progress"], entries[toolfold.DispatchTool], entries[toolfold.AdvancedSendTool])
+			}
+			inspection, ok, err := catalog.inspectCompactTool(toolfold.DispatchTool, scene, p, nil, now)
+			if err != nil || !ok || inspection.LoadingScene != tc.loadingScene || inspection.EffectiveState != tc.dispatch || inspection.PinOverride != entries[toolfold.DispatchTool].PinOverride || inspection.Breakdown.TotalBytes != entries[toolfold.DispatchTool].SchemaBytes {
+				t.Fatalf("inspection does not match %s usage: %+v (%v)", tc.loadingScene, inspection, err)
+			}
+		})
+	}
+	for _, test := range []struct {
+		name    string
+		catalog Catalog
+		scene   toolfold.Scene
+	}{
+		{"legacy rollback", catalog.WithSOTASurface(component, false, "main-session", "en", nil), toolfold.SceneLeader},
+		{"load all", NewCatalog(tools, nil, visibility, true, true, "exclude").WithSOTASurface(component, true, "main-session", "en", nil), toolfold.SceneLeader},
+		{"single scene", catalog.WithMainSurface(component, true, "main-session", "en", nil), toolfold.SceneLeader},
+		{"ordinary", catalog, toolfold.SceneOrdinary},
+	} {
+		window, scene, err := usageWindow("7d", test.scene.Name(), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report := summarizeUsage(window, scene, nil, test.catalog, nil, nil, now); report.BudgetProjection != nil || report.RecommendedBudgetBytes != toolfold.SceneBudget(scene) {
+			t.Errorf("%s: legacy projection changed: %+v", test.name, report.BudgetProjection)
+		}
+	}
+}
+
+func TestCompactDiscoveryUsesScenePinOverrides(t *testing.T) {
+	store := testDatabase(t)
+	component := New("owner", func() Database { return store }, t.Logf)
+	_, err := component.savePins(t.Context(), false, []assistantwire.CapabilityPin{
+		{Kind: assistantwire.CapabilityTool, Name: "task_plan", Scene: "*", Mode: assistantwire.CapabilityPinned},
+		{Kind: assistantwire.CapabilityTool, Name: "task_plan", Scene: "leader", Mode: assistantwire.CapabilityFolded},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		scene     toolfold.Scene
+		requested assistantwire.CapabilityPinMode
+	}{
+		{toolfold.SceneMain, assistantwire.CapabilityPinned},
+		{toolfold.SceneLeader, assistantwire.CapabilityFolded},
+	} {
+		reply := map[string]any{"tools": prompts.WireTools([]string{"task_plan"}, true)}
+		component.ApplySOTASurface(t.Context(), tc.scene, reply, assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen}, "session", "en", nil, nil)
+		loading, ok := reply["sota_loading"].([]assistantwire.SOTALoadingHint)
+		if !ok || len(loading) != 1 || loading[0].Name != "task_plan" || loading[0].Requested != tc.requested {
+			t.Errorf("%s: got loading hints %+v, want task_plan %s", tc.scene, loading, tc.requested)
+		}
 	}
 }
 
@@ -168,7 +319,7 @@ func TestCompactUsageUsesDiscoveredDemandAfterRequiredCapacity(t *testing.T) {
 	}
 }
 
-func TestCompactPinAliasesAreScopedToMain(t *testing.T) {
+func TestCompactPinAliasesAreScopedToAssistantSurfaces(t *testing.T) {
 	tools := prompts.WireTools([]string{"task_plan"}, true)
 	base := NewCatalog(tools, nil, &assistantwire.ToolVisibilityPolicies{}, true, false, "exclude")
 	for _, tc := range []struct {
@@ -176,13 +327,15 @@ func TestCompactPinAliasesAreScopedToMain(t *testing.T) {
 		compact, allowed bool
 	}{
 		{"main", "main", true, true},
+		{"leader", "leader", true, true},
 		{"all", "*", true, true},
 		{"ordinary", "ordinary", true, false},
-		{"compact off", "main", false, false},
+		{"compact main off", "main", false, false},
+		{"compact leader off", "leader", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			change := assistantwire.CapabilityPin{Kind: assistantwire.CapabilityTool, Name: toolfold.DispatchTool, Mode: assistantwire.CapabilityPinned, Scene: tc.scene}
-			catalog := func() Catalog { return base.WithMainSurface(nil, tc.compact, "", "en", nil) }
+			catalog := func() Catalog { return base.WithSOTASurface(nil, tc.compact, "", "en", nil) }
 			code, err := validateEagerTools([]assistantwire.CapabilityPin{change}, func() func(string) toolfold.Sensitivity { return nil }, catalog)
 			if tc.allowed && err != nil || !tc.allowed && (err == nil || code != "capability_tool_unknown") {
 				t.Fatalf("allowed=%t, validation=(%s,%v)", tc.allowed, code, err)

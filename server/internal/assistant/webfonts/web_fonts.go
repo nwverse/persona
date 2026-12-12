@@ -9,12 +9,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
-	"unicode/utf16"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
@@ -47,11 +46,9 @@ func (c *webFontChoice) normalize() bool {
 	if c.Preset != "custom" {
 		return c.Family == ""
 	}
-	if strings.ContainsAny(c.Family, ",;{}<>") || strings.ContainsFunc(c.Family, func(r rune) bool { return r < 32 || r == 127 }) {
-		return false
-	}
-	c.Family = strings.TrimSpace(c.Family)
-	return c.Family != "" && len(utf16.Encode([]rune(c.Family))) <= 100
+	var valid bool
+	c.Family, valid = assistantwire.NormalizeWebFontFamily(c.Family)
+	return valid
 }
 
 // readWebFonts uses separate settings so updates to the two font choices do not overwrite one another.
