@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"context"
 	"encoding/json"
 	"reflect"
@@ -84,8 +85,8 @@ func TestAWaitingQuestionLetsGoOfItsTurnForAMessageFromAnotherConversation(t *te
 	if len(qs) != 1 || qs[0].ID != ix.ID || !qs[0].Resumable || !qs[0].AskedWithoutWaiting() || !qs[0].ExpiresAt.Equal(ix.ExpiresAt) {
 		t.Fatalf("the card after letting go: %+v, want the same one, resumable", qs)
 	}
-	var saved []askLater
-	if ok, err := st.Setting(ctx, askLaterKey, &saved); err != nil || !ok || len(saved) != 1 {
+	var saved []askround.AskLater
+	if ok, err := st.Setting(ctx, askround.AskLaterKey, &saved); err != nil || !ok || len(saved) != 1 {
 		t.Fatalf("saved released questions = %+v, %v", saved, err)
 	}
 	card := saved[0].Interaction
@@ -336,9 +337,9 @@ func pushesUnderWay() func() int {
 // askLaterSpokeOrKept: a record of question id is kept among the questions asked without waiting (ask_later.go).
 func (s *Service) askLaterSpokeOrKept(id string) bool {
 	b := &s.askLaters
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, a := range b.list {
+	b.Lock()
+	defer b.Unlock()
+	for _, a := range b.List() {
 		if a.Interaction.ID == id {
 			return a.Interaction.Resumable
 		}

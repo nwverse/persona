@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"context"
 	"encoding/json"
 	"errors"
@@ -135,7 +136,7 @@ func TestAskUserNoWaitAskedBeforeTheRecordsWereRestored(t *testing.T) {
 	e := newAskTodoEnv(t, st)
 	ix, _ := e.askLater(askLaterArgs)
 	failRead := func(err error) {
-		st.FailKey(askLaterKey, err)
+		st.FailKey(askround.AskLaterKey, err)
 	}
 	failRead(errors.New("the store is away"))
 	again := newAskTodoEnv(t, st)
