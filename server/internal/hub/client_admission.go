@@ -55,6 +55,21 @@ func (h *Hub) recoveryRequest(r *http.Request) bool {
 	return false
 }
 
+type wsRejectionHello struct {
+	Build             int64  `json:"build"`
+	MinAppBuild       int    `json:"min_app_build"`
+	MinClientProtocol int    `json:"min_client_protocol"`
+	Protocol          int    `json:"protocol"`
+	ServerVersion     string `json:"server_version"`
+	Type              string `json:"type"`
+}
+
+type wsRejectionError struct {
+	Code  string `json:"code"`
+	Error string `json:"error"`
+	Type  string `json:"type"`
+}
+
 func (h *Hub) rejectClientWS(w http.ResponseWriter, r *http.Request, code string, reason error) {
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, Subprotocols: []string{wsAuthSubprotocol}})
 	if err != nil {
@@ -63,10 +78,20 @@ func (h *Hub) rejectClientWS(w http.ResponseWriter, r *http.Request, code string
 	defer conn.CloseNow()
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	hello := map[string]any{"type": "hello", "server_version": h.version, "build": h.build.Number,
-		"protocol": proto.Protocol, "min_client_protocol": proto.MinClientProtocol, "min_app_build": proto.MinAppBuild}
+	hello := wsRejectionHello{
+		Type:              "hello",
+		ServerVersion:     h.version,
+		Build:             h.build.Number,
+		Protocol:          proto.Protocol,
+		MinClientProtocol: proto.MinClientProtocol,
+		MinAppBuild:       proto.MinAppBuild,
+	}
 	if wsjson.Write(ctx, conn, hello) == nil {
-		_ = wsjson.Write(ctx, conn, map[string]string{"type": "error", "code": code, "error": i18n.Localize(reason, h.requestLang(r))})
+		_ = wsjson.Write(ctx, conn, wsRejectionError{
+			Type:  "error",
+			Code:  code,
+			Error: i18n.Localize(reason, h.requestLang(r)),
+		})
 	}
 	_ = conn.Close(websocket.StatusPolicyViolation, code)
 }
