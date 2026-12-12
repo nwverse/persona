@@ -532,3 +532,15 @@ func TestWaitUntilCanonicalMachineAndConcurrentSupervisorGuard(t *testing.T) {
 		})
 	}
 }
+
+func TestAppendPausedGoalWakeGuidance(t *testing.T) {
+	base := "[Persona wait_until — automated hub notification]\nContinue the task."
+	got := appendPausedGoalWakeGuidance(base)
+	if !strings.Contains(got, "paused goal does not pause the task") {
+		t.Fatalf("guidance missing: %s", got)
+	}
+	// Idempotent: a retried barrier must not append the line twice.
+	if twice := appendPausedGoalWakeGuidance(got); twice != got {
+		t.Fatalf("guidance duplicated on second append: %s", twice)
+	}
+}
