@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -44,50 +43,6 @@ func TestParkWatchAdmission(t *testing.T) {
 				t.Fatal("invalid watch accepted")
 			}
 		})
-	}
-}
-
-func TestParkWatchObservation(t *testing.T) {
-	now := time.Now()
-	result := proto.RoutineCheckResult{OutputHash: strings.Repeat("a", 64)}
-	w := parkWatch{Trigger: "changed"}
-	first := observeParkWatch(w, parkWatchObservation{}, result, nil, now)
-	if first.Hit || first.Baseline != result.OutputHash {
-		t.Fatal("first result did not establish baseline")
-	}
-	same := observeParkWatch(w, first, result, nil, now)
-	if same.Hit {
-		t.Fatal("same output woke supervisor")
-	}
-	result.OutputHash = strings.Repeat("b", 64)
-	changed := observeParkWatch(w, same, result, nil, now)
-	if !changed.Hit {
-		t.Fatal("changed output did not wake supervisor")
-	}
-	for _, err := range []error{context.DeadlineExceeded, context.Canceled} {
-		failed := observeParkWatch(w, first, result, err, now)
-		if failed.Hit || failed.Baseline != first.Baseline || failed.Failures != 1 {
-			t.Fatal("failed command changed evidence")
-		}
-	}
-	for _, code := range []int{-1, 2, 126, 127} {
-		result.ExitCode = code
-		failed := observeParkWatch(parkWatch{Trigger: "exit_code", ExitCode: code}, first, result, nil, now)
-		if failed.Hit || failed.Failures != 1 {
-			t.Fatal("script failure counted as hit")
-		}
-	}
-	result.ExitCode = 0
-	result.Matched = true
-	if !observeParkWatch(parkWatch{Trigger: "match"}, first, result, nil, now).Hit {
-		t.Fatal("match ignored")
-	}
-	result.ExitCode = 1
-	if observeParkWatch(parkWatch{Trigger: "match"}, first, result, nil, now).Hit {
-		t.Fatal("failed match command woke supervisor")
-	}
-	if !observeParkWatch(parkWatch{Trigger: "exit_code", ExitCode: 1}, first, result, nil, now).Hit {
-		t.Fatal("absence predicate ignored")
 	}
 }
 
@@ -337,46 +292,79 @@ func TestParkWatchClosedTaskDropsLateWake(t *testing.T) {
 	}
 }
 
-func TestParkWatchTypedFailureAndLegacyStorage(t *testing.T) {
-	for _, raw := range []string{`{"error":"old failure","baseline":"keep","failures":2}`, `{"failure":{"code":"timeout","message":"new failure"},"error":"ignored","baseline":"keep","failures":2}`} {
-		var o parkWatchObservation
-		if err := json.Unmarshal([]byte(raw), &o); err != nil {
-			t.Fatal(err)
-		}
-		if o.Failure == nil || !o.Failure.Code.Valid() || o.Baseline != "keep" || o.Failures != 2 {
-			t.Fatalf("migration lost state: %+v", o)
-		}
-		encoded, err := json.Marshal(o)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(encoded), `"error"`) {
-			t.Fatal("legacy string escaped into new storage")
-		}
-		var again parkWatchObservation
-		if err := json.Unmarshal(encoded, &again); err != nil || again.Failure.Message != o.Failure.Message {
-			t.Fatal("typed restart failed", err)
-		}
+// scriptedParkWatchDevices returns one scripted watch result per call.
+type scriptedParkWatchDevices struct {
+	*fleetDevs
+	results []proto.RoutineCheckResult
+	calls   int
+}
+
+func (d *scriptedParkWatchDevices) NodeAnnounced(_, _ string) bool { return true }
+
+func (d *scriptedParkWatchDevices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
+	if method != proto.MethodWatchCheck {
+		return d.fleetDevs.CallNode(ctx, id, method, params)
 	}
-	for _, tc := range []struct {
-		err  error
-		code assistantwire.TodoWaitWatchFailureCode
-	}{
-		{context.DeadlineExceeded, assistantwire.TodoWaitWatchFailureCodeTimeout},
-		{context.Canceled, assistantwire.TodoWaitWatchFailureCodeCancelled},
-		{errWatchUnavailable, assistantwire.TodoWaitWatchFailureCodeUnavailable},
-		{errInvalidWatchResult, assistantwire.TodoWaitWatchFailureCodeInvalidResult},
-		{errors.New("runner failed"), assistantwire.TodoWaitWatchFailureCodeExecutionFailed},
-	} {
-		prev := parkWatchObservation{Baseline: strings.Repeat("a", 64)}
-		o := observeParkWatch(parkWatch{Trigger: "changed"}, prev, proto.RoutineCheckResult{}, tc.err, time.Now())
-		if o.Failure == nil || o.Failure.Code != tc.code || o.Hit || o.Baseline != prev.Baseline {
-			t.Fatalf("typed failure: %+v", o)
-		}
-		ok := observeParkWatch(parkWatch{Trigger: "changed"}, o, proto.RoutineCheckResult{OutputHash: prev.Baseline}, nil, time.Now())
-		if ok.Failure != nil {
-			t.Fatal("successful result retained stale failure")
-		}
+	r := proto.RoutineCheckResult{}
+	if d.calls < len(d.results) {
+		r = d.results[d.calls]
+	}
+	d.calls++
+	return json.Marshal(r)
+}
+
+func brokenWatchResult() proto.RoutineCheckResult {
+	return proto.RoutineCheckResult{ExitCode: 1, OutputHash: strings.Repeat("c", 64),
+		Reason: `Unknown JSON field: "closedByPullRequestsReferences"`, Summary: `Unknown JSON field: "closedByPullRequestsReferences"`}
+}
+
+// Three gh-style parse failures stop the durable row, raise one detailed review signal, and retire a reclaimed wake.
+func TestParkWatchTerminalCommandFailureStopsRowAndAlertsOnce(t *testing.T) {
+	st := &parkWatchPermissionStore{parkWatchTestStore: &parkWatchTestStore{memStore: &memStore{}}}
+	on := true
+	devs := &scriptedParkWatchDevices{fleetDevs: newFleetDevs(), results: []proto.RoutineCheckResult{brokenWatchResult(), brokenWatchResult(), brokenWatchResult()}}
+	s, _ := newQuietServiceWithOpts(t, st, heldSuperviseTimings(), Options{Devices: devs})
+	setSettings(t, s, func(v *Settings) { v.ParkWatchAutoApprove = &on })
+	holdDigest(s)
+	now := time.Now().UTC()
+	task := Todo{ID: "todo_broken_watch", Title: "Broken watch", Origin: "conv1", CreatedAt: now, UpdatedAt: now,
+		Supervision: &Supervision{Supervisor: "conv1", DoneWhen: []string{"done"}, ExpectMinutes: 30}}
+	putTodo(s, task)
+	spec := &parkWatch{Machine: "box", Command: "gh issue view 1 --json badField", Trigger: "changed", Interval: 60, Timeout: 30}
+	if _, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+		v.State = reviewParked
+		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: spec}})
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	condition, _ := json.Marshal(spec)
+	row := db.ParkWatchRow{TodoID: task.ID, ParkAt: now, Condition: condition, Observation: json.RawMessage(`{}`), Until: now.Add(time.Hour)}
+	for i := 1; i <= 3; i++ {
+		s.checkParkWatch(t.Context(), st, row, now.Add(time.Duration(i)*time.Minute))
+		row = st.row
+	}
+	if !row.Stopped || row.WakeKey != "failures" || todoNow(s, task.ID).Supervision.State != reviewPending {
+		t.Fatalf("terminal failure outcome wrong: row=%+v", row)
+	}
+	if sig, ok := reviewSignal(s, task.ID); !ok || sig.Kind != sigReview || !strings.Contains(sig.Detail, "failed 3 consecutive") {
+		t.Fatalf("failure review signal missing detail: ok=%v sig=%+v", ok, sig)
+	}
+}
+
+// Preflight refuses a parser failure at admission but keeps a plain exit 1 legal for exit_code.
+func TestParkWatchPreflightClassifiesAtAdmission(t *testing.T) {
+	st := &parkWatchTestStore{memStore: &memStore{}}
+	devs := &scriptedParkWatchDevices{fleetDevs: newFleetDevs(), results: []proto.RoutineCheckResult{{ExitCode: 1, OutputHash: strings.Repeat("c", 64), Summary: "Unknown option: --bogus"}}}
+	s, _ := newQuietServiceWithOpts(t, st, heldSuperviseTimings(), Options{Devices: devs})
+	holdDigest(s)
+	if err := s.preflightParkWatch(t.Context(), &parkWatch{Machine: "box", Command: "gh run list --bogus", Trigger: "changed"}); err == nil {
+		t.Fatal("broken command passed preflight")
+	}
+	devs.results = []proto.RoutineCheckResult{{ExitCode: 1, OutputHash: strings.Repeat("f", 64)}}
+	devs.calls = 0
+	if err := s.preflightParkWatch(t.Context(), &parkWatch{Machine: "box", Command: "test -e /m", Trigger: "exit_code", ExitCode: 1}); err != nil {
+		t.Fatalf("plain exit_code=1 rejected: %v", err)
 	}
 }
 
