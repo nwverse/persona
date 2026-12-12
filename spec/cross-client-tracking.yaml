@@ -2080,14 +2080,14 @@ items:
         status: gap
         note: Native role editor and list have no delegation, read-only or fallback-strategy controls yet.
       android:
-        status: gap
-        note: Native role editor and list have no delegation, read-only or fallback-strategy controls yet.
+        status: experiment
+        note: "`ModelProfiles.kt` and `ModelRoles.kt` carry `delegation_mode`/`readonly` and a role save sends all three policy fields canonically; `CollaborationRolesState.kt`, `CollaborationRolesScreen.kt` and `CollaborationRoleBinding.kt` add fallback strategy, delegation, a read-only switch that locks Plan with the runtime hint, the role permission, the non-blocking fallback-diversity hint and restrained read-only / always / ordered tags; `CollaborationCalls.kt`, `ChatLines.kt`, `ChildSessionCards.kt` and `ChatContent.kt` keep only a successful `task_spawn` standalone, fold `task_plan`/`agent_start` attempts (including failed retries) into the work summary, and resolve role names through recorded name → catalog → handle; en / zh-Hans / ja strings are complete."
       harmony:
         status: experiment
         note: The native role editor and list expose fallback strategy, delegation, read-only and role permission with en/zh-Hans/ja strings; chat keeps dispatch attempts in the work fold and resolves role labels through the shared fallback order. Host tests and the API 26 HAP build are the evidence.
     exit_bar: Server and Web ship together; iOS, Android and HarmonyOS add and verify the same role controls and chat presentation in their own PRs.
     evidence:
-      issues: [30331, 30392]
+      issues: [30331, 30392, 30395]
       paths:
         - server/internal/assistantwire/model_profiles.go
         - server/internal/assistant/models/tier_pick.go
@@ -2100,4 +2100,7 @@ items:
         - harmony/entry/src/main/ets/core/CollaborationRoles.ts
         - harmony/entry/src/main/ets/core/CollaborationTranscript.ts
         - harmony/entry/src/main/ets/components/CollaborationRolesSection.ets
+        - android/core/contracts/src/main/kotlin/persona/core/contracts/api/ModelProfiles.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/CollaborationRolesState.kt
+        - android/core/domain/src/main/kotlin/persona/core/domain/lines/CollaborationCalls.kt
         - docs/assistant/model-profiles.md
