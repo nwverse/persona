@@ -694,7 +694,7 @@ func New(o Options) *Service {
 	settings.ToolSurfaceRoutes(s.handle, s)
 	s.models().StartPresetRoutes()
 	s.startDefaultsRoutes()    // start_defaults_routes.go
-	s.machineResourcesRoutes() // machine_resources_routes.go
+	s.machineResourcesRoutes() // machines_list.go binds machineresources/machine_resources_routes.go
 	s.placementRoutes()        // placement_queue.go
 	s.directionTreeRoutes()
 	s.organizationSnapshotRoutes()

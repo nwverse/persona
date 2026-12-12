@@ -471,7 +471,11 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	}
 	compaction := n.assistantCompactionPolicy(launcher, cwd, settings, execution)
 	// The direct prompt profile (direct_prompt.go); never a guest's or a supervision round's process.
-	compaction.direct = directRole(execution.IsMain, execution.SupervisionRole) && !guest && round.toolSet == "" && n.directPrompt(cwd)
+	procOrigin := execution.Origin
+	if procOrigin == "" && !execution.OriginKnown && id != "" {
+		procOrigin = n.assistantOrigin(id)
+	}
+	compaction.direct = directRole(execution.IsMain, execution.SupervisionRole, execution.DirectLeader, procOrigin == originInbox) && !guest && round.toolSet == "" && n.directPrompt(cwd)
 	if hooks == "" && n.launcherOwnSettings(context.Background(), launcher) != "" {
 		compaction.ownSettings = ""
 	}
@@ -544,10 +548,6 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	if !guest {
 		noAskSkills = n.assistantSkillsDir()
 		noAsk = assistantskills.NoAskKey(noAskSkills)
-	}
-	procOrigin := execution.Origin
-	if procOrigin == "" && !execution.OriginKnown && id != "" {
-		procOrigin = n.assistantOrigin(id)
 	}
 	mounts := n.preparedMCPMounts(cwd)
 	mcpFlags, privateMCP := n.claudeAssistantMCPFlags(id, cwd, legacyMCP, round.toolSet, procOrigin == originInbox, mounts, compaction.direct)

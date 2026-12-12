@@ -449,6 +449,9 @@ type Settings struct {
 	// subscription's 5-hour window lasts longer in interactive use; driving the interactive program from Persona may also
 	// be read as a different kind of use than it is, so it is the owner's opt-in.
 	ClaudeInteractive *bool `json:"claude_interactive,omitempty"`
+	// FollowDefaultsAcrossAgents: a conversation that follows the defaults is handed off to their launcher when they run
+	// another kind of agent (follow_handoff.go). nil is off (the default): it keeps its own agent.
+	FollowDefaultsAcrossAgents *bool `json:"follow_defaults_across_agents,omitempty"`
 	// OwnerReplyApproval enables exact, one-shot approval of server-prepared connector batches. It never creates an
 	// Always rule. PersistentOwnerActionCards independently keeps only reconstructable proposals pending indefinitely.
 	OwnerReplyApproval         *bool `json:"owner_reply_approval,omitempty"`
@@ -1385,6 +1388,8 @@ type assistantView struct {
 	InterjectBackground bool `json:"interject_background"`
 	// ClaudeInteractive is in effect, like DoneNeedsDelivery.
 	ClaudeInteractive bool `json:"claude_interactive"`
+	// FollowDefaultsAcrossAgents is in effect, like DoneNeedsDelivery.
+	FollowDefaultsAcrossAgents bool `json:"follow_defaults_across_agents"`
 	// Exact owner-action controls are always visible with their effective values on a hub that supports them.
 	OwnerReplyApproval         bool     `json:"owner_reply_approval"`
 	PersistentOwnerActionCards bool     `json:"persistent_owner_action_cards"`
@@ -1555,6 +1560,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ReviewSamplePercent:            s.reviewSamplePercent(ctx),
 		InterjectBackground:            v.InterjectBackground != nil && *v.InterjectBackground,
 		ClaudeInteractive:              v.ClaudeInteractive != nil && *v.ClaudeInteractive,
+		FollowDefaultsAcrossAgents:     v.FollowDefaultsAcrossAgents != nil && *v.FollowDefaultsAcrossAgents,
 		OwnerReplyApproval:             ownerReplyApprovalOn(v),
 		PersistentOwnerActionCards:     persistentOwnerActionCardsOn(v),
 		OwnerApprovalPhrases:           ownerApprovalPhrasesForView(v),

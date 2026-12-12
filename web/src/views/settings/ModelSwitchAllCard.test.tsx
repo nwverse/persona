@@ -18,9 +18,11 @@ import { ModelConfiguration } from "./ModelConfiguration";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const fixtures = (path: string) => JSON.parse(readFileSync(resolve(import.meta.dirname, "../../../../spec/fixtures", path), "utf8"));
-const catalogs = fixtures("model-inheritance/catalogs.json") as { inheritance: ModelConfigurationBody };
-const switchAll = fixtures("model-switch-all/commands.json") as Record<string, unknown[]>;
+// Each fixture is named in full, so scripts/ci/paths.py knows which two files this test reads (a path built from a
+// variable would make every file under spec/fixtures an input of the web check).
+const fixture = (file: string) => JSON.parse(readFileSync(file, "utf8"));
+const catalogs = fixture(resolve(import.meta.dirname, "../../../../spec/fixtures/model-inheritance/catalogs.json")) as { inheritance: ModelConfigurationBody };
+const switchAll = fixture(resolve(import.meta.dirname, "../../../../spec/fixtures/model-switch-all/commands.json")) as Record<string, unknown[]>;
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 
 describe("Switch all models on the Everyday models card (#30020)", () => {
@@ -42,7 +44,9 @@ describe("Switch all models on the Everyday models card (#30020)", () => {
     return copy;
   }
 
-  async function render(body: ModelConfigurationBody, calls: { url: string; body?: unknown }[]) {
+  interface Answers { switchAll?: (sent: { dry_run: boolean; expected_revision: string }) => Response | undefined; restore?: () => Response | undefined; catalog?: () => ModelConfigurationBody }
+
+  async function render(body: ModelConfigurationBody, calls: { url: string; body?: unknown }[], answers: Answers = {}) {
     const preview = structuredClone(switchAll.ModelSwitchAllResult[0]) as { dry_run: boolean; applied: boolean; undo_receipt?: string };
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -50,10 +54,12 @@ describe("Switch all models on the Everyday models card (#30020)", () => {
       calls.push({ url, body: sent });
       if (url.includes("/model-config/switch-sources")) return json(switchAll.ModelSwitchSources[0]);
       if (url.includes("/model-config/switch-all")) {
+        const answer = answers.switchAll?.(sent);
+        if (answer) return answer;
         return json(sent.dry_run ? { ...preview, dry_run: true, applied: false, undo_receipt: undefined } : { ...preview, dry_run: false, applied: true, undo_receipt: "receipt-1" });
       }
-      if (url.includes("/model-config/overrides/restore")) return json({ restored: [] });
-      if (url.includes("/model-config")) return json(body);
+      if (url.includes("/model-config/overrides/restore")) return answers.restore?.() ?? json({ restored: [] });
+      if (url.includes("/model-config")) return json(answers.catalog?.() ?? body);
       return json({ error: "not found" }, 404);
     }));
     function Harness() {
@@ -107,4 +113,39 @@ describe("Switch all models on the Everyday models card (#30020)", () => {
     const restore = calls.find((c) => c.url.includes("/overrides/restore"));
     expect(restore?.body).toEqual({ undo_receipt: "receipt-1" });
   });
+
+  // #30107 review: the hub checks expected_revision before a dry run, so a stale revision refused every later preview.
+  it("reloads the catalog on a 409 and previews with the new revision", async () => {
+    const calls: { url: string; body?: unknown }[] = [];
+    const body = catalog(true);
+    let loads = 0;
+    await render(body, calls, {
+      catalog: () => ({ ...body, overrides_revision: ++loads > 1 ? "rev-new" : body.overrides_revision }),
+      switchAll: (sent) => (sent.expected_revision === "rev-new" ? undefined : json({ error: "changed" }, 409)),
+    });
+    await click("switch-all-open");
+    const sources = switchAll.ModelSwitchSources[0] as { sources: { provider: string }[] };
+    await pick("switch-all-source", sources.sources[0].provider);
+    await click("switch-all-preview");
+    expect(host.querySelector('[data-testid="switch-all-panel"] [role="alert"]')?.textContent).toContain("preview again");
+    expect(loads).toBeGreaterThan(1);
+    await click("switch-all-preview");
+    expect(calls.filter((c) => c.url.includes("/switch-all")).at(-1)?.body).toMatchObject({ dry_run: true, expected_revision: "rev-new" });
+    expect(q("switch-all-preview-list")).not.toBeNull();
+  });
+
+  // #30107 review: an Undo that fails says so on the banner, where Undo is; an expired receipt takes Undo away.
+  for (const [status, words] of [[410, "10 minutes"], [409, "changed after the switch"]] as const) {
+    it(`says a ${status} Undo on the banner and takes Undo away`, async () => {
+      await render(catalog(true), [], { restore: () => json({ error: "no" }, status) });
+      await click("switch-all-open");
+      const sources = switchAll.ModelSwitchSources[0] as { sources: { provider: string }[] };
+      await pick("switch-all-source", sources.sources[0].provider);
+      await click("switch-all-preview");
+      await click("switch-all-apply");
+      await click("switch-all-undo");
+      expect(q("switch-all-undo-error")?.textContent).toContain(words);
+      expect(q("switch-all-undo")).toBeNull();
+    });
+  }
 });
