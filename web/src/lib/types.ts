@@ -1504,6 +1504,13 @@ export interface AssistantInfo extends TodoReadMetadata {
   machine_handoffs?: boolean;
   /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
   approval_plain_explain?: boolean;
+  auto_approve_reversible_settings?: boolean;
+  // An omitted Labs field means an older hub. Null means the hub supports it and has no saved choice.
+  todo_detail_layout?: boolean | null;
+  verify_drawer?: boolean | null;
+  review_report?: boolean | null;
+  sidebar_keep_place?: boolean | null;
+  code_projects?: boolean | null;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
   dictation_transcription_mode?: "auto" | "hub" | "device";

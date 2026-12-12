@@ -1,18 +1,27 @@
 import type { AssistantInfo } from "./types";
 
 export const ASSISTANT_LABS = ["timeline_highlights", "collaboration_roles", "agents_highlights"] as const;
+export const UI_LABS = ["todo_detail_layout", "verify_drawer", "review_report", "sidebar_keep_place", "code_projects"] as const;
+export type UILabId = (typeof UI_LABS)[number];
+
+export const uiLabStorageKey = (id: UILabId) => `persona.labs.${id}`;
+export function localUILabEnabled(id: UILabId): boolean {
+  try { return localStorage.getItem(uiLabStorageKey(id)) === "1"; }
+  catch { return false; }
+}
+
 export const TERMINAL_LABS_ID = "terminal";
 export const TERMINAL_LOCAL_OUTPUT_LABS_ID = "terminal-local-output";
-export const LABS_CATALOG = [...ASSISTANT_LABS, TERMINAL_LABS_ID, TERMINAL_LOCAL_OUTPUT_LABS_ID] as const;
+export const LABS_CATALOG = [...ASSISTANT_LABS, ...UI_LABS, TERMINAL_LABS_ID, TERMINAL_LOCAL_OUTPUT_LABS_ID] as const;
 export type LabId = (typeof LABS_CATALOG)[number];
-export type LabSettings = Pick<AssistantInfo, (typeof ASSISTANT_LABS)[number]>;
+export type LabSettings = Pick<AssistantInfo, (typeof ASSISTANT_LABS)[number] | UILabId>;
 export interface TerminalLabsSettings {
   webgl: boolean;
   localOutput: boolean;
 }
 
 function isAvailable(id: LabId, settings: LabSettings): boolean {
-  return id === TERMINAL_LABS_ID || id === TERMINAL_LOCAL_OUTPUT_LABS_ID || typeof settings[id] === "boolean";
+  return id === TERMINAL_LABS_ID || id === TERMINAL_LOCAL_OUTPUT_LABS_ID || typeof settings[id] === "boolean" || settings[id] === null;
 }
 
 export function visibleLabs(settings: LabSettings): LabId[] {
@@ -27,5 +36,5 @@ export function isUnseenLab(id: LabId, settings: LabSettings, terminal: Terminal
   if (!isAvailable(id, settings) || seen.includes(id) || pending.includes(id)) return false;
   if (id === TERMINAL_LABS_ID) return !terminal.webgl;
   if (id === TERMINAL_LOCAL_OUTPUT_LABS_ID) return !terminal.localOutput;
-  return settings[id] !== true;
+  return settings[id] !== true && !(settings[id] === null && UI_LABS.some((lab) => lab === id && localUILabEnabled(lab)));
 }

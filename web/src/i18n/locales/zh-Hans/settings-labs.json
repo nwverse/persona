@@ -157,5 +157,6 @@
   "preview": "预览",
   "preview_chart_title": "本周访问量",
   "preview_chart_summary": "周五访问量最高。",
-  "preview_card_controls": "切换预览卡片位置"
+  "preview_card_controls": "切换预览卡片位置",
+  "scope_shared_web": "适用于此助手在各设备上的网页版和桌面版。"
 }

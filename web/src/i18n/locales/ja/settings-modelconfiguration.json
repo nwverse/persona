@@ -261,5 +261,7 @@
   "switch_all_skipped": "{count} 件はそのまま",
   "switch_all_done": "{count} 件を切り替えました。",
   "switch_all_undo": "元に戻す",
-  "switch_all_conflict": "プレビューの後でモデルが変わりました。もう一度プレビューしてください。"
+  "switch_all_conflict": "プレビューの後でモデルが変わりました。もう一度プレビューしてください。",
+  "reversible_settings_title": "アシスタントに元に戻せる設定の変更を許可",
+  "reversible_settings_hint": "一部の表示設定や Labs の変更は確認不要です。アシスタントに取り消しを頼めます。"
 }

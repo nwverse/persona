@@ -263,5 +263,7 @@
   "switch_all_skipped": "{count} left as they are",
   "switch_all_done": "Switched {count}.",
   "switch_all_undo": "Undo",
-  "switch_all_conflict": "The models changed since the preview. Preview again."
+  "switch_all_conflict": "The models changed since the preview. Preview again.",
+  "reversible_settings_title": "Let Assistant change reversible settings",
+  "reversible_settings_hint": "Skip approval for some display and Labs changes. Ask Assistant to undo them."
 }

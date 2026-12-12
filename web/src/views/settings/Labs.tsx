@@ -13,10 +13,10 @@ import { labsProfileMatches, useLabsInputs } from "../../lib/labs-seen";
 import { markLabsSeen } from "../../lib/labs-seen-write";
 import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
 import { collaborationRolesLabsSource } from "../../lib/labs-collaboration-roles";
-import { SIDEBAR_KEEP_PLACE_ID, sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
-import { CODE_PROJECTS_LABS_ID, codeProjectsLabsSource } from "../../lib/labs-code-projects";
+import { sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
+import { codeProjectsLabsSource } from "../../lib/labs-code-projects";
 import { SIDEBAR_DERIVED_NAV_ID, sidebarDerivedNavLabsSource } from "../../lib/labs-sidebar-derived-nav";
-import { VERIFY_DRAWER_LABS_ID, verifyDrawerLabsSource } from "../../lib/labs-verify-drawer";
+import { verifyDrawerLabsSource } from "../../lib/labs-verify-drawer";
 import { todoDetailLayoutLabsSource } from "../../lib/labs-todo-detail-layout";
 import { reviewReportLabsSource } from "../../lib/labs-review-report";
 import { readableWorkRowsLabsSource } from "../../lib/labs-readable-work-rows";
@@ -38,11 +38,6 @@ export interface LabsModule {
 
 const terminal = terminalLabsSource();
 const terminalLocalOutput = terminalLocalOutputLabsSource();
-const keepPlace = sidebarKeepPlaceLabsSource();
-const codeProjects = codeProjectsLabsSource();
-const verifyDrawer = verifyDrawerLabsSource();
-const todoDetail = todoDetailLayoutLabsSource();
-const reviewReport = reviewReportLabsSource();
 const assistantSources = {
   timeline_highlights: timelineHighlightsLabsSource,
   collaboration_roles: collaborationRolesLabsSource,
@@ -83,8 +78,8 @@ function VisualAnswersLab({ manager }: { manager: string }) {
 }
 
 function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly LabId[] }) {
-  const card = (id: LabId, source: ConfigurationSource, field: string = id) => (
-    <div key={source.key} className="mb-6">
+  const card = (id: LabId, source: ConfigurationSource, field: string = id, group?: string) => (
+    <div key={source.key} data-settings-group={group} className="mb-6">
       <ConfigurationForm
         source={source}
         tocTitle={labTocTitle}
@@ -111,14 +106,14 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
           </div>
         </>
       ) : <Loading />}
-      <div data-settings-group="todo-detail-layout-lab" className="mb-6"><ConfigurationForm source={todoDetail} tocTitle={labTocTitle} /></div>
+      {card("todo_detail_layout", todoDetailLayoutLabsSource(manager), "layout", "todo-detail-layout-lab")}
       {card(TERMINAL_LABS_ID, terminal, TERMINAL_LABS_FIELD)}
       {card(TERMINAL_LOCAL_OUTPUT_LABS_ID, terminalLocalOutput, TERMINAL_LOCAL_OUTPUT_FIELD)}
-      <div key={SIDEBAR_KEEP_PLACE_ID} className="mb-6"><ConfigurationForm source={keepPlace} tocTitle={labTocTitle} /></div>
-      <div key={CODE_PROJECTS_LABS_ID} className="mb-6"><ConfigurationForm source={codeProjects} tocTitle={labTocTitle} /></div>
+      {card("sidebar_keep_place", sidebarKeepPlaceLabsSource(manager), "keep_place")}
+      {card("code_projects", codeProjectsLabsSource(manager), "enabled")}
       <div key={`${SIDEBAR_DERIVED_NAV_ID}:${manager}`} className="mb-6"><ConfigurationForm source={sidebarDerivedNavLabsSource(manager)} tocTitle={labTocTitle} /></div>
-      <div key={VERIFY_DRAWER_LABS_ID} data-settings-group="verify-drawer-lab" className="mb-6"><ConfigurationForm source={verifyDrawer} tocTitle={labTocTitle} /></div>
-      <div key={reviewReport.key} data-settings-group="review-report-lab" className="mb-6"><ConfigurationForm source={reviewReport} tocTitle={labTocTitle} /></div>
+      {card("verify_drawer", verifyDrawerLabsSource(manager), "enabled", "verify-drawer-lab")}
+      {card("review_report", reviewReportLabsSource(manager), "review_report", "review-report-lab")}
     </>
   );
 }

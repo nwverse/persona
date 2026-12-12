@@ -36,6 +36,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var in struct {
 		Settings
+		ExpectedUILabs               map[string]*bool                  `json:"expected_ui_labs"`
 		CacheKeepaliveCloudCode      *assistantwire.CloudCodeKeepalive `json:"cache_keepalive_cloud_code"`
 		AutoFreshSegmentPatch        json.RawMessage                   `json:"auto_fresh_segment"`
 		ConversationTagFilters       json.RawMessage                   `json:"conversation_tag_filters"`
@@ -114,6 +115,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.ConversationTopicsAuto != nil ||
+		in.UILabs != (assistantwire.UILabs{}) || in.AutoApproveReversibleSettings != nil ||
 		in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.AgentBackgroundSearch != nil ||
 		in.TodosV2 != nil || in.RestartAutoResume != nil || in.TasksKernel != nil || jsonHasKey(raw, "tasks_kernel") || in.SettingsV2.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
@@ -550,6 +552,12 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := s.updateSettingsSave(ctx, func(v *Settings) error {
 		beforeTodoSettings = *v
+		if err := settings.PatchUILabs(&v.UILabs, in.UILabs, in.ExpectedUILabs); err != nil {
+			return err
+		}
+		if in.AutoApproveReversibleSettings != nil {
+			v.AutoApproveReversibleSettings = in.AutoApproveReversibleSettings
+		}
 		if in.OwnerWordsTriagePatch != nil {
 			v.OwnerWordsTriageEnabled = in.OwnerWordsTriageEnabled
 		}
@@ -995,6 +1003,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if retentionTouched || todoProjectionChanged || leadersReordered || saved.todosV2AutoSeenMode() != beforeTodoSettings.todosV2AutoSeenMode() ||
 		saved.todosV2QuietHours() != beforeTodoSettings.todosV2QuietHours() ||
 		saved.todosV2DigestWindowMinutes() != beforeTodoSettings.todosV2DigestWindowMinutes() ||
+		settings.UILabsChanged(beforeTodoSettings.UILabs, saved.UILabs) ||
+		!settings.SameOptionalBool(beforeTodoSettings.AutoApproveReversibleSettings, saved.AutoApproveReversibleSettings) ||
 		saved.agentsHighlightsOn() != beforeTodoSettings.agentsHighlightsOn() ||
 		saved.timelineHighlightsOn() != beforeTodoSettings.timelineHighlightsOn() ||
 		saved.collaborationRolesOn() != beforeTodoSettings.collaborationRolesOn() ||

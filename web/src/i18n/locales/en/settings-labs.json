@@ -157,5 +157,6 @@
   "preview": "Preview",
   "preview_chart_title": "Visits this week",
   "preview_chart_summary": "Visits were highest on Friday.",
-  "preview_card_controls": "Preview card position"
+  "preview_card_controls": "Preview card position",
+  "scope_shared_web": "This assistant on the web and desktop across your devices."
 }

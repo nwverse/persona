@@ -157,5 +157,6 @@
   "preview": "プレビュー",
   "preview_chart_title": "今週のアクセス数",
   "preview_chart_summary": "金曜日のアクセス数が最も多くなりました。",
-  "preview_card_controls": "カードの表示位置をプレビュー"
+  "preview_card_controls": "カードの表示位置をプレビュー",
+  "scope_shared_web": "このアシスタントのウェブ版とデスクトップ版で、複数のデバイスに適用されます。"
 }

@@ -261,5 +261,7 @@
   "switch_all_skipped": "{count} 项保持不变",
   "switch_all_done": "已切换 {count} 项。",
   "switch_all_undo": "撤销",
-  "switch_all_conflict": "预览之后模型设置有变化，请重新预览。"
+  "switch_all_conflict": "预览之后模型设置有变化，请重新预览。",
+  "reversible_settings_title": "允许助手更改可撤销的设置",
+  "reversible_settings_hint": "部分界面和实验室设置无需确认。可以请助手撤销更改。"
 }

@@ -253,6 +253,8 @@ type Settings struct {
 	ConversationTopicsContext *bool `json:"conversation_topics_context,omitempty"`
 	// ConversationTopicsAuto enables automatic topic organization after settled turns. An unset preference is off.
 	ConversationTopicsAuto *bool `json:"conversation_topics_auto,omitempty"`
+	assistantwire.UILabs
+	AutoApproveReversibleSettings *bool `json:"auto_approve_reversible_settings,omitempty"`
 	// TasksKernel retains the old Labs preference for binary rollback.
 	TasksKernel labsPreference `json:"tasks_kernel,omitzero"`
 	// SettingsV2 stores the original Labs preference for a pre-GA binary after rollback.
@@ -756,6 +758,18 @@ func (v Settings) promptWorkerSlimOn() bool {
 func (s *Service) collaborationRolesEnabled(ctx context.Context) bool {
 	v, _ := s.settingsLastGood(ctx)
 	return v.collaborationRolesOn()
+}
+
+func (s *Service) reversibleSettingsEnabled(ctx context.Context) bool {
+	v, ok := s.settingsLastGood(ctx)
+	return ok && s.autoApproveReversibleSettings(ctx, v)
+}
+
+func (s *Service) autoApproveReversibleSettings(ctx context.Context, v Settings) bool {
+	if v.AutoApproveReversibleSettings != nil {
+		return *v.AutoApproveReversibleSettings
+	}
+	return s.hello(ctx).Assistant.AutoApproveReversibleSettings
 }
 
 // labsPreference distinguishes an omitted Labs preference from an explicit opt-out.
@@ -1352,6 +1366,8 @@ type assistantView struct {
 	WorktreeBuildCache           bool     `json:"worktree_build_cache"`
 	SidebarDerivedNav            bool     `json:"sidebar_derived_nav"`
 	LabsSeen                     []string `json:"labs_seen"`
+	assistantwire.UILabs
+	AutoApproveReversibleSettings bool `json:"auto_approve_reversible_settings"`
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192, 16384 or 32768.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
 	// MemoryEntityNonMain is in effect (the saved switch; default false): entity-mentioned memory also reaches the
@@ -1522,6 +1538,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AgentBackgroundSearch:           settings.BoolOn(v.AgentBackgroundSearch),
 		ConversationTopicsContext:       settings.BoolOn(v.ConversationTopicsContext),
 		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),
+		UILabs:                          v.UILabs,
+		AutoApproveReversibleSettings:   s.autoApproveReversibleSettings(ctx, v),
 		TasksKernel:                     true,
 		SettingsV2:                      true,
 		TodosV2:                         true,
