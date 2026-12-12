@@ -25,7 +25,7 @@ func (d *historyDriver) log(l LogLine) {
 
 // SourceStatus is a source's line of history/status.json.
 type SourceStatus struct {
-	State     string    `json:"state,omitempty"` // running, resting, quiet, paused, stopped, done, idle, unavailable
+	State     string    `json:"state,omitempty"` // running, resting, quiet, paused, stopped, retry_wait, deferred, error, done, idle, unavailable
 	Since     time.Time `json:"since,omitzero"`
 	Until     time.Time `json:"until,omitzero"` // the end of a rest, quiet period or pause
 	Calls     int       `json:"calls,omitempty"`
@@ -50,6 +50,8 @@ type SourceStatus struct {
 	Written       int `json:"written,omitempty"`
 	Deferred      int `json:"deferred,omitempty"`
 	DeferredChats int `json:"deferred_chats,omitempty"`
+	RetryChats    int `json:"retry_chats,omitempty"`
+	ErrorChats    int `json:"error_chats,omitempty"`
 	// Chats is each conversation's progress, keyed by the same 12-hex HMAC reference the call log uses (never the
 	// source chat id). It is the reconciliation view; the authoritative resume state remains history/state/<chat>.json.
 	Chats map[string]historyChatStatus `json:"chats,omitempty"`
@@ -62,6 +64,7 @@ type historyChatStatus struct {
 	Read      int       `json:"read"`
 	Written   int       `json:"written"`
 	Deferred  int       `json:"deferred,omitempty"`
+	Retrying  bool      `json:"retrying,omitempty"`
 	Reason    string    `json:"reason,omitempty"`
 	UpdatedAt time.Time `json:"updated_at,omitzero"`
 }
@@ -69,10 +72,17 @@ type historyChatStatus struct {
 // recomputeTotals folds Chats into the source-level counters.
 func (st *SourceStatus) recomputeTotals() {
 	st.Read, st.Written, st.Deferred, st.DeferredChats = 0, 0, 0, 0
+	st.RetryChats, st.ErrorChats = 0, 0
 	for _, c := range st.Chats {
 		st.Read += c.Read
 		st.Written += c.Written
 		st.Deferred += c.Deferred
+		if c.Retrying {
+			st.RetryChats++
+		}
+		if c.State == kb.HistoryError {
+			st.ErrorChats++
+		}
 		if c.State == kb.HistoryDeferred {
 			st.DeferredChats++
 		}
@@ -143,8 +153,7 @@ func (d *historyDriver) recordChatProgress(filing, rawID string, st kb.HistorySt
 		if ss.Chats == nil {
 			ss.Chats = map[string]historyChatStatus{}
 		}
-		ss.Chats[id] = historyChatStatus{State: st.State, Read: st.Read, Written: st.Written, Deferred: st.Deferred,
-			Reason: st.DeferredReason, UpdatedAt: st.UpdatedAt}
+		ss.Chats[id] = chatProgress(st)
 		ss.recomputeTotals()
 	})
 }
