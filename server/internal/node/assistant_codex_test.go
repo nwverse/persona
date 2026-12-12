@@ -421,6 +421,7 @@ type fakeHub struct {
 	context   map[string]any        // assistant.context's answer; nil: just a snapshot
 	acks      []json.RawMessage     // assistant.context calls that acked view errors
 	mcp       []map[string]any      // the mcp.tools / mcp.call params relayed ("method" says which)
+	mcpTools  []proto.Tool          // optional tools list returned by mcp.tools; nil returns []proto.Tool{}
 	onModel   func()                // called as assistant.model is asked, before it answers (model_restore_test.go)
 	onContext func(context.Context) // optional isolated snapshot delay (assistant_send_latency_test.go)
 	pushed    map[string][]pushRow  // each row the node pushed (sessions.changed), by session id
@@ -517,9 +518,13 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 			p["method"] = method
 			fh.mu.Lock()
 			fh.mcp = append(fh.mcp, p)
+			tools := slices.Clone(fh.mcpTools)
 			fh.mu.Unlock()
 			if method == "mcp.tools" {
-				return map[string]any{"tools": []proto.Tool{}}, nil
+				if tools == nil {
+					tools = []proto.Tool{}
+				}
+				return map[string]any{"tools": tools}, nil
 			}
 			return proto.TextResult("ok", false), nil
 		case "interaction.create":

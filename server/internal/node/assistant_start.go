@@ -227,8 +227,8 @@ func (n *Node) spawnAssistantWith(id, cwd, launcher string, resume, spare bool, 
 	}
 	defer done()
 	agent := n.agentOf(launcher)
-	if isGuest, isRoom, _, guestTools, _ := n.guestSessionInfo(id, cwd); isGuest {
-		if checkGuestTools(guestTools) != nil {
+	if isGuest, isRoom, guestKind, guestTools, _ := n.guestSessionInfo(id, cwd); isGuest {
+		if checkGuestToolsForKind(guestKind, guestTools) != nil {
 			if isRoom {
 				return nil, errRoomRecord
 			}
@@ -420,9 +420,9 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	if err := n.checkExternalAssistant(startCtx, id, launcher, execution, spare); err != nil {
 		return nil, err
 	}
-	isGuest, isRoom, _, guestTools, _ := n.guestSessionInfo(id, cwd)
+	isGuest, isRoom, guestKind, guestTools, _ := n.guestSessionInfo(id, cwd)
 	if isGuest {
-		if checkGuestTools(guestTools) != nil {
+		if checkGuestToolsForKind(guestKind, guestTools) != nil {
 			if isRoom {
 				return nil, errRoomRecord // a meeting's room never runs with the assistant's tools
 			}

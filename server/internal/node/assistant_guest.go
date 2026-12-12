@@ -44,13 +44,9 @@ const (
 
 var guestToolName = lazyre.New(`^[a-z][a-z0-9_]{0,63}$`)
 
-// checkGuestTools: one to maxGuestTools tool names, plain identifiers (they go into --allowedTools).
-func checkGuestTools(tools []string) error {
-	return checkGuestToolsForKind("", tools)
-}
-
 // checkGuestToolsForKind validates tools against kind's tool-count limit (maxMeetingGuestTools for meeting
-// rooms, maxGuestTools for all other guest kinds) and checks that every entry is a plain identifier.
+// rooms, maxGuestTools for all other guest kinds) and checks that every entry is a plain identifier
+// (they go into --allowedTools).
 func checkGuestToolsForKind(kind string, tools []string) error {
 	limit := maxGuestTools
 	if kind == guestMeeting {
