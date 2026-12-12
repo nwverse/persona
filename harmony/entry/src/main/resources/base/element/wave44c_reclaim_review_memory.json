@@ -31,6 +31,7 @@
     {"name": "w44c_audit_routed", "value": "Routed message"},
     {"name": "w44c_audit_answered", "value": "Recorded answer"},
     {"name": "w44c_review_page", "value": "Page {page} of {total}"},
+    {"name": "w44c_review_new_comments", "value": "Comments refreshed. Check the new comments before marking them as read."},
     {"name": "w44c_review_mark_all_read", "value": "Mark all comments as read"},
     {"name": "w44c_review_receipt_unknown", "value": "The change wasn’t confirmed. Refresh this review to check."},
     {"name": "w44c_event_details", "value": "Show details"},

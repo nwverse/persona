@@ -609,3 +609,45 @@ test('owner read denial and a bundle beyond the local read budget never turn cac
     assert.ok(calls.every(([method, path]) => method === 'GET' && [base, base + '/a'].includes(path)));
   }
 });
+
+test('a newer summary requires reading the new comments before marking the share as read', async () => {
+  for (const timing of ['during', 'after']) {
+    let count = 1;
+    const row = () => ({...summary('a', count), comment_count: count});
+    const delay = Promise.withResolvers();
+    const {model, calls} = owner({list: () => [row()], get: async () => {
+      const payload = bytes({review: {...row(), markdown: 'Review'},
+        comments: Array.from({length: count}, (_, i) => ({id: String(i + 1), body: 'Comment ' + i}))});
+      await delay.promise; return payload;
+    }, post: () => ({review: {...row(), unread_comment_count: 0, owner_seen_at: savedAt}})});
+    const store = new ReviewCenterStore();
+    const first = store.openShare('a', model);
+    if (timing === 'after') { delay.resolve(); await first; }
+    count = 2;
+    await store.refreshList(model);
+    delay.resolve(); await first;
+    assert.equal(store.detail.comments.length, 1);
+    assert.equal(await store.markAllCommentsRead('a', model), false);
+    assert.equal(calls.filter(([verb]) => verb === 'POST').length, 0);
+    assert.equal(store.detail.comments.length, 2);
+    assert.equal(store.unreadTotal, 2);
+    assert.equal(await store.markAllCommentsRead('a', model), true);
+    assert.equal(store.unreadTotal, 0);
+    store.dispose();
+  }
+});
+
+test('an in-flight detail cannot restore an active share after revocation leaves the list window', async () => {
+  const get = Promise.withResolvers(), receipt = Promise.withResolvers(); let held = false, rows = [summary('a')];
+  const {model} = owner({get: id => held ? get.promise : bytes(document(id)), list: () => rows, post: () => receipt.promise});
+  const store = new ReviewCenterStore(); await store.openShare('a', model);
+  const deleting = store.revokeShare('a', model); held = true;
+  const reading = store.openShare('a', model);
+  receipt.resolve({review: {...summary('a'), status: 'revoked', revoked_at: savedAt}});
+  assert.equal(await deleting, true); assert.equal(store.detail.review.status, 'revoked');
+  rows = [summary('b', 1)]; await store.refreshList(model); assert.equal(store.reviews.some(r => r.id === 'a'), false);
+  get.resolve(bytes(document('a'))); await reading;
+  assert.equal(store.detail.review.status, 'revoked'); assert.notEqual(store.reviews.find(r => r.id === 'a')?.status, 'active');
+  assert.equal(store.detail.review.markdown, 'Full text: a'); assert.equal(store.unreadTotal, 1); assert.equal(store.loadingDetail, false);
+  store.dispose();
+});

@@ -138,6 +138,8 @@ export class ReviewCenterStore {
   @Trace private detailView: number = 0;
   private cancelDownload: (() => void) | undefined = undefined;
   private detailMutationVersion: number = 0;
+  // A list summary can advance while the visible comment bundle is still downloading.
+  private loadedCommentCount: number = 0;
   private detailPage: (() => void) | undefined = undefined;
   private stopObservingEvents: (() => void) | undefined = undefined;
 
@@ -522,6 +524,7 @@ export class ReviewCenterStore {
       const bundle = parseReviewDetailResponse(raw);
       const current = this.reviews.find((row: ReviewSnapshotSummary) => row.id === cleanId);
       const mergedReview = current ? reconcileReviewSummary(current, bundle.review, current !== atRequest) : bundle.review;
+      this.loadedCommentCount = bundle.review.comment_count;
       this.detail = mergedReview === bundle.review ? bundle : withBundleReview(bundle, mergedReview);
       this.setSummaryList(replaceSummaryInList(this.reviews, mergedReview));
       return this.detail;
@@ -550,6 +553,13 @@ export class ReviewCenterStore {
     const epoch = this.scopeEpoch, generation = this.boundGeneration, scope = this.boundScope;
     const ownerCurrent = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
     if (!ownerCurrent()) return false;
+    const latest = this.reviews.find((row: ReviewSnapshotSummary) => row.id === id);
+    if (Math.max(latest?.comment_count || 0, this.detail.review.comment_count) > this.loadedCommentCount) {
+      // The existing endpoint marks through POST time. Never send it for a known stale view.
+      const refreshed = await this.openShare(id, model);
+      if (refreshed && ownerCurrent() && this.detail === refreshed) this.mutationError = 'w44c_review_new_comments';
+      return false;
+    }
     const seq = this.detailSeq, version = ++this.detailMutationVersion;
     const detailCurrent = (): boolean => ownerCurrent() && this.detailSeq === seq && this.detailMutationVersion === version;
     this.mutating = true;
@@ -826,7 +836,11 @@ export class ReviewCenterStore {
       }
       const updated = parseReviewSnapshotSummary(reviewRec);
       this.setSummaryList(replaceSummaryInList(this.reviews, updated));
-      if (view === this.detailView && this.detail?.review.id === cleanId) this.detail = withBundleReview(this.detail, updated);
+      if (view === this.detailView && this.detail?.review.id === cleanId) {
+        // A GET started during DELETE can outlive this row in the bounded list.
+        this.detailMutationVersion++;
+        this.detail = withBundleReview(this.detail, updated);
+      }
       if (this.lastCreatedSnapshotId === cleanId) {
         this.lastCreatedPasscode = '';
       }

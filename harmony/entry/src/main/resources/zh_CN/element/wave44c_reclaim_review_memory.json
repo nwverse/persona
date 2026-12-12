@@ -31,6 +31,7 @@
     {"name": "w44c_audit_routed", "value": "转发的消息"},
     {"name": "w44c_audit_answered", "value": "已记录的回答"},
     {"name": "w44c_review_page", "value": "第 {page} 页，共 {total} 页"},
+    {"name": "w44c_review_new_comments", "value": "已刷新评论。请看完新评论后再标为已读。"},
     {"name": "w44c_review_mark_all_read", "value": "将所有评论标为已读"},
     {"name": "w44c_review_receipt_unknown", "value": "尚未确认更改是否生效。请刷新此评审查看结果。"},
     {"name": "w44c_event_details", "value": "查看详情"},
