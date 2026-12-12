@@ -109,7 +109,12 @@ func (c *Component) AgyDefaultModelExhausted(ctx context.Context, machine, launc
 }
 
 func (c *Component) LauncherModelQuotaView(ctx context.Context, machine, launcher string, models proto.LauncherModels) map[string]*time.Time {
-	h, _ := c.LauncherHealth(ctx, machine, launcher)
+	var h LauncherHealth
+	if models.Agent == "agy" || proto.IsAgyAccountLauncher(launcher) {
+		h, _ = c.launcherHealthWithSessionLimits(ctx, machine, launcher)
+	} else {
+		h, _ = c.LauncherHealth(ctx, machine, launcher)
+	}
 	var limits map[string]*time.Time
 	for _, model := range models.Models {
 		ids := append([]string{model.ID, model.Resolved}, model.Aliases...)

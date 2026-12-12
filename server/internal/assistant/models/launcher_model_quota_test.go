@@ -80,6 +80,27 @@ func TestAGYSessionQuotaKeepsModelAndDoesNotPoisonAccount(t *testing.T) {
 	}
 }
 
+func TestAgyProfileCatalogReadsPendingSessionQuota(t *testing.T) {
+	s, fixture := launcherHealthHub(t)
+	devices := newFleetDevsT5()
+	devices.add("l4", "l4")
+	fixture.setDevsT5(devices)
+	failed := proto.Session{
+		SessionID: "limited", Launcher: "agy@work", Model: "gemini-4-carbon", UpdatedAt: time.Now(),
+		TurnErrorKind: proto.TurnErrorUsageLimit, TurnError: "Individual quota reached. Resets in 1h.",
+	}
+	failed.SetQuotaScope(proto.AgyProfileUsageSource("work"))
+	devices.setSessions("l4", []proto.Session{failed})
+	catalog := proto.LauncherModels{Agent: "agy", Models: []proto.AgentModel{{ID: failed.Model}, {ID: "gemini-4-neon-high"}}}
+	work := s.LauncherModelQuotaView(t.Context(), "l4", "agy@work", catalog)
+	if _, blocked := work[failed.Model]; len(work) != 1 || !blocked {
+		t.Fatalf("work model limits = %v, want only %s", work, failed.Model)
+	}
+	if alt := s.LauncherModelQuotaView(t.Context(), "l4", "agy@alt", catalog); len(alt) != 0 {
+		t.Fatalf("work session affected alt model limits: %v", alt)
+	}
+}
+
 func TestAGYModelQuotaAdmissionAndSettledReply(t *testing.T) {
 	s, f := launcherHealthHub(t)
 	f.launcherList = append(f.launcherList, agyRuntimeLauncher)

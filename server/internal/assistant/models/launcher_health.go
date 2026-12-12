@@ -1362,12 +1362,18 @@ func (r LauncherHealth) resetNote() string {
 
 // LauncherUnusable is launcher's record on machine when it does not work.
 func (c *Component) LauncherUnusable(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
+	r, ok := c.launcherHealthWithSessionLimits(ctx, machine, launcher)
+	return r, ok && r.Unusable() && !r.AgyQuota()
+}
+
+func (c *Component) launcherHealthWithSessionLimits(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
 	r, ok := c.LauncherHealth(ctx, machine, launcher)
 	// A limit may predate this hub connection, so no turn-ended event will record it. Read only the cached
 	// matching sessions; a newer successful check must not be undone by an old stopped turn.
 	limited, _ := c.host.NodeSessionsWhere(machine, func(sess *proto.Session) bool {
-		return sess.QuotaScope() == "" && sess.Launcher == launcher && sess.TurnErrorKind == proto.TurnErrorUsageLimit &&
-			sess.TurnError != "" && (sess.Agent == "agy" || proto.IsAgyAccountLauncher(launcher) || sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now())) &&
+		agy := sess.Agent == "agy" || proto.IsAgyAccountLauncher(launcher)
+		return sess.Launcher == launcher && sess.TurnErrorKind == proto.TurnErrorUsageLimit && sess.TurnError != "" &&
+			(agy || sess.QuotaScope() == "" && sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now())) &&
 			(!ok || r.State != HealthOK || sess.UpdatedAt.After(r.CheckedAt))
 	})
 	for _, sess := range limited {
@@ -1376,7 +1382,7 @@ func (c *Component) LauncherUnusable(ctx context.Context, machine, launcher stri
 	if len(limited) > 0 {
 		r, ok = c.LauncherHealth(ctx, machine, launcher)
 	}
-	return r, ok && r.Unusable() && !r.AgyQuota()
+	return r, ok
 }
 
 // ---- classifying ----

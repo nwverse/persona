@@ -792,7 +792,8 @@ func (c *Component) LauncherLimitTurnSettled(ctx context.Context, machine, sid s
 
 // RecordLauncherSessionLimit consumes the node's existing evidence without running a probe.
 func (c *Component) RecordLauncherSessionLimit(ctx context.Context, machine string, sess proto.Session) {
-	if sess.QuotaScope() != "" && sess.Agent != "agy" && sess.Launcher != "agy" {
+	agy := sess.Agent == "agy" || proto.IsAgyAccountLauncher(sess.Launcher)
+	if sess.QuotaScope() != "" && !agy {
 		c.recordAccountQuota(ctx, machine, []proto.Session{sess}, time.Now())
 		return
 	}
@@ -802,7 +803,6 @@ func (c *Component) RecordLauncherSessionLimit(ctx context.Context, machine stri
 	}
 	now := time.Now()
 	res := HealthResult{Err: lim.TurnError, Agent: sess.Agent, Model: sess.Model, Scope: sess.QuotaScope(), Source: HealthSourceSession, Kind: ErrKindUsageLimit}
-	agy := sess.Agent == "agy" || proto.IsAgyAccountLauncher(sess.Launcher)
 	if agy {
 		res.At = lim.UpdatedAt
 	}
