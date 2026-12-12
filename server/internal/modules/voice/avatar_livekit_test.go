@@ -351,8 +351,10 @@ func (f *fakeRooms) DeleteRoom(ctx context.Context, _ *livekit.DeleteRoomRequest
 // hangingDialect never answers the session's end.
 type hangingDialect struct{}
 
-func (hangingDialect) start(context.Context, avatarStart) (string, error) { return "s1", nil }
-func (hangingDialect) end(ctx context.Context, _ string)                  { <-ctx.Done() }
+func (hangingDialect) start(context.Context, avatarStart) (avatarAnswer, error) {
+	return avatarAnswer{session: "s1"}, nil
+}
+func (hangingDialect) end(ctx context.Context, _ string) { <-ctx.Done() }
 
 // S2: a hung avatar service does not keep the room alive: the room is deleted at once, with its own time, while the
 // dialect's end waits out its shorter limit beside it.

@@ -29,11 +29,18 @@ type avatarStart struct {
 	maxSide, fps  int    // the video asked for
 }
 
-// avatarDialect starts and ends an avatar session at its service. start returns the service's session id ("" when it
-// gives none); end is best effort, as the extension removes the avatar from the room and deletes the room anyway.
-// Neither puts the service's address or key in an error.
+// avatarAnswer is what the service answered a start: its session id ("" when it gives none) and the controls it takes
+// (none unless it declared them; avatar_controls.go).
+type avatarAnswer struct {
+	session string
+	ctl     avatarControls
+}
+
+// avatarDialect starts and ends an avatar session at its service. start returns the service's answer; end is best
+// effort, as the extension removes the avatar from the room and deletes the room anyway. Neither puts the service's
+// address or key in an error.
 type avatarDialect interface {
-	start(ctx context.Context, s avatarStart) (session string, err error)
+	start(ctx context.Context, s avatarStart) (avatarAnswer, error)
 	end(ctx context.Context, session string)
 }
 
@@ -46,7 +53,7 @@ func newAvatarDialect(ep AvatarEndpoint, client *http.Client) avatarDialect {
 }
 
 // genericDialect: POST <avatar_url> {room_name, url, token, agent_identity, avatar_id, audio, video} with the key as
-// Authorization: Bearer, 2xx with an optional {"session_id"}; DELETE <avatar_url>/<session_id> ends it. The first three
+// Authorization: Bearer, 2xx with an optional {"session_id", "controls"}; DELETE <avatar_url>/<session_id> ends it. The first three
 // fields are what LiveKit's example avatar dispatcher (POST /launch) reads; it ignores the rest.
 type genericDialect struct {
 	url, key string
@@ -73,7 +80,7 @@ func avatarRequestError(err error) error {
 	return errors.New("request failed")
 }
 
-func (d genericDialect) start(ctx context.Context, s avatarStart) (string, error) {
+func (d genericDialect) start(ctx context.Context, s avatarStart) (avatarAnswer, error) {
 	body := map[string]any{
 		"room_name": s.room, "url": s.roomURL, "token": s.token, "agent_identity": s.agentIdentity,
 		"audio": map[string]any{"sample_rate": s.sampleRate, "channels": 1},
@@ -85,7 +92,7 @@ func (d genericDialect) start(ctx context.Context, s avatarStart) (string, error
 	b, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.url, bytes.NewReader(b))
 	if err != nil {
-		return "", errors.New("the address is not a request's")
+		return avatarAnswer{}, errors.New("the address is not a request's")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if d.key != "" {
@@ -93,21 +100,22 @@ func (d genericDialect) start(ctx context.Context, s avatarStart) (string, error
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return "", avatarRequestError(err)
+		return avatarAnswer{}, avatarRequestError(err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return "", avatarHTTPError{status: resp.StatusCode}
+		return avatarAnswer{}, avatarHTTPError{status: resp.StatusCode}
 	}
 	var out struct {
-		SessionID string `json:"session_id"`
+		SessionID string          `json:"session_id"`
+		Controls  json.RawMessage `json:"controls"`
 	}
 	_ = json.Unmarshal(raw, &out) // a body that is not JSON (LiveKit's example answers text) gives no session id
 	if !voicePattern.MatchString(out.SessionID) {
 		out.SessionID = ""
 	}
-	return out.SessionID, nil
+	return avatarAnswer{session: out.SessionID, ctl: parseAvatarControls(out.Controls)}, nil
 }
 
 func (d genericDialect) end(ctx context.Context, session string) {
