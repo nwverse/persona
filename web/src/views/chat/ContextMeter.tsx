@@ -149,6 +149,7 @@ export interface ContextMeterPopoverProps {
 
 export interface ContextMeterProps {
   session: Session;
+  menuLabel?: string;
   compact?: boolean;
   /** Visual variant: default bar (status row), compact SVG ring + %, or standalone % badge. */
   variant?: ContextMeterVariant;
@@ -173,6 +174,7 @@ export interface ContextMeterProps {
 
 export function ContextMeter({
   session,
+  menuLabel,
   compact = false,
   variant = "bar",
   refined = false,
@@ -246,8 +248,9 @@ export function ContextMeter({
       title={isOpen ? undefined : title}
       data-context-variant={variant}
       data-context-tier={usage ? tier : undefined}
-      className={buttonClass}
+      className={cx(buttonClass, menuLabel && "mx-0! h-9 w-full rounded-control! px-2! text-meta hover:bg-hover")}
     >
+      {menuLabel && <span className="mr-auto min-w-0 truncate text-ink">{menuLabel}</span>}
       {variant === "bar" ? (
         usage ? (
           <>

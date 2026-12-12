@@ -184,6 +184,7 @@ describe("core/composer.status-bar placements (#28869 Phase 8-2)", () => {
     expect(meter.dataset.contextVariant).toBe(variants[2]);
     expect(quota.textContent).toBe(variants[3] === "summary" ? "5h 12%" : "12%");
     expect(Boolean(model.querySelector("[data-pill-effort]"))).toBe(variants[4] === "full");
+    if (variants[4] === "full") expect(model.className).not.toContain("@max-[420px]/composer:w-[64px]");
     expect(Boolean(permission.textContent)).toBe(variants[5] === "label");
     await render("bypassPermissions");
     expect(host.querySelector('[data-mode="bypassPermissions"]')?.textContent).toBeTruthy();

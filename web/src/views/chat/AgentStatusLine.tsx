@@ -152,6 +152,7 @@ function LegacyAgentStatusLine({ session, showSource, assistant, items, onCompac
   );
   const contextNode = hasContext ? (
     <ContextMeter session={session} items={items} assistant={isAssistant} onCompact={onCompact} compactBlocked={compactBlocked}
+      menuLabel={entry?.visibility === "more" ? t("chat-agent-status.item_context") : undefined}
       onJumpToItem={onJumpToItem} variant={meterVariant(plan.variants["core/composer.context-meter"])} />
   ) : null;
   const controls: Partial<Record<ComposerEntryID, ReactNode>> = {

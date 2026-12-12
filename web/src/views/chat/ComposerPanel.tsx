@@ -923,7 +923,7 @@ function ComposerPanelView({
       )}
       footer={<>
         {from === "plus" && Boolean(overflowControls?.length) && (
-          <div data-composer-overflow className="mt-1 flex shrink-0 flex-wrap items-center gap-1.5 border-t border-line px-2 pt-1.5 pb-0.5 empty:hidden">
+          <div data-composer-overflow className="mt-1 flex min-h-0 flex-wrap items-center gap-x-3 gap-y-1 overflow-y-auto border-t border-line px-2 py-1.5 empty:hidden">
             {overflowControls}
           </div>
         )}

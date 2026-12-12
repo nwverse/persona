@@ -141,7 +141,7 @@ export function ChatScene({
     };
     if (id === "core/composer.model") return (
       <div key={id} {...attributes} className={cx("min-w-0", formFactor === "compact" && "max-w-44 overflow-hidden")}>
-        <ModelPill compact={variant === "compact"} current={{
+        <ModelPill variant={variant} current={{
           engine: "claude", provider: "anthropic", model: formFactor === "compact" ? "Sonnet 4.5" : "Claude Sonnet 4.5",
           effort: "high", launcherName: formFactor === "compact" ? undefined : "Anthropic",
         }} onOpen={() => {}} />

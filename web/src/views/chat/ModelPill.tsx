@@ -80,7 +80,7 @@ export function pillShortName(name: string): string {
 
 export function ModelPill({
   current,
-  compact: previewCompact,
+  variant: previewVariant,
   pending,
   loading,
   failed,
@@ -92,7 +92,7 @@ export function ModelPill({
   buttonRef,
 }: {
   current: PillSetup;
-  compact?: boolean;
+  variant?: string;
   /** A switch accepted for the next message (#5035): a clock first, the launcher it moves to named (the engine, when
    *  that changes, #5054: Cindy's "clock · agent · model") and drawn, the tooltip both setups. */
   pending?: PillSetup | null;
@@ -115,7 +115,9 @@ export function ModelPill({
   useSyncExternalStore(subscribeCatalogs, catalogSnapshot, catalogSnapshot);
   const shown = pending ?? current;
   const layout = useContext(ComposerLayout);
-  const compact = previewCompact ?? layout?.variants["core/composer.model"] === "compact";
+  const variant = previewVariant ?? layout?.variants["core/composer.model"];
+  const compact = variant === "compact";
+  const full = variant === "full";
   const launcher = shown.launcherName;
   const speedLabel = pillSpeedLabel(shown.speed);
   const unknown = !shown.model;
@@ -156,7 +158,7 @@ export function ModelPill({
       )}
       {/* the name gives way first (a far larger shrink than the effort's): narrow, the effort truncates only once the
           name has no room left */}
-      {!compact && <span title={name} className={cx("shrink-[1000] truncate text-ink @max-[600px]/composer:max-w-[108px]", launcher ? "min-w-[3ch]" : "min-w-0", !launcher && ULTRA_HIDDEN)}>
+      {!compact && <span title={name} className={cx("shrink-[1000] truncate text-ink @max-[600px]/composer:max-w-[108px]", launcher ? "min-w-[3ch]" : "min-w-0", !launcher && !full && ULTRA_HIDDEN)}>
         {short === name ? name : (
           <>
             <span className="@max-[600px]/composer:hidden">{name}</span>
@@ -187,7 +189,8 @@ export function ModelPill({
     // shrinks, the name first, only when the row is short of room
     "@max-[520px]/composer:text-[12px] @max-[420px]/composer:min-w-[64px]",
     // Under 420 px the fixed width fits the engine and chevron. A launcher or speed mark needs its own width.
-    compact ? "min-w-0! w-auto px-1.5" : (pending || launcher || speedLabel) ? "@max-[420px]/composer:w-auto" : "@max-[420px]/composer:w-[64px]",
+    compact ? "min-w-0! w-auto px-1.5" : full ? "@max-[420px]/composer:min-w-28! @max-[420px]/composer:px-1.5" :
+      (pending || launcher || speedLabel) ? "@max-[420px]/composer:w-auto" : "@max-[420px]/composer:w-[64px]",
   );
   // the clip is inside, so the touch target (touch-hit) can reach past the pill's 30 px
   const inner = "flex min-w-0 flex-1 items-center gap-1 overflow-hidden";
