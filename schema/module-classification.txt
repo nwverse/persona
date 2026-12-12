@@ -146,6 +146,9 @@ go server/internal/assistant/conversationtopics/topicprogress core
 go server/internal/assistant/convinturn core
 go server/internal/assistant/convswitch core
 go server/internal/assistant/convtags core
+go server/internal/assistant/convwork core
+go server/internal/assistant/convwork/convworkadapt core
+go server/internal/assistant/convwork/convworkapply core
 go server/internal/assistant/custody core
 go server/internal/assistant/custody/custodyadapt core
 go server/internal/assistant/dbpools core

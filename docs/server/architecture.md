@@ -1950,10 +1950,11 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the fleet's locks: the review cards already published, kept while the book cannot be read
   (`sessionReviewInteractions`), and the listing of a card among the phone's asks with its waiter
   (`startListedReviewWaiter`, behind the `Host`'s `AwaitListed`). `supervise_autoreview.go`, `supervise_signals.go`,
-  `fleet_events.go`, `fleet_ix.go` and `tools.go` compile unchanged through one-line forwarders in the wire file, and
-  `service.go` changes only that field's line. archguard's start-path and terminal-close checks read the component as
-  they read the root. The root's integration tests run the review through a whole `Service` and reach the book's state
-  through `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
+  `fleet_events.go`, `fleet_ix.go` and `tools.go` compile unchanged through one-line forwarders in the wire file, as
+  does `service.go`'s call at a reviewer's turn end; `New` binds the component's routes itself
+  (`s.sessionReviewComp().Routes()`). archguard's start-path and terminal-close checks read the component as they read
+  the root. The root's integration tests run the review through a whole `Service` and reach the book's state through
+  `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
 - **The page routines** are `assistant/pageroutine` (#7891, #13020): a dashboard page's bound routine following its page
   (removing the page turns the routine off, restoring it turns it on again, deleting it for good deletes the routine,
   and a routine whose page is gone is deleted at start-up), the data grant a routine's run gets for its own page, the
@@ -2006,11 +2007,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   machine as a value rather than the settings, whether a training chat is still open in the Health space (the
   conversations and the schedule's directory check behind one answer), one send, a signed-in start, whether the
   Health space's start runs in Claude Code, and the watch's answer-only role. The failure push stays in the root
-  (`TellUnconfirmed`), with its card source, where `TestAllAssistantPushesTagCardSource` reads it. `service.go` calls
-  the routes through a one-line forwarder in the wire file, and the schedule's adapter asks the component for the
-  training chat. The Health module's adapter (`health_layer.go`) stays in the root. The root's
-  integration tests run the delivery through a whole `Service` and reach it through `hooks.go`; the component's own
-  tests run on a `platformtest.FakeBase`.
+  (`TellUnconfirmed`), with its card source, where `TestAllAssistantPushesTagCardSource` reads it. `New` binds the
+  component's route itself (`s.healthTell().Routes()`), and the schedule's adapter asks the component for the training
+  chat. The Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run the delivery
+  through a whole `Service` and reach it through `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
 - **The development update** is the leaf package `assistant/devupdate` (#7891): the loop with which a manager that runs
   on its own follows the build its node received (a development or a published one), waits until the manager may stop
   and stages that build's manager program, which the assistant's run (`main.go`) then cuts over to.
@@ -2028,10 +2028,11 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   own words (the reading extension's request, whether a request may write, and whether a session is hidden from the
   reader), so no root type is in its signatures. Whether a session is hidden is the session lists' own rule, which
   stays in the root behind the `Host`'s `HidesSession`: an assistant conversation by its categories, another session
-  by its space. `service.go` and `bus.go` compile unchanged through one-line forwarders in the wire file. The root's
-  integration tests (the extension trust's rule through a whole `Service`, and the bus's `entities.session_links`)
-  stay in the root and read the graph through its routes, so the component has no test hooks; the tests that need
-  only the store and the sessions are the component's, on a `platformtest.FakeBase`.
+  by its space. `New` binds the component's routes itself (`s.entityLinks().Routes()`), and `bus.go` compiles unchanged
+  through one-line forwarders in the wire file. The root's integration tests (the extension trust's rule through a whole
+  `Service`, and the bus's `entities.session_links`) stay in the root and read the graph through its routes, so the
+  component has no test hooks; the tests that need only the store and the sessions are the component's, on a
+  `platformtest.FakeBase`.
 - **The Task Workspace board's projection** is `assistant/task/workspace` (#7891; step 2 of the move plan on #19908):
   the To-dos board's status groups with goal folding, its direction groups, sidebar tree and counts, its project groups,
   a to-do's effective direction, and the projected-view predicates they share. `todo_board_projection.go` moved with the
@@ -2218,10 +2219,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `s.workouts()` (`healthworkouts_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`; its name keeps
   clear of the `workouts` prefix movedClusters holds out of the root). Its `Host` asks for the Health module's
   strength calls (`HealthWorkoutReceived`, `HealthWorkoutReport`) and the schedule's lock and write (`LockedSchedule`,
-  `SaveLocked`), rather than for the schedule component. `service.go` calls the route through a one-line forwarder in
-  the wire file, and the schedule's adapter has the component keep a task's receipt and assemble its prompt. The
-  Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run an upload through a
-  whole `Service` and reach its write through `hooks.go`; the validation tests, and those of the upload on a
+  `SaveLocked`), rather than for the schedule component. `New` binds the component's route itself
+  (`s.workouts().Routes()`), and the schedule's adapter has the component keep a task's receipt and assemble its prompt.
+  The Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run an upload through
+  a whole `Service` and reach its write through `hooks.go`; the validation tests, and those of the upload on a
   `platformtest.FakeBase`, are the component's.
 - **The secret cards** are `assistant/secrets` (#7891): the password card (`secret_run`), whose commands the target
   computer's node runs with the password the user typed into it, and the 1Password store (`secret_store`), one write
@@ -2270,13 +2271,14 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   register, and the sweep that tells the apps of a call no longer reported. `live_calls.go` moved with the codemod
   (`server/scripts/assistant_extract/livecalls.map` has the replay command and the hand edits). Its one state is the
   registry: the `Service`'s `calls` keeps its name, its type being the root's alias of the component's `Calls`, which
-  `New` is handed, so the `Service` gains no field and `service.go` is not edited. The root makes it at each use through
-  `s.liveCallsOf()` (`livecalls_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`). Beyond those, the
-  `Host` asks only for the apps' `live_calls` message, which the root's adapter builds and sends with the receiver `s`,
-  where the hub's `TestBroadcastTypes` reads it; a device's name is the hub's `devices.describe`, through `AppCall`.
-  `service.go` and `urgentcall_wire.go` compile unchanged through one-line forwarders in the wire file. The root's
-  `TestLiveReviewCall` answers a review call through the urgent calls' state route on a whole `Service` and reads the
-  registry through `hooks.go`; the registry and the routes are the component's own tests, on a `platformtest.FakeBase`.
+  `New` is handed, so the `Service` gains no field. The root makes it at each use through `s.liveCallsOf()`
+  (`livecalls_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`). Beyond those, the `Host` asks only
+  for the apps' `live_calls` message, which the root's adapter builds and sends with the receiver `s`, where the hub's
+  `TestBroadcastTypes` reads it; a device's name is the hub's `devices.describe`, through `AppCall`. `New` binds the
+  component's routes itself (`s.liveCallsOf().Routes()`), and `urgentcall_wire.go` compiles unchanged through a one-line
+  forwarder in the wire file (`reviewCallLive`). The root's `TestLiveReviewCall` answers a review call through the
+  urgent calls' state route on a whole `Service` and reads the registry through `hooks.go`; the registry and the routes
+  are the component's own tests, on a `platformtest.FakeBase`.
 - **The saved places** are `assistant/savedplaces` (#7891, #1598): the places the user names (home, the office) with
   their coordinates and reminder radius, kept in the manager's settings (`assistant.places`), the routes the app adds,
   changes and deletes them with (`/api/v1/assistant/places`), and the `list_places` and `save_place` tools
@@ -2284,12 +2286,12 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   (`server/scripts/assistant_extract/savedplaces.map` has the replay command and the hand edits). Its one state is the
   book under which one change at a time reads, changes and writes the places: the `Service`'s `placeBook` keeps its
   name, its type being the root's alias of the component's `Book`, which `New` is handed, so the `Service` gains no
-  field and `service.go` is not edited. The root makes it at each use through `s.savedPlaces()`
-  (`savedplaces_wire.go`), and its `Host` is `platform.Base` and `platform.Routes` and nothing else, so the adapter
-  holds no `*Service`. `service.go` and `tools.go` compile unchanged through one-line forwarders in the wire file. The
-  root's integration tests run the tools through `tools.go`'s dispatch, and reach the bound on the places and the book
-  each use takes through `hooks.go`; the routes' tests, and the book each change holds, are the component's own tests,
-  on a `platformtest.FakeBase`.
+  field. The root makes it at each use through `s.savedPlaces()` (`savedplaces_wire.go`), and its `Host` is
+  `platform.Base` and `platform.Routes` and nothing else, so the adapter holds no `*Service`. `New` binds the
+  component's routes itself (`s.savedPlaces().Routes()`), and `tools.go` compiles unchanged through one-line forwarders
+  in the wire file. The root's integration tests run the tools through `tools.go`'s dispatch, and reach the bound on the
+  places and the book each use takes through `hooks.go`; the routes' tests, and the book each change holds, are the
+  component's own tests, on a `platformtest.FakeBase`.
 - **An existing Lark /agent conversation following its purpose's model** is `assistant/larkagentmodel` (#7891): before
   each new input to such a conversation it applies the Lark /agent purpose's binding when the conversation's execution
   stays the same, and otherwise queues one automatic first-turn switch onto the purpose's launcher in the conversation
