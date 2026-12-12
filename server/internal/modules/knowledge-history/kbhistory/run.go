@@ -30,7 +30,7 @@ import (
 // Either way WriteHistory judges every message again by the selection: the read only bounds what it is handed.
 
 // step makes the chat's next call; done: the chat needs none any more.
-func (d *historyDriver) step(ctx context.Context, work *historyWork) (bool, error) {
+func (d *historyDriver) step(ctx context.Context, work *historyWork, anchors *historyAnchorsCache) (bool, error) {
 	w := *work
 	e, err := d.eng(ctx)
 	if err != nil {
@@ -57,7 +57,7 @@ func (d *historyDriver) step(ctx context.Context, work *historyWork) (bool, erro
 		return d.stepBackwards(ctx, e, w, &st)
 	case d.info.HistoryAnchors:
 		if st.Positions == nil && st.Filter == nil {
-			d.initPositions(e, w, &st)
+			anchors.initPositions(e, w, &st)
 			if err := d.saveState(ctx, e, w, &st); err != nil {
 				return false, err
 			}
@@ -92,6 +92,11 @@ func (d *historyDriver) loadState(e *kb.Engine, w historyWork) (kb.HistoryState,
 			Deferred: st.Deferred}
 	}
 	if !st.Finished() {
+		// A whole read can advance its cursor without buffering any messages.
+		// Only an empty filter with no cursor signals a visibility recheck.
+		if d.info.HistoryAnchors && !w.need.Whole && st.Plan != nil && st.Plan.Whole && (st.Cursor != "" || st.Filter != nil && st.Filter.Read > 0) {
+			st.Cursor, st.Filter = "", nil
+		}
 		need := w.need
 		st.Plan, st.Mode = &need, mode
 	}
