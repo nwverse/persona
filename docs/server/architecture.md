@@ -2388,10 +2388,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `Service` holds in the one field that replaced its lock and map, with no `Host`. The root keeps `mcp_wait.go` for
   its side: the type assertion on `s.physicalDevices()` for `Notify` (only the physical devices have it, and
   `TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices` reads the root), whose `Notify` it hands to
-  `Calls.Open`, the three `Service` methods the `mcp.call` and `computer.elicit` paths call, and `mcpWaitParams` and
-  `pushMCPInteraction`, the package's `Params` and `PushInteraction` under the names their callers use. The root's
-  `mcp_wait_test.go` drives the calls through a whole `Service` and reads the reporter through `hooks.go`; the
-  reporter's own tests are the package's, on a fake `Notify`.
+  `Calls.Open`; `mcpWaitContext`, `mcpWaitElicitContext` and `endMCPWait`, the `Service` methods the `mcp.call` and
+  `computer.elicit` paths call; and `mcpWaitParams` and `pushMCPInteraction`, the package's `Params` and
+  `PushInteraction` under the names their callers use. The root's `mcp_wait_test.go` drives the calls through a whole
+  `Service` and reads the reporter through `hooks.go`; the reporter's own tests are the package's, on a fake `Notify`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

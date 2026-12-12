@@ -29,8 +29,9 @@
 #
 # What stays in the root, and why: mcp_wait.go, the side described above. Every caller is in a file open PRs hold
 # (fleet_events.go, fleet_ix.go, fleet_tools.go, tools.go), and the type assertion on s.physicalDevices() stays where
-# TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices reads it. The debt: the three Service methods and the two
-# var forwarders, until those files call s.mcpWaits and the package themselves.
+# TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices reads it. The debt: the Service methods mcpWaitContext,
+# mcpWaitElicitContext and endMCPWait and the var forwarders mcpWaitParams and pushMCPInteraction, until those files
+# call s.mcpWaits and the package themselves.
 
 # The registry, which service.go's Service holds, and its methods the forwarders call.
 export mcpWaitCalls Calls
