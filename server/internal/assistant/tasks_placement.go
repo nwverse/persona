@@ -402,8 +402,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.admissionRelease, t.admissionClaimMachine = nil, ""
 		}
 	}()
-	// With collaboration roles enabled, a blank tier can still be a role launch. Resolve it before placement
-	// so launcher-based admission and gateway quota checks see the selected resource.
 	placedEarly := t.Tier == "" && !t.canReroute() && t.Machine != "" && !s.collaborationRolesEnabled(ctx)
 	if placedEarly {
 		if m, err = s.placePlanStart(ctx, t, own, params, retry); err != nil {
@@ -486,8 +484,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			}
 		}
 	}
-	// Explicit launchers can bypass a tier, and placement may have changed the
-	// machine or the effective model after the tier was judged.
 	checkFinalQuota := rerouted
 	if tierPickRes != nil {
 		checkedModel := cmp.Or(tierPickRes.ResolvedModel, tierPickRes.Tier.Model)
@@ -501,8 +497,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if err := checkHostLauncher(params, fit); err != nil {
 		return "", "", err
 	}
-	// An agy task that names no host starts on the computer's Antigravity companion where that runs its launcher
-	// (start_host.go, #13447); a retry in a pane an earlier try opened, or a prepared backend workspace, stays as it was.
 	companion := false
 	if t.inPane != "" || t.backendWorkspace() {
 		if t.Host == "" && resolved.Host == "companion" {
@@ -778,8 +772,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if err != nil {
 		return "", "", err
 	}
-	// The user's attachments end it, copied here when this is not the assistant's computer (#2437): last, so the
-	// pictures' <attached_images> block ends the message as it does one sent straight to an agent.
 	if len(t.Attachments)+len(t.Mentioned) > 0 {
 		handed := s.handAttachments(ctx, t.AttachFrom, m.ID, t.Attachments, t.Mentioned)
 		prompt = withAttachments(prompt, handed)
@@ -788,8 +780,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			prompt = strings.TrimSuffix(prompt, "\n\n"+handed.text())
 		}
 	}
-	// A to-do's stored pictures go with every start for it, as they go with the app's manual handoffs (#11084).
-	// The node decodes them on this machine; any pictures the owner attached to this turn stay in the prompt too.
 	if t.TodoID != "" {
 		if current, ok := s.todoNow(t.TodoID); ok && len(current.Images) > 0 {
 			rows, err := s.todoImageContents(ctx, current)
@@ -805,7 +795,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}, t.Readonly)
 	}
 	params["cwd"], params["prompt"], params["tab_name"] = t.Cwd, prompt, localTabName(t.Title)
-	// The first prompt goes through Persona's route with a source, as an A2A start's: never the owner typing (#26538).
 	startID := "task-start:" + newStartSessionID()
 	if t.startAttempt != nil {
 		startID = "task-start:" + string(t.startAttempt.Key)
@@ -866,7 +855,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		params["task_terminal_token"] = terminalToken
 	}
-	// Pre-start session ids let reconciliation adopt only this start's session.
 	if t.startAttemptAt.IsZero() {
 		t.startAttemptAt = time.Now().UTC()
 	}
@@ -877,7 +865,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		lcancel()
 		t.preStartSessionIDs = knownIDs
 	}
-	// A durable op_id makes retries and reconciliation idempotent.
 	if _, hasOp := params["op_id"]; !hasOp && t.TodoID != "" && t.startAttempt == nil {
 		if t.StartOpID == "" {
 			t.StartOpID = "op_" + randomHex(12)

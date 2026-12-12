@@ -1,7 +1,6 @@
 package dispatchworkspace
 
 import (
-	"path"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/domainkit/fail"
@@ -26,8 +25,8 @@ func slugRule(parts []fail.Invalid, raw string) []fail.Invalid {
 // Wire is the slug as the wire carries it. Adapters only.
 func (x Slug) Wire() string { return x.slug }
 
-// Path is a path as the caller spelled it. Its zero is the empty path, meaning that the caller omitted cwd; ParsePath
-// keeps that zero rather than rejecting it.
+// Path is a path as the caller spelled it. The zero Path is the empty path, meaning that the caller omitted cwd;
+// ParsePath keeps that zero rather than rejecting it.
 type Path struct{ path string }
 
 // ParsePath is raw as a working-directory hint. An empty string is the meaningful absence of a hint.
@@ -56,7 +55,7 @@ func directoryRule(parts []fail.Invalid, raw string) []fail.Invalid {
 // Wire is the directory as the wire carries it. Adapters only.
 func (x Directory) Wire() string { return x.directory }
 
-// Subpath is a clean relative path inside a Space. Its zero means the Space's default output directory.
+// Subpath is a clean relative path inside a Space. The zero Subpath means the Space's default output directory.
 type Subpath struct{ subpath string }
 
 // ParseSubpath validates raw as the relative path a task may write below its Space. Empty selects the default output
@@ -68,7 +67,7 @@ func ParseSubpath(raw string) (out outcome.Of[Subpath, Fail]) {
 	var parts []fail.Invalid
 	clean := strings.ReplaceAll(raw, `\`, "/")
 	parts = wrong(parts, !strings.HasPrefix(clean, "/"), "dispatchworkspace.subpath.absolute", "target.subpath")
-	parts = wrong(parts, path.Clean(clean) == clean && clean != ".", "dispatchworkspace.subpath.unclean", "target.subpath")
+	parts = wrong(parts, cleanPOSIX(clean) == clean && clean != ".", "dispatchworkspace.subpath.unclean", "target.subpath")
 	for _, segment := range strings.Split(clean, "/") {
 		switch segment {
 		case "..":
@@ -87,3 +86,38 @@ func ParseSubpath(raw string) (out outcome.Of[Subpath, Fail]) {
 
 // Wire is the relative path as the wire carries it. Adapters only.
 func (x Subpath) Wire() string { return x.subpath }
+
+// cleanPOSIX normalizes slash-separated paths without importing the host path package: a core computes only from
+// its arguments, and the same text must decide on every platform.
+func cleanPOSIX(p string) string {
+	if p == "" {
+		return "."
+	}
+	rooted := p[0] == '/'
+	parts := strings.Split(p, "/")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if len(out) > 0 && out[len(out)-1] != ".." {
+				out = out[:len(out)-1]
+			} else if !rooted {
+				out = append(out, "..")
+			}
+		default:
+			out = append(out, part)
+		}
+	}
+	if len(out) == 0 {
+		if rooted {
+			return "/"
+		}
+		return "."
+	}
+	if rooted {
+		return "/" + strings.Join(out, "/")
+	}
+	return strings.Join(out, "/")
+}

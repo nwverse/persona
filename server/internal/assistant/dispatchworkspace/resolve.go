@@ -1,7 +1,6 @@
 package dispatchworkspace
 
 import (
-	"path"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
@@ -53,8 +52,9 @@ func ParseSelection(raw string) (out outcome.Of[Selection, Fail]) {
 	}
 }
 
-// Resolution is the one decision shared by task_plan, task start admission and agent_start. Its mode is project,
-// space or scratch; only a space Resolution carries a slug and a delivery subpath.
+// Resolution is the one decision shared by task_plan, task start admission and agent_start. The zero Resolution is
+// no decision; Accept raises a defect on it. Its mode is project, space or scratch; only a space Resolution carries
+// a slug and a delivery subpath.
 type Resolution struct {
 	mode    Mode
 	slug    Slug
@@ -172,12 +172,17 @@ func relativeWithin(cwd, root string) (string, bool) {
 	return c[len(prefix):], true
 }
 
+func insideSpace(cwd, root string) bool {
+	rel, inside := relativeWithin(cwd, root)
+	return inside && !strings.HasPrefix(rel, "../")
+}
+
 func climbsFrom(cwd, root string) bool {
 	raw := strings.ReplaceAll(strings.TrimSpace(cwd), `\`, "/")
 	prefix := ""
 	for _, segment := range strings.Split(raw, "/") {
 		if segment == ".." {
-			if _, inside := relativeWithin(prefix, root); inside {
+			if insideSpace(prefix, root) {
 				return true
 			}
 		}
@@ -200,7 +205,7 @@ func cleanSlash(p string) string {
 	if p == "" {
 		return ""
 	}
-	return path.Clean(p)
+	return cleanPOSIX(p)
 }
 
 func windowsPath(p string) bool {

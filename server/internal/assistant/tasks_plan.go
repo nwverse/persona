@@ -530,20 +530,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 	}
-	// A round the hub started for a scheduled task (schedule_grant.go, #8045): its plan names the schedule, so the card
-	// can offer to let it start these by itself, and that schedule's grant may start them now. Never for a plan whose
-	// words are confirmed before they leave (policy below), which always waits for Start.
 	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && s.schedule().InScheduledTurn(ctx, machine, sessionID) {
 		// A round the hub started has no message of the owner's: "the user asked for this" is only the model's word.
 		for i := range a.Tasks {
 			a.Tasks[i].UserRequested = false
 		}
 	}
-	// A direction's lead that a hand-over of the owner's quoted words went into (#11699): the words may have reached the
-	// wrong lead, so until the owner writes there, "the user asked for this" is no Start for writable work it plans
-	// outside the kinds the owner already let this lead start (heldOutsideOwnKinds, #12953). Since decision rights a
-	// lead's own plan starts at once whatever it says (orchestrates below), and a scheduled round has dropped user_requested
-	// above: kept, it no longer holds a plan back.
 	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && s.handedOver(sessionID) {
 		s.heldOutsideOwnKinds(ctx, machine, sessionID, a.Tasks)
 	}
@@ -552,11 +544,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			a.Tasks[i].OwnerRequestedVerified = a.Tasks[i].UserRequested
 		}
 	}
-	// Recognized supervisors orchestrate within their capability ceiling; owner_step, request gates, sensitive
-	// tracks and other explicit Start gates still wait.
 	orchestrates := scope == nil && s.planSupervisorOrchestrates(ctx, machine, sessionID, a.Tasks)
-	// Privacy tagging decides whether the hand-off's categories require owner confirmation. A registered general
-	// space does not wait merely because tagging timed out; sensitive or unknown tracks still wait.
 	var policy TrackPolicy
 	var space string
 	if scope == nil {
@@ -612,8 +600,6 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		reuseSpace = &callerSpace
 	}
 	dups := s.planDuplicates(ctx, a.Tasks, reuseSpace) // before the plan's own todos exist
-	// Same-directory active agents the conversation already supervises: surfaced with exact ids even when the titles
-	// are worded too differently for planDuplicates (#13192). A hint, never a refusal.
 	reuse := reuseHintText("task_plan", s.planReuseHints(ctx, sessionID, a.Tasks))
 	conflictHints := s.planWriteScopeConflicts(ctx, a.Tasks)
 	if len(policyWarnings) > 0 {
@@ -626,10 +612,6 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if inRound {
 		granted = func() func(PlanTask) bool { return s.scheduleGrantCover(ctx, round, machine, sessionID) }
 	}
-	// Launcher/provider choice is part of an authorized supervisor's dispatch authority. Continuations
-	// have already passed the approval, unknown-state and non-escalation checks above; startPlan rechecks them.
-	// Private hand-off policy, request prerequisites, implicit health detours and real owner steps still
-	// hold the plan. Ordinary conversations still need their existing auto-start authorization.
 	step := planOwnerStep(p.Tasks)
 	needsOwner := policy.ConfirmOutbound || step != "" ||
 		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
@@ -666,8 +648,6 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", err
 		}
 	}
-	// Keep the conversation position even when auto-start admission takes time.
-	// A card that will start automatically must not ask the owner to start it meanwhile.
 	showPlan := func(ctx context.Context, plan *TaskPlan) {
 		stored := *s.planWithSpace(ctx, plan)
 		stored.Start = nil
@@ -675,8 +655,6 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			s.logf("task plan %s: feed: %v", plan.ID, err)
 		}
 	}
-	// A plan whose words are confirmed before they leave waits for the user's "Start" on its card, whatever would start
-	// it at once; one whose words are redacted names no task in its push (policy above).
 	if scope != nil { // no card: a leader's workers start at once, as part of the task the user let start
 		started, err := s.startPlan(ctx, p.ID, nil, false)
 		if err != nil {

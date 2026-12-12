@@ -12,13 +12,17 @@ import (
 const testSpace = "example-space"
 const testRoot = "/home/me/.persona/tracks/example-space"
 
-type answer struct{ mode, space, target string }
+type answer struct {
+	mode   string
+	space  dispatchworkspace.Slug
+	target dispatchworkspace.Subpath
+}
 
 type answerScan struct{ answer }
 
 func (v *answerScan) VisitProject() { v.mode = "project" }
 func (v *answerScan) VisitSpace(space dispatchworkspace.Slug, target dispatchworkspace.Subpath) {
-	v.mode, v.space, v.target = "space", space.Wire(), target.Wire()
+	v.mode, v.space, v.target = "space", space, target
 }
 func (v *answerScan) VisitScratch() { v.mode = "scratch" }
 
@@ -51,22 +55,24 @@ func resolve(t *testing.T, caller, root, cwd, workspace, foreign string, main bo
 
 func TestWorkspaceTruthTable(t *testing.T) {
 	tests := []struct {
-		name      string
-		caller    string
-		root      string
-		cwd       string
-		workspace string
-		foreign   string
-		main      bool
-		want      answer
-		failure   string
+		name       string
+		caller     string
+		root       string
+		cwd        string
+		workspace  string
+		foreign    string
+		main       bool
+		wantMode   string
+		wantSpace  string
+		wantTarget string
+		failure    string
 	}{
 		{name: "space omits cwd and workspace", caller: testSpace, root: testRoot,
-			want: answer{mode: "space", space: testSpace, target: "outputs"}},
+			wantMode: "space", wantSpace: testSpace, wantTarget: "outputs"},
 		{name: "space root normalizes", caller: testSpace, root: testRoot, cwd: testRoot,
-			workspace: "none", want: answer{mode: "space", space: testSpace, target: "outputs"}},
+			workspace: "none", wantMode: "space", wantSpace: testSpace, wantTarget: "outputs"},
 		{name: "space subdirectory becomes target", caller: testSpace, root: testRoot, cwd: testRoot + "/trips",
-			want: answer{mode: "space", space: testSpace, target: "trips"}},
+			wantMode: "space", wantSpace: testSpace, wantTarget: "trips"},
 		{name: "another space is refused", caller: testSpace, root: testRoot,
 			cwd: "/home/me/.persona/tracks/other-space", foreign: "other-space",
 			failure: "invalid dispatchworkspace.cwd.cross_space cwd"},
@@ -75,9 +81,8 @@ func TestWorkspaceTruthTable(t *testing.T) {
 			failure: "invalid dispatchworkspace.cwd.main_assistant cwd"},
 		{name: "main conversation still needs cwd",
 			failure: "invalid dispatchworkspace.cwd.required cwd"},
-		{name: "external project is unchanged", cwd: "/code/app", workspace: "existing",
-			want: answer{mode: "project"}},
-		{name: "scratch without cwd", workspace: "scratch", want: answer{mode: "scratch"}},
+		{name: "external project is unchanged", cwd: "/code/app", workspace: "existing", wantMode: "project"},
+		{name: "scratch without cwd", workspace: "scratch", wantMode: "scratch"},
 		{name: "scratch with cwd is refused", cwd: "/code/app", workspace: "scratch",
 			failure: "invalid dispatchworkspace.scratch_with_cwd cwd"},
 	}
@@ -87,8 +92,25 @@ func TestWorkspaceTruthTable(t *testing.T) {
 			if failure != tc.failure {
 				t.Fatalf("failure = %q, want %q", failure, tc.failure)
 			}
-			if failure == "" && got != tc.want {
-				t.Errorf("resolution = %+v, want %+v", got, tc.want)
+			if failure != "" {
+				return
+			}
+			if got.mode != tc.wantMode {
+				t.Errorf("mode = %q, want %q", got.mode, tc.wantMode)
+			}
+			var wantSpace dispatchworkspace.Slug
+			if tc.wantSpace != "" {
+				wantSpace = domaintest.Ok(t, dispatchworkspace.ParseSlug(tc.wantSpace))
+			}
+			if got.space != wantSpace {
+				t.Errorf("space = %+v, want %+v", got.space, wantSpace)
+			}
+			var wantTarget dispatchworkspace.Subpath
+			if tc.wantTarget != "" {
+				wantTarget = domaintest.Ok(t, dispatchworkspace.ParseSubpath(tc.wantTarget))
+			}
+			if got.target != wantTarget {
+				t.Errorf("target = %+v, want %+v", got.target, wantTarget)
 			}
 		})
 	}
@@ -114,7 +136,8 @@ func TestSpaceSubpathSafety(t *testing.T) {
 func TestWindowsSpacePaths(t *testing.T) {
 	root := `C:\Users\me\.persona\tracks\example-space`
 	got, failure := resolve(t, testSpace, root, root+`\trips`, "", "", false)
-	if failure != "" || got.target != "trips" {
+	want := domaintest.Ok(t, dispatchworkspace.ParseSubpath("trips"))
+	if failure != "" || got.target != want {
 		t.Fatalf("got %+v failure %q", got, failure)
 	}
 }
@@ -127,8 +150,10 @@ func TestParseSelectionRefusesUnknownMode(t *testing.T) {
 }
 
 func TestSubpathAllowsEmptyAndRefusesAbsolute(t *testing.T) {
-	if got := domaintest.Ok(t, dispatchworkspace.ParseSubpath("")); got.Wire() != "" {
-		t.Errorf("empty subpath = %q", got.Wire())
+	got := domaintest.Ok(t, dispatchworkspace.ParseSubpath(""))
+	var zero dispatchworkspace.Subpath
+	if got != zero {
+		t.Errorf("empty subpath = %+v, want the zero value", got)
 	}
 	domaintest.Fails(t, dispatchworkspace.ParseSubpath("/tmp/out"))
 }

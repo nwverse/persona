@@ -354,7 +354,6 @@ func TestTaskWorkspaceScratchAutoPlacementAndOldNodeFiltering(t *testing.T) {
 
 func TestTaskWorkspaceScratchFlexibleHealthDetour(t *testing.T) {
 	s, f := rerouteHub(t)
-	// rerouteHub has l4 (primary), server (old node: ScratchWorkspace=false), box (new node: ScratchWorkspace=true).
 	for i := range f.devices {
 		switch f.devices[i].ID {
 		case "l4", "box":

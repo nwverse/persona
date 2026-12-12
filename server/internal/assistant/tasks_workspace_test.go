@@ -22,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
-
 func workspacePlan(t *testing.T, s *Service, choice string) *TaskPlan {
 	t.Helper()
 	args := `{"tasks":[{"title":"Fix login","prompt":"Fix login and add tests","machine":"box","cwd":"/code/app","permission":"bypassPermissions"`
@@ -317,7 +316,6 @@ func TestTaskWorkspacePreviewEditsAreReadOnlyAndServerOwned(t *testing.T) {
 			t.Fatalf("preview created a workspace: %v", f.worktrees)
 		}
 	}
-	// Invalid choices remain editable; Start cannot get past validation either.
 	for _, choice := range []string{`"invalid"`, `{}`, `{"existing":""}`, `{"existing":"x","new":{}}`} {
 		w := request(s, http.MethodPost, "/api/v1/task-plans/"+p.ID+"/start", `{"tasks":[{"workspace":`+choice+`}]}`)
 		if w.Code != http.StatusBadRequest {
@@ -627,7 +625,6 @@ func TestTaskWorkspaceExplicitNewWithoutCommitsSaysWhy(t *testing.T) {
 	f.nodes[DeviceWorktreePrepare] = func(string, json.RawMessage) (any, error) { return nil, noCommits() }
 	task := PlanTask{Machine: "box", Cwd: "/code/app", Workspace: &TaskWorkspace{Mode: workspaceNew}}
 	err := s.resolveTaskWorkspace(context.Background(), &task)
-	// The manager's own sentence, not the node's text passed through.
 	if err == nil || !strings.Contains(err.Error(), "a new task workspace cannot be made from it") {
 		t.Fatalf("explicit new in a folder without commits: %v", err)
 	}
