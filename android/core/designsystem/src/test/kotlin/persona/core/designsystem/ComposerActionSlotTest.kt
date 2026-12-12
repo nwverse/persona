@@ -158,7 +158,7 @@ class ComposerActionSlotTest {
             rule.runOnIdle { action = ComposerAction(kind) }
             val button = rule.onNodeWithContentDescription(description).assertIsEnabled()
             val bounds = button.getBoundsInRoot()
-            assertTrue("$description lost its 48dp target", bounds.width >= 47.5.dp && bounds.height >= 47.5.dp)
+            assertTrue("$description lost its 48dp target", bounds.right - bounds.left >= 47.5.dp && bounds.bottom - bounds.top >= 47.5.dp)
             assertTrue("$description overlaps the microphone", bounds.left >= mic.right)
             assertTrue("$description overflows the frame", bounds.right <= frame.right)
             button.performTouchInput { click(center) }
