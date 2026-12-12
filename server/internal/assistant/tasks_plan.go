@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // queuedPlanReceipt describes a task whose start was not initiated. Exact blocker IDs are resolved to titles from the
@@ -1268,8 +1269,7 @@ func (s *Service) callerCapabilityCeiling(ctx context.Context, machine, sessionI
 			c, ok = s.session(ctx, home, sessionID)
 		}
 	}
-	trustEntry := len(assistantEntry) > 0 && assistantEntry[0] && !s.dispatchedAgent(ctx, machine, sessionID)
-	trusted := trustEntry || s.isMain(ctx, sessionID) || s.isLeader(ctx, sessionID) || ok && c.Assistant
+	trusted := (len(assistantEntry) > 0 && assistantEntry[0] && !s.dispatchedAgent(ctx, machine, sessionID)) || s.isMain(ctx, sessionID) || s.isLeader(ctx, sessionID) || ok && c.Assistant
 	return dispatchcap.TrustedSessionCeiling(trusted, c.PermissionMode)
 }
 
