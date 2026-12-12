@@ -121,13 +121,14 @@ func oldRoutesFallBackOnReadAndPreserveDraftOnWrite(status: Int) async {
 @Test(arguments: [reply("{}"), .init(status: 204), reply(#"{"pages":{"hidden":["todos"]}}"#)])
 func oldWriteResponsesDoNotAcknowledgeFullArrangement(response: NavigationClient.Response) async {
     let store = NavigationStore(client: NavigationClient { request in
-        request.method == .get ? reply("{}") : response
+        request.method == .get ? reply(#"{"sidebar_omitted":["inbox"]}"#) : response
     })
     await store.refresh()
     await store.apply(.reorder([todos, inbox]))
     await store.save()
 
     let state = await store.state
+    #expect(state.sidebarOmitted == [inbox])
     #expect(state.access == .readOnly || state.access == .visibilityOnly)
     #expect(state.confirmedArrangement.order.isEmpty)
     #expect(state.arrangement.order == [todos, inbox])
@@ -291,4 +292,66 @@ private actor ControlledNavigationHub {
     #expect(reset == NavigationArrangement())
     let object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(reset)) as? [String: Any])
     #expect(Set(object.keys) == ["order", "shown", "hidden"])
+}
+
+@Test func editingPagesRoundTripsIndependentSidebarAndUnknownFields() throws {
+    let data = Data(#"""
+    {
+      "pages":{"order":["todos"],"shown":["inbox"],"hidden":["todos"],"future_page":{"v":2},
+               "groups":[{"id":"work","icon":"new"}],"assign":{"inbox":"work"}},
+      "sidebar_omitted":[" inbox ","inbox","","settings"," settings ","future-page","p:Team/Notes"],
+      "tabs":["inbox"],"future":{"flags":[true,null,1.5]}
+    }
+    """#.utf8)
+    var preferences = try JSONDecoder().decode(NavigationPreferences.self, from: data)
+    #expect(preferences.sidebarOmitted?.map(\.rawValue) == ["inbox", "future-page", "p:Team/Notes"])
+    #expect(preferences.pages?.visibility(of: inbox) == .shown)
+    preferences.pages = preferences.pages?.applying(.setVisibility(todos, .automatic))
+    let encoded = try JSONEncoder().encode(preferences)
+    let object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    let pages = try #require(object["pages"] as? [String: Any])
+    #expect(object["sidebar_omitted"] as? [String] == ["inbox", "future-page", "p:Team/Notes"])
+    #expect(object["tabs"] as? [String] == ["inbox"])
+    #expect((object["future"] as? NSDictionary) == ["flags": [true, NSNull(), 1.5] as [Any]])
+    #expect(pages["hidden"] as? [String] == [])
+    #expect(pages["sidebar_omitted"] == nil)
+    #expect(pages["future_page"] as? [String: Int] == ["v": 2])
+    #expect((pages["groups"] as? [[String: String]])?.first?["icon"] == "new")
+    #expect(try JSONDecoder().decode(NavigationPreferences.self, from: encoded).pages == preferences.pages)
+}
+
+@Test func sidebarOmissionsNormalizeAliasesWithoutRewritingLegacyVisibility() throws {
+    let data = Data(#"""
+    {"sidebar_omitted":["knowledge","kb","schedules","token_usage","machines"],"pages":{"hidden":["schedules"]}}
+    """#.utf8)
+    let saved = try JSONDecoder().decode(NavigationPreferences.self, from: data)
+    #expect(saved.sidebarOmitted?.map(\.rawValue) == ["kb", "routines", "machines"])
+    #expect(saved.pages?.visibility(of: routines) == .automatic)
+}
+
+@Test func sidebarOmissionsSurvivePagesOnlySaveAndRefreshOnIndependentEvents() async throws {
+    let hub = ControlledNavigationHub()
+    let store = NavigationStore(client: NavigationClient { await hub.respond(to: $0) })
+    await refresh(store, from: hub, with: reply(#"{"sidebar_omitted":["settings","inbox"],"future":true}"#))
+    #expect(await store.state.sidebarOmitted == [inbox])
+    #expect(await store.state.arrangement.isDefault)
+    await store.apply(.setVisibility(inbox, .shown))
+    let save = Task { await store.save() }
+    let write = await hub.next()
+    let body = try JSONEncoder().encode(#require(write.request.body))
+    let fields = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    #expect(Set(fields.keys) == ["pages"], "Do not overwrite newer choices made on another device")
+    write.finish(.init(status: 200, body: body))
+    await save.value
+    #expect(await store.state.sidebarOmitted == [inbox])
+    #expect(await store.state.confirmedArrangement.shown == [inbox])
+
+    let cleared = try event(#"{"type":"navigation","sidebar_omitted":[]}"#)
+    try #require(cleared.invalidatesPages && !cleared.invalidatesTabs)
+    let refresh = Task { await store.receive(cleared) }
+    await hub.next().finish(reply(#"{"pages":{"hidden":["todos"]},"sidebar_omitted":[]}"#))
+    await refresh.value
+    #expect(await store.state.sidebarOmitted.isEmpty)
+    #expect(await store.state.access == .visibilityOnly)
+    #expect(await store.state.confirmedArrangement.hidden == [todos])
 }

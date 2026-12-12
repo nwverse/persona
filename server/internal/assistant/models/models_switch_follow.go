@@ -24,6 +24,18 @@ type SwitchAllConversationHost interface {
 	SwitchAllConversation(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
 }
 
+// FollowAcrossAgentsHost says whether a conversation whose defaults run another kind of agent can follow them too,
+// handed off on its next message: assistant.follow_defaults_across_agents is on and conversation segments are enabled
+// (a handoff is a segment switch, so without segments none would start). A host without it keeps it off.
+type FollowAcrossAgentsHost interface {
+	FollowAcrossAgents(ctx context.Context) bool
+}
+
+func (c *Component) followAcrossAgents(ctx context.Context) bool {
+	h, ok := c.host.(FollowAcrossAgentsHost)
+	return ok && h.FollowAcrossAgents(ctx)
+}
+
 func (c *Component) switchAllConversation(ctx context.Context, machine, sid string) (string, assistantwire.ModelConversationRole, string) {
 	if h, ok := c.host.(SwitchAllConversationHost); ok {
 		title, role, purpose := h.SwitchAllConversation(ctx, machine, sid)
@@ -75,7 +87,7 @@ func (s *switchAllPlan) planFollow(pinned map[string]bool) []assistantwire.Model
 		if pinned[string(pick.SessionID)] {
 			continue // listed by planPins
 		}
-		if pick.OtherEngine {
+		if pick.OtherEngine && !s.plan.next.c.followAcrossAgents(s.plan.live.ctx) {
 			s.skip(assistantwire.ModelSwitchTargetKindConversation, string(pick.SessionID), pick.Title, assistantwire.ModelSwitchSkipCodeKeepsItsAgent, "")
 			continue
 		}

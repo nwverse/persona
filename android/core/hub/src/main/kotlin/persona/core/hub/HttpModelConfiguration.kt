@@ -80,6 +80,36 @@ class HttpModelConfiguration internal constructor(
         if (failure.status == 409) ModelProfileSave.Conflict else throw failure
     }
 
+    override suspend fun switchSources(): persona.core.contracts.generated.ModelSwitchSources = try {
+        JsonCodec.decodeFromString(call(path() + "/switch-sources", "GET"))
+    } catch (failure: HubFailure) {
+        throw if (failure.status == 404) ModelConfigurationUnsupported() else failure
+    }
+
+    override suspend fun switchAll(request: persona.core.contracts.generated.ModelSwitchAllRequest): ModelSwitchAllOutcome = try {
+        val body = JsonCodec.encodeToJsonElement(persona.core.contracts.generated.ModelSwitchAllRequest.serializer(), request) as JsonObject
+        ModelSwitchAllOutcome.Done(JsonCodec.decodeFromString(call(path() + "/switch-all", "POST", body)))
+    } catch (failure: HubFailure) {
+        when (failure.status) {
+            409 -> ModelSwitchAllOutcome.Conflict
+            404 -> throw ModelConfigurationUnsupported()
+            else -> throw failure
+        }
+    }
+
+    override suspend fun restoreOverrides(receipt: persona.core.contracts.generated.ModelOverrideUndoReceipt): ModelRestoreOutcome = try {
+        val body = JsonCodec.encodeToJsonElement(persona.core.contracts.generated.ModelOverrideRestoreRequest.serializer(),
+            persona.core.contracts.generated.ModelOverrideRestoreRequest(receipt)) as JsonObject
+        call(path() + "/overrides/restore", "POST", body)
+        ModelRestoreOutcome.Restored
+    } catch (failure: HubFailure) {
+        when (failure.status) {
+            409 -> ModelRestoreOutcome.Conflict
+            410 -> ModelRestoreOutcome.Expired
+            else -> throw failure
+        }
+    }
+
     /** A hub without model configuration answers 404 from its router, without the JSON error of a missing purpose. */
     private fun missing(failure: HubFailure): Exception = when {
         failure.status != 404 -> failure

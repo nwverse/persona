@@ -157,5 +157,9 @@
   "preview": "プレビュー",
   "preview_chart_title": "今週のアクセス数",
   "preview_chart_summary": "金曜日のアクセス数が最も多くなりました。",
-  "preview_card_controls": "カードの表示位置をプレビュー"
+  "preview_card_controls": "カードの表示位置をプレビュー",
+  "session_insights_title": "新しいチャットステータス行とセッションインサイト",
+  "session_insights_hint": "チャット下部のフッターをカスタマイズ可能な1行ステータスバーに置き換え、拡張されたセッションインサイトを表示します。",
+  "session_insights_activation": "開いているチャットおよび新しく開くチャットに即時反映されます。",
+  "session_insights_rollback": "いつでもオフにして従来のフッターとインサイト表示に戻せます。チャットやデータはそのまま保持されます。"
 }

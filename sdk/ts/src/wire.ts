@@ -2993,6 +2993,8 @@ export interface HeaderComponent {
   badges?: Badge[];
   facts?: Fact[];
   avatar?: Avatar;
+  /** A cover in place of an avatar. Older apps get the header without the cover. */
+  thumbnail?: Thumbnail;
 }
 
 /**
@@ -4035,8 +4037,8 @@ export interface Avatar {
 }
 
 /**
- * A small picture at the row's start: an https image the app loads without any credentials, or (UI version 6) a ref
- * the extension serves (ui.image) through the hub; exactly one of url and ref.
+ * A small picture at the start of a row or header: an https image the app loads without any credentials, or (UI
+ * version 6) a ref the extension serves (ui.image) through the hub; exactly one of url and ref.
  */
 export interface Thumbnail {
   url?: string;
@@ -5449,6 +5451,8 @@ export interface ConnectorManifest {
   poll_seconds?: number;
   kinds?: string[];
   archive_sources?: string[];
+  /** Optional current history read mode, for example local or ephemeral; runtime information, not a capability. */
+  history_fill?: string;
   meta_description?: string;
   cli?: string;
 }
@@ -6770,11 +6774,13 @@ export interface ConnectorHistoryParams {
 }
 
 /**
- * archive.history's answer, messages oldest first. older is the cursor to go further back and more says there is
- * older history. Read in this order, since a paced or unreadable page is empty with more false too: pace asks the hub
- * to wait or stop and never means the start; unreadable: the account can no longer read the conversation (left,
- * dissolved, not found), permanent, with no messages, not an error; otherwise more false (or no messages) is the
- * start of the conversation.
+ * archive.history returns messages oldest first. Pace takes precedence. A deferral suppresses unreadable search
+ * recovery. A deferred range waits for a mode change or manual requeue unless retry requests bounded repeats at the
+ * same cursor. Positive remaining estimates unresolved positions. Fill reports the read mode. For an empty
+ * history_around_incomplete response, proven_lo and proven_hi certify one continuous, fully deleted inclusive
+ * interval containing the requested anchor. An empty page with more and an advancing older cursor crosses deleted
+ * positions, including a history_cursor_unknown deferral without retry. An empty backward page without a cursor
+ * retains the legacy start signal.
  */
 export interface ConnectorHistoryPage {
   messages?: ConnectorArchiveMessage[];
@@ -6782,6 +6788,19 @@ export interface ConnectorHistoryPage {
   newer?: string;
   more?: boolean;
   unreadable?: boolean;
+  /**
+   * The range cannot be read in the current history mode; the caller keeps its cursor and does not mark the
+   * conversation done.
+   */
+  deferred?: boolean;
+  /** Stable machine code for a deferred page, for example local_gap. */
+  deferred_reason?: string;
+  /** The history read mode that produced this page, when reported. */
+  fill?: string;
+  retry?: boolean;
+  remaining?: number;
+  proven_lo?: number;
+  proven_hi?: number;
   pace?: ConnectorPace;
 }
 

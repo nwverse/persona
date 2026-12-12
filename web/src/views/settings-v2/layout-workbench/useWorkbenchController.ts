@@ -1,0 +1,282 @@
+import { useCallback } from "react";
+import { t } from "../../../i18n";
+import { getOverviewPrefs, saveOverview } from "../../../lib/overview-cards";
+import { resetSidebarPrefs } from "../../../lib/sidebar-pages";
+import {
+  uIPlacementID,
+  uIPlacementRegionID,
+  type UIPlacementScope,
+  type UIPlacementVisibility,
+} from "../../../lib/ui-placements-wire";
+import { toast } from "../../../ui/atoms";
+import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
+import { OVERVIEW_SECTION_BY_PLACEMENT_ID, type WorkbenchRegionDef } from "../interface-layout-catalog";
+import {
+  buildAdoptAndReorderOps,
+  buildAdoptEntryOps,
+  buildCopyScopeBatch,
+  buildOverviewMovePrefs,
+  buildOverviewResetPrefs,
+  buildOverviewStepPrefs,
+  buildOverviewVisibilityPrefs,
+  buildReorderOps,
+  buildResetRegionOps,
+  buildSetVariantOp,
+  type ResolvedSavedPromptPlacement,
+  type ResolvedWorkbenchItem,
+  type ResolvedWorkbenchRegion,
+} from "../interface-layout-model";
+import { reorderableOrderOf } from "./projection";
+import { useWorkbenchLayout } from "./useWorkbenchLayout";
+import { scopeLabelFor, useWorkbenchNavigation, type InterfaceLayoutPageProps } from "./useWorkbenchNavigation";
+import { useWorkbenchPersistence } from "./useWorkbenchPersistence";
+import { useWorkbenchRestore } from "./useWorkbenchRestore";
+import { useWorkbenchSidebar } from "./useWorkbenchSidebar";
+
+export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
+  const navigation = useWorkbenchNavigation(props);
+  const layout = useWorkbenchLayout(navigation);
+  const persistence = useWorkbenchPersistence(layout);
+  const sidebar = useWorkbenchSidebar(layout.sidebarPrefs, persistence.applyLocalEdit);
+  const restore = useWorkbenchRestore(layout, persistence, navigation.toolbar);
+  const {
+    snapshot, privateSnapshot, effectiveScope, resolvedRegions, privateResolved, publicWritable, privateWritable,
+  } = layout;
+  const { runPlacementPatch, runPrivatePlacementPatch, applyLocalEdit, saving, privateSaving } = persistence;
+  const { restoringAll, restoringHistoryId } = restore;
+  const { closeMenu, setConfirmClearHistory } = navigation.toolbar;
+  const restoring = restoringAll || restoringHistoryId !== null;
+  const canWritePlacements = publicWritable && !saving && !restoring;
+  const canWritePrivate = privateWritable && !privateSaving && !restoring;
+  const canResetRegion = ({ region, modified }: ResolvedWorkbenchRegion) =>
+    modified && (region.owner === "navigation" || canWritePlacements);
+
+  const handleVisibilityChange = useCallback(
+    (region: WorkbenchRegionDef, entry: ResolvedWorkbenchItem, visibility: UIPlacementVisibility) => {
+      if (entry.source === "protected" || entry.source === "bundled" || entry.item.visibilityLocked || !snapshot) return;
+      const region_id = uIPlacementRegionID(region.id);
+      const id = uIPlacementID(entry.item.id);
+      if (entry.source === "adoptable") {
+        void runPlacementPatch(buildAdoptEntryOps(snapshot, region_id, id, visibility));
+        return;
+      }
+      void runPlacementPatch([{ op: "set_visibility", target: { region_id, id }, visibility }]);
+    },
+    [runPlacementPatch, snapshot],
+  );
+
+  const handleReorder = useCallback(
+    (resolved: ResolvedWorkbenchRegion, itemId: string, direction: -1 | 1) => {
+      const regionId = uIPlacementRegionID(resolved.region.id);
+      const targetId = uIPlacementID(itemId);
+      const pos = direction > 0 ? "after" : "before";
+      const liveIds = resolved.liveEntryIds;
+      const liveIdx = liveIds.indexOf(targetId);
+      const liveNextIdx = liveIdx + direction;
+      // When moving a live entry within live entries, emit pure move_before without adopting unrelated entries.
+      if (liveIdx >= 0 && liveNextIdx >= 0 && liveNextIdx < liveIds.length) {
+        const ops = buildReorderOps(regionId, liveIds, liveIds[liveIdx]!, liveIds[liveNextIdx]!, pos);
+        if (ops.length) void runPlacementPatch(ops);
+        return;
+      }
+      const { order, adoptable } = reorderableOrderOf(resolved);
+      const idx = order.indexOf(targetId);
+      const nextIdx = idx + direction;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= order.length || !snapshot) return;
+      const ops = buildAdoptAndReorderOps(snapshot, regionId, order, adoptable, order[idx]!, order[nextIdx]!, pos);
+      if (ops.length) void runPlacementPatch(ops);
+    },
+    [runPlacementPatch, snapshot],
+  );
+
+  const handleMoveItem = useCallback(
+    (resolved: ResolvedWorkbenchRegion, fromId: string, toId: string, pos: "before" | "after") => {
+      const regionId = uIPlacementRegionID(resolved.region.id);
+      const fromPid = uIPlacementID(fromId);
+      const toPid = uIPlacementID(toId);
+      if (resolved.liveEntryIds.includes(fromPid) && resolved.liveEntryIds.includes(toPid)) {
+        const ops = buildReorderOps(regionId, resolved.liveEntryIds, fromPid, toPid, pos);
+        if (ops.length) void runPlacementPatch(ops);
+        return;
+      }
+      const { order, adoptable } = reorderableOrderOf(resolved);
+      if (!snapshot) return;
+      const ops = buildAdoptAndReorderOps(snapshot, regionId, order, adoptable, fromPid, toPid, pos);
+      if (ops.length) void runPlacementPatch(ops);
+    },
+    [runPlacementPatch, snapshot],
+  );
+
+  const handleLimitChange = useCallback(
+    (region: WorkbenchRegionDef, limit: number) => {
+      void runPlacementPatch([{ op: "set_limit", target: { region_id: uIPlacementRegionID(region.id) }, limit }]);
+    },
+    [runPlacementPatch],
+  );
+
+  const handleVariantChange = useCallback(
+    (region: WorkbenchRegionDef, variantId: string) => {
+      void runPlacementPatch([buildSetVariantOp(uIPlacementRegionID(region.id), variantId)]);
+    },
+    [runPlacementPatch],
+  );
+
+  // Overview cards single-writer handlers (exclusively delegates to overview-cards.ts / `/navigation.overview`, zero ui_placements writes).
+  const handleOverviewVisibilityChange = useCallback(
+    (itemId: string, visibility: UIPlacementVisibility) => {
+      const section = OVERVIEW_SECTION_BY_PLACEMENT_ID[itemId];
+      if (!section) return;
+      applyLocalEdit(() => saveOverview(buildOverviewVisibilityPrefs(getOverviewPrefs(), section, visibility === "hidden")));
+    },
+    [applyLocalEdit],
+  );
+
+  const handleOverviewReorder = useCallback(
+    (itemId: string, direction: -1 | 1) => {
+      const section = OVERVIEW_SECTION_BY_PLACEMENT_ID[itemId];
+      if (!section) return;
+      applyLocalEdit(() => saveOverview(buildOverviewStepPrefs(getOverviewPrefs(), section, direction)));
+    },
+    [applyLocalEdit],
+  );
+
+  const handleOverviewMoveItem = useCallback(
+    (fromId: string, toId: string, pos: "before" | "after") => {
+      const fromSection = OVERVIEW_SECTION_BY_PLACEMENT_ID[fromId];
+      const toSection = OVERVIEW_SECTION_BY_PLACEMENT_ID[toId];
+      if (!fromSection || !toSection || fromSection === toSection) return;
+      applyLocalEdit(() => saveOverview(buildOverviewMovePrefs(getOverviewPrefs(), fromSection, toSection, pos)));
+    },
+    [applyLocalEdit],
+  );
+
+  const handleResetRegion = useCallback(
+    (resolved: ResolvedWorkbenchRegion) => {
+      const { region } = resolved;
+      if (region.id === "core/navigation.sidebar-pages") {
+        applyLocalEdit(() => resetSidebarPrefs());
+        toast(t("settings-ui-layout.reset_slot_done", { area: t(region.titleKey) }), "ok");
+        return;
+      }
+      if (region.id === "core/overview.cards-and-sections") {
+        applyLocalEdit(() => saveOverview(buildOverviewResetPrefs(getOverviewPrefs())));
+        toast(t("settings-ui-layout.reset_slot_done", { area: t(region.titleKey) }), "ok");
+        return;
+      }
+      if (!snapshot) return;
+      const recognized = new Set(region.items.filter((i) => !i.hostProtected).map((i) => i.id as string));
+      const ops = buildResetRegionOps(uIPlacementRegionID(region.id), snapshot, effectiveScope, recognized);
+      if (!ops.length) return;
+      void runPlacementPatch(ops, {
+        successToast: t("settings-ui-layout.reset_slot_done", { area: t(region.titleKey) }),
+      });
+    },
+    [effectiveScope, applyLocalEdit, runPlacementPatch, snapshot],
+  );
+
+  const handleCopyToScope = useCallback(
+    (targetScope: UIPlacementScope) => {
+      closeMenu("copy");
+      if (!snapshot) return;
+      const batch = buildCopyScopeBatch(snapshot, resolvedRegions, effectiveScope, targetScope);
+      if (!batch.operations.length) {
+        toast(t("settings-ui-layout.copy_scope_noop", { target: scopeLabelFor(targetScope) }), "info");
+        return;
+      }
+      void runPlacementPatch(batch.operations, {
+        scope: batch.scope,
+        successToast: t("settings-ui-layout.copy_scope_done", { target: scopeLabelFor(targetScope) }),
+      });
+    },
+    [closeMenu, effectiveScope, resolvedRegions, runPlacementPatch, snapshot],
+  );
+
+  const handlePrivateVisibilityChange = useCallback(
+    (entry: ResolvedSavedPromptPlacement, visibility: UIPlacementVisibility) => {
+      if (!privateSnapshot) return;
+      if (entry.source === "adoptable") {
+        void runPrivatePlacementPatch(
+          buildAdoptEntryOps(privateSnapshot, COMPOSER_SAVED_PROMPTS_REGION, entry.id, visibility),
+        );
+        return;
+      }
+      void runPrivatePlacementPatch([
+        { op: "set_visibility", target: { region_id: COMPOSER_SAVED_PROMPTS_REGION, id: entry.id }, visibility },
+      ]);
+    },
+    [privateSnapshot, runPrivatePlacementPatch],
+  );
+
+  const handlePrivateReorder = useCallback(
+    (itemId: string, direction: -1 | 1) => {
+      const liveIds = privateResolved.liveEntryIds;
+      const idx = liveIds.indexOf(uIPlacementID(itemId));
+      const nextIdx = idx + direction;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= liveIds.length) return;
+      const ops = buildReorderOps(
+        COMPOSER_SAVED_PROMPTS_REGION,
+        liveIds,
+        liveIds[idx]!,
+        liveIds[nextIdx]!,
+        direction > 0 ? "after" : "before",
+      );
+      if (ops.length) void runPrivatePlacementPatch(ops);
+    },
+    [privateResolved.liveEntryIds, runPrivatePlacementPatch],
+  );
+
+  const handlePrivateMoveItem = useCallback(
+    (fromId: string, toId: string, pos: "before" | "after") => {
+      const ops = buildReorderOps(
+        COMPOSER_SAVED_PROMPTS_REGION,
+        privateResolved.liveEntryIds,
+        uIPlacementID(fromId),
+        uIPlacementID(toId),
+        pos,
+      );
+      if (ops.length) void runPrivatePlacementPatch(ops);
+    },
+    [privateResolved.liveEntryIds, runPrivatePlacementPatch],
+  );
+
+  const handleResetPrivateSavedPrompts = useCallback(() => {
+    if (!privateSnapshot) return;
+    const recognized = new Set(privateResolved.items.map((item) => item.id as string));
+    const ops = buildResetRegionOps(COMPOSER_SAVED_PROMPTS_REGION, privateSnapshot, effectiveScope, recognized);
+    if (!ops.length) return;
+    void runPrivatePlacementPatch(ops, {
+      successToast: t("settings-ui-layout.reset_slot_done", {
+        area: t("settings-ui-layout.slot_composer_saved_prompts"),
+      }),
+    });
+  }, [effectiveScope, privateResolved.items, privateSnapshot, runPrivatePlacementPatch]);
+
+  return {
+    navigation, layout, sidebar, restore,
+    status: {
+      canWritePlacements, canWritePrivate, canResetRegion,
+      canResetPrivate: canWritePrivate && privateResolved.modified,
+      busy: saving || privateSaving || restoring,
+      conflictNotice: persistence.conflictNotice,
+      dismissConflict: () => persistence.setConflictNotice(null),
+      privateConflictNotice: persistence.privateConflictNotice,
+      dismissPrivateConflict: () => persistence.setPrivateConflictNotice(null),
+    },
+    history: {
+      historyEntries: persistence.historyEntries,
+      currentPayloadFingerprint: persistence.currentPayloadFingerprint,
+      removeHistoryEntry: persistence.removeHistoryEntry,
+      clearHistory: () => {
+        persistence.clearHistory();
+        setConfirmClearHistory(false);
+      },
+    },
+    edits: {
+      handleVisibilityChange, handleReorder, handleMoveItem, handleLimitChange, handleVariantChange,
+      handleOverviewVisibilityChange, handleOverviewReorder, handleOverviewMoveItem, handleResetRegion, handleCopyToScope,
+      handlePrivateVisibilityChange, handlePrivateReorder, handlePrivateMoveItem, handleResetPrivateSavedPrompts,
+    },
+  };
+}
+
+export type WorkbenchController = ReturnType<typeof useWorkbenchController>;

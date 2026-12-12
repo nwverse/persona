@@ -41,6 +41,7 @@ import {
 } from "../../lib/turn-loading-style";
 import { TurnStatusCapsuleBody as TurnStatusCapsule, TurnStatusLeading } from "../chat/TurnStatusCapsuleBody";
 import { setConversationTopicsBarShown, useConversationTopicsBarShown } from "../../lib/conversation-topics-bar";
+import { setAssistantTokenSpeedShown, useAssistantTokenSpeed } from "../../lib/assistant-token-speed";
 import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { SegmentedTrack } from "../../ui/Segmented";
@@ -187,7 +188,12 @@ export function FontRows() {
     return choice && (choice.preset !== "custom" || validFontFamily(choice.family)) ? [[kind, choice]] : [];
   })) };
   return <div data-settings-row="font">
-    <div className="px-4 pt-3 text-meta font-medium text-ink">{t("ui-look.font")}</div>
+    <div className="flex items-center gap-2 px-4 pt-3 text-meta font-medium text-ink">
+      {t("ui-look.font")}
+      <span className="truncate text-submeta font-normal text-ink-2" role="status">
+        {sync === "saving" && t("ui-look.font_saving")}
+      </span>
+    </div>
     {sync !== "local" && <Row label={t("ui-look.font_browser")} hint={t("ui-look.font_browser_hint")} wrapHint stackOnNarrow>
       <Switch label={t("ui-look.font_browser")} on={browser} disabled={sync === "saving"} onChange={(on) => {
         if (setBrowserFonts(on)) {
@@ -200,10 +206,8 @@ export function FontRows() {
     </Row>}
     {fontKinds.map((kind) => <FontRow key={kind} kind={kind} choice={drafts[kind] ?? fonts[kind]} saved={fonts[kind]}
       disabled={sync === "saving"} onDraft={(choice) => { if (failed?.kind === kind) setFailed(undefined); draft(kind, choice); }} onSave={(choice) => void commit(kind, choice)} />)}
-    {(failed || localError || sync === "saving") && <div className="flex flex-wrap items-center gap-2 px-4 pb-2">
-      <p className="text-submeta text-ink-2" role="status">
-        {t(sync === "saving" ? "ui-look.font_saving" : "ui-look.font_save_failed")}
-      </p>
+    {(failed || localError) && <div className="flex flex-wrap items-center gap-2 px-4 pb-2">
+      <p className="text-submeta text-ink-2" role="status">{t("ui-look.font_save_failed")}</p>
       {failed && <Button className="touch-hit whitespace-nowrap" onClick={() => void commit(failed.kind, failed.choice)}>{t("settings.retry")}</Button>}
     </div>}
     <FontPreview fonts={preview} />
@@ -701,7 +705,27 @@ export function TurnLoadingStyleRows() {
         </SegmentedTrack>
       </Row>
       <TurnLoadingPreview icon={icon} surface={surface} />
+      <AssistantTokenSpeedRow />
     </>
+  );
+}
+
+/** "Show token speed (TPS) in Assistant chats": browser-local opt-in switch (default off) (#26174). */
+export function AssistantTokenSpeedRow() {
+  const shown = useAssistantTokenSpeed();
+  const label = t("ui-look.assistant_token_speed");
+  const hintId = useId();
+  return (
+    <Row
+      label={label}
+      hint={t("ui-look.assistant_token_speed_hint")}
+      hintId={hintId}
+      wrapHint
+      wrapLabel
+      anchor="assistant-token-speed"
+    >
+      <Switch on={shown} onChange={setAssistantTokenSpeedShown} label={label} describedBy={hintId} />
+    </Row>
   );
 }
 
