@@ -6,6 +6,10 @@ import { resolveArkTSImport } from './support/arkts-import.mjs';
 
 registerHooks({
   resolve(spec,ctx,next) {
+    // These tests have no transport. Keep the typed failure boundary without loading device libraries.
+    if (spec === '../platform/HubTransport' && ctx.parentURL?.endsWith('/models/AllChatActions.ets')) {
+      return { url: 'data:text/javascript,export class HttpFailure extends Error {}', shortCircuit: true };
+    }
     if(spec.startsWith('.') && ctx.parentURL?.includes('/entry/src/main/ets/models/')) return resolveArkTSImport(spec,ctx.parentURL);
     return next(spec,ctx);
   },
