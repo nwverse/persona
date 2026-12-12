@@ -168,6 +168,14 @@ func TestConversationRegistrationsAggregateSpaceAcrossMachines(t *testing.T) {
 			t.Fatalf("%s row space = %q, want the session-wide health space: %+v", row.MachineID, row.Space, row)
 		}
 	}
+	raw, _ := json.Marshal(map[string]string{"machine_id": "laptop", "session_id": "shared-chat"})
+	if err := d.PutConversationDeletion(ctx, "laptop", "shared-chat", raw); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := d.SpaceConversations(ctx)
+	if err != nil || len(catalog) != 1 || !catalog[0].Deleted {
+		t.Fatalf("alias deletion/dedupe: %+v, %v", catalog, err)
+	}
 }
 
 // The registry (#13104): empty on a new database (the manager supplies the built-in health space), and a row reads

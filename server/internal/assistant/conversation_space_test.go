@@ -1143,14 +1143,23 @@ func TestNoteSpaceAdoptsKnownHistoryOnce(t *testing.T) {
 	database := todoTestDB(t)
 	s := newTodoEnv(t, database).s
 	ctx := t.Context()
+	row := db.ConversationSpace{MachineID: "server", SessionID: "space-adopt", Space: SpaceHealth}
+	s.noteConversationSpaces(ctx, []db.ConversationSpace{row}) // no durable generation yet
+	if got, err := database.LogicalConversation(ctx, "server", "space-adopt"); err != nil || got != nil {
+		t.Fatalf("adopted without a history generation: %+v, %v", got, err)
+	}
 	if err := database.PutConversationPage(ctx, db.ConversationPage{
 		MachineID: "server", SessionID: "space-adopt", History: "generation-adopt", Revision: 7,
 		ThroughSeq: 1, Tail: true, Items: []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "question"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	row := db.ConversationSpace{MachineID: "server", SessionID: "space-adopt", Space: SpaceHealth}
-	s.noteConversationSpaces(ctx, []db.ConversationSpace{row})
+	// This is the Component.Sync path the production history Sweep calls (not the share-only root historySync wrapper).
+	if err := s.durableHistory().Sync(ctx, database, "server", proto.Session{
+		SessionID: "space-adopt", Assistant: true, Status: proto.StatusOffline, Rev: 7,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	got, err := database.LogicalConversation(ctx, "server", "space-adopt")
 	if err != nil || got == nil || len(got.Segments) != 1 {
 		t.Fatalf("adopted at registration: %+v, %v", got, err)

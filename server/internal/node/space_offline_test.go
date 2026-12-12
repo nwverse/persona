@@ -27,9 +27,12 @@ func TestSpaceOfflineBucketOutlastsOtherWorkspacesAndSevenDays(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	write := func(id, cwd string, age time.Duration) {
+	write := func(targetDir, id, cwd string, age time.Duration) {
 		t.Helper()
-		p := filepath.Join(dir, id+".jsonl")
+		if err := os.MkdirAll(targetDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(targetDir, id+".jsonl")
 		body := fmt.Sprintf(`{"type":"user","uuid":"u1","timestamp":"2026-10-20T10:00:00Z","cwd":%q,"message":{"role":"user","content":"hi"}}`+"\n"+
 			`{"type":"assistant","uuid":"a1","timestamp":"2026-10-20T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}`+"\n", cwd)
 		if err := os.WriteFile(p, []byte(body+strings.Repeat(" ", 4096)+"\n"), 0o600); err != nil {
@@ -44,11 +47,14 @@ func TestSpaceOfflineBucketOutlastsOtherWorkspacesAndSevenDays(t *testing.T) {
 	const spaceID = "dddddddd-0000-0000-0000-000000000011"
 	const staleID = "dddddddd-0000-0000-0000-000000000012"
 	const keptID = "dddddddd-0000-0000-0000-000000000013"
-	write(spaceID, spaceDir, 10*24*time.Hour) // past the ordinary seven days, inside the Space window
-	write(staleID, spaceDir, 31*24*time.Hour) // past even the Space window
-	write(keptID, spaceDir, 40*24*time.Hour)  // old, but explicitly kept
+	const healthID = "dddddddd-0000-0000-0000-000000000014"
+	healthProject := filepath.Join(n.home, ".claude", "projects", projectName(identity.HealthDir(n.home)))
+	write(dir, spaceID, spaceDir, 10*24*time.Hour) // past the ordinary seven days, inside the Space window
+	write(dir, staleID, spaceDir, 31*24*time.Hour) // past even the Space window
+	write(dir, keptID, spaceDir, 40*24*time.Hour)  // old, but explicitly kept
+	write(healthProject, healthID, identity.HealthDir(n.home), 10*24*time.Hour)
 	for i := 0; i < 85; i++ {
-		write(fmt.Sprintf("eeeeeeee-0000-0000-0000-%012d", i), "/src/app", time.Duration(i+1)*time.Minute)
+		write(dir, fmt.Sprintf("eeeeeeee-0000-0000-0000-%012d", i), "/src/app", time.Duration(i+1)*time.Minute)
 	}
 
 	listed := func() map[string]bool {
@@ -59,8 +65,8 @@ func TestSpaceOfflineBucketOutlastsOtherWorkspacesAndSevenDays(t *testing.T) {
 		return out
 	}
 	got := listed()
-	if !got[spaceID] {
-		t.Fatalf("10-day-old Space conversation is not listed: %v", got)
+	if !got[spaceID] || !got[healthID] {
+		t.Fatalf("10-day-old Space/Health conversations are not listed: %v", got)
 	}
 	if got[staleID] {
 		t.Fatal("31-day-old unkept Space conversation should stay outside the Space window")

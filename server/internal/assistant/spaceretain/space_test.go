@@ -174,7 +174,7 @@ func TestCatalogKeepsLastGoodSnapshot(t *testing.T) {
 	if rows, ok := catalog.Rows(ctx, &fakeCatalogStore{rows: good}, nil); !ok || len(rows) != 1 {
 		t.Fatalf("good read = %+v, %v", rows, ok)
 	}
-	catalog.at = time.Now().Add(-catalogTTL - time.Minute)
+	catalog.Invalidate() // a fresh note/archive change must not discard the fallback
 	if rows, ok := catalog.Rows(ctx, &fakeCatalogStore{err: errors.New("database unavailable")}, nil); !ok || len(rows) != 1 {
 		t.Fatalf("failed refresh should reuse the last good rows, got %+v, %v", rows, ok)
 	}

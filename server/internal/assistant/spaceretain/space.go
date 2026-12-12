@@ -71,9 +71,11 @@ func Select(rows []db.SpaceConversation, skip func(db.SpaceConversation) bool) [
 // Catalog caches the last good Space registration catalog. A failed refresh reuses it; before the first good read
 // Rows reports ok=false so the caller can leave the node's existing keep set untouched.
 type Catalog struct {
-	mu   sync.Mutex
-	at   time.Time
-	rows []db.SpaceConversation
+	mu          sync.Mutex
+	at          time.Time
+	rows        []db.SpaceConversation
+	loaded      bool
+	invalidated bool
 }
 
 type catalogStore interface {
@@ -85,10 +87,10 @@ const (
 	catalogTimeout = 5 * time.Second
 )
 
-// Invalidate makes the next read query the store (new notes and archive/deletion changes use it).
+// Invalidate asks for a fresh read without discarding the last good snapshot.
 func (c *Catalog) Invalidate() {
 	c.mu.Lock()
-	c.at = time.Time{}
+	c.invalidated = true
 	c.mu.Unlock()
 }
 
@@ -100,22 +102,22 @@ func (c *Catalog) Rows(ctx context.Context, store any, logf func(string, ...any)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.at.IsZero() && time.Since(c.at) < catalogTTL {
+	if c.loaded && !c.invalidated && time.Since(c.at) < catalogTTL {
 		return c.rows, true
 	}
-	readCtx, cancel := context.WithTimeout(ctx, catalogTimeout)
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), catalogTimeout)
 	defer cancel()
 	rows, err := st.SpaceConversations(readCtx)
 	if err != nil {
 		if logf != nil {
 			logf("conversation spaces: catalog: %v", err)
 		}
-		if !c.at.IsZero() {
+		if c.loaded {
 			return c.rows, true
 		}
 		return nil, false
 	}
-	c.rows, c.at = rows, time.Now()
+	c.rows, c.at, c.loaded, c.invalidated = rows, time.Now(), true, false
 	return rows, true
 }
 
@@ -171,7 +173,7 @@ func Adopt(
 	store any,
 	rows []db.ConversationSpace,
 	segmentID func() string,
-	engine func(string) string,
+	engine func(machine, session string) string,
 	aliases func(string) []string,
 	logf func(string, ...any),
 	changed func(),
@@ -206,7 +208,7 @@ func Adopt(
 		}
 		eng := "claude"
 		if engine != nil {
-			if got := engine(row.MachineID); got != "" {
+			if got := engine(row.MachineID, row.SessionID); got != "" {
 				eng = got
 			}
 		}

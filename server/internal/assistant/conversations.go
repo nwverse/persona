@@ -1443,7 +1443,14 @@ func (s *Service) conversationsInScope(ctx context.Context, withArchived bool, c
 			list = append(list, c)
 		}
 	}
+	listedIDs := map[string]bool{}
+	for _, c := range list {
+		listedIDs[c.SessionID] = true
+	}
 	for _, c := range s.registeredSpaceSessions(ctx, withArchived) {
+		if listedIDs[c.SessionID] {
+			continue // never let a DB placeholder replace a row a computer actually listed
+		}
 		targetSpace := spaceOf(c)
 		if s.crossSpaceDenied(ctx, callerSpace, targetSpace) || !listScopeIncludes(scope, targetSpace) {
 			continue

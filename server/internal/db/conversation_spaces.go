@@ -116,7 +116,7 @@ func (d *DB) SpaceConversations(ctx context.Context) ([]SpaceConversation, error
 	if err := d.markSpaceConversationState(ctx, out); err != nil {
 		return nil, err
 	}
-	return out, nil
+	return dedupeSpaceConversations(out), nil
 }
 
 // ConversationRegistrations finds space-noted conversations by full id or an id prefix of at least eight characters.
@@ -178,25 +178,41 @@ func (d *DB) markSpaceConversationState(ctx context.Context, rows []SpaceConvers
 	if err != nil {
 		return err
 	}
-	var archivedRaw, deletedRaw, titlesRaw []byte
+	var archivedRaw, titlesRaw []byte
 	if err := d.pool.QueryRow(ctx, `SELECT
 		coalesce((SELECT value FROM settings WHERE key = $1), '{}'::jsonb),
-		coalesce((SELECT value FROM settings WHERE key = $2), '{}'::jsonb),
-		coalesce((SELECT value FROM settings WHERE key = $3), '{}'::jsonb)`,
-		conversationArchivedKey, ConversationDeletionsKey, conversationTitlesKey).Scan(&archivedRaw, &deletedRaw, &titlesRaw); err != nil {
+		coalesce((SELECT value FROM settings WHERE key = $2), '{}'::jsonb)`,
+		conversationArchivedKey, conversationTitlesKey).Scan(&archivedRaw, &titlesRaw); err != nil {
 		return err
 	}
-	var archived, deleted map[string]json.RawMessage
+	var archived map[string]json.RawMessage
 	var titles map[string]struct {
 		Title string `json:"title"`
 	}
 	if err := json.Unmarshal(archivedRaw, &archived); err != nil {
 		return err
 	}
-	if err := json.Unmarshal(deletedRaw, &deleted); err != nil {
+	if err := json.Unmarshal(titlesRaw, &titles); err != nil {
 		return err
 	}
-	if err := json.Unmarshal(titlesRaw, &titles); err != nil {
+	// A session id is unique: a deletion recorded under any former machine alias removes every alias's registration.
+	deleted := map[string]bool{}
+	deletedRows, err := d.pool.Query(ctx, `SELECT DISTINCT entry.value->>'session_id'
+		FROM settings s CROSS JOIN LATERAL jsonb_each(s.value) entry
+		WHERE s.key = $1 AND entry.value->>'session_id' = ANY($2)`, ConversationDeletionsKey, ids)
+	if err != nil {
+		return err
+	}
+	for deletedRows.Next() {
+		var id string
+		if err := deletedRows.Scan(&id); err != nil {
+			deletedRows.Close()
+			return err
+		}
+		deleted[id] = true
+	}
+	deletedRows.Close()
+	if err := deletedRows.Err(); err != nil {
 		return err
 	}
 	for i := range rows {
@@ -207,9 +223,31 @@ func (d *DB) markSpaceConversationState(ctx context.Context, rows []SpaceConvers
 		}
 		a := archived[rows[i].SessionID]
 		rows[i].Archived = len(a) > 0 && string(a) != "null"
-		del := deleted[conversationDeletionKey(rows[i].MachineID, rows[i].SessionID)]
-		rows[i].Deleted = len(del) > 0 && string(del) != "null"
+		rows[i].Deleted = deleted[rows[i].SessionID]
 		rows[i].Title = titles[rows[i].SessionID].Title
 	}
 	return nil
+}
+
+// dedupeSpaceConversations keeps one catalog row per session so aliases cannot consume several per-Space slots.
+// Deleted/archived remain true when any alias row carried the mark; the newest activity chooses the physical ref.
+func dedupeSpaceConversations(rows []SpaceConversation) []SpaceConversation {
+	pos := map[string]int{}
+	out := make([]SpaceConversation, 0, len(rows))
+	for _, row := range rows {
+		i, exists := pos[row.SessionID]
+		if !exists {
+			pos[row.SessionID] = len(out)
+			out = append(out, row)
+			continue
+		}
+		prev := out[i]
+		deleted, archived := prev.Deleted || row.Deleted, prev.Archived || row.Archived
+		if row.Activity.After(prev.Activity) {
+			prev = row
+		}
+		prev.Deleted, prev.Archived = deleted, archived
+		out[i] = prev
+	}
+	return out
 }

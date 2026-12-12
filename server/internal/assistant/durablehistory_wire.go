@@ -94,16 +94,7 @@ func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, 
 	if err := s.durableHistory().Sync(ctx, st, machine, c); err != nil {
 		return err
 	}
-	// A Space conversation started before its first durable page existed could not be adopted at registration. Once
-	// that page is stored, retry; the cached logical index keeps listed chats from querying the adoption store again.
-	if _, index := s.logicalIndexCached(); index != nil {
-		if current := index[[2]string{machine, c.SessionID}]; current != nil {
-			return nil
-		}
-	}
-	if space := s.notedSpaces(ctx, []string{c.SessionID})[c.SessionID]; space != "" {
-		s.adoptSpaceConversations(ctx, st, []db.ConversationSpace{{MachineID: machine, SessionID: c.SessionID, Space: space}})
-	}
+	s.adoptSyncedSpaceConversation(ctx, st, machine, c)
 	return nil
 }
 func (s *Service) historyWake()                       { s.durableHistory().Wake() }
@@ -236,6 +227,12 @@ func (h durableHistoryHost) Eligible(ctx context.Context, machine, sid string) b
 }
 func (h durableHistoryHost) ListedSession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	return h.s.historySession(ctx, machine, sid)
+}
+
+// AfterHistorySync is the production Sweep/Sync retry for a Space conversation whose first durable page did not exist
+// when it was registered. The optional durablehistory hook calls it after a successful page write.
+func (h durableHistoryHost) AfterHistorySync(ctx context.Context, st durablehistory.PageStore, machine string, c proto.Session) {
+	h.s.adoptSyncedSpaceConversation(ctx, st, machine, c)
 }
 func (h durableHistoryHost) PhysicalAliases(machine string) []string {
 	return h.s.physicalAliases(machine)

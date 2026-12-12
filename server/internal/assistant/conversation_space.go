@@ -162,10 +162,29 @@ func (s *Service) lookupRegisteredConversations(ctx context.Context, id string) 
 	return s.projectSpaceRows(rows, true)
 }
 
+func (s *Service) adoptSyncedSpaceConversation(ctx context.Context, store any, machine string, c proto.Session) {
+	if _, index := s.logicalIndexCached(); index != nil {
+		if current := index[[2]string{s.canonical(machine), c.SessionID}]; current != nil {
+			return
+		}
+	}
+	space := s.notedSpaces(ctx, []string{c.SessionID})[c.SessionID]
+	if space == "" {
+		return
+	}
+	s.adoptSpaceConversations(ctx, store, []db.ConversationSpace{{MachineID: machine, SessionID: c.SessionID, Space: space}})
+}
+
 func (s *Service) adoptSpaceConversations(ctx context.Context, store any, rows []db.ConversationSpace) {
 	launcher := s.settings(ctx).Launcher
 	spaceretain.Adopt(ctx, store, rows, func() string { return randomHex(16) },
-		func(machine string) string {
+		func(machine, session string) string {
+			if row, known := s.historySession(ctx, machine, session); known {
+				if agent := sessionEngineAgent(row); models.AssistantKind(agent) != "" {
+					return proto.AssistantExecutionIdentity(agent, row.SourceKind, row.SourceInstanceID, row.Launcher)
+				}
+			}
+			machine = s.canonical(machine)
 			agent := s.models().LauncherAgent(ctx, machine, launcher)
 			if models.AssistantKind(agent) == "" {
 				agent = "claude"

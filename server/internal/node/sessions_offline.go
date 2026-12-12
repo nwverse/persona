@@ -274,12 +274,17 @@ func (n *Node) scanOffline() []proto.Session {
 		if !ok {
 			continue
 		}
+		assistantSpace := false
 		if assistant {
-			if !inDesktop && age > offlineWindow {
-				continue // the assistant's own quiet transcripts keep their existing window
+			dir := n.assistantDirOfProject(base)
+			if dir == "" || !identity.InSpace(dir) {
+				if !inDesktop && age > offlineWindow {
+					continue // the assistant's own quiet transcripts keep their existing window
+				}
+				cands = append(cands, cand{p, st, assistants})
+				continue
 			}
-			cands = append(cands, cand{p, st, assistants})
-			continue
+			assistantSpace = true // the built-in Health Space is not the main assistant bucket
 		}
 		if inDesktop { // counted on their own: they neither take the others' 80 nor are pushed out by them
 			count := desktopOnes
@@ -288,6 +293,22 @@ func (n *Node) scanOffline() []proto.Session {
 			}
 			cands = append(cands, cand{p, st, count})
 			continue
+		}
+		// For transcripts older than the ordinary window, avoid opening every coding workspace just to classify it.
+		// Node state can decide directly; otherwise only a project that can encode a Space directory needs a head read.
+		if age > offlineWindow {
+			if n.state != nil {
+				if state, ok := n.state.get(id); ok && state.Cwd != "" {
+					if !identity.InSpace(state.Cwd) {
+						continue
+					}
+					cands = append(cands, cand{p, st, spaceOnes})
+					continue
+				}
+			}
+			if !assistantSpace && !spaceProjectPossible(base) {
+				continue
+			}
 		}
 		// A Space directory is known from the transcript's start/current directory, not from the lossy encoded
 		// project name. Read the cached meta before applying the ordinary seven-day cutoff so a 7–30 day old Space
@@ -332,7 +353,7 @@ func (n *Node) scanOffline() []proto.Session {
 		// Whether the transcript belongs in this node's Agent work at all, and where it is listed: a launcher health
 		// check's run, a session deleted in the desktop app, a directory outside this node's scope or blocked, and
 		// another Persona's assistant conversation on this computer are all left out here (agent_session_eligible.go).
-		title, cwd, ok := n.claudeAgentEligible(elig, id, c.path, c.st, m, c.count == assistants, c.count == desktopOnes || c.count == desktopFolded)
+		title, cwd, ok := n.claudeAgentEligible(elig, id, c.path, c.st, m, c.count == assistants || c.count == spaceOnes, c.count == desktopOnes || c.count == desktopFolded)
 		if !ok {
 			continue
 		}
@@ -458,6 +479,21 @@ func (n *Node) assistantDirOfProject(base string) string {
 		return identity.HealthDir(n.home)
 	}
 	return ""
+}
+
+// spaceProjectPossible says an encoded Claude projects directory could belong to a Space: a default tracks path, the
+// built-in Health directory, or a manager-named track directory (including a session started in one of its subtrees).
+func spaceProjectPossible(base string) bool {
+	if strings.HasSuffix(base, "-health") || strings.Contains(base, "-tracks-") {
+		return true
+	}
+	for dir := range identity.TrackDirs() {
+		encoded := projectName(dir)
+		if base == encoded || strings.HasPrefix(base, encoded+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 // assistantHome is the directory session id is listed in at rest: the directory its node record says it started in,
