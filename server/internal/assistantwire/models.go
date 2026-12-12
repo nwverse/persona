@@ -202,6 +202,14 @@ const (
 	CapabilityModelSwitchAll    = "model_switch_all_v1"
 )
 
+// Direction pins (models/direction_pins.go): a direction lead's own model, kept out of Switch all models.
+const (
+	ModelDirectionPinsPath       = "/api/v1/model-config/direction-pins"
+	RouteModelDirectionPins      = "GET " + ModelDirectionPinsPath
+	RouteModelDirectionPinPut    = "PUT " + ModelDirectionPinsPath + "/{direction}"
+	RouteModelDirectionPinDelete = "DELETE " + ModelDirectionPinsPath + "/{direction}"
+)
+
 // modelRoutes are the model configuration's routes the assistant answers (models_routes.go,
 // models_launchers_routes.go there).
 var modelRoutes = []string{
@@ -211,6 +219,9 @@ var modelRoutes = []string{
 	RouteModelSwitchAll,
 	RouteModelSwitchSources,
 	RouteModelConversationPicks,
+	RouteModelDirectionPins,
+	RouteModelDirectionPinPut,
+	RouteModelDirectionPinDelete,
 	"GET /api/v1/model-config/health",
 	"PUT /api/v1/model-config/purpose-fallbacks",
 	"GET /api/v1/model-config/purposes/{id}",

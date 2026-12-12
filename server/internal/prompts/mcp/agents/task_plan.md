@@ -1,6 +1,6 @@
-Main/lead, readonly, requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo path wins. Repo lookup only; see persona-work/task-plan.md.
+Main/lead, readonly, requested or preapproved start now. Others/owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Repo wins. Repo lookup only; see persona-work/task-plan.md.
 
-wait_seconds (immediate one-task dispatches only) observes inline ≤50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply.{{if .CollaborationRoles}} Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{end}}{{template "shared/mcp_language" .}}
+wait_seconds only observes one immediate dispatch for up to 50s: completed(reply for this input), question(interaction_id), timeout/cancelled/unavailable/interrupted/failed, and known input/session IDs. task_review applies. Older nodes time out.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request.{{end}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -17,6 +17,10 @@ wait_seconds (immediate one-task dispatches only) observes inline ≤50s after d
     "supervisor": {
       "type": "string",
       "description": "leader id; omit: planner"
+    },
+    "preview_parents": {
+      "type": "boolean",
+      "description": "Read-only parent suggestions with evidence."
     },
     "tasks": {
       "type": "array",
@@ -74,7 +78,7 @@ wait_seconds (immediate one-task dispatches only) observes inline ≤50s after d
           },
           "cwd": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}absolute or ~/ dir; optional in a Space{{else if eq .Lang "ja"}}絶対パスまたは ~/。Space では省略可{{else}}绝对路径或 ~/ 目录；空间会话可省略{{end}}"
+            "description": "{{if eq .Lang \"en\"}}absolute or ~/ dir; optional in a Space{{else if eq .Lang \"ja\"}}絶対パスまたは ~/。Space では省略可{{else}}绝对路径或 ~/ 目录；空间会话可省略{{end}}"
           },
           "workspace": {
             "type": ["string", "object"],
@@ -174,7 +178,7 @@ wait_seconds (immediate one-task dispatches only) observes inline ≤50s after d
           "due": {"type": "string", "description": "RFC3339 or 2h/3d"},
           "continues": {
             "type": "string",
-            "description": "original todo id; needs continues_why"
+            "description": "same delivery; original todo id with continues_why"
           },
           "scope_revision": {
             "type": "string",
@@ -239,14 +243,14 @@ wait_seconds (immediate one-task dispatches only) observes inline ≤50s after d
           },
           "part_of": {
             "type": "string",
-            "description": "parent request todo"
+            "description": "matter root for separately accepted work"
           },
           "after": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "prerequisite pieces"
+            "description": "start prerequisites only"
           },
           "todo_id": {
             "type": "string",

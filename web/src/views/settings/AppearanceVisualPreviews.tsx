@@ -90,27 +90,34 @@ function PreviewChoices<T extends string>({
   );
 }
 
-function PreviewSample({ label, selected, children }: {
+function PreviewSample({ label, selected, disabled, onSelect, children }: {
   label: string;
   selected: boolean;
+  disabled?: boolean;
+  onSelect?: () => void;
   children: ReactNode;
 }) {
   return (
-    <div
+    <button
+      type="button"
+      aria-pressed={selected}
+      disabled={disabled}
       data-selected={selected}
+      onClick={onSelect}
       className={cx(
-        "relative flex min-w-0 flex-1 flex-col items-center gap-1.5 rounded-card border p-1.5",
-        selected ? "border-accent bg-accent-tint" : "border-line bg-inset/70",
+        "relative flex min-w-0 flex-1 flex-col items-center gap-1.5 rounded-card border p-1.5 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-60",
+        selected ? "border-accent bg-accent-tint" : "border-line bg-inset/70 hover:bg-hover",
+        !disabled && "cursor-pointer",
       )}
     >
-      {children}
+      <span aria-hidden="true" className="flex w-full justify-center">{children}</span>
       <span className="max-w-full text-center text-submeta font-medium leading-snug text-ink">{label}</span>
       {selected && (
-        <span className="absolute top-2.5 right-2.5 flex size-5 items-center justify-center rounded-full bg-surface text-accent">
+        <span aria-hidden="true" className="absolute top-2.5 right-2.5 flex size-5 items-center justify-center rounded-full bg-surface text-accent">
           <Icon name="check" size={14} stroke={2.4} />
         </span>
       )}
-    </div>
+    </button>
   );
 }
 
@@ -118,10 +125,10 @@ function WindowMaterialSketch({ translucency }: { translucency: number }) {
   // Both samples cover the same backdrop. Scale the blur down for the small window.
   const opacity = 100 - translucency * 0.62;
   return (
-    <div className="relative h-20 w-full max-w-48 overflow-hidden rounded-control border border-line bg-inset">
+    <span className="relative block h-20 w-full max-w-48 overflow-hidden rounded-control border border-line bg-inset">
       <span className="absolute top-2.5 left-2.5 h-8 w-2/3 rounded-card bg-accent/40" />
       <span className="absolute right-2.5 bottom-2.5 h-8 w-1/2 rounded-card bg-ink-3/40" />
-      <div
+      <span
         data-material-translucency={translucency}
         className="absolute inset-x-3 inset-y-3 flex flex-col justify-center gap-1.5 rounded-control border border-line-strong px-3"
         style={{
@@ -131,20 +138,28 @@ function WindowMaterialSketch({ translucency }: { translucency: number }) {
       >
         <span className="h-1 w-2/3 rounded-full bg-ink-2" />
         <span className="h-0.5 w-1/3 rounded-full bg-ink-3" />
-      </div>
-    </div>
+      </span>
+    </span>
   );
 }
 
-export function WindowMaterialPreview({ value, translucency, options }: {
+export function WindowMaterialPreview({ value, translucency, options, onChange, disabled }: {
   value: SurfaceStyle;
   translucency: number;
   options: readonly { v: SurfaceStyle; label: string }[];
+  onChange?: (value: SurfaceStyle) => void;
+  disabled?: boolean;
 }) {
   return (
-    <div className="mx-4 mb-3.5 flex gap-2" data-appearance-preview="surface-style" aria-hidden="true">
+    <div className="mx-4 mb-3.5 flex gap-2" data-appearance-preview="surface-style">
       {options.map(({ v, label }) => (
-        <PreviewSample key={v} label={label} selected={v === value}>
+        <PreviewSample
+          key={v}
+          label={label}
+          selected={v === value}
+          disabled={disabled}
+          onSelect={onChange ? () => onChange(v) : undefined}
+        >
           <WindowMaterialSketch translucency={v === "liquid-glass" ? translucency : 0} />
         </PreviewSample>
       ))}
@@ -152,17 +167,27 @@ export function WindowMaterialPreview({ value, translucency, options }: {
   );
 }
 
-export function TrayHeightPreview({ value }: { value: TrayHeight }) {
+export function TrayHeightPreview({ value, onChange, disabled }: {
+  value: TrayHeight;
+  onChange?: (value: TrayHeight) => void;
+  disabled?: boolean;
+}) {
   return (
-    <div className="mx-4 mb-3.5 flex gap-2" data-appearance-preview="tray-height" aria-hidden="true">
+    <div className="mx-4 mb-3.5 flex gap-2" data-appearance-preview="tray-height">
       {TRAY_HEIGHTS.map((height) => (
-        <PreviewSample key={height} label={`${height}%`} selected={height === value}>
-          <div className="relative h-16 w-full overflow-hidden rounded-control border border-line bg-surface">
-            <div className="flex flex-col gap-1 p-1.5">
+        <PreviewSample
+          key={height}
+          label={`${height}%`}
+          selected={height === value}
+          disabled={disabled}
+          onSelect={onChange ? () => onChange(height) : undefined}
+        >
+          <span className="relative block h-16 w-full overflow-hidden rounded-control border border-line bg-surface">
+            <span className="flex flex-col gap-1 p-1.5">
               <span className="h-0.5 w-2/3 rounded-full bg-ink-3/40" />
               <span className="h-0.5 w-1/2 rounded-full bg-ink-3/40" />
-            </div>
-            <div
+            </span>
+            <span
               data-preview-tray-height={height}
               className={cx(
                 "absolute inset-x-0 bottom-0 flex flex-col items-center gap-1.5 rounded-control border-t p-1",
@@ -173,8 +198,8 @@ export function TrayHeightPreview({ value }: { value: TrayHeight }) {
               <span className="h-0.5 w-1/3 rounded-full bg-ink-3" />
               <span className="h-1 w-2/3 rounded-full bg-ink-3/40" />
               <span className="h-1 w-2/3 rounded-full bg-ink-3/40" />
-            </div>
-          </div>
+            </span>
+          </span>
         </PreviewSample>
       ))}
     </div>

@@ -26,6 +26,8 @@
     <string name="settings_needs_you_auto_open_hint">进入主对话且有待处理事项时自动展开。底部数量胶囊始终保留，可随时手动展开或收起。</string>
     <string name="settings_return_key_sends">按回车发送</string>
     <string name="settings_return_key_sends_hint">回车直接发送，Shift + 回车换行</string>
+    <string name="settings_assistant_token_speed">在助手对话中显示生成速度 (TPS)</string>
+    <string name="settings_assistant_token_speed_hint">在助手对话输入框上方显示实时与上一轮生成速度（tok/s），点按可查看速度详情。Agent 会话默认始终显示。仅保存在本机。</string>
     <string name="settings_agent_icons">Agent 图标</string>
     <string name="settings_agent_icon_backdrop_bare">无底托</string>
     <string name="settings_agent_icon_backdrop_circle">圆形底托</string>

@@ -200,6 +200,54 @@ import Testing
         #expect(controller.confirmedArrangement.visibility(of: SidebarNavigationCatalog.inbox) == .hidden)
     }
 
+    @Test func omissionsSkipGroupedAndMoreEntriesWithoutChangingAccess() async throws {
+        let hub = FakeHub()
+        let layout = #"""
+            {"shown":["inbox"],"hidden":["routines","kb"],"groups":[{"id":"work"}],"assign":{"inbox":"work"}}
+            """#
+        hub.on("GET", Self.path, json: #"""
+            {"pages":\#(layout),"sidebar_omitted":["settings","inbox","routines","machines","home","messages","published","persona"]}
+            """#)
+        let controller = SidebarNavigationController()
+        controller.bind(group: "", linkID: nil, api: hub.client)
+        let event = Data(#"{"type":"navigation","sidebar_omitted":["inbox"]}"#.utf8)
+        guard case .navigation(let frame)? = ServerEvent.decode(event) else {
+            Issue.record("Expected a sidebar-only navigation event")
+            return
+        }
+        await controller.receiveWebSocketFrame(frame, group: "", linkID: nil)?.value
+        let omitted = controller.snapshot.sidebarOmitted
+        let arrangement = controller.confirmedArrangement
+        #expect(!omitted.contains(NavigationPageID(rawValue: "settings")))
+        #expect(SidebarNavigationCatalog.hiddenHubPages(in: arrangement) == [.routines])
+        #expect(arrangement.assign?["inbox"] == "work")
+        #expect(arrangement.visibility(of: SidebarNavigationCatalog.inbox) == .shown)
+        let pages = SidebarNavigationCatalog.availablePages(
+            hasMessages: true, hasStarred: false, hasTodos: true, todosSplit: false,
+            hasPersonalTodos: false, hasHealth: false, extensionPages: []
+        )
+        let visible = SidebarNavigationCatalog.visiblePages(pages, using: arrangement, sidebarOmitted: omitted)
+        #expect(visible.map(\.id) == [SidebarNavigationCatalog.todos])
+        #expect(SidebarNavigationCatalog.resolve(SidebarNavigationCatalog.inbox, in: pages) != nil)
+
+        func card(_ id: String) -> MorePage.Card {
+            .init(id: id, title: id, symbol: Theme.Icon.inbox, color: Theme.Hue.orange, target: .route(.inbox))
+        }
+        let main = ["home", "inbox", "messages", "published-pages", "todos"].map(card)
+        #expect(!SidebarNavigationCatalog.showsEntry("assistant", omitting: omitted))
+        #expect(SidebarNavigationCatalog.showsEntry("settings", omitting: omitted))
+        let more = MorePage.visibleCards(main: main, away: ["routines", "kb"].map(card), omitting: omitted)
+        #expect(more.main.map(\.id) == ["todos"])
+        #expect(more.away.map(\.id) == ["kb"])
+
+        // Restoring a row alone must not publish a change to legacy page visibility.
+        controller.onConfirmedChange = { _, _, _ in Issue.record("Unexpected change to page access") }
+        hub.on("GET", Self.path, json: #"{"pages":\#(layout),"sidebar_omitted":[]}"#)
+        await controller.receiveWebSocketFrame(frame, group: "", linkID: nil)?.value
+        #expect(controller.snapshot.sidebarOmitted.isEmpty)
+        #expect(controller.confirmedArrangement == arrangement)
+    }
+
     @Test func explicitHiddenWinsOverShownAndDefaults() {
         let arrangement = NavigationArrangement(
             order: [SidebarNavigationCatalog.routines, SidebarNavigationCatalog.inbox, SidebarNavigationCatalog.todos],

@@ -830,6 +830,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.ClaudeInteractive != nil {
 			v.ClaudeInteractive = in.ClaudeInteractive
 		}
+		if in.FollowDefaultsAcrossAgents != nil {
+			v.FollowDefaultsAcrossAgents = in.FollowDefaultsAcrossAgents
+		}
 		if in.OwnerReplyApproval != nil {
 			v.OwnerReplyApproval = in.OwnerReplyApproval
 		}

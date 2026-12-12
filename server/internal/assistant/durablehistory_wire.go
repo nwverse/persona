@@ -91,7 +91,11 @@ func (s *Service) historySweep(ctx context.Context, st conversationHistoryStore)
 	s.durableHistory().Sweep(ctx, st)
 }
 func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, machine string, c proto.Session) error {
-	return s.durableHistory().Sync(ctx, st, machine, c)
+	if err := s.durableHistory().Sync(ctx, st, machine, c); err != nil {
+		return err
+	}
+	s.adoptSyncedSpaceConversation(ctx, st, machine, c)
+	return nil
 }
 func (s *Service) historyWake()                       { s.durableHistory().Wake() }
 func (s *Service) historyChanged(machine, sid string) { s.durableHistory().MarkChanged(machine, sid) }
@@ -124,7 +128,6 @@ func withHistoryPageMeta(ctx context.Context, meta *historyPageMeta) context.Con
 		}
 	})
 }
-
 func (s *Service) historySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	if s.devs != nil {
 		if c, ok := s.physicalDevices().Session(machine, sid); ok {
@@ -160,7 +163,6 @@ func (s *Service) historyEligible(ctx context.Context, machine, sid string) bool
 	}
 	return sid == cfg.Main && machine == cfg.mainRouteMachine()
 }
-
 func intValue(p *int) int {
 	if p == nil {
 		return 0
@@ -220,19 +222,21 @@ var _ durablehistory.Host = durableHistoryHost{}
 func (h durableHistoryHost) ConversationAvailable(ctx context.Context, machine, id string) error {
 	return h.s.conversationAvailable(ctx, machine, id)
 }
-
 func (h durableHistoryHost) Eligible(ctx context.Context, machine, sid string) bool {
 	return h.s.historyEligible(ctx, machine, sid)
 }
-
 func (h durableHistoryHost) ListedSession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	return h.s.historySession(ctx, machine, sid)
 }
 
+// AfterHistorySync is the production Sweep/Sync retry for a Space conversation whose first durable page did not exist
+// when it was registered. The optional durablehistory hook calls it after a successful page write.
+func (h durableHistoryHost) AfterHistorySync(ctx context.Context, st durablehistory.PageStore, machine string, c proto.Session) {
+	h.s.adoptSyncedSpaceConversation(ctx, st, machine, c)
+}
 func (h durableHistoryHost) PhysicalAliases(machine string) []string {
 	return h.s.physicalAliases(machine)
 }
-
 func (h durableHistoryHost) SameMachine(a, b string) bool { return h.s.physicalSameMachine(a, b) }
 
 // ListedSessions are machine's sessions as the history sweep reads them: the physical list, each marked an
