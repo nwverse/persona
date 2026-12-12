@@ -28,8 +28,8 @@ const (
 	feedInboxSuggestion = "inbox_suggestion" // inbox_handoff_card.go: ref: the inbox item id
 )
 
-// feedNotice is the feed's kind for a line the hub writes (ref: the to-do id of a task notice). It is the wire's const
-// now, assistantwire.FeedNotice, which the root's schedule_ready.go forwards too.
+// feedNotice is the feed's kind for a line the hub writes (ref: the to-do id of a task notice). It is
+// assistantwire.FeedNotice, which the root's schedule_ready.go forwards too.
 const feedNotice = assistantwire.FeedNotice
 
 // feedPage is the most cards a page of the feed holds (the root's tasks.go).
