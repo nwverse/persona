@@ -3,6 +3,7 @@ import { ResourceRow, Wire } from './Wire';
 import { memberKey, memberRowKey, reportedTags, sameTags, tagsStillMatch, withConversationTags } from './ConversationMembership';
 import type { RosterMembershipRead } from './ConversationMembership';
 import type { HubRepository } from './HubRepository';
+import type { MutationRecord } from './MutationStore';
 import { GROUP_COLORS, GROUPS_MAX, groupNameError, makeConversationGroup, movedConversationTags, readConversationGroups } from '../core/ConversationGroups.ts';
 import type { ConversationGroup, GroupColor } from '../core/ConversationGroups.ts';
 import { generateClientUuidV4 } from '../core/PinnedProgressModel.ts';
@@ -342,6 +343,37 @@ export class ConversationGroupActions {
     void this.refresh(this.owner);
   }
 
+  // Resolve only the three conditional group routes. Never replay a journal body.
+  private async groupReceipts(owner: GroupOwner, valid: () => boolean): Promise<MutationRecord[]> {
+    const journal = owner.repo.mutations;
+    const unknown: MutationRecord[] = [];
+    if (!journal || !owner.manager || !owner.client.features.includes('client_ops')) return unknown;
+    for (const record of journal.blocked()) {
+      const groupRoute = record.method === 'POST' ? record.path === groupRenamePath :
+        record.method === 'PUT' && (record.path === groupSettingsWritePath ||
+          /^\/api\/v1\/assistant\/conversations\/[^/?#]+\/group$/.test(record.path));
+      if (!groupRoute || (record.state !== 'unknown' && !record.confirmedPending)) continue;
+      const current = (): boolean => valid() && journal.record(record.id) === record &&
+        (record.state === 'unknown' || record.confirmedPending);
+      if (!current()) continue;
+      try {
+        const result = await owner.request('/api/v1/ops/' + encodeURIComponent(record.id), 'GET', {}, current);
+        if (!current()) continue;
+        const id = Wire.text(result, 'id');
+        const query = Wire.text(Wire.object(result, 'target'), 'query');
+        if ((id && id !== record.id) || (query && query !== 'manager=' + encodeURIComponent(owner.manager))) continue;
+        const state = Wire.text(result, 'state');
+        if (!['pending', 'unknown', 'done', 'failed'].includes(state)) continue;
+        if (record.state !== state || (state === 'unknown' && record.requiresReceipt)) {
+          await journal.finish(record, state, current);
+        }
+        if (state === 'unknown' && current()) unknown.push(record);
+      } catch (_) { /* A missing or unreadable receipt still blocks its own route. */ }
+    }
+    if (valid()) owner.client.unresolvedWrites = journal.blocked();
+    return unknown;
+  }
+
   async refresh(owner: GroupOwner): Promise<boolean> {
     if (!this.current(owner) || this.busy) return false;
     const seq = ++this.readSequence, roster = owner.client.rosterMembershipRead;
@@ -353,6 +385,8 @@ export class ConversationGroupActions {
     }
     const valid = (): boolean => this.current(owner) && seq === this.readSequence;
     try {
+      const unknown: MutationRecord[] = owner.repo.mutations?.blocked().length ? await this.groupReceipts(owner, valid) : [];
+      if (!valid()) return false;
       const result = await owner.request(groupSettingsPath, 'GET', {}, valid);
       if (!valid()) return false;
       const manager = Wire.text(result, 'manager');
@@ -363,6 +397,17 @@ export class ConversationGroupActions {
       this.supported = snapshot.supported;
       this.loadFailed = false;
       if (!snapshot.supported) this.editor = undefined;
+      // This read follows the receipt check. It authorizes a new compare-and-set,
+      // never a claim that the earlier mutation succeeded.
+      const journal = owner.repo.mutations;
+      if (journal && snapshot.supported && manager === owner.manager && unknown.length > 0) {
+        for (const record of unknown) {
+          if (!valid()) return false;
+          await journal.acknowledge(record.id, () => valid() && journal.record(record.id) === record);
+        }
+        if (!valid()) return false;
+        owner.client.unresolvedWrites = journal.blocked();
+      }
       return true;
     } catch (_) {
       if (valid()) { this.loadFailed = true; this.supported = false; }
@@ -434,7 +479,16 @@ export class ConversationGroupActions {
     groups: ConversationGroup[], tags: Map<string, string[]>, admit: () => boolean): Promise<string> {
     const owner = snapshot.owner;
     if (!this.editable(owner) || this.busy || !admit()) return 'request_updated';
-    if (owner.client.operationBlocked(path)) return 'pending_action';
+    if (owner.client.operationBlocked(path)) {
+      // A pending receipt can turn unknown after the last sidebar bind. Recheck
+      // on explicit intent, but never dispatch using the pre-refresh snapshot.
+      if (owner.repo.mutations?.blocked().some((r: MutationRecord) => r.path === path &&
+        (r.state === 'unknown' || r.confirmedPending))) {
+        await this.refresh(owner);
+        if (!this.current(owner) || !owner.client.operationBlocked(path)) return 'request_updated';
+      }
+      return 'pending_action';
+    }
     // The pre-optimistic display is only a rollback target, never the write precondition.
     const previous = this.groups;
     const operationId = generateClientUuidV4();

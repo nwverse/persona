@@ -82,12 +82,16 @@ describe("atomic conversation group writes", () => {
     expect(body()).toEqual({ group: "", expected_conversation_groups: [a] });
   });
 
-  it.each(["409", "interrupted 409", "unmarked 503", "delivered:none", "delivered:unknown", "dropped response"])("only uncertain delivery can be confirmed by a matching fresh read (%s)", async mode => {
+  it.each(["409", "interrupted 409", "unmarked 503", "delivered:none", "delivered:unknown", "dropped response", "202:pending", "202:unknown", "202:delivered"])("only uncertain delivery can be confirmed by a matching fresh read (%s)", async mode => {
     const action = capture()!;
     vi.useFakeTimers();
     fetcher.mockImplementation(async (_url, init) => {
       if (init?.method !== "PUT") return fresh();
       remote.conversation_groups = [b]; // Also possible after a refusal: another client made the same change.
+      if (mode.startsWith("202:")) {
+        const state = mode.split(":")[1];
+        return Response.json(state === "delivered" ? { delivered: "unknown" } : { state }, { status: 202 });
+      }
       if (mode === "409") return conflict();
       if (mode === "interrupted 409") { const r = conflict(); r.text = async () => { throw new TypeError("connection lost"); }; return r; }
       if (mode === "dropped response") throw new TypeError("Failed to fetch");
@@ -98,7 +102,7 @@ describe("atomic conversation group writes", () => {
     await vi.runAllTimersAsync();
     await result;
     expect(getState().assistant?.conversation_groups).toEqual([b]);
-    const uncertain = mode === "delivered:unknown" || mode === "dropped response";
+    const uncertain = mode.startsWith("202:") || mode === "delivered:unknown" || mode === "dropped response";
     expect(!!lastUndo()).toBe(uncertain);
     expect(toast.mock.calls.some(([, tone]) => tone === "error")).toBe(!uncertain);
     const reads = fetcher.mock.calls.filter(([url]) => url === "/api/v1/assistant");

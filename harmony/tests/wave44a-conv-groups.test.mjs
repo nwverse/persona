@@ -190,6 +190,73 @@ function groupRepository(manager, transport) {
   return new HubRepository({ managerId: manager, hubId: 'test-hub' }, local, () => {}, manager, transport);
 }
 
+test('only a fresh read after an unknown group receipt releases the persisted route', async t => {
+  for (const [path, method, reply] of [
+    [listPath, 'PUT', 'unknown'], [renamePath, 'POST', 'in_doubt'],
+    ['/api/v1/assistant/conversations/chat%2F1/group', 'PUT', 'unknown']
+  ]) await t.test(path, async () => {
+    const { client, actions, snapshot } = await fixture();
+    const values = new Map(), events = [];
+    let status = 'unknown', profile = 'failed', sends = 0, manager = 'desk';
+    const transport = { async request(url, verb, raw, id) {
+      if (verb !== 'GET') {
+        sends++;
+        if (sends > 1) return JSON.stringify({ ok: true, changed: true });
+        if (reply === 'in_doubt') throw new HttpFailure(502, 'assistant_in_doubt', true, false);
+        return JSON.stringify({ state: 'unknown' });
+      }
+      events.push(url);
+      if (url.startsWith('/api/v1/ops/')) return JSON.stringify({ id: url.split('/').pop(), state: status, target: { query: 'manager=' + manager } });
+      if (profile === 'failed') throw new Error('offline');
+      return JSON.stringify({ manager: 'desk', conversation_groups_conditional: profile !== 'legacy',
+        conversation_groups: [one], conversations: [{ session_id: 'chat/1', machine_id: 'computer', tags: ['One'] }] });
+    } };
+    const reopen = async () => {
+      const local = { get: async k => values.get(k) || '', put: async (k, v) => values.set(k, v), remove: async k => values.delete(k) };
+      const repo = new HubRepository({ managerId: 'desk', hubId: 'test-hub' }, local,
+        () => { client.unresolvedWrites = repo.mutations.blocked(); }, 'desk', transport);
+      await repo.mutations.load();
+      client.unresolvedWrites = repo.mutations.blocked();
+      client.repo = () => repo;
+      client.features = ['client_ops'];
+      client.operationBlocked = route => client.unresolvedWrites.some(record => record.path === route);
+      return repo;
+    };
+    const first = await reopen();
+    await assert.rejects(first.call(path, method, { expected_conversation_groups: [one, two] }, '44000000-0000-4000-8000-000000000042'));
+    const uncertain = first.mutations.blocked()[0];
+    assert.equal(uncertain.state, 'unknown');
+    const other = await first.mutations.begin('/api/v1/sessions/box/1/messages', 'POST', '', '44000000-0000-4000-8000-000000000043');
+    await first.mutations.finish(other, 'unknown');
+    const journal = (await reopen()).mutations;
+    actions.bind(client); await nextTurn();
+    assert.equal(client.operationBlocked(path), true);
+    profile = 'legacy';
+    await actions.refresh(actions.owner);
+    assert.equal(client.operationBlocked(path), true);
+    profile = 'current'; manager = 'other';
+    await actions.refresh(actions.owner);
+    assert.equal(client.operationBlocked(path), true);
+    manager = 'desk'; status = 'pending';
+    await actions.refresh(actions.owner);
+    assert.equal(client.operationBlocked(path), true);
+    status = 'unknown';
+    events.length = 0;
+    if (path === listPath) assert.equal(await actions.create(snapshot(), 'Later', 'green'), 'request_updated');
+    else assert.equal(await actions.refresh(actions.owner), true);
+    assert.deepEqual(events, ['/api/v1/ops/' + uncertain.id, '/api/v1/assistant']);
+    assert.equal(client.operationBlocked(path), false);
+    assert.equal(journal.record(uncertain.id).state, 'checked');
+    assert.equal(journal.record(other.id).state, 'unknown');
+    assert.equal(sends, 1, 'a read must never replay the write');
+    assert.deepEqual(snapshot().groups, [one]);
+    const again = await reopen();
+    assert.equal(again.mutations.record(uncertain.id).state, 'checked');
+    await again.call(path, method, { expected_conversation_groups: [one] }, '44000000-0000-4000-8000-000000000044');
+    assert.equal(sends, 2);
+  });
+});
+
 test('every group route passes its exact snapshot, manager and own stable v4 ID through the real repository and journal', async () => {
   const { client, actions, target, snapshot } = await fixture();
   const calls = [];

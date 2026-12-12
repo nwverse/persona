@@ -533,3 +533,31 @@ func TestChannelSettlementPostgresLostCommitAndRead(t *testing.T) {
 func TestChannelDefaultsPostgresDeletionWins(t *testing.T) {
 	grouptest.CheckDeletionWins(t, channelManagerForGroups)
 }
+
+func TestChannelSettlementPostgresFirstInsertRolledBack(t *testing.T) {
+	store := openChannelDB(t, newMigratedDatabase(t, db.ManagerSet))
+	s, _, _ := admissionChannelService(t, true, store)
+	c := &s.chans
+	c.mu.Lock()
+	// A lost COMMIT on the very first insert can leave no row. Missing state
+	// after an existing revision, on the other hand, cannot prove rollback.
+	c.settlement = &channelSettlementFence{before: 1}
+	c.stLoaded = false
+	blocked := !s.recoverChannelSettlementLocked(t.Context()) && c.settlement != nil && !c.stLoaded
+	c.settlement = &channelSettlementFence{before: 0}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	onError := !s.recoverChannelSettlementLocked(cancelled) && c.settlement != nil && !c.stLoaded
+	s.loadChannelStateLocked(t.Context())
+	recovered := c.stLoaded && c.settlement == nil && len(c.st.Runs) == 0 && len(c.st.ChannelAnchor) == 0
+	c.mu.Unlock()
+	if !blocked || !onError || !recovered {
+		t.Fatalf("missing prior row blocked=%t, failed read blocked=%t, first rollback recovered=%t", blocked, onError, recovered)
+	}
+	next, err := s.admitChannelMessage(t.Context(), "examplechat", channel.Message{
+		ID: "after-rollback", Thread: "topic", Text: "Next message", MachineID: "worker",
+	}, "")
+	if err != nil || next == nil {
+		t.Fatalf("next admission after rollback: %v", err)
+	}
+}

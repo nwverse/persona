@@ -7381,7 +7381,11 @@ export class ClientModel {
         if (!this.owns(generation, scope)) return;
         const state = Wire.text(result, 'state');
         if (['done', 'failed', 'unknown', 'pending'].includes(state)) {
-          if (repo.mutations?.blocked().some((item: MutationRecord) => item.id === record.id)) await repo.mutations?.finish(record, state);
+          const journal = repo.mutations;
+          // A concurrent authoritative refresh may acknowledge this exact row while the write waits its turn.
+          if (journal && journal.record(record.id) === record) {
+            await journal.finish(record, state, () => this.owns(generation, scope) && journal.blocked().includes(record));
+          }
           const entry = (await new ChatDraftStore(this.local).list(scope)).find((item: ChatOutboxEntry) => item.id === record.id);
           if (entry) { if (state === 'done') await this.completeLocalDelivery(entry, scope); else await new ChatDraftStore(this.local).settle(scope, entry.id, state); }
         }

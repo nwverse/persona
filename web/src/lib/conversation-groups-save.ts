@@ -44,12 +44,14 @@ async function write(action: GroupWriteContext, mutation: Mutation): Promise<Ass
     let mayHaveCommitted = false;
     let failure: unknown;
     try {
-      const answer = await apiOp<{ ok: boolean; changed: boolean }>(path, {
+      const answer = await apiOp<{ ok?: boolean; changed?: boolean; state?: string; delivered?: string }>(path, {
         opId: action.opId, method, json: { ...body, expected_conversation_groups: expected },
         token: scope.token, tokenOwner: scope.owner, headers: { [MANAGER_HEADER]: scope.manager },
         isAuthContextCurrent: () => groupWriteCurrent(action),
       });
-      mayHaveCommitted = answer?.ok === true && typeof answer.changed === "boolean" && (!changeExpected || answer.changed);
+      // A 202 receipt is inconclusive. Only the fresh, matching profile below can confirm it.
+      mayHaveCommitted = answer?.state === "pending" || answer?.state === "unknown" || answer?.delivered === "unknown"
+        || (answer?.ok === true && typeof answer.changed === "boolean" && (!changeExpected || answer.changed));
     } catch (error) {
       failure = error;
       mayHaveCommitted = unknownDelivery(error);
