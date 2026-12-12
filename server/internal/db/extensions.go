@@ -3,7 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
-	t "errors"
+	"errors"
 	"slices"
 	"strings"
 	"time"
