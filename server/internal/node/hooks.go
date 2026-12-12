@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/writeboundary"
@@ -337,6 +338,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		}
 		params := mcpToolsParams(req.Input, mcpSID, assistant, guest)
 		params.WithSOTASurface = req.WithSOTASurface
+		params.WithSOTASurfaceScene = req.WithSOTASurfaceScene
 		params.SOTAClient = req.SOTAClient
 		params.CallerCwd = callerCwd
 		// A supervision round's process asks for its narrower set (assistant_round.go); a manager that does not know
@@ -729,7 +731,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	if in.HookEventName == "PreToolUse" {
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
 			session := n.canonicalAssistantSession(in.SessionID)
-			if !n.localToolVisible(ctx, session, name) {
+			if !n.localToolVisibleThrough(ctx, session, name, toolfold.SOTAAuthority(name)) {
 				return preToolDecision("deny", i18n.Err("assistant-tool_visibility.refused").Error()), nil
 			}
 		}

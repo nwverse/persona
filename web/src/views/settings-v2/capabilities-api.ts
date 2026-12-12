@@ -89,6 +89,7 @@ export interface ToolSurfaceConfig {
   effective_mode: ToolSurfaceMode;
   source: "default" | "settings" | "manager_file" | "load_all_tools";
   file_mode?: ToolSurfaceMode;
+  includes_directions?: boolean;
 }
 
 export interface CapabilityPin {
