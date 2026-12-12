@@ -263,6 +263,38 @@ function modelRead(leaf = {}, choices = [modelChoices]) {
   return { ...read, entryPresentation: true, recommendation: { ...nativeRecommendation, entry_choices: choices } };
 }
 
+test('entry choices inherit per leaf in scope order, independent of recommendation order', () => {
+  const region = { id: composerID, entries: [model, attach], variants: [] };
+  const global = { ...modelTarget, scope: 'global', slots: ['inline'], variants: ['full'], visibilities: ['pinned'] };
+  const compact = { ...modelTarget, scope: 'compact', variants: ['compact'], visibilities: ['more'] };
+  const attachment = { ...modelTarget, scope: 'global', id: attach, slots: ['more'] };
+  for (const leaf of ['slots', 'variants', 'visibilities']) {
+    const read = modelRead({}, [{ ...modelTarget, [leaf]: [] }, compact, global, attachment]);
+    const projected = projectUIPlacements(read.layout, read.recommendation, region, 'compact');
+    assert.deepEqual(projected.entry_choices, [
+      { ...global, ...compact, scope: modelTarget.scope, [leaf]: [] },
+      { ...attachment, scope: modelTarget.scope },
+    ]);
+  }
+});
+
+test('the model editor uses inherited variants but writes only to the current Harmony scope', () => {
+  const client = { ...modelTarget, slots: [], variants: undefined };
+  const read = modelRead({}, [
+    { ...modelChoices, scope: 'global' },
+    { ...modelTarget, scope: 'compact', variants: ['compact'] },
+    client,
+  ]);
+  assert.deepEqual(composerModelEditor(read, 'regular'), { variant: 'full', choices: ['full', 'compact'] });
+  assert.deepEqual(composerModelEditor(read, 'compact'), { variant: 'full', choices: ['compact'] });
+  assert.equal(composerModelVariantPatch(read, 'compact', 'full'), undefined);
+  assert.deepEqual(composerModelVariantPatch(read, 'compact', 'compact').operations,
+    [{ op: 'set_entry_variant', target: modelTarget, variant: 'compact' }]);
+  client.variants = [];
+  assert.equal(composerModelEditor(read, 'compact'), undefined);
+  assert.equal(composerModelVariantPatch(read, 'compact', 'compact'), undefined);
+});
+
 test('the native picker defaults to full and only a negotiated accepted compact leaf shortens it', () => {
   const style = read => composerModelVariant(conversationActionLayout(read, 'compact', 'composer'));
   for (const read of [undefined, nativeRead(), modelRead(), modelRead({ variant: 'full' }),
@@ -282,7 +314,7 @@ test('the native picker defaults to full and only a negotiated accepted compact 
 test('the model style control and PATCH require negotiated choices for this window, region, entry and host', () => {
   for (const read of [nativeRead(), { ...nativeRead(), entryPresentation: true },
     { ...modelRead(), entryPresentation: false }, modelRead({}, []), modelRead({}, [modelTarget]),
-    ...[{ scope: 'web:compact' }, { scope: 'compact' }, { scope: 'harmony:regular' }, { region_id: footerID },
+    ...[{ scope: 'web:compact' }, { scope: 'regular' }, { scope: 'harmony:regular' }, { region_id: footerID },
       { id: local }, { variants: ['future'] }].map(fields => modelRead({}, [{ ...modelChoices, ...fields }]))]) {
     assert.equal(composerModelEditor(read, 'compact'), undefined);
     assert.equal(composerModelVariantPatch(read, 'compact', 'compact'), undefined);

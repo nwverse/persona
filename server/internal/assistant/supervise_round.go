@@ -64,9 +64,9 @@ func toolSetOf(ctx context.Context) string {
 // computers and agents, an agent's cards, the knowledge base, the tasks' plans, reviews and scope, a conversation's
 // words), and the ones its prompts point it to: ask_escalate for a card (the supervision instructions), task_decided for
 // a decision_reply entry (its message asks it to confirm the owner's answer with it, and the tool lets the background
-// supervisor record it), todo_get where its message says what crosses rounds is kept, and todo_list, agents_list,
-// list_followups and kb_get where the snapshot leaves items out. lark_search, or larkcli_search from the lark-cli
-// connector, is listed when the install gives it.
+// supervisor record it), task_get and its legacy alias todo_get where its message says what crosses rounds is kept,
+// and task_list (with todo_list), agents_list, list_followups and kb_get where the snapshot leaves items out.
+// lark_search, or larkcli_search from the lark-cli connector, is listed when the install gives it.
 // roundTools keeps them in the order of the lists they come from, so the cached prefix stays the same from round to
 // round. Every tool a round's own message names is here, and the descriptions of these tools and the background
 // supervisor's context name the others only in passing. The other tools the supervision instructions name are left out,
@@ -85,7 +85,7 @@ func toolSetOf(ctx context.Context) string {
 var roundToolNames = []string{"notify_user", "supervision_finish", "schedule_followup", "list_followups", "cancel_followup",
 	"machines_list", "agents_list", "agent_read", "agent_send", "agent_interrupt", "agent_archive", "interaction_answer",
 	"ask_escalate", "kb_search", "kb_get", "kb_update", "conversation_read", "task_plan", "task_review", "task_scope",
-	"task_decided", "todo_get", "todo_list", "lark_search", "larkcli_search", expandEventTool}
+	"task_decided", "task_get", "todo_get", "task_list", "todo_list", "lark_search", "larkcli_search", expandEventTool}
 
 // roundTools are the tools of list a round lists, in list's order.
 func roundTools(list []proto.Tool) []proto.Tool {

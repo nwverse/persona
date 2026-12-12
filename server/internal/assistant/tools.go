@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -1060,6 +1061,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var a struct {
 			Machine           string             `json:"machine"`
 			Cwd               string             `json:"cwd"`
+			Workspace         *TaskWorkspace     `json:"workspace"`
 			Prompt            string             `json:"prompt"`
 			AgentNotes        []string           `json:"agent_notes"`
 			DistinctFrom      []TaskDistinctFrom `json:"distinct_from"`
@@ -1111,9 +1113,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("%w; no agent was started", models.CheckStartHostName(a.Host))
 		}
 		a.Pool = strings.TrimSpace(a.Pool)
-		if a.Pool == "" && strings.TrimSpace(a.Machine) == "" {
-			return "", i18n.Err("assistant-execution.err_start_destination")
-		}
 		origin := s.callerOrigin(ctx, self)
 		intent := PlanTask{Prompt: a.Prompt, DistinctFrom: a.DistinctFrom}
 		if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -1146,6 +1145,19 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			a.Speed = tmp.Speed
 			a.PermissionMode = tmp.Permission
 		}
+		dispatch := PlanTask{Cwd: a.Cwd, Machine: a.Machine, Workspace: a.Workspace}
+		if err := s.normalizeDispatchWorkspace(ctx, machine, self, &dispatch); err != nil {
+			return "", fmt.Errorf("%w; no agent was started", err)
+		}
+		if dispatch.spaceWorkspace() && a.Machine != "" && s.canonical(a.Machine) != s.canonical(dispatch.Machine) {
+			return "", i18n.Err("assistant-tasks_workspace.space_host_required")
+		}
+		if a.Machine == "" || dispatch.spaceWorkspace() {
+			a.Machine = dispatch.Machine
+		}
+		if a.Pool == "" && strings.TrimSpace(a.Machine) == "" {
+			return "", i18n.Err("assistant-execution.err_start_destination")
+		}
 		am, ok := s.machineByName(ctx, a.Machine)
 		if !ok {
 			return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, s.machineIDs(ctx))
@@ -1158,8 +1170,26 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("%w; no agent was started", err)
 		}
 		a.Cwd = proto.ExpandHome(a.Cwd, am.Home)
-		if assistantWorkspace(am, a.Cwd) {
+		if !dispatch.spaceWorkspace() && !dispatch.scratchWorkspace() && assistantWorkspace(am, a.Cwd) {
 			return "", i18n.Err("rpc-errors.agent_assistant_workspace")
+		}
+		if dispatch.spaceWorkspace() || dispatch.scratchWorkspace() {
+			dispatch.Machine = am.ID
+			dispatch.ReservedTodoID = "todo_" + randomHex(8)
+			if dispatch.spaceWorkspace() {
+				res, err := s.prepareSpaceWorkspace(ctx, &dispatch, false)
+				if err != nil {
+					return "", fmt.Errorf("%w; no agent was started", err)
+				}
+				a.Cwd = res.Path
+				a.Prompt = s.withSpaceTaskPrompt(ctx, a.Prompt, dispatch.Workspace, res, false)
+			} else {
+				res, err := s.prepareScratchWorkspace(ctx, &dispatch, false)
+				if err != nil {
+					return "", fmt.Errorf("%w; no agent was started", err)
+				}
+				a.Cwd = res.Path
+			}
 		}
 		callerSpace := ""
 		if self != "" && s.settings(ctx).Main != self {
@@ -1227,10 +1257,18 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.AgyMode != "" && fit.Agent == agentprompt.Antigravity {
 			where += " · agy_mode=" + a.AgyMode
 		}
-		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, a.Prompt, where+"\n\n"+a.Prompt, withoutSecretEnv(args)); err != nil {
-			return "", err
-		} else if !ok {
-			return outboundNotDone(outcome, "The user declined on the phone: no agent was started.", "no agent was started"), nil
+		// A managed Space worker on the Space host stays inside that Space and inherits its categories: the owner's
+		// current request is the confirmation, so do not ask again. Another computer, another Space and every outward
+		// send keep the existing boundary check.
+		internalSpaceStart := dispatch.spaceWorkspace() && callerSpace != "" && dispatch.Workspace != nil &&
+			dispatch.Workspace.Space == callerSpace && s.canonical(am.ID) == s.canonical(dispatch.Machine) &&
+			s.canonical(am.ID) == s.canonical(machine) && s.verifiedOwnerRequestTurn(ctx, machine, self)
+		if !internalSpaceStart {
+			if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, a.Prompt, where+"\n\n"+a.Prompt, withoutSecretEnv(args)); err != nil {
+				return "", err
+			} else if !ok {
+				return outboundNotDone(outcome, "The user declined on the phone: no agent was started.", "no agent was started"), nil
+			}
 		}
 		var res struct {
 			Session proto.Session `json:"session"`
@@ -1308,6 +1346,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if note != "" {
 			note = " Note: " + note + "."
 		}
+		// This start counts in other conversations' duplicate hints from here, its hand-off card included, until it
+		// returns (#30249); its own hint is read right before the start.
+		todoTitle, _ := s.taskTitle(ctx, "", a.Prompt)
+		defer s.tasks.starting.Add(self, duphints.NewTask(am.ID, a.Cwd, todoTitle, a.Prompt, nil), time.Now(), len(a.SecretEnv) > 0)()
 		// Secrets for this run (secret_handoff.go): checked, then asked on the card, for the computer and launcher it
 		// starts with; resolved and staged right before the start.
 		var hand *secretHandoff
@@ -1377,8 +1419,22 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// list failing is non-fatal: it just means an unknown result cannot be turned into an adoption. It gets
 		// its own short bound, so a slow list cannot spend the start's wait before the start is even sent.
 		lctx, lcancel := context.WithTimeout(sctx, agentStartListTimeout)
-		knownIDs := s.knownSessionIDs(lctx, am.ID)
+		knownIDs, before := s.knownSessionIDs(lctx, am.ID)
 		lcancel()
+		// Work like this on the computer in any conversation, from the same list: said with the answer, never refusing
+		// the start (#30249).
+		dups := s.startDuplicates(ctx, self, PlanTask{Machine: am.ID, Cwd: a.Cwd, Title: todoTitle, Prompt: a.Prompt, DistinctFrom: a.DistinctFrom}, before)
+		// The secrets' values are read and checked before the to-do is made: one its provider cannot give, or one
+		// secret_env cannot carry (too short to hide in the Agent's output), stops the start with no to-do left behind
+		// (#30248). They are staged right before the start, below, and zeroed on every way out.
+		var values *handoffValues
+		if hand != nil {
+			var answer string
+			if values, answer = s.handoffResolve(sctx, hand, approvedBy); values == nil {
+				return answer, nil
+			}
+			defer values.wipe()
+		}
 		// The to-do predates the start. If the answer is lost, the node's creation_id still links the session back to
 		// this card instead of leaving untracked work or adopting an unrelated session (#5732).
 		task, told, tracked := s.prepareAgentTask(sctx, self, am, a.Cwd, a.Prompt, params["tab_name"], origin, intent.DistinctFrom, resolved.TaskCardBody())
@@ -1435,14 +1491,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["session_id"] = expectID
 		}
 		s.setPlanThen(ctx, am.ID, params)
-		var values *handoffValues
-		if hand != nil {
-			var answer string
-			if values, answer = s.handoffResolve(sctx, hand, approvedBy); values == nil {
-				failBeforeStart("the secret hand-off was not completed; no agent was started")
-				return answer, nil
-			}
-			defer values.wipe()
+		if values != nil {
 			if params["secret_ticket"], err = values.stage(sctx); err != nil {
 				err = fmt.Errorf("the secrets could not be staged on %s: %v; no agent was started", am.Name, err)
 				failBeforeStart(err.Error())
@@ -1490,7 +1539,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if startResultUnknown(err) {
 				// The node may already have the session and a running agent although the answer never came back:
 				// do not report failure (the model would start it again, duplicating the run).
-				return s.startedWithoutAnswer(ctx, decision, am, picked, fit.Snapshot, a.Cwd, note, expectID, knownIDs, task, told, params["tab_name"].(string), a.Prompt, startRun), nil
+				return s.startedWithoutAnswer(ctx, decision, am, picked, fit.Snapshot, a.Cwd, note, expectID, knownIDs, task, told, params["tab_name"].(string), a.Prompt, startRun) + dups, nil
 			}
 			if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(err.Error()), 200), startRun); ferr != nil {
 				s.logf("task %s: fail: %v", task.ID, ferr)
@@ -1520,7 +1569,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		warning := agentStartTaskWarning(closedDuringStart, linkErr)
 		note += dispatchcap.EchoLaunchPermission(params, resolved.Capability, resolved.LegacyMode)
 		return finish(fmt.Sprintf("Started on %s in %s: session %s, a task of this conversation (its card is in the conversation; "+
-			"%s).%s", am.Name, a.Cwd, res.Session.SessionID, told, note) + warning), nil
+			"%s).%s", am.Name, a.Cwd, res.Session.SessionID, told, note) + warning + dups), nil
 	}
 	if slices.Contains(toolfold.TaskKernelToolNames, name) {
 		return s.toolKernelTask(ctx, machine, self, name, args)
@@ -1713,18 +1762,18 @@ func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement,
 		task.ID, note)
 }
 
-// knownSessionIDs is the machine's session ids before a start; nil when the list could not be read (no heuristic
-// adoption, though an exact expectID can still be reconciled).
-func (s *Service) knownSessionIDs(ctx context.Context, machine string) map[string]bool {
+// knownSessionIDs is the machine's session ids before a start, with the list read; nil ids when the list could not be
+// read (no heuristic adoption, though an exact expectID can still be reconciled).
+func (s *Service) knownSessionIDs(ctx context.Context, machine string) (map[string]bool, []proto.Session) {
 	list, err := s.sessions(ctx, machine)
 	if err != nil {
-		return nil
+		return nil, list
 	}
 	ids := make(map[string]bool, len(list))
 	for _, sess := range list {
 		ids[sess.SessionID] = true
 	}
-	return ids
+	return ids, list
 }
 
 // adoptStartedSession lives in session_adopt.go: exact match on the start's own session id, then a heuristic that

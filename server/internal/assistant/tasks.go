@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
+	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -510,6 +511,9 @@ type tasksState struct {
 	// (todo_id, takeTodoForTask: taking). A message on the card that would start another waits for that one and goes
 	// to the agent it started (routeAfterStart).
 	retrying map[string]*taskStart
+	// starting: the agent_start calls on their way, for the duplicate hints of other conversations' starts
+	// (startDuplicates); under its own lock.
+	starting duphints.Starts
 	// taking: the start a plan taking a to-do over claimed, by to-do, ended with its reusing hold (releaseTakenTodo).
 	taking map[string]*taskStart
 	// outcomes: the completions whose outcome was recorded (todo_outcome.go, outcomeKey).
@@ -1298,7 +1302,7 @@ func (s *Service) aliasTaskWorktreeStatus(machine, srcDir, aliasDir string) {
 func (s *Service) resolveTaskRepo(ctx context.Context, t *PlanTask) {
 	dir := taskRunDir(*t)
 	t.Repo, t.repoOf = "", t.Machine+"\x00"+proto.NodeClean(dir)
-	if t.scratchWorkspace() {
+	if t.scratchWorkspace() || t.spaceWorkspace() {
 		return
 	}
 	st := t.cwdStatus

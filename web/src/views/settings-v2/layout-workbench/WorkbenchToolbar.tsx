@@ -3,7 +3,7 @@ import { t } from "../../../i18n";
 import type { UIPlacementScope } from "../../../lib/ui-placements-wire";
 import { Icon } from "../../../ui/icons";
 import { setTheme } from "../../theme";
-import { WORKBENCH_DOMAINS, WORKBENCH_REGIONS } from "../interface-layout-catalog";
+import { WORKBENCH_DOMAINS } from "../interface-layout-catalog";
 import { COPY_TARGET_OPTIONS, resolveEffectiveScope } from "../interface-layout-model";
 import { HistoryPopover } from "./HistoryPopover";
 import { RestoreAllDialog } from "./RestoreAllDialog";
@@ -67,7 +67,7 @@ export function WorkbenchToolbar({
     restoreOpen,
     restoreAlignRight,
   } = navigation.toolbar;
-  const { assistantName, activeRegion, totalHiddenCount } = layout;
+  const { assistantName, activeRegion, visibleRegions, totalHiddenCount } = layout;
   const {
     resetPlan,
     openRestoreDialog,
@@ -104,18 +104,18 @@ export function WorkbenchToolbar({
             >
               <Icon name={activeRegion.icon} size={13} stroke={1.9} />
               <span className="uil-region-trigger-label">{t(activeRegion.titleKey)}</span>
-              <span className="uil-region-trigger-count">{WORKBENCH_REGIONS.length}</span>
+              <span className="uil-region-trigger-count">{visibleRegions.length}</span>
               <Icon name="chevron" size={11} stroke={2} />
             </button>
             {locateOpen && (
               <div className="uil-locate-menu" role="listbox" aria-label={t("settings-ui-layout.locate_area")}>
                 {WORKBENCH_DOMAINS.map((domain) => {
-                  const domainRegions = WORKBENCH_REGIONS.filter((r) => r.domain === domain.id);
+                  const domainRegions = visibleRegions.filter(({ region }) => region.domain === domain.id);
                   if (!domainRegions.length) return null;
                   return (
                     <div key={domain.id} className="uil-locate-group">
                       <div className="uil-locate-group-label">{t(domain.titleKey)}</div>
-                      {domainRegions.map((region) => {
+                      {domainRegions.map(({ region }) => {
                         const isCurrent = region.id === activeRegion.id;
                         return (
                           <button

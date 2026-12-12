@@ -500,6 +500,10 @@
     <string name="settings_ready_phone_header">このスマホ</string>
     <string name="settings_layout_message_actions">メッセージ操作</string>
     <string name="settings_layout_composer_tools">入力ツール</string>
+    <string name="settings_layout_model_full">名前を表示</string>
+    <string name="settings_layout_model_compact">コンパクト</string>
+    <string name="settings_layout_model_restore">モデルの表示を元に戻す</string>
+    <string name="settings_layout_model_example">Sonnet</string>
     <string name="settings_layout_toolbar">ツールバーに表示</string>
     <string name="settings_layout_restore_section">このセクションを既定に戻す</string>
     <string name="settings_layout_move_up">上へ移動</string>

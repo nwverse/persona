@@ -124,6 +124,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
 
   useEffect(() => {
     setRegionPopover(null);
+    setFloatBar(null);
   }, [scene, formFactor]);
 
   // Close menus / float bar / region popover on outside click or Escape; Esc also exits fullscreen workbench.

@@ -2141,6 +2141,11 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 ## ego cookies (2026-11-04, #1304)
 
 - **`task.cdp` permits only Target / Browser**: cookies use page `page.cdp("Network.setCookies" / "getAllCookies" / "deleteCookies")`; `Storage.getCookies` reports "task.cdp only supports Target. and Browser. commands".
+- **Every `page.cdp` call makes ego forget the page's snapshot refs** (2026-12-12, #30246): ego treats raw protocol calls
+  as possibly mutating and saves the page's refs as stale, so another process's later `@N` fails with "Stale ref". A
+  node process that uses `page.cdp` mid-call (a secret fill inside a frame) costs the script its refs; keep it off the
+  common path, and `page.evaluate` (the main world, no reset) where that is enough. `page.cdp` reaches only frames in
+  the page's renderer: a frame of another site has a target of its own.
 - **ego-browser error output may echo the script**: cookie values are in the script, so report only exit code on error, never stdout / stderr back to hub.
 - **Use `byOwnDevice` (`extmgr/helpers.go`) for "the user themselves"**: hub.json pairing tokens have full role too, but CLI and assistant processes hold them; credential operations require tokens with device ids.
 - **Go nil slices become `null` in JS** (2026-11-05, #1926): list/clear with no cookies to import marshaled a nil slice as `const set = null`,
