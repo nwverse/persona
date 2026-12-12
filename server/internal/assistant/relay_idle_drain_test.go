@@ -70,6 +70,37 @@ func TestConversationSendRetryableDrainFailureSchedulesRetryOnIdleConversation(t
 	}
 }
 
+func TestExpiredReceiptAllowsDirectAndQueuedConversationSend(t *testing.T) {
+	s, f := newQuietService(t)
+	stopHolds(t, s)
+	ctx := t.Context()
+	f.known["conv2"] = true
+	failed := []proto.UndeliveredMessage{{ID: "old", Text: "Original input", State: proto.UndeliveredFailed, Reason: proto.UndeliveredReceiptExpired}}
+	row := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, Undelivered: &failed}
+	row.State = logicalDeliveryState(row)
+	if row.State != proto.StateIdle {
+		t.Fatalf("expired receipt changed idle state to %s", row.State)
+	}
+	f.setSessions("server", row, proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
+	if _, err := s.toolConversationSend(ctx, "conv2", json.RawMessage(`{"id":"conv1","text":"New request"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if f.sentTo("conv1") != 1 || s.queuedFor("conv1") != 0 {
+		t.Fatal("idle recipient did not receive the relay immediately")
+	}
+	st := &memConvSwitchTerminalStore{}
+	s.userSpoke("conv1", "newer")
+	s.queueRelay("conv1", relayMsg{From: "conv2", Tool: "conversation_send", Text: "Next request", At: time.Now().UTC()})
+	s.logicalInputFailed(ctx, st, "server", "conv1", "old")
+	if !drainFinished(s, "conv1") || s.queuedFor("conv1") != 1 {
+		t.Fatal("an old failure released a newer owner turn")
+	}
+	s.logicalInputFailed(ctx, st, "server", "conv1", "newer")
+	waitFor(t, "relay drains without a turn-end event", func() bool {
+		return f.sentTo("conv1") == 2 && s.queuedFor("conv1") == 0 && drainFinished(s, "conv1")
+	})
+}
+
 // The periodic held-relay sweeper must recover ordinary queued messages (such as conversation_send) stranded on an idle
 // conversation with no active owner presence, due time, doubt mark, or in-memory retry timer (for example after a hub
 // restart, missed SessionsChanged, or a delivery failure after owner-presence cleanup).
