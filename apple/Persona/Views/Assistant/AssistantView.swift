@@ -1790,7 +1790,7 @@ struct TypingIndicator: View {
     @State private var phase = 0.0
 
     var body: some View {
-        if compact { pill } else if AppStyle.current.usesBeautifulUI { shimmer } else { dots }
+        if compact { compactStatus } else if AppStyle.current.usesBeautifulUI { shimmer } else { dots }
     }
 
     /// The BeautifulUI style: its thinking header while it works, the sparkle and the words with the shimmer across them.
@@ -1816,21 +1816,19 @@ struct TypingIndicator: View {
         }
     }
 
-    private var pill: some View {
-        Group {
-            if reduceMotion {
-                dotRow(phase: nil, ink: .secondary)
-            } else {
-                VisibleTimelineView(interval: Theme.Motion.personaFrameInterval) { now in
-                    dotRow(phase: now.timeIntervalSinceReferenceDate * .pi, ink: .secondary)
-                }
+    private var compactStatus: some View {
+        HStack(spacing: Theme.Space.sm) {
+            if !reduceMotion {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(.secondary)
+                    .accessibilityHidden(true)
             }
+            Text(text).lineLimit(1)
         }
-        .padding(.horizontal, Theme.Space.m)
-        .padding(.vertical, Theme.Space.s)
-        .background(Theme.Fill.well, in: Capsule())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(text)
+        .font(Theme.Font.caption)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .combine)
     }
 
     private func dotRow(phase: Double?, ink: Color) -> some View {

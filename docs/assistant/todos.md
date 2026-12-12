@@ -377,7 +377,16 @@ notes, timestamps, quiet preference and any external run. Read task detail for l
 state and related records.
 
 The assistant's `task_create` and `task_update` tools also take `waiting_on`: what the task waits for outside it (a
-deploy, a reply), saved as its external wait; an empty one clears it. Their replies add `status`, and the receipts of
+deploy, a reply), saved as its external wait; an empty one clears it.
+
+For a to-do that has never had an Agent, an outside wait with no prerequisite or existing observed park gets a
+durable supervisor recheck at its due time, or after the same one-hour default as `wait_until`. Repeating the same
+wait retains its deadline. Link another to-do via `after` or `task_gates` to receive the existing dependency wake
+when it completes. A supervisor can register an observed park through `task_review`. Clearing the wait or assigning
+an Agent supersedes the automatic recheck. The owning conversation's task snapshot includes these waiting to-dos
+under the existing detail and prompt budgets.
+
+The tools' replies add `status`, and the receipts of
 `todo_create` and `todo_update` end with the same line: the status the owner now sees for the task. For an outside wait
 the receipt uses the Tasks row's phase-plus-reason wording ("Waiting · the deploy"); a dependency wait names the blocking
 prerequisite titles ("Waiting · Blocked by …"), matching the row's structure and blocker wording. Other states (idle,
@@ -625,7 +634,7 @@ Child Agents spawned by a linked Agent automatically join the same to-do, tracki
 1. **Parent marker**: an active Agent on an unfinished to-do has a `persona_todo_ref` marker on its herdr pane, value `<todo_id>@<machine_id>/<session_id>`.
 2. **Dispatcher passes the marker**: after launching a child, the dispatcher reads its own pane marker and writes the value to the child's pane as `persona_from`.
 3. **node reports, assistant associates**: when discovering sessions, node copies `persona_from` into `spawn_from` and reports to hub; hub passes the session list unchanged to assistant (`sessions.changed`). Assistant parses to-do ID/parent Agent; if unfinished, child has no active association and no history in that to-do, automatically link it (`source = "spawned"`, `via = "<parent_machine>/<parent_session>"`). Following does not depend on parent being online or on the same computer.
-4. **Grandchildren follow**: after the child joins, node also sets `persona_todo_ref` on its pane; further generations follow the same mechanism.
+4. **Grandchildren follow**: after the child joins, node also sets `persona_todo_ref` on its pane; further generations follow the same marker mechanism for display and following. This marker-based following is separate from the explicit `task_spawn` tool: the tool permits only one supervised handoff layer, and an active `source = "spawned"` caller neither sees `task_spawn` nor can invoke it (#11999).
 5. **Consume the marker**: after child gets an active association, node's periodic reconciliation automatically clears its pane's `persona_from`, preventing mistaken relinking later.
 
 ### Dispatcher contract and example command
