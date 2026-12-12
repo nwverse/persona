@@ -18,9 +18,16 @@ import (
 // Key holds start, pages, Overview and phone tabs.
 const Key = "navigation"
 
+const sidebarOmittedKey = "navigation.sidebar_omitted"
+
 type Store interface {
 	Setting(context.Context, string, any) (bool, error)
 	PutSetting(context.Context, string, any) error
+}
+
+type SidebarStore interface {
+	Store
+	PutSettings(context.Context, map[string]any) error
 }
 
 type handler struct {
@@ -37,14 +44,45 @@ func Routes(bind func(string, http.HandlerFunc), store func() Store, mu *sync.Mu
 }
 
 func (h handler) get(w http.ResponseWriter, r *http.Request) {
-	var n navprefs.Record
-	if st := h.store(); st != nil {
-		if _, err := st.Setting(r.Context(), Key, &n); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
+	h.mu.Lock()
+	n, err := load(r.Context(), h.store())
+	h.mu.Unlock()
+	if err != nil {
+		apierr.Write(w, http.StatusServiceUnavailable, err)
+		return
 	}
 	apierr.WriteJSON(w, n)
+}
+
+func load(ctx context.Context, store Store) (navprefs.Record, error) {
+	var record navprefs.Record
+	if store == nil {
+		return record, nil
+	}
+	if _, err := store.Setting(ctx, Key, &record); err != nil {
+		return navprefs.Record{}, err
+	}
+	var omitted []string
+	if _, err := store.Setting(ctx, sidebarOmittedKey, &omitted); err != nil {
+		return navprefs.Record{}, err
+	}
+	record.SidebarOmitted = navprefs.ProjectSidebarOmitted(omitted)
+	return record, nil
+}
+
+func save(ctx context.Context, store Store, record, changed navprefs.Record) error {
+	record.SidebarOmitted = nil
+	if changed.SidebarOmitted == nil {
+		return store.PutSetting(ctx, Key, record)
+	}
+	if !changed.HasLegacyFields() {
+		return store.PutSetting(ctx, sidebarOmittedKey, changed.SidebarOmitted)
+	}
+	batch, ok := store.(SidebarStore)
+	if !ok {
+		return errors.New("navigation requires atomic settings writes")
+	}
+	return batch.PutSettings(ctx, map[string]any{Key: record, sidebarOmittedKey: changed.SidebarOmitted})
 }
 
 func (h handler) put(w http.ResponseWriter, r *http.Request) {
@@ -54,7 +92,7 @@ func (h handler) put(w http.ResponseWriter, r *http.Request) {
 	}
 	var body navprefs.Record
 	if err := reqbody.Decode(w, r, &body, 64<<10); err != nil {
-		reqbody.WriteErr(w, err, errors.New("start, pages, overview or tabs is required"))
+		reqbody.WriteErr(w, err, errors.New("invalid navigation preferences"))
 		return
 	}
 	if err := body.Check(); err != nil {
@@ -68,13 +106,19 @@ func (h handler) put(w http.ResponseWriter, r *http.Request) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	var n navprefs.Record
-	if _, err := st.Setting(r.Context(), Key, &n); err != nil {
+	n, err := load(r.Context(), st)
+	if err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	changed := n.Apply(body)
-	if err := st.PutSetting(r.Context(), Key, n); err != nil {
+	if changed.Pages != body.Pages {
+		if err := changed.Pages.Check(); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	if err := save(r.Context(), st, n, changed); err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
 	}
