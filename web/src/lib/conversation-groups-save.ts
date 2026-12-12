@@ -3,7 +3,8 @@
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import { ApiError, enc, errorText } from "./api";
-import { conversationGroups, groupPreview, groupsSupported, movedTags, nextGroupColor, previewGroupWrite, sameGroups, sameTags, type GroupTagChange } from "./conversation-groups";
+import { conversationGroups, groupPreview, groupsSupported, nextGroupColor, previewGroupWrite, sameGroups, sameTags, type GroupTagChange } from "./conversation-groups";
+import { movedTags } from "./conversation-group-actions";
 import { captureGroupWrite, groupWriteCurrent, scopeCurrent, type GroupWriteContext } from "./conversation-groups-scope";
 import { MANAGER_HEADER } from "./manager-choice";
 import { isNetworkFailure } from "./network-failure";

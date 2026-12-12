@@ -6,7 +6,8 @@
 import { useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { t } from "../i18n";
 import { hue } from "../lib/extension-ui-colors";
-import { moveGroupTo, tagGroupFoldedCounts, type ConversationTagGroup } from "../lib/conversation-groups";
+import { type ConversationTagGroup } from "../lib/conversation-groups";
+import { moveGroupTo, tagGroupFoldedCounts } from "../lib/conversation-group-actions";
 import type { LeaderCounts } from "../lib/direction-names";
 import { hasFoldedCounts } from "../lib/folded-counts";
 import { groupWriteCurrent, type GroupWriteContext } from "../lib/conversation-groups-scope";

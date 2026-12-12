@@ -4,7 +4,8 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../i18n";
-import { GROUP_COLORS, groupOf, moveGroupTo, nextGroupColor } from "../lib/conversation-groups";
+import { GROUP_COLORS, groupOf, nextGroupColor } from "../lib/conversation-groups";
+import { moveGroupTo } from "../lib/conversation-group-actions";
 import { captureGroupWrite, groupWriteCurrent, scopeCurrent } from "../lib/conversation-groups-scope";
 import { moveToGroup, renameGroup, saveGroups, ungroup } from "../lib/conversation-groups-save";
 import type { GroupEditorSource } from "./use-sidebar-groups";

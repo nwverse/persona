@@ -4,14 +4,12 @@ import {
   groupConversations,
   groupOf,
   groupsSupported,
-  moveGroupTo,
-  movedTags,
   nextGroupColor,
   sameTags,
-  tagGroupFoldedCounts,
   tagGroupFoldKey,
   withPendingTags,
 } from "./conversation-groups";
+import { moveGroupTo, movedTags, tagGroupFoldedCounts } from "./conversation-group-actions";
 import type { ConversationGroup, Session } from "./types";
 
 const chat = (session_id: string, extra: Partial<Session> = {}): Session => ({

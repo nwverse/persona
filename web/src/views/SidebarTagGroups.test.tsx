@@ -13,7 +13,8 @@ vi.hoisted(() => {
 import { initI18n, t } from "../i18n";
 import { CODE_PROJECTS_LABS_KEY, CODE_PROJECTS_VIEW_KEY } from "../lib/code-projects-preferences";
 import { getToken, setPairedToken } from "../lib/api";
-import { conversationGroups, movedTags, sameGroups, tagGroupFoldKey } from "../lib/conversation-groups";
+import { conversationGroups, sameGroups, tagGroupFoldKey } from "../lib/conversation-groups";
+import { movedTags } from "../lib/conversation-group-actions";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { chooseManager, MANAGER_HEADER } from "../lib/manager-choice";
 import { OP_HEADER } from "../lib/ops";
