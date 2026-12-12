@@ -687,12 +687,10 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         scope?: "global" | UIPlacementFormFactor | UIPlacementScope;
         successToast?: string;
         skipHistory?: boolean;
-        baseOverride?: typeof snapshot;
       },
     ): Promise<PublicPlacementPatchResult | null> => {
       if (!operations.length) return null;
-      const baseSnap = opts?.baseOverride ?? snapshot;
-      if (!baseSnap || readOnlyReason) {
+      if (!snapshot || readOnlyReason) {
         toast(
           t(
             readOnlyReason === "owner_unavailable"
@@ -709,7 +707,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       setConflictNotice(null);
       try {
         const result = await patchPublicUIPlacements({
-          base: baseSnap,
+          base: snapshot,
           formFactor,
           scope: opts?.scope !== undefined ? opts.scope : explicitPatchScope,
           operations,
@@ -745,11 +743,10 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   const runPrivatePlacementPatch = useCallback(
     async (
       operations: readonly UIPlacementEdit[],
-      opts?: { successToast?: string; skipHistory?: boolean; baseOverride?: typeof privateSnapshot },
+      opts?: { successToast?: string; skipHistory?: boolean },
     ): Promise<PrivatePlacementPatchResult | null> => {
       if (!operations.length) return null;
-      const baseSnap = opts?.baseOverride ?? privateSnapshot;
-      if (!baseSnap || privateReadOnlyReason || baseSnap.layout.owner.manager_id !== shownManagerId) {
+      if (!privateSnapshot || privateReadOnlyReason || privateSnapshot.layout.owner.manager_id !== shownManagerId) {
         toast(
           t(
             privateReadOnlyReason === "owner_unavailable"
@@ -766,7 +763,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       setPrivateConflictNotice(null);
       try {
         const result = await patchPrivateUIPlacements({
-          base: baseSnap,
+          base: privateSnapshot,
           formFactor,
           scope: explicitPatchScope,
           operations,
@@ -1526,40 +1523,12 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         layoutHistoryStore.captureBeforeAction(effectiveScope, currentPayload, "before_rollback");
 
         if (publicOps.length > 0) {
-          let pubResult = await runPlacementPatch(publicOps, { skipHistory: true });
-          if (pubResult?.status === "conflict" && pubResult.latest) {
-            const retryOps = buildRollbackOps(
-              pubResult.latest,
-              effectiveScope,
-              entry.payload.publicOverrides,
-              PUBLIC_WORKBENCH_REGION_IDS,
-            );
-            if (retryOps.length > 0) {
-              pubResult = await runPlacementPatch(retryOps, { skipHistory: true, baseOverride: pubResult.latest });
-            } else {
-              pubResult = { status: "saved", revision: pubResult.latest.layout.revision };
-            }
-          }
+          const pubResult = await runPlacementPatch(publicOps, { skipHistory: true });
           if (!pubResult || pubResult.status !== "saved") return;
         }
 
         if (privateOps.length > 0) {
-          let privResult = await runPrivatePlacementPatch(privateOps, { skipHistory: true });
-          if (privResult?.status === "conflict" && privResult.latest) {
-            const retryPrivateOps = buildPrivateRollbackOps(
-              privResult.latest,
-              effectiveScope,
-              entry.payload.privateSavedPrompts!.override,
-            );
-            if (retryPrivateOps.length > 0) {
-              privResult = await runPrivatePlacementPatch(retryPrivateOps, {
-                skipHistory: true,
-                baseOverride: privResult.latest,
-              });
-            } else {
-              privResult = { status: "saved", revision: privResult.latest.layout.revision };
-            }
-          }
+          const privResult = await runPrivatePlacementPatch(privateOps, { skipHistory: true });
           if (!privResult || privResult.status !== "saved") return;
         }
 

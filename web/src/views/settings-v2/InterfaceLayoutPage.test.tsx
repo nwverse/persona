@@ -2645,6 +2645,27 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(savedOverview.at(-1)).toEqual([]);
   });
 
+  it("stops a history rollback when another device has edited the same leaf", async () => {
+    const scope = uIPlacementScope("web:regular");
+    const region_id = uIPlacementRegionID("core/conversation.header");
+    const snapshot = (revision: string, visibility: UIPlacementVisibility) => makeSnapshot({
+      revision, headerRegularOverrides: [{ region_id, scope, entries: [{ id: TASKS_ID, visibility }] }],
+    });
+    const hub = await seedLivePlacements(snapshot("original", "hidden"), () => {
+      hub.setCurrent(snapshot("other-device", "more"));
+      return Response.json({ code: "revision_conflict", reread: true }, { status: 409 });
+    });
+    layoutHistoryStore.captureBeforeAction(scope, { publicOverrides: [] }, "before_restore");
+    const entry = layoutHistoryStore.getEntries(scope)[0]!;
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-history-trigger"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>(`[data-history-restore="${entry.id}"]`)!.click());
+    await flush();
+    expect(hub.patches).toHaveLength(1);
+    expect(publicPlacementsSnapshot()?.layout.revision).toBe("other-device");
+    expect(host.querySelector('[data-testid="uil-conflict-banner"]')).not.toBeNull();
+  });
+
   it("coalesces rapid edits into anti-churn history snapshots, isolates scopes, and rolls back atomically with conflict retry", async () => {
     const scope = uIPlacementScope("web:regular");
     const baseSnap = makeSnapshot({ withSecondEntry: true });
@@ -2780,6 +2801,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush(16);
 
     // Verify rollback succeeded after automatic stale-revision retry and cleared both visibility overrides.
+    expect(patches).toHaveLength(4);
     const lastPatch = patches.at(-1)!;
     expect(lastPatch.revision).toBe("rev-stale-bumped");
     expect(lastPatch.operations).toEqual([
