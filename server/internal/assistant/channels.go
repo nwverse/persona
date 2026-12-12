@@ -140,17 +140,11 @@ func (s *Service) recoverChannelSettlementLocked(ctx context.Context) bool {
 	}
 	read, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	// Read the actual owner(s), including their persisted reply refs and client message IDs,
-	// not the staged fold. The settlement cannot have changed unrelated live runs or asks.
+	// Read the committed owners and reply refs. After WaitForWrite, only a
+	// rolled-back first insert can leave the zero value as the durable state.
 	var stored channelsState
-	found, err := st.Setting(read, channelsStateKey, &stored)
-	if err != nil || (!found && f.before != 0) {
+	if found, err := st.Setting(read, channelsStateKey, &stored); err != nil || (!found && f.before != 0) {
 		return false
-	}
-	// WaitForWrite has ordered this read after the attempted insert. Only
-	// revision zero can roll back to an absent row, with no durable owners.
-	if !found {
-		stored = channelsState{}
 	}
 	for _, r := range stored.Runs {
 		if _, affected := f.owners[r.ID]; affected {
