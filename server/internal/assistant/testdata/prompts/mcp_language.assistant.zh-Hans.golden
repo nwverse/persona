@@ -2224,11 +2224,11 @@
         },
         "op_id": {
           "type": "string",
-          "description": "same payload; omit for merges and timeline acknowledgement"
+          "description": "same payload; omit for merges/acks"
         },
         "ack_timeline_through": {
           "type": "integer",
-          "description": "reviewed project timeline_end; send only with ack_timeline_hash and target"
+          "description": "reviewed project timeline_end; alone with ack_timeline_hash"
         },
         "ack_timeline_hash": {
           "type": "string",
@@ -2987,7 +2987,7 @@
         },
         "former_main": {
           "type": "boolean",
-          "description": "From the current main chat, find previous main chats after Clear context or New main chat. Returns only visible IDs and replacement times, newest replacement first (up to 10, including archived). Use conversation_read only when needed. Omit query and tag."
+          "description": "Main chat only: main chats replaced by Clear context or New main chat, newest first (max 10). IDs and times only; conversation_read if needed."
         },
         "limit": {
           "type": "integer",
@@ -3322,7 +3322,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Main/lead, readonly, requested or preapproved start now. Others/owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Repo wins. Repo lookup only; see persona-work/task-plan.md.\n\nwait_seconds only observes one immediate dispatch for up to 50s: completed(reply for this input), question(interaction_id), timeout/cancelled/unavailable/interrupted/failed, and known input/session IDs. task_review applies. Older nodes time out.",
+    "description": "Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends, cancels. task_review supervision applies. Older nodes time out (no wrong reply).",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3340,7 +3340,7 @@
         },
         "preview_parents": {
           "type": "boolean",
-          "description": "Read-only parent suggestions with evidence."
+          "description": "Read-only parent candidates + evidence"
         },
         "tasks": {
           "type": "array",
@@ -3381,12 +3381,10 @@
                 "description": "default false; true: no project/direction memory in prompt"
               },
               "pool": {
-                "type": "string",
-                "description": "id/alias"
+                "type": "string"
               },
               "machine": {
-                "type": "string",
-                "description": "id"
+                "type": "string"
               },
               "machine_policy": {
                 "type": "string",
@@ -3591,8 +3589,7 @@
                 "description": "legacy alias"
               },
               "host": {
-                "type": "string",
-                "description": "agy or engine"
+                "type": "string"
               },
               "model": {
                 "type": "string",
@@ -3705,7 +3702,7 @@
               },
               "continues": {
                 "type": "string",
-                "description": "same delivery; original todo id with continues_why"
+                "description": "same delivery; original todo id + continues_why"
               },
               "scope_revision": {
                 "type": "string",
@@ -3797,12 +3794,10 @@
                   "standard",
                   "fast",
                   "ultrafast"
-                ],
-                "description": "speed: standard/fast/ultrafast"
+                ]
               },
               "effort": {
-                "type": "string",
-                "description": "omit: default"
+                "type": "string"
               }
             }
           }
@@ -5628,13 +5623,17 @@
   },
   {
     "name": "kb_history_status",
-    "description": "How the history import is doing, per source: its state (running, resting, paused, stopped, done, waiting for approval or for the search index), whether its plan is approved, chats done / to go / paused / in error / unreadable with messages read and written, calls and messages in the last hour, the last slowdown, pause and stop with their reasons, and the last call. Read-only.",
+    "description": "History import progress per source: state, approval, chats done / to go / paused / deferred / error / unreadable, messages read and written, deferred pages, recent calls and events. Deferred chats keep their position; counts are listed by default; `chats:true` lists every chat's read, written and deferred counts. Read-only.",
     "input_schema": {
       "type": "object",
       "properties": {
         "source": {
           "type": "string",
-          "description": "one connector id; omitted: all configured sources"
+          "description": "connector id; omitted: all sources"
+        },
+        "chats": {
+          "type": "boolean",
+          "description": "list every chat's counts"
         }
       }
     },
@@ -5656,7 +5655,7 @@
   },
   {
     "name": "kb_history_resume",
-    "description": "Approve a source's history import plan, as the selection reads it now, and start or resume the import (it also clears a stop). Only when the user has seen the plan (kb_history_plan) and explicitly says to start or resume; never on your own. After a stop, check kb_history_status first and tell the user why it stopped; `slow` keeps the slowest pace for the first two hours after the import starts again, the safe choice after a stop.",
+    "description": "Approve the selected plan and start or resume, clearing a stop. Only after the user saw kb_history_plan and explicitly asked; after a stop, check kb_history_status first. `slow` is the slowest pace for two hours. `requeue_deferred` retries deferred chats from saved positions when the source read mode changes or the user asks.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -5665,11 +5664,15 @@
       "properties": {
         "source": {
           "type": "string",
-          "description": "connector id from kb.history.sources"
+          "description": "connector id"
         },
         "slow": {
           "type": "boolean",
-          "description": "the slowest pace for the first two hours of calls"
+          "description": "slowest pace for two hours"
+        },
+        "requeue_deferred": {
+          "type": "boolean",
+          "description": "retry deferred chats from saved positions"
         }
       }
     },

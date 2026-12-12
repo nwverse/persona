@@ -91,6 +91,7 @@ go server/internal/assistant core
 go server/internal/assistant/a2acontinuation core
 go server/internal/assistant/a2adirectory core
 go server/internal/assistant/a2ahop core
+go server/internal/assistant/acceptgap core
 go server/internal/assistant/admissionapi core
 go server/internal/assistant/admissionline core
 go server/internal/assistant/admissionline/integration core
@@ -136,6 +137,7 @@ go server/internal/assistant/channelroute core
 go server/internal/chatsearch core
 go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
+go server/internal/assistant/codexgoal core
 go server/internal/assistant/codexq core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/convattention core
@@ -240,6 +242,7 @@ go server/internal/assistant/machineresources core
 go server/internal/assistant/maincompact core
 go server/internal/assistant/managedworkspace core
 go server/internal/assistant/mcpdedup core
+go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorydream core
 go server/internal/assistant/memorymerge core
@@ -279,6 +282,7 @@ go server/internal/assistant/outboundvoice core
 go server/internal/assistant/ownerwords/pasted core
 go server/internal/assistant/pageroutine core
 go server/internal/assistant/parkconsent core
+go server/internal/assistant/phonetools core
 # Ranks the computers for every Agent start (automatic placement, the machines list); only the assistant core calls it.
 go server/internal/assistant/placement core
 go server/internal/assistant/placement/integration core
@@ -328,6 +332,7 @@ go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
 go server/internal/assistant/settings/integration core
 go server/internal/assistant/sharedelegation core
+go server/internal/assistant/sharedresources core
 go server/internal/assistant/sidebar core
 go server/internal/assistant/spacereview core
 go server/internal/assistant/sidebar/integration core
@@ -602,6 +607,7 @@ go server/internal/sessionlist core
 go server/internal/sessionorigin core
 go server/internal/sessionsearch core
 go server/internal/settingscatalog core
+go server/internal/settingscli core
 go server/internal/settingshape core
 go server/internal/shareproof core
 go server/internal/shareproxy core
@@ -811,6 +817,10 @@ web web/src/views/session/files core
 web web/src/views/session/terminal core
 web web/src/views/settings core
 web web/src/views/settings-v2 core
+web web/src/views/settings-v2/layout-workbench core
+web web/src/views/settings-v2/layout-workbench/preview core
+web web/src/views/settings-v2/layout-workbench/preview/scenes core
+web web/src/views/settings-v2/layout-workbench/styles core
 web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
 web web/src/views/settings/integrations/compat core

@@ -1,6 +1,8 @@
 package uiplacementsadapt
 
 import (
+	"slices"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/settingshape"
 )
@@ -25,6 +27,8 @@ type storedEntry struct {
 	ID         assistantwire.UIPlacementID                                `json:"id"`
 	Binding    *settingshape.Preserving[assistantwire.UIPlacementBinding] `json:"binding,omitempty"`
 	Visibility assistantwire.UIPlacementVisibility                        `json:"visibility,omitempty"`
+	Slot       assistantwire.UIPlacementSlotID                            `json:"slot,omitempty"`
+	Variant    assistantwire.UIPlacementEntryVariantID                    `json:"variant,omitempty"`
 }
 
 func (r storedLayout) wire() assistantwire.UIPlacementLayout {
@@ -40,7 +44,7 @@ func bucketValues(buckets []settingshape.Preserving[storedBucket]) []assistantwi
 		w := assistantwire.UIPlacementBucket{Scope: b.Scope, RegionID: b.RegionID, Order: b.Order, Limit: b.Limit, Variant: b.Variant}
 		for _, entry := range b.Entries {
 			e := entry.Value()
-			value := assistantwire.UIPlacementEntry{ID: e.ID, Visibility: e.Visibility}
+			value := assistantwire.UIPlacementEntry{ID: e.ID, Visibility: e.Visibility, Slot: e.Slot, Variant: e.Variant}
 			if e.Binding != nil {
 				binding := e.Binding.Value()
 				value.Binding = &binding
@@ -66,7 +70,7 @@ type bucketKey struct {
 }
 
 // Merge the recognized leaves by key at every array boundary. Each preserved object retains its own unknown
-// members. A cleared entry stays addressable by ID even when it has no remaining recognized leaves.
+// members. A cleared entry with unknown members stays addressable by ID.
 func mergeBuckets(before []settingshape.Preserving[storedBucket], after []assistantwire.UIPlacementBucket) []settingshape.Preserving[storedBucket] {
 	old := make(map[bucketKey]settingshape.Preserving[storedBucket], len(before))
 	for _, bucket := range before {
@@ -93,7 +97,8 @@ func mergeEntries(before []settingshape.Preserving[storedEntry], after []assista
 	next := make([]settingshape.Preserving[storedEntry], 0, len(after))
 	for _, w := range after {
 		entry := old[w.ID]
-		value := storedEntry{ID: w.ID, Visibility: w.Visibility}
+		delete(old, w.ID)
+		value := storedEntry{ID: w.ID, Visibility: w.Visibility, Slot: w.Slot, Variant: w.Variant}
 		if w.Binding != nil {
 			var binding settingshape.Preserving[assistantwire.UIPlacementBinding]
 			if previous := entry.Value().Binding; previous != nil {
@@ -103,6 +108,19 @@ func mergeEntries(before []settingshape.Preserving[storedEntry], after []assista
 			value.Binding = &binding
 		}
 		next = append(next, entry.With(value))
+	}
+	if len(old) != 0 {
+		position := 0
+		for _, previous := range before {
+			id := previous.Value().ID
+			if _, cleared := old[id]; cleared {
+				if len(previous.UnknownNames()) == 0 {
+					continue
+				}
+				next = slices.Insert(next, position, previous.With(storedEntry{ID: id}))
+			}
+			position++
+		}
 	}
 	return next
 }

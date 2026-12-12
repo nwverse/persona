@@ -68,6 +68,7 @@ convattention         3    # embeds platform.Base, platform.SessionLookup
 exttranscribe         3    # embeds platform.Base
 memorymerge           3    # embeds platform.Base
 ownerwords            2    # embeds nothing
+sharedresources       2    # embeds platform.Base, platform.Routes
 task/supervision      2    # embeds platform.Base
 platform.SessionLookup 2   # one session as its machine lists it, raw or decorated (internal/assistant/platform)
 agentdays             1    # embeds platform.Base
