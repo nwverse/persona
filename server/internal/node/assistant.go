@@ -1180,6 +1180,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return "", err
 	}
 	timing.mark("agent_resolved", true)
+	if agent == "codex" {
+		// Neither the Claude terminal mode nor the cache refresh proxy is used by
+		// the Codex app-server. Keep them out of both startup and reuse decisions.
+		execution.Interactive, execution.CacheKeepalive = false, nil
+	}
 	if agent == traexAgent {
 		if !traexAssistantOrigin(origin, originKnown) || (!resume && origin != originInbox && !requested.OriginKnown) {
 			return "", errTraexAssistantOrigin

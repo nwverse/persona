@@ -11553,6 +11553,18 @@
       "value": "ツールメニュー内"
     },
     {
+      "name": "conversation_layout_model_style",
+      "value": "モデル選択の表示"
+    },
+    {
+      "name": "conversation_layout_model_full",
+      "value": "標準"
+    },
+    {
+      "name": "conversation_layout_model_compact",
+      "value": "コンパクト"
+    },
+    {
       "name": "conversation_layout_restore_section",
       "value": "このセクションを既定に戻す"
     },

@@ -483,8 +483,10 @@ default) hands such a conversation off on its next message instead (`server/inte
 - A handoff that cannot begin, or ends without taking over, is not tried again for the same launcher for 30 minutes;
   the conversation stays on its agent, where its queued messages go. A move of the defaults to another launcher is
   tried at once.
-- With the setting on, Switch all models with `follow_defaults` lists a conversation on another kind of agent in
-  `conversations` (`other_engine: true`) instead of skipping it, and marks it to follow.
+- With the setting on and conversation segments enabled, Switch all models with `follow_defaults` lists a
+  conversation on another kind of agent in `conversations` (`other_engine: true`) instead of skipping it, and marks it
+  to follow. With segments off no handoff could start, so it stays skipped as `keeps_its_agent`, as with the setting off
+  (`Service.followHandoffOn` answers both).
 - A conversation already switched by hand (a later segment) keeps the agent it was switched to.
 
 ## Editing and inheritance
