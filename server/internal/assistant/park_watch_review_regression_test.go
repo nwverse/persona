@@ -225,9 +225,9 @@ func TestParkWatchApprovalRecheck(t *testing.T) {
 				res := s.mcpCall(t.Context(), machine, session, tool, raw, assistant)
 				out := resultText(res)
 				p := todoNow(s, task.ID).Supervision.parking()
-				s.askLaters.mu.Lock()
-				cards := len(s.askLaters.list)
-				s.askLaters.mu.Unlock()
+				s.askLaters.Lock()
+				cards := len(s.askLaters.List())
+				s.askLaters.Unlock()
 				if cards != tc.cards {
 					t.Errorf("approval cards = %d, want %d", cards, tc.cards)
 				}
@@ -367,7 +367,7 @@ func TestParkWatchAutoApproveSetting(t *testing.T) {
 			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
 				t.Fatalf("error = %v, want substring %q", err, tc.wantError)
 			}
-			if got := len(s.askLaters.list); got != tc.wantCards || len(st.granted) != 0 {
+			if got := len(s.askLaters.List()); got != tc.wantCards || len(st.granted) != 0 {
 				t.Fatalf("approval cards = %d, want %d; grants %v, want none (the setting writes no exact-command approval)", got, tc.wantCards, st.granted)
 			}
 		})
@@ -387,10 +387,10 @@ func TestParkWatchPendingApprovalRoutesToReviewerAndRequiresRetry(t *testing.T) 
 			t.Fatalf("pending receipt: %v", err)
 		}
 	}
-	if len(s.askLaters.list) != 1 {
-		t.Fatalf("duplicate approval cards: %d", len(s.askLaters.list))
+	if len(s.askLaters.List()) != 1 {
+		t.Fatalf("duplicate approval cards: %d", len(s.askLaters.List()))
 	}
-	ix := s.askLaters.list[0].Interaction
+	ix := s.askLaters.List()[0].Interaction
 	in, reviewed := parkWatchReviewInput(ix)
 	if ix.SessionID != "conv1" || ix.MachineID != "supervisor-box" || !ix.Resumable || questionOwnerSource(ix) != "" ||
 		!reviewed || in.Reviewer == "conv1" || in.Requester != "conv1" || in.Scope != parkWatchScopeReviewer {

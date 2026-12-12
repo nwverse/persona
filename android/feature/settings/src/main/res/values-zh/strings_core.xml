@@ -500,6 +500,10 @@
     <string name="settings_ready_phone_header">这台手机</string>
     <string name="settings_layout_message_actions">消息操作</string>
     <string name="settings_layout_composer_tools">输入框工具</string>
+    <string name="settings_layout_model_full">完整名称</string>
+    <string name="settings_layout_model_compact">紧凑</string>
+    <string name="settings_layout_model_restore">恢复模型默认显示方式</string>
+    <string name="settings_layout_model_example">Sonnet</string>
     <string name="settings_layout_toolbar">在工具栏显示</string>
     <string name="settings_layout_restore_section">恢复此区域的默认设置</string>
     <string name="settings_layout_move_up">上移</string>

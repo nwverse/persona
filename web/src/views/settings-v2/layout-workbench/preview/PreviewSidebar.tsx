@@ -1,11 +1,29 @@
-// Pure Sidebar / Rail 1:1 visual preview for InterfaceLayoutPreview (#28869 Phase 10-5).
-import { useState } from "react";
+// Pure Sidebar / Rail 1:1 visual preview for InterfaceLayoutPreview (#28869 Phase 10-5, 10-7 & 11-9).
+import { useMemo, useState } from "react";
 import { t } from "../../../../i18n";
-import { IconButton, SidebarFoldChevron, cx } from "../../../../ui/atoms";
+import { ApiError } from "../../../../lib/api";
+import {
+  isDefaultRowDisplay,
+  isProtectedNavPage,
+  resetSidebarRowDisplay,
+  restoreSidebarRowDisplay,
+  setNavPageHidden,
+  useHiddenNavPages,
+  useSidebarRowDisplay,
+} from "../../../../lib/sidebar-display";
+import {
+  pageKey as canonicalPageKey,
+  readSidebarOmitted,
+  useSidebarOmitted,
+} from "../../../../lib/sidebar-pages";
+import { hasSidebarVisibility, patchSidebarVisibility } from "../../../../lib/start-page";
+import { useStore } from "../../../../lib/store";
+import { IconButton, SidebarFoldChevron, cx, toast } from "../../../../ui/atoms";
 import { Icon } from "../../../../ui/icons";
 import type { PageArrangement } from "../../../SidebarPageList";
-import { pageIconStyle } from "../../../SidebarParts";
+import { pageIconStyle, type NavPage } from "../../../SidebarParts";
 import type { ResolvedWorkbenchRegion } from "../../interface-layout-model";
+import { useAllSidebarPages, type SidebarMaskSource } from "../useWorkbenchSidebar";
 import {
   createPickItem,
   entryOf,
@@ -25,6 +43,11 @@ export interface PreviewSidebarProps {
   onSelectItem: (regionId: string, itemId: string, anchor: HTMLElement | null) => void;
 }
 
+interface PreviewHiddenNavEntry {
+  page: NavPage;
+  source: SidebarMaskSource;
+}
+
 export function PreviewSidebar({
   assistantName,
   regionsById,
@@ -36,6 +59,102 @@ export function PreviewSidebar({
   onSelectItem,
 }: PreviewSidebarProps) {
   const [moreNavOpen, setMoreNavOpen] = useState(false);
+  const [hiddenNavOpen, setHiddenNavOpen] = useState(false);
+  const [pendingRestoreKeys, setPendingRestoreKeys] = useState<ReadonlySet<string>>(() => new Set());
+
+  const allSidebarPages = useAllSidebarPages();
+  const localHiddenPages = useHiddenNavPages();
+  const localRowDisplay = useSidebarRowDisplay();
+  const sharedOmittedPages = useSidebarOmitted();
+  const sidebarVisibilitySupported = useStore((s) => hasSidebarVisibility(s.features));
+
+  const previewHiddenNavPages = useMemo<PreviewHiddenNavEntry[]>(() => {
+    const canonicalLocal = localHiddenPages.size ? readSidebarOmitted([...localHiddenPages]) : localHiddenPages;
+    if (!canonicalLocal.size && !sharedOmittedPages.size) return [];
+    const byKey = new Map(allSidebarPages.map((page) => [page.k, page]));
+    const orderedKeys: string[] = [];
+    const seen = new Set<string>();
+    for (const page of allSidebarPages) {
+      if (isProtectedNavPage(page.k)) continue;
+      if (sharedOmittedPages.has(page.k) || canonicalLocal.has(page.k)) {
+        orderedKeys.push(page.k);
+        seen.add(page.k);
+      }
+    }
+    for (const key of [...sharedOmittedPages, ...canonicalLocal]) {
+      if (!seen.has(key) && !isProtectedNavPage(key)) {
+        orderedKeys.push(key);
+        seen.add(key);
+      }
+    }
+    return orderedKeys.map((key) => {
+      const inShared = sharedOmittedPages.has(key);
+      const inLocal = canonicalLocal.has(key);
+      const source: SidebarMaskSource = inShared && inLocal ? "both" : inShared ? "shared" : "local";
+      return {
+        page: byKey.get(key) ?? { k: key, to: { name: "persona" }, icon: "layers", label: key },
+        source,
+      };
+    });
+  }, [allSidebarPages, localHiddenPages, sharedOmittedPages]);
+
+  const setRestorePending = (key: string, pending: boolean) => {
+    setPendingRestoreKeys((prev) => {
+      if (prev.has(key) === pending) return prev;
+      const next = new Set(prev);
+      if (pending) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  };
+
+  const clearLocalPageKey = (key: string) => {
+    const canonical = canonicalPageKey(key);
+    const matches = [...localHiddenPages].filter((raw) => raw === key || canonicalPageKey(raw) === canonical);
+    const targets = matches.length ? matches : [key];
+    for (const raw of targets) setNavPageHidden(raw, false);
+    return targets;
+  };
+
+  const handlePreviewRestoreNav = async (entry: PreviewHiddenNavEntry) => {
+    const key = entry.page.k;
+    if (entry.source === "local" || (entry.source === "both" && !sidebarVisibilitySupported)) {
+      const cleared = clearLocalPageKey(key);
+      toast(t("settings-ui-layout.nav_local_restore_page_done", { name: entry.page.label }), "ok", {
+        label: t("settings-ui-layout.nav_local_clear_undo"),
+        run: () => {
+          for (const raw of cleared) setNavPageHidden(raw, true);
+        },
+      });
+      return;
+    }
+    if (!sidebarVisibilitySupported) return;
+    setRestorePending(key, true);
+    try {
+      const res = await patchSidebarVisibility("restore_page", key);
+      if (res === "unsupported") {
+        toast(t("settings-ui-layout.nav_omit_error_unsupported"), "info");
+        return;
+      }
+      if (entry.source === "both") {
+        clearLocalPageKey(key);
+      }
+      toast(t("settings-ui-layout.nav_restored_done", { name: entry.page.label }), "ok");
+    } catch (err) {
+      const serverMsg = err instanceof ApiError && typeof err.body?.error === "string" ? err.body.error.trim() : "";
+      toast(serverMsg || t("settings-ui-layout.nav_omit_error_generic"), "error");
+    } finally {
+      setRestorePending(key, false);
+    }
+  };
+
+  const handleClearPreviewRowMasks = () => {
+    const before = resetSidebarRowDisplay();
+    toast(t("settings-ui-layout.nav_local_clear_done"), "ok", {
+      label: t("settings-ui-layout.nav_local_clear_undo"),
+      run: () => restoreSidebarRowDisplay(before),
+    });
+  };
 
   const sidebarHeaderRegion = regionsById.get("core/navigation.sidebar-header")!;
   const sidebarConvRegion = regionsById.get("core/navigation.sidebar-conversations")!;
@@ -46,6 +165,19 @@ export function PreviewSidebar({
   const sidebarCompact = sidebarHeaderRegion.variant === "compact";
   const pickItem = createPickItem(onSelectItem);
   const shown = (entry: ReturnType<typeof entryOf>) => isEntryShown(entry, showHidden);
+  const shownRowMeta = (entry: ReturnType<typeof entryOf>, localAllowed: boolean) =>
+    Boolean(entry && ((entry.visibility !== "hidden" && localAllowed) || showHidden));
+  const ghostRowMeta = (entry: ReturnType<typeof entryOf>, localAllowed: boolean) =>
+    Boolean(showHidden && (entry?.visibility === "hidden" || !localAllowed));
+  const localMaskedRowMeta = (entry: ReturnType<typeof entryOf>, localAllowed: boolean) =>
+    Boolean(entry && entry.visibility !== "hidden" && !localAllowed);
+
+  const localRowMaskCount = isDefaultRowDisplay(localRowDisplay)
+    ? 0
+    : (localRowDisplay.machineBadge ? 0 : 1) +
+      (localRowDisplay.originMark ? 0 : 1) +
+      (localRowDisplay.timestamp ? 0 : 1) +
+      (localRowDisplay.secondaryHints ? 0 : 1);
 
   const sidebarHeaderButtons = sidebarHeaderRegion.items.filter(
     (entry) =>
@@ -154,6 +286,22 @@ export function PreviewSidebar({
               </div>
             );
           })}
+          {previewHiddenNavPages.length > 0 && (
+            <button
+              type="button"
+              className="uil-preview-rail-hidden-btn"
+              data-preview-rail-hidden-nav="true"
+              title={t("settings-ui-layout.preview_hidden_nav_hint", { count: previewHiddenNavPages.length })}
+              aria-label={t("settings-ui-layout.preview_hidden_nav_hint", { count: previewHiddenNavPages.length })}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectZone("core/navigation.sidebar-pages", e.currentTarget);
+              }}
+            >
+              <Icon name="eyeOff" size={13} />
+              <span className="tabular-nums">{previewHiddenNavPages.length}</span>
+            </button>
+          )}
           {shown(agentsAddEntry) && (
             <div
               className="mt-auto"
@@ -169,6 +317,8 @@ export function PreviewSidebar({
       </div>
     );
   }
+
+  const hiddenTrayOpen = hiddenNavOpen || showHidden;
 
   return (
     <div className="uil-real-sidebar-col" data-testid="uil-preview-sidebar">
@@ -312,6 +462,95 @@ export function PreviewSidebar({
                 )}
               </div>
             )}
+
+            {/* Hidden & locally masked nav entries disclosure tray for instant inspection and recovery */}
+            {previewHiddenNavPages.length > 0 && (
+              <div className="mt-1 flex flex-col gap-px" data-testid="uil-preview-hidden-nav-tray">
+                <button
+                  type="button"
+                  data-preview-hidden-nav-toggle="true"
+                  aria-expanded={hiddenTrayOpen}
+                  className="uil-preview-hidden-toggle"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setHiddenNavOpen((v) => !v);
+                  }}
+                >
+                  <SidebarFoldChevron open={hiddenTrayOpen} size={10} stroke={2.2} />
+                  <Icon name="eyeOff" size={11} className="shrink-0" />
+                  <span className="truncate">{t("settings-ui-layout.nav_hidden_section")}</span>
+                  <span className="ml-auto tabular-nums">{previewHiddenNavPages.length}</span>
+                </button>
+                {hiddenTrayOpen && (
+                  <div className="flex flex-col gap-0.5 pl-2.5 pt-0.5">
+                    {previewHiddenNavPages.map((entry) => {
+                      const itemId = navPagePlacementId(entry.page.k);
+                      const isPending = pendingRestoreKeys.has(entry.page.k);
+                      const canRestoreDirectly = entry.source !== "shared" || sidebarVisibilitySupported;
+                      const badgeLabel =
+                        entry.source === "both"
+                          ? t("settings-ui-layout.nav_hidden_badge_both")
+                          : entry.source === "local"
+                            ? t("settings-ui-layout.nav_hidden_badge_local")
+                            : t("settings-ui-layout.nav_hidden_badge_shared");
+                      const restoreLabel =
+                        entry.source === "local" || (entry.source === "both" && !sidebarVisibilitySupported)
+                          ? t("settings-ui-layout.nav_local_restore_btn")
+                          : t("settings-ui-layout.nav_restore_btn");
+                      return (
+                        <div
+                          key={entry.page.k}
+                          className="uil-preview-hidden-row"
+                          data-preview-hidden-nav={entry.page.k}
+                          data-mask-source={entry.source}
+                          data-ui-ghost="true"
+                          data-ui-focused={focusedItemId === itemId ? "true" : undefined}
+                        >
+                          <button
+                            type="button"
+                            className="uil-preview-hidden-locate"
+                            title={t("settings-ui-layout.preview_hidden_nav_locate", { name: entry.page.label })}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectItem("core/navigation.sidebar-pages", itemId, null);
+                            }}
+                          >
+                            <span className="inline-flex shrink-0 text-ink-3" style={pageIconStyle(entry.page.color, false)}>
+                              <Icon name={entry.page.icon} size={13} />
+                            </span>
+                            <span className="min-w-0 flex-1 truncate font-medium">{entry.page.label}</span>
+                          </button>
+                          <div className="uil-preview-hidden-row-foot">
+                            <span
+                              className={cx(
+                                "uil-preview-mask-chip",
+                                entry.source === "local" && "uil-preview-mask-chip-local",
+                              )}
+                            >
+                              {badgeLabel}
+                            </span>
+                            {canRestoreDirectly && (
+                              <button
+                                type="button"
+                                className="uil-preview-hidden-restore"
+                                data-preview-restore-nav={entry.page.k}
+                                disabled={isPending}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handlePreviewRestoreNav(entry);
+                                }}
+                              >
+                                {restoreLabel}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </PreviewZone>
 
           {/* Sidebar Conversation List */}
@@ -397,13 +636,19 @@ export function PreviewSidebar({
                       )}
                       <span className="uil-preview-dot uil-preview-dot-working" aria-hidden="true" />
                       <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_pinned_chat")}</span>
-                      {shown(convRowSecondaryHintsEntry) && (
+                      {shownRowMeta(convRowSecondaryHintsEntry, localRowDisplay.secondaryHints) && (
                         <button
                           type="button"
                           className="uil-preview-inline-chip text-status-needs-ink"
                           data-ui-placement="core/navigation.conversation-row-secondary-hints"
                           data-ui-focused={focusedItemId === "core/navigation.conversation-row-secondary-hints" ? "true" : undefined}
-                          data-ui-ghost={showHidden && convRowSecondaryHintsEntry?.visibility === "hidden" ? "true" : undefined}
+                          data-ui-ghost={ghostRowMeta(convRowSecondaryHintsEntry, localRowDisplay.secondaryHints) ? "true" : undefined}
+                          data-local-masked={localMaskedRowMeta(convRowSecondaryHintsEntry, localRowDisplay.secondaryHints) ? "true" : undefined}
+                          title={
+                            localMaskedRowMeta(convRowSecondaryHintsEntry, localRowDisplay.secondaryHints)
+                              ? t("settings-ui-layout.preview_local_row_masked_title")
+                              : undefined
+                          }
                           onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-row-secondary-hints")}
                         >
                           {t("settings-ui-layout.sample_pinned_hint")}
@@ -558,26 +803,38 @@ export function PreviewSidebar({
                               <Icon name="todo" size={10} stroke={2} />
                             </button>
                           )}
-                          {idx === 1 && shown(convRowMachineEntry) && (
+                          {idx === 1 && shownRowMeta(convRowMachineEntry, localRowDisplay.machineBadge) && (
                             <button
                               type="button"
                               className="uil-preview-meta-pill"
                               data-ui-placement="core/navigation.conversation-row-machine"
                               data-ui-focused={focusedItemId === "core/navigation.conversation-row-machine" ? "true" : undefined}
-                              data-ui-ghost={showHidden && convRowMachineEntry?.visibility === "hidden" ? "true" : undefined}
+                              data-ui-ghost={ghostRowMeta(convRowMachineEntry, localRowDisplay.machineBadge) ? "true" : undefined}
+                              data-local-masked={localMaskedRowMeta(convRowMachineEntry, localRowDisplay.machineBadge) ? "true" : undefined}
+                              title={
+                                localMaskedRowMeta(convRowMachineEntry, localRowDisplay.machineBadge)
+                                  ? t("settings-ui-layout.preview_local_row_masked_title")
+                                  : undefined
+                              }
                               onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-row-machine")}
                             >
                               {t("settings-ui-layout.sample_row_machine")}
                             </button>
                           )}
-                          {idx === 2 && shown(convRowOriginEntry) && (
+                          {idx === 2 && shownRowMeta(convRowOriginEntry, localRowDisplay.originMark) && (
                             <button
                               type="button"
                               className="uil-preview-meta-pill"
                               data-ui-placement="core/navigation.conversation-row-origin"
                               data-ui-focused={focusedItemId === "core/navigation.conversation-row-origin" ? "true" : undefined}
-                              data-ui-ghost={showHidden && convRowOriginEntry?.visibility === "hidden" ? "true" : undefined}
+                              data-ui-ghost={ghostRowMeta(convRowOriginEntry, localRowDisplay.originMark) ? "true" : undefined}
+                              data-local-masked={localMaskedRowMeta(convRowOriginEntry, localRowDisplay.originMark) ? "true" : undefined}
                               aria-label={t("settings-ui-layout.item_sidebar_conv_row_origin")}
+                              title={
+                                localMaskedRowMeta(convRowOriginEntry, localRowDisplay.originMark)
+                                  ? t("settings-ui-layout.preview_local_row_masked_title")
+                                  : undefined
+                              }
                               onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-row-origin")}
                             >
                               <Icon name="fork" size={10} stroke={2} />
@@ -598,13 +855,19 @@ export function PreviewSidebar({
                             >
                               <Icon name="more" size={12} />
                             </button>
-                          ) : shown(convRowTimestampEntry) ? (
+                          ) : shownRowMeta(convRowTimestampEntry, localRowDisplay.timestamp) ? (
                             <button
                               type="button"
                               className="uil-preview-inline-chip text-ink-3"
                               data-ui-placement="core/navigation.conversation-row-timestamp"
                               data-ui-focused={focusedItemId === "core/navigation.conversation-row-timestamp" ? "true" : undefined}
-                              data-ui-ghost={showHidden && convRowTimestampEntry?.visibility === "hidden" ? "true" : undefined}
+                              data-ui-ghost={ghostRowMeta(convRowTimestampEntry, localRowDisplay.timestamp) ? "true" : undefined}
+                              data-local-masked={localMaskedRowMeta(convRowTimestampEntry, localRowDisplay.timestamp) ? "true" : undefined}
+                              title={
+                                localMaskedRowMeta(convRowTimestampEntry, localRowDisplay.timestamp)
+                                  ? t("settings-ui-layout.preview_local_row_masked_title")
+                                  : undefined
+                              }
                               onClick={pickItem("core/navigation.sidebar-conversations", "core/navigation.conversation-row-timestamp")}
                             >
                               {chat.time}
@@ -618,6 +881,26 @@ export function PreviewSidebar({
               }
               return null;
             })}
+
+            {localRowMaskCount > 0 && (
+              <div className="uil-preview-local-row-mask" data-testid="uil-preview-local-row-mask">
+                <Icon name="monitor" size={11} className="shrink-0 text-ink-3" />
+                <span className="min-w-0 flex-1 truncate">
+                  {t("settings-ui-layout.preview_local_row_mask", { count: localRowMaskCount })}
+                </span>
+                <button
+                  type="button"
+                  className="uil-preview-hidden-restore"
+                  data-testid="uil-preview-clear-row-masks"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleClearPreviewRowMasks();
+                  }}
+                >
+                  {t("settings-ui-layout.nav_local_clear_btn")}
+                </button>
+              </div>
+            )}
 
             {shown(convViewAllEntry) && (
               <div className="pl-1.5">

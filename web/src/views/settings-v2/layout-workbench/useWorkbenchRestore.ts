@@ -27,7 +27,7 @@ export function useWorkbenchRestore(
   { toggleMenu, closeMenu }: WorkbenchNavigation["toolbar"],
 ) {
   const {
-    snapshot, privateSnapshot, shownManagerId, assistantName, effectiveScope, privateResolved,
+    snapshot, privateSnapshot, shownManagerId, assistantName, effectiveScope, resolvedRegions, privateResolved,
     publicWritable, privateWritable, readOnlyReason, privateReadOnlyReason, sidebarNavModified, overviewModified,
   } = layout;
   const {
@@ -42,7 +42,7 @@ export function useWorkbenchRestore(
   const resetPlan = useMemo(
     () =>
       buildScopeResetPlan({
-        regions: WORKBENCH_REGIONS,
+        regions: resolvedRegions.map((resolved) => resolved.region),
         publicSnapshot: snapshot,
         canWritePublic: publicWritable,
         privateSnapshot,
@@ -59,6 +59,7 @@ export function useWorkbenchRestore(
       privateSnapshot,
       privateWritable,
       publicWritable,
+      resolvedRegions,
       sidebarNavModified,
       snapshot,
     ],

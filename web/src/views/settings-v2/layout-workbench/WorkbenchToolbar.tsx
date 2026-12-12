@@ -3,11 +3,11 @@ import { t } from "../../../i18n";
 import type { UIPlacementScope } from "../../../lib/ui-placements-wire";
 import { Icon } from "../../../ui/icons";
 import { setTheme } from "../../theme";
-import { WORKBENCH_DOMAINS, WORKBENCH_REGIONS } from "../interface-layout-catalog";
+import { WORKBENCH_DOMAINS } from "../interface-layout-catalog";
 import { COPY_TARGET_OPTIONS, resolveEffectiveScope } from "../interface-layout-model";
 import { HistoryPopover } from "./HistoryPopover";
 import { RestoreAllDialog } from "./RestoreAllDialog";
-import { MAX_SCALE, MIN_SCALE, ZOOM_STEP } from "./useStageScale";
+import { MAX_SCALE, MIN_SCALE } from "./useStageScale";
 import type { WorkbenchController } from "./useWorkbenchController";
 import { scopeLabelFor } from "./useWorkbenchNavigation";
 
@@ -18,7 +18,9 @@ export interface WorkbenchToolbarProps {
   previewDark: boolean;
   effectiveScale: number;
   zoomPercent: number;
-  setCustomScale: (scale: number | null) => void;
+  isViewModified: boolean;
+  onStepZoom: (direction: -1 | 1) => void;
+  onResetView: () => void;
 }
 
 export function WorkbenchToolbar({
@@ -26,7 +28,9 @@ export function WorkbenchToolbar({
   previewDark,
   effectiveScale,
   zoomPercent,
-  setCustomScale,
+  isViewModified,
+  onStepZoom,
+  onResetView,
 }: WorkbenchToolbarProps) {
   const { navigation, layout, restore, status, history, edits } = controller;
   const {
@@ -63,7 +67,7 @@ export function WorkbenchToolbar({
     restoreOpen,
     restoreAlignRight,
   } = navigation.toolbar;
-  const { assistantName, activeRegion, totalHiddenCount } = layout;
+  const { assistantName, activeRegion, visibleRegions, totalHiddenCount } = layout;
   const {
     resetPlan,
     openRestoreDialog,
@@ -100,18 +104,18 @@ export function WorkbenchToolbar({
             >
               <Icon name={activeRegion.icon} size={13} stroke={1.9} />
               <span className="uil-region-trigger-label">{t(activeRegion.titleKey)}</span>
-              <span className="uil-region-trigger-count">{WORKBENCH_REGIONS.length}</span>
+              <span className="uil-region-trigger-count">{visibleRegions.length}</span>
               <Icon name="chevron" size={11} stroke={2} />
             </button>
             {locateOpen && (
               <div className="uil-locate-menu" role="listbox" aria-label={t("settings-ui-layout.locate_area")}>
                 {WORKBENCH_DOMAINS.map((domain) => {
-                  const domainRegions = WORKBENCH_REGIONS.filter((r) => r.domain === domain.id);
+                  const domainRegions = visibleRegions.filter(({ region }) => region.domain === domain.id);
                   if (!domainRegions.length) return null;
                   return (
                     <div key={domain.id} className="uil-locate-group">
                       <div className="uil-locate-group-label">{t(domain.titleKey)}</div>
-                      {domainRegions.map((region) => {
+                      {domainRegions.map(({ region }) => {
                         const isCurrent = region.id === activeRegion.id;
                         return (
                           <button
@@ -404,7 +408,7 @@ export function WorkbenchToolbar({
               aria-label={t("settings-ui-layout.zoom_out")}
               title={t("settings-ui-layout.zoom_out")}
               disabled={effectiveScale <= MIN_SCALE + 0.005}
-              onClick={() => setCustomScale(Math.max(MIN_SCALE, Math.round((effectiveScale - ZOOM_STEP) * 100) / 100))}
+              onClick={() => onStepZoom(-1)}
             >
               <Icon name="minus" size={11} stroke={2.2} />
             </button>
@@ -412,8 +416,10 @@ export function WorkbenchToolbar({
               type="button"
               className="uil-zoom-readout"
               data-testid="uil-zoom-reset"
+              data-modified={isViewModified ? "true" : undefined}
+              aria-label={t("settings-ui-layout.zoom_fit_aria", { percent: zoomPercent })}
               title={t("settings-ui-layout.zoom_fit")}
-              onClick={() => setCustomScale(null)}
+              onClick={onResetView}
             >
               {zoomPercent}%
             </button>
@@ -424,7 +430,7 @@ export function WorkbenchToolbar({
               aria-label={t("settings-ui-layout.zoom_in")}
               title={t("settings-ui-layout.zoom_in")}
               disabled={effectiveScale >= MAX_SCALE - 0.005}
-              onClick={() => setCustomScale(Math.min(MAX_SCALE, Math.round((effectiveScale + ZOOM_STEP) * 100) / 100))}
+              onClick={() => onStepZoom(1)}
             >
               <Icon name="plus" size={11} stroke={2.2} />
             </button>

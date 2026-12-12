@@ -674,9 +674,10 @@ entries through `settings.list_filtered`. Each owner filters its own metadata be
 A disconnected or older hub can leave its catalog unavailable while the other entries remain usable. The hub
 keeps the original `settings.list` route for older Managers. Setting changes use the existing owner and its approval flow.
 
-The Manager includes the built-in `persona-settings` skill in each prepared Assistant workspace. The short tool
-description points to the skill, whose index opens the reference for the user's request. The node installs one managed
-copy and links it into the second native skill root. The [Settings v2 graduation contract](../protocol/rolling-upgrade-compatibility.md#settings-v2-graduation)
+The node selects the built-in `persona-settings` skill by default when preparing an Assistant workspace. A user's or
+extension's skill of the same name takes precedence. The short tool description points to the skill, whose index opens
+the reference for the user's request. The node links the built-in into the second native skill root only after it
+verifies the managed copy. The [Settings v2 graduation contract](../protocol/rolling-upgrade-compatibility.md#settings-v2-graduation)
 covers workspace preparation with older peers.
 
 A `persona_settings` change of one of the assistant's own settings (set, add, remove) is a card on the phone. Under the

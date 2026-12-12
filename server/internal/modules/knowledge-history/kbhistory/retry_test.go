@@ -360,3 +360,22 @@ func TestHistoryErrorIsNotCompletion(t *testing.T) {
 		t.Fatalf("%+v %s", ss, retryStatus(ht))
 	}
 }
+
+// status.json keeps the key "retrying" for a chat that waits for its retry, whatever the Go field is called: people and
+// tools read the file (the field was renamed so it no longer shares its name with durablehistory's test hook).
+func TestChatStatusKeepsTheRetryingKey(t *testing.T) {
+	b, err := json.Marshal(historyChatStatus{State: kb.HistoryRunning, RetryWaiting: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"retrying":true`) {
+		t.Fatalf("chat status = %s, want the key retrying", b)
+	}
+	var back historyChatStatus
+	if err := json.Unmarshal([]byte(`{"state":"running","retrying":true}`), &back); err != nil || !back.RetryWaiting {
+		t.Fatalf("read back %+v (%v), want RetryWaiting", back, err)
+	}
+	if b, _ := json.Marshal(historyChatStatus{State: kb.HistoryRunning}); strings.Contains(string(b), "retrying") {
+		t.Fatalf("chat status = %s, want no retrying key when it does not wait", b)
+	}
+}
