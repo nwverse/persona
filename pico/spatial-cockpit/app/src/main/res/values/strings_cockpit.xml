@@ -56,6 +56,8 @@
     <string name="cockpit_banner_gateway_http_not_connected">Switched to the Persona server: none is set up in this build yet.</string>
     <string name="cockpit_banner_gateway_mock">Back on the built-in demo.</string>
     <string name="cockpit_banner_stage_unavailable">The MR command stage could not open right now. Close other immersive apps and try again.</string>
+    <string name="cockpit_banner_mic_allowed">Microphone allowed. Tap Voice command and speak to the Agent you are looking at.</string>
+    <string name="cockpit_banner_mic_denied">The microphone is off, so voice is paused. The sample command and pinch buttons still work; allow it in Settings.</string>
     <string name="cockpit_banner_high_risk_needs_confirm">%1$s wants to do something high risk (%2$s). Use the Allow button, your voice, or look and pinch to confirm.</string>
     <string name="cockpit_voice_idle">Tap the mic or a sample command to talk to an Agent</string>
     <string name="cockpit_voice_no_permission">Microphone access is off. You can still tap a sample command below.</string>

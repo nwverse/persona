@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import persona.spatialcockpit.ui.viewmodel.CockpitCoordinator
 
 /**
  * Asks for the microphone once, then finishes. Spatial windows are not activities, so they cannot show the system
@@ -23,6 +24,10 @@ class MicrophonePermissionActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_CODE) {
+            val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+            CockpitCoordinator.instance.onMicrophonePermissionResult(granted)
+        }
         finish()
     }
 

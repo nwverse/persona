@@ -243,6 +243,12 @@ class CockpitCoordinator private constructor() {
 
     fun stopVoice() = voiceController.stopListening()
 
+    /** The answer to the microphone prompt: say what happens next either way, so a "Don't allow" is not a dead end. */
+    fun onMicrophonePermissionResult(granted: Boolean) {
+        if (granted) voiceController.onMicrophoneAllowed() else stopVoice()
+        _lastActionBanner.value = UiText.of(if (granted) TextKey.BANNER_MIC_ALLOWED else TextKey.BANNER_MIC_DENIED)
+    }
+
     fun triggerNewConfirmationNow(agentId: String? = null) {
         scope.launch {
             activeGateway.triggerImmediateConfirmationDemo(agentId).onFailure { _lastActionBanner.value = it.toUiText() }

@@ -178,7 +178,9 @@ fun ConfirmationActionCard(
     isGazed: Boolean,
     onDecision: (ConfirmationDecision) -> Unit,
     onFocusGaze: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /** For the 360 dp Needs You subwindow: no button icons and no pinch hint, so both labels fit on one line. */
+    compact: Boolean = false
 ) {
     val borderCol = if (isGazed) Color(0xFFFFE082) else SpatialPalette.AmberWaiting
     Column(
@@ -277,13 +279,15 @@ fun ConfirmationActionCard(
                 ),
                 onClick = { onDecision(ConfirmationDecision.APPROVE) }
             ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_check),
-                    contentDescription = null,
-                    tint = SpatialPalette.InkOnBright,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(Modifier.width(8.dp))
+                if (!compact) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_check),
+                        contentDescription = null,
+                        tint = SpatialPalette.InkOnBright,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
                 Text(stringResource(R.string.ui_approve), fontSize = 17.sp, fontWeight = FontWeight.Bold)
             }
 
@@ -296,13 +300,15 @@ fun ConfirmationActionCard(
                 colors = tonalButtonColors(SpatialPalette.CoralFailed, SpatialPalette.CoralText),
                 onClick = { onDecision(ConfirmationDecision.REJECT) }
             ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_close),
-                    contentDescription = null,
-                    tint = SpatialPalette.CoralText,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(Modifier.width(8.dp))
+                if (!compact) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_close),
+                        contentDescription = null,
+                        tint = SpatialPalette.CoralText,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
                 Text(stringResource(R.string.ui_reject), fontSize = 17.sp, fontWeight = FontWeight.Bold)
             }
         }
@@ -313,12 +319,16 @@ fun ConfirmationActionCard(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = stringResource(R.string.ui_pinch_hint),
-                fontSize = 14.sp,
-                color = SpatialPalette.TextSecondary,
-                modifier = Modifier.weight(1f)
-            )
+            if (compact) {
+                Spacer(Modifier.weight(1f))
+            } else {
+                Text(
+                    text = stringResource(R.string.ui_pinch_hint),
+                    fontSize = 14.sp,
+                    color = SpatialPalette.TextSecondary,
+                    modifier = Modifier.weight(1f)
+                )
+            }
             Box(
                 modifier = Modifier
                     .heightIn(min = SpatialPalette.HitMin)

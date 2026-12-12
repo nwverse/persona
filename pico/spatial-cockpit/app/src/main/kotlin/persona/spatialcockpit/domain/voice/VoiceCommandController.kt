@@ -147,6 +147,13 @@ class VoiceCommandController {
         onFinalTranscript(targetAgentId, transcript)
     }
 
+    /** The microphone was just allowed: the "microphone is off" hint from the last attempt no longer applies. */
+    fun onMicrophoneAllowed() {
+        if ((_state.value.statusHint as? UiText.Res)?.key == TextKey.VOICE_NO_PERMISSION) {
+            _state.value = _state.value.copy(statusHint = UiText.of(TextKey.VOICE_IDLE))
+        }
+    }
+
     fun stopListening() {
         runCatching {
             speechRecognizer?.stopListening()

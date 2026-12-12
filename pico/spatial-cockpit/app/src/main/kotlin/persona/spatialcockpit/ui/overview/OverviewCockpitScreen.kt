@@ -434,7 +434,9 @@ private fun CockpitHeaderBar(
                     text = stringResource(R.string.app_name),
                     fontSize = 26.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    color = SpatialPalette.TextPrimary
+                    color = SpatialPalette.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = banner,
@@ -532,7 +534,9 @@ private fun GazeAndGestureSimulatorStrip(
             Text(
                 text = trackingModeLabel,
                 fontSize = CaptionSize,
-                color = SpatialPalette.TextMuted
+                color = SpatialPalette.TextMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
@@ -832,7 +836,8 @@ private fun PendingApprovalsList(
     confirmations: List<PendingConfirmation>,
     gazedAgentId: String?,
     onDecision: (String, String, ConfirmationDecision) -> Unit,
-    onFocusAgentId: (String) -> Unit
+    onFocusAgentId: (String) -> Unit,
+    compact: Boolean = false
 ) {
     if (confirmations.isEmpty()) {
         Box(
@@ -858,7 +863,8 @@ private fun PendingApprovalsList(
                 confirmation = cfm,
                 isGazed = gazedAgentId == cfm.agentId,
                 onDecision = { dec -> onDecision(cfm.agentId, cfm.id, dec) },
-                onFocusGaze = { onFocusAgentId(cfm.agentId) }
+                onFocusGaze = { onFocusAgentId(cfm.agentId) },
+                compact = compact
             )
         }
     }
@@ -978,12 +984,14 @@ private fun QuickTriageSubwindow(
     onClose: () -> Unit
 ) {
     Subwindow {
+        // Subwindows are a fixed 360 dp wide (SubwindowDefaults.FixWidth): the cards inside use their compact layout.
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
+                .height(720.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(SpatialPalette.DeepSpaceBg)
-                .padding(20.dp)
+                .padding(14.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1013,7 +1021,8 @@ private fun QuickTriageSubwindow(
                 confirmations = confirmations,
                 gazedAgentId = gazedAgentId,
                 onDecision = onDecision,
-                onFocusAgentId = onFocusAgentId
+                onFocusAgentId = onFocusAgentId,
+                compact = true
             )
         }
     }

@@ -56,6 +56,8 @@
     <string name="cockpit_banner_gateway_http_not_connected">Persona サーバーに切り替えました：このビルドにはまだサーバーが設定されていません。</string>
     <string name="cockpit_banner_gateway_mock">内蔵デモに戻しました。</string>
     <string name="cockpit_banner_stage_unavailable">MR 指揮ステージを今は開けません。ほかの没入型アプリを閉じてから、もう一度お試しください。</string>
+    <string name="cockpit_banner_mic_allowed">マイクを許可しました。「音声で指示」をタップして、見ている Agent に話しかけてください。</string>
+    <string name="cockpit_banner_mic_denied">マイクがオフのため、音声での指示は一時停止中です。サンプル指示とピンチボタンは使えます。マイクは設定から許可できます。</string>
     <string name="cockpit_banner_high_risk_needs_confirm">%1$s が高リスクの操作（%2$s）を求めています。許可ボタン、音声、または注視とピンチで確定してください。</string>
     <string name="cockpit_voice_idle">マイクかサンプルコマンドをタップして Agent に指示</string>
     <string name="cockpit_voice_no_permission">マイクへのアクセスがオフです。下のサンプルコマンドは使えます。</string>
@@ -71,7 +73,7 @@
     <string name="cockpit_tracking_simulator">エミュレーターモード：首振りスライダー、オーブのタップ、ピンチボタンを使えます</string>
     <string name="cockpit_tracking_eye_and_hand">視線とハンドトラッキングが有効です</string>
     <string name="cockpit_tracking_head_and_hand">頭の向きとハンドトラッキングが有効です</string>
-    <string name="cockpit_tracking_fallback">視線・ハンドトラッキングなし：オーブをタップするか、スライダーとピンチボタンを使ってください</string>
+    <string name="cockpit_tracking_fallback">トラッキングなし：オーブをタップ、またはスライダーとピンチで操作</string>
     <string name="cockpit_project_core">Persona Core</string>
     <string name="cockpit_project_core_subtitle">マルチ Agent のオーケストレーションと永続化</string>
     <string name="cockpit_project_spatial">空間クライアント</string>
