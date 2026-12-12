@@ -42,6 +42,10 @@ type Hello struct {
 	KB *KBSettings `json:"kb,omitempty"`
 	// Models is what hub.json says about models (models.go).
 	Models HubModels `json:"models,omitzero"`
+	// ModelOverrideWrites means this hub relays the two manager-scoped model override commands.
+	ModelOverrideWrites bool `json:"model_override_writes,omitempty"`
+	// ModelSwitchAll means this hub relays Switch all models to the selected manager.
+	ModelSwitchAll bool `json:"model_switch_all,omitempty"`
 	// Locale is the user's language (zh-Hans / en / ja, docs/protocol/i18n.md): the assistant answers in it. "" (an older hub)
 	// is zh-Hans.
 	Locale string `json:"locale,omitempty"`

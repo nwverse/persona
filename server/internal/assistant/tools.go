@@ -334,7 +334,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "skill_import":
 		return s.toolSkillImport(ctx, machine, self, args)
 	case "list_places":
-		return s.toolListPlaces(ctx) // places.go
+		return s.toolListPlaces(ctx) // savedplaces_wire.go
 	case "save_place":
 		return s.toolSavePlace(ctx, args)
 	case "inbox_draft":
@@ -1119,7 +1119,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, []PlanTask{intent}, s.modelLedOrchestration(ctx)); err != nil {
 			return "", err
 		}
-		if err := s.checkDispatchReuse(ctx, self, intent, origin.Request); err != nil {
+		if err := s.checkDispatchReuseForStart(ctx, self, intent, origin.Request); err != nil {
 			return "", err
 		}
 		if a.Pool != "" {
@@ -1369,7 +1369,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		} else if len(repoDupWarnings) > 0 {
 			note = " " + strings.Join(repoDupWarnings, " ") + note
 		}
-		if err := s.checkDispatchReuse(sctx, self, intent, origin.Request); err != nil {
+		if err := s.checkDispatchReuseForStart(sctx, self, intent, origin.Request); err != nil {
 			return "", err
 		}
 		if branch != "" { // the machine's engine makes the worktree (herdr's or Orca's own), the agent starts in it

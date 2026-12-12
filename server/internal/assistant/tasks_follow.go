@@ -297,6 +297,13 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow
 // waited for before is moot. s.tasks.completionMu is held (taskWorking, or taskStartMissed for a start nobody heard).
 func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool) {
 	_ = s.reopenTodo(ctx, t.ID) // #28527 a new turn leaves user_check; no-op otherwise
+	// A new turn means the terminal/session may have been reopened: lift any terminal goal-sync
+	// suppression so the next wait sync can probe the restored session instead of staying muted.
+	for _, a := range t.Agents {
+		if a.SessionID != "" {
+			s.clearCodexGoalTerminalSuppression(ctx, SessionRef{MachineID: s.canonical(a.MachineID), SessionID: a.SessionID})
+		}
+	}
 	if st, ok := s.store().(interface {
 		StartTodoWork(context.Context, string) error
 	}); ok {
@@ -1112,12 +1119,16 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		where := [2]string{cut.MachineID, cut.SessionID}
 		body := receiptBody{Title: t.Title, State: "interrupted", Summary: i18n.T(s.lang(cctx), "assistant-tasks.interrupted"), Machine: name,
 			Error: clip(strings.TrimSpace(cut.TurnError), 300)}
+		providerFailure := t.Supervision != nil && launcherTurnFailed(cut)
 		launcherRecovery := cut.Work != nil && stoppedOnTransientRateLimit(cut, *cut.Work)
 		if transientRateLimited(cut) {
 			body.Cause = causeRateLimited
 		}
 		if launcherRecovery {
 			body.Summary = rateLimitRecoveryText(s.lang(cctx))
+		}
+		if providerFailure {
+			body.Summary = i18n.T(s.lang(cctx), "assistant-tasks.supervised_launcher_failure")
 		}
 		s.appendInterrupted(cctx, t, SessionRef{MachineID: cut.MachineID, SessionID: cut.SessionID}, body, false)
 		if s.closedWhileRead(t.ID) {
@@ -1127,9 +1138,14 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			return settleTaken
 		}
 		if !launcherRecovery || t.Supervision == nil || !hasOtherTaskAgent(t, cut.MachineID, cut.SessionID) {
-			s.taskInterruptedNotice(cctx, t, name, body, launcherRecovery)
+			if providerFailure {
+				body.Summary += " " + workT(s.lang(cctx), "rate_limit_recovery")
+			}
+			s.taskInterruptedNotice(cctx, t, name, body, launcherRecovery || providerFailure)
 		}
-		s.taskReport(t, reportInterrupted, name, where, body.Error, nil)
+		if !providerFailure {
+			s.taskReport(t, reportInterrupted, name, where, body.Error, nil)
+		}
 		return settleTaken
 	}
 	if read && taskTurnAwaitingAnswer(items) && quiet == "" {

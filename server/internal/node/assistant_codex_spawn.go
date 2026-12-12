@@ -252,7 +252,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	// process, and a hot update hands it to the next one instead of stopping it.
 	var runner *runnerProcess
 	var proc atomic.Pointer[assistantProc]
-	if runner, err = n.prepareCodexRunner(key, agent); err != nil {
+	if runner, err = n.prepareCodexRunner(key, id, agent); err != nil {
 		return nil, err
 	}
 	defer runner.abort()

@@ -124,7 +124,8 @@ func (c *Component) LauncherViews(ctx context.Context) []LauncherView {
 
 func (c *Component) launcherViewsOf(ctx context.Context, zshrc []ZshrcLaunchers) []LauncherView {
 	_, draft := ctx.Value(ManagedSnapshotKey{}).([]StoredLauncher)
-	return c.launcherViewsFrom(ctx, zshrc, c.StoredLaunchers(ctx), !draft)
+	_, snapshot := inheritanceSnapshotFrom(ctx)
+	return c.launcherViewsFrom(ctx, zshrc, c.StoredLaunchers(ctx), !draft && !snapshot)
 }
 
 func (c *Component) LauncherViewsFrom(ctx context.Context, zshrc []ZshrcLaunchers, stored []StoredLauncher) []LauncherView {
@@ -474,6 +475,10 @@ func (c *Component) PickerLaunchersKnown(ctx context.Context, machine, host stri
 }
 
 func (c *Component) readPickerLaunchers(ctx context.Context, machine, host string) ([]assistantwire.ConfiguredLauncher, bool, error) {
+	if snapshot, ok := inheritanceSnapshotFrom(ctx); ok {
+		seen := snapshot.on(machine)
+		return c.pickerLaunchersSeen(ctx, machine, seen, false), seen != nil, nil
+	}
 	ls, _, known, err := c.MachineLaunchersOn(ctx, machine, host)
 	if err != nil {
 		return nil, false, err
