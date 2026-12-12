@@ -71,7 +71,7 @@ export struct BriefRowActions {
             tall: this.section === 'accept', onOpen: () => this.onOpen()})
         }
         if (this.outcome && this.outcome !== 'busy') {
-          if (this.outcome !== 'completed') Text(tr('brief_row_' + this.outcome))
+          if (this.outcome !== 'completed') Text(tr(this.outcome === 'recorded_pending' ? 'card_action_recorded_pending' : 'brief_row_' + this.outcome))
             .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary).id('brief.outcome.' + Wire.text(this.row, 'id'))
         } else {

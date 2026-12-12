@@ -5,6 +5,7 @@ import {
   MAX_REVIEW_BODY_BYTES,
   MAX_REVIEW_DIRECT_HTTP_BYTES,
   MAX_REVIEW_TOTAL_ASSET_BYTES,
+  REVIEW_OWNER_READ_BUDGET_BYTES,
   appendBundleComment,
   applyOptimisticCommentResolution,
   applySummaryResolutionCounts,
@@ -33,10 +34,12 @@ import {
   parseReviewListResponse,
   parseReviewSnapshotSummary,
   reconcileBundleResolution,
+  reconcileReviewListSeen,
   replaceSummaryInList,
   resolveAllowedReviewAssetMime,
   resolveLocalReviewAssetPath,
   resolveReviewPublicUrl,
+  reviewSeenIsOlder,
   reviewShareCommentsPath,
   reviewShareDigestPath,
   reviewShareInvitePath,
@@ -122,6 +125,7 @@ export class ReviewCenterStore {
   private boundScope: string = '';
   private boundHub: string = '';
   private boundGeneration: number = -1;
+  private boundPairing: number = -1;
   private boundDemo: boolean = false;
   private boundConnected: boolean = false;
   private scopeEpoch: number = 0;
@@ -167,6 +171,7 @@ export class ReviewCenterStore {
     const scope = model.scope();
     const hub = model.profile.id;
     const generation = model.connectionGeneration();
+    const pairing = model.pairingRevision();
     const demo = model.demo;
     const connected = model.connected;
 
@@ -179,7 +184,7 @@ export class ReviewCenterStore {
       model !== this.boundModel ||
       scope !== this.boundScope ||
       hub !== this.boundHub ||
-      generation !== this.boundGeneration ||
+      generation !== this.boundGeneration || pairing !== this.boundPairing ||
       demo !== this.boundDemo;
 
     if (identityChanged) {
@@ -192,6 +197,7 @@ export class ReviewCenterStore {
       this.boundScope = scope;
       this.boundHub = hub;
       this.boundGeneration = generation;
+      this.boundPairing = pairing;
       this.boundDemo = demo;
       this.boundConnected = connected;
       this.reviews = [];
@@ -240,6 +246,7 @@ export class ReviewCenterStore {
     this.boundScope = '';
     this.boundHub = '';
     this.boundGeneration = -1;
+    this.boundPairing = -1;
     this.boundDemo = false;
     this.boundConnected = false;
     this.reviews = [];
@@ -265,16 +272,7 @@ export class ReviewCenterStore {
   dispose(model?: ClientModel): void {
     if (model && this.boundModel && model !== this.boundModel) return;
     this.retainers.clear();
-    this.detachObserver();
-    this.scopeEpoch++;
-    this.listSeq++;
-    this.detailSeq++;
-    this.detailMutationVersion++;
-    this.boundModel = undefined;
-    this.boundScope = '';
-    this.boundHub = '';
-    this.boundGeneration = -1;
-    this.boundConnected = false;
+    this.reset(model);
     this.detailPage = undefined;
   }
 
@@ -303,7 +301,7 @@ export class ReviewCenterStore {
         this.boundModel !== explicit ||
         this.boundScope !== explicit.scope() ||
         this.boundHub !== explicit.profile.id ||
-        this.boundGeneration !== explicit.connectionGeneration() ||
+        this.boundGeneration !== explicit.connectionGeneration() || this.boundPairing !== explicit.pairingRevision() ||
         this.boundDemo !== explicit.demo ||
         this.boundConnected !== explicit.connected;
       if (changed) this.configure(explicit);
@@ -314,7 +312,7 @@ export class ReviewCenterStore {
       if (
         this.boundScope !== m.scope() ||
         this.boundHub !== m.profile.id ||
-        this.boundGeneration !== m.connectionGeneration() ||
+        this.boundGeneration !== m.connectionGeneration() || this.boundPairing !== m.pairingRevision() ||
         this.boundDemo !== m.demo ||
         this.boundConnected !== m.connected
       ) {
@@ -327,7 +325,7 @@ export class ReviewCenterStore {
   private isScopeCurrent(model: ClientModel, generation: number, scope: string, epoch: number): boolean {
     if (epoch !== this.scopeEpoch) return false;
     if (this.boundModel !== model) return false;
-    return model.owns(generation, scope);
+    return this.boundPairing === model.pairingRevision() && this.boundDemo === model.demo && model.owns(generation, scope);
   }
 
   private handleEvent(model: ClientModel, payload: string, type: string): void {
@@ -435,7 +433,7 @@ export class ReviewCenterStore {
       const raw = await this.requestJson(repo, reviewSharesListPath(), 'GET', {}, admit);
       if (!admit()) return;
       this.unsupported = false;
-      this.setSummaryList(parseReviewListResponse(raw));
+      this.setSummaryList(reconcileReviewListSeen(this.reviews, parseReviewListResponse(raw)));
     } catch (error) {
       if (!this.isScopeCurrent(model, generation, scope, epoch) || seq !== this.listSeq) return;
       if (isUnsupportedStatus(error as Object)) {
@@ -461,7 +459,8 @@ export class ReviewCenterStore {
     const epoch = this.scopeEpoch;
     const seq = ++this.detailSeq;
     this.detailMutationVersion++;
-    const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch) && seq === this.detailSeq;
+    const ownerCurrent = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
+    const admit = (): boolean => ownerCurrent() && seq === this.detailSeq;
 
     if (this.detail && this.detail.review.id !== cleanId) {
       this.detail = undefined;
@@ -472,34 +471,28 @@ export class ReviewCenterStore {
     this.mutationError = '';
     try {
       const repo = model.repo();
-      let raw: Record<string, Object>;
-      try {
-        const response = await repo.transport.requestBytes(reviewSharePath(cleanId), 'GET', undefined,
-          'application/json', '', undefined, MAX_REVIEW_BODY_BYTES);
-        if (!admit()) return undefined;
-        if (response.data.byteLength > MAX_REVIEW_BODY_BYTES) throw new HttpFailure(0, 'response_too_large');
-        const text = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(new Uint8Array(response.data));
-        raw = Wire.record(JSON.parse(text) as Object);
-      } catch (error) {
-        // Some repository adapters expose this GET only through the JSON interface.
-        const message = error instanceof Error ? error.message : '';
-        if (error instanceof HttpFailure) throw error;
-        if (message !== 'not_found' && message !== 'unsupported') throw new Error(message || 'request_failed');
-        raw = await this.requestJson(repo, reviewSharePath(cleanId), 'GET', {}, admit);
-      }
+      const response = await repo.transport.requestBytes(reviewSharePath(cleanId), 'GET', undefined,
+        'application/json', '', undefined, REVIEW_OWNER_READ_BUDGET_BYTES);
       if (!admit()) return undefined;
+      if (response.data.byteLength > REVIEW_OWNER_READ_BUDGET_BYTES) throw new HttpFailure(0, 'response_too_large');
+      const text = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(new Uint8Array(response.data));
+      const raw = Wire.record(JSON.parse(text) as Object), review = asRecord(raw['review']);
+      if (Wire.text(review, 'id') !== cleanId || typeof review['markdown'] !== 'string') throw new HttpFailure(0, 'response_invalid');
       const bundle = parseReviewDetailResponse(raw);
-      if (bundle.review.id !== cleanId) throw new HttpFailure(0, 'response_invalid');
       this.detail = bundle;
       this.setSummaryList(replaceSummaryInList(this.reviews, bundle.review));
       if (bundle.review.unread_comment_count > 0) {
         const seenVer = this.detailMutationVersion;
-        void this.markSeen(cleanId, repo, admit, seenVer);
+        void this.markSeen(cleanId, repo, admit, ownerCurrent, seenVer);
       }
       return bundle;
     } catch (error) {
       if (!this.isScopeCurrent(model, generation, scope, epoch) || seq !== this.detailSeq) return undefined;
       this.detailError = classifyReviewError(error as Object);
+      if (this.detailError === 'response_too_large' || this.detailError === 'review_share_error_forbidden' ||
+          this.detailError === 'review_share_error_not_found' || this.detailError === 'review_share_error_unavailable') {
+        this.detail = undefined;
+      }
       return undefined;
     } finally {
       if (this.isScopeCurrent(model, generation, scope, epoch) && seq === this.detailSeq) {
@@ -511,21 +504,24 @@ export class ReviewCenterStore {
   private async markSeen(
     id: string,
     repo: HubRepository,
-    admit: () => boolean,
+    detailCurrent: () => boolean,
+    ownerCurrent: () => boolean,
     mutationVer: number
   ): Promise<void> {
     try {
-      const raw = await this.requestJson(repo, reviewShareSeenPath(id), 'POST', {}, admit);
-      if (!admit()) return;
+      // Start only for a visible, current detail. Once sent, the owner list also owns the receipt.
+      const raw = await this.requestJson(repo, reviewShareSeenPath(id), 'POST', {}, detailCurrent);
+      if (!ownerCurrent()) return;
       const rec = asRecord(raw['review']);
-      if (Wire.text(rec, 'id') === id) {
-        const updated = parseReviewSnapshotSummary(rec);
-        this.setSummaryList(
-          applyTargetedSeenSummary(this.reviews, updated.id, updated.owner_seen_at, updated.unread_comment_count)
-        );
-        if (this.detail && this.detail.review.id === updated.id && this.detailMutationVersion === mutationVer) {
-          this.detail = applyTargetedSeenBundle(this.detail, updated.owner_seen_at, updated.unread_comment_count);
-        }
+      if (Wire.text(rec, 'id') !== id || typeof rec['unread_comment_count'] !== 'number') return;
+      const updated = parseReviewSnapshotSummary(rec);
+      const row = this.reviews.find((item: ReviewSnapshotSummary) => item.id === id);
+      if (row && !reviewSeenIsOlder(row, updated)) {
+        this.setSummaryList(applyTargetedSeenSummary(this.reviews, id, updated.owner_seen_at, updated.unread_comment_count));
+      }
+      if (detailCurrent() && this.detailMutationVersion === mutationVer && this.detail?.review.id === id &&
+          !reviewSeenIsOlder(this.detail.review, updated)) {
+        this.detail = applyTargetedSeenBundle(this.detail, updated.owner_seen_at, updated.unread_comment_count);
       }
     } catch (_) {}
   }

@@ -27,6 +27,7 @@ import {
   normalizeHttpEtag,
   planOverlapRef,
   publicMutationError,
+  recordedDecision202,
   resolveHttpFeaturesHeader,
   writeResultUnknown
 } from '../core/TransportPolicy';
@@ -674,8 +675,11 @@ export class HubTransport {
         if (response.statusCode >= 300 && response.statusCode < 400) throw new HttpFailure(response.statusCode, 'redirect_refused');
         const text = response.statusCode < 200 || response.statusCode >= 300 ? utf8String(bytes, false) : '';
         if (response.statusCode === 202 && !['GET', 'HEAD'].includes(verb) && !acceptTransfer && !offloadRunRequest && !outboundApprovalPost) {
-          const state = messagePost ? heldReceipt202(utf8String(bytes, false), opId) : 'pending';
-          if (state !== 'held') throw new HttpFailure(202, state === 'unknown' ? 'result_unknown' : 'pending', true, state === 'pending');
+          const receipt = utf8String(bytes, false);
+          if (!recordedDecision202(verb, path, receipt)) {
+            const state = messagePost ? heldReceipt202(receipt, opId) : 'pending';
+            if (state !== 'held') throw new HttpFailure(202, state === 'unknown' ? 'result_unknown' : 'pending', true, state === 'pending');
+          }
         }
         if (response.statusCode < 200 || response.statusCode >= 300) {
           const requestId = header('x-request-id');

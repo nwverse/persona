@@ -455,6 +455,97 @@ test('a stale manager reply cannot repopulate a different account', async () => 
   assert.deepEqual(store.projects, []);
   assert.equal(store.loading, false);
 });
+test('reclaim refreshes only its owner and a pre-reclaim directory reply cannot restore a removed checkout', async () => {
+  const calls=[], gate=Promise.withResolvers(), entered=Promise.withResolvers(); let slow=false, direct=0, directories=0;
+  const owner = manager => ({profile:{id:'home',manager},connected:true,scope:()=>manager,connectionGeneration:()=>1,owns:()=>true,
+    loadView:async()=>'',saveView:async()=>{},repo:()=>({async call(path) {
+      calls.push([manager,path]);
+      if (manager==='work' && path.endsWith('?fresh=1')) {
+        if (++direct===1) return {stale:true,workspaces:[]};
+        return {stale:false,workspaces:[]};
+      }
+      if (manager==='work' && slow) { entered.resolve(); await gate.promise; }
+      return {workspaces:[workspace(manager).data()]};
+    }})});
+  const a=owner('work'), b=owner('other'); const model={...a,directoryMachines:[machine],directorySessions:[],directoryUnavailable:0,
+    directoryOwners:()=>[a,b],refreshDirectory:async()=>{directories++}};
+  const catalog=new ProjectCatalog(), rows=()=>catalog.projects.flatMap(p=>p.trees.map(t=>t.sourceId)).sort();
+  await catalog.refresh(model); assert.deepEqual(rows(),['other','work']);
+  slow=true; const old=catalog.refresh(model); await entered.promise;
+  const at=calls.length, before=directories;
+  try {
+    await catalog.refreshAfterReclaim(model,a);
+    assert.equal(catalog.partial,true); assert.deepEqual(rows(),['other','work'],'stale discovery is not authoritative');
+    await catalog.refreshAfterReclaim(model,a);
+    assert.deepEqual(rows(),['other']); assert.equal(catalog.partial,false); assert.equal(directories,before);
+    assert.deepEqual(calls.slice(at),Array(2).fill(['work','/api/v1/workspaces?fresh=1']));
+  } finally {gate.resolve(); await old;}
+  assert.deepEqual(rows(),['other']);
+});
+
+test('after reclaim only confirmed discovery clears the warning; an unrelated owner failure survives', async () => {
+  const paths=[], workspaces=[workspace('original').data()]; let outcome={workspaces}, otherFailed=false;
+  const make=manager=>({profile:{id:'home',manager}, connected:true, scope:()=>manager, connectionGeneration:()=>1, owns:()=>true,
+    loadView:async()=>'', saveView:async()=>{},repo:()=>({async call(path) {
+      paths.push([manager,path]);
+      if (manager==='other' && otherFailed) throw new Error('not_available');
+      return manager==='work' ? outcome : {workspaces:[workspace('other').data()]};
+    }})});
+  const a=make('work'), b=make('other'); const model={...a,directoryMachines:[machine],directorySessions:[],directoryUnavailable:0,
+    directoryOwners:()=>[a,b],refreshDirectory:async()=>{}};
+  const store=new ProjectCatalog(), ids=()=>store.projects.flatMap(p=>p.trees.map(t=>t.sourceId)).sort();
+  await store.refresh(model);
+  for (const result of [{workspaces:[]},{stale:'false',workspaces:[]},{stale:false,workspaces:[],errors:[{machine_id:'mac',error:'unavailable'}]}]) {
+    outcome=result; await store.refreshAfterReclaim(model,a);
+    assert.deepEqual(ids(),['original','other']); assert.equal(store.partial,true);
+  }
+  otherFailed=true; outcome={stale:true,workspaces:[]}; const before=paths.length;
+  await store.refresh(model); assert.deepEqual(paths.slice(before),[['work','/api/v1/workspaces?fresh=1'],['other','/api/v1/workspaces']]);
+  outcome={stale:false,workspaces:[]}; await store.refreshAfterReclaim(model,a);
+  assert.deepEqual(ids(),['other']); assert.equal(store.partial,true,'the other owner is still unavailable');
+  otherFailed=false; await store.refresh(model); assert.equal(store.partial,false);
+});
+
+test('retired owner replies cannot install rows, mark a replacement partial, or claim its read', async () => {
+  const gate=Promise.withResolvers(), entered=Promise.withResolvers(); let owners, epoch=1, reads=0;
+  const make=id=>({profile:{id:'home',manager:'work'},connected:true,scope:()=>'work',connectionGeneration:()=>epoch,
+    owns:rev=>rev===epoch,loadView:async()=>'',saveView:async()=>{},repo:()=>({async call(path){
+      if (path.endsWith('?fresh=1')) {entered.resolve();return gate.promise;} reads++;return {workspaces:[workspace(id).data()]};}})});
+  const original=make('old'), replacement=make('new'); owners=[original];
+  const model={...original,scope:()=>'root',owns:()=>true,directoryOwners:()=>owners,directorySessions:[],directoryMachines:[machine],directoryUnavailable:0,refreshDirectory:async()=>{}};
+  const catalog=new ProjectCatalog(); await catalog.refresh(model);
+  const pending=catalog.refreshAfterReclaim(model,original); await entered.promise;
+  owners=[replacement]; epoch++;
+  const switched=catalog.refresh(model); await new Promise(resolve=>setImmediate(resolve));
+  try {assert.equal(reads,2,'new owner must dispatch without waiting for retired discovery');}
+  finally {gate.resolve({stale:false,workspaces:[workspace('late').data()]}); await Promise.all([pending,switched]);}
+  assert.deepEqual(catalog.projects.flatMap(p=>p.trees.map(t=>t.sourceId)),['new']); assert.equal(catalog.partial,false);
+});
+
+test('a saved directory read started before confirmed discovery cannot restore a removed checkout', async () => {
+  const gate=Promise.withResolvers(),entered=Promise.withResolvers(),ordinary=Promise.withResolvers(),polling=Promise.withResolvers();
+  const model={profile:{id:'home',manager:'work'},connected:true,scope:()=>'scope',owns:()=>true,connectionGeneration:()=>1,
+    directoryMachines:[machine],directorySessions:[],directoryUnavailable:0,directoryOwners(){return [this];},refreshDirectory:async()=>{},
+    async loadView(key){if(key!=='projects-workspaces')return ''; entered.resolve(); return gate.promise;},saveView:async()=>{},
+    repo:()=>({async call(path){if(path.endsWith('?fresh=1'))return {stale:false,workspaces:[]}; polling.resolve();return ordinary.promise;}})};
+  const catalog=new ProjectCatalog(); const restoring=catalog.refresh(model); await entered.promise;
+  await catalog.refreshAfterReclaim(model,model); assert.equal(catalog.projects.length,0);
+  gate.resolve(JSON.stringify({workspaces:[workspace('already-removed').data()]})); await polling.promise;
+  try { assert.equal(catalog.projects.length,0,'an old saved view is not a new discovery'); }
+  finally {ordinary.resolve({workspaces:[]}); await restoring;}
+});
+
+test('a partial ordinary catalog keeps workspaces from the machine named by the manager error', async () => {
+  let reply={workspaces:[workspace('old').data(), workspace('gone',{machine_id:'healthy'}).data()]};
+  const model={profile:{id:'home',manager:'work'},connected:true,scope:()=>'work',owns:()=>true,connectionGeneration:()=>1,
+    directoryMachines:[machine],directorySessions:[],directoryUnavailable:0,directoryOwners(){return [this];},refreshDirectory:async()=>{},
+    loadView:async()=>'',saveView:async()=>{},repo:()=>({call:async()=>reply})};
+  const catalog=new ProjectCatalog(); await catalog.refresh(model);
+  reply={workspaces:[],errors:[{machine_id:'mac',error:'unavailable'}]}; await catalog.refresh(model);
+  const trees=catalog.projects.flatMap(p=>p.trees); assert.deepEqual(trees.map(t=>t.sourceId),['old']);
+  assert.equal(trees[0].online,false); assert.equal(catalog.partial,true);
+});
+
 test('a failed read keeps last confirmed workspaces and exposes partial availability', async () => {
   let valid = true;
   const owner = {

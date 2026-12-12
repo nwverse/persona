@@ -1,7 +1,6 @@
 import { ClientModel } from '../models/ClientModel';
 import { ResourceRow, Wire } from '../models/Wire';
 import { HttpFailure } from '../platform/HubTransport';
-import { utf8ByteLength } from '../core/CountsView';
 import { Colors } from '../design/Colors';
 import { PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
@@ -109,29 +108,7 @@ export struct MemoryDreamingCard {
   }
 }
 
-// The owner API returns live lessons in Hub rank order, including stale entries kept for inspection.
-// Decisions and pitfalls also use the leader's 1536-byte budget, so these lessons are candidates only.
-function leaderLessonIds(rows: Record<string, Object>[], enabled: boolean): Set<string> {
-  const selected = new Set<string>(), kinds = new Map<string, number>(), seen = new Set<string>();
-  if (!enabled) return selected;
-  let runes = 0, bytes = 0, count = 0;
-  for (const row of rows) {
-    const id = Wire.text(row, 'id'), kind = Wire.text(row, 'kind'), text = Wire.text(row, 'text').trim();
-    const size = Array.from(text).length, perKind = kinds.get(kind) || 0;
-    if (!id || !text || Wire.bool(row, 'stale') || perKind >= 2 || runes + size > 1200) continue;
-    count++; kinds.set(kind, perKind + 1); runes += size;
-    const times = Wire.number(row, 'seen', 1);
-    const line = ('[lesson' + (kind ? ':' + kind : '') + '] ' + text + (times > 1 ? ' (seen ' + times + 'x)' : '')).replace(/\s+/g, ' ');
-    const key = line.toLowerCase();
-    if (!seen.has(key)) {
-      const sizeBytes = utf8ByteLength(line);
-      if (bytes + sizeBytes > 1536 && 1536 - bytes < 32) break;
-      selected.add(id); seen.add(key); bytes += sizeBytes;
-    }
-    if (count === 5 || bytes >= 1536) break;
-  }
-  return selected;
-}
+// The owner's lesson list is not a receipt for a particular leader snapshot.
 
 @ComponentV2
 export struct ProjectMemoryCard {
@@ -158,19 +135,20 @@ export struct ProjectMemoryCard {
     this.state = 'loading';
     try {
       const owner = await root.viewFor(project);
-      if (!current() || !owner.connected) return;
+      if (!current()) return;
       const epoch = owner.connectionGeneration(), ownerScope = owner.scope();
-      const admit = (): boolean => current() && owner.connected && owner.owns(epoch, ownerScope);
+      const admit = (): boolean => current() && owner.connected && owner.owns(epoch, ownerScope) && root.directoryOwners().includes(owner);
+      if (!admit()) { this.state = 'failed'; return; }
       const raw = await owner.repo().call('/api/v1/kb/projects/' + encodeURIComponent(project.id) + '/lessons', 'GET', {}, '', admit);
-      if (!admit()) return;
-      this.lessons = Wire.rows(raw, 'lessons').filter((lesson: Record<string, Object>) => !!Wire.text(lesson, 'id') && !!Wire.text(lesson, 'text'));
-      this.lessonsEnabled = Wire.bool(raw, 'enabled'); this.state = 'ready';
+      if (!admit()) { if (current()) this.state = 'failed'; return; }
+      const rows = Wire.rows(raw, 'lessons');
+      if (!Array.isArray(raw['lessons']) || typeof raw['enabled'] !== 'boolean' ||
+          rows.some((lesson: Record<string, Object>) => !Wire.text(lesson, 'id') || !Wire.text(lesson, 'text'))) { this.state = 'failed'; return; }
+      this.lessons = rows; this.lessonsEnabled = Wire.bool(raw, 'enabled'); this.state = 'ready';
     } catch (e) {
       if (current()) this.state = e instanceof HttpFailure && [403,404,405].includes(e.status) ? '' : 'failed';
     }
   }
-
-  @Computed get leaderIds(): Set<string> { return leaderLessonIds(this.lessons, this.lessonsEnabled); }
 
   build() {
     Column({ space: Tokens.gap }) {
@@ -186,13 +164,14 @@ export struct ProjectMemoryCard {
           .accessibilityText(tr('w44c_memory_context_title').replace('{count}', String(this.lessons.length)))
           .accessibilitySelected(this.expanded).onClick(() => { this.expanded = !this.expanded; })
         if (this.expanded) {
+          Text(tr(this.lessonsEnabled ? 'w44c_leader_context_note' : 'w44c_lessons_off'))
+            .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
           ForEach(this.lessons, (lesson: Record<string, Object>) => {
             Column({ space: Tokens.spaceXs }) {
               Text(Wire.text(lesson, 'text')).fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontColor(Colors.ink)
-              if (this.leaderIds.has(Wire.text(lesson, 'id'))) {
-                PersonaStatusPill({ tone: 'ai', label: tr('w44c_leader_candidate') })
-              } else if (Wire.bool(lesson, 'stale')) {
+              if (Wire.bool(lesson, 'stale')) {
                 PersonaStatusPill({ tone: 'neutral', label: tr('w44c_older_lesson') })
               }
             }.width('100%').alignItems(HorizontalAlign.Start)

@@ -59,6 +59,16 @@ export function heldReceipt202(body: string, operation: string): string {
   return "pending";
 }
 
+/** The manager has recorded the answer, not confirmed that the Agent received it. A pending Hub operation is not that receipt. */
+export function recordedDecision202(method: string, path: string, body: string): boolean {
+  if (method !== 'POST' || !/^\/api\/v1\/todos\/[^/?]+\/accept(?:\?manager=[^&#]+)?$/.test(path)) return false;
+  try {
+    const reply = JSON.parse(body) as Record<string, Object>;
+    return reply.ok === true && reply.delivered === 'pending' && reply.state === undefined &&
+      reply.error === undefined && reply.code === undefined && reply.recorded !== false;
+  } catch { return false; }
+}
+
 export interface PlanOverlapRef {
   readonly todoId: string;
   readonly todoTitle: string;

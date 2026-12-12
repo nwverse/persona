@@ -6,9 +6,8 @@ import { resolveArkTSImport } from './support/arkts-import.mjs';
 import { parseWorkspaceInventory, parseWorkspaceRemoval, reclaimBlockerKey } from '../entry/src/main/ets/core/AgentWorktree.ts';
 import { blockedDecisionChoice, resolveBlockedDecisionRound } from '../entry/src/main/ets/core/CardActions.ts';
 import { isMeaningfulTime } from '../entry/src/main/ets/core/TimeRule.ts';
-import { utf8ByteLength } from '../entry/src/main/ets/core/CountsView.ts';
-import { activityFeedRound } from '../entry/src/main/ets/core/BackgroundActivity.ts';
-import { buildConversationFeedPath, extractFeedPlansIndex, hydrateFeedItemsWithPlans } from '../entry/src/main/ets/core/FeedTailProtocol.ts';
+import { activityFeedRound, auditTime, compareAuditTime } from '../entry/src/main/ets/core/BackgroundActivity.ts';
+import { buildConversationFeedPath, extractFeedPlansIndex, hydrateFeedItemsWithPlans, MAIN_FEED_TAIL_LIMIT } from '../entry/src/main/ets/core/FeedTailProtocol.ts';
 
 const read = (path) => readFileSync(new URL('../entry/src/main/ets/' + path, import.meta.url), 'utf8');
 const stubs = new Map([
@@ -37,7 +36,7 @@ const { WorktreeActions } = await import('../entry/src/main/ets/models/WorktreeA
 const { ResourceRow, Wire } = await import('../entry/src/main/ets/models/Wire.ets');
 const { reconcileBoundRows } = await import('../entry/src/main/ets/models/RowBinding.ets');
 const { AssistantFeedModel } = await import('../entry/src/main/ets/models/AssistantFeed.ets');
-const { MAX_REVIEW_BODY_BYTES } = await import('../entry/src/main/ets/core/ReviewShares.ts');
+const { REVIEW_OWNER_READ_BUDGET_BYTES } = await import('../entry/src/main/ets/core/ReviewShares.ts');
 
 test('signed preview and confirmation select exactly one workspace on the originating machine', async () => {
   const item = {resource_id:'workspace-a', resource_kind:'managed_worktree', path:'/projects/a', task_title:'Closed task', can_reclaim:true, preview_token:'signed'};
@@ -49,7 +48,7 @@ test('signed preview and confirmation select exactly one workspace on the origin
     return body.confirm ? receipt : report;
   }})};
   const [target] = (await WorktreeActions.workspaceInventory(model, report.machine_id, true)).items;
-  assert.equal(await WorktreeActions.confirmWorkspaceReclaim(model, report.machine_id, target), '');
+  assert.deepEqual(await WorktreeActions.confirmWorkspaceReclaim(model, report.machine_id, target), {state:'removed',blocker:''});
   assert.deepEqual(calls, [
     {path:'/api/v1/machines/computer%2Fa/storage/reclaim',method:'POST',body:{dry_run:true}},
     {path:'/api/v1/machines/computer%2Fa/storage/reclaim',method:'POST',body:{confirm:true,selections:[{resource_id:item.resource_id,preview_token:'signed'}]}}
@@ -64,7 +63,7 @@ test('signed preview and confirmation select exactly one workspace on the origin
   assert.throws(() => parseWorkspaceInventory({...report, managed_worktrees:[item,item]}, report.machine_id), /tree_preview_changed/);
   assert.throws(() => parseWorkspaceRemoval(receipt, 'another-computer', item.resource_id, item.resource_kind), /result_unknown/);
   assert.throws(() => parseWorkspaceRemoval(receipt, report.machine_id, 'another-workspace', item.resource_kind), /result_unknown/);
-  assert.equal(parseWorkspaceRemoval({...receipt, items:[{...receipt.items[0],removed:false,skip_reason:'worktree_dirty'}]}, report.machine_id, item.resource_id, item.resource_kind), 'worktree_dirty');
+  assert.deepEqual(parseWorkspaceRemoval({...receipt, items:[{...receipt.items[0],removed:false,skip_reason:'worktree_dirty'}]}, report.machine_id, item.resource_id, item.resource_kind), {state:'skipped',blocker:'worktree_dirty'});
 });
 
 test('an indeterminate removal clears the preview and offers a read-only inventory refresh', async () => {
@@ -113,6 +112,83 @@ test('an indeterminate removal clears the preview and offers a read-only invento
   assert.match(source, /'w44c_reclaim_unknown' \? 'refresh' : 'retry'\), \(\) => \{ void this\.load\(\)/);
 });
 
+test('a slow retention read cannot hold up a signed preview or leak its settings after dismissal', async () => {
+  const source = read('components/AgentRepositoryRows.ets');
+  const Panel = component(between(source, '  private ticket()', '  private retentionText()'), {Wire, WorktreeActions, reclaimBlockerKey, tr:key=>key, HttpFailure:Error});
+  const settings = Promise.withResolvers(), started = Promise.withResolvers();
+  const machine='computer', row={resource_id:'checkout', resource_kind:'managed_worktree', path:'/project', can_reclaim:true};
+  let previews=0;
+  const repo={async call(){started.resolve(); return settings.promise;}, async requestDirect(_path,_method,body){
+    if (body.dry_run) previews++;
+    return {machine_id:machine,managed_worktrees:[{...row,preview_token:body.dry_run?'signed':''}]};
+  }};
+  const panel=Object.assign(new Panel(), {alive:true,expanded:true,sequence:0,retention:'',machine:{id:machine,key:()=>machine},
+    owner:{connected:true,repo:()=>repo,scope:()=>'scope',connectionGeneration:()=>1,owns:()=>true,profile:{manager:'owner'}}});
+  const loading=panel.load(); await started.promise; await new Promise(resolve=>setImmediate(resolve));
+  try {
+    assert.equal(panel.busy,false);
+    await panel.prepare(panel.items[0]); assert.equal(previews,1); assert.equal(panel.preview.previewToken,'signed');
+  } finally {panel.expanded=false; settings.resolve({manager:'owner',workspace_cleanup_retention:'24h'}); await loading;}
+  assert.equal(panel.retention,'');
+});
+
+test('a newer workspace kind remains visible but never enables reclaim; blocker copy never displays a wire code', () => {
+  const row={resource_id:'future',resource_kind:'new_checkout',path:'/repo',can_reclaim:true,preview_token:'signed'};
+  const report=parseWorkspaceInventory({machine_id:'computer',managed_worktrees:[row]},'computer');
+  assert.equal(report.items.length,1); assert.equal(report.items[0].path,'/repo');
+  assert.equal(report.items[0].eligible,false); assert.equal(report.items[0].previewToken,'');
+  const source=read('components/AgentRepositoryRows.ets');
+  const Panel=component(between(source,'  private blockerText(', '  private retentionText()'),{tr:key=>key,reclaimBlockerKey});
+  for (const reason of ['operation_busy','inspection_failed','persistence_failed','vendor_future_block']) {
+    assert.equal(new Panel().blockerText(reason),reclaimBlockerKey(reason));
+    if (reason!=='vendor_future_block') assert.notEqual(reclaimBlockerKey(reason),'w44c_retained');
+  }
+});
+
+test('the manager can confirm physical removal without confirming the cleanup record', () => {
+  const row = {resource_id:'workspace-a', resource_kind:'empty_workspace', removed:true, skip_reason:'persistence_failed'};
+  const parse = value => parseWorkspaceRemoval({machine_id:'computer-a', items:[value]}, 'computer-a', row.resource_id, row.resource_kind);
+  assert.deepEqual(parse(row), {state:'removed_unrecorded',blocker:''});
+  assert.deepEqual(parse({...row,removed:false}), {state:'skipped',blocker:'persistence_failed'});
+  for (const invalid of [{...row,removed:'true'}, {...row,skip_reason:null}, {...row,skip_reason:'operation_unknown'}, {...row,skip_reason:'worktree_dirty'}, {...row,resource_id:'another'}]) {
+    assert.throws(() => parse(invalid), /result_unknown/);
+  }
+});
+
+test('confirmed removal names the exact signed path even when the manager cannot save the cleanup record', async () => {
+  const source = read('components/AgentRepositoryRows.ets');
+  const strings = JSON.parse(readFileSync(new URL('../entry/src/main/resources/base/element/wave44c_reclaim_review_memory.json', import.meta.url), 'utf8')).string;
+  const tr = key => strings.find(row => row.name === key)?.value ?? key;
+  const Panel = component(between(source, '  private ticket()', '  private retentionText()'), {Wire, WorktreeActions, reclaimBlockerKey, tr, HttpFailure: Error});
+  const machine = 'computer-a', path = '/projects/build$$/$&/worktree';
+  const target = {resource_id:'workspace-a', resource_kind:'managed_worktree', path, task_title:'Shared task', can_reclaim:true};
+  for (const warning of ['', 'persistence_failed']) {
+    const calls = []; let refreshed = 0, removed = false;
+    const repo = {async call() { return {manager:'owner'}; }, async requestDirect(_path, method, payload) {
+      calls.push([method,payload]);
+      if (payload.confirm) {
+        removed = true;
+        return {machine_id:machine, items:[{resource_id:target.resource_id, resource_kind:target.resource_kind, removed:true, skip_reason:warning}]};
+      }
+      return {machine_id:machine, managed_worktrees:removed ? [] : [{...target, preview_token:payload.dry_run ? 'signed' : ''}]};
+    }};
+    const owner = {connected:true, repo:()=>repo, scope:()=>'scope', connectionGeneration:()=>1, owns:()=>true, profile:{manager:'owner'}};
+    const panel = Object.assign(new Panel(), {alive:true, expanded:true, sequence:0, machine:{id:machine,key:()=>machine}, owner,
+      onReclaimed:origin=>{ assert.equal(origin,owner); refreshed++; }});
+    await panel.load(); await panel.prepare(panel.items[0]);
+    const approved = panel.preview;
+    await panel.confirm(approved);
+    assert.equal(panel.error, '');
+    assert.equal(panel.receipt, warning ? `Removed ${path}, but the cleanup record could not be saved.` : `Removal of ${path} confirmed`);
+    assert.equal(refreshed, 1); assert.deepEqual(panel.items, []); assert.equal(panel.preview, undefined);
+    await panel.confirm(approved);
+    assert.deepEqual(calls.map(([verb]) => verb), ['GET','POST','POST','GET']);
+    assert.deepEqual(calls[2][1], {confirm:true,selections:[{resource_id:'workspace-a',preview_token:'signed'}]});
+    assert.equal(panel.workspaceText('w44c_confirm_reclaim', approved.path), `Reclaim the workspace at ${path}?`);
+    assert.match(source, /this\.note\(this\.workspaceText\('w44c_confirm_reclaim', item\.path\)\)/);
+  }
+});
+
 test('confirmed reclaim receipts do not invent a server-side reclaim time', () => {
   const source = read('components/AgentRepositoryRows.ets');
   assert.doesNotMatch(source, /phoneWhenText|Date\.now\(\).*w44c_reclaimed|\{when\}/);
@@ -136,7 +212,7 @@ function reviewClient(get) {
     async requestDirect(path) { writes.push(path); return {}; }
   };
   const model = {profile:{id:'hub',manager:'manager'}, demo:false, connected:true, repo:()=>repo,
-    scope:()=>'hub/manager', connectionGeneration:()=>generation, owns:g=>g===generation,
+    scope:()=>'hub/manager', connectionGeneration:()=>generation, pairingRevision:()=>0, owns:g=>g===generation,
     observeEvents:()=>()=>{}, retire:()=>{generation++}};
   return {model,writes};
 }
@@ -147,7 +223,7 @@ test('openShare reads a 4 MiB Markdown snapshot and preserves its comments and e
   assert.ok(response.data.byteLength > Wire.maxBytes);
   const client = reviewClient(async (path, method, _body, _type, _opId, _uploadLimit, responseLimit) => {
     assert.equal(path,'/api/v1/review-shares/abc'); assert.equal(method,'GET');
-    assert.equal(responseLimit, MAX_REVIEW_BODY_BYTES);
+    assert.equal(responseLimit, REVIEW_OWNER_READ_BUDGET_BYTES);
     return response;
   });
   const store = new ReviewCenterStore();
@@ -158,9 +234,10 @@ test('openShare reads a 4 MiB Markdown snapshot and preserves its comments and e
 });
 test('openShare refuses oversized, malformed and wrong-share snapshots without marking them seen', async () => {
   for (const [response, expected] of [
-    [{data:new ArrayBuffer(MAX_REVIEW_BODY_BYTES + 1)}, 'review_share_error_too_large'],
+    [{data:new ArrayBuffer(REVIEW_OWNER_READ_BUDGET_BYTES + 1)}, 'response_too_large'],
     [{data:new Uint8Array([0xff]).buffer}, 'review_share_error_generic'],
-    [bytes({review:{id:'other',unread_comment_count:2}}), 'review_share_error_generic']
+    [bytes({review:{id:'other',markdown:'Other document',unread_comment_count:2}}), 'review_share_error_generic'],
+    [bytes({review:{id:'abc',unread_comment_count:2}}), 'review_share_error_generic']
   ]) {
     const client = reviewClient(async () => response), store = new ReviewCenterStore();
     assert.equal(await store.openShare('abc', client.model), undefined);
@@ -171,17 +248,13 @@ test('leaving the Hub while a review is downloading discards the body and its se
   const pending = Promise.withResolvers(), client = reviewClient(() => pending.promise), store = new ReviewCenterStore();
   const run = store.openShare('abc', client.model);
   client.model.retire();
-  pending.resolve(bytes({review:{id:'abc',unread_comment_count:1}}));
+  pending.resolve(bytes({review:{id:'abc',markdown:'Prior owner document',unread_comment_count:1}}));
   assert.equal(await run, undefined); assert.equal(store.detail, undefined); assert.deepEqual(client.writes, []);
 });
 function between(source, start, end) {
   const a = source.indexOf(start), b = source.indexOf(end, a+start.length);
   assert.ok(a >= 0 && b > a, 'Production method ' + start);
   return source.slice(a,b);
-}
-function auditTimeHelpers(source) {
-  const helpers = between(source, 'interface AuditTime', 'interface BackgroundRecord');
-  return new Function(stripTypeScriptTypes(helpers, {mode:'transform'}) + '\nreturn {auditTime, compareAuditTime};')();
 }
 function component(methods, bindings = {}) {
   const plain = methods.replace(/^\s*@Monitor\([^\n]+\)\s*$/gm, '');
@@ -195,7 +268,7 @@ test('dismissing, hiding or replacing the detail sheet drops a late unread snaps
   for (const exit of ['back', 'unmount', 'hidden', 'replacement']) {
     const pending = Promise.withResolvers(), store = new ReviewCenterStore();
     let reads = 0, detached = false;
-    const {model, writes} = reviewClient(() => ++reads === 1 ? pending.promise : bytes({review: {id: 'abc', title: 'Current'}}));
+    const {model, writes} = reviewClient(() => ++reads === 1 ? pending.promise : bytes({review: {id: 'abc', title: 'Current', markdown: 'Current document'}}));
     model.observeEvents = () => () => { detached = true; };
     const releaseParent = store.attach(model);
     const page = Object.assign(new Page(), {store, model, initialSnapshotId: ''});
@@ -211,7 +284,7 @@ test('dismissing, hiding or replacing the detail sheet drops a late unread snaps
       await replacement.openSnapshot('abc');
     }
     if (exit === 'unmount' || replacement) page.aboutToDisappear();
-    pending.resolve(bytes({review:{id:'abc', title:'Stale', unread_comment_count:2}}));
+    pending.resolve(bytes({review:{id:'abc', title:'Stale', markdown:'Stale document', unread_comment_count:2}}));
     await opening;
     assert.equal(store.detail?.review.title, replacement ? 'Current' : undefined, exit);
     assert.equal(store.selectedId, replacement ? 'abc' : '', exit);
@@ -228,25 +301,46 @@ test('dismissing, hiding or replacing the detail sheet drops a late unread snaps
     assert.equal(detached, true);
   }
 });
-test('accepted lessons retain their server order and only eligible fresh lessons enter the bounded leader preview', () => {
+test('the owner lesson list preserves the manager order and never claims to know a leader’s delivered context', async () => {
   const source = read('components/MemoryDreamingCard.ets');
-  const select = new Function('Wire','utf8ByteLength','return ' + stripTypeScriptTypes(between(source, 'function leaderLessonIds(', '@ComponentV2')))(Wire,utf8ByteLength);
-  const row = (id, kind, text=id, opts={}) => ({id,kind,text,...opts});
-  const lessons = [row('old','fact','outdated',{stale:true}),row('a','fact'),row('b','fact'),row('c','fact'),row('d','trap'),row('e','other')];
-  assert.deepEqual([...select(lessons,true)], ['a','b','d','e']);
-  assert.equal(select(lessons,false).size, 0);
-  assert.equal(select([row('large','fact','界'.repeat(550)),row('small','trap')],true).size, 1);
-  assert.match(source, /encodeURIComponent\(project\.id\) \+ '\/lessons'/);
+  const project = {id:'project/a',key:()=>'owner:project/a'};
+  const rows = [
+    {id:'one',kind:'fact',text:'ΟΣ'}, {id:'two',kind:'fact',text:'Ος'}, {id:'three',kind:'fact',text:'A third fact'},
+    {id:'large',kind:'trap',text:'界'.repeat(550)}, {id:'old',kind:'fact',text:'Older',stale:true}
+  ];
+  const reads=[]; let enabled=true, reply={lessons:rows};
+  const owner={connected:true,scope:()=>'scope',connectionGeneration:()=>7,owns:r=>r===7,
+    repo:()=>({async call(path,method,body,op,admit){assert.ok(admit()); reads.push([path,method]); return {enabled,...reply};}})};
+  const model={...owner,viewFor:async target=>{assert.equal(target,project);return owner;},directoryOwners:()=>[owner]};
+  const methods=between(source,'  private async load()', '\n  build() {');
+  const Page=component(methods,{Wire,HttpFailure:Error});
+  const page=Object.assign(new Page(),{alive:true,seq:0,model,project});
+  for (const value of [true,false]) {
+    enabled=value; await page.load();
+    assert.equal(page.state,'ready'); assert.equal(page.lessonsEnabled,value);
+    assert.deepEqual(page.lessons,rows,'the client must not discard, deduplicate, or reorder lessons to fit a guessed dispatch budget');
+  }
+  assert.deepEqual(reads,Array(2).fill(['/api/v1/kb/projects/project%2Fa/lessons','GET']));
+  assert.equal(/leaderLessonIds|this\.leaderIds|w44c_leader_candidate/.test(source),false,'the owner list cannot identify entries in a leader snapshot');
+  assert.match(source,/tr\(this\.lessonsEnabled \? 'w44c_leader_context_note' : 'w44c_lessons_off'\)/);
+  assert.match(source,/Wire\.bool\(lesson, 'stale'\)/);
   assert.match(read('components/KnowledgeWorkspacePage.ets'), /ProjectMemoryCard\(\{ model: this\.model, project: this\.row/);
+  for (const bad of [{lessons:null},{lessons:[{}]}]) {
+    reply=bad; await page.load(); assert.equal(page.state,'failed','a malformed list is not an empty project');
+  }
+  const pending=Promise.withResolvers(),entered=Promise.withResolvers();
+  owner.repo=()=>({async call(){entered.resolve();return pending.promise;}});
+  const retired=page.load(); await entered.promise;
+  model.directoryOwners=()=>[]; pending.resolve({enabled:true,lessons:[{id:'foreign',text:'Other account'}]});
+  await retired; assert.equal(page.state,'failed'); assert.deepEqual(page.lessons,rows);
 });
 test('mixed background records use the last activity of each round and put zero dates last', () => {
   const source = read('components/PhoneBackgroundActivity.ets');
-  const {auditTime, compareAuditTime} = auditTimeHelpers(source);
   const method = between(source, 'get records()', '  private auditWhen');
   const Projection = component(method, {Wire, isMeaningfulTime, activityFeedRound, auditTime, compareAuditTime});
   const page = new Projection();
   const date = '2025-06-16T12:00:00Z', start=Date.parse(date);
-  page.rounds=[{key:'round',value:{id:'r',start,until:start+10000,items:[{ts:start/1000+8}]}}];
+  page.rounds=[{key:'round',value:{id:'r',start:auditTime(date),until:auditTime(start+10000),items:[{ts:start/1000+8}]}}];
   page.eventRows=[{key:'old',value:{id:'old',kind:'message',at:'0001-01-01T00:00:00Z'}},
     {key:'new',value:{id:'feed-a',kind:'notice',at:new Date(start+9000).toISOString()}},
     {key:'custom',value:{id:'feed-z',kind:'vendor_event',at:new Date(start+9000).toISOString()}},
@@ -258,12 +352,12 @@ test('mixed background records use the last activity of each round and put zero 
 test('a transcript round and feed events in the same millisecond follow their actual wire instants', () => {
   const source = read('components/PhoneBackgroundActivity.ets');
   const Page = component(between(source, 'get records()', '  private auditWhen'), {
-    Wire, isMeaningfulTime, activityFeedRound, ...auditTimeHelpers(source)
+    Wire, isMeaningfulTime, activityFeedRound, auditTime, compareAuditTime
   });
   const stamp = nanos => '2025-06-16T12:00:00.123' + nanos + 'Z';
   const event = (key, nanos) => ({key, value: {id: key, kind: 'notice', at: stamp(nanos)}});
   const page = Object.assign(new Page(), {
-    rounds: [{key: 'round', value: {id: 'r', start: Date.parse(stamp('000000')), items: [
+    rounds: [{key: 'round', value: {id: 'r', start: auditTime(stamp('000000')), items: [
       {ts: stamp('000007')}, {ts: stamp('000002')}, {ts: '0001-01-01T00:00:00Z'}
     ]}}], eventRows: [event('older', '000006'), event('newer', '000008')]
   });
@@ -272,23 +366,27 @@ test('a transcript round and feed events in the same millisecond follow their ac
 
 test('paged audit records keep the Hub nanosecond order and reverse ID ties only at the same instant', async () => {
   const source = read('components/PhoneBackgroundActivity.ets');
-  const {auditTime, compareAuditTime} = auditTimeHelpers(source);
   const Page = component(between(source, '  private async readFeed(', '  private async older(') +
     between(source, 'get records()', '  private auditWhen'), {
     Wire, conversationFeedPath: buildConversationFeedPath, extractFeedPlansIndex, hydrateFeedItemsWithPlans,
-    reconcileBoundRows, isMeaningfulTime, activityFeedRound, auditTime, compareAuditTime
+    reconcileBoundRows, isMeaningfulTime, activityFeedRound, auditTime, compareAuditTime, MAIN_FEED_TAIL_LIMIT
   });
   const event = (id, at) => ({id, at, kind: 'notice'});
   const first = event('z', '2025-06-16T12:00:00.12345678Z');
   const tieA = event('a', '2025-06-16T12:00:00.123456781Z');
   const tieB = event('b', '2025-06-16T13:00:00.123456781+01:00');
   const last = event('0', '2025-06-16T12:00:00.12345679Z');
-  const pages = [{items: [first, tieA], next_cursor: 'next'}, {items: [tieA, tieB, last]}];
+  const pages = [{items: [tieA, tieB, last], older_cursor: 'next', pending_items: [], watermark: last.at},
+    {items: [first, tieA], older_cursor: ''}];
+  const calls = [];
   const page = Object.assign(new Page(), {feed: [], eventRows: [], rounds: [], row: {id: 'conv', manager: 'owner'},
-    current: () => true, model: {connected: true, repo: () => ({call: async () => pages.shift()})}});
+    manager: 'owner', feedTail: true, feedCursors: new Set(), current: () => true,
+    model: {connected: true, repo: () => ({call: async path => { calls.push(path); return pages.shift(); }})}});
   await page.readFeed(1, '');
   assert.equal(page.cursor, 'next');
   await page.readFeed(1, page.cursor);
+  assert.deepEqual(calls, [buildConversationFeedPath('conv','owner','','',{tail:MAIN_FEED_TAIL_LIMIT,plansRef:true}),
+    buildConversationFeedPath('conv','owner','','',{olderCursor:'next',plansRef:true})]);
   assert.deepEqual(page.feed.map(item => item.id), ['z', 'a', 'b', '0']);
   assert.deepEqual(page.records.map(record => record.event.value.id), ['0', 'b', 'a', 'z']);
 });
@@ -313,10 +411,9 @@ test('unrecognized audit kinds keep their label and a read-only summary of displ
 
 test('background activity reads plan references and the edited text actually sent from a manager feed page', async () => {
   const source = read('components/PhoneBackgroundActivity.ets');
-  const {auditTime, compareAuditTime} = auditTimeHelpers(source);
   const Page = component(between(source, '  private async readFeed(', '  private async older('), {
     Wire, conversationFeedPath: buildConversationFeedPath, extractFeedPlansIndex, hydrateFeedItemsWithPlans, reconcileBoundRows,
-    auditTime, compareAuditTime
+    auditTime, compareAuditTime, MAIN_FEED_TAIL_LIMIT
   });
   const summary = new Function('Wire', 'tr', 'return ' +
     stripTypeScriptTypes(between(source, 'function auditSummary(', '@ComponentV2')))(Wire, key => key);
@@ -329,10 +426,11 @@ test('background activity reads plan references and the edited text actually sen
     {id:'d',kind:'message',body:{draft:'Original draft',sent:'Edited before sending',sent_at:'2026-12-01T10:00:00Z'}},
     {id:'e',kind:'message',body:{draft:'Still a draft'}},
     {id:'f',kind:'message',body:{draft:'Obsolete draft',text:'Incoming message',sent_at:'2026-12-01T09:00:00Z'}}
-  ], plans:{p2:{conversation,tasks:[{title:'Indexed'}]}, other:{conversation:'another',tasks:[{title:'Foreign'}]}}};
+  ], plans:{p2:{conversation,tasks:[{title:'Indexed'}]}, other:{conversation:'another',tasks:[{title:'Foreign'}]}},
+    older_cursor:'', pending_items:[], watermark:'2026-12-01T10:00:01Z'};
   const page = Object.assign(new Page(), {feed:[],eventRows:[],row:{id:conversation,manager:'owner'},scope:'scope',
-    current:() => true, model:{connected:true,repo:() => ({call:async path => {
-      assert.equal(path, '/api/v1/assistant/conversations/conv-1/feed?paginate=1&manager=owner');
+    manager:'owner', feedTail:true, feedCursors:new Set(), current:() => true, model:{connected:true,repo:() => ({call:async path => {
+      assert.equal(path, buildConversationFeedPath(conversation, 'owner', '', '', {tail:MAIN_FEED_TAIL_LIMIT,plansRef:true}));
       return response;
     }})}});
   await page.readFeed(1,'');

@@ -99,7 +99,7 @@ export struct AgentRepositoryRows {
       ForEach(this.reclaimMachines, (machine: ResourceRow) => {
         ListItem() {
           MachineWorkspaceReclaim({ owner: this.model.directoryOwnerFor(machine)!, machine: machine,
-            onReclaimed: () => { void this.catalog.refresh(this.model); } })
+            onReclaimed: (owner: ClientModel) => { void this.catalog.refreshAfterReclaim(this.model, owner); } })
         }
       }, (machine: ResourceRow): string => machine.key() + ':' + machine.title)
     },(identity:string):string => identity)
@@ -110,7 +110,7 @@ export struct AgentRepositoryRows {
 struct MachineWorkspaceReclaim {
   @Require @Param owner: ClientModel;
   @Require @Param machine: ResourceRow;
-  @Event onReclaimed: () => void = () => {};
+  @Event onReclaimed: (owner: ClientModel) => void = () => {};
   @Local private expanded: boolean = false;
   @Local private busy: boolean = false;
   @Local private items: WorkspaceStorageItem[] = [];
@@ -120,6 +120,7 @@ struct MachineWorkspaceReclaim {
   @Local private error: string = '';
   @Local private receipt: string = '';
   private ownsPreview?: () => boolean;
+  private retentionRead?: () => boolean;
   private alive: boolean = false;
   private sequence: number = 0;
 
@@ -128,7 +129,7 @@ struct MachineWorkspaceReclaim {
 
   @Monitor('owner', 'owner.profile', 'owner.connected', 'machine')
   reset(): void {
-    this.sequence++; this.ownsPreview = undefined;
+    this.sequence++; this.ownsPreview = undefined; this.retentionRead = undefined;
     this.expanded = false; this.busy = false; this.items = []; this.preview = undefined;
     this.retention = ''; this.error = ''; this.partial = false; this.receipt = '';
   }
@@ -140,17 +141,27 @@ struct MachineWorkspaceReclaim {
       model.connected && model.owns(generation, scope) && this.machine.key() === target;
   }
 
+  private async loadRetention(owner: ClientModel): Promise<void> {
+    if (this.retentionRead) return;
+    const scope = owner.scope(), epoch = owner.connectionGeneration(), target = this.machine.key();
+    const current = (): boolean => this.retentionRead === current && this.alive && this.expanded && this.owner === owner &&
+      owner.connected && owner.owns(epoch, scope) && this.machine.key() === target;
+    this.retentionRead = current;
+    try {
+      const settings = await owner.repo().call('/api/v1/assistant', 'GET', {}, '', current);
+      if (current()) this.retention = Wire.text(settings, 'manager') === owner.profile.manager ? Wire.text(settings, 'workspace_cleanup_retention') : '';
+    } catch (_) { if (current()) this.retention = ''; }
+    finally { if (this.retentionRead === current) this.retentionRead = undefined; }
+  }
+
   private async load(): Promise<void> {
     this.busy = true; this.error = ''; this.preview = undefined;
     const current = this.ticket(), owner = this.owner, machine = this.machine.id;
+    void this.loadRetention(owner);
     try {
       const inventory = await WorktreeActions.workspaceInventory(owner, machine, false);
       if (!current()) return;
       this.items = inventory.items; this.partial = inventory.partial;
-      const settings = await owner.repo().call('/api/v1/assistant', 'GET', {}, '', current);
-      if (current() && Wire.text(settings, 'manager') === owner.profile.manager) {
-        this.retention = Wire.text(settings, 'workspace_cleanup_retention');
-      }
     } catch (e) {
       if (current()) this.error = (e as Error).message;
     } finally { if (current()) this.busy = false; }
@@ -176,17 +187,18 @@ struct MachineWorkspaceReclaim {
   private async confirm(item: WorkspaceStorageItem): Promise<void> {
     if (!this.alive || this.busy || !this.expanded || !this.preview || !this.ownsPreview?.() ||
         this.preview.id !== item.id || this.preview.previewToken !== item.previewToken) return;
+    const target = this.preview, owner = this.owner, machine = this.machine.id;
     this.preview = undefined; this.busy = true; this.error = ''; this.receipt = '';
     const current = this.ticket();
     try {
-      const blocker = await WorktreeActions.confirmWorkspaceReclaim(this.owner, this.machine.id, item);
+      const result = await WorktreeActions.confirmWorkspaceReclaim(owner, machine, target);
       if (!current()) return;
-      if (blocker) {
-        this.receipt = this.blockerText(blocker);
+      if (result.state === 'skipped') {
+        this.receipt = this.blockerText(result.blocker) + ' · ' + target.path;
       } else {
-        // The wire reports the removal result but has no authoritative reclaim timestamp.
-        this.receipt = tr('w44c_reclaimed').replace('{target}', item.title);
-        this.onReclaimed();
+        this.items = this.items.filter((row: WorkspaceStorageItem) => row.id !== target.id);
+        this.receipt = this.workspaceText(result.state === 'removed_unrecorded' ? 'w44c_reclaimed_unrecorded' : 'w44c_reclaimed', target.path);
+        this.onReclaimed(owner);
       }
       await this.load();
     } catch (e) {
@@ -199,9 +211,12 @@ struct MachineWorkspaceReclaim {
     } finally { if (current()) this.busy = false; }
   }
 
+  private workspaceText(key: string, path: string): string {
+    return tr(key).replace('{path}', (): string => path);
+  }
+
   private blockerText(code: string): string {
-    const key = reclaimBlockerKey(code);
-    return key === 'w44c_retained' && code ? tr(key) + ' · ' + code : tr(key);
+    return tr(reclaimBlockerKey(code));
   }
 
   private retentionText(): string {
@@ -247,7 +262,7 @@ struct MachineWorkspaceReclaim {
               tone: item.eligible ? 'teal' : 'neutral' })
             if (item.eligible) {
               if (this.preview?.id === item.id) {
-                this.note(tr('w44c_confirm_reclaim').replace('{path}', item.path))
+                this.note(this.workspaceText('w44c_confirm_reclaim', item.path))
                 this.action(tr('cancel'), () => { this.preview = undefined; })
                 this.action(tr('w44c_reclaim'), () => { void this.confirm(item); })
               } else {

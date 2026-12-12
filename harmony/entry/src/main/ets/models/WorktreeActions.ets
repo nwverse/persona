@@ -9,6 +9,7 @@ import type {
   AgentWorktreeAdded,
   AgentWorktreeRemoved,
   WorkspaceStorageItem,
+  WorkspaceRemoval,
   WorkspaceInventory
 } from '../core/AgentWorktree';
 import {
@@ -781,7 +782,7 @@ export class WorktreeActions {
     return parseWorkspaceInventory(raw, machine);
   }
 
-  static async confirmWorkspaceReclaim(owner: ClientModel, machine: string, item: WorkspaceStorageItem): Promise<string> {
+  static async confirmWorkspaceReclaim(owner: ClientModel, machine: string, item: WorkspaceStorageItem): Promise<WorkspaceRemoval> {
     if (!item.eligible || !item.previewToken) throw new Error('tree_preview_changed');
     const selection = Wire.payload(['resource_id', 'preview_token'], [item.id, item.previewToken]);
     const raw = await owner.repo().requestDirect('/api/v1/machines/' + encodeURIComponent(machine) + '/storage/reclaim',

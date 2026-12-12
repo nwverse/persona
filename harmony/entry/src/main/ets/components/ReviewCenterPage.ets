@@ -71,18 +71,52 @@ export struct ReviewCenterPage {
   private alive: boolean = false;
   private releaseStore: (() => void) | undefined = undefined;
   private snapshotOnShow: string = '';
+  private snapshotOwner: ClientModel | undefined = undefined;
   private snapshotScope: string = '';
+  private snapshotPairing: number = -1;
+  private snapshotDemo: boolean = false;
 
   aboutToAppear(): void {
     this.alive = true;
-    this.snapshotOnShow = this.initialSnapshotId;
-    this.snapshotScope = this.model.scope();
+    this.selectEditor(this.initialSnapshotId);
     this.setPageVisible(true);
   }
 
   aboutToDisappear(): void {
     this.alive = false;
     this.setPageVisible(false);
+  }
+
+  private sameEditorOwner(): boolean {
+    return this.snapshotOwner === this.model && this.snapshotScope === this.model.scope() &&
+      this.snapshotPairing === this.model.pairingRevision() && this.snapshotDemo === this.model.demo;
+  }
+
+  private hasEditor(snapshotId: string): boolean {
+    return this.alive && this.sameEditorOwner() && this.store.ownsDetailPage(this.releaseStore) &&
+      this.snapshotOnShow === snapshotId && this.store.selectedId === snapshotId;
+  }
+
+  private selectEditor(id: string): void {
+    if (this.snapshotOnShow === id && this.sameEditorOwner()) return;
+    this.snapshotOnShow = id;
+    this.snapshotOwner = this.model;
+    this.snapshotScope = this.model.scope();
+    this.snapshotPairing = this.model.pairingRevision();
+    this.snapshotDemo = this.model.demo;
+    this.sectionFilter = '';
+    this.detailTab = 'open';
+    this.activeThreadId = '';
+    this.replyDraft = '';
+    this.noteDraft = '';
+    this.replyVisibility = 'public';
+    this.showPasscodeEditor = false;
+    this.passcodeDraft = '';
+    this.revealPasscode = false;
+    this.inviteLabelDraft = '';
+    this.inviteBypassPasscode = true;
+    this.baseLinkInput = '';
+    this.editingBaseLink = false;
   }
 
   private setPageVisible(visible: boolean): void {
@@ -94,43 +128,38 @@ export struct ReviewCenterPage {
     if (!this.alive || this.releaseStore) return;
     this.nowMs = Date.now();
     this.releaseStore = this.store.attach(this.model, true);
-    if (this.snapshotOnShow && this.snapshotScope === this.model.scope()) {
+    if (!this.sameEditorOwner()) this.selectEditor('');
+    if (this.snapshotOnShow) {
       void this.openSnapshot(this.snapshotOnShow);
     } else {
-      this.snapshotOnShow = '';
       void this.store.refreshList(this.model);
     }
   }
 
-  @Monitor('model', 'model.connected', 'model.profile')
+  @Monitor('model', 'model.connected', 'model.profile', 'model.profile.manager', 'model.demo')
   syncReviewStore(): void {
+    if (!this.sameEditorOwner()) this.selectEditor('');
+    if (!this.store.ownsDetailPage(this.releaseStore)) return;
     this.store.configure(this.model);
+    if (this.model.connected && this.snapshotOnShow && !this.store.selectedId) void this.openSnapshot(this.snapshotOnShow);
   }
 
   private async openSnapshot(id: string): Promise<void> {
     if (!this.store.ownsDetailPage(this.releaseStore)) return;
-    this.snapshotOnShow = id;
-    this.snapshotScope = this.model.scope();
+    if (!this.sameEditorOwner()) this.store.configure(this.model);
+    const opening = this.snapshotOnShow !== id || !this.store.selectedId;
+    this.selectEditor(id);
     this.nowMs = Date.now();
-    this.sectionFilter = '';
-    this.activeThreadId = '';
-    this.replyDraft = '';
-    this.noteDraft = '';
-    this.showPasscodeEditor = false;
-    this.passcodeDraft = '';
-    this.baseLinkInput = this.store.knownPublicUrl(id);
-    this.editingBaseLink = !this.baseLinkInput;
-    this.detailTab = 'open';
+    if (opening && !this.baseLinkInput) {
+      this.baseLinkInput = this.store.knownPublicUrl(id);
+      this.editingBaseLink = !this.baseLinkInput;
+    }
     await this.store.openShare(id, this.model);
   }
 
   private backToList(): void {
     if (!this.store.ownsDetailPage(this.releaseStore)) return;
-    this.snapshotOnShow = '';
-    this.activeThreadId = '';
-    this.replyDraft = '';
-    this.noteDraft = '';
-    this.editingBaseLink = false;
+    this.selectEditor('');
     this.store.closeShare();
     this.nowMs = Date.now();
     void this.store.refreshList(this.model);
@@ -268,11 +297,12 @@ export struct ReviewCenterPage {
   }
 
   private async submitReply(snapshotId: string, root: ReviewExternalComment): Promise<void> {
-    const body = this.replyDraft.trim();
-    if (!body || this.store.mutating) return;
-    const sent = await this.store.replyToComment(snapshotId, root, body, this.replyVisibility, this.model);
-    if (!this.alive) return;
-    if (sent) {
+    const model = this.model, lease = this.releaseStore, draft = this.replyDraft;
+    const body = draft.trim(), visibility = this.replyVisibility;
+    if (!body || this.store.mutating || !this.hasEditor(snapshotId) || this.activeThreadId !== root.id) return;
+    const sent = await this.store.replyToComment(snapshotId, root, body, visibility, model);
+    if (sent && this.hasEditor(snapshotId) && this.model === model && this.releaseStore === lease &&
+        this.activeThreadId === root.id && this.replyDraft === draft && this.replyVisibility === visibility) {
       this.replyDraft = '';
       Haptics.success();
     }
@@ -283,14 +313,12 @@ export struct ReviewCenterPage {
     root: ReviewExternalComment,
     nextStatus: ReviewCommentResolutionStatus
   ): Promise<void> {
-    if (this.store.mutating) return;
+    const model = this.model, lease = this.releaseStore;
+    if (this.store.mutating || !this.hasEditor(snapshotId)) return;
     const note = this.activeThreadId === root.id ? this.noteDraft : '';
-    const ok = await this.store.updateCommentResolution(snapshotId, root.id, nextStatus, note, this.model);
-    if (!this.alive) return;
-    if (ok) {
-      if (this.activeThreadId === root.id) {
-        this.noteDraft = '';
-      }
+    const ok = await this.store.updateCommentResolution(snapshotId, root.id, nextStatus, note, model);
+    if (ok && this.hasEditor(snapshotId) && this.model === model && this.releaseStore === lease) {
+      if (this.activeThreadId === root.id && this.noteDraft === note) this.noteDraft = '';
       Haptics.success();
     }
   }

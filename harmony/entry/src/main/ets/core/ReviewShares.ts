@@ -23,7 +23,10 @@ export const REVIEW_EXPIRY_PRESETS_HOURS: readonly number[] = [24, 72, 168, 720,
 export const MAX_REVIEW_ASSETS: number = 32;
 export const MAX_REVIEW_ASSET_BYTES: number = 8 * 1024 * 1024;
 export const MAX_REVIEW_TOTAL_ASSET_BYTES: number = 16 * 1024 * 1024;
+// Creation includes asset uploads; this is the Hub's request limit, not a bound on an owner GET.
 export const MAX_REVIEW_BODY_BYTES: number = 24 * 1024 * 1024;
+// Local memory ceiling for the complete, unpaged owner response. Never decode a prefix as a bundle.
+export const REVIEW_OWNER_READ_BUDGET_BYTES: number = 32 * 1024 * 1024;
 export const MAX_REVIEW_DIRECT_HTTP_BYTES: number = 3_800_000;
 
 const MIN_REVIEW_PASSCODE_BYTES: number = 4;
@@ -1000,17 +1003,19 @@ export function nextToggleResolutionStatus(current: ReviewCommentResolutionStatu
 
 export function replaceSummaryInList(
   list: readonly ReviewSnapshotSummary[],
-  updated: ReviewSnapshotSummary
+  review: ReviewSnapshotSummary
 ): ReviewSnapshotSummary[] {
+  // A detail is structurally a summary, but retaining it here would pin its Markdown after close.
+  const summary = cloneSummaryWithCounts(review, review.open_comment_count, review.resolved_comment_count);
   let replaced = false;
   const next = list.map((item: ReviewSnapshotSummary): ReviewSnapshotSummary => {
-    if (item.id === updated.id) {
+    if (item.id === summary.id) {
       replaced = true;
-      return updated;
+      return reviewSeenIsOlder(item, summary) ? summaryWithSeen(summary, item.owner_seen_at, item.unread_comment_count) : summary;
     }
     return item;
   });
-  return replaced ? next : [updated].concat(next);
+  return replaced ? next : [summary].concat(next);
 }
 
 /** Matches Hub SQL (`review_snapshots.go`): counts only root (`parent_id === ''`) reviewer comments. */
@@ -1156,37 +1161,63 @@ export function applyTargetedShareLockDetail(
   };
 }
 
+function summaryWithSeen(item: ReviewSnapshotSummary, ownerSeenAt: string, unreadCount: number): ReviewSnapshotSummary {
+  return {
+    id: item.id,
+    token_preview: item.token_preview,
+    title: item.title,
+    source_machine: item.source_machine,
+    source_session: item.source_session,
+    source_item_id: item.source_item_id,
+    supersedes_snapshot_id: item.supersedes_snapshot_id,
+    has_passcode: item.has_passcode,
+    locked: item.locked,
+    status: item.status,
+    expires_at: item.expires_at,
+    revoked_at: item.revoked_at,
+    owner_seen_at: ownerSeenAt || item.owner_seen_at,
+    created_at: item.created_at,
+    updated_at: item.updated_at,
+    comment_count: item.comment_count,
+    unread_comment_count: Math.max(0, unreadCount),
+    open_comment_count: item.open_comment_count,
+    resolved_comment_count: item.resolved_comment_count,
+    asset_count: item.asset_count
+  };
+}
+
+/** The owner seen watermark is monotonic; a later list may still publish new unread comments. */
+export function reviewSeenIsOlder(current: ReviewSnapshotSummary, incoming: ReviewSnapshotSummary): boolean {
+  const a = current.owner_seen_at, b = incoming.owner_seen_at;
+  if (a === b) return incoming.comment_count < current.comment_count;
+  if (!a || !b) return !!a;
+  const before = Date.parse(a), after = Date.parse(b);
+  if (!Number.isFinite(after)) return Number.isFinite(before);
+  if (before !== after) return after < before;
+  // Go RFC3339Nano can order two receipts within the same millisecond.
+  const fraction = (at: string): string => (at.match(/\.(\d+)/)?.[1] || '').padEnd(9, '0');
+  const x = fraction(a), y = fraction(b);
+  return y < x || y === x && incoming.comment_count < current.comment_count;
+}
+
+export function reconcileReviewListSeen(current: readonly ReviewSnapshotSummary[], incoming: ReviewSnapshotSummary[]): ReviewSnapshotSummary[] {
+  const known = new Map<string, ReviewSnapshotSummary>();
+  for (const row of current) known.set(row.id, row);
+  return incoming.map((row: ReviewSnapshotSummary): ReviewSnapshotSummary => {
+    const previous = known.get(row.id);
+    return previous && reviewSeenIsOlder(previous, row)
+      ? summaryWithSeen(row, previous.owner_seen_at, previous.unread_comment_count) : row;
+  });
+}
+
 export function applyTargetedSeenSummary(
   list: readonly ReviewSnapshotSummary[],
   id: string,
   ownerSeenAt: string,
   unreadCount: number
 ): ReviewSnapshotSummary[] {
-  return list.map((item: ReviewSnapshotSummary): ReviewSnapshotSummary => {
-    if (item.id !== id) return item;
-    return {
-      id: item.id,
-      token_preview: item.token_preview,
-      title: item.title,
-      source_machine: item.source_machine,
-      source_session: item.source_session,
-      source_item_id: item.source_item_id,
-      supersedes_snapshot_id: item.supersedes_snapshot_id,
-      has_passcode: item.has_passcode,
-      locked: item.locked,
-      status: item.status,
-      expires_at: item.expires_at,
-      revoked_at: item.revoked_at,
-      owner_seen_at: ownerSeenAt || item.owner_seen_at,
-      created_at: item.created_at,
-      updated_at: item.updated_at,
-      comment_count: item.comment_count,
-      unread_comment_count: Math.max(0, unreadCount),
-      open_comment_count: item.open_comment_count,
-      resolved_comment_count: item.resolved_comment_count,
-      asset_count: item.asset_count
-    };
-  });
+  return list.map((item: ReviewSnapshotSummary): ReviewSnapshotSummary =>
+    item.id === id ? summaryWithSeen(item, ownerSeenAt, unreadCount) : item);
 }
 
 export function applyTargetedSeenBundle(
@@ -1345,7 +1376,8 @@ export function classifyReviewError(error: Object | undefined | null): string {
   if (status === 423 || code === 'locked' || code === 'review_locked') {
     return 'review_share_error_locked';
   }
-  if (code === 'request_too_large' || code === 'response_too_large' || code === 'asset_limit' || code === 'invalid_markdown' || code === 'invalid_asset' || message === 'request_too_large') {
+  if (code === 'response_too_large' || message === 'response_too_large') return 'response_too_large';
+  if (code === 'request_too_large' || code === 'asset_limit' || code === 'invalid_markdown' || code === 'invalid_asset' || message === 'request_too_large') {
     return 'review_share_error_too_large';
   }
   if (code === 'invalid_title') return 'review_share_title_required';

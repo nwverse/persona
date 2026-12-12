@@ -103,6 +103,29 @@ test('held Agent HTTP 202 and client hello use the actual transport contract', a
   assert.equal(requests.at(-1).headers['X-Persona-Features'],undefined);
   await assert.rejects(client.request('/api/v1/files/a%2Fb','GET'), /invalid_path/);
 });
+test('only a manager decision receipt distinguishes a recorded answer from an unsettled HTTP 202', async () => {
+  const client = transport(), rcp = globalThis.socketTestKit.rcp;
+  client.clientMetadata = () => ({platform:'harmony',version:'1',build:'1',os:{}});
+  const path = '/api/v1/todos/task-a/accept', scoped = path + '?manager=work';
+  const recorded = {ok:true, delivered:'pending', still_running:{title:'Synthetic task'}};
+  let reply;
+  rcp.Request = class {};
+  rcp.createSession = () => ({close() {}, async fetch(request) {
+    request.destination(new TextEncoder().encode(reply).buffer);
+    return {statusCode:202, headers:{'content-type':'application/json'}};
+  }});
+  const write = (to, method='POST') => client.request(to, method, '{"asked_at":"round","option":"Keep"}', 'own-id');
+  reply = JSON.stringify(recorded);
+  for (const to of [path, scoped]) assert.deepEqual(JSON.parse(await write(to)), recorded);
+  for (const [to, method, body] of [[scoped,'PUT',recorded], ['/api/v1/todos/task-a/retry','POST',recorded],
+    [scoped,'POST',{state:'pending'}], [scoped,'POST',{ok:false,delivered:'pending'}],
+    [scoped,'POST',{ok:true}], [scoped,'POST',{...recorded,state:'unknown'}], [scoped,'POST',{...recorded,recorded:false}],
+    [scoped,'POST',{...recorded,code:'ask_stale'}], [scoped,'POST','broken']]) {
+    reply = typeof body === 'string' ? body : JSON.stringify(body);
+    await assert.rejects(write(to, method), e => e.status === 202 && e.resultUnknown);
+  }
+});
+
 test('chat sends and photo uploads use their own outgoing limits and keep the normal response caps', async () => {
   const client = transport(), mib = 1024 * 1024;
   const message = '/api/v1/sessions/desk/chat/messages';

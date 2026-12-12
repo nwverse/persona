@@ -1,9 +1,9 @@
 import type { UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { SupervisionRoleActivity } from './SupervisionRoleActivity';
 import { resolveChatEntityNavigation } from '../models/SideSessions';
-import type { BackgroundRound } from '../core/BackgroundActivity';
-import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
-import { extractFeedPlansIndex, hydrateFeedItemsWithPlans } from '../core/FeedTailProtocol';
+import type { AuditTime, BackgroundRound } from '../core/BackgroundActivity';
+import { activityFeedRound, auditTime, compareAuditTime, splitBackgroundRounds } from '../core/BackgroundActivity';
+import { extractFeedPlansIndex, hydrateFeedItemsWithPlans, MAIN_FEED_TAIL_LIMIT, supportsFeedTail } from '../core/FeedTailProtocol';
 import type { BackgroundStallPresentation } from '../core/HomeTerminal';
 import { resolveBackgroundStallPresentation } from '../core/HomeTerminal';
 import type { TranscriptItem } from '../core/Domain';
@@ -34,30 +34,13 @@ const VERDICT_LABELS = new Map<string, string>([
   ['accepted', 'phone_todo_row_accepted'],
   ['rework', 'phone_todo_review_rework'],
   ['needs_user', 'phone_todo_review_needs_user'],
+  ['parked', 'todo_wait_kind_parked'],
   ['cancelled', 'phone_todo_row_cancelled']
 ]);
 
-interface AuditTime {
-  at: number;
-  nanosWithinMs: number;
-}
-
-// Keep Go's RFC3339Nano precision without storing epoch nanoseconds in a JavaScript number.
-function auditTime(stamp: string | number): AuditTime {
-  if (typeof stamp === 'number') return { at: stamp < 100000000000 ? stamp * 1000 : stamp, nanosWithinMs: 0 };
-  const fraction = /\.(\d{1,9})(Z|[+-]\d\d:\d\d)$/.exec(stamp);
-  if (!fraction) return { at: Date.parse(stamp), nanosWithinMs: 0 };
-  const digits = fraction[1].padEnd(9, '0');
-  const millis = stamp.slice(0, stamp.indexOf('.')) + '.' + digits.slice(0, 3) + fraction[2];
-  return { at: Date.parse(millis), nanosWithinMs: Number(digits.slice(3)) };
-}
-
-function compareAuditTime(left: AuditTime, right: AuditTime): number {
-  const leftFinite = Number.isFinite(left.at), rightFinite = Number.isFinite(right.at);
-  if (leftFinite !== rightFinite) return leftFinite ? -1 : 1;
-  if (!leftFinite || left.at === right.at && left.nanosWithinMs === right.nanosWithinMs) return 0;
-  if (left.at !== right.at) return left.at < right.at ? -1 : 1;
-  return left.nanosWithinMs < right.nanosWithinMs ? -1 : 1;
+function verdictLabel(verdict: string, round: number): string {
+  const key = verdict === 'rework' && !round ? 'todo_wait_blocker_changes_requested' : VERDICT_LABELS.get(verdict);
+  return key ? tr(key).replace('{round}', String(round)) : '';
 }
 
 interface BackgroundRecord extends AuditTime {
@@ -66,8 +49,33 @@ interface BackgroundRecord extends AuditTime {
   event?: BoundRow<Record<string, Object>>;
 }
 
+function reviewRound(body: Record<string, Object>): number {
+  const round = Wire.number(body, 'round');
+  return Number.isSafeInteger(round) && round > 0 ? round : 0;
+}
+
+function reviewLines(body: Record<string, Object>): string[] {
+  const lines: string[] = [];
+  if (Wire.text(body, 'by') === 'background') lines.push(tr('autonomy_role_background_supervisor'));
+  const round = reviewRound(body), note = Wire.text(body, 'note').trim();
+  if (round) lines.push(tr('core_tasks_rounds_summary').replace('{count}', String(round)));
+  if (note) lines.push(note);
+  for (const check of Wire.rows(body, 'checks')) {
+    const criterion = Wire.text(check, 'criterion').trim(), evidence = Wire.text(check, 'evidence').trim();
+    if (!criterion) continue;
+    const met = check['met'];
+    const key = met === true ? 'assistant_feed_check_met' : met === false ? 'assistant_feed_check_not_met' : 'assistant_detail_criterion_unknown';
+    lines.push(criterion + ' · ' + tr(key) + (evidence ? '\n' + evidence : ''));
+  }
+  return lines;
+}
+
 function auditTitle(item: Record<string, Object>): string {
   const kind = Wire.text(item, 'kind').trim();
+  if (kind === 'review') {
+    const body = Wire.object(item, 'body');
+    return verdictLabel(Wire.text(body, 'verdict'), reviewRound(body)) || tr('assistant_feed_review');
+  }
   if (['plan', 'task', 'notice', 'message', 'routed', 'answered'].includes(kind)) return tr('w44c_audit_' + kind);
   const label = Wire.text(Wire.object(item, 'body'), 'label').trim();
   return label || kind || tr('activity_record');
@@ -127,6 +135,10 @@ export struct PhoneBackgroundActivity {
   @Local private stallTickNow: number = Date.now();
 
   private transcript: TranscriptModel | undefined = undefined;
+  private owner: ClientModel | undefined = undefined;
+  private manager: string = '';
+  private feedTail: boolean = false;
+  private feedCursors: Set<string> = new Set<string>();
   private ticket: number = 0;
   private generation: number = -1;
   private scope: string = '';
@@ -134,9 +146,10 @@ export struct PhoneBackgroundActivity {
   private stallTimer: number = -1;
 
   private current(ticket: number): boolean {
+    if (this.ticket !== ticket || this.owner !== this.model || !this.model.owns(this.generation, this.scope)) return false;
     const main = this.model.mainActivityRow();
-    return this.ticket === ticket && this.model.owns(this.generation, this.scope) &&
-      main !== undefined && this.model.target(main) === this.target;
+    return main !== undefined && this.model.target(main) === this.target && this.model.target(this.row) === this.target &&
+      (main.manager || this.model.profile.manager) === this.manager && (this.row.manager || this.model.profile.manager) === this.manager;
   }
 
   @Monitor('model.collaborationRolesEnabled')
@@ -146,7 +159,7 @@ export struct PhoneBackgroundActivity {
     return this.model.collaborationRolesEnabledFor(this.row.manager);
   }
 
-  @Monitor('model.profile', 'model.connected', 'model.mainId', 'model.mainMachineId')
+  @Monitor('model', 'row', 'model.profile', 'model.connected', 'model.mainId', 'model.mainMachineId')
   accountChanged(): void { if (!this.current(this.ticket)) this.onClose(); }
 
   aboutToAppear(): void {
@@ -174,6 +187,7 @@ export struct PhoneBackgroundActivity {
   }
   aboutToDisappear(): void {
     this.ticket++;
+    this.owner = undefined;
     this.transcript?.close();
     this.transcript = undefined;
     if (this.stallTimer !== -1) {
@@ -185,7 +199,12 @@ export struct PhoneBackgroundActivity {
   private async load(): Promise<void> {
     const ticket = ++this.ticket;
     this.transcript?.close(); this.transcript = undefined;
+    this.owner = this.model;
     this.generation = this.model.connectionGeneration(); this.scope = this.model.scope(); this.target = this.model.target(this.row);
+    this.manager = this.row.manager || this.model.profile.manager;
+    const manager = this.model.managers.find((row: ResourceRow): boolean => row.id === this.manager);
+    this.feedTail = supportsFeedTail(manager?.data());
+    this.feedCursors.clear();
     this.taskRows = this.model.todos;
     this.busy = true; this.error = ''; this.more = false; this.cursor = ''; this.feed = []; this.eventRows = []; this.rounds = []; this.opened = [];
     try {
@@ -198,7 +217,7 @@ export struct PhoneBackgroundActivity {
           this.model, this.model, this.scope, this.scope);
         this.more = more;
       }, (error: Error): void => { if (this.current(ticket)) this.error = error.message; });
-      await Promise.all([this.transcript?.open(), this.readFeed(ticket, ''), this.readTasks(ticket)]);
+      await Promise.all([this.transcript?.open(), this.openFeed(ticket), this.readTasks(ticket)]);
     } catch (error) {
       if (this.current(ticket)) this.error = (error as Error).message || 'failed';
     } finally { if (this.current(ticket)) this.busy = false; }
@@ -210,18 +229,36 @@ export struct PhoneBackgroundActivity {
     if (this.current(ticket)) this.taskRows = rows;
   }
 
+  private async openFeed(ticket: number): Promise<void> {
+    await this.readFeed(ticket, '');
+    // Older managers scan forward in pages of 500. Read one continuation on open, never the whole history.
+    if (this.current(ticket) && !this.feedTail && this.cursor) await this.readFeed(ticket, this.cursor);
+  }
+
   private async readFeed(ticket: number, cursor: string): Promise<void> {
     if (!this.model.connected || this.model.demo || !this.current(ticket)) return;
-    const path = conversationFeedPath(this.row.id, this.row.manager || this.model.profile.manager, cursor);
-    const page = await this.model.repo().call(path);
+    const conversation = this.row.id, manager = this.manager, repo = this.model.repo();
+    const path = this.feedTail ? conversationFeedPath(conversation, manager, '', '', cursor ?
+      { olderCursor: cursor, plansRef: true } : { tail: MAIN_FEED_TAIL_LIMIT, plansRef: true }) : conversationFeedPath(conversation, manager, cursor);
+    let page = await repo.call(path);
     if (!this.current(ticket)) return;
+    // Even an exhausted tail has a string older_cursor. Plans and watermarks also occur on non-tail responses.
+    if (this.feedTail && !cursor && typeof page['older_cursor'] !== 'string') {
+      this.feedTail = false;
+      if (typeof page['next_cursor'] !== 'string') {
+        // A manager that ignored tail may have sent an unpaged response. Establish a real forward boundary.
+        page = await repo.call(conversationFeedPath(conversation, manager));
+        if (!this.current(ticket)) return;
+      }
+    }
     const items = new Map<string, Record<string, Object>>();
     for (const item of this.feed) items.set(Wire.text(item, 'id'), item);
     for (const item of Wire.rows(page, 'items')) {
+      if (Wire.text(item, 'conversation', conversation) !== conversation || Wire.text(item, 'manager', manager) !== manager) continue;
       const id = Wire.text(item, 'id');
       if (id && (!cursor || !items.has(id))) items.set(id, item);
     }
-    this.feed = hydrateFeedItemsWithPlans(Array.from(items.values()), extractFeedPlansIndex(page), this.row.id)
+    this.feed = hydrateFeedItemsWithPlans(Array.from(items.values()), extractFeedPlansIndex(page), conversation)
       .sort((left: Record<string, Object>, right: Record<string, Object>): number => {
         const leftTime = auditTime(Wire.text(left, 'at'));
         const rightTime = auditTime(Wire.text(right, 'at'));
@@ -232,8 +269,9 @@ export struct PhoneBackgroundActivity {
       });
     this.eventRows = reconcileBoundRows(this.eventRows, this.feed, (item: Record<string, Object>) => Wire.text(item, 'id'),
       this.model, this.model, this.scope, this.scope);
-    const next = Wire.text(page, 'next_cursor');
-    this.cursor = next !== cursor ? next : '';
+    if (cursor) this.feedCursors.add(cursor);
+    const next = Wire.text(page, this.feedTail ? 'older_cursor' : 'next_cursor');
+    this.cursor = next && !this.feedCursors.has(next) ? next : '';
   }
 
   private async older(): Promise<void> {
@@ -270,7 +308,7 @@ export struct PhoneBackgroundActivity {
 
   @Computed get records(): BackgroundRecord[] {
     const records: BackgroundRecord[] = this.rounds.map((round: BoundRow<BackgroundRound>): BackgroundRecord => {
-      let latest: AuditTime = { at: round.value.start, nanosWithinMs: 0 };
+      let latest = round.value.start;
       for (const item of round.value.items) {
         const stamp = item.ts;
         if (typeof stamp !== 'string' && typeof stamp !== 'number') continue;
@@ -283,7 +321,7 @@ export struct PhoneBackgroundActivity {
     for (const binding of this.eventRows) {
       const event = binding.value, kind = Wire.text(event, 'kind'), time = auditTime(Wire.text(event, 'at'));
       if (kind === 'routed' && Wire.text(Wire.object(event, 'body'), 'from') !== 'assistant' &&
-          !activityFeedRound(rounds, kind, time.at)) continue;
+          !activityFeedRound(rounds, kind, time)) continue;
       records.push({ key: binding.key, at: time.at, nanosWithinMs: time.nanosWithinMs, event: binding });
     }
     return records.sort((left: BackgroundRecord, right: BackgroundRecord): number => {
@@ -320,6 +358,15 @@ export struct PhoneBackgroundActivity {
       if (['task', 'routed', 'answered'].includes(Wire.text(item, 'kind'))) {
         this.disclosure(tr('w44c_event_details'), 'event-details:' + Wire.text(item, 'id'), 'activity.event.details.' + Wire.text(item, 'id'))
         if (this.opened.includes('event-details:' + Wire.text(item, 'id'))) this.feedRow(item)
+      } else if (Wire.text(item, 'kind') === 'review' && reviewLines(Wire.object(item, 'body')).length) {
+        this.disclosure(tr('w44c_event_details'), 'event-details:' + Wire.text(item, 'id'), 'activity.event.details.' + Wire.text(item, 'id'))
+        if (this.opened.includes('event-details:' + Wire.text(item, 'id'))) {
+          ForEach(reviewLines(Wire.object(item, 'body')), (line: string) => {
+            Text(line).width('100%').textAlign(TextAlign.Start)
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.ink)
+          }, (_line: string, index: number): string => String(index))
+        }
       }
     }.width('100%').padding(Tokens.inset).alignItems(HorizontalAlign.Start)
       .backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard)
@@ -593,9 +640,8 @@ export struct PhoneBackgroundActivity {
   private recordOutcome(round: BackgroundRound): string {
     const summary = round.summary;
     if (!summary) return '';
-    const verdict = summary.verdict === 'rework' && !summary.round ? 'todo_wait_blocker_changes_requested'
-      : VERDICT_LABELS.get(summary.verdict || '');
-    return verdict ? tr(verdict).replace('{round}', String(summary.round || '')) + ' · ' + summary.text : summary.text;
+    const label = verdictLabel(summary.verdict || '', summary.round || 0);
+    return label ? label + ' · ' + summary.text : summary.text;
   }
 
   private recordLabel(round: BackgroundRound): string {

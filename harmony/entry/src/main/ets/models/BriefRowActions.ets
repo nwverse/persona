@@ -94,7 +94,8 @@ export class BriefRowLedger {
         action==='accept' ? Wire.payload(['asked_at'],[round]) : Wire.payload([],[]);
       const response=await repository.call(path,action==='complete'?'PATCH':'POST',body,'',route.current,false,accepted,action==='handled');
       if (!accepted(response)) { outcome='unknown'; return false; }
-      outcome=action==='handled'?'handled':action==='complete'?'completed':take==='accept'?'accepted':take==='got_it'?'noted':'recommended';
+      if (action==='accept' && Wire.text(response,'delivered')==='pending') outcome='recorded_pending';
+      else outcome=action==='handled'?'handled':action==='complete'?'completed':take==='accept'?'accepted':take==='got_it'?'noted':'recommended';
       if (action!=='handled' && route.current()) {
         try { await route.reloadTodos(); } catch (_) { /* The Hub already acknowledged the write. */ }
       }

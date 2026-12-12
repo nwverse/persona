@@ -276,34 +276,46 @@ export function parseWorkspaceInventory(raw: Record<string, Object>, machine: st
   }
   const items: WorkspaceStorageItem[] = [];
   const seen = new Set<string>();
+  let partial = asBool(raw, 'partial');
   for (const value of raw['managed_worktrees'] as Object[]) {
     const row = asObj(value), id = asStr(row, 'resource_id'), kind = asStr(row, 'resource_kind');
-    if (!id || !['managed_worktree', 'empty_workspace', 'unknown_worktree'].includes(kind)) continue;
+    if (!id || !kind) { partial = true; continue; }
     if (seen.has(id)) throw new Error('tree_preview_changed');
     seen.add(id);
     const path = asStr(row, 'path') || asStr(row, 'workspace_path');
     const blocker = asStr(row, 'skip_reason');
-    const eligible = kind !== 'unknown_worktree' && asBool(row, 'can_reclaim') && !blocker && !!path;
+    const known = kind === 'managed_worktree' || kind === 'empty_workspace';
+    const eligible = known && asBool(row, 'can_reclaim') && !blocker &&
+      (row['skip_reason'] === undefined || typeof row['skip_reason'] === 'string') && !!path;
     items.push({ id, kind, path, title: asStr(row, 'task_title') || asStr(row, 'repo_id') || path,
       eligible, blocker, previewToken: eligible ? asStr(row, 'preview_token') : '' });
   }
-  return { items, partial: asBool(raw, 'partial') };
+  return { items, partial };
 }
 
-/** A 200 response can mean skipped or indeterminate. Require the selected item's own removal receipt. */
-export function parseWorkspaceRemoval(raw: Record<string, Object>, machine: string, id: string, kind: string): string {
+export interface WorkspaceRemoval {
+  readonly state: 'removed' | 'removed_unrecorded' | 'skipped';
+  readonly blocker: string;
+}
+
+/** Removal on the computer and saving its record on the manager are distinct outcomes. */
+export function parseWorkspaceRemoval(raw: Record<string, Object>, machine: string, id: string, kind: string): WorkspaceRemoval {
   const items = raw['items'];
   if (asStr(raw, 'machine_id') !== machine || !Array.isArray(items) || items.length !== 1) throw new Error('result_unknown');
   const item = asObj(items[0]);
   if (asStr(item, 'resource_id') !== id || asStr(item, 'resource_kind') !== kind) {
     throw new Error('result_unknown');
   }
+  if (item['skip_reason'] !== undefined && typeof item['skip_reason'] !== 'string') throw new Error('result_unknown');
   const blocker = asStr(item, 'skip_reason');
   // The node supplied no execution receipt. This workspace may already be gone.
   if (blocker === 'operation_unknown') throw new Error('result_unknown');
-  if (blocker && item['removed'] === false) return blocker;
-  if (blocker || !asBool(item, 'removed')) throw new Error('result_unknown');
-  return '';
+  if (blocker && item['removed'] === false) return { state: 'skipped', blocker };
+  if (item['removed'] === true) {
+    if (!blocker) return { state: 'removed', blocker: '' };
+    if (blocker === 'persistence_failed') return { state: 'removed_unrecorded', blocker: '' };
+  }
+  throw new Error('result_unknown');
 }
 
 export function reclaimBlockerKey(code: string): string {
@@ -314,7 +326,11 @@ export function reclaimBlockerKey(code: string): string {
     case 'dirty_files': case 'worktree_dirty': case 'ignored_files': case 'worktree_ignored_files': return 'tree_changed_files';
     case 'worktree_in_use': case 'worktree_terminal_open': case 'worktree_busy_process': case 'busy_process': return 'worktree_error_in_use';
     case 'worktree_unmerged': case 'unpushed_commits': return 'worktree_error_unmerged';
-    case 'unknown_ownership': return 'worktree_error_not_ours';
+    case 'unknown_ownership': case 'identity_mismatch': return 'w44c_ownership_unverified';
+    case 'operation_busy': return 'w44c_reclaim_busy';
+    case 'scan_budget': case 'inspection_failed': case 'worktree_process_unobservable': return 'w44c_not_checked';
+    case 'resource_changed': case 'preview_required': return 'tree_preview_changed';
+    case 'persistence_failed': return 'w44c_cleanup_not_saved';
     default: return 'w44c_retained';
   }
 }
