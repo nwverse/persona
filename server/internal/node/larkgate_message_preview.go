@@ -3,9 +3,9 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"regexp"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,10 +23,10 @@ const (
 
 var (
 	// larkAtTagRe matches `<at user_id="ou_x">Name</at>` and returns the display name.
-	larkAtTagRe = regexp.MustCompile(`<at\b[^>]*>([^<]*)</at>`)
+	larkAtTagRe = lazyre.New(`<at\b[^>]*>([^<]*)</at>`)
 	// larkAtNameRe matches a plain `@name` that starts the text or follows whitespace, so addresses such as
 	// `a@b.example` are not read as mentions.
-	larkAtNameRe = regexp.MustCompile(`(?:^|\s)@([\p{L}\p{N}_.\-]{1,64})`)
+	larkAtNameRe = lazyre.New(`(?:^|\s)@([\p{L}\p{N}_.\-]{1,64})`)
 )
 
 // larkPreviewVerdictEligible reports whether v is exactly one gated call and nothing else, so the whole command is
