@@ -367,6 +367,7 @@ struct SettingsView: View {
             p.append(SettingsPage.meetingTapes)
         }
         else if d.string(forKey: "openKnowledgeSelection") != nil { p.append(SettingsPage.knowledgeSelection) } // (rule | chat | doc: with that sheet)
+        else if d.string(forKey: "openAppearance") == "appearance" { p.append(SettingsPage.appearance) }
         else if d.string(forKey: "openAppearance") == "layout" { p.append(SettingsPage.layout) } // Layout (#2530)
         else if d.string(forKey: "openAppearance") == "conversationLayout" { p.append(SettingsPage.conversationLayout) }
         else if d.string(forKey: "openAppearance") == "navigation" { p.append(SettingsPage.navigation) } // Navigation (#6332)
@@ -511,6 +512,7 @@ private struct SettingsDestinations: ViewModifier {
             .navigationDestination(for: AssistantProfileRoute.self) { $0.destination.splitDetailPage() }
             .navigationDestination(for: MachineListRoute.self) { r in MachinesView(settingsScope: true, initialSection: r.section).splitDetailPage() }
             .navigationDestination(for: ModelLaunchersRoute.self) { r in ModelLaunchersView(route: r).splitDetailPage() }
+            .navigationDestination(for: DiscoveredToolsRoute.self) { _ in DiscoveredToolsView().splitDetailPage() }
             .navigationDestination(for: ModelPurposeRoute.self) { r in ModelPurposeEditorView(purposeID: r.id).splitDetailPage() }
             .navigationDestination(for: ModelLauncherRoute.self) { r in ModelLauncherDetailView(name: r.name).splitDetailPage() }
             .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }

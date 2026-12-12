@@ -384,7 +384,14 @@ func (c *Component) hydrateExecDeclTarget(
 		}
 		d.Machines[machine] = mr
 	}
-	if _, bare := bareModelFamily(wantModel); exists && wantModel != "" && (bare || proto.ModelFamily(proto.ChannelModel{}, wantModel) != "") {
+	_, bare := bareModelFamily(wantModel)
+	wantHydrate := exists && wantModel != "" && (bare || proto.ModelFamily(proto.ChannelModel{}, wantModel) != "" ||
+		slices.ContainsFunc(aliases, func(a string) bool {
+			al, ok := d.Alias(strings.TrimSpace(a))
+			return ok && al.Spec.Runtime == "cursor"
+		}) ||
+		slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Agent == "cursor" || l.Name == "cursor" }))
+	if wantHydrate {
 		if d.machineChannels[machine] == nil {
 			d.machineChannels[machine] = map[string]proto.ChannelSupply{}
 		}
@@ -564,6 +571,12 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 	var modelDefs assistantwire.LaunchDefaultsInput
 	if !rolesEnabled {
 		modelDefs = c.modelStartDefaults(ctx, req.SkipModelDefaults)
+	}
+	if !rolesEnabled {
+		// A start that chose nothing itself joins the profile's balanced pool, when it has one (balanced_default_tier.go).
+		if tier := c.autoBalancedPreset(ctx, req, draftIn, spaceDefs); tier != "" {
+			draftIn.Preset = tier
+		}
 	}
 
 	var pick *TierPick

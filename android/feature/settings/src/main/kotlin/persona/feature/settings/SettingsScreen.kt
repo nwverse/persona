@@ -613,7 +613,9 @@ private fun SettingsPageContent(
                 machines = services.sessions.machines,
                 launchers = services.providers.takeUnless { services.demo }?.let { p -> { p.launchers() } },
                 onUpgrade = onNavigate?.let { navigate -> { market, ext -> navigate(persona.core.navigation.ExtensionCatalogRoute(market, ext, manager = extensionManager)) } },
-                trust = services.extensionTrust.takeUnless { services.demo }) }
+                trust = services.extensionTrust.takeUnless { services.demo },
+                models = services.models.takeUnless { services.demo },
+                onModel = onNavigate?.let { navigate -> { id, owner -> navigate(persona.core.navigation.ModelPurposeRoute(id, owner)) } }) }
             ?: ExtensionsPage(mine.extensions.takeUnless { services.demo }, back,
                 onExtension = { id, manager -> onNavigate?.invoke(persona.core.navigation.ExtensionRoute(id, manager = manager)) ?: run { extension = id; extensionManager = manager } },
                 onMarket = onNavigate?.let { navigate -> { navigate(persona.core.navigation.ExtensionMarketRoute) } },
@@ -734,10 +736,17 @@ private fun SettingsPageContent(
         "style" -> JListPage(title = stringResource(R.string.settings_style_title), onBack = back) {
             item { AppearanceSettings(agentsDisplay = services.agentsDisplay) }
             services.uiPlacements?.let { editor ->
-                item("conversation-header-placement") { ConversationHeaderPlacementSettings(editor) }
+                item("conversation-header-placement") { ConversationHeaderPlacementSettings(editor, collapsible = true) }
+                item("message-footer-placement") { MessagePlacementSettings(editor) }
+                item("composer-tools-placement") { ComposerPlacementSettings(editor) }
             }
             item("saved-prompt-placement") {
-                SavedPromptPlacementSettings(assistant.roster.assistantDisplayName(assistant.id, LocalPersonaName.current))
+                SavedPromptPlacementSettings(assistant.roster.assistantDisplayName(assistant.id, LocalPersonaName.current), collapsible = true)
+            }
+            services.uiPlacements?.let { editor ->
+                secondaryPlacementGroups.forEach { group ->
+                    item(key = group.title) { SecondaryPagePlacementSettings(editor, group) }
+                }
             }
             item { deviceFeedback() }
         }

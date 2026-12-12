@@ -280,7 +280,7 @@ items:
     client_changes:
       - Show the default-off communication switch and complete grant scope with revocation on Settings, task and Agent surfaces.
       - Reuse the existing owner-only permission card for one complete grant approval.
-    impact: Native clients can answer the existing permission card but do not yet expose the new setting or scoped grant panel.
+    impact: Owners can inspect and revoke a grant for the task or session they are viewing.
     rollout: Default off; exact-session grants enforce recipient, identity, deadline, task completion and revocation on the server. Delivery remains Draft pending owner acceptance and supervised deployment.
     clients:
       server:
@@ -296,11 +296,11 @@ items:
         status: gap
         note: Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
       harmony:
-        status: gap
-        note: Settings default-off agent communication switch (`202` owner-approval flow), scoped delegation list, and one-tap revocation shipped; Task Detail and Agent Session Info inline scope panels remain pending for Wave 44.
+        status: experiment
+        note: Settings exposes the default-off switch and owner approval. Task details and Agent session information show grants for that task or exact machine and session, with confirmed revocation on the selected manager. Device and deployed acceptance remain pending.
     exit_bar: Owner accepts the scoped workflow after deployment and mobile settings and revocation surfaces match the server contract.
     evidence:
-      issues: [22464]
+      issues: [22464, 29288]
       paths:
         - server/internal/assistant/agent_communication.go
         - server/internal/assistant/agent_communication_test.go
@@ -308,7 +308,15 @@ items:
         - web/src/views/settings/StandingAuthorizations.tsx
         - harmony/entry/src/main/ets/core/AgentCommunication.ts
         - harmony/entry/src/main/ets/components/AgentCommunicationScopesCard.ets
+        - harmony/entry/src/main/ets/components/PhoneAgentSettingsPage.ets
+        - harmony/entry/src/main/ets/components/SettingsV2Subpages.ets
+        - harmony/entry/src/main/ets/components/CoreTasksView.ets
+        - harmony/entry/src/main/ets/components/PhoneTodoDetailForm.ets
+        - harmony/entry/src/main/ets/components/AgentListPage.ets
+        - harmony/entry/src/main/ets/components/SessionTools.ets
+        - harmony/entry/src/main/ets/components/PhoneSessionHeading.ets
         - harmony/tests/wave43b-autonomy-comms-held.test.mjs
+        - harmony/tests/wave44b-comms-discovery-1pw.test.mjs
   - id: assistant-view-v15
     title: UI v15 visual answers contract
     priority: P2
@@ -1664,6 +1672,106 @@ items:
         - web/src/lib/model-display.ts
         - web/src/views/chat/ReplyModel.tsx
         - docs/assistant/model-config.md
+  - id: model-inheritance-catalog
+    title: Read-only model inheritance and reset previews
+    priority: P2
+    kind: api-migration
+    client_changes:
+      - Use `layout_version` from the selected Manager to identify the inheritance catalog.
+      - Share model roots, override counts and reset previews through the generated contract.
+      - Keep the six legacy slots, detail redirects and platform grouping compatible.
+    impact: Model Settings can explain what a use follows and preview its reset from the same Manager-owned facts on each client.
+    rollout: Clients that request the inheritance view can use version 1. An older Manager omits the version.
+    clients:
+      server:
+        status: shipped
+        note: Projects the opt-in catalog and purpose detail from saved settings and capability snapshots.
+      web:
+        status: shipped
+        note: Optional types and legacy-selector fixtures for the read contract.
+      ios:
+        status: shipped
+        note: PersonaWire types and compatibility fixtures for the existing decoder and Settings grouping.
+      android:
+        status: shipped
+        note: Generated contract and compatibility fixtures for the existing decoder and Settings grouping.
+      harmony:
+        status: n/a
+        note: This change introduces no Harmony client reader for the opt-in catalog.
+    exit_bar: The shared fixture reads through the legacy selectors and the generated types preserve verified, incompatible and unknown reset targets.
+    evidence:
+      issues: [29747, 29753]
+      paths:
+        - schema/wire/model-inheritance.schema.json
+        - spec/fixtures/model-inheritance/catalogs.json
+        - docs/assistant/model-config.md
+  - id: model-override-reset-restore
+    title: Atomic model override reset and undo
+    priority: P2
+    kind: api-migration
+    client_changes:
+      - Read `override_writes` from the selected Manager's inheritance catalog before opening reset or undo.
+      - Submit the catalog revision with a reset and return the opaque receipt to the same Manager for undo.
+      - Render planned, applied and skipped uses with the counts returned by the Manager.
+    impact: People can review a reset, keep overrides needed for compatibility, and undo a committed reset from Settings.
+    rollout: The selected Manager advertises both write routes only with a supporting Hub. The existing editors work with older peers.
+    clients:
+      server:
+        status: shipped
+        note: Plans parent first and applies or restores the accepted records in one transaction.
+      web:
+        status: gap
+        note: The generated contract is available. Settings interaction follows in #29755.
+      ios:
+        status: shipped
+        note: Generated PersonaWire contract for the new commands.
+      android:
+        status: shipped
+        note: Generated Kotlin contract for the new commands.
+      harmony:
+        status: n/a
+        note: No Harmony reader uses this catalog yet.
+    exit_bar: A real Postgres run covers an interrupted transaction, concurrent revisions, compatibility skips and a Manager-bound undo.
+    evidence:
+      issues: [29747, 29754, 29755]
+      paths:
+        - schema/wire/model-inheritance.schema.json
+        - spec/fixtures/model-inheritance/commands.json
+        - docs/assistant/model-config.md
+  - id: model-switch-all
+    title: Switch all models, defaults only, with one Undo
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read `switch_all` from the selected Manager's inheritance catalog before offering Switch all models.
+      - Preview with `dry_run`, show each change and skipped row, then apply with the same catalog revision.
+      - Keep "Make all current conversations follow the defaults" a separate, off-by-default choice.
+      - Return the opaque receipt to the override restore route for Undo.
+    impact: People can move every default to another model source in one reviewed step and undo it, without a conversation silently changing its model.
+    rollout: The selected Manager advertises the route only with a supporting Hub. An older Hub or Manager hides the entry (404).
+    clients:
+      server:
+        status: shipped
+        note: Plans the defaults, overrides, scheduled tasks and presets with the override evaluator and writes them in one transaction.
+      web:
+        status: gap
+        note: The generated contract is available. The Everyday models card entry follows in a separate PR (#30020).
+      ios:
+        status: gap
+        note: Generated PersonaWire contract only; no Settings entry yet.
+      android:
+        status: gap
+        note: The generated Kotlin contract is available. The Settings screen follows in a separate PR (#30020).
+      harmony:
+        status: n/a
+        note: No Harmony reader uses the model catalog yet.
+    exit_bar: A real Postgres run covers a preview, an apply with overrides, scheduled tasks and presets, an Undo, a stale revision and follow_defaults staying off by default.
+    evidence:
+      issues: [30020, 29747, 29754]
+      paths:
+        - schema/wire/model-switch-all.schema.json
+        - spec/fixtures/model-switch-all/commands.json
+        - docs/assistant/model-config.md
   - id: share-first-use-and-one-dialog
     title: First share on a single-owner hub, one Share entry, and the prerequisite-first Share dialog
     priority: P1
@@ -1845,3 +1953,38 @@ items:
         - web/src/modules/recording/RecordingConversation.tsx
         - apple/Persona/Recording/HubMeetingAttendance.swift
         - apple/Persona/Views/Knowledge/KBRecordingDetailSections.swift
+  - id: cursor-agent-acp-runtime
+    title: First-class Cursor CLI runtime via cursor-agent ACP
+    priority: P1
+    kind: feature
+    client_changes:
+      - Drive cursor-agent acp over stdio with initialize/session/new/load/prompt/cancel, surfacing approvals, _cursor/ask_question, images and classified turn errors.
+      - Decode queue_edit/queue_send_now capabilities and gate native queue edit and send-now controls on Android and iOS.
+      - Add discovered-local-tools enablement plus Cursor default permission mode and model/effort settings on Android, iOS and Web.
+    impact: Cursor CLI users get the same supervised chat, approval, queue and image experience as Claude and Codex instead of read-only disk history.
+    rollout: Additive optional wire fields and node configuration; Cursor stays off until enabled in Settings > Discovered tools; older hubs and clients keep the prior behavior.
+    clients:
+      server:
+        status: experiment
+        note: ACP bridge and protocol, per-conversation AlwaysKeys approvals, injected Persona MCP servers with worker PID reporting, queue edit/send_now, image persistence and turn_error/stop_cause classification; Go tests pass on Go 1.27.1.
+      web:
+        status: experiment
+        note: Discovered-tools enablement, Cursor default permission mode and model/effort wiring, plus settings search copy; focused settings tests pass.
+      ios:
+        status: experiment
+        note: Queue capability gating, Discovered Tools screen and Cursor launcher/permission/model settings; real Xcode 27.2 simulator build and queue/discovered-tools unit tests pass.
+      android:
+        status: experiment
+        note: Wire capabilities, ChatQueueStrip gating, DiscoveredTools screen and permission/model settings; Robolectric/Compose tests run in GitHub Actions because no Android SDK exists on the Linux build box.
+      harmony:
+        status: gap
+        note: No Cursor ACP integration or native settings yet.
+    exit_bar: Land on main and pass upstream CI on every platform; device-level Android/iOS acceptance and usage/quota metering remain follow-up work.
+    evidence:
+      issues: [199, 20082]
+      paths:
+        - server/internal/node/cursoracp_bridge.go
+        - server/internal/node/cursoracp_protocol.go
+        - server/internal/node/cursoracp_route.go
+        - android/core/contracts/src/main/kotlin/persona/core/contracts/Models.kt
+        - apple/Shared/Models.swift

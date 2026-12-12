@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -116,6 +117,15 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		if !readonly {
 			return nil, nil, readonlyStartUnsupported()
 		}
+	}
+	// A remote companion owns its filesystem. For a fresh local start, check the
+	// requested directory on this node before the companion can spawn a worker.
+	if p.Resume == "" && p.Cwd != "" && h.id() == agyRuntimeID && !h.remoteAgent() && !h.isDaemon() {
+		w, err := n.taskDirectory(p.Cwd)
+		if err != nil {
+			return nil, nil, err
+		}
+		p.Cwd = w.Cwd
 	}
 	if p.AgentType != "" && !sameKind(h) && h.id() != t3codeRuntimeID {
 		// only a runtime that runs a launcher it lacks by its kind is told the kind, and T3 Code's bridge, which picks
@@ -324,6 +334,8 @@ func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeSta
 	if n.state == nil {
 		return
 	}
+	model := cmp.Or(strings.TrimSpace(s.Model), strings.TrimSpace(p.Model))
+	effort := cmp.Or(strings.TrimSpace(s.Effort), strings.TrimSpace(p.Effort))
 	if n.state.update(s.SessionID, func(st *sessionState) bool {
 		changed := false
 		if h.remoteAgent() && !st.RemoteAgent {
@@ -335,6 +347,14 @@ func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeSta
 			n.state.indexStartAlias(s.SessionID, transcript)
 			changed = true
 		}
+		if model != "" && st.Model != model {
+			st.Model = model
+			changed = true
+		}
+		if effort != "" && st.ModelEffort != effort {
+			st.ModelEffort = effort
+			changed = true
+		}
 		return changed
 	}) {
 		return
@@ -342,6 +362,7 @@ func (n *Node) recordRuntimeStart(h *runtimeConn, s *proto.Session, p runtimeSta
 	engine := engineRuntimes[h.id()]
 	n.state.put(s.SessionID, sessionState{
 		Launcher: cmp.Or(s.Launcher, p.Launcher), Cwd: cmp.Or(s.Cwd, p.Cwd), StartedAt: time.Now().UTC(),
+		Model: model, ModelEffort: effort,
 		EngineRuntime: engine, RemoteAgent: h.remoteAgent(), LaunchTranscript: transcript,
 	})
 }

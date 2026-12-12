@@ -358,6 +358,7 @@ func Resolve(draft LaunchDraft, facts LaunchFacts) (out outcome.Of[ResolvedLaunc
 	finalTier := EdgeTierNative()
 	finalEffortWire := rtDecl.effortVia
 	var modelEfforts EffortList
+	var modelEffortModels EffortModelList
 	modelSrc := merged.model.src
 	resolvedEffort := merged.effort.val
 	effortSrc := merged.effort.src
@@ -374,12 +375,13 @@ func Resolve(draft LaunchDraft, facts LaunchFacts) (out outcome.Of[ResolvedLaunc
 				return out.Err(matchErr)
 			}
 			// Non-explicit default model cannot run on this machine/pair: replace with pair default and record notice.
-			fbModel, fbWire, fbTier, fbEfforts, fbEffWire, hasFB := fallbackPairModel(candidates, chDecl)
+			fbModel, fbWire, fbTier, fbEfforts, fbEffWire, fbEffModels, hasFB := fallbackPairModel(candidates, chDecl)
 			if hasFB {
 				finalCanonical = opt.Some(fbModel)
 				finalWireModel = opt.Some(fbWire)
 				finalTier = fbTier
 				modelEfforts = fbEfforts
+				modelEffortModels = fbEffModels
 				if fbEffWire != (EffortWire{}) {
 					finalEffortWire = fbEffWire
 				}
@@ -401,6 +403,7 @@ func Resolve(draft LaunchDraft, facts LaunchFacts) (out outcome.Of[ResolvedLaunc
 			finalWireModel = matched.wireModel
 			finalTier = matched.tier
 			modelEfforts = matched.efforts
+			modelEffortModels = matched.effortModels
 			if matched.effortWire != (EffortWire{}) {
 				finalEffortWire = matched.effortWire
 			}
@@ -417,12 +420,13 @@ func Resolve(draft LaunchDraft, facts LaunchFacts) (out outcome.Of[ResolvedLaunc
 		}
 	} else {
 		// No model specified in draft/preset/defaults: use channel default model if declared.
-		fbModel, fbWire, fbTier, fbEfforts, fbEffWire, hasFB := fallbackPairModel(candidates, chDecl)
+		fbModel, fbWire, fbTier, fbEfforts, fbEffWire, fbEffModels, hasFB := fallbackPairModel(candidates, chDecl)
 		if hasFB {
 			finalCanonical = opt.Some(fbModel)
 			finalWireModel = opt.Some(fbWire)
 			finalTier = fbTier
 			modelEfforts = fbEfforts
+			modelEffortModels = fbEffModels
 			if fbEffWire != (EffortWire{}) {
 				finalEffortWire = fbEffWire
 			}
@@ -483,8 +487,12 @@ func Resolve(draft LaunchDraft, facts LaunchFacts) (out outcome.Of[ResolvedLaunc
 					})
 				}
 			} else if finalEffortWire == EffortWireModelSuffix() && !finalWireModel.IsNone() && eff != EffortNone() {
-				baseWire := unwrapModelID(finalWireModel)
-				finalWireModel = opt.Some(ModelID{modelID: baseWire.modelID + "-" + eff.word()})
+				if mapped, ok := modelEffortModels.lookup(eff); ok {
+					finalWireModel = opt.Some(mapped)
+				} else {
+					baseWire := unwrapModelID(finalWireModel)
+					finalWireModel = opt.Some(ModelID{modelID: baseWire.modelID + "-" + eff.word()})
+				}
 				wireEffort = opt.None[Effort]()
 				folded = FoldedYes()
 			}
@@ -981,6 +989,20 @@ func resolveRuntimeChannel(
 			if fbOK {
 				return fbRT, fbCH, merged.runtime.src, SourceLauncherDefault(), fbNotice, nil
 			}
+			// If the explicit runtime has a runnable channel on this machine for writable tasks
+			// but was filtered out solely because it cannot enforce read-only, report
+			// readonly_unsupported instead of the stale default channel's incompatibility error.
+			if finalCap == CapabilityReadonly() {
+				if foundRT, ok := facts.findRuntime(rtName); ok {
+					if runnableWritable := pickBestPair(machine, pairRequest{
+						runtime:    opt.Some(rtName),
+						model:      merged.model.val,
+						capability: CapabilityFull(),
+					}, facts); !runnableWritable.IsNone() {
+						return RuntimeDecl{}, ChannelDecl{}, Source{}, Source{}, noNotice, readonlyLauncherFailure(machine, foundRT, facts)
+					}
+				}
+			}
 		}
 		// If only channel is explicit (runtime came from default), try another runnable runtime on that channel.
 		if !isPinnedSource(merged.runtime.src) && isExplicitSource(merged.channel.src) {
@@ -1228,12 +1250,33 @@ func comparePairCandidate(a, b pairCandidate) int {
 	)
 }
 
+// bestPair is the runtime and channel pickBestPair chose for a request, with the notice that says which better pair it
+// passed over (a read-only or an unhealthy one), when it did.
+type bestPair struct {
+	runtime RuntimeDecl
+	channel ChannelDecl
+	notice  opt.Option[ResolutionNotice]
+}
+
+// selectBestPair is pickBestPair's pair as its parts, and whether there was one (when there was not: zero decls and no
+// notice).
 func selectBestPair(
 	machine MachineFact,
 	req pairRequest,
 	facts LaunchFacts,
 ) (RuntimeDecl, ChannelDecl, opt.Option[ResolutionNotice], bool) {
-	noNotice := opt.None[ResolutionNotice]()
+	var best bestPair
+	found := false
+	pickBestPair(machine, req, facts).Match(func(b bestPair) { best, found = b, true }, func() {})
+	return best.runtime, best.channel, best.notice, found
+}
+
+// pickBestPair is the best runnable runtime and channel for req on machine, or none when no pair can run.
+func pickBestPair(
+	machine MachineFact,
+	req pairRequest,
+	facts LaunchFacts,
+) opt.Option[bestPair] {
 	var candidates []pairCandidate
 	var skippedReadonly []pairCandidate
 	var skippedUnhealthy []pairCandidate
@@ -1292,14 +1335,14 @@ func selectBestPair(
 		}
 	}
 	if len(candidates) == 0 {
-		return RuntimeDecl{}, ChannelDecl{}, noNotice, false
+		return opt.None[bestPair]()
 	}
 	slices.SortStableFunc(candidates, comparePairCandidate)
 	best := candidates[0]
 	rtDecl, okRT := facts.findRuntime(best.runtime)
 	chDecl, okCH := facts.findChannel(best.channel)
 	if !okRT || !okCH {
-		return RuntimeDecl{}, ChannelDecl{}, noNotice, false
+		return opt.None[bestPair]()
 	}
 	var notice opt.Option[ResolutionNotice]
 	if len(skippedReadonly) > 0 {
@@ -1322,7 +1365,7 @@ func selectBestPair(
 			})
 		}
 	}
-	return rtDecl, chDecl, notice, true
+	return opt.Some(bestPair{runtime: rtDecl, channel: chDecl, notice: notice})
 }
 
 func runnableAlternatives(
@@ -1504,11 +1547,11 @@ func pairTierRank(machine MachineFact, rt RuntimeDecl, ch ChannelDecl) int {
 	return best
 }
 
-func fallbackPairModel(cands ModelCandidates, ch ChannelDecl) (ModelID, ModelID, EdgeTier, EffortList, EffortWire, bool) {
+func fallbackPairModel(cands ModelCandidates, ch ChannelDecl) (ModelID, ModelID, EdgeTier, EffortList, EffortWire, EffortModelList, bool) {
 	// 1. Explicit default offer in candidate list.
 	for _, o := range cands.offers.modelOfferList {
 		if o.isDefault == ModelDefaultYes() {
-			return o.canonical, o.effectiveWireModel(), o.tier, o.efforts, o.effortWire, true
+			return o.canonical, o.effectiveWireModel(), o.tier, o.efforts, o.effortWire, o.effortModels, true
 		}
 	}
 	// 2. Channel's declared default model.
@@ -1516,17 +1559,17 @@ func fallbackPairModel(cands ModelCandidates, ch ChannelDecl) (ModelID, ModelID,
 		def := unwrapModelID(ch.defaultModel)
 		for _, o := range cands.offers.modelOfferList {
 			if o.canonical == def {
-				return o.canonical, o.effectiveWireModel(), o.tier, o.efforts, o.effortWire, true
+				return o.canonical, o.effectiveWireModel(), o.tier, o.efforts, o.effortWire, o.effortModels, true
 			}
 		}
-		return def, def, EdgeTierNative(), EffortList{}, EffortWire{}, true
+		return def, def, EdgeTierNative(), EffortList{}, EffortWire{}, EffortModelList{}, true
 	}
 	// 3. First listed offer in candidate list.
 	if len(cands.offers.modelOfferList) > 0 {
 		o := cands.offers.modelOfferList[0]
-		return o.canonical, o.effectiveWireModel(), o.tier, o.efforts, o.effortWire, true
+		return o.canonical, o.effectiveWireModel(), o.tier, o.efforts, o.effortWire, o.effortModels, true
 	}
-	return ModelID{}, ModelID{}, EdgeTier{}, EffortList{}, EffortWire{}, false
+	return ModelID{}, ModelID{}, EdgeTier{}, EffortList{}, EffortWire{}, EffortModelList{}, false
 }
 
 func effectiveSupportedEfforts(modelEfforts, runtimeEfforts EffortList) EffortList {

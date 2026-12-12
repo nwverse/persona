@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -235,14 +236,22 @@ func (h viewsHost) ZoneName(ctx context.Context) string { return h.s.zoneName(ct
 
 // The root's rules the views apply as the rest of the assistant does (views/host.go).
 
-func (h viewsHost) InfoTagFailure(err error) string { return infoTagFailure(err) }
+func (h viewsHost) InfoTagFailure(err error) string { return infotag.Failure(err) }
 
 func (h viewsHost) ModelPaused(err error) (paused, quota bool) { return modelPaused(err) }
 
-func (h viewsHost) ScrubViewError(e string) string { return scrubViewError(e) }
-
 func (h viewsHost) ViewActionRetryable(l i18n.Lang, err error) (bool, string) {
 	return viewActionRetryable(l, err)
+}
+
+// viewErrors and ackViewErrors are the views' ViewErrors and AckViewErrors (views/view_errors.go): the view errors
+// Context tells a conversation's next message, and their ack once it is delivered.
+func (s *Service) viewErrors(ctx context.Context, p ContextParams) (string, []assistantwire.ViewErrorReceipt) {
+	return s.viewsComp().ViewErrors(ctx, p)
+}
+
+func (s *Service) ackViewErrors(ctx context.Context, p ContextParams) {
+	s.viewsComp().AckViewErrors(ctx, p)
 }
 
 // mainChat is the main conversation and the computer it is routed to, as the settings name them.

@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
@@ -77,7 +76,7 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.collaborationRolesOn(), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
-		PromptRuntimeSlim: autonomy.BoolSetting(settings.OrchestrationPolicy, "assistant.prompt_runtime_slim", settings.PromptRuntimeSlim)}
+		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn()}
 	phoneTools := s.phoneTools(ctx)
 	phoneNames := make([]string, len(phoneTools))
 	for i, tool := range phoneTools {
@@ -160,18 +159,21 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	// The digest of the hub's own part lets the extensions' data instructions ride along when it changes (the
 	// conversation restarts for it anyway) instead of restarting it on their own (extmgr extension_assistant_data.go).
 	pluginParams := map[string]any{"machine_id": machine}
-	var own, onDemand, viewsGuide string
+	var own, onDemand, viewsGuide, supervisionRef string
 	var nonClaude nodeproto.AssistantInstructionVariants
 	settings := s.settings(ctx)
 	if tmpl == trackTemplateAssistant {
 		d := s.assistantPrompt(ctx, machine, conns.LarkCLI, settings)
-		workGuide := settings.workGuideOn()
+		workGuide := settings.workGuideOn() || d.Direct // the direct instructions leave the rest to the persona-work skill
 		variants := instprep.RenderInstructionVariants(d, workGuide)
 		own, onDemand, viewsGuide = variants.Full, variants.WorkGuide, variants.Views
 		d.NonClaude = true
 		nonClaude = instprep.RenderInstructionVariants(d, workGuide)
 		sum := sha256.Sum256([]byte(own))
 		pluginParams["base_digest"] = hex.EncodeToString(sum[:16])
+		if d.Direct { // the node writes it beside the instructions (prompts.SupervisionReferenceFile)
+			supervisionRef = prompts.RenderSupervisionReference(settings.supervisionParts(supervisionrole.RoleMain()))
+		}
 	}
 	if err := s.appCall(ctx, AppPlugins, PluginsAssistant, pluginParams, &plugins); err != nil {
 		return "", false, err
@@ -222,7 +224,8 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	}
 	given := preparedState{md: md, skills: digests, nodeVersion: node.Version, workGuide: assembled.WorkGuideMD() != "", workGuideFeatures: workGuideFeatures,
 		viewsGuide: assembled.ViewsGuideMD() != "", deny: string(denyKey), extGuidesDigest: prepExt.GuidesDigest(),
-		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown, mcpRevision: mounts.Revision, pinnedSkills: len(skillPins.Names) > 0}
+		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown, mcpRevision: mounts.Revision, pinnedSkills: len(skillPins.Names) > 0,
+		supervisionRef: supervisionRef}
 	// A track's instructions end with its SPACE.md, which the node reads (and the user edits there): the node is asked
 	// every time, and what it read is compared after (space_md_digest).
 	if onlyChanged && !files && len(skillPins.Names) == 0 && tmpl != trackTemplateSpace {
@@ -242,6 +245,9 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	}
 	if len(skillPins.Names) > 0 {
 		params["pinned_skills"] = skillPins
+	}
+	if supervisionRef != "" { // the direct prompt profile (docs/assistant/assistant.md "Prompt profiles")
+		params["prompt_profile"], params["supervision_reference"] = assistantsettings.PromptProfileDirect, supervisionRef
 	}
 	// Older nodes read only claude_md, so they retain every complete instruction. New nodes select each compact
 	// guide only after its managed skill is ready; views_guide_md is the final form when all requested guides are ready.
@@ -316,6 +322,8 @@ type preparedState struct {
 	categoriesKnown               bool
 	// spaceMD is the digest of the SPACE.md a track's instructions ended with, as the node read it.
 	spaceMD string
+	// supervisionRef: the direct prompt profile's supervision_reference, "" under the standard profile.
+	supervisionRef string
 }
 
 func skillDigests(raw json.RawMessage) (string, bool) { return instprep.SkillDigests(raw) }
@@ -1846,28 +1854,38 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 		p["idle_compaction"] = s.idleCompactionPolicy(ctx)
 	}
 	s.putCacheKeepalive(ctx, machine, sid, p["is_main"] == true, p)
-	putMainCompactWindow(cfg, p, s.isLeader(ctx, sid)) // a direction's lead is held to it too (#15318)
+	leader := s.isLeader(ctx, sid)
+	putMainCompactWindow(cfg, p, leader) // a direction's lead is held to it too (#15318)
+	supervisor := leader || s.isBackground(ctx, sid)
+	if err := s.resolveSendModel(ctx, machine, sid, p, lang, supervisor); err != nil {
+		return err
+	}
+	if _, set := p["interject_background"]; !set && cfg.InterjectBackground != nil && *cfg.InterjectBackground {
+		p["interject_background"] = true
+	}
+	putSessionProcessPolicies(cfg, p, supervisor)
+	return nil
+}
+
+func putSessionProcessPolicies(cfg Settings, p map[string]any, supervisor bool) {
+	if _, set := p["claude_interactive"]; !set && cfg.ClaudeInteractive != nil && *cfg.ClaudeInteractive {
+		p["claude_interactive"] = true // Interactive mode is part of the Claude Code process configuration (#10058).
+	}
+	// Direction leads and the background supervisor keep their configured execution during recovery (#7824).
+	// The main conversation already carries its protection in is_main.
+	p["follows_setting"] = supervisor
+}
+
+func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p map[string]any, lang i18n.Lang, supervisor bool) error {
 	if handled, err := s.larkAgentFollowsCurrentModel(ctx, machine, sid, p, lang); handled {
 		return err
 	}
 	if handled, err := s.logicalSendModel(ctx, machine, sid, p); handled {
 		return err
 	}
-	if cfg.InterjectBackground != nil && *cfg.InterjectBackground {
-		p["interject_background"] = true
-	}
-	if cfg.ClaudeInteractive != nil && *cfg.ClaudeInteractive {
-		p["claude_interactive"] = true // what the conversation's Claude runs in (#10058, node/assistant_tui.go)
-	}
-	// A leader conversation and the background supervisor follow it too: the hub's own messages (supervision, digests)
-	// drive them and pick nothing, so a model a failed turn's recovery moved one to (node/assistant_recovery.go: Opus
-	// down to Haiku on a run of 429s) was carried over as what it runs, for good.
-	followsSetting := cfg.Main != "" && cfg.Main == sid && cfg.mainRouteMachine() == machine || s.isTaskConversation(ctx, machine, sid) ||
-		s.startedByTask(sid) || s.isLeader(ctx, sid) || s.isBackground(ctx, sid)
-	// The owner-visible recovery rule (#7824) covers the main conversation and the leader/background supervisors, but
-	// not worker Agent task conversations, whose cheaper-tier behavior stays unchanged. The node marks the protected
-	// ones so it can publish and persist the model-recovery marker only for them.
-	p["follows_setting"] = s.isLeader(ctx, sid) || s.isBackground(ctx, sid)
+	// A conversation Switch all models made follow the defaults does too, until a model is picked for it again.
+	followsSetting := p["is_main"] == true || s.isTaskConversation(ctx, machine, sid) || s.startedByTask(sid) || supervisor ||
+		s.models().FollowsDefaults(ctx, machine, sid)
 	inheritedLarkModel, _ := p[larkAgentInheritedModelKey].(bool)
 	delete(p, larkAgentInheritedModelKey)
 	askedEffort, _ := p["effort"].(string)

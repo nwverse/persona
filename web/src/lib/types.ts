@@ -2,6 +2,7 @@ import type { TodoReadMetadata } from "./todo-board-wire";
 import type { PendingCard } from "./card-actions-wire";
 import type { AgentPhase, AgentView } from "./agent-view-wire";
 import type { PromptCache } from "./prompt-cache-wire";
+import type { PlanSnapshot } from "./plan-snapshot-wire";
 import type { SessionClearSupport } from "./session-clear-support-wire";
 import type { UsageCard } from "./tokens";
 import type { RuleSuggestion } from "./rule-suggestion";
@@ -119,9 +120,13 @@ export interface MeshHub {
 }
 
 /** A plan or task list a folded call wrote (the hub keeps it with the fold, transcript.foldTaskSnapshots): `replace:
- *  "todo"` is a TodoWrite's whole list. */
+ *  "todo"` is a TodoWrite's whole list, `replace: "task"` a TaskList's; without it, the entries are the items a
+ *  TaskCreate or TaskUpdate changed. The chat draws a fold's `plan_snapshot` (the plan the hub counted); it reads these only
+ *  for a TodoWrite's list from an older hub. */
 export interface FoldTaskSnapshot {
   replace?: string;
+  /** A TaskCreate's: the status its task has when the entry names none. */
+  fallback_status?: string;
   entries: { id: string; subject?: string; description?: string; status?: string }[];
   source_item_id: string;
   source_tool_use_id: string;
@@ -869,6 +874,9 @@ export interface Item {
   is_error?: boolean;
   /** The runtime's own outcome, when the node recorded one (docs/protocol/protocol.md "Tool outcomes"). */
   outcome?: { status?: string; exit_code?: number };
+  /** A plan call's result: the whole plan right after the call changed it, as the hub counts it (proto.Item.PlanSnapshot,
+   *  #29553). Absent when the call changed nothing, and from an older hub. */
+  plan_snapshot?: PlanSnapshot;
   full_size?: number;
   /** Opaque identity of the source record when an item ID names only a position. */
   source_fingerprint?: string;
@@ -877,7 +885,7 @@ export interface Item {
   narration?: boolean;
   codex_heartbeat_quiet?: boolean;
   task?: TaskNote;
-  fold?: { items: number; tools: number; thoughts: number; until?: string; through_seq: number; through_id?: string; images?: FoldImage[]; tasks?: FoldTaskSnapshot[]; latest_thinking?: Item; supervision_user?: boolean; changes?: FoldChange[] | null; usage?: TokenUsage[]; sources?: FoldSource[]; botmux?: Botmux[]; tool_views?: FoldToolView[] };
+  fold?: { items: number; tools: number; thoughts: number; until?: string; through_seq: number; through_id?: string; images?: FoldImage[]; tasks?: FoldTaskSnapshot[]; plan_snapshot?: PlanSnapshot; latest_thinking?: Item; supervision_user?: boolean; changes?: FoldChange[] | null; usage?: TokenUsage[]; sources?: FoldSource[]; botmux?: Botmux[]; tool_views?: FoldToolView[] };
   /** Out-of-band declarative UI views returned by a tool call (#14730); never sent to model runtimes. */
   tool_views?: unknown[];
   image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string };
@@ -1222,6 +1230,17 @@ export interface SenderOption {
   hint?: string;
 }
 
+/** The outgoing message of one send/reply call, as the node's gate read it. Every field is optional. */
+export interface ApprovalMessagePreview {
+  target_name?: string;
+  target_id?: string;
+  target_kind?: "group" | "dm" | "topic" | "";
+  mentions?: string[];
+  body?: string;
+  /** True only when `body` was cut at the transport cap. */
+  truncated?: boolean;
+}
+
 /** Static display facts from the node's examination of the submitted command. */
 export interface GatedCommandSummary {
   risk: "read" | "write" | "unknown";
@@ -1270,6 +1289,8 @@ export interface Interaction {
   plan_then?: string;
   tool_input?: Record<string, unknown>;
   gated_command?: GatedCommandSummary;
+  /** The outgoing message of one recognized send/reply, drawn up front on the card. Display only; absent when the call was not parsed. */
+  message_preview?: ApprovalMessagePreview;
   /** The manager proved this shell card's command only reads (`docs/protocol/protocol.md`, "Read-only commands"). */
   read_only_command?: boolean;
   /** A trusted connector gate marked this as an outward write on behalf of the owner. */
@@ -1560,6 +1581,10 @@ export interface AssistantInfo extends TodoReadMetadata {
   visual_answers_lane2b?: boolean;
   /** Reuse dependency build caches between Git worktrees Labs toggle; off by default and absent from older managers. */
   worktree_build_cache?: boolean;
+  /** Separate chats and dispatched/local work in the sidebar Labs toggle; off by default and absent from older managers. */
+  sidebar_derived_nav?: boolean;
+  /** More legible chat work rows Labs toggle (#30031); off by default and absent from older managers. */
+  readable_work_rows?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
   conversations: Session[];

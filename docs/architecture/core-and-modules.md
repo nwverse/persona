@@ -334,14 +334,15 @@ Persona Core is a product on its own: a hub built without any module starts, ser
   behaviour skips without it (`needsBriefingModule`, `needsVoiceModule`, `needsVolcModule`). Locally the `other` shard
   needs Bun 1.4.2 on `PATH`, as in CI.
 - **CI** (`scripts/ci/server.sh`): the `core-other` lane runs 'Core-only install from packages'; the `build` lane runs 'Core-only hub smoke' and 'Builds without each module' (each
-  `server/internal/modules/<id>/module.json`: `go build -tags persona_without_<id> ./...` and the module list and guard
-  tests, so a module that moves is covered with no edit); the `core-node`, `core-managers` and `core-other` lanes (and
+  `server/internal/modules/<id>/module.json`: `go build -tags persona_without_<id> ./...` and the module list tests, so
+  a module that moves is covered with no edit; then the guard tests once, untagged, since no tag changes what they
+  check, #30089); the `core-node`, `core-managers` and `core-other` lanes (and
   `all`) run 'Server <shard> tests with Postgres, core only'. Measured on the hub machine (64 cores, shared): node
   about 5.5 minutes, managers about 6, other about 3.5.
   The per-module steps ('Builds without the … module(s)', 'Core-only and module-less builds') run in the `node`,
   `managers`, `core-node` and `core-other` lanes, one or two each, not in `build`: together they outgrow a hosted job's
   20 minutes. Each runs only its own `persona_without_<id>` tests (#14412): the module's `go build ./...` and the module
-  list and guard tests are 'Builds without each module', and every package's tests with `persona_core_only` are the
+  list tests are 'Builds without each module' (with the guard tests once), and every package's tests with `persona_core_only` are the
   core lanes' (the node step keeps the one `persona_core_only` build, Windows' node included). Where a module section
   below names `persona_core_only` among a step's tags, the core lanes run those tests.
 - **Size**: `python3 scripts/diag/core_size.py [--no-build] [--json] <ref> …` prints the core's non-test Go lines (every
@@ -1035,7 +1036,7 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
   the channels' runs, their finishing, folding and dropping, and the hub's transport; `chat_fake_test.go`: the chat's
   host methods as the core answers the plain case); the assistant's tests of the turns through the channels' pipeline
   stay in `internal/assistant` and skip without the module (`needsLarkLayer`), and its tests of the chat hand it the
-  owner's messages and presses as the hub does (`server/internal/assistant/lark_chat_test.go`); its tests of the
+  owner's messages and presses as the hub does (`server/internal/assistant/lark_test.go`); its tests of the
   agents' cards drive the interaction port with the real core behind it
   (`server/internal/assistant/lark_asks_test.go`).
 - **With the module absent** (`persona_without_lark`, `persona_core_only`) the port is `larkhost.None`, a bot switched

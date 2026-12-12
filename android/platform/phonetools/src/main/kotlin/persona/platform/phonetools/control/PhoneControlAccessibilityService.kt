@@ -40,21 +40,39 @@ class PhoneControlAccessibilityService : AccessibilityService() {
             }
         }
         _instance.value = this
+        TaskStatusOverlay.recheckActiveWindow()
     }
 
-    // Screens are read on demand when a call asks; events are never processed.
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    // Screens are read on demand when a call asks. The only event used is a change in the window list, after which the
+    // task status overlay checks that Android did not remove its window.
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) TaskStatusOverlay.recheckActiveWindow()
+    }
 
     override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: Intent?): Boolean {
         val _ = _instance.compareAndSet(this, null)
+        TaskStatusOverlay.recheckActiveWindow()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         val _ = _instance.compareAndSet(this, null)
         super.onDestroy()
+    }
+
+    /**
+     * Whether one of this app's accessibility overlay windows (the task status overlay) is on the default display's
+     * window list, or null when the list cannot be read.
+     */
+    fun ownOverlayWindowShown(): Boolean? {
+        if (!PhoneControlGateState.isMasterEnabled()) return null
+        return runCatching {
+            windows.any { window ->
+                window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && window.root?.packageName == packageName
+            }
+        }.getOrNull()
     }
 
     fun windowsOnDisplay(displayId: Int): List<AccessibilityWindowInfo> {
@@ -123,7 +141,12 @@ class PhoneControlAccessibilityService : AccessibilityService() {
         val _ = builder.setDisplayId(displayId)
         strokes.forEach { stroke -> val _ = builder.addStroke(stroke) }
         val gesture = builder.build()
-        return suspendCancellableCoroutine { cont ->
+        // A gesture on the task status overlay's spot must reach the app underneath.
+        return TaskStatusOverlay.passingTouchesThroughActive { dispatchGestureAndAwait(gesture) }
+    }
+
+    private suspend fun dispatchGestureAndAwait(gesture: GestureDescription): Boolean =
+        suspendCancellableCoroutine { cont ->
             val callback = object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     if (cont.isActive) cont.resume(true)
@@ -137,7 +160,6 @@ class PhoneControlAccessibilityService : AccessibilityService() {
                 cont.resume(false)
             }
         }
-    }
 
     /**
      * A screenshot of [displayId], scaled and capped by [ScreenshotEncoder]. Android allows one screenshot
@@ -151,8 +173,9 @@ class PhoneControlAccessibilityService : AccessibilityService() {
         if (!PhoneControlGateState.isMasterEnabled()) {
             return ScreenshotCaptureResult(omittedReason = "control_disabled")
         }
+        // The task status overlay is hidden for each attempt only, not during the throttle backoff between them.
         return captureScreenshotWithRetry {
-            screenshotOnce(displayId, maxEdge, quality)
+            TaskStatusOverlay.hidingActive { screenshotOnce(displayId, maxEdge, quality) }
         }
     }
 

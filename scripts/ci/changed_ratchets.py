@@ -17,7 +17,7 @@ baseline merges.
 
 A Go test file the change adds under a review-round name (`*_review8_test.go`, `*_r6_fix_test.go`) is refused (#22918).
 
-The UI placement gate (#28869) reads the merged host inventory and freezes legacy default entry identities.
+The UI placement gate (#28869) checks merged public bindings against client registries and freezes legacy defaults.
 It also keeps migrated hosts guarded and holds their raw action counts to the base's counts or lower.
 
 Every other count baseline the change edits is held to never rising (#22564): any file with "baseline" in its name
@@ -360,6 +360,25 @@ def global_failures(change):
             + wire_types_ratchet.exceptions_grow(candidate[0], candidate[1], previous[0], previous[1], change.base[:12])), []
 
 
+def ui_parity_failures(change, placement):
+    """Read both sides of the placement contract from the candidate merge, not the checkout."""
+    parity = placement.parity
+    inputs = parity.SOURCES | {"scripts/ci/ui_placement_parity.py", "scripts/ci/ui_placement_ratchet.py"}
+    if not any(path in inputs or parity.web_binding(path) for path in change.touched):
+        return []
+    views = change.repo.run(["ls-tree", "-r", "--name-only", "-z", change.base, "--", parity.WEB_VIEWS])
+    candidates = views.decode("utf-8", "surrogateescape").split("\0") + change.touched
+    bindings = {path for path in candidates if parity.web_binding(path)}
+    merged = change.as_merged(sorted(parity.SOURCES | bindings))
+    sources = {}
+    for path, data in merged.items():
+        if data is CONFLICT or (data is None and path in parity.SOURCES):
+            return [f"{path}: cannot read merged UI placement registry"]
+        if data is not None:
+            sources[path] = data.decode("utf-8")
+    return placement.parity_failures(sources)
+
+
 def ui_placement_failures(change):
     """Check the merged config and sources with the trusted UI placement counter."""
     rel = UI_PLACEMENT_BASELINE
@@ -381,6 +400,7 @@ def ui_placement_failures(change):
         old_active = placement.migrated_hosts(placement.parse_regions(old_regions.decode("utf-8")))
         active = placement.migrated_hosts(placement.parse_regions(config[placement.REGIONS_REL].decode("utf-8")))
         failures, notes = placement.baseline_raises(before, allowed), []
+        failures.extend(ui_parity_failures(change, placement))
         edited = {p for p in before.keys() | allowed.keys() if before.get(p) != allowed.get(p)}
         paths = sorted({p for p in change.touched if p in active or placement.legacy_source(p)}
                        | edited | (old_active ^ active))

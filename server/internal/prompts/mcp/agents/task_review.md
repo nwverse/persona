@@ -98,7 +98,6 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
     },
     "visual_evidence": {
       "type": "object",
-      "description": "visual proof",
       "properties": {
         "screenshots": {"type": "array", "maxItems": 4, "items": {"type": "object"}},
         "metrics": {"type": "array", "maxItems": 8, "items": {"type": "object"}},
@@ -113,6 +112,10 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
     "until": {
       "type": "string",
       "description": "duration/RFC3339"
+    },
+    "recheck_url_if_approval_required": {
+      "type": "string",
+      "description": "Job URL for timed recheck if watch needs approval. Give until."
     },
     "link": {
       "type": "string"
@@ -154,8 +157,7 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
       "maxLength": 80
     },
     "question_quote": {
-      "type": "string",
-      "description": "Agent question"
+      "type": "string"
     },
     "can_wait": {
       "type": "boolean",
@@ -190,7 +192,7 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
     },
     "evidence": {
       "type": "object",
-      "required": ["kind", "target", "wake", "next_actor"],
+      "required": ["kind", "next_actor"],
       "properties": {
         "kind": {
           "type": "string",
@@ -198,13 +200,12 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
         },
         "target": {"type": "string", "maxLength": 200},
         "wake": {"type": "string", "maxLength": 600},
-        "next_actor": {"type": "string", "enum": ["external", "internal", "owner"], "description": "internal date: consent; owner: needs_user"},
+        "next_actor": {"type": "string", "enum": ["external", "internal", "owner"], "description": "owner: link card by ID or use needs_user"},
         "url": {"type": "string", "maxLength": 2000},
         "interaction_id": {"type": "string", "maxLength": 200},
         "pr_event": {
           "type": "string",
-          "enum": ["merged", "terminal", "terminal_or_review"],
-          "description": "PR wake"
+          "enum": ["merged", "terminal", "terminal_or_review"]
         },
         "watch": {
           "type": "object",
@@ -222,7 +223,6 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
         },
         "deploy_contains": {
           "type": "object",
-          "description": "wake on deploy",
           "required": ["environment", "repository", "commit"],
           "properties": {
             "environment": {"type": "string", "enum": ["local_hub"]},
@@ -270,7 +270,7 @@ Review criteria, findings and uncovered scope. Wait: evidence.wake_on or watch/t
           "description": "exact lark-cli ids"
         }
       },
-      "description": "Parked: poll watch, wake_on replies"
+      "description": "watch, wake_on"
     }
   }
 }

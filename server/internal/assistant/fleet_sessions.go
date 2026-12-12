@@ -189,7 +189,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		go s.reconnectedTurnEnd(machine, sess, now)
 	}
 	s.roundsSeen(list)      // whose round each conversation is on (owner_preempt.go)
-	s.ownerRoundsSeen(list) // the owner-turn gates end with their rounds (relay_presence.go, #6394)
+	s.ownerRoundsSeen(list) // the owner-turn gates end with their rounds (relay_drain.go, #6394)
 	for _, ref := range a2aIdleRefs {
 		s.inOrder(func() { s.a2aRecipientIdle(context.Background(), ref) })
 	}
@@ -735,6 +735,15 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		if list[i].StartErrorCode != "" {
 			list[i].StartError = startfailure.Text(lang, cmp.Or(m.Name, machine), list[i])
 		}
+		launcherFailure := false
+		if launcherTurnFailed(list[i]) {
+			s.fleet.rep.mu.RLock()
+			launcherFailure = s.fleet.rep.links[[2]string{machine, list[i].SessionID}].Supervised
+			s.fleet.rep.mu.RUnlock()
+		}
+		if launcherFailure && list[i].Status == proto.StatusBlocked {
+			list[i].Status = proto.StatusDone
+		}
 		list[i].State, list[i].BackgroundWorking = stateWithBackground(agentState(list[i], list[i].SeenAt), list[i])
 		if waiting[list[i].SessionID] && list[i].PendingInteractions == 0 && list[i].State == proto.StateNeedsYou {
 			list[i].State = proto.StateWorking
@@ -760,11 +769,14 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			}
 			// Not worth a "Continue": the user signs in, fixes the key or the model. Only where agents_work would not retry it
 			// anyway: a gateway's 5xx that mentions the model stays transient.
-			if list[i].TurnErrorKind == "" && userTurnError(list[i].TurnErrorCode) && !transientError(list[i].TurnError) {
+			if list[i].TurnErrorKind == "" && userTurnError(list[i].TurnErrorCode) && !models.TransientError(list[i].TurnError) {
 				list[i].TurnErrorKind = proto.TurnErrorUser
 			}
 		}
 		s.decorateWork(machine, &list[i], asking, finishedSince)
+		if launcherFailure && list[i].Work != nil && list[i].Work.On == proto.WaitUser {
+			list[i].Work = nil
+		}
 		decorateAwaits(&list[i], asks)
 		archiveread.Settle(&list[i])
 		if list[i].SessionID == mainSession && list[i].MachineID == mainMachine &&

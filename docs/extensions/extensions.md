@@ -40,7 +40,7 @@ The user's decision: extensions, connectors and chat bots all belong to the **ma
 
 **What the hub does**:
 
-- Forwards these routes **to the manager as-is**: it runs each HTTP exchange on a stream over `/api/v1/bus/relay` (`extensions.accept`), so SSE and WebSocket are still streams. A stream carries one request at a time and stays open for the next (HTTP keep-alive, `server/internal/hub/extensions_relays.go`), so only a request that finds no idle stream pays for a new one: `extensions.accept` and the manager's WebSocket, several round trips between the two machines. The hub keeps up to 4 idle streams per manager for 90 s and pings them every 15 s, closing one that does not answer. It closes them when the manager's bus connection ends or is replaced, and the next connection gets new ones. A WebSocket always gets a new stream and closes it when it ends; a request cut short (its client went away, its credential was revoked) closes its stream. Who is asking goes in `X-Persona-*` headers (device, role, whether it is the owner using the main token locally, admin UI session, language, address); any of these headers sent by the client are stripped, and the hub's credentials are not forwarded. Extension pages in the admin UI are forwarded only through the admin UI route group (with the admin session header).
+- Forwards these routes **to the manager as-is**: it runs each HTTP exchange on a stream over `/api/v1/bus/relay` (`extensions.accept`), so SSE and WebSocket are still streams. A stream carries one request at a time and stays open for the next (HTTP keep-alive, `server/internal/hub/extensions_relays.go`), so only a request that finds no idle stream pays for a new one: `extensions.accept` and the manager's WebSocket, several round trips between the two machines. The hub keeps up to 4 idle streams per manager for 90 s and pings them every 15 s, closing one that does not answer. It closes them when the manager's bus connection ends or is replaced, and the next connection gets new ones. A WebSocket always gets a new stream and closes it when it ends; a request cut short (its client went away, its credential was revoked) closes its stream. Who is asking goes in `X-Persona-*` headers (device, role, whether it is the owner using the main token locally, admin UI session, language, address); any of these headers sent by the client are stripped, and the hub's credentials are not forwarded: its query credentials `token` and `sig` are taken off the query (by the hub, and `token` again by the manager), so an extension's own query parameter must never be named either. Extension pages in the admin UI are forwarded only through the admin UI route group (with the admin session header).
 - When an extension token hits one of the hub's own routes, the hub asks the manager (`extensions.authorize`: the token's hash, the hub route pattern), and the manager says whose token it is and whether that scope is granted. The table is `extwire.RouteScopes` (`TestRouteScopes` still guards it).
 - Keeps the manager's last report (also stored under the hub's own key `hub.extensions_report`, used after a hub restart before the manager reports): the `features` in hello, `computer` / `browser` in the machine list, screen ports. It forwards by the extensions' API prefixes, and for sends that declare receipts, the hub still records the receipts.
 - What its own features need, it asks through `extensions.hub_call`: GitHub sign-in (avatar tiers) and the manager's `persona_settings` (mailboxes, each source's own triage rules). The node's MCP tools (`mcp.tools` / `mcp.call`), the extension wording on gate command cards, and `assistant.lark` belong to the manager (`docs/server/machines.md` ("Who handles computer events")): the assistant's `fleet_tools.go` asks the extensions directly in the same process (`extmgr`'s `AgentTools`, `CallTool`, `AssistantSummary`, `AssistantLark`, in the same order as before), bypassing the hub; if the caller stops waiting (the node cancels the call), the card it was waiting on is withdrawn too. Model config belongs to the assistant (`docs/assistant/model-config.md`). What it needs from extensions (providers, the voice extension's model, extensions that need a triage model, quota plugins: `app.call plugins.*`) and what extensions need from it (`models.usable`, `models.launcher_http`, `models.launchers`) are asked directly inside the manager's process, bypassing the hub (`extmgr/models_link.go`, `launcherquota.go`).
@@ -1012,7 +1012,7 @@ The schema is `schema/extension/device_relay.schema.json`; the Go SDK exposes `e
 {"permissions":{"hub":["transcription"]}}
 ```
 
-Code: `extmgr/extension_transcription.go`, `assistant/extension_transcribe.go`, `assistantwire/transcription_rpc.go`.
+Code: `extmgr/extension_transcription.go`, `assistant/exttranscribe/extension_transcribe.go`, `assistantwire/transcription_rpc.go`.
 
 ### Assistant conversations (#1288)
 
@@ -3275,11 +3275,12 @@ manifest can ask for four things. A hub from before them refuses the manifest, s
   the phone's own settings, where the user manages what Persona may do on that phone. Matched exactly: a trailing slash,
   query, fragment, extra path or other case is refused like any non-https link. The web has no such page, so it shows a
   localized note to open it on the Android phone instead of opening anything.
-- **`open_url: "persona://compose?prompt=<quick prompt id>&text=<url-encoded prompt text>"`** from an action: Web,
-  iOS, Android and HarmonyOS put the prompt in the owning assistant's main composer as an editable draft. When the
-  assistant has no main conversation, the client opens its new-chat composer with the draft. The id and text must
-  exactly match one of the extension's enabled `quick` prompts. The link allows an empty path or a single trailing
-  slash, and exactly one `prompt` and one `text` query field.
+- **`open_url: "persona://compose?prompt=<quick prompt id>&text=<url-encoded prompt text>"`** from an action: Web
+  opens a new conversation (`/persona/new`) and prefills an editable draft without touching the main conversation.
+  iOS, Android and HarmonyOS still prefill the owning assistant's main conversation, or a new chat if there is no
+  main conversation. No client sends the prompt automatically. The id and text must exactly match one of the
+  extension's enabled `quick` prompts. The link allows an empty path or a single trailing slash, and exactly one
+  `prompt` and one `text` query field.
 
 Code: `extension/configured.go`, `extension/egress` (`Target`, `dialConfigured`, `Proxy.Check`), `extmgr/extension_settings_check.go`,
 `sdk/go/ext/settings_check.go`; the Web prefill is `web/src/lib/extension-ui.ts`, `web/src/lib/settings-prefill.ts`,
@@ -3367,6 +3368,14 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
   official office package's skill, which the hub sends with `granted` and which then takes the place of the built-in and of a
   user's skill of that name (`docs/assistant/office.md` "From the office extension").
   In the skill list their source is `plugin`. One extension's skills total at most 8 MB.
+  **Write a skill's approval wording tier-neutral**: a `SKILL.md` describes how to use its tools, what each write does and
+  where its risk lies (what cannot be undone, what leaves the owner's hands), not who approves it. Do not write "every
+  write must first be confirmed on the user's phone": whether a write shows a card is decided at run time by the owner's
+  orchestration tier (`assistant.orchestration_policy`), `connector_gate`, `confirm_always`, write policies and the hub's
+  gates, never by the skill's text. Under `guided` such a write still shows its card; under `autonomous` the assistant is
+  told that a skill's approval wording does not override the tier, calls the tool, and the hub's autonomous gate either
+  runs it with an audit entry or keeps the owner's card (`docs/assistant/todos.md` "Autonomous extension writes"). An
+  older skill that still says it keeps working unchanged.
 - `instructions`: a markdown file in the package, appended after the assistant's CLAUDE.md (starting with `<!-- plugin <id> -->`).
 - `gate`: a JSON file in the package, a **command gate** (#1468): a command in the extension's skills that calls an HTTP API as the user (`<command> METHOD PATH [BODY] [curl args]`; the command carries its own credentials).
   Every time the assistant calls it via Bash, the node reads the command and, call by call, allows / asks for confirmation on the phone / denies by rule (`node/larkgate.go`), the same gate as lark-cli:
@@ -3774,7 +3783,8 @@ Quota extensions contribute `quota` and answer a launcher's quota (`docs/integra
 
 **Gateway account inventory** (#4576): extensions that accepted `usage_gateways` can read all accounts of the account-pool gateways among the hub's usage sources (`usage.sources[]` in the manager's `manager.json`), not limited to the accounts one launcher key can reach:
 
-- `usage.gateway_accounts {}` → `{sources: [{id, name, type, checked_at, error, listed, complete}], accounts: [{source, account_id, name, provider, plan, plan_raw, plan_display_name, status, schedulable, reason, cooldown_until, windows: [{kind, scope, scoped_model, used_ratio, limit, remaining, resets_at}], checked_at, cached, stale}]}`.
+- `usage.gateway_accounts {}` → `{sources: [{id, name, type, checked_at, error, listed, complete}], accounts: [{source, account_id, name, provider, plan, plan_raw, plan_display_name, status, schedulable, reason, cooldown_until, windows: [{kind, scope, scoped_model, used_ratio, limit, remaining, resets_at}], model_availability?: [{model, selectable, state, capability, reason, cooldown_until, available_at, checked_at, stale, public_models}], checked_at, cached, stale}]}`.
+  `model_availability` is absent or empty when the gateway gave no per-model answer; its entries and the matching rules are documented in `docs/server/usage-windows.md` ("The gateway's account list").
   What the fields mean, where the windows of disabled accounts come from, what `reason` keeps and the limits: see `docs/server/usage-windows.md` ("The gateway's account list").
 - It returns what the manager last read (one round every 5 minutes by default) and **never asks the gateway on its behalf**; with no sources it returns `{sources: [], accounts: []}`. The response contains no admin key and no gateway address.
 - Without `usage_gateways` it returns `permission_denied`; older hubs do not know this method (`unknown_method`) and do not know this permission either (a manifest that lists it fails to install).
@@ -6368,6 +6378,13 @@ can set addresses, keys and switches; admin has a switch too:
 | `tts_sample_rate` | Optional fallback PCM sample rate (`8000`–`48000` Hz) when the TTS response omits a rate header. Also accepted in manager.json |
 | Secret `key` | API key sent as `Authorization: Bearer`; encrypted with `secret.key` in `plugin_secrets`, write-only, endpoint reports only "set" |
 | Secret `tts_key` | Optional Bearer key sent to the form's `tts_url`; write-only secret in `plugin_secrets` (never manager.json). Kept when `tts_url` changes or is cleared, as `key` is when `url` is (#17843, #28946) |
+| `avatar_url` | Optional talking-head avatar service's start endpoint (`http://` or `https://`, no userinfo, query or fragment; #29340, `docs/assistant/voice.md` 5.13). Empty: no avatar. Form only. The avatar's portrait comes from `GET <avatar_url>/poster` when the service has it (5.13, "Poster") |
+| `avatar_dialect` | How the session starts and ends at the service: `generic` (default, the only one in v1); another value warns `avatar_dialect` and leaves the avatar off |
+| `avatar_id` | Optional avatar id at the service (`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`, else warns `avatar_id` and is not sent) |
+| `avatar_room_url` | The LiveKit server (`ws://` or `wss://`) where calls meet the avatar; its RoomService is called on the same host over `http(s)://` |
+| `avatar_video` | `<max side>@<fps>` asked of the service, default `720@25` (128–1920, 1–60; else warns `avatar_video`) |
+| Secret `avatar_key` | Optional key sent only to `avatar_url` and its `/poster` (`generic`: `Authorization: Bearer`) |
+| Secrets `avatar_room_api_key`, `avatar_room_api_secret` | The LiveKit server's API key and secret: they sign each call's room tokens on the hub's machine and are never sent. Without both (or without `avatar_room_url`) the avatar is off with warning `avatar_room_keys` |
 
 `ssh`, `key_file`, `key_command`, an explicit `tools` and additional upstreams are manager.json-only (`key_command` executes on the hub machine). Additional upstreams do not fit the deliberately restricted entry-list shape or its current web-only editing support, so the form still exposes the one upstream above.
 The form's upstream has no `tools` switch, so it is auto: it declares the function tools and drops them only if the service refuses them (#1420). To keep them off, configure that upstream in manager.json with `"tools": false` instead.

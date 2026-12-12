@@ -1205,7 +1205,9 @@ func TestFleetAutonomyPermanentHardLocks(t *testing.T) {
 		{"set", "assistant.agent_card_supervision", `"all"`},
 		{"set", "assistant.agent_cards_to_owner", `true`},
 		{"set", "assistant.question_timeout_minutes", `10`},
-		{"set", "assistant.orchestration_policy", `"model_led"`},
+		// From the default tier the only change left is autonomous, which a tool may never make; a model_led write is
+		// now guided, so here it would change nothing.
+		{"set", "assistant.orchestration_policy", `"autonomous"`},
 		{"set", "assistant.autopull_idle_directions", `true`},
 		{"set", "assistant.autopull_replenish_idle_directions", `true`},
 	}

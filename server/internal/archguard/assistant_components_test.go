@@ -29,7 +29,7 @@ var componentHooks = []struct {
 }{
 	{"internal/assistant/knowledge/hooks.go", 3},      // the root's iMessage, recording- and knowledge-history-module tests (#22547, #22701)
 	{"internal/assistant/models/hooks.go", 8},         // the root's integration tests that seed the models' state, and TestMain's rediscovery waits (#23574)
-	{"internal/assistant/views/hooks.go", 7},          // the root's integration tests on the views' state and retry waits (#23800)
+	{"internal/assistant/views/hooks.go", 10},         // the root's integration tests on the views' state and retry waits (#23800), and the view errors' bounds (#7891)
 	{"internal/assistant/schedule/hooks.go", 7},       // the root's integration tests that seed the schedule's state, set its two clocks and its turn poll (#23799)
 	{"internal/assistant/availability/hooks.go", 2},   // the root's integration tests that read the owner's waits through the Service (#24055)
 	{"internal/assistant/inboxtranslate/hooks.go", 2}, // the root's mail translation test that empties the translation cache, and the stream tests' two waits (#7891)
@@ -52,6 +52,26 @@ var componentHooks = []struct {
 	{"internal/assistant/autofresh/hooks.go", 1},      // the root's idle rotation test: the cooldown a restarted manager reads from the saved batches (#7891)
 	{"internal/assistant/sessionreview/hooks.go", 16}, // the root's session review tests: the book's key and stored form, a review's id prefix, the send answer, the delivery mark, two answered states, a lost write's error, a restart's forgetting, the runs a turn end holds, a review written, failed, finished or answered, and two lookups (#7891)
 	{"internal/assistant/healthtell/hooks.go", 6},     // the root's Tell Health tests: a round and a delivery on their own store, the store's interface, the training chat's setting and pointer, and the retry interval (#7891)
+	{"internal/assistant/task/recovery/hooks.go", 1},  // the root's restart recovery test: the delivery's session check (#7891)
+	{"internal/assistant/notifygate/hooks.go", 1},     // the root's live-round test: the owner-subscribed task the gate finds for a conversation (#7891)
+	{"internal/assistant/infotag/hooks.go", 2},        // the root's tagging tests: the turn's budget, and a conversation tagged by the model, an agent or the user (#7891)
+	{"internal/assistant/suggestnext/hooks.go", 2},    // the root's suggestion tests: the call-end knob and the reported step (#7891)
+	// the root's category tests: the model's pick they fake, the idle queue they wait for and a model call of their
+	// own (#7891)
+	{"internal/assistant/todo/categories/hooks.go", 3},
+	{"internal/assistant/exttranscribe/hooks.go", 4}, // the root's transcription tests: a job's times and most audio, the jobs held, and an end to them all (#7891)
+	{"internal/assistant/workouts/hooks.go", 1},      // the root's workout tests: an upload's write without the route (#7891)
+	// the root's password card and 1Password store tests: the outcome's shape and its five statuses, the output's
+	// bound and the store's arguments (#7891)
+	{"internal/assistant/secrets/hooks.go", 8},
+	{"internal/assistant/owndb/hooks.go", 1}, // the root's second database name test, kept in its registered path (#7891)
+	// the root's review call test: how long a review call is listed at the longest, when the next call is over, and
+	// the sweep's stop (#7891)
+	{"internal/assistant/livecalls/hooks.go", 3},
+	// the root's place tests: the bound on the places the limit test fills up to, and the book a use takes (#7891)
+	{"internal/assistant/savedplaces/hooks.go", 2},
+	// the root's busy Lark /agent conversation test: the one switch it queues (#7891)
+	{"internal/assistant/larkagentmodel/hooks.go", 1},
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +

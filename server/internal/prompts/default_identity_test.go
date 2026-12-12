@@ -86,6 +86,10 @@ var identityAdded = []string{
 	"Assistant", "ToneCard", "OwnerToneCard", "AssistantContext.Language",
 	"AssistantClaudeMD.SOTAToolSurface", "AssistantClaudeMD.WriteBoundary",
 	"InboxAgent.RichContext",
+	"InboxAgent.ResponseTier", "InboxAgent.ReusedFromChat", "InboxAgent.PreviousTitle", "InboxAgent.RecentChatMatters",
+	"VoiceInstructions.Avatar",
+	// The direct prompt profile renders its own templates (assistant_direct_test.go); off, these render as before.
+	"AssistantClaudeMD.Direct", "AssistantContext.Direct",
 }
 
 // identityWords are the strings fillIdentity picks from: the values the prompts branch on, and text that tests escaping.

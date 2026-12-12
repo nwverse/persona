@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func continuousMeetingStart(rec, sid string, more map[string]any) map[string]any {
@@ -39,6 +42,12 @@ func TestContinuousMeetingStreamsAudioAndDelegatesToRoom(t *testing.T) {
 			Tools:  new(true),
 		}},
 	}, hub.server(t))
+	// An earlier continuous call's question, said aloud by anyone in the meeting (#30001): not the owner's, so the
+	// snapshot leaves it and its answer out.
+	hub.add("room1",
+		proto.Item{Role: "user", Kind: proto.KindText, Text: prompts.RenderMeetingRoomSpeech(prompts.MeetingRoomSpeech{Question: "heron-heard-41: who signs off?"})},
+		proto.Item{Role: "assistant", Kind: proto.KindText, Text: "heron-reply-42: Dana does."},
+	)
 
 	a := dialApp(t, pl, continuousMeetingStart("rec1", "room1", nil), english)
 	ready := a.until(ofType("ready"))
@@ -67,7 +76,7 @@ func TestContinuousMeetingStreamsAudioAndDelegatesToRoom(t *testing.T) {
 			t.Errorf("continuous instructions missing %q:\n%s", want, instructions)
 		}
 	}
-	for _, not := range []string{"while holding Talk", "private-owner-note-never-share"} {
+	for _, not := range []string{"while holding Talk", "private-owner-note-never-share", "heron-"} {
 		if strings.Contains(instructions, not) {
 			t.Errorf("continuous instructions should not contain %q:\n%s", not, instructions)
 		}
@@ -92,11 +101,13 @@ func TestContinuousMeetingStreamsAudioAndDelegatesToRoom(t *testing.T) {
 		}
 	}
 
-	// Asking a question delegates directly to the bound meeting room (not main) with no approval gate.
+	// Asking a question delegates directly to the bound meeting room (not main) with no approval gate. Anyone in the
+	// meeting may have said it, so it goes marked as said aloud there, never as the owner's own (#30001).
 	a.send(map[string]any{"type": "text", "text": "Persona, when does the Q3 roadmap ship?"})
 	m := hub.waitSent(1)
-	if m.Session != "room1" || m.Text != "Persona, when does the Q3 roadmap ship?" {
-		t.Fatalf("delegated message = %+v, want room1", m)
+	want := prompts.RenderMeetingRoomSpeech(prompts.MeetingRoomSpeech{Question: "Persona, when does the Q3 roadmap ship?"})
+	if m.Session != "room1" || m.Text != want || !prompts.IsMeetingRoomSpeech(m.Text) || !strings.HasSuffix(m.Text, "\nPersona, when does the Q3 roadmap ship?") {
+		t.Fatalf("delegated message = %+v, want room1 with %q", m, want)
 	}
 	a.runStates(m.ID, runDone)
 	if got := content(up.nextMatch(on("dlg1"))); !strings.Contains(got, "The Q3 roadmap ships next Friday.") {
@@ -365,5 +376,126 @@ func TestContinuousMeetingNeverOwesAnswerForRoomChatter(t *testing.T) {
 	c.owe(time.Now().Add(-time.Minute), owedCaption, false)
 	if c.nudgeDue(time.Now()) {
 		t.Fatal("nudgeDue returned true for room chatter in continuous meeting")
+	}
+}
+
+// When an earlier completed reply is still synthesizing or playing via streaming TTS and a new
+// response immediately calls remain_silent without emitting text, the earlier reply must finish
+// speaking without TTS cancellation or a clear frame.
+func TestContinuousMeetingRemainSilentPreservesEarlierTTS(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	cancelled := make(chan struct{}, 1)
+	ttsSrv := newMockTTSServer(t, `{"voices":["af_heart"]}`, func(w http.ResponseWriter, r *http.Request, req ttsSpeechRequest) {
+		w.Header().Set("Content-Type", "audio/pcm")
+		w.Header().Set("X-Audio-Sample-Rate", "24000")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		_, _ = w.Write(taggedPCM(480*4, 1111))
+		fl.Flush()
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			_, _ = w.Write(taggedPCM(480*2, 2222))
+			fl.Flush()
+		case <-r.Context().Done():
+			select {
+			case cancelled <- struct{}{}:
+			default:
+			}
+		}
+	})
+
+	hub := roomHub(t)
+	var upConn *websocket.Conn
+	var upMu sync.Mutex
+	up := newFakeUpstream(t, func(u *fakeUpstream, c *websocket.Conn, f map[string]any) {
+		if f["type"] == "session.start" {
+			upMu.Lock()
+			upConn = c
+			upMu.Unlock()
+			u.send(c, map[string]any{"type": "session.started", "session": map[string]any{"output_modalities": []string{"text"}}})
+		}
+	})
+
+	pl := ttsPlugin(t, up, ttsSrv, hub.server(t), func(cfg *Config) {
+		cfg.Providers[0].Tools = new(true)
+	})
+	a := dialApp(t, pl, continuousMeetingStart("rec1", "room1", nil), english)
+	a.until(ofType("ready"))
+
+	upMu.Lock()
+	c := upConn
+	upMu.Unlock()
+
+	// 1) Earlier reply completes text generation while its TTS synthesis is still streaming.
+	up.send(c, replyLifecycleEvent("r_first", "response.created"))
+	up.send(c, map[string]any{"type": "response.event", "delegation_id": "r_first", "event": map[string]any{
+		"type": "response.output_text.delta", "delta": "Earlier answer still speaking.",
+	}})
+	up.send(c, replyLifecycleEvent("r_first", "response.completed"))
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for earlier reply TTS stream to start")
+	}
+	a.heardAudio()
+	a.until(func(f map[string]any) bool { return f["type"] == "reply" && f["state"] == replyStart })
+
+	// 2) Unrelated room audio opens a new reply that immediately calls remain_silent with no text.
+	up.send(c, replyLifecycleEvent("r_silent", "response.created"))
+	up.send(c, map[string]any{
+		"type":          "response.event",
+		"delegation_id": "dlg_silent_keep",
+		"event": map[string]any{
+			"type":      "function_call",
+			"call_id":   "call_silent_keep",
+			"name":      "remain_silent",
+			"arguments": `{"reason":"background chatter while earlier reply is still playing"}`,
+		},
+	})
+	// Late text on the silenced turn must still be dropped without cutting the earlier reply.
+	up.send(c, map[string]any{"type": "response.event", "delegation_id": "r_silent", "event": map[string]any{
+		"type": "response.output_text.delta", "delta": "Silenced turn text must be dropped.",
+	}})
+	up.send(c, replyLifecycleEvent("r_silent", "response.completed"))
+
+	// Wait until remain_silent has been processed and replied upstream.
+	_ = up.nextMatch("remain_silent reply", func(f map[string]any) bool {
+		return f["type"] == "session.thinking.append" && f["delegation_id"] == "dlg_silent_keep"
+	})
+
+	// 3) Let the earlier reply's TTS stream finish and verify it was never cancelled or cleared.
+	close(release)
+	select {
+	case <-cancelled:
+		t.Fatal("remain_silent cancelled earlier completed reply's TTS stream")
+	default:
+	}
+
+	gotTail := false
+	deadline := time.After(5 * time.Second)
+	for !gotTail {
+		select {
+		case fr := <-a.audio:
+			if len(fr) >= 2 && int16(binary.LittleEndian.Uint16(fr[:2])) == 2222 {
+				gotTail = true
+			}
+		case <-cancelled:
+			t.Fatal("remain_silent cancelled earlier completed reply's TTS stream")
+		case <-deadline:
+			t.Fatal("timed out waiting for tail audio of earlier reply")
+		}
+	}
+	a.until(func(f map[string]any) bool { return f["type"] == "reply" && f["state"] == replyEnd })
+
+	a.mu.Lock()
+	cleared := a.types["clear"]
+	a.mu.Unlock()
+	if cleared {
+		t.Fatal("remain_silent emitted clear frame while earlier completed reply was speaking")
 	}
 }

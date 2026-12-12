@@ -65,6 +65,7 @@ type TierPick struct {
 	description  string    // the tier's description, used for runbook/ops classification
 	Tier         ModelTier // the chosen candidate as a one-candidate tier, with the tier's description
 	Policy       string    // pace (the default) or ordered
+	Balanced     bool      // a balanced pool (ModelTier.Balanced): families compete by headroom alone
 	Candidate    int       // its position, 0 the first
 	Of           int       // how many the tier lists
 	Reason       string    // tierReasonOnly, tierReasonFirst, tierReasonUnavailable, or the ranker's
@@ -107,6 +108,7 @@ type TierRankInput struct {
 	Description string
 	Machine     string
 	Policy      string
+	Balanced    bool
 	Exclude     int
 	List        []TierCandidate
 	Checks      []TierCandidateCheck
@@ -188,7 +190,8 @@ func (s *Component) pickTierCandidateKeeping(ctx context.Context, p *ModelProfil
 		}
 	}
 	list := slices.Clone(configured)
-	pick := TierPick{Profile: p.ID, Active: active, Name: name, description: t.Description, Policy: t.Policy(), Of: len(list), Reason: TierReasonOnly,
+	pick := TierPick{Profile: p.ID, Active: active, Name: name, description: t.Description, Policy: t.Policy(),
+		Balanced: t.Balanced && t.Policy() == CandidatePolicyPace, Of: len(list), Reason: TierReasonOnly,
 		effortRejected: facts.effortRejected}
 	if !rolesEnabled && facts.Launcher != "" && facts.Launcher != list[0].Launcher {
 		pick.Candidate, pick.Bypass = -1, true
@@ -355,7 +358,7 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 		pick.Candidate, pick.Reason = usable, TierReasonUnavailable
 	}
 	in := TierRankInput{Profile: pick.Profile, Active: pick.Active, Tier: pick.Name, Description: pick.description,
-		Machine: machine, Policy: pick.Policy, Exclude: exclude, List: list, Checks: pick.Checks}
+		Machine: machine, Policy: pick.Policy, Balanced: pick.Balanced, Exclude: exclude, List: list, Checks: pick.Checks}
 	if s.tierRank == nil || pick.Policy == CandidatePolicyOrdered {
 		choice := s.scoreTier(ctx, in)
 		pick.Scores = choice.Scores

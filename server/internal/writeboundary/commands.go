@@ -263,16 +263,19 @@ func readOnlyGit(words []shellWord) (string, bool) {
 	args := wordValues(words)
 	for len(args) > 0 {
 		option, _, inline := strings.Cut(args[0], "=")
-		switch option {
-		case "-P", "--no-pager", "--no-optional-locks", "--no-replace-objects", "--literal-pathspecs", "--no-literal-pathspecs", "--no-lazy-fetch":
+		switch {
+		case option == "-P", option == "--no-pager", option == "--no-optional-locks", option == "--no-replace-objects",
+			option == "--literal-pathspecs", option == "--no-literal-pathspecs", option == "--no-lazy-fetch":
 			args = args[1:]
-		case "--version", "--help", "-v":
+		case option == "--version", option == "--help", option == "-v":
 			return option, len(args) == 1
-		case "-C", "--git-dir", "--work-tree", "--namespace":
+		case option == "-C", option == "--git-dir", option == "--work-tree", option == "--namespace":
 			args = args[1:]
 			if !inline && len(args) > 0 {
 				args = args[1:]
 			}
+		case strings.HasPrefix(args[0], "-C") && len(args[0]) > 2:
+			args = args[1:]
 		default:
 			return args[0], gitSubcommandReadOnly(args[0], args[1:])
 		}
@@ -312,12 +315,21 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 	}
 	switch sub {
 	case "status", "log", "diff", "diff-tree", "diff-index", "diff-files", "show", "rev-parse", "ls-files", "blame",
-		"merge-base", "describe", "ls-tree", "grep", "rev-list", "shortlog", "show-ref", "name-rev", "for-each-ref", "cherry":
+		"merge-base", "describe", "ls-tree", "grep", "rev-list", "shortlog", "show-ref", "name-rev", "for-each-ref", "cherry",
+		"count-objects", "show-branch":
 		return true
+	case "cat-file":
+		return gitCatFileReadOnly(args)
+	case "remote":
+		return gitRemoteReadOnly(args)
+	case "reflog":
+		return len(args) == 0 || args[0] == "show" || args[0] == "list" || args[0] == "exists" || strings.HasPrefix(args[0], "-")
+	case "symbolic-ref":
+		return gitSymbolicRefReadOnly(args)
 	case "branch":
-		return refList(args, []string{"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current"})
+		return refList(args, "arvl", []string{"--all", "--remotes", "--verbose", "--show-current"})
 	case "tag":
-		return refList(args, nil)
+		return refList(args, "l", nil)
 	case "worktree":
 		return len(args) > 0 && args[0] == "list"
 	case "stash":
@@ -326,44 +338,125 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 	return false
 }
 
-func refList(args, extras []string) bool {
-	list := len(args) == 0
+func gitRemoteReadOnly(args []string) bool {
+	if len(args) > 0 && (args[0] == "-v" || args[0] == "--verbose") {
+		args = args[1:]
+	}
+	return len(args) == 0 || args[0] == "get-url" || args[0] == "show"
+}
+
+func gitCatFileReadOnly(args []string) bool {
 	for _, arg := range args {
+		if arg == "--" {
+			return true
+		}
+		flag, _, _ := strings.Cut(arg, "=")
+		if flag == "--filters" || strings.HasPrefix(flag, "--filter") {
+			return false
+		}
+	}
+	return true
+}
+
+func gitSymbolicRefReadOnly(args []string) bool {
+	posCount := 0
+	afterEnd := false
+	for _, arg := range args {
+		if !afterEnd && arg == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "-") {
+			switch arg {
+			case "-q", "--quiet", "--short", "--no-recurse", "--recurse":
+			default:
+				return false
+			}
+			continue
+		}
+		posCount++
+	}
+	return posCount <= 1
+}
+
+func allShortFlagsIn(arg, allowed string) bool {
+	if allowed == "" || len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(arg); i++ {
+		if strings.IndexByte(allowed, arg[i]) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func refList(args []string, shortListChars string, extras []string) bool {
+	list := false
+	hasPositional := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		switch arg {
 		case "-l", "--list":
 			list = true
 		case "--":
-			return list
-		default:
-			flag, _, inline := strings.Cut(arg, "=")
-			if slices.Contains(extras, arg) {
-				list = true
-			} else if strings.HasPrefix(arg, "-") && !(inline && slices.Contains([]string{"--format", "--sort", "--color"}, flag)) {
-				return false
-			} else if !list {
-				// A positional name without --list creates a ref.
+			if i+1 < len(args) {
+				hasPositional = true
+			}
+			return !hasPositional || list
+		case "--color", "--no-color":
+		case "--format", "--sort":
+			if i+1 >= len(args) {
 				return false
 			}
+			i++
+		default:
+			if allShortFlagsIn(arg, shortListChars) || slices.Contains(extras, arg) {
+				list = true
+				continue
+			}
+			flag, _, inline := strings.Cut(arg, "=")
+			switch flag {
+			case "--merged", "--no-merged", "--contains", "--no-contains", "--points-at":
+				list = true
+				continue
+			case "--format", "--sort", "--color":
+				if inline {
+					continue
+				}
+			}
+			if strings.HasPrefix(arg, "-") {
+				return false
+			}
+			hasPositional = true
 		}
 	}
-	return list
+	return !hasPositional || list
 }
 
 func readOnlyGH(words []shellWord) bool {
-	if dynamicWords(words) || len(words) < 2 {
+	if dynamicWords(words) || len(words) < 1 {
 		return false
 	}
 	args := wordValues(words)
-	for _, arg := range args[2:] {
+	for _, arg := range args[1:] {
 		flag, _, _ := strings.Cut(arg, "=")
 		if flag == "--web" || flag == "-w" {
 			return false
 		}
 	}
+	if args[0] == "status" {
+		return true
+	}
+	if len(args) < 2 {
+		return false
+	}
 	switch args[0] + " " + args[1] {
 	case "pr view", "pr list", "pr status", "pr diff", "pr checks",
 		"issue view", "issue list", "issue status", "repo view", "repo list",
-		"run view", "run list", "workflow view", "workflow list", "release view", "release list":
+		"run view", "run list", "workflow view", "workflow list", "release view", "release list",
+		"search issues", "search prs", "search code", "search repos", "search commits",
+		"auth status", "label list", "gist list", "gist view":
 		return true
 	}
 	return false
@@ -374,7 +467,9 @@ func readOnlyUtility(command string, args []shellWord) bool {
 	case "cat", "head", "tail", "ls", "pwd", "wc", "nl", "cut", "tr", "basename", "dirname", "realpath",
 		"stat", "file", "uname", "whoami", "id", "which", "whereis", "type", "readlink", "diff", "cmp",
 		"sha1sum", "sha256sum", "sha512sum", "shasum", "md5sum", "md5", "cksum",
-		"paste", "hexdump", "od", "nproc", "uptime", "free", "df", "du", "ps", "pgrep":
+		"paste", "hexdump", "od", "nproc", "uptime", "free", "df", "du", "ps", "pgrep",
+		"column", "fold", "expand", "unexpand", "fmt", "rev", "strings", "tac", "comm",
+		"grep", "egrep", "fgrep":
 		return true
 	case "date":
 		return safeDate(args)
@@ -384,20 +479,32 @@ func readOnlyUtility(command string, args []shellWord) bool {
 	}
 	values := wordValues(args)
 	switch command {
-	case "rg", "grep", "egrep", "fgrep":
+	case "rg":
 		return readOnlyGrepArgs(values)
 	case "sort":
-		_, ok := fileOperandsWithShortArgs(args, "bcdfghiMmnRrsuVz", "kt", []string{
+		_, ok := fileOperandsWithArgs(args, "bcdfghiMmnRrsuVz", "kt", []string{
 			"--reverse", "--unique", "--numeric-sort", "--version-sort", "--human-numeric-sort",
 			"--general-numeric-sort", "--ignore-case", "--ignore-leading-blanks", "--dictionary-order",
 			"--month-sort", "--stable", "--zero-terminated", "--check",
-		})
+		}, []string{"--key", "--field-separator"})
 		return ok
 	case "uniq":
 		paths, ok := uniqReadOnlyOperands(args)
 		return ok && len(paths) <= 1
 	case "find":
 		return lacksOptionPrefix(values, "-delete", "-exec", "-ok", "-fprint", "-fprintf", "-fls")
+	case "fd", "fdfind":
+		_, ok := fileOperandsWithArgs(args, "HIusigFalLp01q", "dteEScj", []string{
+			"--hidden", "--no-ignore", "--no-ignore-vcs", "--no-ignore-parent", "--unrestricted",
+			"--case-sensitive", "--ignore-case", "--glob", "--fixed-strings", "--absolute-path",
+			"--list-details", "--follow", "--full-path", "--print0", "--quiet", "--prune",
+			"--strip-cwd-prefix", "--one-file-system", "--show-errors",
+		}, []string{
+			"--max-depth", "--min-depth", "--exact-depth", "--type", "--extension", "--exclude",
+			"--size", "--changed-within", "--changed-before", "--color", "--threads", "--max-results",
+			"--format", "--path-separator", "--ignore-file", "--search-path", "--base-directory",
+		})
+		return ok
 	case "jq":
 		return lacksOptionPrefix(values, "--run-tests")
 	case "tree":
@@ -405,8 +512,6 @@ func readOnlyUtility(command string, args []shellWord) bool {
 			"--dirsfirst", "--noreport", "--gitignore", "--prune",
 		})
 		return ok
-	case "column", "fold", "expand", "unexpand", "fmt", "rev", "strings", "tac", "comm":
-		return true
 	}
 	return false
 }
@@ -493,6 +598,9 @@ func readOnlyGrepArgs(args []string) bool {
 }
 
 func safeDate(args []shellWord) bool {
+	noSet := false
+	hasInputFormat := false
+	nonFormatPositionals := 0
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg.dynamic || arg.text == "" {
@@ -502,6 +610,9 @@ func safeDate(args []shellWord) bool {
 		case arg.text == "-u", arg.text == "--utc", arg.text == "--universal",
 			arg.text == "-R", arg.text == "--rfc-email", arg.text == "--rfc-2822",
 			strings.HasPrefix(arg.text, "+"):
+			continue
+		case arg.text == "-j", arg.text == "-ju", arg.text == "-uj":
+			noSet = true
 			continue
 		case strings.HasPrefix(arg.text, "-I"):
 			if validDateISOFormat(strings.TrimPrefix(arg.text, "-I")) {
@@ -531,9 +642,44 @@ func safeDate(args []shellWord) bool {
 				continue
 			}
 			return false
+		case arg.text == "-d", arg.text == "--date", arg.text == "-r", arg.text == "--reference",
+			arg.text == "-v", arg.text == "-z":
+			if i+1 >= len(args) || args[i+1].dynamic || args[i+1].text == "" {
+				return false
+			}
+			i++
+			continue
+		case strings.HasPrefix(arg.text, "--date="), strings.HasPrefix(arg.text, "--reference="):
+			_, val, _ := strings.Cut(arg.text, "=")
+			if val == "" {
+				return false
+			}
+			continue
+		case (strings.HasPrefix(arg.text, "-d") || strings.HasPrefix(arg.text, "-r") ||
+			strings.HasPrefix(arg.text, "-v") || strings.HasPrefix(arg.text, "-z")) && len(arg.text) > 2:
+			continue
+		case arg.text == "-f":
+			if i+1 >= len(args) || args[i+1].dynamic || args[i+1].text == "" {
+				return false
+			}
+			hasInputFormat = true
+			i++
+			continue
+		case strings.HasPrefix(arg.text, "-f") && len(arg.text) > 2:
+			hasInputFormat = true
+			continue
+		case !strings.HasPrefix(arg.text, "-"):
+			nonFormatPositionals++
+			continue
 		default:
 			return false
 		}
+	}
+	if nonFormatPositionals > 0 {
+		return noSet && nonFormatPositionals == 1
+	}
+	if hasInputFormat {
+		return noSet
 	}
 	return true
 }

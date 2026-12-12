@@ -21,12 +21,12 @@ import (
 )
 
 // TestAllAssistantPushesTagCardSource guards every non-test push/deliver call site in internal/assistant and in the
-// models, views, schedule and urgentcall components (internal/assistant/models, internal/assistant/views,
-// internal/assistant/schedule and internal/assistant/urgentcall, which push through their Host, #23574, #23800,
-// #23799, #28063) so no new untagged owner push can quietly slip into card ledger category 0.
+// models, views, schedule, urgentcall and memorymerge components (internal/assistant/<component>, which push through
+// their Host, #23574, #23800, #23799, #28063; memorymerge's Host has platform.Base's Push, #7891) so no new untagged
+// owner push can quietly slip into card ledger category 0.
 func TestAllAssistantPushesTagCardSource(t *testing.T) {
 	fset := token.NewFileSet()
-	for _, dir := range []string{".", "models", "views", "schedule", "urgentcall"} {
+	for _, dir := range []string{".", "models", "views", "schedule", "urgentcall", "memorymerge"} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatal(err)

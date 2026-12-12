@@ -23,12 +23,12 @@ export function registerSnapshotTaskpool() {
     resolve(specifier, context, next) {
       if (context.parentURL?.endsWith('/ClientModel.ets') &&
         ['../core/CollaborationRoles', '../core/CollaborationTranscript', '../core/UIPlacementReads',
-          '../core/UIPlacementsLegacyCompat', '../core/ConversationPlacements', '../core/SavedPromptPlacements',
-          '../core/SavedPrompts'].includes(specifier))
+          '../core/UIPlacementsLegacyCompat', '../core/ConversationPlacements', '../core/SecondaryPlacements', '../core/SavedPromptPlacements',
+          '../core/SavedPrompts', '../core/ChatDiagnostics'].includes(specifier))
         return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
       if (context.parentURL && specifier.startsWith('.') &&
         ['/UIPlacementReads.ts', '/ConversationPlacements.ts', '/UIPlacementProjection.ts',
-          '/SavedPromptPlacements.ts'].some(path => context.parentURL.endsWith(path)))
+          '/SavedPromptPlacements.ts', '/SecondaryPlacements.ts'].some(path => context.parentURL.endsWith(path)))
         return resolveArkTSImport(specifier, context.parentURL);
       if (context.parentURL?.endsWith('/Compatibility.ets') && specifier === '../core/EngineSwitch.ts')
         return { url: new URL(specifier, context.parentURL).href, shortCircuit: true };

@@ -237,6 +237,23 @@ func (c *Component) LauncherRoutes() {
 		if old != nil && in.Agent == "" && in.Kind != "api" {
 			in.Agent = old.Agent
 		}
+		if old == nil && in.DefaultPermissionMode != nil && c.isCursorLauncher(r.Context(), in.Name) {
+			mode, err := c.SetCursorDefaultPermissionMode(r.Context(), *in.DefaultPermissionMode)
+			if err != nil {
+				apierr.Write(w, http.StatusBadRequest, err)
+				return
+			}
+			views := c.LauncherViewsFrom(r.Context(), c.ZshrcLaunchers(r.Context(), false), stored)
+			for _, v := range views {
+				if v.Name == in.Name {
+					v.DefaultPermissionMode = mode
+					apierr.WriteJSON(w, map[string]any{"launcher": v})
+					return
+				}
+			}
+			apierr.WriteJSON(w, map[string]any{"launcher": LauncherView{Name: in.Name, Agent: "cursor", DefaultPermissionMode: mode}})
+			return
+		}
 		if err := in.Check(); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
@@ -674,7 +691,7 @@ func (c *Component) MachineLauncherRoutes() {
 		}
 		if purpose == "" || purpose == "agent.new" {
 			// where a start that keeps the default opens, when the computer starts New Agents as Orca chats (#17650)
-			if opens := c.host.OrcaChatDefault(ctx, d, def, r.URL.Query().Get("host")); opens != nil {
+			if opens := c.orcaChatDefault(ctx, d, def, r.URL.Query().Get("host")); opens != nil {
 				out["default_opens"] = opens
 			}
 			usable := make([]assistantwire.ConfiguredLauncher, 0, len(shown))
@@ -950,6 +967,8 @@ func (c *Component) populateDefaultPermissionModes(ctx context.Context, mid stri
 		switch agent {
 		case "agy":
 			shown[i].DefaultPermissionMode = proto.ModeBypass
+		case "cursor":
+			shown[i].DefaultPermissionMode = c.CursorDefaultPermissionMode(ctx)
 		case "codex", "traex":
 			shown[i].DefaultPermissionMode = proto.ModeDefault
 		}
