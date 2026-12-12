@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-
 	"github.com/nwverse/persona/server/internal/buswire"
 )
 
