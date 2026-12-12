@@ -7,7 +7,6 @@ import (
 	"errors"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
@@ -90,7 +89,7 @@ func doneSignals(replies []taskDoneReply) taskDoneSignals {
 // taskDoneCheck is one judgment, as POST /api/v1/todos/{id}/done-check answers it.
 type taskDoneCheck struct {
 	run                        *db.TodoRun     // the execution observed before judging
-	claimCurrent, claimEarlier string          // before display clipping; current closeouts win over earlier ones
+	claimCurrent, claimEarlier []string        // before display clipping; current closeouts win over earlier ones
 	Verdict                    string          `json:"verdict"`
 	Reason                     string          `json:"reason"`
 	WouldClose                 bool            `json:"would_close"`
@@ -341,10 +340,7 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 		in.Checks = len(in.Criteria) > 0 && s.reviewSamplePercent(ctx) < 100
 	}
 	c, err := judgeTaskDoneWith(ctx, s.models().PurposeModel("inbox.judge"), in)
-	for _, reply := range replies {
-		c.claimCurrent += reply.claimCurrent + "\n"
-		c.claimEarlier += reply.claimEarlier + "\n"
-	}
+	c.claimCurrent, c.claimEarlier = collectReplyClaims(replies)
 	return c, err
 }
 
@@ -699,11 +695,15 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 			t = current
 		}
 	}
+	if err == nil && c.Verdict == verdictDone {
+		c.DeliveryVerification = verifyTaskDoneDelivery(ctx, s, t, c, since)
+	}
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
 	if !s.taskWorkCurrent(t.ID, work) {
 		return
 	}
+	checkWork := work
 	if !worked {
 		work = t.CreatedAt
 	}
@@ -728,18 +728,8 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 		// the supervision store returns. A successful write makes the second note below idempotent, push included.
 		return
 	}
-	if err == nil && c.Verdict == verdictDone {
-		if prs, prErr := s.todoDeliveryPRs(ctx, t); prErr == nil {
-			t.PRs = prs // include delivery PRs bound through repository links, not only legacy stage fields
-		}
-		if deliveryverify.HasTargetSources(t.PRURL, t.PRs, []string{c.claimCurrent}, []string{c.claimEarlier}) {
-			c.DeliveryVerification = deliveryverify.CheckSourcesPtr(ctx, s.call, s.codeHostFor, t.PRURL, t.PRs,
-				[]string{c.claimCurrent}, []string{c.claimEarlier}, s.taskAgents(ctx, t), time.Now().UTC())
-			if c.DeliveryVerification != nil {
-				c.DeliveryVerification.Binding = "work@" + work.UTC().Format(time.RFC3339Nano)
-			}
-			s.keepTaskCheck(ctx, t, work, c)
-		}
+	if c.DeliveryVerification != nil {
+		keepTaskCheckLocked(ctx, s, t, checkWork, c)
 	}
 	s.turnJudged(ctx, t.ID, c, err, "")     // on the turn's ledger before its signal: judged once, told once (task_turns.go)
 	s.superviseJudged(ctx, t, work, c, err) // never closed here: its supervisor reviews it (supervise.go)

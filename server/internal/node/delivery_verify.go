@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -129,17 +130,38 @@ func normalizeDeliveryRepository(raw string) string {
 	if len(parts) < 2 {
 		return ""
 	}
-	for _, part := range parts {
+	for i, part := range parts {
 		if part == "" || part == "." || part == ".." {
 			return ""
 		}
-		for _, r := range part {
-			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || strings.ContainsRune("._-", r)) {
+		if i == 0 && strings.Contains(part, ":") {
+			host, portText, ok := strings.Cut(part, ":")
+			if !ok || host == "" || portText == "" || strings.Contains(portText, ":") || !validDeliveryHost(host) {
 				return ""
 			}
+			port, err := strconv.Atoi(portText)
+			if err != nil || port < 1 || port > 65535 {
+				return ""
+			}
+			continue
+		}
+		if !validDeliveryHost(part) {
+			return ""
 		}
 	}
 	return raw
+}
+
+func validDeliveryHost(part string) bool {
+	if part == "" || part == "." || part == ".." {
+		return false
+	}
+	for _, r := range part {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || strings.ContainsRune("._-", r)) {
+			return false
+		}
+	}
+	return true
 }
 
 type deliveryRepoRef struct {
@@ -322,7 +344,9 @@ func (n *Node) deliveryCommitExists(ctx context.Context, p repositorywire.Delive
 
 func (n *Node) deliveryCheckoutRoot(ctx context.Context, cwd string) (string, error) {
 	cwd = strings.TrimSpace(cwd)
-	if cwd == "~" || strings.HasPrefix(cwd, "~/") {
+	if cwd == "~" {
+		cwd = n.home
+	} else if strings.HasPrefix(cwd, "~/") {
 		cwd = filepath.Join(n.home, strings.TrimPrefix(cwd, "~/"))
 	}
 	if !filepath.IsAbs(cwd) {

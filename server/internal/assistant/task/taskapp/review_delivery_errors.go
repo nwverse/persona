@@ -5,6 +5,50 @@ import (
 	"strings"
 )
 
+// DeliveryGateForMode maps a task completion mode to its delivery gate policy, falling back to defaultGate.
+func DeliveryGateForMode(mode, defaultGate, off, merged, live string) string {
+	switch mode {
+	case "draft", "ready":
+		return off
+	case "landed":
+		return merged
+	case "verified":
+		return live
+	default:
+		return defaultGate
+	}
+}
+
+// CollectDeliveryPRs deduplicates candidate PR URLs in order using keyFn (empty keys fall back to the trimmed URL).
+func CollectDeliveryPRs(candidates []string, keyFn func(string) string) []string {
+	prs := make([]string, 0, len(candidates))
+	seen := make(map[string]bool, len(candidates))
+	for _, u := range candidates {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
+		key := u
+		if keyFn != nil {
+			if k := keyFn(u); k != "" {
+				key = k
+			}
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		prs = append(prs, u)
+	}
+	return prs
+}
+
+// EarlierPRReferenceError refuses legacy non-PR cleanup when older unowned PR references remain on the task.
+func EarlierPRReferenceError(taskID string) error {
+	return fmt.Errorf("task %s: earlier PR references have no delivery ownership evidence; "+
+		"report this task's explicit delivery artifact or completed non-PR closeout before accepting", taskID)
+}
+
 // NotMergedError refuses acceptance under delivery_gate=merged while pr is not merged yet.
 func NotMergedError(taskID, pr string) error {
 	return fmt.Errorf("task %s is not accepted: %s is not merged yet, and this task's delivery gate "+

@@ -37,16 +37,10 @@ import (
 var ciIssueURL = lazyre.New(`https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)\b`)
 
 func (s *Service) deliveryGateForMode(ctx context.Context, mode assistantwire.CompletionMode) string {
-	switch mode {
-	case assistantwire.CompletionModeDraft, assistantwire.CompletionModeReady:
-		return deliveryGateOff
-	case assistantwire.CompletionModeLanded:
-		return deliveryGateMerged
-	case assistantwire.CompletionModeVerified:
-		return deliveryGateLive
-	default:
-		return s.deliveryGate(ctx)
+	if gate := taskapp.DeliveryGateForMode(string(mode), "", deliveryGateOff, deliveryGateMerged, deliveryGateLive); gate != "" {
+		return gate
 	}
+	return s.deliveryGate(ctx)
 }
 
 // reviewDelivery identifies the delivery inputs used outside the closure transaction.
@@ -130,32 +124,22 @@ func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outco
 			}
 		}
 	}
-	prs := make([]string, 0, 1+len(repoPRs))
-	seenPR := map[string]bool{}
-	addPR := func(u string) {
-		u = strings.TrimSpace(u)
-		if u == "" {
-			return
-		}
-		key := u
-		if ciPRURL.MatchString(u) {
-			key = triageNormalizePRURL(u)
-		}
-		if seenPR[key] {
-			return
-		}
-		seenPR[key] = true
-		prs = append(prs, u)
-	}
+	candidates := make([]string, 0, 2+len(repoPRs))
 	if stageFallback && !referencePRs[normalizePRKey(pr)] {
-		addPR(pr) // the recovered stage PR first, so a disproved PR's leftover mirror cannot answer for it
+		candidates = append(candidates, pr) // the recovered stage PR first, so a disproved PR's leftover mirror cannot answer for it
 	}
 	for _, link := range repoPRs {
-		addPR(link.CanonicalURL)
+		candidates = append(candidates, link.CanonicalURL)
 	}
 	if (explicitLinkPR || otherReviewCandidate(link)) && !referencePRs[normalizePRKey(link)] {
-		addPR(link)
+		candidates = append(candidates, link)
 	}
+	prs := taskapp.CollectDeliveryPRs(candidates, func(u string) string {
+		if ciPRURL.MatchString(u) {
+			return triageNormalizePRURL(u)
+		}
+		return u
+	})
 	var notes []string
 	allowLegacyCleanup := legacyRecovery
 	for _, curPR := range prs {
@@ -269,8 +253,7 @@ func (s *Service) tryForgetNonPR(ctx context.Context, t Todo, pr, repo string, n
 	}
 	for _, previous := range t.PRs {
 		if previous != pr {
-			return nil, fmt.Errorf("task %s: earlier PR references have no delivery ownership evidence; "+
-				"report this task's explicit delivery artifact or completed non-PR closeout before accepting", t.ID)
+			return nil, taskapp.EarlierPRReferenceError(t.ID)
 		}
 	}
 	if err := s.forgetTaskPR(ctx, t.ID, pr, ""); err != nil {
@@ -360,36 +343,7 @@ func (s *Service) todoLinkedDeliveryRefs(ctx context.Context, id, pr string) (pr
 		return nil, nil, nil, nil, fmt.Errorf("%s", i18n.T(s.lang(ctx), "assistant-reports.delivery_verification_unavailable",
 			i18n.Args{"task": id, "pr": cmp.Or(pr, id), "reason": fmt.Sprint(err)}))
 	}
-	referencePRs = map[string]bool{}
-	seenIssue := map[string]bool{}
-	for _, row := range set.Repositories {
-		for _, l := range row.Links {
-			u := strings.TrimSpace(l.CanonicalURL)
-			if u == "" {
-				continue
-			}
-			switch l.Kind {
-			case "pull_request":
-				role, _ := repository.NormalizeLinkRole(l.Role)
-				if role == repository.LinkRoleReference {
-					referencePRs[normalizePRKey(u)] = true
-				} else if role == repository.LinkRoleDelivery {
-					prs = append(prs, l)
-				}
-			case "issue":
-				// A reference issue is related work, never this task's delivery: only a delivery (or role-less) issue
-				// has to be closed (#14050).
-				if role, _ := repository.NormalizeLinkRole(l.Role); role == repository.LinkRoleReference {
-					continue
-				}
-				key := strings.ToLower(u)
-				if !seenIssue[key] {
-					seenIssue[key] = true
-					issues = append(issues, u)
-				}
-			}
-		}
-	}
+	prs, issues, referencePRs = repository.LinkedDeliveryRefs(set.Repositories, normalizePRKey)
 	return prs, issues, referencePRs, &set.Revision, nil
 }
 
@@ -442,11 +396,7 @@ func (s *Service) otherHostDelivery(ctx context.Context, t Todo, pr, gate string
 		recordFollowupWatchHint(ctx, pr, repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonUnsupportedHost)
 		return i18n.T(lang, "assistant-reports.delivery_host_not_connected", i18n.Args{"pr": pr, "host": host}), nil
 	case err != nil:
-		var pe *repository.ProviderError
-		var ce *repository.CheckError
-		if errors.Is(err, errGitLabTokenUnreadable) ||
-			(errors.As(err, &ce) && ce.Code == "authentication") ||
-			(errors.As(err, &pe) && (pe.Code == "no_provider" || pe.Code == "provider_off" || pe.Code == "not_signed_in")) {
+		if errors.Is(err, errGitLabTokenUnreadable) || repository.IsHostNotConnectedError(err) {
 			recordFollowupWatchHint(ctx, pr, repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonHostNotConnected)
 		}
 		s.logf("task %s: delivery %s not checked on %s: %v", t.ID, pr, h.Name(), err)

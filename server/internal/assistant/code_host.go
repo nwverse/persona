@@ -2,11 +2,8 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
-	"github.com/nwverse/persona/server/internal/repositorywire"
-	"slices"
 	"strconv"
 )
 
@@ -80,21 +77,7 @@ func (g githubHost) ReviewStatus(ctx context.Context, url string) (repository.Re
 		return repository.ReviewStatus{}, errNotReviewRequest
 	}
 	if gh, ok := g.forge.(githubForge); ok {
-		var raw struct {
-			State          string               `json:"state"`
-			Draft          bool                 `json:"draft"`
-			Merged         bool                 `json:"merged"`
-			MergeCommitSHA string               `json:"merge_commit_sha"`
-			Head           struct{ SHA string } `json:"head"`
-		}
-		if err := gh.get(ctx, "/repos/"+m[1]+"/pulls/"+strconv.Itoa(number), &raw); err != nil {
-			return repository.ReviewStatus{}, err
-		}
-		out := repository.ReviewStatus{State: raw.State, Draft: raw.Draft, HeadSHA: raw.Head.SHA}
-		if raw.Merged {
-			out.State, out.MergeCommit = repository.ReviewMerged, raw.MergeCommitSHA
-		}
-		return out, nil
+		return deliveryverify.ReadGitHubReviewStatus(ctx, gh.get, m[1], number)
 	}
 	if statusForge, ok := g.forge.(prStatusForge); ok {
 		st, err := statusForge.PRStatus(ctx, m[1], number)
@@ -126,29 +109,5 @@ func (p providerHost) Name() string { return p.info.Name }
 func (p providerHost) ReviewStatus(ctx context.Context, url string) (repository.ReviewStatus, error) {
 	call, cancel := providerCall(withProviderBudget(ctx))
 	defer cancel()
-	parsed, err := p.registry.ParseProvider(call, p.info, url, false)
-	if err != nil {
-		return repository.ReviewStatus{}, err
-	}
-	if repositorywire.IsNodeAdapterProvider(p.info.ID) {
-		return p.registry.NodeReviewStatus(call, parsed.Identity, url)
-	}
-	link, err := p.registry.Link(call, parsed.Identity, repository.LinkInput{URL: url})
-	if err != nil {
-		return repository.ReviewStatus{}, err
-	}
-	if link.Kind != "pull_request" {
-		return repository.ReviewStatus{}, errNotReviewRequest
-	}
-	if r, ok := p.registry.Extensions.(repository.ReviewReader); ok && slices.Contains(p.info.Capabilities, wire.RepositoryCapabilityPrStatus) {
-		return r.RepositoryPRStatus(call, p.info.ID, link.CanonicalURL)
-	}
-	d, err := p.registry.Describe(call, parsed.Identity, link.CanonicalURL)
-	if err != nil {
-		return repository.ReviewStatus{}, err
-	}
-	if d.State == "" {
-		return repository.ReviewStatus{}, errReviewUnsupported
-	}
-	return repository.ReviewStatus{State: d.State}, nil
+	return p.registry.ProviderReviewStatus(call, p.info, url)
 }

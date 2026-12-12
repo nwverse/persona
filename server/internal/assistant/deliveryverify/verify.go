@@ -246,28 +246,74 @@ func extractClaims(primary string, earlierPRs, current, previous []string) claim
 }
 
 func canonicalPRURL(raw string) string {
-	if _, link, err := repositorywire.ParseTaskLink(raw); err == nil && link.Kind == "pull_request" {
-		return link.CanonicalURL
+	if _, link, err := repositorywire.ParseTaskLink(raw); err == nil {
+		if link.Kind == "pull_request" {
+			return link.CanonicalURL
+		}
+		return ""
 	}
-	u, err := url.Parse(strings.TrimSpace(raw))
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, "[]\"'\\\r\n\t") || strings.ContainsFunc(raw, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return ""
+	}
+	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || u.Scheme != "https" && u.Scheme != "http" || u.User != nil {
 		return ""
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	for i, part := range parts {
-		if part == "pull" || part == "pull-requests" || part == "merge_requests" || part == "-" {
-			if i > 0 {
-				parts = parts[:i]
-				break
-			}
-		}
-	}
-	if len(parts) < 2 {
+	end := matchPRPathEnd(parts)
+	if end == 0 {
 		return ""
 	}
-	u.Path = "/" + strings.Join(parts, "/")
+	u.Path = "/" + strings.Join(parts[:end], "/")
 	u.RawQuery, u.Fragment = "", ""
 	return u.String()
+}
+
+func matchPRPathEnd(parts []string) int {
+	for i := 2; i < len(parts); i++ {
+		if i+2 < len(parts) && parts[i] == "-" && parts[i+1] == "merge_requests" && isPositiveDigits(parts[i+2]) {
+			if validRepoPathParts(parts[:i]) {
+				return i + 3
+			}
+			return 0
+		}
+		if i+1 < len(parts) && isPRSegment(parts[i]) && isPositiveDigits(parts[i+1]) {
+			if validRepoPathParts(parts[:i]) {
+				return i + 2
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func isPRSegment(part string) bool {
+	return part == "pull" || part == "pulls" || part == "pull-requests" || part == "merge_requests"
+}
+
+func isPositiveDigits(s string) bool {
+	if len(s) == 0 || s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validRepoPathParts(parts []string) bool {
+	if len(parts) < 2 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func verifyPRs(ctx context.Context, hostFor PRHostFunc, c claims, now time.Time) []assistantwire.DeliveryCheck {
@@ -489,9 +535,12 @@ func verifyGate(ctx context.Context, call NodeCall, c claims, commits []commitOb
 		check.Status = assistantwire.DeliveryUnverified
 		check.Reason = problem
 		check.Summary = "Gate status was not checked: no trustworthy commit subject is available."
-		if problem == "gate_claim_not_pr_revision" {
+		switch problem {
+		case "gate_claim_not_pr_revision":
 			check.Status = assistantwire.DeliveryMismatch
 			check.Summary = "The claimed commit is not the relevant PR head or merge commit; a gate result for another SHA cannot verify this delivery."
+		case "gate_pr_head_unavailable":
+			check.Summary = "Gate status was not checked: the PR head was not observed, so the claimed commit could not be matched to the PR."
 		}
 		return check
 	}
@@ -559,9 +608,13 @@ func gateSubject(c claims, commits []commitObservation, pr *assistantwire.Delive
 		}
 	}
 	if len(heads) > 0 || len(merges) > 0 {
+		revisions := append(append([]string{}, heads...), merges...)
 		for _, claim := range c.commits {
-			if !matchesRevision("", claim, append(heads, merges...)) {
-				return "", "gate_claim_not_pr_revision"
+			if !matchesRevision("", claim, revisions) {
+				if len(heads) > 0 {
+					return "", "gate_claim_not_pr_revision"
+				}
+				return "", "gate_pr_head_unavailable"
 			}
 		}
 		if len(heads) > 0 {
@@ -649,17 +702,108 @@ func RenderSummaryPtr(report *assistantwire.DeliveryVerification) string {
 	return RenderSummary(*report)
 }
 
-// Bind stamps binding on a report and returns it, preserving nil.
+// Bind returns a copy of report stamped with binding, preserving nil so shared pointers never race.
 func Bind(report *assistantwire.DeliveryVerification, binding string) *assistantwire.DeliveryVerification {
-	if report != nil {
-		report.Binding = binding
+	if report == nil {
+		return nil
 	}
-	return report
+	cp := *report
+	cp.Binding = binding
+	return &cp
+}
+
+// ReadGitHubReviewStatus fetches one GitHub pull request with a single API call and maps it to ReviewStatus.
+func ReadGitHubReviewStatus(ctx context.Context, get func(context.Context, string, any) error, repo string, number int) (repository.ReviewStatus, error) {
+	var raw struct {
+		State          string               `json:"state"`
+		Draft          bool                 `json:"draft"`
+		Merged         bool                 `json:"merged"`
+		MergeCommitSHA string               `json:"merge_commit_sha"`
+		Head           struct{ SHA string } `json:"head"`
+	}
+	if err := get(ctx, "/repos/"+repo+"/pulls/"+strconv.Itoa(number), &raw); err != nil {
+		return repository.ReviewStatus{}, err
+	}
+	out := repository.ReviewStatus{State: raw.State, Draft: raw.Draft, HeadSHA: raw.Head.SHA}
+	if raw.Merged {
+		out.State, out.MergeCommit = repository.ReviewMerged, raw.MergeCommitSHA
+	}
+	return out, nil
+}
+
+// DigestBudget caps an on-demand delivery check inside a supervision digest so it cannot exhaust the digest timeout.
+func DigestBudget() time.Duration { return 12 * time.Second }
+
+// DoneReportContext extracts current-round done report text and cache binding, or empty strings if stale.
+func DoneReportContext(isDone bool, text, detail string, evidence []string, reportAt, since, lastReviewAt time.Time) (extra, binding string) {
+	if !isDone || reportAt.IsZero() {
+		return "", ""
+	}
+	if !since.IsZero() && reportAt.Before(since) {
+		return "", ""
+	}
+	if since.IsZero() && !lastReviewAt.IsZero() && reportAt.Before(lastReviewAt) {
+		return "", ""
+	}
+	head := detail
+	if head == "" {
+		head = text
+	}
+	extra = strings.TrimSpace(strings.Join(append([]string{head}, evidence...), "\n"))
+	return extra, ReportBinding(reportAt, "")
+}
+
+// SelectReviewBinding returns a cached report when fresh for reviewKey or reportBind, else the binding to compute.
+func SelectReviewBinding(existing *assistantwire.DeliveryVerification, reviewKey, reportBind string, reviewPending bool) (*assistantwire.DeliveryVerification, string) {
+	reviewBind := ReviewBinding(reviewKey)
+	if Fresh(existing, reviewBind) {
+		return existing, reviewBind
+	}
+	if Fresh(existing, reportBind) {
+		return existing, reportBind
+	}
+	if !reviewPending && reportBind != "" {
+		return nil, reportBind
+	}
+	return nil, reviewBind
+}
+
+// BindingCurrent reports whether binding still matches the task's current review or done report round.
+func BindingCurrent(binding, currentReviewKey, currentReportBind string) bool {
+	switch {
+	case binding == "":
+		return false
+	case strings.HasPrefix(binding, "review:"):
+		return ReviewBinding(currentReviewKey) == binding
+	case strings.HasPrefix(binding, "report:"):
+		return currentReportBind == "" || currentReportBind == binding
+	default:
+		return false
+	}
 }
 
 // Fresh reports whether report belongs to binding; an empty binding never satisfies a known current round.
 func Fresh(report *assistantwire.DeliveryVerification, binding string) bool {
 	return report != nil && binding != "" && report.Binding == binding
+}
+
+// ReviewBinding names the review-round cache key for a supervision reviewKey.
+func ReviewBinding(key string) string {
+	if key == "" {
+		return ""
+	}
+	return "review:" + key
+}
+
+// ReportBinding names the report-round cache key for a done report timestamp or signal key.
+func ReportBinding(at time.Time, fallbackKey string) string {
+	if !at.IsZero() {
+		return "report:" + at.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+	}
+	if fallbackKey != "" {
+		return "report:" + fallbackKey
+	}
+	return ""
 }
 
 func mergedClaim(c claims) string {
@@ -757,7 +901,7 @@ func repositoryOf(prURL string) repoIdentity {
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	for i, part := range parts {
-		if part == "pull" || part == "pull-requests" || part == "merge_requests" || part == "-" {
+		if isPRSegment(part) || part == "-" {
 			if i > 0 {
 				parts = parts[:i]
 				break

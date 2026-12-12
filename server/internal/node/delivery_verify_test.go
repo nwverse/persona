@@ -21,6 +21,11 @@ func TestNormalizeAndMatchDeliveryRepository(t *testing.T) {
 		"Example/Project":                     "example/project",
 		"github.com/example/project":          "github.com/example/project",
 		"https://github.com/example/project/": "github.com/example/project",
+		"git.example.com:8443/team/app":       "git.example.com:8443/team/app",
+		"https://git.example.com:8443/t/a/":   "git.example.com:8443/t/a",
+		"git.example.com:0/team/app":          "",
+		"git.example.com:bad/team/app":        "",
+		"example/team:8443":                   "",
 		"example/../secret":                   "",
 		"example/project?x=1":                 "",
 		"not-a-repository":                    "",
@@ -32,6 +37,7 @@ func TestNormalizeAndMatchDeliveryRepository(t *testing.T) {
 	reg := &deliveryVerifierRegistry{verifiers: []deliveryVerifier{
 		{repository: "example/project"},
 		{repository: "git.example.com/team/other"},
+		{repository: "git.example.com:8443/team/port"},
 		{repository: "github.com/team/app"},
 	}}
 	if got := reg.match("github.com/example/project", ""); got == nil || got.repository != "example/project" {
@@ -39,6 +45,12 @@ func TestNormalizeAndMatchDeliveryRepository(t *testing.T) {
 	}
 	if got := reg.match("team/other", "https://git.example.com/team/other"); got == nil || got.repository != "git.example.com/team/other" {
 		t.Fatalf("URL request did not match host-qualified verifier: %+v", got)
+	}
+	if got := reg.match("team/port", "https://git.example.com:8443/team/port"); got == nil || got.repository != "git.example.com:8443/team/port" {
+		t.Fatalf("port-qualified URL did not match port verifier: %+v", got)
+	}
+	if got := reg.match("team/port", "https://git.example.com/team/port"); got != nil {
+		t.Fatalf("different port matched port-qualified verifier: %+v", got)
 	}
 	if got := reg.match("team/app", "https://evil.example/team/app"); got != nil {
 		t.Fatalf("foreign host matched a host-qualified verifier: %+v", got)
@@ -182,6 +194,13 @@ func TestDeliveryCommitExistsRealCheckoutAndPathGuard(t *testing.T) {
 		Commit: repositorywire.CommitOID(sha), Cwd: filepath.Join(n.home, ".ssh"),
 	}); err == nil {
 		t.Fatal("sensitive checkout path was accepted")
+	}
+	homeRepo := &Node{home: dir}
+	tildeResult, err := homeRepo.deliveryCommitExists(context.Background(), repositorywire.DeliveryEvidenceParams{
+		Commit: repositorywire.CommitOID(sha), Cwd: "~",
+	})
+	if err != nil || !tildeResult.Exists || string(tildeResult.FullSHA) != sha {
+		t.Fatalf("tilde home checkout = %+v, %v", tildeResult, err)
 	}
 }
 

@@ -742,7 +742,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		reviewEvidence := (*assistantwire.DeliveryVerification)(nil)
 		if (verdict == reviewAccepted || verdict == reviewRework) && t.Supervision != nil {
-			reviewEvidence = s.ensureDeliveryEvidence(ctx, t, "review:"+reviewKey(t.Supervision), "", "")
+			reviewEvidence = reviewDeliveryEvidence(ctx, s, t)
 		}
 		v, ledgerChanged, err = s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
 			if deliveryRecheckGuard != nil {

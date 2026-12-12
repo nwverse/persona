@@ -287,6 +287,66 @@ func TestMergeOnlyPRDoesNotTurnAnExistingHeadIntoMismatch(t *testing.T) {
 	if commit.Status != assistantwire.DeliveryUnverified || commit.Reason != "commit_pr_head_unavailable" {
 		t.Fatalf("commit = %+v, want unverified head-unavailable, not mismatch", commit)
 	}
+	gate := checkOf(t, report, assistantwire.DeliveryCheckGate)
+	if gate.Status != assistantwire.DeliveryUnverified || gate.Reason != "gate_pr_head_unavailable" {
+		t.Fatalf("gate = %+v, want unverified head-unavailable, not mismatch", gate)
+	}
+}
+
+func TestNonPRLinksDoNotBecomeTargetsAndCustomPRURLsKeepNumber(t *testing.T) {
+	prose := "Tracked in https://github.com/example/project/issues/42, see https://docs.example.com/guide/setup and https://ci.example.com/runs/123."
+	if deliveryverify.HasTarget("", nil, prose) {
+		t.Fatal("issue, docs, and CI URLs must not trigger HasTarget")
+	}
+	if report := runCheck(t, prose, repository.ReviewStatus{State: repository.ReviewMerged}, nil, nil); report.SchemaVersion != 0 || len(report.Checks) != 0 {
+		t.Fatalf("non-PR URLs produced checks: %+v", report)
+	}
+	cases := []struct {
+		raw      string
+		wantURL  string
+		wantRepo string
+	}{
+		{
+			raw:      "https://code.example.com/team/app/pull/12/files?w=1#diff",
+			wantURL:  "https://code.example.com/team/app/pull/12",
+			wantRepo: "team/app",
+		},
+		{
+			raw:      "https://code.example.com/team/app/pulls/15/commits",
+			wantURL:  "https://code.example.com/team/app/pulls/15",
+			wantRepo: "team/app",
+		},
+		{
+			raw:      "https://code.example.com/team/app/pull-requests/18/overview",
+			wantURL:  "https://code.example.com/team/app/pull-requests/18",
+			wantRepo: "team/app",
+		},
+		{
+			raw:      "https://gitlab.example.com/group/sub/app/-/merge_requests/21/diffs?view=inline",
+			wantURL:  "https://gitlab.example.com/group/sub/app/-/merge_requests/21",
+			wantRepo: "group/sub/app",
+		},
+		{
+			raw:      "https://gitlab.example.com/group/app/merge_requests/22/commits",
+			wantURL:  "https://gitlab.example.com/group/app/merge_requests/22",
+			wantRepo: "group/app",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.wantURL, func(t *testing.T) {
+			var gotURL string
+			host := func(_ context.Context, u string) (deliveryverify.PRHost, string) {
+				gotURL = u
+				return fakeHost{status: repository.ReviewStatus{State: repository.ReviewMerged, HeadSHA: headSHA}}, "CustomHost"
+			}
+			now, _ := time.Parse(time.RFC3339, checkedAt)
+			report := deliveryverify.Check(context.Background(), nil, host, "", nil, "opened "+tc.raw, agent(), now)
+			pr := checkOf(t, report, assistantwire.DeliveryCheckPR)
+			if gotURL != tc.wantURL || pr.URL != tc.wantURL || pr.Repository != tc.wantRepo || pr.Status != assistantwire.DeliveryVerified {
+				t.Fatalf("gotURL=%q pr=%+v, want url=%q repo=%q", gotURL, pr, tc.wantURL, tc.wantRepo)
+			}
+		})
+	}
 }
 
 func TestCurrentCloseoutWinsOverEarlierTurn(t *testing.T) {

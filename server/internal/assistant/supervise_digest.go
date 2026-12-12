@@ -1581,16 +1581,6 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	}
 	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, Minutes: g.Minutes, DoneWhen: v.DoneWhen,
 		Round: v.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet, DriftCheck: driftCheck}
-	if g.Kind == sigReview || g.Kind == sigReport && g.Report == upReportDone {
-		binding, extra, primary := "report:"+g.Key, "", g.DeliveryAssociationPR
-		if g.Kind == sigReview {
-			binding = "review:" + reviewKey(v)
-		} else {
-			extra = strings.Join(append([]string{g.Detail}, g.Evidence...), "\n")
-		}
-		report := s.ensureDeliveryEvidence(ctx, t, binding, extra, primary)
-		e.Detail = strings.TrimSpace(e.Detail + "\n\n" + deliveryverify.RenderSummaryPtr(report))
-	}
 	if g.Kind == sigOutageRecovery {
 		e.Detail = ""
 		e.OutageRecovery = outageRecoveryText
@@ -1651,6 +1641,18 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	}
 	if g.Kind == sigReport { // what it said is the report itself, not a reason in brackets
 		e.Detail, e.Report, e.Said, e.Evidence, e.Step, e.Steps = "", g.Report, g.Detail, g.Evidence, g.Step, g.Steps
+	}
+	if g.Kind == sigReview || g.Kind == sigReport && g.Report == upReportDone {
+		binding, extra, primary := deliveryverify.ReportBinding(g.At, g.Key), "", g.DeliveryAssociationPR
+		if g.Kind == sigReview {
+			binding = deliveryverify.ReviewBinding(reviewKey(v))
+		} else {
+			extra = strings.Join(append([]string{g.Detail}, g.Evidence...), "\n")
+		}
+		dctx, cancel := context.WithTimeout(ctx, deliveryverify.DigestBudget())
+		report := ensureDeliveryEvidence(dctx, s, t, binding, extra, primary)
+		cancel()
+		e.DeliveryEvidence = deliveryverify.RenderSummaryPtr(report)
 	}
 	if g.Kind == sigUnjudged || g.Kind == sigOutageRecovery {
 		work, err := time.Parse(time.RFC3339Nano, g.Key)
