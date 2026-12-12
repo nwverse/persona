@@ -16,6 +16,10 @@
       "type": "boolean",
       "description": "include archived conversations (marked as such)"
     },
+    "former_main": {
+      "type": "boolean",
+      "description": "From the current main chat, find previous main chats after Clear context or New main chat. Returns only visible IDs and replacement times, newest replacement first (up to 10, including archived). Use conversation_read only when needed. Omit query and tag."
+    },
     "limit": {
       "type": "integer",
       "description": "default 30, max 100"

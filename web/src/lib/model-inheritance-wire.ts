@@ -8,6 +8,8 @@ export interface ModelInheritanceCatalog {
   counts: ModelInheritanceCounts;
   /** Present and true when the Hub and selected Manager support both commands. */
   override_writes?: boolean;
+  /** Present and true when the Hub and selected Manager support Switch all models (model-switch-all.schema.json). */
+  switch_all?: boolean;
 }
 
 export interface ModelInheritanceCounts {
@@ -257,5 +259,7 @@ export interface ModelOverrideRestoreRequest {
 export interface ModelOverrideRestoreResult {
   revision: string;
   restored: ModelOverrideApplied[];
+  /** The Agent presets of the active profile a Switch all receipt put back. */
+  restored_presets?: string[];
   counts: ModelInheritanceCounts;
 }

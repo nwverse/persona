@@ -1,4 +1,6 @@
 {
+  "title_web_sans": "Shared Web interface font",
+  "title_web_mono": "Shared Web code font",
   "title_promise_check": "Check follow-up promises",
   "change_promise_check": "“Check follow-up promises”: {before} → {after}",
   "title_auto_fresh_segment": "Start new chat sections automatically",
@@ -167,6 +169,8 @@
   "title_approval_plain_explain": "AI explanations for approvals",
   "title_prompt_worker_slim": "Shorter task worker instructions",
   "change_prompt_worker_slim": "Shorter instructions for newly started task workers: {before} → {after}.",
+  "title_prompt_direct": "Direct prompt with Full autonomy",
+  "change_prompt_direct": "Direct prompt with Full autonomy: {before} → {after}. It applies only while Full autonomy is on, when the main conversation next restarts while idle.",
   "prompt_slim_stored_under_autonomous": "This changes the saved value. While Full autonomy is on, this option stays on; the saved value applies after you switch back to Default.",
   "prompt_worker_slim_unchanged": "Shorter task worker instructions are already set to that value.",
   "bad_prompt_worker_slim": "Choose true or false for shorter task worker instructions.",

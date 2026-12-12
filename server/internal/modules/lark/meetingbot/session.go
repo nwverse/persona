@@ -348,21 +348,25 @@ func (sess *session) seekAudioPosition(atSec float64) {
 	sess.mu.Unlock()
 }
 
+func (sess *session) seedAudioPosition(atSec float64) {
+	if atSec <= 0 {
+		return
+	}
+	sess.mu.Lock()
+	if !sess.audioHasPos {
+		sess.audioSamples = int64(atSec*audioSampleRateHz + 0.5)
+	}
+	sess.mu.Unlock()
+}
+
 func (sess *session) audioPositionSec() float64 {
 	sess.mu.Lock()
-	hasPos := sess.audioHasPos
 	samples := sess.audioSamples
-	started := sess.startedAt
 	sess.mu.Unlock()
-	if hasPos {
-		return float64(samples) / audioSampleRateHz
+	if samples <= 0 {
+		return 0
 	}
-	if !started.IsZero() {
-		if d := sess.svc.clock().UTC().Sub(started).Seconds(); d > 0 {
-			return d
-		}
-	}
-	return 0
+	return float64(samples) / audioSampleRateHz
 }
 
 func (sess *session) setAudioUplink(u *audioUplink) {
@@ -596,8 +600,19 @@ func (sess *session) requestEnd(reason string) {
 	})
 }
 
+const feedReadyWait = 250 * time.Millisecond
+
 func (sess *session) openFeed(ctx context.Context, recordingID, attendance string) error {
+	readyCh := make(chan struct{})
+	var readyOnce sync.Once
+	markReady := func() {
+		readyOnce.Do(func() { close(readyCh) })
+	}
 	cb := recordingwire.CaptureCallbacks{
+		OnReady: func(ready recordingwire.CaptureReady) {
+			sess.seedAudioPosition(ready.From)
+			markReady()
+		},
 		OnStop: func() {
 			sess.requestEnd("owner_stop")
 		},
@@ -648,6 +663,17 @@ func (sess *session) openFeed(ctx context.Context, recordingID, attendance strin
 		_ = feed.Close()
 		return err
 	}
+	// Wait briefly for the feed's initial OnReady so resume seeds audioSamples before the audio goroutine
+	// can process binary frames or a role switch lands on the timeline.
+	readyTimer := time.NewTimer(feedReadyWait)
+	select {
+	case <-readyCh:
+	case <-feed.Done():
+	case <-ctx.Done():
+	case <-readyTimer.C:
+		sess.svc.logf("meetingbot: capture feed initial OnReady timed out after %v recording=%s", feedReadyWait, recordingID)
+	}
+	readyTimer.Stop()
 	sess.mu.Lock()
 	sess.feed = feed
 	sess.voiceParentCtx = ctx
@@ -1031,7 +1057,11 @@ func (sess *session) ingestPage(page larkmeetingwire.EventsPage) (bool, []pendin
 
 func (sess *session) buildUploadLocked(now time.Time, complete bool) recordingwire.RecordingUpload {
 	if sess.clock != nil {
-		sess.clock.MaybeCalibrate(now, sess.captions)
+		if complete {
+			sess.clock.CalibrateFinal(now, sess.captions)
+		} else {
+			sess.clock.MaybeCalibrate(now, sess.captions)
+		}
 	}
 	segs := make([]kbwire.RecordingSegment, 0, len(sess.seedSegments)+len(sess.captions))
 	segs = append(segs, sess.seedSegments...)

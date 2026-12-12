@@ -150,6 +150,68 @@ func (s *Service) ensureMinutesHandler(capPort recordingwire.Capture) {
 		return
 	}
 	capPort.RegisterMinutesHandler(recordingwire.CaptureKindLark, s.OnMinutesReady)
+	capPort.RegisterDocReader(recordingwire.CaptureKindLark, s.readDocForRoom)
+}
+
+type userSharedDocClient interface {
+	ReadSharedDocAsUser(ctx context.Context, userToken, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken) (larkmeetingwire.SharedDoc, error)
+}
+
+// readSharedDocWithFallback reads a Feishu / Lark document with the bot's tenant token first.
+// When allowOwnerFallback is true (for documents or links captured in this meeting) and the bot
+// lacks access to a recognized document, it falls back once to the owner's read-only user access
+// token if already granted, reporting usedOwner=true so callers apply outward sensitivity filtering.
+// When allowOwnerFallback is false (arbitrary URLs), only the bot's own token is used.
+func (s *Service) readSharedDocWithFallback(ctx context.Context, client meetingClient, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken, allowOwnerFallback bool) (larkmeetingwire.SharedDoc, bool, error) {
+	doc, err := client.ReadSharedDoc(ctx, rawURL, objType, token)
+	if err == nil && (doc.Content != "" || doc.UnreadableReason == "" || (doc.ObjType == "" && doc.Token == "")) {
+		return doc, false, nil
+	}
+	if !allowOwnerFallback {
+		return doc, false, err
+	}
+	uc, hasUserClient := client.(userSharedDocClient)
+	gh, hasGrantHost := s.host.(ownerGrantHost)
+	if !hasUserClient || !hasGrantHost {
+		return doc, false, err
+	}
+	userTok, ok, tokErr := gh.OwnerMeetingToken(ctx, "")
+	if tokErr != nil || !ok || strings.TrimSpace(userTok) == "" {
+		return doc, false, err
+	}
+	userDoc, uErr := uc.ReadSharedDocAsUser(ctx, userTok, rawURL, doc.ObjType, doc.Token)
+	if uErr == nil && userDoc.Content != "" {
+		return userDoc, true, nil
+	}
+	return doc, false, err
+}
+
+// readDocForRoom implements recordingwire.CaptureDocReader so a live meeting room can open
+// Feishu / Lark cloud document or wiki URLs in read-only mode on demand.
+func (s *Service) readDocForRoom(ctx context.Context, rawURL string, allowOwnerFallback bool) (recordingwire.CaptureDoc, bool, error) {
+	if s == nil || s.host == nil {
+		return recordingwire.CaptureDoc{}, false, nil
+	}
+	client, _, _, _, ok := s.host.BotClient()
+	if !ok || client == nil {
+		return recordingwire.CaptureDoc{}, false, nil
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, materialFetchTimeout)
+	defer cancel()
+	doc, usedOwner, err := s.readSharedDocWithFallback(fetchCtx, client, rawURL, "", "", allowOwnerFallback)
+	if err != nil {
+		return recordingwire.CaptureDoc{URL: strings.TrimSpace(rawURL), UnreadableReason: classifyChatError("doc", err)}, true, nil
+	}
+	if doc.ObjType == "" && doc.Token == "" {
+		return recordingwire.CaptureDoc{}, false, nil
+	}
+	return recordingwire.CaptureDoc{
+		Title:            doc.Title,
+		URL:              doc.URL,
+		Content:          doc.Content,
+		UnreadableReason: doc.UnreadableReason,
+		UsedOwnerToken:   usedOwner,
+	}, true, nil
 }
 
 // SetIntervals overrides the event poll and device-text upload intervals (primarily for tests).

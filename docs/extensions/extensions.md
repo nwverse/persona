@@ -3275,11 +3275,12 @@ manifest can ask for four things. A hub from before them refuses the manifest, s
   the phone's own settings, where the user manages what Persona may do on that phone. Matched exactly: a trailing slash,
   query, fragment, extra path or other case is refused like any non-https link. The web has no such page, so it shows a
   localized note to open it on the Android phone instead of opening anything.
-- **`open_url: "persona://compose?prompt=<quick prompt id>&text=<url-encoded prompt text>"`** from an action: Web,
-  iOS, Android and HarmonyOS put the prompt in the owning assistant's main composer as an editable draft. When the
-  assistant has no main conversation, the client opens its new-chat composer with the draft. The id and text must
-  exactly match one of the extension's enabled `quick` prompts. The link allows an empty path or a single trailing
-  slash, and exactly one `prompt` and one `text` query field.
+- **`open_url: "persona://compose?prompt=<quick prompt id>&text=<url-encoded prompt text>"`** from an action: Web
+  opens a new conversation (`/persona/new`) and prefills an editable draft without touching the main conversation.
+  iOS, Android and HarmonyOS still prefill the owning assistant's main conversation, or a new chat if there is no
+  main conversation. No client sends the prompt automatically. The id and text must exactly match one of the
+  extension's enabled `quick` prompts. The link allows an empty path or a single trailing slash, and exactly one
+  `prompt` and one `text` query field.
 
 Code: `extension/configured.go`, `extension/egress` (`Target`, `dialConfigured`, `Proxy.Check`), `extmgr/extension_settings_check.go`,
 `sdk/go/ext/settings_check.go`; the Web prefill is `web/src/lib/extension-ui.ts`, `web/src/lib/settings-prefill.ts`,
@@ -3367,6 +3368,14 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
   official office package's skill, which the hub sends with `granted` and which then takes the place of the built-in and of a
   user's skill of that name (`docs/assistant/office.md` "From the office extension").
   In the skill list their source is `plugin`. One extension's skills total at most 8 MB.
+  **Write a skill's approval wording tier-neutral**: a `SKILL.md` describes how to use its tools, what each write does and
+  where its risk lies (what cannot be undone, what leaves the owner's hands), not who approves it. Do not write "every
+  write must first be confirmed on the user's phone": whether a write shows a card is decided at run time by the owner's
+  orchestration tier (`assistant.orchestration_policy`), `connector_gate`, `confirm_always`, write policies and the hub's
+  gates, never by the skill's text. Under `guided` such a write still shows its card; under `autonomous` the assistant is
+  told that a skill's approval wording does not override the tier, calls the tool, and the hub's autonomous gate either
+  runs it with an audit entry or keeps the owner's card (`docs/assistant/todos.md` "Autonomous extension writes"). An
+  older skill that still says it keeps working unchanged.
 - `instructions`: a markdown file in the package, appended after the assistant's CLAUDE.md (starting with `<!-- plugin <id> -->`).
 - `gate`: a JSON file in the package, a **command gate** (#1468): a command in the extension's skills that calls an HTTP API as the user (`<command> METHOD PATH [BODY] [curl args]`; the command carries its own credentials).
   Every time the assistant calls it via Bash, the node reads the command and, call by call, allows / asks for confirmation on the phone / denies by rule (`node/larkgate.go`), the same gate as lark-cli:

@@ -127,14 +127,15 @@ func withoutReplayLogMarker(line string) string {
 	if index < 0 || !strings.HasPrefix(line, "- ") {
 		return line
 	}
-	marker, found := strings.CutSuffix(line[index+len(replayLogMarker):], " -->")
+	content := strings.TrimSuffix(line, "\r")
+	marker, found := strings.CutSuffix(content[index+len(replayLogMarker):], " -->")
 	if !found || len(marker) != sha256.Size*2 {
 		return line
 	}
 	if _, err := hex.DecodeString(marker); err != nil {
 		return line
 	}
-	return line[:index]
+	return line[:index] + line[len(content):]
 }
 
 func appendKeyedProjectLog(path, header, timestamp, record string) (bool, error) {
@@ -144,7 +145,7 @@ func appendKeyedProjectLog(path, header, timestamp, record string) (bool, error)
 	}
 	tail := []byte(record)
 	for line := range bytes.SplitSeq(raw, []byte{'\n'}) {
-		if len(line) > 18 && bytes.HasPrefix(line, []byte("- ")) && bytes.Equal(line[18:], tail) {
+		if len(line) > 18 && bytes.HasPrefix(line, []byte("- ")) && bytes.Equal(bytes.TrimSuffix(line[18:], []byte{'\r'}), tail) {
 			return false, nil
 		}
 	}
@@ -249,7 +250,7 @@ func (e *Engine) replayUserUpdate(kind, id string, update UserUpdate) (string, e
 			receipt.ProjectLinks = e.bindReplayProjectLinks(update)
 		}
 		if updateErr == nil {
-			if err := saveOpReplay(path, receipt); err != nil {
+			if err := e.Store.saveInitialReplay(path, kind, id, update.Summary, &receipt); err != nil {
 				return "", fmt.Errorf("reserve op_id: %w", err)
 			}
 		}

@@ -26,7 +26,10 @@ type overrideTestHost struct {
 	*inheritanceTestHost
 	triagePlugins []string
 	triageErr     error
+	leads         map[string]bool // direction leads (direction_pins.go)
 }
+
+func (h *overrideTestHost) IsDirectionLead(_ context.Context, sid string) bool { return h.leads[sid] }
 
 func (h *overrideTestHost) AppCall(ctx context.Context, app, method string, params, out any) error {
 	if app == assistantwire.AppPlugins && method == assistantwire.PluginsNeedTriage {
@@ -61,6 +64,7 @@ func newOverrideRig(t *testing.T) *overrideRig {
 	f := newFakeHub().withMachine()
 	f.ownModels = true
 	f.hello.ModelOverrideWrites = true
+	f.hello.ModelSwitchAll = true
 	f.hello.Models.AI = aiwire.Config{API: "messages", BaseURL: "https://models.example.invalid", APIKey: "fixture-api-key", Model: "claude-configured"}
 	f.hello.Assistant.Machines = []string{"server", "inbox"}
 	f.hello.Models.InboxAgentMachine = "inbox"

@@ -1738,6 +1738,41 @@ items:
         - schema/wire/model-inheritance.schema.json
         - spec/fixtures/model-inheritance/commands.json
         - docs/assistant/model-config.md
+  - id: model-switch-all
+    title: Switch all models, defaults only, with one Undo
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read `switch_all` from the selected Manager's inheritance catalog before offering Switch all models.
+      - Preview with `dry_run`, show each change and skipped row, then apply with the same catalog revision.
+      - Keep "Make all current conversations follow the defaults" a separate, off-by-default choice.
+      - Return the opaque receipt to the override restore route for Undo.
+      - List a pinned direction lead (`pinned_direction`) as skipped; pins are set through `/api/v1/model-config/direction-pins`.
+    impact: People can move every default to another model source in one reviewed step and undo it, without a conversation silently changing its model.
+    rollout: The selected Manager advertises the route only with a supporting Hub. An older Hub or Manager hides the entry (404).
+    clients:
+      server:
+        status: shipped
+        note: Plans the defaults, overrides, scheduled tasks and presets with the override evaluator and writes them in one transaction.
+      web:
+        status: gap
+        note: The generated contract is available. The Everyday models card entry follows in a separate PR (#30020).
+      ios:
+        status: gap
+        note: Generated PersonaWire contract only; no Settings entry yet.
+      android:
+        status: gap
+        note: The generated Kotlin contract is available. The Settings screen follows in a separate PR (#30020).
+      harmony:
+        status: n/a
+        note: No Harmony reader uses the model catalog yet.
+    exit_bar: A real Postgres run covers a preview, an apply with overrides, scheduled tasks and presets, an Undo, a stale revision and follow_defaults staying off by default.
+    evidence:
+      issues: [30020, 29747, 29754]
+      paths:
+        - schema/wire/model-switch-all.schema.json
+        - spec/fixtures/model-switch-all/commands.json
+        - docs/assistant/model-config.md
   - id: share-first-use-and-one-dialog
     title: First share on a single-owner hub, one Share entry, and the prerequisite-first Share dialog
     priority: P1

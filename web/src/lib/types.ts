@@ -1230,6 +1230,17 @@ export interface SenderOption {
   hint?: string;
 }
 
+/** The outgoing message of one send/reply call, as the node's gate read it. Every field is optional. */
+export interface ApprovalMessagePreview {
+  target_name?: string;
+  target_id?: string;
+  target_kind?: "group" | "dm" | "topic" | "";
+  mentions?: string[];
+  body?: string;
+  /** True only when `body` was cut at the transport cap. */
+  truncated?: boolean;
+}
+
 /** Static display facts from the node's examination of the submitted command. */
 export interface GatedCommandSummary {
   risk: "read" | "write" | "unknown";
@@ -1278,6 +1289,8 @@ export interface Interaction {
   plan_then?: string;
   tool_input?: Record<string, unknown>;
   gated_command?: GatedCommandSummary;
+  /** The outgoing message of one recognized send/reply, drawn up front on the card. Display only; absent when the call was not parsed. */
+  message_preview?: ApprovalMessagePreview;
   /** The manager proved this shell card's command only reads (`docs/protocol/protocol.md`, "Read-only commands"). */
   read_only_command?: boolean;
   /** A trusted connector gate marked this as an outward write on behalf of the owner. */
@@ -1570,6 +1583,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   worktree_build_cache?: boolean;
   /** Separate chats and dispatched/local work in the sidebar Labs toggle; off by default and absent from older managers. */
   sidebar_derived_nav?: boolean;
+  /** More legible chat work rows Labs toggle (#30031); off by default and absent from older managers. */
+  readable_work_rows?: boolean;
   /** Additive receipts for Labs experiments. Older managers omit the field. */
   labs_seen?: string[];
   conversations: Session[];

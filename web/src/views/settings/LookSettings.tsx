@@ -135,7 +135,7 @@ export function TrayHeightRow() {
       <Row label={label} hint={t("ui-look.tray_height_hint")} wrapHint wrapLabel stackOnNarrow anchor="tray-height">
         <Segmented<TrayHeight> label={label} value={height} options={TRAY_HEIGHTS.map((v) => ({ v, label: `${v}%` }))} onChange={setTrayHeight} />
       </Row>
-      <TrayHeightPreview value={height} />
+      <TrayHeightPreview value={height} onChange={setTrayHeight} />
     </CompactRowHints.Provider>
   );
 }
@@ -187,7 +187,12 @@ export function FontRows() {
     return choice && (choice.preset !== "custom" || validFontFamily(choice.family)) ? [[kind, choice]] : [];
   })) };
   return <div data-settings-row="font">
-    <div className="px-4 pt-3 text-meta font-medium text-ink">{t("ui-look.font")}</div>
+    <div className="flex items-center gap-2 px-4 pt-3 text-meta font-medium text-ink">
+      {t("ui-look.font")}
+      <span className="truncate text-submeta font-normal text-ink-2" role="status">
+        {sync === "saving" && t("ui-look.font_saving")}
+      </span>
+    </div>
     {sync !== "local" && <Row label={t("ui-look.font_browser")} hint={t("ui-look.font_browser_hint")} wrapHint stackOnNarrow>
       <Switch label={t("ui-look.font_browser")} on={browser} disabled={sync === "saving"} onChange={(on) => {
         if (setBrowserFonts(on)) {
@@ -200,10 +205,8 @@ export function FontRows() {
     </Row>}
     {fontKinds.map((kind) => <FontRow key={kind} kind={kind} choice={drafts[kind] ?? fonts[kind]} saved={fonts[kind]}
       disabled={sync === "saving"} onDraft={(choice) => { if (failed?.kind === kind) setFailed(undefined); draft(kind, choice); }} onSave={(choice) => void commit(kind, choice)} />)}
-    {(failed || localError || sync === "saving") && <div className="flex flex-wrap items-center gap-2 px-4 pb-2">
-      <p className="text-submeta text-ink-2" role="status">
-        {t(sync === "saving" ? "ui-look.font_saving" : "ui-look.font_save_failed")}
-      </p>
+    {(failed || localError) && <div className="flex flex-wrap items-center gap-2 px-4 pb-2">
+      <p className="text-submeta text-ink-2" role="status">{t("ui-look.font_save_failed")}</p>
       {failed && <Button className="touch-hit whitespace-nowrap" onClick={() => void commit(failed.kind, failed.choice)}>{t("settings.retry")}</Button>}
     </div>}
     <FontPreview fonts={preview} />
@@ -278,22 +281,54 @@ function LocalFontPicker({ label, disabled, onSelect }: { label: string; disable
 function FontPreview({ fonts }: { fonts: FontPreference }) {
   const sans = useFontAvailability("sans", fonts.sans);
   const mono = useFontAvailability("mono", fonts.mono);
+  const baseFallback = (kind: FontKind) => document.documentElement.style.getPropertyValue(`--font-${kind}`) || FONT_FALLBACKS[kind];
   const stack = (kind: FontKind) => {
     const family = fontFamily(kind, fonts[kind]);
-    const fallback = document.documentElement.style.getPropertyValue(`--font-${kind}`) || FONT_FALLBACKS[kind];
+    const fallback = baseFallback(kind);
     if (!family) return fallback;
     return `${fonts[kind].preset === "system" ? family : quoteFont(family)}, ${fallback}`;
   };
+  const readingOnlySerif = fonts.sans.preset === "serif";
+  const uiStyle = { fontFamily: readingOnlySerif ? baseFallback("sans") : stack("sans") };
+  const readingStyle = { fontFamily: readingOnlySerif ? FONT_SERIF : stack("sans") };
   const codeStyle = { fontFamily: stack("mono") };
-  return <div className="mx-4 mb-3 rounded-control bg-field px-3 py-2">
-    <div className="text-label font-medium text-ink">{t("ui-look.font_preview")}</div>
-    <div className="prose-j" style={{ fontFamily: fonts.sans.preset === "serif" ? FONT_SERIF : stack("sans") }}>
-      <p>{t("ui-look.font_sample")} <code style={codeStyle}>hello()</code></p>
-      <pre><code style={codeStyle}>const hello = () =&gt; "Hello!";</code></pre>
+  return <div className="mx-4 mb-3.5 rounded-card border border-line bg-inset/70 p-3" data-font-preview>
+    <div className="flex flex-wrap items-center justify-between gap-2" style={uiStyle} data-font-preview-interface>
+      <div className="flex items-center gap-1.5">
+        <span className="text-label font-medium text-ink">{t("ui-look.font_preview")}</span>
+        <span className="rounded-full bg-hover px-1.5 py-0.5 text-submeta text-ink-2">{t("ui-look.font_preview_ui_label")}</span>
+      </div>
+      <span className="text-submeta text-ink-3">{t("ui-look.font_preview_meta")}</span>
     </div>
-    {(sans !== null || mono !== null) && <div className="flex flex-wrap gap-x-3 text-submeta text-ink-3" role="status">
-      {([sans, mono] as const).map((available, i) => available === null ? null :
-        <span key={fontKinds[i]}>{t(available ? "ui-look.font_available" : "ui-look.font_unavailable", { kind: t(`ui-look.font_${fontKinds[i]}`) })}</span>)}
+    <div className="mt-2 rounded-control border border-line bg-surface p-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-1.5" style={uiStyle}>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-submeta font-medium text-ink-3">{t("ui-look.font_preview_reading_label")}</span>
+          {readingOnlySerif && (
+            <span className="rounded-full bg-hover px-1.5 py-0.5 text-submeta text-ink-2" data-font-preview-serif-only>
+              {t("ui-look.font_preview_serif_badge")}
+            </span>
+          )}
+        </div>
+        <span className="max-w-full truncate rounded bg-inset px-1.5 py-0.5 text-submeta text-ink-2" style={codeStyle} data-font-preview-path>
+          src/ui/font-preference.ts
+        </span>
+      </div>
+      <div className="prose-j mt-1.5 space-y-1.5 text-meta leading-relaxed text-ink" style={readingStyle}>
+        <div className="font-semibold text-ink">{t("ui-look.font_preview_heading")}</div>
+        <p className="m-0">
+          {t("ui-look.font_sample")}{" "}
+          <code className="rounded bg-inset px-1 py-0.5 text-label" style={codeStyle}>formatSummary()</code>
+        </p>
+        <pre className="m-0 overflow-x-auto rounded-control border border-line bg-inset px-2.5 py-2 text-label leading-snug"><code style={codeStyle}>const summary = formatSummary(notes);</code></pre>
+      </div>
+    </div>
+    {(sans !== null || mono !== null) && <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-submeta" role="status">
+      {([sans, mono] as const).map((available, i) => available === null ? null : (
+        <span key={fontKinds[i]} className={available ? "text-ink-3" : "font-medium text-orange"} data-font-availability={available ? "available" : "fallback"}>
+          {t(available ? "ui-look.font_available" : "ui-look.font_unavailable", { kind: t(`ui-look.font_${fontKinds[i]}`) })}
+        </span>
+      ))}
     </div>}
   </div>;
 }
@@ -336,7 +371,7 @@ function TonePicker({ scheme, inUse }: { scheme: Scheme; inUse: boolean }) {
         <span>{t(`ui-look.tone_${scheme}`)}</span>
         {inUse && <span className="rounded-full bg-hover px-1.5 text-submeta leading-[18px] text-ink-2">{t("ui-look.tone_in_use")}</span>}
       </div>
-      <div role="radiogroup" aria-label={label} className="mt-2 grid grid-cols-3 gap-x-2.5 gap-y-3 sm:grid-cols-5">
+      <div role="radiogroup" aria-label={label} className="mt-2 grid grid-cols-2 gap-x-2.5 gap-y-3 xs:grid-cols-3 sm:grid-cols-4 md:grid-cols-5">
         {TONES.map((v) => {
           const selected = v === value;
           return (
@@ -473,7 +508,7 @@ export function SurfaceStyleRow() {
         onInput={setGlassTranslucency}
         onCommit={setGlassTranslucency}
       />
-      <WindowMaterialPreview value={style} translucency={translucency} options={options} />
+      <WindowMaterialPreview value={style} translucency={translucency} options={options} onChange={setSurfaceStyle} />
     </>
   );
 }

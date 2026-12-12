@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,6 +35,13 @@ func (s *Service) ChannelReceive(ctx context.Context, p ChannelReceive) error {
 	}
 	if m.Owner != nil && !*m.Owner {
 		return badRequest(errors.New(i18n.T(s.botLang(ctx), "assistant-channels_plugin.mention_owner_required")))
+	}
+	if len(m.DefaultTags) > 0 {
+		tags, err := convtags.NormalizeTags(m.DefaultTags)
+		if err != nil {
+			return badRequest(err)
+		}
+		m.DefaultTags = tags
 	}
 	admission, err := s.admitChannelMessage(ctx, p.Channel, m, p.Action)
 	if err != nil {

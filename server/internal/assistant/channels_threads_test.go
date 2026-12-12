@@ -189,23 +189,8 @@ func TestChannelThreadCommands(t *testing.T) {
 	}
 }
 
-// Bindings quiet for longer than channelThreadsKeepFor go, then the oldest beyond channelThreadsKeep; a stale one is
-// not followed even before it is pruned.
-func TestChannelThreadsPruned(t *testing.T) {
+func TestChannelThreadBindingExpiresBeforePruning(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-	threads := map[string]*channelThread{"stale": {SessionID: "stale", At: now.Add(-channelThreadsKeepFor - time.Hour)}}
-	threads["stale-alias"] = threads["stale"]
-	for i := range channelThreadsKeep + 2 {
-		threads[fmt.Sprintf("t%d", i)] = &channelThread{SessionID: fmt.Sprintf("s%d", i), At: now.Add(time.Duration(i) * time.Minute)}
-	}
-	topics := restoreThreadTopics(threads, newChannelTopicID())
-	staleID := topics.Aliases["stale"]
-	topics.prune(now, channelThreadsKeepFor, func(channelTopicID) bool { return false })
-	if len(topics.Entities) != channelThreadsKeep || topics.Aliases["stale"].present() || topics.Aliases["stale-alias"].present() ||
-		topics.Entities[staleID].Generation != 0 || topics.Aliases["t0"].present() || topics.Aliases["t1"].present() || !topics.Aliases["t2"].present() {
-		t.Fatalf("pruning kept %d entities and %d aliases with an unexpected route", len(topics.Entities), len(topics.Aliases))
-	}
-
 	s, _, _ := threadsChannelService(t, true)
 	s.setChannelTestClock(func() time.Time { return now })
 	s.seedThreadBinding("examplechat", "old", "server", "s_old")

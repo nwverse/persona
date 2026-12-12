@@ -488,6 +488,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		if cur.failedStart() && !out.failedStart() {
 			s.republishTodoPlan(ctx, cur)
 			if row.DoneAt != nil {
+				s.evaluateTodoAfterDependents(ctx, id)
 				s.evaluateParentCloseoutForChild(ctx, id)
 			}
 		}
@@ -511,9 +512,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		s.askTodoClosed(context.WithoutCancel(ctx), id, row.Title) // a question's to-do closed unanswered (ask_todo.go)
 		maySatisfyAfter := row.StartError == "" && row.DoneBy != db.DoneByCancelled
 		s.onTodoWorkspaceReleased(ctx, cur, maySatisfyAfter)
-		if maySatisfyAfter {
-			s.evaluateTodoAfterDependents(ctx, id)
-		}
+		s.evaluateTodoAfterDependents(ctx, id)
 		s.evaluateParentCloseoutForChild(ctx, id)
 	}
 	if reopening && row.DoneAt == nil && (cur.DoneAt != nil || e.RestartWorkAt != nil ||

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
 // PersonalTodoFields is the stored personal checklist membership and details.
@@ -103,12 +104,12 @@ func mergePersonalTodoMaterialReceipts(stored, incoming json.RawMessage) (json.R
 					return nil, err
 				}
 			}
-			key := NormalizePersonalTodoMaterialRef(next.CanonicalRef)
-			if key == "" {
-				key = NormalizePersonalTodoMaterialRef(next.URL)
-			}
+			key, rekeyed := personalTodoMaterialReceiptKey(oldKey, next)
 			if key == "" {
 				return nil, errors.New("personal todo material receipt requires a URL or canonical reference")
+			}
+			if rekeyed {
+				next.DigestID = ""
 			}
 			previous, exists := decoded[key]
 			if exists {
@@ -132,8 +133,10 @@ func mergePersonalTodoMaterialReceipts(stored, incoming json.RawMessage) (json.R
 				next.VerifiedAt = new(next.VerifiedAt.UTC())
 			}
 			next.URLAliases = materialReceiptAliases(next, previous)
-			for _, field := range []string{"url", "canonical_ref", "read_revision", "verified_at", "digest_id", "url_aliases"} {
-				delete(fields, field)
+			for field := range fields {
+				if isPersonalTodoMaterialReceiptField(field) {
+					delete(fields, field)
+				}
 			}
 			header, err := json.Marshal(next)
 			if err != nil {
@@ -154,10 +157,18 @@ func mergePersonalTodoMaterialReceipts(stored, incoming json.RawMessage) (json.R
 	return json.Marshal(merged)
 }
 
+func isPersonalTodoMaterialReceiptField(field string) bool {
+	for _, known := range [...]string{"url", "canonical_ref", "read_revision", "verified_at", "digest_id", "url_aliases"} {
+		if strings.EqualFold(field, known) {
+			return true
+		}
+	}
+	return false
+}
+
 func preserveMaterialReceiptFields(fields, prior map[string]json.RawMessage) {
 	for field, value := range prior {
-		switch field {
-		case "url", "canonical_ref", "read_revision", "verified_at", "digest_id", "url_aliases":
+		if isPersonalTodoMaterialReceiptField(field) {
 			continue
 		}
 		current := fields[field]
@@ -205,18 +216,155 @@ func materialReceiptObject(raw json.RawMessage) (map[string]json.RawMessage, err
 	return fields, nil
 }
 
-// NormalizePersonalTodoMaterialRef normalizes URL references and trims opaque source identifiers.
-func NormalizePersonalTodoMaterialRef(ref string) string {
-	ref = strings.TrimSpace(ref)
-	parsed, err := url.Parse(ref)
-	if err != nil || parsed.Hostname() == "" || parsed.Scheme != "https" && parsed.Scheme != "http" {
-		return ref
+func personalTodoMaterialReceiptKey(oldKey string, receipt personalTodoMaterialReceipt) (string, bool) {
+	explicit := NormalizePersonalTodoMaterialRef(receipt.CanonicalRef)
+	legacy := explicit
+	if legacy == "" {
+		legacy = NormalizePersonalTodoMaterialRef(oldKey)
 	}
+	target := personalTodoMaterialTarget(explicit, receipt.URL)
+	return target, legacy != "" && legacy != target
+}
+
+// NormalizePersonalTodoMaterialReceiptRef resolves the key for a newly submitted receipt.
+func NormalizePersonalTodoMaterialReceiptRef(ref, link string) string {
+	return personalTodoMaterialTarget(NormalizePersonalTodoMaterialRef(ref), link)
+}
+
+func personalTodoMaterialTarget(explicit, link string) string {
+	linkKey := NormalizePersonalTodoMaterialRef(link)
+	if explicit == "" || explicit == linkKey {
+		return linkKey
+	}
+	parsed, err := url.Parse(strings.TrimSpace(link))
+	if err != nil || !personalTodoHTTPURL(parsed) {
+		return explicit
+	}
+	if explicit == personalTodoOldURLKey(*parsed) {
+		return linkKey
+	}
+	root, _, ok := repositorywire.NormalizeTaskLinkURL(link)
+	otherRoot, _, otherOK := repositorywire.NormalizeTaskLinkURL(explicit)
+	if !ok || !otherOK {
+		return explicit
+	}
+	if root == otherRoot {
+		return linkKey
+	}
+	if port := parsed.Port(); port != "" {
+		parsed.Host = strings.TrimSuffix(parsed.Host, ":"+port)
+		if oldRoot, _, ok := repositorywire.NormalizeTaskLinkURL(parsed.String()); ok && oldRoot == otherRoot {
+			return linkKey
+		}
+	}
+	return explicit
+}
+
+func personalTodoOldURLKey(parsed url.URL) string {
 	parsed.Host = strings.ToLower(parsed.Host)
 	parsed.RawQuery, parsed.ForceQuery, parsed.Fragment, parsed.RawFragment = "", false, "", ""
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	parsed.RawPath = strings.TrimRight(parsed.RawPath, "/")
+	return NormalizePersonalTodoMaterialRef(parsed.String())
+}
+
+func personalTodoHTTPURL(parsed *url.URL) bool {
+	return parsed.Hostname() != "" && (parsed.Scheme == "https" || parsed.Scheme == "http")
+}
+
+// NormalizePersonalTodoMaterialRef normalizes URL references and trims opaque source identifiers.
+func NormalizePersonalTodoMaterialRef(ref string) string {
+	ref = strings.TrimSpace(ref)
+	parsed, err := url.Parse(ref)
+	if err != nil || !personalTodoHTTPURL(parsed) {
+		return ref
+	}
+	parsed.Host = strings.ToLower(parsed.Host)
+	if port := parsed.Port(); parsed.Scheme == "https" && port == "443" || parsed.Scheme == "http" && port == "80" {
+		parsed.Host = strings.TrimSuffix(parsed.Host, ":"+port)
+	}
+	parsed.ForceQuery, parsed.Fragment, parsed.RawFragment = false, "", ""
+	path := parsed.EscapedPath()
+	if trimmed := strings.TrimRight(path, "/"); trimmed != path {
+		parsed.Path, _ = url.PathUnescape(trimmed)
+		parsed.RawPath = trimmed
+	}
+	if PersonalTodoLarkMaterial(parsed) {
+		parsed.RawQuery = ""
+	} else if parsed.RawQuery != "" {
+		parsed.RawQuery = personalTodoMaterialQuery(parsed.RawQuery)
+	}
+	if root, _, purePath := repositorywire.GitHubTaskRoot(parsed); purePath && parsed.RawQuery == "" {
+		return root
+	}
 	return parsed.String()
+}
+
+// PersonalTodoLarkMaterial reports whether the URL path identifies a Feishu or Lark document.
+func PersonalTodoLarkMaterial(parsed *url.URL) bool {
+	host := strings.ToLower(parsed.Hostname())
+	path, token, found := strings.Cut(strings.TrimPrefix(strings.TrimRight(parsed.Path, "/"), "/"), "/")
+	if !found || token == "" || strings.Contains(token, "/") {
+		return false
+	}
+	switch path {
+	case "wiki":
+		if strings.EqualFold(token, "space") || strings.EqualFold(token, "settings") {
+			return false
+		}
+	case "doc", "docs", "docx", "minutes":
+	default:
+		return false
+	}
+	for _, domain := range []string{"feishu.cn", "larksuite.com", "larkoffice.com"} {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
+func personalTodoMaterialQuery(raw string) string {
+	values := make(url.Values)
+	for pair := range strings.SplitSeq(raw, "&") {
+		if pair == "" {
+			continue
+		}
+		rawKey, rawValue, _ := strings.Cut(pair, "=")
+		key := personalTodoUnescapeQuery(rawKey)
+		lowerKey := strings.ToLower(key)
+		switch lowerKey {
+		case "from", "spm", "fbclid", "gclid":
+			continue
+		}
+		if strings.HasPrefix(lowerKey, "utm_") {
+			continue
+		}
+		values.Add(key, personalTodoUnescapeQuery(rawValue))
+	}
+	for _, list := range values {
+		slices.Sort(list)
+	}
+	return values.Encode()
+}
+
+func personalTodoUnescapeQuery(raw string) string {
+	if decoded, err := url.QueryUnescape(raw); err == nil {
+		return decoded
+	}
+	var escaped strings.Builder
+	isHex := func(char byte) bool {
+		return char >= '0' && char <= '9' || char >= 'a' && char <= 'f' || char >= 'A' && char <= 'F'
+	}
+	for index := 0; index < len(raw); index++ {
+		if raw[index] == '%' && (index+2 >= len(raw) || !isHex(raw[index+1]) || !isHex(raw[index+2])) {
+			escaped.WriteString("%25")
+		} else {
+			escaped.WriteByte(raw[index])
+		}
+	}
+	decoded, _ := url.QueryUnescape(escaped.String())
+	return decoded
 }
 
 // personalTodoMaterialReceiptNewer orders verified evidence first, then comparable revisions

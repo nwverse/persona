@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -675,20 +676,22 @@ func (s *Service) logicalCaller(ctx context.Context, machine, session string) (s
 }
 
 func logicalNotTaken(err error) bool {
-	if err == nil {
+	if err == nil || relayInDoubt(err) {
 		return false
 	}
-	// This boundary has already called the physical node. An untyped error
-	// cannot be classified as a local validation refusal: the reply may be lost.
-	_, coded := relayErrCode(err)
-	if (coded || errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)) && sendNotTaken(err) {
+	switch nodeDelivered(err) {
+	case "none":
+		return true
+	case "unknown", "yes":
+		return false
+	}
+	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
 		return true
 	}
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return strings.Contains(string(re.Data), `"delivered":"none"`)
-	}
-	return false
+	// Older peers also signal some pre-dispatch refusals by code alone.
+	code, _ := relayErrCode(err)
+	return code == proto.CodeNotFound || code == CodeMachineOffline || code == devicewire.CodeNodeReconnecting ||
+		slices.Contains(relaySetupCodes, code)
 }
 
 // A switched conversation has an explicit execution choice. Global new-chat
