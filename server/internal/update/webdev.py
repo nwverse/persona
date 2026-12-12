@@ -544,9 +544,12 @@ def build_artifacts(request, progress):
         raise ValueError("unsupported Hub platform")
     dist = run(["go", "tool", "dist", "list"], server, env, output=True)
     available = {p.replace("/", "-") for p in dist.splitlines() if re.fullmatch(r"[a-z0-9]+/[a-z0-9]+", p)}
+    managers = set(request.get("manager_platforms", ())) | {request["platform"]}
     targets = []
-    for platform in sorted((set(request["platforms"]) | {request["platform"]}) & available):
-        programs = ["personad", "persona-node", "persona-manager"]
+    for platform in sorted((set(request["platforms"]) | managers) & available):
+        programs = ["personad", "persona-node"]
+        if platform in managers:
+            programs.append("persona-manager")
         if platform == request["platform"]:
             programs.append("persona-hub")
         targets.extend((program, platform) for program in programs)

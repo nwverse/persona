@@ -275,8 +275,9 @@ replaces the program and restarts the node, so it can interrupt work. See [node-
 The compile gate runs `npm ci` and `npm run build:development` for Web, generates runtime packages,
 then runs tagged `go build`. Package targets include the Hub's platform, the last known
 OS and architecture of computers across all owners, and the reported platforms of connected
-independent assistants. Machines on the same platform share a build. The Hub also builds
-its own `persona-hub` and `persona-manager` programs. Web assets
+independent assistants. Machines on the same platform share `personad` and `persona-node` builds.
+The Hub builds `persona-manager` only for itself and the platforms of connected independent
+assistants, and `persona-hub` only for itself. Web assets
 are embedded and precompressed. No full tests, vet, mobile builds, release publication or hosted
 CI are required. The development command retains TypeScript, Vite, WebAssembly, localization
 and asset-graph checks, but skips the release's first-screen/idle performance budgets. The

@@ -113,14 +113,15 @@ if args == ['tool', 'dist', 'list']:
         work.mkdir()
         events = []
         with patch.object(webdev, "HISTORY_LIMIT", 1):
-            built = webdev.build({"platforms":["linux-amd64", "linux-riscv64", "darwin-arm64", "windows-amd64"], "work":str(work), "candidate":selected,
+            built = webdev.build({"platforms":["linux-amd64", "linux-riscv64", "darwin-arm64"],
+                                  "manager_platforms":["windows-amd64"], "work":str(work), "candidate":selected,
                                   "version":"web-dev-fixture", "build":202611130001, "platform":"linux-amd64"},
                                  webdev.Progress("building", events.append))
         self.assertEqual(list(dict.fromkeys(event["step"] for event in events)),
                          ["fetch", "npm_install", "web_build", "runtime_packages", "go_build", "manifest"])
         targets = [event for event in events if event.get("item_label")]
         self.assertEqual(targets[0]["item_label"], "personad (darwin-arm64)")
-        self.assertEqual((targets[0]["item_done"], targets[0]["item_total"]), (0, 13))
+        self.assertEqual((targets[0]["item_done"], targets[0]["item_total"]), (0, 11))
         self.assertNotIn(str(self.root), json.dumps(events))
         self.assertEqual(built["ancestors"], [selected["commit"]])
         self.assertEqual(subprocess.check_output(["git", "-C", str(work/"source"), "rev-list", "--count", "HEAD"], text=True).strip(), "1")
@@ -129,11 +130,14 @@ if args == ['tool', 'dist', 'list']:
         self.assertEqual({p.name for p in Path(built["artifacts"]).glob("*.gz")}, {
             "personad-linux-amd64.gz", "personad-darwin-arm64.gz", "personad-windows-amd64.exe.gz",
             "persona-node-linux-amd64.gz", "persona-node-darwin-arm64.gz", "persona-node-windows-amd64.exe.gz",
-            "persona-manager-linux-amd64.gz", "persona-manager-darwin-arm64.gz", "persona-manager-windows-amd64.exe.gz",
-            "personad-linux-riscv64.gz", "persona-node-linux-riscv64.gz", "persona-manager-linux-riscv64.gz",
+            "persona-manager-linux-amd64.gz", "persona-manager-windows-amd64.exe.gz",
+            "personad-linux-riscv64.gz", "persona-node-linux-riscv64.gz",
             "persona-hub-linux-amd64.gz"})
         artifacts = Path(built["artifacts"])
         manifest = json.loads((artifacts / "manifest.json").read_text())
+        self.assertEqual(set(manifest["programs"]["persona-manager"]), {"linux-amd64", "windows-amd64"})
+        self.assertEqual(set(manifest["programs"]["persona-hub"]), {"linux-amd64"})
+        self.assertEqual(set(manifest["files"]), set(manifest["nodes"]["persona-node"]))
         self.assertEqual((manifest["protocol"], manifest["min_client_protocol"], manifest["min_app_build"]), (3, 2, 9))
         self.assertEqual(manifest["hub_preflight"], {"format": 1, "client": {"min_client_protocol": 2, "min_app_build": 9}})
         self.assertEqual((manifest["commit"], manifest["version"], manifest["build"]),
