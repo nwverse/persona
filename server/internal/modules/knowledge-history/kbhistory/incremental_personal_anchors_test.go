@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // While account-wide anchor search is still in progress (!anchors.Done) under fill="local" and profile="careful",
@@ -544,5 +545,317 @@ func TestIncrementalPersonalDroppedBotMentionDoesNotResurrect(t *testing.T) {
 	}
 	if st := ht.state("g"); st.State != kb.HistoryDone || len(ht.kept("g")) != 0 {
 		t.Fatalf("final state=%+v kept=%v", st, ht.kept("g"))
+	}
+}
+
+// B1-a: Bot and @all mention anchors dropped while !anchors.Done are persisted in PositionState.Dropped so
+// a restart (fresh driver with empty in-memory droppedMentions) never resurrects or re-reads them.
+func TestIncrementalPersonalDroppedBotMentionSurvivesRestart(t *testing.T) {
+	msgs := historyConv("g", 160, recentStart(160, time.Minute), time.Minute)
+	msgs[100].Mentioned = true
+	msgs[100].SenderType = "bot"
+	msgs[110].MentionedAll = true
+	src := &fakeHistory{
+		info:  assistantwire.ArchiveSource{ID: testSource, History: true, HistoryAnchors: true, HistoryFill: "local"},
+		chats: []connectorwire.HistoryChat{{ID: "g", Kind: "group"}},
+		convs: map[string][]kb.SourceMessage{"g": msgs},
+	}
+
+	ht := newHistoryTest(t, src)
+	ht.cfg.Sources[0].Profile = historyProfileCareful
+	ht.cfg.Sources[0].PageLimit = 0
+	noQuiet := assistantwire.KBRange{0, 0}
+	ht.cfg.Sources[0].QuietPeriodsPerDay = &noQuiet
+	ht.selection(func(s *kb.Selection) {
+		days := 3
+		mr := historyMessages(t, intPtr(5), intPtr(5), false)
+		r := mr.Rules[kb.RuleMentions]
+		r.IgnoreBotSenders = boolPtr(true)
+		r.IncludeAll = boolPtr(false)
+		mr.Rules[kb.RuleMentions] = r
+		s.History = map[string]kb.HistorySelection{testSource: {BackDays: &days, Messages: mr}}
+	})
+	ht.plan(true, nil)
+
+	cut, end := ht.e.CutoffFor(3), ht.clock.Now()
+	writeLegacyAnchorCache(t, ht.data, &historyAnchorsCache{
+		Source: testSource,
+		Since:  cut,
+		Done:   false,
+		Years: []historyAnchorYear{{
+			Year:    end.Year(),
+			Since:   cut,
+			Until:   end,
+			Hits:    2,
+			Periods: []historyAnchorPeriod{{Since: cut, Until: end, Cursor: "p1", Hits: 2}},
+		}},
+		Anchors: []connectorwire.HistoryAnchor{
+			{Chat: "g", Position: "100", Mention: true, At: msgs[100].At},
+			{Chat: "g", Position: "110", Mention: true, At: msgs[110].At},
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	src.anchorHook = func(q connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error, bool) {
+		if q.Cursor == "p1" {
+			cancel()
+			return connectorwire.HistoryAnchors{More: true, Next: "p2"}, nil, true
+		}
+		return connectorwire.HistoryAnchors{}, nil, true
+	}
+
+	if err := ht.d.runOnce(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first run: got %v, want context.Canceled", err)
+	}
+	pagesAfterRun1 := src.count("page g")
+	if pagesAfterRun1 != 1 {
+		t.Fatalf("pages after run 1 = %d, want 1", pagesAfterRun1)
+	}
+	st := ht.state("g")
+	if st.State != kb.HistoryRunning || st.Positions == nil || len(st.Positions.Anchors) != 0 ||
+		!slices.Equal(st.Positions.Dropped, []int64{100, 110}) {
+		t.Fatalf("checkpoint before restart: state=%+v pos=%+v", st, st.Positions)
+	}
+
+	// Fresh process restart with empty in-memory droppedMentions: must not resurrect or re-read 100 or 110.
+	ht.d.instance = "test-2"
+	ht.d.remotePacer, ht.d.localPacer = nil, nil
+	ht.run()
+
+	if src.count("page g") != pagesAfterRun1 {
+		t.Fatalf("dropped mentions were resurrected after restart: pages=%d want %d (calls=%v)", src.count("page g"), pagesAfterRun1, src.calls)
+	}
+	if st := ht.state("g"); st.State != kb.HistoryDone || len(ht.kept("g")) != 0 ||
+		!slices.Equal(st.Positions.Dropped, []int64{100, 110}) {
+		t.Fatalf("final state=%+v pos=%+v kept=%v", st, st.Positions, ht.kept("g"))
+	}
+}
+
+// B1-b: A checkpoint mid-way through its final uncovered Fallback year (WindowsDone=true, Year!=0, Fallback=nil)
+// with a previously dropped mention neither resurrects that mention on restart nor marks HistoryDone early
+// (even if WindowsDone is reopened and re-closed while Year!=0).
+func TestIncrementalPersonalFallbackYearNotPrematurelyDoneOnRestartWithDroppedMention(t *testing.T) {
+	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
+	prevYear := now.Year() - 1
+	// Build a conversation spanning prevYear and current year: one real owner message in prevYear (pos 20)
+	// and a bot mention in current year (pos 100).
+	start := time.Date(prevYear, 6, 1, 8, 0, 0, 0, time.UTC)
+	msgs := historyConv("g", 120, start, 24*time.Hour)
+	for i := 0; i < 60; i++ {
+		msgs[i].At = time.Date(prevYear, 6, 1, 8, 0, 0, 0, time.UTC).Add(time.Duration(i) * 24 * time.Hour)
+	}
+	for i := 60; i < 120; i++ {
+		msgs[i].At = time.Date(now.Year(), 2, 1, 8, 0, 0, 0, time.UTC).Add(time.Duration(i-60) * 24 * time.Hour)
+	}
+	msgs[20].Mine = true
+	msgs[100].Mentioned = true
+	msgs[100].SenderType = "bot"
+
+	src := &fakeHistory{
+		info:  assistantwire.ArchiveSource{ID: testSource, History: true, HistoryAnchors: true},
+		chats: []connectorwire.HistoryChat{{ID: "g", Kind: "group"}},
+		convs: map[string][]kb.SourceMessage{"g": msgs},
+	}
+
+	ht := newHistoryTest(t, src)
+	ht.clock.t = now
+	ht.selection(func(s *kb.Selection) {
+		days := 730
+		mr := historyMessages(t, intPtr(2), intPtr(2), false)
+		r := mr.Rules[kb.RuleMentions]
+		r.IgnoreBotSenders = boolPtr(true)
+		mr.Rules[kb.RuleMentions] = r
+		s.History = map[string]kb.HistorySelection{testSource: {BackDays: &days, Messages: mr}}
+	})
+	p := ht.plan(true, nil)
+	sel, ret := Selection(ht.e)
+	chat := *chatOf(p, "g")
+	need := Need(sel, ret, testSource, chat)
+	w := historyWork{chat: chat, id: kb.ChatID(testSource, "g"), need: need}
+
+	// Completed anchor cache carrying the dropped bot mention at 100 and uncovered prevYear.
+	cut := ht.e.CutoffFor(730)
+	writeLegacyAnchorCache(t, ht.data, &historyAnchorsCache{
+		Source: testSource,
+		Since:  cut,
+		Done:   true,
+		Years: []historyAnchorYear{
+			{Year: now.Year(), Since: time.Date(now.Year(), 1, 1, 0, 0, 0, 0, time.UTC), Until: now, Done: true, Hits: 1},
+			{Year: prevYear, Since: cut, Until: time.Date(prevYear, 12, 31, 23, 59, 59, 0, time.UTC), Done: true, Hits: 0},
+		},
+		Anchors: []connectorwire.HistoryAnchor{
+			{Chat: "g", Position: "100", Mention: true, At: msgs[100].At},
+		},
+	})
+
+	// Seed checkpoint mid-way through the final fallback year (Year=prevYear, Fallback=nil, Dropped=[100]).
+	// Also test the direct window-completion guard (WindowsDone=false with Year!=0 and Fallback=nil) first.
+	midFallback := kb.HistoryState{
+		Connector: testSource,
+		SourceID:  "g",
+		Source:    testSource,
+		Mode:      kb.HistoryAnchor,
+		State:     kb.HistoryRunning,
+		Cursor:    "40",
+		Filter:    &kb.AnchorFilterState{},
+		Plan:      &need,
+		Positions: &kb.PositionState{
+			Dropped:     []int64{100},
+			WindowsDone: false,
+			Year:        prevYear,
+			Start:       msgs[0].At,
+			Probed:      true,
+		},
+	}
+	ht.d.source = testSource
+	ht.d.info = src.info
+	ht.d.remotePacer = newHistoryPacer(PaceFor(ht.cfg.Sources[0]), ht.d.rng, time.UTC, ht.clock.Now(), time.Time{})
+	done, err := ht.d.stepPositional(context.Background(), ht.e, w, &midFallback)
+	if err != nil {
+		t.Fatalf("stepPositional with active fallback Year: %v", err)
+	}
+	if done || midFallback.State != kb.HistoryRunning || !midFallback.Positions.WindowsDone || midFallback.Positions.Year != prevYear {
+		t.Fatalf("window completion prematurely finished active fallback year: done=%v state=%+v pos=%+v", done, midFallback, midFallback.Positions)
+	}
+
+	// Now run a fresh restart from that saved checkpoint (WindowsDone=true, Year=prevYear, Fallback=nil, Dropped=[100]).
+	// Must never query Around="100" and must finish scanning prevYear to archive pos 20.
+	ht.d.instance = "test-2"
+	ht.d.remotePacer, ht.d.localPacer = nil, nil
+	ht.run()
+
+	for _, q := range src.queries {
+		if q.Around == "100" {
+			t.Fatalf("dropped bot mention 100 was resurrected during fallback resume: queries=%+v", src.queries)
+		}
+	}
+	if got := ht.kept("g"); !slices.Equal(got, span(18, 22)) {
+		t.Fatalf("fallback year messages lost or corrupted: kept=%v want %v", got, span(18, 22))
+	}
+	if st := ht.state("g"); st.State != kb.HistoryDone || st.Positions.Year != 0 || len(st.Positions.Fallback) != 0 {
+		t.Fatalf("final fallback state = %+v pos=%+v", st, st.Positions)
+	}
+}
+
+// B2: When an approved personal chat answers Unreadable (or RPC not_found) while !anchors.Done, the driver
+// must NOT invoke refreshAnchorHits with partial anchors or mark the terminal HistoryUnreadable state. It
+// holds the chat out of the active queue as HistoryRunning until anchors.Done, then finishSearch converges it
+// with all searched years so older-year hits are never lost.
+func TestIncrementalPersonalUnreadableWaitsForAllAnchorYears(t *testing.T) {
+	for _, mode := range []string{"page_unreadable", "rpc_not_found"} {
+		t.Run(mode, func(t *testing.T) {
+			const total = 320
+			msgs := historyConv("g", total, recentStart(total, time.Minute), time.Minute, 50, 250)
+			olderMsg := msgs[50]
+			newerMsg := msgs[250]
+			src := &fakeHistory{
+				info:  assistantwire.ArchiveSource{ID: testSource, History: true, HistoryAnchors: true, HistoryFill: "local"},
+				chats: []connectorwire.HistoryChat{{ID: "g", Kind: "group"}},
+				convs: map[string][]kb.SourceMessage{}, // intentionally unreadable
+			}
+
+			ht := newHistoryTest(t, src)
+			ht.cfg.Sources[0].Profile = historyProfileCareful
+			ht.cfg.Sources[0].PageLimit = 0
+			noQuiet := assistantwire.KBRange{0, 0}
+			ht.cfg.Sources[0].QuietPeriodsPerDay = &noQuiet
+			ht.selection(func(s *kb.Selection) {
+				days := 3
+				s.History = map[string]kb.HistorySelection{
+					testSource: {
+						BackDays: &days,
+						Messages: historyMessages(t, intPtr(5), intPtr(0), false),
+					},
+				}
+			})
+			ht.plan(true, nil)
+
+			cut, end := ht.e.CutoffFor(3), ht.clock.Now()
+			writeLegacyAnchorCache(t, ht.data, &historyAnchorsCache{
+				Source: testSource,
+				Since:  cut,
+				Done:   false,
+				Years: []historyAnchorYear{{
+					Year:    end.Year(),
+					Since:   cut,
+					Until:   end,
+					Hits:    1,
+					Periods: []historyAnchorPeriod{{Since: cut, Until: end, Cursor: "p1", Hits: 1}},
+				}},
+				Anchors: []connectorwire.HistoryAnchor{
+					{Chat: "g", Position: "250", Mine: true, At: newerMsg.At, Message: &newerMsg},
+				},
+			})
+
+			pageCalls := 0
+			scopedRefreshes := 0
+			src.hook = func(_ int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+				if q.Chat == "g" {
+					pageCalls++
+					if mode == "rpc_not_found" {
+						return connectorwire.HistoryPage{}, &rpc.Error{Code: "not_found"}, true
+					}
+					return connectorwire.HistoryPage{Unreadable: true}, nil, true
+				}
+				return connectorwire.HistoryPage{}, nil, false
+			}
+			src.anchorHook = func(q connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error, bool) {
+				if q.Chat == "g" {
+					scopedRefreshes++
+					cache, err := loadHistoryAnchors(ht.data, testSource)
+					if err != nil || !cache.Done {
+						t.Fatalf("refreshAnchorHits called before anchors.Done: q=%+v err=%v", q, err)
+					}
+					// Scoped refresh must cover both older (50) and newer (250) anchor timestamps.
+					if q.Since.After(olderMsg.At) || q.Until.Before(newerMsg.At) {
+						t.Fatalf("refreshAnchorHits window [%v, %v] missed full anchor span [%v, %v]", q.Since, q.Until, olderMsg.At, newerMsg.At)
+					}
+					return connectorwire.HistoryAnchors{Anchors: []connectorwire.HistoryAnchor{
+						{Chat: "g", Position: "50", Mine: true, At: olderMsg.At, Message: &olderMsg},
+						{Chat: "g", Position: "250", Mine: true, At: newerMsg.At, Message: &newerMsg},
+					}}, nil, true
+				}
+				switch q.Cursor {
+				case "p1":
+					if st := ht.state("g"); st.State != kb.HistoryRunning || st.Finished() {
+						t.Fatalf("at p1: unreadable chat transitioned early: %+v", st)
+					}
+					if scopedRefreshes != 0 {
+						t.Fatalf("at p1: refreshAnchorHits ran before search completed")
+					}
+					older := connectorwire.HistoryAnchor{Chat: "g", Position: "50", Mine: true, At: olderMsg.At, Message: &olderMsg}
+					return connectorwire.HistoryAnchors{Anchors: []connectorwire.HistoryAnchor{older}, More: true, Next: "p2"}, nil, true
+				case "p2":
+					// Chat g must NOT be re-enqueued after p1 discovered pos 50 while search is still running.
+					if pageCalls != 1 {
+						t.Fatalf("at p2: unreadable chat was re-queried during search: pageCalls=%d", pageCalls)
+					}
+					if st := ht.state("g"); st.State != kb.HistoryRunning || st.Finished() {
+						t.Fatalf("at p2: unreadable chat transitioned early: %+v", st)
+					}
+					return connectorwire.HistoryAnchors{}, nil, true
+				default:
+					t.Fatalf("unexpected anchor cursor %q", q.Cursor)
+					return connectorwire.HistoryAnchors{}, nil, true
+				}
+			}
+
+			ht.run()
+
+			if st := ht.state("g"); st.State != kb.HistoryUnreadable {
+				t.Fatalf("final state = %+v, want unreadable", st)
+			}
+			if mode == "page_unreadable" {
+				if scopedRefreshes != 1 {
+					t.Fatalf("scoped refreshes = %d, want 1", scopedRefreshes)
+				}
+				if got := ht.kept("g"); !slices.Equal(got, []int{50, 250}) {
+					t.Fatalf("kept = %v, want both [50 250] from full post-search refresh", got)
+				}
+			} else if scopedRefreshes != 0 {
+				t.Fatalf("rpc_not_found unexpectedly ran refreshAnchorHits: %d", scopedRefreshes)
+			}
+		})
 	}
 }

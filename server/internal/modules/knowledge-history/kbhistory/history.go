@@ -86,6 +86,9 @@ type historyDriver struct {
 	// droppedMentions tracks mention-only anchor positions excluded by selection rules (bot sender / @all) during
 	// the current runSource execution so subsequent syncPositions merges do not re-insert them.
 	droppedMentions map[string]map[int64]bool
+	// unreadableDuringSearch tracks chat IDs that answered unreadable while account-wide anchor search was still
+	// in progress, holding them out of the active queue until finishSearch converges them with all searched years.
+	unreadableDuringSearch map[string]bool
 }
 
 func (d *historyDriver) noteDroppedMentions(chatID string, positions []int64) {

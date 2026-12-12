@@ -323,10 +323,12 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 	d.dualTrack = false
 	d.verifiedChats = map[string]bool{}
 	d.droppedMentions = map[string]map[int64]bool{}
+	d.unreadableDuringSearch = map[string]bool{}
 	defer func() {
 		d.dualTrack = false
 		d.verifiedChats = nil
 		d.droppedMentions = nil
+		d.unreadableDuringSearch = nil
 	}()
 	// Do not clear RequeueDeferred or replace status.HistoryFill here: an interruption during the wait or
 	// state loading must leave the release evidence for the next round. They are committed only after

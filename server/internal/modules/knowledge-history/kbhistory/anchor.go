@@ -687,6 +687,16 @@ func historyAnchorKind(a connectorwire.HistoryAnchor, need kb.ReadPlan) (mine, o
 	return false, false
 }
 
+// addDroppedPositions merges newly excluded mention-only anchor positions into have, sorted and deduplicated.
+func addDroppedPositions(have, add []int64) []int64 {
+	if len(add) == 0 {
+		return have
+	}
+	out := append(slices.Clone(have), add...)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // syncPositions idempotently merges matching numeric anchors from cache into st.Positions while preserving
 // existing covered ranges (Have) and edge timestamps (Edges).
 //
@@ -697,6 +707,18 @@ func historyAnchorKind(a connectorwire.HistoryAnchor, need kb.ReadPlan) (mine, o
 func (cache *historyAnchorsCache) syncPositions(e *kb.Engine, w historyWork, st *kb.HistoryState, dropped map[int64]bool) (changed, nonNumeric bool) {
 	if st.Positions == nil && st.Filter != nil {
 		return false, false
+	}
+	var isDropped map[int64]bool
+	if len(dropped) > 0 || (st.Positions != nil && len(st.Positions.Dropped) > 0) {
+		isDropped = make(map[int64]bool, len(dropped))
+		for p := range dropped {
+			isDropped[p] = true
+		}
+		if st.Positions != nil {
+			for _, p := range st.Positions.Dropped {
+				isDropped[p] = true
+			}
+		}
 	}
 	cut := e.CutoffFor(w.need.Days)
 	var hits []kb.PositionAnchor
@@ -717,7 +739,7 @@ func (cache *historyAnchorsCache) syncPositions(e *kb.Engine, w historyWork, st 
 			}
 			return false, true
 		}
-		if !mine && dropped[p] {
+		if !mine && isDropped[p] {
 			continue
 		}
 		if i, exists := hitIdx[p]; exists {
@@ -806,7 +828,7 @@ func hasUnreadWindow(have [][2]int64, windows []historyWindow) bool {
 // personalStateReadyDuringSearch reports whether a personal chat checkpoint has at least one unread numeric
 // anchor window available right now while anchor search is still in progress.
 func (d *historyDriver) personalStateReadyDuringSearch(e *kb.Engine, w historyWork, st kb.HistoryState, anchors *historyAnchorsCache) bool {
-	if anchors == nil || st.Finished() || st.State == kb.HistoryDeferred {
+	if anchors == nil || st.Finished() || st.State == kb.HistoryDeferred || d.unreadableDuringSearch[w.chat.ID] {
 		return false
 	}
 	if st.Positions == nil && st.Filter != nil {
@@ -816,6 +838,7 @@ func (d *historyDriver) personalStateReadyDuringSearch(e *kb.Engine, w historyWo
 	if st.Positions != nil {
 		cp := *st.Positions
 		cp.Anchors = slices.Clone(st.Positions.Anchors)
+		cp.Dropped = slices.Clone(st.Positions.Dropped)
 		cp.Have = slices.Clone(st.Positions.Have)
 		cp.Fallback = slices.Clone(st.Positions.Fallback)
 		probe.Positions = &cp
@@ -1034,7 +1057,7 @@ func (d *historyDriver) stepPositionalMode(ctx context.Context, e *kb.Engine, w 
 			return false, err
 		}
 		ps.WindowsDone = true
-		done := len(ps.Fallback) == 0
+		done := ps.Year == 0 && len(ps.Fallback) == 0
 		if done {
 			st.State = kb.HistoryDone
 		}
@@ -1067,6 +1090,30 @@ func (d *historyDriver) stepPositionalMode(ctx context.Context, e *kb.Engine, w 
 		}
 		done := searching && !hasUnreadWindow(ps.Have, windows)
 		return done, d.after(ctx, c)
+	}
+	if searching && callErr == nil {
+		isUnreadable := false
+		switch {
+		case c.err != nil:
+			o, _ := c.Classify()
+			isUnreadable = o == historyUnreadable
+		case page.Pace == nil && !page.Deferred && page.Unreadable:
+			isUnreadable = true
+		}
+		if isUnreadable {
+			// While account-wide anchor search is still in progress, never invoke refreshAnchorHits with a
+			// partial anchor set or write the terminal HistoryUnreadable state. Hold the chat out of the
+			// active queue as HistoryRunning until finishSearch() converges it with all searched years.
+			if d.unreadableDuringSearch != nil {
+				d.unreadableDuringSearch[w.chat.ID] = true
+			}
+			clearRetry(st)
+			st.State, st.LastError = kb.HistoryRunning, ""
+			if err := d.saveState(ctx, e, w, st); err != nil {
+				return false, err
+			}
+			return true, d.after(ctx, c)
+		}
 	}
 	if handled, done, err := d.answered(ctx, e, w, st, page, c, callErr, func() error { return d.refreshAnchorHits(ctx, e, w, st.Positions) }); handled {
 		return done, err
@@ -1123,6 +1170,7 @@ func (d *historyDriver) stepPositionalMode(ctx context.Context, e *kb.Engine, w 
 		}
 		if len(droppedMentionAnchors) > 0 {
 			d.noteDroppedMentions(w.chat.ID, droppedMentionAnchors)
+			ps.Dropped = addDroppedPositions(ps.Dropped, droppedMentionAnchors)
 			ps.Anchors = slices.DeleteFunc(ps.Anchors, func(x kb.PositionAnchor) bool {
 				return !x.Mine && slices.Contains(droppedMentionAnchors, x.Pos)
 			})
