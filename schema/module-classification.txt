@@ -151,6 +151,7 @@ go server/internal/assistant/custody/custodyadapt core
 go server/internal/assistant/dbpools core
 go server/internal/assistant/dbpools/pooltest core
 go server/internal/assistant/decisionformat core
+go server/internal/assistant/delivered core
 go server/internal/assistant/devicelist core
 go server/internal/assistant/devupdate core
 go server/internal/assistant/dispatchcap core
@@ -282,6 +283,7 @@ go server/internal/assistant/prfacts core
 go server/internal/assistant/privacy core
 go server/internal/assistant/promisecheck core
 go server/internal/assistant/promisecheck/promisecheckadapt core
+go server/internal/assistant/prwait core
 go server/internal/assistant/pushgrade core
 go server/internal/assistant/readiness core
 go server/internal/assistant/readonlycmd core

@@ -265,11 +265,14 @@ func (n *Node) claudeAssistantMCPAndTools(id, cwd string, legacyMCP bool) []stri
 // own): a supervision round (roundToolSet) mounts only Persona's server, which asks the manager for the round's tools,
 // with no extension or other MCP server (--strict-mcp-config) and only the built-ins roundBuiltinTools.
 func (n *Node) claudeAssistantMCPAndToolsFor(id, cwd string, legacyMCP bool, toolSet string) []string {
-	flags, _ := n.claudeAssistantMCPFlags(id, cwd, legacyMCP, toolSet, n.assistantOrigin(id) == originInbox, n.preparedMCPMounts(cwd))
+	flags, _ := n.claudeAssistantMCPFlags(id, cwd, legacyMCP, toolSet, n.assistantOrigin(id) == originInbox, n.preparedMCPMounts(cwd), false)
 	return flags
 }
 
-func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet string, inbox bool, mounts assistantwire.AssistantMCPMounts) ([]string, bool) {
+// claudeAssistantMCPFlags: direct is a conversation under the direct prompt profile (direct_prompt.go): Claude Code's
+// whole built-in tool set in place of the assistant's list. A guest, a supervision round and an Inbox conversation keep
+// theirs; the MCP servers, permission and deny rules are the same.
+func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet string, inbox bool, mounts assistantwire.AssistantMCPMounts, direct bool) ([]string, bool) {
 	if isGuest, _, _, guestTools, _ := n.guestSessionInfo(id, cwd); isGuest { // assistant_guest.go: nothing else of the below
 		return n.guestMCPAndTools(id, guestTools, legacyMCP), false
 	}
@@ -289,6 +292,8 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 	if toolSet == "" {
 		if inbox {
 			builtins = assistantInboxBuiltinTools
+		} else if direct {
+			builtins = directBuiltinTools
 		}
 		extensions := n.assistantLark(context.Background()).MCPServers
 		var extra map[string]any
@@ -464,6 +469,8 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 		}
 	}
 	compaction := n.assistantCompactionPolicy(launcher, cwd, settings, execution)
+	// The direct prompt profile (direct_prompt.go); never a guest's or a supervision round's process.
+	compaction.direct = directRole(execution.IsMain, execution.SupervisionRole) && !guest && round.toolSet == "" && n.directPrompt(cwd)
 	if hooks == "" && n.launcherOwnSettings(context.Background(), launcher) != "" {
 		compaction.ownSettings = ""
 	}
@@ -542,7 +549,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 		procOrigin = n.assistantOrigin(id)
 	}
 	mounts := n.preparedMCPMounts(cwd)
-	mcpFlags, privateMCP := n.claudeAssistantMCPFlags(id, cwd, legacyMCP, round.toolSet, procOrigin == originInbox, mounts)
+	mcpFlags, privateMCP := n.claudeAssistantMCPFlags(id, cwd, legacyMCP, round.toolSet, procOrigin == originInbox, mounts, compaction.direct)
 	args = append(args, mcpFlags...)
 	model := resolvedModel
 	if execution.Model == "" && resume && execution.Fingerprint != "" && !guest {
