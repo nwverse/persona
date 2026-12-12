@@ -60,7 +60,7 @@
 | [model-names-and-reply-model](#model-names-and-reply-model) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [model-inheritance-catalog](#model-inheritance-catalog) | `P2` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `n/a` |
 | [model-override-reset-restore](#model-override-reset-restore) | `P2` | `api-migration` | `shipped` | `gap` | `shipped` | `shipped` | `n/a` |
-| [model-switch-all](#model-switch-all) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `n/a` |
+| [model-switch-all](#model-switch-all) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `n/a` |
 | [share-first-use-and-one-dialog](#share-first-use-and-one-dialog) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [share-default-hub-address](#share-default-hub-address) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [question-option-previews](#question-option-previews) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
@@ -923,9 +923,9 @@
 3. **Rollout**: The selected Manager advertises the route only with a supporting Hub. An older Hub or Manager hides the entry (404).
 4. **Client status**:
    - **Server** (`shipped`): Plans the defaults, overrides, scheduled tasks and presets with the override evaluator and writes them in one transaction.
-   - **Web** (`gap`): The generated contract is available. The Everyday models card entry follows in a separate PR (#30020).
+   - **Web** (`shipped`): The Everyday models card previews, applies and undoes; a 409 reloads the catalog for the new revision, and a failed Undo is said on its banner (#30107,
    - **iOS** (`gap`): Generated PersonaWire contract only; no Settings entry yet.
-   - **Android** (`gap`): The generated Kotlin contract is available. The Settings screen follows in a separate PR (#30020).
+   - **Android** (`shipped`): Settings › Model configuration has a Switch all models page (source, model, thinking level, options off by default, preview, apply) and Undo on its result; a 409 reloads the catalog, and an expired or outdated receipt is said and takes Undo away.
    - **Harmony** (`n/a`): No Harmony reader uses the model catalog yet.
 5. **Exit bar**: A real Postgres run covers a preview, an apply with overrides, scheduled tasks and presets, an Undo, a stale revision and follow_defaults staying off by default.
 6. **Evidence**:

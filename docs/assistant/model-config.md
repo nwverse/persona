@@ -439,6 +439,11 @@ samples live in `schema/wire/model-switch-all.schema.json` and `spec/fixtures/mo
 - `GET /api/v1/model-config/conversation-picks` lists the conversations with a model of their own (`role`
   `main`, `supervisor` or `other`, `picked_at`, `launcher_change`, `other_engine`) and the scheduled tasks with
   their own model fields, so a client can show what following the defaults would mean before the switch.
+- **Clients.** The web offers it on the Everyday models card (`web/e2e/switch-all-models.mjs`). Android offers it in
+  Settings › Model configuration under what runs now (`ModelSwitchAllPage.kt`, shots in `ModelSwitchAllShotsTest`).
+  Both show the hub's changes and skipped rows before applying, keep every option off by default, read the catalog again
+  after a `409` so the next preview carries the new revision, and say a failed Undo where Undo was, taking Undo away
+  when the receipt expired (`410`) or the rows changed since (`409`). An older Hub or Manager hides the entry.
 
 ### Direction pins
 

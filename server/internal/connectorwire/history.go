@@ -98,7 +98,10 @@ func (q HistoryQuery) Clamped() HistoryQuery {
 //     was reached; the caller keeps what messages it holds and reads the same place again later (or stops).
 //  2. Unreadable: the account can no longer read the conversation (left, dissolved, gone: the source answers not
 //     found). Permanent, with no messages: the caller skips it and never counts it as a failure.
-//  3. Otherwise More false, or no messages, is the start of the conversation: there is nothing older, and Older is "".
+//  3. Deferred: the source can read some of the conversation but this range is not available in its current read
+//     mode. The caller keeps its cursor, does not finish the conversation and waits until the read mode changes or a
+//     person asks to try deferred conversations again.
+//  4. Otherwise More false, or no messages, is the start of the conversation: there is nothing older, and Older is "".
 //
 // AtStart says the last.
 type HistoryPage struct {
@@ -111,14 +114,21 @@ type HistoryPage struct {
 	More bool `json:"more,omitempty"`
 	// Unreadable: the account can no longer read this conversation. Permanent: skip it.
 	Unreadable bool `json:"unreadable,omitempty"`
+	// Deferred: this conversation cannot be read further in the source's current read mode. The caller keeps its
+	// cursor and does not count the conversation done. DeferredReason is a stable machine code such as "local_gap".
+	Deferred       bool   `json:"deferred,omitempty"`
+	DeferredReason string `json:"deferred_reason,omitempty"`
+	// Fill is the read mode that produced this page, when the source reports one (for example "local" or
+	// "ephemeral"). Empty: unknown; the caller keeps its last known mode.
+	Fill string `json:"fill,omitempty"`
 	// Pace, when set, is the source asking the caller to slow down or stop (with or without messages).
 	Pace *Pace `json:"pace,omitempty"`
 }
 
-// AtStart says the page reached the start of the conversation: no pace, readable, and nothing older (More false or
-// no messages). A paced or unreadable page is not the start, however empty.
+// AtStart says the page reached the start of the conversation: no pace, readable, not deferred, and nothing older
+// (More false or no messages). A paced, unreadable or deferred page is not the start, however empty.
 func (p HistoryPage) AtStart() bool {
-	return p.Pace == nil && !p.Unreadable && (!p.More || len(p.Messages) == 0)
+	return p.Pace == nil && !p.Unreadable && !p.Deferred && (!p.More || len(p.Messages) == 0)
 }
 
 // Pace is a source's word on how fast it may be read. RetryAfterMS: ask again no sooner than this (a 429 and its
