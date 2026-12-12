@@ -14,6 +14,7 @@ func TestPagePresentationResultsAndReplayRetainNativePresence(t *testing.T) {
 	tree := pageOpenTest(t, h, pageWho)
 	const empty = `{"toast":"","pop":false,"lines":{"path":"fixture.go","start":1,"lines":[],"total":0}}`
 	cases := []struct{ initial, retry string }{
+		{`{}`, `{}`},
 		{`{"toast":"Saved"}`, `{"toast":"Saved"}`},
 		{`{"push":{"ui":"home","state":"fixture","title":"Detail"}}`, ""},
 		{`{"pop":true}`, ""},

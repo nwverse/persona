@@ -88,11 +88,20 @@ func pageReplayFrame(frame json.RawMessage, request string) json.RawMessage {
 	var reply struct {
 		Receipt struct {
 			wire.UIStreamReceipt
-			Result map[string]json.RawMessage `json:"result"`
+			Result json.RawMessage `json:"result"`
 		} `json:"receipt"`
 	}
 	_ = json.Unmarshal(frame, &reply)
-	fields := reply.Receipt.Result
+	return pageReceiptFrame(request, &reply.Receipt.UIStreamReceipt, replayPresentation(reply.Receipt.Result))
+}
+
+func replayPresentation(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	original := len(fields)
 	delete(fields, "conversation")
 	delete(fields, "push")
 	if string(fields["open_url"]) != `""` {
@@ -101,9 +110,12 @@ func pageReplayFrame(frame json.RawMessage, request string) json.RawMessage {
 	if string(fields["pop"]) == "true" {
 		delete(fields, "pop")
 	}
-	var result json.RawMessage
-	if len(fields) != 0 {
-		result, _ = json.Marshal(fields)
+	if len(fields) == original {
+		return raw
 	}
-	return pageReceiptFrame(request, &reply.Receipt.UIStreamReceipt, result)
+	if len(fields) == 0 {
+		return nil
+	}
+	result, _ := json.Marshal(fields)
+	return result
 }
