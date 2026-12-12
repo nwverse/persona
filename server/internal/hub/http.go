@@ -57,6 +57,7 @@ func (h *Hub) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/health", h.health)
 	mux.HandleFunc("GET /api/v1/ready", h.ready)
 	mux.HandleFunc("GET /api/v1/health/deep", h.healthDeep)
+	mux.HandleFunc("GET /healthz", h.healthz)
 	passwordAPI := h.passwordLoginHandler()
 	browserAPI := h.browserLoginHandler()
 	h.registerPasswordLoginRoutes(mux, passwordAPI)
@@ -100,10 +101,11 @@ func (h *Hub) routes() http.Handler {
 	register(h.pushRoutes, h.webPushRoutes, h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
 	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes, h.fleetAutonomyRoutes)
 	register(h.personaRoutes, h.lookRoutes, h.lookUploadRoutes)
-	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed)
+	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed, h.contentSearchRouteRelayed)
 	api.HandleFunc("GET /api/v1/ws", h.serveWS)
 	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.previewRoutes, h.pairRoutes)
 	register(h.managerRoutes, h.linkRoutes, h.publicRoutes, h.androidAppRoutes, h.peerRoutes, h.runtimeCLIRoutes)
+	register(h.componentRoutes)
 	// Members check ingress before forwarding to the center's shared API.
 	authedAPI := h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))
 	h.mesh.localAuthedAPI.Store(authedAPI)
@@ -204,9 +206,17 @@ func (h *Hub) authFailed(r *http.Request, extension bool) int {
 // authFailure is what every failed credential from the internet goes through, once the credential has been checked
 // (#25557): a blocked source or proxy is refused 429 (refused true, the response written); otherwise the failure is
 // counted and failures is the source's count for the caller's refusal. Requests that are not public, and those a mesh
-// member forwarded (it counts them itself, peer_http.go memberForward), are neither refused nor counted here.
-func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension bool) (failures int, refused bool) {
-	if _, forwarded := forwardedOf(r); forwarded || h.sourceOf(r) != sourcePublic {
+// member forwarded (it counts them itself, peer_http.go memberForward), are neither refused nor counted here. presented:
+// the request carried a credential this hub read and refused (not a request without one); only then is the member
+// told to count it (peerAuthRefused).
+func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension, presented bool) (failures int, refused bool) {
+	if _, forwarded := forwardedOf(r); forwarded {
+		if presented {
+			notePeerAuthRefused(r.Context())
+		}
+		return 0, false
+	}
+	if h.sourceOf(r) != sourcePublic {
 		return 0, false
 	}
 	if h.authRateLimited(w, r, extension) {
@@ -217,6 +227,16 @@ func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension bool
 
 func (h *Hub) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == extwire.ComponentNotifyPath &&
+			strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+busTokenPrefix) {
+			ident, ok := h.busCaller(w, r, bus.RoleComponent)
+			if ok {
+				w.Header().Set("Cache-Control", "no-store")
+				p := principal{ID: ident.ID, Name: ident.Name, Role: ident.Role}
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
+			}
+			return
+		}
 		public := h.sourceOf(r) == sourcePublic
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		wsSubTok, r2, hasWSSubTok := extractWSSubprotocolToken(r)
@@ -291,7 +311,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			return
 		}
 		if !ok {
-			failures, refused := h.authFailure(w, r, ext)
+			failures, refused := h.authFailure(w, r, ext, tok != "" || signedAuth)
 			if refused {
 				return
 			}
@@ -331,7 +351,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 					h.securityError(w, r, http.StatusTooManyRequests, codeProofBusy, 0)
 					return
 				default:
-					failures, refused := h.authFailure(w, r, ext)
+					failures, refused := h.authFailure(w, r, ext, true)
 					if refused {
 						return
 					}
@@ -383,8 +403,16 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		if refuseMessagingWrite(w, r, p) {
 			return
 		}
+		client := declaredClient(r)
+		if !h.admitClient(w, r, p, client) {
+			return
+		}
+		if p.registeredDevice && !signedAuth {
+			h.touchDeviceToken(p.ID)
+		}
 		notePeerAuth(r.Context(), p)
 		ctx := context.WithValue(r.Context(), principalKey{}, p)
+		ctx = context.WithValue(ctx, requestClientKey{}, client)
 		if signedAuth {
 			ctx = context.WithValue(ctx, signedURLKey{}, true)
 		}
@@ -2436,7 +2464,7 @@ func (h *Hub) phoneClient(tool ...string) *client {
 }
 
 func (h *Hub) socketUnavailableLocked(c *client) bool {
-	return h.wsStopping || h.isDeviceRevoked(c.device) || c.role == roleReadOnly && !h.readOnlyPrincipalAllowed(c.kind)
+	return h.wsStopping || h.stopping.Load() || h.quiesce.switching.Load() || h.isDeviceRevoked(c.device) || c.role == roleReadOnly && !h.readOnlyPrincipalAllowed(c.kind)
 }
 
 func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
@@ -2446,7 +2474,13 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.wsHandlers.Done()
 	upgrade := &wsUpgrade{ResponseWriter: w}
-	conn, err := websocket.Accept(upgrade, r, &websocket.AcceptOptions{InsecureSkipVerify: true, Subprotocols: []string{wsAuthSubprotocol}})
+	// Independent deflate per message (RFC 7692) shrinks JSON broadcasts like sessions and task_plan
+	// without keeping per-socket compression windows in memory; clients that do not advertise it fall back to plain frames.
+	conn, err := websocket.Accept(upgrade, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+		Subprotocols:       []string{wsAuthSubprotocol},
+		CompressionMode:    websocket.CompressionNoContextTakeover,
+	})
 	if err != nil {
 		return
 	}
@@ -2474,7 +2508,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		device: who.ID, role: who.Role, kind: who.Kind, scopes: slices.Clone(who.Scopes), expiresAt: who.ExpiresAt,
 		delta:    who.Role != roleScoped && who.Role != roleReadOnly && wantsFeature(r, featureSessionsDelta),
 		listMode: who.Role != roleScoped && wantsFeature(r, featureSessionsList), have: map[string]map[string][]byte{},
-		urlFeatures: urlFeatures(r), acceptLang: i18n.FromRequest(r), meta: clientMeta{updates: make(chan heartbeatConfig, 1), done: ctx.Done()}}
+		urlFeatures: urlFeatures(r), acceptLang: i18n.FromRequest(r), meta: requestClientOf(r.Context()).socketMeta(ctx.Done())}
 	c.devicePrefs.target.Name = clip(who.Name, 80)
 	appCtx := ctx
 	if c.role == roleReadOnly {
@@ -2491,7 +2525,6 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	stream, after, resuming := resumeOf(r)
 	c.out = make(chan []byte, 512)
 	c.bootstrap = &socketBootstrap{batches: make(chan [][]byte, 2)}
 	c.traffic = h.requestTrafficAttribution(r, who)
@@ -2549,27 +2582,12 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		session.ctx = r.Context()
 		c.deviceSessionID = session.id
 	}
-	// Register and queue replay under one lock so live events cannot overtake the hello.
-	hello := h.helloFor(who)
-	h.mu.Lock()
-	// Check under the registration lock so revocation either rejects this client or sees it to close it.
-	if h.socketUnavailableLocked(c) {
-		h.mu.Unlock()
+	if !h.registerAndReplay(r, c, h.helloFor(who)) {
 		if c.role == roleReadOnly {
 			_ = conn.Close(wsCloseReadOnlyExpired, "read-only session unavailable")
 		}
 		return
 	}
-	a := h.audienceLocked()
-	h.clients[c] = struct{}{}
-	a.add(c)
-	if c.role == roleScoped {
-		c.sendJSON(hello)
-	} else {
-		h.helloLocked(c, hello, stream, after, resuming)
-	}
-	c.bootstrap.publish(c.out, false) // the writer can send hello and replay immediately
-	h.mu.Unlock()
 	if c.role != roleReadOnly {
 		go h.fleetClientsChanged() // an app that takes elicitations (fleet_link.go)
 	}
@@ -2622,8 +2640,23 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		if c.meter != nil {
 			c.meter.read.add(int64(len(data)))
 		}
-		h.onClientMessage(appCtx, c, data)
+		if !h.dispatchClientFrame(appCtx, c, data) {
+			_ = conn.Close(websocket.StatusGoingAway, "hub restarting")
+			return
+		}
 	}
+}
+
+func (h *Hub) dispatchClientFrame(ctx context.Context, client *client, data []byte) bool {
+	if h.quiesce.begin() {
+		defer h.quiesce.end()
+		ctx = withQuiesceHeld(ctx)
+	}
+	if h.stopping.Load() || h.quiesce.switching.Load() {
+		return false
+	}
+	h.onClientMessage(ctx, client, data)
+	return true
 }
 
 func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {

@@ -62,6 +62,11 @@ type TodoSupervisionRow struct {
 	CardlessToldAt *time.Time           `json:"cardless_told_at,omitempty"`
 	UpdatedAt      time.Time            `json:"updated_at"`
 	StateGuard     TodoSupervisionGuard `json:"-"`
+	// DecisionAskKey/DecisionImages carry validated bytes only through this process's write
+	// boundary. They are never part of the ledger JSON; putTodoSupervision commits them in the
+	// same transaction, keyed by the review's exact ask time and screenshot position.
+	DecisionAskKey string               `json:"-"`
+	DecisionImages []DecisionImageInput `json:"-"`
 }
 
 // TodoCriterion is the latest report or check of one done_when entry. At and By
@@ -278,6 +283,11 @@ func putTodoSupervision(ctx context.Context, q execer, r TodoSupervisionRow) err
 	if tag.RowsAffected() == 0 {
 		return ErrTodoNotFound
 	}
+	if len(r.DecisionImages) > 0 {
+		if err := putDecisionImagesTx(ctx, q, r.TodoID, r.DecisionAskKey, r.DecisionImages); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -288,7 +298,7 @@ type TodoReviewGuard struct {
 	OwnerPassAt        *time.Time
 	PriorSupervisionAt *time.Time
 	Stage              *TodoReviewStage
-	CheckCompletion    func(TaskBriefRow) error
+	CheckCompletion    func(TaskBriefRow, json.RawMessage) error
 }
 
 func (g TodoReviewGuard) checkDelivery(ctx context.Context, tx pgx.Tx, id string) error {
@@ -314,7 +324,14 @@ func (g TodoReviewGuard) checkDelivery(ctx context.Context, tx pgx.Tx, id string
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		return g.CheckCompletion(brief)
+		if _, err := tx.Exec(ctx, `INSERT INTO settings (key, value) VALUES ('assistant', '{}'::jsonb) ON CONFLICT (key) DO NOTHING`); err != nil {
+			return err
+		}
+		var profile json.RawMessage
+		if err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key = 'assistant' FOR SHARE`).Scan(&profile); err != nil {
+			return err
+		}
+		return g.CheckCompletion(brief, profile)
 	}
 	return nil
 }

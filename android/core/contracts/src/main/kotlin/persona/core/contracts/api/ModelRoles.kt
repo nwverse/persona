@@ -31,11 +31,19 @@ data class ModelRole(
     @SerialName("built_in") val builtIn: Boolean = false,
     @SerialName("effective_resolved") val resolved: ResolvedBinding? = null,
     @SerialName("inherited") val inherit: Boolean = false,
-)
+    @SerialName("role_kind") val roleKind: String? = null,
+) {
+    /** Older hubs have only the reserved handle and built-in marker. */
+    fun isSystem(id: String): Boolean = when (roleKind) {
+        "system" -> true
+        "worker" -> false
+        else -> builtIn || id == SUPERVISE_ROLE
+    }
+}
 
 /** The hub embeds the tier fields alongside the role's editor metadata. */
 object ModelRoleSerializer : JsonTransformingSerializer<ModelRole>(ModelRoleFieldsSerializer) {
-    private val roleFields = setOf("built_in", "effective_resolved", "inherited")
+    private val roleFields = setOf("built_in", "effective_resolved", "inherited", "role_kind")
 
     override fun transformDeserialize(element: JsonElement): JsonElement {
         val row = element as? JsonObject ?: return element
@@ -60,7 +68,7 @@ data class ModelRoleSaveInput(
     val default: Boolean? = null,
 ) {
     fun toJson(): JsonObject = buildJsonObject {
-        tier.toJson().forEach { (name, value) -> put(name, value) }
+        tier.toJson(roleContract = true).forEach { (name, value) -> put(name, value) }
         put("revision", revision)
         previousId?.takeIf(String::isNotBlank)?.let { put("previous_id", it) }
         if (inherit) put("inherit", true)

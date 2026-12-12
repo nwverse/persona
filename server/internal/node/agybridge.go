@@ -56,6 +56,7 @@ type agyBridge struct {
 	instance    string
 	pid         int
 	bin         string
+	hello       companionHello
 	wakeCh      chan struct{}
 	yieldGrace  time.Duration
 	takeover    sync.Mutex
@@ -107,6 +108,21 @@ type agyChannelSpec struct {
 // agyChannelFor resolves the isolated channel pool spec for an Antigravity launcher on demand. Native `agy` (or a
 // managed agy launcher without API-key provider settings) returns nil so the companion routes it to the native OAuth pool.
 func (n *Node) agyChannelFor(ctx context.Context, launcher string) (*agyChannelSpec, error) {
+	if n != nil && strings.HasPrefix(launcher, agyProfilePrefix) {
+		id := strings.TrimPrefix(launcher, agyProfilePrefix)
+		env, err := enabledAgyProfileEnv(n.home, id)
+		if err != nil {
+			return nil, err
+		}
+		identity, signedIn, err := readAgyProfileSignIn(n.home, id)
+		if err != nil {
+			return nil, err
+		}
+		if !signedIn {
+			return nil, errors.New("agy-profile: sign in before starting a conversation")
+		}
+		return buildAgyChannelSpec(launcher, agyChannelEnvHash(env)+":"+agyProfileBinding(identity, signedIn), env), nil
+	}
 	if n == nil || launcher == "" || shellLauncherNames()[launcher] {
 		return nil, nil
 	}
@@ -136,12 +152,15 @@ func (n *Node) agyChannelFor(ctx context.Context, launcher string) (*agyChannelS
 
 // agyChannelForRuntime keeps shell account settings on the local companion selected for Assistant.
 func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launcher string) (*agyChannelSpec, error) {
+	if strings.HasPrefix(launcher, agyProfilePrefix) {
+		if h != nil && !n.isBuiltinAgyRuntime(h) && !h.localAgyRuntime() {
+			return nil, errors.New("agy-profile: a local Antigravity companion is required")
+		}
+		return n.agyChannelFor(ctx, launcher)
+	}
 	if env, ok := discoveredAgyWrapperEnv(launcher); ok {
 		if h == nil || h != n.runtimes.discoveredAgyAssistant() {
 			return nil, nil
-		}
-		if strings.TrimSpace(env["GOOGLE_GEMINI_BASE_URL"]) != "" && env["PERSONA_AGY_MODEL_PROVIDER"] == "" {
-			env["PERSONA_AGY_MODEL_PROVIDER"] = "gemini"
 		}
 		return buildAgyChannelSpec(launcher, "", env), nil
 	}
@@ -150,13 +169,14 @@ func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launche
 
 func buildAgyChannelSpec(id, rev string, envMap map[string]string) *agyChannelSpec {
 	hasKey := strings.TrimSpace(envMap["GEMINI_API_KEY"]) != ""
+	hasBaseURL := strings.TrimSpace(envMap["GOOGLE_GEMINI_BASE_URL"]) != ""
 	provider := strings.TrimSpace(envMap["PERSONA_AGY_MODEL_PROVIDER"])
-	if hasKey && provider == "" {
-		envMap["PERSONA_AGY_MODEL_PROVIDER"] = "gemini"
-		provider = "gemini"
+	if (hasKey || hasBaseURL) && provider == "" {
+		envMap["PERSONA_AGY_MODEL_PROVIDER"] = agyGeminiProvider
+		provider = agyGeminiProvider
 	}
 	authMode := "oauth"
-	if strings.EqualFold(provider, "gemini") || hasKey {
+	if strings.EqualFold(provider, agyGeminiProvider) || hasKey {
 		authMode = "gemini-api-key"
 	}
 	if authMode == "oauth" && len(envMap) == 0 {
@@ -196,6 +216,14 @@ func (rh *RuntimeHost) builtinAgyInstance() string {
 	return rh.agy.instance
 }
 
+func (rh *RuntimeHost) noteAgyHello(instance string) {
+	rh.agy.mu.Lock()
+	defer rh.agy.mu.Unlock()
+	if rh.agy.instance == instance {
+		rh.agy.hello.receive()
+	}
+}
+
 func (rh *RuntimeHost) builtinAgyPID() int {
 	rh.agy.mu.Lock()
 	defer rh.agy.mu.Unlock()
@@ -222,7 +250,7 @@ func (rh *RuntimeHost) wakeAgyBridge() {
 	}
 }
 
-// EnableAutoCompanions turns on automatic supervision of built-in companions (Antigravity `agy`, `opencode`, and
+// EnableAutoCompanions turns on automatic supervision of built-in companions (Antigravity `agy`, `opencode`, Kiro CLI, and
 // Antigravity Desktop on macOS) once Listen runs. Production nodes (`personad node --attach` and `personad node --stdio`)
 // enable this; unit test fixtures leave it off so the host machine's installed CLIs and desktop apps never join
 // synthetic runtime tests.
@@ -251,10 +279,10 @@ func (rh *RuntimeHost) setAgyBridge(on bool) {
 		select {
 		case c := <-b.adopted:
 			if armed, _, _ := runnerHandoverArmed(); armed {
-				c.supervise(agyCompanionDataDir(rh), rh.dialPath())
+				c.supervise(rh.dataDir, rh.dialPath())
 			} else {
 				b.mu.Unlock()
-				c.stop(agyCompanionDataDir(rh))
+				c.stop(rh.dataDir)
 				b.mu.Lock()
 			}
 		default:
@@ -363,7 +391,7 @@ var agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instan
 	if pkg == nil {
 		return nil, errors.New("this personad carries no Antigravity runtime package (built without go generate ./internal/runtimepkg)")
 	}
-	dir, err := writePackageWithReservation(filepath.Join(filepath.Dir(rh.path), "runtime-packages", agyPackage+"-builtin"), pkg, true)
+	dir, err := writePackageWithReservation(filepath.Join(rh.dataDir, "runtime-packages", agyPackage+"-builtin"), pkg, true)
 	if err != nil {
 		return nil, fmt.Errorf("write Antigravity runtime: %w", err)
 	}
@@ -373,7 +401,7 @@ var agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instan
 	}
 	args := []string{filepath.Join(dir, "antigravity", "companion.mjs"),
 		"--socket", rh.dialPath(), "--agy-bin", agyBin, "--no-update", "--parent-stdin",
-		"--native-proxy-file", filepath.Join(filepath.Dir(rh.path), "agy-proxy"),
+		"--native-proxy-file", filepath.Join(rh.dataDir, "agy-proxy"),
 		"--companion-source", "builtin"}
 	if instance != "" {
 		args = append(args, "--instance", instance)
@@ -384,7 +412,7 @@ var agyBridgeCommand = func(ctx context.Context, rh *RuntimeHost, agyBin, instan
 		args = append(args, "--personad-bin", bin)
 	}
 	cmd := exec.Command(js.Path, args...)
-	cmd.Env = withOpGuardEnv(js.env(agyBridgeEnv(ctx, rh, os.Environ())), filepath.Dir(rh.path))
+	cmd.Env = withOpGuardEnv(js.env(agyBridgeEnv(ctx, rh, os.Environ())), rh.dataDir)
 	cmd.Dir = dir
 	return cmd, nil
 }
@@ -476,6 +504,7 @@ func (rh *RuntimeHost) runAgyBridge(ctx context.Context, agyBin string, wake <-c
 	instance := fmt.Sprintf("builtin-agy-%d-%d-%s", os.Getpid(), agyInstanceSeq.Add(1), randHex(8))
 	rh.agy.mu.Lock()
 	rh.agy.instance, rh.agy.pid, rh.agy.bin = instance, 0, agyBin
+	rh.agy.hello = companionHello{}
 	rh.agy.mu.Unlock()
 	c, err := rh.launchAgyCompanion(ctx, agyBin, instance)
 	if err != nil {
@@ -491,6 +520,7 @@ func (rh *RuntimeHost) clearAgyCompanion(instance string) {
 	defer rh.agy.mu.Unlock()
 	if rh.agy.instance == instance {
 		rh.agy.instance, rh.agy.pid, rh.agy.bin = "", 0, ""
+		rh.agy.hello = companionHello{}
 	}
 }
 
@@ -502,11 +532,16 @@ func (rh *RuntimeHost) clearAgyCompanion(instance string) {
 // bridge stops without a successor.
 func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanion, wake <-chan struct{}) (bool, error) {
 	instance := c.instance
-	dataDir := agyCompanionDataDir(rh)
+	dataDir := rh.dataDir
 	rh.agy.mu.Lock()
+	if rh.agy.instance != instance {
+		rh.agy.hello = companionHello{}
+	}
 	rh.agy.instance, rh.agy.pid, rh.agy.bin, rh.agy.expected = instance, c.pid(), c.binPath(), ""
+	stopHelloWait := rh.agy.hello.watch(ctx, rh, c.runner.done)
 	rh.agy.mu.Unlock()
 	defer rh.clearAgyCompanion(instance)
+	defer stopHelloWait()
 	c.supervise(dataDir, rh.dialPath())
 	proxySig := agyProxySignature(ctx)
 	bin := c.bin // the file the companion runs; a different one later restarts it once idle (agyChange)
@@ -527,13 +562,17 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 	exited := make(chan error, 1)
 	go func() {
 		<-c.runner.done
+		stopHelloWait()
 		if c.handedOff() {
 			return // the next node process supervises it; nothing of it ends here
 		}
 		<-logged
 		exited <- c.runner.wait()
 	}()
-	stopChild := func() { c.stop(dataDir) }
+	stopChild := func() {
+		stopHelloWait()
+		c.stop(dataDir)
+	}
 	probe := time.NewTicker(agyBridgeProbeEvery)
 	defer probe.Stop()
 	var change agyChange
@@ -740,6 +779,34 @@ func builtinAgyPackageHash() string {
 		return ""
 	}
 	return pkg.Hash
+}
+
+// localAgyAccount reports whether an external agy companion that said hello is, for model.run, the node's own local
+// agy sign-in (#28936). model.run runs the node's own agy CLI over the node's agy directory and nothing through the
+// runtime, so it may answer for that runtime's launcher only when the launcher is that same account on this computer
+// (#12120: a runtime on another account or backend never runs on the local sign-in). All of these hold: the runtime's
+// own process connected on this node's socket (not a daemon's link, a pipe or a relay, whose peer is not the runtime)
+// as the node's user; it is the default agy runtime, not a custom runtime id (another agy directory or wrapper,
+// docs/integrations/runtimes.md "Antigravity CLI") nor a remote-agent instance; it runs this node's own companion
+// package; and the agy directory it declares (data_dir) is the node's.
+func (rh *RuntimeHost) localAgyAccount(h *runtimeConn, hello runtimeHello) bool {
+	if hello.Runtime != agyRuntimeID || hello.Caps.RemoteAgent || !filepath.IsAbs(hello.DataDir) {
+		return false
+	}
+	h.mu.Lock()
+	local := h.daemon == "" && h.pid > 0 && h.sameUser
+	h.mu.Unlock()
+	if !local {
+		return false
+	}
+	if hash := builtinAgyPackageHash(); hash == "" || hello.CompanionHash != hash {
+		return false
+	}
+	home := userHome()
+	if n := rh.current(); n != nil && n.home != "" {
+		home = n.home
+	}
+	return sameDir(hello.DataDir, agyDataRootIn(home))
 }
 
 // isOutdatedExternalAgy reports whether hello is an external agy companion whose companion_hash differs from the

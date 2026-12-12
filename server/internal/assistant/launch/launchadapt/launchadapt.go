@@ -36,11 +36,10 @@ type Facts struct {
 
 // AddRuntime adds one runtime capability declaration with default host/policy context.
 func (f *Facts) AddRuntime(cap proto.RuntimeCapability) {
-	f.AddRuntimeFor(cap, "", false)
+	f.addRuntimeFor(cap, assistantwire.LaunchFactsSnapshot{})
 }
 
-// AddRuntimeFor adds one runtime capability declaration using the effective target host and caller effort-refusal policy.
-func (f *Facts) AddRuntimeFor(cap proto.RuntimeCapability, effectiveHost string, deferNoModeExplicitEffort bool) {
+func (f *Facts) addRuntimeFor(cap proto.RuntimeCapability, snap assistantwire.LaunchFactsSnapshot) {
 	rt, rf := outcome.Unpack(launch.ParseRuntimeName(cap.Runtime))
 	if rf != nil {
 		return
@@ -75,7 +74,7 @@ func (f *Facts) AddRuntimeFor(cap proto.RuntimeCapability, effectiveHost string,
 		fast = launch.FastSpeedUltrafast()
 	}
 	ro := launch.ReadonlyEnforced()
-	if rt.Wire() == "agy" || proto.IsWorkAgentType(rt.Wire()) {
+	if rt.Wire() == "agy" || (proto.IsWorkAgentType(rt.Wire()) && rt.Wire() != "cursor") {
 		ro = launch.ReadonlyPromptOnly()
 	}
 	effortVia := toEffortWire(cap.EffortVia)
@@ -87,12 +86,14 @@ func (f *Facts) AddRuntimeFor(cap proto.RuntimeCapability, effectiveHost string,
 		}
 		effortPolicy = launch.EffortPolicyDrop()
 	case proto.IsNoModeAgentType(rt.Wire()) && effortVia == launch.EffortWireNone():
-		nonNativeHost := effectiveHost != "" && effectiveHost != proto.EngineHerdr && effectiveHost != proto.EngineOrca
+		nonNativeHost := snap.EffectiveHost != "" && snap.EffectiveHost != proto.EngineHerdr && snap.EffectiveHost != proto.EngineOrca
 		if nonNativeHost {
 			effortVia = launch.EffortWireCLIFlag()
-		} else if deferNoModeExplicitEffort {
+		} else if snap.DeferNoModeExplicitEffort {
 			effortPolicy = launch.EffortPolicyPassthroughExplicit()
 		}
+	case snap.RequireCompatibleEffort:
+		effortPolicy = launch.EffortPolicyRequireSupported()
 	}
 	decl, df := outcome.Unpack(
 		launch.NewRuntimeDeclBuilder(rt).
@@ -496,6 +497,24 @@ func toModelOffers(models []proto.ChannelModel, aliases map[string]string) []lau
 		}
 		if m.EffortWire != nil {
 			ew = toEffortWire(m.EffortWire.Via)
+			if len(m.EffortWire.Map) > 0 {
+				keys := make([]string, 0, len(m.EffortWire.Map))
+				for k := range m.EffortWire.Map {
+					keys = append(keys, k)
+				}
+				slices.Sort(keys)
+				var mappings []launch.EffortModelMapping
+				for _, k := range keys {
+					eff, ef := outcome.Unpack(launch.ParseEffort(k))
+					mid, mf := outcome.Unpack(launch.ParseModelID(m.EffortWire.Map[k]))
+					if ef == nil && mf == nil {
+						mappings = append(mappings, launch.NewEffortModelMapping(eff, mid))
+					}
+				}
+				if len(mappings) > 0 {
+					b = b.WithEffortModels(launch.NewEffortModelList(mappings))
+				}
+			}
 		}
 		b = b.WithWire(tier, wireModel, ew)
 		offer, of := outcome.Unpack(b.Build())

@@ -24,10 +24,10 @@ import (
 
 // begin starts an update the user asked for; now skips waiting for idle ("Update now" in the second confirmation).
 func (u *updater) begin(ctx context.Context, now bool) error {
-	return u.beginTarget(ctx, now, "")
+	return u.beginTarget(ctx, now, "", "")
 }
 
-func (u *updater) beginTarget(ctx context.Context, now bool, target string) error {
+func (u *updater) beginTarget(ctx context.Context, now bool, target, token string) error {
 	if err := u.admitUpdate(); err != nil {
 		return err
 	}
@@ -39,11 +39,11 @@ func (u *updater) beginTarget(ctx context.Context, now bool, target string) erro
 		u.mu.Unlock()
 		return errUpdateBusy
 	}
-	if !(target == "latest" && u.developmentLocked()) && u.candidateBlockedLocked(u.release) {
-		u.mu.Unlock()
-		return errUpgradePreflight
-	}
 	if u.updateActiveLocked() {
+		if token != "" {
+			u.mu.Unlock()
+			return errUpdateBusy
+		}
 		if now {
 			u.now = true
 			u.nowBy = upgradeRequestedBy(ctx)
@@ -55,7 +55,15 @@ func (u *updater) beginTarget(ctx context.Context, now bool, target string) erro
 		u.mu.Unlock()
 		return i18n.Err("hub-selfupdate.err_development_recovery")
 	}
-	if target == "latest" && u.developmentLocked() {
+	var approval *clientConfirmation
+	if token != "" || u.candidateBlockedLocked(u.release) {
+		if token == "" || token != u.confirmationTokenLocked() {
+			u.mu.Unlock()
+			return errUpgradePreflight
+		}
+		approval = u.clientConfirmation
+	}
+	if target == "latest" && u.developmentLocked() && approval == nil {
 		u.running, u.now = true, now
 		u.nowBy = upgradeRequester{}
 		u.opGen++
@@ -68,7 +76,7 @@ func (u *updater) beginTarget(ctx context.Context, now bool, target string) erro
 		return nil
 	}
 	r := u.release
-	if !u.candidateNewer(r) {
+	if !u.candidateNewer(r) && !(approval != nil && r.Development != nil && r.Development.BackupID != "") {
 		u.mu.Unlock()
 		return errNoUpdate
 	}
@@ -95,18 +103,27 @@ func (u *updater) beginTarget(ctx context.Context, now bool, target string) erro
 	}
 	// Reserve the selected object before returning, so a settings write or second
 	// trigger cannot change the candidate between acceptance and goroutine start.
+	if approval != nil {
+		if approval != u.clientConfirmation || u.confirmationTokenLocked() != token {
+			u.mu.Unlock()
+			return errUpgradePreflight
+		}
+		approval.token = ""
+	}
 	u.running = true
 	u.nowBy = upgradeRequester{}
 	u.opGen++
+	state := "downloading"
 	if r.Development != nil {
 		u.reserveDevelopmentLocked(ctx)
-		u.setLocked("building", "", "")
-	} else {
-		u.setLocked("downloading", "", "")
+		if r.Source == "" {
+			state = "building"
+		}
 	}
+	u.setLocked(state, "", "")
 	u.now = now
 	u.mu.Unlock()
-	go u.installCandidate(ctx, false, r)
+	go u.installCandidate(ctx, false, r, approval)
 	return nil
 }
 
@@ -118,11 +135,12 @@ func (u *updater) installLatestDevelopment(ctx, resolveCtx context.Context) {
 	if u.attempt.cancelling {
 		u.recordCancelledLocked(ctx, updateRecord{FromVersion: u.h.version, Source: "web-dev", Started: started})
 	} else if err == nil {
+		u.discardDevelopmentStageLocked(r)
 		u.carryPreflightLocked(r)
 		u.release, u.blocked, u.lastCheck = r, nil, time.Now()
 		if u.candidateNewer(r) {
 			u.mu.Unlock()
-			u.installCandidate(ctx, false, r)
+			u.installCandidate(ctx, false, r, nil)
 			return
 		}
 		u.setLocked("idle", "", "")
@@ -153,10 +171,10 @@ func (u *updater) install(ctx context.Context, auto bool) {
 		u.reserveDevelopmentLocked(ctx)
 	}
 	u.mu.Unlock()
-	u.installCandidate(ctx, auto, r)
+	u.installCandidate(ctx, auto, r, nil)
 }
 
-func (u *updater) installCandidate(parent context.Context, auto bool, candidate *update.Published) {
+func (u *updater) installCandidate(parent context.Context, auto bool, candidate *update.Published, approval *clientConfirmation) {
 	ctx := parent
 	u.mu.Lock()
 	if u.attempt != nil {
@@ -203,8 +221,11 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		u.finishDevelopmentLocked()
 		u.running, u.now = false, false
 		u.busy = nil
-		if r.Development != nil && r.Development.BackupID != "" {
-			u.release = nil // A failed restore is not the latest main candidate.
+		if r.Development != nil && (r.Development.BackupID != "" || u.release != nil && u.release.Source != "") {
+			u.release = nil
+			if u.clientConfirmation != nil {
+				u.setPreflightLocked(nil, preflightResult{})
+			}
 		}
 		u.mu.Unlock()
 		u.broadcastStatus()
@@ -227,13 +248,12 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			fail(err)
 			return
 		}
-		if err := u.buildDevelopment(ctx, r); err != nil {
-			fail(err)
-			return
+		if r.Source == "" {
+			if err := u.buildDevelopment(ctx, r); err != nil {
+				fail(err)
+				return
+			}
 		}
-		u.mu.Lock()
-		u.release = r
-		u.mu.Unlock()
 		if auto && u.developmentHold(r.Manifest) != "" {
 			fail(errors.New(u.developmentHold(r.Manifest)))
 			return
@@ -297,14 +317,58 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			fail(err)
 			return
 		}
-		u.removeDevelopmentBuild(r)
 		u.mu.Lock()
-		r.Source = ""
-		u.mu.Unlock() // downloads are private staged copies now, including across exec
+		u.release = r
+		u.mu.Unlock()
+	}
+	preflightProgram := bin
+	if len(m.HubPreflight) != 0 && programs["persona-hub"] != "" {
+		if self, err := u.self(); err == nil && isProgram(self, "persona-hub") {
+			preflightProgram = programs["persona-hub"]
+		}
+	}
+	preflight := func() bool {
+		result := u.candidatePreflight(ctx, r, preflightProgram)
+		if err := ctx.Err(); err != nil {
+			fail(err)
+			return false
+		}
+		cutover = result.plan
+		u.mu.Lock()
+		selection := r
+		if samePreflightCandidate(u.release, r) {
+			selection = u.release
+		}
+		risk := u.setPreflightLocked(selection, result)
+		if risk == proto.HubUpgradeRiskClientCompatWarning && (auto || approval == nil || approval != u.clientConfirmation) {
+			if r.Development == nil {
+				u.removeDownloads(staged)
+			}
+			u.release = selection
+			u.finishDevelopmentLocked()
+			u.running, u.now, u.busy, u.nowBy = false, false, nil, upgradeRequester{}
+			u.setLocked("available", "", "")
+			u.mu.Unlock()
+			u.broadcastStatus()
+			if auto {
+				u.noteHeld(parent)
+			}
+			return false
+		}
+		u.mu.Unlock()
+		if risk == proto.HubUpgradeRiskHardBlock {
+			err := errUpgradePreflight
+			if result.problem != "" {
+				err = i18n.Err("hub-selfupdate." + result.problem)
+			}
+			fail(err)
+			return false
+		}
+		return true
 	}
 	// Wait until nothing the restart would interrupt is going on (or the user said "Update now").
 	waitStarted := time.Now()
-	for {
+	for first := true; ; first = false {
 		if err := ctx.Err(); err != nil {
 			fail(err)
 			return
@@ -317,11 +381,16 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		if len(busy) == 0 || now {
 			break
 		}
+		if first && r.Development != nil && !preflight() {
+			return
+		}
 		if auto && !autoOn {
 			fail(errUpdateAgain)
 			return
 		}
-		if !auto && time.Since(waitStarted) > u.manualIdle {
+		// One ceiling for automatic and manual updates: past it, give up this round with the busy notice instead of
+		// waiting forever. The next check tries again.
+		if time.Since(waitStarted) > u.manualIdle {
 			fail(errUpdateBusy)
 			return
 		}
@@ -352,32 +421,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			return
 		}
 	}
-	preflightProgram := bin
-	if len(m.HubPreflight) != 0 && programs["persona-hub"] != "" {
-		if self, err := u.self(); err == nil && isProgram(self, "persona-hub") {
-			preflightProgram = programs["persona-hub"]
-		}
-	}
-	preflight := func() error {
-		checks, problem, plan := u.preflightCandidate(ctx, r, preflightProgram)
-		cutover = plan
-		selection := candidate
-		if r.Development != nil {
-			selection = r
-		}
-		u.mu.Lock()
-		u.setPreflightLocked(selection, checks, problem)
-		u.mu.Unlock()
-		if preflightBlocked(checks) {
-			if problem != "" {
-				return i18n.Err("hub-selfupdate." + problem)
-			}
-			return errUpgradePreflight
-		}
-		return nil
-	}
-	if err := preflight(); err != nil {
-		fail(err)
+	if !preflight() {
 		return
 	}
 	if r.Development != nil && cutover.Empty() {
@@ -392,8 +436,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			fail(err)
 			return
 		}
-		if err := preflight(); err != nil {
-			fail(err)
+		if !preflight() {
 			return
 		}
 	}
@@ -473,9 +516,12 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			return
 		}
 		adoption = p // cleanup must carry the same attempt ID as the bound development journal
+	}
+	clientChange := m.Protocol != proto.Protocol || m.MinClientProtocol != proto.MinClientProtocol || m.MinAppBuild != proto.MinAppBuild
+	if !cutover.Empty() || clientChange {
 		pauseCtx, cancel := context.WithTimeout(context.Background(), developmentQuiesceWait)
 		paused = true // even on a drain timeout, rollback must release the admission gate
-		err := u.h.quiesce.pause(pauseCtx)
+		err := u.h.pauseForSwitch(pauseCtx)
 		cancel()
 		if err != nil {
 			restore()
@@ -655,15 +701,16 @@ func (h *Hub) updateBusy() []busyItem {
 	unwaited := h.unwaitedCards()
 	for _, m := range h.machinesNow() {
 		if m.snapshot().Deploying {
-			out = append(out, busyItem{MachineID: m.cfg.ID, Machine: m.name(), Title: su(h.userLang(), "busy_redeploying")})
+			out = append(out, busyItem{MachineID: m.cfg.ID, Machine: m.name(), Title: su(h.userLang(), "busy_redeploying"), Code: busyMachineRedeploying})
 		}
 		m.mu.Lock()
 		resident := m.info.NodeUpdate // advertised only by a resident supervisor
-		// Runner-hosted conversations outlive a node restart: the legacy node_runner_v1 capability marks the
-		// opt-in runner hosting of older nodes, and session_host_v1 marks the unconditional session host of
-		// current nodes. Both must keep these sessions out of the Hub self-update busy list.
-		runnerHosted := m.info.Protocol > 0 && (slices.Contains(m.info.Capabilities, nodeproto.NodeRunner) ||
-			slices.Contains(m.info.Capabilities, nodeproto.SessionHost))
+		// Sessions hosted by the node's session host (session_host_v1) outlive a Hub restart whatever else the node
+		// advertises: the host is unconditional in current nodes, and node_update only says whether the node can
+		// update itself right now, which says nothing about the sessions. Requiring it kept such sessions "busy" for
+		// hours (the node could not self-update). The legacy node_runner_v1 opt-in keeps its original conditions.
+		sessionHost := m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionHost)
+		legacyRunner := m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.NodeRunner)
 		m.mu.Unlock()
 		// Only read, and no copies of them: the manager stamp is not read here. The archived rows told apart
 		// (Machine.archived) as well, as when they were in the list.
@@ -674,7 +721,7 @@ func (h *Hub) updateBusy() []busyItem {
 				// Terminal-host sessions outlive the node transport: herdr's and the Herdr App's panes, and Orca's
 				// terminals and chats, belong to that app's own process. Unknown hosts and direct assistant
 				// processes still wait: an ephemeral SSH node may own them.
-				if h.slot != nil && resident && runnerHosted && m.cfg.Kind != "local" {
+				if m.cfg.Kind != "local" && (sessionHost || h.slot != nil && resident && legacyRunner) {
 					continue
 				}
 				if h.slot != nil && !h.upd.nodesEnabled() && m.cfg.Kind != "local" &&
@@ -684,7 +731,11 @@ func (h *Hub) updateBusy() []busyItem {
 				// On a turn, not working on in the background (#2228): a server an agent left running would hold the
 				// update back for as long as it runs, and the restart does not stop it.
 				if s.Status == proto.StatusWorking || s.State == proto.StateNeedsYou && !waitsOnlyUnwaited(s, unwaited[[2]string{m.cfg.ID, s.SessionID}]) {
-					out = append(out, busyItem{MachineID: m.cfg.ID, Machine: m.name(), SessionID: s.SessionID, Title: agentTitle(*s)})
+					code := busyConversationNeedsYou
+					if s.Status == proto.StatusWorking {
+						code = busyConversationTurn
+					}
+					out = append(out, busyItem{MachineID: m.cfg.ID, Machine: m.name(), SessionID: s.SessionID, Title: agentTitle(*s), Code: code})
 				}
 			}
 		}

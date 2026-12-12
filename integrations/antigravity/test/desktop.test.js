@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { PACKAGES, packageHash, readShipped, storeVersion } from '../../runtime-sdk/index.js'
+import { PACKAGES, RpcError, packageHash, readShipped, storeVersion } from '../../runtime-sdk/index.js'
 import { startFakeNode, until as waitUntil } from '../../runtime-sdk/testing/fake-node.js'
 import { conversationRpc, createDesktopRuntime, extractModelEntries, resolveModel, rpc, findHub } from '../lib/desktop.js'
 import { cleanUserText } from '../lib/map.js'
@@ -2793,4 +2793,351 @@ test('desktop preserves hub cascadeId casing in send/interrupt/waiting/resolveCa
     !hist.rows.some(r => r.session_id === 'desktop-agy-' + diskOnlyUpper),
     'mixed-case disk brain dir must not emit non-canonical uppercase session_id',
   )
+})
+
+test('concurrent refreshWaiting deduplicates asks without orphaning controllers, drops stale out-of-order responses, and aborts on archive (#28498)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-refresh-race-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cidA = 'aaaaaaaa-1111-4111-8111-111111111111'
+  const cidB = 'bbbbbbbb-2222-4222-8222-222222222222'
+  const cidC = 'cccccccc-3333-4333-8333-333333333333'
+  const nowIso = new Date().toISOString()
+  const waitingStep = {
+    status: 'CORTEX_STEP_STATUS_WAITING',
+    requestedInteraction: { runCommand: {} },
+    runCommand: { commandLine: 'pwd' },
+  }
+  const doneStep = { status: 'CORTEX_STEP_STATUS_DONE' }
+  const deferred = () => {
+    let resolve
+    const promise = new Promise(r => { resolve = r })
+    return { promise, resolve }
+  }
+  const node = await startFakeNode(t)
+  node.resolve = () => new Promise(() => {})
+
+  let activeCids = [cidA]
+  const gates = { [cidA]: [], [cidB]: [], [cidC]: [] }
+  const maxGates = { [cidA]: 2, [cidB]: 2, [cidC]: 1 }
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    refreshMs: 0,
+    workingPollMs: 0,
+    pollMs: 0,
+    discover: async () => ({}),
+    conversationCall: async (_, method) => {
+      if (method === 'ListConversations') {
+        return {
+          conversations: activeCids.map(id => ({
+            id,
+            state: { runState: 'RUN_STATE_RUNNING', updateTime: nowIso, summary: id },
+          })),
+        }
+      }
+      if (method === 'UpdateConversation') return {}
+      return {}
+    },
+    call: async (_, method, body) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: Object.fromEntries(activeCids.map(id => [id, {
+            trajectoryId: id,
+            status: 'CASCADE_RUN_STATUS_RUNNING',
+            lastModifiedTime: nowIso,
+            stepCount: 1,
+          }])),
+        }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        if (gates[body.cascadeId].length < maxGates[body.cascadeId]) {
+          const g = deferred()
+          gates[body.cascadeId].push(g)
+          return await g.promise
+        }
+        return { steps: [waitingStep] }
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+
+  // 1. Overlapping refreshWaiting across a node reconnect before waitingAsks has an entry for cidA:
+  //    both GetCascadeTrajectorySteps calls return the same waiting step,
+  //    yet only ONE ask card may be emitted and archiving must cancel it.
+  await runtime.start()
+  await node.ready
+  await waitUntil('first refreshWaiting in flight for cidA', () => gates[cidA].length >= 1)
+  node.peer.close()
+  await waitUntil('runtime reconnected and started second refreshWaiting for cidA', () => node.hellos >= 2 && gates[cidA].length >= 2)
+  gates[cidA][0].resolve({ steps: [waitingStep] })
+  gates[cidA][1].resolve({ steps: [waitingStep] })
+  await waitUntil('sessions pushed after concurrent refreshWaiting', () => node.last('runtime.sessions')?.sessions?.some(s => s.session_id === 'desktop-agy-' + cidA))
+  await waitUntil('ask emitted for cidA', () => node.asked.length >= 1)
+  assert.equal(node.asked.length, 1, 'overlapping refreshWaiting must not emit duplicate asks or orphan the first controller')
+
+  // Archiving cidA must cancel the single ask (proving no orphaned controller).
+  const firstAskId = node.asked[0].id
+  activeCids = []
+  await node.peer.call('session.archive', { session_id: 'desktop-agy-' + cidA })
+  await waitUntil('single ask cancelled on archive', () => node.all('interaction.cancel').some(c => c.id === firstAskId))
+  assert.equal(node.asked.length, 1)
+
+  // 2. Out-of-order refreshWaiting completion for cidB across reconnect:
+  //    newer call finishes first with waiting step; older call finishes second with stale done steps
+  //    and must NOT abort the ask created by the newer call.
+  activeCids = [cidB]
+  void runtime.pushNow()
+  await waitUntil('first refreshWaiting in flight for cidB', () => gates[cidB].length >= 1)
+  node.peer.close()
+  await waitUntil('second refreshWaiting in flight for cidB', () => node.hellos >= 3 && gates[cidB].length >= 2)
+  gates[cidB][1].resolve({ steps: [waitingStep] })
+  await waitUntil('ask emitted for cidB', () => node.asked.some(a => a.session_id === 'desktop-agy-' + cidB))
+  const cidBAskId = node.asked.find(a => a.session_id === 'desktop-agy-' + cidB).id
+  gates[cidB][0].resolve({ steps: [doneStep] })
+  await new Promise(r => setImmediate(r))
+  await new Promise(r => setImmediate(r))
+  assert.equal(node.all('interaction.cancel').some(c => c.id === cidBAskId), false, 'stale older refreshWaiting must not abort ask created by newer refreshWaiting')
+
+  // 3. Archive racing with in-flight refreshWaiting for cidC:
+  //    archive runs while GetCascadeTrajectorySteps is pending; when it resolves, ZERO asks may be created.
+  activeCids = [cidC]
+  const pc1 = runtime.pushNow()
+  await waitUntil('refreshWaiting in flight for cidC', () => gates[cidC].length >= 1)
+  activeCids = []
+  await node.peer.call('session.archive', { session_id: 'desktop-agy-' + cidC })
+  gates[cidC][0].resolve({ steps: [waitingStep] })
+  await pc1
+  assert.equal(node.asked.some(a => a.session_id === 'desktop-agy-' + cidC), false, 'refreshWaiting resolved after archive must not create a stale ask')
+})
+
+test('offline transition and externally dropped sessions abort in-flight refreshWaiting queries before ask creation (#28698)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-pending-clear-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cidOffline = 'dddddddd-4444-4444-8444-444444444444'
+  const cidDropped = 'eeeeeeee-5555-4555-8555-555555555555'
+  const cidKeep = 'ffffffff-6666-4666-8666-666666666666'
+  const nowIso = new Date().toISOString()
+  const waitingStep = {
+    status: 'CORTEX_STEP_STATUS_WAITING',
+    requestedInteraction: { runCommand: {} },
+    runCommand: { commandLine: 'ls' },
+  }
+  const doneStep = { status: 'CORTEX_STEP_STATUS_DONE' }
+  const deferred = () => {
+    let resolve
+    const promise = new Promise(r => { resolve = r })
+    return { promise, resolve }
+  }
+  const node = await startFakeNode(t)
+  node.resolve = () => new Promise(() => {})
+
+  let online = true
+  let sessionMode = { [cidOffline]: 'running' }
+  let gateSteps = { [cidOffline]: true, [cidDropped]: false, [cidKeep]: false }
+  const gates = { [cidOffline]: [], [cidDropped]: [], [cidKeep]: [] }
+  const runtime = createDesktopRuntime({
+    dir,
+    socketPath: node.path,
+    hubCacheMs: 0,
+    refreshMs: 0,
+    workingPollMs: 0,
+    pollMs: 0,
+    discover: async () => (online ? {} : null),
+    conversationCall: async (_, method) => {
+      if (method === 'ListConversations') {
+        return {
+          conversations: Object.entries(sessionMode).map(([id, mode]) => ({
+            id,
+            state: { runState: mode === 'running' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE', updateTime: nowIso, summary: id },
+          })),
+        }
+      }
+      return {}
+    },
+    call: async (_, method, body) => {
+      if (method === 'GetAllCascadeTrajectories') {
+        return {
+          trajectorySummaries: Object.fromEntries(Object.entries(sessionMode).map(([id, mode]) => [id, {
+            trajectoryId: id,
+            status: mode === 'running' ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE',
+            lastModifiedTime: nowIso,
+            stepCount: 1,
+          }])),
+        }
+      }
+      if (method === 'GetCascadeTrajectorySteps') {
+        if (gateSteps[body.cascadeId]) {
+          const g = deferred()
+          gates[body.cascadeId].push(g)
+          return await g.promise
+        }
+        return { steps: [doneStep] }
+      }
+      return {}
+    },
+  })
+  t.after(() => runtime.stop())
+
+  // 1. Desktop goes offline while refreshWaiting for cidOffline is in flight (before waitingAsks has cidOffline),
+  //    then returns online with cidOffline now IDLE (so the new pass skips GetCascadeTrajectorySteps and lists cidOffline).
+  //    When the stale pre-offline GetCascadeTrajectorySteps resolves, it must NOT emit a phantom ask.
+  await runtime.start()
+  await node.ready
+  await waitUntil('pre-offline refreshWaiting in flight for cidOffline', () => gates[cidOffline].length === 1)
+  online = false
+  node.peer.close()
+  await waitUntil('offline pass pushed empty sessions', () => node.hellos >= 2 && Array.isArray(node.last('runtime.sessions')?.sessions) && node.last('runtime.sessions').sessions.length === 0)
+  online = true
+  sessionMode = { [cidOffline]: 'idle' }
+  gateSteps[cidOffline] = false
+  node.peer.close()
+  await waitUntil('post-recovery idle session listed', () => node.hellos >= 3 && node.last('runtime.sessions')?.sessions?.some(s => s.session_id === 'desktop-agy-' + cidOffline))
+  gates[cidOffline][0].resolve({ steps: [waitingStep] })
+  // Round-trip over the same socket so any phantom interaction.create queued before this response arrives at node.asked.
+  await node.peer.call('session.rename', { session_id: 'desktop-agy-' + cidOffline, title: '' })
+  assert.equal(node.asked.some(a => a.session_id === 'desktop-agy-' + cidOffline), false, 'pre-offline refreshWaiting must be aborted on offline transition and not emit a phantom ask')
+
+  // 2. cidDropped is active and refreshWaiting is in flight (before waitingAsks has cidDropped).
+  //    cidDropped disappears from Desktop (externally archived/deleted) on the next pass, then reappears IDLE
+  //    on a later pass (or while cidKeep stays listed). Resolving the stale pre-removal flight must NOT emit a phantom ask.
+  sessionMode = { [cidDropped]: 'running', [cidKeep]: 'running' }
+  gateSteps = { [cidOffline]: false, [cidDropped]: true, [cidKeep]: false }
+  node.peer.close()
+  await waitUntil('refreshWaiting in flight for cidDropped', () => node.hellos >= 4 && gates[cidDropped].length === 1)
+  sessionMode = { [cidKeep]: 'running' }
+  node.peer.close()
+  await waitUntil('removal pass listed only cidKeep', () => {
+    if (node.hellos < 5) return false
+    const sessions = node.last('runtime.sessions')?.sessions ?? []
+    return sessions.length === 1 && sessions[0].session_id === 'desktop-agy-' + cidKeep
+  })
+  sessionMode = { [cidDropped]: 'idle', [cidKeep]: 'running' }
+  gateSteps[cidDropped] = false
+  node.peer.close()
+  await waitUntil('cidDropped re-listed as idle', () => node.hellos >= 6 && node.last('runtime.sessions')?.sessions?.some(s => s.session_id === 'desktop-agy-' + cidDropped))
+  gates[cidDropped][0].resolve({ steps: [waitingStep] })
+  await node.peer.call('session.rename', { session_id: 'desktop-agy-' + cidKeep, title: '' })
+  assert.equal(node.asked.some(a => a.session_id === 'desktop-agy-' + cidDropped), false, 'refreshWaiting for externally dropped session must be aborted and not emit a phantom ask')
+})
+
+test('desktop waiting cards retry after transient hub/node unavailability and deliver on hub reconnect without re-popping user dismissals (#28951)', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-agy-unavailable-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  // Part 1: transient RpcError ('hub_away' then 'state_loading') makes rt.ask resolve to
+  // { dismiss: true, unavailable: true }. refreshWaiting must keep the original interaction ID
+  // for unavailable retries so a kept resumable card on the hub is rejoined rather than duplicated,
+  // while still minting a fresh ID if post-answer HandleCascadeUserInteraction fails (HTTP 500).
+  {
+    const id = '11111111-2222-4333-8444-555555555555'
+    const node = await startFakeNode(t)
+    const handled = []
+    let polls = 0
+    let attempts = 0
+    node.resolve = () => {
+      attempts++
+      if (attempts === 1) throw new RpcError('hub unavailable', 'hub_away')
+      if (attempts === 2) throw new RpcError('state loading', 'state_loading')
+      return { allow: true }
+    }
+    const runtime = createDesktopRuntime({
+      dir,
+      socketPath: node.path,
+      refreshMs: 0,
+      workingPollMs: 25,
+      hubCacheMs: 60000,
+      discover: async () => ({}),
+      call: async (_hub, method, params) => {
+        if (method === 'GetAllCascadeTrajectories') {
+          polls++
+          return {
+            trajectorySummaries: {
+              [id]: {
+                trajectoryId: id,
+                waitingSteps: [{
+                  stepIndex: 4,
+                  step: { status: 'WAITING', requestedInteraction: { runCommand: {} }, runCommand: { commandLine: 'pwd' } },
+                }],
+              },
+            },
+          }
+        }
+        if (method === 'HandleCascadeUserInteraction') {
+          handled.push(params)
+          if (handled.length === 1) throw Object.assign(new Error('HTTP 500'), { code: 'HTTP 500' })
+        }
+        return {}
+      },
+    })
+    t.after(() => runtime.stop())
+    await runtime.start()
+    await waitUntil('card retried after unavailable errors and HTTP 500', () => handled.length === 2, 2000)
+    assert.equal(attempts, 4)
+    assert.equal(node.asked.length, 4)
+    assert.equal(new Set(node.asked.slice(0, 3).map(card => card.id)).size, 1, 'unavailable retries must reuse the original interaction ID to rejoin kept hub cards')
+    assert.notEqual(node.asked[3].id, node.asked[2].id, 'post-answer delivery failure must still mint a fresh interaction ID')
+    assert.deepEqual(handled[1], {
+      cascadeId: id,
+      interaction: {
+        trajectoryId: id,
+        stepIndex: 4,
+        runCommand: { confirm: true, proposedCommandLine: 'pwd', submittedCommandLine: 'pwd' },
+      },
+    })
+    const settledPolls = polls
+    await waitUntil('subsequent polls do not re-ask after successful delivery', () => polls >= settledPolls + 2, 2000)
+    assert.equal(node.asked.length, 4)
+    runtime.stop()
+  }
+
+  // Part 2: when the hub starts disconnected (hub: false), Desktop keeps the session blocked
+  // without spamming interaction.create, then immediately sends the waiting card on hub reconnect
+  // (even with refreshMs: 0 and workingPollMs: 0). Meanwhile, an ordinary user dismissal
+  // ({ dismiss: true } without unavailable) must stay deduplicated across polls and hub reconnects.
+  {
+    const id = '22222222-3333-4444-8555-666666666666'
+    const node = await startFakeNode(t, { hub: false })
+    let resolvedReply = { dismiss: true }
+    node.resolve = () => resolvedReply
+    const runtime = createDesktopRuntime({
+      dir,
+      socketPath: node.path,
+      refreshMs: 0,
+      workingPollMs: 0,
+      hubCacheMs: 60000,
+      discover: async () => ({}),
+      call: async (_hub, method) => {
+        if (method === 'GetAllCascadeTrajectories') {
+          return {
+            trajectorySummaries: {
+              [id]: {
+                trajectoryId: id,
+                waitingSteps: [{
+                  stepIndex: 2,
+                  step: { status: 'WAITING', requestedInteraction: { runCommand: {} }, runCommand: { commandLine: 'ls' } },
+                }],
+              },
+            },
+          }
+        }
+        return {}
+      },
+    })
+    t.after(() => runtime.stop())
+    await runtime.start()
+    await waitUntil('blocked session listed while hub is disconnected', () =>
+      node.last('runtime.sessions')?.sessions?.[0]?.status === 'blocked', 2000)
+    await node.peer.call('session.rename', { session_id: 'desktop-agy-' + id, title: '' })
+    assert.equal(node.asked.length, 0, 'must not spam interaction.create while hub is disconnected')
+
+    node.setHub(true)
+    await waitUntil('waiting card sent immediately after hub reconnect', () => node.asked.length === 1, 2000)
+
+    // The user explicitly dismissed the card ({ dismiss: true }); hub bounce must NOT re-pop it.
+    node.setHub(false)
+    node.setHub(true)
+    await node.peer.call('session.rename', { session_id: 'desktop-agy-' + id, title: '' })
+    assert.equal(node.asked.length, 1, 'ordinary user dismissal must stay deduplicated across polls and hub reconnects')
+  }
 })

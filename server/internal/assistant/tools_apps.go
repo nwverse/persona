@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -20,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // The tools on the knowledge base, which is the assistant's own (kb_*, kb.go), and on what the hub keeps: its
@@ -50,6 +50,9 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		var skipPath func(rel string) bool
 		if isOutwardReader(ctx) {
 			skipPath = knowledge.DocSkipPath(e, knowledge.DocSensitive)
+		}
+		if meetingtools.IsRoomScope(ctx) {
+			skipPath = meetingtools.SkipKBPath(e, skipPath)
 		}
 		var out string
 		switch {
@@ -87,6 +90,9 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 				}
 			}
 			items = filtered
+		}
+		if meetingtools.IsRoomScope(ctx) {
+			items = meetingtools.FilterRoomKBItems(e, a.Kind, items)
 		}
 		if a.Kind == kb.KindRecording {
 			items = s.recordingLines(ctx, e, items, a.Limit)
@@ -134,18 +140,10 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		if err != nil {
 			return "", err
 		}
-		var allowDoc func(string) bool
-		if a.Kind == kb.KindDoc && isOutwardReader(ctx) {
-			allowDoc = func(docID string) bool {
-				it, ok := e.Store.Item(kb.KindDoc, docID)
-				return !ok || !knowledge.DocSensitive(it.Sensitive, it.Category)
-			}
-		}
-		id, hint := e.ResolveEntityID(a.Kind, a.ID, allowDoc)
-		if a.Kind == kb.KindDoc && isOutwardReader(ctx) {
-			if it, ok := e.Store.Item(kb.KindDoc, id); ok && knowledge.DocSensitive(it.Sensitive, it.Category) {
-				return "", fmt.Errorf("%s/%s: %w", a.Kind, a.ID, kb.ErrNotFound)
-			}
+		allowEntity := meetingtools.KBEntityAllow(ctx, e, a.Kind, isOutwardReader(ctx), knowledge.DocSensitive)
+		id, hint := e.ResolveEntityID(a.Kind, a.ID, allowEntity)
+		if allowEntity != nil && !allowEntity(id) {
+			return "", fmt.Errorf("%s/%s: %w", a.Kind, a.ID, kb.ErrNotFound)
 		}
 		d, err := e.Get(a.Kind, id, recentChars)
 		if err != nil {
@@ -156,7 +154,11 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		}
 		var review strings.Builder
 		writeProjectReview(&review, s.lang(ctx), d.ProjectMode, d.Freshness, d.Sources, false)
-		return knowledge.RenderKBGetBounded(
+		render := knowledge.RenderKBGetBounded
+		if isOutwardReader(ctx) {
+			render = knowledge.RenderKBGetOutward
+		}
+		return render(
 			e, a.Kind, d, section, a.Limit, a.MaxBytes, a.Offset, s.location(ctx), s.lang(ctx), review.String(),
 			func(id string, m *kb.Minutes) string { return s.minutesActionLines(ctx, id, m) },
 			func(id string, rc *kb.DayRecap) string { return s.recapActionLines(ctx, id, rc) },
@@ -174,7 +176,10 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		if err := knowledge.DecodeParams(name, args, &a); err != nil {
 			return "", err
 		}
-		if a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
+		if err := kb.ValidateTimelineAckPayload(args); err != nil {
+			return "", err
+		}
+		if a.AckTimelineThrough == nil && a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
 			a.LockLists = new(false)
 		}
 		if check := kbWriteCheckOf(ctx); check != nil {
@@ -218,6 +223,7 @@ func writeProjectReview(b *strings.Builder, lang i18n.Lang, mode string, freshne
 		summary := &kbwire.ProjectFreshness{}
 		if freshness != nil {
 			summary.NeedsReview, summary.TimelineEnd = freshness.NeedsReview, freshness.TimelineEnd
+			summary.TimelineHash = freshness.TimelineHash
 			summary.Fields = make(map[string]kbwire.ProjectFieldFreshness, len(freshness.Fields))
 			for name, field := range freshness.Fields {
 				if field.Cutoff != nil {
@@ -706,14 +712,15 @@ func (s *Service) toolInboxDraft(ctx context.Context, self string, args json.Raw
 }
 
 // recordingsAt is what kb_get adds to calendar item kind/id (meetings or events, id as stored): the recordings matched
-// to it by time (modules/recording/writers/minutes.go matchRecordings), as their calendar item or their imported meeting (#8872), which hold
-// its minutes; "" when there are none.
+// to it (kb.Engine.RecordingsAt: by time, as their calendar item or their imported meeting, #8872, or one of its other
+// join entries, #28748), which hold its minutes; "" when there are none.
 func (s *Service) recordingsAt(ctx context.Context, e *kb.Engine, kind, id string) string {
 	var at []kb.Entry
-	for _, r := range e.Store.Recordings() {
-		if matchedAt(r.Meeting, kind, id) || matchedAt(r.ImportedMeeting, kind, id) {
-			at = append(at, kb.Entry{Kind: kb.KindRecording, ID: string(r.ID), Name: r.Name, Updated: r.StartedAt})
+	for _, r := range e.RecordingsAt(kind, id) {
+		if meetingtools.IsRoomScope(ctx) && !meetingtools.RoomRecordingAllowed(e, string(r.ID)) {
+			continue
 		}
+		at = append(at, kb.Entry{Kind: kb.KindRecording, ID: string(r.ID), Name: r.Name, Updated: r.StartedAt})
 	}
 	if len(at) == 0 {
 		return ""
@@ -724,11 +731,6 @@ func (s *Service) recordingsAt(ctx context.Context, e *kb.Engine, kind, id strin
 		fmt.Fprintf(&b, "- %s · %s %s\n", x.ID, x.Name, x.Extra)
 	}
 	return b.String()
-}
-
-// matchedAt says whether ref names calendar item kind/id (id as stored).
-func matchedAt(ref *recordingwire.MeetingRef, kind, id string) bool {
-	return ref != nil && ref.Kind == recordingwire.MeetingRefKind(kind) && kb.SafeID(string(ref.ID)) == id
 }
 
 // recordingLines is kb_list's first limit recordings newest first (what "the meeting just now" asks for), each saying

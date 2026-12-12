@@ -39,6 +39,19 @@ describe("localSubscriptionQuota", () => {
     expect(localSubscriptionQuota([{ ...sample, stale: true }], "codex", "MacBook")).toBeUndefined();
   });
 
+  it("uses the selected model pool and preserves weekly figures for both families", () => {
+    const account: UsageAccount = { ...sample, provider: "agy", windows: [
+      { label: "7d", window_minutes: 10080, model: "Claude and GPT models", used_percent: 20 },
+      { label: "7d", window_minutes: 10080, model: "Gemini Models", used_percent: 97 },
+      { label: "5h", window_minutes: 300, model: "Gemini Models", used_percent: 10 },
+    ] };
+    const quota = (model: string) => localSubscriptionQuota([account], "agy", "MacBook", { model });
+    expect(weeklyQuota(quota("gemini-4-neon-high"))?.remaining).toBe(3);
+    expect(weeklyQuota(quota("claude-sonnet"))?.remaining).toBe(80);
+    expect(weeklyQuota(quota("unknown"))?.remaining).toBe(80);
+    expect(quota("gemini-4-neon-high")?.quota?.pool_summaries?.map((p) => p.remaining)).toEqual([80, 3]);
+  });
+
   it("matches Antigravity accounts across agy/antigravity aliases and selects the healthiest per-model pool", () => {
     const agyGroupsOnly: UsageAccount = {
       ...sample,
@@ -87,6 +100,45 @@ describe("localSubscriptionQuota", () => {
     };
     expect(weeklyQuota(localSubscriptionQuota([blockedShort], "agy", "MacBook"))).toMatchObject({ remaining: 60, tone: "accent" });
   });
+
+  it("resolves per-launcher Antigravity quota via machine_launchers when multiple accounts exist on one machine", () => {
+    const acctA: UsageAccount = {
+      ...sample,
+      id: "agy-a",
+      provider: "antigravity",
+      name: "Account A",
+      machine_launchers: { box1: ["agy", "agy-acct-a"] },
+      windows: [{ label: "7d", window_minutes: 10080, used_percent: 36, resets_at: future, model: "Gemini Models" }],
+    };
+    const acctB: UsageAccount = {
+      ...sample,
+      id: "agy-b",
+      provider: "antigravity",
+      name: "Account B",
+      machine_launchers: { box1: ["agy-acct-b"] },
+      windows: [{ label: "7d", window_minutes: 10080, used_percent: 99, resets_at: future, model: "Gemini Models" }],
+    };
+    const all = [acctA, acctB];
+
+    expect(weeklyQuota(localSubscriptionQuota(all, "agy", "MacBook", { machineId: "box1", launcherName: "agy" }))).toMatchObject({ remaining: 64, tone: "accent" });
+    expect(weeklyQuota(localSubscriptionQuota(all, "agy", "MacBook", { machineId: "box1", launcherName: "agy-acct-a" }))).toMatchObject({ remaining: 64, tone: "accent" });
+    expect(weeklyQuota(localSubscriptionQuota(all, "agy", "MacBook", { machineId: "box1", launcherName: "agy-acct-b" }))).toMatchObject({ remaining: 1, tone: "red" });
+
+    // Unbound launcher or duplicate binding stays fail-closed (never guesses across accounts).
+    expect(localSubscriptionQuota(all, "agy", "MacBook", { machineId: "box1", launcherName: "agy-other" })).toBeUndefined();
+    expect(localSubscriptionQuota(all, "agy", "MacBook", { machineId: "box2", launcherName: "agy-acct-a" })).toBeUndefined();
+    const dup: UsageAccount = { ...acctB, id: "agy-dup", machine_launchers: { box1: ["agy-acct-a"] } };
+    expect(localSubscriptionQuota([acctA, dup], "agy", "MacBook", { machineId: "box1", launcherName: "agy-acct-a" })).toBeUndefined();
+  });
+
+  it("never borrows another native account's quota if the matching row is missing", () => {
+    const account = { ...sample, provider: "antigravity", machine_launchers: { box1: ["agy@work"] } };
+    const options = { machineId: "box1" };
+    expect(localSubscriptionQuota([account], "agy", "MacBook", { ...options, launcherName: "agy@work" })).toBeDefined();
+    expect(localSubscriptionQuota([account], "agy", "MacBook", { ...options, launcherName: "agy@personal" })).toBeUndefined();
+    expect(localSubscriptionQuota([account], "agy", "MacBook", { ...options, launcherName: "agy" })).toBeUndefined();
+    expect(localLauncherProvider("agy@work")).toBe("agy");
+  });
 });
 
 describe("quotaFetchSkipped", () => {
@@ -110,10 +162,13 @@ describe("quotaFetchSkipped", () => {
     expect(quotaFetchSkipped("claude", { name: "claude", source: "builtin" })).toBe(true);
   });
 
-  it("skips other gatewayless runtime/desktop/external sources", () => {
+  it("skips other gatewayless runtime/desktop/external sources and gatewayless agy wrappers", () => {
     for (const source of ["builtin", "external", "claude_desktop", "codex_app", "agy", "agy-remote", "antigravity-desktop"]) {
       expect(quotaFetchSkipped(`launcher-${source}`, { name: `launcher-${source}`, source })).toBe(true);
     }
+    expect(quotaFetchSkipped("agy-acct-a", { name: "agy-acct-a", source: "path", agent: "agy" })).toBe(true);
+    expect(quotaFetchSkipped("agy-acct-b", { name: "agy-acct-b", source: "zshrc", agent_type: "antigravity" })).toBe(true);
+    expect(quotaFetchSkipped("agy-gw", { name: "agy-gw", source: "path", agent: "agy", base_url: "https://gw.example.com" })).toBe(false);
   });
 
   it("still queries launchers that advertise a gateway, even on a gatewayless-looking source", () => {

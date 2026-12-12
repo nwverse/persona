@@ -141,6 +141,16 @@ func TestOwnerShortLines(t *testing.T) {
 	}
 }
 
+// scannedOf is line as a read keeps it, in target.
+func scannedOf(t *testing.T, target *ownerTarget, line ownerLine) ownerScanned {
+	t.Helper()
+	l, ok := newOwnerScanned(line, target, ownerLineWordsMax)
+	if !ok {
+		t.Fatalf("no row for %+v", line.item)
+	}
+	return l
+}
+
 // Each owner-input record proves one line: a message sent twice from the app and once typed is two app rows and one
 // typed, whichever order they come in.
 func TestOwnerRecordsProveOneLineEach(t *testing.T) {
@@ -152,7 +162,7 @@ func TestOwnerRecordsProveOneLineEach(t *testing.T) {
 	target := &ownerTarget{machine: "mbp", machineName: "MBP", session: "a", title: "web"}
 	sc := &ownerScan{disk: ownerDisk{searched: map[string]bool{"mbp": true}}}
 	for i, d := range []time.Duration{0, time.Minute, 2 * time.Minute} {
-		sc.lines = append(sc.lines, ownerScanned{target: target, line: ownerLine{item: ownerText(i+1, ownerT0.Add(d), words), machine: "mbp", session: "a", typedTurn: true}})
+		sc.lines = append(sc.lines, scannedOf(t, target, ownerLine{item: ownerText(i+1, ownerT0.Add(d), words), machine: "mbp", session: "a", typedTurn: true}))
 	}
 	rows := ownerRowsOf(sc, records, nil, time.UTC)
 	var got []string
@@ -173,15 +183,16 @@ func TestOwnerRowsDropResumeCopies(t *testing.T) {
 	withID := ownerText(9, ownerT0.Add(300*time.Millisecond), words)
 	withID.ClientMsgID = "op-9"
 	sc := &ownerScan{disk: ownerDisk{searched: map[string]bool{"mbp": true, "studio": true}}, lines: []ownerScanned{
-		{target: old, line: ownerLine{item: ownerText(3, ownerT0, words), machine: "mbp", session: old.session, typedTurn: true}},
-		{target: resumed, line: ownerLine{item: withID, machine: "mbp", session: resumed.session, typedTurn: true}},
-		{target: other, line: ownerLine{item: ownerText(4, ownerT0, words), machine: "studio", session: "x", typedTurn: true}},
+		scannedOf(t, old, ownerLine{item: ownerText(3, ownerT0, words), machine: "mbp", session: old.session, typedTurn: true}),
+		scannedOf(t, resumed, ownerLine{item: withID, machine: "mbp", session: resumed.session, typedTurn: true}),
+		scannedOf(t, other, ownerLine{item: ownerText(4, ownerT0, words), machine: "studio", session: "x", typedTurn: true}),
 	}}
 	rows := ownerRowsOf(sc, nil, nil, time.UTC)
 	if len(rows) != 2 {
 		t.Fatalf("rows %+v", rows)
 	}
-	if rows[0].Session != "after-resume" || rows[0].Source != ownerSourceRoute || rows[1].Machine != "Studio" {
+	// The kept copy takes its own place in the window's order: 300 ms after the other computer's line.
+	if rows[1].Session != "after-resume" || rows[1].Source != ownerSourceRoute || rows[0].Machine != "Studio" {
 		t.Fatalf("kept %+v", rows)
 	}
 }
@@ -202,9 +213,16 @@ type ownerPages struct {
 	fail   map[string]bool
 	calls  atomic.Int64
 	before []int
+	hold   chan struct{} // when set, every read waits for it to close
+	mu     sync.Mutex    // items may change between reads
 }
 
 func (p *ownerPages) read(_ context.Context, machine, session string, before int) (ownerPage, error) {
+	if p.hold != nil {
+		<-p.hold
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.calls.Add(1)
 	if p.fail[machine] {
 		return ownerPage{}, errors.New("offline")
@@ -240,22 +258,23 @@ func TestOwnerScanReadsBackToTheWindow(t *testing.T) {
 		{machine: "studio", machineName: "Studio", session: "b", title: "api"},
 		{machine: "laptop", machineName: "Laptop", session: "c", title: "docs"},
 	}
-	sc := ownerScanTargets(context.Background(), targets, from, until, pages.read, map[string]string{"laptop": "Laptop"})
+	sc := ownerScanTargets(context.Background(), targets, from, until, pages.read, map[string]string{"laptop": "Laptop"}, ownerPageBudget)
 	var texts []string
 	for _, l := range sc.lines {
-		texts = append(texts, l.line.item.Text)
+		texts = append(texts, l.verdict.text)
 	}
 	if strings.Join(texts, "|") != "Inside the window.|Also inside." && strings.Join(texts, "|") != "Also inside.|Inside the window." {
 		t.Fatalf("lines %q", texts)
 	}
-	if len(sc.evidence.calls) != 1 || !strings.Contains(sc.evidence.calls[0].words, "inthelookback") {
+	if len(sc.evidence.calls) != 0 || len(sc.evidence.proofs) != 0 {
 		t.Fatalf("calls %+v", sc.evidence.calls)
 	}
-	if strings.Join(sc.unread, "|") != "Laptop: offline|Studio: every read failed" {
-		t.Fatalf("unread %q", sc.unread)
+	// A computer none of whose sessions answered is unread once, as a whole.
+	if got := gapList(sc.unread, ""); strings.Join(got, "|") != "Laptop: offline|Studio: every read failed" {
+		t.Fatalf("unread %q", got)
 	}
-	if len(sc.incomplete) != 1 || !strings.Contains(sc.incomplete[0], "Studio / api") {
-		t.Fatalf("incomplete %q", sc.incomplete)
+	if len(sc.incomplete) != 0 {
+		t.Fatalf("incomplete %q", gapList(sc.incomplete, ""))
 	}
 	// mbp: pages (5,6], (3,4], (1,2]; the last reaches before the lookback and ends the read. studio: one failed read.
 	if n := pages.calls.Load(); n != 4 {
@@ -414,6 +433,7 @@ func TestOwnerMessagesTool(t *testing.T) {
 		},
 	}).start(t)
 	r := New(h)
+	t.Cleanup(r.Close)
 	call := func(args map[string]any) ownerResult {
 		t.Helper()
 		raw, _ := json.Marshal(args)
@@ -431,7 +451,7 @@ func TestOwnerMessagesTool(t *testing.T) {
 	if res.Counts[ownerSourceTyped] != 1 || res.Counts[ownerSourceAgent] != 2 || res.Counts[ownerSourceUnverified] != 1 || res.Total != 2 {
 		t.Fatalf("counts %v total %d", res.Counts, res.Total)
 	}
-	if len(res.Messages) != 1 || res.Messages[0].Machine != "Mac" || res.Messages[0].Title != "Web" || res.NextCursor != "1" ||
+	if len(res.Messages) != 1 || res.Messages[0].Machine != "Mac" || res.Messages[0].Title != "Web" || res.NextCursor == "" ||
 		res.Messages[0].Link != "https://persona.example/s/mac/web" {
 		t.Fatalf("first page %+v next %q", res.Messages, res.NextCursor)
 	}
@@ -444,8 +464,15 @@ func TestOwnerMessagesTool(t *testing.T) {
 		}
 	}
 	// Only the lines nothing read proves went to the disk, with the receiving session's pane.
-	if disk := h.diskList(); len(disk) != 3 || disk[0].Session != "web" || disk[0].Pane != "w1:p2" || disk[0].Lookback != 1800 {
+	// The computers are asked side by side, so in no set order.
+	disk := h.diskList()
+	if len(disk) != 3 {
 		t.Fatalf("asked the disk about %+v", disk)
+	}
+	for _, q := range disk {
+		if q.Session == "web" && (q.Pane != "w1:p2" || q.Lookback != 1800) || q.Session != "web" && q.Session != "box" {
+			t.Fatalf("asked the disk about %+v", disk)
+		}
 	}
 	reads := len(h.readList())
 	next := call(map[string]any{"since": "2026-11-20T00:00:00Z", "until": "2026-12-04T00:00:00Z", "sources": []string{ownerSourceAgent}, "limit": 1, "cursor": res.NextCursor})

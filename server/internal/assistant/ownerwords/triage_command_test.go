@@ -27,6 +27,14 @@ type triageDB struct {
 	*ownerwordstest.Store
 }
 
+// Setting is the settings' (MemStore), else the queue's (the directions the triage reads, #29256).
+func (d triageDB) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if ok, err := d.MemStore.Setting(ctx, key, out); ok || err != nil {
+		return ok, err
+	}
+	return d.Store.Setting(ctx, key, out)
+}
+
 // modelServer is a model that says every line is not a task, counting its calls.
 func modelServer(t *testing.T) (string, *atomic.Int32) {
 	t.Helper()
@@ -130,6 +138,17 @@ func TestTriageCommandChecksTheModelAndWritesNothing(t *testing.T) {
 	if out, err := run("--dry-run", "--model-file", good); err != nil || !strings.Contains(out, "stored launcher.relay / model-a") {
 		t.Errorf("the stored model: %v\n%s", err, out)
 	}
+	// The triage's own record, once it has a provider, is the one it runs on (#28773), Sorting's then aside.
+	if err := mem.PutSetting(ctx, "model_config.owner_words.triage", map[string]any{"revision": 1,
+		"binding": map[string]any{"provider": "launcher.relay", "model": "model-c"}}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run("--dry-run", "--model-file", good); err == nil || !strings.Contains(out, "stored launcher.relay / model-c") {
+		t.Errorf("the triage's own model: %v\n%s", err, out)
+	}
+	if out, err := run("--dry-run", "--model-file", modelFile(t, "launcher.relay", "model-c", url)); err != nil || !strings.Contains(out, "stored launcher.relay / model-c") {
+		t.Errorf("a file naming the triage's own model: %v\n%s", err, out)
+	}
 	if len(st.Rows()) != 0 {
 		t.Errorf("the dry run wrote %d lines", len(st.Rows()))
 	}
@@ -162,5 +181,68 @@ func TestDryRunWithoutOpenedLeavesOutTheTriagesTasks(t *testing.T) {
 		if slices.Contains(opened, task.ID) {
 			t.Errorf("%s is offered", task.ID)
 		}
+	}
+}
+
+// --queue sorts the window's rows of the queue itself, the lines typed into Agents' terminals included, each with its
+// own id, and writes nothing (#28732); without the queue's table it says so.
+func TestDryRunFromTheQueueSortsTerminalLines(t *testing.T) {
+	ctx := context.Background()
+	url, calls := modelServer(t)
+	mem, st := &platformtest.MemStore{}, &ownerwordstest.Store{}
+	if err := mem.PutSetting(ctx, "model_config.inbox.triage", map[string]any{"revision": 1,
+		"binding": map[string]any{"provider": "launcher.relay", "model": "model-a"}}); err != nil {
+		t.Fatal(err)
+	}
+	from := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	put := func(at time.Duration, channel, source, rule, text string) {
+		t.Helper()
+		if _, err := st.PutOwnerUtterance(ctx, db.OwnerUtteranceRow{At: from.Add(at), Channel: channel, MachineID: "mac-1",
+			SessionID: "s-" + text[:4], ItemID: "i-" + text[:4], Text: text, Source: source,
+			Evidence: []byte(`{"rule":"` + rule + `"}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(-time.Hour, db.UtteranceChannelPersona, db.UtteranceSourceOwnerApp, "chat_search_index", "Before the window.")
+	put(time.Hour, db.UtteranceChannelTerminal, db.UtteranceSourceOwnerTyped, "node_report", "Start the load test.")
+	put(2*time.Hour, db.UtteranceChannelPersona, db.UtteranceSourceOwnerApp, "chat_search_index", "Fix the login page.")
+	open := func(_ context.Context, dryRun bool) (ownerwords.BackfillStore, func(), error) {
+		if !dryRun {
+			t.Error("the triage opened the database for writing")
+		}
+		return triageDB{MemStore: mem, Store: st}, func() {}, nil
+	}
+	run := func(extra ...string) (string, error) {
+		var out, errs bytes.Buffer
+		args := append([]string{"triage", "--since", "2026-11-20T00:00:00Z", "--until", "2026-11-21T00:00:00Z"}, extra...)
+		err := ownerwords.Command(ctx, args, &out, &errs, open, nil)
+		return out.String(), err
+	}
+	good := modelFile(t, "launcher.relay", "model-a", url)
+	if _, err := run("--queue"); err == nil || !strings.Contains(err.Error(), "--dry-run") {
+		t.Errorf("--queue without --dry-run: %v", err)
+	}
+	out, err := run("--dry-run", "--queue", "--model-file", good, "--rows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"queue [2026-11-20T00:00:00Z, 2026-11-21T00:00:00Z): 2 rows, 1 of them typed into Agents' terminals",
+		"triage of 2 lines", `"line":"m2","at":"2026-11-20T01:00:00Z","channel":"terminal","rule":"node_report"`,
+		`"line":"m3","at":"2026-11-20T02:00:00Z","channel":"persona"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the output lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Before the window") || calls.Load() != 1 {
+		t.Errorf("a row outside the window, or %d calls for one batch:\n%s", calls.Load(), out)
+	}
+	for _, r := range st.Rows() {
+		if r.TriageState != db.UtteranceStatePending || r.Triage != "" {
+			t.Errorf("the dry run wrote row %d: %s %q", r.ID, r.TriageState, r.Triage)
+		}
+	}
+	st.NoTable = true
+	if _, err := run("--dry-run", "--queue", "--model-file", good); err == nil || !strings.Contains(err.Error(), "no queue") {
+		t.Errorf("a database without the queue: %v", err)
 	}
 }

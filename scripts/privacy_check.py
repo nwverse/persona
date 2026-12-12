@@ -13,7 +13,11 @@ Every mode reads what Git records: a symlink is scanned as its link text, never 
 --range take added, copied, modified, renamed and type-changed files (a file turned into a symlink); the tracked-files
 scan reads a tracked file the worktree lacks (sparse checkout, skip-worktree, deleted but not staged) from the index.
 While a merge is being committed (MERGE_HEAD), --staged takes only what the merge commit adds: the lines new relative
-to every parent (merge_new_lines), never a file staged as a merged branch already recorded it (#27805).
+to every parent (merge_new_lines), never a file staged as a merged branch already recorded it (#27805). An ordinary
+staged commit likewise scans only the lines new relative to HEAD (#28761). --range applies the same rule from the
+merge base to HEAD (#28969); when the range merges a side already known to be on the public mainline, that parent is
+also a reference, so its existing lines are not attributed to the branch. The first commit, added files, unrelated
+histories, binary or gitlink sides and file-mode changes have no comparable old text and are scanned whole.
 
 What counts as private comes from this machine, never from the repo: the values of ~/.config/persona/config.json
 (hosts, hub address, machine names, Apple ids, emails), ~/.config/persona/private-words.txt (one word per line:
@@ -928,14 +932,20 @@ def merge_parents():
 
 
 HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
+BINARY_DIFF = re.compile(rb"^Binary files ", re.M)
 GITLINK = b"160000"
 
 
-def staged_changes(parent):
-    """{path: (status, old mode, new mode, old blob, new blob)} of every staged path that differs from parent, as
-    added, modified, renamed (git's default similarity) or type-changed: a renamed path keeps its old blob, so only
-    what changed in it counts. Deleted and unmerged paths have nothing to scan."""
-    fields = git("diff-index", "--cached", "-z", "-M", "--no-abbrev", parent).split(b"\0")
+def changes_from(parent, target=None):
+    """{path: (status, old mode, new mode, old blob, new blob)} of every path changed from parent to the index
+    (target None) or to commit target, as added, modified, renamed (git's default similarity) or type-changed: a
+    renamed path keeps its old blob, so only what changed in it counts. Deleted and unmerged paths have nothing to
+    scan."""
+    if target is None:
+        command = ["diff-index", "--cached", "-z", "-M", "--no-abbrev", parent]
+    else:
+        command = ["diff", "--raw", "-z", "-M", "--no-abbrev", parent, target]
+    fields = git(*command).split(b"\0")
     changes, i = {}, 0
     while i < len(fields) - 1:
         header = fields[i].split(b" ")
@@ -950,19 +960,90 @@ def staged_changes(parent):
     return changes
 
 
-def added_lines(old, new):
-    """The 1-based line numbers of blob new that are not in blob old (git diff -U0, every file taken as text)."""
-    patch = git("diff", "-U0", "--text", "--no-color", "--no-ext-diff", "--no-textconv", old.decode(), new.decode())
+def added_lines(old, new, *, whole_if_binary=False):
+    """The 1-based line numbers of blob new that are not in blob old (git diff -U0, every file taken as text).
+    whole_if_binary returns None when Git sees a binary side, so the caller scans the whole new content instead of
+    trusting a text hunk for bytes that have no line structure."""
+    force_text = [] if whole_if_binary else ["--text"]
+    patch = git("diff", "-U0", *force_text, "--no-color", "--no-ext-diff", "--no-textconv", old.decode(), new.decode())
+    if whole_if_binary and BINARY_DIFF.search(patch):
+        return None
     return {n for start, count in HUNK.findall(patch)
             for n in range(int(start), int(start) + (1 if count == b"" else int(count)))}
 
 
-def merge_new_lines(parents):
-    """{path: (lines, new path)} of what a merge commit adds: the staged files that differ from every parent, each
-    with the line numbers that are new relative to every parent (the `++` lines of a combined diff; None: every line)
-    and whether no parent has the path. A file staged as one parent recorded it is no change of this commit and
-    absent, so a merge does not answer for what the merged branches already recorded (#27805)."""
-    changes = [staged_changes(parent) for parent in parents]
+def staged_head():
+    """The HEAD commit of an ordinary staged commit, or an empty tree before the first commit: relative to that tree
+    every staged path is an addition and must be scanned whole."""
+    try:
+        return git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    except subprocess.CalledProcessError:
+        empty = subprocess.run(["git", "-C", ROOT, "mktree"], input=b"", capture_output=True, check=True)
+        return empty.stdout.decode().strip()
+
+
+MAIN_REFS = ("refs/heads/main", "refs/heads/master", "refs/remotes/origin/HEAD",
+             "refs/remotes/origin/main", "refs/remotes/origin/master")
+
+
+def is_ancestor(ancestor, descendant):
+    result = subprocess.run(["git", "-C", ROOT, "merge-base", "--is-ancestor", ancestor, descendant],
+                            capture_output=True)
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    raise subprocess.CalledProcessError(result.returncode, result.args)
+
+
+def main_ref_tips(head):
+    """Local/default-branch tips that do not already contain head. A tip containing head includes this very range,
+    so ancestry through it cannot show which merge parent was the public main side (a direct topic-to-main merge
+    would otherwise certify the newly merged topic)."""
+    tips = set()
+    for ref in MAIN_REFS:
+        result = subprocess.run(["git", "-C", ROOT, "rev-parse", "--verify", "-q", ref + "^{commit}"],
+                                capture_output=True)
+        if result.returncode == 1:
+            continue
+        if result.returncode:
+            raise subprocess.CalledProcessError(result.returncode, result.args)
+        tip = result.stdout.decode("ascii").strip()
+        if tip != head and not is_ancestor(head, tip):
+            tips.add(tip)
+    return tips
+
+
+def public_main_parents(base, head):
+    """Merge-commit parents in base..head that are already on a known public mainline. Comparing the range with
+    them as additional references keeps lines that main recorded out of the branch's own additions, even when the
+    supplied base ref is older than the merged main tip. Parent order is irrelevant: only ancestry on an independent
+    main ref certifies a side, so a direct topic-to-main merge does not exclude the topic changes being pushed. The
+    empty tree of unrelated histories is not a commit and has no merge history to read."""
+    if base in EMPTY_TREE.values():
+        return []
+    output = git("rev-list", "--merges", "--parents", base + ".." + head)
+    parents = set()
+    for line in output.decode("ascii").splitlines():
+        fields = line.split()
+        if len(fields) < 3 or not all(GIT_OID.fullmatch(field.encode()) for field in fields):
+            raise ValueError("unexpected git rev-list output")
+        parents.update(fields[1:])
+    if not parents:
+        return []
+    tips = main_ref_tips(head)
+    return sorted(parent for parent in parents
+                  if any(is_ancestor(parent, tip) for tip in tips))
+
+
+def merge_new_lines(parents, target=None, *, whole_mode_changes=False, whole_binary=False):
+    """{path: (lines, new path)} of what a commit adds: the files that differ from every parent in the index (target
+    None) or at commit target, each with the line numbers that are new relative to every parent (the `++` lines of a
+    combined diff; None: every line) and whether no parent has the path. A file staged as one parent recorded it is
+    no change of this commit and absent, so a merge does not answer for what the merged branches already recorded
+    (#27805). whole_mode_changes and whole_binary are the ordinary-commit and range fail-closed fallback for modes
+    and binary sides; merge commits keep their original behavior."""
+    changes = [changes_from(parent, target) for parent in parents]
     found = {}
     for path in changes[0]:
         if not all(path in change for change in changes[1:]):
@@ -970,9 +1051,13 @@ def merge_new_lines(parents):
         lines = None
         for change in changes:
             status, old_mode, new_mode, old, new = change[path]
-            if status == "A" or GITLINK in (old_mode, new_mode) or not old.strip(b"0") or not new.strip(b"0"):
+            if (status == "A" or GITLINK in (old_mode, new_mode) or not old.strip(b"0") or not new.strip(b"0") or
+                    (whole_mode_changes and old_mode != new_mode)):
                 continue  # no text to compare with in this parent: every line is new to it
-            new_here = added_lines(old, new)
+            new_here = added_lines(old, new, whole_if_binary=whole_binary)
+            if new_here is None:
+                lines = None
+                break  # one parent's binary side makes every line new; no intersection can narrow that
             lines = new_here if lines is None else lines & new_here
         new_path = all(change[path][0] in "ACR" for change in changes)
         if lines is None or lines or new_path:
@@ -1050,16 +1135,31 @@ def main():
             governance = {}
     modules = module_paths()
     merge = merge_parents() if staged else None
+    changed = None
     if merge:
         try:
-            merged = merge_new_lines(merge)
+            changed = merge_new_lines(merge)
         except (UnicodeDecodeError, ValueError, subprocess.CalledProcessError):
             sys.exit("privacy_check: cannot read the merge in progress; scan did not complete")
-        files = list(merged)
+        files = list(changed)
     elif staged:
-        files = git("diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z").decode().split("\0")
+        try:
+            # One parent, so only the lines this commit adds to HEAD. Modes and binary sides fall back to the whole
+            # file because a text hunk cannot prove what was already there.
+            changed = merge_new_lines([staged_head()], whole_mode_changes=True, whole_binary=True)
+        except (UnicodeDecodeError, ValueError, subprocess.CalledProcessError):
+            sys.exit("privacy_check: cannot read the staged changes; scan did not complete")
+        files = list(changed)
     elif span:
-        files = git("diff", "--name-only", "--diff-filter=ACMRT", "-z", span[0], span[1]).decode().split("\0")
+        try:
+            # The merge base is the range parent. A parent known to be on an independent public main ref is an extra
+            # reference, so content that entered through a main merge is not re-attributed to the branch when the
+            # supplied base ref is older than the merged main tip.
+            parents = list(dict.fromkeys([span[0], *public_main_parents(span[0], span[1])]))
+            changed = merge_new_lines(parents, span[1], whole_mode_changes=True, whole_binary=True)
+        except (UnicodeDecodeError, ValueError, subprocess.CalledProcessError):
+            sys.exit("privacy_check: cannot read the range changes; scan did not complete")
+        files = list(changed)
     else:
         files = git("ls-files", "-z").decode().split("\0")
     files = list(filter(None, files))
@@ -1119,7 +1219,7 @@ def main():
         public = f.startswith(PUBLIC_DIRS)
         allowed = ([w for w in words if w not in public_words]
                    if public or f in PUBLIC_SITE_DOCS else words)
-        lines, new_path = merged[f] if merge else (None, True)
+        lines, new_path = changed[f] if changed is not None else (None, True)
         for w in problems(f, words) if new_path else ():
             report(f, "path", w)
         if f in SKIP_FILES:
@@ -1146,7 +1246,11 @@ def main():
             except UnicodeDecodeError:
                 bad.append((f, 1, "invalid npm lockfile"))
             else:
-                bad.extend((f, n, kind) for n, kind in npm_lock_problems(lock_text))
+                # Malformed JSON is structural and stays fail-closed. Ordinary staged and range source findings
+                # belong to their recorded line and count only when that line was added or changed; merge commits
+                # keep their existing whole-lockfile validation.
+                bad.extend((f, n, kind) for n, kind in npm_lock_problems(lock_text)
+                           if kind == "invalid npm lockfile" or lines is None or merge is not None or n in lines)
         if modules:
             text = modules.sub("", text)
         published_lines = governance if f in from_git or not os.path.islink(path) else {}

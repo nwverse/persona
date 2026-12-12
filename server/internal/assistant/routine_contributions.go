@@ -18,19 +18,20 @@ func (s *Service) prepareRoutineFacts(ctx context.Context, task *schedule.Task, 
 	if !task.Facts && !task.Report {
 		return false
 	}
+	ctx = s.moduleRuntime.Capture(ctx)
 	var lang string
 	if source, ok := s.ext.(modapi.RoutineContributionSource); ok {
 		day := at.In(s.location(ctx)).Format(time.DateOnly)
 		lang = string(s.botLang(ctx))
 		task.RoutineContributions = source.RoutineContributions(ctx, day, lang)
 	}
-	includeAgedDecisions := task.Facts && task.Repeat == schedule.RepeatDaily && s.briefingOn()
+	facts, briefing := s.moduleKernel(ctx).ScheduleFacts()
+	includeAgedDecisions := task.Facts && task.Repeat == schedule.RepeatDaily && briefing
 	if includeAgedDecisions {
 		task.AgedDecisions = s.agedDecisionBrief(ctx, at)
 	}
 	var base string
-	runner, _ := s.briefingRunner()
-	if preflight, ok := runner.(modapi.ScheduleFactsPreflight); ok && skip != nil && task.AgedDecisions == "" {
+	if preflight, ok := facts.Runner.(modapi.ScheduleFactsPreflight); ok && skip != nil && task.AgedDecisions == "" {
 		var skipped bool
 		base, skipped = preflight.StartUnlessQuiet(ctx, s.briefTaskInfo(ctx, *task), at, skip)
 		if skipped {
@@ -39,6 +40,7 @@ func (s *Service) prepareRoutineFacts(ctx context.Context, task *schedule.Task, 
 	} else {
 		base = s.runFacts(ctx, *task, at)
 	}
+	task.PreparedBriefing = briefing
 	task.FactsText = prompts.RenderRoutineContributions(base, lang, task.RoutineContributions)
 	if includeAgedDecisions {
 		task.FactsText = strings.TrimSpace(task.FactsText + "\n\n" + task.AgedDecisions)
@@ -52,7 +54,7 @@ const routineContributionNoticePrefix = "feed_routine_contributions_"
 // report-only run or a build without the briefing module, use a plain conversation
 // notice. One durable ID covers retries and a manager restart for the same occurrence.
 func (s *Service) writeRoutineContributionNotice(run schedule.ScheduleRun, task schedule.Task) {
-	if len(task.RoutineContributions) == 0 || task.Facts && s.briefingOn() {
+	if len(task.RoutineContributions) == 0 || task.Facts && task.PreparedBriefing {
 		return
 	}
 	var sources []string

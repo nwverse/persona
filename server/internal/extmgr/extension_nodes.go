@@ -119,17 +119,11 @@ func (ps *extensions) keepNodeState(id, version, machine string, st proto.Plugin
 	pn := &ps.nodes
 	pn.mu.Lock()
 	defer pn.mu.Unlock()
-	if !ps.installedAt(id, version) || !ps.nodeIdentityCurrent(id, st.Revision) {
+	current := ps.reg.SnapshotExact(id)
+	if !nodeRevisionActive(current, st.Revision) || version != "" && current.Record.Version != version {
 		return
 	}
 	pn.set(id, machine, st)
-}
-
-// installedAt says whether extension id is installed, in version unless that is "". Asked with nodes.mu held: the
-// registry never takes that lock.
-func (ps *extensions) installedAt(id, version string) bool {
-	p := ps.reg.SnapshotExact(id)
-	return p != nil && (version == "" || p.Record.Version == version)
 }
 
 // set records st; pn.mu is held.
@@ -525,9 +519,8 @@ func extensionNodeIdentity(p *extension.Extension) proto.PluginNodeIdentity {
 	return proto.PluginNodeIdentity{ID: proto.PluginNodeExtensionID(p.Record.ID), StorageID: proto.PluginNodeStorageID(p.Record.StorageKey()), Revision: extensionNodeRevision(p), InstalledAt: extensionIdentityTimestamp(p.Record.InstalledAt)}
 }
 
-func (ps *extensions) nodeIdentityCurrent(id string, revision int64) bool {
-	p := ps.reg.GetExact(id)
-	return p != nil && (extensionNodeRevision(p) == revision || p.Record.StorageID == "" && revision == extensionIdentityTimestamp(p.Record.UpdatedAt))
+func nodeRevisionActive(p *extension.Extension, revision int64) bool {
+	return p != nil && p.Record.Enabled && (extensionNodeRevision(p) == revision || p.Record.StorageID == "" && revision == extensionIdentityTimestamp(p.Record.UpdatedAt))
 }
 
 // checkRenameNodeCapabilities runs before the source guard takes its market lock.
@@ -825,7 +818,7 @@ func (h *Manager) extensionLeaseLoop(ctx context.Context) {
 }
 
 // ExtensionLeaseRenewAge returns how long ago the extension lease loop last completed a round
-// (0 if the loop has not started yet). Exposed on /api/v1/health/deep (#18578 PR-3).
+// (0 if the loop has not started yet). Exposed on /api/v1/health/deep (#18578).
 func (h *Manager) ExtensionLeaseRenewAge() time.Duration {
 	if h == nil {
 		return 0
@@ -1020,7 +1013,7 @@ func (h *Manager) extensionNodeEvent(m *Machine, event string, params json.RawMe
 			return
 		}
 		id := e.ID.String()
-		if !h.extensions.nodeIdentityCurrent(id, e.Revision) {
+		if !nodeRevisionActive(h.extensions.reg.SnapshotExact(id), e.Revision) {
 			return
 		}
 		if hp := h.extensions.get(id); hp != nil && hp.proc != nil && hp.proc.Spec().RPC {

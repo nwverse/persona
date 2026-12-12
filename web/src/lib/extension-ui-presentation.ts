@@ -60,12 +60,21 @@ export function tableRows(item: UIItem): string[][] {
 // ── charts ──────────────────────────────────────────────
 
 /** Each label's stacked bounds of an area chart (each series on the ones before it); not stacked, from zero. */
-export function areaBands(series: readonly ChartSeries[], stacked: boolean): { from: number; to: number }[][] {
+export interface AreaBand {
+  from: number;
+  to: number;
+  /** UI v17: no reading here; neither the band nor its value contributes to a stack or a path. */
+  missing?: boolean;
+}
+
+export function areaBands(series: readonly ChartSeries[], stacked: boolean): AreaBand[][] {
   const n = series[0]?.points.length ?? 0;
   const acc = new Array<number>(n).fill(0);
   return series.map((s) =>
     Array.from({ length: n }, (_, i) => {
-      const v = s.points[i]?.value ?? 0;
+      const p = s.points[i];
+      if (!p || p.missing || !Number.isFinite(p.value)) return { from: stacked ? acc[i] : 0, to: stacked ? acc[i] : 0, missing: true };
+      const v = p.value;
       if (!stacked) return { from: 0, to: v };
       const from = acc[i];
       acc[i] += v;
@@ -90,8 +99,8 @@ export function compactNumber(v: number): string {
   return sign + short(a);
 }
 
-/** A point's value as the chart writes it: the extension's display, else a short number with the unit. */
-export const pointText = (p: ChartPoint, unit?: string) => p.display || `${compactNumber(p.value)}${unit ? ` ${unit}` : ""}`;
+/** A point's value as the chart writes it: a gap is a dash, else the extension's display or a short number with the unit. */
+export const pointText = (p: ChartPoint, unit?: string) => p.missing ? "—" : p.display || `${compactNumber(p.value)}${unit ? ` ${unit}` : ""}`;
 
 /** A linear scale from a domain to a range. */
 export const linear = (d0: number, d1: number, r0: number, r1: number) => (v: number) => (d1 === d0 ? (r0 + r1) / 2 : r0 + ((v - d0) / (d1 - d0)) * (r1 - r0));
@@ -115,6 +124,33 @@ export function niceTicks(min: number, max: number, count = 4, zero = true): { l
   return { lo, hi, ticks };
 }
 
+/**
+ * The value axis of a chart of `kind`. Bars and areas grow from zero, so zero is always in (niceTicks). A line only
+ * compares its points with each other: when they all sit on one side of zero and further from it than they spread (a
+ * weight between 67 and 69 kg, a resting heart rate between 56 and 62), zero would squash them into a flat line at the
+ * top, so the axis hugs them instead, with a little room above and below (never past zero). A line near zero or crossing
+ * it keeps zero in.
+ */
+export function valueAxis(min: number, max: number, kind: string, count = 4): { lo: number; hi: number; ticks: number[] } {
+  if (kind !== "line" || !Number.isFinite(min) || !Number.isFinite(max) || (min <= 0 && max >= 0)) return niceTicks(min, max, count);
+  const span = max - min;
+  const gap = min > 0 ? min : -max;
+  if (gap <= span) return niceTicks(min, max, count);
+  // a flat line: a few percent of its value above and below, so it sits in the middle
+  const pad = span > 0 ? span * 0.15 : Math.abs(max) * 0.05;
+  const lo = min > 0 ? Math.max(0, min - pad) : min - pad;
+  const hi = max < 0 ? Math.min(0, max + pad) : max + pad;
+  // Rounding the ends out to a coarse step can carry them back to zero (1.1–2.1 in steps of 1 is 0–3): take finer
+  // steps until the axis stays on the values' side of zero.
+  const away = (a: { lo: number; hi: number }) => (min > 0 ? a.lo > 0 : a.hi < 0);
+  for (let c = count; c <= count + 8; c++) {
+    const a = niceTicks(lo, hi, c, false);
+    if (away(a)) return a;
+  }
+  // no round step keeps it there (values a hair from zero next to a wide spread): the padded ends as they are
+  return { lo, hi, ticks: niceTicks(lo, hi, count, false).ticks.filter((v) => v >= lo && v <= hi) };
+}
+
 /** Each label's span of the bar (or point) at a label; stacked: positives on positives, negatives under negatives. */
 export interface BarSpan {
   series: number;
@@ -132,7 +168,9 @@ export function barSpans(series: ChartSeries[], stacked: boolean): BarSpan[][] {
     let up = 0;
     let down = 0;
     series.forEach((s, k) => {
-      const v = s.points[i]?.value ?? 0;
+      const p = s.points[i];
+      if (!p || p.missing || !Number.isFinite(p.value)) return;
+      const v = p.value;
       if (!stacked) col.push({ series: k, from: 0, to: v, end: true });
       else if (v >= 0) col.push({ series: k, from: up, to: (up += v), end: false });
       else col.push({ series: k, from: down, to: (down += v), end: false });
@@ -155,9 +193,10 @@ export function chartExtent(series: ChartSeries[], kind: string, stacked: boolea
     kind === "bar" && stacked
       ? barSpans(series, true).flatMap((c) => c.map((b) => b.to))
       : kind === "area" && stacked
-        ? areaBands(series, true).flatMap((s) => s.map((b) => b.to))
-        : series.flatMap((s) => s.points.map((p) => p.value));
-  return vals.length ? [Math.min(...vals), Math.max(...vals)] : [0, 1];
+        ? areaBands(series, true).flatMap((s) => s.filter((b) => !b.missing).map((b) => b.to))
+        : series.flatMap((s) => s.points.filter((p) => !p.missing).map((p) => p.value));
+  const finite = vals.filter(Number.isFinite);
+  return finite.length ? [Math.min(...finite), Math.max(...finite)] : [0, 1];
 }
 
 /** About how wide a label is drawn, in px: CJK one em, the rest about 0.6 em. */
@@ -204,6 +243,9 @@ export function edgeLabels(labels: string[], width: number, px = 10.5, gap = 8):
 }
 
 const TONE_COLOR: Record<UITone, string> = { neutral: "var(--ink-3)", positive: "var(--green)", caution: "var(--orange)", danger: "var(--red)" };
+
+/** A chart annotation or series tone drawn with the same existing role colors. */
+export const chartToneColor = (tone?: string): string => TONE_COLOR[toneOf(tone)];
 
 /**
  * The colors of a chart's series: a tone is its role color (an unknown one neutral); the rest take the web's series

@@ -486,7 +486,7 @@ func (h *memberBusWebPublishHost) ConfirmOutboundOrErr(context.Context, string, 
 func (h *memberBusWebPublishHost) ReadViewHTML(context.Context, string, string, string, int64) (string, string, error) {
 	return "", "", errors.New("unused")
 }
-func (h *memberBusWebPublishHost) Devices(context.Context) []assistantwire.Device {
+func (h *memberBusWebPublishHost) DeviceList(context.Context) []assistantwire.Device {
 	return []assistantwire.Device{{ID: h.machineID, Name: "Entry Workstation", Online: true}}
 }
 func (h *memberBusWebPublishHost) PhysicalDevices() filetransfer.Physical     { return nil }
@@ -1180,7 +1180,7 @@ func TestArtifactsTwoHubAgyDesktopWebPublish(t *testing.T) {
 	nodeDone := make(chan struct{})
 	go func() {
 		defer close(nodeDone)
-		_ = n.Serve(nodeCtx, nodeIn, nodeOut)
+		_ = node.ServeStandalone(nodeCtx, n, node.DefaultLocalConfig(), nodeIn, nodeOut)
 	}()
 	hubPeerDone := make(chan struct{})
 	go func() {

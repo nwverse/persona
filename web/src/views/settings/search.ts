@@ -2,8 +2,6 @@ import { mailReading } from "../../lib/mail";
 import { t } from "../../i18n";
 import { LOCAL_SHORTCUTS, SHORTCUTS } from "../../lib/shortcut-catalog";
 import { enabledSettingsSearch, registeredModules } from "../../core/module-host";
-import { enabledSettingsTabs } from "../../core/module-settings";
-import { MODULE_FEATURES_ID } from "../../core/module-features";
 import { integrationSearchGroups, integrationSearchKeywords } from "./integrations-registration";
 import { isLegacyIntegrationTab } from "../../lib/deep-links";
 import { tabInfo, TABS, type Tab } from "./nav";
@@ -73,6 +71,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "appearance", group: t("ui-look.turn_loading"), anchor: "turn-loading" },
   { tab: "appearance", group: t("ui-look.turn_loading_icon"), hint: words(t("ui-look.turn_loading_icon_auto"), t("ui-look.turn_loading_icon_persona"), t("ui-look.turn_loading_icon_arc"), t("ui-look.turn_loading_icon_ring"), t("ui-look.turn_loading_icon_grid"), t("ui-look.turn_loading_icon_pulse")), anchor: "turn-loading-icon" },
   { tab: "appearance", group: t("ui-look.turn_loading_surface"), hint: words(t("ui-look.turn_loading_surface_plain"), t("ui-look.turn_loading_surface_capsule"), t("ui-look.turn_loading_surface_glow")), anchor: "turn-loading-surface" },
+  { tab: "appearance", group: t("ui-look.assistant_token_speed"), hint: words(t("ui-look.assistant_token_speed_hint"), "tps", "tok/s", "token speed"), anchor: "assistant-token-speed" },
   { tab: "appearance", group: t("ui-look.conversation_topics_bar"), hint: t("ui-look.conversation_topics_bar_hint"), anchor: "conversation-topics-bar" },
   { tab: "appearance", group: t("ui-look.nav_rail_side"), hint: words(t("ui-look.nav_rail_side_right"), t("ui-look.nav_rail_side_left"), t("ui-look.nav_rail_side_hint")), anchor: "nav-rail-side" },
   // General › Translation (its language and what it translates show once it is on)
@@ -99,7 +98,24 @@ const SHARED_INDEX: SearchGroup[] = [
   // Advanced
   { tab: "general", group: t("approval-impact.setting"), hint: t("approval-impact.hint"), anchor: "outward-confirmation" },
   // the assistant's profile
-  { tab: "persona", group: t("settings-inbox-twin.title"), hint: t("settings-inbox-twin.search"), anchor: "inbox-twin" },
+  {
+    tab: "persona",
+    group: t("settings-inbox-twin.title"),
+    hint: words(
+      t("settings-inbox-twin.search"),
+      t("settings-inbox-twin.auto_start_agent_title"),
+      t("settings-inbox-twin.auto_start_delay_title"),
+      t("settings-inbox-twin.off_hours_only_title"),
+      t("settings-inbox-twin.off_hours_delay_title"),
+      t("settings-inbox-twin.concurrency_title"),
+      t("settings-inbox-twin.group_debounce_title"),
+      t("settings-inbox-twin.dm_debounce_title"),
+      t("settings-inbox-twin.active_chat_cooldown_title"),
+      t("settings-inbox-twin.session_reuse_title"),
+      t("settings-inbox-twin.advanced_title"),
+    ),
+    anchor: "inbox-twin",
+  },
   { tab: "persona", group: t("settings-assistantsettings.routines"), hint: t("settings-assistantsettings.proactive_title"), anchor: "routines" },
   { tab: "persona", group: t("assistant-watches.title"), hint: t("settings-assistantsettings.proactive_title"), anchor: "watches" },
   { tab: "persona", group: t("settings-assistantsettings.quiet_tasks"), anchor: "quiet-tasks" },
@@ -165,16 +181,12 @@ const SHARED_INDEX: SearchGroup[] = [
     ),
     anchor: "task-attention",
   },
-  {
-    tab: "persona",
-    group: t("settings-features.manager_modules_title"),
-    hint: words(
-      t("settings-labs.personal_todos_module_title"),
-      t("settings-labs.task_workspace_module_title"),
-      t("settings-features.manager_modules_search_hint"),
-    ),
-    anchor: "manager-modules",
-  },
+  { tab: "integrations", group: t("settings-nav.tab_integrations"), hint: words(
+    t("settings-features.features_group"), t("settings-features.manager_modules_title"),
+    t("settings-features.manager_modules_search_hint"),
+  ), anchor: "integrations" },
+  { tab: "integrations", sub: "builtin_module:personal-todos", group: t("settings-labs.personal_todos_module_title"), hint: t("settings-labs.personal_todos_module_hint"), anchor: "" },
+  { tab: "integrations", sub: "builtin_module:task-workspace", group: t("settings-labs.task_workspace_module_title"), hint: t("settings-labs.task_workspace_module_hint"), anchor: "" },
   {
     tab: "persona",
     group: t("settings-assistantsettings.agents_title"),
@@ -212,11 +224,20 @@ const SHARED_INDEX: SearchGroup[] = [
     group: path(t("settings-assistantsettings.advanced_automation"), t("settings-assistantsettings.orchestration_policy")),
     hint: words(
       t("settings-assistantsettings.orchestration_policy_guided"),
-      t("settings-assistantsettings.orchestration_policy_model_led"),
       t("settings-assistantsettings.orchestration_policy_autonomous"),
     ),
     anchor: "orchestration-policy",
   },
+  ...([
+    ["prompt_runtime_slim", "prompt-runtime-slim"],
+    ["prompt_context_dedup", "prompt-context-dedup"],
+    ["prompt_worker_slim", "prompt-worker-slim"],
+  ] as const).map(([key, anchor]): SearchGroup => ({
+    tab: "persona",
+    group: path(t("settings-assistantsettings.advanced_automation"), t(`settings-assistantsettings.${key}`)),
+    hint: words(t(`settings-assistantsettings.${key}_hint`), t("settings-assistantsettings.prompt_slim_with_autonomous")),
+    anchor,
+  })),
   { tab: "persona", group: t("settings-assistantsettings.default_permissions"), hint: words(t("settings-directionnotes.title"), t("settings-directionnotes.permissions")), anchor: "default-permissions" },
   { tab: "persona", group: t("settings-assistantsettings.readonly_mode"), anchor: "readonly-mode" },
   { tab: "persona", group: t("settings-assistantsettings.approval_mirror_main"), anchor: "approval-mirror-main" },
@@ -231,13 +252,14 @@ const SHARED_INDEX: SearchGroup[] = [
     anchor: "owner-reply-approval",
   },
   { tab: "persona", group: t("settings-standing.title"), anchor: "standing-authorizations" },
-  { tab: "persona", group: t("settings-assistantsettings.meeting_attendance"), hint: t("settings-assistantsettings.meetings_title"), anchor: "meetings" },
-  { tab: "persona", group: t("settings-assistantsettings.meeting_quiet_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
-  { tab: "persona", group: t("settings-assistantsettings.meeting_limit_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
-  { tab: "persona", group: t("settings-assistantsettings.meeting_quiet_auto_end"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
-  { tab: "persona", group: t("settings-assistantsettings.dictation_engine"), anchor: "voice-dictation" },
-  { tab: "persona", group: t("settings-assistantsettings.dictation_service"), anchor: "voice-dictation" },
-  { tab: "persona", group: t("settings-assistantsettings.recordings_title"), hint: words(t("settings-assistantsettings.recording_days"), t("settings-assistantsettings.recording_audio_days"), t("settings-assistantsettings.recording_text_days"), t("settings-assistantsettings.minutes_days")), anchor: "recordings" },
+  { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_attendance"), hint: t("settings-assistantsettings.meetings_title"), anchor: "meetings" },
+  { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_quiet_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
+  { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_limit_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
+  { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_quiet_auto_end"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
+  { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_transcription_title"), hint: words(t("settings-assistantsettings.meeting_service"), t("settings-assistantsettings.meeting_glossary")), anchor: "meetings" },
+  { tab: "integrations", sub: "builtin_module:voice", group: t("settings-assistantsettings.dictation_engine"), anchor: "voice-dictation" },
+  { tab: "integrations", sub: "builtin_module:voice", group: t("settings-assistantsettings.dictation_service"), anchor: "voice-dictation" },
+  { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.recordings_title"), hint: words(t("settings-assistantsettings.recording_days"), t("settings-assistantsettings.recording_audio_days"), t("settings-assistantsettings.recording_text_days"), t("settings-assistantsettings.minutes_days")), anchor: "recordings" },
   { tab: "persona", group: t("settings-assistantsettings.knows_title"), hint: words(t("settings-assistantsettings.about_me"), t("settings-assistantsettings.memory")), anchor: "knows" },
   { tab: "persona", group: t("settings-assistantsettings.memory_dreaming"), hint: t("settings-assistantsettings.memory_dreaming_hint"), anchor: "memory-dreaming" },
   { tab: "persona", group: t("settings-assistantsettings.idle_auto_rotate"), hint: t("settings-assistantsettings.idle_auto_rotate_hint"), anchor: "main-auto-rotate" },
@@ -247,7 +269,8 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-assistantsettings.task_lessons"), hint: t("settings-assistantsettings.task_lessons_hint"), anchor: "task-lessons" },
   { tab: "persona", group: t("settings-repositories.title"), anchor: "repositories" },
   { tab: "persona", group: t("settings-repositories.mirror_defaults_title"), hint: t("settings-repositories.mirror_defaults_mode_hint"), anchor: "repository-mirror-defaults" },
-  { tab: "persona", group: t("settings-skills.title"), anchor: "skills" },
+  // Each skill row carries its pin state as a pill: manually pinned, or the default folded state (#28673).
+  { tab: "persona", group: t("settings-skills.title"), hint: words(t("settings-v2.cap_manual_pinned"), t("settings-v2.cap_default_folded")), anchor: "skills" },
   { tab: "persona", group: t("settings-assistantsettings.machine"), hint: t("settings-assistantsettings.runs_on_title"), anchor: "runs-on-machine" },
   { tab: "persona", group: t("settings-assistantsettings.cwd"), anchor: "runs-on-cwd" },
   { tab: "persona", group: t("settings-assistantsettings.main_place"), anchor: "runs-on" },
@@ -316,9 +339,12 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "labs", group: path(t("settings-labs.todo_detail_area"), t("settings-labs.todo_detail_title")), anchor: "todo-detail-layout-lab" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.verify_drawer_title")), anchor: "verify-drawer-lab" },
   { tab: "labs", group: path(t("settings-labs.area_task_reviews"), t("settings-labs.review_report_title")), anchor: "review-report-lab" },
+  { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.session_insights_title")), hint: t("settings-labs.session_insights_hint"), anchor: "session-insights-lab" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.timeline_highlights_title")), anchor: "configuration-assistant-timeline-highlights-timeline_highlights" },
+  { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.readable_work_rows_title")), hint: t("settings-labs.readable_work_rows_hint"), anchor: "readable-work-rows-lab" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.collaboration_roles_title")), anchor: "configuration-assistant-collaboration-roles-collaboration_roles" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.agents_highlights_title")), anchor: "configuration-assistant-agents-highlights-agents_highlights" },
+  { tab: "labs", group: path(t("settings-labs.area_knowledge"), t("settings-labs.kb_topic_tree_title")), hint: t("settings-labs.kb_topic_tree_hint"), anchor: "configuration-kb-topic-tree-topic_tree" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.worktree_build_cache_title")), hint: t("settings-labs.worktree_build_cache_hint"), anchor: "configuration-assistant-worktree-build-cache-worktree_build_cache" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.terminal_renderer")), hint: words(t("settings-labs.terminal_renderer_standard"), t("settings-labs.terminal_renderer_webgl")), anchor: "configuration-terminal-renderer" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.terminal_local_output_title")), hint: t("settings-labs.terminal_local_output_hint"), anchor: "configuration-terminal-local-output-local_output" },
@@ -354,14 +380,13 @@ const SHARED_INDEX: SearchGroup[] = [
   },
 ];
 
-/** General › Optional features follows the registry, including modules switched off on this browser. */
-function moduleSwitchEntries(): SearchGroup[] {
-  const modules = registeredModules();
-  if (!modules.length) return [];
-  return [
-    { tab: "general", group: t("settings-features.features_group"), hint: t("settings-features.area_features"), anchor: `configuration-${MODULE_FEATURES_ID}-modules` },
-    ...modules.map((d): SearchGroup => ({ tab: "general", group: d.title(), hint: d.description(), anchor: `configuration-${MODULE_FEATURES_ID}-${d.id}` })),
-  ];
+/** A hidden browser interface is still discoverable through the module's integration detail. */
+function moduleDetailEntries(): SearchGroup[] {
+  return registeredModules().map((d) => ({
+    tab: "integrations", sub: `builtin_module:${d.id}`, group: d.title(), anchor: "",
+    hint: words(d.description(), t("settings-integrations.hide_in_browser_title"),
+      ...(d.settingsTabs ?? []).flatMap((tab) => [tab.label(), tab.hint()])),
+  }));
 }
 
 /** Settings search entries contributed by enabled feature modules inside core Settings categories. */
@@ -388,14 +413,8 @@ export function searchSettings(
 ): { tabs: Tab[]; groups: SearchGroup[] } {
   const q = fold(query);
   if (!q) return { tabs: [], groups: [] };
-  const featureEntries = moduleSwitchEntries();
-  const [features] = featureEntries;
-  // The exact group name and its short alias both open General. The broader category hints can also contain "features".
-  if (features && [features.group, features.hint].some((label) => label && fold(label) === q)) {
-    return { tabs: [], groups: [features] };
-  }
   const has = (...texts: (string | undefined)[]) => texts.some((s) => s && fold(s).includes(q));
-  const searchableTabs = [...TABS, ...enabledSettingsTabs().map((m) => m.key)].filter((k) => !isLegacyIntegrationTab(k));
+  const searchableTabs = TABS.filter((k) => !isLegacyIntegrationTab(k));
   const tabMatches = (k: Tab) => {
     const info = tabInfo(k);
     if (has(info.label, info.hint)) return true;
@@ -413,6 +432,6 @@ export function searchSettings(
   const showMailbox = mailReading().kind === "full";
   return {
     tabs: searchableTabs.filter(tabMatches),
-    groups: [...indexed, ...moduleSearchEntries(), ...featureEntries].filter((g) => (g.anchor !== "mail" || showMailbox) && has(g.group, g.hint)),
+    groups: [...indexed, ...moduleSearchEntries(), ...moduleDetailEntries()].filter((g) => (g.anchor !== "mail" || showMailbox) && has(g.group, g.hint)),
   };
 }

@@ -413,6 +413,7 @@ func (svc *Service) archivedInventory(ctx context.Context, machine string) ([]pr
 func (svc *Service) archiveInventory(ctx context.Context, machine string, list []proto.Session, mark uint64) ([]proto.Session, bool, error) {
 	list, changed, err := svc.archivedSessions(ctx, machine, list, mark)
 	svc.foldInventory(machine, list)
+	svc.decorateConversationWork(machine, list)
 	return list, changed, err
 }
 
@@ -638,10 +639,10 @@ func (svc *Service) decorated(machine string) []proto.Session {
 	return svc.withoutHubDeleted(machine, list)
 }
 
-// decoratedInto is decorated with the machine's rows copied into buf's array instead of a new one (liveLoop's own
-// list of the machine from its last round, fleetInputsInto). The node's rows overwrite the array's whole before they
-// are decorated. If the read fails, omit the machine from this round without replacing its marks or fold with an
-// empty inventory. A later round reads it again, using the same buffer.
+// decoratedInto is decorated with the machine's rows copied into buf's array instead of a new one (the live loop's
+// own list of the machine from its last round, fleetlive's fleetInputsInto). The node's rows overwrite the array's
+// whole before they are decorated. If the read fails, omit the machine from this round without replacing its marks
+// or fold with an empty inventory. A later round reads it again, using the same buffer.
 func (svc *Service) decoratedInto(machine string, buf []proto.Session) []proto.Session {
 	mark := svc.archiveMark() // before the list is read, as archivedInventory
 	if buf == nil {

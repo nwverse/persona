@@ -86,6 +86,8 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		return DecisionIrreversible
 	}
 	switch key {
+	case "assistant.delivery_gate", "assistant.done_needs_delivery":
+		return DecisionInPerson
 	case "assistant.recording_audio_days",
 		"assistant.recording_text_days",
 		"assistant.recording_days",
@@ -100,9 +102,10 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		return DecisionInPerson
 	}
 
-	// 3: outward identity and reply-relay behavior.
+	// 3: outward identity, voice gate, and reply-relay behavior.
 	switch key {
 	case "assistant.outbound_identity",
+		"assistant.outbound_voice_gate",
 		"assistant.chat_reply_relay",
 		"assistant.chat_reply_relay_muted_chats":
 		return DecisionOutward
@@ -151,7 +154,7 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		return DecisionOwnerKnows
 	}
 
-	// 1: goals, direction prompts, delivery quality bar, autonomy/trust rules, and supervision policy.
+	// 1: goals, direction prompts, autonomy/trust rules, and supervision policy.
 	return DecisionDirection
 }
 

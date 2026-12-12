@@ -120,9 +120,10 @@ function onRequest(msg) {
     case 'session/set_mode':
       setModeSeen++
       if (setModeGate2 && setModeSeen === 1) {
-        answer({})
-        // Simulate a native mode drift after openSession so runTurn must re-apply mode and hit the 2nd-call gate.
+        // Send the drift before the response so it is observed while the first set_mode call is still
+        // completing. Its completion must not erase the update; runTurn then re-applies mode at the 2nd-call gate.
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params?.sessionId, update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' } } })
+        answer({})
         return
       }
       if (setModeGate2 && setModeSeen === 2) {
@@ -152,6 +153,8 @@ function onRequest(msg) {
     case 'session/prompt': {
       const sessionId = params.sessionId
       const text = params.prompt?.find((b) => b.type === 'text')?.text || ''
+      // agy's answer for an account out of quota, which makes the companion replace the worker once idle.
+      if (text === 'quota') return send({ jsonrpc: '2.0', id, error: { code: -32603, message: 'RESOURCE_EXHAUSTED (code 429): Individual quota reached.' } })
       if (text.includes('hold') || text === 'ask') {
         turns.set(sessionId, { id })
         if (text === 'ask') askPermission(sessionId)

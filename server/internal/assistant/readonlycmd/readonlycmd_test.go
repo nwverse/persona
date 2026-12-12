@@ -812,3 +812,193 @@ func TestReadonlyCmdGHSearchRepoLabelStatusGitCherryAndGrepDevices(t *testing.T)
 		})
 	}
 }
+
+func TestReadonlyCmdPasteFmtSysInfoAndDiffOptions(t *testing.T) {
+	cwd := "/code/app"
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"diff -uN", `diff -uN a.txt b.txt`},
+		{"diff --new-file --ignore-tab-expansion", `diff --new-file --ignore-tab-expansion a.txt b.txt`},
+		{"diff -E --tabsize space", `diff -E --tabsize 4 a.txt b.txt`},
+		{"diff --tabsize inline", `diff --tabsize=8 a.txt b.txt`},
+		{"paste serial delimiter pipe", `cat names.txt | paste -sd ',' -`},
+		{"paste two files", `paste a.txt b.txt`},
+		{"paste long flags", `paste --serial --delimiters=, a.txt`},
+		{"fmt width space", `fmt -w 80 README.md`},
+		{"fmt bundled short flags", `fmt -su -w72 README.md`},
+		{"fmt long flags", `fmt --width=72 --prefix='# ' --uniform-spacing README.md`},
+		{"whoami", `whoami`},
+		{"uptime bare", `uptime`},
+		{"uptime pretty", `uptime -p`},
+		{"uptime since", `uptime --since`},
+		{"nproc bare", `nproc`},
+		{"nproc all", `nproc --all`},
+		{"nproc ignore space", `nproc --ignore 1`},
+		{"nproc ignore inline", `nproc --ignore=2`},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			if !Safe(raw, cwd) {
+				t.Fatalf("expected safe readonly command to be allowed: %q", tc.cmd)
+			}
+		})
+	}
+
+	blocked := []struct {
+		name string
+		cmd  string
+	}{
+		{"diff -r still blocked", `diff -ruN a b`},
+		{"diff --tabsize missing value", `diff --tabsize`},
+		{"diff -N secret file", `diff -N a.txt .env`},
+		{"paste secret file", `paste a.txt .env`},
+		{"paste traversal", `paste ../secret.txt`},
+		{"paste -d missing value", `paste -d`},
+		{"fmt -p BSD/GNU arity mismatch blocked", `fmt -p README.md`},
+		{"fmt secret file", `fmt -w 80 .env`},
+		{"fmt --width missing value", `fmt --width`},
+		{"whoami positional arg", `whoami extra`},
+		{"whoami flag", `whoami -a`},
+		{"uptime positional arg", `uptime extra`},
+		{"uptime unknown flag", `uptime -V`},
+		{"uptime --pretty inline value", `uptime --pretty=1`},
+		{"nproc positional arg", `nproc extra`},
+		{"nproc --ignore missing value", `nproc --ignore`},
+		{"nproc --all inline value", `nproc --all=1`},
+		{"nproc unknown short flag", `nproc -a`},
+	}
+	for _, tc := range blocked {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			if Safe(raw, cwd) {
+				t.Fatalf("expected unsafe command to be blocked: %q", tc.cmd)
+			}
+		})
+	}
+}
+
+func TestReadonlyCmdEchoPrintfBoolChecksumsTabsDateHostnameID(t *testing.T) {
+	cwd := "/code/app"
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"echo bare", `echo`},
+		{"echo separator in git chain", `git status && echo "---" && git log -n 5 --oneline`},
+		{"echo -n literal", `echo -n "hello world"`},
+		{"printf format literal", `printf '%s\n' a b`},
+		{"printf string and integer", `printf '%s: %d (%.1f%%)\n' count 42 99.5`},
+		{"printf bare dash format", `printf -`},
+		{"printf end of options dash format", `printf -- '-v %s\n' ok`},
+		{"rg fallback with true", `rg -n TODO src/ || true`},
+		{"grep fallback with true", `grep -n foo main.go || true`},
+		{"git diff quiet with false", `git diff --quiet && false`},
+		{"sha1sum workspace file", `sha1sum go.mod`},
+		{"sha512sum workspace file binary", `sha512sum -b go.mod`},
+		{"expand tabs space", `expand -t 4 README.md`},
+		{"expand initial and tabs long", `expand --initial --tabs=2 README.md`},
+		{"unexpand stdin pipeline", `cat README.md | unexpand -a -t 4`},
+		{"unexpand long flags", `unexpand --first-only --tabs 4 README.md`},
+		{"date bare", `date`},
+		{"date unix timestamp format", `date +%s`},
+		{"date utc iso seconds", `date -u -Iseconds`},
+		{"date utc format", `date -u '+%Y-%m-%dT%H:%M:%SZ'`},
+		{"date rfc email", `date -R`},
+		{"date iso-8601 inline", `date --iso-8601=minutes`},
+		{"date rfc-3339 inline", `date --rfc-3339=seconds`},
+		{"date rfc-3339 space", `date --rfc-3339 date`},
+		{"hostname bare", `hostname`},
+		{"hostname short", `hostname -s`},
+		{"hostname fqdn long", `hostname --fqdn`},
+		{"hostname all ip addresses", `hostname -I`},
+		{"id bare", `id`},
+		{"id user name bundled", `id -un`},
+		{"id real group", `id -rg`},
+		{"id groups long", `id --groups --name`},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			if !Safe(raw, cwd) {
+				t.Fatalf("expected safe readonly command to be allowed: %q", tc.cmd)
+			}
+		})
+	}
+
+	blocked := []struct {
+		name string
+		cmd  string
+	}{
+		{"echo var expansion still blocked", `echo "$HOME"`},
+		{"echo redirect to file still blocked", `echo hi > out.txt`},
+		{"printf bare", `printf`},
+		{"printf dash dash only", `printf --`},
+		{"printf -v var assign", `printf -v PATH /tmp`},
+		{"printf -v attached var assign", `printf -vPATH /tmp`},
+		{"printf bundled zsh -rv", `printf -rv PATH /tmp`},
+		{"printf zsh history -s", `printf -s hi`},
+		{"printf zsh fd -u", `printf -u 2 hi`},
+		{"printf arithmetic RCE subscript", `printf '%d' 'a[$(id)]=1'`},
+		{"printf arithmetic RCE PATH subscript", `printf '%d' 'PATH[$(id)]'`},
+		{"printf arithmetic var assign", `printf '%d' 'PATH=0'`},
+		{"printf arithmetic env exfil", `printf '%d' '#HOME'`},
+		{"printf arithmetic reuse second cycle", `printf '%s %d\n' ok 1 next 'PATH=0'`},
+		{"printf dynamic width star", `printf '%*s' 'PATH[$(id)]' x`},
+		{"printf dynamic precision star", `printf '%.*s' 'PATH[$(id)]' x`},
+		{"printf positional specifier", `printf '%1$s' x`},
+		{"printf %n var write", `printf 'hi%n' PATH`},
+		{"printf %n RCE subscript", `printf 'x%n' 'a[$(id)]'`},
+		{"printf dash dash still checks format %d", `printf -- '%d' 'PATH[$(id)]'`},
+		{"printf dash dash still checks %n", `printf -- 'hi%n' PATH`},
+		{"printf unicode escape %d RCE", `printf '\u0025d\n' 'PATH[$(id)]'`},
+		{"printf wide unicode escape %d RCE", `printf '\U00000025d\n' 'PATH[$(id)]'`},
+		{"printf unicode escape %n var write", `printf '\u0025n' PATH`},
+		{"printf mixed %s and unicode escape %d", `printf '%s \u0025d\n' ok 'PATH[$(id)]'`},
+		{"printf ksh braced unicode escape %d", `printf '\u{25}d\n' 'a[$(id)]'`},
+		{"printf hex escape", `printf '\x25d\n' 'PATH[$(id)]'`},
+		{"printf octal escape", `printf '\045d\n' 'PATH[$(id)]'`},
+		{"printf escaped backslash before %d still checked", `printf '\\%d\n' 'PATH[$(id)]'`},
+		{"printf trailing backslash", `printf 'abc\'`},
+		{"printf trailing lone percent", `printf '%'`},
+		{"true with extra arg", `true extra`},
+		{"false with extra arg", `false extra`},
+		{"sha1sum check mode", `sha1sum -c checksums.txt`},
+		{"sha1sum secret file", `sha1sum .env`},
+		{"sha512sum check mode", `sha512sum --check checksums.txt`},
+		{"sha512sum traversal", `sha512sum ../secret.txt`},
+		{"expand secret file", `expand .env`},
+		{"expand missing tabs value", `expand -t`},
+		{"expand unknown flag", `expand -x README.md`},
+		{"expand option after operand", `expand README.md -t 4`},
+		{"unexpand secret file", `unexpand .env`},
+		{"unexpand traversal", `unexpand ../secret.txt`},
+		{"unexpand missing tabs value", `unexpand --tabs`},
+		{"date set clock -s", `date -s 2020-01-01`},
+		{"date set clock positional", `date 0101000020`},
+		{"date file read -f", `date -f /etc/passwd`},
+		{"date file stat -r", `date -r /etc/passwd`},
+		{"date -d BSD/GNU mismatch", `date -d yesterday`},
+		{"date space-separated -I", `date -I date`},
+		{"date invalid -I spec", `date -Ibogus`},
+		{"date invalid --rfc-3339 spec", `date --rfc-3339=bogus`},
+		{"date --rfc-3339 missing arg", `date --rfc-3339`},
+		{"date duplicate format", `date +%s +%Y`},
+		{"hostname set positional", `hostname newname`},
+		{"hostname file -F", `hostname -F /etc/hostname`},
+		{"hostname multiple flags", `hostname -s -f`},
+		{"id positional username", `id root`},
+		{"id unknown flag -Z", `id -Z`},
+		{"id inline long value", `id --user=1`},
+	}
+	for _, tc := range blocked {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]string{"command": tc.cmd})
+			if Safe(raw, cwd) {
+				t.Fatalf("expected unsafe command to be blocked: %q", tc.cmd)
+			}
+		})
+	}
+}

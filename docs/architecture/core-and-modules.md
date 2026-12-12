@@ -45,9 +45,9 @@ a host refuses a contribution the manifest does not name. Where an extension poi
 name (#13400 to #13403), so built-in modules and extensions share one registry shape and a module can later become an
 extension.
 
-**A disabled or excluded module is absent.** That is the contract: its routes answer 404, its tools and feature flags
-are not announced, it runs no loop, its settings keys stay stored but are hidden, and its tables stay. The core without
-modules is a tested product.
+**A disabled or excluded module contributes nothing.** Its routes, tools, feature flags and loops are withdrawn. Its
+settings and tables stay. Core can continue to serve retained data through its own routes and finish work the manager
+already accepted. The core without modules is a tested product.
 
 What the server enforces today is only the slots it serves (see "Slots" below): a module's settings are hidden but
 stay stored, its routine facts are gone (the routine opens with none), and its tables stay, since no module owns one
@@ -58,7 +58,7 @@ yet. A module that declares a slot the host does not serve is not loaded.
 `schema/module-classification.txt` (#13843) is the one list of what is Persona Core and what belongs to a module. It
 classifies every unit as `core` or a module id: each Go package directory under `server/` and `sdk/go/`, each Apple
 directory `apple/<name>`, `apple/Persona/<name>` and `apple/Packages/<name>`, each Gradle project
-`android/settings.gradle.kts` includes, and each directory under `web/src`. A unit that is a
+`android/settings.gradle.kts` includes, and each directory under `web/src` or `harmony/entry/src/main/ets`. A unit that is a
 module's future home gets the module id even while it still lives in a core path (`server/internal/lark` is `lark`), so
 the list shows how far each module is from its own directory.
 
@@ -84,15 +84,17 @@ file; the server, web and Android guards still key on their module roots.
 | Provider seams | `server/internal/builtinext` | What the core needs of a module that runs as a built-in extension program, declared by the core and provided by the composition root (see "Provider seams") |
 | Host | `server/internal/assistant/kernel` | Loads the modules compiled in and switched on, serves `modapi.Host` to each, and answers the core's questions about what they added |
 
-The core asks the kernel (`s.modules` in package assistant, `server/internal/assistant/modules.go`), never a module's
-package. A module may later keep its own prompts in its own tree, under the same rules as `server/internal/prompts/`
+The core reads the manager's module runtime snapshot (`server/internal/assistant/modruntime`), which contains the
+kernel's index of active contributions. A module may later keep its own prompts in its own tree, under the same rules as `server/internal/prompts/`
 (#13430, decision 5); none does yet.
 
 ### Loading
 
-The manager loads modules once, in `assistant.New`, before `New` returns. Core routes are registered first so their real
-patterns reserve the core namespace. Module registration finishes during construction; background jobs start only with
-`Service.Run`. The kernel leaves out a module that is switched off, is written for another `api`, is not `builtin`,
+The manager first loads modules in `assistant.New`. Core route bindings reserve the core namespace. A module's
+successful registration and its ports live for the manager's lifetime. When a hot choice changes, the manager
+builds a single `http.ServeMux` from the recorded Core bindings and the admitted module handlers. It publishes the
+router, relay patterns and contribution index in one snapshot. Background jobs start under `Service.Run`.
+The kernel leaves out a module that is switched off, is written for another `api`, is not `builtin`,
 has a `default` other than omitted/`on`/`off`, declares a slot the host does not serve yet, has a feature
 that is not exactly `module.<its own id>`, has a route or tool that conflicts with the core or an already accepted
 module, needs a module that does not load (wherever it stands in the list; a cycle of needs loads none of them), or whose
@@ -112,7 +114,7 @@ missing quietly.
 | `feature` | Yes | The manifest value is `module.<id>`. While the module is loaded it joins the manager hello's `features`; the hub forwards it while that default manager is connected. Every built-in module declares it, and the manager announces the client-only modules' flags itself (below) |
 | `hub_routes` | Yes | `Host.AddHubRoute(pattern, handler)`: the assistant serves the declared `METHOD /api/v1/…` route only while the module is loaded |
 | `mcp_tools` | Yes | `Host.AddMCPTool(modapi.MCPTool)`: the assistant lists and dispatches the declared tool only while the module is loaded ("Assistant tools" below). A module whose tools run through its own provider seam instead passes the manifest names to that seam's `Provide` and lists them through the seam's switch-aware `Tools` (the knowledge-history module's `kb_history_*` via `knowledgeuihost.Tools`) |
-| `background_jobs` | Yes | `Host.AddBackgroundJob(name, run)`: `Service.Run` starts the declared loop under its context; an absent module starts none |
+| `background_jobs` | Yes | `Host.AddBackgroundJob(name, run)`: all jobs of one module share a child context of `Service.Run`. When a module is unloaded, the manager withdraws its contributions, cancels the jobs, and waits for them to exit before it can start that owner again |
 | `schedules`: `facts` | Yes | `Host.AddScheduleFacts(modapi.ScheduleFacts)`: the wait rules and `ScheduleFactsRunner` for scheduled routines with facts or reports, using narrow `Host` ports (`Tasks`, `Todos`, `Inbox`, `Later`, `Schedule`, `Feed`, `Delivery`, `DayRecap`, `Prompts`) |
 | `schedules` (others), `prompt_sections`, `db_migrations`, `i18n_namespaces`, `node_programs`, `channel_kinds`, `frame_handlers`, `push_categories`, `shell_places`, `chat_card_kinds`, `composer_actions`, `chat_accessories` | Not yet | Declared but not served: each gets a `Host` method when its first module moves (#13408 remaining work, #13400 to #13403) |
 
@@ -195,10 +197,17 @@ Because a missing flag means off, every flag a client gates on has to be announc
   handed to the kernel with `"default": "off"`), and an id in both lists is refused. A hub that saved execution pools
   before the module became opt-in (#18707) gets `execution-pools` written into `enabled` at its next start, unless
   `disabled` names it. The manager reads the row once where it starts (`server/internal/assistant/main.go`,
-  `ReadModuleSwitch`) and hands it to `assistant.New` as `Options.ModulesOff`, so the saved change takes effect at the
-  next manager start, never as a hot switch in the running process. The manager reads it before it makes the extension
-  manager, and the kernel and every provider seam get the same list (below). A built-in module switched off is absent
-  exactly as one left out of the build; a client-only one loses its hub flag, so the clients hide it. An id in
+  `ReadModuleSwitch`) and hands it to `assistant.New` as `Options.ModulesOff`. The kernel and provider seams start with
+  the same choices. For built-ins that declare `"hot_reload": true`, the settings coordinator applies subsequent
+  choices in commit order after the database releases the row lock. It refreshes MCP discovery and the manager's
+  advertised capabilities after publication. Second opinion, briefing, web publishing, personal to-dos, weekly review,
+  Task Workspace, Cache Monitor, and GitHub accept live changes. Second opinion retains its per-manager quota, briefing finishes
+  admitted runs with the same runner, and publishing confirms work through the same port. Core owns the single to-do
+  reminder job. Weekly review and Task Workspace cancel and join their jobs on disable. The extension host reconciles
+  Cache Monitor's registry entry and UI with the published switch before the settings write returns. Its extension
+  preferences survive withdrawal. Cold choices apply at the next manager start.
+  A built-in module switched off withdraws its contributions. Core still serves retained data and settles admitted work.
+  A client-only module loses its hub flag, so the clients hide it. An id in
   `modapi.ImpliedOff` switches off the modules it names with it (`disabled: ["knowledge-ui"]` is the history import
   too, `knowledge-history`), evaluated when the row is read (`ModuleSwitch.Off`/`ModuleSwitch.off`, shared by the
   startup read and the modules HTTP view) and again in `assistant.New`; the stored row keeps what the owner wrote, so
@@ -210,18 +219,25 @@ Because a missing flag means off, every flag a client gates on has to be announc
   evaluation in `modules.tasks_kernel_seeded`. On an empty database both modules stay off and only the marker is written.
   When modules are inherited, the manager saves the switch and the marker in one transaction. A read failure keeps the
   affected modules available for that start and leaves the evaluation pending for the next start.
-- `GET /api/v1/assistant/modules` lets an owner read the saved `enabled` and `disabled` lists, the known
-  opt-in IDs in `opt_in`, and the loaded built-in IDs in `loaded`. The selected Assistant Manager computes
-  `restart_required` by comparing its loaded built-ins with the saved switch evaluated with the current `tasks_kernel`
-  setting for that build. `PUT /api/v1/assistant/modules` takes `{"module":"<id>","state":"enabled"}` and returns the
+- `GET /api/v1/assistant/modules` lets an owner read the saved `enabled` and `disabled` lists, the known opt-in
+  IDs in `opt_in`, the loaded built-in IDs in `loaded`, and the compiled hot-reloadable IDs in `hot_reload` when
+  present. The selected Assistant Manager computes
+  `restart_required` by comparing the saved switch with its loaded cold built-ins and the startup choices for
+  client-only and extension-supplied modules.
+  `PUT /api/v1/assistant/modules` takes `{"module":"<id>","state":"enabled"}` and returns the
   same view. `state` accepts `enabled` or `disabled`. The request sets one override atomically and preserves the other
   switches.
   Name the target explicitly with `X-Persona-Manager` for a write. Reads can also use the roster default.
+- On the web, **Settings › Integrations** shows each assistant's built-in capabilities and their settings. The catalog
+  chooses the real resource for a built-in module that shares its address with a service, extension or connector.
+  Its detail shows whether a saved change applies live or needs an assistant restart. Older Managers with the switch
+  endpoint provide their module list there through `GET /api/v1/assistant/modules`.
 - **One predicate for the seams** (#14405): `server/internal/moduleswitch`. A module that reaches the core through a
   provider seam (a port its file in a composition root fills in `init`, "Provider seams" below) is switched off by that
   port: the port is a `moduleswitch.Port`, which keeps the provider under the module's id and hands it out (`Get`)
-  only to a caller whose `moduleswitch.Set` has the module on (`Set.On`). The `Set` is a value each manager carries
-  (`extmgr.Options.Modules`), never process state: one process can run several managers (`internal/manager`). A node
+  only to a caller whose `moduleswitch.Set` has the module on (`Set.On`). Each extension host reads its manager's
+  effective set, initialized through `extmgr.Options.Modules` and replaced when the runtime publishes hot choices.
+  One process can run several managers (`internal/manager`). A node
   has no settings row; it reads the switch from the hub's features it gets in `node.configure` (`hub_features`), by
   the clients' rule (`moduleswitch.FromFeatures`: with the `modules` marker, a module whose `module.<id>` flag is
   missing is off), and keeps it for the process (a node serves one hub). Before its first `node.configure`, or from a
@@ -239,7 +255,7 @@ Because a missing flag means off, every flag a client gates on has to be announc
 
 What switched off means, by seam (each port follows `Set.On`; a build without the module provides nothing at all):
 
-| Seam | Module | Switched off at the next manager start |
+| Seam | Module | While switched off |
 | --- | --- | --- |
 | Kernel slots (`settings`, `feature`, `hub_routes`, `mcp_tools`, `background_jobs`, schedule facts) | every module | Not loaded: no setting, route, tool or job, and its `module.<id>` flag is gone from the hello |
 | `server/internal/extmgr/githubport` | `github` | No built-in GitHub connector: not registered, listed or polled; `/api/v1/connectors/github/auth` answers 404 |
@@ -318,14 +334,15 @@ Persona Core is a product on its own: a hub built without any module starts, ser
   behaviour skips without it (`needsBriefingModule`, `needsVoiceModule`, `needsVolcModule`). Locally the `other` shard
   needs Bun 1.4.2 on `PATH`, as in CI.
 - **CI** (`scripts/ci/server.sh`): the `core-other` lane runs 'Core-only install from packages'; the `build` lane runs 'Core-only hub smoke' and 'Builds without each module' (each
-  `server/internal/modules/<id>/module.json`: `go build -tags persona_without_<id> ./...` and the module list and guard
-  tests, so a module that moves is covered with no edit); the `core-node`, `core-managers` and `core-other` lanes (and
+  `server/internal/modules/<id>/module.json`: `go build -tags persona_without_<id> ./...` and the module list tests, so
+  a module that moves is covered with no edit; then the guard tests once, untagged, since no tag changes what they
+  check, #30089); the `core-node`, `core-managers` and `core-other` lanes (and
   `all`) run 'Server <shard> tests with Postgres, core only'. Measured on the hub machine (64 cores, shared): node
   about 5.5 minutes, managers about 6, other about 3.5.
   The per-module steps ('Builds without the … module(s)', 'Core-only and module-less builds') run in the `node`,
   `managers`, `core-node` and `core-other` lanes, one or two each, not in `build`: together they outgrow a hosted job's
   20 minutes. Each runs only its own `persona_without_<id>` tests (#14412): the module's `go build ./...` and the module
-  list and guard tests are 'Builds without each module', and every package's tests with `persona_core_only` are the
+  list tests are 'Builds without each module' (with the guard tests once), and every package's tests with `persona_core_only` are the
   core lanes' (the node step keeps the one `persona_core_only` build, Windows' node included). Where a module section
   below names `persona_core_only` among a step's tags, the core lanes run those tests.
 - **Size**: `python3 scripts/diag/core_size.py [--no-build] [--json] <ref> …` prints the core's non-test Go lines (every
@@ -341,6 +358,19 @@ Persona Core is a product on its own: a hub built without any module starts, ser
 `persona-hub` has no module in it, so both of its builds are the same size.
 
 ### Provider seams
+
+For a legacy module moving to the public extension protocol, call `builtinext.RegisterStandard` once from its
+build-tagged file in `server/internal/modules/all`. Keep the program itself on the Go standard library and `sdk/go`
+only. Pass a `builtinext.StandardExtension` literal with `Subcommand`, `Summary` and `Run` for the program entry
+point. Set `Manifest` to the `manifest.json` bytes (including configuration schema and UI contributions) and
+optionally set `Locales` to embedded translation files keyed by language tag. The host replaces only the process
+launch command with `personad <subcommand>`; the package command takes no extra arguments. No per-extension host
+code is needed. New features go directly to the marketplace.
+
+Set `Module` to the switch ID, or omit it for an unconditional build. A switched-off module leaves even a
+marketplace successor dormant at startup. `EnabledByDefault` defaults to false and applies only before the owner
+has made a choice. Official handoff is allowed unless `DisableBuiltinHandoff` is true. A verified official package with the same
+ID can take over the installation and roll back without changing its settings, storage key or installation time.
 
 Some modules are not code the manager runs but a built-in extension's program: `volc` is `personad volc` and `voice`
 is `personad voice`, which the extension host (`internal/extmgr`) starts and which reach the hub only through its API. The core needs two things of
@@ -388,8 +418,10 @@ an extension's GitHub connector can still take the id (`TestManagerWithoutGitHub
 `scripts/ci/server.sh build` runs "Builds without the connector modules" with both tags, and
 `scripts/ci/core-only-smoke.py` checks that a core-only hub lists no GitHub connector.
 Its `module.json` declares `feature` = `module.github`, so a hub whose manager loaded the module announces it.
-Switched off in the `modules` row, `githubport` hands the manager no factory, so the connector is absent as in a build
-without it (`TestManagerWithoutGitHub` runs both ways).
+Live module updates are applied per Manager. Switching off withdraws its built-in connector and joins its background
+workers before another module change can start them again. Switching on restores the saved connector switch, feeds,
+options and token source before the new connector can run. An installed extension holding the `github` connector id
+keeps it through either change. When that extension gives up the id, the built-in connector returns if its module is on.
 
 The iMessage connector (`server/internal/modules/imessage`, #13936) is the same kind of connector, with a second side:
 the reader of a Mac's Messages runs in that Mac's node. The manager reaches the connector through the contract
@@ -473,6 +505,12 @@ needs in its own terms:
   `node.info` reports Tern and Rex as unavailable without calling external binaries, selecting Tern or Rex returns an
   error, and core engines keep working.
 
+The hub relays the default manager's effective extra-engine switch to connected computers through `node.configure`.
+Each computer's own manager delivers the call. A computer that reconnects gets the same policy in its handoff.
+Turning the module off removes the Tern and Rex views, watchers and terminal streams while preserving the saved
+engine choice and the other live hosts. Turning it back on restores the selected extra hosts and refreshes the
+engine picker through the existing `engines.changed` event.
+
 Such a module keeps its manager side small: the module's root package (`internal/modules/<id>`) holds only its
 manifest and a `modapi.Module` that registers nothing, and `internal/modules/all` lists it, so a hub announces its flag
 (`module.<id>`) when the manager has it. The node half lives in a sub-package (`internal/modules/<id>/<pkg>`) that only
@@ -519,6 +557,14 @@ that edits the list, the check or the guards is itself a core change. The contri
 `server/` (testdata left out), whatever its build constraint or GOOS, so a file only a `persona_core_only` build or one
 platform compiles cannot hide a violation (`TestModuleGuardsSeeEveryBuild` proves it on a fixture).
 
+- **`TestStandardExtensionImports`**: standard built-in extensions under server/extensions/ use only the Go standard
+  library and the public Go SDK, including in tests. They must also work outside the server repository.
+- **`TestExtensionGlueOnlyShrinks`**: remove retired `modapi.Host` methods and `builtinext` package exports from the
+  corresponding lists in `server/internal/archguard/testdata` in the same change. Only the generic `Program` API and
+  `StandardExtension`, `RegisterStandard` and `StandardExtensions` are exempt. Use these instead of a module-specific port.
+- **`TestRootPackageSizeOnlyShrinks`**: the hub and node root packages each have separate limits for source files,
+  test files, source lines and test lines. Subpackages do not count. Move code into its component and run
+  `python3 scripts/ci/lower_baselines.py --only hub-root,node-root` to lower the limits.
 - **`TestCoreImportsNoModule`**: no package outside `internal/modules` imports `internal/modules/…`, except the composition
   roots listed in `testdata/module_roots.txt`, which import only a list: `internal/modules/all` (the manager's) or
   `internal/modules/all/node` (the node's, imported by `internal/nodecmd`). A core package's tests may
@@ -666,9 +712,9 @@ chosen extension or on the phone. The apps' composer dictation is core; the exte
 `dictation` feature. Still in the core and named by string, to move as the host serves their slots: the channel kind
 (`channel.KindVoice`), `assistantwire.PluginsVoice`, the `voice` and `speech` extension points, the extension host's
 glue (`internal/extmgr/voice_extension.go`) and the `hub-voice_extension.*` strings. The official `voice` package
-(#16264) takes the built-in's row over as volc's does ("Modules from extensions"); the host keeps two guarantees for
-it on any build: its key follows its address (`isVoiceProvider`), and the default meeting transcription (`""`) follows
-the built-in's verified successor, never a package installed fresh. A gateway change restarts only the built-in. The developer tool
+(#16264) takes the built-in's row over as volc's does ("Modules from extensions"); the host keeps one guarantee for it
+on any build (`isVoiceProvider`): the default meeting transcription (`""`) follows the built-in's verified successor,
+never a package installed fresh. Its keys stay when its addresses change, as the built-in's do (#28946). A gateway change restarts only the built-in. The developer tool
 `server/scripts/transcribelive` measures live transcription and reads the knowledge base.
 
 ### Recording
@@ -741,10 +787,10 @@ manifest declares `feature: module.recording`, which the kernel announces while 
   (meeting.json and the material of an answer), `recording_upload_rest.go` and `echo.go` (PR 5), moved from
   `internal/kb` with their bodies unchanged. They reach the store through the **storage port**, `recordingwire.Core`,
   which the knowledge base implements (`kb.RecordingCore`, `server/internal/kb/recording_core.go`) and hands to the
-  module in its hook (`recordinghost.Layer.Hook`). The port has two groups, 46 methods. `Reader` (22) is the knowledge
-  base's own read path, the functions every other reader calls, with the photo book as stored, the hub's
+  module in its hook (`recordinghost.Layer.Hook`). The port has two groups, `Reader` and `Writer`. `Reader` is the
+  knowledge base's own read path, the functions every other reader calls, with the photo book as stored, the hub's
   transcript, the tombstones, one committed file of a recording, and the three settings the upload reads (the
-  retention days, whether the hub can transcribe, whether an answer may hold earlier meetings). `Writer` (24) is the
+  retention days, whether the hub can transcribe, whether an answer may hold earlier meetings). `Writer` is the
   write primitives (`CommitRecording`, the upload's commit under the undo journal; `PutMeta`, `PutSummary`,
   `WriteFile`, `WriteDurable`,
   `RecoverRecording`, `BumpPhotosRev`, `PutPhotoBook`, `PutPhotoText`, `UpdateMeetingLocked`), the change feed, the
@@ -814,7 +860,7 @@ which the kernel announces while it is loaded (it left `modapi.ClientModules` wi
   aliases); the `health_intake` table and its SQL stay in `internal/db`; the tool's description stays in
   `server/internal/prompts/mcp/health`. The Health *space* (its conversations' directory, policies and outbound
   confirmation, `server/internal/assistant/health.go`) is core: every core tool's space check reads it.
-  Tell Health (#14714, `server/internal/assistant/health_tell.go`) also belongs to the core, alongside workout uploads:
+  Tell Health (#14714, `server/internal/assistant/healthtell`) also belongs to the core, alongside workout uploads:
   it stores receipts and controls Health conversations, their delivery and their training-chat pointer. Its route
   and `health_tell` capability remain available when the Health data module is absent or switched off.
 - **Tests**: the module's tests run on a fake core (`fakecore_test.go`); the water import's acceptance also runs on the
@@ -869,18 +915,18 @@ both core data, and the evolution guide keeps reading existing data in the core.
 - **The seam**: `server/internal/knowledgeuihost`, as recording's (`Layer`: core -> module; `Host`: module -> core,
   in the standard library's, the knowledge base's and the contracts' types). `server/internal/modules/all/knowledgehistory.go`
   provides it under `!persona_without_knowledge_history && !persona_without_knowledge_ui && !persona_core_only` (the
-  old tag still leaves it out), through a `moduleswitch.Port`; the assistant makes one layer per manager
-  (`internal/assistant/knowledge_ui.go`, `loadKnowledgeUI`) unless the `modules` row switches it off. The module
-  declares its four assistant tools (`kb_history_plan`, `kb_history_status`, `kb_history_stop`,
+  old tag still leaves it out), through a `moduleswitch.Port`; the assistant's knowledge component makes one layer
+  per manager (`internal/assistant/knowledge/knowledge_ui.go`, `LoadUI`) unless the `modules` row switches it off.
+  The module declares its four assistant tools (`kb_history_plan`, `kb_history_status`, `kb_history_stop`,
   `kb_history_resume`) in its `module.json` `mcp_tools`; the composition root passes those names to
   `knowledgeuihost.Provide`, and the core lists their unchanged prompt definitions through
-  `knowledgeuihost.Tools(switch)` in `assistant/tools.go` and routes each call to the layer via
-  `historyTool` (the space `NoKBWrite` guard runs first and still refuses the three writes). `Tools` is static per
-  build and switch and needs no layer, so tool discovery before `New` builds the layer lists the tools exactly as the
-  switch says; the names are reserved against kernel modules in `reservedCoreToolNames`. The layer keeps
-  the import's shared state (one call in flight, the source running, the process's instance); the core keeps the
-  loop that wakes it on the knowledge base's schedule (`kbhistory_service.go`), the selection itself and its
-  candidates route, which asks the layer for the chats and what each would be read as.
+  `knowledgeuihost.Tools(switch)` in `assistant/tools.go` and routes each call to the layer via the knowledge
+  component's `HistoryTool` (the space `NoKBWrite` guard runs first and still refuses the three writes). `Tools` is
+  static per build and switch and needs no layer, so tool discovery before `New` builds the layer lists the tools
+  exactly as the switch says; the names are reserved against kernel modules in `reservedCoreToolNames`. The layer keeps
+  the import's shared state (one call in flight, the source running, the process's instance); the core keeps the loop
+  that wakes it on the knowledge base's schedule (`kbhistory_service.go`), the selection itself and its candidates
+  route, which asks the layer for the chats and what each would be read as.
 - **The switch**: `disabled: ["knowledge-history"]` switches off the import alone. `disabled: ["knowledge-ui"]`, what an
   owner wrote before the split, keeps switching off both the pages' flag and the import (`modapi.ImpliedOff`); the
   stored row is not rewritten (`TestModulesRowKnowledgeUIAlsoSwitchesOffTheHistoryImport`). A row a newer manager saved
@@ -959,10 +1005,11 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
   chat's records under its lock for the core's cards (`owner_action_reply.go`, `reports.go`; it goes when they move).
   What the chat asks of the core is the host's chat group: where a target is and the run a message starts
   (`feishu_route.go`, which other channels use too), an interaction answered or closed, an acceptance pressed, the
-  main conversation's model, and the to-do, decision and question ledgers of a topic (`TodoOfThread`, `ThreadRoutes`,
-  `TopicDecision`, `OpenTodo`), which stay in the core. The chat's times are module timings (`turn_wait`,
-  `topic_lookup_wait`, `card_answer_wait`, `start_card_window`, `form_window`), its clock the core's per-instance knob;
-  `Layer.Wait` also waits for the chat's messages being handled and the agents and forms a press starts.
+  main conversation's model, and the to-do, decision and question ledgers of a topic (`TodoOfThread`,
+  `ThreadRouteCandidates`, `TopicDecision`, `OpenTodo`), which stay in the core. The chat's times are module
+  timings (`turn_wait`, `topic_lookup_wait`, `card_answer_wait`, `start_card_window`, `form_window`), its clock
+  the core's per-instance knob; `Layer.Wait` also waits for the chat's messages being handled and the agents and
+  forms a press starts.
 - **The agents' cards are the module's** (`server/internal/modules/lark/asks.go`, `ask_cards.go`): the card of a
   question, a permission, a plan or a terminal dialog, where it goes, the card it becomes once over, and the cards
   closed while their node is away. The core tells the chat through the interaction port, `larkhost.Asks`
@@ -1011,7 +1058,7 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
   the channels' runs, their finishing, folding and dropping, and the hub's transport; `chat_fake_test.go`: the chat's
   host methods as the core answers the plain case); the assistant's tests of the turns through the channels' pipeline
   stay in `internal/assistant` and skip without the module (`needsLarkLayer`), and its tests of the chat hand it the
-  owner's messages and presses as the hub does (`server/internal/assistant/lark_chat_test.go`); its tests of the
+  owner's messages and presses as the hub does (`server/internal/assistant/lark_test.go`); its tests of the
   agents' cards drive the interaction port with the real core behind it
   (`server/internal/assistant/lark_asks_test.go`).
 - **With the module absent** (`persona_without_lark`, `persona_core_only`) the port is `larkhost.None`, a bot switched
@@ -1026,14 +1073,14 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
 The weekly review is a built-in module (`server/internal/modules/weekly-review`, #19125; `docs/assistant/weekly-review.md`).
 It was written as a module from its first line, so it reaches the core only through `modapi`:
 
-- **The module owns** its setting's meaning (`assistant.weekly_review`: defaults, validation, card text), the five
-  routes under `/api/v1/weekly-reviews` and `/api/v1/weekly-review/settings`, the `weekly-review` job that prepares the
-  scheduled and requested reviews, and every page's numbers and words.
-- **The core keeps** the stored setting (`Settings.WeeklyReview`, byte for byte), the to-dos and the reply-wait events it
-  reads, and the module's records as settings rows under `weekly_review.`, all behind `modapi.WeeklyReviewPort`
-  (`server/internal/assistant/modules_weekly_review.go`).
-- **With the module absent** the routes answer 404, no review is prepared, `module.weekly-review` is not announced and
-  `assistant.weekly_review` is hidden from persona_settings; the stored setting and the kept reviews stay.
+- **The module owns** its setting's meaning (`assistant.weekly_review`: defaults, validation, card text), the write and
+  settings routes, the live meeting details, both background jobs (`weekly-review` and `weekly-review-meeting`), and
+  every page's numbers and words.
+- **Core keeps** the stored setting, the to-dos and reply-wait events, and the records under `weekly_review.`
+  (`server/internal/assistant/reviews/weekly.go`). It serves the stored list and detail on the existing GET routes.
+  The active module contributes live meeting details on the same detail route.
+- **With the module absent**, the GET routes serve the archive. Preparation, meeting actions, and settings are
+  unavailable. A live disable waits for both jobs to exit, so the next enable can resume the same stored work.
 
 ### How to add a module
 
@@ -1064,10 +1111,10 @@ modules, shared domain logic lives in the Go server while clients stay thin (`do
   when the hello has the marker `modules` and lacks the flag; remembered per hub before the hello). See
   `docs/apple/ios.md`, "Modules" (#13849).
 - **Android** (#13433): `:core:moduleapi` and `:module:<id>`. See `docs/android/` (written with #13433).
-- **Web** (#13434, #13846): the module host `web/src/core/module-host.ts` and `web/src/modules/<id>/`, serving routes,
-  sidebar entries, chat slots, Settings categories and card renderers. Shipped module switches are lasting browser
-  preferences in Settings › General › Optional features. The form reads the registry and the browser stores disabled
-  module ids in `persona.modules.off`. A core-only build has no module switches. See `docs/web/web.md` ("Modules").
+- **Web** (#13434, #13846): the module host `web/src/core/module-host.ts` and `web/src/modules/<id>/` serve routes,
+  sidebar entries, chat slots, integration settings and card renderers. **Hide interface in this browser** lives in the
+  detail for each registered Web module. The browser stores hidden module IDs in `persona.modules.off`. A core-only Web
+  build can manage the server's built-ins and has no module display preferences. See `docs/web/web.md` ("Modules").
 
 Web Labs admits temporary trials or a choice between stable and new implementations of one capability. A trial keeps
 the stable default and a lossless rollback, and links a tracking issue with a plan to graduate or remove it. Put
