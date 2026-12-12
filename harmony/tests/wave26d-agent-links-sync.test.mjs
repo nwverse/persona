@@ -772,6 +772,67 @@ test('Track 6: SidebarNavigation partial PUT, validation bounds, merge preservat
   assert.equal(clientOffline.startPageKey, 'inbox');
 });
 
+test('Sidebar-only pushes leave the active page, route gates and modules available across Harmony layouts', () => {
+  const model = makeMockClient(() => ({}));
+  model.features = ['modules', 'module.mail', 'module.recording'];
+  function method(source, name) {
+    const start = source.indexOf(`${name}(`);
+    assert.ok(start >= 0, name);
+    return source.slice(start, source.indexOf('\n  }', start) + 4);
+  }
+  const index = readEts('pages/Index.ets');
+  const methods = [method(index, 'hiddenPagesChanged'), method(index, 'arrangedSpaces'),
+    method(readEts('components/PhoneMoreOverlay.ets'), 'destinationKeys')];
+  const Shell = new Function('return ' + stripTypeScriptTypes(`class Shell { ${methods.join('\n')} }`))();
+  const opened = [];
+  const shell = Object.assign(new Shell(), {
+    model, wide: () => true, applications: { visible: true }, openSpace: key => opened.push(key)
+  });
+  model.event(JSON.stringify({ type: 'navigation', sidebar_omitted: ['inbox', 'todos', 'knowledge', 'settings'] }));
+  for (const layout of ['drawer', 'wide', 'rail']) {
+    const entries = shell.arrangedSpaces(layout);
+    assert.ok(!entries.some(key => ['inbox', 'todo', 'knowledge'].includes(key)));
+    if (layout !== 'drawer') assert.ok(entries.includes('settings'));
+  }
+  shell.spaces = shell.arrangedSpaces('drawer');
+  assert.deepEqual(shell.destinationKeys(), [...shell.spaces, 'review_center', 'settings']);
+  for (const section of [2, 5, 6]) {
+    model.section = section;
+    shell.hiddenPagesChanged();
+  }
+  assert.deepEqual(opened, []);
+  assert.equal(model.inboxPageVisible(), true);
+  assert.equal(model.todosPageVisible(), true);
+  assert.equal(model.knowledgePageVisible(), true);
+  assert.equal(model.mailModuleAllowed(), true);
+  assert.equal(model.larkModuleAllowed(), false);
+  model.event(JSON.stringify({ type: 'navigation', sidebar_omitted: [] }));
+  assert.ok(shell.arrangedSpaces('drawer').includes('knowledge'));
+  model.applyNavigationConfig({ pages: { hidden: ['kb'] } });
+  shell.hiddenPagesChanged();
+  assert.deepEqual(opened, ['persona']);
+});
+
+test('Navigation edits preserve the mask across assistant refresh, server replies and offline retries', async () => {
+  const writes = [];
+  const model = makeMockClient((_path, _method, body) => {
+    writes.push(body);
+    return { sidebar_omitted: ['schedules'] };
+  });
+  model.applyNavigationConfig({ sidebar_omitted: ['knowledge', 'settings'], future: { compact: true } });
+  model.acceptSidebarConfig({ main: 'chat', leaders: ['chat'] });
+  const pages = { order: ['kb'], shown: ['kb'], hidden: [] };
+  assert.equal(await model.saveNavigationPatch({ pages }), true);
+  assert.deepEqual(writes[0], { pages, sidebar_omitted: ['kb'], future: { compact: true } });
+  assert.deepEqual(JSON.parse(model.sidebarConfig).sidebar_omitted, ['routines']);
+  model.connected = false;
+  await model.saveNavigationPatch({ start: 'kb' });
+  model.event(JSON.stringify({ type: 'navigation', start: 'inbox', sidebar_omitted: ['todos'] }));
+  model.connected = true;
+  await model.refreshNavigation(model.repository, model.connectionGeneration(), model.scope());
+  assert.deepEqual(writes[1], { start: 'kb', sidebar_omitted: ['todos'], future: { compact: true } });
+});
+
 test('Track 7a: NativeFormSync hydrates todayTokens from ClientModel /usage/days, /metrics fallback, and today message replyUsage', async () => {
   const fixedNow = Date.parse('2026-12-03T12:00:00Z');
   const fromDays = tokenUsage.todayTokensFromUsageDays(
