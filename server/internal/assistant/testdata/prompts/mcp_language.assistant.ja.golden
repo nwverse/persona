@@ -5335,7 +5335,7 @@
   },
   {
     "name": "todo_complete",
-    "description": "Close personal to-dos at the user's request. Direction leaders may close their own agentless to-dos directly when the work or all children are done. Record the outcome or reason in the notes. Phone confirmation is required for another conversation's to-dos or tasks with active Agents. If declined, nothing changes. Use concern_report for concerns.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Mark a Persona to-do done when the user says so or asks you to close it. Their own closes at once; a task's, or one agents work on, is confirmed on the phone first (its idle agents stop too; declined: no change). A concern: use concern_report. Your own question's to-do (todo_ask_…): close it once the user answered it in chat or later work overtook it, saying why in your reply.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [

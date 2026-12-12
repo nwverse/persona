@@ -602,8 +602,8 @@ func (s *Service) recordBriefCompletion(ctx context.Context, t Todo, source stri
 	if tip := s.briefTip(brief.ID); tip != "" && tip != t.ID {
 		return // a late report from a superseded leg is not this brief's completion
 	}
-	roundID, start, ok := tb.roundFor(t)
-	if !ok || tb.completionFor(roundID, t.ID) != nil {
+	roundID, start, ok := tb.RoundFor(t.ID, t.ReopenedAt)
+	if !ok || tb.CompletionFor(roundID, t.ID) != nil {
 		return
 	}
 	if now.IsZero() {
@@ -615,7 +615,7 @@ func (s *Service) recordBriefCompletion(ctx context.Context, t Todo, source stri
 	}
 	ev := BriefEvent{At: now.UTC(), Kind: briefEventCompletion, Todo: t.ID, Source: source, RoundID: roundID, ActualMinutes: actual}
 	_, changed, err := s.changeBrief(ctx, brief.ID, func(current *taskBrief) bool {
-		if current.completionFor(roundID, t.ID) != nil {
+		if current.CompletionFor(roundID, t.ID) != nil {
 			return false
 		}
 		current.st.Log = append(current.st.Log, ev)
@@ -656,7 +656,7 @@ func (s *Service) estimateDueCurrent(t Todo, brief TaskBrief, key string) bool {
 		return false
 	case "":
 		tb := briefFromView(brief)
-		if roundID, _, ok := tb.roundFor(t); ok && tb.completionFor(roundID, t.ID) != nil {
+		if roundID, _, ok := tb.RoundFor(t.ID, t.ReopenedAt); ok && tb.CompletionFor(roundID, t.ID) != nil {
 			return false // the done report already asked for review; the judge need not have run yet
 		}
 	}
