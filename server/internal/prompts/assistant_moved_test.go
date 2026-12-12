@@ -385,7 +385,7 @@ func TestAssistantClaudeMDEvidenceBeforeConclusion(t *testing.T) {
 			locale:   "",
 			fastPath: "先用快照，缺细节再查",
 			mustContain: []string{
-				"历史事实核查", "禁仅凭快照记忆下结论", "充分只读取证", "次数不限",
+				"历史事实核查", "禁仅凭快照记忆下结论", "充分只读取证", "次数不限", "命中行或报错", "再分段读",
 			},
 			mustNotContain: []string{"只限一两次调用", "一两次调用就能完成的核对"},
 		},
@@ -393,7 +393,7 @@ func TestAssistantClaudeMDEvidenceBeforeConclusion(t *testing.T) {
 			locale:   "zh-Hans",
 			fastPath: "先用快照，缺细节再查",
 			mustContain: []string{
-				"历史事实核查", "禁仅凭快照记忆下结论", "充分只读取证", "次数不限",
+				"历史事实核查", "禁仅凭快照记忆下结论", "充分只读取证", "次数不限", "命中行或报错", "再分段读",
 			},
 			mustNotContain: []string{"只限一两次调用", "一两次调用就能完成的核对"},
 		},
@@ -403,7 +403,7 @@ func TestAssistantClaudeMDEvidenceBeforeConclusion(t *testing.T) {
 			mustContain: []string{
 				"code implementation", "configuration checks", "fault root-cause analysis",
 				"historical fact-checks", "snapshot or memory alone", "read-only evidence",
-				"no limit on call count",
+				"no limit on call count", "matching lines or errors", "relevant ranges",
 			},
 			mustNotContain: []string{"only for quick local checks (one or two calls"},
 		},
@@ -413,7 +413,7 @@ func TestAssistantClaudeMDEvidenceBeforeConclusion(t *testing.T) {
 			mustContain: []string{
 				"コード実装", "設定確認", "障害原因", "歴史的事実",
 				"スナップショットや記憶だけで結論してはならない",
-				"十分に読み取り専用", "呼び出し回数に制限なく",
+				"十分に読み取り専用", "呼び出し回数に制限なく", "該当行", "追加で読む",
 			},
 			mustNotContain: []string{"手元で 1〜2 回の呼び出しで済む確認に限る"},
 		},

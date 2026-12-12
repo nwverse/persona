@@ -70,7 +70,8 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		approval, sandbox := codexPolicy(mode)
 		params["approvalPolicy"], params["sandbox"] = approval, sandbox
 	}
-	writeBoundary := c.p.agent == "codex" && c.p.model.IsMain && c.p.origin != originInbox && !n.assistantLark(ctx).WriteBoundary.IsZero()
+	mainCodex := c.p.agent == "codex" && c.p.model.IsMain && c.p.origin != originInbox
+	writeBoundary := mainCodex && !n.assistantLark(ctx).WriteBoundary.IsZero()
 	if writeBoundary {
 		if err := c.trustBoundaryHook(ctx, cwd, params); err != nil {
 			return err
@@ -85,6 +86,9 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		if len(roots) > 0 && !codexModeIsReadOnly(mode) {
 			params["approvalPolicy"], params["sandbox"] = "on-request", "workspace-write"
 		}
+	}
+	if mainCodex {
+		c.defaultMainToolOutput(ctx, cwd, params)
 	}
 	if c.p.model.Model != "" {
 		params["model"] = c.p.model.Model
@@ -220,6 +224,28 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		c.nameGates(sessionID)
 	}
 	return nil
+}
+
+// defaultMainToolOutput bounds model-visible results in the long-lived main thread.
+// Ask the running server so launcher, profile and workspace overrides all win.
+// An unsupported or delayed config read leaves the runtime's policy alone.
+func (c *codexConn) defaultMainToolOutput(ctx context.Context, cwd string, params map[string]any) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	var reply struct {
+		Config *struct {
+			Limit *int `json:"tool_output_token_limit"`
+		}
+	}
+	if err := c.call(ctx, "config/read", map[string]any{"cwd": cwd}, &reply); err != nil || reply.Config == nil || reply.Config.Limit != nil {
+		return
+	}
+	cfg, _ := params["config"].(map[string]any)
+	if cfg == nil {
+		cfg = map[string]any{}
+		params["config"] = cfg
+	}
+	cfg["tool_output_token_limit"] = 4096
 }
 
 // openAssistantThread gives a writer outside this node's runner table a brief chance to exit.

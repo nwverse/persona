@@ -1,0 +1,1 @@
+{{if eq .Language "日本語"}}文書やコード、ログはまず見出し・該当行・エラーを絞り込み、足りない箇所だけ追加で読む。{{else if .Language}}For documents, code and logs, start with headings, matching lines or errors. Fetch the relevant ranges next, including any missing evidence.{{else}}文档、代码、日志先筛标题、命中行或报错，证据不足再分段读。{{end}}

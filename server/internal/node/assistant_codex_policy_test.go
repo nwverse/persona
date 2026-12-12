@@ -305,3 +305,51 @@ func TestCodexFullAccessManagedRefusalIsReturned(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexMainToolOutputBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		main, inbox, unavailable bool
+		limit, want              int
+	}{
+		{name: "main", main: true, want: 4096},
+		{name: "other"},
+		{name: "inbox", main: true, inbox: true},
+		{name: "configured", main: true, limit: 900},
+		{name: "unsupported", main: true, unavailable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, method := range []string{"thread/start", "thread/resume"} {
+				n, cwd := codexTestNode(t), t.TempDir()
+				p, c, f := newFakeCodex(t, n, cwd)
+				p.model.IsMain = tc.main
+				if tc.inbox {
+					p.origin = originInbox
+				}
+				config := map[string]any{}
+				if tc.limit > 0 {
+					config["tool_output_token_limit"] = tc.limit
+				}
+				f.results["config/read"] = map[string]any{"config": config}
+				if tc.unavailable {
+					f.errors = map[string]string{"config/read": "unsupported"}
+				}
+				f.results[method] = map[string]any{"thread": map[string]any{"id": testThread}}
+				if err := c.start(t.Context(), testThread, cwd, method == "thread/resume"); err != nil {
+					t.Fatal(err)
+				}
+				var req struct{ Config map[string]any }
+				if err := json.Unmarshal(f.sent(method)[0].Params, &req); err != nil {
+					t.Fatal(err)
+				}
+				got, set := req.Config["tool_output_token_limit"]
+				if set != (tc.want > 0) || set && got != float64(tc.want) {
+					t.Fatalf("%s output override = %v, want %d", method, got, tc.want)
+				}
+				if (!tc.main || tc.inbox) && len(f.sent("config/read")) != 0 {
+					t.Fatal("unrelated conversation read the main configuration")
+				}
+			}
+		})
+	}
+}
