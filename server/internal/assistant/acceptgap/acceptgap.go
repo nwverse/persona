@@ -9,7 +9,35 @@ package acceptgap
 import (
 	"strings"
 	"unicode"
+
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
+
+// Covers reports whether the supervisor named a gap (its text, and its current done_when criterion when it has one)
+// through the deferred scope, linked to the follow-up followUpID. followUp is that follow-up's parts (FollowUpParts),
+// nil when it is not known. An ID alone never covers a gap, and the no-follow-up rationale path is deliberately
+// unchanged: it still has to quote the exact unstable gap text.
+func Covers(scope, followUpID string, followUp []string, gapText, gapCriterion string) bool {
+	if followUpID == "" || strings.TrimSpace(scope) == "" {
+		return false
+	}
+	// Preserve the original exact, case-insensitive one-line behavior.
+	if strings.Contains(strings.ToLower(textfmt.OneLine(scope)), strings.ToLower(textfmt.OneLine(gapText))) {
+		return true
+	}
+	if gapCriterion != "" && Mentions(scope, gapCriterion) {
+		return true
+	}
+	for _, part := range followUp {
+		if !Correspond(scope, part) {
+			continue
+		}
+		if Correspond(gapText, part) || gapCriterion != "" && Correspond(gapCriterion, part) {
+			return true
+		}
+	}
+	return false
+}
 
 // StableCriterion only adopts a criterion from the current ledger. A caller cannot make arbitrary evidence easier to
 // defer by renaming its check.

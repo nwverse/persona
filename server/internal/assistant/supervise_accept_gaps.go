@@ -211,32 +211,13 @@ func reviewDeclinesGap(text, gap string) bool {
 	return false
 }
 
-// covers reports whether the supervisor named this gap through the deferred
-// scope. An ID alone never covers a gap, and the no-follow-up rationale path is
-// deliberately unchanged: it still has to quote the exact unstable gap text.
+// covers reports whether the supervisor named this gap through the deferred scope (acceptgap.Covers).
 func (d acceptanceGapDisposition) covers(gap acceptanceGap) bool {
-	if d.followUpID == "" || strings.TrimSpace(d.scope) == "" {
-		return false
+	var followUp []string
+	if d.followUpKnown {
+		followUp = acceptgap.FollowUpParts(d.followUp.Title, d.followUp.Notes)
 	}
-	// Preserve the original exact, case-insensitive one-line behavior.
-	if strings.Contains(strings.ToLower(oneLine(d.scope)), strings.ToLower(oneLine(gap.Text))) {
-		return true
-	}
-	if gap.Criterion != "" && acceptgap.Mentions(d.scope, gap.Criterion) {
-		return true
-	}
-	if !d.followUpKnown {
-		return false
-	}
-	for _, part := range acceptgap.FollowUpParts(d.followUp.Title, d.followUp.Notes) {
-		if !acceptgap.Correspond(d.scope, part) {
-			continue
-		}
-		if acceptgap.Correspond(gap.Text, part) || gap.Criterion != "" && acceptgap.Correspond(gap.Criterion, part) {
-			return true
-		}
-	}
-	return false
+	return acceptgap.Covers(d.scope, d.followUpID, followUp, gap.Text, gap.Criterion)
 }
 
 // Deferred or explicitly declined checks remain unmet in the persisted review. Only
