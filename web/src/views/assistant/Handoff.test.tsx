@@ -205,8 +205,25 @@ describe("hand-off cards", () => {
     }
   });
 
+  it("confirms a carried-over missing task through the legacy refetch before saying gone", async () => {
+    served = [];
+    await act(async () => {
+      applyCompleteSessions([]);
+      await refreshTodos();
+    });
+    const carried: FeedItem = {
+      id: "carried-missing", conversation, at, kind: "task", ref: "missing-carried",
+      body: { reason: "handover", wake: "active" },
+    };
+    await act(async () => root.render(<HandoffFeedRun items={[carried]} />));
+    await settle();
+    await settle();
+    act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
+    const list = host.querySelector<HTMLElement>("[data-handoff-group-list]")!;
+    expect(list.textContent).toContain(t("assistant-tasks.handoff_gone"));
+  });
+
   it.each([
-    // a task waiting on its owner says the needs-you state's one name (lib/state-labels.ts, #23160)
     ["en", "Carried over 4 tasks from last main chat", "Waiting", "Needs you"],
     ["zh-Hans", "已承接旧主对话的 4 个任务", "等待中", "需要你"],
     ["ja", "前のメインチャットから4件を引き継ぎました", "待機中", "要対応"],

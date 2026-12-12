@@ -42,9 +42,15 @@ function todoSync(state: State): MissingTodoSync {
 function legacyRefetch(state: State, id: string | undefined) {
   const firstSeenAt = id ? state.todoFirstSeen[id] : undefined;
   return {
-    refetchDone: Boolean(id && state.todoRefetchDone[id]),
+    legacyRefetchDone: Boolean(id && state.todoRefetchDone[id]),
     firstSeenAt,
   };
+}
+
+function legacyElapsed(firstSeenAt: number | undefined, cardAt: string | undefined): number {
+  const first = firstSeenAt ? Date.now() - firstSeenAt : 0;
+  const parsed = cardAt ? Date.parse(cardAt) : NaN;
+  return Number.isFinite(parsed) ? Math.max(first, Date.now() - parsed) : first;
 }
 
 interface HandoffPrerequisiteState {
@@ -472,10 +478,15 @@ function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items
         if (!id || seen.has(id)) continue;
         seen.add(id);
         const todo = s.todos.find((x) => x.id === id);
+        const legacy = legacyRefetch(s, id);
         const gone = !todo && missingTodoState({
           todoId: id,
           entryWriteSeq: item.todo_write_seq,
-          sync: { ...todoSync(s), ...legacyRefetch(s, id) },
+          sync: {
+            ...todoSync(s),
+            legacyRefetchDone: legacy.legacyRefetchDone,
+            legacyElapsedMs: legacyElapsed(legacy.firstSeenAt, item.at),
+          },
         }) === "gone";
         out.push({
           key: id, todo: todo?.id, title: todo?.title ?? "", wake: "active",

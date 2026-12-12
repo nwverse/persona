@@ -14,6 +14,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,31 +76,33 @@ internal fun DispatchHandoffCards(hint: DispatchHint, host: AssistantTaskHost) {
     LaunchedEffect(missingKey) {
         for (task in hint.tasks) host.tasks.ensureTodo(task.todoId, task.todoWriteSeq)
     }
-    val handoffs = hint.tasks.flatMap { task ->
-        val todo = task.todoId?.let { id -> todos.firstOrNull { it.id == id } }
-        taskHandoffs(
-            todo,
-            PlannedHandoff(
-                key = task.key ?: task.todoId ?: task.title,
-                title = task.title,
-                error = task.error,
-                todoId = task.todoId,
-                todoWriteSeq = task.todoWriteSeq,
-                placementWait = task.placementWait,
-                binding = task.binding,
-            ),
-            feedWake(task.wake),
-            plans,
-            ready,
-            hasOlderTodos = history.managers.isNotEmpty(),
-            sync = HandoffTodoSync(
-                loaded = ready,
-                syncedWriteSeq = writeSeq,
-                refreshPending = refreshing,
-                legacyRefetchDone = task.todoId != null && task.todoId in legacyConfirmed,
-                legacyElapsedMs = task.todoId?.let { host.tasks.missingElapsedMs(it) } ?: 0L,
-            ),
-        )
+    val handoffs = key(legacyVersion) {
+        hint.tasks.flatMap { task ->
+            val todo = task.todoId?.let { id -> todos.firstOrNull { it.id == id } }
+            taskHandoffs(
+                todo,
+                PlannedHandoff(
+                    key = task.key ?: task.todoId ?: task.title,
+                    title = task.title,
+                    error = task.error,
+                    todoId = task.todoId,
+                    todoWriteSeq = task.todoWriteSeq,
+                    placementWait = task.placementWait,
+                    binding = task.binding,
+                ),
+                feedWake(task.wake),
+                plans,
+                ready,
+                hasOlderTodos = history.managers.isNotEmpty(),
+                sync = HandoffTodoSync(
+                    loaded = ready,
+                    syncedWriteSeq = writeSeq,
+                    refreshPending = refreshing,
+                    legacyRefetchDone = task.todoId != null && task.todoId in legacyConfirmed,
+                    legacyElapsedMs = task.todoId?.let { host.tasks.missingElapsedMs(it) } ?: 0L,
+                ),
+            )
+        }
     }
     AgentHandoffCards(handoffs, host, Modifier.testTag("assistant-dispatch-hint"))
 }

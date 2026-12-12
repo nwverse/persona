@@ -540,15 +540,15 @@ final class TodoStore {
         await reload(api: injected).value
     }
 
-    /// Manual refresh shares an eligible read, without starting a parallel GET or adding delay.
-    func refresh(api: APIClient? = nil) async {
-        let staleRead = activeReadRevision.map { $0 != mutationRevision } ?? false
+    /// Manual refresh shares an eligible read; `afterCurrent` starts another read when an older one is in flight.
+    func refresh(api: APIClient? = nil, afterCurrent: Bool = false) async {
+        let staleRead = afterCurrent || activeReadRevision.map { $0 != mutationRevision } ?? false
         await reads.refresh(afterCurrent: staleRead) { [self] in await fetch(api: api) }
     }
 
-    /// How long since this unknown id was first asked for; the legacy-hub grace window starts there.
+    /// How long since this unknown id was first asked for; zero when it has not been tracked.
     func missingElapsed(_ id: String) -> TimeInterval {
-        Date().timeIntervalSince(missingFirstSeen[id] ?? .distantPast)
+        missingFirstSeen[id].map { Date().timeIntervalSince($0) } ?? 0
     }
 
     /// A plan/feed named a to-do the held list lacks: bypass the pushed-read backoff and read now, coalesced per id.
@@ -558,9 +558,17 @@ final class TodoStore {
         if missingFirstSeen[id] == nil { missingFirstSeen[id] = Date() }
         missingEnsures[id] = Task { [self] in
             defer { missingEnsures[id] = nil }
-            let readBefore = readAt
-            await refresh()
-            guard readAt != readBefore, !Task.isCancelled, byID[id] == nil else { return }
+            for attempt in 1...2 {
+                let readBefore = readAt
+                await refresh(afterCurrent: true)
+                guard readAt != readBefore, !Task.isCancelled, byID[id] == nil else { return }
+                // A request that began before this id was named may return an older water mark: take one fresh read.
+                if let required = writeSeq, required > 0, syncedWriteSeq > 0, syncedWriteSeq < required, attempt == 1 {
+                    continue
+                }
+                break
+            }
+            guard !Task.isCancelled, byID[id] == nil else { return }
             legacyRefetchDone.insert(id)
             legacyRefetchVersion &+= 1
             guard writeSeq == nil || syncedWriteSeq == 0 else { return }
@@ -569,7 +577,7 @@ final class TodoStore {
                 try? await Task.sleep(for: .seconds(DispatchedTasks.todoLegacyGrace - waited))
                 guard !Task.isCancelled, byID[id] == nil else { return }
                 let secondBefore = readAt
-                await refresh()
+                await refresh(afterCurrent: true)
                 if readAt != secondBefore, byID[id] == nil {
                     legacyRefetchDone.insert(id)
                     legacyRefetchVersion &+= 1

@@ -12,27 +12,22 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// todoWriteSeqOfAnswers returns the merged managers' highest write water mark. A missing or invalid answer omits it:
-// clients then use the legacy explicit-refetch path instead of comparing against an incomplete fleet.
+// todoWriteSeqOfAnswers returns the scalar water mark only for one manager. Every manager has its own process-local
+// clock-seeded counter, so taking a maximum across managers would let one manager's older task pass another's mark.
+// A mixed fleet therefore omits the scalar and clients use the legacy explicit-refetch path.
 func todoWriteSeqOfAnswers(answers []listAnswer) (uint64, bool) {
-	if len(answers) == 0 {
+	if len(answers) != 1 || !answers[0].ok() {
 		return 0, false
 	}
-	var highest uint64
-	for _, a := range answers {
-		raw := a.header.Get(assistantwire.TodoWriteSeqHeader)
-		if !a.ok() || raw == "" {
-			return 0, false
-		}
-		n, err := strconv.ParseUint(raw, 10, 64)
-		if err != nil {
-			return 0, false
-		}
-		if n > highest {
-			highest = n
-		}
+	raw := answers[0].header.Get(assistantwire.TodoWriteSeqHeader)
+	if raw == "" {
+		return 0, false
 	}
-	return highest, true
+	n, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 func setTodoWriteSeqHeader(h http.Header, answers []listAnswer) uint64 {

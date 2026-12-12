@@ -654,6 +654,7 @@ data class TodosPageResponse(
     @SerialName("closed_cursors") val closedCursors: Map<String, TodoClosedCursor>? = null,
     @SerialName("closed_next_cursor") val closedNextCursor: String? = null,
     @SerialName("closed_has_more") val closedHasMore: Boolean? = null,
+    @SerialName("todo_write_seq") val todoWriteSeq: Long? = null,
 )
 
 /** A single to-do's row, streamed without decoding the detail's rounds and results. */

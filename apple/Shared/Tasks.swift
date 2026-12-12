@@ -1747,15 +1747,20 @@ nonisolated extension APIClient {
     /// buckets, and its tag. Most `todos` events change nothing the list holds; reading it again was about 200 KB each on
     /// a busy hub.
     func todos(etag: String?) async throws -> TodosPage {
-        let answer = try await conditionalGet("/api/v1/todos", query: [:], etag: etag, header: Self.todoRevisionHeader)
-        guard let data = answer.data else { return TodosPage(list: nil, etag: answer.etag, revision: answer.header) }
+        let answer = try await conditionalGet("/api/v1/todos", query: [:], etag: etag,
+                                              headers: [Self.todoRevisionHeader, Self.todoWriteSeqHeader])
+        let writeSeq = answer.headers[Self.todoWriteSeqHeader].flatMap { UInt64($0) }
+        guard let data = answer.data else {
+            return TodosPage(list: nil, etag: answer.etag, revision: answer.headers[Self.todoRevisionHeader], writeSeq: writeSeq)
+        }
         let read = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(TodosResponse.self, from: data) }.value
         return TodosPage(list: read.todos, views: read.views, counts: read.counts, due: read.due, etag: answer.etag,
-                         revision: answer.header, writeSeq: read.todoWriteSeq)
+                         revision: answer.headers[Self.todoRevisionHeader], writeSeq: writeSeq ?? read.todoWriteSeq)
     }
 
-    /// The header a capable hub tags the to-do list and its revision with (#13804).
+    /// The headers a capable hub tags the to-do list and its revision with (#13804).
     static let todoRevisionHeader = "X-Persona-Todos-Revision"
+    static let todoWriteSeqHeader = "X-Persona-Todo-Write-Seq"
 
     /// The hub-wide to-do revision (`GET /api/v1/todos/revision`, only while the hello lists `todo_revision`): whether
     /// it is still `known` (a 304). Far cheaper than the list, which the hub does not build to answer it.

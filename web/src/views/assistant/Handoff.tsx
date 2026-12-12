@@ -143,7 +143,7 @@ type HandoffPlan = Pick<Handoff, "key" | "title" | "preset" | "presetDisplayName
   todoId?: string;
   todoWriteSeq?: number;
   /** Legacy-hub confirmation: an explicit refetch finished, and when this id was first seen. */
-  refetchDone?: boolean;
+  legacyRefetchDone?: boolean;
   firstSeenAt?: number;
   superseded?: boolean;
   excludeSpawned?: boolean;
@@ -191,7 +191,7 @@ export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | unde
     placementWait: planned?.placementWait,
     sync: {
       ...sync,
-      legacyRefetchDone: planned.refetchDone,
+      legacyRefetchDone: planned.legacyRefetchDone,
       legacyElapsedMs: legacyElapsed,
     },
   }) : undefined;

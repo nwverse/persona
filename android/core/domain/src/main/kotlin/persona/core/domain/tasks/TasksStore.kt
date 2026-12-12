@@ -4,6 +4,8 @@ import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -402,20 +404,25 @@ class TasksStore(
     fun ensureTodo(id: String?, writeSeq: Long? = null) {
         if (id.isNullOrEmpty() || _todos.value.any { it.id == id } || !missingEnsureJobs.add(id)) return
         missingFirstSeen.putIfAbsent(id, clock.millis())
-        val readBefore = todoReadVersion.value
-        reloadTodos()
         scope.launch {
             try {
-                val answered = withTimeoutOrNull(15_000) { todoReadVersion.first { it > readBefore } } != null
-                if (!answered || _todos.value.any { it.id == id }) return@launch
+                for (attempt in 1..2) {
+                    // Every read started after this point gets a ticket; its completion advances todoReadVersion to it.
+                    val ticket = todoReadGeneration.get() + 1
+                    reloadTodos()
+                    val answered = withTimeoutOrNull(15_000) { todoReadVersion.first { it >= ticket } } != null
+                    if (!answered || _todos.value.any { it.id == id }) return@launch
+                    if (attempt == 1 && writeSeq != null && _todoWriteSeq.value in 1 until writeSeq) continue
+                    break
+                }
                 markLegacyRefetch(id)
                 if (writeSeq != null && _todoWriteSeq.value > 0) return@launch
                 val wait = (HANDOFF_TODO_LEGACY_GRACE_MS - missingElapsedMs(id)).coerceAtLeast(0)
                 delay(wait)
                 if (_todos.value.any { it.id == id }) return@launch
-                val secondBefore = todoReadVersion.value
+                val secondTicket = todoReadGeneration.get() + 1
                 reloadTodos()
-                val answeredSecond = withTimeoutOrNull(15_000) { todoReadVersion.first { it > secondBefore } } != null
+                val answeredSecond = withTimeoutOrNull(15_000) { todoReadVersion.first { it >= secondTicket } } != null
                 if (answeredSecond && _todos.value.none { it.id == id }) markLegacyRefetch(id)
             } finally {
                 missingEnsureJobs.remove(id)
@@ -507,6 +514,7 @@ class TasksStore(
 
     private suspend fun executeTodosReload() {
         refreshingTodos.withLock {
+            val readTicket = todoReadGeneration.incrementAndGet()
             _todoRefreshing.value = true
             try {
                 val completionsBeforeRead = synchronized(todosLock) { finishedTasks.toMap() }
@@ -550,7 +558,7 @@ class TasksStore(
                 _todoWriteSeq.value = snapshot.todoWriteSeq ?: 0L
                 for (row in snapshot.todos) missingFirstSeen.remove(row.id)
                 _todoLegacyConfirmed.update { current -> current - snapshot.todos.map { it.id }.toSet() }
-                todoReadVersion.value += 1
+                todoReadVersion.value = readTicket
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -568,7 +576,7 @@ class TasksStore(
                         todosReady.value = true
                     }
                     remember()
-                    todoReadVersion.value += 1
+                    todoReadVersion.value = readTicket
                 }
                 // Failed reads retain the last confirmed binding; a reconnect or open retries the read.
             } finally {
@@ -962,8 +970,9 @@ class TasksStore(
     private val _todoLegacyVersion = MutableStateFlow(0)
     val todoLegacyVersion: StateFlow<Int> = _todoLegacyVersion.asStateFlow()
     private val todoReadVersion = MutableStateFlow(0L)
-    private val missingFirstSeen = mutableMapOf<String, Long>()
-    private val missingEnsureJobs = mutableSetOf<String>()
+    private val todoReadGeneration = AtomicLong(0)
+    private val missingFirstSeen = ConcurrentHashMap<String, Long>()
+    private val missingEnsureJobs = ConcurrentHashMap.newKeySet<String>()
 
     /** A read of the to-dos has answered: until then nothing tells whether the hub knows projects. */
     @Volatile private var todosLoaded = false

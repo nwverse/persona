@@ -39,6 +39,7 @@ struct DispatchHandoffCard: View {
     /// Two Agents of one task need different accessibility ids. One keeps `dispatch.task.<todo>`.
     var disambiguate = false
     private var store: TasksStore { .shared }
+    private var todoStore: TodoStore { .shared }
 
     /// The facts a missing to-do id is judged against. `syncedWriteSeq` comes from the list read; older hubs leave it 0.
     nonisolated struct MissingTodoSync: Equatable, Sendable {
@@ -75,7 +76,11 @@ struct DispatchHandoffCard: View {
         let shown = enriched(session: session, superseded: superseded)
         let meta = meta(entry: shown, todo: todo, session: session, superseded: superseded)
         let binding = Self.bindingLine(entry: shown, session: session, showsRoles: showsRoles)
+        let missingTodoID = todo == nil ? entry.todoID : nil
         DispatchHandoffCardBody(entry: shown, meta: meta, binding: binding, disambiguate: disambiguate).equatable()
+            .task(id: missingTodoID) {
+                if let missingTodoID { todoStore.ensureTodo(missingTodoID, writeSeq: entry.todoWriteSeq) }
+            }
     }
 
     nonisolated static func bindingLine(entry: DispatchedTasks.Entry, session: Session?, showsRoles: Bool) -> String? {
@@ -147,13 +152,13 @@ struct DispatchHandoffCard: View {
             return .agent(at: at, state: state, limit: limit)
         }
         let missingID = todo == nil ? entry.todoID : nil
-        _ = store.legacyRefetchVersion // a second legacy read can confirm without changing the set
+        _ = todoStore.legacyRefetchVersion // a second legacy read can confirm without changing the set
         let missingSync = MissingTodoSync(
-            loaded: store.readAt != nil,
-            syncedWriteSeq: store.syncedWriteSeq,
-            refreshing: store.loading,
-            legacyRefetchDone: missingID.map { store.legacyRefetchDone.contains($0) } ?? false,
-            legacyElapsed: missingID.map { store.missingElapsed($0) } ?? 0
+            loaded: todoStore.readAt != nil,
+            syncedWriteSeq: todoStore.syncedWriteSeq,
+            refreshing: todoStore.loading || todoStore.pushing,
+            legacyRefetchDone: missingID.map { todoStore.legacyRefetchDone.contains($0) } ?? false,
+            legacyElapsed: missingID.map { todoStore.missingElapsed($0) } ?? 0
         )
         return Self.resolveUnstartedMeta(
             entry: entry,
