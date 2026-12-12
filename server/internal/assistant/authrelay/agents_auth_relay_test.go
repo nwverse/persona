@@ -204,6 +204,7 @@ func TestRelayDone(t *testing.T) {
 
 // The link's source decides whether it is handed on at all: the devices' list when the manager runs a fleet (an id
 // another one absorbed reads as that one), the hub's computer otherwise; a known session; a command that printed it.
+// Only the last adds a line to the card (docs/operations/auth-relay.md).
 func TestRelayChecksTheSource(t *testing.T) {
 	member := []devices.Summary{{ID: "box", Kind: memberKind}}
 	for _, tc := range []struct {
@@ -211,6 +212,7 @@ func TestRelayChecksTheSource(t *testing.T) {
 		set    func(*fakeHost)
 		items  []proto.Item
 		reason string
+		why    string
 	}{
 		{name: "own computer, no fleet", items: printedBy("Bash", relayLink)},
 		{name: "own computer in the fleet", items: printedBy("Bash", relayLink), set: func(h *fakeHost) {
@@ -232,7 +234,7 @@ func TestRelayChecksTheSource(t *testing.T) {
 			h.SetSessions("box")
 		}},
 		{name: "written, not printed", items: []proto.Item{{ID: "a1", Kind: proto.KindText, Role: "assistant", Text: relayLink}},
-			reason: relayNotInSession},
+			reason: relayNotInSession, why: workT(i18n.En, "relay_why_not_in_session")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, h, r := newRelay(t, wire.AuthRelayResult{Status: wire.AuthRelayStatusDone}, tc.items)
@@ -251,8 +253,8 @@ func TestRelayChecksTheSource(t *testing.T) {
 				events[0]["status"] != wire.AuthRelayStatusManual {
 				t.Fatalf("done %v tries %v events %v, want %s", done, r.tries(), events, tc.reason)
 			}
-			if want := relayWhy(i18n.En, wire.AuthRelayStatusManual, tc.reason); why != want {
-				t.Fatalf("why %q, want %q", why, want)
+			if why != tc.why {
+				t.Fatalf("why %q, want %q", why, tc.why)
 			}
 		})
 	}
