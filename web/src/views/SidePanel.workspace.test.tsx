@@ -121,10 +121,10 @@ it("marks the Terminal tab while the terminal waits on a dialog, until it is cho
   waits.on = true;
   act(() => openPanel(files));
   render();
-  expect(tabs()[1]!.querySelector("[data-terminal-waits]")).not.toBeNull();
-  expect(tabs()[0]!.querySelector("[data-terminal-waits]")).toBeNull();
+  expect(tabs()[1]!.querySelector('[data-needs-dot="terminal"]')).not.toBeNull();
+  expect(tabs()[0]!.querySelector('[data-needs-dot="terminal"]')).toBeNull();
   act(() => tabs()[1]!.click());
-  expect(tabs()[1]!.querySelector("[data-terminal-waits]")).toBeNull();
+  expect(tabs()[1]!.querySelector('[data-needs-dot="terminal"]')).toBeNull();
 });
 
 it("keeps the Screen tab's screen connected for 30 seconds after another tab is chosen, then lets it go", () => {
@@ -151,5 +151,45 @@ it("keeps the Screen tab's screen connected for 30 seconds after another tab is 
     expect(host.querySelector('[data-kind="screen"]')).not.toBe(screen);
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it("beside a Persona chat: Tasks, then the followed Agent's Chat and Terminal, its picker changing the Agent in place", () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const todo = (id: string, title: string, agent: string, at: string) => ({
+    id, title, origin: "main", manager: "home", created_at: at, updated_at: at, agents: [{ machine_id: "m2", session_id: agent, title }],
+  });
+  const agent = (sid: string, state: string) => ({ machine_id: "m2", session_id: sid, title: sid, cwd: "/trip", status: state === "needs_you" ? "blocked" : "working", state } as Session);
+  try {
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] },
+      todos: [todo("t1", "Kyoto plan", "a1", "2026-12-12T10:00:00Z"), todo("t2", "Hotel prices", "a2", "2026-12-12T11:00:00Z")],
+      sessions: { m2: [agent("a1", "working"), agent("a2", "needs_you")] },
+      machines: [{ id: "m2", name: "Studio", online: true }],
+    });
+    act(() => openPanel({ kind: "task", todo: "t1", manager: "home", agent: { mid: "m2", sid: "a1" } }));
+    render();
+    expect(tabs().map((b) => b.dataset.tab)).toEqual(["tasks", "chat", "terminal"]);
+    expect(tabs()[1]!.getAttribute("aria-selected")).toBe("true");
+    // the other Agent waits for you: the Tasks tab says so
+    expect(tabs()[0]!.querySelector('[data-needs-dot="tasks"]')).not.toBeNull();
+    const picker = () => host.querySelector<HTMLButtonElement>("[data-workspace-subject]")!;
+    expect(picker().dataset.workspaceSubject).toBe("m2/a1");
+    expect(picker().textContent).toContain("Kyoto plan");
+    expect(picker().textContent).toContain("Studio");
+    act(() => tabs()[2]!.click());
+    expect(getPanel()).toEqual({ kind: "terminal", mid: "m2", sid: "a1" });
+    act(() => picker().click());
+    const hotel = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((x) => x.textContent?.includes("Hotel prices"));
+    act(() => hotel!.click());
+    // the same tab, the other Agent's terminal
+    expect(getPanel()).toEqual({ kind: "terminal", mid: "m2", sid: "a2" });
+    expect(tabs()[2]!.getAttribute("aria-selected")).toBe("true");
+    expect(picker().dataset.workspaceSubject).toBe("m2/a2");
+    act(() => tabs()[0]!.click());
+    expect(getPanel()).toEqual({ kind: "conversation-tasks", mid: "hub", sid: "main", manager: "home" });
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
   }
 });

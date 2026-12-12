@@ -27,5 +27,8 @@
   "screen_restore": "Exit full screen",
   "screen_window": "Open in a new window",
   "workspace": "Workspace",
-  "screen_reconnecting": "Reconnecting · showing the last picture"
+  "screen_reconnecting": "Reconnecting · showing the last picture",
+  "tab_tasks": "Tasks",
+  "pick_agent": "Choose the Agent these tabs show",
+  "agent_needs_you": "An Agent needs you"
 }

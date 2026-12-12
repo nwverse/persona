@@ -164,7 +164,7 @@
   "session_insights_rollback": "随时关闭即可恢复原有的对话底部栏与洞察视图，不会影响任何对话或数据。",
   "area_side_panel": "右侧面板",
   "side_workspace_title": "右侧工作台",
-  "side_workspace_hint": "在 Agent 对话旁，右侧面板变成一行标签：这个 Agent 的文件、终端、屏幕，再加一个放从消息里点开的内容。切换标签时，各自停在原来的地方。",
-  "side_workspace_activation": "立即生效：下次右侧面板在 Agent 对话旁打开时就是标签。",
+  "side_workspace_hint": "在对话旁，右侧面板变成一行标签：Agent 对话是它的文件、终端、屏幕；Persona 对话是任务，以及它所跟随的 Agent 的对话、终端、屏幕。再加一个放从消息里点开的内容。切换标签时，各自停在原来的地方。",
+  "side_workspace_activation": "立即生效：下次右侧面板在对话旁打开时就是标签。",
   "side_workspace_rollback": "关掉即回到一次一个面板，打开过的内容不会丢。"
 }
