@@ -153,6 +153,15 @@ func TestNavigationOnDatabase(t *testing.T) {
 	if code, got := navigationCall(t, again, "GET", "", roleFull); code != http.StatusOK || got["start"] != "p:example-today/today" || fmt.Sprint(got["sidebar_omitted"]) != "[inbox]" {
 		t.Fatalf("another service on the database read %d %v", code, got)
 	}
+	if code, got := navigationCall(t, again, "PATCH", `{"op":"omit_page","page":"knowledge"}`, roleFull); code != http.StatusOK || fmt.Sprint(got["sidebar_omitted"]) != "[inbox kb]" {
+		t.Fatalf("edit stored mask: %d %v", code, got)
+	}
+	if err := store.PutSetting(ctx, Key, map[string]string{"start": "tasks"}); err != nil {
+		t.Fatal(err)
+	}
+	if code, got := navigationCall(t, s, "GET", "", roleFull); code != http.StatusOK || got["start"] != "tasks" || fmt.Sprint(got["sidebar_omitted"]) != "[inbox kb]" {
+		t.Fatalf("after a legacy database write: %d %v", code, got)
+	}
 }
 
 // The sidebar's arrangement (#9071 groups) is kept beside the start page: a PUT of one leaves the other, the apps are

@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/navprefs/navprefshttp"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -255,17 +256,15 @@ func NewBusHub(o BusOptions) *BusHub {
 		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
 		svc := b.service()
-		var pages *views.Component // nil before the assistant is made: the pages are offered anyway (views/pages_ui.go)
-		var features []string
-		if svc != nil {
-			pages = svc.viewsComp()
-			features = svc.moduleFeatures()
-		}
 		caps := withHealth(withRecording(withPools(slices.Clone(capabilities), svc), svc), svc)
-		if svc != nil && svc.uiPlacementsStore() != nil {
+		if svc == nil {
+			return views.WithPages(caps, id, nil), nil
+		}
+		caps = navprefshttp.WithSidebarVisibility(caps, svc.store())
+		if svc.uiPlacementsStore() != nil {
 			caps = append(caps, assistantwire.CapabilityUIPlacementsV1)
 		}
-		return views.WithPages(caps, id, pages), features
+		return views.WithPages(caps, id, svc.viewsComp()), svc.moduleFeatures()
 	})
 	return b
 }

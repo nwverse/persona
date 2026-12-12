@@ -5,6 +5,7 @@ package navprefshttp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/navprefs"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // Key holds start, pages, Overview and phone tabs.
@@ -25,9 +27,17 @@ type Store interface {
 	PutSetting(context.Context, string, any) error
 }
 
-type SidebarStore interface {
+type sidebarStore interface {
 	Store
 	PutSettings(context.Context, map[string]any) error
+	UpdateSetting(context.Context, string, func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error)
+}
+
+func WithSidebarVisibility(caps []string, store Store) []string {
+	if _, ok := store.(sidebarStore); ok {
+		return append(caps, assistantwire.CapabilityNavigationSidebarVisibilityV1)
+	}
+	return caps
 }
 
 type handler struct {
@@ -40,7 +50,8 @@ type handler struct {
 func Routes(bind func(string, http.HandlerFunc), store func() Store, mu *sync.Mutex, publish func(context.Context, navprefs.Record)) {
 	h := handler{store: store, mu: mu, publish: publish}
 	bind("GET /api/v1/navigation", h.get)
-	bind("PUT /api/v1/navigation", h.put)
+	bind("PUT /api/v1/navigation", h.write)
+	bind("PATCH /api/v1/navigation", h.write)
 }
 
 func (h handler) get(w http.ResponseWriter, r *http.Request) {
@@ -78,16 +89,20 @@ func save(ctx context.Context, store Store, record, changed navprefs.Record) err
 	if !changed.HasLegacyFields() {
 		return store.PutSetting(ctx, sidebarOmittedKey, changed.SidebarOmitted)
 	}
-	batch, ok := store.(SidebarStore)
+	batch, ok := store.(sidebarStore)
 	if !ok {
 		return errors.New("navigation requires atomic settings writes")
 	}
 	return batch.PutSettings(ctx, map[string]any{Key: record, sidebarOmittedKey: changed.SidebarOmitted})
 }
 
-func (h handler) put(w http.ResponseWriter, r *http.Request) {
+func (h handler) write(w http.ResponseWriter, r *http.Request) {
 	if !requestrole.Full(r) {
-		apierr.Write(w, http.StatusForbidden, errors.New("only a device with full access may change the start page"))
+		apierr.Write(w, http.StatusForbidden, errors.New("only a device with full access may change navigation"))
+		return
+	}
+	if r.Method == http.MethodPatch {
+		h.patch(w, r)
 		return
 	}
 	var body navprefs.Record
@@ -124,4 +139,47 @@ func (h handler) put(w http.ResponseWriter, r *http.Request) {
 	}
 	h.publish(r.Context(), changed)
 	apierr.WriteJSON(w, n)
+}
+
+func (h handler) patch(w http.ResponseWriter, r *http.Request) {
+	var edit struct {
+		Op   string `json:"op"`
+		Page string `json:"page"`
+	}
+	if err := reqbody.Decode(w, r, &edit, 64<<10); err != nil {
+		reqbody.WriteErr(w, err, errors.New("invalid sidebar edit"))
+		return
+	}
+	store, ok := h.store().(sidebarStore)
+	if !ok {
+		apierr.Write(w, http.StatusServiceUnavailable, errors.New("navigation requires atomic settings writes"))
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var changed navprefs.Record
+	var invalid error
+	_, err := store.UpdateSetting(r.Context(), sidebarOmittedKey, func(raw json.RawMessage) (json.RawMessage, error) {
+		var keys []string
+		if len(raw) != 0 {
+			if err := json.Unmarshal(raw, &keys); err != nil {
+				return nil, err
+			}
+		}
+		changed.SidebarOmitted, invalid = navprefs.EditSidebarOmitted(keys, edit.Op, edit.Page)
+		if invalid != nil {
+			return nil, invalid
+		}
+		return json.Marshal(changed.SidebarOmitted)
+	})
+	if invalid != nil {
+		apierr.Write(w, http.StatusBadRequest, invalid)
+		return
+	}
+	if err != nil {
+		apierr.Write(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	h.publish(r.Context(), changed)
+	apierr.WriteJSON(w, changed)
 }

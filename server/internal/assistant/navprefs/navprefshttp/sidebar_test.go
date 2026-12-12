@@ -3,8 +3,10 @@ package navprefshttp
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -108,5 +110,65 @@ func TestSidebarOmittedRefusedWritesAreAtomic(t *testing.T) {
 	}
 	if store.Puts() != 0 || len(events.take()) != 0 {
 		t.Fatal("a failed write persisted or published a partial update")
+	}
+}
+
+func TestAtomicSidebarEdit(t *testing.T) {
+	store := &platformtest.MemStore{}
+	store.SetRaw(Key, []byte(`{"pages":{"order":["inbox"],"shown":["inbox"],"hidden":[]}}`))
+	store.SetRaw(sidebarOmittedKey, []byte(`["settings","knowledge","inbox"]`))
+	service, events := navigationService(t, store)
+	for _, step := range []struct {
+		body string
+		want []any
+	}{
+		{`{"op":"omit_page","page":"kb"}`, []any{"kb", "inbox"}},
+		{`{"op":"restore_page","page":"knowledge"}`, []any{"inbox"}},
+		{`{"op":"restore_page","page":"inbox"}`, []any{}},
+	} {
+		code, got := navigationCall(t, service, "PATCH", step.body, roleFull)
+		if code != http.StatusOK || !reflect.DeepEqual(got, map[string]any{"sidebar_omitted": step.want}) {
+			t.Fatalf("%s: %d %v", step.body, code, got)
+		}
+		if sent := events.take(); len(sent) != 1 || !reflect.DeepEqual(sent[0], got) {
+			t.Fatalf("%s event: %v", step.body, sent)
+		}
+	}
+	before := store.Puts()
+	for _, bad := range []string{`{"op":"omit_page","page":"settings"}`, `{"op":"restore_page","page":""}`, `{"op":"delete","page":"inbox"}`} {
+		if code, _ := navigationCall(t, service, "PATCH", bad, roleFull); code != http.StatusBadRequest {
+			t.Fatalf("%s: %d", bad, code)
+		}
+	}
+	const edit = `{"op":"omit_page","page":"home"}`
+	if code, _ := navigationCall(t, service, "PATCH", edit, roleAnswer); code != http.StatusForbidden {
+		t.Fatalf("answer-only edit: %d", code)
+	}
+	store.FailPuts(errors.New("write failed"))
+	if code, _ := navigationCall(t, service, "PATCH", edit, roleFull); code != http.StatusServiceUnavailable {
+		t.Fatalf("failed edit: %d", code)
+	}
+	if store.Puts() != before || len(events.take()) != 0 {
+		t.Fatal("rejected edit persisted or published a change")
+	}
+}
+
+func TestConcurrentSidebarEdits(t *testing.T) {
+	store := &platformtest.MemStore{}
+	var writes sync.WaitGroup
+	for index := range 12 {
+		service, _ := navigationService(t, store)
+		writes.Go(func() {
+			edit := fmt.Sprintf(`{"op":"omit_page","page":"page%d"}`, index)
+			if code, _ := navigationCall(t, service, "PATCH", edit, roleFull); code != http.StatusOK {
+				t.Errorf("%s: %d", edit, code)
+			}
+		})
+	}
+	writes.Wait()
+	service, _ := navigationService(t, store)
+	_, got := navigationCall(t, service, "GET", "", roleFull)
+	if keys, _ := got["sidebar_omitted"].([]any); len(keys) != 12 || got["pages"] != nil {
+		t.Fatalf("concurrent edits: %v", got)
 	}
 }

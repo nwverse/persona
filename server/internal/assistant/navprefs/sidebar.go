@@ -1,6 +1,9 @@
 package navprefs
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 func checkSidebarOmitted(keys []string) error {
 	if len(keys) > PagesMost {
@@ -32,4 +35,29 @@ func ProjectSidebarOmitted(keys []string) []string {
 		}
 	}
 	return out
+}
+
+func EditSidebarOmitted(stored []string, op, page string) ([]string, error) {
+	page = sidebarPageKey(page)
+	if !canOmitPage(page) {
+		return nil, fmt.Errorf("sidebar_omitted: cannot omit %q", page)
+	}
+	keys := ProjectSidebarOmitted(stored)
+	index := slices.Index(keys, page)
+	switch op {
+	case "omit_page":
+		if index < 0 {
+			keys = append(keys, page)
+		}
+	case "restore_page":
+		if index >= 0 {
+			keys = slices.Delete(keys, index, index+1)
+		}
+		if keys == nil {
+			keys = []string{}
+		}
+	default:
+		return nil, fmt.Errorf("unknown sidebar operation %q", op)
+	}
+	return keys, checkSidebarOmitted(keys)
 }
