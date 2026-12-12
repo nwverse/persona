@@ -53,8 +53,6 @@ export {
   taskPageCursor,
 } from "../../lib/task-core-wire";
 export interface TaskSummary extends WireTaskSummary {
-  outside_executing?: boolean;
-  outside_option?: string;
   waiting_kind?: string;
   waiting_on?: string;
   done_reason?: string;
