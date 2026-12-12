@@ -236,14 +236,14 @@ internal class AgentsViewModel(
     val hubNotice: StateFlow<HubNotice?> = combine(
         _hubUpdate,
         _hubHello,
-        connection.state,
+        combine(connection.state, connection.compatibility, ::Pair),
         _hubNoticeDismissed,
         selectedGroup,
-    ) { update, hello, connState, dismissed, _ ->
+    ) { update, hello, (connState, reportedCompat), dismissed, _ ->
         // The selected hub's hello as its connection kept it: the events carry every paired hub's, the last one is not
-        // necessarily the hub this page shows (#2157). Before any hello there is nothing to say (HubCompat.of).
-        // A plain getter: switching between two online groups changes no state, so the selection is read again here.
-        val compat = HubCompat.of(connection.lastHello ?: hello, appBuild, connected = connState == ConnectionState.Online)
+        // necessarily the hub this page shows (#2157). Retained admission incompatibility persists after disconnect.
+        val compat = if (reportedCompat != HubCompat.Ok) reportedCompat
+            else HubCompat.of(connection.lastHello ?: hello, appBuild, connected = connState == ConnectionState.Online)
         HubNotice.of(update, compat, dismissed)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
@@ -278,13 +278,20 @@ internal class AgentsViewModel(
         }
     }
 
-    fun startHubUpdate() {
+    fun startHubUpdate(onNeedsConfirmation: (() -> Unit)? = null) {
         viewModelScope.launch {
             try {
                 val updated = hubUpdates?.start(now = false)
                 if (updated != null) _hubUpdate.value = updated
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (conflict: HubUpdateConflictException) {
+                _hubUpdate.value = conflict.status
+                if (conflict.status.isClientCompatWarning) {
+                    onNeedsConfirmation?.invoke()
+                } else {
+                    _notice.value = AgentText(R.string.agents_notice_update_failed, persona.core.designsystem.failureReasonText(conflict))
+                }
             } catch (e: Exception) {
                 _notice.value = AgentText(R.string.agents_notice_update_failed, persona.core.designsystem.failureReasonText(e))
             }
@@ -1167,7 +1174,7 @@ internal class AgentsViewModel(
     }
     fun answer(interaction: Interaction, action: AnswerAction, draft: AnswerDraft = AnswerDraft(), fullPlanRead: Boolean = false) {
         val latest = interactions.pending.value.firstOrNull { it.id == interaction.id } ?: return
-        if (latest != interaction || latest.answerLocked || latest.expired(Instant.now()) ||
+        if (latest != interaction || latest.answerLocked || latest.isSupervisorHeld || latest.expired(Instant.now()) ||
             RequestDeliveries.locks(_delivery.value[interaction.id])) return
         if (page.value.sessions.firstOrNull { it.key == latest.sessionKey }?.canAnswerInteraction(latest) == false) {
             _notice.value = AgentText(R.string.agents_notice_approve_blocked); return
@@ -1206,18 +1213,26 @@ internal class AgentsViewModel(
                 _delivery.update { it - latest.id }
             } catch (e: Exception) {
                 val problem = classifyInteractionFailure(e, keepUnconfirmedReason = latest.isCommandInputPermission)
-                val senderOrEditRefusal = problem.submission == InteractionSubmission.Refused && (
+                val senderOrEditOrVoiceRefusal = problem.submission == InteractionSubmission.Refused && (
                     OutboundSenderRules.isPermissionSenderError(problem.status, problem.code, problem.reason) ||
-                        OutboundSenderRules.isPermissionEditedTextError(problem.status, problem.code, problem.reason)
+                        OutboundSenderRules.isPermissionEditedTextError(problem.status, problem.code, problem.reason) ||
+                        OutboundSenderRules.isVoiceGateError(problem.status, problem.code, problem.reason)
                     )
-                if (latest.isCommandInputPermission || senderOrEditRefusal ||
-                    (problem.submission == InteractionSubmission.Refused && (latest.hasSenderOptions || latest.hasEditableText))
+                if (latest.isCommandInputPermission || senderOrEditOrVoiceRefusal ||
+                    (problem.submission == InteractionSubmission.Refused && (latest.hasSenderOptions || latest.hasEditableText ||
+                        latest.hasVoiceLintHardBlocks || latest.hasVoiceGateMetadata))
                 ) {
                     if (!problem.withdraw) {
                         _commandInputErrors.update { it + (latest.id to problem) }
                         if (problem.submission == InteractionSubmission.Refused) {
                             _delivery.update { it + (latest.id to RequestDelivery.Retry) }
                             _notice.value = when {
+                                OutboundSenderRules.isVoiceLintAckRequiredError(problem.status, problem.code, problem.reason) ->
+                                    AgentText(R.string.agents_request_error_voice_lint_ack_required)
+                                OutboundSenderRules.isApprovedTextMismatchError(problem.status, problem.code, problem.reason) ->
+                                    AgentText(R.string.agents_request_error_approved_text_mismatch)
+                                OutboundSenderRules.isInvalidEditReasonError(problem.status, problem.code, problem.reason) ->
+                                    AgentText(R.string.agents_request_error_invalid_edit_reason)
                                 OutboundSenderRules.isPermissionSenderError(problem.status, problem.code, problem.reason) ->
                                     AgentText(R.string.agents_request_error_sender_invalid)
                                 OutboundSenderRules.isPermissionEditedTextError(problem.status, problem.code, problem.reason) ->
@@ -1225,6 +1240,13 @@ internal class AgentsViewModel(
                                 else -> _notice.value
                             }
                             problem.submission.haptic?.let(_haptics::tryEmit)
+                            // Best-effort refresh so stale editableText / draftSha256 / lintReport / senderOptions
+                            // converge before the user retries (matching ChatInteractionController).
+                            try {
+                                interactions.refresh()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {}
                             return@launch
                         }
                     }

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -22,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	"github.com/nwverse/persona/server/internal/updatelayers"
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
@@ -73,6 +75,8 @@ type updateRecord struct {
 	Source      string                    `json:"source,omitempty"`
 	Commit      string                    `json:"commit,omitempty"`
 	Backup      *update.DevelopmentBackup `json:"backup,omitempty"`
+	// Layers is the status layers' result at the end of this update (one entry per hub, manager and computer).
+	Layers []assistantwire.UpdateLayerSummary `json:"layers,omitempty"`
 }
 
 // updateSettings are kept in Postgres (settings hub_update).
@@ -98,12 +102,21 @@ type updateSettings struct {
 
 func (s updateSettings) auto() bool { return s.Auto == nil || *s.Auto }
 
+// The busy codes say why a busy[] item blocks the restart. The set is closed (docs/assistant/manager-handover.md §11, the
+// hub layer's rows of the blocker codes); a client shows an unknown code as "other".
+const (
+	busyConversationTurn     = "conversation_turn"      // a conversation is working on a turn
+	busyConversationNeedsYou = "conversation_needs_you" // a conversation waits for the owner
+	busyMachineRedeploying   = "machine_redeploying"    // a machine is being redeployed
+)
+
 // busyItem is something the restart would interrupt.
 type busyItem struct {
 	MachineID string `json:"machine_id"`
 	Machine   string `json:"machine"`
 	SessionID string `json:"session_id,omitempty"`
 	Title     string `json:"title"`
+	Code      string `json:"code"` // one of the busy codes above
 }
 
 type updater struct {
@@ -131,13 +144,19 @@ type updater struct {
 	idleEvery  time.Duration
 	manualIdle time.Duration
 
-	mu          sync.Mutex
-	settings    updateSettings
-	loaded      bool
-	state       string // idle | checking | available | downloading | waiting_idle | restarting | confirming | updated | rolled_back | failed
-	progress    string
-	errText     string
-	release     *update.Published
+	mu       sync.Mutex
+	settings updateSettings
+	loaded   bool
+	state    string // idle | checking | available | downloading | waiting_idle | restarting | confirming | updated | rolled_back | failed
+	progress string
+	errText  string
+	release  *update.Published
+	// layerSince, layerEpoch, layerRev and lastLayers: the status layers (manager-handover.md §11), when each item took
+	// its state, the epoch and revision they are reported at, and the last snapshot (selfupdate_layers.go).
+	layerSince  updatelayers.Since
+	layerEpoch  string
+	layerRev    int
+	lastLayers  assistantwire.UpdateLayers
 	blocked     error  // why release cannot be installed here (unreplaced), as of when it was read; nil when it can
 	newestImage string // a Docker hub: the newest release tag of its image
 	lastCheck   time.Time
@@ -155,7 +174,9 @@ type updater struct {
 	upgradeStatus       *proto.HubUpgradeStatus // immutable snapshot, protected by mu
 	upgradeFor          *update.Published       // the selection the checks belong to
 	upgradeProblem      string                  // localized key for a declared check that could not run
-	controlledBoot      *update.Pending         // set by boot before loading config or opening the database
+	clientConfirmation  *clientConfirmation
+	lastClientNotice    map[clientImpact]struct{}
+	controlledBoot      *update.Pending // set by boot before loading config or opening the database
 	cutoverShutdown     atomic.Pointer[update.Pending]
 	requestCutoverStop  context.CancelFunc
 
@@ -510,6 +531,9 @@ func (u *updater) saveLocked(ctx context.Context) error {
 }
 
 func (u *updater) record(ctx context.Context, r updateRecord) error {
+	if r.Layers == nil {
+		r.Layers = u.layerSummary(time.Now())
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return u.recordLocked(ctx, r)
@@ -705,6 +729,7 @@ func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
 		}
 	}
 	update.ClearAdoption(u.dir, p)
+	u.pruneStaleDeployedCommits(p)
 	u.set("updated", "", why)
 	u.h.logf("update: %s -> %s confirmed", p.FromVersion, p.ToVersion)
 	if p.Auto { // one the user started is watched in the app
@@ -717,6 +742,37 @@ func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
 	if nodeErr == nil {
 		u.removeDownloads(u.stagedDir(p.ToBuild))
 	} // retain failed package preparation for recovery
+}
+
+// pruneStaleDeployedCommits drops deployed-commits.txt manifests left over from an earlier direct deploy whose head
+// no longer matches the newly confirmed Hub build, so deploy checks fall back cleanly instead of keeping stale files.
+func (u *updater) pruneStaleDeployedCommits(p update.Pending) {
+	head := update.DeployedHead(u.h.build.Version, u.h.build.Commit)
+	if head == "" {
+		return
+	}
+	dir := u.h.cfg.dir
+	if dir == "" {
+		dir = filepath.Dir(u.dir)
+	}
+	paths := update.DeployedCommitPaths(dir)
+	if p.Target != "" {
+		targetManifest := filepath.Join(filepath.Dir(p.Target), update.DeployedCommitsName)
+		if !slices.Contains(paths, targetManifest) {
+			paths = append(paths, targetManifest)
+		}
+	}
+	removed, err := update.PruneStaleDeployedCommits(paths, head)
+	short := head
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	for _, path := range removed {
+		u.h.logf("update: removed stale %s (running %s)", path, short)
+	}
+	if err != nil {
+		u.h.logf("update: prune stale %s: %v", update.DeployedCommitsName, err)
+	}
 }
 
 // offline lists which of ids are not connected.
@@ -904,6 +960,10 @@ type updateView struct {
 
 	DevelopmentProgress *update.DevelopmentProgress `json:"development_progress,omitempty"`
 	Upgrade             *proto.HubUpgradeStatus     `json:"upgrade,omitempty"`
+	ConfirmClientCompat string                      `json:"confirm_client_compat,omitempty"`
+	// Layers is the status of the hub, its managers and its computers, redacted: codes and counts only. The titles and
+	// refs are in GET /api/v1/hub/update/layers/{id} (selfupdate_layers.go).
+	Layers *assistantwire.RedactedUpdateLayers `json:"layers,omitempty"`
 
 	// UpdateURL is where the hub looks for releases. UpdateFrom is "hub.json" for a configured source or "build"
 	// for an embedded or built-in source. UpdateProxy shows the proxy for checks and downloads without credentials.
@@ -939,6 +999,7 @@ func (u *updater) view() updateView { return u.viewIn(u.h.userLang()) }
 
 // viewIn is the view with its texts for people in l.
 func (u *updater) viewIn(l i18n.Lang) updateView {
+	managers, nodes := u.h.layerInputs()
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	selfUpdates, source := u.h.selfUpdates(), u.h.updateSource()
@@ -954,6 +1015,8 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		v.DevelopmentProgress = &progress
 	}
 	v.Source = "release"
+	rl := updatelayers.Redact(u.layersLocked(time.Now(), managers, nodes))
+	v.Layers = &rl
 	v.Backup = u.settings.DevelopmentBackup
 	dv := &developmentView{Configured: u.developmentAvailable(), Branch: "main", CurrentCommit: u.h.build.Commit,
 		CurrentUpdatedAt: u.currentUpdatedAtLocked()}
@@ -1004,6 +1067,9 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 			v.Latest.UpdatedAt = r.Development.UpdatedAt
 			v.Latest.BackupID = r.Development.BackupID
 			v.Latest.Newer = u.candidateNewer(r)
+			if v.Latest.Newer && r.Source == "" {
+				v.Latest.Notes = su(l, "compatibility_after_build")
+			}
 			v.Latest.Bad = v.Latest.Bad || slices.Contains(u.settings.DevelopmentBad, r.Development.Commit)
 			if r.Manifest.Ancestors != "" {
 				v.Latest.Held = u.developmentHold(r.Manifest)
@@ -1030,8 +1096,11 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 		}
 	}
 	v.Upgrade = u.upgradeStatus
+	if v.CanUpdate {
+		v.ConfirmClientCompat = u.confirmationTokenLocked()
+	}
 	v.State = controlledUpdateState(v.State, v.Upgrade)
-	if u.candidateBlockedLocked(u.release) {
+	if v.Upgrade != nil && v.Upgrade.Attempt == nil && v.Upgrade.Risk == proto.HubUpgradeRiskHardBlock {
 		v.CanUpdate = false
 		v.Error = su(l, "upgrade_checks_blocked")
 		if u.upgradeProblem != "" {

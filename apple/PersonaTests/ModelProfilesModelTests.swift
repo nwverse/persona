@@ -52,6 +52,144 @@ struct ModelProfilesModelTests {
         try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    @Test func collaborationRoleDraftNormalizesHandleAndRefusesOccupiedNames() {
+        var draft = CollaborationRoleDraft(id: nil, role: nil)
+        draft.primary = ModelExecutionCandidate(launcher: "local")
+        draft.handle = " @2nd_review "
+        #expect(draft.cleanedHandle == "2nd_review")
+        #expect(draft.validate(originalID: nil, role: nil, reservedHandles: []) == nil)
+        #expect(draft.validate(originalID: nil, role: nil, reservedHandles: ["2nd_review"]) == .taken)
+        #expect(draft.validate(originalID: "2nd_review", role: nil, reservedHandles: ["2nd_review"]) == nil)
+
+        draft.handle = "@supervise"
+        #expect(draft.validate(originalID: nil, role: nil, reservedHandles: []) == .taken)
+        draft.handle = "@Uppercase"
+        #expect(draft.validate(originalID: nil, role: nil, reservedHandles: []) == .handle)
+    }
+
+    @Test func collaborationRoleDraftKeepsServerBindingFieldsAndFallbackOrderWhenRenamed() throws {
+        let role = try JSON.decoder.decode(ModelRole.self, from: Data(#"""
+        {
+          "launcher": "local",
+          "candidates": [
+            {"launcher":"local","runtime":"local","channel":"strict","model":"primary","permission_mode":"plan"},
+            {"launcher":"local","model":"middle"},
+            {"launcher":"local","model":"last","speed":"fast"}
+          ]
+        }
+        """#.utf8))
+        var draft = CollaborationRoleDraft(id: "review", role: role)
+        draft.handle = "@quality"
+        draft.displayName = " Quality "
+        draft.moveFallback(draft.fallbacks[1].id, by: -1)
+        let update = draft.update(revision: 12, originalID: "review")
+        let payload = try decodeJSON(JSON.encoder.encode(update))
+        let candidates = try #require(payload["candidates"] as? [[String: Any]])
+        #expect(payload["revision"] as? Int == 12)
+        #expect(payload["previous_id"] as? String == "review")
+        #expect(payload["display_name"] as? String == "Quality")
+        #expect(candidates.compactMap { $0["model"] as? String } == ["primary", "last", "middle"])
+        #expect(candidates.first?["permission_mode"] as? String == "plan")
+    }
+
+    @Test func collaborationRolePolicyDecodesCanonicalizesAndLocksAReadonlyRole() throws {
+        let role = try JSON.decoder.decode(ModelRole.self, from: Data(#"""
+        {
+          "launcher": "local",
+          "candidate_policy": "ordered",
+          "delegation_mode": "always",
+          "readonly": true,
+          "candidates": [
+            {"launcher":"local","model":"primary","permission_mode":"auto"},
+            {"launcher":"local","model":"last","permission_mode":"plan"}
+          ]
+        }
+        """#.utf8))
+        #expect(role.fallbackPolicy == .ordered)
+        #expect(role.delegation == .always)
+        #expect(role.readonly)
+        var draft = CollaborationRoleDraft(id: "review", role: role)
+        #expect(draft.readonly && draft.delegationMode == .always && draft.candidatePolicy == .ordered)
+        #expect(draft.primary.permissionMode == nil, "a stale write mode is cleared when a read-only role opens")
+        draft.primary.permissionMode = "auto"
+        #expect(draft.validate(originalID: "review", role: role, reservedHandles: ["review"]) == .readonlyPermission)
+        let enabled = try #require(draft.diversityIssue)
+        #expect(enabled == .source)
+        draft.primary.permissionMode = "plan"
+        #expect(draft.validate(originalID: "review", role: role, reservedHandles: ["review"]) == nil)
+        let payload = try decodeJSON(JSON.encoder.encode(draft.update(revision: 9, originalID: "review")))
+        #expect(payload["candidate_policy"] as? String == "ordered")
+        #expect(payload["delegation_mode"] as? String == "always")
+        #expect(payload["readonly"] as? Bool == true)
+        var candidates = try #require(payload["candidates"] as? [[String: Any]])
+        #expect(candidates.first?["permission_mode"] as? String == "plan")
+        #expect(candidates.last?["permission_mode"] as? String == "plan", "a read-only fallback is kept")
+        draft.fallbacks[0].candidate.permissionMode = "bypassPermissions"
+        let cleared = try decodeJSON(JSON.encoder.encode(draft.update(revision: 9, originalID: "review")))
+        candidates = try #require(cleared["candidates"] as? [[String: Any]])
+        #expect(candidates.last?["permission_mode"] == nil, "a write fallback is cleared on save")
+
+        // Prefer is stored as the canonical empty string; pace is sent explicitly when there are fallbacks.
+        draft.readonly = false
+        draft.delegationMode = .prefer
+        draft.candidatePolicy = .pace
+        let canonical = try decodeJSON(JSON.encoder.encode(draft.update(revision: 9, originalID: "review")))
+        #expect(canonical["delegation_mode"] as? String == "")
+        #expect(canonical["candidate_policy"] as? String == "pace")
+        var single = CollaborationRoleDraft(id: "review", role: nil)
+        single.primary = ModelExecutionCandidate(launcher: "local")
+        single.delegationMode = .prefer
+        let singlePayload = try decodeJSON(JSON.encoder.encode(single.update(revision: 1, originalID: nil)))
+        #expect(singlePayload["candidate_policy"] == nil)
+        #expect(singlePayload["delegation_mode"] as? String == "")
+    }
+
+    @Test func fallbackDiversityIsAdvisoryAndModelProfileTiersKeepTheContract() throws {
+        #expect(ModelRolePolicy.fallbackDiversity([
+            .init(launcher: "a", model: "one"), .init(launcher: "a", model: "two"),
+        ]) == .source)
+        #expect(ModelRolePolicy.fallbackDiversity([
+            .init(launcher: "a", model: "one"), .init(launcher: "b", model: "one"),
+        ]) == .model)
+        #expect(ModelRolePolicy.fallbackDiversity([
+            .init(launcher: "a", model: "one"), .init(launcher: "b", model: "two"),
+        ]) == nil)
+        #expect(ModelRolePolicy.fallbackDiversity([.init(launcher: "a", model: "one")]) == nil)
+
+        let tier = ModelProfileTier(launcher: "local", model: "m", permissionMode: "plan",
+                                     candidatePolicy: "ordered", delegationMode: "always", readonly: true)
+        let decoded = try JSON.decoder.decode(ModelProfileTier.self, from: JSON.encoder.encode(tier))
+        #expect(decoded.candidatePolicy == "ordered")
+        #expect(decoded.delegationMode == "always")
+        #expect(decoded.readonly)
+        let canonical = ModelProfileTier(launcher: "local", model: "m", candidatePolicy: "pace", delegationMode: "prefer")
+        let payload = try decodeJSON(JSON.encoder.encode(canonical))
+        #expect(payload["candidate_policy"] == nil)
+        #expect(payload["delegation_mode"] == nil)
+        #expect(payload["readonly"] == nil)
+    }
+
+    @Test func collaborationRoleDraftRequiresAnExecutionBindingUnlessSupervisionInherits() throws {
+        let role = try JSON.decoder.decode(ModelRole.self, from: Data(#"""
+        {"launcher":"local","built_in":true,"inherited":true}
+        """#.utf8))
+        var draft = CollaborationRoleDraft(id: "supervise", role: role)
+        draft.primary = ModelExecutionCandidate()
+        #expect(draft.validate(originalID: "supervise", role: role, reservedHandles: ["supervise"]) == nil)
+        let payload = try decodeJSON(JSON.encoder.encode(draft.update(revision: 8, originalID: "supervise")))
+        #expect(payload["inherit"] as? Bool == true)
+        #expect(payload["previous_id"] == nil)
+
+        draft.inherit = false
+        #expect(draft.validate(originalID: "supervise", role: role, reservedHandles: ["supervise"]) == .runtime)
+        draft.primary = ModelExecutionCandidate(launcher: "local")
+        draft.fallbacks.append(.init(candidate: ModelExecutionCandidate()))
+        #expect(draft.validate(originalID: "supervise", role: role, reservedHandles: ["supervise"]) == .runtime)
+        draft.fallbacks.removeAll()
+        draft.description = "two\nlines"
+        #expect(draft.validate(originalID: "supervise", role: role, reservedHandles: ["supervise"]) == .description)
+    }
+
     // MARK: - Wire serialization & cross-version compatibility
 
     @Test func captureInputEmitsMinimalPayloadWithPinResolvedPreservingTiersAndOmittingBlankDescription() throws {

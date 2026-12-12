@@ -12,13 +12,13 @@ import { ApiError, credentialOwner, errorText, onCredentialChange } from "./api"
 import { agentId, sessionAgent } from "./agent-kind";
 import { modelDisplayName, withoutContextQualifier } from "./model-display";
 import { isExecutionProviderId } from "./execution-id";
-import { sessionCan, activityOf, stateOf } from "./format";
+import { sessionCan, activityOf, isStoppedAgent, stateOf } from "./format";
 import { runsAssistant, type AssistantLauncher } from "./assistant-chat";
 import { SUPERVISE_PURPOSE } from "./background-supervisor";
 import {
   defaultModel, effortOfModel, effortVariantBase, forgetCustomModel, LAUNCHER_DEFAULT_MODEL_ID, launcherModels, listedModel, machineLaunchers, modelName, withoutCustom, withoutEffortQualifier, type AgentModel, type LauncherDefault, type LauncherModels, type UnavailableLauncher,
 } from "./launcher-models";
-import { canSwitchModel, isCurrentModel, namesWholeModel, rowModelIds, sessionLauncher } from "./model-switch";
+import { canSwitchModel, isCurrentModel, namesWholeModel, rowModelIds, sessionLauncher, stoppedClaudeModes } from "./model-switch";
 import { hasEffortOnly, hasModes } from "./session-actions";
 import { speedId } from "./session-speed";
 import type { Launcher, Session } from "./types";
@@ -90,8 +90,10 @@ function refreshHealthModels(msg: unknown): void {
   }
 }
 type CatalogScope = { owner: string; manager?: string };
-const catalogScope = (purpose?: "assistant"): CatalogScope => ({ owner: credentialOwner(),
-  manager: (purpose === "assistant" ? chosenManager() : null) ?? (defaultKnown() ? defaultManager() : undefined) });
+const catalogScope = (purpose?: "assistant", defaultManagerOnly = false): CatalogScope => ({
+  owner: credentialOwner(),
+  manager: (purpose === "assistant" && !defaultManagerOnly ? chosenManager() : null) ?? (defaultKnown() ? defaultManager() : undefined),
+});
 const launcherKeyParts = (mid: string, launcher: string, scope: CatalogScope) =>
   [scope.owner, scope.manager ?? "", mid, launcher];
 const listKey = (mid: string, launcher: string, purpose?: "assistant", scope = catalogScope(purpose), host = "") =>
@@ -99,8 +101,8 @@ const listKey = (mid: string, launcher: string, purpose?: "assistant", scope = c
 const machineKey = (mid: string, scope = catalogScope()) => JSON.stringify([scope.owner, scope.manager ?? "", mid]);
 
 /** The assistant's catalog scope, once a manager is picked or the roster has settled (including the old-hub fallback). */
-export function assistantCatalogScope(): string | undefined {
-  const scope = catalogScope("assistant");
+export function assistantCatalogScope(defaultManagerOnly = false): string | undefined {
+  const scope = catalogScope("assistant", defaultManagerOnly);
   return scope.manager ? JSON.stringify(scope) : undefined;
 }
 export const agentCatalogScope = (): string => JSON.stringify(catalogScope());
@@ -113,8 +115,8 @@ export function useModelLists(): number {
   return useSyncExternalStore(subscribe, () => version, () => version);
 }
 
-export const modelList = (mid: string, launcher: string, purpose?: "assistant", host?: string): ModelList =>
-  !launcher || isExecutionProviderId(launcher) ? {} : (lists.get(listKey(mid, launcher, purpose, undefined, host)) ?? {});
+export const modelList = (mid: string, launcher: string, purpose?: "assistant", host?: string, defaultManagerOnly = false): ModelList =>
+  !launcher || isExecutionProviderId(launcher) ? {} : (lists.get(listKey(mid, launcher, purpose, catalogScope(purpose, defaultManagerOnly), host)) ?? {});
 
 /** The launchers of `mid` as last read; undefined before the first answer. */
 export const machineLauncherList = (mid: string): Launcher[] | undefined => machines.get(machineKey(mid))?.launchers;
@@ -132,9 +134,9 @@ const assistantReads = new Map<string, Promise<void>>();
 
 /** The Persona chats' launchers of `mid` as last read (`info` undefined before the first answer), plus the in-flight
  *  read's identity for a caller that must know whether its refresh joined that exact request. */
-export const assistantLaunchers = (mid: string): { info?: AssistantLaunchers; loading?: boolean; error?: string; read?: Promise<void> } => ({
-  ...(assistantMachines.get(machineKey(mid, catalogScope("assistant"))) ?? {}),
-  read: assistantReads.get(machineKey(mid, catalogScope("assistant"))),
+export const assistantLaunchers = (mid: string, defaultManagerOnly = false): { info?: AssistantLaunchers; loading?: boolean; error?: string; read?: Promise<void> } => ({
+  ...(assistantMachines.get(machineKey(mid, catalogScope("assistant", defaultManagerOnly))) ?? {}),
+  read: assistantReads.get(machineKey(mid, catalogScope("assistant", defaultManagerOnly))),
 });
 
 const mainDefaults = new Map<string, LauncherDefault | null>();
@@ -183,8 +185,8 @@ function readPurposeDefault(mid: string, purpose: string, defaults: Map<string, 
 }
 
 /** Reads them: once (a pill that needs the default), or `again` behind the ones shown (an opening of the panel). */
-export function readAssistantLaunchers(mid: string, o: { again?: boolean } = {}): Promise<void> {
-  const scope = catalogScope("assistant");
+export function readAssistantLaunchers(mid: string, o: { again?: boolean; defaultManagerOnly?: boolean } = {}): Promise<void> {
+  const scope = catalogScope("assistant", Boolean(o.defaultManagerOnly));
   const key = machineKey(mid, scope);
   const reading = assistantReads.get(key);
   if (reading) return reading;
@@ -278,9 +280,9 @@ function slot(first: boolean): Promise<() => void> {
 }
 
 /** Reads a launcher's list once, `again` on opening, or with `refresh` to skip the computer's cache. */
-export function readModels(mid: string, launcher: string, o: { again?: boolean; first?: boolean; purpose?: "assistant"; host?: string; refresh?: boolean } = {}): Promise<void> {
+export function readModels(mid: string, launcher: string, o: { again?: boolean; first?: boolean; purpose?: "assistant"; host?: string; refresh?: boolean; defaultManagerOnly?: boolean } = {}): Promise<void> {
   if (!launcher || isExecutionProviderId(launcher)) return Promise.resolve();
-  const scope = catalogScope(o.purpose);
+  const scope = catalogScope(o.purpose, Boolean(o.defaultManagerOnly));
   const key = listKey(mid, launcher, o.purpose, scope, o.host);
   const reading = reads.get(key);
   if (reading) return reading.promise;
@@ -422,7 +424,7 @@ export const ENGINE_SWITCH_FEATURE = "engine_switch";
  *  #8142). The node refuses the rest (`switch_unsupported`). */
 export function engineSwitchable(s: Session): boolean {
   const engine = sessionEngine(s);
-  if (engine === "claude") return !s.source_kind && canSwitchModel(s);
+  if (engine === "claude") return !s.source_kind && activityOf(s) !== "offline" && !isStoppedAgent(s) && canSwitchModel(s);
   return (engine === "codex" || engine === "agy") && !s.assistant && !s.source_kind && Boolean(s.pane_id) && sessionCan(s, "send") && activityOf(s) !== "offline";
 }
 
@@ -430,15 +432,20 @@ export function engineSwitchable(s: Session): boolean {
  *  so), its effort (the composer's chips used to; a Codex thread on its app-server too). Neither: the pill is a label. */
 export function sessionSwitches(s: Session): { model: boolean; effort: boolean } {
   const live = activityOf(s) !== "offline";
+  if (stoppedClaudeModes(s)) {
+    return { model: canSwitchModel(s), effort: s.capabilities?.modes !== false };
+  }
   return { model: canSwitchModel(s), effort: live && (hasModes(s) || hasEffortOnly(s)) };
 }
 
-/** The model to display before the transcript reports one. `requested_model` is authoritative when the node sends it:
- *  "" means the launcher default, while undefined means an older node / not observed yet and lets this browser's
- *  optimistic launch value fill in. Never substitutes the catalog default for a value that is simply unknown. */
+/** The model an Agent's pill and panel name: the one picked, never what a gateway's replies report (#26534; those go on
+ *  each reply, ReplyModel). `requested_model` is authoritative when the node sends it: the model the session was last
+ *  asked to run (started with, or picked in the app since), "" for the launcher default. Undefined means an older node
+ *  or an observed session: the transcript's model, else this browser's optimistic launch value. Never substitutes the
+ *  catalog default for a value that is simply unknown. */
 export function sessionDisplayModel(s: Pick<Session, "model" | "requested_model">, displayModel?: string): string | undefined {
-  if (s.model) return s.model;
-  return s.requested_model !== undefined ? s.requested_model : displayModel;
+  if (s.requested_model !== undefined) return s.requested_model;
+  return s.model || displayModel;
 }
 
 /** The row of `models` a setup names (an alias or what an alias stands for; the default entry only when no other row
@@ -561,7 +568,9 @@ export function pillView(s: Session, e: ModelList, displayModel?: string): PillV
   // an explicitly requested empty id means the launcher default: name the model its default entry resolves to. Unknown
   // stays unknown instead of claiming that default for this particular Agent.
   const runs = active === "" && row?.id === LAUNCHER_DEFAULT_MODEL_ID && defaultRunsName(e.list);
-  const out: PillView = { ...(runs ? { model: runs } : pillModel(row, active)), engine: sessionEngine(s), provider: sessionLauncher(s), loading: e.list === undefined && Boolean(e.loading), failed: e.list === undefined && Boolean(e.error) };
+  // the launcher's default while no list names its model (not read yet, or none): the model its replies name
+  const shown = runs ? { model: runs } : active === "" && !row && s.model ? { model: modelLabel(s.model) } : pillModel(row, active);
+  const out: PillView = { ...shown, engine: sessionEngine(s), provider: sessionLauncher(s), loading: e.list === undefined && Boolean(e.loading), failed: e.list === undefined && Boolean(e.error) };
   if (s.agent_label) out.engineLabel = s.agent_label;
   // a suffixed id says its effort itself; "auto" is no effort of its own (the model decides), as before one was set
   if (s.effort && s.effort !== AUTO_EFFORT && !effortOfModel(row, active)) out.effort = s.effort;

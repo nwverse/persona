@@ -146,23 +146,22 @@ func TestPRStatusRecordedWaitUsesEvidence(t *testing.T) {
 type parkedResponseForge struct {
 	fakeForge
 	beforeResponse func()
+	state          string
 }
 
 func (f *parkedResponseForge) PRStatus(context.Context, string, int) (TodoPRStatus, error) {
-	if f.beforeResponse != nil {
-		f.beforeResponse()
-		f.beforeResponse = nil
+	if park := f.beforeResponse; park != nil {
+		f.beforeResponse, f.state = nil, "open" // park's own admission check still sees the PR open
+		park()
+		f.state = "merged" // the in-flight response and every later sweep see it merged
 	}
-	return TodoPRStatus{State: "merged"}, nil
+	return TodoPRStatus{State: f.state}, nil
 }
 
 func TestPRStatusRecordedWaitRejectsInFlightReplacement(t *testing.T) {
 	const source = "https://github.com/example/app/pull/12"
-	for _, repark := range []bool{false, true} {
-		name := "first park while request is in flight"
-		if repark {
-			name = "same source parked again while request is in flight"
-		}
+	for i, name := range []string{"first park while request is in flight", "same source parked again while request is in flight"} {
+		repark := i == 1
 		t.Run(name, func(t *testing.T) {
 			s, _, task := newSupervisedService(t)
 			holdDigest(s)
@@ -177,8 +176,7 @@ func TestPRStatusRecordedWaitRejectsInFlightReplacement(t *testing.T) {
 			if repark {
 				park()
 			}
-			f := &parkedResponseForge{beforeResponse: park}
-			s.deploy.forge = f
+			s.deploy.forge = &parkedResponseForge{beforeResponse: park}
 			now := time.Now()
 			s.sweepPRStatuses(ctx, now)
 			got := todoNow(s, task.ID)
@@ -306,7 +304,7 @@ func TestPRStatusRecordedSourceDoesNotDisplaceOtherPolledPRs(t *testing.T) {
 
 func TestPRStatusRecordedWaitRecoversAfterLedgerFailure(t *testing.T) {
 	database := &ledgerDown{DB: taskRecoveryDatabase(t)}
-	s, _, task := newSupervisedServiceOn(t, database)
+	s, _, task := newSupervisedServiceOn(t, overrideDB(database.DB, database))
 	holdDigest(s)
 	ctx := context.Background()
 	const source = "https://github.com/example/app/pull/12"
@@ -327,7 +325,7 @@ func TestPRStatusRecordedWaitRecoversAfterLedgerFailure(t *testing.T) {
 		t.Fatalf("failed ledger write lost the saved observation or published a wake: %+v", before)
 	}
 	database.down.Store(false)
-	again, _ := restartedOn(t, database)
+	again, _ := restartedOn(t, overrideDB(database.DB, database))
 	quietDigest(again) // the recovered review hands work back and goes at once (#22427): keep it pending to read it
 	if err := again.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
@@ -345,7 +343,7 @@ func TestPRStatusRecordedWaitRecoversAfterLedgerFailure(t *testing.T) {
 	if !slices.Equal(pendingKinds(again, task.ID), []string{sigReview}) {
 		t.Fatalf("a repeated terminal observation queued another logical wake: %v", pendingKinds(again, task.ID))
 	}
-	rows, err := database.ListTodoSupervision(ctx)
+	rows, err := database.DB.ListTodoSupervision(ctx)
 	if err != nil || len(rows) != 1 || rows[0].State != reviewPending {
 		t.Fatalf("recovered review was not persisted: %+v, %v", rows, err)
 	}

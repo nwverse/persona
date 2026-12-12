@@ -28,8 +28,9 @@ nonisolated enum QueueStripHint {
 /// Input typed while Claude works and not yet taken, shown above the composer instead of in the chat.
 /// Folded to its one-line summary by default; opened, it shows about three rows and scrolls past them.
 /// Editing pulls it back (like ↑ in the terminal); the other queued messages are re-queued in order.
-/// A Claude in a terminal (`Session.steersQueue`, #6088) also takes them now (Send Now, at one tap since #7169; its
-/// VoiceOver hint says what happens to what it is doing), and each moves up or down.
+/// Where the node says so, or an older node's agent can (`Session.steersQueue`, #6088, #27885), they are also taken now
+/// (Send Now, at one tap since #7169; its VoiceOver hint says what happens to what it is doing); a Claude in a terminal
+/// or a Persona conversation (`Session.reordersQueue`) also moves each up or down.
 struct QueueStrip: View {
     @Environment(AppModel.self) private var model
     let key: SessionKey
@@ -42,7 +43,12 @@ struct QueueStrip: View {
     private var total: Int { queued.count + sending.count }
     /// Local photo counts derived by `ChatStore` for the own rows; Agent attachment marks come from `QueuedDraft`.
     var photoMarks: [Int] = []
-    var steers = false
+    /// Send Now (`Session.steersQueue`).
+    var sendsNow = false
+    /// Move Up / Down (`Session.reordersQueue`).
+    var reorders = false
+    /// Take Back to Edit / Delete (`Session.canEditQueue`, `capabilities.queue_edit`).
+    var edits = false
     /// A Persona chat names the persona; an Agent chat names its agent (`agentName`).
     var persona: String? = nil
     /// The Agent chat's agent as its row names it (`Session.agentLabel`): Claude, Codex, a Paseo provider such as Grok
@@ -60,13 +66,15 @@ struct QueueStrip: View {
     private static let visibleRows: CGFloat = 3
 
     init(key: SessionKey, queued: [String], own: Int, sending: [PendingMessage] = [], photoMarks: [Int] = [],
-         steers: Bool = false, persona: String? = nil, agentName: String = "Claude") {
+         sendsNow: Bool = false, reorders: Bool = false, edits: Bool = false, persona: String? = nil, agentName: String = "Claude") {
         self.key = key
         self.queued = queued
         self.own = own
         self.sending = sending
         self.photoMarks = photoMarks
-        self.steers = steers
+        self.sendsNow = sendsNow
+        self.reorders = reorders
+        self.edits = edits
         self.persona = persona
         self.agentName = agentName
         relays = queued.dropFirst(own).map { QueuedRelay($0) }
@@ -82,7 +90,8 @@ struct QueueStrip: View {
                     relays: relays,
                     sending: sending,
                     photoMarks: photoMarks,
-                    steers: steers,
+                    reorders: reorders,
+                    edits: edits,
                     relayedCount: relayedCount,
                     drawnCount: drawnCount,
                     relayedExpanded: $relayedExpanded,
@@ -144,13 +153,13 @@ struct QueueStrip: View {
         }
     }
 
-    /// Send Now when a Claude in a terminal has the user's own messages queued, or the spinner while the queue is being
-    /// handed over. It sends at one tap, as on the web (#7169, #7154): nothing is lost, the messages only go now rather
-    /// than at the next step, and Delete and Stop act at one tap too (`docs/design/DESIGN_SYSTEM.md` 4.4).
+    /// Send Now when the session takes it (`sendsNow`) and has the user's own messages queued, or the spinner while the
+    /// queue is being handed over. It sends at one tap, as on the web (#7169, #7154): nothing is lost, the messages only
+    /// go now rather than at the next step, and Delete and Stop act at one tap too (`docs/design/DESIGN_SYSTEM.md` 4.4).
     @ViewBuilder private var sendNowButton: some View {
         if busy {
             ProgressView().controlSize(.mini)
-        } else if steers, own > 0 {
+        } else if sendsNow, own > 0 {
             Button(action: sendNow) {
                 Label("Send Now [Queue Strip]", systemImage: Theme.Icon.sendNow).lineLimit(1).fixedSize()
             }
@@ -186,7 +195,10 @@ struct QueueRowsView: View {
     var relays: [QueuedRelay?]
     var sending: [PendingMessage]
     var photoMarks: [Int]
-    var steers: Bool
+    /// Move Up / Down (`Session.reordersQueue`).
+    var reorders: Bool
+    /// Take Back to Edit / Delete (`Session.canEditQueue`, `capabilities.queue_edit`).
+    var edits: Bool = true
     var relayedCount: Int
     var drawnCount: Int
     @Binding var relayedExpanded: Bool
@@ -241,8 +253,10 @@ struct QueueRowsView: View {
         let photos = photoMarks.indices.contains(i) ? photoMarks[i] : 0
         let draft = QueuedDraft(q, photoCount: photos)
         return Menu {
-            Button { act(i, delete: false) } label: { Label("Take Back to Edit", systemImage: Theme.Icon.edit) }
-            if steers, own > 1 {
+            if edits {
+                Button { act(i, delete: false) } label: { Label("Take Back to Edit", systemImage: Theme.Icon.edit) }
+            }
+            if edits && reorders, own > 1 {
                 Button { move(i, by: -1) } label: { Label("Move Up [Queue Strip]", systemImage: Theme.Icon.queueUp) }
                     .disabled(i == 0)
                     .accessibilityIdentifier("queue-move-up")
@@ -251,7 +265,9 @@ struct QueueRowsView: View {
                     .accessibilityIdentifier("queue-move-down")
             }
             Button { UIPasteboard.general.string = draft.text.isEmpty ? q : draft.text } label: { Label("Copy [Readiness Views d37380]", systemImage: Theme.Icon.copy) }
-            Button(role: .destructive) { act(i, delete: true) } label: { Label("Delete", systemImage: Theme.Icon.delete) }
+            if edits {
+                Button(role: .destructive) { act(i, delete: true) } label: { Label("Delete", systemImage: Theme.Icon.delete) }
+            }
         } label: {
             HStack(alignment: .top, spacing: Theme.Space.s) {
                 Text("\(i + 1)")
@@ -279,7 +295,7 @@ struct QueueRowsView: View {
         .disabled(busy)
         .accessibilityLabel(Text("Item \(i + 1): \(QueuedWords.spoken(draft))"))
         .accessibilityIdentifier("queue-item")
-        .accessibilityHint(Text("Edit, copy or delete"))
+        .accessibilityHint(edits ? Text("Edit, copy or delete") : Text("Copy"))
         .accessibilityValue(photos > 0 ? Text("\(photos) images") : Text(""))
     }
 
@@ -403,42 +419,168 @@ struct QueueRowsView: View {
 }
 
 /// A queued message in its row (#3022): a mark for the photos, videos and quotes it carries, then its words; never the
-/// text Claude's queue keeps of them (`[Image #n]`, the photos' tag and paths).
+/// text Claude's queue keeps of them (`[Image #n]`, the photos' tag and paths). The quotes and comments it leads with
+/// are drawn as the sent bubble reads them, a line each (#27291), never their `> Comment 1` blocks.
 struct QueuedWords: View {
     var draft: QueuedDraft
+    /// Quote lines a row draws; past them "+N".
+    private static let shownQuotes = 2
 
     var body: some View {
+        if let lead = QueuedQuote.lead(draft.text) {
+            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                ForEach(Array(lead.quotes.prefix(Self.shownQuotes).enumerated()), id: \.offset) { i, quote in
+                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+                        QueuedQuoteLine(quote: quote)
+                        if i == Self.shownQuotes - 1, lead.quotes.count > Self.shownQuotes {
+                            Text(verbatim: "+\(lead.quotes.count - Self.shownQuotes)").foregroundStyle(Color.secondary).fixedSize()
+                        }
+                    }
+                    .font(Theme.Font.secondary)
+                    // a Color, not `.primary`: the row is a Menu's label, whose hierarchical styles take the tint
+                    .foregroundStyle(Color.primary)
+                }
+                if !lead.rest.isEmpty || !draft.wordsOnly { words(lead.rest, lines: 1) }
+            }
+            .accessibilityElement(children: .combine)
+        } else {
+            words(draft.text, lines: 2)
+                .accessibilityElement(children: .combine)
+        }
+    }
+
+    /// The marks of what it carries, then `text` (what it carries, in words, when `text` is empty).
+    private func words(_ text: String, lines: Int) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-            if !draft.imagePaths.isEmpty { mark(Theme.Icon.photo, draft.imagePaths.count) }
-            if !draft.files.isEmpty { mark(Theme.Icon.video, draft.files.count) }
-            if !draft.contexts.isEmpty { mark(Theme.Icon.quote, draft.contexts.count) }
-            Text(draft.text.isEmpty ? Self.spoken(draft) : draft.text)
+            if !draft.imagePaths.isEmpty { mark(Theme.Icon.photo, draft.imagePaths.count, beside: text) }
+            if !draft.files.isEmpty { mark(Theme.Icon.video, draft.files.count, beside: text) }
+            if !draft.contexts.isEmpty { mark(Theme.Icon.quote, draft.contexts.count, beside: text) }
+            Text(text.isEmpty ? Self.carried(draft) : text)
                 .font(Theme.Font.secondary)
-                .foregroundStyle(draft.text.isEmpty ? Color.secondary : Color.primary)
-                .lineLimit(2)
+                .foregroundStyle(text.isEmpty ? Color.secondary : Color.primary)
+                .lineLimit(lines)
                 .multilineTextAlignment(.leading)
         }
-        .accessibilityElement(children: .combine)
     }
 
     /// The count beside the mark only next to words: without them the words' place says it ("3 images").
-    private func mark(_ icon: String, _ count: Int) -> some View {
+    private func mark(_ icon: String, _ count: Int, beside text: String) -> some View {
         HStack(spacing: Theme.Space.xxs) {
             ThemedIcon(icon)
-            if count > 1, !draft.text.isEmpty { Text(count, format: .number) }
+            if count > 1, !text.isEmpty { Text(count, format: .number) }
         }
         .font(Theme.Font.label)
         .foregroundStyle(.secondary)
         .fixedSize()
     }
 
-    /// What VoiceOver reads, and the row's words when it has none: what it carries, then its words.
+    /// What VoiceOver reads, and the folded queue's line: what it carries, its quotes, then its words.
     static func spoken(_ draft: QueuedDraft) -> String {
+        var parts = carriedParts(draft)
+        if let lead = QueuedQuote.lead(draft.text) {
+            parts += lead.quotes.map(\.spoken)
+            if !lead.rest.isEmpty { parts.append(lead.rest) }
+        } else if !draft.text.isEmpty {
+            parts.append(draft.text)
+        }
+        return ListFormatter.localizedString(byJoining: parts)
+    }
+
+    /// The row's words when it has none: what it carries ("3 images").
+    private static func carried(_ draft: QueuedDraft) -> String {
+        ListFormatter.localizedString(byJoining: carriedParts(draft))
+    }
+
+    private static func carriedParts(_ draft: QueuedDraft) -> [String] {
         var parts: [String] = []
         if !draft.imagePaths.isEmpty { parts.append(String(localized: "\(draft.imagePaths.count) images")) }
         if !draft.files.isEmpty { parts.append(String(localized: "\(draft.files.count) videos [Queue Strip]")) }
         if !draft.contexts.isEmpty { parts.append(ContextRef.summary(draft.contexts)) }
-        if !draft.text.isEmpty { parts.append(draft.text) }
-        return ListFormatter.localizedString(byJoining: parts)
+        return parts
+    }
+}
+
+/// A quote or comment a queued message leads with (#27291), as its sent bubble reads it (`MessageComments.split`): its
+/// kind's mark, what it quotes (a comment's place or picked words, a plain quote's words) and the note on it.
+struct QueuedQuote: Hashable {
+    var icon: String
+    var quoted: String
+    var note: String
+
+    /// The quotes and comments `text` leads with, and the words after them; nil when it does not start with one.
+    static func lead(_ text: String) -> (quotes: [QueuedQuote], rest: String)? {
+        guard let split = MessageComments.split(text) else { return nil }
+        var quotes: [QueuedQuote] = []
+        if let quote = split.quote { quotes.append(QueuedQuote(icon: Theme.Icon.quote, quoted: flat(quote), note: "")) }
+        quotes += split.comments.map {
+            QueuedQuote(icon: $0.icon, quoted: $0.shortLocation, note: flat($0.note))
+        }
+        return quotes.isEmpty ? nil : (quotes, split.rest)
+    }
+
+    /// For VoiceOver and the folded queue's line: what it quotes, in quotation marks, then the note.
+    var spoken: String {
+        String(localized: "“\(quoted)” \(note) [Queue Strip]").trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func flat(_ s: String) -> String {
+        s.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+}
+
+/// One quote of a queued message on one line, as the web's queued rows and sent bubbles draw it: the mark, what it
+/// quotes in the accent, cut to a few words, then the note. The two share the line when neither fits (larger text), so
+/// the note always shows. The caller sets the font and the note's color.
+struct QueuedQuoteLine: View {
+    var quote: QueuedQuote
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+            ThemedIcon(quote.icon).foregroundStyle(Color.secondary)
+            Text(quote.note.isEmpty ? quote.quoted : Self.cut(quote.quoted)).foregroundStyle(Theme.accent).lineLimit(1)
+            if !quote.note.isEmpty { Text(quote.note).lineLimit(1) }
+        }
+    }
+
+    /// How much of what it quotes shows before a note, in columns: a Chinese or Japanese character takes two.
+    private static let quotedColumns = 12
+
+    /// `s` cut to `quotedColumns` columns, with an ellipsis when cut (the web caps it at 10 em).
+    static func cut(_ s: String) -> String {
+        var columns = 0
+        var end = s.startIndex
+        for i in s.indices {
+            columns += s[i].unicodeScalars.first.map(isWide) == true ? 2 : 1
+            if columns > quotedColumns { return String(s[..<end]) + "…" }
+            end = s.index(after: i)
+        }
+        return s
+    }
+
+    private static func isWide(_ u: Unicode.Scalar) -> Bool {
+        switch u.value {
+        case 0x1100...0x115F, 0x2E80...0x303E, 0x3041...0x33FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xA000...0xA4CF,
+             0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE4F, 0xFF00...0xFF60, 0xFFE0...0xFFE6: return true
+        default: return false
+        }
+    }
+}
+
+/// The folded queue's line for its first message (#20412): its first quote as the rows draw it and "+N" for the
+/// others (#27291), its words left for the opened rows; a message without quotes says what it carries and its words
+/// (`QueuedWords.spoken`).
+struct QueuedPreviewLine: View {
+    var draft: QueuedDraft
+
+    var body: some View {
+        if let lead = QueuedQuote.lead(draft.text) {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+                QueuedQuoteLine(quote: lead.quotes[0])
+                if lead.quotes.count > 1 { Text(verbatim: "+\(lead.quotes.count - 1)").fixedSize() }
+            }
+        } else {
+            Text(QueuedWords.spoken(draft)).lineLimit(1)
+        }
     }
 }

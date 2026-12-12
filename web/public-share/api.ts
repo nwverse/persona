@@ -73,13 +73,19 @@ function execution(input: unknown): Execution {
   const e = record(input);
   if (e.kind === "text") return { kind: "text", text: text(e.text) };
   if (e.kind === "agent") return { kind: "agent", tool_id: text(e.tool_id, 256), text: text(e.text) };
-  if (e.kind === "tool" && Array.isArray(e.results) && e.results.length <= 100) {
+  if (e.kind === "tool") {
+    // Older snapshots and producers built before ShareExecution's custom JSON
+    // marshaler omit the field (the DTO tag is omitempty); the current server
+    // always sends a results array. Absence or null means "not finished", not a
+    // malformed page: normalize to an empty list so the call still renders.
+    const rawResults = e.results === undefined || e.results === null ? [] : e.results;
+    if (!Array.isArray(rawResults) || rawResults.length > 100) throw new PublicReadError(0, "invalid_response");
     return {
       kind: "tool",
       tool_id: text(e.tool_id, 256),
       name: text(e.name, 256),
       arguments: text(e.arguments),
-      results: e.results.map((r) => ({ text: text(record(r).text) })),
+      results: rawResults.map((r) => ({ text: text(record(r).text) })),
     };
   }
   throw new PublicReadError(0, "invalid_response");
@@ -99,6 +105,10 @@ export function publicPage(input: unknown): PublicSharePage {
   const title = optionalText(p.title, 1024);
   const agent = optionalText(p.agent, 128);
   const agentLabel = optionalText(p.agent_label, 256);
+  const targetKindRaw = optionalText(p.target_kind, 16);
+  // Only the two closed values are accepted; an unknown/absent value stays undefined so
+  // speakerLabel fails safe to the generic Agent word on older hubs.
+  const targetKind: "assistant" | "agent" | undefined = targetKindRaw === "assistant" || targetKindRaw === "agent" ? targetKindRaw : undefined;
   const model = optionalText(p.model, 256);
   const totalMessages = p.total_messages === undefined || p.total_messages === null ? undefined : integer(p.total_messages, 0);
   const openAt = optionalOpenAt(p.open_at);
@@ -135,6 +145,7 @@ export function publicPage(input: unknown): PublicSharePage {
     ...(title ? { title } : {}),
     ...(agent ? { agent } : {}),
     ...(agentLabel ? { agent_label: agentLabel } : {}),
+    ...(targetKind ? { target_kind: targetKind } : {}),
     ...(model ? { model } : {}),
     ...(totalMessages !== undefined ? { total_messages: totalMessages } : {}),
     open_at: openAt,

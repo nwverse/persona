@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/admissionline"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -24,7 +26,7 @@ import (
 )
 
 // Opt-in idle/night-shift direction autopull and low-watermark repository replenishment
-// for model_led orchestration. Core state, persistence, turn-mark tracking, policy checks,
+// under autonomous orchestration. Core state, persistence, turn-mark tracking, policy checks,
 // prompt builders, and self-check projection live in server/internal/assistant/autopull.
 
 const (
@@ -69,72 +71,56 @@ func (v Settings) autopullReplenishIdleDirectionsActive() bool {
 	return v.autopullIdleDirectionsActive() && autopullReplenishIdleDirectionsOf(v)
 }
 
-func (s *Service) setAutopullReplenishIdleDirections(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+func (s *Service) setBoolOptInSetting(ctx context.Context, key, badKey, changeKey string, raw json.RawMessage,
+	get func(Settings) bool, set func(*Settings, *bool), summary func(bool) string) (*ownChange, error) {
 	var val *bool
 	if err := json.Unmarshal(raw, &val); err != nil || val == nil {
-		return nil, i18n.Err("assistant-profile.bad_autopull_replenish_idle_directions")
+		return nil, i18n.Err(badKey)
 	}
-	next := *val
-	before := autopullReplenishIdleDirectionsOf(s.settings(ctx))
+	next, before := *val, get(s.settings(ctx))
 	if next == before {
-		return &ownChange{summary: autopullReplenishIdleDirectionsKey + " is unchanged"}, nil
+		return &ownChange{summary: key + " is unchanged"}, nil
 	}
 	if s.store() == nil {
 		return nil, fmt.Errorf("no database on this manager")
 	}
 	return &ownChange{
 		cardText: func(l i18n.Lang) string {
-			return i18n.T(l, "assistant-settings_tool.change_autopull_replenish_idle_directions", i18n.Args{
-				"before": fmt.Sprint(before),
-				"after":  fmt.Sprint(next),
-			})
+			return i18n.T(l, changeKey, i18n.Args{"before": fmt.Sprint(before), "after": fmt.Sprint(next)})
 		},
 		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error {
-				b := next
-				v.AutopullReplenishIdleDirections = &b
-				return nil
-			}); err != nil {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { b := next; set(v, &b); return nil }); err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)
-			return settings.AutopullReplenishAppliedSummary(autopullReplenishIdleDirectionsKey, next, supervisionModeAll, autopullIdleDirectionsKey), nil
+			return summary(next), nil
 		},
 	}, nil
 }
 
+func (s *Service) setAutopullReplenishIdleDirections(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	return s.setBoolOptInSetting(ctx, autopullReplenishIdleDirectionsKey, "assistant-profile.bad_autopull_replenish_idle_directions",
+		"assistant-settings_tool.change_autopull_replenish_idle_directions", raw, autopullReplenishIdleDirectionsOf,
+		func(v *Settings, b *bool) { v.AutopullReplenishIdleDirections = b },
+		func(next bool) string {
+			return settings.AutopullReplenishAppliedSummary(autopullReplenishIdleDirectionsKey, next, supervisionModeAll, autopullIdleDirectionsKey)
+		})
+}
+
 func (s *Service) setAutopullIdleDirections(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	var val *bool
-	if err := json.Unmarshal(raw, &val); err != nil || val == nil {
-		return nil, i18n.Err("assistant-profile.bad_autopull_idle_directions")
-	}
-	next := *val
-	before := autopullIdleDirectionsOf(s.settings(ctx))
-	if next == before {
-		return &ownChange{summary: autopullIdleDirectionsKey + " is unchanged"}, nil
-	}
-	if s.store() == nil {
-		return nil, fmt.Errorf("no database on this manager")
-	}
-	return &ownChange{
-		cardText: func(l i18n.Lang) string {
-			return i18n.T(l, "assistant-settings_tool.change_autopull_idle_directions", i18n.Args{
-				"before": fmt.Sprint(before),
-				"after":  fmt.Sprint(next),
-			})
-		},
-		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error {
-				b := next
-				v.AutopullIdleDirections = &b
-				return nil
-			}); err != nil {
-				return "", err
-			}
-			s.settingsChanged(ctx)
-			return settings.AutopullIdleAppliedSummary(autopullIdleDirectionsKey, next), nil
-		},
-	}, nil
+	return s.setBoolOptInSetting(ctx, autopullIdleDirectionsKey, "assistant-profile.bad_autopull_idle_directions",
+		"assistant-settings_tool.change_autopull_idle_directions", raw, autopullIdleDirectionsOf,
+		func(v *Settings, b *bool) { v.AutopullIdleDirections = b },
+		func(next bool) string { return settings.AutopullIdleAppliedSummary(autopullIdleDirectionsKey, next) })
+}
+
+func (s *Service) setPrioritizeOwnerRequests(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	return s.setBoolOptInSetting(ctx, settings.PrioritizeOwnerRequestsKey, "assistant-profile.bad_prioritize_owner_requests",
+		"assistant-settings_tool.change_prioritize_owner_requests", raw, prioritizeOwnerRequestsOf,
+		func(v *Settings, b *bool) { v.PrioritizeOwnerRequests = b },
+		func(next bool) string {
+			return settings.PrioritizeOwnerRequestsAppliedSummary(settings.PrioritizeOwnerRequestsKey, next)
+		})
 }
 
 func (s *Service) autopullCanonMachine(machine string) string {
@@ -247,10 +233,11 @@ func autopullDirIDs(dirs []autopullDirection) []string {
 	return out
 }
 
-func autopullTodoPreviews(ready []Todo) []autopull.TodoPreview {
+func autopullTodoPreviews(ready []Todo, boostOn bool) []autopull.TodoPreview {
 	out := make([]autopull.TodoPreview, 0, len(ready))
 	for _, td := range ready {
-		out = append(out, autopull.NewTodoPreview(td.ID, td.Title, td.Priority))
+		out = append(out, autopull.NewTodoPreview(td.ID, td.Title, td.Priority).
+			WithOwnerRequested(autonomy.OwnerRequestBoosted(boostOn, td.OwnerRequested, td.OwnerPriorityOverride)))
 	}
 	return out
 }
@@ -332,10 +319,6 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 	quietWindow, inQuietHours := autopullInQuietHours(cfg, now)
 	replenishMaxPerTick := s.autopull.ReplenishMaxPerTickLimit()
 
-	start := startCursor % len(dirs)
-	if start < 0 {
-		start = 0
-	}
 	woken := 0
 	replenishWoken := 0
 	dirOutcomes := make(map[string]assistantwire.SelfCheckAutopullOutcome, len(dirs))
@@ -347,11 +330,14 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 		}
 	}
 
-	for offset := 0; offset < len(dirs); offset++ {
+	boostOn := prioritizeOwnerRequestsOf(cfg)
+	dirOrder := autopull.OrderDirectionIndices(len(dirs), startCursor, boostOn, func(i int) bool {
+		return s.directionHasOwnerBoostedReady(dirs[i].id, cfg, now)
+	})
+	for _, idx := range dirOrder {
 		if ctx.Err() != nil {
 			break
 		}
-		idx := (start + offset) % len(dirs)
 		dir := dirs[idx]
 		if woken >= maxPerTick {
 			recordSkip(dir.id, assistantwire.SelfCheckAutopullTickCap)
@@ -391,7 +377,7 @@ func (s *Service) autopullIdleDirectionsTick(ctx context.Context) int {
 		}
 		classified := s.classifyAutopullDirectionTodos(ctx, cfg, admCfg, dir, active, dirPick, sessionsByMachine, sessionReadOK, headroomByMachine, pending, now)
 		if len(classified.ready) > 0 {
-			previews := autopullTodoPreviews(classified.ready)
+			previews := autopullTodoPreviews(classified.ready, boostOn)
 			msg := relayMsg{
 				From:      superviseTool,
 				FromTitle: superviseTool,
@@ -657,7 +643,7 @@ func (s *Service) autopullMachineHasHeadroom(ctx context.Context, admCfg Admissi
 	}
 	admEnabled := admCfg.Enabled == nil || *admCfg.Enabled
 	canon := s.canonical(d.ID)
-	lim := s.limitsFor(ctx, d.ID, "", "", admCfg)
+	lim := s.limitsForAt(ctx, s.placementNow(), d.ID, "", "", admCfg)
 	if s.devs != nil {
 		_, managed, why := s.machineFacts(d.ID)
 		if managed {
@@ -690,14 +676,9 @@ func (s *Service) autopullMachineHasHeadroom(ctx context.Context, admCfg Admissi
 	return true
 }
 
-func (s *Service) autopullGroupActive(g models.LauncherGroup, sessionsByMachine map[string]map[string]proto.Session, sessionReadOK map[string]bool) int {
-	members := make(map[string]bool, len(g.Launchers))
-	for _, name := range g.Launchers {
-		if name = strings.TrimSpace(name); name != "" {
-			members[name] = true
-		}
-	}
-	if len(members) == 0 {
+func (s *Service) autopullGroupActive(g admissionline.GroupCap, sessionsByMachine map[string]map[string]proto.Session, sessionReadOK map[string]bool) int {
+	m := g.Matcher(s.canonical)
+	if m.Empty() {
 		return 0
 	}
 	type linkedAgent struct{ machine, session string }
@@ -723,14 +704,17 @@ func (s *Service) autopullGroupActive(g models.LauncherGroup, sessionsByMachine 
 	for _, agents := range tasks {
 		for _, a := range agents {
 			canon := s.canonical(a.machine)
+			if !m.AllowsMachine(canon) {
+				continue
+			}
 			if sessionReadOK[canon] {
-				if sess, ok := sessionsByMachine[canon][a.session]; ok && autopull.SessionInFlight(sess) && members[sess.Launcher] {
+				if sess, ok := sessionsByMachine[canon][a.session]; ok && autopull.SessionInFlight(sess) && m.AllowsLauncher(sess.Launcher) {
 					n++
 					break
 				}
 				continue
 			}
-			if row := s.fleetPrevious(canon)[a.session]; row.Status == proto.StatusWorking && members[row.Launcher] {
+			if row := s.fleetPrevious(canon)[a.session]; row.Status == proto.StatusWorking && m.AllowsLauncher(row.Launcher) {
 				n++
 				break
 			}
@@ -991,20 +975,26 @@ func (s *Service) classifyAutopullDirectionTodos(ctx context.Context, cfg Settin
 		}
 	}
 	if len(out.ready) > 1 {
+		boostOn := prioritizeOwnerRequestsOf(cfg)
 		slices.SortFunc(out.ready, func(a, b Todo) int {
-			if pa, pb := todoPriorityRank(a.Priority), todoPriorityRank(b.Priority); pa != pb {
-				return pa - pb
-			}
-			if !a.CreatedAt.Equal(b.CreatedAt) {
-				if a.CreatedAt.Before(b.CreatedAt) {
-					return -1
-				}
-				return 1
-			}
-			return strings.Compare(a.ID, b.ID)
+			return autonomy.CompareBacklogPriority(boostOn, a.OwnerRequested, a.OwnerPriorityOverride, a.Priority, a.CreatedAt, a.ID,
+				b.OwnerRequested, b.OwnerPriorityOverride, b.Priority, b.CreatedAt, b.ID)
 		})
 	}
 	return out
+}
+
+func (s *Service) directionHasOwnerBoostedReady(dirID string, cfg Settings, now time.Time) bool {
+	s.todos.mu.RLock()
+	defer s.todos.mu.RUnlock()
+	for _, todo := range s.todos.todos {
+		if todo != nil && todo.OwnerRequested && !todo.OwnerPriorityOverride &&
+			todoMatchesSupervisorDirection(*todo, dirID, dirID, cfg.Leaders) &&
+			autopullTodoStructurallyReady(*todo, cfg.OrchestrationPolicy, now) {
+			return true
+		}
+	}
+	return false
 }
 
 func autopullTodoStructurallyReady(t Todo, policy string, now time.Time) bool {
@@ -1113,14 +1103,16 @@ func (s *Service) autopullTodoEligible(ctx context.Context, cfg Settings, admCfg
 			return false
 		}
 		lim := s.withPoolLimit(ctx, admissionLimits{}, poolTask.Pool, cmp.Or(poolTask.Launcher, dirPick.Launcher, s.launcherNow(ctx), cfg.Launcher))
-		if lim.grouped && lim.group.Cap > 0 && s.autopullGroupActive(lim.group, sessionsByMachine, sessionReadOK)+s.groupClaims(lim.group.Name) >= lim.group.Cap {
-			return false
+		for _, g := range lim.groups {
+			if g.Cap() > 0 && s.autopullGroupActive(g, sessionsByMachine, sessionReadOK)+s.groupClaims(g.Name()) >= g.Cap() {
+				return false
+			}
 		}
 	}
 	admEnabled := admCfg.Enabled == nil || *admCfg.Enabled
 	targetLauncher := strings.TrimSpace(cmp.Or(poolTask.Launcher, dirPick.Launcher, s.launcherNow(ctx), cfg.Launcher))
 	if admEnabled && len(admCfg.LauncherGroups) > 0 && targetLauncher != "" {
-		if g, ok := admCfg.launcherGroup(targetLauncher); ok && g.Cap > 0 && s.autopullGroupActive(g, sessionsByMachine, sessionReadOK)+s.groupClaims(g.Name) >= g.Cap {
+		if g, ok := models.LauncherGroupOf(admCfg.LauncherGroups, targetLauncher); ok && g.Cap > 0 && s.autopullGroupActive(admissionline.GroupCapOf(g), sessionsByMachine, sessionReadOK)+s.groupClaims(g.Name) >= g.Cap {
 			return false
 		}
 	}
@@ -1159,11 +1151,11 @@ func autopullInQuietHours(cfg Settings, now time.Time) (string, bool) {
 	if qh == "" {
 		return "", false
 	}
-	win, ok := parseTodosV2QuietHours(qh)
+	win, ok := settings.ParseQuietHours(qh)
 	if !ok {
 		return "", false
 	}
-	return qh, win.contains(now.In(zoneOf(cfg.Timezone)))
+	return qh, win.Contains(now.In(zoneOf(cfg.Timezone)))
 }
 
 func (s *Service) autopullDirectionBoundRepos(ctx context.Context, dir autopullDirection) autopull.BoundRepos {
@@ -1238,7 +1230,7 @@ func (s *Service) autopullReplenishCapacityCheck(ctx context.Context, cfg Settin
 	admEnabled := admCfg.Enabled == nil || *admCfg.Enabled
 	targetLauncher := strings.TrimSpace(cmp.Or(dirPick.Launcher, s.launcherNow(ctx), cfg.Launcher))
 	if admEnabled && len(admCfg.LauncherGroups) > 0 && targetLauncher != "" {
-		if g, ok := admCfg.launcherGroup(targetLauncher); ok && g.Cap > 0 && s.autopullGroupActive(g, sessionsByMachine, sessionReadOK)+s.groupClaims(g.Name) >= g.Cap {
+		if g, ok := models.LauncherGroupOf(admCfg.LauncherGroups, targetLauncher); ok && g.Cap > 0 && s.autopullGroupActive(admissionline.GroupCapOf(g), sessionsByMachine, sessionReadOK)+s.groupClaims(g.Name) >= g.Cap {
 			return assistantwire.SelfCheckAutopullNoHeadroom
 		}
 	}

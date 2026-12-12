@@ -1,13 +1,13 @@
 #!/bin/bash
 # Public, local-runnable Apple checks. Requires XcodeGen, Python 3 and rsync.
 # The default lane uses macOS 26 and Xcode 26.0.x; ios18 uses the 18.6 simulator.
-# Usage: scripts/ci/apple.sh [all|ios|ios18|packages|ios-build|ios-core-only|ios-focused|ios-regressions|ios-model-picker|ios-ipad-diagnostic|vision]
+# Usage: scripts/ci/apple.sh [all|ios|ios18|ios-terminal|packages|ios-build|ios-core-only|ios-focused|ios-regressions|ios-model-picker|ios-ipad-diagnostic|vision]
 # Cache CI_SPM_CACHE (default ~/Library/Caches/persona-ci/spm); keep the printed
 # output directory's *.xcresult bundles when investigating failures.
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 LANE="${1:-all}"
-case "$LANE" in all|ios|ios18|packages|ios-build|ios-core-only|ios-focused|ios-regressions|ios-model-picker|ios-ipad-diagnostic|vision) ;; *) printf 'Usage: %s [all|ios|ios18|packages|ios-build|ios-core-only|ios-focused|ios-regressions|ios-model-picker|ios-ipad-diagnostic|vision]\n' "$0" >&2; exit 2 ;; esac
+case "$LANE" in all|ios|ios18|ios-terminal|packages|ios-build|ios-core-only|ios-focused|ios-regressions|ios-model-picker|ios-ipad-diagnostic|vision) ;; *) printf 'Usage: %s [all|ios|ios18|ios-terminal|packages|ios-build|ios-core-only|ios-focused|ios-regressions|ios-model-picker|ios-ipad-diagnostic|vision]\n' "$0" >&2; exit 2 ;; esac
 [ "$#" -le 1 ] || { printf 'apple-ci: too many arguments\n' >&2; exit 2; }
 [ "$(uname -s)" = Darwin ] || { printf 'apple-ci: FAIL requires macOS with Xcode\n' >&2; exit 1; }
 for tool in python3 xcodebuild xcrun xcodegen rsync git; do
@@ -22,7 +22,7 @@ if [ "$LANE" = vision ]; then
   else
     export DEVELOPER_DIR="${DEVELOPER_DIR:-$(xcode-select -p)}"
   fi
-elif [ "$LANE" = ios18 ]; then
+elif [ "$LANE" = ios18 ] || [ "$LANE" = ios-terminal ]; then
   export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode_26.3.app/Contents/Developer}"
 else
   export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode_26.0.1.app/Contents/Developer}"
@@ -33,7 +33,7 @@ if [ "$LANE" = vision ]; then
   if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${XCODE_VERSION%%$'\n'*}" != 'Xcode 26.0.1' ]; then
     printf 'apple-ci: FAIL vision CI requires Xcode 26.0.1\n' >&2; exit 1
   fi
-elif [ "$LANE" = ios18 ]; then
+elif [ "$LANE" = ios18 ] || [ "$LANE" = ios-terminal ]; then
   # A local newer compiler can run the same 18.6 binary checks; CI selects 26.3.
   XCODE_MAJOR=$(sed -n 's/^Xcode \([0-9]*\).*/\1/p' <<< "$XCODE_VERSION")
   [ "${XCODE_MAJOR:-0}" -ge 26 ] || { printf 'apple-ci: FAIL Xcode 26 or newer is required\n' >&2; exit 1; }
@@ -140,10 +140,13 @@ ci_run 'Stage resolved packages for Meta configuration' 60 python3 "$CI_ROOT/scr
   --meta "$PERSONA_META_WEARABLES" --evidence "$DIAGNOSTICS/resolved-variant.txt"
 if [ "$LANE" = vision ]; then
   ci_run 'Build PersonaCore before visionOS package resolution' 1200 "$SOURCE/native/app-core/scripts/build-apple.sh" --simulator
-elif [ "$LANE" = ios18 ]; then
+  ci_run 'Build PersonaTerminalVT before visionOS package resolution' 1200 "$SOURCE/native/terminal-vt/scripts/build-apple.sh" --simulator
+elif [ "$LANE" = ios18 ] || [ "$LANE" = ios-terminal ]; then
   ci_run 'Build PersonaCore for the simulator' 1200 "$SOURCE/native/app-core/scripts/build-apple.sh" --simulator
+  ci_run 'Build PersonaTerminalVT for the simulator' 1200 "$SOURCE/native/terminal-vt/scripts/build-apple.sh" --simulator
 else
   ci_run 'Build PersonaCore XCFramework before package resolution' 1200 "$SOURCE/native/app-core/scripts/build-apple.sh"
+  ci_run 'Build PersonaTerminalVT XCFramework before package resolution' 1200 "$SOURCE/native/terminal-vt/scripts/build-apple.sh"
 fi
 ci_run 'Generate public unsigned Apple config' 60 python3 "$SOURCE/scripts/persona_config.py" xcconfig
 ci_run 'Generate Apple project' 120 xcodegen generate --spec "$SOURCE/apple/project.yml" --project "$SOURCE/apple"
@@ -202,7 +205,7 @@ if [ "$LANE" = vision ]; then
     mkdir -p "$DIAGNOSTICS"
     cp "$OUTPUT/vision-demo.png" "$DIAGNOSTICS/vision-demo.png"
   fi
-  if [ "${PERSONA_TEST_VISION_PAIRING:-0}" = 1 ]; then
+  if [ "${PERSONA_TEST_VISION_PAIRING:-0}" = 1 ] || [ -n "${PERSONA_VISION_JOURNEY:-}" ]; then
     cleanup_device "$SIM" "$SIM_NAME" "$SIM_STARTED"
     SIM=""
     SIM_STARTED=0
@@ -238,6 +241,7 @@ if [ "$LANE" = all ] || [ "$LANE" = ios ] || [ "$LANE" = packages ]; then
   # Real loopback sshd and mock hub, with temporary keys: exercise tunnel recovery before the app builds (#11671).
   ci_run 'PersonaSSH native tunnel integration tests' 900 env PERSONA_SSH_TRACE="$OUTPUT/native-ssh-trace.log" xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaSSH" --scratch-path "$SPM/PersonaSSH"
   ci_run 'PersonaCore strict-concurrency tests and C-binding fixture replay' 900 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaCore" --scratch-path "$SPM/PersonaCore" -Xswiftc -warnings-as-errors
+  ci_run 'PersonaTerminalVT strict-concurrency tests and C-binding fixture replay' 900 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaTerminalVT" --scratch-path "$SPM/PersonaTerminalVT" -Xswiftc -warnings-as-errors
   # The wire layer every app target links, the watch and widgets included (#7895). -warnings-as-errors on the command line
   # also applies to a package's dependencies, so PersonaWire builds without warnings for the packages built on it (#12734).
   ci_run 'PersonaWire unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaWire" --scratch-path "$SPM/PersonaWire" -Xswiftc -warnings-as-errors
@@ -343,7 +347,7 @@ if [ "$LANE" = all ] || [ "$LANE" = ios ] || [ "$LANE" = ios-build ] || [ "$LANE
   fi
   fi
 fi
-if [ "$LANE" = ios18 ]; then
+if [ "$LANE" = ios18 ] || [ "$LANE" = ios-terminal ]; then
   runtimes="$OUTPUT/runtimes-iOS-before.json"
   ci_run 'List installed simulator runtimes' 120 bash -c 'xcrun simctl list runtimes -j > "$1"' -- "$runtimes"
   if ! IOS_RUNTIME=$(python3 "$CI_ROOT/scripts/ci/apple_runtime.py" "$runtimes" --version 18.6); then
@@ -355,7 +359,7 @@ if [ "$LANE" = ios18 ]; then
   resolve Persona
 fi
 if [ "$LANE" != packages ] && [ "$LANE" != ios-build ] && [ "$LANE" != ios-core-only ]; then
-  if [ "$LANE" = ios18 ]; then
+  if [ "$LANE" = ios18 ] || [ "$LANE" = ios-terminal ]; then
     IOS_VERSION=18.6
     IOS_PHONE="iPhone 16 Pro"
     IOS_TABLET="iPad (10th generation)"
@@ -423,6 +427,9 @@ fi
     OFFLINE_PROFILE=focused
   elif [ "$LANE" = ios-ipad-diagnostic ]; then
     OFFLINE_PROFILE=ipad-diagnostic
+  elif [ "$LANE" = ios-terminal ]; then
+    OFFLINE_PROFILE=terminal-feed
+    IOS_UNIT_SELECTION=(-only-testing:PersonaTests/TerminalFeedTests)
   fi
   # -only-testing selects execution, not target membership. Resolve the ordinary
   # project once, then remove targets the test host cannot reach. Focused lanes
@@ -493,6 +500,23 @@ fi
   CI_BUNDLE_ID=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["app"]["bundle_id"])' "$PERSONA_CONFIG")
   python3 "$CI_ROOT/scripts/ci/apple_launch_diagnostics.py" \
     --record "$OUTPUT/simulator-readiness-context.json" --udid "$SIM" --bundle-id "$CI_BUNDLE_ID"
+  if [ "$LANE" = ios-terminal ]; then
+    # The selected tests themselves prove the host launched on this simulator.
+    terminal_status=0
+    ci_run 'Run TerminalFeedTests on the hosted iOS 18.6 simulator' 900 \
+      "${IOS_TESTS[@]}" "${IOS_UNIT_SELECTION[@]}" -resultBundlePath "$OUTPUT/ios-unit.xcresult" test-without-building \
+      2>&1 | tee "$OUTPUT/ios-unit.log" || terminal_status=$?
+    ci_run 'Verify exact TerminalFeedTests results' 120 python3 "$CI_ROOT/scripts/ci/apple_result.py" "$OUTPUT/ios-unit.xcresult" \
+      --ios18 "$SIM" "$OUTPUT/ios-unit.log" --xcode-status "$terminal_status" \
+      --exact-case 'TerminalFeedTests/framesApplyInOrder()' \
+      --exact-case 'TerminalFeedTests/theScreenEndsAtItsLastTextOrTheCursor()' \
+      --exact-case 'TerminalFeedTests/shadowIsOffByDefault()' \
+      --exact-case 'TerminalFeedTests/optedInShadowKeepsRenderedRowsCursorAndScrollback()' \
+      --exact-case 'TerminalFeedTests/shadowFailureLeavesTheFeedLiveUntilTheNextWholeFrame()'
+    mkdir -p "$DIAGNOSTICS"
+    ci_run 'Collect terminal simulator results' 120 rsync -r "$OUTPUT/ios-unit.xcresult" "$OUTPUT/ios-unit.log" "$DIAGNOSTICS/"
+    exit 0
+  fi
   ci_run 'Verify hosted iOS test readiness' 900 bash -c '
     set -euo pipefail
     checker="$1"; bundle="$2"; log="$3"; watch_log="$4"; udid="$5"; ci_root="$6"; bundle_id="$7"; output="$8"; lane="$9"; shift 9

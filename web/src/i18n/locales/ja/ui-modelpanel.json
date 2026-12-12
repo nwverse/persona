@@ -83,6 +83,8 @@
   "desc_use_default": "既定のモデルを使用",
   "desc_use_default_currently": "既定のモデルを使用（現在: {model}）",
   "desc_custom_tier_model": "カスタム {tier} モデル（{id}）",
+  "desc_custom_model": "カスタムモデル",
+  "desc_custom_model_detail": "カスタムモデル（{id}）",
   "desc_served_through_gateway": "{gateway} ゲートウェイ経由で提供",
   "desc_price_per_mtok": "{price} / 1Mトークン",
   "desc_claude_opus": "日常の複雑なタスクに最適",
@@ -97,5 +99,9 @@
   "effort_not_kept": "{model} には思考の強さ「{effort}」がないため、このモデルのデフォルトを使います",
   "desc_efforts": "思考の強さ：{from}〜{to}",
   "desc_effort": "思考の強さ：{level}",
-  "desc_no_efforts": "思考の強さの設定なし"
+  "desc_no_efforts": "思考の強さの設定なし",
+  "hide_launcher": "{provider} をピッカーから隠す",
+  "hidden_launchers": "非表示（{count}）",
+  "restore_launcher": "再表示",
+  "restore_all_launchers": "非表示をすべて表示"
 }

@@ -6,6 +6,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/modules/recording/writers"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/kb"
@@ -15,8 +16,9 @@ import (
 // When the hub has no sentences, the phone's text fills the live log (docs/assistant/meeting-minutes.md "Audio from
 // the phone"): the room, the topics, other devices and heard asks read the live log, and the phone keeps transcribing
 // on the device in hub mode. The fallback starts when the audio socket has been down for fallbackAfter (counting from
-// the first hub-mode upload while it never sent start), when the live job ended with a fatal error, or when a problem
-// other than no_interim has stood for fallbackAfter. Then each hub-mode upload's segments join the live log (source
+// the first hub-mode upload while it never sent start), when the live job ended with a fatal error, when a problem
+// other than no_interim has stood for fallbackAfter, or at once when a capture feed's source says the meeting's live
+// audio was refused (recordingwire.SpeakRealtimeRefused: a meeting bot's captions then fill it, #28501). Then each hub-mode upload's segments join the live log (source
 // device): those that end after the hub's last sentence and that the hub's sentences, taken together, cover no more
 // than half of, while the role at their end is not off and they are not Persona's echo (marked by the phone, or by the
 // echo rule against the timeline, writers.EchoOf). It ends once the hub's sentences come again (hubRun.acceptLocked).
@@ -44,6 +46,7 @@ func (s *Recordings) hubUploaded(e *kb.Engine, id string, segs []kbwire.Recordin
 		return
 	}
 	r.role = rec.AttendanceRole()
+	r.bot = r.bot || isBotRecording(rec)
 	if t := m.Transcription; t != nil && t.Timeline != nil {
 		r.timeline.Merge(*t.Timeline)
 		// The upload's timeline repairs a speaking off a socket lost; while the socket that saw the span open is up,
@@ -53,8 +56,22 @@ func (s *Recordings) hubUploaded(e *kb.Engine, id string, segs []kbwire.Recordin
 		}
 	}
 	r.device = slices.Clone(segs)
+	var speechEnd float64
+	var speechCount, speechChars int
 	for _, sg := range segs {
 		r.deviceTo = max(r.deviceTo, sg.End)
+		if !sg.Echo && strings.TrimSpace(sg.Text) != "" {
+			speechEnd = max(speechEnd, sg.End)
+			speechCount++
+			speechChars += len(sg.Text)
+		}
+	}
+	if speechEnd > r.deviceSpeechTo || speechCount > r.deviceSpeechCount || speechChars > r.deviceSpeechChars {
+		r.deviceSpeechTo = max(r.deviceSpeechTo, speechEnd)
+		r.deviceSpeechCount = max(r.deviceSpeechCount, speechCount)
+		r.deviceSpeechChars = max(r.deviceSpeechChars, speechChars)
+		r.speechAt = time.Now()
+		r.speechSeq++
 	}
 	if !r.started && r.downSince.IsZero() {
 		r.downSince = time.Now() // never connected: down from the first hub-mode upload
@@ -65,14 +82,16 @@ func (s *Recordings) hubUploaded(e *kb.Engine, id string, segs []kbwire.Recordin
 	r.notifyLocked()
 }
 
-// fallbackCheckLocked starts the fallback when it is due.
+// fallbackCheckLocked starts the fallback when it is due: also at once while the feed's source says the meeting's live
+// audio was refused (#28501), since no audio will come to wait for.
 func (r *hubRun) fallbackCheckLocked(now time.Time) {
 	if r.fallback || r.stopped || r.ended {
 		return
 	}
 	down := !r.phoneReady && !r.downSince.IsZero() && now.Sub(r.downSince) >= r.s.tm().fallbackAfter
 	standing := r.upstream != "" && now.Sub(r.upstreamAt) >= r.s.tm().fallbackAfter
-	if !down && !r.fatal && !standing {
+	refused := r.phone != nil && r.speakWhy == recordingwire.SpeakRealtimeRefused
+	if !down && !r.fatal && !standing && !refused {
 		return
 	}
 	r.setFallbackLocked(true)

@@ -56,7 +56,7 @@ var readOnlyAllowedRoutes = map[string]bool{
 
 	// B. Core views — assistant
 	"GET /api/v1/assistant":                         true,
-	"GET /api/v1/assistant/capabilities":            true,
+	"GET /api/v1/assistant/capabilities":            true, // The legacy guest probe only.
 	"GET /api/v1/assistant/availability":            true,
 	"GET /api/v1/assistant/attention":               true,
 	"GET /api/v1/assistant/conversations/{id}/feed": true,
@@ -566,8 +566,29 @@ func (h *Hub) disconnectReadOnlyClients() {
 	}
 }
 
+// readOnlyAllowsTarget checks whether a GET/HEAD target request is permitted for roleReadOnly.
+func (h *Hub) readOnlyAllowsTarget(r *http.Request, p principal) bool {
+	if h.apiMux == nil {
+		return false
+	}
+	_, pattern := h.apiMux.Handler(r)
+	if pattern == "GET /api/v1/ws" && r.Method != http.MethodGet {
+		return false
+	}
+	if readOnlyAllowedRoutes[pattern] {
+		return true
+	}
+	if scope, ok := readOnlyScopedRoutes[pattern]; ok {
+		return slices.Contains(p.Scopes, scope)
+	}
+	return false
+}
+
 // authorizeReadOnly enforces default-deny GET/HEAD + exact ServeMux pattern matching for roleReadOnly.
 func (h *Hub) authorizeReadOnly(w http.ResponseWriter, r *http.Request, p principal) bool {
+	if r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/url-sign" && !signedURLOf(r.Context()) {
+		return true
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeReadOnlyError(w, http.StatusForbidden, "readonly_forbidden", "this read-only session allows GET and HEAD only", "")
 		return false

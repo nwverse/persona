@@ -104,6 +104,7 @@ type LauncherView struct {
 	Machines               []string                `json:"machines,omitempty"` // zshrc: the machines whose rc file defines it; builtin: that have claude
 	Hidden                 bool                    `json:"hidden,omitempty"`
 	PermissionModes        proto.PermissionModeSet `json:"permission_modes,omitempty"`
+	DefaultPermissionMode  string                  `json:"default_permission_mode,omitempty"`
 	// RCFiles (source zshrc only): the files it was found in (~/.zshrc, ~/.bashrc: each machine's login shell's), for the group title.
 	RCFiles []string `json:"rc_files,omitempty"`
 	// Stale (zshrc, builtin): the machines of Machines that did not answer this time (offline, timed out, failed):
@@ -112,7 +113,12 @@ type LauncherView struct {
 	// Versions (builtin): Claude Code's version on each machine that said.
 	Versions map[string]string `json:"versions,omitempty"`
 	// Managed only (#2455, proto.ManagedLauncher's fields): never header values, only has_headers and header_names.
-	Models        []proto.ProviderModel `json:"models,omitempty"`
+	// Models is the provider's durable selection: the models the user checked/saved. Clients render these as the
+	// checked set. Gateway-catalog rows are merged into their metadata but never expand this list on their own.
+	Models []proto.ProviderModel `json:"models,omitempty"`
+	// CatalogModels is the full universe the gateway currently reports (reconciled with saved metadata and active
+	// bindings), for clients that render an "available to add" list. Older clients ignore it and keep using Models.
+	CatalogModels []proto.ProviderModel `json:"catalog_models,omitempty"`
 	ModelSync     *gatewayModelSync     `json:"model_sync,omitempty"`
 	OpusModel     string                `json:"opus_model,omitempty"`
 	SonnetModel   string                `json:"sonnet_model,omitempty"`

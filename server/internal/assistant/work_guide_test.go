@@ -66,7 +66,7 @@ func TestWorkGuideFreshChatSettings(t *testing.T) {
 			t.Fatal("the views guide or its legacy fallback did not match the available skills")
 		}
 		if enabled {
-			for _, migrated := range []string{"todo_create", "continues_why", "task_scope", "concern_report"} {
+			for _, migrated := range []string{"待办/提醒用 `todo_create`", "continues_why", "task_scope", "concern_report"} { // i18n-ignore: match the procedure in the legacy prompt
 				if !strings.Contains(full, migrated) || strings.Contains(short, migrated) {
 					t.Errorf("procedure %s", migrated)
 				}
@@ -92,26 +92,24 @@ func TestWorkGuidePrepareTracksToolAvailability(t *testing.T) {
 			f, st := newFakeHub().withMachine(), &memStore{}
 			s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), ModulesOff: off}))
 			ctx := t.Context()
-			for _, state := range []uint8{labsOff, labsOn, labsOff} {
-				setSettings(t, s, func(v *Settings) { v.TasksKernel = labsPreference{state: state} })
-				if _, wrote, err := s.prepareSpaceIf(ctx, "server", "", true); err != nil || !wrote {
-					t.Fatalf("prepare after tool availability changed: wrote %t, %v", wrote, err)
-				}
-				available := map[string]bool{}
-				for _, tool := range s.Tools(ctx) {
-					available[tool.Name] = true
-				}
-				want := map[string]any{
-					"tasks_kernel":   available["task_get"],
-					"personal_todos": available["personal_todo_delegate"],
-					"task_workspace": available["workspace_hierarchy_get"],
-				}
-				if got := f.prepared[len(f.prepared)-1]["work_guide_features"]; !reflect.DeepEqual(got, want) {
-					t.Errorf("prepared work guide features = %v, want %v", got, want)
-				}
-				if _, wrote, err := s.prepareSpaceIf(ctx, "server", "", true); err != nil || wrote {
-					t.Fatalf("prepare without change: wrote %t, %v", wrote, err)
-				}
+			setSettings(t, s, func(v *Settings) { v.TasksKernel.state = labsOff })
+			if _, wrote, err := s.prepareSpaceIf(ctx, "server", "", true); err != nil || !wrote {
+				t.Fatalf("first prepare: wrote %t, %v", wrote, err)
+			}
+			available := map[string]bool{}
+			for _, tool := range s.Tools(ctx) {
+				available[tool.Name] = true
+			}
+			want := map[string]any{
+				"tasks_kernel":   true,
+				"personal_todos": available["personal_todo_delegate"],
+				"task_workspace": available["workspace_hierarchy_get"],
+			}
+			if got := f.prepared[len(f.prepared)-1]["work_guide_features"]; !reflect.DeepEqual(got, want) {
+				t.Errorf("prepared work guide features = %v, want %v", got, want)
+			}
+			if _, wrote, err := s.prepareSpaceIf(ctx, "server", "", true); err != nil || wrote {
+				t.Fatalf("prepare without change: wrote %t, %v", wrote, err)
 			}
 		})
 	}

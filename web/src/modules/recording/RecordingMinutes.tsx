@@ -7,7 +7,8 @@ import { minutesOverview, type OverviewCite } from "./minutes-overview";
 import { decisionAnchor, minutesDebates } from "./minutes-debates";
 import { minutesWait } from "./minutes-wait";
 import { documentPage, visiblePoll } from "../../lib/visible-poll";
-import { Button, copyText, cx, toast } from "../../ui/atoms";
+import { Button, cx, toast } from "../../ui/atoms";
+import { copyMarkdown } from "../../ui/copyMarkdown";
 import { Icon } from "../../ui/icons";
 import { Card, SectionTitle, TonePill } from "../../views/knowledge/KBParts";
 import { MinutesDebatesSection, MinutesOverviewCard } from "./MinutesOverview";
@@ -118,7 +119,7 @@ export function RecordingMinutes({ detail, rec, auth, current, refresh, onSaved,
     <section aria-labelledby={heading} data-recording-minutes>
       <SectionTitle title={<span id={heading}>{t("recording.minutes")}</span>} right={
         <div className="flex shrink-0 items-center gap-1.5">
-          {minutes && <Button tone="quiet" disabled={busy} onClick={() => void copyText(minutes.markdown)}>{t("recording.minutes_copy")}</Button>}
+          {minutes && <Button tone="quiet" disabled={busy} onClick={() => void copyMarkdown(minutes.markdown)}>{t("recording.minutes_copy")}</Button>}
           {canGenerate && <Button tone="secondary" disabled={disabled || rec.partial || state === "pending"} onClick={() => void run()}>
             {t(minutes || state === "failed" ? "recording.minutes_regenerate" : "recording.minutes_make")}
           </Button>}
@@ -207,17 +208,28 @@ export function useMinutesRequests({ id, version, pending, open = false, recap =
   const [busy, setBusy] = useState(false);
   const [needsRefresh, setNeedsRefresh] = useState(false);
   const inFlight = useRef(false);
+  const polling = useRef(false);
+  const scopeSeq = useRef(0);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const valid = () => alive.current && current();
+  useEffect(() => {
+    scopeSeq.current += 1;
+    inFlight.current = false;
+    polling.current = false;
+    setBusy(false);
+    setNeedsRefresh(false);
+  }, [id]);
+  const validFor = (seq: number) => alive.current && scopeSeq.current === seq && current();
 
   // One read at a time, whichever poll started it: a switch between the two (a recap turning pending) waits for the
   // read on its way, all of it, and none starts while a write is on its way.
-  const polling = useRef(false);
   const readOnce = useCallback((read: () => Promise<boolean>) => {
     if (polling.current || inFlight.current || !current()) return;
+    const seq = scopeSeq.current;
     polling.current = true;
-    void read().catch(() => {}).finally(() => { polling.current = false; });
+    void read().catch(() => {}).finally(() => {
+      if (scopeSeq.current === seq) polling.current = false;
+    });
   }, [current]);
 
   useEffect(() => {
@@ -235,21 +247,22 @@ export function useMinutesRequests({ id, version, pending, open = false, recap =
   }, [pending, open, poll, readOnce]);
 
   // A successful write (or stale-version rejection) must be read back before another mutation is allowed.
-  const readback = async () => {
+  const readback = async (seq: number) => {
     setNeedsRefresh(true);
     try {
-      if (await refresh() && valid()) {
+      if (await refresh() && validFor(seq)) {
         setNeedsRefresh(false);
         onSaved();
       }
     } catch (err) {
-      if (valid()) toast(t(recap ? "recording.recap_refresh_failed" : "recording.minutes_refresh_failed", { error: errorText(err) }), "error");
+      if (validFor(seq)) toast(t(recap ? "recording.recap_refresh_failed" : "recording.minutes_refresh_failed", { error: errorText(err) }), "error");
     }
   };
 
   // `writes`: the actions to confirm, recording by recording, in order; null asks for this recording's minutes (recap).
   const send = async (writes: ConfirmedActions[] | null, refreshOnly: boolean) => {
-    if (inFlight.current || !valid() || (needsRefresh && !refreshOnly) || writes?.length === 0) return;
+    const seq = scopeSeq.current;
+    if (inFlight.current || !validFor(seq) || (needsRefresh && !refreshOnly) || writes?.length === 0) return;
     inFlight.current = true;
     setBusy(true);
     try {
@@ -258,7 +271,7 @@ export function useMinutesRequests({ id, version, pending, open = false, recap =
         let changed = false, stale = false, failure: { err: unknown } | undefined;
         for (const write of writes ?? [null]) {
           // The next part's write goes only while the page that asked still shows: its route, credential and assistant.
-          if (!valid()) return;
+          if (!validFor(seq)) return;
           try {
             await api(write ? `/recordings/${enc(write.id)}/minutes/todos` : `/recordings/${enc(id)}/minutes`, {
               method: "POST", ...auth,
@@ -266,20 +279,23 @@ export function useMinutesRequests({ id, version, pending, open = false, recap =
             });
             changed = true;
           } catch (err) {
-            if (!valid()) return;
+            if (!validFor(seq)) return;
             if (!(err instanceof ApiError && err.status === 409 && err.code === "minutes_stale")) { failure = { err }; break; }
             if (!stale) toast(t(recap ? "recording.recap_stale" : "recording.minutes_stale"), "error");
             stale = changed = true;
           }
         }
         if (failure && !changed) throw failure.err;
-        if (valid()) await readback();
+        if (validFor(seq)) await readback(seq);
         if (failure) throw failure.err;
-      } else if (valid()) await readback();
+      } else if (validFor(seq)) await readback(seq);
     } catch (err) {
-      if (valid()) toast(t(recap ? "recording.recap_request_failed" : "recording.minutes_request_failed", { error: errorText(err) }), "error");
+      if (validFor(seq)) toast(t(recap ? "recording.recap_request_failed" : "recording.minutes_request_failed", { error: errorText(err) }), "error");
     } finally {
-      if (valid()) { inFlight.current = false; setBusy(false); }
+      if (scopeSeq.current === seq) {
+        inFlight.current = false;
+        if (alive.current) setBusy(false);
+      }
     }
   };
   const run = (actions?: string[], refreshOnly = false) => send(actions ? [{ id, version, actions }] : null, refreshOnly);

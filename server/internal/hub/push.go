@@ -41,7 +41,7 @@ type Pusher struct {
 	quiesce *writeQuiescer
 	logf    func(string, ...any)
 	traffic func(trafficKey, int64, time.Duration)
-	// direct: the hub's own APNs key. Set, every push goes straight to APNs as before; nil, through the relay.
+	// direct is the hub's APNs key for its configured topic.
 	direct *apns.Client
 	// relay posts to the devices' relays over connections kept between pushes (apns.NewTransport, #4800).
 	relay *http.Client
@@ -332,7 +332,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 	defer p.changed() // after mu is let go
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if d.APNSToken != cur.APNSToken || d.RelayURL != cur.RelayURL {
+	if !samePushTarget(d, cur) {
 		delete(p.failed, d.DeviceID)
 	}
 	for id, old := range p.devices {
@@ -374,14 +374,25 @@ func (p *Pusher) writeDeviceIn(parent context.Context, d Device) error {
 	return nil
 }
 
-// relayed: this device can be pushed through its relay (the hub has no key of its own).
+// directFor selects direct APNs delivery independently of per-push-type token checks.
+func (p *Pusher) directFor(d Device) bool {
+	if p.direct == nil {
+		return false
+	}
+	if p.direct.Cfg.Topic == "" {
+		return true
+	}
+	return d.Topic == p.direct.Cfg.Topic || d.Topic == "" && d.RelayURL == ""
+}
+
+// relayed reports whether this device can be pushed through its registered relay.
 func (p *Pusher) relayed(d Device) bool {
-	return !p.privateOnly && p.direct == nil && d.RelayURL != "" && d.RelayGrant != "" && d.PushKey != ""
+	return !p.privateOnly && !p.directFor(d) && d.RelayURL != "" && d.RelayGrant != "" && d.PushKey != ""
 }
 
 // reachable: a push to this device can go anywhere.
 func (p *Pusher) reachable(d Device) bool {
-	if p.direct != nil {
+	if p.directFor(d) {
 		return d.APNSToken != ""
 	}
 	return p.relayed(d)
@@ -403,9 +414,13 @@ func (p *Pusher) routed(id string) bool {
 	return false
 }
 
+func samePushTarget(a, b Device) bool {
+	return a.APNSToken == b.APNSToken && a.RelayURL == b.RelayURL && a.PushKey == b.PushKey && a.Topic == b.Topic && a.APNSEnv == b.APNSEnv
+}
+
 func (p *Pusher) currentPushTarget(d Device) bool {
 	cur, ok := p.device(d.DeviceID)
-	return ok && cur.APNSToken == d.APNSToken && cur.RelayURL == d.RelayURL && cur.PushKey == d.PushKey && cur.Topic == d.Topic && cur.APNSEnv == d.APNSEnv
+	return ok && samePushTarget(cur, d)
 }
 
 func (p *Pusher) device(id string) (Device, bool) {

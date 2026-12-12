@@ -211,6 +211,13 @@ func (c *Client) callRetry(ctx context.Context, op, method, path string, in, out
 }
 
 func (c *Client) callBody(ctx context.Context, op, method, path string, payload []byte, contentType string, out any, idempotent bool) error {
+	return c.callBodyAs(ctx, c.tenantToken, true, op, method, path, payload, contentType, out, idempotent)
+}
+
+// callBodyAs is callBody with the access token token gives (the app's tenant token, or a user's). refreshable says a
+// token Feishu refuses may be fetched fresh and the call made again (the tenant token); a user's token handed in as it
+// is is not, so a refusal is not sent a second time with the same token.
+func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, bool) (string, error), refreshable bool, op, method, path string, payload []byte, contentType string, out any, idempotent bool) error {
 	var lastErr error
 	giveUp := func() error {
 		if e := ctx.Err(); e != nil {
@@ -221,7 +228,7 @@ func (c *Client) callBody(ctx context.Context, op, method, path string, payload 
 	refreshed := false             // a forced refresh is allowed once, independently of transient attempts
 	forcedFresh, waits := false, 0 // forcedFresh makes the next token fetch bypass the cache (after a tokenGone answer); waits counts backoff slots used
 	for attempt := 0; attempt < callMaxAttempts; attempt++ {
-		tok, err := c.tenantToken(ctx, forcedFresh)
+		tok, err := token(ctx, forcedFresh)
 		if err != nil {
 			// Idempotent endpoint and unsent body: keep forcedFresh on failure so a forced fetch retries, never replays the stale token.
 			lastErr = err
@@ -282,7 +289,7 @@ func (c *Client) callBody(ctx context.Context, op, method, path string, payload 
 					}
 					retry = true
 				case env.Code != 0:
-					if tokenGone(env.Code) && !refreshed && attempt+1 < callMaxAttempts {
+					if refreshable && tokenGone(env.Code) && !refreshed && attempt+1 < callMaxAttempts {
 						refreshed, forcedFresh = true, true
 						continue // one fresh token, one immediate retry, no backoff slot spent
 					}
@@ -732,6 +739,12 @@ func (c *Client) MeetingGet(ctx context.Context, meetingID string) (larkmeetingw
 	d := out.rawMeetingDetail
 	if out.Meeting != nil {
 		d = *out.Meeting
+		if len(d.Participants) == 0 && len(out.rawMeetingDetail.Participants) > 0 {
+			d.Participants = out.rawMeetingDetail.Participants
+		}
+		if d.ParticipantCount.int64() == 0 && out.rawMeetingDetail.ParticipantCount.int64() > 0 {
+			d.ParticipantCount = out.rawMeetingDetail.ParticipantCount
+		}
 	}
 	participants := make([]larkmeetingwire.MeetingParticipant, 0, len(d.Participants))
 	for _, p := range d.Participants {
@@ -744,18 +757,20 @@ func (c *Client) MeetingGet(ctx context.Context, meetingID string) (larkmeetingw
 			UserName:  name,
 			OpenID:    larkmeetingwire.OpenID(oid),
 			UserType:  int(p.UserType.int64()),
-			JoinTime:  p.JoinTime.int64(),
-			LeaveTime: p.LeaveTime.int64(),
+			Status:    larkmeetingwire.ParticipantStatus(p.Status.int64()),
+			JoinTime:  firstNonZeroInt64(p.JoinTime.int64(), p.FirstJoinTime.int64()),
+			LeaveTime: firstNonZeroInt64(p.LeaveTime.int64(), p.FinalLeaveTime.int64()),
 		})
 	}
 	return larkmeetingwire.MeetingInfo{
-		MeetingID:    larkmeetingwire.MeetingID(firstNonEmptyString(d.ID, d.MeetingID, meetingID)),
-		MeetingNo:    strings.TrimSpace(d.MeetingNo),
-		Topic:        strings.TrimSpace(d.Topic),
-		Status:       larkmeetingwire.MeetingStatus(d.Status.int64()),
-		StartTime:    d.StartTime.int64(),
-		EndTime:      d.EndTime.int64(),
-		Participants: participants,
+		MeetingID:        larkmeetingwire.MeetingID(firstNonEmptyString(d.ID, d.MeetingID, meetingID)),
+		MeetingNo:        strings.TrimSpace(d.MeetingNo),
+		Topic:            strings.TrimSpace(d.Topic),
+		Status:           larkmeetingwire.MeetingStatus(d.Status.int64()),
+		StartTime:        d.StartTime.int64(),
+		EndTime:          d.EndTime.int64(),
+		ParticipantCount: int(d.ParticipantCount.int64()),
+		Participants:     participants,
 	}, nil
 }
 
@@ -767,9 +782,28 @@ func (c *Client) RealtimeEndpoint(ctx context.Context, meetingID string) (larkme
 	if meetingID == "" {
 		return larkmeetingwire.RealtimeEndpoint{}, errors.New("feishu realtime endpoint: meeting_id is required")
 	}
+	return c.realtimeEndpoint(ctx, meetingID, c.tenantToken, true)
+}
+
+// RealtimeEndpointAsUser is RealtimeEndpoint asked as a user (the owner, through their user access token) instead of
+// as the app: Feishu refuses some meetings' live audio to the app's identity (121005) that it opens to a person who
+// may see the meeting. A refused user token is not refreshed here: the error carries its code (botcard.TokenGone),
+// and the caller asks its grant for a fresh token. Neither the token nor the URL is ever in an error.
+func (c *Client) RealtimeEndpointAsUser(ctx context.Context, meetingID, userToken string) (larkmeetingwire.RealtimeEndpoint, error) {
+	meetingID, userToken = strings.TrimSpace(meetingID), strings.TrimSpace(userToken)
+	if meetingID == "" {
+		return larkmeetingwire.RealtimeEndpoint{}, errors.New("feishu realtime endpoint: meeting_id is required")
+	}
+	if userToken == "" {
+		return larkmeetingwire.RealtimeEndpoint{}, errors.New("feishu realtime endpoint: a user token is required")
+	}
+	return c.realtimeEndpoint(ctx, meetingID, func(context.Context, bool) (string, error) { return userToken, nil }, false)
+}
+
+func (c *Client) realtimeEndpoint(ctx context.Context, meetingID string, token func(context.Context, bool) (string, error), refreshable bool) (larkmeetingwire.RealtimeEndpoint, error) {
 	var rawData json.RawMessage
 	path := "/open-apis/vc/v1/realtime/endpoint?meeting_id=" + url.QueryEscape(meetingID)
-	if err := c.call(ctx, "realtime endpoint", http.MethodGet, path, nil, &rawData); err != nil {
+	if err := c.callBodyAs(ctx, token, refreshable, "realtime endpoint", http.MethodGet, path, nil, "", &rawData, true); err != nil {
 		return larkmeetingwire.RealtimeEndpoint{}, err
 	}
 	var out struct {
@@ -824,24 +858,28 @@ func isSafeDiagnosticKey(k string) bool {
 }
 
 type rawMeetingDetail struct {
-	ID           string                  `json:"id"`
-	MeetingID    string                  `json:"meeting_id"`
-	MeetingNo    string                  `json:"meeting_no"`
-	Topic        string                  `json:"topic"`
-	Status       flexInt64               `json:"status"`
-	StartTime    flexInt64               `json:"start_time"`
-	EndTime      flexInt64               `json:"end_time"`
-	Participants []rawMeetingParticipant `json:"participants"`
+	ID               string                  `json:"id"`
+	MeetingID        string                  `json:"meeting_id"`
+	MeetingNo        string                  `json:"meeting_no"`
+	Topic            string                  `json:"topic"`
+	Status           flexInt64               `json:"status"`
+	StartTime        flexInt64               `json:"start_time"`
+	EndTime          flexInt64               `json:"end_time"`
+	ParticipantCount flexInt64               `json:"participant_count"`
+	Participants     []rawMeetingParticipant `json:"participants"`
 }
 
 type rawMeetingParticipant struct {
-	ID        flexID    `json:"id"`
-	OpenID    string    `json:"open_id"`
-	UserName  string    `json:"user_name"`
-	Name      string    `json:"name"`
-	UserType  flexInt64 `json:"user_type"`
-	JoinTime  flexInt64 `json:"join_time"`
-	LeaveTime flexInt64 `json:"leave_time"`
+	ID             flexID    `json:"id"`
+	OpenID         string    `json:"open_id"`
+	UserName       string    `json:"user_name"`
+	Name           string    `json:"name"`
+	UserType       flexInt64 `json:"user_type"`
+	Status         flexInt64 `json:"status"`
+	JoinTime       flexInt64 `json:"join_time"`
+	FirstJoinTime  flexInt64 `json:"first_join_time"`
+	LeaveTime      flexInt64 `json:"leave_time"`
+	FinalLeaveTime flexInt64 `json:"final_leave_time"`
 }
 
 func (p rawMeetingParticipant) openID() string {
@@ -921,6 +959,13 @@ type rawParticipantActivityItem struct {
 	User        rawMeetingUser `json:"user"`
 	ID          flexID         `json:"id"`
 	UserName    string         `json:"user_name"`
+	EventID     string         `json:"event_id"`
+	ItemID      string         `json:"item_id"`
+	TimeMs      flexInt64      `json:"time_ms"`
+	Time        flexInt64      `json:"time"`
+	CreateTime  flexInt64      `json:"create_time"`
+	JoinTime    flexInt64      `json:"join_time"`
+	LeaveTime   flexInt64      `json:"leave_time"`
 }
 
 func (p rawMeetingEventPayload) hasItems() bool {
@@ -933,8 +978,12 @@ func (p rawMeetingEventPayload) hasItems() bool {
 }
 
 type rawMeetingEvent struct {
+	EventID           string                  `json:"event_id"`
 	EventType         string                  `json:"event_type"`
 	ActivityEventType string                  `json:"activity_event_type"`
+	TimeMs            flexInt64               `json:"time_ms"`
+	CreateTime        flexInt64               `json:"create_time"`
+	Time              flexInt64               `json:"time"`
 	Payload           *rawMeetingEventPayload `json:"payload"`
 	rawMeetingEventPayload
 }
@@ -1057,6 +1106,8 @@ func parseMeetingEventsPage(raw json.RawMessage) (larkmeetingwire.EventsPage, er
 					Action:   larkmeetingwire.ParticipantJoined,
 					UserName: name,
 					OpenID:   larkmeetingwire.OpenID(oid),
+					EventID:  larkmeetingwire.EventID(firstNonEmptyString(it.EventID, it.ItemID, ev.EventID)),
+					TimeMs:   firstNonZeroInt64(it.TimeMs.int64(), it.JoinTime.int64(), it.CreateTime.int64(), it.Time.int64(), ev.TimeMs.int64(), ev.CreateTime.int64(), ev.Time.int64()),
 				})
 			}
 		case "participant_left":
@@ -1070,6 +1121,8 @@ func parseMeetingEventsPage(raw json.RawMessage) (larkmeetingwire.EventsPage, er
 					Action:   larkmeetingwire.ParticipantLeft,
 					UserName: name,
 					OpenID:   larkmeetingwire.OpenID(oid),
+					EventID:  larkmeetingwire.EventID(firstNonEmptyString(it.EventID, it.ItemID, ev.EventID)),
+					TimeMs:   firstNonZeroInt64(it.TimeMs.int64(), it.LeaveTime.int64(), it.CreateTime.int64(), it.Time.int64(), ev.TimeMs.int64(), ev.CreateTime.int64(), ev.Time.int64()),
 				})
 			}
 		case "participant_meeting_ended", "meeting_ended":

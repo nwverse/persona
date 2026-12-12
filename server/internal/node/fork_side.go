@@ -160,25 +160,75 @@ func (n *Node) sideSend(ctx context.Context, id, text, clientMsgID string) error
 	return err
 }
 
-// sideStart starts the side as a new session of parent's agent in parent's folder, with its launcher, model and
-// permission mode (never a wider one: the parent's own), the first message being prompt.
-func (n *Node) sideStart(ctx context.Context, parent proto.Session, prompt, clientMsgID string) (string, error) {
-	params := map[string]any{"cwd": parent.Cwd, "prompt": prompt, "name_hint": parent.Title}
-	if parent.Launcher != "" {
-		params["launcher"] = parent.Launcher
+func firstValidMode(launcher string, candidates ...string) string {
+	for _, mode := range candidates {
+		if mode != "" && validModesFor(launcher, mode, "") == nil {
+			return mode
+		}
+	}
+	return ""
+}
+
+func firstValidEffort(launcher string, candidates ...string) string {
+	for _, effort := range candidates {
+		if effort != "" && validModesFor(launcher, "", effort) == nil {
+			return effort
+		}
+	}
+	return ""
+}
+
+func (n *Node) sideStartParams(parent proto.Session, prompt, clientMsgID string) map[string]any {
+	var st sessionState
+	if n.state != nil {
+		st, _ = n.state.get(parent.SessionID)
+	}
+	cwd := firstNonEmpty(parent.Cwd, st.Cwd)
+	launcher := firstNonEmpty(parent.Launcher, st.Launcher)
+	model := firstNonEmpty(parent.Model, st.Model)
+	params := map[string]any{"cwd": cwd, "prompt": prompt, "name_hint": parent.Title}
+	if launcher != "" {
+		params["launcher"] = launcher
 	}
 	if parent.Agent != "" {
 		params["agent_type"] = parent.Agent
 	}
-	if parent.Model != "" {
-		params["model"] = parent.Model
+	if model != "" {
+		params["model"] = model
 	}
-	if parent.PermissionMode != "" {
-		params["permission_mode"] = parent.PermissionMode
+	modeLauncher := firstNonEmpty(parent.Agent, launcher, "claude")
+	if mode := firstValidMode(modeLauncher, parent.PermissionMode); mode != "" {
+		params["permission_mode"] = mode
+	}
+	modelEffort := st.ModelEffort
+	if parent.Model != "" && st.Model != "" && !agySameModel(parent.Model, st.Model) {
+		modelEffort = ""
+	}
+	n.mu.Lock()
+	m := n.modes[parent.SessionID]
+	n.mu.Unlock()
+	notedEffort := ""
+	if m.Effort != "" && (m.agyEffortModel == "" || model == "" || agySameModel(model, m.agyEffortModel)) {
+		notedEffort = m.Effort
+	}
+	if !proto.IsOrchestratorModelID(model) {
+		if effort := firstValidEffort(modeLauncher, parent.Effort, notedEffort, st.AppEffort, modelEffort); effort != "" {
+			params["effort"] = effort
+		}
+	}
+	if parent.Host != "" && n.checkStartHost(parent.Host) == nil {
+		params["host"] = parent.Host
 	}
 	if clientMsgID != "" {
 		params["client_msg_id"] = clientMsgID
 	}
+	return params
+}
+
+// sideStart starts the side as a new session of parent's agent in parent's folder, with its launcher, model and
+// permission mode (never a wider one: the parent's own), the first message being prompt.
+func (n *Node) sideStart(ctx context.Context, parent proto.Session, prompt, clientMsgID string) (string, error) {
+	params := n.sideStartParams(parent, prompt, clientMsgID)
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return "", err

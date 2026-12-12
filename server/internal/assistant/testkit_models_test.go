@@ -22,7 +22,9 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -472,16 +474,6 @@ type probeRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f probeRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// Intercept every request, including those with the official hostname: no test contacts DeepSeek.
-func interceptProbe(t *testing.T, f probeRoundTrip) {
-	t.Helper()
-	old := http.DefaultTransport
-	http.DefaultTransport = f
-	t.Cleanup(func() { http.DefaultTransport = old })
-}
-func probeResponse(r *http.Request, status int, body string) *http.Response {
-	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}
-}
 func externalTestLauncher() proto.Launcher {
 	e := &proto.ExternalLauncher{AdapterID: "sample-adapter", ExternalTarget: proto.ExternalTarget{
 		ID: "sample-target", Name: "Sample connection", Engine: "claude-code", Revision: "recipe-one",
@@ -520,27 +512,13 @@ func pickExternal(t *testing.T, s *Service, l proto.Launcher, model string) mode
 var hideAlias = models.ZshrcAlias{Alias: "acc", Command: "claude", File: "~/.bashrc", Env: map[string]string{
 	"ANTHROPIC_BASE_URL": "https://a.example.com", "ANTHROPIC_API_KEY": importKeyA, "ANTHROPIC_MODEL": "a1"}}
 
-// hideRemote is what another computer's node answers for its own aliases (err: no answer).
-type hideRemote struct {
-	aliases []models.ZshrcAlias
-	err     error
-}
-
 // hideTestHub is an import hub with three computers: the assistant's (server), m1 (Laptop, imported from)
-// and m2 (Studio); rc are their rc-file launchers.
+// and m2 (Studio); rc are their rc-file launchers. The other computers have no aliases of their own.
 func hideTestHub(t *testing.T, aliases []models.ZshrcAlias, rc map[string][]proto.Launcher) (*Service, http.Handler) {
-	t.Helper()
-	s, mux, _ := hideTestHubOn(t, &downStore{memStore: &memStore{}}, aliases, rc, nil)
-	return s, mux
-}
-
-// hideTestHubOn is hideTestHub on store st, the other computers answering their own aliases from remote (none: they
-// have none); asked are the computers other than m1 asked for theirs.
-func hideTestHubOn(t *testing.T, st Store, aliases []models.ZshrcAlias, rc map[string][]proto.Launcher, remote map[string]hideRemote) (*Service, http.Handler, *[]string) {
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.ownModels = true
-	s := newServiceOn(t, f, st)
+	s := newServiceOn(t, f, &downStore{memStore: &memStore{}})
 	f.devices = []Device{{ID: "server", Name: "server", Online: true, Reachable: true}, {ID: "m1", Name: "Laptop", Online: true, Reachable: true},
 		{ID: "m2", Name: "Studio", Online: true, Reachable: true}}
 	for _, d := range f.devices {
@@ -548,7 +526,6 @@ func hideTestHubOn(t *testing.T, st Store, aliases []models.ZshrcAlias, rc map[s
 	}
 	f.zshrc = rc
 	var mu sync.Mutex
-	asked := []string{}
 	old := models.ZshrcAliases
 	underLock := 0
 	models.ZshrcAliases = func(_ context.Context, _ *models.Component, machine string) ([]models.ZshrcAlias, error) {
@@ -561,12 +538,11 @@ func hideTestHubOn(t *testing.T, st Store, aliases []models.ZshrcAlias, rc map[s
 			s.models().UnlockModels()
 		}
 		mu.Lock()
-		asked = append(asked, machine)
 		if !free {
 			underLock++
 		}
 		mu.Unlock()
-		return remote[machine].aliases, remote[machine].err
+		return nil, nil
 	}
 	t.Cleanup(func() {
 		models.ZshrcAliases = old
@@ -574,7 +550,7 @@ func hideTestHubOn(t *testing.T, st Store, aliases []models.ZshrcAlias, rc map[s
 			t.Errorf("%d computers were asked for their aliases under the configuration lock", underLock)
 		}
 	})
-	return s, s, &asked
+	return s, s
 }
 func sealedKey(t *testing.T, s *Service, key string) string {
 	t.Helper()
@@ -585,8 +561,8 @@ func sealedKey(t *testing.T, s *Service, key string) string {
 	return sealed
 }
 
-// settingsFaultStore is a memStore that counts reads by key, fails reads of failRead, fails selected batch writes,
-// can fail the second individual write, and runs onRead before a read is answered.
+// settingsFaultStore is a memStore that counts reads by key, fails reads of failRead, can fail the second individual
+// write (and every batch write with it), and runs onRead before a read is answered.
 type settingsFaultStore struct {
 	*memStore
 	mu            sync.Mutex
@@ -594,7 +570,6 @@ type settingsFaultStore struct {
 	prefixReads   int
 	failRead      string
 	failPrefix    error
-	failBatch     string
 	failSecondPut bool
 	putCalls      int
 	onRead        func(st *settingsFaultStore, key string, n int)
@@ -644,11 +619,8 @@ func (st *settingsFaultStore) PutSetting(ctx context.Context, key string, value 
 }
 func (st *settingsFaultStore) PutSettings(ctx context.Context, values map[string]any) error {
 	st.mu.Lock()
-	failBatch, failSecondPut := st.failBatch, st.failSecondPut
+	failSecondPut := st.failSecondPut
 	st.mu.Unlock()
-	if _, ok := values[failBatch]; ok && failBatch != "" {
-		return errors.New("database unavailable")
-	}
 	if failSecondPut {
 		return errors.New("database unavailable")
 	}
@@ -664,11 +636,6 @@ func (st *settingsFaultStore) setFailPrefix(err error) {
 	st.failPrefix = err
 	st.mu.Unlock()
 }
-func (st *settingsFaultStore) setFailBatch(key string) {
-	st.mu.Lock()
-	st.failBatch = key
-	st.mu.Unlock()
-}
 func (st *settingsFaultStore) setFailSecondPut(v bool) {
 	st.mu.Lock()
 	st.failSecondPut = v
@@ -678,11 +645,6 @@ func (st *settingsFaultStore) setOnRead(fn func(st *settingsFaultStore, key stri
 	st.mu.Lock()
 	st.onRead = fn
 	st.mu.Unlock()
-}
-func (st *settingsFaultStore) readCount(key string) int {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.reads[key]
 }
 
 // Fake aliases only: no real gateway, key or header.
@@ -951,13 +913,31 @@ func launcherCall(t *testing.T, mux http.Handler, method, path, body string) (in
 }
 
 // noCatalog is a fake gateway without a model catalog. Since #25509 a read of the provider list starts a background
-// GET /v1/models per managed gateway; it answers that 404, so h sees only the calls under test.
+// GET /v1/models per managed gateway; it answers that and local node port probes 404, so h sees only the calls under test.
 func noCatalog(h http.HandlerFunc) http.Handler {
-	mux := http.NewServeMux()
-	mux.Handle("/", h)
-	mux.Handle("GET /v1/models", http.NotFoundHandler())
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && (r.URL.Path == "/v1/models" || r.URL.Path == "/" && (r.UserAgent() == "persona-ports" || r.UserAgent() == compat.PortProbeAgent)) {
+			http.NotFound(w, r)
+			return
+		}
+		h(w, r)
+	})
 }
+
+// withFreshGatewayCatalog models a gateway that has already reported its models. Configuration reads in tests
+// can then exercise the launcher view without starting discovery against their synthetic gateway addresses.
+func withFreshGatewayCatalog(t *testing.T, launcher models.StoredLauncher) models.StoredLauncher {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"synced_at": time.Now(), "models": []proto.ProviderModel{{ID: launcher.Model}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &launcher.GatewayCatalog); err != nil {
+		t.Fatal(err)
+	}
+	return launcher
+}
+
 func ptr[T any](v T) *T { return &v }
 
 // runDevs answers model.run as a node would, or with err.
@@ -1083,36 +1063,35 @@ func putLaunchers(t *testing.T, s *Service, list ...models.StoredLauncher) {
 type viaDevs struct {
 	Devices
 	calls atomic.Int32
+	viaMu sync.Mutex
 	err   error
 	saw   proto.ModelHTTPParams
 }
 
-func (d *viaDevs) Has(id string) bool { return id == "server" }
-
-func (d *viaDevs) Canonical(id string) string { return id }
-
-func (d *viaDevs) List() []devices.Summary { return nil }
-
-func (d *viaDevs) ConnectedAt(string) time.Time {
-	return time.Time{}
-}
+func (d *viaDevs) getErr() error                { d.viaMu.Lock(); defer d.viaMu.Unlock(); return d.err }
+func (d *viaDevs) Has(id string) bool           { return id == "server" }
+func (d *viaDevs) Canonical(id string) string   { return id }
+func (d *viaDevs) List() []devices.Summary      { return nil }
+func (d *viaDevs) ConnectedAt(string) time.Time { return time.Time{} }
 func (d *viaDevs) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
 	d.calls.Add(1)
 	if method != proto.MethodModelHTTP || id != "server" {
 		return nil, fmt.Errorf("unexpected %s on %s", method, id)
 	}
-	if d.err != nil {
-		return nil, d.err
-	}
-	if err := json.Unmarshal(params, &d.saw); err != nil {
+	if err := d.getErr(); err != nil {
 		return nil, err
 	}
-	wireMethod := d.saw.Method
-	if wireMethod == "" {
-		wireMethod = http.MethodPost
+	var p proto.ModelHTTPParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, err
 	}
-	req, _ := http.NewRequestWithContext(ctx, wireMethod, d.saw.URL, bytes.NewReader(d.saw.Body))
-	req.Header = d.saw.Header
+	d.viaMu.Lock()
+	d.saw = p
+	d.viaMu.Unlock()
+	req, _ := http.NewRequestWithContext(ctx, cmp.Or(p.Method, http.MethodPost), p.URL, bytes.NewReader(p.Body))
+	if hdr := http.Header(p.Header).Clone(); hdr != nil {
+		req.Header = hdr
+	}
 	req.Header.Set("X-Sent-By", "node")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -1182,4 +1161,14 @@ func tierOf(ps models.ModelProfiles, profile, tier string) (models.ModelTier, bo
 		}
 	}
 	return models.ModelTier{}, false
+}
+
+func addScheduledTask(t *testing.T, s *Service, task schedule.Task) {
+	t.Helper()
+	sc := s.schedule().LoadSchedule(context.Background())
+	sc.Mu.Lock()
+	defer sc.Mu.Unlock()
+	if err := s.schedule().SaveLocked(sc, append(sc.Tasks, task)); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -27,12 +28,51 @@ func (c *Component) ApplyModelBinding(ctx context.Context, id string, params map
 	if err != nil {
 		return err
 	}
-	b, err := c.ResolveModel(ctx, id)
+	var record *ModelRecord
+	if id == PurposeSupervise || id == kb.PurposeMeetingRoom {
+		read, err := c.ModelRecord(ctx, id)
+		if err != nil {
+			return err
+		}
+		record = &read
+	}
+	b, err := c.ResolveModelRecord(ctx, id, record)
 	if err != nil {
 		return err
 	}
 	params["launch"] = p.LaunchForm() // a caller cannot override the purpose's execution form
 	launcher, _ := params["launcher"].(string)
+	if launcher == "" {
+		if poolBinding, ok := c.purposePoolBinding(ctx, p); ok {
+			b = poolBinding
+		}
+	}
+	if record != nil && record.Role != nil && launcher == "" {
+		speed := record.Role.Speed
+		if len(record.Role.Fallbacks) > 0 {
+			tier, err := c.supervisionTier(ctx, *record)
+			if err != nil {
+				return err
+			}
+			profile := &ModelProfile{Tiers: map[string]ModelTier{SuperviseRole: tier}}
+			pick, err := c.PickTierCandidate(ctx, SuperviseRole, TierFacts{Machine: p.MachineID, Profile: profile})
+			if err != nil {
+				return err
+			}
+			if pick.Candidate > 0 {
+				b = bindingForTierCandidate(pick.Tier.First())
+				speed = pick.Tier.Speed
+			}
+		}
+		// The runtime acknowledges the native tier before the first turn. Existing
+		// chats retain the speed their thread has already accepted.
+		if _, set := params["service_tier"]; !set && params["session_id"] == nil && proto.FasterSpeed(speed) {
+			name, _ := strings.CutPrefix(b.Provider, "launcher.")
+			if c.LauncherAgent(ctx, p.MachineID, name) == "codex" {
+				params["service_tier"] = proto.CodexServiceTier(speed)
+			}
+		}
+	}
 	if launcher != "" && LauncherProvider(launcher) != b.Provider {
 		b = assistantwire.ModelBinding{Provider: LauncherProvider(launcher)}
 	}
@@ -200,6 +240,27 @@ func (c *Component) FinishModel(ctx context.Context, id string, params map[strin
 	}
 	if err := CheckModelID(b.Model); err != nil {
 		return err
+	}
+	if b.Model != "" && b.Effort != "" && !ExternalProvider(b.Provider) {
+		runtime := ""
+		if turn, ok := params["exec"].(proto.ExecTurn); ok {
+			runtime = turn.Spec.Runtime
+		}
+		machine, _ := params["machine_id"].(string)
+		nextModel, nextEffort := c.normalizeAgyVariantOn(ctx, machine, name, runtime, b.Model, b.Effort, false)
+		if nextModel != b.Model {
+			b.Model, b.Effort = nextModel, nextEffort
+			if b.Effort == "" {
+				delete(params, "effort")
+			}
+			if turn, ok := params["exec"].(proto.ExecTurn); ok {
+				turn.WireModel = b.Model
+				turn.WireEffort = b.Effort
+				turn.Spec.Model = b.Model
+				turn.Spec.Effort = b.Effort
+				params["exec"] = turn
+			}
+		}
 	}
 	for _, provider := range c.StoredLaunchers(ctx) {
 		// A direct API provider speaking Messages starts Claude on its gateway (node, contract #2455 §2);

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -336,7 +335,6 @@ type fakeLater struct {
 	total int
 }
 
-func (f *fakeLater) Handle(context.Context, string) (bool, error) { return false, nil }
 func (f *fakeLater) Rows(context.Context, string, string, time.Time, int) ([]modapi.BriefBoardRow, int) {
 	return f.rows, f.total
 }
@@ -731,38 +729,6 @@ func TestGapNormalizationWaitsValidationAndLaterRouteGuards(t *testing.T) {
 	if dir.Waits[0].TodoID != "todo_1" {
 		t.Fatalf("FoldDirection tie-break inverted TodoID order: %+v", dir.Waits)
 	}
-
-	// 3. handleLater rejects multi-value / empty-first RoleHeader with 403 and blank IDs with 409 without hitting LaterPort.
-	called := false
-	runner := newRunner(h)
-	runner.later = laterFunc(func(_ context.Context, id string) (bool, error) {
-		called = true
-		return id == "q1", nil
-	})
-	for _, roles := range [][]string{{"", "answer"}, {"full", "answer"}} {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/later/q1/handled", nil)
-		req.SetPathValue("id", "q1")
-		req.Header[assistantwire.RoleHeader] = roles
-		rec := httptest.NewRecorder()
-		runner.handleLater(rec, req)
-		if rec.Code != http.StatusForbidden || called {
-			t.Fatalf("roles=%v: status=%d called=%v, want 403 and false", roles, rec.Code, called)
-		}
-	}
-	blankReq := httptest.NewRequest(http.MethodPost, "/api/v1/later/%20/handled", nil)
-	blankReq.SetPathValue("id", "   ")
-	blankRec := httptest.NewRecorder()
-	runner.handleLater(blankRec, blankReq)
-	if blankRec.Code != http.StatusConflict || called {
-		t.Fatalf("blank id: status=%d called=%v, want 409 and false", blankRec.Code, called)
-	}
-}
-
-type laterFunc func(context.Context, string) (bool, error)
-
-func (fn laterFunc) Handle(ctx context.Context, id string) (bool, error) { return fn(ctx, id) }
-func (laterFunc) Rows(context.Context, string, string, time.Time, int) ([]modapi.BriefBoardRow, int) {
-	return nil, 0
 }
 
 // echoPrompts echoes what a setting's line asks the host's catalog for: the language, the key and the arguments in
@@ -778,4 +744,65 @@ func (echoPrompts) Translate(lang, key string, args map[string]any) string {
 		return lang + ":" + key
 	}
 	return lang + ":" + key + "{" + strings.Join(parts, ",") + "}"
+}
+
+func TestFollowingMidnightDST(t *testing.T) {
+	ptr := func(ts time.Time) *time.Time { return &ts }
+	for _, tc := range []struct {
+		zone          string
+		prevDayStart  time.Time
+		dstDayStart   time.Time
+		afterDSTStart time.Time
+	}{
+		{
+			zone:          "America/Havana",
+			prevDayStart:  time.Date(2026, 3, 7, 5, 0, 0, 0, time.UTC), // 2026-03-07 00:00 -05:00
+			dstDayStart:   time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC), // 2026-03-08 01:00 -04:00
+			afterDSTStart: time.Date(2026, 3, 9, 4, 0, 0, 0, time.UTC), // 2026-03-09 00:00 -04:00
+		},
+		{
+			zone:          "America/Santiago",
+			prevDayStart:  time.Date(2026, 9, 5, 4, 0, 0, 0, time.UTC), // 2026-09-05 00:00 -04:00
+			dstDayStart:   time.Date(2026, 9, 6, 4, 0, 0, 0, time.UTC), // 2026-09-06 01:00 -03:00
+			afterDSTStart: time.Date(2026, 9, 7, 3, 0, 0, 0, time.UTC), // 2026-09-07 00:00 -03:00
+		},
+	} {
+		t.Run(tc.zone, func(t *testing.T) {
+			loc, err := time.LoadLocation(tc.zone)
+			if err != nil {
+				t.Skipf("timezone %s unavailable: %v", tc.zone, err)
+			}
+			signals := []modapi.BriefInboxSignal{
+				{ID: "before-prev", Open: true, Title: "before-prev", Now: inboxNowWaiting, CheckAt: ptr(tc.prevDayStart.Add(-time.Nanosecond))},
+				{ID: "prev-start", Open: true, Title: "prev-start", Now: inboxNowWaiting, CheckAt: ptr(tc.prevDayStart)},
+				{ID: "prev-noon", Open: true, Title: "prev-noon", Now: inboxNowWaiting, CheckAt: ptr(tc.prevDayStart.Add(12 * time.Hour))},
+				{ID: "prev-end", Open: true, Title: "prev-end", Now: inboxNowWaiting, CheckAt: ptr(tc.dstDayStart.Add(-time.Nanosecond))},
+				{ID: "dst-start", Open: true, Title: "dst-start", Now: inboxNowWaiting, CheckAt: ptr(tc.dstDayStart)},
+				{ID: "dst-late", Open: true, Title: "dst-late", Now: inboxNowWaiting, CheckAt: ptr(tc.afterDSTStart.Add(-30 * time.Minute))},
+				{ID: "after-dst", Open: true, Title: "after-dst", Now: inboxNowWaiting, CheckAt: ptr(tc.afterDSTStart)},
+			}
+
+			// Day before midnight spring-forward must include all items on prevDay and exclude dstDayStart.
+			_, dueBefore := Following(signals, tc.prevDayStart.Add(9*time.Hour), loc)
+			var gotBefore []string
+			for _, f := range dueBefore {
+				gotBefore = append(gotBefore, f.Title)
+			}
+			wantBefore := []string{"prev-start", "prev-noon", "prev-end"}
+			if !slices.Equal(gotBefore, wantBefore) {
+				t.Fatalf("day before DST due = %v, want %v", gotBefore, wantBefore)
+			}
+
+			// Midnight spring-forward day itself must include items from dstDayStart until afterDSTStart.
+			_, dueOn := Following(signals, tc.dstDayStart.Add(9*time.Hour), loc)
+			var gotOn []string
+			for _, f := range dueOn {
+				gotOn = append(gotOn, f.Title)
+			}
+			wantOn := []string{"dst-start", "dst-late"}
+			if !slices.Equal(gotOn, wantOn) {
+				t.Fatalf("on DST day due = %v, want %v", gotOn, wantOn)
+			}
+		})
+	}
 }

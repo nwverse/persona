@@ -7,6 +7,9 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/nwverse/persona/server/internal/assistant/northstar"
+	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -17,7 +20,7 @@ func notifyWorkEvents(s *Service) []db.WorkEvent {
 	defer s.work.mu.Unlock()
 	var out []db.WorkEvent
 	for _, ev := range s.work.testEvents {
-		if ev.Kind == notifyEvent {
+		if ev.Kind == northstar.NotifyEventKind {
 			out = append(out, ev)
 		}
 	}
@@ -43,23 +46,23 @@ func TestUrgentFallbackSuppressesChannelCopiesWhenPushSuppressed(t *testing.T) {
 	}{
 		{
 			name:               "muted",
-			res:                NotifyResult{OK: true, Held: false, Reason: notifyReasonMuted},
+			res:                NotifyResult{OK: true, Held: false, Reason: pushgrade.ReasonMuted},
 			wantFeishuCopies:   0,
 			wantChannelCopies:  0,
 			wantPushedLately:   false,
 			wantClaimDelivered: false,
 			wantTextSubstr:     i18n.T(i18n.En, "assistant-notify.muted_notice"),
-			wantMissed:         notifyReasonMuted,
+			wantMissed:         pushgrade.ReasonMuted,
 		},
 		{
 			name:               "keyless cooldown",
-			res:                NotifyResult{OK: true, Held: false, Reason: notifyReasonNotifyCooldown, Devices: &zero},
+			res:                NotifyResult{OK: true, Held: false, Reason: pushgrade.ReasonNotifyCooldown, Devices: &zero},
 			wantFeishuCopies:   0,
 			wantChannelCopies:  0,
 			wantPushedLately:   false,
 			wantClaimDelivered: false,
 			wantTextSubstr:     i18n.T(i18n.En, "assistant-notify.cooldown_notice"),
-			wantMissed:         notifyReasonNotifyCooldown,
+			wantMissed:         pushgrade.ReasonNotifyCooldown,
 		},
 		{
 			name:               "grading held",
@@ -69,17 +72,17 @@ func TestUrgentFallbackSuppressesChannelCopiesWhenPushSuppressed(t *testing.T) {
 			wantPushedLately:   false,
 			wantClaimDelivered: false,
 			wantTextSubstr:     i18n.T(i18n.En, "assistant-notify.ln_held_notice"),
-			wantMissed:         missedHeld,
+			wantMissed:         pushgrade.MissedHeld,
 		},
 		{
 			name:               "no_device",
-			res:                NotifyResult{OK: true, Devices: &zero, Reason: missedNoDevice},
+			res:                NotifyResult{OK: true, Devices: &zero, Reason: pushgrade.MissedNoDevice},
 			wantFeishuCopies:   1,
 			wantChannelCopies:  2,
 			wantPushedLately:   true,
 			wantClaimDelivered: true,
 			wantTextSubstr:     "Sent it as a P0 notification instead",
-			wantMissed:         missedNoDevice,
+			wantMissed:         pushgrade.MissedNoDevice,
 		},
 	}
 
@@ -93,8 +96,8 @@ func TestUrgentFallbackSuppressesChannelCopiesWhenPushSuppressed(t *testing.T) {
 				}
 				synctest.Wait()
 
-				if !strings.Contains(out, "Did not ring") || !strings.Contains(out, "("+skipOff+":") {
-					t.Fatalf("answer = %q, want gate skip prefix for %q", out, skipOff)
+				if !strings.Contains(out, "Did not ring") || !strings.Contains(out, "("+urgentcall.SkipOff+":") {
+					t.Fatalf("answer = %q, want gate skip prefix for %q", out, urgentcall.SkipOff)
 				}
 				if tc.wantClaimDelivered {
 					if !strings.Contains(out, tc.wantTextSubstr) {

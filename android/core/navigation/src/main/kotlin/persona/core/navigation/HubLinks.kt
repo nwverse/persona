@@ -173,6 +173,15 @@ object HubLinks {
                 p.size == 1 -> query.value("id")?.let { HubPage.Screen(TodoDetailRoute(it)) } ?: HubPage.Screen(TodosRoute)
                 else -> null
             }
+            "tasks" -> when {
+                p.size == 2 -> query.value("manager")?.let { HubPage.Screen(CoreTaskDetailRoute(it, p[1])) }
+                    ?: HubPage.Screen(TodoDetailRoute(p[1]))
+                p.size == 1 -> query.value("id")?.let { id ->
+                    query.value("manager")?.let { HubPage.Screen(CoreTaskDetailRoute(it, id)) }
+                        ?: HubPage.Screen(TodoDetailRoute(id))
+                } ?: HubPage.Screen(CoreTasksRoute)
+                else -> null
+            }
             "kb" -> when (p.size) {
                 1 -> HubPage.Knowledge()
                 2 -> knowledgeKind(p[1])?.let { HubPage.Knowledge(it.wire) }
@@ -212,6 +221,10 @@ object HubLinks {
             "models" -> HubPage.Screen(query.value("purpose")?.let { ModelPurposeRoute(it, manager) }
                 ?: SettingsPageRoute(SettingsPage.ModelConfig))
             "prompts" -> HubPage.Screen(SavedPromptsRoute)
+            "repositories" -> HubPage.Screen(AssistantRepositoriesRoute)
+            "skills" -> HubPage.Screen(AssistantSkillsRoute)
+            "automation" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Triage))
+            "safety", "permissions" -> HubPage.Screen(SettingsPageRoute(SettingsPage.StandingAuthorizations))
             "general" -> HubPage.Screen(SettingsPageRoute(SettingsPage.General))
             "appearance" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Appearance))
             "advanced" -> HubPage.Screen(SettingsPageRoute(SettingsPage.Advanced))

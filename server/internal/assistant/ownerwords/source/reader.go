@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,19 +18,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // owner_messages (#22324): the owner's own messages over a fixed window, from the Persona conversations and every
 // reachable computer's Agent sessions, each with its source and why that is known (source.go). It
 // reads what the apps read, each node's session list and its session.items pages from the newest back to the window's
-// start, so nothing ssh-es anywhere and no node needs a new method. A computer that cannot be read is listed as unread,
-// never counted as zero; a read that runs out of its budget names the sessions it did not finish. Health stays out, as
-// it stays out of the weekly review: the health space's conversations and every session working in it.
+// start, so nothing ssh-es anywhere and no node needs a new method. A computer or a session that cannot be read is
+// listed as unread, never counted as zero; one read only part of the way is incomplete (#28295). One read of a window
+// covers every computer, whichever one a call asks about: a line's sender may be a session on another computer, so a
+// computer's rows are the same asked alone or with the rest. Pages are cut by size as well as count and follow a
+// position in the window's order, not an offset. Health stays out, as it stays out of the weekly review: the health
+// space's conversations and every session working in it.
 
 // ToolName is the tool this package answers.
 const ToolName = "owner_messages"
@@ -37,16 +40,32 @@ const ToolName = "owner_messages"
 const (
 	ownerMaxSpan      = 31 * 24 * time.Hour
 	ownerPageSize     = 500
-	ownerPageBudget   = 4000 // pages one read takes at most, across every session
+	ownerPageBudget   = 4000 // pages the read of one computer takes at most, across its sessions
 	ownerReadTimeout  = 4 * time.Minute
 	ownerCallTimeout  = 30 * time.Second
-	ownerReaders      = 4 // sessions read at once
+	ownerReaders      = 4 // session.items requests one read has in flight
 	ownerCacheTTL     = 10 * time.Minute
 	ownerCacheMax     = 4
 	ownerDefaultLimit = 50
 	ownerMaxLimit     = 200
-	ownerRecordSlack  = time.Minute // a record is kept when the hub took the send, just before its line was written
+	// ownerPageBytes is the most of the rows' JSON one answer carries, whatever limit asks: the MCP boundary passes
+	// 48 KB of a result and keeps only the head and the tail of a longer one (mcpserver/result_guard.go), which would
+	// drop rows from the middle of a page while next_cursor still pointed past them.
+	ownerPageBytes = 32 << 10
+	// ownerAnswerBytes is the most one whole answer comes to, unread, incomplete and next_cursor included: under the
+	// MCP boundary's 48 KB with room to spare. The rows get what the rest leaves, ownerPageBytes at most.
+	ownerAnswerBytes = 44 << 10
+	// ownerGapBytes is the most unread and incomplete together come to: each of their entries may be a long title in
+	// three- or four-byte characters, and twenty of each would otherwise crowd the rows past the boundary.
+	ownerGapBytes    = 8 << 10
+	ownerListMax     = 20          // entries of unread and of incomplete one answer lists; a last one counts the rest
+	ownerEntryMax    = 240         // runes of one such entry
+	ownerEntryBytes  = 480         // and its bytes
+	ownerRecordSlack = time.Minute // a record is kept when the hub took the send, just before its line was written
 )
+
+// errStillReading answers a call that gave up while the read of its window went on: the next call gets that read.
+var errStillReading = errors.New(ToolName + ": still reading every computer for this window; call again with the same arguments in a minute")
 
 type ownerMessagesArgs struct {
 	Since       string   `json:"since"`
@@ -58,7 +77,7 @@ type ownerMessagesArgs struct {
 	Cursor      string   `json:"cursor"`
 }
 
-// ownerRow is one message as owner_messages lists it.
+// ownerRow is one message as owner_messages lists it; key is its place in the window's order.
 type ownerRow struct {
 	At      string `json:"at"`
 	Machine string `json:"machine"`
@@ -68,7 +87,41 @@ type ownerRow struct {
 	Source  string `json:"source"`
 	Why     string `json:"why"`
 	Text    string `json:"text"`
-	at      time.Time
+	// Via, Spoken, Pasted and OwnText are what assistant.messages says of a user message's words (#28296): a voice
+	// call passed it on, with the owner's own lines it carries; parts look pasted, and the words without them.
+	Via     assistantwire.AssistantMessageVia   `json:"via,omitempty"`
+	Spoken  []string                            `json:"spoken,omitempty"`
+	Pasted  []assistantwire.AssistantPastedKind `json:"pasted,omitempty"`
+	OwnText string                              `json:"own_text,omitempty"`
+	key     ownerKey
+}
+
+// ownerKey orders the lines of a window the same way on every read: by time, then computer, session and item, so a
+// position in it (next_cursor) still means the same place when the window is read again.
+type ownerKey struct {
+	at                     time.Time
+	machine, session, item string
+	seq                    int
+}
+
+// before says whether k comes before o.
+func (k ownerKey) before(o ownerKey) bool {
+	switch {
+	case !k.at.Equal(o.at):
+		return k.at.Before(o.at)
+	case k.machine != o.machine:
+		return k.machine < o.machine
+	case k.session != o.session:
+		return k.session < o.session
+	case k.seq != o.seq:
+		return k.seq < o.seq
+	}
+	return k.item < o.item
+}
+
+// keyOf is a line's place in the window's order.
+func keyOf(l ownerLine) ownerKey {
+	return ownerKey{at: l.item.TS, machine: l.machine, session: l.session, item: l.item.ID, seq: l.item.Seq}
 }
 
 type ownerResult struct {
@@ -88,6 +141,7 @@ type ownerTarget struct {
 	title, link                   string
 	pane                          string // the pane it runs in now, when its node says
 	persona                       bool
+	updated                       time.Time // when its list says it last changed; zero when it does not say
 }
 
 // ownerPage is a session.items page counted back from the end.
@@ -99,26 +153,86 @@ type ownerPage struct {
 // ownerReader reads the page of a session's items before seq before (0: the latest).
 type ownerReader func(ctx context.Context, machine, session string, before int) (ownerPage, error)
 
-// ownerScanned is a user line read, with the target it is in.
+// ownerScanned is a user line read, judged once as it was read (newOwnerScanned): where it is, the target it is in,
+// what the line itself says and the runs of words its sender's call must carry. The raw item is not kept.
 type ownerScanned struct {
-	line   ownerLine
-	target *ownerTarget
+	target                 *ownerTarget
+	item                   string // the item's id
+	seq                    int
+	at                     time.Time
+	machine, session, pane string
+	persona                bool
+	late                   bool          // newer than a frontier a prune assumed for its session: its sender may be gone
+	verdict                ownerVerdict  // judgeOwnerLine's; words cut to a prefix for a line over ownerLineWordsMax
+	record                 string        // ownerRecordWords of all of the line's words
+	windows                []string      // ownerWindows of all of its words; none when no sender is looked for
+	lookback               time.Duration // how long before the line its sender's call may be
 }
 
-// ownerScan is what one read of a window found, kept a while so the next page of rows does not read it all again.
+// line is the line as the sender rules read it: its identity, time and place.
+func (l *ownerScanned) line() ownerLine {
+	return ownerLine{item: proto.Item{ID: l.item, Seq: l.seq, TS: l.at}, machine: l.machine, session: l.session, pane: l.pane, persona: l.persona}
+}
+
+// key is the line's place in the window's order (keyOf).
+func (l *ownerScanned) key() ownerKey {
+	return ownerKey{at: l.at, machine: l.machine, session: l.session, item: l.item, seq: l.seq}
+}
+
+// id names the line as ownerLineID does.
+func (l *ownerScanned) id() string { return ownerLineKey(l.machine, l.session, l.item, l.seq) }
+
+// senderQuery is the line's sender query, as proto.SenderQueryFor makes it from all of its words; false when no sender
+// is looked for or its words are too short for runs.
+func (l *ownerScanned) senderQuery() (proto.SenderQuery, bool) {
+	if len(l.windows) == 0 {
+		return proto.SenderQuery{}, false
+	}
+	return proto.SenderQuery{Key: l.id(), At: l.at, Session: l.session, Pane: l.pane, Windows: l.windows,
+		Lookback: int(l.lookback / time.Second)}, true
+}
+
+// ownerScan is what one read of a window found, over every computer, kept a while so the next page of rows (or
+// another computer's rows) does not read it all again. Its fields are written before done is closed and only read
+// after.
 type ownerScan struct {
 	lines      []ownerScanned
 	evidence   ownerEvidence
 	disk       ownerDisk
-	unread     []string
-	incomplete []string
-	at         time.Time
+	unread     []ownerGap // what was not read at all: an offline computer, one no session of which answered, a session never reached
+	incomplete []ownerGap // what was read only part of the way: a session not read back to the window's start, a disk search that did not finish
+	at         time.Time  // when the read finished
+	done       chan struct{}
+	cancel     context.CancelFunc
+	limited    bool
+	disordered int // items read newer than their session's frontier at the last prune (scan.go), logged once
+	bytes      int
+	// handoffUntil is the absolute end of an oversized result's short second life. Renewing its idle lease never
+	// moves this deadline. Both fields are read under Reader.mu once the scan has finished.
+	handoffIdle  time.Time
+	handoffUntil time.Time
 }
 
-type ownerScanKey struct {
-	from, until time.Time
-	machine     string
+// ownerGap is one entry of unread or incomplete: the computer it is about and the words a result gives it.
+type ownerGap struct{ machine, text string }
+
+// finished says whether the read is over.
+func (sc *ownerScan) finished() bool {
+	select {
+	case <-sc.done:
+		return true
+	default:
+		return false
+	}
 }
+
+// stale says whether the read is over and older than ownerCacheTTL: a window still open shows what came since only
+// after a new read. A read still going on is never stale.
+func (sc *ownerScan) stale() bool { return sc.finished() && time.Since(sc.at) >= ownerCacheTTL }
+
+// ownerScanKey is a window; one read of it covers every computer, whichever computer a call asks about, since a
+// line's sender may be a session on another computer.
+type ownerScanKey struct{ from, until time.Time }
 
 // Host is what owner_messages reads through: the assistant's shared base (platform.Base: the machines, their
 // sessions and pages, the nodes' transcript search through Call, the web app's address, the log), and what only the
@@ -140,13 +254,19 @@ type Host interface {
 // Reader answers owner_messages over its host, keeping the last few reads so the pages of one answer come from one
 // read. The zero Reader is not one: New makes it.
 type Reader struct {
-	host  Host
-	mu    sync.Mutex
-	scans map[ownerScanKey]*ownerScan
+	host     Host
+	mu       sync.Mutex
+	scans    map[ownerScanKey]*ownerScan
+	handoffs map[ownerScanKey]*ownerScan
+	timer    *time.Timer
+	closed   bool
+	reads    sync.WaitGroup
 }
 
 // New is a Reader over h.
-func New(h Host) *Reader { return &Reader{host: h, scans: map[ownerScanKey]*ownerScan{}} }
+func New(h Host) *Reader {
+	return &Reader{host: h, scans: map[ownerScanKey]*ownerScan{}, handoffs: map[ownerScanKey]*ownerScan{}}
+}
 
 // Answer answers an owner_messages call with these arguments. Who may call it is the caller's to decide.
 func (r *Reader) Answer(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -182,35 +302,34 @@ func (r *Reader) Answer(ctx context.Context, raw json.RawMessage) (string, error
 		limit = ownerDefaultLimit
 	}
 	limit = min(limit, ownerMaxLimit)
-	offset := 0
-	if a.Cursor != "" {
-		if offset, err = strconv.Atoi(a.Cursor); err != nil || offset < 0 {
-			return "", errors.New("cursor: pass next_cursor as it came, with the same arguments")
-		}
-	}
-	targets, machineID, err := r.targets(ctx, a.Machine, from)
+	cursor, err := parseOwnerCursor(a.Cursor)
 	if err != nil {
 		return "", err
 	}
-	scan := r.scanCached(ctx, ownerScanKey{from: from, until: until, machine: machineID}, targets)
+	machineID, err := r.machineOf(ctx, a.Machine)
+	if err != nil {
+		return "", err
+	}
+	scan, err := r.scanCached(ctx, ownerScanKey{from: from, until: until}, func() []ownerTarget { return r.targets(ctx, from) })
+	if err != nil {
+		return "", err
+	}
 	rows := ownerRowsOf(scan, r.records(ctx, from), prefix, loc)
-	res := ownerResult{Since: from.In(loc).Format(time.RFC3339), Until: until.In(loc).Format(time.RFC3339),
-		Counts: map[string]int{}, Unread: scan.unread, Incomplete: scan.incomplete, Messages: []ownerRow{}}
+	res := ownerResult{Since: from.In(loc).Format(time.RFC3339), Until: until.In(loc).Format(time.RFC3339), Counts: map[string]int{}}
+	res.Unread, res.Incomplete = ownerGapLists(scan, machineID)
 	var kept []ownerRow
 	for _, r := range rows {
+		if machineID != "" && r.key.machine != machineID {
+			continue
+		}
 		res.Counts[r.Source]++
 		if len(a.Sources) == 0 || slices.Contains(a.Sources, r.Source) {
 			kept = append(kept, r)
 		}
 	}
 	res.Total = len(kept)
-	if offset < len(kept) {
-		end := min(offset+limit, len(kept))
-		res.Messages = kept[offset:end]
-		if end < len(kept) {
-			res.NextCursor = strconv.Itoa(end)
-		}
-	}
+	head, _ := json.Marshal(res) // all but the rows and the cursor; ownerPageOf counts those
+	res.Messages, res.NextCursor = ownerPageOf(kept, cursor.start(kept), limit, min(ownerPageBytes, ownerAnswerBytes-len(head)))
 	out, err := json.Marshal(res)
 	return string(out), err
 }
@@ -232,21 +351,24 @@ func ownerTime(s string, loc *time.Location) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("%q is not a date (2026-11-20), a local time (2026-11-20T08:00) or an RFC 3339 time", s)
 }
 
-// targets are the Persona conversations and the Agent sessions to read, of every computer or of the one named (by id
-// or name; its canonical id comes back), leaving out what has not changed since the lookback before the window.
-func (r *Reader) targets(ctx context.Context, machine string, from time.Time) ([]ownerTarget, string, error) {
-	want := ""
-	if machine = strings.TrimSpace(machine); machine != "" {
-		canonical := r.host.Canonical(machine)
-		for _, d := range r.host.Devices(ctx) {
-			if want == "" && (d.ID == machine || d.ID == canonical || strings.EqualFold(d.Name, machine)) {
-				want = d.ID
-			}
-		}
-		if want == "" {
-			return nil, "", fmt.Errorf("no machine %q (machines_list has them)", machine)
+// machineOf is the canonical id of the computer machine names (by id or name); "" when it names none, for every
+// computer.
+func (r *Reader) machineOf(ctx context.Context, machine string) (string, error) {
+	if machine = strings.TrimSpace(machine); machine == "" {
+		return "", nil
+	}
+	canonical := r.host.Canonical(machine)
+	for _, d := range r.host.DeviceList(ctx) {
+		if d.ID == machine || d.ID == canonical || strings.EqualFold(d.Name, machine) {
+			return d.ID, nil
 		}
 	}
+	return "", fmt.Errorf("no machine %q (machines_list has them)", machine)
+}
+
+// targets are the Persona conversations and the Agent sessions of every computer to read, leaving out what has not
+// changed since the lookback before the window.
+func (r *Reader) targets(ctx context.Context, from time.Time) []ownerTarget {
 	since := from.Add(-ownerLookback) // a sender's call may come before the window
 	web := r.host.WebBase(ctx)
 	link := func(machine, session string, persona bool) string {
@@ -257,22 +379,20 @@ func (r *Reader) targets(ctx context.Context, machine string, from time.Time) ([
 	}
 	names := map[string]string{}
 	var machines []string
-	for _, d := range r.host.Devices(ctx) {
+	for _, d := range r.host.DeviceList(ctx) {
 		names[d.ID] = cmp.Or(d.Name, d.ID)
-		if want == "" || d.ID == want {
-			machines = append(machines, d.ID)
-		}
+		machines = append(machines, d.ID)
 	}
 	var out []ownerTarget
 	seen := map[[2]string]bool{}
 	for _, c := range r.host.PersonaConversations(ctx, since) {
 		mid := r.host.Canonical(c.MachineID)
-		if (want != "" && mid != want) || seen[[2]string{mid, c.SessionID}] {
+		if seen[[2]string{mid, c.SessionID}] {
 			continue
 		}
 		seen[[2]string{mid, c.SessionID}] = true
 		out = append(out, ownerTarget{machine: mid, machineName: cmp.Or(names[mid], mid), session: c.SessionID,
-			title: c.Title, link: link(mid, c.SessionID, true), persona: true})
+			title: c.Title, link: link(mid, c.SessionID, true), persona: true, updated: c.UpdatedAt})
 	}
 	for _, m := range machines {
 		for _, c := range r.host.AgentSessions(m, since) {
@@ -285,43 +405,31 @@ func (r *Reader) targets(ctx context.Context, machine string, from time.Time) ([
 				title = path.Base(c.Cwd)
 			}
 			out = append(out, ownerTarget{machine: m, machineName: names[m], session: c.SessionID,
-				title: title, link: link(m, c.SessionID, false), pane: c.PaneID})
+				title: title, link: link(m, c.SessionID, false), pane: c.PaneID, updated: c.UpdatedAt})
 		}
 	}
-	return out, want, nil
+	return out
 }
 
-// scanCached is the scan of key, read again when it is older than ownerCacheTTL: the pages of one answer come from
-// one read, and a window still open shows what came since only after that.
-func (r *Reader) scanCached(ctx context.Context, key ownerScanKey, targets []ownerTarget) *ownerScan {
-	r.mu.Lock()
-	if sc, ok := r.scans[key]; ok && time.Since(sc.at) < ownerCacheTTL {
-		r.mu.Unlock()
-		return sc
-	}
-	r.mu.Unlock()
-	unread := map[string]string{}
-	for _, d := range r.host.Devices(ctx) {
-		if (key.machine == "" || d.ID == key.machine) && !d.Reachable {
-			unread[d.ID] = cmp.Or(d.Name, d.ID)
+// scan reads key's window over targets into sc, then asks the computers' disks for senders (disk.go), and closes
+// sc.done.
+func (r *Reader) scan(ctx context.Context, key ownerScanKey, targets []ownerTarget, sc *ownerScan) {
+	offline := map[string]string{}
+	for _, d := range r.host.DeviceList(ctx) {
+		if !d.Reachable {
+			offline[d.ID] = cmp.Or(d.Name, d.ID)
 		}
 	}
-	sc := ownerScanTargets(ctx, targets, key.from, key.until, r.readPage, unread)
-	r.diskSenders(ctx, sc) // disk.go
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for len(r.scans) >= ownerCacheMax { // the oldest goes when the book is full
-		var oldest ownerScanKey
-		var at time.Time
-		for k, old := range r.scans {
-			if at.IsZero() || old.at.Before(at) {
-				oldest, at = k, old.at
-			}
-		}
-		delete(r.scans, oldest)
+	read := ownerScanTargets(ctx, targets, key.from, key.until, r.readPage, offline, ownerPageBudget)
+	sc.lines, sc.evidence, sc.unread, sc.incomplete = read.lines, read.evidence, read.unread, read.incomplete
+	sc.limited = read.limited
+	if read.disordered > 0 {
+		r.host.Logf("assistant: owner_messages: %d item(s) were newer than their session's pruning frontier; a sender proof may be missing", read.disordered)
 	}
-	r.scans[key] = sc
-	return sc
+	r.diskSenders(ctx, sc)
+	sortGaps(sc.unread)
+	sortGaps(sc.incomplete)
+	r.finishScan(key, sc)
 }
 
 // readPage reads one page through the host.
@@ -337,121 +445,136 @@ func (r *Reader) readPage(ctx context.Context, machine, session string, before i
 	return page, err
 }
 
-// ownerScanTargets reads every target's lines in [from, until) and tool calls from ownerLookback before it, a few
-// sessions at once, within ownerPageBudget pages and ownerReadTimeout; the targets of an unread machine are skipped.
-func ownerScanTargets(ctx context.Context, targets []ownerTarget, from, until time.Time, read ownerReader, unread map[string]string) *ownerScan {
-	ctx, cancel := context.WithTimeout(ctx, ownerReadTimeout)
-	defer cancel()
-	sc := &ownerScan{at: time.Now()}
-	for _, name := range unread {
-		sc.unread = append(sc.unread, name+": offline")
-	}
-	var mu sync.Mutex
-	var budget atomic.Int64
-	budget.Store(ownerPageBudget)
-	failed := map[string]int{}
-	tried := map[string]int{}
-	work := make(chan *ownerTarget)
-	var wg sync.WaitGroup
-	for range ownerReaders {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for t := range work {
-				lines, ev, done, err := ownerReadTarget(ctx, t, from, until, read, &budget)
-				mu.Lock()
-				sc.lines = append(sc.lines, lines...)
-				sc.evidence.calls = append(sc.evidence.calls, ev...)
-				tried[t.machine]++
-				switch {
-				case err != nil:
-					failed[t.machine]++
-					sc.incomplete = append(sc.incomplete, t.machineName+" / "+t.title+" ("+t.session+"): "+err.Error())
-				case !done:
-					sc.incomplete = append(sc.incomplete, t.machineName+" / "+t.title+" ("+t.session+"): not read back to the window's start (read budget)")
-				}
-				mu.Unlock()
-			}
-		}()
-	}
-	for i := range targets {
-		if _, off := unread[targets[i].machine]; off {
-			continue
-		}
-		work <- &targets[i]
-	}
-	close(work)
-	wg.Wait()
-	// A machine none of whose sessions could be read is unread, not a machine with nothing to say.
-	for m, n := range failed {
-		if n == tried[m] {
-			name := m
-			for i := range targets {
-				if targets[i].machine == m {
-					name = targets[i].machineName
-					break
-				}
-			}
-			sc.unread = append(sc.unread, name+": every read failed")
-		}
-	}
-	sort.Strings(sc.unread)
-	sort.Strings(sc.incomplete)
-	sc.evidence.sort()
-	return sc
+// sortGaps orders unread or incomplete entries by their words.
+func sortGaps(gaps []ownerGap) {
+	sort.Slice(gaps, func(i, j int) bool { return gaps[i].text < gaps[j].text })
 }
 
-// ownerReadTarget reads one target back from its latest page until a page reaches before the lookback: its user
-// lines in the window, and its tool calls from the lookback before it. done: it read back that far.
-func ownerReadTarget(ctx context.Context, t *ownerTarget, from, until time.Time, read ownerReader, budget *atomic.Int64) (lines []ownerScanned, calls []ownerCall, done bool, err error) {
-	start := from.Add(-ownerLookback)
-	who := t.machineName + " / " + t.title
-	var ev ownerEvidence
-	before := 0
-	for {
-		if ctx.Err() != nil || budget.Add(-1) < 0 {
-			return lines, ev.calls, false, nil
+// ownerGapLists are a result's unread and incomplete for machine (every computer's for ""), both together within
+// ownerGapBytes of JSON: each has half of it, and what the other leaves of its half.
+func ownerGapLists(sc *ownerScan, machine string) (unread, incomplete []string) {
+	half := ownerGapBytes / 2
+	room := half
+	ownerGapList(sc.incomplete, machine, &room)
+	took := half - room // what incomplete takes of its half
+	room = ownerGapBytes - took
+	unread = ownerGapList(sc.unread, machine, &room)
+	room += took // incomplete's own, and what unread left
+	return unread, ownerGapList(sc.incomplete, machine, &room)
+}
+
+// ownerGapList is what a result lists of gaps: those of machine (every computer's for ""), each at most
+// ownerEntryMax runes and ownerEntryBytes bytes, at most ownerListMax of them while their JSON fits in room (which
+// it takes from), and then a count of the rest.
+func ownerGapList(gaps []ownerGap, machine string, room *int) []string {
+	var out []string
+	more := 0
+	for _, g := range gaps {
+		if machine != "" && g.machine != machine {
+			continue
 		}
-		page, err := read(ctx, t.machine, t.session, before)
-		if err != nil {
-			if ctx.Err() != nil {
-				return lines, ev.calls, false, nil
-			}
-			return lines, ev.calls, false, err
-		}
-		typed := map[int]bool{}
-		for _, pos := range transcript.UserInputPositions(page.Items) {
-			typed[pos.Seq] = true
-		}
-		first, reached := 0, false
-		for _, it := range page.Items {
-			if first == 0 || it.Seq < first {
-				first = it.Seq
-			}
-			if it.TS.IsZero() {
+		if more == 0 && len(out) < ownerListMax {
+			entry := textfmt.ClipBytes(textfmt.Clip(g.text, ownerEntryMax), ownerEntryBytes)
+			if n := ownerJSONLen(entry) + 1; n+ownerMoreBytes <= *room {
+				*room -= n
+				out = append(out, entry)
 				continue
 			}
-			if it.TS.Before(start) {
-				reached = true
-				continue
-			}
-			if !it.TS.Before(until) {
-				continue
-			}
-			if it.Kind == proto.KindToolUse {
-				ev.add(it, t.machine, t.session, who)
-				continue
-			}
-			if it.Role == "user" && !it.TS.Before(from) {
-				lines = append(lines, ownerScanned{target: t, line: ownerLine{item: it, machine: t.machine, session: t.session,
-					pane: t.pane, persona: t.persona, typedTurn: typed[it.Seq]}})
-			}
 		}
-		if reached || !page.HasMore || len(page.Items) == 0 || first <= 1 || (before > 0 && first >= before) {
-			return lines, ev.calls, true, nil
-		}
-		before = first
+		more++ // once one does not fit, the rest are counted, so what is listed stays a prefix of the order
 	}
+	if more > 0 {
+		last := "… and " + strconv.Itoa(more) + " more"
+		*room -= ownerJSONLen(last) + 1
+		out = append(out, last)
+	}
+	return out
+}
+
+// ownerMoreBytes is what an "… and N more" entry takes at most, kept free for it while entries are listed.
+const ownerMoreBytes = 32
+
+// ownerJSONLen is how many bytes s takes as a JSON string.
+func ownerJSONLen(s string) int {
+	b, _ := json.Marshal(s)
+	return len(b)
+}
+
+// ownerCursor is where a page starts: after the row a position names (next_cursor: the last row the page before
+// gave), or at an offset a cursor from before positions gave. The zero ownerCursor is the window's start.
+type ownerCursor struct {
+	after  *ownerKey
+	offset int
+}
+
+// ownerCursorWire is a position as next_cursor carries it, base64url JSON: what is opaque to the caller stays
+// readable in a log.
+type ownerCursorWire struct {
+	At      int64  `json:"t"`
+	Machine string `json:"m"`
+	Session string `json:"s"`
+	Seq     int    `json:"q"`
+	Item    string `json:"i,omitempty"`
+}
+
+// errOwnerCursor refuses a cursor owner_messages did not give.
+var errOwnerCursor = errors.New("cursor: pass next_cursor as it came, with the same arguments")
+
+// parseOwnerCursor reads a cursor: "" the start, a position, or the bare offset of an older build.
+func parseOwnerCursor(s string) (ownerCursor, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ownerCursor{}, nil
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		if n < 0 {
+			return ownerCursor{}, errOwnerCursor
+		}
+		return ownerCursor{offset: n}, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return ownerCursor{}, errOwnerCursor
+	}
+	var w ownerCursorWire
+	if err := json.Unmarshal(raw, &w); err != nil || w.Machine == "" || w.Session == "" {
+		return ownerCursor{}, errOwnerCursor
+	}
+	return ownerCursor{after: &ownerKey{at: time.Unix(0, w.At), machine: w.Machine, session: w.Session, seq: w.Seq, item: w.Item}}, nil
+}
+
+// ownerCursorOf is the cursor of the page after k.
+func ownerCursorOf(k ownerKey) string {
+	raw, _ := json.Marshal(ownerCursorWire{At: k.at.UnixNano(), Machine: k.machine, Session: k.session, Seq: k.seq, Item: k.item})
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// start is the index in rows (in their order) of the page's first row.
+func (c ownerCursor) start(rows []ownerRow) int {
+	if c.after == nil {
+		return min(c.offset, len(rows))
+	}
+	return sort.Search(len(rows), func(i int) bool { return c.after.before(rows[i].key) })
+}
+
+// ownerPageOf is the page of rows from start: at most limit rows, whose JSON and the next page's cursor after them
+// come to at most budget bytes (at least one row), and the cursor of the next page while rows remain.
+func ownerPageOf(rows []ownerRow, start, limit, budget int) ([]ownerRow, string) {
+	page := []ownerRow{}
+	size, i := 0, start
+	for ; i < len(rows) && len(page) < limit; i++ {
+		b, _ := json.Marshal(rows[i])
+		cursor := len(`,"next_cursor":""`) + len(ownerCursorOf(rows[i].key))
+		if len(page) > 0 && size+len(b)+1+cursor > budget {
+			break
+		}
+		size += len(b) + 1
+		page = append(page, rows[i])
+	}
+	if i < len(rows) && len(page) > 0 {
+		return page, ownerCursorOf(page[len(page)-1].key)
+	}
+	return page, ""
 }
 
 // ownerRecord is one owner-input record: the owner's app sent these words to this session (#22076).
@@ -492,10 +615,9 @@ func ownerRecordWords(s string) string {
 	return string(r[:min(len(r), ownerWindowRunes)])
 }
 
-// ownerRecorded says whether one of the records unused yet is of these words, kept in the lookback before at (or
-// just after it), and uses it.
-func ownerRecorded(records []*ownerRecord, words string, at time.Time) bool {
-	w := ownerRecordWords(words)
+// ownerRecorded says whether one of the records unused yet says w (ownerRecordWords of a line's words), kept in the
+// lookback before at (or just after it), and uses it.
+func ownerRecorded(records []*ownerRecord, w string, at time.Time) bool {
 	if w == "" {
 		return false
 	}
@@ -510,10 +632,11 @@ func ownerRecorded(records []*ownerRecord, words string, at time.Time) bool {
 }
 
 // ownerRowsOf judges every line of a scan (source.go), drops the copies resume and fork leave (one row
-// per machine, second and words, the best-proven kept) and sorts them by time. Each record proves one line at most.
+// per machine, second and words, the best-proven kept) and sorts them in the window's order (ownerKey), the same
+// however the read went. Each record proves one line at most.
 func ownerRowsOf(sc *ownerScan, records ownerRecordBook, prefix *regexp.Regexp, loc *time.Location) []ownerRow {
 	lines := slices.Clone(sc.lines)
-	sort.SliceStable(lines, func(i, j int) bool { return lines[i].line.item.TS.Before(lines[j].line.item.TS) })
+	sort.Slice(lines, func(i, j int) bool { return lines[i].key().before(lines[j].key()) })
 	type kept struct {
 		row  ownerRow
 		rank int
@@ -521,19 +644,27 @@ func ownerRowsOf(sc *ownerScan, records ownerRecordBook, prefix *regexp.Regexp, 
 	byKey := map[string]int{}
 	var out []kept
 	for _, l := range lines {
-		v := judgeOwnerLine(l.line)
+		v := l.verdict
 		if v.skip {
 			continue
 		}
 		recorded := false
 		if v.source == ownerSourceTyped || v.source == ownerSourceRoute {
-			recorded = ownerRecorded(records[[2]string{l.line.machine, l.line.session}], v.words, l.line.item.TS)
+			recorded = ownerRecorded(records[[2]string{l.machine, l.session}], l.record, l.at)
 		}
-		v = judgeOwnerSender(v, l.line, recorded, &sc.evidence, sc.disk.of(l.line), prefix)
-		at := l.line.item.TS
+		line := l.line()
+		v = judgeOwnerSender(v, line, recorded, &sc.evidence, sc.disk.of(line), prefix)
+		if l.late && v.source == ownerSourceTyped {
+			// The read may have let go of the call that sent it, so its having no sender proves nothing: never
+			// call it typed when a read that kept every call might have found one.
+			v.source = ownerSourceUnverified
+			v.why = "no sender among the sessions read, but it is newer than its session list said when calls that might have sent it were let go"
+		}
+		at := l.at
 		row := ownerRow{At: at.In(loc).Format(time.RFC3339), Machine: l.target.machineName, Session: l.target.session,
-			Title: l.target.title, Link: l.target.link, Source: v.source, Why: v.why, Text: v.text, at: at}
-		key := l.line.machine + "\x00" + strconv.FormatInt(at.Unix(), 10) + "\x00" + ownerSquash(v.text)
+			Title: l.target.title, Link: l.target.link, Source: v.source, Why: v.why, Text: v.text, key: l.key(),
+			Via: v.via, Spoken: v.spoken, Pasted: v.pasted, OwnText: v.ownText}
+		key := l.machine + "\x00" + strconv.FormatInt(at.Unix(), 10) + "\x00" + ownerSquash(v.text)
 		rank := ownerRank(v.source)
 		if i, dup := byKey[key]; dup {
 			if rank > out[i].rank {
@@ -548,6 +679,8 @@ func ownerRowsOf(sc *ownerScan, records ownerRecordBook, prefix *regexp.Regexp, 
 	for _, k := range out {
 		rows = append(rows, k.row)
 	}
+	// A copy kept in place of an earlier one moves its row to the copy's place.
+	sort.Slice(rows, func(i, j int) bool { return rows[i].key.before(rows[j].key) })
 	return rows
 }
 

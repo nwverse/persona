@@ -6,8 +6,11 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { currentLanguage, formatDate, t } from "../../i18n";
 import { api, ApiError, enc, errorText, getToken, isAbort } from "../../lib/api";
+import { downloadHubFile, fileOpenRoutePath, onDownloadLinkClick } from "../../lib/url-sign";
 import { BASE } from "../../lib/base";
+import { fileName } from "../../lib/files";
 import { writableHere } from "../../lib/files-nav";
+import { sameTreePath } from "../../lib/files-tree";
 import { isWindowsDriveRoot, normalizeWindowsFolder, pathBreadcrumbs } from "../../lib/folder-picker";
 import { openPanel } from "../../lib/panel";
 import { hubHas, useStore } from "../../lib/store";
@@ -169,9 +172,9 @@ const LARGE_LOG_THRESHOLD = 256 * 1024;
 const DEFAULT_EDIT_MAX_BYTES = 1024 * 1024; // 1 MiB
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB
 
-/** Streaming single-file download URL on the authenticated Hub HTTP route. */
+/** Streaming single-file download URL on the authenticated Hub HTTP route (tokenless; callers sign or attach Authorization). */
 export function machineFileDownloadURL(mid: string, path: string, opts: { inline?: boolean } = {}): string {
-  return `${BASE}/api/v1/machines/${enc(mid)}/files/download?path=${enc(path)}${opts.inline ? "&inline=1" : ""}&token=${enc(getToken())}`;
+  return `${BASE}/api/v1/machines/${enc(mid)}/files/download?path=${enc(path)}${opts.inline ? "&inline=1" : ""}`;
 }
 
 /** Streaming upload URL on the authenticated Hub HTTP route. */
@@ -276,17 +279,17 @@ function classifyTargetPath(dir: MachineFileListResponse | null, name: string): 
   return { sensitive: false, reason: "" };
 }
 
-type DirectoryTarget = { path?: string; routed?: boolean };
+type DirectoryTarget = { path?: string; file?: string; routed?: boolean };
 
-export function FileBrowserPanel({ path, routed, ...props }: MachineToolProps & DirectoryTarget) {
+export function FileBrowserPanel({ path, file, routed, ...props }: MachineToolProps & DirectoryTarget) {
   return (
     <MachineTool {...props}>
-      {(machine) => <FileBrowser machine={machine} path={path} routed={routed} />}
+      {(machine) => <FileBrowser machine={machine} path={path} file={file} routed={routed} />}
     </MachineTool>
   );
 }
 
-function FileBrowser({ machine, path, routed }: { machine?: Machine } & DirectoryTarget) {
+function FileBrowser({ machine, path, file, routed }: { machine?: Machine } & DirectoryTarget) {
   const [roots, setRoots] = useState<MachineFileRoot[]>([]);
   const [rootsLoading, setRootsLoading] = useState(false);
   const [rootsError, setRootsError] = useState("");
@@ -358,6 +361,7 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
   const fileGenRef = useRef(0);
   const dirAbort = useRef<AbortController | null>(null);
   const fileAbort = useRef<AbortController | null>(null);
+  const autoOpenedFileRef = useRef("");
 
   const resetEditor = useCallback(() => {
     setEditing(false);
@@ -471,6 +475,7 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
   useEffect(() => {
     scopeGenRef.current += 1;
     fileGenRef.current += 1;
+    autoOpenedFileRef.current = "";
     setLegacy(false);
     select(null);
     setInfo(null);
@@ -583,6 +588,23 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
     setMode(nextMode);
     void loadFile(machine.id, entry.path, nextMode, tailLines);
   }, [machine?.id, machine?.online, abortFileLoad, browse, loadFile, tailLines, resetEditor]);
+
+  useEffect(() => {
+    if (!file) {
+      autoOpenedFileRef.current = "";
+      return;
+    }
+    if (!machine?.online || !dir) return;
+    const key = `${machine.id}\0${file}`;
+    if (autoOpenedFileRef.current === key) return;
+    const match = dir.entries.find(
+      (entry) =>
+        !isNavigableDir(entry) &&
+        (entry.path === file || sameTreePath(entry.path, file) || (file.startsWith("~/") && entry.name === fileName(file))),
+    );
+    autoOpenedFileRef.current = key;
+    if (match) openEntry(match);
+  }, [machine?.id, machine?.online, dir, file, openEntry]);
 
   const switchMode = useCallback((nextMode: ViewMode) => {
     setMode(nextMode);
@@ -1782,8 +1804,9 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
 
                     {downloadPath && (
                       <a
-                        href={machineFileDownloadURL(machine.id, downloadPath)}
+                        href={fileOpenRoutePath(machineFileDownloadURL(machine.id, downloadPath), { download: true, name: downloadName })}
                         download={downloadName}
+                        onClick={(e) => onDownloadLinkClick(e, machineFileDownloadURL(machine.id, downloadPath), downloadName)}
                         className="inline-flex h-8 items-center gap-1.5 rounded-control bg-inset px-2.5 text-xs font-medium text-ink shadow-hairline transition-colors hover:bg-hover"
                         data-testid="machine-file-download"
                       >
@@ -1893,12 +1916,7 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
                           revision: activeFile.revision,
                         }}
                         onDownload={() => {
-                          const a = document.createElement("a");
-                          a.href = machineFileDownloadURL(machine.id, downloadPath);
-                          a.download = downloadName;
-                          document.body.appendChild(a);
-                          a.click();
-                          a.remove();
+                          void downloadHubFile(machineFileDownloadURL(machine.id, downloadPath), downloadName).catch(() => {});
                         }}
                         fallback={
                           <div className="flex flex-col items-center justify-center gap-3 p-8 text-center" data-testid="binary-refusal">
@@ -1911,8 +1929,9 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
                               })}
                             </p>
                             <a
-                              href={machineFileDownloadURL(machine.id, downloadPath)}
+                              href={fileOpenRoutePath(machineFileDownloadURL(machine.id, downloadPath), { download: true, name: downloadName })}
                               download={downloadName}
+                              onClick={(e) => onDownloadLinkClick(e, machineFileDownloadURL(machine.id, downloadPath), downloadName)}
                               className="inline-flex h-8 items-center gap-1.5 rounded-control bg-ink px-3 text-xs font-medium text-surface transition-opacity hover:opacity-90"
                             >
                               <Icon name="download" size={13} />
@@ -1935,8 +1954,9 @@ function FileBrowser({ machine, path, routed }: { machine?: Machine } & Director
                     </p>
                     {downloadPath && (
                       <a
-                        href={machineFileDownloadURL(machine.id, downloadPath)}
+                        href={fileOpenRoutePath(machineFileDownloadURL(machine.id, downloadPath), { download: true, name: downloadName })}
                         download={downloadName}
+                        onClick={(e) => onDownloadLinkClick(e, machineFileDownloadURL(machine.id, downloadPath), downloadName)}
                         className="inline-flex h-8 items-center gap-1.5 rounded-control bg-ink px-3 text-xs font-medium text-surface transition-opacity hover:opacity-90"
                       >
                         <Icon name="download" size={13} />

@@ -419,10 +419,10 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 // at nodeInteraction and syncCodexInteractions ingress, counting as owner_in_person (category 6).
 func TestPermissionWithElicitationClassifiedAsInPerson(t *testing.T) {
 	elicit := &proto.Elicitation{Message: "Complete device sign-in"}
-	if got := permissionDecisionClass(proto.Interaction{
+	if got := permissionClass(proto.Interaction{
 		Kind: proto.IxPermission, ToolName: "mcp_auth", Elicitation: elicit,
 	}); got != proto.DecisionInPerson {
-		t.Fatalf("permissionDecisionClass(Elicitation) = %q, want %q", got, proto.DecisionInPerson)
+		t.Fatalf("permissionClass(Elicitation) = %q, want %q", got, proto.DecisionInPerson)
 	}
 
 	e := newRouteEnv(t, nil, true)
@@ -973,7 +973,10 @@ func TestInteractiveDeviceControlPermissionStaysInAppNoPush(t *testing.T) {
 		}
 		done := e.raise(ix)
 		waitFor(t, "unattended main device_control relayed to bg1", func() bool {
-			return hasRelayFrom(e.s, "bg1", cardDeviceControl, "interaction_id="+ix.ID)
+			// The relay can be delivered and retired from the queue before the first look; the route's
+			// delivered flag stays set, so accept it as evidence too (#27846).
+			return hasRelayFrom(e.s, "bg1", cardDeviceControl, "interaction_id="+ix.ID) ||
+				relayRouteDelivered(e.s, ix.ID, "bg1")
 		})
 		if shown := e.lastShown(ix.ID); !shown.Delegating {
 			t.Fatalf("unattended main device_control card should be delegating while bg1 holds it: %+v", shown)

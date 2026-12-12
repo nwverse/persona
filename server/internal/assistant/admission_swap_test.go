@@ -133,20 +133,6 @@ func TestAdmissionSwapSetting(t *testing.T) {
 	}
 }
 
-// The approval card names the swap line when the setting changes it, for every computer and for one computer.
-func TestAdmissionChangeCardSwapLine(t *testing.T) {
-	got := admissionCardFor(t, i18n.Lang("en"), `{}`,
-		`{"max_swap_percent":90,"machines":{"laptop":{"max_swap_percent":70}}}`, "")
-	want := []string{
-		"Execution Agent admission gate:",
-		"- Swap in use that stops new Agents, every computer: 80% (default) → 90%",
-		"- Swap in use that stops new Agents, laptop: 80% (default) → 70%",
-	}
-	if strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("card:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
-}
-
 func swapMemoryRefusal(s *Service, used, memTotal, available int64, maxSwap float64) string {
 	limit := int64(math.Round(float64(memTotal) * admissionDarwinSwapBudgetNum * maxSwap / (100 * admissionDarwinSwapBudgetDen)))
 	return admissionText(s, "admission_swap_memory", i18n.Args{

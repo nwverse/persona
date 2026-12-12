@@ -21,10 +21,14 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
+	"github.com/nwverse/persona/server/internal/assistant/sharedresources"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/chatsearch"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -49,7 +53,7 @@ type fleetDevs struct {
 	machines     map[string]*fleetNode
 	order        []string
 	usage        assistantwire.UsageSummary
-	capacity     proto.CapacitySnapshot // what CapacitySnapshot answers (capacity_test.go)
+	capacity     proto.CapacitySnapshot // what CapacitySnapshot answers (candidate_routing_trial_test.go)
 	accounts     []proto.UsageAccount   // what UsageAccounts answers (candidate_headroom_test.go)
 	gatewayRetry func(source, provider string, now time.Time) time.Time
 	gateways     proto.GatewayAccounts
@@ -145,6 +149,10 @@ func (d *fleetDevs) Has(id string) bool {
 	defer d.mu.Unlock()
 	return d.machines[id] != nil
 }
+
+func (d *fleetDevs) NodeAnnounced(_, capability string) bool {
+	return capability == nodeproto.ParkWatch
+}
 func (d *fleetDevs) SetKeep(map[string][]string) {}
 
 func (d *fleetDevs) CallNode(_ context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
@@ -159,6 +167,8 @@ func (d *fleetDevs) CallNode(_ context.Context, id, method string, params json.R
 	d.mu.Unlock()
 	if call == nil {
 		switch method {
+		case proto.MethodWatchCheck:
+			return json.Marshal(proto.RoutineCheckResult{ExitCode: 0, OutputHash: strings.Repeat("0", 64)})
 		case DeviceSessionsList:
 			d.mu.Lock()
 			list := append([]proto.Session(nil), n.sessions...)
@@ -1104,7 +1114,7 @@ func (m *memA2AStore) A2ACreate(_ context.Context, r db.A2ARow) (*db.A2ARow, err
 	}
 	if r.State == a2aSubmitted {
 		for _, old := range m.rows {
-			if old.TargetMachine == r.TargetMachine && old.TargetSession == r.TargetSession && !a2aTerminal(old.State) {
+			if old.TargetMachine == r.TargetMachine && old.TargetSession == r.TargetSession && !relaypriority.A2ATerminal(old.State) {
 				r.State = a2aQueued
 				break
 			}
@@ -1185,7 +1195,7 @@ func (m *memA2AStore) A2AClaim(_ context.Context, limit int) ([]db.A2ARow, error
 	defer m.mu.Unlock()
 	var out []db.A2ARow
 	for _, r := range m.rows {
-		if !a2aTerminal(r.State) && r.State != a2aQueued {
+		if !relaypriority.A2ATerminal(r.State) && r.State != a2aQueued {
 			out = append(out, r)
 			if limit > 0 && len(out) >= limit {
 				break
@@ -1210,7 +1220,7 @@ func (m *memA2AStore) A2ADispatches(_ context.Context, owner, machine, session s
 		if r.Owner != owner && !isTarget {
 			continue
 		}
-		if isTarget || !r.Created.Before(since) || !a2aTerminal(r.State) {
+		if isTarget || !r.Created.Before(since) || !relaypriority.A2ATerminal(r.State) {
 			out = append(out, r)
 		}
 	}
@@ -1421,7 +1431,9 @@ func startCalls(f *fakeHub, routes ...bool) []map[string]any {
 		}
 		var p map[string]any
 		_ = json.Unmarshal(c.Params, &p)
-		if id, _ := p["client_msg_id"].(string); len(routes) == 0 && (strings.HasPrefix(id, "agent-resume:") || strings.HasPrefix(id, "task-start:")) {
+		if id, _ := p["client_msg_id"].(string); len(routes) == 0 && (strings.HasPrefix(id, "agent-resume:") || strings.HasPrefix(id, "task-start:") || strings.HasPrefix(id, "asend_")) {
+			// Routing ids (agent-resume:/task-start:) and the random per-call agent_send fallback
+			// (#26924) are not part of the exact start-param contract under assertion.
 			delete(p, "client_msg_id")
 		}
 		if src, ok := p["message_source"].(map[string]any); len(routes) == 0 && (p["message_source"] == nil || ok && src["title"] == nil) {
@@ -1807,18 +1819,19 @@ func switchTool(ft *fleetTest, args map[string]any) (string, error) {
 	return ft.s.runTool(context.Background(), "server", "conv1", "agent_switch", raw)
 }
 
+// cardAwaited: card id's waiter is done announcing it (its route, the relay and lists that publishes) and waits on it.
+func cardAwaited(s *Service, id string) bool {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	p := s.fleet.interactions[id] // await makes resolved once the announcement is done (awaitOnce)
+	return p != nil && p.resolved != nil
+}
+
 func waitAgentTabNaming(t *testing.T, s *Service) {
 	t.Helper()
 	done := make(chan struct{})
-	go func() {
-		s.agentNames.runs.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("background tab naming did not finish")
-	}
+	go func() { s.agentNaming().NamingPasses().Wait(); close(done) }()
+	recvWithin(t, done, 5*time.Second, "background tab naming did not finish")
 }
 
 // agentTasksOn turns assistant.agent_tasks on.
@@ -2156,6 +2169,7 @@ const (
 	sessionReviewMachine  = "mac"
 	sessionReviewSource   = "source"
 	sessionReviewSourceWD = "/code/app"
+	sessionReviewPrefix   = sessionreview.ReviewIDPrefix // the review cards' ids start with it
 )
 
 type sessionReviewFixture struct {
@@ -2272,8 +2286,8 @@ func sessionReviewOneCard(t *testing.T, s *Service) proto.Interaction {
 	return cards[0]
 }
 
-// finish delivers the reviewer turn end through the same manager entry point as
-// a node turn end, then waits for this result (not an older pending result).
+// finish delivers the reviewer turn end through the same manager entry point as a node turn end, then waits for this
+// result (not an older pending result) and for that turn end to finish: it stops the reviewer after the card is up.
 func (fx *sessionReviewFixture) finish(t *testing.T, reviewer, raw, displayed string) proto.Interaction {
 	t.Helper()
 	fx.node.answer(fx.ft.f, reviewer, raw)
@@ -2281,7 +2295,7 @@ func (fx *sessionReviewFixture) finish(t *testing.T, reviewer, raw, displayed st
 	waitFor(t, "the finished session-review card", func() bool {
 		for _, ix := range sessionReviewCards(fx.ft.s) {
 			if strings.Contains(ix.ReviewReport, displayed) {
-				return true
+				return fx.ft.s.sessionReviewComp().TakingCountForTest() == 0 // sessionReviewTurnEnded took this run before its card
 			}
 		}
 		return false
@@ -2313,11 +2327,7 @@ func waitFleetOrder(t *testing.T, s *Service) {
 	t.Helper()
 	done := make(chan struct{})
 	s.inOrder(func() { close(done) })
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("fleet event queue did not drain")
-	}
+	recvWithin(t, done, 5*time.Second, "fleet event queue did not drain")
 }
 
 func autoContinueTextForTest(text string) string {
@@ -2776,11 +2786,11 @@ func answerFleet(t *testing.T) (*fleetTest, proto.Interaction, chan proto.Resolu
 	return ft, ix, done
 }
 
-// startAttention runs s's liveLoop until the test ends: its devices keep every summary it hands over.
+// startAttention runs s's live loop until the test ends: its devices keep every summary it hands over.
 func startAttention(t *testing.T, s *Service) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	go s.liveLoop(ctx)
+	go s.fleetLive().Loop(ctx)
 }
 
 // Screens with a dialog the manager can read (screen.ParseDialog). Raw node UI
@@ -4689,7 +4699,7 @@ func parkFor(t *testing.T, s *Service, id, what, on, until string) {
 		case parkExternalEvent:
 			kind, target, sourceURL, wake = "external_event", "the upstream release", "https://example.com/releases/next", "The upstream release is published"
 		case parkDate:
-			kind, target, wake = "date", "the agreed date", "The recorded date arrives"
+			kind, target, sourceURL, wake = "date", "the agreed date", "https://example.com/events/agreed-window", "The recorded date arrives"
 			at, err := parseParkUntil(until, time.Now())
 			if err != nil {
 				t.Fatal(err)
@@ -4727,7 +4737,7 @@ func releaseDigest(s *Service) {
 
 // ledgerDown is a database whose supervision ledger cannot be written while down is set.
 type ledgerDown struct {
-	*db.DB
+	DB   *db.DB
 	down atomic.Bool
 }
 
@@ -4793,7 +4803,7 @@ func testParkEvidence(kind, target, sourceURL, wake string) map[string]any {
 		evidence["url"], evidence["ready"] = sourceURL, true
 		evidence["contact"] = map[string]any{"channel": "GitHub review request", "url": "https://example.com/messages/43", "sender": "task supervisor",
 			"sent_at": time.Now().Add(-time.Minute).UTC().Format(time.RFC3339), "request": "Please review and merge this ready change.", "status": "sent"}
-	case "external_event":
+	case "external_event", "date":
 		evidence["url"] = sourceURL
 	}
 	return evidence
@@ -4839,9 +4849,9 @@ func (d *listCountingDevs) Sessions(id string) ([]proto.Session, bool) {
 
 func (d *listCountingDevs) lists() int { return int(d.n.Load()) }
 
-// settle waits until no background pass has copied a machine's whole list for a quiet window (longer than liveLoop's
-// 100 ms coalescing): a pass the fixture started counts too, so the count after it belongs to the call under test
-// alone, not to whenever the background work happened to land.
+// settle waits until no background pass has copied a machine's whole list for a quiet window (longer than the live
+// loop's 100 ms coalescing): a pass the fixture started counts too, so the count after it belongs to the call under
+// test alone, not to whenever the background work happened to land.
 func (d *listCountingDevs) settle() {
 	poll := time.NewTicker(200 * time.Millisecond)
 	defer poll.Stop()
@@ -4940,10 +4950,8 @@ func a2aAssistantWakeFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore,
 	return s, h, st, cfg, a2aSessionCaller(caller), target
 }
 
-func agentNameRecordOf(s *Service, machine, sid string) agentNameRecord {
-	s.agentNames.mu.Lock()
-	defer s.agentNames.mu.Unlock()
-	return s.agentNames.records[agentNameKey(machine, sid)]
+func agentNameRecordOf(s *Service, machine, sid string) agentnaming.Record {
+	return s.agentNaming().LedgerRecord(agentnaming.Key(machine, sid))
 }
 
 func namingFixture(t *testing.T, answer func(http.ResponseWriter, *http.Request)) (*Service, *fakeHub, *atomic.Int32) {
@@ -5228,3 +5236,59 @@ func taskLedger(t *testing.T, s *Service, convs ...string) string {
 	}
 	return string(b)
 }
+
+// failTodoLoadStore: its todo book (to-dos and their agents, #22980) cannot be read; the rest delegates to memory.
+type failTodoLoadStore struct {
+	*profileTaskStore
+	todoStore
+	block <-chan struct{}
+}
+
+func newFailTodoLoadStore() *failTodoLoadStore {
+	return &failTodoLoadStore{profileTaskStore: &profileTaskStore{
+		memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
+}
+func (st *failTodoLoadStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {
+	return nil, errors.New("the todo book is unavailable")
+}
+func (st *failTodoLoadStore) ListTodos(ctx context.Context) ([]db.TodoRow, error) {
+	if st.block != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-st.block:
+		}
+	}
+	return nil, errors.New("the todo book is unavailable")
+}
+
+// parkEvidenceArgs uses the public tool's JSON contract so these tests still
+// compile against the pre-change production code. It lives in the untagged
+// fleet testkit because both fleet- and channels_ext-shard tests reference it.
+func parkEvidenceArgs(kind string) map[string]any {
+	e := map[string]any{"kind": kind, "next_actor": "external", "target": "reviewer-a", "wake": "The named reviewer replies in the linked thread"}
+	a := map[string]any{"verdict": "parked", "reason": "The requested review is outside the Agent's control",
+		"waiting_on": "someone_else", "until": "3d", "evidence": e}
+	switch kind {
+	case "person_reply", "merge_review":
+		e["contact"] = map[string]any{"channel": "project discussion", "url": "https://example.org/messages/request-1",
+			"sender": "requester-a", "sent_at": time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano),
+			"request": "Please review the ready change and reply in this thread", "status": "sent"}
+		if kind == "merge_review" {
+			e["ready"], e["url"] = true, "https://github.com/example/project/pull/42"
+		}
+	case "external_event":
+		a["waiting_on"] = "external_event"
+		e["target"], e["url"], e["wake"] = "upstream check run 42", "https://example.org/checks/42", "The bound check run completes"
+	case "date":
+		a["waiting_on"], a["until"] = "date", time.Now().UTC().Add(72*time.Hour).Format(time.RFC3339Nano)
+		e["target"], e["url"], e["wake"] = "the announced application window", "https://example.org/announcements/applications", "The recorded opening date arrives"
+	}
+	return a
+}
+
+// resourceDefinitionsKey and resourceMirrorKey are the shared resources' settings of the definitions and of a
+// resource's mirror, which orchestration_policy_test.go seeds (internal/assistant/sharedresources' test hooks).
+const resourceDefinitionsKey = sharedresources.DefinitionsSettingKey
+
+func resourceMirrorKey(id string) string { return sharedresources.MirrorSettingKey(id) }

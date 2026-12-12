@@ -24,6 +24,7 @@ import (
 )
 
 var (
+	errReconnect                                            = errors.New("reconnect requested")
 	errSwitched, rewatchWait, rewatchTries                  = errors.New("moved to a better path"), time.Second, 8
 	lanesWait, lanesFailLimit, lanesFailWithin, lanesOffFor = 10 * time.Second, 3, 10 * time.Minute, time.Hour
 	claudeVersionRetry                                      atomic.Pointer[[]time.Duration]
@@ -147,7 +148,7 @@ func (m *Machine) run(ctx context.Context) {
 				m.waitChange(ctx, 0)
 				continue
 			} else if d := m.d.meshSettling(); d > 0 {
-				m.park("等组里的其他 hub 连上")
+				m.park("等组里的其他 Persona 服务器连上")
 				m.waitChange(ctx, d)
 				continue
 			}
@@ -194,7 +195,8 @@ func (m *Machine) run(ctx context.Context) {
 		if errors.Is(err, rpc.ErrFrame) {
 			m.noteFrameFailure(err)
 		}
-		m.d.pathEnded(connPath, true, err, routeLasted, planned || conn.restarting.Load())
+		// Peer.Close preserves the first cause: a later reconnect cannot hide a real failure.
+		m.d.pathEnded(connPath, true, err, routeLasted, planned || conn.restarting.Load() || errors.Is(conn.peer.Err(), errReconnect))
 		conn.close()
 		m.eventRetire.Lock()
 		m.detach(err, planned)
@@ -320,7 +322,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 	if err = m.useEngine(ictx, peer); !handshakeInterrupted(err) {
 		replay := m.d.takeReplay(ictx, m.cfg.ID)
 		c.info, err = buswire.Call(ictx, peer, devicewire.NodeInfoMethod, nodeproto.NodeInfoQuery{
-			ManagerFeatures:  []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel, nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing, nodeproto.SessionListPatch, assistantwire.NodeGoalWait},
+			ManagerFeatures:  []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel, nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing, nodeproto.SessionListPatch, assistantwire.NodeGoalWait, assistantwire.ManagerFeatureGoalSync},
 			RouteEpochPrefix: m.d.routeEpochs.prefixID(),
 			Replay:           replay,
 		})
@@ -456,12 +458,15 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 			m.fetchNetExposed(sctx, c.peer)
 		}
 		snap := m.beginSessionSnapshot(c.peer)
+		// A new connection starts with no filter accounting; the initial sessions.list repopulates it.
+		m.clearPersonaFilterCounts()
 		lctx, lcancel := context.WithTimeout(ctx, initialListWait)
 		list, err := buswire.Call(lctx, c.peer, devicewire.SessionsListMethod, buswire.None{})
 		lcancel()
 		listedOK := err == nil
 		if listedOK {
 			m.acceptSessionsList(snap, list.Sessions, true)
+			m.notePersonaFilterCounts(list.PersonaFilter)
 			updates = true
 		} else if ctx.Err() == nil {
 			m.d.logf("[%s] initial sessions.list failed (will retry): %v", m.cfg.ID, err)
@@ -607,6 +612,7 @@ func (m *Machine) retryInitialSessionGate(ctx context.Context, peer *rpc.Peer, i
 				lcancel()
 				if err == nil {
 					m.acceptSessionsList(snapshot, list.Sessions, true)
+					m.notePersonaFilterCounts(list.PersonaFilter)
 					listedOK = true
 					m.d.logf("[%s] retried initial sessions.list succeeded (%d session(s))", m.cfg.ID, len(list.Sessions))
 					if !updatesTriggered {
@@ -734,6 +740,9 @@ func pathName(d *Devices, p *nodePath) string {
 }
 func (m *Machine) detach(err error, planned bool) {
 	m.netOnDetach()
+	// The connection is gone: drop its filter accounting so a reconnect to an older node that omits the field
+	// cannot leave the previous connection's hidden counts on the chip.
+	m.clearPersonaFilterCounts()
 	stopping := m.d.stopping.Load()
 	quiet := stopping || m.stopped()
 	m.mu.Lock()

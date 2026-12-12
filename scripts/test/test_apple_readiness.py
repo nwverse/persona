@@ -347,7 +347,7 @@ class AppleReadinessTests(unittest.TestCase):
         helpers += source[source.index("result() {"):source.index('\n  fi', source.index("\ntest_batch() {")) + 8]
         if regression_only:
             helpers += source[source.index("test_batch() {"):source.index('\nif [ "$LANE" = all ]')]
-        settings = source.index('  if [ "$LANE" = ios18 ]; then',
+        settings = source.index('  if [ "$LANE" = ios18 ] || [ "$LANE" = ios-terminal ]; then',
                                 source.index('if [ "$LANE" != packages ] && [ "$LANE" != ios-build ] && [ "$LANE" != ios-core-only ]; then'))
         helpers += source[settings:source.index('  IOS_COMMON=(', settings)]
         helpers += source[source.index('  IOS_COMMON=(', settings):source.index('  # Explicit fixture-only exclusions', settings)]
@@ -394,9 +394,11 @@ TEST_SIGNING=(CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manu
                    FAKE=str(self.root))
         env.update(options)
         # A short injected deadline belongs to the readiness/probe only, not to
-        # build/simulator setup that must start it on slower Darwin hosts.
+        # build/simulator setup that must start it on slower Darwin hosts. The cases
+        # that test the deadline set their own; 30 s, not 10, keeps a loaded Mac's
+        # readiness step (2-6 s here, more while other builds run) inside it (#28077).
         if "TEST_STEP_TIMEOUT" not in options:
-            env["TEST_STEP_TIMEOUT"] = "10"
+            env["TEST_STEP_TIMEOUT"] = "30"
         env.setdefault("FULL_RESULT_SUITE", "TypeScaleTests,IconVocabularyTests,TokenRatchetTests,StyleSpecTests")
         # The injected readiness/probe deadline stays short. Stop-aware final
         # evidence collection also detects a parent shell that exited before its

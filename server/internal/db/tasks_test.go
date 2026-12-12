@@ -466,6 +466,63 @@ func TestTaskPlansByID(t *testing.T) {
 	}
 }
 
+func TestEditStartedPlanTaskSkipsEqualJSON(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const id = "plan_edit"
+	at := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Hour)
+	original := json.RawMessage(`[{"title":"Check the build","estimate":1},{"title":"Sibling task"}]`)
+	if err := d.CreateTaskPlan(ctx, TaskPlanRow{
+		ID: id, Conversation: "c1", State: "started", Tasks: original, CreatedAt: at, UpdatedAt: at,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := d.TaskPlan(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xmin := func(t *testing.T) string {
+		t.Helper()
+		var version string
+		if err := d.pool.QueryRow(ctx, `SELECT xmin::text FROM task_plans WHERE id = $1`, id).Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		return version
+	}
+	originalVersion := xmin(t)
+	for _, tc := range []struct {
+		name string
+		edit func(json.RawMessage) (json.RawMessage, error)
+	}{
+		{"identical", func(task json.RawMessage) (json.RawMessage, error) { return task, nil }},
+		{"equivalent", func(json.RawMessage) (json.RawMessage, error) {
+			return json.RawMessage(`{ "estimate": 1.0, "title": "Check the build" }`), nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row, changed, err := d.EditStartedPlanTask(ctx, id, 0, tc.edit)
+			if err != nil || changed || !reflect.DeepEqual(row, before) {
+				t.Fatalf("equal edit = %+v, changed %t, error %v, want %+v with changed false", row, changed, err, before)
+			}
+			if version := xmin(t); version != originalVersion {
+				t.Fatalf("equal edit created row version %s, was %s", version, originalVersion)
+			}
+		})
+	}
+
+	row, changed, err := d.EditStartedPlanTask(ctx, id, 0, func(json.RawMessage) (json.RawMessage, error) {
+		return json.RawMessage(`{"title":"Run the tests","estimate":1}`), nil
+	})
+	if err != nil || !changed || row == nil || !row.UpdatedAt.After(before.UpdatedAt) {
+		t.Fatalf("changed edit = %+v, changed %t, error %v", row, changed, err)
+	}
+	if want := `[{"title":"Run the tests","estimate":1},{"title":"Sibling task"}]`; !jsonEqual(t, string(row.Tasks), want) {
+		t.Fatalf("tasks = %s, want %s", row.Tasks, want)
+	}
+	if persisted, err := d.TaskPlan(ctx, id); err != nil || !reflect.DeepEqual(persisted, row) {
+		t.Fatalf("persisted plan = %+v, %v, want %+v", persisted, err, row)
+	}
+}
+
 func TestTaskPlanRetryVersionRejectsStaleWriter(t *testing.T) {
 	d, ctx := open(t), t.Context()
 	at := time.Now().UTC().Truncate(time.Microsecond)
@@ -597,6 +654,71 @@ func TestStartedTaskPlansForTodo(t *testing.T) {
 	want := map[string]bool{todoID + "_first": true, todoID + "_second": true}
 	if len(rows) != len(want) || !reflect.DeepEqual(got, want) {
 		t.Fatalf("exact started bindings: got %v, want %v", got, want)
+	}
+}
+
+func TestTaskPlansQueuedForTodos(t *testing.T) {
+	database, ctx := open(t), t.Context()
+	prefix := fmt.Sprintf("plan_queue_batch_%d", time.Now().UnixNano())
+	todoA, todoB, todoC := prefix+"_a", prefix+"_b", prefix+"_c"
+	fixtures := []struct {
+		name, state, todo, queue string
+	}{
+		{"a1", "started", todoA, `{"key":"start"}`},
+		{"a2", "started", todoA, `{"key":"retry"}`},
+		{"b1", "started", todoB, `{"key":"start"}`},
+		{"c-null", "started", todoC, `null`},
+		{"c-array", "started", todoC, `[]`},
+		{"a-dismissed", "dismissed", todoA, `{}`},
+		{"other", "started", prefix + "_other", `{}`},
+		{"a-reuse", "started", "", `{}`},
+	}
+	at := time.Now().UTC()
+	for i, f := range fixtures {
+		binding := fmt.Sprintf(`"todo_id":%q`, f.todo)
+		if f.name == "a-reuse" {
+			binding = fmt.Sprintf(`"reuse_todo":%q`, todoA)
+		}
+		tasks := json.RawMessage(fmt.Sprintf(`[{"title":"task","queue":%s,%s}]`, f.queue, binding))
+		id := prefix + "_" + f.name
+		if err := database.CreateTaskPlan(ctx, TaskPlanRow{ID: id, Conversation: prefix, Tasks: tasks, State: f.state,
+			CreatedAt: at.Add(time.Duration(i) * time.Second), UpdatedAt: at.Add(time.Duration(i) * time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := database.TaskPlansQueuedForTodos(ctx, []string{todoA, todoB, todoC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, row := range rows {
+		got[row.ID] = true
+	}
+	want := map[string]bool{prefix + "_a1": true, prefix + "_a2": true, prefix + "_b1": true}
+	if len(rows) != len(want) || !reflect.DeepEqual(got, want) {
+		t.Fatalf("batch queued plans = %v, want %v", got, want)
+	}
+	for _, id := range []string{todoA, todoB} {
+		single, err := database.TaskPlansQueuedForTodo(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batchForID := 0
+		for _, row := range rows {
+			var tasks []struct {
+				TodoID string `json:"todo_id"`
+				Queue  any    `json:"queue"`
+			}
+			if json.Unmarshal(row.Tasks, &tasks) == nil && len(tasks) > 0 && tasks[0].TodoID == id {
+				batchForID++
+			}
+		}
+		if len(single) != batchForID {
+			t.Fatalf("%s: single=%d batch=%d", id, len(single), batchForID)
+		}
+	}
+	if rows, err := database.TaskPlansQueuedForTodos(ctx, nil); err != nil || len(rows) != 0 {
+		t.Fatalf("empty ids = %+v, %v", rows, err)
 	}
 }
 

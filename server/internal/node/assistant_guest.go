@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -27,15 +28,32 @@ import (
 // server (strict MCP config, no user's or extensions' servers), and only its own tools. The hub lists and runs only those
 // for it and gives it no live snapshot; the tools it has are kept in its sessionState.Guest.
 
-// maxGuestTools is the hub's bound (assistant/guest.go).
+// maxGuestTools is the hub's bound for ordinary extension/group/handoff guests (assistant/guest.go).
 const maxGuestTools = 8
+
+// maxMeetingGuestTools bounds MCP tools for a meeting room guest (meeting tools + scoped work lookups).
+const maxMeetingGuestTools = 24
+
+// meetingGuestDefaultBuiltinTools is the default read-only web search built-in exposed to Claude Code meeting
+// rooms; WebFetch is added only when the hub explicitly grants guest.web_read=true.
+// Local filesystem, shell, edit, agent, and skill tools remain stripped.
+const (
+	meetingGuestDefaultBuiltinTools = "WebSearch"
+	meetingGuestWebReadBuiltinTools = "WebSearch,WebFetch"
+)
 
 var guestToolName = lazyre.New(`^[a-z][a-z0-9_]{0,63}$`)
 
-// checkGuestTools: one to maxGuestTools tool names, plain identifiers (they go into --allowedTools).
-func checkGuestTools(tools []string) error {
-	if len(tools) == 0 || len(tools) > maxGuestTools {
-		return fmt.Errorf("a guest conversation takes 1 to %d tools", maxGuestTools)
+// checkGuestToolsForKind validates tools against kind's tool-count limit (maxMeetingGuestTools for meeting
+// rooms, maxGuestTools for all other guest kinds) and checks that every entry is a plain identifier
+// (they go into --allowedTools).
+func checkGuestToolsForKind(kind string, tools []string) error {
+	limit := maxGuestTools
+	if kind == guestMeeting {
+		limit = maxMeetingGuestTools
+	}
+	if len(tools) == 0 || len(tools) > limit {
+		return fmt.Errorf("a guest conversation takes 1 to %d tools", limit)
 	}
 	for _, t := range tools {
 		if !guestToolName.MatchString(t) {
@@ -45,11 +63,12 @@ func checkGuestTools(tools []string) error {
 	return nil
 }
 
-// guestParams is assistant.send's guest: the tools of Persona's it may use, and its kind ("" an extension's,
-// guestMeeting a meeting's room).
+// guestParams is assistant.send's guest: the tools of Persona's it may use, its kind ("" an extension's,
+// guestMeeting a meeting's room), and for meeting rooms whether read-only web built-ins are enabled.
 type guestParams struct {
-	Tools []string `json:"tools"`
-	Kind  string   `json:"kind,omitempty"`
+	Tools   []string `json:"tools"`
+	Kind    string   `json:"kind,omitempty"`
+	WebRead *bool    `json:"web_read,omitempty"`
 }
 
 // guestRuntimePolicy is the engine-agnostic isolation contract forwarded to an attested runtime advertising
@@ -84,8 +103,9 @@ var guestMeetingDir = compat.StateDir + "/guest-meeting"
 type guestKey struct{}
 
 type guestStart struct {
-	tools []string
-	kind  string
+	tools   []string
+	kind    string
+	webRead *bool
 }
 
 // withGuest marks ctx's assistant.send as starting a guest conversation with tools.
@@ -95,7 +115,17 @@ func withGuest(ctx context.Context, tools []string) context.Context {
 
 // withGuestKind is withGuest for a guest of kind.
 func withGuestKind(ctx context.Context, tools []string, kind string) context.Context {
-	return context.WithValue(ctx, guestKey{}, guestStart{tools: tools, kind: kind})
+	return withGuestSpec(ctx, tools, kind, nil)
+}
+
+// withGuestSpec is withGuestKind with an explicit optional web_read setting (honored for guestMeeting only).
+func withGuestSpec(ctx context.Context, tools []string, kind string, webRead *bool) context.Context {
+	var wr *bool
+	if webRead != nil {
+		v := *webRead
+		wr = &v
+	}
+	return context.WithValue(ctx, guestKey{}, guestStart{tools: tools, kind: kind, webRead: wr})
 }
 
 func guestFrom(ctx context.Context) []string {
@@ -106,6 +136,15 @@ func guestFrom(ctx context.Context) []string {
 func guestKindFrom(ctx context.Context) string {
 	g, _ := ctx.Value(guestKey{}).(guestStart)
 	return g.kind
+}
+
+func guestWebReadFrom(ctx context.Context) *bool {
+	g, _ := ctx.Value(guestKey{}).(guestStart)
+	return g.webRead
+}
+
+func meetingWebReadAllowed(kind string, webRead *bool) bool {
+	return kind == guestMeeting && webRead != nil && *webRead
 }
 
 type newIDKey struct{}
@@ -171,7 +210,13 @@ func (n *Node) assistantGuestPrepare(params json.RawMessage) (any, error) {
 		}
 	}
 	if a.Kind == guestMeeting {
-		return map[string]any{"cwd": dir, "kind": guestMeeting, "start_ids": true}, nil
+		return map[string]any{
+			"cwd":       dir,
+			"kind":      guestMeeting,
+			"start_ids": true,
+			"max_tools": maxMeetingGuestTools,
+			"web_read":  true,
+		}, nil
 	}
 	return map[string]any{"cwd": dir}, nil
 }
@@ -515,9 +560,9 @@ func (n *Node) guestSessionInfoLookup(id, fallbackCwd string, lookDisk bool, pas
 		if tid == "" || !validID(tid) {
 			return
 		}
-		if src := n.claudeTranscript(tid, lookDisk); src != "" && n.isGuestTranscriptPathIn(src, pass) {
+		if guest, room := n.guestTranscriptPathIn(n.claudeTranscript(tid, lookDisk), pass); guest {
 			isGuest = true
-			if n.isMeetingRoomTranscriptPathIn(src, pass) {
+			if room {
 				isRoom = true
 				if kind == "" {
 					kind = guestMeeting
@@ -586,7 +631,7 @@ func (n *Node) guestSessionInfoLookup(id, fallbackCwd string, lookDisk bool, pas
 func (n *Node) validateGuestRuntimePolicy(isRoom bool, kind string, tools []string, cwd string) error {
 	cwd = strings.TrimSpace(cwd)
 	kind = strings.TrimSpace(kind)
-	if checkGuestTools(tools) != nil || (isRoom && kind != guestMeeting) || (kind != "" && !guestToolName.MatchString(kind)) ||
+	if checkGuestToolsForKind(kind, tools) != nil || (isRoom && kind != guestMeeting) || (kind != "" && !guestToolName.MatchString(kind)) ||
 		cwd == "" || !filepath.IsAbs(cwd) || n.isOwnerAssistantOrSpacePath(cwd) {
 		if isRoom {
 			return errRoomRecord
@@ -620,10 +665,10 @@ func guestPathCandidatesIn(p string, pass *codexListPass) []string {
 			out = append(out, s)
 		}
 	}
-	add(workspaceDiskCase(clean))
+	add(workspaceDiskCaseIn(clean, pass))
 	if resolved := pass.realPath(clean); resolved != "" {
 		add(resolved)
-		add(workspaceDiskCase(resolved))
+		add(workspaceDiskCaseIn(resolved, pass))
 	}
 	return out
 }
@@ -890,7 +935,7 @@ func (n *Node) localGuestLauncherBootstrap(ctx context.Context, c net.Conn, laun
 	if p == nil || !p.guest || p.agent != "claude" || !p.attributable() || p.hasStarted() || p.guestLaunchDone.Load() {
 		return nil, false
 	}
-	if isGuest, _, _, guestTools, _ := n.guestSessionInfo(id, p.cwd); !isGuest || checkGuestTools(guestTools) != nil {
+	if isGuest, _, kind, guestTools, _ := n.guestSessionInfo(id, p.cwd); !isGuest || checkGuestToolsForKind(kind, guestTools) != nil {
 		return nil, false
 	}
 	if p.launcher == "" || p.launcher == "claude" {
@@ -907,37 +952,8 @@ func (n *Node) isMeetingRoomTranscriptPath(src string) bool {
 }
 
 func (n *Node) isMeetingRoomTranscriptPathIn(src string, pass *codexListPass) bool {
-	if src == "" {
-		return false
-	}
-	base := filepath.Base(filepath.Dir(src))
-	matchBase := base
-	if guestPathCaseFold() {
-		matchBase = strings.ToLower(base)
-	}
-	if isMeetingRoomProject(base) || (guestPathCaseFold() && isMeetingRoomProject(matchBase)) {
-		return true
-	}
-	matchMeetingRest := func(rest string) bool {
-		if guestPathCaseFold() {
-			rest = strings.ToLower(rest)
-		}
-		if uuidRe.MatchString(rest) {
-			return true
-		}
-		// Nested subdirectories inside guest-meeting/<uuid>/<sub> encode as `<prefix><uuid>-<sub>`.
-		return len(rest) > 36 && rest[36] == '-' && uuidRe.MatchString(rest[:36])
-	}
-	for _, prefix := range pass.ownPersona(n).meetings {
-		cmpPrefix := prefix
-		if guestPathCaseFold() {
-			cmpPrefix = strings.ToLower(prefix)
-		}
-		if rest, ok := strings.CutPrefix(matchBase, cmpPrefix); ok && matchMeetingRest(rest) {
-			return true
-		}
-	}
-	return false
+	_, meeting := n.guestTranscriptPathIn(src, pass)
+	return meeting
 }
 
 // isGuestTranscriptPath reports whether Claude transcript file src lives inside a meeting room or extension guest
@@ -947,35 +963,55 @@ func (n *Node) isGuestTranscriptPath(src string) bool {
 }
 
 func (n *Node) isGuestTranscriptPathIn(src string, pass *codexListPass) bool {
+	guest, _ := n.guestTranscriptPathIn(src, pass)
+	return guest
+}
+
+// guestTranscriptPathIn reports guest and meeting-room status for the list and fork guards, using a fresh ownPersona as needed when pass is nil.
+func (n *Node) guestTranscriptPathIn(src string, pass *codexListPass) (guest, meeting bool) {
+	return guestTranscriptPath(src, guestPathCaseFold(), func() ownPersona { return pass.ownPersona(n) })
+}
+
+// Both state directory spellings produce lowercase ASCII markers.
+var guestProjectSuffixes = sync.OnceValue(func() [2]struct{ exact, nested string } {
+	current, former := "--persona-guest", formerProjectPrefix()+"-guest"
+	return [2]struct{ exact, nested string }{{current, current + "-"}, {former, former + "-"}}
+})
+
+// guestTranscriptPath uses the supplied fold mode and asks for the matching project names only after the generic
+// meeting check. A state root can itself contain a guest marker, so owned meetings take priority over guest suffixes.
+func guestTranscriptPath(src string, fold bool, own func() ownPersona) (guest, meeting bool) {
 	if src == "" {
-		return false
-	}
-	if n.isMeetingRoomTranscriptPathIn(src, pass) {
-		return true
+		return false, false
 	}
 	base := filepath.Base(filepath.Dir(src))
-	if guestPathCaseFold() {
-		base = strings.ToLower(base)
+	matchBase := base
+	if fold {
+		matchBase = strings.ToLower(base)
 	}
-	former := "-" + nonAlnum.ReplaceAllString(compat.StateDir, "-")
-	for _, suffix := range []string{"--persona-guest", former + "-guest"} {
-		if guestPathCaseFold() {
-			suffix = strings.ToLower(suffix)
-		}
-		if strings.HasSuffix(base, suffix) || strings.Contains(base, suffix+"-") {
-			return true
-		}
+	if isMeetingRoomProject(base) || (fold && isMeetingRoomProject(matchBase)) {
+		return true, true
 	}
-	for _, dir := range pass.ownPersona(n).dirs {
-		pfx := projectName(filepath.Join(dir, "guest"))
-		if guestPathCaseFold() {
-			pfx = strings.ToLower(pfx)
-		}
-		if base == pfx || strings.HasPrefix(base, pfx+"-") {
-			return true
+	persona := own()
+	for _, prefix := range persona.meetingProjects {
+		if rest, ok := strings.CutPrefix(matchBase, prefix); ok {
+			// Nested directories encode as `<prefix><uuid>-<sub>`.
+			if uuidRe.MatchString(rest) || (len(rest) > 36 && rest[36] == '-' && uuidRe.MatchString(rest[:36])) {
+				return true, true
+			}
 		}
 	}
-	return false
+	for _, suffix := range guestProjectSuffixes() {
+		if strings.HasSuffix(matchBase, suffix.exact) || strings.Contains(matchBase, suffix.nested) {
+			return true, false
+		}
+	}
+	for _, pfx := range persona.guestProjects {
+		if strings.HasPrefix(matchBase, pfx) && (len(matchBase) == len(pfx) || matchBase[len(pfx)] == '-') {
+			return true, false
+		}
+	}
+	return false, false
 }
 
 // roomCwd: cwd is (or is nested inside) a meeting room's directory on this node, guest-meeting/<recording id> in any
@@ -1204,11 +1240,11 @@ func (n *Node) guestMCPSessionID(id string) string {
 
 // guestToolAllowed reports whether toolName is permitted for a guest session (defense-in-depth on node).
 func (n *Node) guestToolAllowed(id, toolName string) bool {
-	isGuest, _, _, tools, _ := n.guestSessionInfo(id, "")
+	isGuest, _, kind, tools, _ := n.guestSessionInfo(id, "")
 	if !isGuest {
 		return true
 	}
-	if checkGuestTools(tools) != nil {
+	if checkGuestToolsForKind(kind, tools) != nil {
 		return false
 	}
 	return slices.Contains(tools, compat.MCPToolIdentity(toolName))
@@ -1227,13 +1263,25 @@ func (n *Node) findGuestRoomSession(roomID string) string {
 }
 
 // guestMCPAndTools are a guest conversation's process flags: Persona's MCP server alone, told it is a guest's, and
-// only its tools allowed.
-func (n *Node) guestMCPAndTools(id string, tools []string, legacyMCP bool) []string {
+// only its tools allowed. Meeting rooms expose WebSearch by default and add WebFetch only when the hub
+// explicitly requests web_read=true; ordinary guests always keep --tools empty, and local shell, file, edit,
+// agent, and skill tools always remain stripped.
+func (n *Node) guestMCPAndTools(id, kind string, tools []string, webRead bool, legacyMCP bool) []string {
 	env := assistantMCPEnv(id, n.dir)
 	env["PERSONA_GUEST"] = "1"
 	mcp, _ := json.Marshal(map[string]any{"mcpServers": compat.MCPRegistrationServers(map[string]any{"persona": map[string]any{"command": n.bin, "args": []string{"mcp"}, "env": env}}, legacyMCP)})
 	allowed := compat.MCPAllowedToolNames(tools, legacyMCP)
-	return []string{"--mcp-config", string(mcp), "--strict-mcp-config", "--tools", "", "--allowedTools", strings.Join(allowed, ",")}
+	builtins := ""
+	if kind == guestMeeting {
+		if webRead {
+			builtins = meetingGuestWebReadBuiltinTools
+			allowed = append(allowed, "WebSearch", "WebFetch")
+		} else {
+			builtins = meetingGuestDefaultBuiltinTools
+			allowed = append(allowed, "WebSearch")
+		}
+	}
+	return []string{"--mcp-config", string(mcp), "--strict-mcp-config", "--tools", builtins, "--allowedTools", strings.Join(allowed, ",")}
 }
 
 // assistantDirOf is where a directory the hub names relative to HOME for the assistant (".persona/assistant",

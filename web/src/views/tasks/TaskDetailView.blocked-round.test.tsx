@@ -23,6 +23,7 @@ const flush = async (times = 8) => {
 };
 
 const asked = "2026-12-05T01:00:00Z";
+const roster = { default: "assistant", managers: [{ id: "assistant", name: "Home", online: true, tasks_contracts_v1: true, tasks_decision_later_v1: true }] };
 let host: HTMLDivElement;
 let root: Root;
 let posts: { path: string; body: unknown }[];
@@ -30,7 +31,7 @@ let posts: { path: string; body: unknown }[];
 beforeEach(() => {
   clearTaskCache();
   settleRosterDefault();
-  setRoster({ default: "assistant", managers: [{ id: "assistant", name: "Home", online: true, tasks_contracts_v1: true }] });
+  setRoster(roster);
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -48,6 +49,7 @@ afterEach(() => {
 async function render() {
   vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
     const url = new URL(input, location.origin);
+    if (url.pathname === "/api/v1/managers") return Response.json(roster);
     if (init?.method === "POST") {
       posts.push({ path: url.pathname, body: JSON.parse(String(init.body)) });
       return Response.json({ ask: `todo:decision@${asked}`, outcome: "answered", delivered: "none" });
@@ -78,7 +80,7 @@ describe("a blocked round on the task page", () => {
   it("says the answer it kept and offers only Send again, Later and Don't handle", async () => {
     await render();
     expect(card().querySelector("[data-ask-kept]")?.textContent).toContain(t("todos.ask_blocked", { option: "Kaede" }));
-    expect([...card().querySelectorAll("button")].map((b) => b.textContent)).toEqual([t("todos.ask_resend"), t("tasks-core.ask_later"), t("tasks-core.ask_dismiss")]);
+    expect([...card().querySelectorAll("button")].map((b) => b.textContent)).toEqual([t("todos.ask_resend"), t("tasks-core.ask_dismiss"), t("assistant-task-actions.later")]);
     expect(card().querySelector("input")).toBeNull();
   });
 

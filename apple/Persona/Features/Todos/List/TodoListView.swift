@@ -791,9 +791,10 @@ private struct TodosFoldWords: View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
             Text(verbatim: fold.title + TodoTimeWords.separator + String(fold.keys.count))
                 .lineLimit(1)
-            ThemedIcon(fold.open ? Theme.Icon.collapse : Theme.Icon.expand)
+            DisclosureChevron(open: fold.open)
                 .font(Theme.Font.labelHeavy)
                 .accessibilityHidden(true)
+                .foregroundStyle(Theme.accent)
         }
         .foregroundStyle(Color.secondary)
     }
@@ -814,7 +815,7 @@ private struct TodosTopLines: View {
     /// Whether the titles say the hub is out of reach (`ConnectionStatus`, after its delay).
     static func offline(_ app: AppModel) -> Bool {
         switch app.connection.shown {
-        case .waitingForNetwork, .connecting, .rejected: true
+        case .waitingForNetwork, .connecting, .rejected, .appTooOld, .hubTooOld: true
         case .online, .updating: false
         }
     }

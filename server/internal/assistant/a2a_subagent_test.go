@@ -21,7 +21,7 @@ import (
 
 // Verifies default-enabled cross-machine & same-machine cross-harness A2A subagent launches,
 // config opt-outs, permission_mode capping, durable subagent provenance across restarts,
-// peer preservation, and a2aDiscoverable vs a2aTaskEndpointAllowed decoupling without Postgres.
+// peer preservation, and relaypriority.A2ADiscoverable vs a2aTaskEndpointAllowed decoupling without Postgres.
 func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	s, h, st, parent, peer := memA2AFixture(t)
 	ctx := t.Context()
@@ -204,6 +204,21 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	doneArgs, _ := json.Marshal(map[string]any{"task_id": tk.ID, "message_id": "r-done", "state": a2aComplete, "text": "All green."})
 	if r := restarted.mcpCall(ctx, subRef.Machine, subRef.Session, "a2a_report", doneArgs, false); r.IsError {
 		t.Fatalf("subagent completion report failed: %s", resultText(r))
+	}
+	for _, withTask := range []bool{true, false} {
+		args := map[string]any{"message_id": "p-after-done-" + map[bool]string{true: "task", false: "session"}[withTask], "text": "One more check."}
+		if withTask {
+			args["task_id"] = tk.ID
+		} else {
+			args["machine_id"], args["session_id"] = subRef.Machine, subRef.Session
+		}
+		raw, _ := json.Marshal(args)
+		r := restarted.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, "a2a_send", raw, false)
+		got := resultText(r)
+		if !r.IsError || !strings.Contains(got, "agent_send") || !strings.Contains(got, subRef.Machine) ||
+			!strings.Contains(got, subRef.Session) || strings.Contains(got, "start a new task without task_id") {
+			t.Fatalf("closed child continuation (task=%v) lacks the executable agent_send guide: %s", withTask, got)
+		}
 	}
 
 	// 7. Offline queued launch fails IMMEDIATELY when agents.a2a.launch=false (even while target is still

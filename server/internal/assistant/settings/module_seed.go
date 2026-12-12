@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/execpoolhost"
@@ -30,12 +29,12 @@ type tasksKernelUsageStore interface {
 }
 
 // SeedModuleSwitch retains opt-in modules with saved usage at startup. The caller holds the manager's writer lease
-// and passes the effective Task Kernel setting and workspace preferences from the assistant settings row.
-func SeedModuleSwitch(ctx context.Context, st moduleSeedStore, sw db.ModuleSwitch, tasksKernelOn, workspaceConfigured bool, logf func(string, ...any)) db.ModuleSwitch {
+// and passes the workspace preferences. Task module inheritance waits for a readable assistant profile.
+func SeedModuleSwitch(ctx context.Context, st moduleSeedStore, sw db.ModuleSwitch, profileReadable, workspaceConfigured bool, logf func(string, ...any)) db.ModuleSwitch {
 	var add []string
 	var markSeeded bool
 	var taskErr error
-	if tasksKernelOn {
+	if profileReadable {
 		add, markSeeded, taskErr = tasksKernelSeed(ctx, st, sw, workspaceConfigured)
 	}
 	savedPools, poolErr := savedExecutionPools(ctx, st, sw)
@@ -82,7 +81,7 @@ func tasksKernelSeed(ctx context.Context, st moduleSeedStore, sw db.ModuleSwitch
 	if workspacePending {
 		workspaceUsed := workspaceConfigured || usage.HasTaskWorkspace
 		if !workspaceUsed && err == nil {
-			workspaceUsed, err = hasDirectionNotes(ctx, st)
+			workspaceUsed, err = hasSavedDirections(ctx, st)
 		}
 		if workspaceUsed || err != nil {
 			add = append(add, taskWorkspaceModule)
@@ -91,19 +90,12 @@ func tasksKernelSeed(ctx context.Context, st moduleSeedStore, sw db.ModuleSwitch
 	return add, err == nil, err
 }
 
-func hasDirectionNotes(ctx context.Context, st moduleSeedStore) (bool, error) {
-	var directions map[string]struct {
-		Notes string `json:"notes"`
-	}
+func hasSavedDirections(ctx context.Context, st moduleSeedStore) (bool, error) {
+	var directions map[string]struct{}
 	if _, err := st.Setting(ctx, DirectionsKey, &directions); err != nil {
 		return false, fmt.Errorf("reading %s: %w", DirectionsKey, err)
 	}
-	for _, direction := range directions {
-		if strings.TrimSpace(direction.Notes) != "" {
-			return true, nil
-		}
-	}
-	return false, nil
+	return len(directions) > 0, nil
 }
 
 // savedExecutionPools retains the pre-existing execution pools inheritance policy (#18707).

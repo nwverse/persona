@@ -64,10 +64,7 @@ func (s *Component) routes() {
 		// The tags offered are this kind's (all of them, not only the filtered list's): a tag from another kind
 		// filtered to nothing.
 		all := e.List(kind, "")
-		list := all
-		if tag := r.URL.Query().Get("tag"); tag != "" {
-			list = e.List(kind, tag)
-		}
+		list := kb.Tagged(all, r.URL.Query().Get("tag"))
 		if kind == kb.KindDoc && r.Header.Get(assistantwire.RoleHeader) == roleExtension {
 			grant := s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader))
 			all = slices.DeleteFunc(slices.Clone(all), func(en kb.Entry) bool {
@@ -82,6 +79,13 @@ func (s *Component) routes() {
 		}
 		if kind == kb.KindProject { // each with the parent it shows under and its milestones (#12927)
 			apierr.WriteJSON(w, map[string]any{"items": projectItems(e, list), "tags": kb.KindTags(all, 30)})
+			return
+		}
+		if kind == kb.KindTopic { // each with the topic it sits under (the topic tree, Labs)
+			if r.URL.Query().Get("groups") == "1" { // a client drawing the tree: the groups above the listed topics too
+				list = append(slices.Clone(list), e.TopicGroups(list)...)
+			}
+			apierr.WriteJSON(w, map[string]any{"items": topicItems(e, list), "tags": kb.KindTags(all, 30)})
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"items": list, "tags": kb.KindTags(all, 30)})
@@ -142,7 +146,7 @@ func (s *Component) routes() {
 		if d.Kind == kb.KindProject {
 			if p, ok := e.Store.Project(d.ID); ok && (len(p.Dirs) > 0 || e.HasAgentPlacements(p.Slug)) {
 				var agents []any
-				for _, m := range s.host.Devices(r.Context()) {
+				for _, m := range s.host.DeviceList(r.Context()) {
 					list, _ := s.host.Sessions(r.Context(), m.ID)
 					for _, sess := range list {
 						if sess.Assistant || sess.Status == proto.StatusOffline {
@@ -216,8 +220,16 @@ func (s *Component) routes() {
 		}
 		var u kb.UserUpdate
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&u); err != nil {
+		var payload json.RawMessage
+		if err := decoder.Decode(&payload); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := DecodeParams("kb_update", payload, &u); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := kb.ValidateTimelineAckPayload(payload); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -437,6 +449,22 @@ type kbProjectItem struct {
 	kb.Entry
 	Parent     string         `json:"parent,omitempty"`
 	Milestones []kb.Milestone `json:"milestones,omitempty"`
+}
+
+// kbTopicItem is a topic row of GET /api/v1/kb/topics: the entry and the slug of the topic it sits under (none at
+// the top level). Always a string: older iOS and Android clients decode the row's `parent` as one.
+type kbTopicItem struct {
+	kb.Entry
+	Parent string `json:"parent,omitempty"`
+}
+
+func topicItems(e *kb.Engine, list []kb.Entry) []kbTopicItem {
+	parents := e.TopicParentIndex()
+	out := make([]kbTopicItem, 0, len(list))
+	for _, x := range list {
+		out = append(out, kbTopicItem{Entry: x, Parent: parents[x.ID]})
+	}
+	return out
 }
 
 func projectItems(e *kb.Engine, list []kb.Entry) []kbProjectItem {

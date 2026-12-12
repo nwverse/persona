@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -257,6 +258,7 @@ func rebaseInboxBookkeeping(live, before, latest *InboxItem) {
 	if latest.externalChecking != before.externalChecking {
 		live.externalChecking = latest.externalChecking
 	}
+	// lastText and lastTextOf need nothing: a fill sets them and noteReceived drops them in one step under b.mu.
 	if latest.replyClassifySerial != before.replyClassifySerial {
 		live.replyClassifySerial = latest.replyClassifySerial
 	}
@@ -298,7 +300,7 @@ func (s *Service) inboxPostEvery(ctx context.Context, machine, session string) {
 		// Several one-off tasks can run in one chat. Its most recent run owns the result.
 		for i := len(sc.Runs) - 1; i >= 0; i-- {
 			run := sc.Runs[i]
-			if !scheduleRunEligible(run) || !scheduleRunMatchesSession(run, machine, session) {
+			if !notifylog.RunEligible(run) || !notifylog.RunMatchesSession(run, machine, session) {
 				continue
 			}
 			task = schedule.Task{}

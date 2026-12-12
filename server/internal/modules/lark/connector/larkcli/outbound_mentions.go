@@ -5,6 +5,7 @@ import (
 	"html"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -135,7 +136,7 @@ func indexCaseFoldCloseAt(s string, from int) int {
 	return -1
 }
 
-// scanNonFencedOutboundSpans matches assistant/outbound_mentions.go: linear O(N)
+// scanNonFencedOutboundSpans matches assistant/outboundtext/mentions.go: linear O(N)
 // scan for inline code spans (1+ backticks), single-level balanced Markdown
 // HTTP(S) links, bare HTTP(S) URLs, and existing <at ...>...</at> tags.
 func scanNonFencedOutboundSpans(text string, chunkStart, chunkEnd int, dst []outboundSpan) []outboundSpan {
@@ -880,6 +881,12 @@ func rewriteOutboundMentions(text string, mentions []connectorwire.OutboundMenti
 	return b.String()
 }
 
+// prepareChatMembersTimeout bounds the optional ListChatMembersAs lookup during
+// PrepareOutbound so a slow group-roster fetch degrades mention hints cleanly
+// without starving the prepare budget or disabling an otherwise valid option.
+// Variable so tests can tighten it deterministically without sleeping.
+var prepareChatMembersTimeout = 3 * time.Second
+
 // prepareOptionDegradedMentions returns ONLY those structured mentions that
 // cannot be bound natively as <at> tags for opt under opt.OptionKey's own
 // identity. Excluded chats never reach here; DM and unknown-scope options make
@@ -901,7 +908,10 @@ func (c *Connector) prepareOptionDegradedMentions(ctx context.Context, opt conne
 			membersOK bool
 		)
 		if c != nil && c.runner != nil && (opt.OptionKey == "bot" || opt.OptionKey == "user") {
-			if members, err := c.runner.ListChatMembersAs(ctx, opt.OptionKey, target); err == nil && !members.Incomplete {
+			membersCtx, cancel := context.WithTimeout(ctx, prepareChatMembersTimeout)
+			members, err := c.runner.ListChatMembersAs(membersCtx, opt.OptionKey, target)
+			cancel()
+			if err == nil && !members.Incomplete {
 				idx = buildChatMemberIndex(members)
 				membersOK = true
 			}

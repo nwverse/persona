@@ -5,7 +5,7 @@
 // sidebar entries, its titles), never a module's code.
 //
 // A module is present only while it is enabled: the hub serves it (the hub flag rule below) and this browser has not
-// switched it off (Settings › General › Optional features, core/module-switch.ts). An off module has no sidebar
+// hidden it in its integration detail (core/module-switch.ts). A hidden module has no sidebar
 // entry and does not load its code or strings. Its page can show a Settings link when the current assistant has it off.
 // Its code and strings load on first use (loadModule), never at start.
 // General owns the permanent browser switches. Labs admits only reversible trials with a stable default and a tracked exit.
@@ -464,10 +464,12 @@ export interface ModuleDescriptor {
   needs?: readonly string[];
   /** Declared, not yet served: modules it uses when they are there (#13430 `wants`). */
   wants?: readonly string[];
-  /** Its name and one line on what it does, for the switch in Settings › General › Optional features (shell namespaces). */
+  /** Its name and one line on what it does, for Settings search and module navigation (shell namespaces). */
   title: () => string;
   description: () => string;
   routes?: readonly ModuleRoute[];
+  /** Its pages and Settings can present stored records while the serving assistant has the module off. */
+  keepsHistory?: true;
   /** Reserved extension-page ids it draws (`/extension/<id>/<ui>`, #13430 `shell_places`): a page the hub serves as a
    *  declarative extension page of its own, under an id no extension can have (ids starting with "-"). */
   extensionPages?: readonly string[];
@@ -540,16 +542,15 @@ export function connectModuleHub(get: () => HubState, subscribe: (l: () => void)
   offHubConn?.();
   hubState = get;
   managerModules = manager;
-  const refresh = () => { if (enabledKey() !== lastEnabled) changed(); };
   // Both hello and reset() replace state.features with a new array reference, so watching reference changes persists
   // every hello's module flags and forgets them on reset() even before a hello has flushed.
   let lastFeatures: readonly string[] = get().features;
   const offHello = subscribe(() => {
     const s = get();
     if (s.features !== lastFeatures) rememberHubModules((lastFeatures = s.features));
-    refresh();
+    if (enabledKey() !== lastEnabled) changed();
   });
-  const offManager = manager?.subscribe(refresh);
+  const offManager = manager?.subscribe(changed);
   offHubConn = () => { offHello(); offManager?.(); };
   changed();
 }
@@ -569,7 +570,7 @@ export const CORE_PATHS: ReadonlySet<string> = new Set([
   "s", "t", "persona", "j", "workspace-board", "requests", "overview", "history", "tracks", "assistant", "inbox", "messages",
   "starred", "published", "artifacts", "notifications", "routines", "kb", "space", "machines", "terminal", "shell", "a", "agents", "compare", "settings",
   "subscriptions", "extension", "plugin", "todos", "tasks", "review-center", "lark-oauth", "authorize-browser", "api", "login", "share", "admin",
-  "assets", "split",
+  "assets", "split", "file",
 ]);
 /** Core addresses whose deeper paths a module may take as an alias: `/tracks/<slug>` of a space it has its own page for. */
 const ALIASABLE: ReadonlySet<string> = new Set(["tracks"]);
@@ -717,6 +718,11 @@ export function enabledModules(s?: HubState): ModuleDescriptor[] {
   return [...registry.values()].filter((d) => moduleState(d, s) === "on");
 }
 
+/** History can be opened while the assistant has paused the module. The browser's own hide switch still applies. */
+export function modulePagesVisible(d: ModuleDescriptor, s?: HubState, manager?: string): boolean {
+  return !moduleSwitchedOff(d.id) && (d.keepsHistory === true || hubServes(d.feature, s, manager));
+}
+
 /** A module page or its assistant-specific unavailable notice, "absent" for other disabled pages, null when unclaimed. */
 export function moduleRouteAt(segments: readonly string[], manager?: string): Extract<Route, { name: "module" }> | "absent" | null {
   for (const d of registry.values()) {
@@ -727,7 +733,7 @@ export function moduleRouteAt(segments: readonly string[], manager?: string): Ex
         if (moduleSwitchedOff(d.id)) return "absent";
         return { name: "module", module: d.id, base: r.base, path: segments.slice(prefix.length), manager };
       }
-      if (moduleState(d) === "off" && !moduleDisabledForManager(d)) return "absent";
+      if (!modulePagesVisible(d) && !moduleDisabledForManager(d)) return "absent";
       return { name: "module", module: d.id, base: r.base, path: segments.slice(prefix.length) };
     }
   }
@@ -757,12 +763,7 @@ export function moduleKBKindAt(kind: string): ModuleDescriptor | "absent" | null
  *  app; before App, main.tsx asks src/modules/standalone.ts, which does the same with this browser's switch. */
 export function standaloneAt(segments: readonly string[]): ModuleDescriptor | "absent" | null {
   const base = segments[0];
-  if (!base) return null;
-  for (const d of registry.values()) {
-    if (!d.standalonePages?.includes(base)) continue;
-    return moduleState(d) === "off" ? "absent" : d;
-  }
-  return null;
+  return base ? moduleWith((d) => d.standalonePages?.includes(base)) : null;
 }
 
 /** Whether an enabled module draws the page at /<base> on its own: what the core's links to it ask before they show. */
@@ -852,19 +853,19 @@ function checkCode(d: ModuleDescriptor, code: ModuleCode): ModuleCode {
   return code;
 }
 
-/** Loads a module's strings and code once (again after a failure). Refused for a module that is not on, so an absent
- *  module's chunk is never requested. */
+/** Loads a module's strings and code once, or again after a failure. A compiled archive may also load on demand
+ *  while the module is off. */
 export function loadModule(id: string, manager?: string): Promise<ModuleCode> {
   const d = registry.get(id);
   if (!d) return Promise.reject(new Error(`no module "${id}"`));
-  if (moduleState(d, undefined, manager) !== "on") return Promise.reject(new Error(`module "${id}" is not enabled`));
+  if (!modulePagesVisible(d, undefined, manager)) return Promise.reject(new Error(`module "${id}" is not enabled`));
   let p = loads.get(id);
   if (!p) {
     // strings first: a module's code may read them as it loads (module-scope t() calls)
     p = (d.locales ? addCatalogs(d.locales) : Promise.resolve())
       .then(() => {
         // The switch or hub flags may have changed while the catalog was in flight.
-        if (moduleState(d, undefined, manager) !== "on") throw new Error(`module "${id}" is not enabled`);
+        if (!modulePagesVisible(d, undefined, manager)) throw new Error(`module "${id}" is not enabled`);
         return d.load();
       })
       .then((code) => checkCode(d, code));

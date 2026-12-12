@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -192,6 +193,7 @@ func TestBackgroundSwitchFlippedWithAQueuedWake(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisorKeepsContext = &on })
 	s.drainRelays("server", listRound(f, bg, proto.StatusIdle, false))
 	waitFor(t, "the first message", func() bool { return len(assistantSendsTo(f, bg)) == 1 })
+	waitFor(t, "its relay to finish (#28031)", func() bool { s.relays.mu.Lock(); defer s.relays.mu.Unlock(); return !s.relays.draining[bg] })
 	if a := assistantSendsTo(f, bg)[0]; a[superviseRoundParam] != nil || !prompts.IsSuperviseRound(a["text"].(string)) {
 		t.Fatalf("rendered as a round, switched on: %v", a[superviseRoundParam])
 	}
@@ -201,6 +203,7 @@ func TestBackgroundSwitchFlippedWithAQueuedWake(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisorKeepsContext = &off })
 	s.drainRelays("server", listRound(f, bg, proto.StatusIdle, false))
 	waitFor(t, "the second message", func() bool { return len(assistantSendsTo(f, bg)) == 2 })
+	waitFor(t, "its relay to finish (#28031)", func() bool { s.relays.mu.Lock(); defer s.relays.mu.Unlock(); return !s.relays.draining[bg] })
 	if a := assistantSendsTo(f, bg)[1]; a[superviseRoundParam] != nil || prompts.IsSuperviseRound(a["text"].(string)) {
 		t.Fatalf("rendered whole, switched off: %v", a[superviseRoundParam])
 	}
@@ -394,6 +397,14 @@ func TestRoundToolSet(t *testing.T) {
 		}
 		return got
 	}
+	if slices.Contains(names(toolSetSupervise), channelroute.ReplyTool) {
+		t.Fatal("a supervision round without a channel request lists channel_reply")
+	}
+	s.chans.mu.Lock()
+	s.chans.st.ChannelAnchor = s.chans.st.ChannelAnchor.With("server", "conv1", assistantwire.ChannelAnchor{
+		Contribution: "examplechat", ChatID: "chat", ReplyTo: "request", Sequence: 1,
+	})
+	s.chans.mu.Unlock()
 	all := names("")
 	var want []string
 	for _, n := range all {
@@ -413,9 +424,9 @@ func TestRoundToolSet(t *testing.T) {
 			t.Errorf("the round lacks %s", n)
 		}
 	}
-	// task_decided confirms the owner's answer a decision_reply entry brings; todo_list is where the snapshot sends it for
-	// the tasks it leaves out.
-	for _, n := range []string{"task_decided", "todo_list", "todo_get", "task_review", "notify_user"} {
+	// task_decided confirms the owner's answer a decision_reply entry brings; task_list (and its legacy alias todo_list)
+	// is where the snapshot sends it for the tasks it leaves out.
+	for _, n := range []string{"task_decided", "task_list", "task_get", "todo_list", "todo_get", "task_review", "notify_user"} {
 		if !slices.Contains(round, n) {
 			t.Errorf("the round lacks %s", n)
 		}

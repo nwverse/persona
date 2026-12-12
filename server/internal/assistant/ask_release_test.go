@@ -124,7 +124,7 @@ func TestAWaitingQuestionLetsGoOfItsTurnForAMessageFromAnotherConversation(t *te
 // A question keeps its turn for askReleaseAfter, so a confirmation the owner answers within a minute or two is not cut
 // short; it lets go once it has waited that long and the message still waits.
 func TestAWaitingQuestionKeepsItsTurnForAWhile(t *testing.T) {
-	releaseAfter(t, 400*time.Millisecond)
+	releaseAfter(t, 2*time.Second)
 	e := newAskTodoEnv(t, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -336,9 +336,9 @@ func pushesUnderWay() func() int {
 // askLaterSpokeOrKept: a record of question id is kept among the questions asked without waiting (ask_later.go).
 func (s *Service) askLaterSpokeOrKept(id string) bool {
 	b := &s.askLaters
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, a := range b.list {
+	b.Lock()
+	defer b.Unlock()
+	for _, a := range b.List() {
 		if a.Interaction.ID == id {
 			return a.Interaction.Resumable
 		}

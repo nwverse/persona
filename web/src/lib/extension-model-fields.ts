@@ -4,7 +4,7 @@ import {
   defaultModel, isFixedModelPolicy, listedModel, modelName, takesEffort,
   type AgentModel, type LauncherModels,
 } from "./launcher-models";
-import { CODEX_EFFORTS, EFFORTS, effortTitle } from "./session-actions";
+import { CODEX_EFFORT_IDS, EFFORT_IDS, effortTitle } from "./session-actions";
 
 export interface ModelChoiceOption {
   id: string;
@@ -143,14 +143,16 @@ export function modelFieldState(args: {
   return { policy, choices, matched, warning: null };
 }
 
-const CANONICAL_EFFORT_ORDER = CODEX_EFFORTS.map((e) => e.id);
+const CANONICAL_EFFORT_ORDER = CODEX_EFFORT_IDS;
 
 function unionCatalogEfforts(catalog: LauncherModels): string[] {
   const seen = new Set<string>();
   const extra: string[] = [];
   for (const m of catalog.models) {
-    if (m.custom || !m.efforts?.length) continue;
-    for (const e of m.efforts) {
+    if (m.custom) continue;
+    const levels = m.effort_options !== undefined ? m.effort_options.map((o) => o.id) : (m.efforts ?? []);
+    if (!levels.length) continue;
+    for (const e of levels) {
       if (seen.has(e)) continue;
       seen.add(e);
       if (!CANONICAL_EFFORT_ORDER.includes(e)) extra.push(e);
@@ -181,17 +183,19 @@ export function effortFieldState(args: {
 
   if (matched) {
     knownModel = true;
-    supported = matched.efforts?.length ? [...matched.efforts] : [];
+    supported = matched.effort_options !== undefined
+      ? matched.effort_options.map((o) => o.id)
+      : matched.efforts?.length ? [...matched.efforts] : [];
   } else if (!model) {
     const official = catalog.models.filter((m) => !m.custom);
     if (official.length > 0) {
       knownModel = true;
       supported = unionCatalogEfforts(catalog);
-    } else if (!isFixedModelPolicy(catalog) && takesEffort(catalog.agent)) {
-      supported = (catalog.agent === "codex" ? CODEX_EFFORTS : EFFORTS).map((e) => e.id);
+    } else if (!isFixedModelPolicy(catalog) && takesEffort(catalog.agent, undefined, catalog)) {
+      supported = catalog.agent === "codex" ? CODEX_EFFORT_IDS : EFFORT_IDS;
     }
-  } else if (!isFixedModelPolicy(catalog) && takesEffort(catalog.agent)) {
-    supported = (catalog.agent === "codex" ? CODEX_EFFORTS : EFFORTS).map((e) => e.id);
+  } else if (!isFixedModelPolicy(catalog) && takesEffort(catalog.agent, undefined, catalog)) {
+    supported = catalog.agent === "codex" ? CODEX_EFFORT_IDS : EFFORT_IDS;
   }
 
   let warning: string | null = null;

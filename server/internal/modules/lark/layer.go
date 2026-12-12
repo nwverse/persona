@@ -249,6 +249,9 @@ type Layer struct {
 	// per-conversation scheduled-task digest coalescer (Feishu-PR1). Both share keyedCoalescer.
 	done  *keyedCoalescer[agentDigestEntry]
 	tasks *keyedCoalescer[taskDigestEntry]
+	// blocks coalesces repeated identical Blocked/AwaitsReply agent_done cards into one editable
+	// per-session card (the highest-ROI Feishu noise path).
+	blocks *blockCoalescer
 }
 
 // New is the layer of one manager's host.
@@ -256,6 +259,7 @@ func New(h Host) *Layer {
 	l := &Layer{h: h, turns: newTurns(h)}
 	l.done = newKeyedCoalescer[agentDigestEntry](digestWindow, digestRenotify, digestMost, agentDigestDriver{l: l})
 	l.tasks = newKeyedCoalescer[taskDigestEntry](digestWindow, digestRenotify, digestMost, taskDigestDriver{l: l})
+	l.blocks = newBlockCoalescer(l)
 	// Same turn replayed (mirror retry/redrive) counts once per task window via turn.Turn.
 	l.tasks.dedupKey = func(e taskDigestEntry) string { return e.turnID }
 	return l
@@ -377,6 +381,12 @@ func (l *Layer) chat() core { return l.turns.sink().s }
 // order they came.
 func (l *Layer) Message(ctx context.Context, p assistantwire.FeishuMessage) error {
 	return l.chat().FeishuMessage(ctx, p)
+}
+
+// Menu takes the owner's press on the bot's menu (feishu.menu): in line with the messages, once, and in the
+// background (menu.go).
+func (l *Layer) Menu(ctx context.Context, p assistantwire.FeishuMenu) error {
+	return l.chat().FeishuMenu(ctx, p)
 }
 
 // Action answers a press of one of the bot's cards (feishu.card_action, or a companion's); action is the owner's

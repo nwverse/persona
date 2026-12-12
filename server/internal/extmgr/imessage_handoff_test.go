@@ -561,6 +561,10 @@ func TestIMessageHandoffRollback(t *testing.T) {
 	if cur := reg.SnapshotExact(imessageExtensionID); cur == nil || cur.Record.Source != extension.SourceInstalled {
 		t.Fatalf("precondition: the package owns the row: %+v", cur)
 	}
+	if row := capabilityExtensionAt(t, h, imessageExtensionID); row.Origin != "installed_extension" ||
+		row.Provider.Module != "imessage" || !row.Provider.Official || row.ReadOnly {
+		t.Fatalf("the catalog lost the official Messages owner: %+v", row)
+	}
 	code, out := call(t, h.routes(), "POST", "/api/v1/extensions/imessage/-/rollback", phone, `{}`)
 	if code != 200 {
 		t.Fatalf("rollback %d %+v", code, out)
@@ -584,6 +588,10 @@ func TestIMessageHandoffRollback(t *testing.T) {
 	}
 	if !reg.CanHandoffBuiltin(imessageExtensionID) {
 		t.Fatal("the restored built-in must be hand-off eligible again")
+	}
+	if row := capabilityExtensionAt(t, h, imessageExtensionID); row.Origin != "builtin_extension" ||
+		row.Provider.Module != "imessage" || row.Provider.Official {
+		t.Fatalf("the catalog lost the restored Messages owner: %+v", row)
 	}
 	if r := h.imessage(); r == nil || r.Machine() != "mac" {
 		t.Fatalf("the restored module Remote machine = %v, want mac", r)
@@ -630,7 +638,7 @@ func TestIMessageOrphanBuiltinRowAdoptedByOfficialPackage(t *testing.T) {
 	ctx := context.Background()
 	orphanManifest := `{"manifest_version":1,"id":"imessage","name":"信息（iMessage）","version":"1.2.3",` +
 		`"contributes":{"connectors":[{"id":"imessage","name":"信息","capabilities":["status","tools","events","inbox","archive","machines"],"kinds":["dm","group"]}]},` +
-		`"configuration":` + string(imessageConfig) + `,"node":{"command":"builtin","machines":"machines"}}`
+		`"configuration":` + string(imessageConfigSchema()) + `,"node":{"command":"builtin","machines":"machines"}}`
 	at := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
 	orphanConfig := json.RawMessage(`{"machines":["mac"]}`)
 	if err := h.store.(*marketTestStore).PutExtension(ctx, extension.Record{
@@ -697,7 +705,7 @@ func TestIMessageLocalUploadOverOrphanRefused(t *testing.T) {
 	ctx := context.Background()
 	orphanManifest := `{"manifest_version":1,"id":"imessage","name":"信息（iMessage）","version":"1.2.3",` +
 		`"contributes":{"connectors":[{"id":"imessage","name":"信息"}]},` +
-		`"configuration":` + string(imessageConfig) + `,"node":{"command":"builtin","machines":"machines"}}`
+		`"configuration":` + string(imessageConfigSchema()) + `,"node":{"command":"builtin","machines":"machines"}}`
 	at := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
 	orphanConfig := json.RawMessage(`{"machines":["mac"]}`)
 	store := h.store.(*marketTestStore)
@@ -749,12 +757,16 @@ func TestIMessageModulesOffHoldsInstalledProvider(t *testing.T) {
 	}
 	before := storedIMessageRow(t, h)
 
-	savedModules := h.opts.Modules
-	h.opts.Modules = moduleswitch.Off("imessage")
+	savedModules := h.modules()
+	h.SyncModules(moduleswitch.Off("imessage"))
 	reg := restartExtensions(h)
 	h.applyIMessage() // the startup reconciliation startConnectors runs after attachExtensions
 	if reg.Get(imessageExtensionID) != nil || reg.SnapshotExact(imessageExtensionID) != nil || h.extensions.get(imessageExtensionID) != nil {
 		t.Fatal("a modules-switched-off imessage provider is listed or running")
+	}
+	if row := capabilityExtensionAt(t, h, imessageExtensionID); row.Origin != "installed_extension" ||
+		!row.Dormant || !row.Provider.Official || row.Provider.Loaded || row.Availability.State != "module_off" {
+		t.Fatalf("the catalog lost the dormant Messages package: %+v", row)
 	}
 	for _, m := range h.reportModules() {
 		if m.ID == "imessage" {
@@ -770,7 +782,7 @@ func TestIMessageModulesOffHoldsInstalledProvider(t *testing.T) {
 		t.Fatalf("the held row changed:\nbefore %+v\nafter  %+v", before, after)
 	}
 
-	h.opts.Modules = savedModules
+	h.SyncModules(savedModules)
 	reg = restartExtensions(h)
 	h.applyIMessage()
 	p := reg.SnapshotExact(imessageExtensionID)
@@ -842,8 +854,7 @@ func TestIMessageProviderModuleFlagFollowsRegistry(t *testing.T) {
 	if err := h.store.(extension.Store).PutExtension(ctx, row); err != nil {
 		t.Fatal(err)
 	}
-	reg := restartExtensions(h)
-	seedIMessageOfficialMarket(h)
+	reg := restartWithIMessageMarket(t, h)
 	h.applyIMessage()
 
 	flag := func() *extwire.ModuleProvider {

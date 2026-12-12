@@ -4,7 +4,7 @@ import PersonaModuleAPI
 extension SettingsPage {
     @MainActor func belongsToCurrentAssistant(in model: AppModel) -> Bool {
         switch self {
-        case .models, .agents, .labs, .assistant, .assistantProfile, .defaultPermissions, .claude, .codex, .agy, .modelConfiguration, .triage, .standingAuthorizations, .agentFollowUp,
+        case .models, .agents, .labs, .assistantProfile, .defaultPermissions, .claude, .codex, .agy, .modelConfiguration, .triage, .standingAuthorizations, .agentFollowUp,
              .integrations, .connectors, .plugins, .channels, .extensionSlot,
              .mail, .feishuBot, .sent, .skills,
              .knowledgeSelection, .pluginMarket, .marketExtension, .pluginMarkets, .inboxSources, .sourcesGraph, .computers:
@@ -13,7 +13,10 @@ extension SettingsPage {
              .subscriptions(_, let manager), .feishu(let manager):
             manager == nil || model.settingsRoute(manager) == nil
         #if os(iOS)
-        case .meetings, .repositories: true
+        case .assistant: false
+        case .meetings, .repositories, .launcherQuota: true
+        #else
+        case .assistant: true
         #endif
         default: false
         }
@@ -105,7 +108,7 @@ enum SettingsCatalog {
         var rows: [SettingsEntry] = [
             .init(id: "templates", title: String(localized: "Templates"), symbol: Theme.Icon.style, group: .device, page: .templates,
                   aliases: String(localized: "Agent console")),
-                        .init(id: "models", title: String(localized: "Models"), symbol: Theme.Icon.model, group: .assistant, page: .models,
+            .init(id: "models", title: String(localized: "Models"), symbol: Theme.Icon.model, group: .assistant, page: .models,
                   aliases: String(localized: "settings.search.models")),
             .init(id: "assistant", title: String(localized: "Assistant Profile"), symbol: Theme.Icon.ai, group: .assistant, page: .assistant,
                   aliases: String(localized: "settings.search.assistant")),
@@ -146,6 +149,9 @@ enum SettingsCatalog {
                   aliases: String(localized: "settings.search.hubs"), shown: .pairedHub, row: "settings.hubs"),
             .init(id: "hub", title: String(localized: "Hub Version"), symbol: Theme.Icon.server, group: .hub, page: .hub,
                   aliases: String(localized: "settings.search.version"), shown: .pairedHub, row: "settings.hub"),
+            .init(id: "sharing-links", title: String(localized: "Sharing links [Sharing Site]"), symbol: Theme.Icon.link, group: .hub,
+                  page: .sharingLinks, aliases: String(localized: "settings.search.sharing_links", defaultValue: "share sharing link public origin address url", comment: "Settings search aliases for Sharing links"),
+                  shown: .pairedHub, row: "settings-sharing-links"),
             .init(id: "published-pages", title: String(localized: "Published Pages [Web Publishing]"), symbol: Theme.Icon.web, group: .hub,
                   page: .publishedPages, aliases: String(localized: "settings.search.published_pages", defaultValue: "web publish static site html link"),
                   shown: .webPublishing, row: "settings-published-pages"),
@@ -184,6 +190,9 @@ enum SettingsCatalog {
                   aliases: String(localized: "settings.search.meetings"), shown: .hubModule("recording")),
             .init(id: "layout", title: String(localized: "Agents List Layout"), symbol: Theme.Icon.listView, group: .device, page: .layout,
                   aliases: String(localized: "settings.search.layout")),
+            .init(id: "conversation-layout", title: String(localized: "Interface Layout"), symbol: Theme.Icon.terminal,
+                  group: .device, page: .conversationLayout,
+                  aliases: String(localized: "Conversation Layout") + " " + String(localized: "Terminal Shortcut")),
             .init(id: "sidebarPages", title: String(localized: "Sidebar Pages", defaultValue: "Sidebar Pages", comment: "Settings search title for sidebar page arrangement"), symbol: Theme.Icon.sidebar, group: .device, page: .sidebarPages,
                   aliases: String(localized: "settings.search.sidebar_pages", defaultValue: "sidebar navigation order visibility pages", comment: "Settings search aliases for Sidebar Pages"),
                   shown: .pairedHub),
@@ -210,14 +219,14 @@ enum SettingsCatalog {
     /// Settings › Advanced: every other row Settings home had, in the order it had them.
     static let advanced = ["knowledgeSelection", "meetings", "agents", "labs",
                            "messages", "appearance", "language", "live-screen", "weekly-review", "translation", "storage", "health", "alarms", "phoneData",
-                           "hub", "published-pages", "managers", "persona", "devices"]
+                           "hub", "sharing-links", "published-pages", "managers", "persona", "devices"]
     #else
     static let core = ["models", "assistant", "channels", "connectors", "inbox-sources", "plugins", "computers",
                        "notifications", "about", "hubs"]
     /// Settings › Advanced: every other row Settings home had, in the order it had them.
     static let advanced = ["knowledgeSelection", "meetings", "agents", "labs",
                            "messages", "appearance", "language", "live-screen", "weekly-review", "translation", "storage", "health", "alarms", "phoneData",
-                           "hub", "published-pages", "managers", "persona", "devices"]
+                           "hub", "sharing-links", "published-pages", "managers", "persona", "devices"]
     #endif
     static let coreLimit = 10
 
@@ -244,9 +253,14 @@ enum SettingsCatalog {
 
 struct AppearanceSettingsPage: View {
     var body: some View {
-        SettingsForm { AppearanceSection() }
-            .themedGroupedPage()
-            .detailTitle(String(localized: "Appearance & Display"))
+        SettingsForm {
+            #if os(iOS)
+            SidebarConversationTreeSettingsSection()
+            #endif
+            AppearanceSection()
+        }
+        .themedGroupedPage()
+        .detailTitle(String(localized: "Appearance & Display"))
     }
 }
 

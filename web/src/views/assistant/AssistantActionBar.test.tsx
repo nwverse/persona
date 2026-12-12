@@ -372,16 +372,9 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(host.querySelector("[data-parked-task-row]")).toBeNull();
     const all = host.querySelector<HTMLButtonElement>('[data-testid="tray-all-tasks"]')!;
     await act(async () => all.click());
-    const board = document.querySelector('[data-testid="task-board"]');
-    expect(board).not.toBeNull();
-    const section = [...board!.querySelectorAll("section")].find((row) => row.getAttribute("aria-label") === label.parked);
-    expect(section).toBeDefined();
-    expect(section!.textContent).toContain(held.title);
-    expect(section!.textContent).toContain(merging.title);
-    expect(section!.querySelectorAll('[data-wait-collapsed="true"]')).toHaveLength(2);
-    expect(section!.querySelectorAll("button:not([data-wait-toggle])")).toHaveLength(4); // Each task's open and existing remove actions.
-    expect(section!.querySelectorAll("[data-wait-toggle]")).toHaveLength(2);
-    expect(section!.querySelector(".text-green")).toBeNull();
+    expect(location.pathname).toBe("/todos");
+    expect(new URLSearchParams(location.search).get("conversation")).toBe(conversation);
+    expect(document.querySelector('[data-testid="task-board"]')).toBeNull();
   });
 
   it("counts a parent and its parked child as one visible group", async () => {
@@ -764,14 +757,23 @@ describe("Assistant Needs you / In progress trays", () => {
         await vi.dynamicImportSettled();
         await new Promise((r) => setTimeout(r, 0));
       });
-      // several hand-offs share one card: a head counting them, then every one as a progress row, in plan order with
-      // no duplicates (P6 Q3 / N3, the owner 2026-12-06; a fold only past HANDOFF_ROWS_SHOWN)
+      // several hand-offs share one collapsible card: collapsed by default with live summary, opening all rows in one click (#30149)
       const group = host.querySelector("[data-handoff-cards]")!;
       expect(group.getAttribute("data-handoff-cards")).toBe("4");
-      expect(group.getAttribute("data-handoff-group")).toBe("open");
-      expect(group.querySelector("[data-handoff-group-head]")!.textContent).toContain(t("assistant-tasks.multi_handoff_title", { count: 4 }));
-      expect(group.querySelector("[data-handoff-group-toggle]")).toBeNull();
+      expect(group.getAttribute("data-handoff-group")).toBe("collapsed");
+      const toggle = group.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!;
+      expect(toggle).not.toBeNull();
+      expect(toggle).toBe(group.querySelector("[data-handoff-group-head]"));
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(toggle.textContent).toContain(t("assistant-tasks.multi_handoff_title", { count: 4 }));
+      expect(group.querySelector('[data-handoff-summary-state="failed"]')?.className).toContain("text-red");
+      expect(group.querySelector('[data-handoff-summary-state="needs_you"]')?.className).toContain("text-status-needs-ink");
       expect(group.querySelector('[data-testid="handoff-group-more"]')).toBeNull();
+      expect(group.querySelectorAll("[data-handoff-card]")).toHaveLength(0);
+
+      act(() => toggle.click());
+      expect(group.getAttribute("data-handoff-group")).toBe("expanded");
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
       const cards = [...group.querySelectorAll<HTMLElement>("[data-handoff-card]")];
       expect(cards.map((el) => [el.tagName, el.getAttribute("data-handoff-card")])).toEqual([["BUTTON", "demo/worker"], ["BUTTON", "demo/second"], ["BUTTON", "demo/third"], ["DIV", "tray-plan-many/2"]]);
       // an Agent that needs you says so in its row's state column; every row is named by its task, the Agent's own
@@ -1227,6 +1229,7 @@ describe("Assistant Needs you / In progress trays", () => {
   });
 
   it("draws Later and Don't handle as the hub declares them, Don't handle disabled where it would be refused (#24222)", async () => {
+    Object.assign(getState(), { features: ["todo_decision_later"] });
     const card = { card_class: "answer" as const, actions: [{ key: "later" as const }, { key: "dismiss" as const, disabled: true }] };
     const ask = { outcome: "decide" as const, verdict: "Choose the demo rollout", recommend: "Use the demo rollout", asked_at: at, card };
     todo = { ...todo, ask, supervision: { ...todo.supervision!, state: "needs_user" } };
@@ -1239,6 +1242,7 @@ describe("Assistant Needs you / In progress trays", () => {
   });
 
   it("removes a directly finished decision from Needs you without sending or accepting anything", async () => {
+    Object.assign(getState(), { features: ["todo_decision_later"] });
     const ask = { outcome: "decide" as const, verdict: "Choose the demo rollout", recommend: "Use the demo rollout", asked_at: at };
     todo = { ...todo, ask, supervision: { ...todo.supervision!, state: "needs_user" } };
     await act(async () => putTodo(todo));
@@ -2297,6 +2301,19 @@ describe("Task rows opened by another conversation (#18618)", () => {
     }
   });
 
+  it("shows the supervisor recheck in the folded verification row", async () => {
+    moreTodos = [{ id: "verify-recheck", title: "Inspect report", origin: conversation, created_at: at, updated_at: at,
+      supervision: { state: "user_check", supervisor: conversation, acceptance_recheck: { reason: "links", requested_at: at, queued: true } },
+      ask: { verdict: "Please verify the result", asked_at: at },
+      view: { phase: "needs_you", section: "needs_you", reason: "verify", rank: 0 },
+    }];
+    await act(async () => refresh());
+    await act(async () => entry("needs").click());
+    const row = needsRow("verify-recheck");
+    expect(row.textContent).toContain("已退回主管复核");
+    expect(row.textContent).toContain("交付链接有变化");
+  });
+
   it("labels a verification the main chat opened in the conversation supervising it", async () => {
     mainChat = "main-chat";
     moreTodos = [{
@@ -2357,6 +2374,7 @@ describe("Task rows opened by another conversation (#18618)", () => {
     await act(async () => entry("running").click());
     const all = host.querySelector<HTMLButtonElement>('.assistant-action-tray [data-testid="tray-all-tasks"]')!;
     await act(async () => all.click());
-    expect(document.querySelector('[data-testid="task-board"]')?.textContent).toContain(moreTodos[0].title);
+    expect(location.pathname).toBe("/todos");
+    expect(new URLSearchParams(location.search).has("conversation")).toBe(false);
   });
 });

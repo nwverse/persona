@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -181,15 +182,22 @@ func (s *Service) setInboxBulkTodos(ctx context.Context, action string, targets 
 	}
 	b.mu.Unlock()
 	failed := s.saveInboxFilings(ctx, writes)
+	var settledIDs []string
 	b.mu.Lock()
 	for _, w := range writes {
 		if failed[w.it.ID] {
 			res.Failed = append(res.Failed, w.it.ID)
 		} else {
 			res.Changed = append(res.Changed, w.it.listed())
+			if done && (action == bulkDone || action == bulkDismiss) {
+				settledIDs = append(settledIDs, w.it.ID)
+			}
 		}
 	}
 	b.mu.Unlock()
+	for _, id := range settledIDs {
+		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerArchived)
+	}
 	slices.Sort(res.Failed)
 	return res
 }
@@ -361,6 +369,13 @@ func (s *Service) SyncInboxTaskLink(ctx context.Context, item assistantwire.Exte
 		s.saveWrites(ctx, []*inboxWrite{w}, "its task link update")
 	} else if len(notify) > 0 {
 		s.inboxChanged(ctx, notify)
+	}
+	// A manual binding can match an older unforwarded event whose PR/task link did
+	// not exist when its collection round ran. Run the idempotent forward pass now
+	// instead of waiting for the next inbox collection (#26188). The forward ledger
+	// makes the extra pass safe; a clear only removes a binding and needs no forward.
+	if setTask != "" && s.inboxTodoForwardOn(ctx) {
+		s.forwardInboxSoon(ctx)
 	}
 }
 

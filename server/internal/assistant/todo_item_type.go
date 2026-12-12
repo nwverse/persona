@@ -5,24 +5,18 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// todoItemType validates an optional explicit item_type: "", "personal", or "task" (#15758).
-func todoItemType(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if err := db.ValidateTodoItemType(trimmed); err != nil {
-		return "", err
-	}
-	return trimmed, nil
-}
+func todoItemType(raw string) (string, error) { return tododir.ItemType(raw) }
 
 // effectiveTodoItemType returns the explicit 2-type classification ("personal" or "task") of t (#15758).
 // When t.ItemType is explicitly set to "personal" or "task", that value wins.
-// Otherwise, it deterministically infers "task" when t carries task signals (bound agents, a plan, done_when criteria,
-// a part_of parent, a task origin conversation, bound repositories, task kind, or a supervisor), and "personal"
-// otherwise (leaving internal Kind values such as "concern" intact).
+// Otherwise, it infers "task" when t carries task signals (bound agents, a plan, done_when criteria, a part_of parent,
+// prerequisites or a waiting_kind, which the personal checklist cannot show (#26743), a task origin conversation, bound
+// repositories, task kind, or a supervisor), and "personal" otherwise (leaving internal Kind values such as "concern").
 func effectiveTodoItemType(t Todo, hasRepoLinks bool) string {
 	switch strings.TrimSpace(t.ItemType) {
 	case db.ItemTypePersonal:
@@ -39,7 +33,7 @@ func effectiveTodoItemType(t Todo, hasRepoLinks bool) string {
 func todoHasTaskWork(t Todo, hasRepoLinks bool) bool {
 	return len(t.Agents) > 0 ||
 		t.PlanID != "" ||
-		t.PartOf != "" ||
+		t.PartOf != "" || len(t.After) > 0 || t.WaitingKind != "" ||
 		t.Origin != "" ||
 		hasRepoLinks ||
 		t.Kind == db.ItemTypeTask ||

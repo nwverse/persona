@@ -39,6 +39,7 @@ type pushOutcome struct {
 	devices, reachable, kept int
 	held                     string
 	dropped                  string
+	gradingBasis             string
 }
 
 func (o pushOutcome) reason() string {
@@ -87,7 +88,11 @@ func (h *Hub) notifyDoneUnder(owner, kind, machineID, machine, sessionID, title,
 		h.emitToExtensions(owner, "agent.finished", map[string]any{"machine_id": machineID, "machine": machine, "session_id": sessionID, "title": title})
 	}
 	policy.manager, policy.title, policy.body = owner, title, text
-	return h.notifyAcrossTransports(owner, kind, build, policy, collapseID, card, wants)
+	out := h.notifyAcrossTransports(owner, kind, build, policy, collapseID, card, wants)
+	if policy.scheduledBriefing && out.held == "" {
+		out.gradingBasis = assistantwire.GradingBasisScheduledBriefing
+	}
+	return out
 }
 
 func (h *Hub) notifyAcrossTransports(owner, kind string, build localized, policy pushPolicy, collapse, card string, wants pushWants) pushOutcome {
@@ -143,15 +148,19 @@ func replyKey(sessionID, text, given string) string {
 	return "reply:" + sessionID + ":" + hex.EncodeToString(sum[:8])
 }
 
-func (h *Hub) notifyDecideFor(owner, notificationID, machineID, machine, sessionID, title, text string, todo assistantwire.NotifyTodo, relatedKey string) string {
+func (h *Hub) notifyDecideFor(owner, notificationID, machineID, machine, sessionID, title, text string, todo assistantwire.NotifyTodo, relatedKey string) (held string) {
 	key := strings.TrimSpace(relatedKey)
 	if _, id, _, ok := structuredPushKeyParts(key); !ok || id != todo.ID {
 		// One key a round: the same decision does not ring twice in 12 hours, but a new round of it (asked again) does.
 		key = "todo:" + todo.ID + "@" + todo.AskedAt.UTC().Format(time.RFC3339Nano)
 	}
-	if !h.push.claimTodoPush(key) {
+	todoReservation, ok := h.push.reserveTodoPush(key)
+	if !ok {
 		return interceptReasonDedup // the same to-do's decision rang and still waits on the owner
 	}
+	defer func() {
+		h.push.settleTodoPush(todoReservation, held == "")
+	}()
 	// To-do withdrawals use their own card ID so older apps keep them through interaction refreshes.
 	card := ""
 	if todo.ID != "" {
@@ -170,7 +179,7 @@ func (h *Hub) notifyDecideFor(owner, notificationID, machineID, machine, session
 	return h.notifyAcrossTransports(owner, "assistant", build, policy, "td_"+hex.EncodeToString(sum[:12]), card, wants).held
 }
 
-func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Interaction, machine string, linkCovered bool, level, key, depth, track string, gateClass assistantwire.PushGateClass) pushOutcome {
+func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Interaction, machine string, linkCovered bool, level, key, depth, track string, gateClass assistantwire.PushGateClass) (out pushOutcome) {
 	switch level {
 	case assistantwire.LevelP0, assistantwire.LevelP1, assistantwire.LevelP2:
 	default:
@@ -179,9 +188,13 @@ func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Intera
 	if key = strings.TrimSpace(key); key == "" {
 		key = "ix:" + ix.ID
 	}
-	if !h.push.claimTodoPushCard(key, ix.ID) {
+	todoReservation, ok := h.push.reserveTodoPushCard(key, ix.ID)
+	if !ok {
 		return pushOutcome{held: interceptReasonDedup}
 	}
+	defer func() {
+		h.push.settleTodoPush(todoReservation, out.held == "" && out.dropped == "")
+	}()
 	build := func(l i18n.Lang) map[string]any { return interactionPayloadAt(l, ix, machine, level) }
 	summary := ix.Summary
 	if ix.Private { // a Just me turn's card: what it asks stays in the app
@@ -374,7 +387,7 @@ func notifyMessage(kind string, payload map[string]any) map[string]any {
 		"machine_id": payload["machine_id"], "session_id": payload["session_id"],
 		"title": alert["title"], "subtitle": alert["subtitle"], "body": alert["body"],
 	}
-	for _, key := range [...]string{"interaction_id", "interaction_created_at", "id", "extension_notification", "todo", "todo_id", "health", "recording_id", "link", "share_id", "target_kind", "artifact_id"} {
+	for _, key := range [...]string{"interaction_id", "interaction_created_at", "id", "extension_notification", "todo", "todo_id", "health", "recording_id", "link", "route", "share_id", "target_kind", "artifact_id"} {
 		if value, ok := payload[key]; ok {
 			msg[key] = value
 		}

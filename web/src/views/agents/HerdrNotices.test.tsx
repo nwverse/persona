@@ -139,7 +139,7 @@ it("restarts a known stopped service even while first messages are still pending
   read.mockClear();
   await act(async () => root.render(<Notices watch={watch} />));
   const row = host.querySelector('[data-testid="herdr-notice"]');
-  expect(row?.textContent).toContain("The agent service (herdr) on Laptop has stopped.");
+  expect(row?.textContent).toContain("The agent service on Laptop has stopped.");
   const action = row?.querySelector("button");
   expect(action?.textContent).toBe("Restart");
   await act(async () => action?.click());
@@ -147,4 +147,20 @@ it("restarts a known stopped service even while first messages are still pending
   expect(read).not.toHaveBeenCalled();
   expect(host.querySelector('[data-testid="herdr-notice"]')).toBeNull();
   await act(async () => open());
+});
+
+it("shares recent poll results across tabs instead of firing duplicate herdr RPCs", async () => {
+  localStorage.clear();
+  const readA = vi.fn(async () => ({ autostart: false, running: false, known: true }));
+  const readB = vi.fn(async () => ({ autostart: false, running: false, known: true }));
+  const watchA = new HerdrWatch({ read: readA, start: readA }, { shared: true, storageKey: "test.herdr.shared" });
+  const watchB = new HerdrWatch({ read: readB, start: readB }, { shared: true, storageKey: "test.herdr.shared" });
+
+  await watchA.refresh([machine]);
+  expect(readA).toHaveBeenCalledTimes(1);
+  expect(watchA.snapshot().stopped.has(machine.id)).toBe(true);
+
+  await watchB.refresh([machine]);
+  expect(readB).not.toHaveBeenCalled();
+  expect(watchB.snapshot().stopped.has(machine.id)).toBe(true);
 });

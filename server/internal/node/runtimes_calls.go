@@ -22,8 +22,9 @@ import (
 )
 
 // claimMethods are the calls that ask the connected runtimes about a session nobody claimed yet: what the apps do
-// with a session they show (open it, page it, send to it, stop it).
-var claimMethods = map[string]bool{"session.send": true, "session.items": true, "session.item": true, "session.image": true,
+// with a session they show (open it, page it, send to it, switch its modes, stop it).
+var claimMethods = map[string]bool{"session.send": true, proto.MethodSessionSendUnseen: true, "session.modes": true,
+	"session.items": true, "session.item": true, "session.image": true,
 	proto.MethodSessionInputPreviews: true, proto.MethodSessionItemsWindow: true,
 	"session.visualization": true, "session.fork": true,
 	"session.watch": true, "session.info": true, "session.interrupt": true}
@@ -60,6 +61,10 @@ func (n *Node) runtimeFor(ctx context.Context, method, id string) (*runtimeConn,
 		// An omp whose extension left with it (omp exited): a stopped session the node answers from its file and a
 		// message resumes (ompcalls.go), not a runtime that is away.
 		if n.ompStopped(method, id) {
+			return nil, nil
+		}
+		// A Cursor CLI conversation the companion listed before it stopped: the node reads it from disk.
+		if n.cursorStored(method, id) {
 			return nil, nil
 		}
 		if awayReads[method] && n.runtimeTranscript(id) != "" {
@@ -231,6 +236,9 @@ func (n *Node) hasOwnSession(id string) bool {
 	if n.transcriptPath(id) != "" {
 		return true
 	}
+	if _, ok := n.cursorChat(id); ok {
+		return true
+	}
 	for _, p := range []string{n.codexPath(id), n.traexPath(id)} {
 		if _, err := os.Stat(p); p != "" && err == nil {
 			return true
@@ -343,11 +351,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 	case "session.items":
 		if p.UserInputs {
 			defer n.enterRuntimeForeground(h)()
-			if p.Highlights {
-				index, err := n.runtimeUserInputsWithHighlights(ctx, p.SessionID, p.BeforeSeq, p.MetaOnly, p.PendingToolUseIDs, p.StarredItemIDs, readItems)
-				return index, err, true
-			}
-			index, err := n.runtimeUserInputs(ctx, p.SessionID, p.BeforeSeq, p.MetaOnly, readItems)
+			index, err := n.callRuntimeUserInputs(ctx, h, label, p)
 			return index, err, true
 		}
 		out, err := n.callRuntimeSessionItems(ctx, h, label, p, params)
@@ -400,7 +404,8 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				map[string]any{"retryable": false, "reason": "inbox_direct_runtime_send_forbidden"},
 			), true
 		}
-		n.runtimeItemsFlights.invalidate(p.SessionID)
+		n.invalidateRuntimeReadFlights(p.SessionID)
+		defer n.invalidateRuntimeReadFlights(p.SessionID)
 		if !caps.Send {
 			return nil, errRuntimeUnsupported(label, "从手机发消息"), true
 		}
@@ -461,6 +466,17 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 						}
 						if ch != nil {
 							input["channel"] = ch
+						}
+					}
+				}
+				if h.agent() == cursorAgent && n.state != nil {
+					row, hasRow := h.row(p.SessionID)
+					if !hasRow || strings.TrimSpace(row.Model) == "" {
+						if st, ok := n.state.get(p.SessionID); ok && strings.TrimSpace(st.Model) != "" {
+							input["fallback_model"] = strings.TrimSpace(st.Model)
+							if eff := strings.TrimSpace(st.ModelEffort); eff != "" {
+								input["fallback_effort"] = eff
+							}
 						}
 					}
 				}
@@ -536,6 +552,8 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			return nil, errRuntimeUnsupported(label, "中断"), true
 		}
 		// A runtime that waited for the turn to end says so (settled); one that only asked it to stop does not.
+		n.invalidateRuntimeReadFlights(p.SessionID)
+		defer n.invalidateRuntimeReadFlights(p.SessionID)
 		finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
 		out, err := call("session.interrupt", map[string]any{"session_id": p.SessionID})
 		finishAgy(err, runtimeAnswerFlag(out, "settled"))
@@ -691,13 +709,17 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if isGuest {
 			sendMode = proto.ModeDefault
 		}
-		modeParams := map[string]any{"session_id": p.SessionID, "permission_mode": sendMode, "effort": p.Effort, "model": p.Model}
-		if orch := p.Orchestrator.Normalized(); orch != nil {
-			modeParams["orchestrator"] = orch
-		}
 		var st sessionState
 		if n.state != nil {
 			st, _ = n.state.get(p.SessionID)
+		}
+		sendModel, sendEffort := p.Model, p.Effort
+		if h.agent() == agyAgent && sendModel != "" && sendEffort != "" {
+			sendModel, sendEffort = n.agyRuntimeModelEffort(st.Launcher, sendModel, sendEffort)
+		}
+		modeParams := map[string]any{"session_id": p.SessionID, "permission_mode": sendMode, "effort": sendEffort, "model": sendModel}
+		if orch := p.Orchestrator.Normalized(); orch != nil {
+			modeParams["orchestrator"] = orch
 		}
 		if isGuest {
 			if !n.runtimeSupportsGuest(h) {
@@ -723,6 +745,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			if ch != nil {
 				modeParams["channel"] = ch
 			}
+		}
+		if h.agent() == agyAgent && st.IsMain && st.RuntimeAssistant && !isInbox && !isGuest {
+			cwd := n.runtimeAssistantCwd(p.SessionID, "", st)
+			profile, err := n.runtimeWriteBoundary(ctx, h, cwd, true)
+			if err != nil {
+				return nil, err, true
+			}
+			profile.apply(modeParams, h)
 		}
 		if isInbox {
 			cwd := n.runtimeAssistantCwd(p.SessionID, "", st)
@@ -760,11 +790,13 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		var res struct {
 			PermissionMode string `json:"permission_mode"`
+			Model          string `json:"model"`
+			Effort         string `json:"effort"`
 		}
 		if err == nil && len(out) > 0 {
 			_ = json.Unmarshal(out, &res)
 		}
-		if err != nil && !isInbox && !isGuest && h.agent() == agyAgent && p.PermissionMode == "auto" && isAgyAutoModeUnavailableErr(err) {
+		if err != nil && !isInbox && !isGuest && (h.agent() == agyAgent || h.agent() == cursorAgent) && p.PermissionMode == "auto" && isRuntimeAutoModeUnavailableErr(h.agent(), err) {
 			fallbackParams := maps.Clone(modeParams)
 			fallbackParams["permission_mode"] = proto.ModeBypass
 			out, err = call("session.modes", fallbackParams)
@@ -777,9 +809,12 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			n.closeUnattestedRuntimeSession(ctx, h, p.SessionID)
 			return nil, errors.New("guest runtime session escalated permission mode"), true
 		}
-		if err == nil && h.agent() == agyAgent && p.PermissionMode != "" {
-			h.clearPendingPlanMode(p.SessionID)
-			effectiveMode := p.PermissionMode
+		effectiveMode := res.PermissionMode
+		if err == nil && (h.agent() == agyAgent || h.agent() == cursorAgent) && p.PermissionMode != "" {
+			if h.agent() == agyAgent {
+				h.clearPendingPlanMode(p.SessionID)
+			}
+			effectiveMode = p.PermissionMode
 			if res.PermissionMode != "" && slices.Contains(permissionModes, res.PermissionMode) {
 				if (!isInbox && !isGuest) || (isGuest && res.PermissionMode == proto.ModeDefault) ||
 					(isInbox && res.PermissionMode != "auto" && res.PermissionMode != proto.ModePlan && (p.PermissionMode == proto.ModeBypass || res.PermissionMode != proto.ModeBypass)) {
@@ -799,7 +834,28 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				})
 			}
 		}
-		return okResult(err), err, true
+		if err == nil && h.agent() == cursorAgent && (p.Model != "" || p.Effort != "") && n.state != nil {
+			effModel := strings.TrimSpace(res.Model)
+			effEffort := strings.TrimSpace(res.Effort)
+			if effModel != "" || effEffort != "" {
+				n.state.update(p.SessionID, func(st *sessionState) bool {
+					changed := false
+					if effModel != "" && st.Model != effModel {
+						st.Model = effModel
+						changed = true
+					}
+					if st.ModelEffort != effEffort {
+						st.ModelEffort = effEffort
+						changed = true
+					}
+					return changed
+				})
+			}
+		}
+		if err != nil {
+			return nil, err, true
+		}
+		return runtimeModesResult(out, p.PermissionMode, effectiveMode), nil, true
 	case "session.queue.edit":
 		if !caps.QueueEdit || strings.Contains(p.SessionID, subagentSep) {
 			return nil, errRuntimeUnsupported(label, "这个操作"), true
@@ -814,12 +870,16 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if keep := bytes.TrimSpace(edit.Keep); len(keep) > 0 && !bytes.Equal(keep, []byte("null")) {
 			editParams["keep"] = edit.Keep
 		}
+		n.invalidateRuntimeReadFlights(p.SessionID)
+		defer n.invalidateRuntimeReadFlights(p.SessionID)
 		out, err := call(method, editParams)
 		return out, err, true
 	case "session.queue.send_now":
 		if !caps.QueueSendNow || strings.Contains(p.SessionID, subagentSep) {
 			return nil, errRuntimeUnsupported(label, "这个操作"), true
 		}
+		n.invalidateRuntimeReadFlights(p.SessionID)
+		defer n.invalidateRuntimeReadFlights(p.SessionID)
 		sentAt := time.Now()
 		finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
 		_, err := call(method, map[string]any{"session_id": p.SessionID})
@@ -1049,6 +1109,14 @@ func normalizeSessionItemsKey(conn *runtimeConn, sessionID string, params json.R
 	}, true
 }
 
+func (n *Node) invalidateRuntimeReadFlights(sessionID string) {
+	if n == nil || sessionID == "" {
+		return
+	}
+	n.runtimeItemsFlights.invalidate(sessionID)
+	n.runtimeUserInputsFlights.invalidate(sessionID)
+}
+
 func (g *runtimeItemsFlightGroup) invalidate(sessionID string) {
 	if g == nil || sessionID == "" {
 		return
@@ -1225,4 +1293,42 @@ func (n *Node) processRuntimeItemsPayload(sessionID string, raw json.RawMessage,
 		return raw
 	}
 	return out
+}
+
+// isRuntimeAutoModeUnavailableErr reports whether a runtime rejected permission_mode=auto because auto mode is
+// unsupported or unavailable (so ordinary non-inbox/non-guest sessions may fall back to bypassPermissions).
+func isRuntimeAutoModeUnavailableErr(agent string, err error) bool {
+	if isAgyAutoModeUnavailableErr(err) {
+		return true
+	}
+	if err == nil || agent != cursorAgent {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unsupported permission mode: auto")
+}
+
+// runtimeModesResult builds the node's session.modes reply for a runtime call, preserving any fields returned by the
+// runtime (model, effort, permission_mode) and adding applied/changed metadata so the hub and apps see the effective
+// mode rather than an empty {"ok":true}.
+func runtimeModesResult(out json.RawMessage, requestedMode, resolvedMode string) map[string]any {
+	reply := map[string]any{}
+	if len(out) > 0 {
+		_ = json.Unmarshal(out, &reply)
+	}
+	reply["ok"] = true
+	effectiveMode := strings.TrimSpace(resolvedMode)
+	if effectiveMode == "" {
+		effectiveMode = strings.TrimSpace(requestedMode)
+	}
+	if effectiveMode != "" {
+		reply["permission_mode"] = effectiveMode
+		if _, has := reply["applied"]; !has {
+			reply["applied"] = "now"
+		}
+		if _, has := reply["changed"]; !has {
+			reply["changed"] = true
+		}
+	}
+	return reply
 }

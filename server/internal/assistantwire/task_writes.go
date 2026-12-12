@@ -11,6 +11,8 @@ import (
 const (
 	// CapabilityTaskWriteRoutes distinguishes Managers that serve the command routes from read-only peers.
 	CapabilityTaskWriteRoutes = "tasks_write_routes_v1"
+	// CapabilityTaskDecisionLater identifies Managers that serve deferral and receipt-based restore through Core Tasks.
+	CapabilityTaskDecisionLater = "tasks_decision_later_v1"
 
 	RouteTaskCreate              = "POST /api/v1/tasks"
 	RouteTaskEdit                = "PATCH /api/v1/tasks/{id}"
@@ -21,6 +23,8 @@ const (
 	RouteTaskStartAnswer         = "POST /api/v1/tasks/{id}/start/answer"
 	RouteTaskDecisionDismiss     = "POST /api/v1/tasks/{id}/decision-dismiss"
 	RouteTaskDecisionUndoDismiss = "POST /api/v1/tasks/{id}/decision-undo-dismiss"
+	RouteTaskDecisionLater       = "PUT /api/v1/tasks/{id}/decision-later"
+	RouteTaskUndoDecisionLater   = "DELETE /api/v1/tasks/{id}/decision-later"
 	RouteTaskAnswerAsk           = "POST /api/v1/tasks/{id}/asks/{ask}/answer"
 	RouteTaskListDecisions       = "GET /api/v1/tasks/{id}/decisions"
 	RouteTaskRecordDecision      = "POST /api/v1/tasks/{id}/decisions"
@@ -50,6 +54,7 @@ const (
 var TaskWriteRoutes = []string{
 	RouteTaskCreate, RouteTaskEdit, RouteTaskDelete, RouteTaskAccept, RouteTaskDoneCheck,
 	RouteTaskRetry, RouteTaskStartAnswer, RouteTaskDecisionDismiss, RouteTaskDecisionUndoDismiss, RouteTaskAnswerAsk,
+	RouteTaskDecisionLater, RouteTaskUndoDecisionLater,
 	RouteTaskListDecisions, RouteTaskRecordDecision, RouteTaskEditDecision, RouteTaskSeen, RouteTaskUnsee, RouteTaskQuiet,
 	RouteTaskBindAgent, RouteTaskUnbindAgent, RouteTaskListHandoffs, RouteTaskHandoff,
 	RouteTaskListGates, RouteTaskAddGate, RouteTaskSatisfyGate, RouteTaskRemoveGate,
@@ -125,6 +130,16 @@ type TaskGateRecord struct {
 	CreatedAt  time.Time         `json:"created_at"`
 	UpdatedAt  time.Time         `json:"updated_at"`
 	ResolvedAt time.Time         `json:"resolved_at,omitzero"`
+	// For a todo_done gate whose task the reader can see: that task's title and whether it is open, done or cancelled,
+	// so a client says Blocked by <title> and links it, never the raw id (#26743).
+	TargetTitle  string                  `json:"target_title,omitempty"`
+	TargetStatus TodoBlockerTargetStatus `json:"target_status,omitempty"`
+}
+
+// TaskDependent is an open task waiting for another one to be done: the task detail's blocks (#26743).
+type TaskDependent struct {
+	ID    TaskID    `json:"id"`
+	Title TaskTitle `json:"title"`
 }
 
 type TaskGateReply struct {

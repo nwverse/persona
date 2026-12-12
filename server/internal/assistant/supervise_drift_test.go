@@ -109,7 +109,7 @@ func newDriftTestLeaderServiceOn(t *testing.T, st Store, now time.Time) (*Servic
 	f.mu.Unlock()
 
 	setSettings(t, s, func(v *Settings) {
-		v.OrchestrationPolicy = orchestrationModelLed
+		v.OrchestrationPolicy = orchestrationAutonomous
 		v.Leaders = []string{"lead1"}
 	})
 
@@ -325,18 +325,8 @@ func TestDriftCheckFailureLoopConvergeAndEscalate(t *testing.T) {
 			w.waits = 6
 			s.progress.mu.Unlock()
 
-			s.signal(superviseSignal{
-				Todo:    todo.ID,
-				Kind:    sigNoProgress,
-				Key:     noProgressKey(agent.SessionID, since),
-				Machine: agent.MachineID,
-				Session: agent.SessionID,
-				Minutes: 35,
-				Calls:   6,
-				Waits:   6,
-				At:      now.Add(-time.Minute),
-				Detail:  "curl metrics endpoint returned 403",
-			})
+			s.signal(superviseSignal{Todo: todo.ID, Kind: sigNoProgress, Key: noProgressKey(agent.SessionID, since), Machine: agent.MachineID,
+				Session: agent.SessionID, Minutes: 35, Calls: 6, Waits: 6, At: now.Add(-time.Minute), Detail: "curl metrics endpoint returned 403"})
 			s.sendDigest(ctx)
 
 			sent := strings.Join(f.sentTexts("lead1"), "\n")
@@ -640,6 +630,7 @@ func TestDriftCheckCircuitProbeNoLeakAndBudgetCancelExempt(t *testing.T) {
 	t.Run("local digest budget expiry cancels with context.Canceled and never trips M4b circuit breaker", func(t *testing.T) {
 		now := time.Now().UTC()
 		s, f, todo := newDriftTestLeaderService(t, now)
+		waitAgentTabNaming(t, s)
 		ctx := t.Context()
 
 		var serverHits atomic.Int32
@@ -880,7 +871,7 @@ func TestDriftCheckFailureBackoffAndSharedMultiRecipientBudget(t *testing.T) {
 		})
 		f.mu.Unlock()
 		setSettings(t, s, func(v *Settings) {
-			v.OrchestrationPolicy = orchestrationModelLed
+			v.OrchestrationPolicy = orchestrationAutonomous
 			v.Leaders = []string{"lead1", "lead2"}
 		})
 

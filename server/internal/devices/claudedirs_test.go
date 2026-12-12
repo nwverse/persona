@@ -21,9 +21,10 @@ import (
 
 // dirsNode answers node.configure, sessions.list and claude.dirs.list like a node that blocks what it is told to.
 type dirsNode struct {
-	mu        sync.Mutex
-	blocked   []string
-	configure []map[string]json.RawMessage
+	mu            sync.Mutex
+	blocked       []string
+	configure     []map[string]json.RawMessage
+	personaFilter *devicewire.PersonaFilterCounts // optional sessions.list persona_filter accounting
 }
 
 func (f *dirsNode) handle(_ context.Context, method string, params json.RawMessage) (any, error) {
@@ -52,7 +53,11 @@ func (f *dirsNode) handle(_ context.Context, method string, params json.RawMessa
 				list = append(list, proto.Session{SessionID: []string{"bot", "work"}[i], Cwd: d})
 			}
 		}
-		return map[string]any{"sessions": list}, nil
+		answer := map[string]any{"sessions": list}
+		if f.personaFilter != nil {
+			answer["persona_filter"] = f.personaFilter
+		}
+		return answer, nil
 	case "claude.dirs.list":
 		dirs := []proto.ClaudeDir{{Path: "/home/me/.claude", Default: true, Source: "default"}}
 		for _, d := range all {
@@ -640,5 +645,54 @@ func TestConfigureKeepsClaudeDirs(t *testing.T) {
 	}
 	if _, ok := configures()[i]["claude_config_dirs"]; ok {
 		t.Fatalf("a call that only changes what is kept got the explicit subset: %v", configures()[i])
+	}
+}
+
+type failingBlockedClaudeStore struct {
+	dirsStore
+	fail *bool
+}
+
+func (s failingBlockedClaudeStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if *s.fail && strings.HasPrefix(key, "claude_dirs_blocked/") {
+		return false, errors.New("database away")
+	}
+	return s.dirsStore.Setting(ctx, key, out)
+}
+
+func TestBlockedClaudeDirsReadFailureKeepsTheNodesBlocks(t *testing.T) {
+	_, st, m, _ := dirsHub(t)
+	fail := true
+	m.d.opts.Store = failingBlockedClaudeStore{dirsStore{st}, &fail}
+	f := connectDirsNode(t, m)
+	f.mu.Lock()
+	f.blocked = []string{"~/.claude-work"}
+	f.mu.Unlock()
+	ctx := context.Background()
+	sent := func() (string, []string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		raw, ok := f.configure[len(f.configure)-1]["claude_dirs_blocked"]
+		if !ok {
+			return "(absent)", slices.Clone(f.blocked)
+		}
+		return string(raw), slices.Clone(f.blocked)
+	}
+	if err := m.configureNode(ctx, m.peer, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, blocked := sent(); got != "null" || !slices.Equal(blocked, []string{"~/.claude-work"}) {
+		t.Fatalf("configureNode on failed read sent claude_dirs_blocked=%s blocked=%v, want null and preserved blocklist", got, blocked)
+	}
+	m.reconfigureClaudeDirs(ctx)
+	if got, blocked := sent(); got != "null" || !slices.Equal(blocked, []string{"~/.claude-work"}) {
+		t.Fatalf("reconfigureClaudeDirs on failed read sent claude_dirs_blocked=%s blocked=%v, want null and preserved blocklist", got, blocked)
+	}
+	fail = false
+	if err := m.configureNode(ctx, m.peer, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, blocked := sent(); got != "[]" || len(blocked) != 0 {
+		t.Fatalf("configureNode on successful empty read sent claude_dirs_blocked=%s blocked=%v, want [] and cleared blocklist", got, blocked)
 	}
 }

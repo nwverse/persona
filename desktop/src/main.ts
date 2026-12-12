@@ -24,6 +24,7 @@ import type { HubPin } from "./tls-pin.js";
 import { HtmlSandboxController, isSandboxedWindowOpen } from "./html-sandbox.js";
 import { setBadge } from "./badge.js";
 import { installDesktopIPC, DesktopNotifications } from "./ipc.js";
+import { installTerminalLocalIPC } from "./terminal-local-ipc.js";
 import { applyDesktopThemeSource, parseDesktopThemeSource } from "./theme-source.js";
 import { applyMacSurfaceStyle, liquidGlassVibrancy, seedMacSurfaceState } from "./surface-style.js";
 import { PageRoutes } from "./page-routes.js";
@@ -35,8 +36,9 @@ import { restoreWindow, DEFAULT_WINDOW } from "./window-state.js";
 import { WindowZoom } from "./window-zoom.js";
 import { closeToTray, installTray } from "./tray.js";
 import type { DesktopTray } from "./tray.js";
-import { desktopLocale, loadStrings } from "./strings.js";
+import { desktopLocale, loadStrings, type DesktopStrings } from "./strings.js";
 import { appMenuTemplate } from "./app-menu.js";
+import { installFileMenu } from "./file-menu.js";
 import { updateMenu } from "./update-state.js";
 import type { UpdateMenuItem } from "./update-state.js";
 import { hubPartition } from "./sessions.js";
@@ -61,6 +63,7 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let mainWindow: BrowserWindow | undefined;
+let fileMenuStrings: DesktopStrings;
 let hub: HubAddress | undefined;
 let hubRoute: SavedHubRoute | undefined;
 let routeController: HubRouteController | undefined;
@@ -174,6 +177,13 @@ async function applySessionPin(window: BrowserWindow, owner: HubAddress): Promis
   windowPins.set(window, sessionPinKey(pin));
   await ses.closeAllConnections();
 }
+function locateInSidebar() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow.isVisible()) mainWindow.show();
+  mainWindow.focus();
+  mainWindow.webContents.send("desktop:locate-in-sidebar");
+}
+
 // The island at the MacBook notch (#7669): off until the person turns it on; a clicked row opens as a notification does.
 // Its calls and meetings (#21418): Answer and Decline go to the window's ringer as the notification's buttons do, a
 // live row's words bring the window forward, and the rest go to the page as the tray's choices do.
@@ -544,6 +554,9 @@ async function showMain(): Promise<BrowserWindow | undefined> {
   // Hub Admin opens beside this window, never in it; it closes with this window, whose hub it belongs to.
   const admin = new AdminWindow(() => createAdminWindow(owner));
   secureHubWindow(current, url => { admin.open(url); });
+  if (process.platform === "darwin") {
+    installFileMenu(current, () => mainWindow === current ? hub : undefined, fileMenuStrings, { Menu, shell, dialog });
+  }
   // Tier 1 native HTML sandbox (ADR-2): frame-level navigation + webRequest blocking and non-persistent detached views.
   const htmlSandbox = new HtmlSandboxController(current, {
     getPin: () => activePinFor(owner),
@@ -551,6 +564,7 @@ async function showMain(): Promise<BrowserWindow | undefined> {
   windowHtmlSandboxes.set(current, htmlSandbox);
   htmlSandbox.install();
   closeToTray(current, () => quitting);
+  if (process.platform === "darwin") installTerminalLocalIPC(current, owner);
   // A call ringing in this window's page (ring.ts, #21403): its notification's Answer and Decline, the Dock bouncing
   // (the taskbar flashing elsewhere), and the window shown in front without taking the keyboard.
   const ringer = new DesktopRinger({
@@ -967,6 +981,7 @@ else {
     powerMonitor.on("resume", publishPresence);
     presenceTimer = setInterval(publishPresence, 30_000);
     const strings = await loadStrings(join(import.meta.dirname, "locales"), desktopLocale(app.getLocale()));
+    fileMenuStrings = strings;
     liveLabels = {
       call: strings.tray_call ?? "Call Persona", startMeeting: strings.tray_start_meeting ?? "Start Meeting",
       onCall: strings.tray_on_call ?? "On a call with {name}", mute: strings.tray_mute ?? "Mute", unmute: strings.tray_unmute ?? "Unmute",
@@ -981,7 +996,7 @@ else {
       call: strings.quit_live_call ?? "A call is on. Quit Persona anyway?", recording: strings.quit_live_recording ?? "A meeting is being recorded. Quit Persona anyway?",
       detail: strings.quit_live_detail ?? "Quitting ends it.", quit: strings.quit_live_quit ?? "Quit", cancel: strings.quit_live_cancel ?? "Cancel",
     };
-    const applicationMenu = appMenuTemplate(process.platform, app.name, strings);
+    const applicationMenu = appMenuTemplate(process.platform, app.name, strings, { locateInSidebar });
     if (applicationMenu) {
       Menu.setApplicationMenu(Menu.buildFromTemplate(applicationMenu));
       app.setAboutPanelOptions({ applicationName: "Persona" });

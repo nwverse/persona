@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -66,17 +67,6 @@ func taskRuntimeWork(t Todo, lang i18n.Lang) *proto.WorkState {
 
 func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, session, kind string,
 	phase assistantwire.TaskPhase, wait *assistantwire.TaskWaitState, deliveryPR string, block *taskRuntimeBlock, at time.Time) error {
-	if phase == assistantwire.TaskPhaseWaiting && wait != nil && wait.WaitingOn == assistantwire.WaitExternal &&
-		wait.Until.IsZero() && !waitsForSupervisor(t, wait) {
-		source := runtimeWaitSource(t, wait)
-		if source == "" && ciPRURL.MatchString(wait.Target.Ref) && sameReplyPR(deliveryPR, wait.Target.Ref) {
-			source = wait.Target.Ref
-		}
-		// A local deployment wait is observed too: the serving-commit observer wakes it (report_wait_deployment.go).
-		if !ciPRURL.MatchString(source) && githubIssueURL(source) == "" && runtimeDeploymentWait(wait) == nil {
-			return errors.New("external wait requires an explicit until recheck time or a blocked report with a command watch")
-		}
-	}
 	if phase == "" && deliveryPR == "" && block == nil && t.hasTaskRuntime() {
 		return nil // reports omitting runtime fields leave the last explicit state in place
 	}
@@ -461,6 +451,6 @@ func (s *Service) publishRuntimeStage(id string, st todoStage) {
 
 func (t Todo) waitReportedInTurn(items []proto.Item) bool {
 	_, last := splitLastTurn(items)
-	reply := taskReplyItem(last)
-	return taskapp.WaitReportedInTurn(t.Phase, t.WaitState, t.runtimeAt, last, turnReplyText(reply.Text, reply.FullSize > 0), reply.FullSize)
+	reply := turnread.ReplyItem(last)
+	return taskapp.WaitReportedInTurn(t.Phase, t.WaitState, t.runtimeAt, last, turnread.ReplyText(reply.Text, reply.FullSize > 0), reply.FullSize)
 }

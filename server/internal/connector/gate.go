@@ -183,7 +183,7 @@ func matchRule(r Rule, id, name string, fields map[string]any) bool {
 		if matchFieldsAny(r.Match, fields) {
 			return true
 		}
-		if id == clubConnector && isClubSessionAction(name) {
+		if id == clubConnector && (isClubSessionAction(name) || name == clubAgentStart) {
 			if withAcc := clubFieldsWithSessionAccount(fields); withAcc != nil {
 				return matchFieldsAny(r.Match, withAcc)
 			}
@@ -191,6 +191,19 @@ func matchRule(r Rule, id, name string, fields map[string]any) bool {
 		return false
 	}
 	return matchFields(r.Match, fields)
+}
+
+func lookupFieldAny(fields map[string]any, target string) (val any, exact, found bool) {
+	if v, ok := fields[target]; ok {
+		return v, true, true
+	}
+	want := strings.Map(foldRune, target)
+	for k, v := range fields {
+		if strings.Map(foldRune, k) == want {
+			return v, false, true
+		}
+	}
+	return nil, false, false
 }
 
 func matchClubRule(kind, val, name string, fields map[string]any) bool {
@@ -203,9 +216,9 @@ func matchClubRule(kind, val, name string, fields map[string]any) bool {
 		if !ok || !clubSessionKeyOK(got) || got != val {
 			return false
 		}
-		if rawAcc, hasAcc := fields["account_id"]; hasAcc {
+		if rawAcc, exact, hasAcc := lookupFieldAny(fields, "account_id"); hasAcc {
 			acc, ok := rawAcc.(string)
-			if !ok || !clubAccountIDOK(acc) {
+			if !exact || !ok || !clubAccountIDOK(acc) {
 				return false
 			}
 			_, skAcc, _, ok := parseClubSessionKey(got)
@@ -221,9 +234,9 @@ func matchClubRule(kind, val, name string, fields map[string]any) bool {
 			if !ok || !clubAccountIDOK(gotAcc) || gotAcc != val {
 				return false
 			}
-			if rawSK, hasSK := fields["session_key"]; hasSK {
+			if rawSK, exact, hasSK := lookupFieldAny(fields, "session_key"); hasSK {
 				sk, ok := rawSK.(string)
-				if !ok {
+				if !exact || !ok {
 					return false
 				}
 				_, skAcc, _, ok := parseClubSessionKey(sk)
@@ -241,9 +254,9 @@ func matchClubRule(kind, val, name string, fields map[string]any) bool {
 			if !ok || skAcc != val {
 				return false
 			}
-			if rawAcc, hasAcc := fields["account_id"]; hasAcc {
+			if rawAcc, exact, hasAcc := lookupFieldAny(fields, "account_id"); hasAcc {
 				gotAcc, ok := rawAcc.(string)
-				if !ok || gotAcc != val {
+				if !exact || !ok || gotAcc != val {
 					return false
 				}
 			}
@@ -260,11 +273,7 @@ func clubFieldsWithSessionAccount(fields map[string]any) map[string]any {
 	skFold := strings.Map(foldRune, "session_key")
 	var sk string
 	for k, v := range fields {
-		folded := strings.Map(foldRune, k)
-		if folded == accFold {
-			return nil
-		}
-		if folded == skFold {
+		if strings.Map(foldRune, k) == skFold {
 			s, ok := v.(string)
 			if !ok {
 				return nil
@@ -278,6 +287,9 @@ func clubFieldsWithSessionAccount(fields map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(fields)+1)
 	for k, v := range fields {
+		if strings.Map(foldRune, k) == accFold {
+			continue
+		}
 		out[k] = v
 	}
 	out["account_id"] = acc
@@ -400,7 +412,7 @@ type gatePlan struct {
 	summary     string
 	// format is how the card draws summary: connectorwire.FormatMarkdown, or "" for literal text.
 	format string
-	batch  *batchKey
+	batch  *batchOwner
 }
 
 // prepareGate evaluates the write gate up to (but not including) displaying the phone approval card.
@@ -437,7 +449,7 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 	case Allow:
 		return gatePlan{through: LetThrough{Kind: ThroughRule, Rule: rule, UserRule: rule != nil && rule.fromUser}}
 	case Confirm:
-		var batch *batchKey // the batch whose first card this is (write_policy_gate.go)
+		var batch *batchOwner // the batch whose first card this is (write_policy_gate.go)
 		// A declared write policy may let it through without a card (the hub's ledger guard) or join a batch the user
 		// already allowed, only when nothing else asks for a card (policyFor).
 		// The ledger's content stays in the hub, so the outbound privacy review is not asked for it; a batch's may
@@ -477,8 +489,10 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 							Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"}), 0)
 						return gatePlan{result: &res}
 					}
-				case pol.batches.open(key):
-					batch = &key
+				default:
+					if g := pol.batches.open(key); g != nil {
+						batch = &batchOwner{key: key, grant: g}
+					}
 				}
 			}
 			notice = batchNotice(ctx, name, w.resource)
@@ -491,7 +505,7 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		if batch != nil {
 			// Describe failed or guarded auto-confirm let the call through without a card: close the pending batch
 			// without opening a user-approved batch grant.
-			pol.batches.settle(*batch, false, "", batchNow())
+			pol.batches.settle(batch.key, batch.grant, false, "", batchNow())
 		}
 		return plan
 	}

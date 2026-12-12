@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -39,6 +41,7 @@ const (
 	cutoverNext     = "persona-cutover-drill-build-2"
 	cutoverToken    = "cutover-drill-access"
 	cutoverFixture  = "PERSONA_CUTOVER_DRILL_CANDIDATE"
+	cutoverPolicy   = "PERSONA_CUTOVER_DRILL_POLICY"
 )
 
 func referenceBuild(stamp string) update.Build {
@@ -81,7 +84,8 @@ func runCutoverFixture() (int, bool) {
 	case "hub":
 		switch os.Args[2] {
 		case "preflight":
-			err = installupgrade.ServeHubPreflightWithRegistry(ctx, os.Stdin, os.Stdout, build.Number, referenceSplitRegistry(), referenceSplitCompatibility)
+			err = installupgrade.ServeHubPreflightWithRegistry(ctx, os.Stdin, os.Stdout, build.Number,
+				[]byte(os.Getenv(cutoverPolicy)), referenceSplitRegistry(), referenceSplitCompatibility)
 		case "run":
 			err = Serve(ctx, build)
 		case "slot":
@@ -266,11 +270,6 @@ func TestReferenceHubBuiltinSplitTableCutover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Publishing a launcher keeps the release fixture small even when the test program has race instrumentation.
-	// The launcher execs the candidate Hub in the same process that the real Edge or Watchdog starts.
-	launcher := []byte("#!/bin/sh\nexport " + cutoverFixture + "=" + cutoverNext + " GORACE=atexit_sleep_ms=0\nexec '" + strings.ReplaceAll(exe, "'", "'\"'\"'") + "' \"$@\"\n")
-	compressed := gz(launcher)
-	digest := fmt.Sprintf("%x", sha256.Sum256(launcher))
 	previous := append(binary, cutoverPrevious...)
 
 	for _, tc := range []struct {
@@ -284,7 +283,12 @@ func TestReferenceHubBuiltinSplitTableCutover(t *testing.T) {
 		{name: "committed_restore_starts_previous_program", hub: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runSplitTableDrill(t, base, previous, compressed, digest, tc.hub, tc.dumpFails, tc.assertFails, tc.noEdge)
+			// Publishing a launcher keeps the release fixture small even when the test program has race instrumentation.
+			// The launcher execs the candidate Hub in the same process that the real Edge or Watchdog starts.
+			launcher := []byte("#!/bin/sh\nexport " + cutoverFixture + "=" + cutoverNext + " GORACE=atexit_sleep_ms=0\nexport " +
+				cutoverPolicy + "='" + drillRequirements(tc.hub) + "'\nexec '" + strings.ReplaceAll(exe, "'", "'\"'\"'") + "' \"$@\"\n")
+			digest := fmt.Sprintf("%x", sha256.Sum256(launcher))
+			runSplitTableDrill(t, base, previous, gz(launcher), digest, tc.hub, tc.dumpFails, tc.assertFails, tc.noEdge)
 		})
 	}
 }
@@ -326,12 +330,7 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 	if err := os.WriteFile(target, previous, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	listener.Close()
+	address := drillAddress(t)
 	source := drillPublisher(t, includeHub, compressed, digest)
 	config, err := json.Marshal(map[string]any{
 		"listen": address, "public_url": "http://" + address, "token": cutoverToken, "database_url": hubURL,
@@ -458,14 +457,18 @@ func runSplitTableDrill(t *testing.T, base string, previous, compressed []byte, 
 	waitDrillFile(t, filepath.Join(root, "manager-v1.0.0"), "first,last")
 }
 
+func drillRequirements(includeHub bool) string {
+	if includeHub {
+		// This branch exercises failure after both receipts committed. The fixture's Hub still requires generation 1.
+		return `{"format":1,"hub_from_generation":1,"manager_from_generation":1}`
+	}
+	return `{"format":1,"manager_from_generation":1}`
+}
+
 func drillPublisher(t *testing.T, includeHub bool, compressed []byte, digest string) string {
 	t.Helper()
 	build := referenceBuild(cutoverNext)
-	requirements := `{"format":1,"manager_from_generation":1}`
-	if includeHub {
-		// This branch exercises failure after both receipts committed. The fixture's Hub still requires generation 1.
-		requirements = `{"format":1,"hub_from_generation":1,"manager_from_generation":1}`
-	}
+	requirements := drillRequirements(includeHub)
 	file := update.File{Name: "personad-linux-" + runtime.GOARCH + ".gz", Size: int64(len(compressed)),
 		SHA256: fmt.Sprintf("%x", sha256.Sum256(compressed)), BinarySHA256: digest}
 	file.Served = update.ThisEdition.Served(file.Name)
@@ -656,6 +659,31 @@ func checkDrillOldRows(t *testing.T, managerURL string) {
 	if err := d.QueryRow(t.Context(), `SELECT string_agg(body, ',' ORDER BY id) FROM upgrade_drill_entries`).Scan(&data); err != nil || data != "first,last" {
 		t.Fatalf("predecessor data = %q: %v", data, err)
 	}
+}
+
+// drillAddress is a free loopback address for the reference Hub, which binds it only after its config is written. A port
+// from 127.0.0.1:0 is in the kernel's ephemeral range, which every :0 listener and outgoing connection of the tests
+// beside this one draws from: under the canary's load one took it first and the Hub exited at once ("bind: address
+// already in use", #28050). A port below that range, chosen at random and checked free, is left to fixed-port listeners.
+func drillAddress(t *testing.T) string {
+	t.Helper()
+	low, high := 10000, 32767 // below Linux's default ephemeral range (32768-60999) and macOS's (49152-65535)
+	if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
+		if f := strings.Fields(string(b)); len(f) == 2 {
+			if first, err := strconv.Atoi(f[0]); err == nil && first-1 > low {
+				high = min(high, first-1)
+			}
+		}
+	}
+	for range 100 {
+		address := fmt.Sprintf("127.0.0.1:%d", low+rand.IntN(high-low+1))
+		if listener, err := net.Listen("tcp", address); err == nil {
+			listener.Close()
+			return address
+		}
+	}
+	t.Fatal("no free loopback port below the ephemeral range")
+	return ""
 }
 
 type drillProgram struct {

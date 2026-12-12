@@ -11,7 +11,7 @@ import persona.core.contracts.TodoAgent
 /** How the Agent came to the task: started for it, already running, or closed and resumed by the hand-off. */
 enum class HandoffWake { Created, Active, Resumed }
 
-/** What one card stands for. Flat, so a list of them compares field by field. */
+/** What one card stands for, including the launch binding while the session is starting. */
 data class AgentHandoff(
     /** Unique among the cards of one feed line. */
     val key: String,
@@ -32,7 +32,72 @@ data class AgentHandoff(
     /** The task has no Agent and never will: closed before one started, or removed since. */
     val ended: Boolean = false,
     val placementWait: String? = null,
+    val binding: HandoffBinding? = null,
+    /** The linked Agent's reported kind, when known before its session is listed. */
+    val reportedAgent: String? = null,
+    /** A plan/feed named this missing to-do; the chat asks for an immediate list read while it is absent. */
+    val missingTodoId: String? = null,
+    val todoWriteSeq: Long? = null,
 )
+
+/** The list facts used before a missing to-do may be called deleted. */
+data class HandoffTodoSync(
+    val loaded: Boolean,
+    val syncedWriteSeq: Long = 0,
+    val refreshPending: Boolean = false,
+    val legacyRefetchDone: Boolean = false,
+    val legacyElapsedMs: Long = 0,
+)
+
+enum class MissingTodoState { Gone, Starting, PlacementWait }
+
+const val HANDOFF_TODO_LEGACY_GRACE_MS = 2_000L
+
+/**
+ * A missing row is not deletion proof: placement waits win, a read in flight keeps the card starting, and a current
+ * hub must have read a list at least as new as the card's write. Older hubs use an explicit refetch plus a grace window.
+ */
+fun missingTodoState(
+    todoId: String?,
+    entryWriteSeq: Long?,
+    placementWait: String?,
+    sync: HandoffTodoSync,
+): MissingTodoState {
+    if (!placementWait.isNullOrBlank()) return MissingTodoState.PlacementWait
+    if (todoId.isNullOrBlank() || !sync.loaded || sync.refreshPending) return MissingTodoState.Starting
+    if (entryWriteSeq != null && entryWriteSeq > 0 && sync.syncedWriteSeq > 0) {
+        return if (sync.syncedWriteSeq >= entryWriteSeq) MissingTodoState.Gone else MissingTodoState.Starting
+    }
+    return if (sync.legacyRefetchDone && sync.legacyElapsedMs >= HANDOFF_TODO_LEGACY_GRACE_MS) {
+        MissingTodoState.Gone
+    } else {
+        MissingTodoState.Starting
+    }
+}
+
+/** The launch binding reported by the hub when it dispatched the task. */
+data class HandoffBinding(
+    val role: String?,
+    val agent: String?,
+    val launcher: String?,
+    /** The role handle the launch recorded, when it gave one: the live role catalog may know its display name. */
+    val handle: String? = null,
+) {
+    companion object {
+        internal fun of(preset: String?, displayName: String?, agent: String?, runtime: String?, launcher: String?): HandoffBinding? {
+            val handle = preset.present()
+            val role = handle?.let { displayName.present() ?: it }
+            val kind = dispatchAgentKind(agent) ?: dispatchAgentKind(runtime)
+            val source = launcher.present()
+            return if (role == null && kind == null && source == null) null else HandoffBinding(role, kind, source, handle)
+        }
+
+        private fun String?.present() = this?.trim()?.takeIf(String::isNotEmpty)
+    }
+}
+
+private fun dispatchAgentKind(raw: String?): String? =
+    raw?.trim()?.takeUnless { it.isEmpty() || it.equals("unknown", ignoreCase = true) }
 
 /** A plan task, for its title and error before the to-do arrives (or after it was removed). */
 data class PlannedHandoff(
@@ -40,7 +105,9 @@ data class PlannedHandoff(
     val title: String,
     val error: String? = null,
     val todoId: String? = null,
+    val todoWriteSeq: Long? = null,
     val placementWait: String? = null,
+    val binding: HandoffBinding? = null,
 )
 
 /** How long after a task's first Agent another counts as handed off with it. */
@@ -78,6 +145,7 @@ fun taskHandoffs(
     plans: Map<String, TaskPlan>,
     loaded: Boolean = true,
     hasOlderTodos: Boolean = false,
+    sync: HandoffTodoSync = HandoffTodoSync(loaded),
 ): List<AgentHandoff> {
     val started = todo?.agents.orEmpty().filter { it.startError.isNullOrBlank() && it.sessionId.isNotBlank() }
     val shown = agentsOfThisHandoff(started)
@@ -91,11 +159,19 @@ fun taskHandoffs(
                 sessionId = agent.sessionId,
                 agentTitle = agent.title,
                 todoId = todo.id,
+                binding = planned?.binding,
+                reportedAgent = dispatchAgentKind(agent.agent),
             )
         }
     }
     val failure = (todo?.let { whyNotStarted(it, plans) } ?: planned?.error)?.trim()?.takeIf { it.isNotEmpty() }
-    val ended = failure == null && if (todo != null) todo.doneAt != null else planned?.todoId != null && loaded
+    val missingState = if (todo == null && planned?.todoId != null) {
+        missingTodoState(planned.todoId, planned.todoWriteSeq, planned.placementWait, sync)
+    } else {
+        null
+    }
+    val gone = missingState == MissingTodoState.Gone
+    val ended = failure == null && if (todo != null) todo.doneAt != null else gone
     return listOf(
         AgentHandoff(
             key = todo?.let { "todo:${it.id}" } ?: planned?.key ?: "task",
@@ -105,6 +181,9 @@ fun taskHandoffs(
             failure = failure,
             ended = ended,
             placementWait = planned?.placementWait?.takeIf { !ended && failure == null },
+            binding = planned?.binding,
+            missingTodoId = if (todo == null) planned?.todoId else null,
+            todoWriteSeq = planned?.todoWriteSeq,
         ),
     )
 }

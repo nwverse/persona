@@ -1,4 +1,5 @@
 import { t } from "../../../i18n";
+import type { CapabilityContribution, CapabilityModuleLifecycle } from "../../../lib/capabilities-catalog-wire";
 import type { ChannelDetail } from "../../../lib/channels";
 import type { HubConnector } from "../../../lib/connectors";
 import type { IntegrationConfigurationGroup, IntegrationKind, IntegrationSectionKind } from "../../../lib/integrations-projection-wire";
@@ -12,12 +13,15 @@ export interface IntegrationDetailModel {
   ref: IntegrationResourceIdentity;
   item?: IntegrationItem;
   moduleOff?: boolean;
+  moduleLifecycle?: CapabilityModuleLifecycle;
+  contributions?: readonly CapabilityContribution[];
   status?: { text: string; tone: IntegrationTone };
   canShow(section: IntegrationSectionKind, kind?: IntegrationKind): boolean;
   canEdit(section: IntegrationSectionKind, kind?: IntegrationKind, id?: string): boolean;
   relatedIds(section: IntegrationSectionKind, kind: IntegrationKind, idsFromDomain: readonly string[]): readonly string[];
   externalSources(idsFromDomain: readonly string[], kind?: IntegrationKind): readonly string[];
   configurationGroups: readonly IntegrationConfigurationGroup[];
+  editableConfigurationGroups: readonly IntegrationConfigurationGroup[];
   configurationUnavailable?: boolean;
   credentialsReadOnly?: boolean;
   readConnectors(client: ScopedAssistantClient, fresh?: boolean): Promise<HubConnector[]>;

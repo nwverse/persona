@@ -68,6 +68,29 @@ class HttpTasksApiTest {
         }
     }
 
+    @Test fun compactHandoffPreviewAndConfirmationKeepTheSameOperationAndReadRefusedReceipt() = runBlocking {
+        MockWebServer().use { server ->
+            val api = api(server)
+            server.enqueue(MockResponse().setBody("""{"handoffs":[{"id":"saved","summary":"Prior handoff"}]}"""))
+            assertEquals("saved", api.todoHandoffs("todo/one").single().id)
+            assertEquals("/api/v1/todos/todo%2Fone/handoffs", server.takeRequest().path)
+            val rerun = persona.core.contracts.api.TodoHandoffRequest("same-operation", tier = "review", rerun = true)
+            server.enqueue(MockResponse().setBody("""{"handoff":{"id":"preview","summary":"Check the notes"}}"""))
+            assertEquals("Check the notes", api.requestTodoHandoff("todo/one", rerun.copy(preview = true)).summary)
+            val preview = server.takeRequest()
+            assertEquals("POST", preview.method)
+            assertEquals("/api/v1/todos/todo%2Fone/handoff", preview.path)
+            assertEquals("""{"operation_id":"same-operation","tier":"review","rerun":true,"preview":true}""", preview.body.readUtf8())
+            server.enqueue(MockResponse().setResponseCode(409).setBody(
+                """{"error":"Refused","handoff":{"id":"saved","delivery_status":"rejected","delivery_error":"Computer offline"}}""",
+            ))
+            val refused = api.requestTodoHandoff("todo/one", rerun)
+            assertEquals(persona.core.contracts.api.HandoffDeliveryStatus.Rejected, refused.deliveryStatus)
+            assertEquals("Computer offline", refused.deliveryError)
+            assertEquals("""{"operation_id":"same-operation","tier":"review","rerun":true}""", server.takeRequest().body.readUtf8())
+        }
+    }
+
     @Test fun aDecisionIsAnsweredThroughTheAcceptRouteWithItsOptionOrResponse() = runBlocking {
         MockWebServer().use { server ->
             val askedAt = "2026-11-01T09:00:00.123Z"
@@ -411,14 +434,48 @@ class HttpTasksApiTest {
 
     @Test fun startingAnEditedPlanSendsItsTasks() = runBlocking {
         MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"plan":{"id":"p","state":"started","tasks":[
+                {"title":"Original","prompt":"Check the result","machine":"box","cwd":"/w/app",
+                    "resolved":{"preset":"review","agent":"codex"},"dispatch":{"tier":"review","launcher":"default"}}
+            ]}}"""))
             server.enqueue(MockResponse().setBody("""{"plan":{"id":"p","state":"started","tasks":[]}}"""))
-            server.enqueue(MockResponse().setBody("""{"plan":{"id":"p","state":"started","tasks":[]}}"""))
-            api(server).startPlan("p", false)
+            val task = api(server).startPlan("p", false).tasks.single()
+            assertEquals("codex", task.resolved?.agent)
+            assertEquals("review", task.resolved?.preset)
+            assertEquals("default", task.dispatch?.launcher)
             assertEquals("""{"remember":false}""", (server.takeRequest().body.readUtf8()).zhAny())
-            api(server).startPlan("p", true, listOf(persona.core.contracts.PlanTask(title = "改标题", prompt = "先看看", machine = "mac", cwd = "/w/app")))
-            val body = server.takeRequest().body.readUtf8()
-            assertTrue(body, body.contains("\"tasks\":[{\"title\":\"改标题\",\"prompt\":\"先看看\",\"machine\":\"mac\",\"cwd\":\"/w/app\"}]"))
-            assertTrue(body, body.contains("\"remember\":true"))
+            api(server).startPlan("p", true, listOf(task.copy(title = "Edited title")))
+            assertEquals(
+                """{"tasks":[{"title":"Edited title","prompt":"Check the result","machine":"box","cwd":"/w/app"}],"remember":true}""",
+                server.takeRequest().body.readUtf8(),
+            )
+        }
+    }
+
+    @Test fun feedCarriesPlanAndDirectStartMetadataBeforeTheSessionsExist() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"items":[
+                {"id":"f-plan","kind":"plan","ref":"p","body":{"plan":{"id":"p","state":"started","tasks":[
+                    {"title":"Inspect the result","resolved":{"preset":"inspect","agent":"claude","channel":"launcher"}}
+                ]}}},
+                {"id":"f","kind":"task","ref":"todo","at":"2026-11-03T10:00:00Z","body":
+                    {"preset":"review","preset_display_name":"Review","agent":"codex","runtime":"codex",
+                     "launcher":"gateway"}}
+            ]}"""))
+            val items = api(server).feed("conversation", null).items
+            val resolved = items[0].plan?.tasks?.single()?.resolved
+            assertEquals("inspect", resolved?.preset)
+            assertEquals("claude", resolved?.agent)
+
+            val item = items[1]
+            assertEquals("task", item.kind)
+            assertEquals("todo", item.ref)
+            assertEquals("2026-11-03T10:00:00Z", item.at)
+            assertEquals("review", item.field("preset"))
+            assertEquals("Review", item.field("preset_display_name"))
+            assertEquals("codex", item.field("agent"))
+            assertEquals("codex", item.field("runtime"))
+            assertEquals("gateway", item.field("launcher"))
         }
     }
 

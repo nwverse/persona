@@ -2,6 +2,16 @@
 
 > 实现与本地隔离验证清单。基线为 `39a706a338`；改名提交为 `5969be6293`。验收范围为服务端、脚本、网页及 Android 协议／逻辑；原生系统升级边界另由 #6152／#6192 验证。本清单不授权部署、上传或恢复发布循环。
 
+## Persona chat totals (#26180)
+
+The main-space assistant response may include `sidebar.unarchived_chat_count`; `assistant_settings` broadcasts carry
+that same manager-scoped object after chat inventory changes. The object is optional, but its integer count is not:
+zero means no matching chats, not an older manager. Old managers omit the object. The existing settings event crosses
+old hubs unchanged; old clients ignore the optional payload and retain their normal settings refresh. New clients
+apply a count-only settings event without reloading. The web falls back to its existing unarchived conversation list
+only for a missing/null object or count, never for zero. Native clients must omit the number when absent. A sidebar push received during an assistant
+read wins over that older response. Keep this compatibility path while older managers remain supported.
+
 ## 协商规则（各端共同遵循）
 
 - 新 hub 在认证后的 `hello.features` 与受保护的 health 能力中报告 `persona_contracts_v1`；app 可在 WebSocket URL 的 `features` 或 `client_hello.features` 中报告同名能力。
@@ -67,8 +77,37 @@ checks, and projection parity on its own schedule. Domain endpoints serve both m
 | `target_override` | Optional detail metadata. Clients can display `topics`, `groups_and_topics`, or `threads` as the precedence hint. Older clients can still edit the default target and follow `settings_url` to `settings/plugins/<id>` or `settings/connectors/feishu-bot`. |
 | `configuration.*.section` | A manifest property can group a field under `connection`, `channel`, `inbox`, or `advanced`. Omitted or empty keeps the existing form valid. Older clients ignore the returned form hint. Extensions declaring the hint need a matching minimum hub version in `engines.persona` for install-time validation. |
 | `integrations_projection_v1` | A connected assistant names it in `manager.hello`. A hub that serves the projection publishes `integrations_projection_v1: true` on that assistant's entry in `GET /api/v1/managers`. With the field absent, use the existing settings reads for the same assistant. Older clients keep their existing read and write routes. |
+| `capabilities_catalog_v1` | An updated hub exposes this on the selected assistant's manager roster entry when its live capability list includes it. Use the catalog and detail at `/api/v1/assistant/capabilities` with full access. If the roster flag is absent for an online assistant, use its existing Integrations and Modules reads. A refusal or outage stays with that assistant. Scoped guest probes keep their original response. |
 | Projection `credentials_read_only` and `subscription_alert` | Older clients can ignore both optional fields. The existing `edit: settings` value keeps bot controls available for file-managed credentials. With an older assistant, use its reported `edit` and use the returned availability for the catalog status. |
 | Admin extension assistant selector | An absent `X-Persona-Manager` header and `manager` query parameter keep the existing default-assistant behavior. Valid selectors use the existing manager roster and header precedence. The hub rejects an invalid or unknown selected assistant before forwarding. |
+
+### Settings approval presentation
+
+Settings approval interactions may include a display-only `tool_input.settings_diff` object (version `1`).
+It has localized labels and ordered groups with candidate rows, before/after fields, or a plain note. Its presence does
+not alter the interaction or the answer. Older clients keep using `summary` and the existing tool input. Clients that
+understand the projection fall back if it is missing, malformed, or has an unknown version. Sensitive settings keep
+their existing redacted representation without a structured diff.
+
+### Settings v2 graduation
+
+A GA Manager returns `settings_v2: true` in every assistant profile and successful `PUT` or `PATCH` receipt from
+`/api/v1/assistant`, including `labs_seen` receipts. Older Web, iOS, and HarmonyOS clients can use the same field
+to choose the Settings layout. Current Web, iOS, Android, and HarmonyOS clients open their Settings home without
+waiting for the profile. iOS still decodes the optional field for mixed-version responses.
+[#27231](https://github.com/nwverse/persona/issues/27231)
+
+| Operation | Mixed-version behavior |
+| --- | --- |
+| Write `settings_v2: true`, `null`, or omit the field | Explicit `true` still requires the owning Manager and a full role. The Manager ignores the compatibility value and applies any other settings in the patch. A patch with no other settings returns the profile without a save or settings refresh. |
+| Write `settings_v2: false` | The Manager checks type, target, and role as before. An authorized patch with explicit `false` is rejected in full with HTTP 409 and `code: "settings_v2_graduated"` in the standard API error body. |
+| Send `"settings_v2"` in `labs_seen` | Older clients can send it alongside other Labs IDs. The Manager accepts it as an ordinary receipt ID. |
+| Roll back the Manager binary | The old binary reads its original saved Labs preference. A GA Manager keeps the stored false, unset, and true states for rollback. |
+| Prepare a Node | The GA Manager still sends `settings_v2: true` in `assistant.prepare` for older Nodes. A Node advertising `assistant_settings_skill_default` in `node.info` selects the built-in `persona-settings` skill when the field is omitted, `null` or `true`. Explicit `false` disables only the built-in for that workspace. |
+
+This optional capability describes the default, not proof of installation. User and extension skills still take
+precedence, and the second runtime gets a link only when the managed copy is present. Without the capability, a
+Manager cannot assume the Node selects the built-in on omission. The Node protocol floor is unchanged.
 
 ### Single-session existence probes
 
@@ -99,6 +138,7 @@ the node answers from the sending tool calls in the transcripts on its disk (its
 | New manager and older node | The node answers `unknown method`: that computer's lines with no sender are `unverified`, never counted as the owner's; the lines other evidence settles keep their source. |
 | Older manager and new node | The method is never called. |
 | Timeout, a search stopped at its deadline, another error | As an older node for that computer's lines, and the computer is named under `incomplete`. |
+| A line under six runes asked with `delivered` (#28730), and a node before it | The node ignores the field and counts every call in the short lookback carrying the words: a short line may be taken for an Agent's, never the other way round. A node before it does not look its own short lines up either, so the manager judges them `unverified` and keeps none until that node is updated. |
 
 ### Sessions started by Persona
 
@@ -110,11 +150,19 @@ Session state carries optional `external_resume` and `launch_transcript` provena
 `state.load` also returns `older_persona_starts`, a list of session and transcript IDs outside the full session-state
 window. Enabling the option on a connected node includes that list in the partial `node.configure` update.
 `GET` and `PUT /api/v1/machines/{mid}/persona-session-filter` return `{on, source}` (`"machine"` when set on that
-computer, `"default"` when inherited). They are a devices manager's routes (`devicewire.Routes`): the hub relays them
+computer, `"default"` when inherited). When the filter is on and the hub has fresh node accounting, the GET also
+returns optional `hidden_count` and `total_count` (the node's `persona_filter` accounting from `sessions.list`:
+`total` is the full inventory and `hidden` the rows the filter hides). The fields are pointer/omitempty: an explicit
+`0` means the node reported zero hidden sessions, while an absent field means the count is unknown (an older node
+that omits `persona_filter`, a node that has not listed since reconnect, or an offline computer); clients render the
+chip without a number in that case. Older hubs do not send these fields at all, and older nodes do not send
+`persona_filter`. They are a devices manager's routes (`devicewire.Routes`): the hub relays them
 by `{mid}` to that computer's manager (404 when the computer does not exist, 503 `assistant_offline` while its manager
 is away). `PUT` accepts `{on}` from a full-credential device, saves that computer's choice in manager settings
 (`agents.persona_started_sessions_only/<machine id>`), applies `node.configure` immediately to that computer's node
-alone, and broadcasts `persona_session_filter` carrying `machine_id`. Precedence for each computer is its own setting,
+alone, refreshes the hidden-count accounting with a fresh `sessions.list`, and broadcasts `persona_session_filter`
+carrying `machine_id` once for the switch and again after the counts refresh so an open Work chip refetches the
+count. Precedence for each computer is its own setting,
 then the legacy manager-wide default (`agents.persona_started_sessions_only`), then its config file default
 (`machines[].persona_started_sessions_only`), so existing computers keep their prior behavior on upgrade until
 changed. No node binary change is required because `node.configure` is already per node.
@@ -198,7 +246,7 @@ and normalized to `persona_settings`, so an old direct call still runs without p
 
 The shared `mcp.json` at the node directory (`~/.persona/mcp.json`) is the `--mcp-config` every Claude Code Agent
 start and herdr resume carries (`Node.agentMCPConfig`); the Paseo bridge reads the same file beside the runtime
-socket. It now follows the same snapshot rule as the assistant's per-process configuration (ST3a, issue #23568):
+socket. It now follows the same snapshot rule as the assistant's per-process configuration (issue #23568):
 at every Claude Agent start the node rewrites just this file from `hubSupportsPersonaContracts()`, and the start's
 `--allowedTools` list (`agentAllowedToolsWith`) uses the identical selection, so the registered namespaces and the
 permission rules never diverge. With the announcement present the file contains only the `persona` server and the
@@ -209,7 +257,7 @@ dual file as the safe default for a first connection.
 
 A SIGHUP or deploy hot restart replaces the resident Node process; the fresh process starts with the capability
 atomic false and its startup config write could otherwise briefly rewrite the previously confirmed single-namespace
-file back to the dual form before the new `node.configure` arrives (the ST3a HUP boundary). The node therefore
+file back to the dual form before the new `node.configure` arrives (the reload boundary). The node therefore
 keeps a small regenerable seed cache, `~/.persona/hub-capabilities.json` (`hub_capability_snapshot.go`), of the
 last snapshot every `node.configure` confirmed. `New` seeds `hubSupportsPersonaContracts()` from that cache, so the
 replacement's startup `mcp.json` write keeps the confirmed policy and no dual-entry window appears; the first
@@ -222,7 +270,7 @@ generated form and `--fix` writes the dual form when the file is missing or matc
 OffLauncher path matching (`mcpConfigsHold` against `agentMCPConfig`) are unchanged, so launcher detection and
 automatic resumes behave exactly as before in both policies.
 
-**Fold-only legacy alias (ST3c).** When the dual registration is generated, the `jarvis` alias entry is a cloned
+**Fold-only legacy alias.** When the dual registration is generated, the `jarvis` alias entry is a cloned
 registration whose process environment carries `PERSONA_MCP_ALIAS=1` (`compat.MCPRegistrationServers`); the
 canonical `persona` entry is never marked and the two entries do not share an environment map. A `personad mcp`
 process started with that marker (`mcpserver.foldAliasMode`) advertises exactly the two fixed meta-tools
@@ -233,7 +281,7 @@ tool name and run the same `mcp.call` chain, gates and statistics. Without the m
 unchanged. The marker is a Persona-internal process variable read only by `personad mcp`; it is never sent to a
 model request and is not one of the client environment variables the folding design forbids adding.
 
-**Folded meta-call approval equivalence (ST3b).** When tool folding is active, an Agent's Claude Code sees the two
+**Folded meta-call approval equivalence.** When tool folding is active, an Agent's Claude Code sees the two
 meta-tools (they are deliberately absent from `--allowedTools`, so every meta call reaches the PermissionRequest
 hook). The node hook (`node/hooks.go`) unpacks the `persona_tool_call` / `persona_call` envelope with the shared
 pure mapping `compat.FoldInnerCall` / `FoldCanonicalName` and builds the card from the real inner tool name and
@@ -257,6 +305,12 @@ run under the unpacked original name, so the security boundary is unchanged.
 Registration and historical recognition are separate: transcript readers, task completion and supervision folding
 continue accepting `mcp__persona__*` and `mcp__jarvis__*` forever. Extension namespaces and their permission rules are
 unchanged. Guest allow lists remain restricted to their configured tools; namespace selection grants no extra tools.
+
+### Agent third-party MCP exposure rollout (#29958)
+
+The Agent MCP exposure policy is node-local: it adds no session-start field, node capability or hub feature, so an old hub with a new Node and a new hub with an old Node keep their existing RPC contract. A new Node enforces the configured policy only on native Claude Code terminal starts. An old Node ignores the policy file and continues inheriting user/project MCP registrations; a new Node talking to an old hub still protects a newly started session because the decision needs no hub data.
+
+The session-state row gains optional `mcp_policy`. A new manager stores it as opaque node state and returns it on `state.load`; an old Node ignores the unknown field. An older manager's typed state record does not know the field and therefore drops it: after a Node restart against that older manager the row is treated as legacy `inherit` until the manager is upgraded, while resumes within the same Node process retain the in-memory policy. A row without the field means `inherit` on resume, preserving sessions started before the upgrade. A new session records its resolved policy before its first launch and keeps it through resume, launcher switch and herdr restore. Removing the policy file never widens an existing session: its recorded allowlist remains until a new Agent is started. Other runtimes are currently unchanged, as recorded in [the Claude integration support matrix](../integrations/claude-integration.md#third-party-mcp-exposure-for-agents-29958).
 
 ### Conditional automatic stop
 
@@ -533,7 +587,7 @@ pair), and `CombinationVerdict.launcher` and `LastGoodSpec.launcher` are gone; t
 hub, and the apps never read them. Segments written before carry an empty `runtime` and `channel` and are read through
 their launcher.
 
-### Read-only execution aliases during P7
+### Read-only execution aliases during rollout
 
 `POST /api/v1/sessions` now accepts `runtime` and `channel`: the Hub relays them to the manager, which validates
 them and supplies the legacy launcher and `exec` for the node. An older client still submits only a launcher.
@@ -543,7 +597,7 @@ The Hub retains these two output projections during the rolling-upgrade window: 
 `ExecutionRules.aliasSpec` and `aliasFor` still read the catalog projection, and older clients and
 `personad launch <alias>` need the managed channel aliases described above. They are not writable configuration or
 a second routing authority. Remove the projections after those clients migrate and one compatibility version has
-elapsed; P7 alone provides no evidence that the window has elapsed. Apple does not declare `ExecutionCatalog`.
+elapsed; the alias state alone provides no evidence that the window has elapsed. Apple does not declare `ExecutionCatalog`.
 
 An unlisted literal `default` in an execution spec is read as an empty model, so the target launcher/runtime chooses
 its own default. A channel explicitly listing that model ID keeps its declared meaning at validation. Codex launch
@@ -677,6 +731,18 @@ headline on notifications and expired to-dos.
 | New client, older manager or legacy question | With the fields absent, the existing question display and answer flow apply. Callers use the new fields when advertised by the current tool catalog. |
 | Older and newer nodes or runtimes, new manager | Only the manager's `ask_user` accepts previews. New nodes and the manager discard them at runtime and node ingress. |
 
+### Question option previews
+
+`questions[].options[].preview` is an optional field on question interactions (protocol.md, "Option previews"). It
+needs no feature flag: it is additive and every pair below keeps the existing answer flow, which keys answers by the
+question text and the option label.
+
+| Pair | What happens |
+| --- | --- |
+| Older client, new hub | The client ignores the field and shows the options with their labels and descriptions, as before. |
+| New client, older node or hub | The field is absent and the options show as before. A node before it drops the preview it reads from Claude Code's hook or T3 Code; a hub or manager before it drops the field when it re-encodes the card. |
+| Older hub, new manager | Notifications from the older hub may still offer one-tap answers for a question whose options carry previews. |
+
 ### UI v15 negotiation
 
 The View schema adds `visible` on sections and components, `label` and `tone` on graph edges, graph `steps`, and
@@ -692,6 +758,20 @@ client's `context.ui_version`, with version 1 assumed if omitted.
 
 An earlier manager may reject a decision attachment with new fields or a graph. Use ordinary question text and options
 as the portable source of the decision. See [UI v15 visibility, graphs, and tables](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables).
+
+### UI v17 charts (#30085)
+
+The View schema adds optional chart fields: `reference_lines`, `reference_bands` and `right_unit` on a chart, `kind` and
+`axis` on a series, and `missing` on a point. A point's `value` stays a required number; a missing point carries 0,
+and the hub fills that 0 in when a producer leaves the value out. The UI version still comes from the client's
+`context.ui_version`, with version 1 assumed if omitted.
+
+| Pair | What happens |
+| --- | --- |
+| Client advertising 17, v17 hub | Extension views carry the new chart fields after validation. |
+| Client advertising up to 16, v17 hub | Extension fitting removes the new fields. It leaves out, in every series, the labels where any series has a missing point, and turns a chart with no label left into a text item. A chart with mixed series kinds or a right-axis series becomes one chart per (axis, kind) group: left before right, each axis in the order of its first series, the right charts in `right_unit`, keys suffixed `#1`, `#2`. Earlier fallbacks still apply, such as an area drawn as a line below 6. |
+| Client advertising 17, hub up to 16 | The hub negotiates to its own supported version. Its schema refuses a view that carries the new fields, so producers write them only for a v17 hub. |
+| Native stream protocol 1 | The stream input keeps its narrower chart vocabulary and rejects the new fields. Fitting applies the older-client chart fallback regardless of the client's UI version. |
 
 ### A live card pinned to the top of its conversation (#23000)
 
@@ -767,6 +847,10 @@ side is the next step of #22393.
 | New node, manager that does not take them, or an older manager | No `owner_lines_v1`: the node reads and sends nothing, and writes no file. A full `node.configure` without the field turns it off; what it had queued waits for a manager that takes the lines again (at most 2,000 lines, 7 days). |
 | Older node, manager that takes the lines | The node announces no `owner_lines_v1`, so it is sent no partial `node.configure` (one it would read as an update of nothing, and reset its Claude directories with) and sends nothing. |
 | Any hub | Unchanged: the request never reaches it, and `manager_features` is the manager's own field of `node.configure`. |
+| New node, manager from before the `program` mark (#29255) | A program's `claude -p` prompt carries a mark the manager does not know, which it reads as `unverified`: the line is not kept, as the newer manager does not keep it. |
+| Older node, manager that knows `program` | No line carries the mark: a program's prompt is judged as before, and may be kept as `owner_typed`. |
+| New node, manager from before `reply` (#29254) | The manager ignores the field: the line is kept as before, without the reply. |
+| Older node, manager that keeps `reply` | No line carries one: the column stays empty and the triage shows the line as before. |
 
 ### Titles of new sessions in Claude's desktop app (#13728)
 
@@ -971,14 +1055,15 @@ On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer
 ### The owner's close while an Agent still runs (#25811)
 
 Done or Pass pressed in an app closes the task at once; the manager no longer asks through a permission card in the
-main chat. The success reply carries an optional `still_running` (`TodoStillRunning`) on `PATCH /todos|tasks/{id}`,
-`POST /todos/{id}/accept` and `POST /todos/{id}/asks/{ask}/answer`. No new route or capability.
+main chat. The success reply carries an optional `still_running` (`TodoStillRunning`) on `PATCH /todos|tasks/{id}` and
+`POST /todos/{id}/accept`. No new route or capability.
 
 | Pair | What happens |
 | --- | --- |
 | New client, new manager | The task closes at once; the client says what its Agent still runs, with View and Undo. |
 | New client, older manager | The manager still raises its permission card in the main chat and waits up to 45 s; no reply carries `still_running`, so the client says nothing more than it did. |
 | Older client, new manager | The task closes at once; the older client ignores `still_running` and shows its usual "Done". |
+| Asks answer, any versions (#26342) | No reachable manager state emitted `still_running` on `POST /todos/{id}/asks/{ask}/answer`; #26342 removes the member from `TodoAskAnswered`. An older manager never sent it there either, so every client and manager pairing behaves as before; PATCH and `/accept` keep `still_running`. |
 
 ## Outbound sender selection and `outbound_send`
 
@@ -1041,9 +1126,25 @@ Clients adopt the tray entry by entry (#25810 phases 2 to 4); the fallback goes 
 | Older manager reading a task list a newer one saved | The unknown `wake_on` is ignored and dropped when that manager saves the list: the follow-up runs at its time, without waiting for a reply. |
 | Older clients | They ignore `wake_on` on a task, and their edits keep it: no app route sets or clears it. |
 
+## Collaboration roles (`model_roles`)
+
+The manager announces `model_roles` after it registers `GET /api/v1/model-roles` and the role edit routes. The hub advertises the feature only for the default manager. Clients keep the existing model settings and saved profiles when that manager has no roles route. Existing tier fields and candidate aliases remain readable. `display_name` and `prompt` are optional tier fields. A new manager receiving an older profile edit that omits them keeps their stored values. The standalone catalog lives in the additive `model_tiers` setting. Its absence derives defaults from existing model purposes. The shared `assistant.supervise` override retains its existing binding and revision fields, so older managers still read that binding.
+
+The capability advertises support. The selected Assistant's separate `collaboration_roles` Labs setting enables
+the trial (absent or false is off). An older client can omit it in partial settings updates. Disabling the trial
+leaves persisted roles and the supervision purpose binding in place. Existing profile tiers remain available.
+
 ## Apple 端交接
 
 原生协议兼容跟踪 #6192；本地状态与系统身份跟踪 #6152。Apple 的实现应遵循上述能力和字节约定；本清单不替它们宣称 Keychain、Intent、偏好、Shortcut、旧 controls、活动或 watch 在途数据已经验证。
+
+## Handoff for a to-do continuation (#26447)
+
+With the Collaboration roles trial on, new to-do handoffs may include source and target models and roles, `budget`, and omitted-range markers on the existing `source_ranges`. When off, cross-machine and cross-engine continuation use the original bounded text summary. The manager stores the new metadata in an additive column. An old record keeps its original summary and delivery receipt. Older clients ignore the metadata and can still read the saved summary.
+
+A new manager sends the structured handoff inline with the start and an optional `compact_handoff_id`. Older nodes use that same inline summary. A node can import it as a history item into a prepared replacement thread when the runtime supports native import. A method-not-found response keeps the inline block. An ambiguous outcome stops the start for reconciliation using its existing delivery operation, with no inline resend.
+
+The owner handoff POST also accepts optional `rerun: true` with a role. Its artifact uses `strategy: "rerun_original_request"` and `summary` holds the verified opening request. Reruns use the ordinary fresh start on both old and new nodes. Older managers reject the extra request field, and clients surface that response rather than resending as a continuation.
 
 ## Wire corpus
 
@@ -1065,8 +1166,15 @@ tests check them. The test checks both directions:
   At the same protocol version, today's node still announces every capability the release's node announced.
 
 A field removed on purpose is listed in the test's `retiredWireFields`, with the row in this document that covers it.
-After each release, record its corpus with the commands in `server/internal/compatprobe/wire_corpus_test.go` and remove
-the previous corpus. A type added to the corpus is recorded with the next release.
+Record releases with the commands in `server/internal/compatprobe/wire_corpus_test.go`. Keep the `v0.9.1` regression
+corpus alongside `v0.16.0`. A type added to the corpus is recorded with the next release.
+
+The `v0.16.0` app entries come from the tagged Web `client_hello` in `web/src/lib/store.ts` and a Hub built from the
+same tag. Use disposable device and instance IDs, send the frame over an authenticated socket, and capture the Hub's
+hello before any replay. Remove installation IDs, addresses, mesh details and event cursors. With English selected,
+set `manual` to true through `PUT /api/v1/read-settings`, then request `POST /api/v1/hub/update` with no available
+candidate (409). Pass these four JSON values as `app.client_hello`, `app.hello`, `app.read_settings` and
+`app.update_conflict` in the object named by `PERSONA_WIRE_APP_IN`. Never include headers or credentials.
 
 ## 可重复验证
 

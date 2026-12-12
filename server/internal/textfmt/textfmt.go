@@ -7,11 +7,13 @@ package textfmt
 
 import (
 	"fmt"
+	"net/url"
 	"path"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,6 +23,16 @@ func Clip(s string, n int) string {
 		return head + "…"
 	}
 	return s
+}
+
+// ClipMiddle is s's first and last n runes with an ellipsis line between them: a last answer says what was done first
+// and what is left last. Text of at most 2n runes comes back as it is.
+func ClipMiddle(s string, n int) string {
+	if utf8.RuneCountInString(s) <= 2*n {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:n]) + "\n…\n" + string(r[len(r)-n:])
 }
 
 // ClipBytes is s in at most maxBytes bytes of valid UTF-8: as it is when it fits, else cut at a rune boundary, trimmed
@@ -115,6 +127,27 @@ func Short(id string) string {
 		return id[:8]
 	}
 	return id
+}
+
+// validWebURLText is the same bounded URL shape the Assistant uses to extract links from prose.
+var validWebURLText = lazyre.New(`https?://[^\s<>()\[\]"'，。；、）]+`)
+
+// ValidWebURL returns raw trimmed when it is a well-formed http(s) URL with a non-empty host; "" otherwise.
+func ValidWebURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" || validWebURLText.FindString(u) != u {
+		return ""
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https":
+		return u
+	default:
+		return ""
+	}
 }
 
 // StateNames are the agent states (proto.State*) as the apps say them.

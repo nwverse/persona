@@ -10,8 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/codexgoal"
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
+	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -288,12 +292,20 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow
 	}
 	s.cancelTaskSettleTimer(mid, sid)
 	s.clearDoneProgress(ctx, t.ID)
-	s.taskWorks(ctx, t, row.NativeLoop, false)
+	s.taskWorks(ctx, t, row.NativeLoop || row.GoalTurn, false)
 }
 
 // taskWorks is what follows a turn's start on open task t: the stretch of work begins now, and what was judged or
 // waited for before is moot. s.tasks.completionMu is held (taskWorking, or taskStartMissed for a start nobody heard).
 func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool) {
+	_ = s.reopenTodo(ctx, t.ID) // #28527 a new turn leaves user_check; no-op otherwise
+	// A new turn means the terminal/session may have been reopened: lift any terminal goal-sync
+	// suppression so the next wait sync can probe the restored session instead of staying muted.
+	for _, a := range t.Agents {
+		if a.SessionID != "" {
+			s.goalSync.terminal.Clear(ctx, s.store(), s.logf, codexgoal.Key(s.canonical(a.MachineID), a.SessionID))
+		}
+	}
 	if st, ok := s.store().(interface {
 		StartTodoWork(context.Context, string) error
 	}); ok {
@@ -312,7 +324,7 @@ func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReporte
 	// A native loop can wake itself. Keep the park until its completed
 	// transcript establishes that its turn advanced the work. Recovering a missed start
 	// is retrospective: it must not erase a wait already reported by this very turn.
-	if nativeLoop && t.Supervision.state(t) == reviewParked {
+	if nativeLoop && (t.Supervision.state(t) == reviewParked || t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil) {
 		return
 	}
 	if keepReportedWait {
@@ -328,6 +340,7 @@ func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReporte
 	}
 	s.interruptsSoon()          // an interrupted receipt of it reads resumed now (interruptions.go)
 	s.clearTaskCheck(ctx, t.ID) // it judged the work before this turn (task_check.go)
+	s.cancelAgentWaitOnWork(ctx, t)
 	if t.hasTaskRuntime() || t.runtimeBlock != nil {
 		s.taskRuntimeWorking(ctx, t, now)
 	} else {
@@ -508,7 +521,7 @@ const interruptedSummary = assistantwire.InterruptedSummary
 // Stop interrupted it (stopped: stopFor found that Stop), proto.TurnErrorNoOutput when nothing did (silentTurn). "" for
 // a turn with output, one the user stopped themselves (Esc: theirs to go on with), or one that could not be read.
 func quietTurnKind(items []proto.Item, stopped bool) string {
-	none, userStopped := turnWithoutOutput(items)
+	none, userStopped := turnread.WithoutOutput(items)
 	switch {
 	case !none:
 		return ""
@@ -518,18 +531,6 @@ func quietTurnKind(items []proto.Item, stopped bool) string {
 		return ""
 	}
 	return proto.TurnErrorNoOutput
-}
-
-// sameTurnRow: now is agent row last still, stopped: nothing was written to its transcript since (the same Rev, or the
-// same time where the node gives no Rev).
-func sameTurnRow(now, last proto.Session) bool {
-	if now.Status == proto.StatusWorking || now.Starting {
-		return false
-	}
-	if now.Rev != 0 || last.Rev != 0 {
-		return now.Rev == last.Rev
-	}
-	return now.UpdatedAt.Equal(last.UpdatedAt)
 }
 
 // silentTurnErrorIn is the interrupted receipt's detail for a turn with no output at all (silentTurn, #2349), in l.
@@ -650,7 +651,7 @@ func (s *Service) canFastSettleDoneReport(ctx context.Context, machine, sid stri
 	agents = currentTaskAgents(agents, supersededAgents(t, agents))
 	for _, a := range agents {
 		if a.Starting || len(a.Queued) > 0 || a.QueuedRelayed > 0 ||
-			(a.Undelivered != nil && len(*a.Undelivered) > 0) ||
+			logicalrow.HasPendingInput(&a) ||
 			limitTakenUp(a, now) || transientRateLimited(a) {
 			return false
 		}
@@ -671,7 +672,7 @@ func (s *Service) sessionReadyForFastDoneSettle(c proto.Session, reportAt, now t
 	if c.State == proto.StateWorking && !c.BackgroundWorking {
 		return false
 	}
-	if len(c.Queued) > 0 || c.QueuedRelayed > 0 || (c.Undelivered != nil && len(*c.Undelivered) > 0) {
+	if len(c.Queued) > 0 || c.QueuedRelayed > 0 || logicalrow.HasPendingInput(&c) {
 		return false
 	}
 	if s.queuedFor(c.SessionID) > 0 {
@@ -958,7 +959,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if taskAgentSettled(inboxRecipient) && !limitTakenUp(inboxRecipient, time.Now()) {
 			items, read := s.lastTurnItems(ctx, machine, sid)
 			if _, closed := turnEndOf(items); read && closed &&
-				s.taskInboxTurnEnded(ctx, t, inboxRecipient, items, silentTurn(items)) {
+				s.taskInboxTurnEnded(ctx, t, inboxRecipient, items, turnread.Silent(items)) {
 				return settleTaken
 			}
 		}
@@ -1060,7 +1061,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	// Reserve first: resumed-work idle retraction may wait on the turn ledger, and a look must be able to observe this
 	// receipt while that ledger is held. The task's other work still happens before its receipt is written.
 	if missedStart {
-		if !s.taskStartMissed(ctx, t.ID, last.Loop != nil || nativeLoopStart(items).NativeLoopID != "", items, last) {
+		if !s.taskStartMissed(ctx, t.ID, last.Loop != nil || last.GoalTurn() || nativeLoopStart(items).NativeLoopID != "", items, last) {
 			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
 			return settleRefused
 		}
@@ -1109,7 +1110,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	if cut.SessionID != "" {
 		s.forgetStop(last.MachineID, last.SessionID, stop)
 		if _, again := s.takeTurn(cctx, t, last, items, end, named, since, turnInterrupted); again {
-			if read && silentTurn(items) {
+			if read && turnread.Silent(items) {
 				s.taskInboxTurnEnded(cctx, t, last, items, true)
 			}
 			return settleTaken // this very turn was taken up before: no second receipt
@@ -1120,6 +1121,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		where := [2]string{cut.MachineID, cut.SessionID}
 		body := receiptBody{Title: t.Title, State: "interrupted", Summary: i18n.T(s.lang(cctx), "assistant-tasks.interrupted"), Machine: name,
 			Error: clip(strings.TrimSpace(cut.TurnError), 300)}
+		providerFailure := t.Supervision != nil && launcherTurnFailed(cut)
 		launcherRecovery := cut.Work != nil && stoppedOnTransientRateLimit(cut, *cut.Work)
 		if transientRateLimited(cut) {
 			body.Cause = causeRateLimited
@@ -1127,17 +1129,25 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if launcherRecovery {
 			body.Summary = rateLimitRecoveryText(s.lang(cctx))
 		}
+		if providerFailure {
+			body.Summary = i18n.T(s.lang(cctx), "assistant-tasks.supervised_launcher_failure")
+		}
 		s.appendInterrupted(cctx, t, SessionRef{MachineID: cut.MachineID, SessionID: cut.SessionID}, body, false)
 		if s.closedWhileRead(t.ID) {
 			return settleTaken
 		}
-		if read && silentTurn(items) && s.taskInboxTurnEnded(cctx, t, last, items, true) {
+		if read && turnread.Silent(items) && s.taskInboxTurnEnded(cctx, t, last, items, true) {
 			return settleTaken
 		}
 		if !launcherRecovery || t.Supervision == nil || !hasOtherTaskAgent(t, cut.MachineID, cut.SessionID) {
-			s.taskInterruptedNotice(cctx, t, name, body, launcherRecovery)
+			if providerFailure {
+				body.Summary += " " + workT(s.lang(cctx), "rate_limit_recovery")
+			}
+			s.taskInterruptedNotice(cctx, t, name, body, launcherRecovery || providerFailure)
 		}
-		s.taskReport(t, reportInterrupted, name, where, body.Error, nil)
+		if !providerFailure {
+			s.taskReport(t, reportInterrupted, name, where, body.Error, nil)
+		}
 		return settleTaken
 	}
 	if read && taskTurnAwaitingAnswer(items) && quiet == "" {
@@ -1167,7 +1177,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		// The verdict is the turn's that was read: the row must not have moved while its transcript was (the row was
 		// taken before the read). Moved, it is looked at again, the row and the transcript read together.
 		now, presence, _ := s.sessionState(cctx, last.MachineID, last.SessionID)
-		if presence != sessionPresencePresent || !sameTurnRow(now, last) {
+		if presence != sessionPresencePresent || !turnread.SameRow(now, last) {
 			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
 			if presence == sessionPresenceMissing && quiet == proto.TurnErrorNoOutput {
 				// Only a confirmed-missing recipient owes its recorded source a failure notice.
@@ -1224,8 +1234,8 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		s.taskInboxTurnEnded(cctx, t, last, items, false)
 	}
 	// The whole last reply, as Markdown: the session list's last_text is one line cut at 200 characters.
-	_, answer := turnExchange(items)
-	replyAt := taskReplyItem(items).TS
+	_, answer := turnread.Exchange(items)
+	replyAt := turnread.ReplyItem(items).TS
 	text := answer
 	if text == "" && !isUnlinkedAgyPane(last, items) {
 		text = strings.TrimSpace(last.LastText)
@@ -1255,7 +1265,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		}
 	}
 	if read && text != "" && !stopped && current.Supervision.state(current) == reviewParked &&
-		(last.Loop != nil || fire.NativeLoopID != "") {
+		(last.Loop != nil || fire.NativeLoopID != "") && !last.GoalTurn() {
 		began := since
 		if !fire.TS.IsZero() {
 			began = fire.TS
@@ -1774,7 +1784,7 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 	body := map[string]string{"text": text, "machine_id": c.MachineID, "session_id": c.SessionID}
 	if relay != "" {
 		body["relay"] = relay
-		if short := clip(oneLine(answer), answeredLineMax); short != "" {
+		if short := clip(oneLine(answer), cardanswer.LineMax); short != "" {
 			body["answer"] = short
 		}
 	}

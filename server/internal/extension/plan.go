@@ -171,7 +171,7 @@ func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, 
 			if plan.preview.RenameFrom != "" {
 				kind = "renamed"
 			}
-			detail = map[string]any{"from": plan.row.PreviousVersion, "to": plan.row.Version, "permissions": plan.row.Granted}
+			detail = map[string]any{"from": plan.preview.From, "to": plan.row.Version, "permissions": plan.row.Granted}
 			if unlock, err := r.beginOperation(); err == nil {
 				if current := r.Snapshot(plan.row.ID); current != nil && current.Record.Version == plan.row.Version {
 					r.prune(plan.row.StorageKey(), plan.row.Version, plan.row.PreviousVersion)
@@ -271,7 +271,7 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 			}
 		}
 		if len(failures) > 0 {
-			r.planProblem = &PlanError{"恢复未完成，已保留包和备份，请重新加载 hub 后核对", errors.Join(append([]error{cause}, failures...)...)}
+			r.planProblem = &PlanError{"恢复未完成，已保留包和备份，请重新加载 Persona 服务器后核对", errors.Join(append([]error{cause}, failures...)...)}
 			return nil, nil, r.planProblem
 		}
 		_ = os.RemoveAll(backupRoot)
@@ -333,7 +333,7 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 		}
 		var unknown *CommitUnknownError
 		if errors.As(err, &unknown) {
-			r.planProblem = &PlanError{"提交确认丢失，未激活；已保留包和备份，请重新加载 hub 后核对", err}
+			r.planProblem = &PlanError{"提交确认丢失，未激活；已保留包和备份，请重新加载 Persona 服务器后核对", err}
 			return nil, nil, r.planProblem
 		}
 		return restore(err)
@@ -460,7 +460,8 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 					return nil, err
 				}
 			}
-			if old == nil || (!pv.builtinHandoff && old.Record.Source != SourceInstalled) || old.Record.Version != pv.From {
+			if old == nil || (!pv.builtinHandoff && old.Record.Source != SourceInstalled) || old.Record.Version != pv.From ||
+				(pv.marketRebind && (pv.source.Kind != "market" || pv.Market == "" || FromMarket(old.Record.Origin) != "" || m.Version != old.Record.Version)) {
 				return nil, errors.New("扩展在预览之后变了，重新预览一次")
 			}
 			if old.Record.AttachedPackage() {
@@ -486,9 +487,17 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 				row.PreviousID = old.Record.ID
 			}
 			row.DisabledContributions = m.StartsOff(old.Full, row.DisabledContributions)
-			row.PreviousVersion, row.Version, row.UpdatedAt = row.Version, m.Version, r.now()
-			// The replaced version's provenance goes with it, for a rollback to restore.
-			row.PreviousOrigin, row.PreviousMarketKey = old.Record.Origin, old.Record.MarketKey
+			if pv.marketRebind {
+				// Same-version rebind swaps installed/<slot>/<version> in place via backupRoot, so the
+				// replaced non-market copy has no distinct directory left on disk. Clear rollback fields
+				// instead of pointing rollback at the active directory with stale provenance.
+				row.PreviousID, row.PreviousVersion, row.PreviousOrigin, row.PreviousMarketKey = "", "", "", ""
+			} else {
+				row.PreviousVersion = row.Version
+				// The replaced version's provenance goes with it, for a rollback to restore.
+				row.PreviousOrigin, row.PreviousMarketKey = old.Record.Origin, old.Record.MarketKey
+			}
+			row.Version, row.UpdatedAt = m.Version, r.now()
 			row.Origin = pv.source.String()
 			row.Granted, row.GrantedDigest = m.Permissions, pv.Digest
 			if pv.builtinHandoff {
@@ -523,6 +532,12 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		}
 		// Overwrite on every install/upgrade, including a return to unsigned code.
 		row.MarketKey = pv.verifiedMarketKey
+		row.PackageDigest = pv.fingerprint
+		if row.NewInstallation || pv.builtinHandoff || r.yielding(old) {
+			if err := r.prepareReinstall(ctx, &row); err != nil {
+				return nil, err
+			}
+		}
 		row.WebBundleLineage = nextWebBundleLineage(old, row.MarketKey, pv.webBundles)
 		row.Manifest, _ = json.Marshal(m)
 		if pv.source.Kind == "remote" {
@@ -556,6 +571,14 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		candidate.Schema, err = ParseSchema(m.Configuration)
 		if err != nil {
 			return nil, err
+		}
+		if !row.ExpectedRetention.IsZero() {
+			if pv.builtinHandoff && string(compactConfig(old.Record.Config)) != "{}" {
+				row.Config = old.Record.Config
+			} else {
+				row.Config = candidate.Schema.preferences(row.Config)
+			}
+			candidate.Record.Config = row.Config
 		}
 		if err = candidate.Schema.CheckSaved(row.Config); err != nil {
 			return nil, fmt.Errorf("扩展 %s 的已保存配置不符合新清单：%w", m.ID, err)

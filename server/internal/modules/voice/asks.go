@@ -223,10 +223,11 @@ func (k *asker) look(ctx context.Context) {
 }
 
 // voiceAnswerable: ix is a question voice can answer (docs/assistant/voice.md "Questions and cards"): not one with fields to fill in or a
-// secret to type, a preview to review, a sender identity or outbound text to confirm, or duplicate answer keys.
+// secret to type, a preview to review (the question's body or an option's), a sender identity or outbound text to confirm, or
+// duplicate answer keys.
 func voiceAnswerable(ix proto.Interaction) bool {
 	return ix.Kind == proto.IxQuestion && len(ix.Questions) > 0 && len(ix.Fields) == 0 && !ix.Secret &&
-		!ix.HasQuestionBody() && !requiresScreenConfirm(ix) && !proto.HasDuplicateQuestionText(ix.Questions)
+		!ix.HasQuestionBody() && !ix.HasOptionPreview() && !requiresScreenConfirm(ix) && !proto.HasDuplicateQuestionText(ix.Questions)
 }
 
 // next asks the next question waiting, when none is being asked.
@@ -435,13 +436,16 @@ func resolveCard(ctx context.Context, hub *hubClient, l i18n.Lang, id string, re
 	case isHub && he.Status == http.StatusConflict && he.Code == "prompt_changed":
 		return resolveOutcome{said: saidLate, log: he.Code}
 	case isHub && he.Status == http.StatusConflict:
+		if reason, release := localizeVoiceHubCodeOrError(l, he.Code, he.Message); release {
+			return resolveOutcome{said: saidFailed, code: he.Code, reason: reason, log: "409 " + he.Code, release: true}
+		}
 		failed := resolveOutcome{said: saidFailed, code: he.Code, log: "409 " + he.Code}
 		if waiting, ok := cardWaiting(ctx, hub, id); ok && !waiting {
 			return resolveOutcome{said: saidLate, log: failed.log + ", and it is gone"}
 		}
 		return failed
 	case isHub:
-		reason, release := localizeVoiceHubError(l, he.Message)
+		reason, release := localizeVoiceHubCodeOrError(l, he.Code, he.Message)
 		return resolveOutcome{said: saidFailed, reason: reason, log: hubOutcome(err), release: release}
 	}
 	if waiting, ok := cardWaiting(ctx, hub, id); ok && !waiting {

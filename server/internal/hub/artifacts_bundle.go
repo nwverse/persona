@@ -295,6 +295,22 @@ func computeArtifactContentSHA256(entries []assistantwire.ArtifactFileEntry, net
 	return hex.EncodeToString(sum[:])
 }
 
+func canUnwrapArtifactZipTopDir(head string) bool {
+	if head == "" || head == "." || head == ".." {
+		return false
+	}
+	for i := 0; i < len(head); i++ {
+		if head[i] < 0x20 || head[i] == 0x7f {
+			return false
+		}
+	}
+	low := strings.ToLower(head)
+	if low == "__persona" || low == "__state" {
+		return false
+	}
+	return !isArtifactCredentialPath(head)
+}
+
 // extractArtifactZip unpacks an uploaded .zip archive in memory with strict zip-bomb
 // bounds, symlink rejection, and optional stripping of a single top-level wrapper folder
 // (such as dist/index.html -> index.html).
@@ -312,6 +328,8 @@ func extractArtifactZip(raw []byte, limits ArtifactsLimitsConfig) ([]artifactFil
 	var totalBytes int64
 	for _, f := range zr.File {
 		name := strings.ReplaceAll(f.Name, "\\", "/")
+		isDir := f.FileInfo().IsDir() || strings.HasSuffix(name, "/")
+		name = strings.TrimPrefix(name, "./")
 		if strings.HasPrefix(name, "__MACOSX/") || strings.HasSuffix(name, "/.DS_Store") || name == ".DS_Store" {
 			continue
 		}
@@ -319,7 +337,7 @@ func extractArtifactZip(raw []byte, limits ArtifactsLimitsConfig) ([]artifactFil
 		if mode&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("symlinks are not allowed in zip archive: %q", f.Name)
 		}
-		if f.FileInfo().IsDir() || strings.HasSuffix(name, "/") {
+		if isDir {
 			continue
 		}
 		if mode != 0 && !mode.IsRegular() {
@@ -346,7 +364,7 @@ func extractArtifactZip(raw []byte, limits ArtifactsLimitsConfig) ([]artifactFil
 		if totalBytes > limits.MaxSiteBytes {
 			return nil, fmt.Errorf("zip archive uncompressed size exceeds max_site_bytes (%d)", limits.MaxSiteBytes)
 		}
-		extracted = append(extracted, rawEntry{name: strings.TrimPrefix(name, "./"), bytes: data})
+		extracted = append(extracted, rawEntry{name: name, bytes: data})
 	}
 	if len(extracted) == 0 {
 		return nil, errors.New("zip archive is empty")
@@ -362,7 +380,7 @@ func extractArtifactZip(raw []byte, limits ArtifactsLimitsConfig) ([]artifactFil
 			break
 		}
 		head, rest, hasSlash := strings.Cut(e.name, "/")
-		if !hasSlash || head == "" || rest == "" {
+		if !hasSlash || !canUnwrapArtifactZipTopDir(head) || rest == "" {
 			allSharePrefix = false
 			continue
 		}

@@ -8,10 +8,26 @@ struct PersonaApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel.shared
     @Environment(\.scenePhase) private var phase
+    #if DEBUG
+    private static let streamScrollScenario = UserDefaults.standard.string(forKey: "streamScrollFixture")
+        .flatMap(StreamScrollFixture.Scenario.init(rawValue:))
+    #endif
+
+    @ViewBuilder private var appRoot: some View {
+        #if DEBUG
+        if let scenario = Self.streamScrollScenario {
+            StreamScrollFixture.Launch(scenario: scenario)
+        } else {
+            RootView()
+        }
+        #else
+        RootView()
+        #endif
+    }
 
     var body: some Scene {
         WindowGroup {
-            RootView()
+            appRoot
                 #if os(iOS)
                 .personaCallCover() // the call to Persona's page and the bar back to it (#9290, CallScreen.swift)
                 .urgentCallCover() // an answered urgent call's page, over everything (UrgentCallView.swift)
@@ -25,6 +41,9 @@ struct PersonaApp: App {
                 .modifier(TreeSwapFlip()) // `-swapTreeAway YES` (#2836)
                 .overlay { HomeGalleryOverlay() } // `-showHomeWidgets YES`: every widget, every size (docs/apple/home-widgets.md)
                 .overlay { ButtonContrastOverlay() } // `-showButtonContrast YES`: secondary buttons on every surface (#6157)
+                #endif
+                #if os(iOS)
+                .modifier(WorkspacePresenter())
                 #endif
                 .environment(model)
                 // A link to one of Persona's pages opens in the app on every screen that has no link handling of its own
@@ -155,6 +174,9 @@ struct PersonaApp: App {
                 Task { await HealthIntakeSync.shared.refresh(model: model) }
                 SiriCalls.askOnce(paired: model.hub != nil) // a build with app.siri_calls only (#9290)
                 BackgroundLocation.shared.cameToFront() // offers Always once after a read refused in the background
+                // A system call this app or an earlier process of it left on the call UI (the in-call screen, the Dynamic
+                // Island) ends now (#28350); with nothing left over no call manager is made.
+                PersonaCalls.shared.recoverLeftovers()
                 #endif
             } else if new == .background {
                 #if os(iOS)
@@ -479,7 +501,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
                      options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         let config = UISceneConfiguration(name: nil, sessionRole: session.role)
-        if session.role == .windowApplication { config.delegateClass = QuickActionSceneDelegate.self }
+        if session.role == .windowApplication {
+            let delegateClass: AnyClass = QuickActionSceneDelegate.self
+            config.delegateClass = delegateClass
+        }
         return config
     }
     #endif
@@ -671,6 +696,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let endMeeting = MeetingGuardPush.endRequest(category: response.notification.request.content.categoryIdentifier,
                                                      action: action, info: info)
         let endMeetingRouting = endMeeting == nil ? [:] : MeetingGuardPush.routing(info) // its hub, as Sendable strings
+        let workspaceRoute = action == UNNotificationDefaultActionIdentifier && ref == nil && !extensionNotice
+            ? WorkspaceRoute.notification(info) : nil
         #endif
         let pushedLink = PushLink.url(info) // the page the push opens (#19126)
         let noteID = response.notification.request.identifier
@@ -760,6 +787,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     let model = AppModel.shared
                     model.openExternal(machineID: ref.machine, sessionID: ref.session, group: ref.sourceGroup(model), latestAnswer: ixID == nil)
                 }
+                #if os(iOS)
+                if let workspaceRoute {
+                    WorkspaceStore.shared.openNotification(workspaceRoute, origin: waterOrigin, model: AppModel.shared)
+                }
+                #endif
                 done()
             }
         }

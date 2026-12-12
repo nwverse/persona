@@ -612,7 +612,7 @@ func TestAutomaticReversibleSettingMarksJustMeHistoryPrivate(t *testing.T) {
 
 func TestReversibleSettingAllowlistIsExactAndNotAgentWritable(t *testing.T) {
 	s, _ := newReversibleSettingService(t, true)
-	for _, o := range s.ownSettings() {
+	for _, o := range s.ownSettings(t.Context()) {
 		if o.Key == autoApproveReversibleSettingsKey {
 			t.Fatal("the administrator switch is exposed through persona_settings")
 		}
@@ -664,6 +664,7 @@ func TestSensitiveSettingsStillRequireApprovalWhenSwitchOn(t *testing.T) {
 		{key: "assistant.idle_auto_compact", value: `false`},
 		{key: "assistant.idle_auto_compact_minutes", value: `31`},
 		{key: "assistant.idle_auto_compact_tokens", value: `300001`},
+		{key: "assistant.main_auto_compact_turn_end", value: `true`},
 		{key: "assistant.idle_release_minutes", value: `21`},
 		{key: "assistant.readonly_mode", value: `"prompt"`},
 		{key: "assistant.task_workspace_preference", value: `"prefer-new"`},

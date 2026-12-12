@@ -346,3 +346,31 @@ A prepared process environment does not prove that Claude Bash resolves the shim
 replace PATH, and Claude restores a separate shell snapshot before each command. Restore PATH after startup and
 persist the prefix through SessionStart `CLAUDE_ENV_FILE`; test both with real bash/zsh subprocesses and a competing
 raw CLI. Never persist the approval capability or dump shell snapshots while diagnosing this.
+
+## One Feishu code, two meanings: 121005 (#28501)
+
+Feishu's `121005` is its generic "no permission" answer. From `bots/join` right after an invite it is the short race
+before the meeting is ready, which `BotJoin` retries. From `GET /open-apis/vc/v1/realtime/endpoint` it is Feishu
+refusing the meeting's live audio to the bot: every call for the rest of the meeting gets it, while joining, events
+and `MeetingGet` keep working. Reading it as "meeting not found" in a shared classifier logged a meeting-state error
+thousands of times a meeting and let the extension ask once a second. Classify a Feishu code per endpoint, never
+once for all of them, and give a refusal that will not change on retry its own slow schedule and a typed reason the
+owner sees.
+
+## One holder per Feishu user grant (#28706)
+
+Feishu's user refresh tokens are single-use: a refresh returns a new pair and the old refresh token stops working at once.
+Two holders of one grant (two hub features each refreshing it, or the hub and lark-cli sharing a profile) knock each
+other out, and the loser's next refresh gets `20064` and must authorize again. When a second feature needs the owner's
+user token for the same app, as the meeting bot does when Feishu refuses its app identity, borrow the existing holder's
+refresh: here the user sync's `accessToken`, under the binding's one refresh lock. Never keep a second copy, and never
+read lark-cli's config. An authorization that only one feature needs should not switch on the others: a meeting-only
+grant makes a sync binding with the daily sync off.
+
+## Message search: the last page is not the end (#28799)
+
+`POST /open-apis/search/v2/message` gives at most 100 distinct messages of a time window and then answers
+`has_more: false` as if that were all, or repeats hits and refuses page 5 with `1278001 invalid param`. A cursor moved to
+the window's end after the last page skips messages without an error. Treat an answer that reaches the limit as cut off,
+split the window, and save progress per window (`server/internal/modules/lark/larksync/search_messages.go`). A test fake
+that pages through everything it holds hides this: give it the platform's limit.

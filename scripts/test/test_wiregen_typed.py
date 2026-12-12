@@ -68,6 +68,24 @@ def run(cmd, cwd, env=None):
 
 
 class Model(unittest.TestCase):
+    def test_required_nullable_boolean_is_distinct_from_an_optional_boolean(self):
+        defs = definitions({
+            "Compatibility": {"type": "boolean", "x-tristate": "Compatibility"},
+            "Preview": {"type": "object", "required": ["compatible"], "x-decode": "strict",
+                        "properties": {"compatible": {"anyOf": [{"$ref": "#/$defs/Compatibility"}, {"type": "null"}]},
+                                       "previous": {"$ref": "#/$defs/Compatibility"}}}
+        })
+        go = generate("go", defs)
+        self.assertRegex(go, r'Compatible\s+Compatibility\s+`json:"compatible"`')
+        self.assertRegex(go, r'Previous\s+Compatibility\s+`json:"previous,omitzero"`')
+        self.assertIn("compatible: boolean | null;", generate("ts", defs))
+        self.assertIn("compatible: boolean | null;", generate("arkts", defs))
+        swift = generate("swift", defs)
+        self.assertIn("try c.decode(Bool?.self, forKey: .compatible)", swift)
+        self.assertIn("try c.encode(self.compatible, forKey: .compatible)", swift)
+        self.assertIn("val compatible: Boolean?,", generate("kotlin", defs))
+        self.assertIn("pub compatible: Option<bool>,", generate("rust", defs))
+
     def test_the_fixture_loads_each_keyword(self):
         defs = fixture_defs()
         self.assertEqual(defs["SessionID"].kind, "id")
@@ -153,6 +171,53 @@ class Model(unittest.TestCase):
         for message, schemas in cases.items():
             with self.subTest(message), self.assertRaisesRegex(GEN.SchemaError, message):
                 definitions(schemas)
+
+    def test_cross_file_ref_allows_underscore_schema_filenames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "model_channel.schema.json").write_text(json.dumps({"$defs": {
+                "ChannelID": {"type": "string", "x-id": "ChannelID"},
+            }}))
+            (root / "caller.schema.json").write_text(json.dumps({"$defs": {
+                "Use": {"type": "object", "properties": {
+                    "channel": {"$ref": "model_channel.schema.json#/$defs/ChannelID"},
+                }},
+            }}))
+            defs = GEN.load(root, ["model_channel.schema.json", "caller.schema.json"])
+        self.assertEqual(defs["Use"].fields[0].type.ref, "ChannelID")
+
+    def test_for_apps_rejects_plugin_side_tristate_keyed_enum_and_union(self):
+        cases = {
+            "tristate": (
+                {"x-side": "plugin", "$defs": {"Flag": {"type": "boolean", "x-tristate": "Flag"}}},
+                {"$defs": {"AppItem": {"type": "object", "properties": {"flag": {"$ref": "plugin.schema.json#/$defs/Flag"}}}}},
+            ),
+            "keyed-enum": (
+                {"x-side": "plugin", "$defs": {"Lane": {"type": "string", "enum": ["a", "b"], "x-enum": "closed"}}},
+                {"$defs": {"AppCounts": {"type": "object", "properties": {"by": {
+                    "type": "object",
+                    "propertyNames": {"$ref": "plugin.schema.json#/$defs/Lane"},
+                    "additionalProperties": {"type": "integer"},
+                    "required": ["a", "b"],
+                }}}}},
+            ),
+            "union-parent": (
+                {"x-side": "plugin", "$defs": {
+                    "PluginEvent": {"oneOf": [{"$ref": "app.schema.json#/$defs/AppVariant"}], "x-discriminator": "kind"},
+                }},
+                {"$defs": {
+                    "AppVariant": {"type": "object", "required": ["kind"], "properties": {"kind": {"const": "ok"}}},
+                }},
+            ),
+        }
+        for label, (plugin_doc, app_doc) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "plugin.schema.json").write_text(json.dumps(plugin_doc))
+                (root / "app.schema.json").write_text(json.dumps(app_doc))
+                defs = GEN.load(root, ["plugin.schema.json", "app.schema.json"])
+                with self.assertRaisesRegex(GEN.SchemaError, "plugin-side"):
+                    GEN.for_apps(defs)
 
 
 class Languages(unittest.TestCase):

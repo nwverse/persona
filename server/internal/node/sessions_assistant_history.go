@@ -13,7 +13,7 @@ import (
 )
 
 // assistantSessionsHistory answers sessions.history with assistant:true: the Persona assistant conversations
-// behind the assistant.conversations history window (runtime coverage audit B4). The default sessions.history
+// behind the assistant.conversations history window. The default sessions.history
 // lists coding-Agent sessions and deliberately leaves assistant conversations out (claudeHistory skips the
 // assistant projects, codexHistory skips assistant routes); this window lists them across every source with no
 // 7-day / 100-row live bound:
@@ -52,7 +52,7 @@ func (n *Node) assistantSessionsHistory(ctx context.Context, q sessionhistory.Qu
 
 	if n.runtimes != nil {
 		for _, h := range n.runtimes.ready() {
-			part, state := runtimeHistory(ctx, h, q, after, exclude, n.assistantHistoryRuntimeKeep)
+			part, state := n.runtimeHistory(ctx, h, q, after, exclude, n.assistantHistoryRuntimeKeep)
 			parts = append(parts, part)
 			ans.Sources = append(ans.Sources, state)
 		}
@@ -62,9 +62,6 @@ func (n *Node) assistantSessionsHistory(ctx context.Context, q sessionhistory.Qu
 	}
 	page, next := sessionhistory.Merge(parts, q.Limit)
 	for _, it := range page {
-		if ownedOnly {
-			it.V.Session.StartedByPersona = true
-		}
 		it.V.Session.Title = transcript.ListTitle(it.V.Session.Title)
 		ans.Rows = append(ans.Rows, it.V)
 	}
@@ -79,6 +76,9 @@ func (n *Node) assistantSessionsHistory(ctx context.Context, q sessionhistory.Qu
 // decides (the same identity the live list and assistant routing use). A host pane is stronger evidence of a
 // terminal Agent session and excludes the row.
 func (n *Node) assistantHistoryRuntimeKeep(s *proto.Session) bool {
+	if s.IsAssistantSubagent() {
+		return false
+	}
 	if s.Assistant {
 		return true
 	}
@@ -147,7 +147,7 @@ func (n *Node) claudeAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([
 		r.Session = s
 		r.Source = sessionhistory.SourceClaude
 		r.ActiveAt = updated
-		out = append(out, historyItem(r))
+		out = append(out, n.historyItem(r))
 	}
 	return sessionhistory.Sorted(out), state
 }
@@ -212,7 +212,7 @@ func (n *Node) codexAssistantHistory(q sessionhistory.Query, ownedOnly bool) ([]
 		r.Session = s
 		r.Source = sessionhistory.SourceCodex
 		r.ActiveAt = updated
-		out = append(out, historyItem(r))
+		out = append(out, n.historyItem(r))
 	}
 	return sessionhistory.Sorted(out), state
 }

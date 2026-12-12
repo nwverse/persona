@@ -45,6 +45,11 @@ func (s *Service) FeishuMessage(ctx context.Context, p FeishuMessage) error {
 	return s.larkModule().Message(ctx, p)
 }
 
+// FeishuMenu is feishu.menu: the owner pressed an entry of the bot's menu (the module's menu.go).
+func (s *Service) FeishuMenu(ctx context.Context, p FeishuMenu) error {
+	return s.larkModule().Menu(ctx, p)
+}
+
 // FeishuAction is feishu.card_action: the owner pressed one of the bot's cards (the hub checked it is the owner); the
 // answer is the toast and the card to show instead. Feishu waits 3 seconds for it.
 func (s *Service) FeishuAction(ctx context.Context, p FeishuAction) (*botcard.CardResponse, error) {
@@ -499,8 +504,8 @@ func (s *Service) startChatAgent(ctx context.Context, machine string, params map
 			Model: str("model"), Effort: str("effort"), Speed: str("speed"),
 			Capability: str("capability"), LegacyPermissionMode: str("permission_mode"),
 		},
-		DraftFn: launchadapt.DraftFromLarkStart,
-		Caller:  assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+		DraftFn: launchadapt.DraftFromLarkStart, KeepLegacyDefaults: true,
+		Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 	})
 	if err != nil {
 		return proto.Session{}, err

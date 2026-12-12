@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -19,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // The tools on the knowledge base, which is the assistant's own (kb_*, kb.go), and on what the hub keeps: its
@@ -49,6 +50,9 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		var skipPath func(rel string) bool
 		if isOutwardReader(ctx) {
 			skipPath = knowledge.DocSkipPath(e, knowledge.DocSensitive)
+		}
+		if meetingtools.IsRoomScope(ctx) {
+			skipPath = meetingtools.SkipKBPath(e, skipPath)
 		}
 		var out string
 		switch {
@@ -86,6 +90,9 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 				}
 			}
 			items = filtered
+		}
+		if meetingtools.IsRoomScope(ctx) {
+			items = meetingtools.FilterRoomKBItems(e, a.Kind, items)
 		}
 		if a.Kind == kb.KindRecording {
 			items = s.recordingLines(ctx, e, items, a.Limit)
@@ -133,18 +140,10 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		if err != nil {
 			return "", err
 		}
-		var allowDoc func(string) bool
-		if a.Kind == kb.KindDoc && isOutwardReader(ctx) {
-			allowDoc = func(docID string) bool {
-				it, ok := e.Store.Item(kb.KindDoc, docID)
-				return !ok || !knowledge.DocSensitive(it.Sensitive, it.Category)
-			}
-		}
-		id, hint := e.ResolveEntityID(a.Kind, a.ID, allowDoc)
-		if a.Kind == kb.KindDoc && isOutwardReader(ctx) {
-			if it, ok := e.Store.Item(kb.KindDoc, id); ok && knowledge.DocSensitive(it.Sensitive, it.Category) {
-				return "", fmt.Errorf("%s/%s: %w", a.Kind, a.ID, kb.ErrNotFound)
-			}
+		allowEntity := meetingtools.KBEntityAllow(ctx, e, a.Kind, isOutwardReader(ctx), knowledge.DocSensitive)
+		id, hint := e.ResolveEntityID(a.Kind, a.ID, allowEntity)
+		if allowEntity != nil && !allowEntity(id) {
+			return "", fmt.Errorf("%s/%s: %w", a.Kind, a.ID, kb.ErrNotFound)
 		}
 		d, err := e.Get(a.Kind, id, recentChars)
 		if err != nil {
@@ -155,7 +154,11 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		}
 		var review strings.Builder
 		writeProjectReview(&review, s.lang(ctx), d.ProjectMode, d.Freshness, d.Sources, false)
-		return knowledge.RenderKBGetBounded(
+		render := knowledge.RenderKBGetBounded
+		if isOutwardReader(ctx) {
+			render = knowledge.RenderKBGetOutward
+		}
+		return render(
 			e, a.Kind, d, section, a.Limit, a.MaxBytes, a.Offset, s.location(ctx), s.lang(ctx), review.String(),
 			func(id string, m *kb.Minutes) string { return s.minutesActionLines(ctx, id, m) },
 			func(id string, rc *kb.DayRecap) string { return s.recapActionLines(ctx, id, rc) },
@@ -173,7 +176,10 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		if err := knowledge.DecodeParams(name, args, &a); err != nil {
 			return "", err
 		}
-		if a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
+		if err := kb.ValidateTimelineAckPayload(args); err != nil {
+			return "", err
+		}
+		if a.AckTimelineThrough == nil && a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
 			a.LockLists = new(false)
 		}
 		if check := kbWriteCheckOf(ctx); check != nil {
@@ -217,6 +223,7 @@ func writeProjectReview(b *strings.Builder, lang i18n.Lang, mode string, freshne
 		summary := &kbwire.ProjectFreshness{}
 		if freshness != nil {
 			summary.NeedsReview, summary.TimelineEnd = freshness.NeedsReview, freshness.TimelineEnd
+			summary.TimelineHash = freshness.TimelineHash
 			summary.Fields = make(map[string]kbwire.ProjectFieldFreshness, len(freshness.Fields))
 			for name, field := range freshness.Fields {
 				if field.Cutoff != nil {
@@ -373,12 +380,23 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 			if err != nil {
 				return "", err
 			}
-			if err := s.resolveRemembered(ix.ID, proto.Resolution{Answers: answers, AnsweredBy: proto.AnsweredByAssistant, Reason: a.Reason}, false); err != nil {
+			actor := cardreceipt.ActorAssistant
+			if routed {
+				actor = s.cardAnswerActor(ctx, ix, self)
+			}
+			resolution := proto.Resolution{Answers: answers, AnsweredBy: proto.AnsweredByAssistant, Reason: a.Reason}
+			cardreceipt.StampAttribution(s.lang(ctx), cardreceipt.KindQuestion, actor, &resolution)
+			if err := s.resolveRemembered(ix.ID, resolution, false); err != nil {
 				return "", err
 			}
+			sent := s.sendCardAttribution(ctx, ix, resolution.ReceiptMessage)
 			s.askAnswered(ctx, todo, self, ix, answers, a.Reason)
 			s.workEvent(ix.MachineID, ix.SessionID, "ask_supervisor_answered", map[string]any{"by": self, "card": ix.ID, "kind": ix.Kind})
-			return "Answered as the designated supervisor.", nil
+			delivery := "the attribution could not be sent to the Agent session"
+			if sent {
+				delivery = "the attribution was sent to the Agent runtime, with no model-read acknowledgement"
+			}
+			return fmt.Sprintf("Answered as your supervising decision, not as the user's own; %s.", delivery), nil
 		}
 		// The owner is in this turn (#18627, #17771). The main conversation does not answer it for them.
 		if s.inputCardSource(ix, false) == cardOwnerTurnQuestion {
@@ -468,11 +486,13 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 	// A card handed to this conversation before the user (ask_route.go): its answer is the task's decision.
 	todo, routed := s.routedTo(ix.ID, self, s.isMain(ctx, self))
 	var res struct {
-		OK     bool   `json:"ok"`
-		Status string `json:"status"`
+		OK              bool   `json:"ok"`
+		Status          string `json:"status"`
+		AttributionSent bool   `json:"attribution_sent"`
 	}
 	if err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsAnswer, map[string]any{"machine_id": ix.MachineID,
-		"session_id": ix.SessionID, "interaction_id": ix.ID, "answers": answers, "reason": clip(oneLine(a.Reason), 120)}, &res); err != nil {
+		"session_id": ix.SessionID, "interaction_id": ix.ID, "answers": answers, "reason": clip(oneLine(a.Reason), 120),
+		"source_session": self}, &res); err != nil {
 		return "", err
 	}
 	if !res.OK {
@@ -488,7 +508,15 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		s.askAnswered(ctx, todo, self, ix, answers, a.Reason)
 	}
 	var b strings.Builder
-	b.WriteString("Answered for the user:\n")
+	who := "an assistant conversation"
+	if routed {
+		who = "your supervising conversation"
+	}
+	delivery := "the attribution could not be sent to the Agent session"
+	if res.AttributionSent {
+		delivery = "the attribution was sent to the Agent runtime, with no model-read acknowledgement"
+	}
+	fmt.Fprintf(&b, "Answered by %s, not as the user's own answer; %s:\n", who, delivery)
 	for _, q := range ix.Questions {
 		fmt.Fprintf(&b, "- %s → %s\n", q.Question, answers[q.Question])
 	}
@@ -534,7 +562,8 @@ func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.
 		}
 	}
 	reason = clip(oneLine(reason), 120)
-	if err := s.answeredApproval(ctx, todo, self, ix, *allow, reason); err != nil {
+	attributionSent, err := s.answeredApproval(ctx, todo, self, ix, *allow, reason)
+	if err != nil {
 		if errors.Is(err, errNotPending) {
 			return "", interactionEnded(ix.ID, s.endedStatus(ctx, ix.ID, err))
 		}
@@ -549,10 +578,14 @@ func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.
 	case !*allow:
 		verb = "Denied"
 	}
-	if todo == "" {
-		return fmt.Sprintf("%s for the agent. The agent sees that the assistant answered.", verb), nil
+	delivery := "the attribution could not be sent to the Agent session"
+	if attributionSent {
+		delivery = "the attribution was sent to the Agent runtime; no model-read acknowledgement is available"
 	}
-	return fmt.Sprintf("%s for the agent, as its supervisor: kept as task %s's decision (yours, not the user's), and the agent sees it was not the user's answer.", verb, todo), nil
+	if todo == "" {
+		return fmt.Sprintf("%s for the agent as an assistant decision, not the user's own; %s.", verb, delivery), nil
+	}
+	return fmt.Sprintf("%s for the agent as your supervising decision, not the user's own (task %s); %s.", verb, todo, delivery), nil
 }
 
 // answerScreenCard is interaction_answer on terminal dialog ix (a screen card): only the conversation supervising its
@@ -679,14 +712,15 @@ func (s *Service) toolInboxDraft(ctx context.Context, self string, args json.Raw
 }
 
 // recordingsAt is what kb_get adds to calendar item kind/id (meetings or events, id as stored): the recordings matched
-// to it by time (modules/recording/writers/minutes.go matchRecordings), as their calendar item or their imported meeting (#8872), which hold
-// its minutes; "" when there are none.
+// to it (kb.Engine.RecordingsAt: by time, as their calendar item or their imported meeting, #8872, or one of its other
+// join entries, #28748), which hold its minutes; "" when there are none.
 func (s *Service) recordingsAt(ctx context.Context, e *kb.Engine, kind, id string) string {
 	var at []kb.Entry
-	for _, r := range e.Store.Recordings() {
-		if matchedAt(r.Meeting, kind, id) || matchedAt(r.ImportedMeeting, kind, id) {
-			at = append(at, kb.Entry{Kind: kb.KindRecording, ID: string(r.ID), Name: r.Name, Updated: r.StartedAt})
+	for _, r := range e.RecordingsAt(kind, id) {
+		if meetingtools.IsRoomScope(ctx) && !meetingtools.RoomRecordingAllowed(e, string(r.ID)) {
+			continue
 		}
+		at = append(at, kb.Entry{Kind: kb.KindRecording, ID: string(r.ID), Name: r.Name, Updated: r.StartedAt})
 	}
 	if len(at) == 0 {
 		return ""
@@ -697,11 +731,6 @@ func (s *Service) recordingsAt(ctx context.Context, e *kb.Engine, kind, id strin
 		fmt.Fprintf(&b, "- %s · %s %s\n", x.ID, x.Name, x.Extra)
 	}
 	return b.String()
-}
-
-// matchedAt says whether ref names calendar item kind/id (id as stored).
-func matchedAt(ref *recordingwire.MeetingRef, kind, id string) bool {
-	return ref != nil && ref.Kind == recordingwire.MeetingRefKind(kind) && kb.SafeID(string(ref.ID)) == id
 }
 
 // recordingLines is kb_list's first limit recordings newest first (what "the meeting just now" asks for), each saying

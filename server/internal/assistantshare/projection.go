@@ -665,8 +665,9 @@ type toolCall struct {
 }
 
 // execution is the call as share work details, sanitized like an Agent session's tool calls
-// (transcript/share_projection.go); ok is false when any part of it cannot be published. A call with no result is
-// left out too: an empty results list leaves the wire (omitempty), and readers refuse a tool call without one.
+// (transcript/share_projection.go); ok is false when any part of it cannot be published.
+// Assistant-conversation shares publish only calls that have at least one result, so a call
+// with no result is left out.
 func (c toolCall) execution() (devicewire.ShareExecution, bool) {
 	if c.leftOut || len(c.results) == 0 {
 		return devicewire.ShareExecution{}, false
@@ -939,7 +940,7 @@ func Project(input ConversationInput, previous *Frontier) Result {
 		})
 	}
 
-	receiptOf := func(it proto.Item, isFirstUserTurn bool) (string, bool) {
+	explicitReceiptOf := func(it proto.Item) (string, bool) {
 		if len(input.receipts) == 0 {
 			return "", false
 		}
@@ -953,12 +954,16 @@ func Project(input ConversationInput, previous *Frontier) Result {
 				return text, true
 			}
 		}
-		if isFirstUserTurn && it.ClientMsgID == "" && !isSpawnedOrigin && !isScheduledOrigin {
-			if text, ok := input.receipts[FirstTurnReceiptKey]; ok {
-				return text, true
-			}
-		}
 		return "", false
+	}
+
+	firstTurnReceiptOf := func(it proto.Item, isFirstUserTurn bool) (string, bool) {
+		if len(input.receipts) == 0 || !isFirstUserTurn || it.ClientMsgID != "" ||
+			input.clearFloorOrdinal > 0 || isSpawnedOrigin || isScheduledOrigin {
+			return "", false
+		}
+		text, ok := input.receipts[FirstTurnReceiptKey]
+		return text, ok
 	}
 
 	// preamble collects tool calls made before any turn has started; a report-only turn its first reply opens
@@ -1023,7 +1028,24 @@ func Project(input ConversationInput, previous *Frontier) Result {
 				isFirstUserTurn := !seenUserTurn
 				seenUserTurn = true
 
-				receiptText, hasReceipt := receiptOf(it, isFirstUserTurn)
+				receiptText, hasReceipt := explicitReceiptOf(it)
+
+				var parsedInjected *proto.Injected
+				var src, dsrc *proto.MessageSource
+				if !hasReceipt {
+					if it.Injected == nil && !prompts.UserAuthoredContext(it.Text) {
+						parsedInjected = prompts.ParseInjected(it.Text)
+					}
+					src = prompts.ItemSource(it)
+					if !prompts.UserAuthoredContext(it.Text) {
+						dsrc = prompts.DeliveredSource(it.Text)
+					}
+					if !isApprovalOrCardUserItem(it, parsedInjected) &&
+						!isRelayedUserItem(it, src, dsrc) &&
+						!isUnattendedUserItem(it, src, dsrc, parsedInjected) {
+						receiptText, hasReceipt = firstTurnReceiptOf(it, isFirstUserTurn)
+					}
+				}
 
 				if (!row.complete || it.FullSize > 0) && !hasReceipt {
 					noteOmission(OmissionIncompleteOrUnclosed, 1)
@@ -1035,18 +1057,6 @@ func Project(input ConversationInput, previous *Frontier) Result {
 					noteOmission(OmissionDelegationBrief, 1)
 					current = &activeTurn{mode: turnModeDropAll, dropCategory: OmissionDelegationBrief}
 					continue
-				}
-
-				var parsedInjected *proto.Injected
-				if !hasReceipt && it.Injected == nil && !prompts.UserAuthoredContext(it.Text) {
-					parsedInjected = prompts.ParseInjected(it.Text)
-				}
-				var src, dsrc *proto.MessageSource
-				if !hasReceipt {
-					src = prompts.ItemSource(it)
-					if !prompts.UserAuthoredContext(it.Text) {
-						dsrc = prompts.DeliveredSource(it.Text)
-					}
 				}
 
 				if !hasReceipt && isApprovalOrCardUserItem(it, parsedInjected) {

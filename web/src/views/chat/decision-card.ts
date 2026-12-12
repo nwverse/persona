@@ -1,14 +1,16 @@
 import { createContext, useContext, useState, type ReactNode } from "react";
+import type { PlanNote } from "../../lib/plan-review";
+import type { PermissionContext } from "../../lib/permission-context";
 import type { Interaction } from "../../lib/types";
 
 export type QuestionDraft = { version: string; page: number; picks: Record<number, string[]>; custom: Record<number, string> };
-export type EditorDraft = { version: string; open: boolean; text: string; attempt?: { text: string; id: string }; sending?: boolean };
+export type EditorDraft = { version: string; open: boolean; text: string; planNotes?: readonly PlanNote[]; attempt?: { text: string; id: string }; sending?: boolean };
 export type EditorChange = (next?: EditorDraft, expected?: EditorDraft) => void;
 export type DecisionEditor = { value: EditorDraft; change: EditorChange };
 
 /** A revised plan or an unavailable clarification must not inherit the earlier editor. */
 export function editorVersion(ix: Interaction): string | undefined {
-  if (ix.kind === "plan") return ix.plan ?? "";
+  if (ix.kind === "plan") return `${ix.created_at ?? ""}\0${ix.plan ?? ""}`;
   if (ix.kind === "permission" && ix.can_clarify) return ix.created_at ?? "";
 }
 
@@ -27,6 +29,8 @@ export const DecisionCardContext = createContext<{
   position?: ReactNode;
   /** The task the card is for, as its header's source (#23279). */
   source?: string;
+  /** The transcript-derived background for a permission card, when the dock has the conversation items. */
+  permissionContext?: PermissionContext;
   onCollapse?: () => void;
   skipHint?: string;
 } | null>(null);

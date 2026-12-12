@@ -43,14 +43,23 @@ enum DisclosureUnit: Equatable {
 }
 
 /// The fold's chevron: pointing right while folded, turning down once open, with the state spring.
+/// `.besideNavigation`: an icon-only fold in a row that also opens a page (3.10.1), down while folded and up once open,
+/// so it never reads as that row's "›" (opening the fold stays on the page; the row's › leaves it).
 struct DisclosureChevron: View {
+    enum Style { case standard, besideNavigation }
+
     var open: Bool
+    var style: Style = .standard
 
     var body: some View {
-        ThemedIcon(Theme.Icon.disclosure)
-            .rotationEffect(.degrees(open ? 90 : 0))
-            .animation(Theme.Motion.standard, value: open)
-            .accessibilityHidden(true)
+        Group {
+            switch style {
+            case .standard: ThemedIcon(Theme.Icon.disclosure).rotationEffect(.degrees(open ? 90 : 0))
+            case .besideNavigation: ThemedIcon(Theme.Icon.expand).rotationEffect(.degrees(open ? 180 : 0))
+            }
+        }
+        .animation(Theme.Motion.standard, value: open)
+        .accessibilityHidden(true)
     }
 }
 
@@ -66,6 +75,8 @@ struct DisclosureSection<Label: View, Content: View>: View {
     @State private var own = false
     private var content: () -> Content
     private var label: () -> Label
+    /// Inside a conversation (3.10.1's one exception): the chevron in the row's quiet gray, not the accent.
+    private var quiet = false
 
     /// Open while `isExpanded` is true.
     init(isExpanded: Binding<Bool>, @ViewBuilder content: @escaping () -> Content,
@@ -93,7 +104,7 @@ struct DisclosureSection<Label: View, Content: View>: View {
                 Spacer(minLength: Theme.Space.s)
                 DisclosureChevron(open: isExpanded.wrappedValue)
                     .font(Theme.Font.labelHeavy)
-                    .foregroundStyle(Theme.accent)
+                    .foregroundStyle(quiet ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Theme.accent))
             }
             .contentShape(.rect)
         }
@@ -101,6 +112,14 @@ struct DisclosureSection<Label: View, Content: View>: View {
         .accessibilityValue(isExpanded.wrappedValue ? String(localized: "Expanded")
             : String(localized: "Collapsed [Readiness Card ee6046]"))
         if isExpanded.wrappedValue { content() }
+    }
+
+    /// The same header inside a conversation (a card or a panel in the chat's timeline): its chevron in the row's quiet
+    /// gray, as 3.10.1 has every row header there, so it doesn't stand out against the messages.
+    func inConversation() -> Self {
+        var copy = self
+        copy.quiet = true
+        return copy
     }
 }
 

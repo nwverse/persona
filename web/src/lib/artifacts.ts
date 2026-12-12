@@ -4,12 +4,17 @@ import { api, apiBlob, ApiError, enc } from "./api";
 
 export type ArtifactNetworkLevel = "offline" | "standard" | "open";
 export type ArtifactExpiryDays = 0 | 1 | 7 | 30;
+export const ARTIFACT_EXPIRY_KEEP_CURRENT = -1 as const;
+export type ArtifactDraftSuggestedExpiry = ArtifactExpiryDays | typeof ARTIFACT_EXPIRY_KEEP_CURRENT;
+export type ArtifactExpiryChoice = ArtifactExpiryDays | null;
 export type ArtifactStatus = "active" | "revoked";
 export type ArtifactDraftStatus = "pending" | "published" | "declined" | "withdrawn" | "expired";
 export type ArtifactSourceKind = "owner_upload" | "assistant_tool" | "agent_session";
-export type ArtifactStateScope = "mine" | "public-read";
+export type ArtifactStateScope = "mine" | "public-read" | "guest-append";
+export const ARTIFACT_STATE_SCOPES: readonly ArtifactStateScope[] = ["mine", "public-read", "guest-append"];
 export type ArtifactStateExportScope = "all" | ArtifactStateScope;
-export type ArtifactStateWriter = "owner_page" | "owner_app" | "assistant";
+export type ArtifactStateWriter = "owner_page" | "owner_app" | "assistant" | "guest";
+export type ArtifactGuestEntryAuthor = "guest" | "owner";
 
 export interface ArtifactWarning {
   kind: "secret_suspected" | "absolute_asset_path" | string;
@@ -96,6 +101,8 @@ export interface ArtifactDTO {
   state_bytes?: number;
   state_key_count?: number;
   owner_state_locked?: boolean;
+  /** Whether anyone with the link may add entries to the page's guest-append scope (#27556). */
+  guest_append_enabled?: boolean;
 }
 
 export interface ArtifactOwnerSessionResponse {
@@ -112,6 +119,8 @@ export interface ArtifactStateItemDTO {
   bytes: number;
   updated_at: string;
   updated_by?: ArtifactStateWriter | string;
+  /** Who added a guest-append entry: a visitor, or the owner's own page. The hub sets it; a page cannot forge it. */
+  by?: ArtifactGuestEntryAuthor | string;
 }
 
 export interface ArtifactStateUsageDTO {
@@ -119,6 +128,9 @@ export interface ArtifactStateUsageDTO {
   mine_keys: number;
   public_read_bytes: number;
   public_read_keys: number;
+  /** Absent from hubs that predate guest entries (#27556); read as 0. */
+  guest_append_bytes?: number;
+  guest_append_keys?: number;
 }
 
 export interface ArtifactStateLimitsDTO {
@@ -135,6 +147,32 @@ export interface ArtifactStateListResponse {
   owner_bytes: number;
   limits: ArtifactStateLimitsDTO;
   locked: boolean;
+}
+
+/** A page's stored data in one scope, or across every scope. */
+export interface ArtifactStateScopeUsage {
+  bytes: number;
+  keys: number;
+}
+
+/** What a page stores in one scope. */
+export function artifactStateScopeUsage(usage: ArtifactStateUsageDTO, scope: ArtifactStateScope): ArtifactStateScopeUsage {
+  switch (scope) {
+    case "mine":
+      return { bytes: usage.mine_bytes, keys: usage.mine_keys };
+    case "public-read":
+      return { bytes: usage.public_read_bytes, keys: usage.public_read_keys };
+    case "guest-append":
+      return { bytes: usage.guest_append_bytes ?? 0, keys: usage.guest_append_keys ?? 0 };
+  }
+}
+
+/** What a page stores across every scope, visitors' entries included (the hub's `state_bytes` / `state_key_count`). */
+export function artifactStatePageUsage(usage: ArtifactStateUsageDTO): ArtifactStateScopeUsage {
+  return ARTIFACT_STATE_SCOPES.reduce<ArtifactStateScopeUsage>((sum, scope) => {
+    const part = artifactStateScopeUsage(usage, scope);
+    return { bytes: sum.bytes + part.bytes, keys: sum.keys + part.keys };
+  }, { bytes: 0, keys: 0 });
 }
 
 export interface ArtifactDraftDTO {
@@ -159,7 +197,9 @@ export interface ArtifactDraftDTO {
   total_bytes: number;
   file_count: number;
   warnings: ArtifactWarning[];
-  suggested_expiry_days: ArtifactExpiryDays;
+  suggested_expiry_days: ArtifactDraftSuggestedExpiry;
+  current_expires_at?: string;
+  current_expiry_long_term?: boolean;
   fallback_reason?: string;
   revision: number;
   published_artifact_id?: string;
@@ -172,45 +212,6 @@ export interface ArtifactDraftDTO {
   state_bytes?: number;
   state_key_count?: number;
   owner_state_locked?: boolean;
-}
-
-export interface ArtifactOwnerSessionResponse {
-  public_url: string;
-  claim_url: string;
-  claim_expires_at: string;
-}
-
-export interface ArtifactStateItemDTO {
-  key: string;
-  scope: ArtifactStateScope;
-  value?: unknown;
-  rev: number;
-  bytes: number;
-  updated_at: string;
-  updated_by?: ArtifactStateWriter | string;
-}
-
-export interface ArtifactStateUsageDTO {
-  mine_bytes: number;
-  mine_keys: number;
-  public_read_bytes: number;
-  public_read_keys: number;
-}
-
-export interface ArtifactStateLimitsDTO {
-  max_value_bytes: number;
-  max_page_bytes: number;
-  max_page_keys: number;
-  max_owner_bytes: number;
-}
-
-export interface ArtifactStateListResponse {
-  items: ArtifactStateItemDTO[];
-  next_cursor: string | null;
-  usage: ArtifactStateUsageDTO;
-  owner_bytes: number;
-  limits: ArtifactStateLimitsDTO;
-  locked: boolean;
 }
 
 export interface ArtifactVersionDTO {
@@ -237,7 +238,9 @@ export interface ArtifactConfirmCardPayload {
   target_artifact_id?: string;
   network_level: ArtifactNetworkLevel;
   allow_downloads: boolean;
-  suggested_expiry_days: ArtifactExpiryDays;
+  suggested_expiry_days: ArtifactDraftSuggestedExpiry;
+  current_expires_at?: string;
+  current_expiry_long_term?: boolean;
   allow_auto_update_opt_in: boolean;
   file_count: number;
   total_bytes: number;
@@ -259,6 +262,26 @@ export function normalizeExpiryDays(days: unknown): ArtifactExpiryDays {
   return days === 0 || days === 1 || days === 7 || days === 30 ? days : 7;
 }
 
+export function normalizeDraftExpiryChoice(
+  suggestedDays: unknown,
+  isUpdate: boolean,
+): ArtifactExpiryChoice {
+  if (isUpdate && (suggestedDays === ARTIFACT_EXPIRY_KEEP_CURRENT || suggestedDays === undefined || suggestedDays === null)) {
+    return null;
+  }
+  return normalizeExpiryDays(suggestedDays);
+}
+
+export function normalizeDraftSuggestedExpiry(
+  suggestedDays: unknown,
+  isUpdate: boolean,
+): ArtifactDraftSuggestedExpiry {
+  if (isUpdate && suggestedDays === ARTIFACT_EXPIRY_KEEP_CURRENT) {
+    return ARTIFACT_EXPIRY_KEEP_CURRENT;
+  }
+  return normalizeExpiryDays(suggestedDays);
+}
+
 export function normalizeNetworkLevel(level: unknown): ArtifactNetworkLevel {
   return level === "offline" || level === "open" ? level : "standard";
 }
@@ -277,6 +300,7 @@ export function parseArtifactConfirmPayload(raw: unknown): ArtifactConfirmCardPa
   const warnings = Array.isArray(o.warnings)
     ? o.warnings.filter((w): w is ArtifactWarning => Boolean(w && typeof w === "object" && typeof (w as ArtifactWarning).kind === "string"))
     : undefined;
+  const targetArtifactId = typeof o.target_artifact_id === "string" && o.target_artifact_id ? o.target_artifact_id : undefined;
   return {
     draft_id: o.draft_id,
     revision: o.revision,
@@ -284,10 +308,12 @@ export function parseArtifactConfirmPayload(raw: unknown): ArtifactConfirmCardPa
     preview_url: typeof o.preview_url === "string" ? o.preview_url : "",
     title: o.title,
     summary: typeof o.summary === "string" ? o.summary : undefined,
-    target_artifact_id: typeof o.target_artifact_id === "string" ? o.target_artifact_id : undefined,
+    target_artifact_id: targetArtifactId,
     network_level: normalizeNetworkLevel(o.network_level),
     allow_downloads: o.allow_downloads === true,
-    suggested_expiry_days: normalizeExpiryDays(o.suggested_expiry_days),
+    suggested_expiry_days: normalizeDraftSuggestedExpiry(o.suggested_expiry_days, Boolean(targetArtifactId)),
+    current_expires_at: typeof o.current_expires_at === "string" && o.current_expires_at ? o.current_expires_at : undefined,
+    current_expiry_long_term: o.current_expiry_long_term === true ? true : undefined,
     allow_auto_update_opt_in: o.allow_auto_update_opt_in === true,
     file_count: typeof o.file_count === "number" && Number.isFinite(o.file_count) ? o.file_count : 1,
     total_bytes: typeof o.total_bytes === "number" && Number.isFinite(o.total_bytes) ? o.total_bytes : 0,
@@ -303,22 +329,81 @@ export function parseArtifactConfirmPayload(raw: unknown): ArtifactConfirmCardPa
   };
 }
 
+function hasAsciiControl(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function hasSafePathSegments(pathname: string): boolean {
+  for (const seg of pathname.split("/")) {
+    if (!seg) continue;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return false;
+    }
+    if (
+      decoded === "."
+      || decoded === ".."
+      || decoded.includes("/")
+      || decoded.includes("\\")
+      || hasAsciiControl(decoded)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasNonBlankTokenSegment(pathname: string): boolean {
+  const seg = pathname.split("/")[2];
+  if (!seg) return false;
+  try {
+    return decodeURIComponent(seg).trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function parseSafeExternalOriginUrl(rawUrl: string, appOrigin: string): URL | null {
+  if (!rawUrl || hasAsciiControl(rawUrl)) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  if (parsed.username || parsed.password) return null;
+  const schemeEnd = trimmed.indexOf("://");
+  if (schemeEnd < 0) return null;
+  const afterScheme = trimmed.slice(schemeEnd + 3);
+  const pathStart = afterScheme.search(/[/?#]/);
+  const rawAuthority = pathStart < 0 ? afterScheme : afterScheme.slice(0, pathStart);
+  if (rawAuthority.includes("@") || rawAuthority.includes("\\")) return null;
+  const rest = pathStart < 0 ? "" : afterScheme.slice(pathStart);
+  const [rawPath] = rest.split(/[?#]/, 1);
+  if (!rawPath || !rawPath.startsWith("/") || rawPath.includes("\\")) return null;
+  if (appOrigin && parsed.origin.toLowerCase() === appOrigin.toLowerCase()) return null;
+  if (!hasSafePathSegments(rawPath) || !hasSafePathSegments(parsed.pathname)) return null;
+  return parsed;
+}
+
 /**
  * Verifies that a preview URL is an http(s) URL on a separate publishing origin
  * (never same-origin with the App, never javascript:/data:/blob:).
  */
 export function isSafePreviewUrl(rawUrl: string, appOrigin = typeof window !== "undefined" ? window.location.origin : ""): boolean {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
-  if (appOrigin && parsed.origin.toLowerCase() === appOrigin.toLowerCase()) return false;
-  return parsed.pathname.startsWith("/p/") || parsed.pathname.startsWith("/s/");
+  const parsed = parseSafeExternalOriginUrl(rawUrl, appOrigin);
+  if (!parsed) return false;
+  const parts = parsed.pathname.split("/");
+  return (parts[1] === "p" || parts[1] === "s") && hasNonBlankTokenSegment(parsed.pathname);
 }
 
 /**
@@ -329,17 +414,12 @@ export function isSafeArtifactClaimUrl(
   rawUrl: string,
   appOrigin = typeof window !== "undefined" ? window.location.origin : "",
 ): boolean {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
-  if (appOrigin && parsed.origin.toLowerCase() === appOrigin.toLowerCase()) return false;
-  return /^\/s\/[^/]+\/__persona\/claim$/.test(parsed.pathname) && Boolean(parsed.searchParams.get("c"));
+  const parsed = parseSafeExternalOriginUrl(rawUrl, appOrigin);
+  if (!parsed) return false;
+  const code = parsed.searchParams.get("c");
+  return /^\/s\/[^/]+\/__persona\/claim$/.test(parsed.pathname)
+    && hasNonBlankTokenSegment(parsed.pathname)
+    && Boolean(code && code.trim() && !hasAsciiControl(code));
 }
 
 /**
@@ -347,14 +427,13 @@ export function isSafeArtifactClaimUrl(
  * (never protocol-relative, never escaping the path).
  */
 export function isSafeArtifactReturnTo(rawReturnTo: string | null | undefined): boolean {
-  if (!rawReturnTo) return false;
+  if (!rawReturnTo || hasAsciiControl(rawReturnTo)) return false;
   const trimmed = rawReturnTo.trim();
   if (!trimmed.startsWith("/s/") || trimmed.startsWith("//") || trimmed.includes("\\")) return false;
   const [pathOnly] = trimmed.split(/[?#]/, 1);
   const parts = pathOnly!.split("/");
   if (parts.length < 4 || !parts[2]) return false;
-  if (parts.some((seg) => seg === "..")) return false;
-  return true;
+  return hasSafePathSegments(pathOnly!) && hasNonBlankTokenSegment(pathOnly!);
 }
 
 /**
@@ -594,12 +673,13 @@ export function getArtifactDraft(draftId: string): Promise<{ draft: ArtifactDraf
 }
 
 export function createArtifactDraftJSON(payload: {
+  draft_id?: string;
   title: string;
   summary?: string;
   network_level?: ArtifactNetworkLevel;
   allow_downloads?: boolean;
   target_artifact_id?: string;
-  suggested_expiry_days?: ArtifactExpiryDays;
+  suggested_expiry_days?: ArtifactDraftSuggestedExpiry;
   html: string;
 }): Promise<{ draft: ArtifactDraftDTO; preview_url: string }> {
   return api<{ draft: ArtifactDraftDTO; preview_url: string }>("/artifact-drafts", {
@@ -612,15 +692,17 @@ export function createArtifactDraftUpload(
   file: Blob,
   contentType: "application/zip" | "text/html",
   params: {
+    draft_id?: string;
     title: string;
     summary?: string;
     network_level?: ArtifactNetworkLevel;
     allow_downloads?: boolean;
-    expires_in_days?: ArtifactExpiryDays;
+    expires_in_days?: ArtifactDraftSuggestedExpiry;
     target_artifact_id?: string;
   },
 ): Promise<{ draft: ArtifactDraftDTO; preview_url: string }> {
   const query: Record<string, string> = { title: params.title };
+  if (params.draft_id) query.draft_id = params.draft_id;
   if (params.summary !== undefined) query.summary = params.summary;
   if (params.network_level) query.network = params.network_level;
   if (params.allow_downloads !== undefined) query.allow_downloads = String(params.allow_downloads);

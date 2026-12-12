@@ -115,8 +115,8 @@ import (
 // Guarding Antigravity ACP stdout/nativeRequest against JSON null/non-object payloads and rejecting stale _start() after stop/process replacement add 107 B (308,409 B -> 308,516 B).
 // Hardening opencode companion & plugin assistant isMemoryWrite with symlink/namei/multi-resource/allowlisted-rawInput/diff/metadata containment (opencode/lib/memory-write.js) adds 2,064 B (308,516 B -> 310,580 B).
 // Persona-owned prepared identity persistence, scoped marker validation, lazy restoration and fail-closed
-// supervision-policy recovery (#17348) measured 310,620 B against the 308,516 B ACP main: +2,104 B.
-// Its Antigravity part is unchanged by the separately packed OpenCode change above, giving a 312,684 B union.
+// supervision-policy recovery (#17348) grew the packed size; its Antigravity part is unchanged by the separately
+// packed OpenCode change above, so the two additions are counted independently.
 // Fixing Antigravity supervision policy >24KB early-newline split fallback and hardening policyRoot/session/file symlink + O_NOFOLLOW checks add 337 B (312,684 B -> 313,021 B).
 // Hardening Paseo read-only (plan) start and takeover (withholding initialPrompt until verified, active-receiver resolution, pre-mutation pendingReadonly eviction, 0..callWait op/send coordination, and zombie inFlight cleanup) adds 2,516 B (313,021 B -> 315,537 B).
 // Refreshing expired native Antigravity OAuth through bounded ACP authentication (#17537) brought main to 317,692 B (+2,155 B); Antigravity readNativeError reload-on-not_found, fail-fast permanent loss, and non-API local notice / timeout formatting (#17577) add 271 B (317,692 B -> 317,963 B).
@@ -372,7 +372,150 @@ func TestDistBudget(t *testing.T) {
 	// reporting, attributing ACP `SIGTERM`/exit logs with explicit teardown reasons, and adding UTC RFC3339
 	// timestamps to `companion.mjs` (`antigravity/{companion.mjs,lib/{acp,runtime,start-gate}.js}`, #26408)
 	// adds 1,381 B (471,019 B -> 472,400 B, measured with Go 1.27.1).
-	const budget = 472_400
+	// Settling stale native-working summaries in `integrations/antigravity/lib/runtime.js` when `session.interrupt`
+	// runs with no active turn adds 41 B (472,400 B -> 472,441 B).
+	// Tail-preserving read modes and task-boundary rotation in `integrations/antigravity/mcp-proxy.mjs` (#26505,
+	// commit 3280b58fb3) added 1,468 B without raising the budget (main a360c05565 measures 473,909 B).
+	// Reconciling Antigravity background-only server restart notices while preserving auto-resumed subagents in
+	// `integrations/antigravity/lib/background.js` (#26753) adds 55 B (473,909 B -> 473,964 B).
+	// Aligning Antigravity ACP background task liveness with ACP process lifetime and session load boundaries
+	// (`integrations/antigravity/lib/{acp,background,runtime}.js`, #17132) adds 624 B (473,964 B -> 474,588 B).
+	// Scaling Antigravity companion huge active sessions — O(1) sampled interior anchor verification with
+	// cross-cursor verification sharing, 16 MiB Never-Drop rolling tails with single-pass slideBy and
+	// turn-aware lightweight coldHistory, sparse step checkpoint byte-slice paging with 2-slot paging leases,
+	// 4-tier priority queue, and incremental navHighlightIndex for compact user_inputs/highlights
+	// (`antigravity/lib/{cold-history,map,runtime}.js`) — adds 16,540 B (474,588 B -> 491,128 B, measured
+	// with Go 1.27.1).
+	// Tracking the actual ACP child in `ensureSessionLoaded`, fencing MCP preload retries with `expectedProc`,
+	// and honoring `AbortSignal` in `usageCli` (`integrations/antigravity/lib/acp.js`, #26884) adds 46 B
+	// (491,128 B -> 491,174 B).
+	// Keeping the former product name's file tag and MCP server in the compatibility files (#26967) exports
+	// the shared `fileTagPattern` literal in `integrations/antigravity/lib/compat.js` and builds the nav-index
+	// regex from it in `integrations/antigravity/lib/runtime.js`; the packed regular files grow 79 B
+	// (491,174 B -> 491,253 B, measured with Go 1.27.1; issue #26976).
+	// Auto-allowing Inbox reads of persona data and installed skills for Antigravity (#26947, merged via
+	// #26958) adds the `isInboxKnowledgeReadAllowed` predicate plus its scoped-root helpers to the packed
+	// inbox-policy/runtime ESM; the measured packed total grows 556 B
+	// (491,253 B -> 491,809 B, Go 1.27.1 at c4b7761c9c). The ARK review on #26958 flagged the missing
+	// ceiling raise as its one non-blocking finding.
+	// Excluding Antigravity built-in subagents inside assistant directories from assistant classification and
+	// reporting is_subagent/parent_session_id in listSessions/listHistory adds 381 B (491,809 B -> 492,190 B,
+	// measured with Go 1.27.1).
+	// Rolling back permission mode, effort, and failed model restores consistently in `applySessionOptions`
+	// and clearing stale `appliedModel` before reverting an effort-triggered family switch
+	// (`integrations/antigravity/lib/runtime.js`, #27068) adds 346 B (492,190 B -> 492,536 B).
+	// Handling shell redirections in `matchShellGate` (`integrations/runtime-sdk/lib/shell-gates.js`, #27154)
+	// adds 374 B (492,536 B -> 492,910 B, measured with Go 1.27.1).
+	// Fast-failing unreadable Antigravity sessions with `retryable: false` (including pre-spawn `sendTurn`
+	// fast-fail with direct self-heal, post-`loadSession` `resumed` guard, and `discardPending`/`deferredStarts`
+	// cleanup), retiring dedicated assistant/inbox ACP workers on `session_unreadable`, excluding empty/0-step
+	// DB-less zombies, protecting active loaded `session.start` and fresh external sessions, and marking
+	// historical DB-less transcripts read-only with cached `conversations/` detection in
+	// `integrations/antigravity/lib/runtime.js` adds 1,320 B (492,910 B -> 494,230 B, measured with Go 1.27.1).
+	// Packed runtime drift after the #27161 accounting (opencode supervision
+	// hardening #27265 and the shell-gates/grok/opencode fixes) nets +293 B
+	// (494,230 B -> 494,523 B, Go 1.27.1 at c8ed6fc72e; issue #27219).
+	// Subsequent runtime fixes on main (#27307, #27334, #27361, #27368, #27383, #27403, #27426)
+	// brought main to 494,855 B (+332 B at c27b0529e1); filtering deleted/probe conversations,
+	// deduplicating mixed-case UUIDs, and preserving sessionMeta.cwd for recentlyCreated rows in
+	// Desktop listHistory (`integrations/antigravity/lib/desktop.js`, #27476) adds 124 B
+	// (494,855 B -> 494,979 B).
+	// Subsequent runtime fixes on main (#27477, #27495) brought main to 495,082 B (+103 B at 9ac1811c2f);
+	// clearing stale effort on `applySessionOptions` orchestrator rollback when the session had no prior
+	// effort (`integrations/antigravity/lib/runtime.js`, #27538) adds 21 B (495,082 B -> 495,103 B).
+	// Exact-tip measurement at e86f54a5b3 (the tip immediately after the 495,103 accounting
+	// landed): packed runtime packages measure 495,410 B, i.e. +307 B of concurrent runtime
+	// drift merged in the same minute window that the prior accounting could not see on its
+	// measurement base (Go 1.27.1, releasecheck tag). Issue #27219.
+	// Preserving persisted explicit session models across companion restarts on Antigravity fork
+	// and clearing them on rejected-model fallback (`integrations/antigravity/lib/runtime.js`,
+	// #27631) adds 76 B packed (495,410 B -> 495,486 B at f35961279e).
+	// Subsequent runtime-sdk fixes on main (#27700, #27759) brought main to 496,545 B (+1,059 B
+	// at 896a445482); deferring local Antigravity rewind state teardown until RevertToCascadeStep
+	// succeeds (`integrations/antigravity/lib/runtime.js`, #27879) adds 8 B packed (496,545 B ->
+	// 496,553 B).
+	// Marking Antigravity CLI listHistory incomplete on summary DB failure and filtering deleted
+	// persona-check probes, unowned internal stubs, and unowned print-mode one-shots
+	// (`integrations/antigravity/lib/runtime.js`, #27965) adds 125 B packed (496,553 B -> 496,678 B).
+	// Syncing active turn steer options on mid-turn session.modes updates
+	// (`integrations/antigravity/lib/runtime.js`, #27990) adds 181 B packed (496,678 B -> 496,859 B).
+	// Advertising fork: false for Antigravity Guest and Inbox sessions
+	// (`integrations/antigravity/lib/runtime.js`, #28011) adds 3 B packed (496,859 B -> 496,862 B).
+	// Honoring follow-up send model/effort overrides, canonicalizing mixed-case UUIDs in listSessions,
+	// and clearing archive caches/waiting asks (`integrations/antigravity/lib/desktop.js`, #28020)
+	// adds 381 B packed (496,862 B -> 497,243 B).
+	// Canonicalizing mixed-case hub conversation IDs across Desktop start/listHistory/rename/unarchive
+	// and GetConversation exclusion probes (`integrations/antigravity/lib/desktop.js`, #28049)
+	// adds 47 B packed (497,243 B -> 497,290 B).
+	// Preserving Desktop hub cascadeId casing across send/interrupt/waiting/resolveCall, persisting
+	// initial send model overrides, and canonicalizing disk brain IDs in listHistory
+	// (`integrations/antigravity/lib/desktop.js`, #28090) adds 305 B packed (497,290 B -> 497,595 B).
+	// Aborting active cold-start gate flights on reset(), guarding omitted signal, and clearing cached
+	// printMode on summary DB reopen/invalidate (`integrations/antigravity/src/{start-gate,summary-db}.ts`, #28202)
+	// adds 23 B packed (497,595 B -> 497,618 B).
+	// Retaining both model name and baseModelId in gatewayModelNames and trimming
+	// whitespace-only fallback env vars in proxyUrlFor adds 32 B packed
+	// (497,618 B -> 497,650 B).
+	// Keeping a transient node/hub or runtime-update failure distinct from a dismissed permission ask, and answering
+	// ACP with an error instead of a cancellation (`integrations/runtime-sdk/lib/runtime.js`,
+	// `integrations/antigravity/lib/runtime.js`, #28359) adds 375 B packed (497,650 B -> 498,025 B).
+	// Settling an Antigravity /compact turn's compaction at its exported checkpoint, and steering queued and new
+	// messages into a /compact turn agy keeps working in afterwards (`integrations/antigravity/lib/runtime.js`,
+	// #28400), adds 705 B packed (498,025 B -> 498,730 B, measured at 2f23e692a9).
+	// Writing that code in the file's compact style, with its explanation moved to docs/integrations/runtimes.md, and
+	// removing two functions nothing calls (`extractPermissionPaths` in `lib/inbox-policy.js`, `stepsPrefixMatches` in
+	// `lib/map.js`) take 391 B back (498,730 B -> 498,339 B, measured at 7428bff835).
+	// Guarding concurrent refreshWaiting asks/clearWaiting races in `integrations/antigravity/lib/desktop.js` and
+	// `createCompatProbe` observe/reset generation races in `integrations/antigravity/lib/probe.js` (#28498)
+	// adds 254 B packed (498,339 B -> 498,593 B).
+	// Pairing out-of-order parallel GENERIC tool and plan results by step_index in `integrations/antigravity/lib/map.js`
+	// (#28668) adds 226 B packed (498,593 B -> 498,819 B).
+	// Aborting in-flight refreshWaiting queries on offline and removed Desktop sessions in
+	// `integrations/antigravity/lib/desktop.js` (#28698) adds 34 B packed (498,819 B -> 498,853 B).
+	// Looping readSync across short reads in `integrations/antigravity/lib/media-guard.js` (#28767)
+	// adds 50 B packed (498,853 B -> 498,903 B).
+	// Packing runtime packages without their JavaScript comments (`jscomments.go`, #28442) brings them from 498,877 B
+	// to 437,677 B (Go 1.27.3, after merging 6c5e4e8bc5). This lowers the budget; it does not loosen it: 440,000 B is
+	// 58,903 B under the 498,903 B before it and leaves 2,323 B (about 0.5 %) for toolchain drift and concurrent merges.
+	// Skipping text-edit Target snippet keys in Inbox path checks in `integrations/antigravity/lib/inbox-policy.js`
+	// (#29182) adds 112 B packed (439,999 B -> 440,111 B).
+	// Embedding persona-kiro-runtime so the node can supervise the Kiro CLI companion when kiro-cli is installed
+	// (#28619: kiro/package.json, companion.mjs and lib/*.js, without tests or the README; the shared runtime-sdk blob
+	// is reused) adds 12,663 B packed, with comments stripped (440,111 B -> 452,774 B, measured after merging
+	// e29baf8074). The node starts this companion itself, as it does opencode's, so its code has to ship.
+	// The OpenCode 2.x ACP startup/permission-ask fix (#29327) grows the packed acp.js and companion.js lib files
+	// (its test files are not packed) by 774 B (452,774 B -> 453,548 B), measured at main tip 365fe8f78a with the
+	// releasecheck tag and the module-pinned Go toolchain (issue #29350).
+	// Main at 296342a39 measured 453,936 B after later runtime merges, and #29416 adds 58 B. Preserving a
+	// current_mode_update observed during an explicit set_mode request adds 95 B packed; the union measures
+	// 454,089 B after merging main b71868653. Raise the ceiling to that size rather than weakening the check.
+	// Counting a Swarm coordinator's running workers as live work for the agy prompt watchdog and the stalled-worker
+	// replacement in `integrations/antigravity/lib/runtime.js` (#29258) adds 441 B packed (454,089 B -> 454,530 B),
+	// measured after merging main 0ec0fb6d02.
+	// Adding strict `isInboxPersonaMcpEnvelope` verification with three-channel (`rawInput`/`input`/`args`) parity
+	// in `integrations/antigravity/lib/{inbox-policy,runtime}.js` (preventing Inbox `bypassPermissions` from
+	// misclassifying verified Persona MCP envelopes as shell commands on `kind: "execute"` while validating
+	// `agy 1.5.29` `toolCall.args` consistently across Inbox and Guest gates) measures 454,907 B packed on main
+	// b9c15936bd (+404 B over clean base 454,503 B; +377 B over the 454,530 B ceiling, Go 1.27.1).
+	// Distinguishing the same-value set_mode acknowledgement echo from a differing native mode update and keeping
+	// the requested explicit mode across a real drift in `integrations/antigravity/lib/runtime.js` (regression of
+	// #29431) adds 101 B packed on clean main 99e83f91dc (454,826 B -> 454,927 B, Go 1.27.1). The previous ceiling
+	// had 81 B of headroom, so raise it by the measured 20 B rather than weakening the check.
+	// Profile-scoped Antigravity OAuth recovery and conversation indexes add 3,556 B
+	// (454,923 B -> 458,479 B, measured with Go 1.27.1); follow-up multi-account profile
+	// metadata and cooldown wiring adds 129 B (458,479 B -> 458,608 B, measured on CI Go 1.27.1).
+	// Antigravity account-bound resumes and profile worker draining add 1,030 B (459,638 B with Go 1.27.1).
+	// Refreshing idle dedicated assistant ACP workers on assistant env changes (with canonical env normalization,
+	// monotonic pending-env ordering across busy/protected/steered turns, and fresh token checks for attested
+	// inbox/guest workers) in `integrations/antigravity/lib/runtime.js` adds 861 B packed on clean main de8e09b501
+	// (454,923 B -> 455,784 B, +857 B over the 454,927 B ceiling, Go 1.27.1).
+	// Combining managed profiles with assistant environment refresh and cross-workspace quota reads
+	// adds 907 B over the profile build (459,638 B -> 460,545 B, Go 1.27.1).
+	// Letting main chats and direction leaders run on OpenCode 2.x with task follow-up (#30545: the 2.x probe, the
+	// rotate channel with its persisted native-session chain and merged transcripts in `opencode/lib/{supervision,
+	// companion}.js`, and the supervision_policy_rotates cap and context_reset passthrough in runtime-sdk) adds
+	// 2,553 B packed (460,545 B -> 463,098 B, measured by the releasecheck job on PR #30546 head 321ab734d4).
+	const budget = 463_098
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

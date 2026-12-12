@@ -55,6 +55,21 @@ class AgentHandoffTest {
         assertEquals("task", cards.single().todoId)
     }
 
+    @Test fun theBindingSurvivesLinkingAndKeepsTheReportedAgentSeparate() {
+        val binding = HandoffBinding("Review", "codex", "codex")
+        val planned = PlannedHandoff("plan/0", "Example task", todoId = "task", binding = binding)
+        val waiting = taskHandoffs(todo(), planned, HandoffWake.Created, emptyMap()).single()
+        assertEquals(binding, waiting.binding)
+        assertNull(waiting.reportedAgent)
+        assertNull(waiting.sessionId)
+
+        val linked = taskHandoffs(todo(agents = listOf(agent("agent").copy(agent = "claude"))),
+            planned, HandoffWake.Created, emptyMap()).single()
+        assertEquals(binding, linked.binding)
+        assertEquals("claude", linked.reportedAgent)
+        assertEquals("agent", linked.sessionId)
+    }
+
     @Test fun aTaskThatDidNotStartSaysWhyAndOneRemovedSinceIsGone() {
         val plan = TaskPlan("plan", "main", listOf(
             PlanTask("Broken task", todoId = "broken"),
@@ -67,7 +82,8 @@ class AgentHandoffTest {
         )
         assertEquals("launcher missing", broken.single().failure)
         assertEquals(false, broken.single().ended)
-        val removed = taskHandoffs(null, PlannedHandoff("plan/1", "Removed task", todoId = "removed"), HandoffWake.Created, mapOf(plan.id to plan), loaded = true)
+        val removed = taskHandoffs(null, PlannedHandoff("plan/1", "Removed task", todoId = "removed"), HandoffWake.Created, mapOf(plan.id to plan), loaded = true,
+            sync = HandoffTodoSync(loaded = true, legacyRefetchDone = true, legacyElapsedMs = HANDOFF_TODO_LEGACY_GRACE_MS))
         assertEquals(true, removed.single().ended)
         assertNull(removed.single().todoId)
         assertEquals("Removed task", removed.single().title)

@@ -55,6 +55,7 @@ type Preview struct {
 	source                Source
 	marketSpec, marketKey string
 	builtinHandoff        bool
+	marketRebind          bool         // same-version upgrade rebinding a non-market install to a market
 	verifiedMarketKey     string       // verified entry and package, separate from the mutable market's pin
 	fingerprint           string       // all staged package bytes/modes as approved at preview
 	root                  string       // the staged package
@@ -176,7 +177,7 @@ func (r *Registry) PreviewMarket(ctx context.Context, mk *Market, marketID strin
 	}
 	pkg := e.PackageFor(Platform())
 	if pkg == nil {
-		return nil, fmt.Errorf("%s 没有这台 hub（%s）能用的包", e.Parsed.ID, Platform())
+		return nil, fmt.Errorf("%s 没有这台 Persona 服务器（%s）能用的包", e.Parsed.ID, Platform())
 	}
 	src := Source{Kind: "market", Path: marketID + "/" + e.Parsed.ID}
 	pv, err := r.previewIdentity(ctx, src, upgrade, renameFrom, IsOfficialMarket(mk.Spec.String()) && verifiedKey != "" && verifiedKey == Official.SigningKey, func(dir string) (string, error) {
@@ -391,6 +392,13 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 			return fail(ErrIdentity)
 		}
 	}
+	marketID := ""
+	if src.Kind == "market" {
+		marketID = FromMarket(src.String())
+	}
+	pv.marketRebind = upgrade != "" && cur != nil && cur.Record.Source == SourceInstalled &&
+		!cur.Record.AttachedPackage() && FromMarket(cur.Record.Origin) == "" &&
+		marketID != "" && m.Version == cur.Record.Version
 	switch {
 	case upgrade == "" && cur != nil && (!r.yielding(cur) || r.handoffs[m.ID]):
 		return fail(fmt.Errorf("已经有一个叫 %s 的扩展（%s）：要换新版本用升级", m.ID, cur.Record.Source))
@@ -400,7 +408,7 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 		return fail(i18n.Err("extension-status.upgrade_not_installed", i18n.Args{"id": upgrade}))
 	case upgrade != "" && cur.Record.AttachedPackage():
 		return fail(i18n.Err("extension-status.attached_detach_first", i18n.Args{"id": cur.Record.ID}))
-	case upgrade != "" && !pv.builtinHandoff && !NewerVersion(m.Version, cur.Record.Version):
+	case upgrade != "" && !pv.builtinHandoff && !pv.marketRebind && !NewerVersion(m.Version, cur.Record.Version):
 		return fail(fmt.Errorf("%s 不比已装的 %s 新", m.Version, cur.Record.Version))
 	}
 	if renameFrom != "" {
@@ -482,7 +490,7 @@ func (r *Registry) checkPackageFiles(ctx context.Context, m *Manifest, root stri
 	}
 	if m.Node != nil {
 		if !NodePrograms {
-			return errors.New("这个版本的 hub 还不能在电脑上运行扩展的程序（node 段），先升级 hub")
+			return errors.New("这个版本的 Persona 服务器还不能在电脑上运行扩展的程序（node 段），先升级 Persona 服务器")
 		}
 		// Every computer's program is in the package: the hub sends each machine the one for its platform.
 		for _, platform := range slices.Sorted(maps.Keys(m.Node.Command.ByPlatform)) {
@@ -540,6 +548,9 @@ func (r *Registry) conflicts(m *Manifest) error {
 }
 
 func (r *Registry) conflictsCandidates(m *Manifest, candidates []*Manifest) error {
+	if hold := r.moduleHolds[m.ID]; hold.off || hold.builtin != nil {
+		return ErrIdentity
+	}
 	owners := make(map[string]*Manifest, len(r.extensions)+len(candidates))
 	for id, other := range r.extensions {
 		owners[id] = other.Full

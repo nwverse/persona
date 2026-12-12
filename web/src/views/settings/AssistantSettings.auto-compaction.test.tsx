@@ -15,13 +15,14 @@ vi.mock("../../ui/Markdown", () => ({ Markdown: () => null }));
 vi.mock("../../lib/managers", () => ({
   useRoster: () => ({ default: "assistant", managers: [{ id: "assistant", name: "Persona" }] }),
   managerOrder: (r: { managers: unknown[] }) => r.managers,
+  managerOf: () => null,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaAvatar: () => null }));
 vi.mock("./Skills", () => ({ SkillsGroup: () => null }));
 vi.mock("./StandingAuthorizations", () => ({ StandingAuthorizations: () => null }));
 vi.mock("./OutboundMessages", () => ({ OutboundMessages: () => null }));
 vi.mock("./Repositories", () => ({ Repositories: () => null }));
-vi.mock("../../lib/store", () => ({ useStore: () => [] }));
+vi.mock("../../lib/store", () => ({ useStore: () => [], onHubEvent: () => () => {} }));
 
 const defaults = {
   idle_auto_compact: true,
@@ -130,7 +131,7 @@ it("uses Hub defaults when unset and leaves omitted legacy controls read-only", 
   expect(toggle("agy").getAttribute("aria-checked")).toBe("true");
   expect(toggle("agy").disabled && input("agy").disabled && input("agy", 1).disabled).toBe(true);
   expect(input("main").disabled).toBe(false);
-  expect(panel().textContent).toContain("Update your Hub");
+  expect(panel().textContent).toContain("Update your Persona server");
   expect(writes).toEqual([]);
 });
 
@@ -226,7 +227,7 @@ it("keeps the confirmed subset when an older Hub ignores the main-chat window", 
   await edit(input("release"), "25");
   await click(save());
   expect(status()).not.toBe("Saved");
-  expect(error()).toContain("The Hub did not confirm every change");
+  expect(error()).toContain("The Persona server did not confirm every change");
   expect(input("main").disabled).toBe(true);
   expect(input("main").valueAsNumber).toBe(400_000);
   expect(input("release").valueAsNumber).toBe(25);
@@ -241,4 +242,40 @@ it("does not display another assistant's response as confirmation", async () => 
   expect(error()).toContain("selected assistant");
   expect(status()).not.toBe("Saved");
   expect(save().disabled).toBe(false);
+});
+
+it("guards against same-tick double-submit, malformed replies, and unmount while saving (#28109)", async () => {
+  let reply!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { reply = resolve; });
+  answer = () => pending;
+  await render();
+  await edit(input("release"), "25");
+
+  // Same-tick double submit (two form submit events before React flushes saving state) sends only one PUT.
+  const form = panel().querySelector<HTMLFormElement>("form")!;
+  await act(async () => {
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  expect(writes).toHaveLength(1);
+  await act(async () => reply(json({ ...stored, idle_release_minutes: 25 })));
+  expect(status()).toBe("Saved");
+
+  // Malformed (null) reply reports unconfirmed instead of throwing a TypeError or locking main_compact_window.
+  answer = () => json(null);
+  await edit(input("main"), "500000");
+  await click(save());
+  expect(error()).toContain("The Persona server did not confirm every change");
+  expect(input("main").disabled).toBe(false);
+
+  // Unmounting while a PUT is in flight does not throw or warn on late settlement.
+  let lateReply!: (response: Response) => void;
+  const latePending = new Promise<Response>((resolve) => { lateReply = resolve; });
+  answer = () => latePending;
+  const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+  await click(save());
+  await act(async () => root.unmount());
+  await act(async () => lateReply(json({ ...stored, main_compact_window: 500_000 })));
+  expect(warn).not.toHaveBeenCalled();
+  warn.mockRestore();
 });

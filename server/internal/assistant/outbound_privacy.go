@@ -4,12 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"html"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/outboundscan"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,8 +24,6 @@ const (
 // outboundPrivacyTimeout bounds the synchronous send gate independently of asynchronous turn tagging.
 // A timeout requires owner confirmation; a var so tests can compress the budget without sleeping.
 var outboundPrivacyTimeout = 30 * time.Second
-
-func hasOutboundPrivacySignal(text string) bool { return outboundscan.HasSignal(text) }
 
 func validOutboundPrivacyMode(mode string) bool {
 	return mode == privacyCombined || mode == privacyRules || mode == privacyModel
@@ -91,13 +88,7 @@ func (s *Service) outboundPrivacyNeedsOwner(ctx context.Context, text string) (c
 		return false
 	}
 	if mode != privacyModel {
-		normalized := strings.Map(func(r rune) rune {
-			if r >= '！' && r <= '～' {
-				return r - '！' + '!'
-			}
-			return r
-		}, html.UnescapeString(text))
-		hit := hasOutboundPrivacySignal(normalized)
+		hit := outboundtext.PrivacySignal(text)
 		if !hit {
 			result = "rules_clear"
 			return false
@@ -110,7 +101,7 @@ func (s *Service) outboundPrivacyNeedsOwner(ctx context.Context, text string) (c
 
 	result = "model_uncertain"
 	// Never clear a send based on a clipped excerpt or fall back to another turn.
-	if len(text) > maxOutboundMessageBytes || s.noInfoTag {
+	if len(text) > outboundtext.MaxMessageBytes || s.noInfoTag {
 		return true
 	}
 	modelCtx, cancel := context.WithTimeout(ctx, outboundPrivacyTimeout)
@@ -134,3 +125,15 @@ func (s *Service) outboundPrivacyNeedsOwner(ctx context.Context, text string) (c
 	result = "model_clear"
 	return false
 }
+
+// sanitizeOwnerDenyNote cleans an owner's deny note for the agent and bounds it to the clarify question bound, as it
+// did before the checks moved: both deny paths and their test go through it, so the bound they use is tested.
+func sanitizeOwnerDenyNote(raw string) string {
+	return outboundtext.SanitizeOwnerDenyNote(raw, clarifyQuestionRunes)
+}
+
+// The names the files #19908's lane owns read the outbound text checks by, each forwarding to outboundtext so that
+// those files compile unchanged: they go once those files can name the package themselves.
+type parsedOutboundMessage = outboundtext.Message // self_check.go
+
+func isUnsafeOutboundBidiRune(r rune) bool { return outboundtext.IsUnsafeBidiRune(r) } // supervise_drift.go

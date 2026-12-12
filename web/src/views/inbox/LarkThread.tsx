@@ -12,6 +12,8 @@ import { startConversation } from "../../lib/assistant-start";
 import { clock, safeWebURL } from "../../lib/format";
 import { isSameOriginBlobURL, MEDIA_CTRL_CHARS, safeApiPath } from "../../lib/safe-media-url";
 import { comparePosition, isDone, mergeMessages, withToken, type InboxItem, type LarkMessage, type LarkPage, type LarkPart } from "../../lib/inbox";
+import { fileOpenRoutePath, isHubApiURL, openHubFileInNewTab } from "../../lib/url-sign";
+import { SignedImg } from "../../ui/SignedImg";
 import { cardText, emojiLabel, partRuns } from "../../lib/inbox-page";
 import { LARK_ATTACHMENT_REPLY_FEATURE, LARK_ATTACHMENTS_FEATURE, routeAllowed, type LarkAttachment } from "../../lib/lark-attachments";
 import { larkPath, olAccount } from "../../lib/lark-accounts";
@@ -42,6 +44,9 @@ import { useOutboundSenderSelection } from "../chat/outbound-sender";
 import { MessageBar, LarkAvatar, useFollowEnd } from "./InboxParts";
 import { LarkEditHistoryDialog } from "./LarkEditHistory";
 import { LarkComposer, type LarkComposerHandle, type LarkReplyTarget } from "./LarkComposer";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { PHONE, useMedia } from "../../lib/viewport";
+import { INBOX_REPLY_QUOTE, projectInboxDetailToolbar } from "./inbox-detail-toolbar-placements";
 import { CardButtons, FilePart, ProfileDialog, ReactionPicker, Reactions, ReadMarkView, VideoPart, VoicePart } from "./LarkExtras";
 import { newClientID, useLarkOutbox, type LarkOutgoing } from "./LarkOutbox";
 import { LarkPinsDialog } from "./LarkPins";
@@ -230,6 +235,12 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
   const support = useAttachmentSupport();
   const anchor = useRef<{ height: number; top: number; id?: string; offset?: number } | null>(null);
   const placed = useRef(false);
+  const publicPlacements = usePublicUIPlacements();
+  const phone = useMedia(PHONE);
+  const detailPlacement = useMemo(
+    () => projectInboxDetailToolbar(publicPlacements, phone ? "compact" : "regular"),
+    [publicPlacements, phone],
+  );
   const base = `/lark/conversations/${enc(feed)}/messages`;
   const topic = Boolean(chat.topic);
   const tracker = useRef<LarkReadTracker | null>(null);
@@ -635,10 +646,9 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
     if (askingNow.current) return;
     askingNow.current = true;
     setAsking(true);
-    // i18n-ignore: the request to the assistant is a prompt, written in one language (docs/protocol/i18n.md "Platform mechanisms")
-    const chatTitle = chat.title || "飞书会话"; // i18n-ignore
-    const where = ol ? `，在飞书账号 ${ol}：lark_messages 传 account=${ol}` : ""; // i18n-ignore: prompt
-    const prompt = `读取我飞书会话「${chatTitle}」（飞书网关 feedId ${feed}${where}）最近的消息，总结要点，列出需要我回复或处理的事，并给出建议的回复。`; // i18n-ignore: prompt
+    const chatTitle = chat.title || t("inbox-larkthread.summary_default_title");
+    const where = ol ? t("inbox-larkthread.summary_where", { account: ol }) : "";
+    const prompt = t("inbox-larkthread.summary_prompt", { title: chatTitle, feed, where });
     toast(t("inbox-larkthread.summarizing"), "ok");
     try {
       // the chat's manager's Persona (the item's; a direct chat opened from a profile in it is the same one's)
@@ -823,7 +833,7 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
                   account={ol}
                   replies={topicReplies}
                   onOpen={setOpenTopic}
-                  onReply={readOnly ? undefined : handleReply}
+                  onReply={readOnly || !detailPlacement.showReplyQuote ? undefined : handleReply}
                   onCopy={handleCopy}
                   onPin={!readOnly && onPinsOpen && !changingPin && !pinRecheck && canAddPin(m) ? setAdding : undefined}
                   flash={flash?.id === m.id ? flash.n : undefined}
@@ -1275,7 +1285,7 @@ function QuoteLine({ m, display, className = "" }: { m: LarkMessage; display: La
       <span className="min-w-0 flex-1 truncate">
         {q.sender_name ? t("inbox-larkthread.quoted_sender", { name: q.sender_name }) : ""}{quoteSummary(display, q)}
       </span>
-      {src && <img src={src} alt="" decoding="async" className="size-5 shrink-0 rounded-[6px] object-cover" />}
+      {src && <SignedImg src={src} alt="" decoding="async" className="size-5 shrink-0 rounded-[6px] object-cover" />}
     </p>
   );
 }
@@ -1470,6 +1480,7 @@ const Message = memo(function Message({
           {onReply && (
             <button
               type="button"
+              data-ui-placement={INBOX_REPLY_QUOTE}
               onClick={() => onReply(m)}
               className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-ink-2 hover:bg-surface-hover hover:text-ink"
               title={t("inbox-larkthread.reply")}
@@ -1664,10 +1675,14 @@ export function safeMediaURL(src?: string): string | undefined {
   return safeApiPath(trimmed) ?? safeWebURL(trimmed);
 }
 
-/** A picture of the hub's (a relative /api/ URL with the token) at full size in a tab of its own. */
+/** A picture of the hub's (via the tokenless /file handoff) or a safe http(s) URL at full size in a tab of its own. */
 export function openMedia(src: string) {
   const safe = safeMediaURL(src);
   if (!safe) return;
+  if (isHubApiURL(safe)) {
+    openHubFileInNewTab(safe);
+    return;
+  }
   window.open(safe, "_blank", "noopener,noreferrer");
 }
 
@@ -1696,15 +1711,16 @@ function safeURL(u?: string, manager?: string) {
 function LinkText({ url, children }: { url?: string; children: ReactNode }) {
   const manager = useItemManager();
   const safe = safeURL(url, manager);
-  const href = safe ? linkHref(safe) : undefined;
+  const hubFile = Boolean(safe && isHubApiURL(safe));
+  const href = safe ? (hubFile ? fileOpenRoutePath(safe) : linkHref(safe)) : undefined;
   if (!safe || !href) return <>{children}</>;
   return (
     <a
       href={href}
       target="_blank"
       rel="noopener noreferrer"
-      onClick={(e) => clickLink(e, safe, typeof children === "string" ? children : undefined, manager)}
-      onMouseEnter={() => prefetchLink(safe, manager)}
+      onClick={hubFile ? undefined : (e) => clickLink(e, safe, typeof children === "string" ? children : undefined, manager)}
+      onMouseEnter={hubFile ? undefined : () => prefetchLink(safe, manager)}
       className="text-accent-ink underline decoration-accent-ink/35 underline-offset-[3px] hover:decoration-accent-ink"
     >
       {children}
@@ -1775,13 +1791,13 @@ function Block({ p, mid }: { p: LarkPart; mid?: string }) {
       const src = p.url && isSameOriginBlobURL(p.url) ? p.url : safeImageURL(p.url, manager);
       return src ? (
         <button type="button" onClick={() => (tools ? tools.openImage(src) : openMedia(src))} aria-label={t("inbox-larkthread.open_image")} className="w-fit">
-          <img src={src} alt={t("inbox-larkthread.image")} decoding="async" style={pictureBox(meta)} className="max-h-64 max-w-[min(280px,100%)] rounded-[8px] object-contain shadow-hairline" />
+          <SignedImg src={src} alt={t("inbox-larkthread.image")} decoding="async" style={pictureBox(meta)} className="max-h-64 max-w-[min(280px,100%)] rounded-[8px] object-contain shadow-hairline" />
         </button>
       ) : <span className="text-ink-3">{t("inbox-larkthread.image_placeholder")}</span>;
     }
     case "emotion": {
       const src = safeImageURL(p.url, manager);
-      return src ? <img src={src} alt={p.text || t("inbox-larkthread.sticker")} decoding="async" className="size-20 object-contain" /> : <span>{emojiLabel(p.refId ?? "", p.text)}</span>;
+      return src ? <SignedImg src={src} alt={p.text || t("inbox-larkthread.sticker")} decoding="async" className="size-20 object-contain" /> : <span>{emojiLabel(p.refId ?? "", p.text)}</span>;
     }
     case "file":
       return <FilePart p={p} />;

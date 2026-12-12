@@ -102,6 +102,8 @@ final class AppModel {
                 machineStore = newValue
             } else {
                 withMutation(keyPath: \.machines) { machineStore = newValue }
+                let names = ManagerComputerNames.grouped(newValue)
+                if names != managerComputerNamesByGroup { managerComputerNamesByGroup = names }
             }
             machinesNow = machineStore
             linkSwitches.reconcile(machineStore)
@@ -111,6 +113,12 @@ final class AppModel {
         }
     }
     @ObservationIgnored private var machineStore: [Machine] = []
+    private var managerComputerNamesByGroup: [String: ManagerComputerNames] = [:]
+    /// Assistant views use the paired names from their hub and update when a computer is renamed.
+    var managerComputerNames: ManagerComputerNames {
+        guard let group = hub?.group else { return .init() }
+        return managerComputerNamesByGroup[group] ?? .init()
+    }
     /// Moves on each heartbeat: what `lastSeen(_:)` observes instead of `machines`.
     private var machineHeartbeat = 0
 
@@ -200,6 +208,10 @@ final class AppModel {
             for s in rows where index[s.key] == nil {
                 index[s.key] = s.preservingDetails(from: sessionIndex[s.key])
             }
+        }
+        // Active list refreshes don't carry the archive. Keep its open details in the same per-chat index.
+        for key in Array(subscribers.keys) + [openChat, visibleSession].compactMap({ $0 }) where index[key] == nil {
+            if let row = sessionIndex[key], row.isArchivedAgent { index[key] = row }
         }
         sessionIndex = index
         #if os(iOS)
@@ -616,6 +628,7 @@ final class AppModel {
     var latestAnswerFor: SessionKey?
     /// A hub link's message to land on once its chat shows (HubPageRouting, #2696); taken by that chat.
     var messageJump: MessageJump?
+    @ObservationIgnored var archivedLinkLookup: Task<Void, Never>?
 
     private func openingExactStar(_ key: SessionKey) -> Bool {
         #if os(iOS)
@@ -770,6 +783,15 @@ final class AppModel {
     private(set) var visualAnswersDensity: VisualAnswersDensity = .auto
     /// Narrow Phase 1 seamless HTML container Lab flag (`intelligent_ui_v1`, P5).
     private(set) var intelligentUIV1Enabled = false
+    /// Confirmed by the current assistant; a cached snapshot does not start role requests.
+    private(set) var collaborationRolesManager: String?
+    var collaborationRolesEnabled: Bool { collaborationRolesManager != nil }
+    @ObservationIgnored private var assistantSettingsReadSequence = 0
+    @ObservationIgnored private var collaborationRolesAppliedSequence = 0
+    @ObservationIgnored private(set) lazy var modelRoles = ModelRolesModel { [weak self] in
+        guard let self, let manager = self.collaborationRolesManager else { return nil }
+        return self.api?.manager(manager)
+    }
     /// Bumped when `assistant_settings` arrives for the shown assistant so open settings pages (such as Labs) reload.
     private(set) var assistantSettingsRevision = 0
     /// Moves on each `assistant_watches` push from the hub-level group's hub (#21594), naming the assistant whose watches
@@ -806,6 +828,17 @@ final class AppModel {
     /// state and Agents, for the sidebar's Pinned rows, the To-dos page and the Agents page. Read with the assistant, on
     /// every connect and on the `directions` event; nil from a hub without it (404) or before it is read.
     private(set) var directionTree: DirectionTree?
+    @ObservationIgnored private lazy var sidebarConversationTreePreference = StoredValue(
+        wrappedValue: SidebarConversationTreePrefs.enabledByDefault, SidebarConversationTreePrefs.enabledKey,
+        store: hubSelectionDefaults
+    )
+    var sidebarConversationTreeEnabled: Bool { sidebarConversationTreePreference.wrappedValue }
+    private var directionTreeReadConversationHomes = false
+    /// The ordinary and Main Chat sidebar rows wait for an answer in the current mode. An opt-in answer may omit
+    /// `conversations` when there are no ordinary homes. Pinned and other tree readers keep the last good answer.
+    var sidebarConversationTree: DirectionTree? {
+        directionTreeReadConversationHomes && sidebarConversationTreeEnabled ? directionTree : nil
+    }
     /// Counts the current hub's hellos (its socket connecting again): a page that reads on reconnect follows it, so it
     /// reads on that alone and not on every push (#11516's page).
     private(set) var hubHellos = 0
@@ -1882,6 +1915,11 @@ final class AppModel {
             InboxHandOffMemory.forget(group: group)
             ForwardMemory.forget(group: group) // and where forwards went (#3807)
             AgentsDisplayStore.forget(group: group, in: stateFolder)
+            // And the lists saved for it (#28380): the next hub paired takes the first group again, and Demo Mode is in it
+            // too; either would show the forgotten hub's machines, Agents and cards at its next launch. In write order
+            // (#28517): a save already queued goes first (`saveSnapshot`), and one still waiting in its throttle finds
+            // the app unpaired and writes nothing.
+            StateCache.removeInWriteOrder(Self.snapshotName(group), in: stateFolder)
         }
         LarkDrafts.shared.forget()
         pairingEngineMachine = nil
@@ -2124,6 +2162,7 @@ final class AppModel {
     func refreshAssistant() async {
         guard let api else { return }
         let generation = assistantPageGeneration
+        let settingsRead = beginAssistantSettingsRead()
         func isCurrent() -> Bool { generation == assistantPageGeneration && showsPage(of: api) }
         do {
             var st = try await api.assistant(includingDeleted: true)
@@ -2135,6 +2174,9 @@ final class AppModel {
             })
             st.conversations = keepingUndeletedConversations(rows, fallback: st.mainKey(group: api.group))
             let previousMain = assistantMain
+            if !applyCollaborationRoles(st, sequence: settingsRead) {
+                st.collaborationRoles = assistantConfig?.collaborationRoles
+            }
             // Unchanged settings tell no reader (and write no snapshot): the tree's pushes used to read them again.
             if st != assistantConfig { assistantConfig = st }
             // A different main for the manager that was cleared: the empty page is over, and someone looking at it
@@ -2230,10 +2272,18 @@ final class AppModel {
         return d.title(fallback: t.isEmpty || t == "Claude Code" ? String(localized: "New Chat [Quick Actions ea4b29]") : t)
     }
 
-    /// The assistant's leader conversations (the sidebar's Directions), never the main one, in the hub's order.
-    var assistantLeaders: [String] {
+    /// The hub's last acknowledged leader conversations, never the main one.
+    var savedAssistantLeaders: [String] {
         let main = assistantConfig?.main
         return (assistantConfig?.leaders ?? []).filter { !$0.isEmpty && $0 != main }
+    }
+
+    /// The assistant's leader conversations (the sidebar's Directions), never the main one, in the hub's order
+    /// or with a pending optimistic reorder applied (#26887).
+    var assistantLeaders: [String] {
+        let main = assistantConfig?.main
+        return LeaderOrderArrange.shared.shown(in: conversationOrderScope, saved: savedAssistantLeaders)
+            .filter { !$0.isEmpty && $0 != main }
     }
 
     /// Makes conversation `id` a direction on the hub, or ends it (#4331): the hub's new list is read back, and an
@@ -2249,6 +2299,14 @@ final class AppModel {
         } catch { show(error) }
     }
 
+    func setSidebarConversationTreeEnabled(_ enabled: Bool) {
+        guard sidebarConversationTreeEnabled != enabled else { return }
+        directionTreeReadConversationHomes = false
+        directionTreeLanded = directionTreeAsk
+        sidebarConversationTreePreference.wrappedValue = enabled
+        Task { await refreshDirectionTree() }
+    }
+
     /// Reads the hub's direction tree again (#4352, `directionTree`, the one copy every page draws): on the hub's
     /// `directions` push, on every (re)connect and with the assistant. It also carries the directions' order and names.
     /// The tree answers for the default manager alone, so another manager's page keeps what
@@ -2261,14 +2319,20 @@ final class AppModel {
         guard let api = from ?? api, assistantShows(nil), showsPage(of: api) else { return }
         directionTreeAsk += 1
         let ask = directionTreeAsk
+        let conversationHomes = sidebarConversationTreeEnabled
         let read: DirectionTree?
-        do { read = try await api.directionsTree() } catch { return }
-        guard ask > directionTreeLanded, assistantShows(nil), showsPage(of: api) else { return }
+        do { read = try await api.directionsTree(conversationHomes: conversationHomes) } catch { return }
+        guard ask > directionTreeLanded, conversationHomes == sidebarConversationTreeEnabled,
+              assistantShows(nil), showsPage(of: api) else { return }
         directionTreeLanded = ask
         // The filed sessions (#11516) go to their own boxes: the tree's readers redraw only when the tree they draw
         // changed, not on a filed session's turn.
         let taken = read.map { DirectionFilings.shared.takeFiled($0) }
         if taken != directionTree { directionTree = taken }
+        let showConversationHomes = conversationHomes && taken != nil
+        if showConversationHomes != directionTreeReadConversationHomes {
+            directionTreeReadConversationHomes = showConversationHomes
+        }
         let outside = outsideDirectionFallback.merging(taken?.outsideDirections ?? [:]) { _, tree in tree }
         if outside != outsideDirections { outsideDirections = outside }
         // A 404 rolls back to the flat endpoint's names and targets only; a transport failure above keeps both copies.
@@ -2276,7 +2340,7 @@ final class AppModel {
         let names = tree.leaderNames
         if names != directionNames { directionNames = names }
         let ids = tree.leaders.map(\.id)
-        if ids != assistantLeaders, var cfg = assistantConfig {
+        if ids != savedAssistantLeaders, var cfg = assistantConfig {
             cfg.leaders = ids
             assistantConfig = cfg
         }
@@ -2417,10 +2481,38 @@ final class AppModel {
     /// Assistant Profile › Agent Follow-Up or Labs saved one of its settings (#7005, #18885): the hub's answer is the
     /// assistant's settings from now on, so the rest of the app reads what was saved.
     func assistantSettingsSaved(_ st: APIClient.AssistantState) {
+        assistantSettingsReadSaved(st, sequence: beginAssistantSettingsRead())
+    }
+
+    func beginAssistantSettingsRead() -> Int {
+        assistantSettingsReadSequence &+= 1
+        return assistantSettingsReadSequence
+    }
+
+    @discardableResult
+    func assistantSettingsReadSaved(_ st: APIClient.AssistantState, sequence: Int) -> Bool {
+        guard applyCollaborationRoles(st, sequence: sequence) else { return false }
         if assistantConfig != st {
             assistantConfig = st
             if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
         }
+        return true
+    }
+
+    private func applyCollaborationRoles(_ state: APIClient.AssistantState, sequence: Int) -> Bool {
+        guard sequence >= collaborationRolesAppliedSequence else { return false }
+        collaborationRolesAppliedSequence = sequence
+        let manager = state.manager.flatMap { $0.isEmpty ? nil : $0 }
+        setCollaborationRolesManager(state.collaborationRoles == true ? manager : nil)
+        return true
+    }
+
+    private func setCollaborationRolesManager(_ manager: String?) {
+        guard manager != collaborationRolesManager else { return }
+        let reload = manager != nil && (modelRoles.catalog != nil || modelRoles.isLoading)
+        modelRoles.reset()
+        collaborationRolesManager = manager
+        if reload { Task { await modelRoles.load() } }
     }
 
     /// Whether an `assistant_settings` broadcast concerns the assistant currently shown.
@@ -2440,6 +2532,7 @@ final class AppModel {
         guard Self.assistantSettingsConcerns(eventManager: manager, shownManager: assistantManagerID,
                                              defaultManager: managerRoster?.defaultID,
                                              loadedManager: assistantConfig?.manager) else { return }
+        collaborationRolesAppliedSequence = beginAssistantSettingsRead()
         assistantSettingsRevision &+= 1
         if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
         Task { await refreshAssistant() }
@@ -2494,6 +2587,9 @@ final class AppModel {
 
     /// Change only the main conversation's relay policy. Apply it to the transcript after this hub confirms the write.
     func setRoutineRelayReplies(_ on: Bool) async {
+        #if os(iOS)
+        guard mainBackgroundFolded else { return }
+        #endif
         guard let api, let current = assistantConfig?.foldRoutineRelayReplies, current != on else { return }
         do {
             let state = try await api.setAssistant(APIClient.AssistantConfigBody(foldRoutineRelayReplies: on))
@@ -2532,6 +2628,13 @@ final class AppModel {
         guard showsPage(of: api), assistantConfig != nil else { return }
         let kept = order.isEmpty ? nil : order
         if assistantConfig?.conversationOrder != kept { assistantConfig?.conversationOrder = kept }
+    }
+
+    /// The hub's answer to a pinned-direction order write (#26887, `LeaderOrderArrange`), kept in the held settings of
+    /// the hub and assistant it was written to only.
+    func keepLeaderOrder(_ order: [String], from api: APIClient) {
+        guard showsPage(of: api), assistantConfig != nil else { return }
+        if assistantConfig?.leaders != order { assistantConfig?.leaders = order }
     }
 
     /// The places changed on the hub (`assistant_pages`, the Dashboards switch): read them again. A change that comes while
@@ -2628,9 +2731,11 @@ final class AppModel {
 
     func open(_ key: SessionKey, latestAnswer: Bool = false, reveal: String? = nil, revealKey: SessionKey? = nil) {
         guard !isDeletedConversation(key) else { return }
+        archivedLinkLookup?.cancel()
+        archivedLinkLookup = nil
         provisionalChat = nil
         // Links to parked earlier `engine_history` legs route to the active session that owns them (#23393).
-        if reveal == nil, revealKey == nil, !openingExactStar(key),
+        if reveal == nil, revealKey == nil, !openingExactStar(key), latest(key)?.isArchivedAgent != true,
            let active = activeEngineHistoryHome(key), active != key {
             moveDraft(from: key, to: active)
             open(active, latestAnswer: latestAnswer)
@@ -2767,16 +2872,36 @@ final class AppModel {
             } else {
                 merged = child
             }
-            sessionIndex[child.key] = merged
-            if let cell = sessionCells[child.key], !Session.sameForItsPage(cell.value, merged) {
-                cell.value = merged
-            }
-            if let cell = sessionLineCells[child.key], !Session.sameApartFromTicks(cell.value, merged) {
-                cell.value = merged
-            }
+            publishSessionDetail(merged, for: child.key)
         }
         refreshChildFold(parent)
         if sideFoldGroups.contains(parent.group), rows.contains(where: SideFold.isSideRow) { sessionsChanged() }
+    }
+
+    private func publishSessionDetail(_ row: Session?, for key: SessionKey) {
+        sessionIndex[key] = row
+        if let cell = sessionCells[key], !Session.sameForItsPage(cell.value, row) { cell.value = row }
+        if let cell = sessionLineCells[key], !Session.sameApartFromTicks(cell.value, row) { cell.value = row }
+    }
+
+    /// An archive row can be shown as soon as it is opened, outside the active list and its counts.
+    func holdArchivedAgent(_ row: Session) {
+        clearMissingSessionDetail(row.key)
+        publishSessionDetail(row, for: row.key)
+    }
+
+    func restoreArchivedAgent(_ key: SessionKey) async {
+        guard let api = api(key.group) else { return }
+        do {
+            try await api.unarchiveAgent(key)
+            Haptics.success()
+            toast = Toast(String(localized: "archivedAgents.restored", defaultValue: "Restored"), style: .success)
+            await refreshSessionDetail(key, force: true)
+            await refresh()
+        } catch {
+            Haptics.error()
+            toast = Toast(error.shown ?? error.localizedDescription, style: .error)
+        }
     }
 
     /// Reads all folded / cross-machine / archived-parent children of `parent` for Session Overview, serialized through
@@ -2796,7 +2921,7 @@ final class AppModel {
     /// The parent page for a child whose parent row is already loaded. Nil when this key is not a folded child, or
     /// the parent row is not in hand: opening does not wait on a lookup.
     func localChildHome(_ key: SessionKey) -> ChildSessions.Home? {
-        guard let row = session(key) ?? childIndex.row(key), let parentKey = ChildSessions.parentKey(row),
+        guard let row = session(key) ?? childIndex.row(key), !row.isArchivedAgent, let parentKey = ChildSessions.parentKey(row),
               let parent = session(parentKey) else { return nil }
         let home = ChildSessions.home(requested: key, row: row, parent: parent)
         return home.childID == nil ? nil : home
@@ -2927,9 +3052,10 @@ final class AppModel {
         let paged = sessionLists.lists[key.group]?.paged == true
         let missing = sessionIndex[key] == nil
         let retained = retainedSessionKeys.contains(key)
-        guard force || paged || missing || retained, let api = api(key.group) else { return }
+        let archived = sessionIndex[key]?.isArchivedAgent == true
+        guard force || paged || missing || retained || archived else { return }
         var hint: String? = listHint
-        while true {
+        while let api = api(key.group) {
             var gate = detailHints[key] ?? FetchHint()
             guard gate.start(hint) else {
                 detailHints[key] = gate
@@ -2960,7 +3086,7 @@ final class AppModel {
             // list does not have (hidden from it, or gone) is not a chat error. A transcript that cannot be read is
             // still reported, by the read of the transcript itself. The composer still needs a reason when the row
             // stays missing (#8748). A retained row the hub no longer has must leave the index so that reason shows.
-            let answer = try await api.sessionListDetailAnswer(key, title: latest(key)?.title ?? "")
+            let answer = try await api.sessionListDetailAnswer(key, title: latest(key)?.title ?? "", includingArchived: true)
             detailAt[key] = answer.revision
             guard let full = answer.row else {
                 if retainedSessionKeys.contains(key) { dropRetainedSessionRow(key) }
@@ -2970,6 +3096,10 @@ final class AppModel {
             guard self.api(key.group)?.config.url == api.config.url else { return }
             guard keepingUndeletedConversations([full]).first != nil else { return }
             clearMissingSessionDetail(key)
+            if full.isArchivedAgent {
+                holdArchivedAgent(full)
+                return
+            }
             if let parentKey = ChildSessions.parentKey(full) {
                 // A folded child does not join the root window while its parent row exists.
                 childIndex.hold(full)
@@ -3217,6 +3347,7 @@ final class AppModel {
             clearMissingSessionDetail(key)
             retainedSessionKeys.remove(key)
         }
+        if sessionIndex[key]?.isArchivedAgent == true { publishSessionDetail(nil, for: key) }
         socket(key.group)?.send(["type": "unsubscribe", "machine_id": key.machineID, "session_id": key.sessionID])
     }
 
@@ -3377,7 +3508,11 @@ final class AppModel {
 
     /// This app's build (CFBundleVersion).
     static let appBuild = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
-    var hubCompat: HubCompat { HubCompat.of(hubHello, appBuild: Self.appBuild) }
+    /// Retains WS/HTTP incompatibility after disconnect so update prompts do not depend on a live socket.
+    var hubCompat: HubCompat {
+        if let live = hub?.live, live.incompatible != .ok { return live.incompatible }
+        return HubCompat.of(hubHello, appBuild: Self.appBuild)
+    }
     /// The lines over the Agents list the user closed (`HubNotice.dismissKey`), the last few. Written only on a tap.
     private(set) var hubNoticeDismissed: [String] = UserDefaults.standard.stringArray(forKey: "hubNotice.dismissed") ?? []
     func dismissHubNotice(_ key: String) {
@@ -3871,14 +4006,14 @@ final class AppModel {
     /// may ask together).
     func unfold(_ key: SessionKey, _ fold: Item) async throws {
         guard let api = api(key.group) else { return }
-        let id = "\(key.path)/\(fold.id)"
+        let id = "\(key.path)/\(fold.id)/\(fold.foldRequestID)"
         if let running = unfolding[id] {
             _ = try await running.value
             return
         }
         let store = chat(key)
         let history = store.history
-        let includeEarlier = store.showingEarlierHistory && fold.seq <= (store.clearFloorSeq ?? 0)
+        let includeEarlier = store.showingEarlierHistory && fold.foldStartSeq <= (store.clearFloorSeq ?? 0)
         let task = Task { try await api.foldedWork(key, fold, includeBeforeClear: includeEarlier) }
         // The transport helper returns the concatenated pages. One range event applies the same complete work to
         // both implementations, so a final empty page cannot erase the previous page in the mirror.
@@ -4464,7 +4599,7 @@ final class AppModel {
 
     private func redirectFoldedOpenChat() {
         // A parked earlier `engine_history` leg opens its active session once the list arrives (#23393).
-        if let shown = openChat, let active = activeEngineHistoryHome(shown), active != shown {
+        if let shown = openChat, latest(shown)?.isArchivedAgent != true, let active = activeEngineHistoryHome(shown), active != shown {
             moveDraft(from: shown, to: active)
             open(active)
             return
@@ -4607,6 +4742,9 @@ final class AppModel {
             #endif
             let previousSurfaceCapabilities = extensionSurfaceCapabilities
             link(group)?.received(hello)
+            #if os(iOS)
+            if isHub { refreshSavedPromptPlacements(reconnect: true) }
+            #endif
             countsHello(hello, group: group)
             if let link = link(group), !link.isDemo { Task { await link.agentsDisplay.refresh() } }
             // The hub may turn modules off, or on again (#13849, docs/apple/ios.md "Modules"); kept per hub.
@@ -4646,6 +4784,7 @@ final class AppModel {
             if isHub {
                 MeetingConversation.shared.reconnected()
                 MeetingArtifacts.shared.reconnected()
+                HubMeetingAttendance.shared.reconnected()
             }
             // The meeting flags a start without the app in front reads follow every hello, not only the Recordings page.
             if isHub, !hello.features.isEmpty {
@@ -4765,7 +4904,19 @@ final class AppModel {
             }
         case .savedPrompts(let manager):
             // another device changed the list: only the shown assistant's is read again (#9436)
-            if isHub, SavedPromptStore.concerns(eventManager: manager, shownManager: api?.shownManager) { SavedPromptStore.shared.reload() }
+            guard isHub else { break }
+            #if os(iOS)
+            if let active = promptPlacementManager {
+                if active == (manager ?? ManagerRoster.assistant) {
+                    SavedPromptStore.shared.reload()
+                    SavedPromptStore.shared.placements.recommendationChanged()
+                }
+                break
+            }
+            #endif
+            if SavedPromptStore.concerns(eventManager: manager, shownManager: api?.shownManager) {
+                SavedPromptStore.shared.reload()
+            }
         case .starredMessages(let manager):
             #if os(iOS)
             if isHub { StarredStore.shared.invalidate(manager: manager) }
@@ -4790,6 +4941,12 @@ final class AppModel {
             )
         case .assistantSettings(let manager):
             if isHub { assistantSettingsChanged(manager: manager) }
+        case .modelProfile(let manager):
+            if isHub, Self.assistantSettingsConcerns(eventManager: manager, shownManager: assistantManagerID,
+                                                     defaultManager: managerRoster?.defaultID,
+                                                     loadedManager: assistantConfig?.manager) {
+                Task { await modelRoles.refreshIfLoaded() }
+            }
         case .textLookupChanged:
             if isHub { textLookup.refresh() }
         case .personas:
@@ -4820,6 +4977,16 @@ final class AppModel {
             #else
             _ = data
             #endif
+        case .uiPlacementsChanged(let event):
+            #if os(iOS)
+            // This belongs to the connection's public owner, independently of the shown assistant.
+            link(group)?.uiPlacements.invalidate(event)
+            if isHub, event.owner.managerId.rawValue == promptPlacementManager {
+                SavedPromptStore.shared.placements.invalidate(event)
+            }
+            #else
+            _ = event
+            #endif
         case .healthStrength:
             if isHub { healthIntakeRevision += 1 }
             ExtensionUIRegistry.shared.invalidate(extension: HealthIntakeUI.id, ui: nil, group: group)
@@ -4846,7 +5013,10 @@ final class AppModel {
             link(group)?.fleet = state
             LiveActivityController.shared.apply(mergedFleet())
         case .hubUpdate(let status):
-            if isHub, hubUpdate != status { hubUpdate = status }
+            if isHub {
+                let merged = hubUpdate?.mergingRedactedEvent(status) ?? status
+                if hubUpdate != merged { hubUpdate = merged }
+            }
         case .readSettings(let manual, let manager):
             // The hub's own switch (#7703) has no manager; a manager's would be one only the default may set.
             if manager == nil || (isHub && pushedBy(manager) == nil) { readSwitch.pushed(group, manual: manual) }
@@ -4876,6 +5046,7 @@ final class AppModel {
             if isHub {
                 MeetingConversation.shared.event(recordingID: recordingID, changed: changed, revs: revs)
                 MeetingArtifacts.shared.handleLiveEvent(recordingID: recordingID, changed: changed, revs: revs)
+                HubMeetingAttendance.shared.handleLiveEvent(recordingID: recordingID, changed: changed, revs: revs)
             }
         #else
         case .meetingLive:
@@ -5069,6 +5240,7 @@ final class AppModel {
         case .pushGrading: "push_grading"
         case .conversationTopics: "conversation_topics"
         case .assistantSettings: "assistant_settings"
+        case .modelProfile: "model_profile"
         case .textLookupChanged: "text_lookup_changed"
         case .personas: "personas"
         case .look: "look"
@@ -5079,6 +5251,7 @@ final class AppModel {
         case .healthIntake: "health_intake"
         case .assistantPages: "assistant_pages"
         case .navigation: "navigation"
+        case .uiPlacementsChanged: UIPlacementHello.invalidationType
         case .assistantFeed: "assistant_feed"
         case .assistantView: "assistant_view"
         case .assistantViewAction: "assistant_view_action"
@@ -5195,7 +5368,7 @@ final class AppModel {
         guard !hasLaterOccurrence(ix) else { return }
         // A question's card stays where it is, greyed and marked "Sending…", until the hub has the answer: its picks and
         // text stay for a retry (#6279). Every other card goes at once and comes back if its answer fails.
-        let keepsCard = ix.kind == .question || r.ownerApprovalPhrase != nil || ix.requiresInteractiveApproval
+        let keepsCard = ix.kind == .question || r.ownerApprovalPhrase != nil || ix.usesOutboundPermissionForm
         let attemptOccurrence = ix.createdAtWire
         let startedAt = Date.now
         guard let op = answerAttempts.begin(ix.uid, r, occurrence: attemptOccurrence) else { return } // its answer is on the way: a second tap sends nothing
@@ -5998,7 +6171,10 @@ final class AppModel {
             landPendingSessions()
             patchSession(key) { row in
                 if let permissionMode { SessionModes.applyOptimistic(&row, permissionMode: permissionMode) }
-                if let claudeModel { row.model = claudeModel } // the node lists the pick until the transcript moves on
+                if let claudeModel {
+                    row.model = claudeModel // the node lists the pick until the transcript moves on
+                    if row.requestedModel != nil { row.requestedModel = claudeModel } // and names it as the one asked for
+                }
                 if let effort {
                     if let pending {
                         if row.pendingEffort != pending, row.pendingEffort != nil || row.effort != pending {
@@ -6526,7 +6702,8 @@ final class AppModel {
         do {
             try await api.putConversationModel(machine: key.machineID, conversation: key.sessionID,
                                                 body: APIClient.ConversationModelBody(launcher: pick.launcher, model: pick.model,
-                                                                                      effort: pick.effort, machineID: key.machineID))
+                                                                                      effort: pick.effort, machineID: key.machineID,
+                                                                                      runtime: pick.runtime, channel: pick.channel))
             Haptics.success()
             return true
         } catch {
@@ -6804,13 +6981,16 @@ final class AppModel {
             for g in self.groupIDs {
                 let assistant = g == hubGroup && self.assistantManagerID == nil ? self.assistantConfig : self.assistantByGroup[g]
                 let pick = self.assistantPick(in: g)
-                StateCache.save(Self.snapshotName(g), DevSnapshot(
+                let name = Self.snapshotName(g), folder = self.stateFolder
+                let snapshot = DevSnapshot(
                     machines: self.machines.filter { $0.group == g },
                     sessions: self.sessionsByMachine.filter { $0.key.group == g }.values.flatMap { $0 },
                     interactions: Array(self.interactions.values.filter { $0.group == g }), assistant: assistant,
                     managers: self.managerRosters[g]?.managers, defaultManager: self.managerRosters[g]?.defaultID,
-                    picked: pick.flatMap { self.assistantByManager[Self.managerKey(g, $0)] }, pickedManager: pick),
-                    in: self.stateFolder)
+                    picked: pick.flatMap { self.assistantByManager[Self.managerKey(g, $0)] }, pickedManager: pick)
+                // In write order with the other disk caches (#28517): Disconnect's delete of these lists comes after
+                // any write queued before it, and leaving for the background drains the queue (`CacheWrites.drain`).
+                CacheWrites.enqueue { StateCache.saveNow(name, snapshot, in: folder) }
             }
         }
     }
@@ -6859,6 +7039,8 @@ final class AppModel {
     /// Another group was picked for the hub-level pages: their data starts over from that group's.
     func hubChanged() {
         assistantPageGeneration += 1
+        collaborationRolesAppliedSequence = beginAssistantSettingsRead()
+        setCollaborationRolesManager(nil)
         directionsReadFor = []
         directionNames = [:]
         ModuleState.shared.follow(hub?.group ?? "", features: hub?.features ?? []) // the modules this hub allows (#13849)
@@ -6867,6 +7049,7 @@ final class AppModel {
             assistantConfig = heldAssistant(g)
         }
         directionTree = nil // the other hub's to-dos and sessions; `refreshAssistant` below reads this one's
+        directionTreeReadConversationHomes = false
         textLookup.reset() // the other hub's lookup extension, or none; nothing of the last hub's carries over
         outsideDirections = [:]
         outsideDirectionFallback = [:]
@@ -6881,6 +7064,9 @@ final class AppModel {
         TodoStore.shared.forget()
         TodoStore.shared.reload()
         SavedPromptStore.shared.forget()
+        #if os(iOS)
+        refreshSavedPromptPlacements()
+        #endif
         SavedPromptStore.shared.reload()
         ConversationTopicsStore.shared.forget()
         WebPublishingAvailability.shared.reset()
@@ -6917,6 +7103,10 @@ final class AppModel {
     /// conversation (one not listed yet stays; the health space's is the default's and stays), and the pushed pages close
     /// (`assistantSwitches`). Another assistant's conversation opened from a notification stays through a re-read.
     func assistantManagerChanged(switched: Bool = true) {
+        if switched {
+            collaborationRolesAppliedSequence = beginAssistantSettingsRead()
+            setCollaborationRolesManager(nil)
+        }
         assistantLauncherCache = [:]
         assistantStarterCache.clear()
         assistantLauncherRequestRevision += 1
@@ -6929,6 +7119,7 @@ final class AppModel {
         if switched || !assistantShows(nil) {
             directionNames = [:]
             directionTree = nil // the other manager's; `refreshAssistant` below reads this one's
+            directionTreeReadConversationHomes = false
             outsideDirections = [:]
             outsideDirectionFallback = [:]
             directionTreeLanded = directionTreeAsk // and a read already under way answers for the other one
@@ -6949,6 +7140,9 @@ final class AppModel {
             releaseAllSeen(keeping: shownThisVisit)
             // the "/" list offers the new assistant's saved prompts, never the one before's (#9436)
             SavedPromptStore.shared.forget()
+            #if os(iOS)
+            refreshSavedPromptPlacements()
+            #endif
             SavedPromptStore.shared.reload()
             ConversationTopicsStore.shared.forget()
         }
@@ -7121,6 +7315,32 @@ final class AppModel {
     }
     func togglePin(_ k: SessionKey) {
         pinsStore(k.group)?.togglePin(session: Self.pinKey(session: k))
+        if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+    }
+    /// Reorders a pinned Agent from a `List.onMove` gesture over `shown`, updating its hub group's `PinsStore` (#26887).
+    func movePinnedAgent(in shown: [SessionKey], from offsets: IndexSet, to destination: Int) {
+        guard offsets.count == 1, let source = offsets.first, shown.indices.contains(source) else { return }
+        let landing = destination > source ? destination - 1 : destination
+        guard landing != source, shown.indices.contains(landing) else { return }
+        let movedKey = shown[source]
+        let targetKey: SessionKey
+        if shown[landing].group == movedKey.group {
+            targetKey = shown[landing]
+        } else if landing > source {
+            guard let fallback = shown[...landing].last(where: { $0.group == movedKey.group && $0 != movedKey }) else { return }
+            targetKey = fallback
+        } else {
+            guard let fallback = shown[landing...].first(where: { $0.group == movedKey.group && $0 != movedKey }) else { return }
+            targetKey = fallback
+        }
+        guard pinsStore(movedKey.group)?.movePin(session: Self.pinKey(session: movedKey),
+                                                 to: Self.pinKey(session: targetKey)) == true else { return }
+        if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
+    }
+    /// Moves a pinned Agent up (`by` -1) or down (`by` 1) within its hub group's visible pinned rows (#26887).
+    func stepPinnedAgent(_ key: SessionKey, by step: Int, in shown: [SessionKey]) {
+        let sameGroup = shown.filter { $0.group == key.group }.map(Self.pinKey(session:))
+        guard pinsStore(key.group)?.stepPin(session: Self.pinKey(session: key), by: step, in: sameGroup) == true else { return }
         if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
     }
     func loadPins() async {
@@ -7482,6 +7702,9 @@ final class AppModel {
     func show(_ error: Error) {
         if error.isOffline { notDone(); return }
         if (error as? APIError)?.code == DemoText.code { toast = Toast(DemoText.notSent); return } // Demo Mode: not an error
+        // Protocol admission refusals (HTTP 409 app_too_old / hub_too_old) already surface through the persistent
+        // connection title, HubNoticeRow, and HubSettingsPage banner; suppress overlapping red error toasts.
+        if (error as? APIError)?.hubCompat != nil { return }
         // A start or a send the hub refused with a code (no computer, Claude Code missing…): a card with what to do where
         // the conversation is, not a toast; a 409 is never quiet (docs/assistant/onboarding.md 5.2).
         if let coded = CodedFailure(error) {

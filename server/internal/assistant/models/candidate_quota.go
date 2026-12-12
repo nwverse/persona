@@ -1,6 +1,7 @@
 package models
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -28,7 +29,7 @@ func (c *Component) CandidateLauncherHealth(ctx context.Context, machine, launch
 	if bad && health.Kind != ErrKindUsageLimit {
 		return health, true
 	}
-	if launcher == "agy" || health.Agent == "agy" {
+	if proto.IsAgyAccountLauncher(launcher) || health.Agent == "agy" {
 		return health, false
 	}
 	now := time.Now()
@@ -77,7 +78,7 @@ type AccountQuotaLimit struct {
 }
 
 func accountQuotaEvidence(s *proto.Session, now time.Time) bool {
-	return s.Agent != "agy" && s.Launcher != "agy" && s.QuotaScope() != "" && s.TurnErrorKind == proto.TurnErrorUsageLimit && s.TurnError != "" &&
+	return s.Agent != "agy" && !proto.IsAgyAccountLauncher(s.Launcher) && s.QuotaScope() != "" && s.TurnErrorKind == proto.TurnErrorUsageLimit && s.TurnError != "" &&
 		s.TurnErrorResetsAt != nil && s.TurnErrorResetsAt.After(now) && s.TurnErrorResetsAt.Sub(now) <= HealthLimitMax
 }
 
@@ -175,6 +176,9 @@ func (p TierPick) AllCapacityCooldown(now time.Time) bool {
 	}
 	found := false
 	for _, c := range p.Checks {
+		if !p.matchesExecution(c.Index) {
+			continue
+		}
 		if c.Available {
 			return false
 		}
@@ -340,8 +344,23 @@ func (a *launcherAvailability) taskQuotaCheck(ctx context.Context, launcher, mod
 	return a.candidateCheck(ctx, TierCandidate{Launcher: launcher, Model: model}, a.CheckQuota(ctx, launcher, model), CandidatePolicyPace)
 }
 
-// TaskQuotaBlock checks an explicit or relocated start after its effective model is
-// resolved. A bypass has no tier routing record and can still explain a blocked start.
+// CheckResolvedTaskQuota checks execution overrides against the actual launcher and keeps role metadata for dispatch.
+func (s *Component) CheckResolvedTaskQuota(ctx context.Context, resolved assistantwire.ResolvedLaunchWire, pick *TierPick) *TierPick {
+	launcher := cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
+	if launcher == "" || (pick != nil && !pick.Bypass) {
+		return pick
+	}
+	block := s.TaskQuotaBlock(ctx, string(resolved.Machine), launcher, resolved.EffectiveModel())
+	if pick == nil {
+		return block
+	}
+	if block != nil {
+		pick.QuotaBlocked, pick.QuotaNote, pick.Checks = block.QuotaBlocked, block.QuotaNote, block.Checks
+	}
+	return pick
+}
+
+// TaskQuotaBlock checks an explicit or relocated start after its effective model is resolved.
 func (s *Component) TaskQuotaBlock(ctx context.Context, machine, launcher, model string) *TierPick {
 	a := s.dispatchAvailability(ctx, machine, true)
 	if len(a.accounts()) == 0 {

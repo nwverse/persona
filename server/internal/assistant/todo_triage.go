@@ -148,7 +148,6 @@ func triageAgentWaits(s proto.Session) bool {
 
 // triageStatus is the to-do's status as the apps work it out (the web's todoStatus): failed, done, needs_you,
 // interrupted, usage_limit, unread, working, waiting, follow_up, not_started.
-// The legacy triage runs only when todos_v2 is off; external runs are projected by todo/projection.
 func triageStatus(t Todo, look triageLookup, now time.Time) string {
 	if t.StartError != "" {
 		return "failed"
@@ -274,7 +273,7 @@ func later(a time.Time, b *time.Time) time.Time {
 
 // triageLastActivity is the last moment the to-do or any of its agents moved (the web's lastActivity); a restore from
 // Shelved counts as one.
-func triageLastActivity(t listedTodo, look triageLookup, restoredAt time.Time, todosV2 bool) time.Time {
+func triageLastActivity(t listedTodo, look triageLookup, restoredAt time.Time, includeExternal bool) time.Time {
 	last := later(t.UpdatedAt, &t.CreatedAt)
 	last = later(last, t.ReopenedAt)
 	last = later(last, t.DoneAt)
@@ -293,7 +292,7 @@ func triageLastActivity(t listedTodo, look triageLookup, restoredAt time.Time, t
 	if t.Ask != nil {
 		last = later(last, &t.Ask.AskedAt)
 	}
-	if todosV2 && t.ExternalRun != nil {
+	if includeExternal && t.ExternalRun != nil {
 		last = later(last, &t.ExternalRun.UpdatedAt)
 	}
 	last = later(last, &restoredAt)
@@ -396,8 +395,7 @@ func triageWaitingForMerge(t listedTodo, status string, now time.Time) bool {
 	if status == "failed" || status == "needs_you" || status == "interrupted" || status == "working" || status == "waiting" {
 		return false
 	}
-	dismissed := t.DecisionReview != nil && t.DecisionReview.DismissalID != ""
-	if !dismissed && (triageReviewState(t.Todo) == reviewNeedsUser || triageReviewState(t.Todo) == reviewUserCheck || t.Ask != nil && (t.Ask.Outcome == outcomeDecide || t.Ask.Outcome == outcomeCannot)) {
+	if !t.decisionHidden() && (triageReviewState(t.Todo) == reviewNeedsUser || triageReviewState(t.Todo) == reviewUserCheck || t.Ask != nil && (t.Ask.Outcome == outcomeDecide || t.Ask.Outcome == outcomeCannot)) {
 		return false
 	}
 	return true
@@ -463,8 +461,6 @@ func triageTodo(t listedTodo, look triageLookup, now, restoredAt time.Time, loc 
 	ask := triageOpenAsk(t.Ask)
 	at := func(section, rule string) todoTriage { return todoTriage{Section: section, Rule: rule, Last: last} }
 	review := triageReviewState(t.Todo)
-	// The owner chose Don't handle on this decision round (task_review_dismissals.go): it no longer waits on them.
-	dismissed := t.DecisionReview != nil && t.DecisionReview.DismissalID != ""
 	// An open concern closes only with the secretary's report: nothing else files it with the finished ones.
 	concern := t.Kind == db.KindConcern && t.DoneAt == nil
 	// rule 8's signals: a turn nobody has seen, a review not done yet, an ask that says done / please verify
@@ -489,8 +485,8 @@ func triageTodo(t listedTodo, look triageLookup, now, restoredAt time.Time, loc 
 		return at(triageDone, ruleFailedStart)
 	case status == "needs_you" || status == "interrupted":
 		return at(triageWaiting, ruleAgentAsks)
-	case t.DoneAt == nil && (review == reviewUserCheck || t.Delivery.waitsForOwner() ||
-		!dismissed && (review == reviewNeedsUser || ask != nil && (ask.Outcome == outcomeDecide || ask.Outcome == outcomeCannot))):
+	case t.DoneAt == nil && (t.Delivery.waitsForOwner() ||
+		!t.decisionHidden() && (review == reviewUserCheck || review == reviewNeedsUser || ask != nil && (ask.Outcome == outcomeDecide || ask.Outcome == outcomeCannot))):
 		return at(triageWaiting, ruleOwnerDecides)
 	case t.DoneAt == nil && review == reviewParked && triageExecuting(t.Todo, look):
 		return at(triageWorking, ruleAgentRunning)

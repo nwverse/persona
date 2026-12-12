@@ -189,7 +189,11 @@ func localizedLookName(fallback string, names map[string]string, lang i18n.Lang)
 // customDefaultManagerName returns the owner's custom display name for the default manager, or "" when the
 // built-in assistant still has its unrenamed seed name or no identity is stored.
 func (h *Hub) customDefaultManagerName(ctx context.Context) string {
-	defID := h.defaultOwner(ctx)
+	return h.customManagerName(ctx, h.defaultOwner(ctx))
+}
+
+// customManagerName is customDefaultManagerName for manager defID, the default one or not.
+func (h *Hub) customManagerName(ctx context.Context, defID string) string {
 	var name string
 	if ms := h.managerStore(); ms != nil {
 		if b, err := ms.BusIdentityByID(ctx, defID); err == nil && b != nil {
@@ -209,7 +213,11 @@ func (h *Hub) customDefaultManagerName(ctx context.Context) string {
 	if name == "" {
 		return ""
 	}
-	if defID == assistantwire.AssistantID && name == defaultBuiltinMgrName {
+	// The seed literal is treated as an unrenamed default only when the owner has not explicitly renamed the
+	// built-in manager (the PATCH marker). With the marker set, the literal is the owner's chosen brand name and
+	// must reach the sign-in page and mesh branding. Pre-marker hubs that renamed to this exact literal remain
+	// indistinguishable from the seed (documented in manager_display_name.go).
+	if defID == assistantwire.AssistantID && name == defaultBuiltinMgrName && !h.builtinNameCustom(ctx) {
 		return ""
 	}
 	return name

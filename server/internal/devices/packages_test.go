@@ -668,8 +668,11 @@ func TestNodeOnTheFallbackBuildIsUpToDate(t *testing.T) {
 	if got, _ := d.resolvedTargetKnown(context.Background(), m.info); got != "v9-1" {
 		t.Fatalf("target %s", got)
 	}
-	if s := m.snapshot(); s.NodeMismatch || s.NodeVersion != "v9-1" || s.CanDeploy == nil || !*s.CanDeploy {
+	if s := m.snapshot(); s.NodeMismatch || s.NodePinned || s.NodeVersion != "v9-1" || s.CanDeploy == nil || !*s.CanDeploy {
 		t.Fatalf("on the fallback: %+v", s)
+	}
+	if mach, _, outdated := d.MachineResources("box"); mach == nil || mach.NodePinned || outdated == nil || *outdated {
+		t.Fatalf("release fallback MachineResources: machine=%+v outdated=%v, want pinned=false outdated=false", mach, outdated)
 	}
 	m.updateOnConnect(context.Background())
 	if s := m.snapshot(); s.Deploying {
@@ -1073,7 +1076,7 @@ func TestQueuedRecordNeverResumesAsAFallback(t *testing.T) {
 			n.mu.Lock()
 			begun := n.begin
 			n.mu.Unlock()
-			if saved.State != "failed" || begun != 0 || !strings.Contains(m.snapshot().DeployError, "hub 版本已变化") {
+			if saved.State != "failed" || begun != 0 || !strings.Contains(m.snapshot().DeployError, "Persona 服务器版本已变化") {
 				t.Fatalf("a queued update resumed as a fallback: %+v begin=%d %q", saved, begun, m.snapshot().DeployError)
 			}
 			continue

@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { CONTEXT_TOO_LONG_CODE } from "./api-errors";
 import { PERSONA_SERVERS } from "./compatibility";
-import { chatLines, foldAPIErrors, freshWords, humanizeTool, insideFold, isLoopTick, mcpServerName, mergeItems, withoutFolded, withoutTrailingEmptyResponse, emptyResponseKey, unconfirmedEmptyResponses, withoutEmptyResponses, parseUserText, pickSubject, segments, openRecap, personaToolVerb, supervisionTool, supervisionVisible, toolChip, toolDisplayName, toolLabel, formatDuration, withSessionTurnError } from "./turns";
+import { readPersonaToolCall } from "./persona-tool-call";
+import { chatLines, foldAPIErrors, freshWords, humanizeTool, insideFold, isLoopTick, mcpServerName, mergeItems, withoutFolded, withoutTrailingEmptyResponse, emptyResponseKey, unconfirmedEmptyResponses, withoutEmptyResponses, parseUserText, pickSubject, segments, openRecap, personaToolVerb, supervisionVisible, toolChip, toolDisplayName, toolLabel, formatDuration, withSessionTurnError } from "./turns";
 import type { Item, Session } from "./types";
 
 const u = (seq: number, text: string, extra: Partial<Item> = {}): Item => ({ id: `u${seq}#0`, seq, role: "user", kind: "text", text, ...extra });
@@ -156,6 +157,33 @@ describe("parseUserText", () => {
     expect(q.contexts.map((c) => c.title)).toEqual(["需求文档"]);
     // only the exact interject title is dropped; another context titled differently stays
     expect(parseUserText('<persona-context kind="context" title="插话记录" url="">x</persona-context>问').contexts).toHaveLength(1);
+  });
+
+  it.each([
+    'kind="compaction-recovery"',
+    'kind="context" title="Compaction recovery" checkpoint="cp-1"',
+    'kind="context" title="压缩恢复块" checkpoint="cp-1"',
+    'kind="context" title="圧縮後の復元" checkpoint="cp-1"',
+    'title="Compaction recovery" checkpoint="cp-1"',
+    'kind="context" checkpoint="cp-1"',
+    'checkpoint="cp-1"',
+  ])("keeps only the picked quote in the bubble beside a recovery block (%s)", (attrs) => {
+    const raw = `<persona-context ${attrs}>\n[state | project] Private state\n</persona-context>\n`
+      + '<persona-context kind="context" title="Trip notes" url="">Confirmed dates</persona-context>\nWhat should I book?';
+    const shown = { text: "What should I book?", contexts: [{ kind: "context", title: "Trip notes", url: "", text: "Confirmed dates" }] };
+    expect(parseUserText(raw)).toMatchObject(shown);
+    const [seg] = segments([{ id: "u1#0", seq: 1, role: "user", kind: "text", text: raw }]);
+    expect(seg.user).toMatchObject(shown);
+  });
+
+  it.each([
+    'kind="context" title="Compaction recovery"',
+    'kind="context" title="Compaction recovery" checkpoint=" "',
+    'kind="context" title="Compaction recovery" checkpoint="cp-1" url=""',
+    'kind="context" title="Design notes" checkpoint="cp-1"',
+  ])("preserves a picked quote without the historical recovery attributes (%s)", (attrs) => {
+    const raw = `<persona-context ${attrs}>Quoted wording</persona-context>\nRevise this.`;
+    expect(parseUserText(raw)).toMatchObject({ text: "Revise this.", contexts: [{ kind: "context", text: "Quoted wording" }] });
   });
 
   it("pulls out persona-context tags, alongside older persona-context ones (#3182)", () => {
@@ -733,16 +761,31 @@ it("recognizes Antigravity single-underscore and scoped Persona MCP tool names",
     for (const prefix of [`mcp_${server}`, `mcp_${server}_0c671287`, `mcp_${server}_55a1c59d`]) {
       expect(personaToolVerb(`${prefix}_notify_user`)).toEqual(personaToolVerb("mcp__persona__notify_user"));
       expect(toolDisplayName(`${prefix}_mail_send`)).toBe("Persona · mail send");
-      expect(supervisionTool(`${prefix}_notify_user`)).toBe("notify_user");
-      expect(supervisionTool(`${prefix}_ask_user`)).toBe("ask_user");
-      expect(supervisionTool(`${prefix}_task_review`)).toBe("task_review");
-      expect(supervisionTool(`${prefix}_supervision_finish`)).toBe("supervision_finish");
+      for (const name of ["notify_user", "ask_user", "task_review", "supervision_finish"]) {
+        expect(readPersonaToolCall({ tool_name: `${prefix}_${name}` }).bareName).toBe(name);
+      }
     }
   }
-  expect(supervisionTool("mcp_persona_other_notify_user")).toBeUndefined();
+  expect(readPersonaToolCall({ tool_name: "mcp_example_notify_user" }).bareName).toBeUndefined();
   const call: Item = { id: "c1", seq: 2, role: "assistant", kind: "tool_use", tool_use_id: "call_1", tool_name: "mcp_persona_0c671287_notify_user", tool_input: { message: "Ready" } };
   const ok: Item = { id: "r1", seq: 3, role: "user", kind: "tool_result", tool_use_id: "call_1", text: "Notification sent." };
   expect(supervisionVisible([u(1, "Check"), call, ok], new Map([["call_1", ok]]), false)).toBe(true);
+});
+
+it("reads only valid Persona dispatch envelopes and keeps the original call available", () => {
+  const args = { verdict: "accepted" };
+  const input = { name: " mcp__plugin_persona__task_review ", arguments: args };
+  expect(readPersonaToolCall({ tool_name: "persona.persona_tool_call", tool_input: input }))
+    .toEqual({ bareName: "task_review", name: "mcp__persona__task_review", input: args });
+  expect(readPersonaToolCall({ tool_name: "persona_call", tool_input: { name: "ask_user", arguments: null, query: "Find the question tool" } }))
+    .toEqual({ bareName: "ask_user", name: "mcp__persona__ask_user", input: {} });
+  for (const malformed of [
+    { name: "ask_user", arguments: [] }, { name: "persona_call", arguments: {} },
+    { name: "mcp__other__ask_user" }, { name: "ask_user", query: "Wrong dispatcher" }, { name: "ask_user", extra: true },
+  ]) {
+    expect(readPersonaToolCall({ tool_name: "persona_tool_call", tool_input: malformed }))
+      .toEqual({ bareName: "persona_tool_call", name: "persona_tool_call", input: malformed });
+  }
 });
 
 describe("withSessionTurnError", () => {

@@ -22,6 +22,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -241,6 +242,9 @@ func (h *Hub) features() []string {
 	out := append(slices.Clone(proto.Features), featureSnapshotPages, featureSessionsList, featureSessionsLookup, featureSessionsPaneSource, featureSessionsManager, featureSessionsPageCounts,
 		featureSessionsSearch, featureAgentsPageCounts, featureAgentsProviderOR, featureSessionsHierarchy, featureSessionsCrossMachineHierarchy, featureSessionsCatalog, featureSessionsTodo, featureSessionsQuickFilters, featureSessionsJustFinished, featureSessionsAgentIntroduced, featureSessionsAgentsOnly, featureMachineRename, featureMachineRemove, featureDesktopUnregister, nodeproto.MCPWait, "starred_messages")
 	out = append(out, "hub_changelog")
+	if terminalLocalOutputEnabled() {
+		out = append(out, devicewire.CapabilityTerminalOutput, featureTerminalReplay)
+	}
 	out = append(out, h.agentSessionArchiveFeatures()...)
 	out = append(out, h.agentAutonameFeatures()...)
 	out = append(out, h.sessionsManagerFeatures()...)
@@ -258,6 +262,12 @@ func (h *Hub) features() []string {
 	out = append(out, h.conversationTopicsFeatures()...)
 	out = append(out, h.assistantPagesFeatures()...)
 	out = append(out, h.taskContractsFeatures()...)
+	if owner, presentation := h.placementManager(h.uiPlacementsOwner()); owner != nil {
+		out = append(out, assistantwire.CapabilityUIPlacementsV1)
+		if presentation {
+			out = append(out, assistantwire.CapabilityUIPlacementsEntryPresentationV1)
+		}
+	}
 	out = h.appendDefaultManagerFeatures(out)
 	if h.defaultManagerNames(assistantwire.CapabilityHealthTell) {
 		out = append(out, assistantwire.CapabilityHealthTell)
@@ -288,11 +298,16 @@ func (h *Hub) features() []string {
 	if h.defaultManagerNames(assistantwire.CapabilityTaskInput) {
 		out = append(out, assistantwire.CapabilityTaskInput)
 	}
+	if h.defaultManagerNames(assistantwire.CapabilityModelRoles) {
+		out = append(out, assistantwire.CapabilityModelRoles)
+	}
 	out = append(out, h.remoteImagesFeatures()...)
 	out = append(out, h.assistantStartServiceTierFeatures()...)
 	out = append(out, h.todoViewFeatures()...)
 	out = append(out, h.todoRevisionFeatures()...)
 	out = append(out, h.todoListNotesFeatures()...)
+	out = append(out, h.todoRelatedConversationFeatures()...)
+	out = append(out, h.todoDecisionLaterFeatures()...)
 	out = append(out, h.todoAsksFeatures()...)
 	out = append(out, h.todoTimelineFeatures()...)
 	out = append(out, h.todoImageFeatures()...)
@@ -307,7 +322,11 @@ func (h *Hub) features() []string {
 			continue // only the default manager's hello and its approved providers (reportedModules) publish module presence
 		}
 		switch f {
-		case assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTodoListNotes:
+		case devicewire.CapabilityTerminalOutput, featureTerminalReplay:
+			continue // only the Hub's opt-in enables the local terminal protocol
+		case assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsEntryPresentationV1:
+			continue // only the public owner's current Manager capability enables the Hub contract
+		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles:
 			continue // reserved for negotiation with the live managers
 		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
 			assistantwire.CapabilityHealthTell, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantDirectionClear, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentAutoname, featureMeetingAttendance, featureMeetingConversation,
@@ -328,6 +347,17 @@ func isModuleFeature(f string) bool {
 	return f == managerModulesMarker || strings.HasPrefix(f, "module.")
 }
 
+// replaceModuleFeatures keeps the other hello flags and returns a fresh slice for the live roster.
+func replaceModuleFeatures(current, modules []string) []string {
+	out := slices.DeleteFunc(slices.Clone(current), isModuleFeature)
+	for _, flag := range modules {
+		if isModuleFeature(flag) {
+			out = append(out, flag)
+		}
+	}
+	return out
+}
+
 // appendDefaultManagerFeatures keeps forwarding the live default manager's hello features to older clients.
 func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
 	id := h.defaultOwner(context.Background())
@@ -335,9 +365,16 @@ func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
 		if manager.ID != id {
 			continue
 		}
+		if slices.Contains(manager.Capabilities, assistantwire.CapabilityNavigationSidebarVisibilityV1) {
+			out = append(out, assistantwire.CapabilityNavigationSidebarVisibilityV1)
+		}
 		for _, f := range manager.Features {
 			switch f {
-			case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTodoListNotes:
+			case devicewire.CapabilityTerminalOutput, featureTerminalReplay:
+				continue // keep the Hub's opt-in authoritative
+			case assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsEntryPresentationV1:
+				continue // the default Manager does not determine the public layout capability
+			case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles:
 				continue // publish these from negotiated manager capabilities
 			}
 			if !slices.Contains(out, f) {
@@ -530,7 +567,17 @@ func (h *Hub) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Handler 
 				break
 			}
 		}
-		if api == nil || (!slices.Contains(migratablePrefixes, seg) && hubOwns(mux, seg)) {
+		if api == nil {
+			if id := h.componentOwner(seg); id != "" && !hubOwns(mux, seg) {
+				if _, pattern := mux.Handler(r); pattern == "" {
+					h.relayTo(w, r, false, id)
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !slices.Contains(migratablePrefixes, seg) && hubOwns(mux, seg) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -567,17 +614,21 @@ func hubOwns(mux *http.ServeMux, prefix string) bool {
 	if v, ok := ownedPrefixes.Load(prefix); ok {
 		return v.(bool)
 	}
-	owned := false
+	owned := muxOwnsPrefix(mux, prefix)
+	ownedPrefixes.Store(prefix, owned)
+	return owned
+}
+
+func muxOwnsPrefix(mux *http.ServeMux, prefix string) bool {
 	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete} {
 		for _, p := range []string{"/api/v1/" + prefix, "/api/v1/" + prefix + "/", "/api/v1/" + prefix + "/x", "/api/v1/" + prefix + "/x/y"} {
 			req, _ := http.NewRequest(method, p, nil)
 			if _, pattern := mux.Handler(req); pattern != "" {
-				owned = true
+				return true
 			}
 		}
 	}
-	ownedPrefixes.Store(prefix, owned)
-	return owned
+	return false
 }
 
 var ownedPrefixes sync.Map
@@ -605,7 +656,8 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	keep := r.Method == http.MethodGet && slices.Contains(extwire.KeptRoutes, r.URL.Path)
 	platform := relayedUIPlatform(r)
 	key := keptAnswerKey(r, id, platform)
-	if h.busConnOf(id) == nil && (id != devicesOwner || !h.awaitManager(r.Context(), linkManagerWait)) {
+	conn := h.busConnOf(id)
+	if conn == nil && (id != assistantwire.AssistantID || !h.awaitManagerFor(r.Context(), id, linkManagerWait)) {
 		if keep && h.writeKept(w, key) {
 			return
 		}
@@ -616,6 +668,10 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
 		return
 	}
+	if conn == nil {
+		conn = h.busConnOf(id)
+	}
+	isComponent := conn != nil && conn.ident.Role == bus.RoleComponent
 	// Who asked, as the hub's auth found it. Set on the outgoing request in Rewrite, after the proxy has dropped the
 	// hop-by-hop headers: set on r, a client's "Connection: X-Persona-…" would make the proxy drop them again.
 	p := principalOf(r.Context())
@@ -679,7 +735,11 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.URL.Scheme, pr.Out.URL.Host = "http", "manager"
-			pr.Out.Host = "manager"
+			if isComponent && pr.In.Host != "" {
+				pr.Out.Host = pr.In.Host
+			} else {
+				pr.Out.Host = "manager"
+			}
 			if guardedRevoke {
 				// A legacy manager receives its existing endpoint only after this hub enforced the owner.
 				segments := strings.SplitN(pr.Out.URL.EscapedPath(), "/", 8)
@@ -701,8 +761,9 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 				// Kept replies are replayed to both gzip and identity clients; let Transport negotiate and decode gzip into identity bytes.
 				pr.Out.Header.Del("Accept-Encoding")
 			}
-			if q := pr.Out.URL.Query(); q.Has("token") { // a WebSocket's credential in the query: the hub's too
+			if q := pr.Out.URL.Query(); q.Has("token") || q.Has(urlSignParam) { // query credentials stay on the hub
 				q.Del("token")
+				q.Del(urlSignParam)
 				pr.Out.URL.RawQuery = q.Encode()
 			}
 			pr.Out.Header["X-Forwarded-For"] = nil
@@ -711,11 +772,17 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 			if changes {
 				h.inboxAnswers.changed(id)
 			}
+			if isComponent {
+				sanitizeComponentResponse(res)
+			}
 			if apps, _ := computerAppsRoute(r); apps {
 				res.Header.Del(computerAppsOwnerHeader)
 				if guardedApps && res.StatusCode >= 200 && res.StatusCode < 300 {
 					res.Header.Set(computerAppsOwnerHeader, id)
 				}
+			}
+			if signedURLOf(r.Context()) {
+				res.Header.Set("Cache-Control", signedNoStoreHeader)
 			}
 			return nil
 		},
@@ -736,6 +803,9 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 			writeErr(w, http.StatusBadGateway, err)
 		},
 	}
+	// Go's HTTP/1 server would close the body as the answer starts, while the proxy may still read it:
+	// docs/lessons/server.md, "A reverse proxy behind an HTTP/1 server enables full duplex".
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	proxy.ServeHTTP(w, r)
 	if rec != nil && rec.wroteHeader && rec.status == http.StatusOK && !rec.over && rec.header.Get("Content-Encoding") == "" {
 		h.ext.keptMu.Lock()
@@ -749,7 +819,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 
 func keptAnswerKey(r *http.Request, manager, platform string) string {
 	key := r.URL.Path + "?" + r.URL.RawQuery
-	if manager != devicesOwner {
+	if manager != assistantwire.AssistantID {
 		key = manager + " " + key
 	}
 	if platform != "" {

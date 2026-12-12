@@ -15,10 +15,14 @@ vi.mock("../lib/current-assistant", async () => {
   const store = (await import("../lib/store")) as unknown as { useStore: <T>(select: (s: { machines: unknown[] }) => T) => T };
   return { useScopedMachines: () => store.useStore((s) => s.machines) };
 });
+// since #29558 NewAgent's Add computer entry loads ui-placements-client, which subscribes to these when it loads; no test sends one
 vi.mock("../lib/store", () => ({
   getState: () => state,
   useStore: (selector: (value: typeof state) => unknown) => selector(state),
   hubHas: (features: string[], feature: string, unknown = false) => (features.length ? features.includes(feature) : unknown),
+  onUIPlacementMessage: () => () => {},
+  onHubEvent: () => () => {},
+  onAppSocket: () => () => {},
 }));
 vi.mock("react-dom", async (original) => ({ ...(await original<typeof import("react-dom")>()), createPortal: (children: React.ReactNode) => children }));
 const launched = vi.hoisted(() => [] as Record<string, unknown>[]);
@@ -279,12 +283,14 @@ describe("New agent's recent setups (#2134)", () => {
     expect(offline.getAttribute("aria-pressed")).toBe("false");
   });
 
-  it("marks Full access with the warning", async () => {
+  it("marks Full access with the shared calm warning glyph and tone, not a hard-coded orange (#27077)", async () => {
     seed([setup({ mode: "bypassPermissions" }), setup({ cwd: "/code/b", mode: "plan" })]);
     await open();
     const bypass = card("app");
     expect(bypass.dataset.bypass).toBe("true");
-    const mark = [...bypass.querySelectorAll("span")].find((s) => s.textContent === "完全访问" && s.className.includes("text-orange"))!;
+    const mark = [...bypass.querySelectorAll("span")].find((s) => s.textContent === "完全访问" && s.querySelector("svg"))!;
+    expect(mark.className).toContain("text-ink-2");
+    expect(mark.className).not.toContain("text-orange");
     expect(mark.querySelector("svg")).not.toBeNull();
     expect(cards()[1].dataset.bypass).toBeUndefined();
   });

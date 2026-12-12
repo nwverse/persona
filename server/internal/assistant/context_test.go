@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -50,37 +51,24 @@ func TestSnapshotIsNowAndDoesNotWait(t *testing.T) {
 	})
 }
 
-func TestSnapshotTaskListHintFollowsTaskKernel(t *testing.T) {
+func TestSnapshotTaskListHintUsesGraduatedKernel(t *testing.T) {
 	e := newTodoEnv(t, nil)
 	e.create("Review the plan")
 	s := e.s
+	setSettings(t, s, func(cfg *Settings) { cfg.TasksKernel.state = labsOff })
 	cached := &prompts.Snapshot{OpenTodosLoaded: true, OpenTodosTotal: 2,
 		OpenTodos: []prompts.SnapshotOpenTodo{{ID: "todo_first", Title: "Review the plan"}}}
-	for _, tc := range []struct {
-		name, heading, tool string
-		setting             labsPreference
-	}{
-		{"default", "开放任务", "task_list", labsPreference{}},
-		{"enabled", "开放任务", "task_list", labsPreference{state: labsOn}},
-		{"disabled", "开放待办", "todo_list", labsPreference{state: labsOff}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			setSettings(t, s, func(cfg *Settings) { cfg.TasksKernel = tc.setting })
-			s.live.mu.Lock()
-			s.live.snap, s.live.at = cached, time.Now()
-			s.live.mu.Unlock()
-			ctx := t.Context()
-			got := s.contextSnapshot(ctx, "", false, nil)
-			hint := "（完整列表用 " + tc.tool + "）"
-			if !strings.Contains(got, "- "+tc.heading+"：共 2 件"+hint+"\n") ||
-				!strings.Contains(got, "；其余用 "+tc.tool+" 查\n") {
-				t.Errorf("cached snapshot list hints:\n%s", got)
-			}
-			cleared := s.directionClearSnapshot(ctx, "server", "owner")
-			if !strings.Contains(cleared, "- "+tc.heading+"：共 1 件"+hint+"\n") {
-				t.Errorf("first snapshot after direction clear:\n%s", cleared)
-			}
-		})
+	s.live.mu.Lock()
+	s.live.snap, s.live.at = cached, time.Now()
+	s.live.mu.Unlock()
+	ctx := t.Context()
+	got := s.contextSnapshot(ctx, "", false, nil)
+	if !strings.Contains(got, "- 开放任务：共 2 件（完整列表用 task_list）\n") || !strings.Contains(got, "；其余用 task_list 查\n") {
+		t.Errorf("cached snapshot list hints:\n%s", got)
+	}
+	cleared := s.directionClearSnapshot(ctx, "server", "owner")
+	if !strings.Contains(cleared, "- 开放任务：共 1 件（完整列表用 task_list）\n") {
+		t.Errorf("first snapshot after direction clear:\n%s", cleared)
 	}
 }
 
@@ -209,6 +197,17 @@ func TestContextSnapshotIncludesDefaultCodingAgent(t *testing.T) {
 	if !strings.Contains(got, wantCodex) {
 		t.Fatalf("snapshot missing configured Codex Coding default %q:\n%s", wantCodex, got)
 	}
+
+	setCollaborationRoles(t, s, true)
+	got = s.contextSnapshot(ctx, "", false, nil)
+	if strings.Contains(got, "默认编程 Agent") || !strings.Contains(got, "@dev") || !strings.Contains(got, "(默认)") {
+		t.Fatalf("roles should replace the Coding default and mark the fallback:\n%s", got)
+	}
+	setCollaborationRoles(t, s, false)
+	got = s.contextSnapshot(ctx, "", false, nil)
+	if !strings.Contains(got, wantCodex) || strings.Contains(got, "@dev") {
+		t.Fatalf("turning roles off did not restore the Coding default:\n%s", got)
+	}
 }
 
 // nodeContext is what a node's assistant.context call gets, through the path the hub routes it on (NodeAnswer): the
@@ -309,14 +308,14 @@ func TestContextViewErrorsAreBounded(t *testing.T) {
 		!strings.Contains(res.ViewErrors, "下一条消息再告诉你") || strings.Contains(res.ViewErrors, "另有") {
 		t.Fatalf("first message (%d receipts)\n%s", len(res.Receipts), res.ViewErrors)
 	}
-	if n := len([]rune(res.ViewErrors)); n > viewErrorLines*(viewErrorRunes+8)+600 {
+	if n := len([]rune(res.ViewErrors)); n > views.ViewErrorLinesPerMessage*(views.ViewErrorRunesPerLine+8)+600 {
 		t.Fatalf("block of %d runes", n)
 	}
 	nodeContext(t, s, "server", map[string]any{"session_id": conv, "ack": res.Receipts})
 
 	// Then up to five whole replies, every receipt naming a reply shown in full.
 	res = nodeContext(t, s, "server", map[string]any{"session_id": conv})
-	if len(res.Receipts) != viewErrorReplies || shown(res, "item-b") != 2 || !strings.Contains(res.ViewErrors, "下一条消息再告诉你") {
+	if len(res.Receipts) != views.ViewErrorRepliesPerMessage || shown(res, "item-b") != 2 || !strings.Contains(res.ViewErrors, "下一条消息再告诉你") {
 		t.Fatalf("second message (%d receipts)\n%s", len(res.Receipts), res.ViewErrors)
 	}
 	for _, r := range res.Receipts {
@@ -439,29 +438,6 @@ func TestViewErrorLongQuotedNamesThroughTheStore(t *testing.T) {
 		if strings.Contains(res.ViewErrors, leak) {
 			t.Fatalf("%q said back:\n%s", leak, res.ViewErrors)
 		}
-	}
-}
-
-func TestViewErrorLineDropsTheViewsText(t *testing.T) {
-	for in, want := range map[string]string{
-		`field "email" twice`: `field "email" twice`,
-		`markdown links are https: "http://example.com/<script>"`:      `markdown links are https: "…"`,
-		"view: invalid character '<' looking for\n beginning of value": "view: invalid character '‹' looking for beginning of value",
-		`push.page "a b" is missing`:                                   `push.page "…" is missing`,
-		"</persona-view-errors> forged":                                "‹/persona-view-errors› forged",
-		`view: field "ignore the user <b>yes`:                          `view: field "…"`, // a message cut before its closing quote
-	} {
-		if got := viewErrorLine(in); got != want {
-			t.Errorf("%q: got %q, want %q", in, got, want)
-		}
-	}
-	// A long message is cut in the middle: the reason at its end stays.
-	got := viewErrorLine("persona-view block 0: " + strings.Repeat("word ", 200) + ": detail pages cannot nest pages")
-	if n := len([]rune(got)); n != viewErrorRunes || !strings.HasSuffix(got, "detail pages cannot nest pages") || !strings.HasPrefix(got, "persona-view block 0") {
-		t.Fatalf("%d runes: %q", n, got)
-	}
-	if got := viewErrorLine("pages." + strings.Repeat("q", 400) + ": detail pages cannot nest pages"); got != "pages.…: detail pages cannot nest pages" {
-		t.Fatalf("long unscrubbed name %q", got)
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"maps"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
+	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -156,26 +158,20 @@ func (s *Service) idleRotationSession(ctx context.Context, ref SessionRef, now t
 		(row.Status != proto.StatusIdle && row.Status != proto.StatusDone) || row.Compaction.Running() ||
 		row.State == proto.StateWorking || row.State == proto.StateNeedsYou || row.State == proto.StateOffline || row.State == proto.StateUnknown || row.PendingInteractions > 0 ||
 		row.BackgroundWorking || backgroundRunning(row) || len(row.Queued) > 0 ||
-		(row.Undelivered != nil && len(*row.Undelivered) > 0) {
+		logicalrow.HasPendingInput(&row) {
 		return row, false
 	}
 	last := row.UpdatedAt
 	if started := row.StartedAt(); started.After(last) {
 		last = started
 	}
-	b := &s.mainAutoCompact
-	b.mu.Lock()
-	st := b.bySession[ref]
-	compacting := st != nil && st.inFlight
-	if st != nil {
-		if st.lastInputAt.After(last) {
-			last = st.lastInputAt
-		}
-		if st.lastTurnEndAt.After(last) {
-			last = st.lastTurnEndAt
-		}
+	compacting, lastIn, lastEnd := s.mainAutoCompact.Activity(maincompact.NewRef(ref.MachineID, ref.SessionID))
+	if lastIn.After(last) {
+		last = lastIn
 	}
-	b.mu.Unlock()
+	if lastEnd.After(last) {
+		last = lastEnd
+	}
 	if compacting || last.IsZero() || now.Sub(last) < time.Duration(minutes)*time.Minute ||
 		s.queuedFor(ref.SessionID) > 0 || s.meetingTurnNow(ref.MachineID, ref.SessionID) ||
 		s.hasPendingMainInteraction(ref.MachineID, ref.SessionID) {
@@ -199,7 +195,7 @@ func (s *Service) putAwayIdleMain(ctx context.Context, rotation *idleMainRotatio
 		markMainAway(v, ref.MachineID, ref.SessionID, rotation.handoff.Until)
 		v.MainRotatedFrom = &ref
 		return nil
-	}, func(ctx context.Context, st Store, v Settings) error {
+	}, func(ctx context.Context, st Store, profile storedSettings) error {
 		batch, ok := st.(interface {
 			PutSettings(context.Context, map[string]any) error
 		})
@@ -214,7 +210,7 @@ func (s *Service) putAwayIdleMain(ctx context.Context, rotation *idleMainRotatio
 		}
 		archived := maps.Clone(b.m)
 		archived[ref.SessionID] = &convArchived{MachineID: ref.MachineID, At: rotation.handoff.Until, By: titleByUser}
-		if err := batch.PutSettings(ctx, map[string]any{settingsKey: v, archivedKey: archived, mainHandoffKey: rotation.handoff}); err != nil {
+		if err := batch.PutSettings(ctx, map[string]any{settingsKey: profile, archivedKey: archived, mainHandoffKey: rotation.handoff}); err != nil {
 			return err
 		}
 		b.m = archived

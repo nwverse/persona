@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -39,6 +40,15 @@ func (s *Service) startFailureText(ctx context.Context, machine, launcher string
 		return checkout.Text(s.lang(ctx))
 	}
 	if code == "" {
+		if problem, ok := managedworkspace.BareWorktreeInUse(err); ok {
+			name := s.machineName(machine)
+			if problem.Path != "" {
+				if owner, ownerPath := s.taskWorkspaceOccupant(ctx, machine, problem.Path, "", false); owner != nil {
+					return "task_workspace_worktree_in_use: " + managedworkspace.WorktreeInUseReason(s.lang(ctx), owner.ID, owner.Title, name, problem.Path, ownerPath)
+				}
+			}
+			return "task_workspace_worktree_in_use: " + managedworkspace.WorktreeInUseFallbackReason(s.lang(ctx), name, problem.Path)
+		}
 		if text := s.linkFailureText(ctx, machine, err); text != "" { // machine busy or link down (#7511)
 			return text
 		}

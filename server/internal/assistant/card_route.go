@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/readonlycmd"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
@@ -569,8 +570,8 @@ func (s *Service) attachChainRoute(ctx context.Context, ix proto.Interaction, la
 }
 
 // relayChainCard hands card ix to conversation to on computer machine as a relay tied to the rung it reached at held,
-// so a relay left from an earlier rung cannot answer it. A relay that cannot be queued durably leaves the card where it
-// is: its rung's hold still runs out and hands it up.
+// so a relay left from an earlier rung cannot answer it. A relay that cannot be queued durably marks this rung failed:
+// its hold runs even while the rung looks busy and then hands the card up.
 func (s *Service) relayChainCard(ctx context.Context, ix proto.Interaction, to, machine string, held time.Time) {
 	task := ""
 	s.fleet.mu.Lock()
@@ -588,6 +589,7 @@ func (s *Service) relayChainCard(ctx context.Context, ix proto.Interaction, to, 
 	msg := routedCardRelay(ix, src, held, prompts.RoutedCard{Language: string(s.lang(ctx))})
 	msg.CardRouted = true
 	if _, err := s.queueRelayDurable(to, msg); err != nil {
+		s.chainCardRelayFailed(ix.ID, held)
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_chain_delivery_failed", map[string]any{"id": ix.ID, "to": to, "reason": "queue_not_durable"})
 		return
 	}
@@ -605,7 +607,7 @@ func (s *Service) chainA2ATask(ctx context.Context, below, above a2aRef) string 
 	}
 	rows, _ := st.A2ALaunchesForTargets(ctx, below.Machine, []string{below.Session})
 	for _, r := range rows {
-		if r.SourceSession == above.Session && s.canonical(r.SourceMachine) == above.Machine && !a2aTerminal(r.State) {
+		if r.SourceSession == above.Session && s.canonical(r.SourceMachine) == above.Machine && !relaypriority.A2ATerminal(r.State) {
 			return r.ID
 		}
 	}
@@ -637,6 +639,7 @@ func (s *Service) chainCardToAgent(ctx context.Context, ix proto.Interaction, ta
 		}
 	}
 	if err != nil {
+		s.chainCardRelayFailed(ix.ID, held)
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_chain_delivery_failed", map[string]any{"id": ix.ID, "to": to, "reason": err.Error()})
 		return
 	}
@@ -678,6 +681,15 @@ func (s *Service) answerChainCardOnA2A(ctx context.Context, st a2aStore, cfg ass
 		return a2aAppendOnce(t, a2aEvent{ID: msgID, Kind: "status", State: a2aWorking})
 	})
 	return map[string]any{"task_id": id, "card": ix.ID, "answered": out}, true, nil
+}
+
+// chainCardRelayFailed marks rung held's relay failed; the marker equals held, so moving rung clears it.
+func (s *Service) chainCardRelayFailed(id string, held time.Time) {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	if p := s.fleet.interactions[id]; p != nil && p.route != nil && p.route.held.Equal(held) {
+		p.route.deliveryFailedAt = held
+	}
 }
 
 // chainCardDelivered marks chain card id, relayed at at, as shown to conversation to: its rung's hold starts now.

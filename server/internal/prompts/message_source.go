@@ -136,6 +136,17 @@ func SentSource(conversation, text string) *proto.MessageSource {
 	return &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: conversation}
 }
 
+// TaskInputSource is the source of words the manager sends a task's Agent on the task's own route (a rework, an
+// auto-review's rework, an event or a topic follow-up delivered to it): SentSource, as for agent_send. A text that
+// already says who it is from (its own source block, an extension's event, a Persona injection) is left as it is, so
+// nil then, as for a command: putting another source in front would hide its own.
+func TaskInputSource(conversation, text string) *proto.MessageSource {
+	if ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text}) != nil || ParseInjected(text) != nil {
+		return nil
+	}
+	return SentSource(conversation, text)
+}
+
 // ParseRelaySource recognizes only the complete canonical relay context, whichever of Persona's tools sent it
 // (relayBodyRe). A title, an emoji, or ordinary words alone never establish conversation provenance.
 func ParseRelaySource(text string) *proto.MessageSource {
@@ -190,7 +201,8 @@ func ItemSource(it proto.Item) *proto.MessageSource {
 		// When the text carries an embedded relay_id, bind it to ClientMsgID so mismatched deliveries cannot spoof SourceSupervision.
 		relayID := RelayMessageID(it.Text)
 		if relayID == "" || it.ClientMsgID == proto.SegmentOnceIDPrefix+relayID {
-			if source, _ := sourceMetadata(it.Text); source != nil && source.Kind == proto.SourceSupervision {
+			if source, _ := sourceMetadata(it.Text); source != nil && (source.Kind == proto.SourceSupervision ||
+				relayID != "" && source.Kind == proto.SourceNotice && source.OwnerSubscribed) {
 				return source
 			}
 		}

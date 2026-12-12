@@ -631,3 +631,287 @@ func TestThreadLateTailResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestThreadPaginatedListsDoNotLeakPageOneFields(t *testing.T) {
+	base := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tailIssue:
+			fmt.Fprint(w, `{"title":"Paginated PR","state":"open","user":{"login":"example-user"},"pull_request":{}}`)
+			return
+		case tailPull:
+			fmt.Fprint(w, `{"head":{"ref":"topic"},"base":{"ref":"main"}}`)
+			return
+		case tailIssue + "/comments":
+			fmt.Fprint(w, `[]`)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		if page < 1 || page > 3 || r.URL.Query().Get("per_page") != "100" {
+			http.Error(w, "bad pagination", http.StatusBadRequest)
+			return
+		}
+		if page == 1 {
+			w.Header().Set("Link", `<https://api.example.com/list?page=2&per_page=100>; rel="next", <https://api.example.com/list?page=3&per_page=100>; rel="last"`)
+		}
+		start := (page-1)*100 + 1
+		end := min(page*100, 201)
+		rows := make([]map[string]any, 0, end-start+1)
+		for n := start; n <= end; n++ {
+			at := base.Add(time.Duration(n) * time.Second).Format(time.RFC3339)
+			switch r.URL.Path {
+			case tailPull + "/comments":
+				row := map[string]any{
+					"id":            n,
+					"user":          map[string]string{"login": "reviewer"},
+					"body":          fmt.Sprintf("inline %d", n),
+					"path":          "file.go",
+					"diff_hunk":     "@@ -1 +1 @@\n+ctx",
+					"created_at":    at,
+					"updated_at":    at,
+					"original_line": 5,
+					"line":          5,
+				}
+				switch n {
+				case 99:
+					row["body"] = "Page 1 parent"
+				case 100:
+					row["in_reply_to_id"] = 99
+					row["line"] = 42
+					row["original_line"] = 42
+					row["diff_hunk"] = "@@ -42 +42 @@\n+stale"
+				case 200:
+					row["body"] = "Page 2 top-level"
+					row["line"] = nil
+					row["original_line"] = 17
+					row["diff_hunk"] = "@@ -17 +17 @@\n+fresh"
+				}
+				rows = append(rows, row)
+			case tailIssue + "/events":
+				row := map[string]any{
+					"id":         n,
+					"event":      "labeled",
+					"actor":      map[string]string{"login": "actor"},
+					"label":      map[string]string{"name": "ci"},
+					"created_at": at,
+				}
+				switch n {
+				case 100:
+					row["event"] = "review_requested"
+					delete(row, "label")
+					row["requested_team"] = map[string]string{"name": "team-alpha"}
+				case 200:
+					row["event"] = "review_requested"
+					delete(row, "label")
+					row["requested_reviewer"] = map[string]string{"login": "bob"}
+				}
+				rows = append(rows, row)
+			case tailPull + "/reviews":
+				row := map[string]any{
+					"id":           n,
+					"user":         map[string]string{"login": "reviewer"},
+					"state":        "COMMENTED",
+					"body":         fmt.Sprintf("review %d", n),
+					"submitted_at": at,
+				}
+				switch n {
+				case 100:
+					row["body"] = "stale page-1 review body"
+				case 200:
+					row["state"] = "APPROVED"
+					delete(row, "body")
+				}
+				rows = append(rows, row)
+			default:
+				http.NotFound(w, r)
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(rows)
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New(Config{}, "", nil)
+	c.api = srv.URL
+	signedInAs(c, "synthetic-token")
+	c.status = connectorwire.Status{State: connectorwire.StateOK, Account: "example-user"}
+
+	page, err := c.Thread(context.Background(), "example-org/example-repo#7", "", 20)
+	if err != nil {
+		t.Fatalf("Thread: %v", err)
+	}
+	byID := make(map[string]connectorwire.ThreadMessage, len(page.Messages))
+	for _, m := range page.Messages {
+		byID[m.ID] = m
+	}
+
+	rc200, ok := byID["rc200"]
+	if !ok {
+		t.Fatal("missing page-2 inline review comment rc200")
+	}
+	if rc200.ReplyTo != nil {
+		t.Errorf("rc200.ReplyTo = %+v, want nil (leaked in_reply_to_id from page 1)", rc200.ReplyTo)
+	}
+	if rc200.Code == nil || rc200.Code.Line != 17 {
+		t.Errorf("rc200.Code = %+v, want Line=17 (leaked line from page 1)", rc200.Code)
+	}
+	if rc200.Code == nil || !strings.Contains(rc200.Code.Hunk, "+fresh") {
+		t.Errorf("rc200.Code.Hunk = %q, want diff hunk containing +fresh", rc200.Code.Hunk)
+	}
+
+	e200, ok := byID["e200"]
+	if !ok {
+		t.Fatal("missing page-2 event e200")
+	}
+	if strings.Contains(e200.Text, "team-alpha") || !strings.Contains(e200.Text, "bob") {
+		t.Errorf("e200.Text = %q, want reviewer bob without leaked team-alpha", e200.Text)
+	}
+
+	r200, ok := byID["r200"]
+	if !ok {
+		t.Fatal("missing page-2 review r200")
+	}
+	if strings.Contains(r200.Text, "stale page-1 review body") {
+		t.Errorf("r200.Text = %q, leaked page-1 review body", r200.Text)
+	}
+}
+
+func TestThreadForgetDropsStaleInFlightRead(t *testing.T) {
+	for _, conditional := range []bool{false, true} {
+		name := "unconditional"
+		if conditional {
+			name = "conditional-304"
+		}
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			comments := []map[string]any{{
+				"id":         1,
+				"user":       map[string]string{"login": "alice"},
+				"body":       "Initial comment",
+				"created_at": "2026-02-01T00:00:01Z",
+				"updated_at": "2026-02-01T00:00:01Z",
+			}}
+			var commentGets atomic.Int32
+			var hold atomic.Bool
+			captured := make(chan struct{})
+			release := make(chan struct{})
+			var capOnce, relOnce sync.Once
+			finish := func() { relOnce.Do(func() { close(release) }) }
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == tailIssue:
+					w.Header().Set("ETag", `"issue-v1"`)
+					fmt.Fprint(w, `{"title":"Synthetic PR","state":"open","user":{"login":"example-user"},"pull_request":{}}`)
+				case r.Method == http.MethodGet && r.URL.Path == tailPull:
+					w.Header().Set("ETag", `"pull-v1"`)
+					fmt.Fprint(w, `{"head":{"ref":"topic"},"base":{"ref":"main"}}`)
+				case r.Method == http.MethodPost && r.URL.Path == tailIssue+"/comments":
+					mu.Lock()
+					comments = append(comments, map[string]any{
+						"id":         2,
+						"user":       map[string]string{"login": "example-user"},
+						"body":       "Fresh reply",
+						"created_at": "2026-02-01T00:00:02Z",
+						"updated_at": "2026-02-01T00:00:02Z",
+					})
+					mu.Unlock()
+					w.WriteHeader(http.StatusCreated)
+					fmt.Fprint(w, `{"id":2}`)
+				case r.Method == http.MethodGet && r.URL.Path == tailIssue+"/comments":
+					commentGets.Add(1)
+					mu.Lock()
+					body, _ := json.Marshal(comments)
+					mu.Unlock()
+					tag := fmt.Sprintf(`"%x"`, sha256.Sum256(body))
+					notMod := r.Header.Get("If-None-Match") == tag
+					if hold.CompareAndSwap(true, false) {
+						capOnce.Do(func() { close(captured) })
+						<-release
+					}
+					w.Header().Set("ETag", tag)
+					w.Header().Set("Link", `<https://api.example.com/comments?page=1&per_page=100>; rel="last"`)
+					if notMod {
+						w.WriteHeader(http.StatusNotModified)
+						return
+					}
+					_, _ = w.Write(body)
+				case r.Method == http.MethodGet && (r.URL.Path == tailIssue+"/events" || r.URL.Path == tailPull+"/reviews" || r.URL.Path == tailPull+"/comments"):
+					w.Header().Set("ETag", `"empty"`)
+					fmt.Fprint(w, `[]`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			defer finish()
+
+			c := New(Config{}, "", nil)
+			c.api = srv.URL
+			signedInAs(c, "synthetic-token")
+			c.status = connectorwire.Status{State: connectorwire.StateOK, Account: "example-user"}
+			ctx := context.Background()
+
+			if conditional {
+				if _, err := c.Thread(ctx, "example-org/example-repo#7", "", 10); err != nil {
+					t.Fatalf("prime Thread: %v", err)
+				}
+				expireThreadCache(c)
+			}
+
+			hold.Store(true)
+			firstDone := make(chan error, 1)
+			go func() {
+				_, err := c.Thread(ctx, "example-org/example-repo#7", "", 10)
+				firstDone <- err
+			}()
+			select {
+			case <-captured:
+			case <-time.After(5 * time.Second):
+				t.Fatal("in-flight comments GET was not captured")
+			}
+
+			c.inbox.mu.Lock()
+			epoch := c.inbox.epoch
+			c.inbox.mu.Unlock()
+			if err := c.Reply(ctx, connectorwire.InboxReply{
+				Thread: "example-org/example-repo#7",
+				Last:   markLast("1", epoch),
+				Text:   "Fresh reply",
+			}); err != nil {
+				t.Fatalf("Reply: %v", err)
+			}
+
+			finish()
+			select {
+			case err := <-firstDone:
+				if err != nil {
+					t.Fatalf("in-flight Thread: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("in-flight Thread did not finish")
+			}
+
+			page, err := c.Thread(ctx, "example-org/example-repo#7", "", 10)
+			if err != nil {
+				t.Fatalf("reload Thread: %v", err)
+			}
+			if got, want := tailIDs(page.Messages), []string{"c1", "c2"}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("messages after Reply = %v, want %v (stale in-flight read repopulated cache)", got, want)
+			}
+
+			// A post-forget read must still populate the fresh cache normally.
+			getsAfterReload := commentGets.Load()
+			page2, err := c.Thread(ctx, "example-org/example-repo#7", "", 10)
+			if err != nil {
+				t.Fatalf("cached Thread: %v", err)
+			}
+			if got, want := tailIDs(page2.Messages), []string{"c1", "c2"}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("cached messages = %v, want %v", got, want)
+			}
+			if got := commentGets.Load(); got != getsAfterReload {
+				t.Errorf("post-forget cache missed: comments GET count rose from %d to %d", getsAfterReload, got)
+			}
+		})
+	}
+}

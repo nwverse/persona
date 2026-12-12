@@ -167,12 +167,19 @@ const (
 	HubMemoryApplicability = "memory_applicability"
 	// HubMemoryApplicabilityReincluded accepts where.reincluded and its deepest-cover precedence semantics.
 	HubMemoryApplicabilityReincluded = "memory_applicability_reincluded"
+	// HubAssistantSessionPlaces advertises the bounded assistant.session_places batch lookup of logical roots and
+	// conversation place coordinates for extensions with assistant.read.
+	HubAssistantSessionPlaces = "assistant_session_places"
+	// HubStyleCards answers style.resolve, style.current, style.propose and style.proposal (tone cards, scopes
+	// style.read and style.write; docs/extensions/extensions.md "Tone cards (style.*)").
+	HubStyleCards   = "style_cards"
+	HubAppointments = "appointments"
 )
 
 // HubCapabilities are this hub's.
 func HubCapabilities() []string {
 	return []string{HubInboxGroup, HubInboxGroupState, HubToolImages, HubToolViews, HubReleaseEntities,
-		HubMemoryApplicability, HubMemoryApplicabilityReincluded}
+		HubMemoryApplicability, HubMemoryApplicabilityReincluded, HubAssistantSessionPlaces, HubStyleCards, HubAppointments}
 }
 
 // ExtensionInfo is the plugin as the hub installed it.

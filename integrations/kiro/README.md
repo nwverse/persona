@@ -1,0 +1,91 @@
+# Kiro CLI runtime
+
+The Kiro companion connects [Kiro CLI](https://kiro.dev/docs/cli/) to the local Persona node using Persona's
+Runtime SDK and the `kiro-cli acp` stdio protocol. Once it is connected, select **Kiro CLI** as the launcher when
+creating an Agent session in a workspace.
+
+## Run it
+
+Use Node.js 22+ and Kiro CLI 3.8.1 or newer. Sign in with `kiro-cli login` and configure a model.
+
+### Started by the node (default)
+
+When the node finds `kiro-cli` (`PERSONA_KIRO_BIN`, `KIRO_BIN`, `PATH`, `~/.local/bin`, or the standard install
+directories) and no other Kiro companion is connected, it writes out its embedded `persona-kiro-runtime` package to
+`~/.persona/runtime-packages/persona-kiro-runtime/<sha256>/` and runs `kiro/companion.mjs` itself
+(`server/internal/node/kirobridge.go`). The node passes its runtime endpoint (the named pipe on Windows), the
+`kiro-cli` path and the companion's instance, so nothing has to be configured by hand on any platform.
+
+- When the companion exits, the node starts it again after a wait that starts at 1 second and doubles, at most a
+  minute for a companion that connected. One that exits before it ever connects is logged with its exit status, and
+  its wait keeps doubling up to an hour.
+- When you start a companion yourself, the node's companion finishes its calls (up to 5 seconds) and stops; it comes
+  back after yours disconnects. While yours is connected the node starts none.
+- Set `PERSONA_BUILTIN_KIRO=0` on a computer to keep the node from starting the companion there. Like the
+  opencode and Antigravity companions, it runs only where the node supervises built-in companions (the resident
+  node service and a standalone node).
+
+### Run it yourself
+
+```sh
+node integrations/kiro/companion.mjs [--kiro-bin <path>] [--socket <path>]
+```
+
+Pass `--kiro-bin <path>` (or set `KIRO_BIN`) if the executable is outside the service's PATH. Pass
+`--socket <path>` for a node with a nondefault runtime socket. Stop the companion to remove its launcher.
+Kiro stores one writer per session; keep one companion per Kiro installation.
+
+## Session behavior
+
+- Start and send text in an existing workspace, follow streamed output and inspect tool calls and results.
+- Reopen saved conversations. Kiro has no ACP session listing, so the companion discovers history with
+  `kiro-cli chat --list-sessions --all-cwds --format json` and loads a transcript through `session/load`.
+  Empty sessions are live only until their first persisted turn. A small mapping in the state directory
+  (`~/.persona/kiro-runtime/identities`, or `KIRO_PERSONA_STATE`) keeps Persona's session ID stable across
+  restarts.
+- Retry a send with the same client message ID across a node reconnect. The running companion deduplicates
+  sends. On a companion restart, Kiro restores transcript content; client message IDs and pending turn state
+  are local to the previous companion process. If a worker disconnects during a prompt, the running companion
+  keeps the locally dispatched input and failure notice when reloading the session. Kiro owns durable history.
+- Answer Kiro tool permission requests in Persona. Approval maps to **Allow once** and denial maps to
+  **Reject once** (or **Reject always** when that is the only rejection option); the companion never grants
+  **Allow always**. Dismissal or loss of the card cancels the request. Switch the session between
+  **Launcher default** and **Allow all** in the chat (or when creating the Agent). Allow all answers each
+  request with **Allow once** without a card and still never grants **Allow always**.
+- Switch the model in the chat, or choose one when creating the Agent; the companion only offers models
+  Kiro reports for the session and leaves the session on its current model when Kiro does not offer the
+  requested one. The selected model is reapplied after an idle conversation is loaded again.
+- Interrupt an active turn. Persona waits for the ACP prompt to settle before confirming. Each working
+  conversation has its own ACP process. An idle saved conversation releases its process and can be loaded
+  again.
+
+## Limits
+
+- Supports text and image input. Pages and pushes carry image placeholders; clients fetch the original
+  bytes with `session.image` when they need them.
+- A Kiro session has one writer at a time. If another `kiro-cli` process still holds the session (for example a
+  chat left open in a terminal), Kiro refuses `session/load`; close that terminal session and then reopen the
+  conversation in Persona.
+- The model can be chosen when creating an Agent or switched in the chat: the launcher lists the models Kiro
+  reports and the companion asks Kiro to switch only when the session offers that model. If Kiro cannot
+  switch, the session stays on its current model. Reasoning effort is not supported.
+- The permission mode is held in memory; after the companion restarts, sessions start on Kiro's own
+  approval (**Launcher default**). Kiro does not remember the selected model across processes, so the
+  companion reapplies the chat's choice when it loads a conversation again; after a companion restart the
+  session returns to Kiro's default model.
+- Only `v2` transcripts are discovered, because ACP `session/load` replay is verified only for that format.
+- Interrupting a turn keeps the partial reply on screen, but Kiro itself saves that turn as
+  "Response was interrupted by the user" without the partial text, so the model can't see it on the next turn and a
+  reloaded transcript shows only that notice. This is Kiro CLI's own persistence; the companion does not add it back.
+- Workers run `kiro-cli acp --agent-engine v2`. Kiro CLI 3.8.1's default v3 engine answers `session/set_model`
+  with an internal error ("no persistence classification"), and its sessions would not be rediscovered as `v2`.
+- Session discovery runs the Kiro CLI with the same environment as workers, minus Kiro's own session
+  variables (`KIRO_SESSION_ID`, `KIRO_CLI_*`, `KIRO_FEED_FILE`, `KIRO_TURN_MARKER_DIR`, `KIRO_TUI_*`).
+
+## Verify
+
+```sh
+npm --prefix integrations/kiro test
+```
+
+The tests use a Node fixture instead of Kiro CLI, so they need no model account and no network access.

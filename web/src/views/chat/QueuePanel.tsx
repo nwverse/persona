@@ -1,33 +1,38 @@
 // The queued messages (Session.queued) at the top of the composer's card, as cindy's pending queue (#5327; the owner
 // asked this part of the chat to follow cindy): rows in send order, the top one next, no numbers (the labels carry
-// them). A row is one line, the marks of what it carries before its words; on hover or focus it shows a drag handle
+// them). A row is one line, the marks of what it carries before its words, and the quotes and comments it leads with as
+// the sent bubble's one-line previews before those (#27291); on hover or focus it shows a drag handle
 // and round buttons: Send now (the tooltip explains whether it sends the next message or the whole queue), Edit
 // (pulled back into the box below) and Delete. Dragging the handle, or
 // ↑ ↓ Home End on it, re-queues them all in the new order. Four rows or fewer show in full; five or more show three
 // and "N more".
-// Messages from other conversations come last and are only shown; since #6394 they collapse into one line
-// with a delivery note when all rows share one. Opened, each row names its sender once and opens in place to its whole
-// text. A mixed group shows the delivery note on each row. A hairline separates the user's rows from the relayed ones.
-// Every change goes through the hub (POST …/queue {keep}, …/queue/send-now) and the rows follow its next push; a
+// Messages from other conversations come last; they collapse into one line with a delivery note when all rows share
+// one, and an action to queue quiet relays for delivery. Opened, each row names its sender once and opens in place to
+// its whole text. A mixed group shows the delivery note on each row. A hairline separates the user's rows from relays.
+// Every change goes through the hub and the rows follow its next push; a
 // reorder keeps its new order on screen until then. Its own chunk: drawn only while something is queued
 // (QueueStrip.tsx loads it).
 import { COMPOSER_INPUT } from "../../lib/dock-focus";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { api, errorText, fileDownloadURL, fileThumbURL, sessionPath } from "../../lib/api";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { api, enc, errorText, fileDownloadURL, fileThumbURL, sessionPath } from "../../lib/api";
+import { activityOf } from "../../lib/format";
 import { agentLabel } from "../../lib/mentions";
 import { useMessageFeedback, type SendFeedback } from "../../lib/message-send";
 import { inSendOrder, outboxKey } from "../../lib/outbox";
-import { keepAllBut, moved, movedTo, parseQueued, queuedMarks, type QueuedParts } from "../../lib/queue";
+import { keepAllBut, moved, movedTo, parseQueued, queuedMarks, queuedQuotes, type QueuedParts } from "../../lib/queue";
 import { relayedFrom } from "../../lib/queue-relayed";
 import { useStore } from "../../lib/store";
+import type { DraftQuote } from "../../lib/drafts";
 import type { BackgroundTask, Session } from "../../lib/types";
 import { hasFinePointer } from "../../lib/viewport";
-import { Collapse, cx, Spinner, toast } from "../../ui/atoms";
+import { Button, Collapse, cx, Spinner, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
+import { SignedImg } from "../../ui/SignedImg";
 import { t } from "../../i18n";
-import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector } from "./QueueBackgroundWait";
+import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector, ResolveOffline } from "./QueueBackgroundWait";
 import { useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "./queue-entries";
 import { restoreQueued, type QueuedImage } from "./queue-restore";
+import { previewExcerpt, QuotePreview } from "./QuotePreview";
 import "./QueuePanel.css";
 
 export interface QueueEditResult {
@@ -42,7 +47,7 @@ export interface QueuePanelProps {
   /** The persona's name in a Persona chat (#4342). */
   persona?: string;
   pending?: QueueCandidate[];
-  optimistic?: QueueEntry[];
+  optimistic?: (QueueEntry & { posting?: boolean })[];
   memory?: RefObject<QueueSnapshot | undefined>;
   onAccepted?: (ids: string[]) => void;
   onQueueRemoving?: (id: string, active: boolean) => void;
@@ -57,6 +62,8 @@ export interface QueuePanelProps {
   onSendNow?: () => Promise<void> | void;
   /** Controlled draft restoration handler when Edit pulls a message back, replacing default `restoreQueued`. */
   onRestoreQueued?: (draftKey: string, session: Session, parts: QueuedParts, images: QueuedImage[]) => Promise<void> | void;
+  /** Whether the originating chat is still mounted, even if its queue was cleared by a push. */
+  isChatActive?: () => boolean;
   /** Controlled notification handler replacing default `toast`. */
   onNotify?: (message: string, tone?: "ok" | "error") => void;
   /** Controlled photo thumbnail URL resolver replacing default `fileThumbURL`. */
@@ -82,6 +89,8 @@ export interface QueuePanelProps {
 /** cindy's: four rows or fewer show in full; past that the first three and "N more". */
 const FOLD_OVER = 4;
 const FOLDED_ROWS = 3;
+/** Quote previews a row draws before its words; the rest are "+N more" (#27291). */
+const MAX_ROW_QUOTES = 2;
 /** Maximum inline photo thumbnails rendered per queued row before collapsing extras into a +N badge (#10871). */
 const MAX_PHOTO_THUMBS = 3;
 /** Thumbnail request size in px (crisp on 2x-3x displays for a 28 px tile). */
@@ -90,6 +99,7 @@ const PHOTO_THUMB_SIZE = 96;
 const HOLD_MS = 4000;
 /** How long a keyboard reorder's handle takes the focus back when its row is drawn again (the agent re-queues them). */
 const REFOCUS_MS = 5000;
+const DELIVER_RELAYS = Symbol("deliver relays");
 
 interface Row extends QueueEntry {
   /** Its place in the hub's queue, or -1 while the local send is unconfirmed. */
@@ -109,7 +119,7 @@ function relayNote(noWake: boolean) {
 }
 
 export function QueuePanel(props: QueuePanelProps) {
-  const sessionKey = JSON.stringify([props.session.machine_id, props.session.session_id, props.draftKey]);
+  const sessionKey = JSON.stringify([props.session.manager, props.session.machine_id, props.session.session_id, props.draftKey]);
   const prevSessionKey = useRef(sessionKey);
   const sessionGen = useRef(0);
   if (prevSessionKey.current !== sessionKey) {
@@ -148,6 +158,7 @@ function QueuePanelBody({
   onEditQueue,
   onSendNow,
   onRestoreQueued,
+  isChatActive,
   onNotify,
   resolveThumbURL,
   resolveDownloadURL,
@@ -183,7 +194,7 @@ function QueuePanelBody({
   const handles = useRef(new Map<string, HTMLButtonElement>());
   const waitToggleRef = useRef<HTMLButtonElement>(null);
 
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | typeof DELIVER_RELAYS | null>(null);
   const [withdraw, setWithdraw] = useState<{ id: string; del: boolean } | null>(null);
   const mounted = useRef(true);
   const nextToken = useRef(0);
@@ -224,8 +235,8 @@ function QueuePanelBody({
   // Only the owner's own rows reorder and fold; the relayed ones live behind their own collapsed line (#6394).
   const ownRows = rows.filter((r) => r.own);
   const relayedRows = useMemo(() => rows.slice(own).map((row) => ({ row, source: relayedFrom(row.raw) })), [rows, own]);
-  const noWakeCount = relayedRows.filter(({ source }) => source?.noWake).length;
-  const mixedRelays = noWakeCount > 0 && noWakeCount < relayedRows.length;
+  const quietCount = relayedRows.filter(({ source }) => source?.noWake).length;
+  const mixedRelays = quietCount > 0 && quietCount < relayedRows.length;
   const visibleOptimistic = withdraw?.del ? optimistic.filter((p) => p.id !== withdraw.id) : optimistic;
   const shown = [...order.map((i) => ownRows[i]), ...visibleOptimistic.map((p): Row => ({ ...p, i: -1, own: true }))];
   const folds = shown.length > FOLD_OVER;
@@ -270,7 +281,7 @@ function QueuePanelBody({
     };
   }, []);
 
-  const run = async (id: string, work: (ctx: RunContext) => Promise<boolean | void>): Promise<boolean> => {
+  const run = async (id: string | typeof DELIVER_RELAYS, work: (ctx: RunContext) => Promise<boolean | void>): Promise<boolean> => {
     if (inFlight.current !== null) return false;
     const token = ++nextToken.current;
     const targetGen = sessionGen.current;
@@ -354,13 +365,8 @@ function QueuePanelBody({
     if (targetEdit) return execute();
     return inSendOrder(outboxKey(targetMid, targetSid), execute);
   };
-  const act = (row: Row, del: boolean) => {
+  const remove = (row: Row, del: boolean) => {
     const local = row.i < 0;
-    if (local && !cancelQueued?.(row.id)) {
-      // The POST has started. Wait for the authoritative row and use the normal queue edit.
-      setWithdraw({ id: row.id, del });
-      return;
-    }
     if (!local && inFlight.current !== null) return;
     // Snapshot the target session, draft key, row, and handlers when the action starts so pull-back
     // restoration still writes back to the originating draft after queue-clear unmount and never writes to a newer session.
@@ -419,12 +425,30 @@ function QueuePanelBody({
       if (!removed && !local && keep) targetQueueRemoving?.(row.id, false);
     });
   };
-  useEffect(() => {
-    if (!withdraw || optimistic.length > 0) return;
+  const act = (row: Row, del: boolean) => {
+    if (row.i < 0 && !cancelQueued?.(row.id)) setWithdraw({ id: row.id, del });
+    else remove(row, del);
+  };
+  const localWithdraw = withdraw && optimistic.find((p) => p.id === withdraw.id);
+  const confirmedWithdraw = withdraw && ownRows.find((row) => row.id === withdraw.id);
+  // A confirmed edit still needs a stable server queue for its keep indexes.
+  const withdrawBlocked = Boolean(localWithdraw?.posting || (confirmedWithdraw && optimistic.length > 0));
+  const waitForProjection = Boolean(localWithdraw && activityOf(session) === "working");
+  const finishWithdraw = useEffectEvent(() => {
+    if (!withdraw || withdrawBlocked) return;
     setWithdraw(null);
-    const row = ownRows.find((r) => r.id === withdraw.id);
-    if (row && editable) act(row, withdraw.del);
+    const row = confirmedWithdraw ?? (localWithdraw && { ...localWithdraw, i: -1, own: true });
+    if (row && editable) remove(row, withdraw.del);
   });
+  useEffect(() => {
+    if (!withdraw || withdrawBlocked) return;
+    // The queue push can follow the HTTP reply. Use the normal edit if it arrives during the settle window.
+    if (waitForProjection) {
+      const timer = setTimeout(() => finishWithdraw(), HOLD_MS);
+      return () => clearTimeout(timer);
+    }
+    finishWithdraw();
+  }, [withdraw, withdrawBlocked, waitForProjection]);
   const reorder = (keep: number[] | null, id: string) => {
     if (!keep) return;
     const mine = { order: keep, queue: queueKey };
@@ -576,26 +600,62 @@ function QueuePanelBody({
   // over it (and the empty list's padding) would stand alone at the card's top.
   const compacting = session.compaction?.state === "running";
   const showRelayTiming = !compacting && !mixedRelays;
+  const deliverRelays = () => void run(DELIVER_RELAYS, async (ctx) => {
+    const isCurrent = () => ctx.isSameSession() && (isChatActive?.() ?? mounted.current);
+    try {
+      const { queued_count: count } = await api<{ queued_count: number }>(
+        `/assistant/conversations/${enc(session.session_id)}/relays/deliver`,
+        { method: "POST", isAuthContextCurrent: isCurrent },
+      );
+      if (!Number.isInteger(count) || count < 0) throw new Error("Invalid relay delivery count");
+      // Admission isn't delivery. Keep the rows until the hub projects the updated queue.
+      if (isCurrent()) {
+        ctx.notifyIfSameSession(count > 0
+          ? t("chat-queuepanel.delivery_queued", { count })
+          : t("chat-queuepanel.delivery_empty"), "ok");
+      }
+    } catch {
+      if (isCurrent()) ctx.notifyIfSameSession(t("chat-queuepanel.delivery_failed"), "error");
+      return false;
+    }
+  });
   const relayedLine = relayedRows.length > 0 && (
     <div data-queue-relayed-group className={cx((shown.length > 0 || hasWait) && "border-t border-line")}>
-      <button
-        type="button"
-        aria-expanded={relayedOpen}
-        data-queue-relayed-summary
-        onClick={() => setRelayedOpen((o) => !o)}
-        className={cx("touch-hit flex h-8 w-full items-center gap-1.5 pr-3 pl-[15px] leading-none whitespace-nowrap text-ink-3 transition-colors hover:bg-hover hover:text-ink",
-          compacting ? "text-submeta" : "text-label")}
-      >
-        {/* in the rows' 20 px handle column (ROW_COLUMN), so the summary's words line up with every row's */}
-        <span aria-hidden className="flex size-5 shrink-0 items-center justify-center">
-          <Icon name="chat" size={13} stroke={2} />
-        </span>
-        <span className="min-w-0 flex-1 truncate text-left">
-          <span className={compacting ? undefined : "font-medium text-ink-2"}>{t("chat-queuepanel.relayed_summary", { count: relayedRows.length })}</span>
-          {showRelayTiming && <span data-queue-relayed-when> · {relayNote(noWakeCount > 0)}</span>}
-        </span>
-        <Icon name="chevron" size={13} className={cx("shrink-0 transition-transform duration-200", relayedOpen && "rotate-180")} />
-      </button>
+      <div className="flex min-w-0 items-center">
+        <button
+          type="button"
+          aria-expanded={relayedOpen}
+          data-queue-relayed-summary
+          onClick={() => setRelayedOpen((o) => !o)}
+          className={cx("touch-hit flex h-8 min-w-0 flex-1 items-center gap-1.5 pr-3 pl-[15px] leading-none whitespace-nowrap text-ink-3 transition-colors hover:bg-hover hover:text-ink",
+            compacting ? "text-submeta" : "text-label")}
+        >
+          {/* in the rows' 20 px handle column (ROW_COLUMN), so the summary's words line up with every row's */}
+          <span aria-hidden className="flex size-5 shrink-0 items-center justify-center">
+            <Icon name="chat" size={13} stroke={2} />
+          </span>
+          <span className="min-w-0 flex-1 truncate text-left">
+            <span className={compacting ? undefined : "font-medium text-ink-2"}>{t("chat-queuepanel.relayed_summary", { count: relayedRows.length })}</span>
+            {showRelayTiming && <span data-queue-relayed-when> · {relayNote(quietCount > 0)}</span>}
+          </span>
+          <Icon name="chevron" size={13} className={cx("shrink-0 transition-transform duration-200", relayedOpen && "rotate-180")} />
+        </button>
+        {quietCount > 0 && canEdit && !compacting && (
+          <ResolveOffline offline={offline}>
+            {(isOffline) => !isOffline && (
+              <Button
+                data-queue-deliver-now
+                className="touch-hit"
+                disabled={locked}
+                busy={busy === DELIVER_RELAYS}
+                onClick={deliverRelays}
+              >
+                {t("chat-queuepanel.deliver_now")}
+              </Button>
+            )}
+          </ResolveOffline>
+        )}
+      </div>
       {relayedOpen && (
         <div role="list" data-queue-relayed-list className="flex max-h-[196px] flex-col overflow-y-auto overscroll-contain px-1.5 pb-1.5">
           {relayedRows.map(({ row, source }, pos) => (
@@ -722,7 +782,7 @@ function QueuePanelBody({
               aria-expanded={waitOpen}
               aria-controls={waitOpen ? inspectorId : undefined}
               onClick={() => setWaitOpen((o) => !o)}
-              className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[8px] px-1.5 text-left text-submeta font-medium text-ink-3 transition-colors hover:bg-hover"
+              className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-control px-1.5 text-left text-submeta font-medium text-ink-3 transition-colors hover:bg-hover"
             >
               <CompactBackgroundWaitLabel
                 waitTasks={activeWaitTasks}
@@ -740,7 +800,7 @@ function QueuePanelBody({
               aria-expanded={open}
               aria-controls={shown.length > 0 ? listId : undefined}
               onClick={() => setOpen((o) => !o)}
-              className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[8px] px-1.5 text-left text-[11.5px] font-medium text-ink-3 transition-colors hover:bg-hover"
+              className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-control px-1.5 text-left text-[11.5px] font-medium text-ink-3 transition-colors hover:bg-hover"
             >
               <Icon name="inbox" size={13} />
               <span className="min-w-0 flex-1 truncate">{t("chat-queuepanel.summary", { count: shownTotal })}</span>
@@ -780,6 +840,32 @@ const markWords = (kind: MarkKind, count: number) =>
       : kind === "file"
         ? t("chat-queuepanel.mark_file", { count })
         : t("chat-queuepanel.mark_context", { count });
+
+/** A queued row's quote in words, for its label and tooltip: what it quotes, then the note on it. */
+const quoteSaid = (q: DraftQuote) => t("chat-queuepanel.quote_said", { quote: previewExcerpt(q), note: q.comment?.body.trim() ?? "" }).trim();
+
+/** A queued row's quote preview: the sent bubble's one-line preview on a quiet pill. */
+const QUOTE_PILL = "h-5 rounded-chip bg-ink/[0.05] px-1.5";
+
+/** "+N" after a queued row's quote previews, as its photos' overflow says it; the label and tooltip name them all.
+ *  `className` carries its display (it shows on a narrow line or a wide one). */
+function MoreQuotes({ count, className }: { count: number; className: string }) {
+  return (
+    <span data-queue-more-quotes aria-hidden className={cx("h-5 shrink-0 items-center rounded-chip bg-ink/[0.05] px-1.5 text-submeta font-medium tabular-nums text-ink-2", className)}>
+      +{count}
+    </span>
+  );
+}
+
+/** The marks of what a queued row carries besides photos (a video, a file, a context), before its words. */
+function QueueMarks({ marks }: { marks: ReturnType<typeof queuedMarks> }) {
+  return marks.map((m) => (
+    <span key={m.kind} data-queue-mark={m.kind} aria-hidden className="mr-1.5 inline-flex items-center gap-0.5 align-[-2px] text-ink-3">
+      <Icon name={MARK_ICON[m.kind]} size={13} />
+      {m.count > 1 && <span className="text-[11px] font-medium tabular-nums">{m.count}</span>}
+    </span>
+  ));
+}
 
 // cindy's row buttons: 24 px, round, a hairline ring on the card's own fill
 const ROUND = "touch-hit flex size-6 shrink-0 items-center justify-center rounded-full border border-line bg-surface text-ink-2 transition-colors enabled:hover:border-line-strong enabled:hover:bg-hover-2 enabled:hover:text-ink disabled:opacity-50";
@@ -838,10 +924,10 @@ function QueuedPhotoThumbs({ paths, previews, count, mid, cwd, resolveThumbURL, 
         return (
           <span
             key={key}
-            className="relative inline-flex size-7 shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-line bg-field text-ink-3"
+            className="relative inline-flex size-7 shrink-0 items-center justify-center overflow-hidden rounded-chip border border-line bg-field text-ink-3"
           >
             {src ? (
-              <img
+              <SignedImg
                 src={src}
                 alt=""
                 loading="lazy"
@@ -861,7 +947,7 @@ function QueuedPhotoThumbs({ paths, previews, count, mid, cwd, resolveThumbURL, 
       {extra > 0 && (
         <span
           data-queue-photo-overflow
-          className="inline-flex h-7 shrink-0 items-center justify-center rounded-[6px] border border-line bg-field px-1.5 text-submeta font-medium tabular-nums text-ink-2"
+          className="inline-flex h-7 shrink-0 items-center justify-center rounded-chip border border-line bg-field px-1.5 text-submeta font-medium tabular-nums text-ink-2"
         >
           +{extra}
         </span>
@@ -974,15 +1060,16 @@ function QueueRow({
   const marks = queuedMarks(parts, photos);
   const photoCount = parts.photos.length + photos;
   const nonPhotoMarks = marks.filter((m) => m.kind !== "photo");
-  // the words, then what came with them in words (for the label and the tooltip: "2 photos, 1 context")
+  // the quotes and comments it leads with, as its sent bubble reads them; the words are what was typed after them
+  const { quotes, rest: words } = useMemo(() => queuedQuotes(parts.text), [parts.text]);
+  // the quotes, the words, then what came with them in words (for the label and the tooltip: "2 photos, 1 context")
   const carried = marks.map((m) => markWords(m.kind, m.count)).join(t("chat-queuepanel.mark_join"));
-  const words = parts.text;
-  const said = [words, carried].filter(Boolean).join(" · ") || t("chat-queuepanel.no_text");
+  const said = [...quotes.map(quoteSaid), words, carried].filter(Boolean).join(" · ") || t("chat-queuepanel.no_text");
   const label = t("chat-queuepanel.row_label", { n, text: said });
-  // the whole message as a tooltip, only when its line is cut
+  // the whole message as a tooltip, only when its line (or a quote in it) is cut
   const fit = (e: React.SyntheticEvent<HTMLElement>) => {
     const el = e.currentTarget;
-    if (el.scrollWidth > el.clientWidth) el.title = said;
+    if ([el, ...el.querySelectorAll("*")].some((c) => c.scrollWidth > c.clientWidth)) el.title = said;
     else el.removeAttribute("title");
   };
   const buttons = (editable ? 2 : 0) + (takesNow ? 1 : 0);
@@ -1004,7 +1091,7 @@ function QueueRow({
       aria-label={label}
       data-queue-row
       className={cx(
-        "group flex items-center gap-1.5 rounded-[8px] border border-transparent px-2 py-1 transition-colors hover:bg-hover focus-within:bg-hover",
+        "group flex items-center gap-1.5 rounded-control border border-transparent px-2 py-1 transition-colors hover:bg-hover focus-within:bg-hover",
         dragging && "relative z-10 bg-hover",
       )}
     >
@@ -1021,7 +1108,7 @@ function QueueRow({
           onKeyDown={onKey}
           onPointerDown={onPointerDown}
           className={cx(
-            "touch-hit flex size-5 shrink-0 touch-none items-center justify-center rounded-[6px] text-ink-3 select-none",
+            "touch-hit flex size-5 shrink-0 touch-none items-center justify-center rounded-chip text-ink-3 select-none",
             dragging ? "cursor-grabbing opacity-100" : cx("cursor-grab focus-visible:opacity-100", ON_ACTIVE),
           )}
         >
@@ -1041,20 +1128,42 @@ function QueueRow({
           resolveDownloadURL={resolveDownloadURL}
         />
       )}
-      <p
-        data-queue-row-body
-        onPointerEnter={fit}
-        className="relative top-px min-w-0 flex-1 truncate text-[13px] leading-[1.25] text-ink-2 transition-colors group-hover:text-ink group-focus-within:text-ink"
-      >
-        {nonPhotoMarks.map((m) => (
-          <span key={m.kind} data-queue-mark={m.kind} aria-hidden className="mr-1.5 inline-flex items-center gap-0.5 align-[-2px] text-ink-3">
-            <Icon name={MARK_ICON[m.kind]} size={13} />
-            {m.count > 1 && <span className="text-[11px] font-medium tabular-nums">{m.count}</span>}
-          </span>
-        ))}
-        {/* a message with nothing typed (photos, a context) says what it carries */}
-        {words || <span className="text-ink-3">{carried || t("chat-queuepanel.no_text")}</span>}
-      </p>
+      {quotes.length > 0 ? (
+        // its quotes as the sent bubble's one-line previews, then its words; each gives way as the line runs out. A line
+        // too narrow for two previews (a phone) draws the first and counts the others.
+        <div
+          data-queue-row-body
+          data-queue-quoted
+          onPointerEnter={fit}
+          className="@container/qrow relative top-px flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-meta leading-[1.25] text-ink-2 transition-colors group-hover:text-ink group-focus-within:text-ink"
+        >
+          {quotes.slice(0, MAX_ROW_QUOTES).map((q, i) => i === 0 ? (
+            <QuotePreview key={i} quote={q} className={QUOTE_PILL} />
+          ) : (
+            <span key={i} data-queue-wide-quote className="hidden @min-[24rem]/qrow:contents">
+              <QuotePreview quote={q} className={QUOTE_PILL} />
+            </span>
+          ))}
+          {quotes.length > 1 && <MoreQuotes count={quotes.length - 1} className="inline-flex @min-[24rem]/qrow:hidden" />}
+          {quotes.length > MAX_ROW_QUOTES && <MoreQuotes count={quotes.length - MAX_ROW_QUOTES} className="hidden @min-[24rem]/qrow:inline-flex" />}
+          {(words || nonPhotoMarks.length > 0) && (
+            <span data-queue-row-words className="min-w-[3em] flex-[1_1_auto] truncate">
+              <QueueMarks marks={nonPhotoMarks} />
+              {words || <span className="text-ink-3">{carried}</span>}
+            </span>
+          )}
+        </div>
+      ) : (
+        <p
+          data-queue-row-body
+          onPointerEnter={fit}
+          className="relative top-px min-w-0 flex-1 truncate text-[13px] leading-[1.25] text-ink-2 transition-colors group-hover:text-ink group-focus-within:text-ink"
+        >
+          <QueueMarks marks={nonPhotoMarks} />
+          {/* a message with nothing typed (photos, a context) says what it carries */}
+          {words || <span className="text-ink-3">{carried || t("chat-queuepanel.no_text")}</span>}
+        </p>
+      )}
       {buttons > 0 &&
         (busy ? (
           <span className={cx("flex h-6 shrink-0 items-center justify-end", alwaysShowSendNow ? "w-[120px]" : buttons === 3 ? "w-[80px]" : "w-[52px]")}>
@@ -1147,7 +1256,7 @@ function RelayedRow({ raw, from, note, showNote, n, mid, cwd, resolveThumbURL, r
       data-queue-relayed
       onClick={() => opens && !window.getSelection()?.toString() && toggle()}
       className={cx(
-        "group flex gap-1.5 rounded-[8px] border-x border-transparent px-2 py-0.5 text-meta leading-[1.25] transition-colors",
+        "group flex gap-1.5 rounded-control border-x border-transparent px-2 py-0.5 text-meta leading-[1.25] transition-colors",
         open || showNote ? "items-start" : "items-center",
         opens && "cursor-pointer hover:bg-hover focus-within:bg-hover",
       )}

@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 	"slices"
 	"strings"
 	"sync"
@@ -1510,6 +1512,43 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 	})
 }
 
+func TestQueuedStartWithLiveAgentIsSuppressedAndSignalsSupervisor(t *testing.T) {
+	s, f, todo := newSupervisedService(t)
+	holdDigest(s)
+	f.setSessions("box", reviewWorker(proto.StatusWorking))
+	task := admissionPlanTask("box", machineFixed)
+	task.TodoID = todo.ID
+	task.Queue = &TaskQueue{Key: blockerWaitQueueKey, QueuedAt: time.Now().Add(-time.Minute)}
+	if current := todoNow(s, todo.ID); len(current.Agents) != 1 || !current.Agents[0].active() {
+		t.Fatalf("fixture agents = %+v", current.Agents)
+	}
+	if err := s.checkQueuedStartDuplicate(t.Context(), task); err == nil {
+		t.Fatal("direct duplicate guard allowed launch")
+	}
+	startsBefore := len(f.started())
+	s.runPlanTaskStart("plan_duplicate", "conv1", 0, *task, false)
+	if got := len(f.started()) - startsBefore; got != 0 {
+		t.Fatalf("duplicate queued start added %d node starts", got)
+	}
+	b := &s.supervise
+	b.mu.Lock()
+	var detail string
+	for _, signal := range b.pending {
+		if signal.Todo == todo.ID && strings.Contains(signal.Detail, "someone is already working") {
+			detail = signal.Detail
+		}
+	}
+	b.mu.Unlock()
+	if !strings.Contains(detail, "s1") || !strings.Contains(detail, "not sent") {
+		t.Fatalf("duplicate signal = %q", detail)
+	}
+
+	f.setSessions("box", reviewWorker(proto.StatusOffline))
+	if err := s.checkQueuedStartDuplicate(t.Context(), task); err != nil {
+		t.Fatalf("confirmed-stopped Agent must allow replacement: %v", err)
+	}
+}
+
 // queuedHandoffStart persists a pending TodoContextHandoff and parks its handoff PlanTask on busy's load line.
 func queuedHandoffStart(t *testing.T, s *Service, d *resourceDevs, planID string, mutate func(*PlanTask, Todo)) (*TaskPlan, Todo, TodoContextHandoff) {
 	t.Helper()
@@ -1521,9 +1560,9 @@ func queuedHandoffStart(t *testing.T, s *Service, d *resourceDevs, planID string
 	}
 	s.superviseTodo(ctx, todo.ID, "conv1", nil, 0, "")
 	saved, created, err := s.persistTodoContextHandoff(ctx, TodoContextHandoff{
-		ID:             "handoff_" + planID,
-		OperationID:    "op_" + planID,
-		TodoID:         todo.ID,
+		ID:             assistantwire.TodoHandoffID("handoff_" + planID),
+		OperationID:    assistantwire.TodoHandoffOperationID("op_" + planID),
+		TodoID:         wireids.TodoID(todo.ID),
 		Summary:        "Carry forward prior findings.",
 		DeliveryStatus: handoffDeliveryPending,
 		CreatedAt:      time.Now().UTC(),
@@ -1534,8 +1573,8 @@ func queuedHandoffStart(t *testing.T, s *Service, d *resourceDevs, planID string
 	}
 	task := admissionPlanTask("busy", machineFixed)
 	task.TodoID = todo.ID
-	task.HandoffID = saved.ID
-	task.HandoffOperationID = saved.OperationID
+	task.HandoffID = string(saved.ID)
+	task.HandoffOperationID = string(saved.OperationID)
 	if mutate != nil {
 		mutate(task, todo)
 	}
@@ -1588,7 +1627,7 @@ func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
 		if q == nil || q.Claimed || q.Attempt != 1 {
 			t.Fatalf("handoff pre-launch failure must unclaim so next sweep retries: %+v", q)
 		}
-		gotHandoff, err := s.getTodoContextHandoff(ctx, handoff.ID)
+		gotHandoff, err := s.getTodoContextHandoff(ctx, string(handoff.ID))
 		if err != nil || gotHandoff == nil || gotHandoff.DeliveryStatus != handoffDeliveryPending {
 			t.Fatalf("pre-launch failure must keep handoff pending: %+v err=%v", gotHandoff, err)
 		}
@@ -1603,7 +1642,7 @@ func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
 		if q := loadedQueue(t, s, p.ID); q != nil {
 			t.Fatalf("queue must clear after handoff retry succeeds: %+v", q)
 		}
-		gotHandoff, err = s.getTodoContextHandoff(ctx, handoff.ID)
+		gotHandoff, err = s.getTodoContextHandoff(ctx, string(handoff.ID))
 		if err != nil || gotHandoff == nil || gotHandoff.DeliveryStatus != handoffDeliveryAccepted {
 			t.Fatalf("successful handoff retry must record accepted delivery: %+v err=%v", gotHandoff, err)
 		}
@@ -1648,7 +1687,7 @@ func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
 		if q := loadedQueue(t, s, p.ID); q != nil {
 			t.Fatalf("request-gated handoff must clear its queue claim instead of wedging: %+v", q)
 		}
-		gotHandoff, err := s.getTodoContextHandoff(ctx, handoff.ID)
+		gotHandoff, err := s.getTodoContextHandoff(ctx, string(handoff.ID))
 		if err != nil || gotHandoff == nil || gotHandoff.DeliveryStatus != handoffDeliveryRejected {
 			t.Fatalf("request-gated handoff must record rejected delivery: %+v err=%v", gotHandoff, err)
 		}
@@ -1673,7 +1712,7 @@ func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
 		if q == nil || !q.Claimed {
 			t.Fatalf("unconfirmed handoff launch must keep Claimed=true: %+v", q)
 		}
-		gotHandoff, err := s.getTodoContextHandoff(ctx, handoff.ID)
+		gotHandoff, err := s.getTodoContextHandoff(ctx, string(handoff.ID))
 		if err != nil || gotHandoff == nil || gotHandoff.DeliveryStatus != handoffDeliveryUnknown {
 			t.Fatalf("unconfirmed handoff launch must record unknown delivery: %+v err=%v", gotHandoff, err)
 		}

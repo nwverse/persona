@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
@@ -25,7 +26,6 @@ type highlightEvent struct {
 	role      string
 	kind      string
 	toolUseID string
-	toolName  string
 	isError   bool
 	queued    bool
 	wake      bool
@@ -39,8 +39,7 @@ type highlightEvent struct {
 
 	isSupervisionSource    bool
 	isSupervisionUserLevel bool
-	isDecisionTool         bool
-	isAskUserTool          bool
+	decisionTool           string
 	isDecisionUnanswered   bool
 	isDecisionJSON         bool
 	isAskUserOwnerAnswered bool
@@ -201,49 +200,12 @@ func (f *File) UserInputsWithHighlights(ctx context.Context, before int, pending
 	return proto.UserInputIndex{Total: len(positions), Inputs: positions, History: f.history()}, nil
 }
 
-// ensureColdHighlightStructure scans lines 1..f.base once on demand when highlights=1 is requested.
-// It keeps only compact per-item highlight events and never fills the transcript page cache. Callers hold f.mu.
+// ensureColdHighlightStructure installs the highlight events of the cold prefix (lines 1..f.base) once on demand when
+// highlights=1 is requested. It keeps only compact per-item highlight events and never fills the transcript page cache.
+// The scan runs outside f.mu and survives a cancelled request (cold_scan.go). Callers hold f.mu; it is released while
+// the scan runs.
 func (f *File) ensureColdHighlightStructure(ctx context.Context) error {
-	if err := ctx.Err(); err != nil || f.base == 0 || f.coldHighlights != nil {
-		return err
-	}
-	fh, err := f.openNavigationFile()
-	if err != nil {
-		return err
-	}
-	defer fh.Close()
-	prefix := &coldHighlightStructure{}
-	needTree := f.coldInputs == nil
-	var tree *branchTree
-	if needTree {
-		tree = f.freshTree()
-	}
-	meta := Meta{Sidechain: f.meta.Sidechain, Codex: f.win.codex}
-	if err := readNavigationLines(ctx, fh, f.win, 1, f.base, func(seq int, line []byte) {
-		items := navigationHighlightLine(seq, line, &meta)
-		if needTree {
-			if tl := meta.tree; tl.uuid != "" && !tl.sidechain && !meta.Sidechain && !meta.Codex {
-				tree.add(tl.rec(items))
-			}
-		}
-		meta.tree = treeLine{}
-		for _, it := range items {
-			prefix.events = append(prefix.events, extractHighlightEvent(it))
-		}
-	}); err != nil {
-		return err
-	}
-	if needTree {
-		if f.tree != nil {
-			for _, rec := range f.tree.recs {
-				tree.add(rec)
-			}
-		}
-		f.items = withoutLines(f.items, tree.hidden)
-		f.tree = tree
-	}
-	f.coldHighlights = prefix
-	return nil
+	return f.ensureColdStructure(ctx, coldScanHighlights)
 }
 
 // navigationHighlightLine parses lines that can affect turn classification or branch topology while
@@ -283,7 +245,6 @@ func extractHighlightEvent(it proto.Item) highlightEvent {
 		role:            it.Role,
 		kind:            it.Kind,
 		toolUseID:       it.ToolUseID,
-		toolName:        it.ToolName,
 		isError:         it.IsError,
 		queued:          it.Queued,
 		wake:            it.Wake,
@@ -337,23 +298,23 @@ func extractHighlightEvent(it proto.Item) highlightEvent {
 }
 
 func extractToolUseHighlight(ev *highlightEvent, it proto.Item) {
+	name, input := supervisionToolCall(it)
+	ev.supervisionTool = name
 	canon := compat.CanonicalMCPToolName(it.ToolName)
 	base := bareToolName(canon)
-	ev.supervisionTool = supervisionToolName(it.ToolName)
-	if highlightDecisionTools[canon] || (isPersonaMCPTool(canon) && highlightDecisionTools[base]) {
-		ev.isDecisionTool = true
-		if base == "ask_user" {
-			ev.isAskUserTool = true
-		}
+	if name == "ask_user" {
+		ev.decisionTool = name
+	} else if highlightDecisionTools[canon] || (isPersonaMCPTool(canon) && highlightDecisionTools[base]) {
+		ev.decisionTool = base
 	}
 	if ev.supervisionTool == "task_review" {
-		var input struct {
+		var review struct {
 			Verdict   string `json:"verdict"`
 			UserCheck bool   `json:"user_check"`
 		}
-		if json.Unmarshal(it.ToolInput, &input) == nil {
-			ev.taskReviewVerdict = input.Verdict
-			ev.taskReviewUserCheck = input.UserCheck
+		if json.Unmarshal(input, &review) == nil {
+			ev.taskReviewVerdict = review.Verdict
+			ev.taskReviewUserCheck = review.UserCheck
 		}
 	}
 }
@@ -409,27 +370,29 @@ func extractToolResultHighlight(ev *highlightEvent, it proto.Item) {
 	}
 }
 
-// IsOwnerAnsweredDecisionToolResult reports whether a non-error tool_result for an interactive
-// decision-card tool (AskUserQuestion, ExitPlanMode, ask_user) reflects an answer given directly
-// by the owner rather than a supervisor/assistant answer, deadline default, auto-start, or dismissal.
-func IsOwnerAnsweredDecisionToolResult(toolName string, it proto.Item) bool {
-	if it.IsError {
-		return false
+// OwnerAnsweredDecisionTool names the decision-card tool when its result records
+// an answer from the owner. An error, other answer source, or dismissal returns "".
+func OwnerAnsweredDecisionTool(use, result proto.Item) string {
+	if result.IsError {
+		return ""
 	}
 	var useEv, resEv highlightEvent
-	extractToolUseHighlight(&useEv, proto.Item{Kind: proto.KindToolUse, ToolName: toolName})
-	if !useEv.isDecisionTool {
-		return false
+	extractToolUseHighlight(&useEv, use)
+	if useEv.decisionTool == "" {
+		return ""
 	}
-	extractToolResultHighlight(&resEv, it)
-	return isOwnerAnsweredDecisionResult(useEv, resEv)
+	extractToolResultHighlight(&resEv, result)
+	if isOwnerAnsweredDecisionResult(useEv, resEv) {
+		return useEv.decisionTool
+	}
+	return ""
 }
 
 func isOwnerAnsweredDecisionResult(use, res highlightEvent) bool {
 	if res.isDecisionUnanswered {
 		return false
 	}
-	if (use.supervisionTool == "ask_user" || use.isAskUserTool) && !res.isDecisionJSON {
+	if use.decisionTool == "ask_user" && !res.isDecisionJSON {
 		return res.isAskUserOwnerAnswered
 	}
 	return true
@@ -657,17 +620,12 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 		if !hasRes || res.isError {
 			continue
 		}
-		if use.isDecisionTool && isOwnerAnsweredDecisionResult(use, res) {
+		if use.decisionTool != "" && isOwnerAnsweredDecisionResult(use, res) {
 			hasDecision = true
 		}
 		switch use.supervisionTool {
-		case "notify_user":
+		case "notify_user", "ask_user":
 			promoted = true
-		case "ask_user":
-			promoted = true
-			if isOwnerAnsweredDecisionResult(use, res) {
-				hasDecision = true
-			}
 		case "supervision_finish":
 			switch res.supervisionFinishVis {
 			case "user":
@@ -715,4 +673,203 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 		return nil, false
 	}
 	return marks, true
+}
+
+// CompactHighlightIndex accumulates compact highlight events from disjoint, time-ordered
+// pages in either chronological or reverse-chronological order (such as backward before_seq
+// pagination on legacy runtimes). It discards message bodies, images, and tool outputs
+// immediately upon Add and classifies turns with the exact same rules as
+// UserInputPositionsWithHighlights.
+type CompactHighlightIndex struct {
+	pendingIDs        []string
+	starredIDs        []string
+	pendingSet        map[string]bool
+	starredSet        map[string]bool
+	events            []highlightEvent
+	pruned            map[int]bool
+	relevantToolUses  map[string]bool
+	irrelevantToolUse map[string]bool
+	orphanResults     map[string][]int
+}
+
+// NewCompactHighlightIndex initializes a streaming highlight accumulator for meta_only=1&highlights=1.
+func NewCompactHighlightIndex(pendingToolUseIDs, starredItemIDs []string) *CompactHighlightIndex {
+	c := &CompactHighlightIndex{
+		pendingIDs:        slices.Clone(pendingToolUseIDs),
+		starredIDs:        slices.Clone(starredItemIDs),
+		relevantToolUses:  make(map[string]bool),
+		irrelevantToolUse: make(map[string]bool),
+	}
+	if len(pendingToolUseIDs) > 0 {
+		c.pendingSet = make(map[string]bool, len(pendingToolUseIDs))
+		for _, id := range pendingToolUseIDs {
+			if id != "" {
+				c.pendingSet[id] = true
+			}
+		}
+	}
+	if len(starredItemIDs) > 0 {
+		c.starredSet = make(map[string]bool, len(starredItemIDs))
+		for _, id := range starredItemIDs {
+			if id != "" {
+				c.starredSet[id] = true
+			}
+		}
+	}
+	return c
+}
+
+func (c *CompactHighlightIndex) pruneIndex(idx int) {
+	ev := c.events[idx]
+	starred := len(c.starredSet) > 0 && c.starredSet[ev.id]
+	if starred || ev.wake || ev.supervisionUser || ev.isSupervisionUserLevel {
+		c.events[idx] = highlightEvent{
+			id:                     ev.id,
+			seq:                    ev.seq,
+			wake:                   ev.wake,
+			supervisionUser:        ev.supervisionUser,
+			isSupervisionUserLevel: ev.isSupervisionUserLevel,
+		}
+		return
+	}
+	c.events[idx] = highlightEvent{}
+	if c.pruned == nil {
+		c.pruned = make(map[int]bool)
+	}
+	c.pruned[idx] = true
+}
+
+func isRelevantHighlightTool(ev highlightEvent) bool {
+	return ev.decisionTool != "" || slices.Contains(supervisionTools, ev.supervisionTool)
+}
+
+// Add ingests one page of items (in ascending Seq order) and immediately extracts compact
+// highlight events without retaining item bodies or tool outputs.
+func (c *CompactHighlightIndex) Add(items []proto.Item) {
+	if len(items) == 0 {
+		return
+	}
+	if c.relevantToolUses == nil {
+		c.relevantToolUses = make(map[string]bool)
+	}
+	if c.irrelevantToolUse == nil {
+		c.irrelevantToolUse = make(map[string]bool)
+	}
+	for _, it := range items {
+		if it.Kind != proto.KindToolUse || it.ToolUseID == "" {
+			continue
+		}
+		var useEv highlightEvent
+		extractToolUseHighlight(&useEv, it)
+		if isRelevantHighlightTool(useEv) {
+			c.relevantToolUses[it.ToolUseID] = true
+			delete(c.irrelevantToolUse, it.ToolUseID)
+			delete(c.orphanResults, it.ToolUseID)
+		} else if !c.relevantToolUses[it.ToolUseID] {
+			c.irrelevantToolUse[it.ToolUseID] = true
+			if idxs, ok := c.orphanResults[it.ToolUseID]; ok {
+				for _, idx := range idxs {
+					c.pruneIndex(idx)
+				}
+				delete(c.orphanResults, it.ToolUseID)
+			}
+		}
+	}
+
+	for _, it := range items {
+		starred := len(c.starredSet) > 0 && c.starredSet[it.ID]
+		// Skip parsing text for tool results whose tool_use is already known irrelevant.
+		if it.Kind == proto.KindToolResult && it.ToolUseID != "" && c.irrelevantToolUse[it.ToolUseID] {
+			supUser := it.SupervisionUser || (it.Fold != nil && it.Fold.SupervisionUser)
+			supUserLevel := it.Injected != nil && it.Injected.State == "supervise" && it.Injected.Level == "user"
+			if starred || it.Wake || supUser || supUserLevel {
+				c.events = append(c.events, highlightEvent{
+					id:                     it.ID,
+					seq:                    it.Seq,
+					wake:                   it.Wake,
+					supervisionUser:        supUser,
+					isSupervisionUserLevel: supUserLevel,
+				})
+			}
+			continue
+		}
+		ev := extractHighlightEvent(it)
+		promoted := ev.supervisionUser || ev.isSupervisionUserLevel
+		if ev.isUserBlock {
+			c.events = append(c.events, ev)
+			continue
+		}
+		switch ev.kind {
+		case proto.KindToolUse:
+			pending := ev.toolUseID != "" && len(c.pendingSet) > 0 && c.pendingSet[ev.toolUseID]
+			if isRelevantHighlightTool(ev) || pending {
+				c.events = append(c.events, ev)
+			} else if starred || ev.wake || promoted {
+				c.events = append(c.events, highlightEvent{
+					id:                     ev.id,
+					seq:                    ev.seq,
+					wake:                   ev.wake,
+					supervisionUser:        ev.supervisionUser,
+					isSupervisionUserLevel: ev.isSupervisionUserLevel,
+				})
+			}
+		case proto.KindToolResult:
+			if ev.toolUseID != "" && !c.irrelevantToolUse[ev.toolUseID] {
+				idx := len(c.events)
+				c.events = append(c.events, ev)
+				if !c.relevantToolUses[ev.toolUseID] {
+					if c.orphanResults == nil {
+						c.orphanResults = make(map[string][]int)
+					}
+					c.orphanResults[ev.toolUseID] = append(c.orphanResults[ev.toolUseID], idx)
+				}
+			} else if starred || ev.wake || promoted {
+				c.events = append(c.events, highlightEvent{
+					id:                     ev.id,
+					seq:                    ev.seq,
+					wake:                   ev.wake,
+					supervisionUser:        ev.supervisionUser,
+					isSupervisionUserLevel: ev.isSupervisionUserLevel,
+				})
+			}
+		default:
+			if starred || ev.wake || promoted {
+				c.events = append(c.events, highlightEvent{
+					id:                     ev.id,
+					seq:                    ev.seq,
+					wake:                   ev.wake,
+					supervisionUser:        ev.supervisionUser,
+					isSupervisionUserLevel: ev.isSupervisionUserLevel,
+				})
+			}
+		}
+	}
+}
+
+// EventCount returns the number of currently retained compact highlight events (excluding pruned tombstones).
+func (c *CompactHighlightIndex) EventCount() int {
+	return len(c.events) - len(c.pruned)
+}
+
+// Index finalizes any unresolved orphan tool results, orders all retained events stably by Seq,
+// and computes the exact UserInputIndex with deterministic highlight marks.
+func (c *CompactHighlightIndex) Index(history string) proto.UserInputIndex {
+	for id, idxs := range c.orphanResults {
+		for _, idx := range idxs {
+			c.pruneIndex(idx)
+		}
+		delete(c.orphanResults, id)
+	}
+	events := make([]highlightEvent, 0, len(c.events)-len(c.pruned))
+	for i, ev := range c.events {
+		if !c.pruned[i] {
+			events = append(events, ev)
+		}
+	}
+	sort.SliceStable(events, func(i, j int) bool { return events[i].seq < events[j].seq })
+	positions := classifyHighlightEvents(events, c.pendingIDs, c.starredIDs)
+	if positions == nil {
+		positions = []proto.UserInputPosition{}
+	}
+	return proto.UserInputIndex{Total: len(positions), Inputs: positions, History: history}
 }

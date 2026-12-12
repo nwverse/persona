@@ -136,6 +136,10 @@ type devTokens struct {
 	extFailures authLimiter
 	// Proxy totals are separate too: unverified extensions must not consume devices' budget.
 	proxyFailures, proxyExtFailures authLimiter
+	// A member's ingress (peer_http.go refuseBlockedSource): the credentials its center accepted lately, and the few
+	// others a blocked source may still have the center check.
+	vouched       vouchedTokens
+	blockedChecks authLimiter
 }
 
 type cachedToken struct {
@@ -282,60 +286,49 @@ func (h *Hub) lookupToken(ctx context.Context, tok string) (principal, bool, err
 	}
 	t.mu.Lock()
 	// A cache hit may have been copied just before revoked cleared it.
-	if t.isRevoked(c.p.ID) {
-		t.mu.Unlock()
+	revoked := t.isRevoked(c.p.ID)
+	t.mu.Unlock()
+	if revoked {
 		return principal{}, false, nil
 	}
-	if t.touched == nil {
-		t.touched = map[string]time.Time{}
+	return *c.p, true, nil
+}
+
+func (h *Hub) touchDeviceToken(id string) {
+	if !h.quiesce.begin() {
+		return
 	}
-	if len(t.touched) >= h.cfg.Security.cacheEntries() {
-		for id, at := range t.touched {
+	tokens := &h.devtok
+	tokens.mu.Lock()
+	if tokens.isRevoked(id) || time.Since(tokens.touched[id]) <= 5*time.Minute {
+		tokens.mu.Unlock()
+		h.quiesce.end()
+		return
+	}
+	if tokens.touched == nil {
+		tokens.touched = map[string]time.Time{}
+	}
+	if len(tokens.touched) >= h.cfg.Security.cacheEntries() {
+		for key, at := range tokens.touched {
 			if time.Since(at) >= 5*time.Minute {
-				delete(t.touched, id)
+				delete(tokens.touched, key)
 			}
 		}
-		if len(t.touched) >= h.cfg.Security.cacheEntries() {
-			for id := range t.touched {
-				delete(t.touched, id)
+		if len(tokens.touched) >= h.cfg.Security.cacheEntries() {
+			for key := range tokens.touched {
+				delete(tokens.touched, key)
 				break
 			}
 		}
 	}
-	touch := time.Since(t.touched[c.p.ID]) > 5*time.Minute
-	t.mu.Unlock()
-	if touch {
-		// Account for the async last_seen write under the quiescer without holding
-		// t.mu (t.mu is a leaf lock; quiesce.beginOrDefer can acquire h.mesh.mu):
-		// paused snapshots skip the touch (without stamping touched, so the next
-		// request after resume updates it), and already-started touches finish
-		// before pause returns.
-		if h.quiesce.begin() {
-			t.mu.Lock()
-			if t.isRevoked(c.p.ID) {
-				t.mu.Unlock()
-				h.quiesce.end()
-				return principal{}, false, nil
-			}
-			if t.touched == nil {
-				t.touched = map[string]time.Time{}
-			}
-			if time.Since(t.touched[c.p.ID]) > 5*time.Minute {
-				t.touched[c.p.ID] = time.Now()
-				t.mu.Unlock()
-				go func(id string) {
-					defer h.quiesce.end()
-					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer cancel()
-					_ = h.store.TouchDeviceToken(ctx, id)
-				}(c.p.ID)
-				return *c.p, true, nil
-			}
-			t.mu.Unlock()
-			h.quiesce.end()
-		}
-	}
-	return *c.p, true, nil
+	tokens.touched[id] = time.Now()
+	tokens.mu.Unlock()
+	go func() {
+		defer h.quiesce.end()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = h.store.TouchDeviceToken(ctx, id)
+	}()
 }
 
 // answerReads and answerWrites are all an answer-only device may do: what the watch app does and has done, no more. A
@@ -405,6 +398,7 @@ func (h *Hub) picksFreeText(id string, r proto.Resolution) bool {
 }
 
 func (h *Hub) tokenRoutes(api *http.ServeMux) {
+	api.HandleFunc("POST /api/v1/auth/url-sign", h.handleURLSign)
 	// Trade the caller's credential for a device token. kind "watch" gets an answer-only one; kind "link" a
 	// persona-link credential for the link machine named in "machine" (link.go). A browser signing in again names its
 	// earlier credential in "replaces", and that one is revoked once the new one is made, when it is a web one: a
@@ -498,7 +492,7 @@ func (h *Hub) tokenRoutes(api *http.ServeMux) {
 				// A failed trade is a failed credential, refused and counted as the auth middleware does (http.go
 				// authFailure): a blocked source gets 429. A member that forwarded the request already counts the 401
 				// against the source (peer_http.go memberForward).
-				failures, refused := h.authFailure(w, r, false)
+				failures, refused := h.authFailure(w, r, false, true)
 				if refused {
 					return
 				}
@@ -716,6 +710,7 @@ func (h *Hub) revoked(id string) {
 	}
 	// Registration holds h.mu while checking t.mu; release t.mu before taking h.mu.
 	t.mu.Unlock()
+	h.invalidateSignedDevice(id)
 	h.forgetPeerAuthDevice(id)
 	h.previewDeviceRevoked(id)
 	go func() {
@@ -740,6 +735,7 @@ func (h *Hub) revoked(id string) {
 	h.mu.Unlock()
 	h.wakePhoneWrites() // writes queued for a primary device that was this one may go to another now (phone_primary.go)
 	for _, c := range gone {
+		h.stopClientTerminalOutputs(c)
 		c.conn.CloseNow()
 	}
 	links := h.closeLinks(id) + h.closePeerLinksOf(id)

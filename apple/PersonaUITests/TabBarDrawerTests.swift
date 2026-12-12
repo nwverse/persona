@@ -2,7 +2,7 @@ import XCTest
 
 /// The drawer in the Tab Bar layout (#24480 batch 2, docs/apple/ios.md「Tab Bar layout」): over the chats it holds the
 /// same places as the bar, in the same order, and the chats end with View All Chats, as the web's sidebar does
-/// (#25970); the archived ones are All Chats' Archived filter. The pages are gone from it — they are More's cards.
+/// (#25970); the archived ones are All Chats' Archived filter. The bar is the system `TabView`'s (#26806). The pages are gone from it — they are More's cards.
 /// Against scripts/mock/mock_hub.py (PERSONA_MOCK_HUB; MOCK_ASSISTANT_ARCHIVED=<n> gives the archived chats), on an
 /// iPhone simulator. TEST_RUNNER_PERSONA_SHOTS=<dir> keeps screenshots.
 final class TabBarDrawerTests: XCTestCase {
@@ -34,9 +34,10 @@ final class TabBarDrawerTests: XCTestCase {
     }
 
     @MainActor private func openDrawer() {
-        let menu = element("assistant-sidebar-button")
-        XCTAssertTrue(menu.waitForExistence(timeout: 20), "no ☰ on the Assistant page:\n\(app.debugDescription)")
-        menu.tap()
+        let menu = app.buttons["assistant-sidebar-button"].firstMatch
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in menu.exists && menu.isHittable }, object: nil)
+        XCTAssertEqual(XCTWaiter().wait(for: [ready], timeout: 20), .completed, "no hittable ☰ on the Assistant page")
+        menu.tapCenter()
         usleep(1_500_000)
     }
 
@@ -57,8 +58,54 @@ final class TabBarDrawerTests: XCTestCase {
         XCTAssertFalse(element("sidebar-machines").exists, "Resources is still a row of the drawer")
         XCTAssertFalse(element("sidebar-main").exists, "the Main Chat row is still in the drawer")
         // The drawer is the navigation while it is out: the bar would stand over its New Chat and Settings.
-        XCTAssertFalse(element("shell-tab-bar").exists, "the bar is drawn over the open drawer")
+        XCTAssertFalse(app.systemTabBarShown, "the bar is drawn over the open drawer")
         shot("places")
+    }
+
+    @MainActor func testFooterStaysPinnedAndFollowsItsSearchKeyboard() {
+        launch(["-tab", "assistant"])
+        openDrawer()
+        let search = app.textFields["assistant-sidebar-search"].firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5), "no inline search in the open drawer")
+        let settings = app.drawerSettingsButton
+        let newChat = app.drawerNewChatButton
+        XCTAssertTrue(search.isHittable && settings.isHittable && newChat.isHittable)
+        XCTAssertLessThan(settings.frame.midX, search.frame.midX)
+        XCTAssertLessThan(search.frame.midX, newChat.frame.midX)
+        XCTAssertGreaterThan(search.frame.midY, app.frame.midY)
+        XCTAssertEqual(app.buttons.matching(identifier: "sidebar-new").count, 1)
+
+        let restingY = search.frame.midY
+        app.collectionViews["assistant-sidebar"].firstMatch.swipeUp(velocity: .slow)
+        XCTAssertEqual(search.frame.midY, restingY, accuracy: 1, "scrolling moved the footer")
+
+        search.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        search.typeText("ZebraPier")
+        XCTAssertEqual(search.value as? String, "ZebraPier")
+        XCTAssertLessThan(search.frame.midY, restingY)
+        XCTAssertLessThanOrEqual(max(search.frame.maxY, settings.frame.maxY, newChat.frame.maxY),
+                                 keyboard.frame.minY + 1, "the keyboard covers a footer control")
+        XCTAssertTrue(settings.isHittable && newChat.isHittable)
+
+        element("assistant-drawer-close").tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(search.waitForNonExistence(timeout: 5))
+        openDrawer()
+        XCTAssertNotEqual(search.value as? String, "ZebraPier", "the previous query survived closing the drawer")
+        XCTAssertTrue(element("sidebar-place-assistant").exists)
+    }
+
+    @MainActor func testRecentChatCanStillSwipeToArchiveAboveTheFooter() {
+        launch(["-tab", "assistant", "-assistant.sidebar.recent.folded", "NO"])
+        openDrawer()
+        let row = app.buttons.matching(identifier: "sidebar-conversation").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 5) && row.isHittable)
+        let touch = row.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5))
+        touch.press(forDuration: 0.05, thenDragTo: touch.withOffset(CGVector(dx: -100, dy: 0)))
+        XCTAssertTrue(app.buttons["归档"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.drawerNewChatButton.isHittable)
     }
 
     /// View All Chats ends the chats, under the last of them as the web's sidebar has it, and opens every chat. The
@@ -114,7 +161,7 @@ final class TabBarDrawerTests: XCTestCase {
         element("sidebar-place-more").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         usleep(1_500_000)
         XCTAssertTrue(element("more-page").waitForExistence(timeout: 10), "More did not open:\n\(app.debugDescription)")
-        XCTAssertTrue(element("shell-tab-bar").exists, "the bar is gone after the drawer opened More")
+        XCTAssertTrue(app.waitSystemTabBar(true), "the bar is gone after the drawer opened More:\n\(app.debugDescription)")
         shot("more-from-drawer")
     }
 }

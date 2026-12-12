@@ -78,9 +78,11 @@ import { useWorkspaceCatalog, type HostWorkspace } from "../../lib/workspace-cat
 import { boardAgentPreset } from "../../lib/workspace-agent-preset";
 import { BotmuxSwitch } from "./BotmuxSwitch";
 import { PersonaSessionFilter } from "./PersonaSessionFilter";
+import { PersonaSessionFilterChip } from "./PersonaSessionFilterChip";
 import { ENGINE_HOSTS } from "../../lib/engines";
 import { NodeHealth } from "./NodeHealth";
 import { UsageSection } from "./UsageSection";
+import { AgyProfilesSection } from "./AgyProfilesSection";
 import { MachineExtensionSections } from "../extensions/ExtensionPlaces";
 import { t } from "../../i18n";
 
@@ -404,6 +406,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
       </div>}
 
       {work && <>
+        <PersonaSessionFilterChip key={`persona-filter-chip-${mid}`} machineID={mid} manager={m.manager} />
         {waiting.length > 0 && <section>
           <Heading title={t("lib-state-labels.needs_you")} count={waiting.length} />
           <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
@@ -548,6 +551,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
           <Heading title={t("machines-machinedetail.configuration")} />
           <PersonaSessionFilter key={m.id} machineID={m.id} manager={m.manager} />
           <EngineSection key={m.id} machine={m} heading={<h3 className="mb-2 flex items-center gap-2 text-sm font-medium text-ink"><Icon name="gear" size={14} />{t("machines-machinedetail.engine")}</h3>} />
+          <AgyProfilesSection key={m.id} mid={mid} heading={<h3 id="agy-profiles-heading" className="mb-2 flex items-center gap-2 text-sm font-medium text-ink"><Icon name="profile" size={14} />{t("machines-machinedetail.agy_profiles")}</h3>} />
           <div className="my-3 flex flex-wrap items-center gap-2">
             {canRename && (renaming ? <RenameMachine m={m} onDone={() => setRenaming(false)} /> :
               <Button icon="write" onClick={() => setRenaming(true)}>{t("machines-machinedetail.rename")}</Button>)}
@@ -669,7 +673,13 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         {/* the extensions' sections (docs/extensions/extensions.md "UI slots" machine_section), after the machine's own */}
         <MachineExtensionSections mid={mid} heading={(title, right) => <Heading title={title} right={right} />} />
       </>}
-      <MachineToolView machine={m} view={subview} mode={mode} path={address.name === "machine" && address.mid === mid ? address.path : undefined} />
+      <MachineToolView
+        machine={m}
+        view={subview}
+        mode={mode}
+        path={address.name === "machine" && address.mid === mid ? address.path : undefined}
+        file={address.name === "machine" && address.mid === mid ? address.file : undefined}
+      />
     </Page>
   );
 }

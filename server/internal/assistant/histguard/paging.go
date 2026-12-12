@@ -72,12 +72,12 @@ func NormalizeBackwardToSeq(to, reqBefore int, toSeqNil, innerOrFrozen bool) int
 }
 
 // BackwardPager tracks prompt progress and consecutive zero-prompt automated-turn pages across
-// backward fetches within a single physical segment inside logicalHistoryPage.
+// backward fetches within a single physical segment inside logicalhistory's Page.
 type BackwardPager struct {
 	zeroPromptAutoPages int
 }
 
-// Step evaluates one projected backward page (addedItems from sourceItems) inside logicalHistoryPage.
+// Step evaluates one projected backward page (addedItems from sourceItems) inside logicalhistory's Page.
 // It preserves full backward paging for multi-page single human turns (zero user turn starts) and
 // mixed human+automated histories, while short-circuiting automated-only segments:
 //   - Immediate page-0 stop when want >= 2 and a runtime-sdk page() fallback returned exactly one
@@ -289,7 +289,7 @@ func isAutomatedScheduledTaskText(body string) bool {
 }
 
 // BackwardPageStep decides the next step after projecting one backward physical segment page inside
-// logicalHistoryPage. It ensures turn-bounded reads keep paging backward within a segment that still has unread
+// logicalhistory's Page. It ensures turn-bounded reads keep paging backward within a segment that still has unread
 // items (for example when a runtime omits from_seq and counts injected supervision rounds toward turns) instead
 // of skipping over unread items into an older segment, and preserves has_more when older lines remain.
 func BackwardPageStep(
@@ -356,4 +356,18 @@ func PersistWithRetry[H any](
 		}
 	}
 	return err
+}
+
+// TailCommitted is a source page's committed_to_seq (the end of its exported prefix; projected live steps follow it)
+// on the logical numbering, or nil when the segment read does not cover the live tail. The live tail is the newest
+// segment (last: first in backward order, last in forward order) while it is active (not frozen), read either as its
+// newest backward page (inner 0) or forward from a cursor; a read capped by before_seq or through_seq (bounded) is not
+// one. A missing or negative watermark is nil too. Readers that catch up forward need it as much as the newest page
+// does: without it every step up to to_seq looks exported.
+func TailCommitted(forward, bounded, last, frozen bool, inner, offset int, committed *int) *int {
+	if frozen || bounded || !last || !forward && inner != 0 || committed == nil || *committed < 0 {
+		return nil
+	}
+	projected := offset + *committed
+	return &projected
 }

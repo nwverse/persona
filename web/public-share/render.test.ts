@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
+import { publicPage } from "./api";
 import { createTranslator, resolveLanguage } from "./i18n";
-import { edgeLoaderView, footerView, headerView, jumpControlsView, messageAnchorId, messageView, parseMessageHash, workSummaryLabel } from "./render";
+import { edgeLoaderView, footerView, headerView, jumpControlsView, messageAnchorId, messageView, parseMessageHash, speakerLabel, speakerLabels, workSummaryLabel } from "./render";
 import type { PublicSharePage } from "./types";
+import shareTokens from "../src/ui/share-tokens.css?raw";
 
 const en = createTranslator("en");
 const zh = createTranslator("zh-Hans");
@@ -53,6 +55,19 @@ describe("public message rendering", () => {
     expect(assistantEl.querySelector(".share-user-bubble")).toBeNull();
     expect(assistantEl.querySelector(".share-assistant-turn")).not.toBeNull();
     expect(assistantEl.querySelector<HTMLAnchorElement>("a.share-anchor")?.getAttribute("href")).toBe("#msg-a-1");
+  });
+
+  it("shows the owner's words exactly as typed, never as Markdown, while assistant turns keep Markdown", () => {
+    const typed = "Run these two commands verbatim:\n1) find ~/project -maxdepth 3 -not -path '*/.*' | sort\n2) du -sh ~/project/* 2>/dev/null\nThen summarize **briefly** in `one` line.";
+    const userEl = messageView({ message_id: "u-md", role: "user", text: typed }, en, { highlight: false });
+    const words = userEl.querySelector<HTMLElement>(".share-user-bubble .share-plain-text")!;
+    expect(words.textContent).toBe(typed);
+    expect(words.children).toHaveLength(0);
+    expect(userEl.querySelector(".share-user-bubble ol, .share-user-bubble em, .share-user-bubble strong, .share-user-bubble code")).toBeNull();
+
+    const assistantEl = messageView({ message_id: "a-md", role: "assistant", text: "1) one\n2) **two**" }, en, { highlight: false });
+    expect(assistantEl.querySelector(".share-prose-assistant ol")).not.toBeNull();
+    expect(assistantEl.querySelector(".share-prose-assistant strong")?.textContent).toBe("two");
   });
 
   it("ignores unknown internal markers without rendering provenance, interrupted, or omission labels", () => {
@@ -143,6 +158,98 @@ describe("public message rendering", () => {
     expect(tool.querySelector(".share-tool-error-badge")?.textContent).toBe("Failed");
     expect(tool.querySelector(".share-tool-error-line")?.textContent).toContain("permission denied");
   });
+
+  it("renders a result-less tool as unfinished with a localized badge and never drops the page", () => {
+    // End-to-end shape: the raw server payload omits "results" on the pending
+    // tool (Go omitempty), exactly what used to make publicPage() reject the
+    // whole page and main.ts show the error state.
+    const rawPayload = {
+      revision: 1,
+      content_version: 1,
+      publication_status: "frozen",
+      poll_after_seconds: 30,
+      open_at: "start",
+      messages: [
+        {
+          message_id: "m-unfinished",
+          role: "assistant",
+          text: "The test run is still in progress.",
+          execution: [
+            { kind: "tool", tool_id: "t-pending", name: "Bash", arguments: JSON.stringify({ command: "npm test -- --run" }) },
+          ],
+        },
+      ],
+      next_cursor: null,
+    };
+    const page = publicPage(rawPayload);
+    expect(page.messages).toHaveLength(1);
+
+    for (const [lang, label] of [
+      [en, "Not finished"],
+      [zh, "未完成"],
+      [ja, "未完了"],
+    ] as const) {
+      const view = messageView(page.messages[0], lang, { open: true, highlight: false });
+      const tool = view.querySelector(".share-work-tool")!;
+      expect(tool.classList.contains("is-unfinished"), lang === en ? "en entry class" : "").toBe(true);
+      expect(tool.querySelector(".share-tool-dot.is-pending")).not.toBeNull();
+      const badge = tool.querySelector(".share-tool-unfinished-badge");
+      expect(badge?.textContent).toBe(label);
+      // The readable action and its arguments still render like every other tool.
+      expect(tool.querySelector(".share-tool-verb")?.textContent).toBe(lang === zh ? "运行了" : lang === ja ? "実行" : "Ran");
+      expect(tool.querySelector(".share-tool-target")?.textContent).toBe("npm test -- --run");
+      // No failure styling for a call that simply has no result yet.
+      expect(tool.classList.contains("is-error")).toBe(false);
+      expect(tool.querySelector(".share-tool-error-badge")).toBeNull();
+    }
+
+    // Collapsed by default, the summary still counts the pending call as a tool.
+    const collapsed = messageView(page.messages[0], en, { open: false, highlight: false });
+    expect(collapsed.querySelector(".share-work-summary")?.textContent).toContain("Used 1 tool");
+  });
+
+  it("distinguishes a pending tool (no result entries) from a completed tool whose result has no text", () => {
+    // Server contract after the Codex fix: a completed image-only/empty-content
+    // MCP result is published as one empty-text result entry, while a call with
+    // no result record has zero entries (wire: omitted/null/[]). Only the latter
+    // may carry the unfinished marker.
+    const pageFor = (execution: unknown) =>
+      publicPage({
+        revision: 1,
+        content_version: 1,
+        publication_status: "frozen",
+        poll_after_seconds: 30,
+        open_at: "start",
+        messages: [{ message_id: "m-1", role: "assistant", text: "Done.", execution: [execution] }],
+        next_cursor: null,
+      });
+
+    const pendingMissing = pageFor({ kind: "tool", tool_id: "t-missing", name: "MCP", arguments: "{}" });
+    const pendingNull = pageFor({ kind: "tool", tool_id: "t-null", name: "MCP", arguments: "{}", results: null });
+    const completedImageOnly = pageFor({
+      kind: "tool",
+      tool_id: "t-image",
+      name: "mcp__example__frame",
+      arguments: "{}",
+      results: [{ text: "" }],
+    });
+
+    for (const page of [pendingMissing, pendingNull]) {
+      const view = messageView(page.messages[0], en, { open: true, highlight: false });
+      const tool = view.querySelector(".share-work-tool")!;
+      expect(tool.classList.contains("is-unfinished")).toBe(true);
+      expect(tool.querySelector(".share-tool-dot.is-pending")).not.toBeNull();
+      expect(tool.querySelector(".share-tool-unfinished-badge")?.textContent).toBe("Not finished");
+    }
+
+    const doneView = messageView(completedImageOnly.messages[0], en, { open: true, highlight: false });
+    const doneTool = doneView.querySelector(".share-work-tool")!;
+    expect(doneTool.classList.contains("is-unfinished")).toBe(false);
+    expect(doneTool.querySelector(".share-tool-dot.is-pending")).toBeNull();
+    expect(doneTool.querySelector(".share-tool-unfinished-badge")).toBeNull();
+    // The completed call still renders its readable row and tool label.
+    expect(doneTool.querySelector(".share-tool-label")?.textContent).toBe("example · frame");
+  });
 });
 
 describe("public header and footer content", () => {
@@ -195,7 +302,35 @@ describe("public header and footer content", () => {
     const unavailableFooter = footerView(null, "en", en);
     expect(unavailableFooter.textContent).toContain("Persona");
     expect(unavailableFooter.textContent).not.toContain("Read-only snapshot");
-    expect(unavailableFooter.classList.contains("share-footer-minimal")).toBe(true);
+    expect(unavailableFooter.classList.contains("share-page-footer-minimal")).toBe(true);
+  });
+
+  it("puts separators only between the footer items that are there, drawn by the items so none is left at a line end", () => {
+    const items = (page: PublicSharePage | null) => [...footerView(page, "en", en).querySelectorAll(".share-page-footer-items > *")];
+    expect(items(samplePage).map((el) => el.textContent)).toEqual(["Persona", "Read-only snapshot", "Expires Dec 14, 2026"]);
+    expect(items({ ...samplePage, expires_at: undefined })).toHaveLength(2);
+    expect(items(null)).toHaveLength(1);
+    // No separator elements of its own: each item draws its dot (style.css), so a missing item leaves none behind.
+    const footer = footerView(samplePage, "en", en);
+    expect(footer.querySelector(".share-meta-sep")).toBeNull();
+    expect(footer.textContent).not.toContain("·");
+    expect(items(samplePage).every((el) => el.classList.contains("share-dot-item"))).toBe(true);
+  });
+
+  it("draws the header's separators the same way, outside the source pill", () => {
+    const header = headerView(samplePage, "en", en);
+    const cells = [...header.querySelectorAll(".share-header-meta > .share-dots > *")];
+    expect(cells.every((el) => el.classList.contains("share-dot-item"))).toBe(true);
+    expect(cells.map((el) => el.textContent)).toHaveLength(3);
+    expect(cells[0].firstElementChild?.classList.contains("share-meta-badge")).toBe(true);
+    expect(header.textContent).not.toContain("·" + "Dec");
+    expect(header.querySelector(".share-meta-sep")).toBeNull();
+  });
+
+  it("gives the footer class names the Share dialog's shared stylesheet does not style", () => {
+    const footer = footerView(samplePage, "en", en);
+    const names = new Set([footer, ...footer.querySelectorAll("*")].flatMap((el) => [...el.classList]));
+    for (const name of names) expect(shareTokens, name).not.toMatch(new RegExp(`\\.${name}(?![\\w-])`));
   });
 });
 
@@ -252,5 +387,92 @@ describe("public-share language selection", () => {
     const busyLoader = edgeLoaderView("newer", true, true, zh, vi.fn());
     expect(busyLoader.querySelector("button")?.textContent).toBe("正在加载更新的消息…");
     expect(busyLoader.querySelector("button")?.disabled).toBe(true);
+  });
+});
+
+describe("speaker labels by share kind", () => {
+  const basePage = {
+    revision: 1, content_version: 1, open_at: "start" as const, publication_status: "live" as const, poll_after_seconds: 15,
+    model: "seed-lite", messages: [], next_cursor: null,
+    before_cursor: null, after_cursor: null, has_older: false, has_newer: false,
+  };
+  const assistantPage: PublicSharePage = {
+    ...basePage, target_kind: "assistant", agent_label: "Persona",
+  };
+  const renamedAssistantPage: PublicSharePage = {
+    ...basePage, target_kind: "assistant", agent_label: "Nova",
+  };
+  const unnamedAssistantPage: PublicSharePage = { ...assistantPage, agent_label: undefined };
+  const agentPage: PublicSharePage = {
+    ...basePage, target_kind: "agent", agent: "claude", agent_label: "Claude Code", model: "claude-sonnet-5",
+  };
+  // Legacy Agent shares from before metadata/target_kind existed: no kind and no metadata.
+  const legacyAgentNoMeta: PublicSharePage = { ...basePage };
+  // A newer Agent share whose runtime label was captured but not its id.
+  const legacyAgentLabelOnly: PublicSharePage = { ...basePage, agent_label: "Claude Code" };
+
+  it("names the Persona assistant with the header name on an assistant-conversation share", () => {
+    expect(speakerLabel(assistantPage, "assistant", en)).toBe("Persona");
+    expect(speakerLabel(unnamedAssistantPage, "assistant", en)).toBe("Persona");
+    expect(speakerLabel(null, "assistant", en)).toBe("Agent");
+    expect(speakerLabel(assistantPage, "user", en)).toBe("You");
+  });
+
+  it("uses a non-Persona assistant snapshot name (renamed assistant), not a hard-coded brand", () => {
+    expect(speakerLabel(renamedAssistantPage, "assistant", en)).toBe("Nova");
+  });
+
+  it("keeps the generic Agent word on an Agent-session share", () => {
+    expect(speakerLabel(agentPage, "assistant", en)).toBe("Agent");
+    expect(speakerLabel(agentPage, "user", en)).toBe("You");
+  });
+
+  it("fails safe to Agent for old servers that omit target_kind, including metadata-less or label-only Agent shares", () => {
+    expect(speakerLabel(legacyAgentNoMeta, "assistant", en)).toBe("Agent");
+    expect(speakerLabel(legacyAgentLabelOnly, "assistant", en)).toBe("Agent");
+    // Even an explicit runtime label without the kind must not become the speaker name.
+    expect(speakerLabel(legacyAgentLabelOnly, "assistant", ja)).toBe("エージェント");
+  });
+
+  it("keeps the role words localized while the assistant name stays the snapshot brand", () => {
+    expect(speakerLabel(assistantPage, "assistant", ja)).toBe("Persona");
+    expect(speakerLabel(agentPage, "assistant", ja)).toBe("エージェント");
+    expect(speakerLabel(assistantPage, "assistant", zh)).toBe("Persona");
+    expect(speakerLabel(agentPage, "assistant", zh)).toBe("助手");
+    expect(speakerLabel(agentPage, "user", zh)).toBe("用户");
+  });
+
+  it("resolves one label set per page for the thread", () => {
+    expect(speakerLabels(assistantPage, en)).toEqual({ user: "You", assistant: "Persona" });
+    expect(speakerLabels(agentPage, en)).toEqual({ user: "You", assistant: "Agent" });
+    expect(speakerLabels(legacyAgentNoMeta, en)).toEqual({ user: "You", assistant: "Agent" });
+  });
+
+  it("renders the resolved speaker name as the visible heading of each message", () => {
+    const labels = speakerLabels(assistantPage, en);
+    const assistant = messageView({ message_id: "a-1", role: "assistant", text: "I use seed-lite." }, en, { labels });
+    const heading = assistant.querySelector("h2.share-speaker")!;
+    expect(heading.textContent).toBe("Persona");
+    expect(heading.className).toContain("share-speaker-assistant");
+    expect(heading.classList.contains("sr-only")).toBe(false);
+
+    const user = messageView({ message_id: "u-1", role: "user", text: "Which model?" }, en, { labels });
+    expect(user.querySelector("h2.share-speaker")?.textContent).toBe("You");
+  });
+
+  it("defaults to the generic role word when no page labels are supplied", () => {
+    const assistant = messageView({ message_id: "a-1", role: "assistant", text: "Done." }, en);
+    expect(assistant.querySelector("h2")?.textContent).toBe("Agent");
+  });
+
+  it("parses the authoritative target_kind and drops unknown values", () => {
+    const base = {
+      revision: 1, content_version: 1, open_at: "start", publication_status: "live", poll_after_seconds: 15,
+      messages: [], next_cursor: null,
+    };
+    expect(publicPage({ ...base, target_kind: "assistant" }).target_kind).toBe("assistant");
+    expect(publicPage({ ...base, target_kind: "agent" }).target_kind).toBe("agent");
+    expect(publicPage({ ...base }).target_kind).toBeUndefined();
+    expect(publicPage({ ...base, target_kind: "something-new" }).target_kind).toBeUndefined();
   });
 });

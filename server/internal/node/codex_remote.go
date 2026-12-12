@@ -23,6 +23,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -31,8 +32,6 @@ import (
 
 var errCodexNoOwner = errors.New("没有可共享的 app-server 运行入口")
 
-const codexWriterBusy = "codex_writer_busy"
-
 // An active-writer answer means this app-server did not accept the thread. Nothing was delivered, and trying another
 // server would only contend for the same writer lock; continue through the original owner or wait for it to disconnect.
 func codexWriterConflict(err error) error {
@@ -40,7 +39,7 @@ func codexWriterConflict(err error) error {
 	if !errors.As(err, &re) || re.Code != -32600 || !strings.Contains(strings.ToLower(re.Message), "already has an active writer") {
 		return nil
 	}
-	return refusal(codexWriterBusy, "这个 Codex 会话正由电脑上的另一个进程写入，这次没有发送：请在原 Codex 窗口或终端里继续；如果那边已退出，等它断开后刷新再试。",
+	return refusal(assistantwire.CodeCodexWriterBusy, "这个 Codex 会话正由电脑上的另一个进程写入，这次没有发送：请在原 Codex 窗口或终端里继续；如果那边已退出，等它断开后刷新再试。",
 		map[string]any{"detail": re.Error()})
 }
 
@@ -1436,6 +1435,9 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 					return errors.New("Codex did not report the plan's model")
 				}
 			}
+			if levels := c.efforts(model); len(levels) == 0 || (effort != "" && !slices.Contains(levels, effort)) {
+				effort = ""
+			}
 			settings := map[string]string{"model": model}
 			if effort != "" {
 				settings["reasoning_effort"] = effort
@@ -1683,7 +1685,7 @@ func (c *codexRemote) message(m codexMessage) {
 	emit := false
 	refresh := false
 	refreshQueue := false
-	if m.Method == "turn/started" || m.Method == "thread/closed" || m.Method == "thread/archived" || ev.Item.Type == "userMessage" {
+	if m.Method == "turn/started" || m.Method == "thread/closed" || m.Method == "thread/archived" || m.Method == "thread/reverted" || ev.Item.Type == "userMessage" {
 		t.plan.stop()
 		t.plan = nil
 	}

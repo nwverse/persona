@@ -274,7 +274,21 @@ async function rootScenario() {
     return { kind: card.kind, path: await path() };
   });
   await screen("Inbox", "/inbox", "document.querySelectorAll('main [data-inbox-list-scroll] [data-item]').length > 0", "06-inbox");
-  await screen("To-dos", "/todos", "document.querySelectorAll('main [data-testid=\"todo-title\"]').length > 0 && !!document.querySelector('main [data-testid=\"todos-detail-column\"]')", "07-todos");
+  await screen("To-dos", "/todos", "document.querySelectorAll('main ul li a[href*=\"id=\"]').length > 0 && /To-dos/.test(document.querySelector('main h1')?.textContent || '')", "07-todos");
+  // #27498 routes a confirmed legacy Manager to the read-only link list
+  // (TodosLinkPages.TodoLinkList), not the old master-detail Todos workbench:
+  // rows are plain anchors and opening one renders the standalone detail.
+  await step("legacy To-dos row opens its read-only detail", async () => {
+    const firstTitle = await page("document.querySelector('main ul li a > span')?.textContent?.trim() ?? ''");
+    if (!firstTitle) throw new Error("first legacy todo row title missing");
+    await page("document.querySelector('main ul li a').click(); true");
+    // `path()` is pathname-only; the detail id lives in the ?id= query.
+    await until("legacy todo detail DOM", async () => page("location.search.includes('id=') && !!document.querySelector('main h2')"));
+    const detailTitle = await page("document.querySelector('main h2')?.textContent?.trim() ?? ''");
+    if (!detailTitle || !detailTitle.includes(firstTitle)) throw new Error(`detail title ${JSON.stringify(detailTitle)} does not match row ${JSON.stringify(firstTitle)}`);
+    await shot("07b-todo-detail");
+    return { firstTitle, detailTitle };
+  });
   await step("signed-in desktop options keep the hub session and Link separate", async () => {
     await go("/settings?tab=appearance");
     await until("appearance choices", () => page("[...document.querySelectorAll('[data-settings-row=\"theme\"] button[aria-pressed]')].length === 3"));
@@ -286,7 +300,9 @@ async function rootScenario() {
     nativeTheme.themeSource = "light";
     await page("[...document.querySelectorAll('[data-settings-row=\"theme\"] button[aria-pressed]')].find(b => b.textContent.trim() === 'Light').click(); true");
     await until("the app's Light choice is selected", () => page("!document.documentElement.classList.contains('dark') && [...document.querySelectorAll('[data-settings-row=\"theme\"] button[aria-pressed]')].some(b => b.getAttribute('aria-pressed') === 'true' && b.textContent.trim() === 'Light')"));
-    await go("/settings");
+    // Settings v2 GA (#27722) moved DesktopSettings (the data-settings-group="desktop-options"
+    // group) from General to the Devices category; bare /settings is General again (#28213).
+    await go("/settings?tab=devices");
     await until("desktop options entry", () => page("!!document.querySelector('[data-settings-group=\"desktop-options\"] button')"));
     const before = localSettings.length;
     await waitForTargetInViewport({
@@ -377,7 +393,8 @@ async function hubChangeScenario() {
     // work on the shipping platforms, while the hub-change assertion here is about IPC surviving, not a Linux autostart.
     const replacedLogin = await page("window.personaDesktop.getLaunchAtLogin()");
     if (typeof replacedLogin.enabled !== "boolean" || (process.platform !== "linux" && !replacedLogin.enabled)) throw new Error(`the login setting did not round-trip before the hub change: ${JSON.stringify(replacedLogin)}`);
-    await go("/settings");
+    // DesktopSettings lives on the Devices category since the Settings v2 GA (#27722/#28213).
+    await go("/settings?tab=devices");
     await until("desktop options entry for hub change", () => page("!!document.querySelector('[data-settings-group=\"desktop-options\"] button')"));
     await page("document.querySelector('[data-settings-group=\"desktop-options\"] button').click(); true");
     const options = await until("local options for hub change", () => localSettings.at(-1));

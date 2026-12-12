@@ -27,8 +27,10 @@ func TestOwnerUtterancesQueue(t *testing.T) {
 		}
 		return stored
 	}
+	termLine := line("c", base.Add(2*time.Minute), UtteranceSourceOwnerTyped)
+	termLine.Reply = "Merge it? Reply ok and I open the MR." // a terminal line keeps the reply it answers (#29254)
 	if !put(line("a", base, UtteranceSourceOwnerApp)) || !put(line("b", base.Add(time.Minute), UtteranceSourceOwnerApp)) ||
-		!put(line("c", base.Add(2*time.Minute), UtteranceSourceOwnerTyped)) {
+		!put(termLine) {
 		t.Fatal("a new line was not stored")
 	}
 	again := line("a", base.Add(time.Hour), UtteranceSourceOwnerApp)
@@ -45,6 +47,9 @@ func TestOwnerUtterancesQueue(t *testing.T) {
 	if got[0].ItemID != "a" || got[0].Text != "Book the dentist for a" || got[0].TriageState != UtteranceStatePending ||
 		!got[0].TriagedAt.IsZero() || got[0].ConversationTitle != "Main" || string(got[0].Evidence) != `{"rule": "chat_search_index"}` {
 		t.Fatalf("the first line read back as %+v", got[0])
+	}
+	if got[0].Reply != "" || got[2].Reply != termLine.Reply {
+		t.Fatalf("replies read back as %q and %q, want none and %q", got[0].Reply, got[2].Reply, termLine.Reply)
 	}
 
 	// Filters, a cursor and the window's ends.
@@ -135,5 +140,60 @@ func TestOwnerInputEventsBetween(t *testing.T) {
 	got, err := d.OwnerInputEventsBetween(ctx, "owner_input", base, base.Add(3*time.Hour))
 	if err != nil || len(got) != 2 || !got[0].At.Equal(base) || !got[1].At.Equal(base.Add(2*time.Hour)) || got[1].Detail["text"] != "words" {
 		t.Fatalf("owner_input events in the window: %+v, %v", got, err)
+	}
+}
+
+// A chat search line keeps one row per client message id in its conversation: the same message read first under one
+// item id (a runtime's live projection) and then under another (its exported line) moves the row, keeping its sorting;
+// other rules, other conversations and lines without a client message id keep their own rows.
+func TestOwnerUtteranceChatSearchLineMovesToItsNewPlace(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	line := func(session, item, evidence string) OwnerUtteranceRow {
+		return OwnerUtteranceRow{At: at, Channel: UtteranceChannelPersona, MachineID: "hub", SessionID: session, ItemID: item,
+			Text: "Plan the trip", Source: UtteranceSourceOwnerApp, Evidence: json.RawMessage(evidence)}
+	}
+	const search = `{"rule":"chat_search_index","client_msg_id":"m1"}`
+	put := func(r OwnerUtteranceRow) bool {
+		t.Helper()
+		stored, err := d.PutOwnerUtterance(ctx, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stored
+	}
+	if !put(line("main", "9@live#0", search)) {
+		t.Fatal("the first reading was not stored")
+	}
+	all := OwnerUtteranceQuery{Since: at, Until: at.Add(time.Hour), Limit: 10}
+	got, err := d.OwnerUtterances(ctx, all)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("want one line, got %+v (%v)", got, err)
+	}
+	if err := d.SortOwnerUtterance(ctx, OwnerUtteranceTriage{ID: got[0].ID, State: UtteranceStateSorted, Triage: "not_task",
+		Reason: "chat", Model: "m", PromptVersion: 1, At: at}); err != nil {
+		t.Fatal(err)
+	}
+	if put(line("main", "9@exported#0", search)) || put(line("main", "9@exported#0", search)) {
+		t.Fatal("the same message under its new item id was stored as a second line")
+	}
+	got, err = d.OwnerUtterances(ctx, all)
+	if err != nil || len(got) != 1 || got[0].ItemID != "9@exported#0" || got[0].Triage != "not_task" {
+		t.Fatalf("want the one line moved to its exported place with its sorting, got %+v (%v)", got, err)
+	}
+	// Each of these is a line of its own.
+	for _, r := range []OwnerUtteranceRow{
+		line("trip", "9@live#0", search),
+		line("main", "m1", `{"rule":"owner_input","client_msg_id":"m1"}`),
+		line("main", "10@a#0", `{"rule":"chat_search_index"}`),
+		line("main", "11@b#0", `{"rule":"chat_search_index"}`),
+	} {
+		if !put(r) {
+			t.Fatalf("a line of its own was merged: %+v", r)
+		}
+	}
+	if got, err = d.OwnerUtterances(ctx, all); err != nil || len(got) != 5 {
+		t.Fatalf("want 5 lines, got %d (%v)", len(got), err)
 	}
 }

@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// G2: Custody ancestors, space lead, and main execute stop (working or waiting for permission), close, and force_close
+// Custody ancestors, space lead, and main execute stop (working or waiting for permission), close, and force_close
 // without prompting the user; callers outside the custody chain confirm close and force_close with a card explaining
 // that this is not an Agent they dispatched.
 func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
@@ -41,16 +41,18 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 
 		var resolved proto.Resolution
 		ix := proto.Interaction{ID: "ix_sub_perm", MachineID: "mac", SessionID: row.SessionID, Kind: proto.IxPermission, ExpiresAt: time.Now().Add(time.Hour)}
-		ft.s.ixMapLocked()[ix.ID] = &pending{ix: ix, local: func(_ context.Context, r proto.Resolution) error {
+		putPending(ft.s, &pending{ix: ix, local: func(_ context.Context, r proto.Resolution) error {
 			resolved = r
 			return nil
-		}}
+		}})
+		ft.d.mu.Lock()
 		ft.d.machines["mac"].call = func(method string, _ json.RawMessage) (any, error) {
 			if method == "session.interrupt" {
 				return map[string]any{"settled": true}, nil
 			}
 			return map[string]any{}, nil
 		}
+		ft.d.mu.Unlock()
 
 		res, err := runJSON(t, ft.s, "space-conv", "agent_interrupt", map[string]any{"machine": "mac", "session_id": row.SessionID})
 		if err != nil {
@@ -271,13 +273,13 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 	})
 }
 
-// G6, G7, G8, G12: agents_list shows custody descendants (including /tmp subagents and their pending cards) and
+// agents_list shows custody descendants (including /tmp subagents and their pending cards) and
 // supports scope=mine|space|all; findAgent gives consistent visibility across tools; a2a_read allows custody
 // descendants and space leads while still blocking assistant conversations; overlap omits unauthorized agent_send.
-func TestCustodyVisibilityAgentsListA2AReadAndOverlapG12(t *testing.T) {
+func TestCustodyVisibilityAgentsListA2AReadAndOverlap(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("G6 and G7: space agents_list and unified findAgent", func(t *testing.T) {
+	t.Run("space agents_list and unified findAgent", func(t *testing.T) {
 		s, f := newQuietService(t)
 		setSettings(t, s, func(v *Settings) {
 			v.MachineID, v.Main = "server", "conv1"
@@ -350,7 +352,7 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlapG12(t *testing.T) {
 			}
 		}
 
-		// G7: unified findAgent gives space-conv consistent access to its /tmp subagent across read & send.
+		// Unified findAgent gives space-conv consistent access to its /tmp subagent across read & send.
 		f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) {
 			return map[string]any{"items": []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: "Found findings"}}}, nil
 		})
@@ -360,7 +362,7 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlapG12(t *testing.T) {
 		}
 	})
 
-	t.Run("G8: a2a_read allows custody descendants and space lead, blocks assistant conversations", func(t *testing.T) {
+	t.Run("a2a_read allows custody descendants and space lead, blocks assistant conversations", func(t *testing.T) {
 		s, h, _, space, _, _, _ := spaceA2AFixture(t)
 		setSettings(t, s, func(v *Settings) {
 			v.MachineID, v.Main = "mac", "main-0001"
@@ -398,7 +400,7 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlapG12(t *testing.T) {
 		}
 	})
 
-	t.Run("G12: overlap omits agent_send suggestion when caller lacks Authorize", func(t *testing.T) {
+	t.Run("overlap omits agent_send suggestion when caller lacks Authorize", func(t *testing.T) {
 		s, f := newQuietService(t)
 		setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "conv1" })
 		f.setSessions("box", proto.Session{MachineID: "box", SessionID: "worker-main-1", Status: proto.StatusIdle})
@@ -413,13 +415,13 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlapG12(t *testing.T) {
 		s.todos.mu.Unlock()
 
 		// Main is authorized -> suggests agent_send.
-		mainErr := s.overlapErrorForMatch(ctx, "conv1", 0, todo, assistantwire.PlanOverlapCertaintySuspected, false, false)
+		mainErr := s.overlapErrorForMatch(ctx, "conv1", 0, PlanTask{}, todo, assistantwire.PlanOverlapCertaintySuspected, false, false)
 		if !strings.Contains(mainErr.Error(), "Use agent_send to machine=box session_id=worker-main-1") {
 			t.Fatalf("authorized caller overlap missing agent_send suggestion: %v", mainErr)
 		}
 
 		// Unrelated space conversation is NOT authorized -> omits agent_send suggestion.
-		spaceErr := s.overlapErrorForMatch(ctx, "space-conv", 0, todo, assistantwire.PlanOverlapCertaintySuspected, false, false)
+		spaceErr := s.overlapErrorForMatch(ctx, "space-conv", 0, PlanTask{}, todo, assistantwire.PlanOverlapCertaintySuspected, false, false)
 		if strings.Contains(spaceErr.Error(), "agent_send") {
 			t.Fatalf("unauthorized caller overlap still suggested agent_send: %v", spaceErr)
 		}

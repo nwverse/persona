@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readFileSync, existsSync } from 'node:fs';
 import { stopClientTimers, testFixture } from './support/test-resources.mjs';
+import { resolveArkTSImport } from './support/arkts-import.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -35,8 +36,7 @@ registerHooks({
     if (context.parentURL?.endsWith('/InboxWorkspace.ets') || context.parentURL?.endsWith('/TodoWorkspace.ets') || context.parentURL?.endsWith('/TodoHubView.ets') || context.parentURL?.endsWith('/TodoViewWire.ets') || context.parentURL?.endsWith('/TodoPhoneSections.ets') || context.parentURL?.endsWith('/PhoneTodoDetailEditor.ets') ||
       context.parentURL?.endsWith('/MessageImage.ets') || context.parentURL?.endsWith('/RemoteDocument.ets')) {
       if (specifier === '@kit.ArkTS' || specifier === '../platform/HubTransport') return {url:'client-boundary:'+specifier,shortCircuit:true};
-      if (specifier === '../core/ConnectorThread' || specifier === '../core/InboxActions' || specifier === '../core/InboxFolders' || specifier === '../core/OutboundSenders' || specifier === '../core/TasksKernel' || specifier === '../core/TodoScopeFilter' || specifier === '../core/TodoDueBuckets') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
-      if (specifier.startsWith('.')) return {url:new URL(specifier.endsWith('.ets') || specifier.endsWith('.ts') ? specifier : specifier + '.ets',context.parentURL).href,shortCircuit:true};
+      if (specifier.startsWith('.')) return resolveArkTSImport(specifier, context.parentURL);
     }
     if((context.parentURL?.endsWith('/SessionArchive.ets') || context.parentURL?.endsWith('/SessionRelations.ets')||context.parentURL?.endsWith('/NavigationContext.ets')||context.parentURL?.endsWith('/ChatDraftStore.ets')||context.parentURL?.endsWith('/Compatibility.ets'))&&specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
     if(context.parentURL?.endsWith('/QuestionWorkspace.ets') && specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
@@ -106,6 +106,126 @@ const { TodoWorkspace } = await import('../entry/src/main/ets/models/TodoWorkspa
 const createTodoWorkspace = testFixture(TodoWorkspace, workspace => workspace.close());
 
 const {clientLocale,setClientLanguage}=await import('../entry/src/main/ets/core/ClientLocale.ts');
+
+function collaborationRolesFixture(initial, manager = 'work') {
+  const model = createClient();
+  model.profile = new HubProfile('synthetic-hub');
+  model.profile.manager = manager;
+  model.rosterDefaultId = manager || 'work';
+  model.connected = true;
+  model.queueRefresh = () => {};
+  const state = { flag: initial, reads: [], calls: [] };
+  const reply = () => state.flag === undefined ? { manager: 'work' } : { manager: 'work', collaboration_roles: state.flag };
+  model.repository = {
+    async call(path, method, body, _operation, admit, _ack, _verify, _empty, _max, headers) {
+      assert.ok(!admit || admit());
+      state.calls.push({ path, method, body, headers });
+      if (path.startsWith('/api/v1/model-roles')) {
+        return state.reads.shift() ?? { revision: 3, roles: { review: { description: 'Review a draft' } } };
+      }
+      if (method === 'PUT') {
+        assert.equal(typeof body.collaboration_roles, 'boolean');
+        if (body.expected_collaboration_roles !== state.flag) throw new HttpFailure(409, 'configuration_conflict');
+        state.flag = body.collaboration_roles;
+        const accepted = reply();
+        if (state.delayWrite) await state.delayWrite;
+        return accepted;
+      }
+      return reply();
+    }
+  };
+  return { model, state };
+}
+
+test('collaboration roles use a per-assistant CAS and never query role routes while off or unsupported', async () => {
+  for (const initial of [undefined, false]) {
+    const { model, state } = collaborationRolesFixture(initial);
+    assert.equal(model.collaborationRolesEnabled, false);
+    await model.loadCollaborationRoles();
+    await model.refreshAssistantSettings();
+    assert.equal(model.collaborationRolesSupported, typeof initial === 'boolean');
+    await model.loadCollaborationRoles(true);
+    assert.equal(await model.deleteCollaborationRole('review', 3), false);
+    assert.equal(await model.saveCollaborationRole('review', {
+      revision: 3, previousId: 'review', displayName: '', description: '', prompt: '', inherit: false, candidates: []
+    }), false);
+    assert.equal(state.calls.filter(({ path }) => path.startsWith('/api/v1/model-roles')).length, 0);
+
+    assert.equal(await model.setCollaborationRoles(true), initial === false);
+    if (initial === undefined) {
+      assert.equal(state.calls.some(({ method }) => method === 'PUT'), false);
+      continue;
+    }
+    const added = state.calls.find(({ method }) => method === 'PUT');
+    assert.deepEqual(added, {
+      path: '/api/v1/assistant?manager=work',
+      method: 'PUT', body: { collaboration_roles: true, expected_collaboration_roles: false },
+      headers: { 'X-Persona-Manager': 'work' }
+    });
+    await model.loadCollaborationRoles();
+    assert.equal(model.collaborationRoleCatalog.roles[0].id, 'review');
+    assert.equal(await model.setCollaborationRoles(false), true);
+    assert.equal(model.collaborationRoleCatalog, null);
+    const afterOff = state.calls.length;
+    await model.loadCollaborationRoles(true);
+    assert.ok(state.calls.slice(afterOff).every(({ path }) => !path.startsWith('/api/v1/model-roles')));
+    assert.equal(await model.setCollaborationRoles(true), true);
+    await model.loadCollaborationRoles();
+    assert.equal(model.collaborationRoleCatalog.roles[0].id, 'review');
+  }
+});
+
+test('assistant settings events scope collaboration roles and invalidate in-flight catalogue reads on disable', async () => {
+  const { model, state } = collaborationRolesFixture(true, '');
+  await model.refreshAssistantSettings();
+  assert.equal(model.collaborationRolesEnabledFor('work'), true);
+  assert.equal(model.collaborationRolesEnabledFor('other'), false);
+  let finish;
+  state.reads.push(new Promise((resolve) => { finish = resolve; }));
+  const pending = model.loadCollaborationRoles();
+  state.flag = false;
+  const beforeForeignEvent = state.calls.length;
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'other' }));
+  assert.equal(state.calls.length, beforeForeignEvent);
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work' }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(model.collaborationRolesEnabled, false);
+  finish({ revision: 3, roles: { review: { description: 'Review a draft' } } });
+  await pending;
+  assert.equal(model.collaborationRoleCatalog, null);
+  assert.equal(model.collaborationRoleLoading, false);
+});
+
+test('collaboration roles CAS conflict re-reads settings without overwriting the server value', async () => {
+  const { model, state } = collaborationRolesFixture(false);
+  await model.refreshAssistantSettings();
+  state.flag = true;
+  assert.equal(await model.setCollaborationRoles(true), false);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(model.collaborationRolesConflict, true);
+  assert.equal(model.collaborationRolesEnabled, true);
+  assert.equal(state.calls.filter(({ method }) => method === 'PUT').length, 1);
+  assert.ok(state.calls.every(({ path }) => !path.startsWith('/api/v1/model-roles')));
+});
+
+test('a delayed collaboration roles CAS response cannot restore an already disabled catalogue', async () => {
+  const { model, state } = collaborationRolesFixture(false);
+  await model.refreshAssistantSettings();
+  let finish;
+  state.delayWrite = new Promise((resolve) => { finish = resolve; });
+  const pending = model.setCollaborationRoles(true);
+  assert.equal(state.flag, true);
+  state.flag = false;
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work' }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(model.collaborationRolesEnabled, false);
+  finish();
+  assert.equal(await pending, false);
+  assert.equal(model.collaborationRolesEnabled, false);
+  await model.loadCollaborationRoles(true);
+  assert.ok(state.calls.every(({ path }) => !path.startsWith('/api/v1/model-roles')));
+});
+
 function fixture() {
   setClientLanguage('default');
   const model = createClient();
@@ -119,6 +239,242 @@ function fixture() {
   model.loadChat=async()=>{};
   return {model,writes};
 }
+
+test('delegated answers and side chats preserve machine, runtime session, and display row identities', () => {
+  const { model } = fixture();
+  const row = (machine, id, session) => ResourceRow.from({ machine_id: machine, id, session_id: session }, 'session');
+  const first = row('a', 'first', 'b:c');
+  const second = row('a:b', 'second', 'c');
+  const alias = row('a:b', 'different-display-id', 'c');
+  model.sessions = [first, second, alias];
+  model.capabilities = (candidate) => ({ canSend: candidate === second });
+  assert.equal(model.canChangeDelegatedAnswer({ machineId: 'a', sessionId: 'b:c' }), false);
+  assert.equal(model.canChangeDelegatedAnswer({ machineId: 'a:b', sessionId: 'c' }), true);
+
+  const side = createClient();
+  model.connected = false;
+  model.sideViews.add(side);
+  for (const manager of ['personal', 'new-manager']) {
+    model.profile.manager = manager;
+    side.selected = row('a:b', 'different-display-id', 'c');
+    side.selected.title = 'old';
+    model.syncSideViews();
+    assert.equal(side.selected, alias);
+  }
+});
+
+test('conversation lookups preserve the first exact or legacy machine match across roster replacements', () => {
+  const { model } = fixture();
+  const row = machine => ResourceRow.from({ machine_id: machine, id: 'display', session_id: 'runtime' }, 'conversation');
+  const foreign = row('foreign'), exact = row('chosen'), legacy = row('');
+  model.conversations = [foreign, legacy, exact];
+  assert.equal(model.revisionConversationRow(exact), legacy);
+  assert.equal(model.revisionConversationRow(legacy), foreign);
+  model.conversations = [foreign, exact, legacy];
+  assert.equal(model.revisionConversationRow(exact), exact);
+  assert.equal(model.revisionConversationRow(row('absent')), legacy);
+  model.conversations = [foreign, exact];
+  assert.equal(model.revisionConversationRow(row('absent')), undefined);
+});
+
+test('the hub dispatches scoped history errors to current and live side transcript readers', () => {
+  const { model } = fixture();
+  const active = [], side = [], retired = [];
+  model.transcript = { receive: frame => active.push(frame) };
+  model.sideViews.add({ retired: false, transcript: { receive: frame => side.push(frame) } });
+  model.sideViews.add({ retired: true, transcript: { receive: frame => retired.push(frame) } });
+  const scoped = { type: 'error', machine_id: 'machine-one', session_id: 'chat-one', code: 'bad_gateway' };
+  model.event(JSON.stringify(scoped));
+  model.event(JSON.stringify({ type: 'error', machine_id: 'machine-one' }));
+  model.event(JSON.stringify({ type: 'error', session_id: 'chat-one' }));
+  assert.deepEqual(active, [scoped]);
+  assert.deepEqual(side, [scoped]);
+  assert.deepEqual(retired, []);
+});
+
+test('Topics goes through the real repository PATCH to the announced public owner', async () => {
+  const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+  const { model } = fixture();
+  model.profile.hubId = 'example-hub';
+  model.hydrateSessionListAfterHello = async () => {};
+  model.flushNotification = async () => {};
+  model.drainAutoSendOfflineQueue = async () => {};
+  const owner = { kind: 'hub_public', hub_scope: 'example-hub', manager_id: 'layout-carrier' };
+  const path = '/api/v1/navigation/placements';
+  const id = 'core/conversation.topics';
+  const region_id = 'core/conversation.header';
+  const entry = { id, visibility: 'more', binding: { hosts: ['harmony'] } };
+  const layout = { owner, revision: 'before', baseline: [], overrides: [] };
+  const recommendation = { digest: 'current-digest', baseline: [{ scope: 'global', region_id, entries: [entry] }] };
+  const target = { scope: 'harmony:compact', region_id, id };
+  const receipt = { layout: { ...layout, revision: 'after', baseline: [{ scope: target.scope, region_id, entries: [entry] }],
+    overrides: [{ scope: target.scope, region_id, entries: [{ id, visibility: 'hidden' }] }] } };
+  const requests = [];
+  const transport = {
+    hello() {},
+    async request(requestPath, method, body) {
+      requests.push({ path: requestPath, method, body });
+      return JSON.stringify(method === 'GET' ? { layout, recommendation } : receipt);
+    },
+  };
+  model.repository = new HubRepository({ managerId: 'personal' }, model.local, () => {}, 'personal', transport);
+  const greet = (fields = {}) => model.event(JSON.stringify({ type: 'hello', hub_id: owner.hub_scope, ...fields }));
+  greet({ features: ['ui_placements_v1'], ui_placements_owner: owner });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(model.publicPlacementEditorStatus, 'ready');
+  await model.editConversationHeader('compact', id, 'hidden');
+  assert.deepEqual(requests, [
+    { path, method: 'GET', body: '' },
+    { path, method: 'PATCH', body: JSON.stringify({ owner, revision: layout.revision, operations: [
+      { op: 'adopt_recommendation', revision: layout.revision, recommendation_digest: recommendation.digest,
+        confirmed: [{ target, leaf: 'binding' }] },
+      { op: 'set_visibility', target, visibility: 'hidden' },
+    ] }) },
+  ]);
+  assert.deepEqual(model.publicPlacementRead.layout, receipt.layout);
+  greet();
+  await model.editConversationHeader('regular', id, 'hidden');
+  assert.equal(model.publicPlacementEditorStatus, 'legacy');
+  assert.equal(requests.length, 2);
+});
+
+test('model style uses the same negotiated public path for GET, set and restore and stops writing on downgrade', async () => {
+  const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+  const { model } = fixture();
+  model.profile.hubId = 'example-hub';
+  model.hydrateSessionListAfterHello = async () => {};
+  model.flushNotification = async () => {};
+  model.drainAutoSendOfflineQueue = async () => {};
+  const owner = { kind: 'hub_public', hub_scope: model.profile.hubId, manager_id: 'layout-carrier' };
+  const view = 'ui_placements_entry_presentation_v1', path = '/api/v1/navigation/placements';
+  const id = 'core/composer.model', region_id = 'core/composer.actions', scope = 'harmony:regular';
+  const target = { scope, region_id, id };
+  const baseline = [{ scope: 'global', region_id, entries: [{ id, visibility: 'pinned', binding: { hosts: ['harmony'] } }] }];
+  const layout = { owner, revision: 'initial', baseline, overrides: [] };
+  const recommendation = { digest: 'styles', baseline, entry_choices: [{ ...target, variants: ['full', 'compact'] }] };
+  const requests = [];
+  model.repository = new HubRepository({ managerId: 'personal' }, model.local, () => {}, 'personal', {
+    hello() {},
+    async request(url, method, body) {
+      requests.push([url, method, body && JSON.parse(body)]);
+      if (method === 'GET') return JSON.stringify({ layout, recommendation });
+      const set = JSON.parse(body).operations[0].op === 'set_entry_variant';
+      return JSON.stringify({ layout: { ...layout, revision: set ? 'changed' : 'restored',
+        overrides: set ? [{ scope, region_id, entries: [{ id, variant: 'compact' }] }] : [] } });
+    },
+  });
+  const greet = async features => {
+    model.event(JSON.stringify({ type: 'hello', hub_id: owner.hub_scope, features, ui_placements_owner: owner }));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await greet(['ui_placements_v1', view]);
+  await model.editComposerModelVariant('compact', 'compact');
+  await model.editComposerModelVariant('regular', 'compact');
+  await model.editComposerModelVariant('regular', 'restore');
+  assert.equal(model.publicPlacementRead.layout.revision, 'restored');
+  await greet(['ui_placements_v1']);
+  await model.editComposerModelVariant('regular', 'compact');
+  const negotiated = path + '?view=' + view;
+  assert.deepEqual(requests, [
+    [negotiated, 'GET', ''],
+    [negotiated, 'PATCH', { owner, revision: 'initial', operations: [{ op: 'set_entry_variant', target, variant: 'compact' }] }],
+    [negotiated, 'PATCH', { owner, revision: 'changed', operations: [{ op: 'clear_override', target, leaf: 'entry_variant' }] }],
+    [path, 'GET', ''],
+  ]);
+});
+
+test('private placement requests follow the active assistant generation and keep the public owner separate', async () => {
+  const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+  const { model } = fixture();
+  const hub = 'example-hub', publicPath = '/api/v1/navigation/placements?view=ui_placements_entry_presentation_v1';
+  const privatePath = id => '/api/v1/managers/' + id + '/navigation/placements';
+  const publicOwner = { kind: 'hub_public', hub_scope: hub, manager_id: 'carrier' };
+  const privateOwner = id => ({ kind: 'assistant_private', hub_scope: hub, manager_id: id });
+  const id = 'saved-prompt/fill_draft/shared-id';
+  const region = 'core/composer.saved-prompts';
+  const privateRecommendation = { digest: 'prompts-now', baseline: [{ scope: 'global', region_id: region, entries: [
+    { id, visibility: 'more', binding: { hosts: ['harmony'] } },
+  ] }] };
+  const state = (owner, revision) => ({
+    layout: { owner, revision, baseline: [], overrides: [] },
+    recommendation: owner.kind === 'assistant_private' ? privateRecommendation : { digest: 'public', baseline: [] },
+  });
+  model.profile.hubId = hub;
+  model.profiles = [model.profile];
+  model.foreground = false;
+  model.hydrateSessionListAfterHello = async () => {};
+  model.flushNotification = async () => {};
+  model.drainAutoSendOfflineQueue = async () => {};
+  const requests = [];
+  const oldRead = deferred(), oldWrite = deferred(), writeStarted = deferred();
+  const install = (answerPrivate, answerWrite = () => Promise.reject(new Error('unexpected patch'))) => {
+    model.managers = ['personal', 'work'].map(id => ResourceRow.from({ id, online: true, ui_placements_v1: true }, 'manager'));
+    model.repository = new HubRepository({ managerId: model.profile.manager }, model.local, () => {}, 'personal', {
+      hello() {}, close() {},
+      async request(path, method, body) {
+        requests.push({ path, method, body: body && JSON.parse(body) });
+        if (path === publicPath) return JSON.stringify(state(publicOwner, 'public-revision'));
+        return JSON.stringify(await (method === 'GET' ? answerPrivate() : answerWrite()));
+      },
+    });
+  };
+  const greet = (supported = true) => model.event(JSON.stringify({ type: 'hello', hub_id: hub, ...supported && {
+    ui_placements_owner: publicOwner, features: ['ui_placements_v1', 'ui_placements_entry_presentation_v1'],
+  } }));
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const open = async (manager, revision) => {
+    const selecting = model.selectManager(manager);
+    assert.equal(model.privatePlacementRead, undefined, 'selection clears the snapshot synchronously');
+    await selecting;
+    install(async () => state(privateOwner(manager), revision), () => {
+      writeStarted.resolve();
+      return oldWrite.promise;
+    });
+    greet();
+    await tick();
+    assert.equal(model.activePrivatePlacements().layout.revision, revision);
+  };
+
+  install(() => oldRead.promise);
+  greet();
+  await open('work', 'work-first');
+  await open('personal', 'personal-new');
+  oldRead.resolve(state(privateOwner('personal'), 'personal-old'));
+  await tick();
+  assert.equal(model.activePrivatePlacements().layout.revision, 'personal-new');
+  const write = model.editSavedPromptPlacement('compact', id, 'pinned');
+  await Promise.race([writeStarted.promise, write]);
+  const target = { scope: 'harmony:compact', region_id: region, id };
+  assert.deepEqual(requests.at(-1), { path: privatePath('personal'), method: 'PATCH', body: {
+    owner: privateOwner('personal'), revision: 'personal-new', operations: [
+      { op: 'adopt_recommendation', revision: 'personal-new', recommendation_digest: 'prompts-now',
+        confirmed: [{ target, leaf: 'binding' }] },
+      { op: 'set_visibility', target, visibility: 'pinned' },
+    ],
+  } });
+  await open('work', 'work-new');
+  await open('personal', 'personal-current');
+  oldWrite.resolve({ layout: state(privateOwner('personal'), 'old-patch-receipt').layout });
+  await write;
+  assert.equal(model.activePrivatePlacements().layout.revision, 'personal-current');
+  assert.equal(model.publicPlacementRead.layout.revision, 'public-revision');
+
+  const before = requests.length;
+  model.event(JSON.stringify({ type: 'ui_placements_changed', owner: privateOwner('work') }));
+  model.event(JSON.stringify({ type: 'assistant_saved_prompts', manager: 'work' }));
+  await tick();
+  assert.equal(requests.length, before);
+  model.event(JSON.stringify({ type: 'assistant_saved_prompts', manager: 'personal' }));
+  await tick();
+  assert.deepEqual(requests.slice(before).map(item => item.path), [privatePath('personal')]);
+
+  greet(false);
+  await model.editSavedPromptPlacement('compact', id, 'hidden');
+  assert.equal(model.privatePlacementEditorStatus, 'legacy');
+  assert.equal(model.activePrivatePlacements(), undefined);
+  assert.equal(requests.length, before + 1);
+});
+
 test('an accepted hub hello selects picture limits by the destination session agent', () => {
   const model = createClient();
   model.profile.hubId = 'hub-a';
@@ -2544,22 +2900,18 @@ test('chat export keeps tool names and arguments for both tool wire shapes', asy
   assert.equal(workExportText({ text: 'raw' }, [], 'Work'), 'Work\nraw');
 });
 
-test('ClientModel manages todosV2 default, CAS 409 conflict + X-Persona-Manager, SLA prefs, labs_seen, and WS events', async () => {
+test('ClientModel saves scoped preferences independently of legacy workspace grouping and handles live updates', async () => {
   const model = createClient();
   model.connected = true;
   model.profile = Object.assign(model.profile || {}, { id: 'hub-1', manager: 'work' });
   model.features = ['todo_view', 'todo_seen'];
   const calls = [];
   let assistantDoc = { manager: 'work' };
-  let failConflict = false;
   const repo = {
     async call(path, method = 'GET', body = {}, _op = '', _admit, _ack, _cb, _empty, _bytes, extraHeaders = {}) {
       calls.push({ path, method, body, extraHeaders });
       if (method === 'GET' && path.startsWith('/api/v1/assistant')) return { ...assistantDoc };
       if (method === 'PUT' && path.startsWith('/api/v1/assistant')) {
-        if (failConflict) {
-          throw new HttpFailure(409, 'configuration_conflict');
-        }
         assistantDoc = { ...assistantDoc, ...body };
         return { ...assistantDoc };
       }
@@ -2570,44 +2922,30 @@ test('ClientModel manages todosV2 default, CAS 409 conflict + X-Persona-Manager,
   model.repository = repo;
   model.queueRefresh = () => {};
 
-  // Server omitting todos_v2 defaults todosV2 to true and unsupported flag
-  assert.equal(model.todosV2, true);
   await model.refreshAssistantSettings();
-  assert.equal(model.todosV2Supported, false);
-  assert.equal(model.todosV2, true);
   assert.equal(calls.at(-1).extraHeaders['X-Persona-Manager'], 'work');
 
-  // Supported server + CAS toggle sends expected_todos_v2 & X-Persona-Manager
-  assistantDoc = { manager: 'work', todos_v2: true };
-  await model.refreshAssistantSettings();
-  assert.equal(model.todosV2Supported, true);
-  assert.equal(await model.setTodosV2(false), true);
-  assert.deepEqual(calls.at(-1).body, { todos_v2: false, expected_todos_v2: true });
+  const patch = { todos_v2_auto_seen: 'subtasks', todos_v2_pending_review_sla_hours: 12 };
+  assert.equal(await model.saveTodosV2AttentionPrefs(patch), true);
+  assert.deepEqual(calls.at(-1).body, patch);
   assert.equal(calls.at(-1).extraHeaders['X-Persona-Manager'], 'work');
-  assert.equal(model.todosV2, false);
-
-  // 409 configuration_conflict reverts toggle, sets conflict state, preserves notice, and releases todosV2Saving
-  failConflict = true;
-  assert.equal(await model.setTodosV2(true), false);
-  assert.equal(model.todosV2, false);
-  assert.equal(model.todosV2Conflict, true);
-  assert.equal(model.todosV2Saving, false);
-  assert.equal(model.todosV2Error, 'labs_conflict_notice');
-  failConflict = false;
-
-  // Save SLA attention pref + labs_seen
-  assert.equal(await model.saveTodosV2AttentionPrefs({ todos_v2_auto_seen: 'subtasks', todos_v2_pending_review_sla_hours: 12 }), true);
+  // Preferences remain readable and writable even when the Hub omits or disables the retired todos_v2 boolean.
+  const withoutFlag = { ...assistantDoc };
+  delete withoutFlag.todos_v2;
+  assistantDoc = withoutFlag;
+  await model.refreshAssistantSettings();
+  assert.equal(await model.saveTodosV2AttentionPrefs({ todos_v2_fold_children: true }), true);
+  assert.deepEqual(calls.at(-1).body, { todos_v2_fold_children: true });
   assert.equal(model.todosV2Prefs.todos_v2_auto_seen, 'subtasks');
   assert.equal(model.todosV2Prefs.todos_v2_pending_review_sla_hours, 12);
-  assert.equal(await model.markLabsSeen(['todos_v2']), true);
-  assert.deepEqual(model.labsSeen, ['todos_v2']);
+  assert.equal(await model.markLabsSeen(['timeline_highlights']), true);
+  assert.deepEqual(model.labsSeen, ['timeline_highlights']);
 
-  // Live WS assistant_settings & assistant_labs_seen updates
-  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work', settings: { manager: 'work', todos_v2: true, todos_v2_fold_children: false } }));
-  assert.equal(model.todosV2, true);
+  // Live WS assistant_settings & assistant_labs_seen updates without todos_v2 boolean
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work', settings: { manager: 'work', todos_v2_fold_children: false } }));
   assert.equal(model.todosV2Prefs.todos_v2_fold_children, false);
-  model.event(JSON.stringify({ type: 'assistant_labs_seen', manager: 'work', labs_seen: ['todos_v2', 'other'] }));
-  assert.deepEqual(model.labsSeen, ['todos_v2', 'other']);
+  model.event(JSON.stringify({ type: 'assistant_labs_seen', manager: 'work', labs_seen: ['timeline_highlights', 'other'] }));
+  assert.deepEqual(model.labsSeen, ['timeline_highlights', 'other']);
 });
 
 test('ClientModel.updateHubAddresses enforces https://-only, max 8 alternates, canonical trailing slash, and refreshes active transport', async () => {

@@ -55,7 +55,10 @@ object PairingModule {
         standing = standing, extensionTrust = extensionTrust, developing = (application as PersonaApp).developingPersona,
         appUpdateStore = persona.feature.settings.AppUpdateStore(application, updates, devices.binding),
         desktops = (application as PersonaApp).desktops, clearCacheFiles = { files -> persona.core.data.CacheClearing.delete(files) },
-        assistantManagement = SelectedGroupAssistantSettings(stacks), readSettings = preferences)
+        assistantManagement = SelectedGroupAssistantSettings(stacks),
+        capabilitiesCatalog = SelectedGroupCapabilitiesCatalog(stacks),
+        assistantModules = SelectedGroupAssistantModules(stacks),
+        readSettings = preferences)
 }
 
 /** Selected-group fallback [AssistantManagement] for standalone Settings entries outside [persona.android.ui.PersonaShell]. */
@@ -73,6 +76,9 @@ private class SelectedGroupAssistantSettings(
     override suspend fun warm() = api().warm()
     override suspend fun config() = api().config()
     override suspend fun updateConfig(update: AssistantConfigUpdate) = api().updateConfig(update)
+    override suspend fun modelRoles() = api().modelRoles()
+    override suspend fun saveModelRole(id: String, input: ModelRoleSaveInput) = api().saveModelRole(id, input)
+    override suspend fun deleteModelRole(id: String, revision: Long) = api().deleteModelRole(id, revision)
     override suspend fun endConversation(session: SessionKey) = api().endConversation(session)
     override suspend fun tasks() = api().tasks()
     override suspend fun saveTask(task: ScheduledTask) = api().saveTask(task)
@@ -87,6 +93,29 @@ private class SelectedGroupAssistantSettings(
     override suspend fun undoMemoryDream(id: String) = api().undoMemoryDream(id)
     override suspend fun saveMemory(name: String, content: String) = api().saveMemory(name, content)
     override suspend fun deleteMemory(name: String) = api().deleteMemory(name)
+}
+
+/** Selected-group fallback [CapabilitiesCatalogApi] for standalone Settings entries outside [persona.android.ui.PersonaShell]. */
+private class SelectedGroupCapabilitiesCatalog(private val stacks: GroupStacks) : CapabilitiesCatalogApi {
+    private fun api(): CapabilitiesCatalogApi =
+        stacks.selected.value?.capabilitiesCatalogApi ?: throw HubFailure(HubError.NoNetwork)
+
+    override suspend fun catalog(manager: persona.core.contracts.generated.TaskManagerID, lang: String) =
+        api().catalog(manager, lang)
+
+    override suspend fun detail(manager: persona.core.contracts.generated.TaskManagerID, kind: String, id: String, lang: String) =
+        api().detail(manager, kind, id, lang)
+}
+
+/** Selected-group fallback [AssistantModulesApi] for standalone Settings entries outside [persona.android.ui.PersonaShell]. */
+private class SelectedGroupAssistantModules(private val stacks: GroupStacks) : AssistantModulesApi {
+    private fun api(): AssistantModulesApi =
+        stacks.selected.value?.assistantModulesApi ?: throw HubFailure(HubError.NoNetwork)
+
+    override suspend fun modules(manager: persona.core.contracts.generated.TaskManagerID) = api().modules(manager)
+
+    override suspend fun setModuleEnabled(manager: persona.core.contracts.generated.TaskManagerID, moduleId: String, enabled: Boolean) =
+        api().setModuleEnabled(manager, moduleId, enabled)
 }
 
 /** Pairs with pinned probing and hands verified credentials to the connection runtime, which stores and connects. */
@@ -120,7 +149,7 @@ class WiredPairingService @Inject constructor(application: Application, private 
             val addresses = HubPairingClient.addresses(parsed)
             // A link's `url` behind a proxy with a public CA's certificate (#2622): that origin alone is checked like any site.
             val proxied = setOfNotNull(HubPairingClient.systemTrustedOrigin(parsed))
-            networking = HubPairingClient(parsed.hub, parsed.fp, addresses, app.clientVersion(), parsed.access, systemOrigins = proxied)
+            networking = HubPairingClient(parsed.hub, parsed.fp, addresses, app.clientVersion(), parsed.access, systemOrigins = proxied, appBuild = app.clientBuild())
             var replacedPrevious = false
             val result = networking.pair(
                 parsed.token,
@@ -206,3 +235,4 @@ class WiredPairingService @Inject constructor(application: Application, private 
 }
 
 private fun Application.clientVersion() = packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"
+private fun Application.clientBuild() = packageManager.getPackageInfo(packageName, 0).longVersionCode

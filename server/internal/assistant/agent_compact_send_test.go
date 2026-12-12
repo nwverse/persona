@@ -64,7 +64,7 @@ func TestResumeOfANearlyFullAgentCompactsBeforeTheText(t *testing.T) {
 		return map[string]any{"ok": true, "compacted": true}, nil
 	})
 	res, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "full0001",
-		"text": "go on with the fix", "resume": true, "resume_why": "it knows the gate machine", "task": map[string]any{"title": "接着做"}})
+		"text": "go on with the fix", "resume": true, "resume_why": "it knows the build host", "task": map[string]any{"title": "接着做"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,14 +228,14 @@ func TestNotNearlyFullBehavesAsBefore(t *testing.T) {
 func TestResumeOfANearlyFullCodexCompactsBeforeTheText(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("codx0001")
-	c.Agent, c.SourceKind, c.ContextTokens, c.ContextWindow = "codex", "codex_history", 428111, 475000
+	c.Agent, c.SourceKind, c.ContextTokens, c.ContextWindow = "codex", "codex_history", 450000, 500000
 	f.setSessions("box", c)
 	resumingNode(f)
 	f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) {
 		return map[string]any{"ok": true, "compacted": true}, nil
 	})
 	res, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "codx0001",
-		"text": "which base does the mirror have?", "resume": true, "resume_why": "it set up the gate machine", "task": map[string]any{"title": "接着做"}})
+		"text": "which base does the mirror have?", "resume": true, "resume_why": "it set up the build host", "task": map[string]any{"title": "接着做"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestResumeOfANearlyFullCodexCompactsBeforeTheText(t *testing.T) {
 	if len(starts) != 1 || starts[0]["prompt"] != nil || len(sends) != 1 || sends[0]["compact_if_full"] != true || !startedBeforeSent(f) {
 		t.Fatalf("started %v, sent %v", starts, sends)
 	}
-	if !strings.Contains(res, "nearly full (428111 of 475000 tokens)") {
+	if !strings.Contains(res, "nearly full (450000 of 500000 tokens)") {
 		t.Fatalf("receipt: %s", res)
 	}
 
@@ -284,11 +284,11 @@ func TestSendToANearlyFullCodexOnItsAppServerCompactsFirst(t *testing.T) {
 func TestResumeCompactionSaysWhereCodexQuit(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("codx0001")
-	c.Agent, c.SourceKind, c.ContextTokens, c.ContextWindow = "codex", "codex_history", 428111, 475000
+	c.Agent, c.SourceKind, c.ContextTokens, c.ContextWindow = "codex", "codex_history", 450000, 500000
 	f.setSessions("box", c)
 	resumingNode(f)
 	f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) {
-		return nil, &rpc.Error{Code: proto.CodeCompactFailed, Message: "its context is nearly full (428111 of 475000 tokens) and compacting it " +
+		return nil, &rpc.Error{Code: proto.CodeCompactFailed, Message: "its context is nearly full (450000 of 500000 tokens) and compacting it " +
 			"failed: the agent quit after /compact was typed, before any compaction was recorded; its terminal shows:\n" +
 			"Update ran successfully! Please restart Codex.. The message was not sent", Data: json.RawMessage(`{"agent_quit":true,"delivered":"none"}`)}
 	})

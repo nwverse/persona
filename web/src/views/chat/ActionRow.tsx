@@ -1,13 +1,17 @@
 // One tool call in a work group (cindy's AgentActionRow): [status][verb][what it worked on][+N -N][›]. A command and
 // the like open in place (what went in, what came out, in full); an edit opens the changes side panel; a read opens
 // the file in the side panel.
-import { Fragment, lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, lazy, memo, Suspense, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useExpanded } from "./expanded";
 import { diffLines, type Op } from "../../lib/diff-lines";
 import { fileName, toolFile } from "../../lib/files";
 import { bytes } from "../../lib/format";
 import { openPanel, useReadOnlyFile, type Panel } from "../../lib/panel";
-import { getSession } from "../../lib/store";
+import { useReadableWorkRows } from "../../lib/readable-work-rows";
+import { getSession, useStore } from "../../lib/store";
+import { interactionAwaitsCall, resultIsApprovalDenied } from "../../lib/approval-wait";
+import { AwaitingMapContext } from "../../lib/awaiting-context";
+import { readPersonaToolCall } from "../../lib/persona-tool-call";
 import { taskBadge, type TaskIndex } from "../../lib/tasks";
 import { ownEntry, personaToolVerb, SUBJECT_KEYS, toolChip, toolDisplayName, toolLabel } from "../../lib/turns";
 import type { Item } from "../../lib/types";
@@ -21,6 +25,7 @@ import { changePath, editLines } from "../../lib/turn-changes";
 import { useChatContext } from "./chat-context";
 import { useFullText } from "./FullText";
 import { hasStepDetail, showsResult } from "./step-detail-kind";
+import { parseEphemeralBorrow, readsBorrow } from "../../lib/ephemeral-borrow";
 import { lazyPage } from "../../lib/lazy-page";
 import { useReveal } from "./search-reveal";
 import { Thumb } from "./Steps";
@@ -118,8 +123,7 @@ export interface ActionPresentation {
 
 /** How a call reads in its row (cindy's describeToolUse + extractDisplayParam). */
 export function presentAction(use: Item): ActionPresentation {
-  const name = use.tool_name ?? "";
-  const inp = (use.tool_input ?? {}) as Record<string, unknown>;
+  const { name = "", input: inp = {} } = readPersonaToolCall(use);
   if (COMMAND_TOOLS.has(name)) {
     const cmd = commandOf(inp);
     return cmd
@@ -247,6 +251,10 @@ export interface ActionRowBadge {
 export interface ActionRowProps {
   step: ToolStep;
   running?: boolean;
+  /** Parent-resolved awaiting state. `true` forces the waiting state; `false` is only a non-force hint and does not
+   *  disable a shared {@link AwaitingMapContext} membership or the row's own store matcher (legacy direct use). When the
+   *  row is inside a shared map that map is authoritative; outside one, the row resolves the card itself. */
+  awaitingApproval?: boolean;
   mid?: string;
   sid?: string;
   trace?: boolean;
@@ -451,8 +459,10 @@ function ActionRowView({
   renderImage,
   fullText,
   fullMore,
+  awaitingApproval: awaitingOverride,
 }: ActionRowViewProps) {
   const { use, result, images } = step;
+  const readable = useReadableWorkRows();
   const readOnly = useReadOnlyFile();
   const name = use.tool_name ?? "";
   const narrow = useMedia(NARROW);
@@ -476,6 +486,20 @@ function ActionRowView({
         ? taskBadge(tasks.notes.get(call) ?? [])
         : null;
   const error = Boolean(result?.is_error);
+  const sharedAwaiting = useContext(AwaitingMapContext);
+  // A pending approval card for this call means it has not run yet: show waiting instead of the completed "Ran" check
+  // (N13). A denial is an error result that names the refusing user, not an ordinary command failure.
+  const storeAwaiting = useStore((s) => s.interactions.some((ix) =>
+    interactionAwaitsCall(ix, { machineId: mid, sessionId: sid, toolUseId: call, command: p.param?.text, hasResult: Boolean(result) })));
+  // Precedence: an explicit positive force wins; a session/segment-shared one-to-one map is authoritative; otherwise
+  // resolve the row itself. An explicit `false` must not suppress the standalone fallback (legacy direct ActionRow use).
+  const awaitingApproval = awaitingOverride === true ? true : sharedAwaiting ? sharedAwaiting.has(step.id) : storeAwaiting;
+  const denied = !awaitingApproval && resultIsApprovalDenied(result);
+  const stateVerb = awaitingApproval
+    ? t("chat-actionrow.status_awaiting_approval")
+    : denied
+      ? t("chat-actionrow.verb_denied")
+      : undefined;
   // the call's own elapsed time (#8163): a quiet suffix on wide rows, the row's hover title on compact layouts
   const duration = toolDurationLabel(step);
   const rawDurationMs = toolDurationMs(step);
@@ -499,25 +523,38 @@ function ActionRowView({
     if (f) openActionPanel({ kind: "file", mid, path: f.path, cwd: resolveCwd(), line: f.line, ...(readOnly ? { readOnly: true } : {}) });
   };
   const ids = useMemo(() => [use.id, ...(result ? [result.id] : [])], [use.id, result]);
-  const label = liveLabel ?? [p.verb, p.param?.text].filter(Boolean).join(" ");
+  const shownLiveLabel = awaitingApproval ? undefined : liveLabel;
+  const normalLabel = [p.verb, p.param?.text].filter(Boolean).join(" ");
+  // The state verb replaces the visible action verb; the accessible name still carries the command itself.
+  const label = shownLiveLabel ?? (stateVerb ? [stateVerb, normalLabel].filter(Boolean).join(" ") : normalLabel);
   // on a compact layout the duration stays in the hover title, not in the crowded row
-  const rowTitle = [liveLabel ?? p.param?.title, narrow && duration].filter(Boolean).join(" · ") || undefined;
+  const rowTitle = [shownLiveLabel ?? p.param?.title, narrow && duration].filter(Boolean).join(" · ") || undefined;
   // A supervision trace is historical: show the original parameters/result, never today's file in the side panel.
   const structured = !trace && hasStepDetail(use);
   const detail = open && structured;
   const input = open && (!detail || rawSummary)
     ? trace || (rawSummary && !command) ? JSON.stringify(use.tool_input ?? {}, null, 2) : inlineInput(use)
     : "";
-  const output = result && (trace || showsResult(name, result)) ? fullText : "";
+  const output = result && (trace || showsResult(readPersonaToolCall(use).name ?? "", result)) ? fullText : "";
+  // a one-time borrow of a private space (#29609): a quiet note on the row, and the transcript without its envelope
+  const borrowable = !error && readsBorrow(use, result);
+  const clipped = Boolean(result?.full_size);
+  const borrow = useMemo(() => (borrowable ? parseEphemeralBorrow(result?.text, { clipped }) : null), [borrowable, result?.text, clipped]);
+  const borrowShown = useMemo(() => (borrow && output ? parseEphemeralBorrow(output, { clipped }) : null), [borrow, output, clipped]);
+  const borrowNote = borrow ? t("chat-actionrow.borrow_note", { space: borrowSpaceName(borrow.space) }) : "";
   return (
-    <div className="flex min-w-0 flex-col" data-action-row={name} data-tool-use={call} data-items={ids.join(" ")}>
-      <button type="button" onClick={inPlace ? onToggle : openFile} onPointerEnter={structured ? preloadStepDetail : undefined} onFocus={structured ? preloadStepDetail : undefined} aria-expanded={inPlace ? open : undefined} aria-label={label || name} title={rowTitle} className={ROW}>
-        <span role="img" aria-label={running ? t("chat-actionrow.status_running") : error ? t("chat-actionrow.status_error") : t("chat-actionrow.status_done")} className={cx(STATUS_SLOT, error && "text-red")}>
-          {running ? <Spinner size={13} /> : <Icon name={error ? "x" : "check"} size={13} />}
+    <div className="flex min-w-0 flex-col" data-action-row={name} data-tool-use={call} data-items={ids.join(" ")} data-readable-work-rows={readable ? "true" : undefined}>
+      <button type="button" onClick={inPlace ? onToggle : openFile} onPointerEnter={structured ? preloadStepDetail : undefined} onFocus={structured ? preloadStepDetail : undefined} aria-expanded={inPlace ? open : undefined} aria-label={[label || name, borrowNote].filter(Boolean).join(" · ")} title={rowTitle} className={ROW}>
+        <span role="img" aria-label={awaitingApproval ? t("chat-actionrow.status_awaiting_approval") : running ? t("chat-actionrow.status_running") : denied ? t("chat-actionrow.verb_denied") : error ? t("chat-actionrow.status_error") : t("chat-actionrow.status_done")} className={cx(STATUS_SLOT, awaitingApproval ? "text-orange" : error ? "text-red" : readable && "text-ink-2")}>
+          {awaitingApproval ? <Icon name="clock" size={13} /> : running ? <Spinner size={13} /> : <Icon name={error ? "x" : "check"} size={13} />}
         </span>
-        {!liveLabel && p.verb && <span className="shrink-0 text-[length:var(--chat-secondary)] whitespace-nowrap text-ink-3">{p.verb}</span>}
-        {liveLabel ? <span className="min-w-0 truncate text-[length:var(--chat-secondary)] font-medium text-tool-ink">{liveLabel}</span> : p.param && (
-          <span className="min-w-0 truncate font-mono text-meta font-normal text-ink-2" data-file-chip={p.file ? "" : undefined}>
+        {stateVerb ? (
+          <span className={cx("shrink-0 whitespace-nowrap text-[length:var(--chat-secondary)] font-medium", awaitingApproval ? "text-orange" : "text-red")}>{stateVerb}</span>
+        ) : !shownLiveLabel && p.verb ? (
+          <span className={cx("shrink-0 text-[length:var(--chat-secondary)] whitespace-nowrap", readable ? "font-medium text-work-step-ink" : "text-ink-3")}>{p.verb}</span>
+        ) : null}
+        {shownLiveLabel ? <span className={cx("min-w-0 truncate text-[length:var(--chat-secondary)] font-medium", readable ? "text-work-step-ink" : "text-tool-ink")}>{shownLiveLabel}</span> : p.param && (
+          <span className={cx("min-w-0 truncate font-mono text-meta font-normal", readable ? "text-ink" : "text-ink-2")} data-file-chip={p.file ? "" : undefined}>
             {p.param.text}
           </span>
         )}
@@ -529,12 +566,18 @@ function ActionRowView({
           </span>
         )}
         {duration && (
-          <span data-tool-duration className="max-lg:hidden shrink-0 font-mono text-label text-tool-ink tabular-nums">
+          <span data-tool-duration className={cx("max-lg:hidden shrink-0 font-mono text-label", readable ? "text-ink-2" : "text-tool-ink", "tabular-nums")}>
             {duration}
           </span>
         )}
+        {borrow && (
+          <span data-ephemeral-borrow={borrow.space} title={borrowNote} className="flex max-w-[11rem] min-w-0 shrink-0 items-center gap-0.5 rounded-chip bg-field px-1 text-submeta font-medium whitespace-nowrap text-ink-2">
+            <Icon name="lock" size={10} className="shrink-0" />
+            <span className="min-w-0 truncate">{t("chat-actionrow.borrow_chip", { space: borrowSpaceName(borrow.space) })}</span>
+          </span>
+        )}
         {bg && <span className={cx("shrink-0 rounded-[4px] px-1 text-submeta font-medium whitespace-nowrap", bg.failed ? "bg-red-tint text-red" : "bg-field text-ink-2")}>{bg.text}</span>}
-        <span aria-hidden className={CHEVRON_SLOT}>
+        <span aria-hidden className={cx(CHEVRON_SLOT, readable && "text-ink-2")}>
           <Icon name={inPlace && open ? "chevron" : "chevronRight"} size={13} stroke={2.2} />
         </span>
       </button>
@@ -553,7 +596,7 @@ function ActionRowView({
         </div>
       )}
       {open && (
-        <div className="mx-2 mt-1 mb-1 cursor-text rounded-[6px] border border-line bg-neutral-bubble px-[10px] py-2 font-mono text-label leading-[17px] text-ink select-text" data-inline-detail>
+        <div className={cx("mx-2 mt-1 mb-1 cursor-text rounded-[6px] border border-line bg-neutral-bubble px-[10px] py-2 font-mono text-ink select-text", readable ? "text-meta leading-relaxed" : "text-label leading-[17px]")} data-inline-detail>
           {hasTelemetry && (
             <Suspense fallback={null}>
               <StepTelemetry items={stepItems} durationMs={rawDurationMs} className="mb-2 border-b border-line pb-1.5" />
@@ -573,15 +616,30 @@ function ActionRowView({
           {output && (
             <>
               {(input || detail || (readOnly && diffs)) && <div className="my-2 h-px bg-tool-ink/20" />}
-              <pre className={cx("m-0 whitespace-pre-wrap [overflow-wrap:anywhere]", error ? "text-red" : "text-tool-ink")}><AnsiOutput text={output} /></pre>
+              {borrowShown ? (
+                <>
+                  <div data-ephemeral-borrow-note className="mb-1.5 flex items-start gap-1 font-sans text-ink-2">
+                    <Icon name="lock" size={12} className="mt-[2px] shrink-0" />
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{t("chat-actionrow.borrow_note", { space: borrowSpaceName(borrowShown.space) })}</span>
+                  </div>
+                  <pre className={cx("m-0 whitespace-pre-wrap [overflow-wrap:anywhere]", readable ? "text-ink-2" : "text-tool-ink")}><AnsiOutput text={borrowShown.body} /></pre>
+                </>
+              ) : (
+                <pre className={cx("m-0 whitespace-pre-wrap [overflow-wrap:anywhere]", error ? "text-red" : readable ? "text-ink-2" : "text-tool-ink")}><AnsiOutput text={output} /></pre>
+              )}
               {fullMore}
             </>
           )}
-          {!input && !detail && !output && !(readOnly && diffs) && <span className="text-tool-ink">{t("chat-actionrow.no_content")}</span>}
+          {!input && !detail && !output && !(readOnly && diffs) && <span className={readable ? "text-ink-2" : "text-tool-ink"}>{t("chat-actionrow.no_content")}</span>}
         </div>
       )}
     </div>
   );
+}
+
+/** A borrowed space as the reader knows it: the Health space by its page's name, any other by the name it was given. */
+function borrowSpaceName(space: string): string {
+  return space === "health" ? t("sidebar.nav_health") : space;
 }
 
 function AnsiOutput({ text }: { text: string }) {

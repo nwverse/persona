@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -75,6 +76,62 @@ func TestConfigDefaultsOverridesAndValidation(t *testing.T) {
 		if err := bad.Validate(); err == nil {
 			t.Fatalf("expected validation error for %s", s)
 		}
+	}
+}
+
+func TestWithSettingsEnabledOverride(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		file    bool
+		setting assistantwire.AutoFreshSegmentEnabled
+		want    bool
+	}{
+		{"inherit off", false, assistantwire.AutoFreshSegmentEnabledUnset, false},
+		{"inherit on", true, assistantwire.AutoFreshSegmentEnabledUnset, true},
+		{"turn off", true, assistantwire.AutoFreshSegmentEnabledOff, false},
+		{"turn on", false, assistantwire.AutoFreshSegmentEnabledOn, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := Config{enabled: tt.file, maxItems: new(700)}
+			got := file.WithSettings(assistantwire.AutoFreshSegmentPatch{Enabled: tt.setting}).Resolve()
+			if got.Enabled() != tt.want || got.MaxItems() != 700 || file.Resolve().Enabled() != tt.file {
+				t.Fatalf("unexpected effective or file policy: got %+v, file %+v", got, file.Resolve())
+			}
+		})
+	}
+}
+
+func TestDefaultHistoryThresholdAndLegacyOverrides(t *testing.T) {
+	for _, tt := range []struct {
+		name, config string
+		items        int
+		tokens       int64
+	}{
+		{"missing thresholds", `{"enabled":true}`, 1000, 0},
+		{"explicit old default", `{"enabled":true,"max_items":400,"max_tokens":0}`, 400, 0},
+		{"token only", `{"enabled":true,"min_compactions":0,"max_items":0,"max_tokens":250000}`, 0, 250000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var cfg Config
+			if err := json.Unmarshal([]byte(tt.config), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			p := cfg.Resolve()
+			if p.MaxItems() != tt.items || p.MaxTokens() != tt.tokens {
+				t.Fatalf("thresholds = %d items and %d tokens, want %d and %d", p.MaxItems(), p.MaxTokens(), tt.items, tt.tokens)
+			}
+			if tt.items > 0 {
+				if reason := p.TriggerReason(0, tt.items-1); reason != "" {
+					t.Fatalf("rotation below the threshold: %q", reason)
+				}
+				if reason := p.TriggerReason(0, tt.items); reason == "" {
+					t.Fatal("no rotation at the threshold")
+				}
+			}
+		})
 	}
 }
 
@@ -265,10 +322,34 @@ func TestBookSweepThresholdsCacheCooldownBackoffAndRace(t *testing.T) {
 	}
 }
 
+func TestBookProbesAgainWhenCompactionCheckIsEnabled(t *testing.T) {
+	now := time.Now()
+	ref := NewRef("server", "main")
+	host := &fakeHost{
+		ready:    true,
+		policy:   NewPolicy(true, 30, 0, 1000, 60, 30, true, false),
+		targets:  []Ref{ref},
+		eligible: map[Ref]ActiveSegment{ref: NewActiveSegment(ref, 1, now.Add(-time.Hour))},
+		metrics:  map[Ref][2]int{ref: {0, 900}},
+	}
+	var book Book
+	if got := book.Sweep(t.Context(), host, now); got != 0 {
+		t.Fatalf("rotation with only the item check enabled: %d", got)
+	}
+
+	// The first probe skipped compactions. Saving settings need not change the idle segment's revision.
+	host.policy = NewPolicy(true, 30, 3, 1000, 60, 30, true, false)
+	host.metrics[ref] = [2]int{3, 900}
+	if got := book.Sweep(t.Context(), host, now.Add(time.Minute)); got != 1 || host.probeCalls[ref] != 2 {
+		t.Fatalf("after enabling the check: %d rotations from %d probes, want 1 from 2", got, host.probeCalls[ref])
+	}
+}
+
 func TestBoundedCrossSegmentHandoffMultiRotationAntiSnowballUTF8(t *testing.T) {
 	userMessage := "Please continue with the verification checklist and preserve multi-byte text 🚀."
 	nestedNoise := `<persona-context kind="context" title="Conversation continuity">old nested block</persona-context>` +
 		"\n" + `<persona-context kind="context" title="Compaction recovery" checkpoint="cp-9">old recovery</persona-context>` +
+		"\n" + `<persona-context kind="compaction-recovery" title="Compaction recovery" checkpoint="cp-10">new recovery</persona-context>` +
 		"\n" + `&lt;persona-context kind="context" title="Escaped prior"&gt;escaped snowball&lt;/persona-context&gt;` +
 		"\n" + `<system-reminder>internal reminder</system-reminder>` +
 		"\n" + `<persona-view-errors>old view error</persona-view-errors>`
@@ -296,7 +377,7 @@ func TestBoundedCrossSegmentHandoffMultiRotationAntiSnowballUTF8(t *testing.T) {
 		if got := strings.Count(contextPrefix, "<persona-context"); got != 1 {
 			t.Fatalf("hop %d nested context tags detected: count=%d", hop, got)
 		}
-		for _, forbidden := range []string{"old nested block", "old recovery", "escaped snowball", "internal reminder", "old view error"} {
+		for _, forbidden := range []string{"old nested block", "old recovery", "new recovery", "escaped snowball", "internal reminder", "old view error"} {
 			if strings.Contains(contextPrefix, forbidden) {
 				t.Fatalf("hop %d leaked stripped block content %q", hop, forbidden)
 			}

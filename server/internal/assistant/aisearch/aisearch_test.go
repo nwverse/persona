@@ -573,3 +573,87 @@ func TestCacheKeySeparatesCanonicalIdentityAndQueryCase(t *testing.T) {
 		t.Fatalf("expected canonical MachineID to differentiate cache keys")
 	}
 }
+
+// A page whose source reports committed_to_seq indexes only the exported items up to it: the live projection past it is
+// read again once exported (under its new item ids), so it is neither indexed nor kept as the owner's words before then.
+func TestIndexRowsStopsAtTheCommittedWatermark(t *testing.T) {
+	items := []proto.Item{
+		{ID: "4@a#0", Seq: 4, Role: "user", Kind: proto.KindText, Text: "Earlier question"},
+		{ID: "5@b#0", Seq: 5, Role: "assistant", Kind: proto.KindText, Text: "Earlier answer"},
+		{ID: "6@live#0", Seq: 6, Role: "user", Kind: proto.KindText, Text: "Live question", ClientMsgID: "c-6"},
+		{ID: "9@live#0", Seq: 9, Role: "assistant", Kind: proto.KindText, Text: "Live reply"},
+	}
+	rows, last, live := IndexRows(items, nil)
+	if len(rows) != 4 || last != 9 || live {
+		t.Fatalf("without a watermark: %d rows, last %d, live %v", len(rows), last, live)
+	}
+	committed := 5
+	rows, last, live = IndexRows(items, &committed)
+	if len(rows) != 2 || rows[1].ItemID != "5@b#0" || last != 5 || !live {
+		t.Fatalf("with committed_to_seq 5: %+v, last %d, live %v", rows, last, live)
+	}
+	zero := 0
+	if rows, last, live = IndexRows(items, &zero); len(rows) != 0 || last != 0 || !live {
+		t.Fatalf("with committed_to_seq 0: %+v, last %d, live %v", rows, last, live)
+	}
+}
+
+func TestStripThinkAndFencesUnicodeCaseFold(t *testing.T) {
+	shortlist := map[string]candidate{
+		"s:1": {ID: "s:1", MachineID: "m1", SessionID: "chat-1", Title: "İstanbul deploy"},
+	}
+
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "expanding_runes_inside_think_no_panic",
+			raw:  "<think>" + strings.Repeat("Ⱥ", 30) + "</think>{\"matches\":[]}",
+			want: `{"matches":[]}`,
+		},
+		{
+			name: "expanding_runes_before_think_no_panic",
+			raw:  "{\"note\":\"" + strings.Repeat("Ⱥ", 30) + "\"}<think>scratch</think>",
+			want: "{\"note\":\"" + strings.Repeat("Ⱥ", 30) + "\"}",
+		},
+		{
+			name: "shrinking_turkish_dotted_I_inside_think_preserves_json",
+			raw:  "<THINK>Checking İstanbul notes</Think>{\"matches\":[{\"id\":\"s:1\",\"score\":0.9,\"reason\":\"match\"}]}",
+			want: `{"matches":[{"id":"s:1","score":0.9,"reason":"match"}]}`,
+		},
+		{
+			name: "shrinking_turkish_dotted_I_before_think_preserves_prefix",
+			raw:  "{\"note\":\"" + strings.Repeat("İ", 20) + "\"}<think>scratch</think>",
+			want: "{\"note\":\"" + strings.Repeat("İ", 20) + "\"}",
+		},
+		{
+			name: "shrinking_kelvin_sign_inside_think_strip_closing_tag",
+			raw:  "<think>" + strings.Repeat("K", 6) + "</think>{\"matches\":[]}",
+			want: `{"matches":[]}`,
+		},
+		{
+			name: "unclosed_think_after_shrinking_runes",
+			raw:  "{\"matches\":[]}" + strings.Repeat("İ", 20) + "<THINK>trailing",
+			want: "{\"matches\":[]}" + strings.Repeat("İ", 20),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := stripThinkAndFences(tc.raw)
+			if got != tc.want {
+				t.Fatalf("stripThinkAndFences() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("parseLLMOutput_handles_expanding_and_shrinking_runes_in_think", func(t *testing.T) {
+		raw := "<think>Checking İstanbul {draft} " + strings.Repeat("İ", 20) + "</think>{\"matches\":[{\"id\":\"s:1\",\"score\":0.95,\"reason\":\"İstanbul\"}]}"
+		matches, allHallucinated, err := parseLLMOutput(raw, shortlist, 5)
+		if err != nil || allHallucinated || len(matches) != 1 || matches[0].ID != "s:1" {
+			t.Fatalf("parseLLMOutput() = (%+v, %v, %v), want 1 match for s:1", matches, allHallucinated, err)
+		}
+	})
+}

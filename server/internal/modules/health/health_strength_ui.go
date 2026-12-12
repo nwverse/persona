@@ -85,7 +85,7 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 		intakeUnavailable(w)
 		return
 	}
-	now, loc := time.Now(), s.h.Location(ctx)
+	now, loc := time.Now(), strengthLocation(s.h.Location(ctx))
 	rows, err := st.HealthStrengthSets(ctx, assistantwire.StrengthSetFilter{})
 	if err != nil {
 		intakeUnavailable(w)
@@ -183,18 +183,18 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 			return
 		}
 		if action == "delete" {
+			s.strengthMu.Lock()
 			_, err = st.HealthStrengthExerciseDelete(ctx, id)
+			s.strengthMu.Unlock()
 			p.Field = ""
 		} else {
 			p.Exercise, p.Field = id, action
 		}
 	case "update":
-		i := findExercise(p.Exercise)
-		if p.Page != "strength.overview" || !p.Manage || p.Field == "" || i < 0 {
+		if p.Page != "strength.overview" || !p.Manage || p.Field == "" {
 			bad()
 			return
 		}
-		e := es[i]
 		v := strings.TrimSpace(req.Values["value"])
 		switch p.Field {
 		case "rename":
@@ -202,21 +202,53 @@ func (s *Service) healthStrengthUI(w http.ResponseWriter, r *http.Request, req w
 				bad()
 				return
 			}
-			e.Name = v
 		case "setting":
 			if utf8.RuneCountInString(v) > 500 {
 				bad()
 				return
 			}
-			e.Setting = v
 		case "rule":
 			if !slices.Contains([]string{"stack", "per_hand", "with_bar", "added"}, v) {
 				bad()
 				return
 			}
-			e.WeightRule = v
 		}
-		_, _, err = st.HealthStrengthExerciseSave(ctx, e)
+		var missing bool
+		func() {
+			s.strengthMu.Lock()
+			defer s.strengthMu.Unlock()
+			latest, loadErr := st.HealthStrengthExercises(ctx, false)
+			if loadErr != nil {
+				err = loadErr
+				return
+			}
+			i := slices.IndexFunc(latest, func(e assistantwire.StrengthExercise) bool { return e.ID == p.Exercise })
+			if i < 0 {
+				missing = true
+				return
+			}
+			e := latest[i]
+			switch p.Field {
+			case "rename":
+				e.Name = v
+				e.Aliases = slices.DeleteFunc(slices.Clone(e.Aliases), func(al string) bool { return strengthMatch(al) == strengthMatch(e.Name) })
+				for _, other := range latest {
+					if other.ID != e.ID && strengthNamesCollide(e, other) {
+						err = assistantwire.ErrHealthStrengthName
+						return
+					}
+				}
+			case "setting":
+				e.Setting = v
+			case "rule":
+				e.WeightRule = v
+			}
+			_, _, err = st.HealthStrengthExerciseSave(ctx, e)
+		}()
+		if missing {
+			bad()
+			return
+		}
 		if errors.Is(err, assistantwire.ErrHealthStrengthName) {
 			err = nil
 			submitted := v
@@ -392,7 +424,7 @@ func applyStrengthWorkValues(work []draftSet, values map[string]string) error {
 }
 
 func strengthPageSets(rows []assistantwire.StrengthSet, p strengthPageState, now time.Time, loc *time.Location) []assistantwire.StrengthSet {
-	day := strengthDay(now, loc).AddDate(0, 0, 1-p.Days)
+	day := strengthDayOffset(now, loc, 1-p.Days)
 	out := []assistantwire.StrengthSet{}
 	for _, v := range rows {
 		if v.ExerciseID == p.Exercise && !v.At.Before(day) && !v.At.After(now) {
@@ -403,6 +435,10 @@ func strengthPageSets(rows []assistantwire.StrengthSet, p strengthPageState, now
 	return out[offset:min(offset+40, len(out))]
 }
 func strengthDay(t time.Time, loc *time.Location) time.Time {
-	v := t.In(loc)
-	return time.Date(v.Year(), v.Month(), v.Day(), 0, 0, 0, 0, loc)
+	return strengthDayOffset(t, loc, 0)
+}
+func strengthDayOffset(t time.Time, loc *time.Location, deltaDays int) time.Time {
+	loc = strengthLocation(loc)
+	y, m, d := t.In(loc).Date()
+	return intakeDayStart(y, m, d+deltaDays, loc)
 }

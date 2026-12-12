@@ -309,3 +309,98 @@ func TestBuildMeetingCardEscapesHostileMarkdownAndClampsOversize(t *testing.T) {
 		t.Fatalf("safe fallback card missing Persona open button:\n%s", rawSafe)
 	}
 }
+
+func TestBuildMeetingCardAttendanceSwitch(t *testing.T) {
+	base := larkmeetingwire.MeetingCard{
+		State:       larkmeetingwire.MeetingCardRecording,
+		RecordingID: "rec-voice-1",
+		Title:       "Product Sync",
+		WebBase:     "https://hub.example.com",
+	}
+
+	// Protocol 1 (CanSpeak: false) must hide speaking mode controls completely.
+	p1JSON := BuildMeetingCard(i18n.En, base).JSON()
+	if strings.Contains(p1JSON, "meeting_attendance") {
+		t.Fatalf("protocol 1 card unexpectedly showed attendance button: %s", p1JSON)
+	}
+
+	// Non-recording states hide speaking mode controls even if CanSpeak is set.
+	for _, st := range []larkmeetingwire.MeetingCardState{
+		larkmeetingwire.MeetingCardTranscribing,
+		larkmeetingwire.MeetingCardEnded,
+		larkmeetingwire.MeetingCardFinal,
+	} {
+		d := base
+		d.State = st
+		d.CanSpeak = true
+		d.Attendance = larkmeetingwire.MeetingCardAttendanceParticipant
+		if j := BuildMeetingCard(i18n.En, d).JSON(); strings.Contains(j, "meeting_attendance") {
+			t.Fatalf("state %s unexpectedly showed attendance button: %s", st, j)
+		}
+	}
+
+	// Recording + CanSpeak: true renders listener -> participant and participant -> listener toggle in all locales.
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		listener := base
+		listener.CanSpeak = true
+		listener.Attendance = larkmeetingwire.MeetingCardAttendanceListener
+		lj := BuildMeetingCard(lang, listener).JSON()
+		if !strings.Contains(lj, `"a":"meeting_attendance"`) || !strings.Contains(lj, `"to":"participant"`) || !strings.Contains(lj, `"rec":"rec-voice-1"`) {
+			t.Fatalf("lang=%s listener card missing participant toggle: %s", lang, lj)
+		}
+
+		participant := base
+		participant.CanSpeak = true
+		participant.Attendance = larkmeetingwire.MeetingCardAttendanceParticipant
+		pj := BuildMeetingCard(lang, participant).JSON()
+		if !strings.Contains(pj, `"a":"meeting_attendance"`) || !strings.Contains(pj, `"to":"listener"`) || !strings.Contains(pj, `"rec":"rec-voice-1"`) {
+			t.Fatalf("lang=%s participant card missing listener toggle: %s", lang, pj)
+		}
+	}
+}
+
+// A meeting Persona can only listen to (#28501): while it records, the card says so and why, in every locale, with no
+// switch; once it can speak the switch is back, and other states say nothing.
+func TestBuildMeetingCardListenOnly(t *testing.T) {
+	base := larkmeetingwire.MeetingCard{
+		State:            larkmeetingwire.MeetingCardRecording,
+		RecordingID:      "rec-listen-1",
+		Title:            "Product Sync",
+		WebBase:          "https://hub.example.com",
+		SpeakUnavailable: recordingwire.SpeakRealtimeRefused,
+	}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		j := BuildMeetingCard(lang, base).JSON()
+		want := i18n.T(lang, "botcard-meeting.listen_only_realtime_refused")
+		if !strings.Contains(j, want) || strings.Contains(j, "meeting_attendance") {
+			t.Fatalf("lang=%s refused card wants %q and no switch: %s", lang, want, j)
+		}
+		outdated := base
+		outdated.SpeakUnavailable = recordingwire.SpeakVoiceOutdated
+		if j := BuildMeetingCard(lang, outdated).JSON(); !strings.Contains(j, i18n.T(lang, "botcard-meeting.listen_only_voice_outdated")) ||
+			strings.Contains(j, "meeting_attendance") {
+			t.Fatalf("lang=%s card for an outdated voice extension lacks its line or shows the switch: %s", lang, j)
+		}
+		unknown := base
+		unknown.SpeakUnavailable = "something_new"
+		if j := BuildMeetingCard(lang, unknown).JSON(); !strings.Contains(j, i18n.T(lang, "botcard-meeting.listen_only")) {
+			t.Fatalf("lang=%s card for an unknown reason lacks the plain listen-only line: %s", lang, j)
+		}
+	}
+	if i18n.T(i18n.En, "botcard-meeting.listen_only_realtime_refused") == i18n.T(i18n.ZhHans, "botcard-meeting.listen_only_realtime_refused") {
+		t.Fatal("the listen-only line is not translated")
+	}
+
+	canSpeak := base
+	canSpeak.CanSpeak = true
+	canSpeak.Attendance = larkmeetingwire.MeetingCardAttendanceListener
+	if j := BuildMeetingCard(i18n.En, canSpeak).JSON(); !strings.Contains(j, `"a":"meeting_attendance"`) ||
+		strings.Contains(j, i18n.T(i18n.En, "botcard-meeting.listen_only_realtime_refused")) {
+		t.Fatalf("a card that can speak shows the switch and no listen-only line: %s", j)
+	}
+	ended := base
+	ended.State = larkmeetingwire.MeetingCardEnded
+	if j := BuildMeetingCard(i18n.En, ended).JSON(); strings.Contains(j, i18n.T(i18n.En, "botcard-meeting.listen_only_realtime_refused")) {
+		t.Fatalf("an ended card still says listen only: %s", j)
+	}
+}

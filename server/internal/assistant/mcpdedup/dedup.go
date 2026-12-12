@@ -175,6 +175,7 @@ type flight struct {
 	execCancel  context.CancelFunc
 	detachGrace time.Duration
 	detachTimer *time.Timer
+	detachGen   uint64
 	finished    bool
 }
 
@@ -185,6 +186,7 @@ func (f *flight) addWaiter() bool {
 		return false
 	}
 	f.waiters++
+	f.detachGen++
 	if f.detachTimer != nil {
 		f.detachTimer.Stop()
 		f.detachTimer = nil
@@ -206,6 +208,11 @@ func (f *flight) releaseWaiter() {
 	grace := f.detachGrace
 	fn := f.execCancel
 	if grace <= 0 {
+		f.detachGen++
+		if f.detachTimer != nil {
+			f.detachTimer.Stop()
+			f.detachTimer = nil
+		}
 		f.mu.Unlock()
 		if fn != nil {
 			fn()
@@ -215,8 +222,14 @@ func (f *flight) releaseWaiter() {
 	if f.detachTimer != nil {
 		f.detachTimer.Stop()
 	}
+	f.detachGen++
+	gen := f.detachGen
 	f.detachTimer = time.AfterFunc(grace, func() {
 		f.mu.Lock()
+		if f.detachGen != gen {
+			f.mu.Unlock()
+			return
+		}
 		shouldCancel := !f.finished && f.waiters == 0
 		cancel := f.execCancel
 		f.detachTimer = nil
@@ -367,6 +380,7 @@ func Digest(machine string, req Request) string {
 		VisibilitySessionID    string `json:"visibility_session_id"`
 		VisibilityUnattributed bool   `json:"visibility_unattributed"`
 		VerifiedEventCaller    bool   `json:"verified_event_caller"`
+		CompactScheduleOnce    bool   `json:"compact_schedule_once,omitempty"`
 	}{
 		Machine:                machine,
 		SessionID:              req.sessionID,
@@ -377,6 +391,7 @@ func Digest(machine string, req Request) string {
 		VisibilitySessionID:    req.visibilitySessionID.String(),
 		VisibilityUnattributed: req.visibilityUnattributed,
 		VerifiedEventCaller:    req.verifiedEventCaller,
+		CompactScheduleOnce:    req.compactScheduleOnce,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
@@ -495,6 +510,7 @@ func waitFlight(ctx context.Context, f *flight) (proto.ToolResult, error) {
 func (d *Deduper) finishFlight(key opKey, f *flight, out Outcome, hasResult bool) {
 	f.mu.Lock()
 	f.finished = true
+	f.detachGen++
 	if f.detachTimer != nil {
 		f.detachTimer.Stop()
 		f.detachTimer = nil

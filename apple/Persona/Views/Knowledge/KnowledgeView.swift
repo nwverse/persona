@@ -93,7 +93,8 @@ struct KnowledgeView: View {
                         tagChoices
                         Button { showMap = true } label: { Label("Knowledge Map", systemImage: Theme.Icon.knowledgeMap) }
                             .accessibilityIdentifier("kb.map")
-                    } label: { ThemedIcon(Theme.Icon.moreMenu) }
+                    } label: { ToolbarIcon(Theme.Icon.more) }
+                    .tint(.primary)
                         .accessibilityLabel("More")
                 }
             } else {
@@ -177,8 +178,7 @@ struct KnowledgeView: View {
                             Text("Not a Project").foregroundStyle(.secondary)
                             Text("\(ignored.count)").foregroundStyle(.tertiary).monospacedDigit()
                             Spacer()
-                            ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.captionStrong).foregroundStyle(.tertiary)
-                                .rotationEffect(.degrees(showIgnored ? 90 : 0))
+                            DisclosureChevron(open: showIgnored).font(Theme.Font.captionStrong).foregroundStyle(Theme.accent)
                         }
                         .contentShape(.rect)
                     }
@@ -208,8 +208,7 @@ struct KnowledgeView: View {
                             Text(ranked.isEmpty ? String(localized: "All") : String(localized: "Not Yet Organized")).foregroundStyle(.secondary).lineLimit(1)
                             Text("\(rest.count)").foregroundStyle(.tertiary).monospacedDigit()
                             Spacer()
-                            ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.captionStrong).foregroundStyle(.tertiary)
-                                .rotationEffect(.degrees(showIgnored || ranked.isEmpty ? 90 : 0))
+                            DisclosureChevron(open: showIgnored || ranked.isEmpty).font(Theme.Font.captionStrong).foregroundStyle(Theme.accent)
                         }
                         .contentShape(.rect)
                     }
@@ -389,7 +388,8 @@ struct KnowledgeView: View {
     @ToolbarContentBuilder private var legacyToolbar: some ToolbarContent {
         ToolbarItem(placement: .topBarTrailing) { tagMenu }
         ToolbarItem(placement: .topBarTrailing) {
-            Button { showMap = true } label: { ThemedIcon(Theme.Icon.knowledgeMap) }
+            Button { showMap = true } label: { ToolbarIcon(Theme.Icon.knowledgeMap) }
+                .tint(.primary)
                 .accessibilityLabel("Knowledge Map")
                 .accessibilityIdentifier("kb.map")
         }
@@ -788,6 +788,9 @@ struct KnowledgeDetailView: View {
     @State private var litArtifact: Int?
     @State private var artifactWatchOwner = UUID()
     @State private var watchedRecording: UUID?
+    /// The meeting whose Persona role this page follows (`HubMeetingAttendance`, #28480).
+    @State private var watchedAttendance: UUID?
+    @Environment(\.scenePhase) private var scenePhase
     #endif
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var error: String?
@@ -855,7 +858,7 @@ struct KnowledgeDetailView: View {
                     Section { RecordingPausedNote() }
                 }
                 if let recMeta = d.recordingMeta {
-                    KBRecordingMetaSection(meta: recMeta)
+                    KBRecordingMetaSection(meta: recMeta, recording: recordingUUID)
                 }
                 // A recording that stands for an imported meeting too (#8872): its notes in the app, opened in this one.
                 if let imported = d.importedMeeting {
@@ -1012,6 +1015,10 @@ struct KnowledgeDetailView: View {
             }
         }
         .onDisappear { stopWatchingRecording() }
+        // Back in front: a switch made meanwhile on the web page or the Feishu card shows (the socket's hello does too).
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, let id = watchedAttendance { Task { await HubMeetingAttendance.shared.refresh(id) } }
+        }
         #endif
         .refreshable { await load() }
     }
@@ -1096,9 +1103,11 @@ struct KnowledgeDetailView: View {
                     .accessibilityIdentifier("kb.moment")
             }
             if moments.count > Self.linksShown {
+                // Show All N / Show Less (3.10.1 `.all`, #23900).
                 Button { withAnimation(Theme.Motion.standard) { allMoments.toggle() } } label: {
-                    Text(allMoments ? String(localized: "Collapse") : String(localized: "All \(moments.count) [Knowledge View 7c7192]")).font(Theme.Font.secondaryMedium).lineLimit(1)
+                    DisclosureLabel(kind: .all(moments.count), open: allMoments)
                 }
+                .accessibilityValue(allMoments ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"))
             }
         } header: { sectionHeader(String(localized: "Related \(KBMoments.feedName(moments))"), moments.count) }
     }
@@ -1159,8 +1168,9 @@ struct KnowledgeDetailView: View {
             }
             if matches.count > Self.matchesShown {
                 Button { withAnimation(Theme.Motion.standard) { allMatches.toggle() } } label: {
-                    Text(allMatches ? String(localized: "Collapse") : String(localized: "Show All \(matches.count) Matches")).font(Theme.Font.secondaryMedium).lineLimit(1)
+                    DisclosureLabel(kind: .all(matches.count), open: allMatches)
                 }
+                .accessibilityValue(allMatches ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"))
             }
         } header: {
             HStack(spacing: Theme.Space.sm) {
@@ -1186,8 +1196,9 @@ struct KnowledgeDetailView: View {
             }
             if lines.count > Self.logShown {
                 Button { withAnimation(Theme.Motion.standard) { allLog.toggle() } } label: {
-                    Text(allLog ? String(localized: "Collapse") : String(localized: "Show All \(lines.count) Entries")).font(Theme.Font.secondaryMedium).lineLimit(1)
+                    DisclosureLabel(kind: .all(lines.count), open: allLog)
                 }
+                .accessibilityValue(allLog ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"))
                 .listRowSeparator(.hidden)
             }
         } header: { sectionHeader(String(localized: "Timeline [Knowledge View f1241a]"), lines.count) }
@@ -1213,8 +1224,9 @@ struct KnowledgeDetailView: View {
                                 if open { openKinds.remove(k.rawValue) } else { openKinds.insert(k.rawValue) }
                             }
                         } label: {
-                            Text(open ? String(localized: "Collapse") : String(localized: "All \(group.count) [Knowledge View 1f585d]")).font(Theme.Font.secondaryMedium).lineLimit(1)
+                            DisclosureLabel(kind: .all(group.count), open: open)
                         }
+                        .accessibilityValue(open ? String(localized: "Expanded") : String(localized: "Collapsed [Readiness Card ee6046]"))
                     }
                 } header: { sectionHeader(String(localized: "Linked \(k.title)"), group.count) }
             }
@@ -1440,6 +1452,9 @@ struct KnowledgeDetailView: View {
         }
         detail = response
         error = nil
+        #if os(iOS)
+        startWatchingAttendance(response.detail)
+        #endif
     }
 
     private var recordingUUID: UUID? {
@@ -1474,9 +1489,22 @@ struct KnowledgeDetailView: View {
     }
 
     private func stopWatchingRecording() {
+        if let recID = watchedAttendance {
+            watchedAttendance = nil
+            HubMeetingAttendance.shared.unwatch(recID, by: artifactWatchOwner)
+        }
         guard let recID = watchedRecording else { return }
         watchedRecording = nil
         MeetingArtifacts.shared.unwatch(recID, by: artifactWatchOwner)
+    }
+
+    /// A meeting's Persona role is followed once its detail says it is one (Persona attends it, or it is a meeting),
+    /// unless the hub's recording module is off (#15214), which takes `GET …/live` with it.
+    private func startWatchingAttendance(_ detail: KBDetail) {
+        guard let recID = recordingUUID, watchedAttendance != recID, let meta = detail.recordingMeta,
+              meta.isMeeting || meta.attendance != nil, detail.paused?.isModuleOff != true else { return }
+        watchedAttendance = recID
+        HubMeetingAttendance.shared.watch(recID, by: artifactWatchOwner, api: recordingMediaAPI)
     }
 
     private func openArtifactURL(_ url: URL) {

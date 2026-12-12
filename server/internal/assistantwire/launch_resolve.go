@@ -119,31 +119,54 @@ type LaunchSourcesWire struct {
 
 // ResolvedLaunchWire is the single persisted and preflight-reused snapshot of launch.ResolvedLaunch.
 type ResolvedLaunchWire struct {
-	Machine        wireids.MachineID  `json:"machine_id"`
-	Runtime        string             `json:"runtime"`
-	Channel        string             `json:"channel"`
-	Model          string             `json:"model,omitempty"`
-	Effort         string             `json:"effort,omitempty"`
-	WireModel      string             `json:"wire_model,omitempty"`
-	WireEffort     string             `json:"wire_effort,omitempty"`
-	Folded         bool               `json:"folded,omitempty"`
-	Tier           proto.EdgeTier     `json:"tier,omitempty"`
-	Speed          string             `json:"speed,omitempty"`
-	Host           string             `json:"host,omitempty"`
-	Workdir        string             `json:"workdir,omitempty"`
-	Branch         string             `json:"branch,omitempty"`
-	Capability     string             `json:"capability"`
-	Outbound       string             `json:"outbound"`
-	PlanThen       string             `json:"plan_then,omitempty"`
-	LegacyLauncher string             `json:"legacy_launcher,omitempty"`
-	LegacyMode     string             `json:"legacy_mode"`
-	ConfiguredMode string             `json:"configured_mode,omitempty"`
-	ParentMachine  wireids.MachineID  `json:"parent_machine,omitempty"`
-	ParentSession  wireids.SessionID  `json:"parent_session,omitempty"`
-	Todo           string             `json:"todo_id,omitempty"`
-	Preset         string             `json:"preset,omitempty"`
-	Sources        LaunchSourcesWire  `json:"sources"`
-	Notices        []LaunchNoticeWire `json:"notices,omitempty"`
+	Machine           wireids.MachineID  `json:"machine_id"`
+	Runtime           string             `json:"runtime"`
+	Agent             string             `json:"agent,omitempty"`
+	Channel           string             `json:"channel"`
+	Model             string             `json:"model,omitempty"`
+	Effort            string             `json:"effort,omitempty"`
+	WireModel         string             `json:"wire_model,omitempty"`
+	WireEffort        string             `json:"wire_effort,omitempty"`
+	Folded            bool               `json:"folded,omitempty"`
+	Tier              proto.EdgeTier     `json:"tier,omitempty"`
+	Speed             string             `json:"speed,omitempty"`
+	Host              string             `json:"host,omitempty"`
+	Workdir           string             `json:"workdir,omitempty"`
+	Branch            string             `json:"branch,omitempty"`
+	Capability        string             `json:"capability"`
+	Outbound          string             `json:"outbound"`
+	PlanThen          string             `json:"plan_then,omitempty"`
+	LegacyLauncher    string             `json:"legacy_launcher,omitempty"`
+	LegacyMode        string             `json:"legacy_mode"`
+	ConfiguredMode    string             `json:"configured_mode,omitempty"`
+	ParentMachine     wireids.MachineID  `json:"parent_machine,omitempty"`
+	ParentSession     wireids.SessionID  `json:"parent_session,omitempty"`
+	Todo              string             `json:"todo_id,omitempty"`
+	Preset            string             `json:"preset,omitempty"`
+	RequestedPreset   string             `json:"requested_preset,omitempty"`
+	PresetDisplayName string             `json:"preset_display_name,omitempty"`
+	ActualModel       string             `json:"actual_model,omitempty"`
+	Sources           LaunchSourcesWire  `json:"sources"`
+	Notices           []LaunchNoticeWire `json:"notices,omitempty"`
+}
+
+// TaskCardBody carries a task wake or the launch binding recorded before its session exists.
+type TaskCardBody struct {
+	Wake              string `json:"wake,omitempty"`
+	Reason            string `json:"reason,omitempty"`
+	Preset            string `json:"preset,omitempty"`
+	PresetDisplayName string `json:"preset_display_name,omitempty"`
+	Agent             string `json:"agent,omitempty"`
+	Runtime           string `json:"runtime,omitempty"`
+	Launcher          string `json:"launcher,omitempty"`
+}
+
+// TaskCardBody projects the available launch information onto a pending task card.
+func (r ResolvedLaunchWire) TaskCardBody() TaskCardBody {
+	return TaskCardBody{
+		Preset: r.Preset, PresetDisplayName: r.PresetDisplayName,
+		Agent: r.Agent, Runtime: r.Runtime, Launcher: r.LegacyLauncher,
+	}
 }
 
 // SwappedLauncher reports whether launch resolution replaced the requested or default launcher with another one.
@@ -242,6 +265,15 @@ func (r ResolvedLaunchWire) DefaultsInput() LaunchDefaultsInput {
 
 // SameExplicitChoices reports whether r and other agree on every dimension explicitly requested by the caller.
 func (r ResolvedLaunchWire) SameExplicitChoices(other ResolvedLaunchWire) bool {
+	if proto.IsAgyAccountLauncher(r.LegacyLauncher) && (r.Machine != other.Machine || r.LegacyLauncher != other.LegacyLauncher) {
+		return false
+	}
+	if r.Machine != other.Machine {
+		name, _ := proto.ShellChannelLauncher(r.Channel)
+		if proto.IsAgyAccountLauncher(name) || r.Channel == proto.NativeChannel("agy") {
+			return false
+		}
+	}
 	sameLegacy := r.LegacyLauncher != "" && r.LegacyLauncher == other.LegacyLauncher
 	if r.Sources.Runtime == "explicit" && r.Runtime != other.Runtime && !(sameLegacy && (r.Runtime == "unknown" || other.Runtime == "unknown")) {
 		return false
@@ -405,6 +437,7 @@ type LaunchFactsSnapshot struct {
 	Caller                    LaunchCallerInput         `json:"caller"`
 	EffectiveHost             string                    `json:"effective_host,omitempty"`
 	DeferNoModeExplicitEffort bool                      `json:"defer_no_mode_explicit_effort,omitempty"`
+	RequireCompatibleEffort   bool                      `json:"require_compatible_effort,omitempty"`
 }
 
 // LaunchResolveInput carries everything launchadapt.ResolveDraft needs to run launch.Resolve and wire the result.

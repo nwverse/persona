@@ -1,4 +1,12 @@
 import { LengthMetrics } from '@kit.ArkUI';
+import type { CollaborationCall } from '../core/CollaborationTranscript';
+import { collaborationRoleLabel } from '../core/CollaborationRoles';
+import { otherEngineName } from '../core/AssistantModelSwitchLogic';
+import { replyModelName } from '../core/EngineSwitch';
+import type { ClientModel } from '../models/ClientModel';
+import { ButtonStyles } from '../design/Controls';
+import { DisclosureChevron } from './Disclosure';
+import { HandoffActions, HandoffText } from './CompactHandoffPanel';
 import {
   formatWorkflowDuration,
   workflowAgentDetail,
@@ -35,6 +43,148 @@ function formatCompactTokens(tokens: number): string {
   if (tokens < 1000) return String(tokens) + ' tok';
   if (tokens < 1000000) return (tokens / 1000).toFixed(tokens >= 10000 ? 0 : 1) + 'k tok';
   return (tokens / 1000000).toFixed(1) + 'M tok';
+}
+
+@ComponentV2
+export struct CollaborationRoleRow {
+  @Require @Param call: CollaborationCall;
+  @Require @Param model: ClientModel;
+  @Require @Param identity: string;
+  @Require @Param current: () => boolean;
+  @Param canAct: boolean = false;
+  @Event onOpenAgent: (machine: string, session: string) => void = () => {};
+  @Local private open: boolean = false;
+
+  aboutToAppear(): void {
+    // The display name falls back through the owning Assistant's catalog, so ask for it once when the card appears.
+    if (this.model.chatCollaborationRolesEnabled() && !this.model.collaborationRoleCatalog) {
+      void this.model.loadCollaborationRoles();
+    }
+  }
+
+  /** Recorded display name first, then the role catalog, then the handle, then the generic collaborator label. */
+  private roleMention(): string {
+    const label = collaborationRoleLabel(this.call.handle, this.call.presetDisplayName,
+      this.model.collaborationRoleCatalog);
+    if (!label) return tr('collab_transcript_collaborator');
+    return label.startsWith('@') ? label : '@' + label;
+  }
+
+  private stateKey(): string {
+    return this.call.status === 'running' ? 'working' : this.call.status === 'failed' ? 'work_tool_failed' : 'done';
+  }
+
+  private titleText(): string {
+    return this.call.description || this.roleMention();
+  }
+
+  private execution(): string {
+    const speed = this.call.speed === 'fast' ? tr('collab_transcript_speed_fast') :
+      this.call.speed === 'standard' ? tr('collab_transcript_speed_standard') : this.call.speed;
+    const engine = this.call.engine ? (otherEngineName(this.call.engine) || this.call.engine) : '';
+    return [engine, replyModelName(this.call.model), speed].filter(value => !!value).join(' · ');
+  }
+
+  private statusColor(): ResourceColor {
+    return this.call.status === 'failed' ? Colors.danger :
+      this.call.status === 'running' ? Colors.working : Colors.positive;
+  }
+
+  private statusIcon(): Resource {
+    return this.call.status === 'failed' ? $r('sys.symbol.exclamationmark_circle_fill') :
+      this.call.status === 'running' ? $r('sys.symbol.clock') : $r('sys.symbol.checkmark_circle_fill');
+  }
+
+  @Builder header() {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Row({ space: Tokens.spaceS }) {
+        SymbolGlyph(this.statusIcon()).fontSize('15vp').fontColor([this.statusColor()]).flexShrink(0)
+        Column({ space: Tokens.spaceXxs }) {
+          Text(this.titleText())
+            .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+          Row({ space: Tokens.spaceXs }) {
+            Text(this.roleMention())
+              .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.link)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.execution()) {
+              Text('· ' + this.execution())
+                .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontColor(Colors.secondary)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+            }
+          }.width('100%').alignItems(VerticalAlign.Center)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Text(tr(this.stateKey()))
+          .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(this.statusColor())
+          .maxLines(1)
+        DisclosureChevron({ open: this.open })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .constraintSize({ minHeight: Tokens.controlTouch })
+      .padding(Tokens.spaceS)
+    }
+    .width('100%')
+    .padding(0)
+    .backgroundColor(Color.Transparent)
+    .accessibilityText([this.titleText(), this.roleMention(), this.execution(), tr(this.stateKey())]
+      .filter((value: string): boolean => !!value).join(' · '))
+    .accessibilityStateDescription(tr(this.open ? 'control_expanded' : 'control_collapsed'))
+    .onClick((): void => { this.open = !this.open; })
+    .id('chat.collaboration.toggle.' + this.identity)
+  }
+
+  build() {
+    Column({ space: 0 }) {
+      this.header()
+      if (this.open) {
+        Divider().color(Colors.divider)
+        Column({ space: Tokens.spaceXs }) {
+          if (this.call.description) HandoffText({ value: this.call.description, tone: Colors.ink })
+          if (this.execution()) HandoffText({ value: this.execution() })
+          if (this.call.resultText) HandoffText({ value: this.call.resultText, selectable: true })
+          ForEach(this.call.reports, (report: string) => {
+            HandoffText({ value: report, selectable: true })
+          }, (report: string, index: number) => this.identity + ':' + String(index) + ':' + report)
+          if (this.canAct && this.call.session) {
+            Button(tr('collab_transcript_open_agent'))
+              .attributeModifier(ButtonStyles.quiet)
+              .onClick(() => { if (this.current()) this.onOpenAgent(this.call.machine, this.call.session); })
+          }
+          if (this.canAct && this.call.todo && this.call.status !== 'running') {
+            HandoffActions({ model: this.model, todo: this.call.todo,
+              machine: this.call.machine || this.model.selected.machine, current: this.current })
+          }
+        }
+        .width('100%')
+        .padding({ left: Tokens.inset, right: Tokens.inset, top: Tokens.spaceXs, bottom: Tokens.inset })
+        .alignItems(HorizontalAlign.Start)
+      }
+    }
+    .width('100%')
+    .backgroundColor(Colors.subtle)
+    .border({ width: Tokens.divider, color: Colors.divider, radius: Tokens.radiusControl })
+    .clip(true)
+    .id('chat.collaboration.' + this.identity)
+  }
 }
 
 @ComponentV2

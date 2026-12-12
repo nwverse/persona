@@ -384,6 +384,47 @@ func TestAgentCommunicationReadRechecksAfterVisibility(t *testing.T) {
 	}
 }
 
+func TestAgentCommunicationUserRecipientCanonicalDM(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, canonical string
+		scope               connectorwire.OutboundChatScope
+	}{
+		{"verified owner DM", "user-dm", "200002", connectorwire.OutboundChatScopeOwnerDM},
+		{"not canonical", "bad-not canonical", "other_chat", connectorwire.OutboundChatScopeOwnerDM},
+		{"group alias", "bad-group alias", "200002", connectorwire.OutboundChatScopeGroup},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, st, c, g := communicationFixture(t)
+			g.Messages.Delegation.Recipients = []string{"100001"}
+			if err := st.PutSetting(t.Context(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2, Authorizations: []StandingAuthorization{g}}); err != nil {
+				t.Fatal(err)
+			}
+			c.prepareFn = func(_ context.Context, req connector.OutboundPrepare) (connector.OutboundPrepareResult, error) {
+				if req.Target != "100001" {
+					t.Errorf("prepare target=%q", req.Target)
+				}
+				return connector.OutboundPrepareResult{Supported: true, CanonicalTarget: tc.canonical, Options: []connector.OutboundOption{{
+					OptionKey: "user", Identity: connectorwire.OutboundIdentityUser, ChatScope: tc.scope, ResolvedTarget: "200002",
+				}}}, nil
+			}
+			out, err := communicationSend(t, h, "100001", tc.id)
+			if tc.id != "user-dm" {
+				if err == nil || !strings.Contains(err.Error(), "no verified sender") || len(c.sentList()) != 0 {
+					t.Fatalf("err=%v sent=%+v", err, c.sentList())
+				}
+				return
+			}
+			if sent := c.sentList(); err != nil || !strings.Contains(out, `"sent":true`) || len(sent) != 1 || sent[0].Target != "100001" || sent[0].ResolvedTarget != "200002" {
+				t.Fatalf("out=%s err=%v sent=%+v", out, err, sent)
+			}
+			var auditTarget map[string]string
+			if len(st.audit) != 1 || json.Unmarshal(st.audit[0].Target, &auditTarget) != nil || auditTarget["chat"] != "200002" || auditTarget["recipient"] != "100001" {
+				t.Fatalf("audit=%+v", st.audit)
+			}
+		})
+	}
+}
+
 func TestAgentCommunicationDelegationScopeAndLegacyTarget(t *testing.T) {
 	now := time.Now().UTC()
 	for _, target := range []string{"", agentCommunicationLegacyTarget} {
