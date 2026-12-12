@@ -400,6 +400,12 @@ var movedClusters = []struct {
 	// declares Routes (its alias of assistantwire.Routes), which the package exports too.
 	{"assistant", "assistant/remoteimagehttp", []string{"remote_image"}, []string{"queryURL", "writeRemoteImage",
 		"writeRemoteImageError"}},
+	// The shared resources (#7891, #13110): the lease queue on resource_leases, the mirror of the external runner's
+	// queue, the routes under /api/v1/resources, the resource_* tools and the refresh loop, a component on
+	// platform.Base. The root keeps the file's name, resource_queue.go, for its side (the accessor, the Host adapter and
+	// the forwarders under the old names), so the row has no prefix. It lists the set's own top-level names that left;
+	// the rest were Service methods, which the check does not read, or names the root keeps as forwarders.
+	{"assistant", "assistant/sharedresources", nil, []string{"resourceDB", "resourceParams"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
