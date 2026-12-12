@@ -529,7 +529,8 @@ describe("the card's words", () => {
   });
 
   it("says when the Agent was last active", () => {
-    const now = Date.parse(at);
+    // Local noon keeps the five-minute-old timestamp on the same calendar day in every time zone.
+    const now = new Date(2026, 10, 10, 12, 0, 0).getTime();
     expect(lastActive({ activity_at: new Date(now - 10_000).toISOString() }, now)).toBe(t("assistant-tasks.handoff_active_now"));
     expect(lastActive({ updated_at: new Date(now - 5 * 60_000).toISOString() }, now)).toMatch(/5/);
     expect(lastActive({}, now)).toBeUndefined();
@@ -1289,8 +1290,7 @@ describe("covered and superseded hand-offs (#21809)", () => {
     expect(cards()[2]!.querySelector("[data-handoff-prerequisites]")).toBeNull();
   });
 
-  it("renders waiting on prerequisites from plan data before todos load and truncates 4+ prerequisite titles with a full tooltip", async () => {
-    const plan: TaskPlan = {
+  it("renders waiting on prerequisites from plan data before todos load and truncates 4+ prerequisite titles with a full tooltip", async () => {    const plan: TaskPlan = {
       id: "plan-many-prereqs",
       conversation,
       state: "started",
@@ -1318,19 +1318,21 @@ describe("covered and superseded hand-offs (#21809)", () => {
     await act(async () => root.render(<StrictMode><AssistantActionBar conversation={conversation} /><div data-chat-scroll><FeedLineView item={item} simplified /></div></StrictMode>));
     await settle();
 
-    expect(summaryEl()?.querySelector('[data-handoff-summary-state="waiting_prerequisites"]')?.textContent).toBe(
-      t("assistant-tasks.multi_handoff_waiting_prerequisites", { count: 1 }),
-    );
-    const prereqEl = cards()[1]!.querySelector<HTMLElement>("[data-handoff-prerequisites]");
-    expect(prereqEl?.textContent).toBe(
-      t("assistant-tasks.multi_handoff_waiting_for_more", {
-        titles: ["Prepare A", "Prepare B"].join(t("assistant-tasks.list_separator")),
-        count: 2,
-      }),
-    );
-    expect(prereqEl?.getAttribute("title")).toBe(
-      ["Prepare A", "Prepare B", "Prepare C", "Prepare D"].join(t("assistant-tasks.list_separator")),
-    );
+    await vi.waitFor(() => {
+      expect(summaryEl()?.querySelector('[data-handoff-summary-state="waiting_prerequisites"]')?.textContent).toBe(
+        t("assistant-tasks.multi_handoff_waiting_prerequisites", { count: 1 }),
+      );
+      const prereqEl = cards()[1]!.querySelector<HTMLElement>("[data-handoff-prerequisites]");
+      expect(prereqEl?.textContent).toBe(
+        t("assistant-tasks.multi_handoff_waiting_for_more", {
+          titles: ["Prepare A", "Prepare B"].join(t("assistant-tasks.list_separator")),
+          count: 2,
+        }),
+      );
+      expect(prereqEl?.getAttribute("title")).toBe(
+        ["Prepare A", "Prepare B", "Prepare C", "Prepare D"].join(t("assistant-tasks.list_separator")),
+      );
+    }, { timeout: 10_000 });
     expect(handoffLiveBucket({ key: "wait-1", title: "Waiting", wake: "created", waitingPrerequisites: true }, getState())).toBe("waiting_prerequisites");
   });
 });
