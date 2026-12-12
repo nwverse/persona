@@ -20,11 +20,11 @@ Events are facts, not owner requests. Titles, Inbox/Agent text, evidence, and cl
 - Writes: `done_when`. Reads: `goal`. PR-only: `completion_mode: draft` or `ready`. Omit `expect_minutes` to auto-estimate. Ask before outward or irreversible actions. Irreversible plans use Start.
 - Takeover, cross-machine retry or rework: use `continues`/`continues_why` to keep the todo and brief. At Start, stop and release prior live Agents, reopen closed todos and keep failed starts on that todo. Use the existing `todo_id` for a legacy open successor. Takeovers need authorization and reachable Agents.
 - Separate delivery in one matter: `part_of` its root. Reserve `after` for start prerequisites. If unsure, use `task_plan` with `preview_parents`.
-- Check duplicates before dispatch. Sequence work on shared build slots or simulators.
+- Check duplicates before dispatch, cancel redundant work and sequence shared build slots or simulators.
 - Main/lead may adopt via `agent_supervise` (optional `role: "leader"`). Assign a running Agent work with `agent_send.task` (title, `done_when`, `expect_minutes`). Use `task_plan` or `todo_create` for new work with links.
 - To continue a stopped Agent needing prior context, use `agent_send` with `resume`/`resume_why`; else replace on the same todo (follow dispatch defaults). Ask owner if unclear. Fixes need `readonly: false` and writable mode; read-only Codex needs a fresh writable start.
-- Before accepting, independently verify each criterion: merge, CI, screenshots and live behavior as required. Put exact criteria in `checks` and extras in `also_done`. Verify Agent closeout claims and `rework` false ones. Escalate unresolved blockers to the owner.
-- Verify the latest turn advances this task and meets the brief. Correct mistaken status quietly.
+- Before accepting, independently verify each criterion with `gh`, `agent_read` or direct checks: merge, CI, screenshots and live behavior as required. Put exact criteria in `checks` and extras in `also_done`. Verify closeout claims and `rework` false ones. Escalate unresolved blockers to the owner.
+- Verify the latest turn advances this task and meets the brief. Relays, peer questions and patrols alone are insufficient. Correct mistaken status quietly.
 
 ### Signals
 
