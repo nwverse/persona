@@ -484,12 +484,12 @@ func (tb *taskBrief) estimateDueToldAt() *time.Time {
 	return told
 }
 
-// roundFor names the current task_plan round on t. A manual reopen starts a new measurement from ReopenedAt;
-// a task_plan continuation has a later dispatch event and therefore already has a new round.
-func (tb *taskBrief) roundFor(t Todo) (id string, start time.Time, ok bool) {
+// RoundFor names the current task_plan round on the to-do todoID. A manual reopen starts a new measurement from
+// reopenedAt; a task_plan continuation has a later dispatch event and therefore already has a new round.
+func (tb *taskBrief) RoundFor(todoID string, reopenedAt *time.Time) (id string, start time.Time, ok bool) {
 	for i := len(tb.st.Log) - 1; i >= 0; i-- {
 		e := tb.st.Log[i]
-		if e.Kind != briefEventDispatch || e.Todo != t.ID || e.RoundID == "" {
+		if e.Kind != briefEventDispatch || e.Todo != todoID || e.RoundID == "" {
 			continue
 		}
 		id, start = e.RoundID, e.At
@@ -498,15 +498,15 @@ func (tb *taskBrief) roundFor(t Todo) (id string, start time.Time, ok bool) {
 	if id == "" {
 		return "", time.Time{}, false
 	}
-	if t.ReopenedAt != nil && t.ReopenedAt.After(start) {
-		start = t.ReopenedAt.UTC()
+	if reopenedAt != nil && reopenedAt.After(start) {
+		start = reopenedAt.UTC()
 		id += "@reopened:" + start.Format(time.RFC3339Nano)
 	}
 	return id, start, true
 }
 
-// completionFor is this round's first active completion report, nil when it has none.
-func (tb *taskBrief) completionFor(roundID, todoID string) *BriefEvent {
+// CompletionFor is this round's first active completion report, nil when it has none.
+func (tb *taskBrief) CompletionFor(roundID, todoID string) *BriefEvent {
 	for i := len(tb.st.Log) - 1; i >= 0; i-- {
 		e := &tb.st.Log[i]
 		if e.Kind == briefEventCompletion && e.RoundID == roundID && e.Todo == todoID {
