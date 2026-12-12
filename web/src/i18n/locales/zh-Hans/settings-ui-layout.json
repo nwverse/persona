@@ -1,4 +1,5 @@
 {
+  "canvas_stage_aria": "界面预览画布：按住拖拽可平移，按住 Ctrl 或 Command 滚动滚轮可缩放",
   "conflict_refreshed": "该布局已在其他设备上更新，已为你刷新为最新状态。",
   "conv_menu_preview_empty": "全部菜单项已隐藏",
   "copy_scope_done": "已将布局复制到「{target}」",
@@ -1063,7 +1064,8 @@
   "vis_pinned": "显示",
   "vis_tab_hidden": "取消固定",
   "vis_tab_pinned": "固定",
-  "zoom_fit": "点击恢复自适应比例",
+  "zoom_fit": "适应画布并居中复位（重置缩放与位置）",
+  "zoom_fit_aria": "当前缩放 {percent}%，点击适应画布并居中复位",
   "zoom_in": "放大预览",
   "zoom_out": "缩小预览"
 }
