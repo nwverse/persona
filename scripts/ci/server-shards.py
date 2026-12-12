@@ -101,7 +101,7 @@ def phase_span(phase):
 
 
 def listing_phase(package, group=None):
-    """Stable phase names used by the memory analysis: assistant groups are numbered 0..k, hub and voice have their
+    """Stable phase names used by the memory analysis: assistant groups are numbered 0..5, hub and voice have their
     own names, and any other giant package gets a sanitized basename."""
     if package == go_partitions.ASSISTANT_PACKAGE:
         label = getattr(group, "label", group)

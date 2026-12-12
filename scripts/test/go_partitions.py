@@ -50,8 +50,8 @@ TEST_NAME = re.compile(r"(?:Test|Example|Fuzz)\w*")
 MAX_PATTERN = 100_000
 
 # The assistant root package's shard tags (server/internal/archguard/assistant_shard_test.go) split its tagged test
-# files into exclusive clusters. Group 0 is implicit: `-tags assistant_shard` compiles the untagged files only. The
-# tuples below are groups 1..k; this is the single constant to change when compile measurements choose another k.
+# files into exclusive clusters. Group 0 uses `-tags assistant_shard` to compile only the untagged test files.
+# Compile measurements confirmed the five groups below for the fourteen tagged clusters.
 # Every cluster must occur exactly once; assistant_tag_group_specs validates that against the Go source and refuses
 # to run if the two disagree, rather than silently compiling the whole package.
 ASSISTANT_PACKAGE = "./internal/assistant"
@@ -119,7 +119,7 @@ def validate_shard_groups(clusters, groups):
 
 
 def assistant_tag_group_specs(source_path=ASSISTANT_SHARD_SOURCE):
-    """(label, tags) for group 0 and the configured groups 1..k. The labels are log/phase suffixes; the tags always
+    """(label, tags) for group 0 and the five tagged groups. The labels are log/phase suffixes; the tags always
     include assistant_shard and one assistant_<cluster> per cluster in the group."""
     clusters = parse_shard_clusters(Path(source_path).read_text(encoding="utf-8"))
     groups = validate_shard_groups(clusters, ASSISTANT_SHARD_GROUPS)

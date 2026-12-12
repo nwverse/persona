@@ -560,9 +560,10 @@ Fuzz and Example functions, and accepts only the clusters above in that form (af
 prefix: `workspace_`, `decision_` and `plan_` files are todo tests, and some prefixes (`agent_`, `owner_`) are
 split between clusters. For a new test file, copy the tag of the existing test files that share the longest name
 prefix with it, or leave it untagged: every shard then compiles it, slower but complete. A shard build that fails because a test uses a helper from another
-cluster's file fails loudly at compile time; move the helper into that cluster's testkit file. Hosted CI compiles
-these groups serially instead of building the whole test package in one compiler process. Group 0 uses
-`-tags assistant_shard` and runs the untagged tests. Groups 1..k each add one configured set of
+cluster's file fails loudly at compile time; move the helper into that cluster's testkit file.
+
+Hosted CI compiles six groups in sequence. Group 0 uses `-tags assistant_shard` and runs the untagged tests.
+Compile measurements confirmed the split of the fourteen clusters into five tagged groups. Groups 1–5 each add a set of
 `assistant_<cluster>` tags and run only the test names in that listing that were not in group 0, so untagged tests
 run once and the exact `-run` sets are disjoint. `scripts/test/go_partitions.py` parses `assistantShardClusters` and
 requires the configured groups to contain every cluster exactly once; a missing, extra or repeated cluster stops the
