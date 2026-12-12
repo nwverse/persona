@@ -586,8 +586,9 @@ type AssistantContext struct {
 	// BackgroundStarted: for the main conversation, once: that legacy supervisor's id, when it began following old tasks.
 	Background        bool
 	BackgroundStarted string
-	// Direct: the direct prompt profile's main conversation (assistant/context_direct): the marker and Snapshot
-	// (RenderSnapshotDirect) only, in Language ("" is Chinese).
+	// Direct: the direct prompt profile's main conversation or, under the same profile, a direction leader
+	// (assistant/context_direct): the marker (with LeaderName and LeaderStatus for a leader) and Snapshot
+	// (RenderSnapshotDirect, with a leader's rulebooks and decisions) only, in Language ("" is Chinese).
 	Direct bool
 	// ToneCard: the conversation's tone card (RenderToneCard), "" for none. A section of its own under a fixed heading,
 	// so the node's section diff sends it again only when it changes: Claude keeps a resumed conversation's system

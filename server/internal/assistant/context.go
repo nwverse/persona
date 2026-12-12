@@ -44,6 +44,10 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	// The direct prompt profile's main conversation (settings directPromptOn): the direct snapshot, with memory and
 	// topics left to the tools (docs/assistant/assistant.md "Prompt profiles").
 	direct := !background && s.settings(ctx).directPromptOn() && s.isMain(ctx, p.SessionID)
+	// A direction leader under the same profile (leaderDirect): its role line, the direct snapshot of its own scope, and
+	// the owner's rulebooks and decisions for it; its role policy and direction notes stay in its system prompt exactly
+	// as under the standard profile.
+	leaderDirect := !background && !direct && s.settings(ctx).directPromptOn() && s.isLeader(ctx, p.SessionID)
 	snapshot := ""
 	var revision int64
 	cleanRound := s.schedule().CleanRoundSession(p.SessionID)
@@ -69,7 +73,13 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		snapshot, revision = s.contextSnapshotRev(ctx, s.snapshotScope(ctx, p.SessionID), background, s.isMain(ctx, p.SessionID), mainKnown, func() string {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
-		if !direct {
+		switch {
+		case direct: // memory and topics are read with the tools
+		case leaderDirect:
+			// The owner's rules and decisions for the direction stay; memory, project notes and topics are read with the tools.
+			snapshot = appendSnapshotSection(snapshot, s.leaderRulebooksSectionWith(ctx, p.MachineID, p.SessionID, dedup))
+			snapshot = appendSnapshotSection(snapshot, s.leaderDecisionsSection(ctx, p.MachineID, p.SessionID))
+		default:
 			snapshot = s.withStandingMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
 			snapshot = appendSnapshotSection(snapshot, s.entityMemorySectionWith(ctx, p.MachineID, p.SessionID, p.Query, dedup))
 			snapshot = s.withLeaderMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
@@ -81,7 +91,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	s.live.turnRecall.BeginTurn(p.SessionID, dedup)
 	modelLed := s.modelLedOrchestration(ctx)
 	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), ModelLed: modelLed, Autonomous: s.autonomousOrchestration(ctx), Snapshot: snapshot, Owner: s.owner(ctx),
-		Main: s.isMain(ctx, p.SessionID), Leader: s.isLeader(ctx, p.SessionID), Background: background, Direct: direct, Language: answerLanguage(s.hello(ctx).Locale)}
+		Main: s.isMain(ctx, p.SessionID), Leader: s.isLeader(ctx, p.SessionID), Background: background, Direct: direct || leaderDirect, Language: answerLanguage(s.hello(ctx).Locale)}
 	_, c.ToneCard, _ = s.toneSessionBlock(ctx, p.MachineID, p.SessionID, nil, true) // its own section, sent again only when it changes (H4)
 	switch {
 	case c.Main:
@@ -256,6 +266,10 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 		if cfg.directPromptOn() { // the direct prompt profile's main conversation: the time and what needs the owner
 			return prompts.RenderSnapshotDirect(out, out.Language), cs.rev.readLive(func() {})
 		}
+	}
+	if !main && !background && scope != "" && cfg.directPromptOn() && s.isLeader(ctx, scope) {
+		// A direction leader under the direct prompt profile: the direct snapshot of what its own scope shows.
+		return prompts.RenderSnapshotDirect(livesnapshot.Scope(out, scope), out.Language), cs.rev.readLive(func() {})
 	}
 	if cfg.collaborationRolesOn() {
 		s.addSnapshotRoles(ctx, &out)
