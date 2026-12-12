@@ -285226,6 +285226,41 @@
       },
       "extractionState": "manual"
     },
+    "Working · %lld steps": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Working · %1$lld step"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Working · %1$lld steps"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "処理中 · %1$lld ステップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在处理 · %1$lld 步"
+          }
+        }
+      }
+    },
     "Working…": {
       "localizations": {
         "en": {

@@ -1,4 +1,4 @@
-package assistant
+package models
 
 import (
 	"context"
@@ -9,20 +9,20 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // Launcher start options belong to the manager: the hub relays the request,
 // and the manager checks the machine's trust and hub-configured launcher before
 // asking its node. Client query parameters cannot vouch for a launcher.
-func (s *Service) workSessionStartOptions(w http.ResponseWriter, r *http.Request) {
+func (c *Component) workSessionStartOptions(w http.ResponseWriter, r *http.Request) {
 	mid := r.PathValue("mid")
 	var listed struct {
-		Devices  []Device `json:"devices"`
-		Complete bool     `json:"complete"`
-		Others   []string `json:"others"`
+		Devices  []assistantwire.Device `json:"devices"`
+		Complete bool                   `json:"complete"`
+		Others   []string               `json:"others"`
 	}
-	if err := s.call(r.Context(), DeviceAll, DeviceDevicesList, map[string]any{}, &listed); err != nil {
+	if err := c.host.Call(r.Context(), assistantwire.DeviceAll, assistantwire.DeviceDevicesList, map[string]any{}, &listed); err != nil {
 		apierr.Call(w, err)
 		return
 	}
@@ -30,20 +30,20 @@ func (s *Service) workSessionStartOptions(w http.ResponseWriter, r *http.Request
 		apierr.WriteCode(w, http.StatusConflict, "machine_pending", errors.New("Confirm this computer before starting a session."))
 		return
 	}
-	if !slices.ContainsFunc(listed.Devices, func(d Device) bool { return d.ID == mid }) {
-		apierr.Write(w, http.StatusNotFound, models.ErrUnknownMachine)
+	if !slices.ContainsFunc(listed.Devices, func(d assistantwire.Device) bool { return d.ID == mid }) {
+		apierr.Write(w, http.StatusNotFound, ErrUnknownMachine)
 		return
 	}
 	name := r.PathValue("name")
 	params := map[string]any{"name": name}
-	if l, configured := s.models().ConfiguredLauncher(r.Context(), mid, name); configured {
+	if l, configured := c.ConfiguredLauncher(r.Context(), mid, name); configured {
 		params["configured"] = true
 		params["configured_agent"] = l.AgentType
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 85*time.Second)
 	defer cancel()
 	var opts json.RawMessage
-	if err := s.call(ctx, mid, "session.start.options", params, &opts); err != nil {
+	if err := c.host.Call(ctx, mid, "session.start.options", params, &opts); err != nil {
 		apierr.Call(w, err)
 		return
 	}
@@ -52,6 +52,7 @@ func (s *Service) workSessionStartOptions(w http.ResponseWriter, r *http.Request
 	_, _ = w.Write(opts)
 }
 
-func (s *Service) workSessionStartRoutes() {
-	s.handle("GET /api/v1/machines/{mid}/launchers/{name}/start-options", s.workSessionStartOptions)
+// WorkSessionStartRoutes registers GET /api/v1/machines/{mid}/launchers/{name}/start-options (workSessionStartOptions).
+func (c *Component) WorkSessionStartRoutes() {
+	c.host.Handle("GET /api/v1/machines/{mid}/launchers/{name}/start-options", c.workSessionStartOptions)
 }

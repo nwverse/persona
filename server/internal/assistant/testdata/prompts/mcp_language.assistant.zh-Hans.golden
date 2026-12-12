@@ -223,7 +223,7 @@
   },
   {
     "name": "schedule_followup",
-    "description": "Wake later; `new_conversation: true`: own chat. Wakes reset hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. `every`: 5m-7d (once; never chain) or 5-field `cron` in user's zone (\u003e=5m; aliases; 0/7=Sun, day OR; check next runs). `until`: no bare clock time.\n\nInherits Main launcher/model/effort; overrides need own chat; permission mode unchanged. `fresh_each_run: true`: new chat/run + state note.\n\nRecurring supervised work: `todo_id` (omit=keep, \"\"=clear; one-shots refuse). From run 2 progress = new answers/tool calls (not waits/repeats), criterion changes or reports; long stalls ask Change approach / Keep waiting even with `push: asked`; `stall_policy: keep_waiting` requires `waiting_kind=external` (\u003c=72h). Recurring (`every`/`cron`/one-off promotion/recurring edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`, server-verified) or audited in `autonomous`; one-offs: no card.",
+    "description": "Wake later; `new_conversation: true`: own chat. Wakes reset hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. `every`: 5m-7d (once; never chain) or 5-field `cron` in user's zone (\u003e=5m; aliases; 0/7=Sun, day OR; check next runs). `until`: no bare clock time.\n\nInherits Main launcher/model/effort; overrides need own chat; permission mode unchanged. `fresh_each_run: true`: new chat/run + state note.\n\nLink with `todo_id` (omit=keep, \"\"=clear). Recurring runs measure progress from run 2 and ask on stalls even with `push: asked`. `stall_policy: keep_waiting` requires `waiting_kind=external` (\u003c=72h). Recurring (`every`/`cron`/promotion/edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`, server-verified) or audited in `autonomous`. One-offs record the linked run without a card.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -4173,8 +4173,6 @@
           "type": "object",
           "required": [
             "kind",
-            "target",
-            "wake",
             "next_actor"
           ],
           "properties": {
@@ -4203,7 +4201,7 @@
                 "internal",
                 "owner"
               ],
-              "description": "internal date: consent; owner: needs_user"
+              "description": "owner: link card by ID or use needs_user"
             },
             "url": {
               "type": "string",

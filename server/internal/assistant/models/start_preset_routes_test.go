@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_conversation
-
-package assistant
+package models
 
 import (
 	"encoding/json"
@@ -8,34 +6,32 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistant/models"
 )
 
 // GET /api/v1/assistant/worker-presets lists runnable presets and marks failed launcher health checks.
 func TestWorkerPresetsRoute(t *testing.T) {
-	s, _ := defaultsHub(t)
+	s, _ := defaultsHubSR(t)
 	ctx := t.Context()
 	const path = "/api/v1/assistant/worker-presets?machine="
-	saveTiers(t, s, map[string]models.ModelTier{
+	saveTiersSR(t, s, map[string]ModelTier{
 		"deep":      {Launcher: "gateway", Model: "gw-deep", Effort: "high", Description: "the deep one"},
 		"elsewhere": {Launcher: "other", Model: "o-1"}, // l4's launcher, not box's
 		"plain":     {Launcher: "claude", Model: "claude-plain"},
 	})
 	resets := time.Now().Add(2 * time.Hour)
-	s.models().RecordHealth(ctx, "box", "gateway", models.HealthResult{Err: "usage limit reached", Source: models.HealthSourceSession,
-		Kind: models.ErrKindUsageLimit, ResetsAt: &resets})
+	s.RecordHealth(ctx, "box", "gateway", HealthResult{Err: "usage limit reached", Source: HealthSourceSession,
+		Kind: ErrKindUsageLimit, ResetsAt: &resets})
 
-	presets := func() map[string]workerPreset {
+	presets := func() map[string]WorkerPreset {
 		t.Helper()
 		rec := request(s, http.MethodGet, path+"box", "")
 		var body struct {
-			Presets []workerPreset `json:"presets"`
+			Presets []WorkerPreset `json:"presets"`
 		}
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &body) != nil {
 			t.Fatalf("code %d: %s", rec.Code, rec.Body.String())
 		}
-		byName := map[string]workerPreset{}
+		byName := map[string]WorkerPreset{}
 		for _, p := range body.Presets {
 			byName[p.Name] = p
 		}
@@ -57,14 +53,14 @@ func TestWorkerPresetsRoute(t *testing.T) {
 		t.Fatalf("unknown machine: code %d", rec.Code)
 	}
 
-	if err := s.store().PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{}); err != nil {
+	if err := s.host.Store().PutSetting(ctx, ModelProfileStateKey, ModelProfileState{}); err != nil {
 		t.Fatal(err)
 	}
 	if rec := request(s, http.MethodGet, path+"box", ""); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"presets":[]}` {
 		t.Fatalf("no profile with Labs off: %d %s", rec.Code, rec.Body.String())
 	}
 	setCollaborationRoles(t, s, true)
-	if got := presets(); got["dev"].Launcher == "" || got[models.SuperviseRole].Launcher == "" {
+	if got := presets(); got["dev"].Launcher == "" || got[SuperviseRole].Launcher == "" {
 		t.Fatalf("standalone presets = %+v", got)
 	}
 }
