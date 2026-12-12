@@ -62,11 +62,12 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	}
 	wire := layoutWire{value: assistantwire.UIPlacementLayout{Owner: row.Value().Owner.Value()}}
 	result.Accept(&wire)
-	encoded, err := json.Marshal(row.With(row.Value().merge(wire.value)))
+	stored := row.Value().merge(wire.value)
+	encoded, err := json.Marshal(row.With(stored))
 	if err != nil {
 		return Record{}, err
 	}
-	return Record{Stored: encoded, Receipt: &assistantwire.UIPlacementReceipt{Layout: wire.value}}, nil
+	return Record{Stored: encoded, Receipt: &assistantwire.UIPlacementReceipt{Layout: stored.wire()}}, nil
 }
 
 // Project returns the effective view for the requested scope using the current recommendation.
