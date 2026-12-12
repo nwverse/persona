@@ -106,6 +106,7 @@ export function WorkbenchStage({
   const pointerHoveredRef = useRef(false);
   const dragRef = useRef<DragSession | null>(null);
   const pinchRef = useRef<PinchSession | null>(null);
+  const pinchResidualTouchRef = useRef(false);
   const activeTouchesRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const suppressClickRef = useRef(false);
   const suppressTimerRef = useRef<number | null>(null);
@@ -195,16 +196,25 @@ export function WorkbenchStage({
         setSpaceHeld(false);
       }
     };
+    const onWindowBlur = () => {
+      releaseSpace();
+      activeTouchesRef.current.clear();
+      pinchRef.current = null;
+      pinchResidualTouchRef.current = false;
+      dragRef.current = null;
+      setIsPanning(false);
+      detachWindowListenersRef.current();
+    };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === "Space") releaseSpace();
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", releaseSpace);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", releaseSpace);
+      window.removeEventListener("blur", onWindowBlur);
     };
   }, [stageViewportRef]);
 
@@ -214,9 +224,14 @@ export function WorkbenchStage({
     (e: PointerEvent) => {
       const el = stageViewportRef.current;
 
+      // Track remaining active touch coordinates even after a pinch drops to 1 finger
+      // so a resumed pinch has fresh coordinates until that finger lifts.
+      if (e.pointerType === "touch" && activeTouchesRef.current.has(e.pointerId)) {
+        activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+
       // Multi-touch pinch zoom + pan
       if (pinchRef.current && activeTouchesRef.current.has(e.pointerId)) {
-        activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (activeTouchesRef.current.size === 2 && pinchRef.current.startDist > 0) {
           const [p1, p2] = Array.from(activeTouchesRef.current.values());
           if (!p1 || !p2) return;
@@ -277,13 +292,29 @@ export function WorkbenchStage({
           pinchRef.current = null;
           setIsPanning(false);
           armSuppressClick();
-          if (!dragRef.current) detachWindowListenersRef.current();
+          // Keep window listeners attached while the remaining finger is still down so its
+          // pointerup/pointercancel removes it from activeTouchesRef cleanly.
+          if (activeTouchesRef.current.size > 0) {
+            pinchResidualTouchRef.current = true;
+          } else if (!dragRef.current) {
+            pinchResidualTouchRef.current = false;
+            detachWindowListenersRef.current();
+          }
         }
         return;
       }
 
       const drag = dragRef.current;
-      if (!drag || drag.pointerId !== e.pointerId) return;
+      if (!drag || drag.pointerId !== e.pointerId) {
+        if (!dragRef.current && !pinchRef.current && activeTouchesRef.current.size === 0) {
+          if (pinchResidualTouchRef.current) {
+            pinchResidualTouchRef.current = false;
+            armSuppressClick();
+          }
+          detachWindowListenersRef.current();
+        }
+        return;
+      }
       const wasActive = drag.active;
       try {
         if (el?.hasPointerCapture?.(e.pointerId)) {
@@ -294,7 +325,9 @@ export function WorkbenchStage({
       }
       dragRef.current = null;
       setIsPanning(false);
-      detachWindowListenersRef.current();
+      if (activeTouchesRef.current.size === 0) {
+        detachWindowListenersRef.current();
+      }
       if (wasActive) {
         armSuppressClick();
       }
@@ -334,6 +367,7 @@ export function WorkbenchStage({
         activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (activeTouchesRef.current.size === 2) {
           dragRef.current = null;
+          pinchResidualTouchRef.current = false;
           const [p1, p2] = Array.from(activeTouchesRef.current.values());
           if (p1 && p2) {
             pinchRef.current = {
