@@ -188,15 +188,16 @@ const (
 	ModelSwitchSkipCodeNoActiveProfile  ModelSwitchSkipCode = "no_active_profile"
 	ModelSwitchSkipCodeBalancedKept     ModelSwitchSkipCode = "balanced_kept"
 	ModelSwitchSkipCodeKeepsItsAgent    ModelSwitchSkipCode = "keeps_its_agent"
+	ModelSwitchSkipCodePinnedDirection  ModelSwitchSkipCode = "pinned_direction"
 )
 
 // ModelSwitchSkipCodes are the values of ModelSwitchSkipCode, in order.
-var ModelSwitchSkipCodes = []ModelSwitchSkipCode{ModelSwitchSkipCodeAlreadyMatches, ModelSwitchSkipCodeIncompatible, ModelSwitchSkipCodeReadOnly, ModelSwitchSkipCodeTriageInUse, ModelSwitchSkipCodeLauncherRequired, ModelSwitchSkipCodeInvalidModel, ModelSwitchSkipCodeNoActiveProfile, ModelSwitchSkipCodeBalancedKept, ModelSwitchSkipCodeKeepsItsAgent}
+var ModelSwitchSkipCodes = []ModelSwitchSkipCode{ModelSwitchSkipCodeAlreadyMatches, ModelSwitchSkipCodeIncompatible, ModelSwitchSkipCodeReadOnly, ModelSwitchSkipCodeTriageInUse, ModelSwitchSkipCodeLauncherRequired, ModelSwitchSkipCodeInvalidModel, ModelSwitchSkipCodeNoActiveProfile, ModelSwitchSkipCodeBalancedKept, ModelSwitchSkipCodeKeepsItsAgent, ModelSwitchSkipCodePinnedDirection}
 
 // Valid reports whether v is one of ModelSwitchSkipCodes.
 func (v ModelSwitchSkipCode) Valid() bool {
 	switch v {
-	case ModelSwitchSkipCodeAlreadyMatches, ModelSwitchSkipCodeIncompatible, ModelSwitchSkipCodeReadOnly, ModelSwitchSkipCodeTriageInUse, ModelSwitchSkipCodeLauncherRequired, ModelSwitchSkipCodeInvalidModel, ModelSwitchSkipCodeNoActiveProfile, ModelSwitchSkipCodeBalancedKept, ModelSwitchSkipCodeKeepsItsAgent:
+	case ModelSwitchSkipCodeAlreadyMatches, ModelSwitchSkipCodeIncompatible, ModelSwitchSkipCodeReadOnly, ModelSwitchSkipCodeTriageInUse, ModelSwitchSkipCodeLauncherRequired, ModelSwitchSkipCodeInvalidModel, ModelSwitchSkipCodeNoActiveProfile, ModelSwitchSkipCodeBalancedKept, ModelSwitchSkipCodeKeepsItsAgent, ModelSwitchSkipCodePinnedDirection:
 		return true
 	}
 	return false
@@ -277,17 +278,43 @@ type ModelSwitchAllResult struct {
 	UndoReceipt   ModelOverrideUndoReceipt `json:"undo_receipt,omitempty"`
 }
 
+// ModelDirectionPin: A model a direction lead pinned for itself and the Agents it starts. Switch all models never
+// changes it.
+type ModelDirectionPin struct {
+	// The direction lead's conversation.
+	DirectionID wireids.SessionID `json:"direction_id"`
+	// A launcher provider, such as launcher.claude.
+	Provider  string    `json:"provider"`
+	Model     string    `json:"model,omitempty"`
+	Effort    string    `json:"effort,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
+}
+
+type ModelDirectionPins struct {
+	Pins []ModelDirectionPin `json:"pins"`
+}
+
+// ModelDirectionPinRequest: the body of PUT /api/v1/model-config/direction-pins/{direction}.
+type ModelDirectionPinRequest struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model,omitempty"`
+	Effort   string `json:"effort,omitempty"`
+}
+
 // modelSwitchAllDefs makes a value of each definition, for tests that read examples by definition name.
 var modelSwitchAllDefs = map[string]func() any{
-	"ModelSwitchSourceModel": func() any { return new(ModelSwitchSourceModel) },
-	"ModelSwitchSource":      func() any { return new(ModelSwitchSource) },
-	"ModelSwitchSources":     func() any { return new(ModelSwitchSources) },
-	"ModelSwitchAllRequest":  func() any { return new(ModelSwitchAllRequest) },
-	"ModelSwitchBinding":     func() any { return new(ModelSwitchBinding) },
-	"ModelSwitchChange":      func() any { return new(ModelSwitchChange) },
-	"ModelSwitchSkipped":     func() any { return new(ModelSwitchSkipped) },
-	"ModelConversationPick":  func() any { return new(ModelConversationPick) },
-	"ModelRoutinePick":       func() any { return new(ModelRoutinePick) },
-	"ModelConversationPicks": func() any { return new(ModelConversationPicks) },
-	"ModelSwitchAllResult":   func() any { return new(ModelSwitchAllResult) },
+	"ModelSwitchSourceModel":   func() any { return new(ModelSwitchSourceModel) },
+	"ModelSwitchSource":        func() any { return new(ModelSwitchSource) },
+	"ModelSwitchSources":       func() any { return new(ModelSwitchSources) },
+	"ModelSwitchAllRequest":    func() any { return new(ModelSwitchAllRequest) },
+	"ModelSwitchBinding":       func() any { return new(ModelSwitchBinding) },
+	"ModelSwitchChange":        func() any { return new(ModelSwitchChange) },
+	"ModelSwitchSkipped":       func() any { return new(ModelSwitchSkipped) },
+	"ModelConversationPick":    func() any { return new(ModelConversationPick) },
+	"ModelRoutinePick":         func() any { return new(ModelRoutinePick) },
+	"ModelConversationPicks":   func() any { return new(ModelConversationPicks) },
+	"ModelSwitchAllResult":     func() any { return new(ModelSwitchAllResult) },
+	"ModelDirectionPin":        func() any { return new(ModelDirectionPin) },
+	"ModelDirectionPins":       func() any { return new(ModelDirectionPins) },
+	"ModelDirectionPinRequest": func() any { return new(ModelDirectionPinRequest) },
 }

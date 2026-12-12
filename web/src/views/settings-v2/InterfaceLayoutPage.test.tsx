@@ -53,6 +53,7 @@ import {
   uIPlacementRevision,
   uIPlacementScope,
   uIPlacementVariantID,
+  type UIPlacementBucket,
   type UIPlacementOp,
   type UIPlacementOwnerRef,
   type UIPlacementPatch,
@@ -1650,48 +1651,27 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     assertValidWireOp(patches[0].operations[0]!);
   });
 
-  it("opens inline Region Quick-Edit Popover on canvas zone click without scrolling Feed, supports quick edits/controls/reset/Esc/outside-click/mutual exclusion, and only scrolls on explicit Full settings click", async () => {
-    const base = makeSnapshot({ withSecondEntry: true, withVariants: true });
-    const sidebarConvRegion = uIPlacementRegionID("core/navigation.sidebar-conversations");
-    const snap: PublicPlacements = {
-      layout: {
-        ...base.layout,
-        baseline: [
-          ...base.layout.baseline,
-          {
-            region_id: sidebarConvRegion,
-            scope: uIPlacementScope("global"),
-            limit: 5,
-            entries: [
-              { id: uIPlacementID("core/navigation.conversation-display"), visibility: "pinned", binding: { hosts: ["web"] } },
-              { id: uIPlacementID("core/navigation.conversation-create"), visibility: "pinned", binding: { hosts: ["web"] } },
-            ],
-          },
-        ],
-        overrides: [
-          {
-            region_id: uIPlacementRegionID("core/conversation.header"),
-            scope: uIPlacementScope("web:regular"),
-            entries: [{ id: TASKS_ID, visibility: "more" }],
-          },
-        ],
-      },
-      recommendation: {
-        ...base.recommendation,
-        baseline: [
-          ...base.recommendation.baseline,
-          {
-            region_id: sidebarConvRegion,
-            scope: uIPlacementScope("global"),
-            limit: 5,
-            entries: [
-              { id: uIPlacementID("core/navigation.conversation-display"), visibility: "pinned", binding: { hosts: ["web"] } },
-              { id: uIPlacementID("core/navigation.conversation-create"), visibility: "pinned", binding: { hosts: ["web"] } },
-            ],
-          },
-        ],
-      },
+  async function openHeaderQuickEdit() {
+    const snap = makeSnapshot({
+      withSecondEntry: true,
+      withVariants: true,
+      headerRegularOverrides: [{
+        region_id: uIPlacementRegionID("core/conversation.header"),
+        scope: uIPlacementScope("web:regular"),
+        entries: [{ id: TASKS_ID, visibility: "more" }],
+      }],
+    });
+    const sidebar: UIPlacementBucket = {
+      region_id: uIPlacementRegionID("core/navigation.sidebar-conversations"),
+      scope: uIPlacementScope("global"),
+      limit: 5,
+      entries: [
+        { id: uIPlacementID("core/navigation.conversation-display"), visibility: "pinned", binding: { hosts: ["web"] } },
+        { id: uIPlacementID("core/navigation.conversation-create"), visibility: "pinned", binding: { hosts: ["web"] } },
+      ],
     };
+    snap.layout.baseline.push(sidebar);
+    snap.recommendation.baseline.push(sidebar);
 
     const { patches } = await seedLivePlacements(snap);
     await act(async () => {
@@ -1699,30 +1679,29 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    // Spy on scrollIntoView of the chat header Feed card
     const headerFeedCard = host.querySelector<HTMLElement>('[data-feed-slot="core/conversation.header"]')!;
     const scrollSpy = vi.fn();
     headerFeedCard.scrollIntoView = scrollSpy;
-
-    // 1. Click Chat Header zone on canvas -> opens uil-region-popover in place, ZERO Feed scroll!
     const headerZone = host.querySelector<HTMLElement>('[data-uil-slot="core/conversation.header"]')!;
-    await act(async () => {
-      headerZone.click();
-    });
+    await act(async () => headerZone.click());
     await flush();
-
     expect(scrollSpy).not.toHaveBeenCalled();
-    const popover = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]');
+    const popover = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
     expect(popover).not.toBeNull();
-    expect(popover!.dataset.popoverRegion).toBe("core/conversation.header");
+    return { patches, headerZone, scrollSpy, popover };
+  }
+
+  it("opens Region Quick-Edit without scrolling the Feed and patches the header limit and variant", async () => {
+    const { patches, popover } = await openHeaderQuickEdit();
+    expect(popover.dataset.popoverRegion).toBe("core/conversation.header");
     expect(document.body.querySelector('[data-testid="uil-quick-popover"]')).toBeNull();
 
     // High-frequency limit stepper & server-offered variant controls appear and emit real PATCHes
-    expect(popover!.querySelector('[data-testid="uil-rpop-limit"]')).not.toBeNull();
-    expect(popover!.querySelector('[data-testid="uil-rpop-variants"]')).not.toBeNull();
+    expect(popover.querySelector('[data-testid="uil-rpop-limit"]')).not.toBeNull();
+    expect(popover.querySelector('[data-testid="uil-rpop-variants"]')).not.toBeNull();
 
     await act(async () => {
-      popover!.querySelector<HTMLButtonElement>('[data-rpop-limit-step="dec"]')!.click();
+      popover.querySelector<HTMLButtonElement>('[data-rpop-limit-step="dec"]')!.click();
     });
     await flush();
     expect(patches).toHaveLength(1);
@@ -1735,7 +1714,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     ]);
 
     await act(async () => {
-      popover!.querySelector<HTMLButtonElement>('[data-rpop-variant="compact"]')!.click();
+      popover.querySelector<HTMLButtonElement>('[data-rpop-variant="compact"]')!.click();
     });
     await flush();
     expect(patches).toHaveLength(2);
@@ -1746,40 +1725,41 @@ describe("InterfaceLayoutPage runtime behavior", () => {
         variant: "compact",
       },
     ]);
+  });
 
-    // Item visibility toggle inside popover emits real set_visibility PATCH; protected entry stays locked
+  it("edits and resets visibility in Region Quick-Edit and keeps the single-control popover mutually exclusive", async () => {
+    const { patches, popover } = await openHeaderQuickEdit();
     await act(async () => {
-      popover!.querySelector<HTMLButtonElement>(`[data-rpop-vis="${CONVERSATION_TASKS}:hidden"]`)!.click();
+      popover.querySelector<HTMLButtonElement>(`[data-rpop-vis="${CONVERSATION_TASKS}:hidden"]`)!.click();
     });
     await flush();
-    expect(patches).toHaveLength(3);
-    expect(patches[2].operations).toEqual([
+    expect(patches).toHaveLength(1);
+    expect(patches[0].operations).toEqual([
       {
         op: "set_visibility",
         target: { region_id: "core/conversation.header", scope: "web:regular", id: CONVERSATION_TASKS },
         visibility: "hidden",
       },
     ]);
-    const protectedRow = popover!.querySelector<HTMLElement>('[data-rpop-row="protected/header.more"]')!;
+    const protectedRow = popover.querySelector<HTMLElement>('[data-rpop-row="protected/header.more"]')!;
     expect(protectedRow.querySelector(".uil-lock-pill")).not.toBeNull();
     expect(protectedRow.querySelectorAll("[data-rpop-vis]")).toHaveLength(0);
 
     // Region Reset inside popover is enabled for modified region and sends clear_override
-    const resetBtn = popover!.querySelector<HTMLButtonElement>('[data-testid="uil-region-popover-reset"]')!;
+    const resetBtn = popover.querySelector<HTMLButtonElement>('[data-testid="uil-region-popover-reset"]')!;
     expect(resetBtn.disabled).toBe(false);
     await act(async () => resetBtn.click());
     await flush();
-    expect(patches).toHaveLength(4);
-    expect(patches[3].operations[0]).toMatchObject({
+    expect(patches).toHaveLength(2);
+    expect(patches[1].operations[0]).toMatchObject({
       op: "clear_override",
       target: { region_id: "core/conversation.header", scope: "web:regular", id: CONVERSATION_TASKS },
       leaf: "visibility",
     });
 
-    // 2. Mutual exclusion with single-control micro-bar (uil-quick-popover)
-    const moreToggle2 = host.querySelector<HTMLButtonElement>('[data-preview-more-toggle="true"]');
-    if (moreToggle2 && !host.querySelector('[data-ui-placement="nav:kb"]')) {
-      await act(async () => moreToggle2.click());
+    const moreToggle = host.querySelector<HTMLButtonElement>('[data-preview-more-toggle="true"]');
+    if (moreToggle && !host.querySelector('[data-ui-placement="nav:kb"]')) {
+      await act(async () => moreToggle.click());
       await flush();
     }
     const kbNavBtn = host.querySelector<HTMLButtonElement>('[data-ui-placement="nav:kb"]')!;
@@ -1810,33 +1790,30 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(getSidebarPrefs().hidden).toContain("home");
     expect(patches).toHaveLength(patchesBeforeNav);
 
-    // 3. Escape closes Region Popover
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     await flush();
     expect(document.body.querySelector('[data-testid="uil-region-popover"]')).toBeNull();
+  });
 
-    // 4. Re-open on Chat Header, then outside pointerdown closes it
-    await act(async () => headerZone.click());
-    await flush();
-    expect(document.body.querySelector('[data-testid="uil-region-popover"]')).not.toBeNull();
+  it("dismisses Region Quick-Edit on outside click or Escape and scrolls only on Full settings", async () => {
+    const { headerZone, scrollSpy } = await openHeaderQuickEdit();
     await act(async () => {
       document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     });
     await flush();
     expect(document.body.querySelector('[data-testid="uil-region-popover"]')).toBeNull();
 
-    // 5. Explicit "Full settings" button closes popover AND scrolls down to Feed card
     await act(async () => headerZone.click());
     await flush();
+    expect(scrollSpy).not.toHaveBeenCalled();
     const fullBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="uil-region-popover-full"]')!;
     await act(async () => fullBtn.click());
     await flush();
     expect(document.body.querySelector('[data-testid="uil-region-popover"]')).toBeNull();
     await vi.waitFor(() => expect(scrollSpy).toHaveBeenCalledTimes(1));
 
-    // 6. Fullscreen behavior: when inspector is open, zone click does NOT open popover; when collapsed, it DOES!
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
     });

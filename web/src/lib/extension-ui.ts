@@ -597,7 +597,7 @@ export function submitValues(view: UIView | null | undefined, values: Record<str
  * drawn for); `settings`: an intent to open its own settings, with optional prefill. The host owns the destination.
  * `ask`: the text for the assistant's main conversation (open_url persona://ask?text=…), taken only from the manager's
  * own subscription pages (`extension` SUBSCRIPTIONS_UI, docs/extensions/subscriptions.md "Pages"); `compose`: the text
- * of one of this extension's own quick prompts, to put in the main conversation's composer without sending it
+ * of one of this extension's own quick prompts, to prefill a new conversation without sending it
  * (open_url persona://compose?prompt=<id>&text=<text>, docs/extensions/extensions.md "Declarative UI").
  */
 export function outcome(

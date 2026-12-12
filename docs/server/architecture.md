@@ -1501,7 +1501,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   The root's integration tests of the views stay in the root while they build a `Service`, reading the views' state
   through its `hooks.go`; the 19 tests that need no root code (the page events' budget, the page preview, the watch
   fixture's draws, the view replies' checks, the importance judge's payload, answers and evaluation, offline and live
-  under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`.
+  under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`. The view
+  errors a conversation's next message tells (`server/internal/assistant/views/view_errors.go`) joined the component
+  later (`server/scripts/assistant_extract/viewerrors.map`): the root's `Context` reads and acks them through two
+  forwarders in `views_wire.go`, and the test of their scrubbing is the component's too.
 - **The schedule component** is `assistant/schedule` (#23799): the scheduler, its tasks, routines, follow-ups and runs,
   the delayed waits that outlive a restart, a task's execution, delivery, grant and consent, quiet runs, streaks and
   failure notices, the `run_if` checks, the wake-ons and the linked to-do's assessment, 27 files moved with the same
@@ -1893,6 +1896,16 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `settings_tool.go` compile unchanged through one-line forwarders in the wire file. The root's integration tests run
   the passes through a whole `Service` and reach them through `hooks.go`; the tests that need no root production code
   are the component's, on a `platformtest.FakeBase`.
+- **The memory merge report** is `assistant/memorymerge` (#7891, #9440): every ten minutes the assistant's computer is
+  asked for its memory-merge runs, and a run the user has not been told about is written into `memory-merge.md` and
+  told in one push. `memory_merge.go` moved with the codemod (`server/scripts/assistant_extract/memorymerge.map` has
+  the replay command and the hand edits). It holds no state, so the `Service` gains no field: `memorymerge_wire.go`'s
+  `memoryMergeLoop`, which `service_run.go` calls, makes it on its `Host` over `platform.Base` and runs its loop. The
+  settings reach it as two values (the assistant's computer and its main conversation), and its push stays in the
+  wire file with its card source (`TellMerged`), so no root type is in its signatures. Its tests are the component's,
+  on a `platformtest.FakeBase`; the root keeps only the test of `TellMerged`'s held push
+  (`TestSuppressedCategoryZeroPushRecordedInNotificationsLog`), and `TestAllAssistantPushesTagCardSource` reads the
+  component's files too.
 - **The conversation attention** is `assistant/convattention` (#7891): the main conversation's silent-round unread
   cache (`persona_settings` `assistant.conversation_attention.v2`), the bounded scan of the conversation's tail that
   classifies a finished revision off the node's read loop (#16214), and the main row's decoration from the cached

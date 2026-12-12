@@ -422,6 +422,8 @@ already put in the knowledge base stays.
 
 ## What it can do (`features`, one switch each in the App)
 
+When a turn ends with a pending question, approval or plan for that request, the bot marks the answer as waiting for the owner and skips the DONE reaction (#30075). With **Questions and approvals** on, use the separate decision card. Existing private and direct-message routing still applies. With the switch off, answer in Persona. Enabling it covers future requests. The answer footer never repeats the choices.
+
 `PUT /api/v1/bots/feishu` changes only the feature keys supplied in `features`; omitted keys keep their current values,
 including changes saved by another client while credentials are being validated (#12646). Explicit `false` still turns a
 switch off, and sending every feature key replaces the complete feature set. The `feishu.configure` RPC likewise merges

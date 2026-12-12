@@ -23,6 +23,8 @@ import { SEARCH_FOCUS } from "../../ui/SearchField";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { CollaborationRoles, type DefaultRoleSummary } from "./CollaborationRoles";
 import { ModelAdvancedOverrides, PurposeRow, type ResetFeedbackBanner } from "./ModelAdvancedOverrides";
+import { ModelSwitchAllCard } from "./ModelSwitchAllCard";
+import { canSwitchAll } from "../../lib/model-switch-all";
 import { ModelProfiles } from "./ModelProfiles";
 import { PurposeEditor } from "./ModelPurposeEditor";
 import { SafetyApprovalsSettings } from "./SafetyApprovalsSettings";
@@ -480,6 +482,9 @@ function ModelConfigurationForManager({
               );
             })}
           </div>
+          {canSwitchAll(data) && data.overrides_revision && (
+            <ModelSwitchAllCard manager={manager} revision={data.overrides_revision} onChanged={() => void reload()} />
+          )}
         </div>
       )}
 

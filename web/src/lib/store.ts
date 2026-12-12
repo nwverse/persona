@@ -1242,6 +1242,22 @@ function applyCountsView(event: CountsViewEvent) {
   set({ countsViews });
 }
 
+// The socket may get its hello before the default manager connects (#30069).
+// Only the live roster can refresh these two flags. An older hub omits them.
+export function syncConversationFeatures(expected: string[], manager?: {
+  online: boolean; assistant_segments?: boolean; assistant_direction_clear?: boolean;
+}) {
+  if (!manager || expected !== state.features || !appSocketReady()) return;
+  let features = expected;
+  for (const key of ["assistant_segments", "assistant_direction_clear"] as const) {
+    if (typeof manager[key] !== "boolean") continue;
+    const supported = manager.online && manager[key];
+    if (supported === features.includes(key)) continue;
+    features = supported ? [...features, key] : features.filter((f) => f !== key);
+  }
+  if (features !== expected) set({ features });
+}
+
 /** The roster removes views of managers it no longer lists and of online managers that lost the capability. */
 export function syncCountsRoster(roster: { managers: readonly { id: string; online: boolean; installing?: string; counts_view?: boolean }[] } | null) {
   if (!roster) return;

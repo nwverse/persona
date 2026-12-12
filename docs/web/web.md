@@ -3257,6 +3257,12 @@ upstream name one step away. The shared rules and the server side are in `docs/a
 
 ## Model pill and model panel (#5032)
 
+The launcher list (#30046) can hide entries on this browser for one computer and panel scope. The current launcher stays visible.
+Use the hidden launchers menu to show one or all again. This changes no model configuration or computer settings.
+The computer menu shows availability and keeps the confirmation step when moving a running chat.
+For a local Antigravity subscription, the weekly percentage follows the model's pool when identifiable. Focus or hover
+the launcher to compare weekly pools. The sidebar keeps its account-wide calculation.
+
 Who it serves: people working with coding Agents in the **Agents** chats, and everyone in a Persona chat (#5033), where it
 reads as plain choices of a model. The user asked (2026-11-12) for this part of the chat page to match Cindy's model
 selector; where Persona's earlier rules differ, Cindy's wins, built from Persona's tokens and components
@@ -4401,8 +4407,9 @@ The defaults add nothing to the page (no attribute, no stylesheet), so the defau
   `--text-scale` only has a value on `html[data-text-size]` (`styles.css`), which `index.html` sets before the first screen. em, %, and unitless line heights follow the parent element and are left alone.
   CSS `zoom` on the whole page is not used: under zoom, `getBoundingClientRect` and `left` / `top` are not in the same coordinate space, so every overlay positioned by element location would be off, and `100vh` would overflow the screen.
   Font sizes set in JS (inline `fontSize`, the terminal, Mermaid) don't change; icons and spacing don't either (iOS's `scaledFrame` does scale them).
+- **Appearance previews** (#30047). Select a window surface or task tray height directly from its preview. Each preview is a keyboard-operable button that reflects the current setting. Light and dark modes each remember a separate tone, including OLED, Forest, Lavender and Paper.
 - **Font** (`persona.font`, #10243, #14456): Interface and Code default to Inter and JetBrains Mono. The Hub serves the normal Latin variable WOFF2 subsets from Fontsource 5.3.0 under the SIL Open Font License. The first screen uses the existing fallback stacks while the faces load after paint, without third-party requests. The Latin ranges leave CJK glyphs to the existing fallbacks. The reading serif preset changes rendered prose; existing interface and code presets keep their meanings.
-  - **Preview and local fonts.** The mixed-script sample shows prose and inline and block code. Availability is a Latin sample estimate; glyph coverage can vary. The Custom selector accepts one family name and previews it while you type. Apply saves it. Browse local fonts asks for browser permission on demand, with manual entry available regardless.
+  - **Preview and local fonts.** The mixed-script sample separates interface text, reading text and code. The serif reading preset only changes prose. Availability is a Latin sample estimate; glyph coverage can vary. The Custom selector accepts one family name and previews it while you type. Apply saves it. Browse local fonts asks for browser permission on demand, with manual entry available regardless.
   - **Sharing and first paint.** The Hub's default manager saves each family independently through `/api/v1/settings/web-fonts`. A browser refreshes shared choices after startup and when it regains focus. The before-paint cache applies the last effective choices before app code runs and follows changes from other tabs. Existing browser-only choices become a browser override. Turn off **Use different fonts in this browser** to use the shared choices again. Older Hubs save choices locally.
   - Explicit choices precede the theme's fallback stack. Default restores it for that family. Terminals read the code stack when opened and preserve their separate font size and CJK width correction. A retained Full UI feed also reads the stack when another terminal surface attaches.
 - **Recent chats in the sidebar** (`persona.sidebar-recent`, #5146): 5 / 10 / 15 / 25, default 5 (#6228), how many of the latest chats the sidebar's Persona chats › 最近 lists before **Show N more**. iOS and Android list 5 and have no such setting yet. The fold of the 最近 group itself is `fold:recent-chats` (#6228).
