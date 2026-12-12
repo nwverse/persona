@@ -207,7 +207,6 @@ func TestQuietConversationsEventsAreTold(t *testing.T) {
 	})
 }
 
-// conversation is told in Health; a verdict known at close is never held.
 func TestOutcomeLineWaitsForItsVerdict(t *testing.T) {
 	for _, store := range []string{"memory", "store"} {
 		for _, health := range []bool{false, true} {
@@ -1169,6 +1168,7 @@ func TestRegisteredUnlistedSpaceConversationIsReadableButNotWritable(t *testing.
 	for _, id := range []string{"space-reader", "space-missing"} {
 		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: id, Space: SpaceHealth}})
 	}
+	e.f.setSessions("server", proto.Session{SessionID: "space-reader", Assistant: true, Cwd: identity.HealthDir("/home/owner")})
 	if err := database.PutConversationPage(ctx, db.ConversationPage{
 		MachineID: "server", SessionID: "space-missing", History: "generation-missing", Revision: 9,
 		ThroughSeq: 2, Tail: true, Items: []proto.Item{
