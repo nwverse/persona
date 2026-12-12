@@ -32,15 +32,11 @@ func PersonalTodoMaterialsEdit(input []modapi.PersonalTodoMaterialReceipt) (json
 		receipt.URL = strings.TrimSpace(receipt.URL)
 		receipt.ReadRevision = strings.TrimSpace(receipt.ReadRevision)
 		receipt.DigestID = modapi.PersonalTodoDigestID(strings.TrimSpace(string(receipt.DigestID)))
-		key, _ := personalTodoMaterialKey(receipt.URL)
-		if key == "" {
+		urlKey, _ := personalTodoMaterialKey(receipt.URL)
+		if urlKey == "" {
 			return nil, fmt.Errorf("%w: material_receipts requires a valid HTTP(S) URL", modapi.ErrPersonalTodoInvalid)
 		}
-		receipt.CanonicalRef = db.NormalizePersonalTodoMaterialRef(receipt.CanonicalRef)
-		if receipt.CanonicalRef == "" {
-			receipt.CanonicalRef = key
-		}
-		urlKey := db.NormalizePersonalTodoMaterialRef(receipt.URL)
+		receipt.CanonicalRef = db.NormalizePersonalTodoMaterialReceiptRef(receipt.CanonicalRef, receipt.URL)
 		if _, exists := receipts[urlKey]; exists {
 			return nil, fmt.Errorf("%w: duplicate material_receipts URL", modapi.ErrPersonalTodoInvalid)
 		}
@@ -119,35 +115,11 @@ func personalTodoMaterialKey(raw string) (key string, recognized bool) {
 	if err != nil || parsed.User != nil || parsed.Hostname() == "" || parsed.Scheme != "https" && parsed.Scheme != "http" {
 		return "", false
 	}
-	if canonical, kind, ok := NormalizeTaskLinkURL(raw); ok && kind == "pull_request" {
-		return canonical, true
+	normalized := db.NormalizePersonalTodoMaterialRef(raw)
+	if _, kind, ok := NormalizeTaskLinkURL(raw); ok && (kind == "pull_request" || kind == "issue") {
+		return normalized, true
 	}
-	parsed.Host = strings.ToLower(parsed.Host)
-	parsed.Path = strings.TrimRight(parsed.Path, "/")
-	return db.NormalizePersonalTodoMaterialRef(raw), personalTodoLarkMaterial(parsed)
-}
-
-func personalTodoLarkMaterial(parsed *url.URL) bool {
-	host := parsed.Hostname()
-	path, token, found := strings.Cut(strings.TrimPrefix(parsed.Path, "/"), "/")
-	if !found || token == "" || strings.Contains(token, "/") {
-		return false
-	}
-	switch path {
-	case "wiki":
-		if strings.EqualFold(token, "space") || strings.EqualFold(token, "settings") {
-			return false
-		}
-	case "doc", "docs", "docx", "minutes":
-	default:
-		return false
-	}
-	for _, domain := range []string{"feishu.cn", "larksuite.com", "larkoffice.com"} {
-		if host == domain || strings.HasSuffix(host, "."+domain) {
-			return true
-		}
-	}
-	return false
+	return normalized, db.PersonalTodoLarkMaterial(parsed)
 }
 
 func personalTodoLinkMaterials(link *db.TaskLinkRow, receipts []modapi.PersonalTodoMaterialReceipt) (bool, error) {
