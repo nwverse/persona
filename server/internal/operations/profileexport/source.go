@@ -41,6 +41,8 @@ type source struct {
 	home, kb, extensions, memory string
 	managerURL, hubURL           string
 	configured                   []configuredExtension
+	assistant, ai                map[string]any
+	inboxRules                   string
 }
 
 type configuredExtension struct {
@@ -81,6 +83,11 @@ func discover(home string, opts options) (source, error) {
 		KBDir       string                `json:"kb_dir"`
 		Extensions  []configuredExtension `json:"extensions"`
 		Legacy      []configuredExtension `json:"plugins"`
+		Assistant   map[string]any        `json:"assistant"`
+		AI          map[string]any        `json:"ai"`
+		Inbox       struct {
+			Rules string `json:"rules"`
+		} `json:"inbox"`
 	}
 	builtin := opts.managerID == assistantwire.AssistantID
 	raw, err := root.ReadFile(managerFile)
@@ -94,7 +101,9 @@ func discover(home string, opts options) (source, error) {
 	if config.ID != "" && config.ID != opts.managerID {
 		return source{}, errors.New("manager.json belongs to another assistant")
 	}
-	result := source{home: home, configured: append(config.Extensions, config.Legacy...)}
+	result := source{home: home, configured: append(config.Extensions, config.Legacy...),
+		assistant: fields(config.Assistant, "notes launcher machine memory_dreaming supervision_batch_minutes"),
+		ai:        fields(config.AI, "model api reasoning_effort"), inboxRules: config.Inbox.Rules}
 	base := filepath.Join(home, managerDir)
 	if builtin {
 		base = home
@@ -106,11 +115,17 @@ func discover(home string, opts options) (source, error) {
 			}
 			var hub struct {
 				DatabaseURL string `json:"database_url"`
+				Assistant   struct {
+					External bool `json:"external"`
+				} `json:"assistant"`
 			}
 			data, readErr := root.ReadFile("hub.json")
 			if readErr == nil {
 				if json.Unmarshal(data, &hub) != nil {
 					return source{}, errors.New("invalid hub.json")
+				}
+				if hub.Assistant.External {
+					return source{}, errors.New("run the export where the assistant is hosted")
 				}
 				result.hubURL = hub.DatabaseURL
 			} else if !errors.Is(readErr, os.ErrNotExist) {
@@ -131,7 +146,13 @@ func discover(home string, opts options) (source, error) {
 		}
 		result.kb = cmp.Or(strings.TrimSpace(config.KBDir), "data")
 		if !filepath.IsAbs(result.kb) {
+			if !filepath.IsLocal(result.kb) {
+				return source{}, errors.New("knowledge path leaves the selected manager")
+			}
 			result.kb = filepath.Join(base, result.kb)
+		}
+		if within(home, result.kb) && !within(base, result.kb) {
+			return source{}, errors.New("knowledge path belongs to another manager")
 		}
 	}
 	result.extensions = filepath.Join(base, "extensions")

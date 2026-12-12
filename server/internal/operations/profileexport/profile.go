@@ -96,7 +96,7 @@ assistant.recording_audio_days assistant.recording_text_days assistant.minutes_d
 assistant.conversation_topics_context assistant.conversation_topics_auto assistant.main_background_folded
 assistant.fold_routine_relay_replies assistant.meeting_attendance_default assistant.meeting_transcription_default
 assistant.weekly_review assistant.interject_background assistant.tool_folding assistant.inbox_signals
-assistant.review_sample_percent assistant.question_timeout_minutes assistant.todos_v2_quiet_hours
+assistant.review_sample_percent assistant.question_timeout_minutes assistant.todos_v2_quiet_hours assistant.supervision_batch_minutes
 assistant.todos_v2_fold_children assistant.todos_v2_digest_window_minutes assistant.memory_applicability`)
 
 var layoutKeys = strings.Fields(`navigation look workspace_board.settings modules agents.grouping agents.sort agents.row_style
@@ -119,7 +119,12 @@ func (profile *profile) setting(key string, value any) {
 				profile.preference("assistant."+name, description, field)
 			}
 		}
-		profile.models["defaults"] = fields(value, "launcher model machine_id default_permission_mode start_defaults")
+		defaults, _ := profile.models["defaults"].(map[string]any)
+		if defaults == nil {
+			defaults = map[string]any{}
+		}
+		maps.Copy(defaults, fields(value, "launcher model machine_id default_permission_mode start_defaults"))
+		profile.models["defaults"] = defaults
 	case key == "assistant.notes":
 		profile.about, _ = portable(value).(string)
 	case key == "user_locale":
@@ -129,7 +134,7 @@ func (profile *profile) setting(key string, value any) {
 	case slices.Contains(layoutKeys, key), strings.HasPrefix(key, "ui_placements/"):
 		profile.layout[key] = portable(value)
 	case key == "launchers.managed":
-		providers := records(value, "name display_name kind agent api model small_model subagent_model effort scope_machines")
+		providers := records(value, "name display_name kind agent api model small_model subagent_model effort scope_machines via_machine")
 		for _, provider := range providers {
 			if name, ok := provider["name"].(string); ok {
 				profile.credential("Model provider", name, "model access")
@@ -141,8 +146,14 @@ func (profile *profile) setting(key string, value any) {
 			profile.models[key] = portable(value)
 		}
 	case key == "assistant.tasks", key == "assistant.routines":
-		profile.routines[key] = records(value, `title tags prompt repeat at time weekdays every_minutes cron until enabled
+		tasks := records(value, `title tags prompt repeat at time weekdays every_minutes cron until enabled
 			wake_on run_if fresh_each_run push inbox inbox_source inbox_folder report launcher model effort tier space`)
+		for _, task := range tasks {
+			if wake := task["wake_on"]; wake != nil {
+				task["wake_on"] = fields(wake, "source chat thread from name direct")
+			}
+		}
+		profile.routines[key] = tasks
 	case key == "assistant.places":
 		profile.routines[key] = records(value, "name address latitude longitude radius_meters")
 	case key == "inbox.rules", key == "inbox.agent_rules", strings.HasPrefix(key, "inbox.rules."):

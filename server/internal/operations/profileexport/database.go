@@ -23,6 +23,19 @@ func readOnly(ctx context.Context, url string, sets db.Sets, read func(pgx.Tx) e
 }
 
 func (profile *profile) load(ctx context.Context, src source, todos bool) error {
+	if machine := src.assistant["machine"]; machine != nil {
+		src.assistant["machine_id"] = machine
+	}
+	if len(src.assistant) > 0 {
+		profile.setting("assistant", src.assistant)
+	}
+	if len(src.ai) > 0 {
+		profile.models["ai"] = src.ai
+		profile.credential("Model provider", "Default AI", "model access")
+	}
+	if src.inboxRules != "" {
+		profile.setting("inbox.rules", src.inboxRules)
+	}
 	err := readOnly(ctx, src.managerURL, db.ManagerSet, func(tx pgx.Tx) error {
 		return profile.readManager(ctx, tx, todos)
 	})
@@ -174,6 +187,8 @@ func (profile *profile) readManager(ctx context.Context, tx pgx.Tx, todos bool) 
 				return errors.New("invalid extension ID")
 			}
 			item.Config = portable(item.Config)
+			item.Version = portable(item.Version).(string)
+			item.Source = portable(item.Source).(string)
 			profile.extensions = append(profile.extensions, item)
 			return nil
 		})
