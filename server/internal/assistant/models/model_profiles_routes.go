@@ -429,7 +429,7 @@ func mergeTierInput(was, in map[string]ModelTier, fieldsSent map[string]map[stri
 				t.CandidatePolicy = old.CandidatePolicy
 			}
 			if _, sent := fieldsSent[name]["balanced"]; !sent {
-				t.Balanced = old.Balanced // a client that does not know balanced pools keeps the tier's own
+				t.Balanced = keepBalanced(t, old) // a client that does not know balanced pools keeps a pool that still works
 			}
 			if _, sent := fieldsSent[name]["display_name"]; !sent {
 				t.DisplayName = old.DisplayName

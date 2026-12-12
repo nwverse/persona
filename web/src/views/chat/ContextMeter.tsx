@@ -155,6 +155,8 @@ export interface ContextMeterProps {
   compact?: boolean;
   /** Visual variant: default bar (status row), compact SVG ring + %, or standalone % badge. */
   variant?: ContextMeterVariant;
+  /** Show the short percent label alongside the bar in the status line trial. */
+  refined?: boolean;
   items?: readonly Item[];
   assistant?: boolean;
   onCompact?: () => boolean | void | Promise<boolean | void | unknown>;
@@ -176,6 +178,7 @@ export function ContextMeter({
   session,
   compact = false,
   variant = "bar",
+  refined = false,
   items,
   assistant,
   onCompact,
@@ -253,7 +256,7 @@ export function ContextMeter({
     ? "context-meter-ring-btn touch-hit inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 text-submeta whitespace-nowrap transition-colors duration-150 focus-visible:rounded-full!"
     : variant === "percent"
       ? "context-meter-percent-btn touch-hit inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 text-submeta whitespace-nowrap transition-colors duration-150"
-      : cx("touch-hit -mx-1.5 flex shrink-0 items-center gap-1.5 rounded-chip px-1.5 text-submeta whitespace-nowrap text-ink-3 transition-colors", isOpen && "bg-hover");
+      : cx("touch-hit -mx-1.5 flex shrink-0 items-center gap-1.5 rounded-chip px-1.5 text-submeta whitespace-nowrap text-ink-3 transition-colors", refined && "hover:bg-hover hover:text-ink", isOpen && "bg-hover");
 
   return (
     <>
@@ -276,11 +279,11 @@ export function ContextMeter({
           {variant === "bar" ? (
             usage ? (
               <>
-                {!compact && <ContextUsageBar usage={usage} className="h-1 w-10" />}
-                <span className={cx("tabular-nums", TIER_TEXT[tier])}>{label}</span>
+                {!compact && <ContextUsageBar usage={usage} className={refined ? "h-1 w-8 @min-[28rem]/agent-status:w-10" : "h-1 w-10"} />}
+                <span className={cx("tabular-nums", TIER_TEXT[tier])}>{refined ? `${usage.used}%` : label}</span>
               </>
             ) : (
-              <span className="tabular-nums" data-context-tokens>{label}</span>
+              <span className="tabular-nums" data-context-tokens>{refined ? compactTokenLabel : label}</span>
             )
           ) : variant === "ring" ? (
             usage ? (

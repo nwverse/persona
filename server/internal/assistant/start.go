@@ -1920,6 +1920,12 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	if usePick {
 		return s.sendOnPick(ctx, machine, sid, p, pick, lang)
 	}
+	if l == "" && !picked && followsSetting && s.followHandoff(ctx, machine, sid, p) {
+		// Handed off to the defaults' other kind of agent (follow_handoff.go): the message waits in the switch's queue.
+		// It keeps what the conversation runs, as one that does not follow the setting, should the switch end without
+		// taking over and the message go to its own agent after all.
+		followsSetting = false
+	}
 	if l == "" {
 		c, known := s.session(ctx, machine, sid)
 		if known && c.SourceKind == proto.SourceRuntime {

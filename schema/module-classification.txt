@@ -231,6 +231,7 @@ go server/internal/assistant/livesnapshot core
 go server/internal/assistant/localimage core
 go server/internal/assistant/logicalhistory core
 go server/internal/assistant/logicalrow core
+go server/internal/assistant/machineresources core
 go server/internal/assistant/maincompact core
 go server/internal/assistant/managedworkspace core
 go server/internal/assistant/mcpdedup core
@@ -290,6 +291,7 @@ go server/internal/assistant/readonlycmd core
 go server/internal/assistant/reconcile core
 go server/internal/assistant/reconcile/integration core
 go server/internal/assistant/relaypriority core
+go server/internal/assistant/remoteimagehttp core
 go server/internal/assistant/repomirrors core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
@@ -329,6 +331,7 @@ go server/internal/assistant/spaceorder core
 go server/internal/assistant/spaceorder/spaceorderadapt core
 go server/internal/assistant/spaceprofile core
 go server/internal/assistant/spaceprofile/spaceprofileadapt core
+go server/internal/assistant/spaceretain core
 go server/internal/assistant/startdefaults core
 go server/internal/assistant/startfailure core
 go server/internal/assistant/startops core

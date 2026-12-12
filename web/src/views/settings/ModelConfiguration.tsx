@@ -483,7 +483,7 @@ function ModelConfigurationForManager({
             })}
           </div>
           {canSwitchAll(data) && data.overrides_revision && (
-            <ModelSwitchAllCard manager={manager} revision={data.overrides_revision} onChanged={() => void reload()} />
+            <ModelSwitchAllCard manager={manager} revision={data.overrides_revision} onChanged={() => reload()} />
           )}
         </div>
       )}

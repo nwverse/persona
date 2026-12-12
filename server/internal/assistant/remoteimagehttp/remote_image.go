@@ -1,4 +1,8 @@
-package assistant
+// Package remoteimagehttp serves the remote image route, GET /api/v1/remote-image, and reads manager.json's
+// remote_images.doh for the fetcher behind it.
+//
+//persona:layer application
+package remoteimagehttp
 
 import (
 	"encoding/json"
@@ -10,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -22,22 +27,23 @@ import (
 // extension gets no scope for it (it would be a way out past its own network permissions), and a limited device has
 // no replies to draw. A caller's fetches are limited by the device it is (assistantwire.DeviceNameHeader).
 
-func (s *Service) remoteImageRoutes() {
-	s.handle(assistantwire.RemoteImageRoute, func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
+// Routes binds the route with bind; images fetches the pictures, logf logs a fetch that failed on our side.
+func Routes(bind func(string, http.HandlerFunc), images *remoteimage.Fetcher, logf func(string, ...any)) {
+	bind(assistantwire.RemoteImageRoute, func(w http.ResponseWriter, r *http.Request) {
+		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-remote_image.forbidden"))
 			return
 		}
 		size, _ := strconv.Atoi(r.URL.Query().Get("size"))
 		caller := r.Header.Get(assistantwire.DeviceNameHeader)
-		img, err := s.remoteImages.Get(r.Context(), caller, queryURL(r.URL.RawQuery), size)
+		img, err := images.Get(r.Context(), caller, queryURL(r.URL.RawQuery), size)
 		if err != nil {
 			var e *remoteimage.Error
 			if !errors.As(err, &e) {
 				return // the caller went away
 			}
 			if e.Status >= http.StatusInternalServerError {
-				s.logf("remote image: %s", e)
+				logf("remote image: %s", e)
 			}
 			writeRemoteImageError(w, e)
 			return
@@ -83,17 +89,17 @@ func queryURL(raw string) string {
 	return ""
 }
 
-// remoteImageDoH is manager.json's remote_images.doh: the DNS-over-HTTPS JSON API the route asks for a host's real
-// addresses when this machine's resolver answers only a fake-IP proxy's (#9550, remoteimage/doh.go).
+// DoH is remote_images.doh in managerConfig, the manager.json: the DNS-over-HTTPS JSON API the route asks for a
+// host's real addresses when this machine's resolver answers only a fake-IP proxy's (#9550, remoteimage/doh.go).
 // remoteimage.DefaultDoH when it names none; "" asks none, and such pictures are refused. Read when one is needed.
-func (s *Service) remoteImageDoH() string {
+func DoH(managerConfig string) string {
 	var cfg struct {
 		RemoteImages struct {
 			DoH *string `json:"doh"`
 		} `json:"remote_images"`
 	}
-	if s.repositoryConfig != "" {
-		if raw, err := managerconf.ReadFile(s.repositoryConfig); err == nil && raw != nil {
+	if managerConfig != "" {
+		if raw, err := managerconf.ReadFile(managerConfig); err == nil && raw != nil {
 			_ = json.Unmarshal(raw, &cfg)
 		}
 	}
