@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_task
-
-package assistant
+package livesnapshot
 
 import (
 	"testing"
@@ -13,7 +11,6 @@ import (
 // "waiting", not "followup" (#3274): only an agent that stopped with nothing to bring it back is a follow-up.
 func TestTaskStateWaitingApartFromRunningAndStopped(t *testing.T) {
 	now := time.Date(2026, 11, 10, 16, 16, 0, 0, time.UTC)
-	todo := Todo{ID: "todo_1", Title: "等 CI"}
 	running := proto.Session{MachineID: "m", SessionID: "run", State: proto.StateWorking, UpdatedAt: now}
 	background := proto.Session{MachineID: "m", SessionID: "bg", State: proto.StateWorking, BackgroundWorking: true,
 		Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "后台 1 个任务在跑，跑完会自己接着做"}, UpdatedAt: now}
@@ -43,14 +40,14 @@ func TestTaskStateWaitingApartFromRunningAndStopped(t *testing.T) {
 		{"waits for the user, no card", []proto.Session{onUser}, "followup"},
 		{"finished unseen", []proto.Session{finished}, "unread"},
 	} {
-		if got := taskState(todo, c.agents); got != c.want {
+		if got := AgentState(c.agents, now); got != c.want {
 			t.Errorf("%s: %s, want %s", c.name, got, c.want)
 		}
 	}
-	if lead := taskLead("waiting", []proto.Session{stopped, background}); lead.SessionID != "bg" {
+	if lead := Lead("waiting", []proto.Session{stopped, background}); lead.SessionID != "bg" {
 		t.Fatalf("a waiting task is shown with the agent that waits, got %s", lead.SessionID)
 	}
-	if label := taskStateLabel("waiting"); label == "" || label == taskStateLabel("followup") {
+	if label := TaskStateLabel("waiting"); label == "" || label == TaskStateLabel("followup") {
 		t.Fatalf("waiting needs its own words for the assistant: %q", label)
 	}
 }

@@ -10,32 +10,18 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
-	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// parkWatch is the requested observation; defaults are fixed on admission.
-type parkWatch struct {
-	Machine  string `json:"machine"`
-	Command  string `json:"command"`
-	Interval int    `json:"interval_s,omitempty"`
-	Timeout  int    `json:"timeout_s,omitempty"`
-	Trigger  string `json:"trigger"`
-	ExitCode int    `json:"exit_code,omitempty"`
-	Match    string `json:"match,omitempty"`
-	Risk     string `json:"risk,omitempty"`
-}
+type parkWatch = db.ParkWatchCondition
+type parkWatchObservation = db.ParkWatchObservation
 
-// parkWatchObservation is the persisted poll ledger; its rules live in the parkwatch component so the root package
-// adds no state type of its own (assistant root ratchet).
-type parkWatchObservation = parkwatch.Observation
-
-var errInvalidWatchResult = parkwatch.ErrInvalidResult
-var errWatchUnavailable = parkwatch.ErrUnavailable
 var errParkWatchApprovalRequired = errors.New("watch requires approval")
 
 type parkWatchStore interface {
@@ -48,33 +34,8 @@ type parkWatchStore interface {
 }
 
 func readParkWatch(w *parkWatch) error {
-	if w == nil {
-		return errors.New("evidence.watch is required")
-	}
-	if w.Interval == 0 {
-		w.Interval = 300
-	}
-	if w.Timeout == 0 {
-		w.Timeout = 30
-	}
-	if strings.TrimSpace(w.Machine) == "" || strings.TrimSpace(w.Command) == "" || len(w.Command) > 4096 || strings.ContainsRune(w.Command, 0) {
-		return errors.New("watch requires a computer and a command of at most 4096 bytes")
-	}
-	if w.Interval < 60 || w.Interval > 30*24*60*60 || w.Timeout < 1 || w.Timeout > 120 {
-		return errors.New("watch interval must be at least 60 seconds and timeout between 1 and 120 seconds")
-	}
-	switch w.Trigger {
-	case "exit_code":
-		if w.ExitCode < 0 || w.ExitCode > 1 {
-			return errors.New("watch exit_code must be 0 or 1; other statuses are execution failures")
-		}
-	case "changed":
-	case "match":
-		if w.Match == "" || len(w.Match) > 2048 {
-			return errors.New("watch match requires a literal of at most 2048 bytes")
-		}
-	default:
-		return errors.New("watch trigger must be exit_code, changed or match")
+	if err := routinecheck.ValidateWatch(w); err != nil {
+		return err
 	}
 	risk, reason := classifyParkWatchCommand(w.Command)
 	w.Risk = risk
@@ -252,34 +213,8 @@ func parkWatchPendingError(id string, agent bool) error {
 	return fmt.Errorf("watch pending approval %s; not parked; retry after approval, or withdraw it with ask_user_withdraw (interaction_id %s) if it is no longer needed", id, id)
 }
 
-// observeParkWatch classifies one poll through parkwatch. Exit code 1 is a legal predicate for exit_code triggers,
-// but for match/changed it is an execution failure; parser diagnostics fail every trigger. A successful observation
-// resets the streak and the one-shot FailureTold flag so a repaired command can alert on a later episode. The first
-// changed result establishes the baseline.
-func observeParkWatch(w parkWatch, prev parkWatchObservation, result proto.RoutineCheckResult, runErr error, now time.Time) parkWatchObservation {
-	verdict := parkwatch.Observe(w.Trigger, w.ExitCode, prev.Baseline, result, runErr)
-	next := prev
-	next.CheckedAt = now
-	next.Result = verdict.Result()
-	next.Hit = verdict.Hit()
-	if code := verdict.FailureCode(); code != "" {
-		next.Failure = &assistantwire.TodoWaitWatchFailure{Code: code, Message: clip(verdict.FailureMessage(), 2048)}
-		next.FailureTerminal = verdict.Terminal()
-		next.Failures++
-		// FailureTold is deliberately left untouched on failure: the alert transition is owned by the caller.
-		return next
-	}
-	next.Failure = nil
-	next.Failures = 0
-	next.FailureTold = false
-	if w.Trigger == "changed" {
-		next.Baseline = verdict.Baseline()
-	}
-	return next
-}
-
 // runParkWatchCheck executes one watch observation through the same capability and node path as polling. It never
-// runs on the hub. A missing or unsupported node is reported as errWatchUnavailable rather than a fabricated result.
+// runs on the hub. A missing or unsupported node is reported as routinecheck.ErrWatchUnavailable.
 func (s *Service) runParkWatchCheck(ctx context.Context, w *parkWatch) (proto.RoutineCheckResult, error) {
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(w.Timeout+3)*time.Second)
 	defer cancel()
@@ -290,22 +225,21 @@ func (s *Service) runParkWatchCheck(ctx context.Context, w *parkWatch) (proto.Ro
 	var result proto.RoutineCheckResult
 	nodes, announced := s.physicalDevices().(nodeAnnouncer)
 	if !announced || !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatch) {
-		return result, errWatchUnavailable
+		return result, routinecheck.ErrWatchUnavailable
 	}
 	err := call(cctx, w.Machine, proto.MethodWatchCheck, proto.RoutineCheckParams{Command: w.Command, Timeout: w.Timeout, Match: w.Match}, &result)
 	return result, err
 }
 
-// preflightParkWatch proves an approved command is runnable before the task is parked. An exit_code predicate may
-// already observe its expected 0 or 1; match/changed require a zero exit, and parser diagnostics always reject. A
-// transport/timeout/unavailable error is not evidence that the command is broken (the node returns exit status as a
-// normal result), so admission proceeds and the poll ledger classifies the transient failure.
+// preflightParkWatch proves an approved command is runnable before the task is parked. A transport/timeout/
+// unavailable error is not evidence that the command is broken (the node returns exit status as a normal result),
+// so admission proceeds and the poll ledger classifies the transient failure.
 func (s *Service) preflightParkWatch(ctx context.Context, w *parkWatch) error {
 	result, err := s.runParkWatchCheck(ctx, w)
 	if err != nil {
 		return nil
 	}
-	return parkwatch.Preflight(w.Trigger, w.ExitCode, result, nil)
+	return routinecheck.PreflightWatch(*w, result, nil)
 }
 
 // sweepParkWatches reconstructs jobs from the review ledger and claims due jobs from durable storage.
@@ -375,7 +309,7 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 		}
 	}
 	result, err := s.runParkWatchCheck(ctx, &w)
-	next := observeParkWatch(w, prev, result, err, time.Now().UTC())
+	next := routinecheck.ObserveWatch(w, prev, result, err, time.Now().UTC())
 	s.logf("task %s: watch observation park=%s checked=%s baseline=%t hit=%t failures=%d terminal=%t error=%q", row.TodoID,
 		row.ParkAt.Format(time.RFC3339Nano), next.CheckedAt.Format(time.RFC3339Nano), next.Baseline != "", next.Hit, next.Failures, next.FailureTerminal, next.FailureMessage())
 	agentWaitFailure := next.Failures >= 3 && p.AgentWait != nil && p.AgentWait.Outcome == ""
@@ -452,7 +386,6 @@ func (s *Service) wakeParkWatch(ctx context.Context, row db.ParkWatchRow, o park
 	})
 	if err != nil {
 		s.logf("task %s: watch wake: %v", row.TodoID, err)
-		return
 	}
 	if changed {
 		s.logf("task %s: watch requested review park=%s hit=%t failures=%d terminal=%t", row.TodoID, row.ParkAt.Format(time.RFC3339Nano), o.Hit, o.Failures, o.FailureTerminal)
@@ -492,8 +425,8 @@ type agentParkWatchRequest struct {
 }
 
 func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session string, input agentParkWatchRequest, reason string, now time.Time) (string, error) {
-	if t.DoneAt != nil || t.Supervision == nil {
-		return "", errors.New("watch requires your open supervised task")
+	if t.DoneAt != nil || t.Supervision == nil || taskapp.OwnerActionHeld(t.Supervision.state(t)) {
+		return "", errors.New("watch requires your open supervised task without a pending review or owner decision")
 	}
 	evidence := &ParkEvidence{Kind: "watch", Target: input.Target, Wake: input.Wake, NextActor: nextActorExternal, Watch: &input.Condition}
 	p, err := readPark(reason, input.Until, parkExternalEvent, evidence, now)
@@ -504,14 +437,11 @@ func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session s
 	if err := s.approveParkWatch(ctx, ask, p.Evidence.Watch); err != nil {
 		return "", err
 	}
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
 	var admissionErr error
-	_, changed, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
-		current, ok := s.taskOf(ctx, machine, session)
-		if !ok || current.ID != t.ID || current.DoneAt != nil {
-			return false
-		}
+	_, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(current Todo) bool {
+		bound, ok := s.taskOf(ctx, machine, session)
+		return ok && bound.ID == current.ID && current.DoneAt == nil && !taskapp.OwnerActionHeld(current.Supervision.state(current))
+	}, func(v *Supervision) bool {
 		var reading *parkWaitReading
 		reading, admissionErr = v.nextParkReading(p, nil)
 		if admissionErr != nil {

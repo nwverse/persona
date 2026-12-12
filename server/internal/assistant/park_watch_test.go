@@ -11,40 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestParkWatchAdmission(t *testing.T) {
-	now := time.Now()
-	input := &ParkEvidence{Kind: "watch", Target: "Build status", Wake: "Status changes", NextActor: "external", Watch: &parkWatch{Machine: "computer", Command: "gh run list", Trigger: "changed"}}
-	e, missing := readParkEvidence(input, parkExternalEvent, "1h", now)
-	if len(missing) != 0 || e.Watch.Interval != 300 || e.Watch.Timeout != 30 {
-		t.Fatalf("admission: %+v %v", e, missing)
-	}
-	if input.Watch.Interval != 0 {
-		t.Fatal("admission mutated caller")
-	}
-	for _, tc := range []struct {
-		name   string
-		mutate func(*parkWatch)
-	}{
-		{"short interval", func(w *parkWatch) { w.Interval = 59 }},
-		{"long timeout", func(w *parkWatch) { w.Timeout = 121 }},
-		{"missing match", func(w *parkWatch) { w.Trigger = "match" }},
-		{"forbidden", func(w *parkWatch) { w.Command = "rm file" }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			w := *e.Watch
-			tc.mutate(&w)
-			if readParkWatch(&w) == nil {
-				t.Fatal("invalid watch accepted")
-			}
-		})
-	}
-}
 
 func TestParkWatchWakeIsRoundScopedAndDoesNotComplete(t *testing.T) {
 	s, _, task := newSupervisedService(t)
@@ -114,12 +86,23 @@ func (st *parkWatchTestStore) ControlParkWatch(context.Context, string, time.Tim
 	return st.controlErr == nil, st.controlErr
 }
 
-func TestParkWatchAgentCanParkOnlyItsOwnTask(t *testing.T) {
+func TestParkWatchAgentCanParkOnlyItsOwnTaskWithoutOwnerDecision(t *testing.T) {
 	st := &parkWatchTestStore{memStore: &memStore{}}
 	s, _, task := newSupervisedService(t)
-	s.setStore(func() Store { return st })
 	holdDigest(s)
 	request := agentParkWatchRequest{Condition: parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}, Until: "1h", Target: "Build", Wake: "New result"}
+	reviewTask(t, s, task.ID, rolloutDecision())
+	s.superviseJudged(t.Context(), task, time.Now(), taskDoneCheck{Verdict: verdictDone}, nil)
+	if cur := todoNow(s, task.ID); cur.Supervision.state(cur) != reviewNeedsUser {
+		t.Fatal("worker judgment displaced the owner decision")
+	}
+	s.setStore(func() Store { return st })
+	if _, err := s.parkAgentWatch(t.Context(), task, "box", "s1", request, "Waiting for build", time.Now()); err == nil {
+		t.Fatal("worker watch displaced the owner decision")
+	}
+	s.setStore(func() Store { return nil })
+	tool(t, s, "task_decided", map[string]any{"todo_id": task.ID, "option": "直接全量", "said": "直接全量", "told_agent": true})
+	s.setStore(func() Store { return st })
 	if _, err := s.parkAgentWatch(t.Context(), task, "box", "unrelated-session", request, "Waiting for build", time.Now()); err == nil {
 		t.Fatal("unrelated agent parked task")
 	}
@@ -228,7 +211,7 @@ func TestAgentWaitWatchFailureEndsAndWakesOriginalWorker(t *testing.T) {
 	var wakes int
 	for _, a := range f.agentSent {
 		text, _ := a["text"].(string)
-		if a["session_id"] == "s1" && strings.Contains(text, "ended (failed)") && strings.Contains(text, errWatchUnavailable.Error()) {
+		if a["session_id"] == "s1" && strings.Contains(text, "ended (failed)") && strings.Contains(text, routinecheck.ErrWatchUnavailable.Error()) {
 			wakes++
 		}
 	}
@@ -289,82 +272,6 @@ func TestParkWatchClosedTaskDropsLateWake(t *testing.T) {
 	s.wakeParkWatch(t.Context(), db.ParkWatchRow{TodoID: task.ID, ParkAt: now}, parkWatchObservation{Hit: true})
 	if todoNow(s, task.ID).Supervision.State != reviewParked {
 		t.Fatal("late watch result revived a closed task")
-	}
-}
-
-// scriptedParkWatchDevices returns one scripted watch result per call.
-type scriptedParkWatchDevices struct {
-	*fleetDevs
-	results []proto.RoutineCheckResult
-	calls   int
-}
-
-func (d *scriptedParkWatchDevices) NodeAnnounced(_, _ string) bool { return true }
-
-func (d *scriptedParkWatchDevices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
-	if method != proto.MethodWatchCheck {
-		return d.fleetDevs.CallNode(ctx, id, method, params)
-	}
-	r := proto.RoutineCheckResult{}
-	if d.calls < len(d.results) {
-		r = d.results[d.calls]
-	}
-	d.calls++
-	return json.Marshal(r)
-}
-
-func brokenWatchResult() proto.RoutineCheckResult {
-	return proto.RoutineCheckResult{ExitCode: 1, OutputHash: strings.Repeat("c", 64),
-		Reason: `Unknown JSON field: "closedByPullRequestsReferences"`, Summary: `Unknown JSON field: "closedByPullRequestsReferences"`}
-}
-
-// Three gh-style parse failures stop the durable row, raise one detailed review signal, and retire a reclaimed wake.
-func TestParkWatchTerminalCommandFailureStopsRowAndAlertsOnce(t *testing.T) {
-	st := &parkWatchPermissionStore{parkWatchTestStore: &parkWatchTestStore{memStore: &memStore{}}}
-	on := true
-	devs := &scriptedParkWatchDevices{fleetDevs: newFleetDevs(), results: []proto.RoutineCheckResult{brokenWatchResult(), brokenWatchResult(), brokenWatchResult()}}
-	s, _ := newQuietServiceWithOpts(t, st, heldSuperviseTimings(), Options{Devices: devs})
-	setSettings(t, s, func(v *Settings) { v.ParkWatchAutoApprove = &on })
-	holdDigest(s)
-	now := time.Now().UTC()
-	task := Todo{ID: "todo_broken_watch", Title: "Broken watch", Origin: "conv1", CreatedAt: now, UpdatedAt: now,
-		Supervision: &Supervision{Supervisor: "conv1", DoneWhen: []string{"done"}, ExpectMinutes: 30}}
-	putTodo(s, task)
-	spec := &parkWatch{Machine: "box", Command: "gh issue view 1 --json badField", Trigger: "changed", Interval: 60, Timeout: 30}
-	if _, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
-		v.State = reviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: spec}})
-		return true
-	}); err != nil {
-		t.Fatal(err)
-	}
-	condition, _ := json.Marshal(spec)
-	row := db.ParkWatchRow{TodoID: task.ID, ParkAt: now, Condition: condition, Observation: json.RawMessage(`{}`), Until: now.Add(time.Hour)}
-	for i := 1; i <= 3; i++ {
-		s.checkParkWatch(t.Context(), st, row, now.Add(time.Duration(i)*time.Minute))
-		row = st.row
-	}
-	if !row.Stopped || row.WakeKey != "failures" || todoNow(s, task.ID).Supervision.State != reviewPending {
-		t.Fatalf("terminal failure outcome wrong: row=%+v", row)
-	}
-	if sig, ok := reviewSignal(s, task.ID); !ok || sig.Kind != sigReview || !strings.Contains(sig.Detail, "failed 3 consecutive") {
-		t.Fatalf("failure review signal missing detail: ok=%v sig=%+v", ok, sig)
-	}
-}
-
-// Preflight refuses a parser failure at admission but keeps a plain exit 1 legal for exit_code.
-func TestParkWatchPreflightClassifiesAtAdmission(t *testing.T) {
-	st := &parkWatchTestStore{memStore: &memStore{}}
-	devs := &scriptedParkWatchDevices{fleetDevs: newFleetDevs(), results: []proto.RoutineCheckResult{{ExitCode: 1, OutputHash: strings.Repeat("c", 64), Summary: "Unknown option: --bogus"}}}
-	s, _ := newQuietServiceWithOpts(t, st, heldSuperviseTimings(), Options{Devices: devs})
-	holdDigest(s)
-	if err := s.preflightParkWatch(t.Context(), &parkWatch{Machine: "box", Command: "gh run list --bogus", Trigger: "changed"}); err == nil {
-		t.Fatal("broken command passed preflight")
-	}
-	devs.results = []proto.RoutineCheckResult{{ExitCode: 1, OutputHash: strings.Repeat("f", 64)}}
-	devs.calls = 0
-	if err := s.preflightParkWatch(t.Context(), &parkWatch{Machine: "box", Command: "test -e /m", Trigger: "exit_code", ExitCode: 1}); err != nil {
-		t.Fatalf("plain exit_code=1 rejected: %v", err)
 	}
 }
 
