@@ -98,7 +98,7 @@ func resourceFixture(t *testing.T) (*Component, *db.DB, rq.Definition) {
 	t.Cleanup(database.Close)
 	s := New(newTestHost(t, database))
 	d := rq.Definition{ID: "ci.example", Capacity: 3, Mirror: rq.Mirror{Machine: "computer-a", Target: "runner.example.com"}}
-	if err := database.PutSetting(t.Context(), DefinitionsKey, []rq.Definition{d}); err != nil {
+	if err := database.PutSetting(t.Context(), resourceDefinitionsKey, []rq.Definition{d}); err != nil {
 		t.Fatal(err)
 	}
 	return s, database, d
@@ -165,7 +165,7 @@ func TestResourceNewJoinedCachedAndMirrorUnavailable(t *testing.T) {
 		t.Fatalf("cached: %+v %v", cached, err)
 	}
 	previous := rq.Snapshot{ObservedAt: time.Now().Add(-time.Minute), Queue: &rq.Queue{V: 1, Slots: 3, Running: []rq.Job{}, Waiting: []rq.Job{}}, Unknown: false}
-	if err := st.PutSetting(ctx, MirrorKey(d.ID), previous); err != nil {
+	if err := st.PutSetting(ctx, resourceMirrorKey(d.ID), previous); err != nil {
 		t.Fatal(err)
 	}
 	s.resourceRefresh(context.Background())
@@ -180,7 +180,7 @@ func TestResourceExternalTicketsJoinAndOccupyCapacity(t *testing.T) {
 	ctx := t.Context()
 	commit := strings.Repeat("b", 40)
 	snap := rq.Snapshot{ObservedAt: time.Now().UTC(), Queue: &rq.Queue{V: 1, Slots: 3, Running: []rq.Job{{Ticket: "external-one", Slot: 1, Project: "example", Commit: commit, Groups: []string{"web"}}}, Waiting: []rq.Job{}}}
-	if err := st.PutSetting(ctx, MirrorKey(d.ID), snap); err != nil {
+	if err := st.PutSetting(ctx, resourceMirrorKey(d.ID), snap); err != nil {
 		t.Fatal(err)
 	}
 	joined, err := s.resourceRequest(ctx, rq.Request{Action: "acquire", Resource: d.ID, Project: "example", Commit: commit, Groups: []string{"web"}, Holder: rq.Holder{Machine: "computer-a", Session: "one"}})
@@ -261,7 +261,7 @@ func TestResourceUnknownMirrorDoesNotReserveStaleExternalSlotsForever(t *testing
 	s, st, d := resourceFixture(t)
 	ctx := t.Context()
 	snapshot := rq.Snapshot{Unknown: true, ObservedAt: time.Now().Add(-2 * time.Minute), Queue: &rq.Queue{V: 1, Slots: 3, Running: []rq.Job{{Slot: 1}, {Slot: 2}, {Slot: 3}}, Waiting: []rq.Job{}}}
-	if err := st.PutSetting(ctx, MirrorKey(d.ID), snapshot); err != nil {
+	if err := st.PutSetting(ctx, resourceMirrorKey(d.ID), snapshot); err != nil {
 		t.Fatal(err)
 	}
 	first, err := s.resourceRequest(ctx, rq.Request{Action: "acquire", Resource: d.ID, Project: "example", Commit: strings.Repeat("a", 40), Holder: rq.Holder{Machine: "computer-a", Session: "one"}})
@@ -294,7 +294,7 @@ func TestResourceExternalReconciliationWaitsForTheSameRun(t *testing.T) {
 	s, st, d := resourceFixture(t)
 	ctx := t.Context()
 	queue := &rq.Queue{V: 1, Slots: 3, Running: []rq.Job{{Run: "current-run", Slot: 1, Project: "example", Commit: strings.Repeat("b", 40), Groups: []string{"web"}}}, Waiting: []rq.Job{}}
-	if err := st.PutSetting(ctx, MirrorKey(d.ID), rq.Snapshot{ObservedAt: time.Now().UTC(), Queue: queue}); err != nil {
+	if err := st.PutSetting(ctx, resourceMirrorKey(d.ID), rq.Snapshot{ObservedAt: time.Now().UTC(), Queue: queue}); err != nil {
 		t.Fatal(err)
 	}
 	holder := rq.Holder{Machine: "computer-a", Session: "joining-session"}
@@ -380,7 +380,7 @@ func TestResourceRoutes(t *testing.T) {
 		}
 	}
 	var saved []rq.Definition
-	if ok, err := st.Setting(t.Context(), DefinitionsKey, &saved); !ok || err != nil || len(saved) != 1 || saved[0].ID != "ci.example" {
+	if ok, err := st.Setting(t.Context(), resourceDefinitionsKey, &saved); !ok || err != nil || len(saved) != 1 || saved[0].ID != "ci.example" {
 		t.Fatalf("saved definitions: %+v %t %v", saved, ok, err)
 	}
 	h.SetStore(nil)

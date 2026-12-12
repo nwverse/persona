@@ -22,13 +22,7 @@ func (s *Service) sharedResources() *sharedresources.Component {
 }
 
 // resourceToolNames are the resource_* tools (fleet_tools.go).
-var resourceToolNames = sharedresources.ToolNames
-
-// resourceDefinitionsKey and resourceMirrorKey are the settings the definitions and a resource's mirror are kept in,
-// which orchestration_policy_test.go seeds.
-const resourceDefinitionsKey = sharedresources.DefinitionsKey
-
-func resourceMirrorKey(id string) string { return sharedresources.MirrorKey(id) }
+var resourceToolNames = sharedresources.ToolNames()
 
 // resourceDefinitions and resourceMirror are what the scheduled work queue reads (orchestration_policy.go).
 func (s *Service) resourceDefinitions(ctx context.Context) ([]rq.Definition, error) {

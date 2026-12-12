@@ -12,7 +12,7 @@
 # The rewrite moves the file (git mv; the root then gets a new resource_queue.go, below), turns s.store(), s.event
 # and s.handle into the Host's platform.Base and platform.Routes, s.canonical into Host.Canonical and the Service's
 # devs into Host.Nodes, reads the role with requestrole.Full, and exports what the rest of the package calls. Then the
-# hand edits, which the move's commit lists:
+# hand edits, which the move's commit and the review fixes after it list:
 # - service.go, service_run.go, tools.go, fleet_tools.go and orchestration_policy.go (open PRs and #19908's lane) come
 #   back from the commit before the move (git checkout), and so does service.go's Service struct: the component
 #   holds no state (the leases are rows, the definitions and the mirrors settings), so the Service gains no field and
@@ -21,15 +21,18 @@
 #   accessor, the adapter sharedresourcesHost over platform.Base and platform.Routes with the Service in a field, and
 #   the root's old names as one-line forwarders for the files that keep calling them: resourceToolNames
 #   (fleet_tools.go), resourceTool (tools.go, fleet_tools.go), resourceRoutes (service.go), resourceLoop
-#   (service_run.go), resourceDefinitions and resourceMirror (orchestration_policy.go), and resourceDefinitionsKey and
-#   resourceMirrorKey (orchestration_policy_test.go, #19908's lane). The component exports the last two as
-#   DefinitionsKey and MirrorKey by hand: only that root test names them, and a hook could not be named by the
-#   root's production forwarders.
+#   (service_run.go), and resourceDefinitions and resourceMirror (orchestration_policy.go).
+# - The component's ToolNames becomes a function that returns a copy of the list, which keeps its old name
+#   resourceToolNames, so no importer can change the agents' resource tools.
+# - resourceDefinitionsKey and resourceMirrorKey, which the component keeps unexported, are named only by
+#   orchestration_policy_test.go (#19908's lane): sharedresources/hooks.go exposes them to it as the test hooks
+#   DefinitionsSettingKey and MirrorSettingKey, and the root's untagged testkit_fleet_test.go forwards the old names
+#   to them, since production code may not name a hook.
 # - Host.Nodes is narrowed from the Service's Devices to Nodes, the one CallNode the queue makes. The adapter returns
 #   the Service's devs as it is at each call: nil (a nil Devices converts to a nil Nodes) when the assistant has no
 #   fleet, as each `s.devs != nil` before it read.
-# - sharedresources/host.go (the package doc, the layer, the Host, Nodes, Component and New); the docs of the
-#   exported names in resource_queue.go; shared.go copies service.go's randomHex.
+# - sharedresources/host.go (the package doc, the layer, the Host, Nodes, Component and New); hooks.go (above); the
+#   docs of the exported names in resource_queue.go; shared.go copies service.go's randomHex.
 # - sharedresources/resource_queue_test.go (git mv of the root's): the seven tests on a Host over platformtest's fake
 #   base and a migrated manager database of each test's own (a copy of a template migrated once, as the root's kit
 #   makes them), with the package's own TestMain (dbtest.Main) and its own fake of the node calls in place of the

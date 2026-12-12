@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,11 +18,12 @@ import (
 	rq "github.com/nwverse/persona/server/internal/resourcequeue"
 )
 
-// ToolNames are the tools an Agent leases a shared resource with (Tool runs them).
-var ToolNames = []string{"resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel"}
+var resourceToolNames = []string{"resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel"}
 
-// DefinitionsKey is the setting the resources' definitions are kept in (PUT /api/v1/resources writes them).
-const DefinitionsKey = "shared_resources"
+// ToolNames returns the tools an Agent leases a shared resource with (Tool runs them), in a slice of the caller's own.
+func ToolNames() []string { return slices.Clone(resourceToolNames) }
+
+const resourceDefinitionsKey = "shared_resources"
 
 type resourceDB interface {
 	Transaction(context.Context, func(pgx.Tx) error) error
@@ -31,7 +33,7 @@ type resourceDB interface {
 func (c *Component) Definitions(ctx context.Context) ([]rq.Definition, error) {
 	out := []rq.Definition{}
 	if st := c.host.Store(); st != nil {
-		_, err := st.Setting(ctx, DefinitionsKey, &out)
+		_, err := st.Setting(ctx, resourceDefinitionsKey, &out)
 		return out, err
 	}
 	return out, nil
@@ -49,15 +51,14 @@ func (c *Component) resourceDefinition(ctx context.Context, id string) (rq.Defin
 	return rq.Definition{}, errors.New("resource not registered")
 }
 
-// MirrorKey is the setting resource id's mirror of its external runner's queue is kept in.
-func MirrorKey(id string) string { return "shared_resources.mirror." + id }
+func resourceMirrorKey(id string) string { return "shared_resources.mirror." + id }
 
 // Mirror is resource id's last mirror of its external runner's queue; Unknown when none was read.
 func (c *Component) Mirror(ctx context.Context, id string) rq.Snapshot {
 	var snap rq.Snapshot
 	snap.Unknown = true
 	if st := c.host.Store(); st != nil {
-		_, _ = st.Setting(ctx, MirrorKey(id), &snap)
+		_, _ = st.Setting(ctx, resourceMirrorKey(id), &snap)
 	}
 	return snap
 }
@@ -369,7 +370,7 @@ func (c *Component) Routes() {
 			apierr.Write(w, 503, errors.New("resource database unavailable"))
 			return
 		}
-		if err := c.host.Store().PutSetting(r.Context(), DefinitionsKey, in.Resources); err != nil {
+		if err := c.host.Store().PutSetting(r.Context(), resourceDefinitionsKey, in.Resources); err != nil {
 			apierr.Call(w, err)
 			return
 		}
@@ -445,7 +446,7 @@ func (c *Component) resourceRefresh(ctx context.Context) {
 		}
 		cancel()
 		if c.host.Store() != nil {
-			_ = c.host.Store().PutSetting(ctx, MirrorKey(d.ID), snap)
+			_ = c.host.Store().PutSetting(ctx, resourceMirrorKey(d.ID), snap)
 		}
 		if c.host.Store() != nil && c.host.Nodes() != nil && !snap.Unknown && snap.Queue != nil {
 			_, rows, e := c.resourceRows(ctx, d, nil)
@@ -495,7 +496,7 @@ func (c *Component) resourceRefresh(ctx context.Context) {
 			}
 		}
 		if c.host.Store() != nil {
-			_ = c.host.Store().PutSetting(ctx, MirrorKey(d.ID), snap)
+			_ = c.host.Store().PutSetting(ctx, resourceMirrorKey(d.ID), snap)
 		}
 	}
 	if list, err := c.resourceStatus(ctx, ""); err == nil && len(list) > 0 {
