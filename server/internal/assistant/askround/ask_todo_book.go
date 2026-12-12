@@ -3,6 +3,7 @@ package askround
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -96,7 +97,7 @@ func (b *AskTodoBook) Loaded() bool { return b.loaded }
 func (b *AskTodoBook) SetLoaded(loaded bool) { b.loaded = loaded }
 
 // ID is the to-do id of interaction ix: Prefix + the interaction id without its "ix_".
-func ID(ix proto.Interaction) string { return Prefix + ix.ID[len("ix_"):] }
+func ID(ix proto.Interaction) string { return Prefix + strings.TrimPrefix(ix.ID, "ix_") }
 
 // IsAskTodo: id is a to-do that came from a question.
 func IsAskTodo(id string) bool { return len(id) >= len(Prefix) && id[:len(Prefix)] == Prefix }
