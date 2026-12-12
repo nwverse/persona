@@ -192,7 +192,11 @@ func publicUpdateView(v updateView, lang i18n.Lang) updateView {
 	}
 	for i := range out.Busy {
 		// Only the count and a row identity are needed in the shared event. The authorized read can name the work.
-		out.Busy[i] = busyItem{SessionID: strconv.Itoa(i + 1), Title: su(lang, "broadcast_busy"), Code: v.Busy[i].Code}
+		out.Busy[i] = busyItem{SessionID: strconv.Itoa(i + 1), Title: su(lang, "broadcast_busy")}
+		switch code := v.Busy[i].Code; code {
+		case busyConversationTurn, busyConversationNeedsYou, busyMachineRedeploying:
+			out.Busy[i].Code = code
+		}
 	}
 	if l := v.Latest; l != nil {
 		out.Latest = &latestView{Version: publicUpdateVersion(l.Version), Build: l.Build, Released: l.Released,

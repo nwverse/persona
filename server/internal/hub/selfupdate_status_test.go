@@ -83,7 +83,7 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 	private := updateView{
 		Version: "v1.0.0", Channel: "release", State: "failed", Source: "web-dev", CanUpdate: true,
 		Progress: output, Error: output, Why: dsn, UpdateURL: dsn, UpdateProxy: dsn, UpdateFrom: key,
-		Busy:        []busyItem{{MachineID: key, Machine: dsn, SessionID: privatePath, Title: output}},
+		Busy:        []busyItem{{MachineID: key, Machine: dsn, SessionID: privatePath, Title: output, Code: privatePath}, {Code: busyConversationTurn}},
 		Latest:      &latestView{Build: 2, Version: "v2.0.0", Newer: true, Held: output, Notes: privatePath, Commit: key, BackupID: privatePath, Branch: key},
 		Backup:      &update.DevelopmentBackup{ID: privatePath},
 		Image:       &imageView{Name: dsn, Tag: key, Pinned: true},
@@ -113,6 +113,9 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 		parsed := testUpdateEvent(t, event)
 		if parsed.State != "failed" || !parsed.CanUpdate || parsed.Latest == nil || !parsed.Latest.Newer || parsed.Latest.Held == "" {
 			t.Fatalf("old update semantics changed: %+v", parsed)
+		}
+		if len(parsed.Busy) != 2 || parsed.Busy[0].Code != "" || parsed.Busy[1].Code != busyConversationTurn {
+			t.Fatalf("wrong public busy reasons: %+v", parsed.Busy)
 		}
 		if p := parsed.DevelopmentProgress; p == nil || p.Step != "go_build" || p.ItemLabel != "" {
 			t.Fatalf("safe progress was lost: %+v", p)
