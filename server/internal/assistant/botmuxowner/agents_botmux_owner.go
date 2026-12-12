@@ -20,9 +20,8 @@ import (
 // for when botmux takes actor "owner" (docs/integrations/engines.md "botmux"). The default manager keeps it with the
 // other Agents display settings (the root's agents_display.go) and hands it to the nodes (node.configure
 // botmux_owner_union_id): on a change to every computer online, and on each new connection (the models'
-// NodeConnectCalls). Empty: the nodes send botmux
-// the plain external-event trigger. Suggestions come from the computers' bots.json, read-only, and are never saved
-// by themselves (GET /api/v1/agents/botmux-owner-candidates).
+// NodeConnectCalls). Empty: the nodes send botmux the plain external-event trigger. Suggestions come from the
+// computers' bots.json, read-only, and are never saved by themselves (GET /api/v1/agents/botmux-owner-candidates).
 const agentsBotmuxOwnerKey = "agents.botmux_owner_union_id"
 
 // ErrUnionID is PUT display-settings' refusal of a value that is not a union_id.

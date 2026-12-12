@@ -229,14 +229,14 @@ func (s *Service) agentsDisplayRoutes() {
 			return
 		}
 		if in.OnlyIfUnset {
-			atomic, ok := st.(interface {
+			ifUnset, ok := st.(interface {
 				PutSettingIfUnset(context.Context, string, any) error
 			})
 			if !ok {
 				apierr.Write(w, http.StatusServiceUnavailable, errors.New("atomic settings migration unavailable"))
 				return
 			}
-			err = atomic.PutSettingIfUnset(r.Context(), agentsShowBotmuxKey, *in.ShowBotmux)
+			err = ifUnset.PutSettingIfUnset(r.Context(), agentsShowBotmuxKey, *in.ShowBotmux)
 		} else if in.ShowBotmux != nil {
 			err = st.PutSetting(r.Context(), agentsShowBotmuxKey, *in.ShowBotmux)
 		} else if in.UseHerdrTabName != nil {
