@@ -5,8 +5,9 @@ Blue-green cutover and rolling upgrades run the previous release (N-1) against t
 (docs/operations/n1-compatibility.md). This job:
 
 1. starts a disposable Postgres (or uses PERSONA_N1_DATABASE_URL);
-2. migrates a fresh database with this checkout's migrations (server/internal/db TestN1CompatMigrate);
-3. checks out the previous stable tag in a temporary worktree, copies server/internal/db/n1_compat_test.go in, and
+2. replays the wire corpora and checks the v0.16.0 typed frames against that tag when it is N-1;
+3. migrates a fresh database with this checkout's migrations (server/internal/db TestN1CompatMigrate);
+4. uses the previous stable tag's temporary worktree, copies server/internal/db/n1_compat_test.go in, and
    runs TestN1CompatProbe there: that release must open the database and read its settings.
 
 It does not run the previous release's full db test suite or a manager start against this schema: see the doc.

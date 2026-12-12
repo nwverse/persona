@@ -2,10 +2,8 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -81,8 +80,10 @@ func TestWireCorpusReplay(t *testing.T) {
 		t.Fatalf("no recorded wire corpus (%s): %v", wireCorpusFiles, err)
 	}
 	today := wireCorpus()
-	if !slices.Contains(files, "testdata/wire-corpus-v0.16.0.json") {
-		t.Fatal("missing v0.16.0 client corpus")
+	for _, release := range []string{"v0.9.1", "v0.16.0"} {
+		if !slices.Contains(files, "testdata/wire-corpus-"+release+".json") {
+			t.Fatalf("missing %s wire corpus", release)
+		}
 	}
 	for _, file := range files {
 		release := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(file), "wire-corpus-"), ".json")
@@ -149,14 +150,15 @@ func replayApp(t *testing.T, frames map[string]json.RawMessage) {
 		!slices.Contains(client.Features, "managers") || !slices.Contains(hello.Features, "locale") {
 		t.Fatalf("incompatible legacy handshake: %+v / %+v", client, hello)
 	}
-	replayWireMessage(t, hello.Version, "app.read_settings", proto.ReadSettingsResponse{}, frames["app.read_settings"])
-	delete(frames, "app.read_settings")
+	var settings proto.ReadSettingsResponse
+	decode("app.read_settings", &settings)
+	if !settings.Manual || !settings.CanWrite {
+		t.Fatalf("lost read settings from the release's PUT: %+v", settings)
+	}
 	decode("app.update_conflict", &conflict)
-	response := httptest.NewRecorder()
-	apierr.Write(response, http.StatusConflict, errors.New(conflict.Error))
-	var current struct{ Code, Error string }
-	if err := json.Unmarshal(response.Body.Bytes(), &current); err != nil || conflict.Error == "" || current != conflict {
-		t.Fatalf("update refusal changed: %+v -> %s", conflict, response.Body)
+	current := apierr.LocalizedBody(http.StatusConflict, "", i18n.Err("hub-selfupdate.err_no_update"), i18n.En)
+	if conflict.Code != current["code"] || conflict.Error != current["error"] {
+		t.Fatalf("update refusal changed: %+v -> %v", conflict, current)
 	}
 }
 
