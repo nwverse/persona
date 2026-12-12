@@ -98,8 +98,8 @@ type taskDoneCheck struct {
 	Replies    int             `json:"replies"`
 	Signals    taskDoneSignals `json:"signals"`
 	// Delivery: how far the work went out, when the delivery is judged (done_needs_delivery).
-	Delivery             *TodoDelivery                      `json:"delivery,omitempty"`
-	DeliveryVerification assistantwire.DeliveryVerification `json:"delivery_verification,omitzero"`
+	Delivery             *TodoDelivery                       `json:"delivery,omitempty"`
+	DeliveryVerification *assistantwire.DeliveryVerification `json:"delivery_verification,omitempty"`
 	// AutoCheck: the judge's own criterion check when asked (taskDoneInput.Checks, supervise_sample.go).
 	AutoCheck *taskAutoCheck `json:"auto_check,omitempty"`
 	// reasonKey: the i18n key of the hub's own reason, when it decided without the model (the todo's check says it in
@@ -631,7 +631,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 				t.PRs = prs // include delivery PRs bound through repository links, not only legacy stage fields
 			}
 			if deliveryverify.HasTarget(t.PRURL, t.PRs, c.claimText) {
-				c.DeliveryVerification = deliveryverify.Check(ctx, s.call, s.codeHostFor, t.PRURL, t.PRs, c.claimText,
+				c.DeliveryVerification = deliveryverify.CheckPtr(ctx, s.call, s.codeHostFor, t.PRURL, t.PRs, c.claimText,
 					s.taskAgents(ctx, t), time.Now().UTC())
 			}
 		}

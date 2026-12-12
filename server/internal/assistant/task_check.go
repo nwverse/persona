@@ -18,11 +18,11 @@ import (
 // waiting, needs_user, undelivered, unsure; Reason the judge's one line ("" when it gave none); At when it was judged;
 // WorkSince the start of the stretch of work it judged.
 type TodoCheck struct {
-	Verdict              string                             `json:"verdict"`
-	Reason               string                             `json:"reason,omitempty"`
-	At                   time.Time                          `json:"at"`
-	WorkSince            time.Time                          `json:"work_since"`
-	DeliveryVerification assistantwire.DeliveryVerification `json:"delivery_verification,omitzero"`
+	Verdict              string                              `json:"verdict"`
+	Reason               string                              `json:"reason,omitempty"`
+	At                   time.Time                           `json:"at"`
+	WorkSince            time.Time                           `json:"work_since"`
+	DeliveryVerification *assistantwire.DeliveryVerification `json:"delivery_verification,omitempty"`
 }
 
 // Reasons the hub gives itself when it decides without the model (taskDoneWithoutModel), by i18n key: what is kept

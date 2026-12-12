@@ -100,6 +100,16 @@ func Check(ctx context.Context, call NodeCall, hostFor PRHostFunc, primary strin
 	return report
 }
 
+// CheckPtr is Check with absence represented by nil, for wire fields that keep a struct comparable.
+func CheckPtr(ctx context.Context, call NodeCall, hostFor PRHostFunc, primary string, earlier []string, claimText string,
+	agents []proto.Session, now time.Time) *assistantwire.DeliveryVerification {
+	report := Check(ctx, call, hostFor, primary, earlier, claimText, agents, now)
+	if report.SchemaVersion == 0 {
+		return nil
+	}
+	return &report
+}
+
 func extractClaims(primary string, earlier []string, text string) claims {
 	var c claims
 	addPR := func(raw string) {
@@ -497,6 +507,14 @@ func RenderSummary(report assistantwire.DeliveryVerification) string {
 		}
 	}
 	return b.String()
+}
+
+// RenderSummaryPtr is RenderSummary for an optional report; nil and zero reports render nothing.
+func RenderSummaryPtr(report *assistantwire.DeliveryVerification) string {
+	if report == nil {
+		return ""
+	}
+	return RenderSummary(*report)
 }
 
 func mergedClaim(c claims) string {

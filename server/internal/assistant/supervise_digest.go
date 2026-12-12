@@ -1584,7 +1584,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, Minutes: g.Minutes, DoneWhen: v.DoneWhen,
 		Round: v.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet, DriftCheck: driftCheck}
 	if g.Kind == sigReview && t.Check != nil {
-		e.Detail = strings.TrimSpace(e.Detail + "\n\n" + deliveryverify.RenderSummary(t.Check.DeliveryVerification))
+		e.Detail = strings.TrimSpace(e.Detail + "\n\n" + deliveryverify.RenderSummaryPtr(t.Check.DeliveryVerification))
 	}
 	if g.Kind == sigOutageRecovery {
 		e.Detail = ""
