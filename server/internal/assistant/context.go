@@ -563,23 +563,6 @@ func (s *Service) snapshotAgents(ctx context.Context, devices []Device, web stri
 	return needs, unread, awaiting, waiting, done, muted, working
 }
 
-// runningWorkflows are c's background workflow runs still running, as the snapshot tells them (#2935).
-func runningWorkflows(c proto.Session, now time.Time) []prompts.SnapshotWorkflow {
-	var out []prompts.SnapshotWorkflow
-	for _, w := range c.Workflows {
-		if !w.Running {
-			continue
-		}
-		sw := prompts.SnapshotWorkflow{Name: cmp.Or(w.Name, w.Summary, w.TaskID.String()), Phase: w.Phase.String(), PhaseIndex: w.PhaseIndex,
-			Phases: len(w.Phases), Done: w.AgentsDone, Started: w.AgentsStarted}
-		if d := now.Sub(w.StartedAt); !w.StartedAt.IsZero() && d >= time.Minute {
-			sw.For = schedule.HumanDuration(d)
-		}
-		out = append(out, sw)
-	}
-	return out
-}
-
 // connectorSnapshots are the live states of the hub's signed-in connectors that keep one (connector.Snapshot: a chat
 // service through a plugin; app.call connectors.snapshots), waited for 3 seconds; those that do not answer in time are
 // left out.
