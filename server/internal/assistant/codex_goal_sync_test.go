@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/codexgoal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -184,6 +185,12 @@ func newGoalSyncServiceWithStore(t *testing.T) (*Service, *goalSyncDevices, *mem
 	return s, d, st
 }
 
+// storedTerminalDoc is the durable suppression document as the store keeps it.
+func storedTerminalDoc(st Store) (doc map[string]map[string]any) {
+	_, _ = st.Setting(context.Background(), codexgoal.SettingsKey, &doc)
+	return doc
+}
+
 func TestCodexGoalSyncTerminalFailureSuppressedAcrossRestart(t *testing.T) {
 	s, d, st := newGoalSyncServiceWithStore(t)
 	started := time.Now().Add(-time.Hour).UTC()
@@ -207,9 +214,9 @@ func TestCodexGoalSyncTerminalFailureSuppressedAcrossRestart(t *testing.T) {
 	if reports != 1 {
 		t.Fatalf("terminal failure reported %d times in first process, want 1", reports)
 	}
-	doc := s.loadCodexGoalTerminalDoc(ctx)
+	doc := storedTerminalDoc(st)
 	rec, ok := doc["box\x00thread-1"]
-	if !ok || rec.Code != assistantwire.GoalSyncErrorTerminalFinished || !rec.Alerted {
+	if !ok || rec["code"] != string(assistantwire.GoalSyncErrorTerminalFinished) || rec["alerted"] != true {
 		t.Fatalf("terminal suppression doc = %+v ok=%v", doc, ok)
 	}
 
@@ -234,7 +241,7 @@ func TestCodexGoalSyncTerminalFailureSuppressedAcrossRestart(t *testing.T) {
 	if got := len(d.snapshot()); got != 2 {
 		t.Fatalf("reopened session sent %d calls total, want 2", got)
 	}
-	if _, ok := s2.loadCodexGoalTerminalDoc(ctx)["box\x00thread-1"]; ok {
+	if _, ok := storedTerminalDoc(st)["box\x00thread-1"]; ok {
 		t.Fatal("successful probe did not clear terminal suppression")
 	}
 }
@@ -248,7 +255,7 @@ func TestCodexGoalSyncTransientFailureStillRetriedAfterRestart(t *testing.T) {
 	if got := len(d.snapshot()); got != 1 {
 		t.Fatalf("first transient failure sent %d calls, want 1", got)
 	}
-	if doc := s.loadCodexGoalTerminalDoc(ctx); len(doc) != 0 {
+	if doc := storedTerminalDoc(st); len(doc) != 0 {
 		t.Fatalf("transient failure persisted terminal suppression: %+v", doc)
 	}
 	s2, _ := newGoalSyncService()
@@ -258,29 +265,6 @@ func TestCodexGoalSyncTransientFailureStillRetriedAfterRestart(t *testing.T) {
 	s2.syncCodexGoalsForTask(ctx, task, true)
 	if got := len(d.snapshot()); got != 2 {
 		t.Fatalf("restart reconciliation sent %d calls for transient failure, want 2", got)
-	}
-}
-
-func TestClassifyCodexGoalFailureCode(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		reply assistantwire.GoalSyncReply
-		err   error
-		want  assistantwire.GoalSyncErrorCode
-	}{
-		{"node code wins", assistantwire.GoalSyncReply{Code: assistantwire.GoalSyncErrorThreadMissing}, nil, assistantwire.GoalSyncErrorThreadMissing},
-		{"chinese finished", assistantwire.GoalSyncReply{Error: "电脑上这个 Agent 的终端已经结束，这次什么都没输入"}, nil, assistantwire.GoalSyncErrorTerminalFinished},
-		{"english finished", assistantwire.GoalSyncReply{Error: "terminal finished"}, nil, assistantwire.GoalSyncErrorTerminalFinished},
-		{"thread missing text", assistantwire.GoalSyncReply{Error: "thread 01a24183 not found"}, nil, assistantwire.GoalSyncErrorThreadMissing},
-		{"no goal text", assistantwire.GoalSyncReply{Error: "no goal exists"}, nil, assistantwire.GoalSyncErrorNoGoal},
-		{"manager timeout transient", assistantwire.GoalSyncReply{}, context.DeadlineExceeded, ""},
-		{"busy transient", assistantwire.GoalSyncReply{Error: "another message is being typed"}, nil, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := classifyCodexGoalFailureCode(tc.reply, tc.err); got != tc.want {
-				t.Fatalf("classify = %q, want %q", got, tc.want)
-			}
-		})
 	}
 }
 

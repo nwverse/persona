@@ -475,8 +475,10 @@ class HttpModelConfigurationTest {
 
     @Test fun loadsAndPatchesOnePurposeWithNullAndRevision() = withHub { server, models ->
         server.enqueue(MockResponse().setBody("""{"purposes":[],"providers":[]}"""))
+        server.enqueue(MockResponse().setBody("""{"purposes":[]}"""))
         assertTrue(models.catalog().purposes.isEmpty())
         assertEquals("/api/v1/model-config", (server.takeRequest().path).zhAny())
+        assertEquals("/api/v1/model-config?view=inheritance", (server.takeRequest().path).zhAny())
         server.enqueue(MockResponse().setBody(detail))
         val purpose = models.purpose("lark.agent").purpose
         assertEquals("/api/v1/model-config/purposes/lark.agent", (server.takeRequest().path).zhAny())

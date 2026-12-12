@@ -2,7 +2,7 @@ import { t } from "../../i18n";
 import { bundledConversationTasks } from "../../lib/ui-placements-legacy-compat";
 import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
-import type { UIPlacementLayout, UIPlacementRecommendation, UIPlacementVisibility } from "../../lib/ui-placements-wire";
+import type { UIPlacementBucket, UIPlacementLayout, UIPlacementRecommendation, UIPlacementVisibility } from "../../lib/ui-placements-wire";
 import type { IconName } from "../../ui/icons";
 
 export const CONVERSATION_HEADER_REGION = "core/conversation.header" satisfies WebUIPlacementRegionID;
@@ -93,7 +93,7 @@ const BUNDLED_HEADER_ORDER: readonly PlacementID[] = [
   CONVERSATION_BACKGROUND_ACTIVITY,
 ];
 
-function isPlacementID(id: string): id is PlacementID {
+export function isHeaderPlacementID(id: string): id is PlacementID {
   return Object.prototype.hasOwnProperty.call(placements, id);
 }
 
@@ -215,6 +215,15 @@ export type ProjectedConversationHeader = Record<UIPlacementFormFactor, Projecte
 
 type ConversationTasksPlacements = Record<UIPlacementFormFactor, UIPlacementVisibility>;
 
+export function projectHeaderBucket(bucket: UIPlacementBucket | undefined): ProjectedHeaderFormFactor {
+  const entries: ProjectedHeaderEntry[] = [];
+  for (const entry of bucket?.entries ?? []) {
+    if (!entry.binding?.hosts.includes("web") || !entry.visibility || !isHeaderPlacementID(entry.id)) continue;
+    entries.push({ id: entry.id, visibility: entry.visibility });
+  }
+  return { entries, limit: bucket?.limit };
+}
+
 export function projectConversationHeaderPlacements(
   layout: UIPlacementLayout,
   recommendation: UIPlacementRecommendation,
@@ -222,12 +231,7 @@ export function projectConversationHeaderPlacements(
   const forFormFactor = (formFactor: UIPlacementFormFactor): ProjectedHeaderFormFactor => {
     const bucket = projectUIPlacements(layout, recommendation, webUIPlacementScope(formFactor))
       .find((item) => item.region_id === region);
-    const entries: ProjectedHeaderEntry[] = [];
-    for (const entry of bucket?.entries ?? []) {
-      if (!entry.binding?.hosts.includes("web") || !entry.visibility || !isPlacementID(entry.id)) continue;
-      entries.push({ id: entry.id, visibility: entry.visibility });
-    }
-    return { entries, limit: bucket?.limit };
+    return projectHeaderBucket(bucket);
   };
   return { compact: forFormFactor("compact"), regular: forFormFactor("regular") };
 }
@@ -350,7 +354,7 @@ export function resolveConversationHeaderPlacements(
   return { compact, toolbar: finalToolbar, overflow: finalOverflow, overflowIds, hiddenIds };
 }
 
-/** Single-entry helper kept compatible with InterfaceLayoutPreview and ChatHeaderActions preview tests. */
+/** Single-entry helper for legacy Tasks callers. */
 export function resolveChatHeaderPlacement(
   logicalWidth: number,
   placement?: ChatHeaderPlacement,

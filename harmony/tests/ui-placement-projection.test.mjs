@@ -14,7 +14,8 @@ registerHooks({
 });
 
 const { nativeActionOrder, projectUIPlacements } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
-const { conversationActionLayout, conversationHeaderLayout, conversationHeaderPatch, conversationHeaderRows,
+const { composerModelEditor, composerModelVariant, composerModelVariantPatch,
+  conversationActionLayout, conversationHeaderLayout, conversationHeaderPatch, conversationHeaderRows,
   conversationPlacementPatch, conversationPlacementReset, conversationPlacementRows } =
   await import('../entry/src/main/ets/core/ConversationPlacements.ts');
 const { cases } = JSON.parse(readFileSync(new URL('../../spec/fixtures/ui-placements/upgrades.json', import.meta.url), 'utf8'));
@@ -235,6 +236,93 @@ const nativeRecommendation = {
 const nativeRead = (baseline = nativeRecommendation.baseline, overrides = []) =>
   ({ layout: { ...headerRead().layout, baseline, overrides }, recommendation: nativeRecommendation });
 const placement = (scope, region_id, entries, order) => ({ scope, region_id, entries, order });
+
+test('entry presentation inherits by leaf without treating unknown values as a region variant', () => {
+  const read = nativeRead(undefined, [
+    placement('global', composerID, [{ id: model, slot: 'future-slot', variant: 'compact' }]),
+    placement('compact', composerID, [{ id: model, visibility: 'more' }]),
+    placement('harmony:compact', composerID, [{ id: model, variant: 'future-style' }]),
+  ]);
+  const choice = { scope: 'harmony:compact', region_id: composerID, id: model,
+    slots: ['future-slot'], variants: ['compact', 'future-style'] };
+  read.recommendation = { ...nativeRecommendation, entry_choices: [choice, { ...choice, scope: 'web:compact' },
+    { ...choice, scope: 'harmony:regular' }, { ...choice, region_id: footerID }, { ...choice, id: 'unregistered' }] };
+  const region = { id: composerID, entries: [model], variants: [] };
+  const projected = projectUIPlacements(read.layout, read.recommendation, region, 'compact');
+  assert.deepEqual(projected.entry_choices, [choice]);
+  assert.equal(projected.variant, undefined);
+  assert.deepEqual(projected.entries[0], { id: model, visibility: 'more', binding: { group: undefined, hosts: ['harmony'] },
+    slot: 'future-slot', variant: 'future-style' });
+  assert.equal(projectUIPlacements(read.layout, read.recommendation, region, 'regular').entries[0].variant, 'compact');
+});
+
+const modelTarget = { scope: 'harmony:compact', region_id: composerID, id: model };
+const modelChoices = { ...modelTarget, variants: ['full', 'future', 'compact'] };
+function modelRead(leaf = {}, choices = [modelChoices]) {
+  const read = nativeRead(undefined, [placement(modelTarget.scope, composerID, [{ id: model, ...leaf }])]);
+  return { ...read, entryPresentation: true, recommendation: { ...nativeRecommendation, entry_choices: choices } };
+}
+
+test('the native picker defaults to full and only a negotiated accepted compact leaf shortens it', () => {
+  const style = read => composerModelVariant(conversationActionLayout(read, 'compact', 'composer'));
+  for (const read of [undefined, nativeRead(), modelRead(), modelRead({ variant: 'full' }),
+    { ...modelRead({ variant: 'compact' }), entryPresentation: false }, modelRead({ variant: 'future' })]) {
+    assert.equal(style(read), 'full');
+  }
+  const read = modelRead({ variant: 'compact', slot: 'future-slot' }, []);
+  assert.equal(style(read), 'compact', 'slot fallback keeps the native position independently of the variant');
+  const actions = conversationActionLayout(read, 'compact', 'composer');
+  assert.equal(actions.visibility.get(model), 'pinned');
+  assert.deepEqual(actions.orders, []);
+  assert.equal(composerModelVariant(conversationActionLayout(read, 'regular', 'composer')), 'full');
+  read.layout.baseline = [];
+  assert.equal(style(read), 'full', 'an unaccepted binding cannot change the native picker');
+});
+
+test('the model style control and PATCH require negotiated choices for this window, region, entry and host', () => {
+  for (const read of [nativeRead(), { ...nativeRead(), entryPresentation: true },
+    { ...modelRead(), entryPresentation: false }, modelRead({}, []), modelRead({}, [modelTarget]),
+    ...[{ scope: 'web:compact' }, { scope: 'compact' }, { scope: 'harmony:regular' }, { region_id: footerID },
+      { id: local }, { variants: ['future'] }].map(fields => modelRead({}, [{ ...modelChoices, ...fields }]))]) {
+    assert.equal(composerModelEditor(read, 'compact'), undefined);
+    assert.equal(composerModelVariantPatch(read, 'compact', 'compact'), undefined);
+    assert.equal(composerModelVariantPatch(read, 'compact', 'restore'), undefined);
+  }
+  const read = modelRead({}, [{ ...modelTarget, variants: ['compact'] }]);
+  assert.deepEqual(composerModelEditor(read, 'compact'), { variant: 'full', choices: ['compact'] });
+  assert.equal(composerModelVariantPatch(read, 'compact', 'full'), undefined);
+  assert.equal(composerModelVariantPatch(read, 'compact', 'future'), undefined);
+  read.recommendation.baseline = [];
+  assert.equal(composerModelEditor(read, 'compact'), undefined);
+});
+
+test('setting and restoring the model variant touch only the local entry leaf, including first binding adoption', () => {
+  const read = modelRead({ visibility: 'more', slot: 'future-slot', variant: 'compact' });
+  const target = modelTarget;
+  const set = { op: 'set_entry_variant', target, variant: 'full' };
+  const clear = { op: 'clear_override', target, leaf: 'entry_variant' };
+  assert.deepEqual(composerModelEditor(read, 'compact'), { variant: 'compact', choices: ['full', 'compact', 'restore'] });
+  assert.deepEqual(composerModelVariantPatch(read, 'compact', 'full'), {
+    owner: read.layout.owner, revision: read.layout.revision, operations: [set],
+  });
+  assert.deepEqual(composerModelVariantPatch(read, 'compact', 'restore').operations, [clear]);
+  assert.deepEqual(conversationPlacementReset(read, 'compact', 'composer').operations,
+    [{ op: 'clear_override', target, leaf: 'visibility' }, clear]);
+  assert.deepEqual(conversationPlacementPatch(read, 'compact', 'composer', model, 'hidden').operations,
+    [{ op: 'set_visibility', target, visibility: 'hidden' }]);
+  assert.equal(composerModelVariantPatch(read, 'regular', 'restore'), undefined);
+  read.layout.overrides[0].scope = 'global';
+  assert.deepEqual(composerModelEditor(read, 'compact'), { variant: 'compact', choices: ['full', 'compact'] });
+  assert.equal(composerModelVariantPatch(read, 'compact', 'restore'), undefined);
+  read.layout.baseline = [];
+  assert.deepEqual(composerModelVariantPatch(read, 'compact', 'full').operations, [
+    { op: 'adopt_recommendation', revision: read.layout.revision, recommendation_digest: read.recommendation.digest,
+      confirmed: [{ target, leaf: 'binding' }] }, set,
+  ]);
+  const future = modelRead({ slot: 'future-slot', variant: 'future' });
+  assert.equal(conversationPlacementReset(future, 'compact', 'composer'), undefined);
+  assert.deepEqual(future.layout.overrides[0].entries[0], { id: model, slot: 'future-slot', variant: 'future' });
+});
 
 test('fresh, upgraded and old Hubs retain native menu positions and existing tools', () => {
   for (const factor of ['compact', 'regular']) {

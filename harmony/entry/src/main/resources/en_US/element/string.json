@@ -11553,6 +11553,18 @@
       "value": "In the tool menu"
     },
     {
+      "name": "conversation_layout_model_style",
+      "value": "Model picker style"
+    },
+    {
+      "name": "conversation_layout_model_full",
+      "value": "Full"
+    },
+    {
+      "name": "conversation_layout_model_compact",
+      "value": "Compact"
+    },
+    {
       "name": "conversation_layout_restore_section",
       "value": "Restore section defaults"
     },
