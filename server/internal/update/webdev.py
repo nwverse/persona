@@ -164,6 +164,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("assistant-bin/", "excluded", False, False, "assistant_bin", "Generated Node launcher shims for the Assistant."),
     RuntimePathSpec("assistant-bins/", "excluded", False, False, "assistant_bins", "Generated per-launcher variants of Assistant shims."),
     RuntimePathSpec("launcher-settings/", "excluded", False, False, "generated_launcher_settings", "Merged launcher settings are regenerated on launch by the Node."),
+    RuntimePathSpec("agy-profiles/", "excluded", False, False, "node_agy_profiles", "Private Node Antigravity profiles and OAuth credentials remain local across Hub upgrades."),
     RuntimePathSpec("model-settings.key", "excluded", False, False, "node_model_settings_key", "Node-local signing key for generated launcher settings."),
     RuntimePathSpec("agent-plugin/", "excluded", False, False, "agent_plugin", "Generated Agent skill and hook package belongs to the Node."),
     RuntimePathSpec("agent-rules.md", "excluded", False, False, "node_agent_rules", "Optional instructions for Agent dispatch are configured on the Node."),
@@ -502,11 +503,6 @@ def build(request, progress=None):
     tags = (server / "build-tags.txt").read_text().strip()
     manifest = {"commit": selected["commit"], "version": request["version"], "build": request["build"],
                 "files": {}, "programs": {}, "nodes": {"persona-node": {}}}
-    declaration = server / "internal" / "upgrade" / "hub-preflight.json"
-    if declaration.is_file():
-        policy = json.loads(declaration.read_text())
-        if policy != {}:
-            manifest["hub_preflight"] = policy
     progress.step("go_build")
     # Only targets from the Go toolchain may become paths, env values or labels.
     if request["platform"] not in PLATFORMS:
@@ -559,6 +555,10 @@ def build(request, progress=None):
     if targets:
         progress.update(force=True, item_done=len(targets), item_label="")
     progress.step("manifest")
+    candidate = root / binary_name("personad", request["platform"])
+    declaration = json.loads(run([str(candidate), "hub", "preflight", "--export"], root, {}, output=True, timeout=10))
+    for field in ("protocol", "min_client_protocol", "min_app_build", "hub_preflight"):
+        manifest[field] = declaration[field]
     write_json(artifacts / "manifest.json", manifest)
     ancestors = run(["git", "rev-list", f"--max-count={HISTORY_LIMIT}", selected["commit"]], source, output=True).splitlines()
     return {"ancestors": ancestors, "artifacts": str(artifacts)}

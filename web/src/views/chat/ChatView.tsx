@@ -292,6 +292,7 @@ const CommentMarks = lazy(() => import("./CommentMarks").then((m) => ({ default:
 const TranscriptWindowPager = lazy(() => import("./TranscriptWindowPager"));
 // Recovery cards are rare: their rendering and words load only when the session actually carries a fallback record.
 const ModelFallbackCard = lazy(() => import("./ModelFallbackCard").then((m) => ({ default: m.ModelFallbackCard })));
+const AgyQuotaNotice = lazy(() => import("./AgyQuotaNotice").then((m) => ({ default: m.AgyQuotaNotice })));
 // A message the assistant keeps after it could not go in (#10194) is rare: its status line, Retry and Delete load only in
 // a conversation that holds one (#10357). Until they are in it shows as the owner's bubble alone, so it never blinks out.
 const SessionReviewMenuItem = lazyPage(() => import("./SessionReviewMenuItem").then((m) => m.SessionReviewMenuItem));
@@ -4853,7 +4854,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         {chatBar.bar("dock")}
         {/* the error the chat stopped on, right over the composer as cindy places it (#5313); keyed by the error, so a new
             one opens with its details folded */}
-        {bannerError && (
+        {session?.turn_error_kind === "usage_limit" && (session.launcher === "agy" || session.launcher?.startsWith("agy@")) && bannerError ? (
+          <Suspense fallback={null}>
+            <AgyQuotaNotice key={`${mid}/${sid}/${errorKey(bannerError)}`} session={session} assistant={isAssistant}
+              limit={bannerError.id === limitOn ? limitLine : undefined}
+              canPick={!readOnlySession && !archivedHere && !session.guest} onDismiss={dismissBanner}
+            />
+          </Suspense>
+        ) : bannerError && (
           <ErrorBanner
             key={errorKey(bannerError)}
             line={bannerError}
@@ -5280,7 +5288,7 @@ export const Header = memo(function Header({
   }, []);
   const publicPlacements = usePublicUIPlacements();
   const projectedPlacements = useMemo(() => publicPlacements &&
-    projectConversationHeaderPlacements(publicPlacements.layout, publicPlacements.recommendation), [publicPlacements]);
+    projectConversationHeaderPlacements(publicPlacements.layout, publicPlacements.recommendation, publicPlacements.effective), [publicPlacements]);
   // A rail and a phone drawer have no assistant head beside the page. Older hubs have a product head instead.
   const headBesidePage = !narrow && sidebarShown(layout) && !sidebarRail(layout) && identity !== null;
   const menu = useMenu();
@@ -5698,6 +5706,9 @@ export const Header = memo(function Header({
     projectedPlacements,
   );
   const toolbarHasTerminal = toolbar.some((action) => action.key === CONVERSATION_TERMINAL);
+  const terminalVariant = projectedPlacements?.[compactHeaderWidth ? "compact" : "regular"].entries.find(
+    (entry) => entry.id === CONVERSATION_TERMINAL,
+  )?.variant;
   const overflowMenuItems: MenuItem[] = overflow.flatMap((action) => {
     // Agent sessions keep their rich archive row (busy detail + hairline) inside chatArchiveItems when placed in More.
     if (action.key === CONVERSATION_ARCHIVE && !assistant && session) return [];
@@ -5938,18 +5949,36 @@ export const Header = memo(function Header({
       {/* at every width, a press away (the owner, 2026-12-04): on a phone too, beside the ⋯ rather than in it */}
       {screenOffered && <IconButton icon="monitor" label={t("chat-chatview.screen")} onClick={openScreen} active={screenOpen} />}
       {/* the terminal: one button to the other view at every width (cindy's terminal is one of its right sidebar's tabs) */}
-      {view && onView && !toolbarHasTerminal && (
+      {view && onView && !toolbarHasTerminal && (terminalVariant === "icon-label" ? (
+        <ChatHeaderActions action={{
+          key: CONVERSATION_TERMINAL,
+          icon: view === "chat" ? "terminal" : "chat",
+          label: t(view === "chat" ? "lib-terminals.terminal" : "chat-chatview.chat"),
+          variant: "icon-label",
+          attentionDot: (view === "term" ? viewDot : termDot) ? { title: t("chat-chatview.terminal_waits_you"), terminalWaits: view === "chat" } : undefined,
+          onSelect: flipView,
+        }} />
+      ) : (
         <span className="relative flex shrink-0" title={(view === "term" ? viewDot : termDot) ? t("chat-chatview.terminal_waits_you") : undefined}>
           <IconButton icon={view === "chat" ? "terminal" : "chat"} label={t(view === "chat" ? "lib-terminals.terminal" : "chat-chatview.chat")} onClick={flipView} />
           {(view === "term" ? viewDot : termDot) && <span aria-hidden data-terminal-waits={view === "chat" || undefined} className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs" />}
         </span>
-      )}
-      {openPanelTerminal && !toolbarHasTerminal && (
+      ))}
+      {openPanelTerminal && !toolbarHasTerminal && (terminalVariant === "icon-label" ? (
+        <ChatHeaderActions action={{
+          key: CONVERSATION_TERMINAL,
+          icon: "terminal",
+          label: t("lib-terminals.terminal"),
+          variant: "icon-label",
+          attentionDot: termDot ? { title: t("chat-chatview.terminal_waits_you"), terminalWaits: true } : undefined,
+          onSelect: openPanelTerminal,
+        }} />
+      ) : (
         <span className="relative flex shrink-0" title={termDot ? t("chat-chatview.terminal_waits_you") : undefined}>
           <IconButton icon="terminal" label={t("lib-terminals.terminal")} onClick={openPanelTerminal} />
           {termDot && <span aria-hidden data-terminal-waits className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs" />}
         </span>
-      )}
+      ))}
       {!chrome && actions}
       {showTakeoverButton && session &&
         <Suspense fallback={null}><TakeoverAction key={`${session.machine_id}:${session.session_id}`} session={session} /></Suspense>}

@@ -73,14 +73,22 @@ func TestWholeWritesBeforeAnchorsFinish(t *testing.T) {
 	}
 	src.hook = func(_ int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
 		record(q.Chat)
-		if q.Chat != "a" {
+		switch q.Chat {
+		case "g":
+			// Listed personal chat g may read its known anchor window incrementally once anchor search
+			// discovers its hit, while never degrading to a whole read or finishing before anchors.Done.
+			if q.Around != "5" || ht.state("g").Positions == nil {
+				t.Fatalf("personal read without positional anchor window: %+v, state=%+v", q, ht.state("g"))
+			}
+		case "prior":
+			// Unlisted chats are still added only once anchor search completes.
 			cache, err := loadHistoryAnchors(ht.data, testSource)
 			if err != nil || !cache.covers(ht.e.CutoffFor(3)) || q.Around != "5" || ht.state(q.Chat).Positions == nil {
-				t.Fatalf("personal read without a completed search and window: %+v, %v", q, err)
+				t.Fatalf("unlisted personal read without a completed search and window: %+v, %v", q, err)
 			}
 			p, ok, err := LoadPlan(ht.data, testSource)
 			if err != nil || !ok || p.ApprovedAt == nil || chatOf(p, "excluded") == nil || chatOf(p, "excluded").Kind != Unlisted {
-				t.Fatalf("missing plan update before personal read: %+v, %v", p, err)
+				t.Fatalf("missing plan update before unlisted personal read: %+v, %v", p, err)
 			}
 		}
 		return connectorwire.HistoryPage{}, nil, false
@@ -89,13 +97,15 @@ func TestWholeWritesBeforeAnchorsFinish(t *testing.T) {
 	src.anchorHook = func(q connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error, bool) {
 		record("search")
 		st := ht.d.status(testSource)
-		if st.State != "running" || st.Written != ht.state("a").Written || ht.state("g").Positions != nil {
+		if st.State != "running" {
 			t.Fatalf("progress during search: %+v", st)
 		}
 		if q.Cursor == "" {
-			if ht.state("a").Cursor != "30" || st.Written != 15 || !slices.Equal(ht.kept("a"), span(30, 44)) {
-				t.Fatal("first whole page and cursor were not committed before search")
+			if ht.state("a").Cursor != "30" || st.Written != 15 || !slices.Equal(ht.kept("a"), span(30, 44)) || ht.state("g").Positions != nil {
+				t.Fatal("first whole page and cursor were not committed before search, or anchorless g ran early")
 			}
+		} else if ht.state("g").State == kb.HistoryDone {
+			t.Fatalf("personal chat g was marked done before anchor search finished: %+v", ht.state("g"))
 		}
 		page, err, ok := answer(q)
 		if q.Cursor == "last" {
@@ -106,8 +116,8 @@ func TestWholeWritesBeforeAnchorsFinish(t *testing.T) {
 		return page, err, ok
 	}
 	ht.run()
-	if len(calls) != 8 || !slices.Equal(calls[:6], []string{"a", "search", "a", "search", "a", "search"}) ||
-		!slices.Contains(calls[6:], "g") || !slices.Contains(calls[6:], "prior") || src.most.Load() != 1 {
+	if len(calls) != 8 || calls[0] != "a" || calls[1] != "search" ||
+		!slices.Contains(calls, "g") || !slices.Contains(calls, "prior") || src.most.Load() != 1 {
 		t.Fatalf("unexpected call order or concurrency: %v", calls)
 	}
 	if st := ht.d.status(testSource); st.State != "done" || st.Calls != len(calls) || st.Written != 47 ||
@@ -128,9 +138,11 @@ func TestAnchorDiscoveryStillRequiresApproval(t *testing.T) {
 	}
 	ht.run()
 	p, ok, err := LoadPlan(ht.data, testSource)
+	// Listed chat g was already approved and may read its discovered anchor window incrementally (still running,
+	// not done), while the newly discovered unlisted chat "new" must never be read before owner approval.
 	if err != nil || !ok || p.ApprovedAt != nil || chatOf(p, "new") == nil || chatOf(p, "new").Kind != Unlisted ||
-		ht.src.pages != 3 || ht.state("a").State != kb.HistoryDone {
-		t.Fatalf("new chat must wait for approval: %+v, %v, %v", p, err, ht.src.calls)
+		ht.src.count("page a") == 0 || ht.src.count("page new") != 0 || ht.state("g").State != kb.HistoryRunning {
+		t.Fatalf("new chat must wait for approval and g must not finish early: %+v, g=%+v, %v, %v", p, ht.state("g"), err, ht.src.calls)
 	}
 	ht.src.convs["new"] = ht.src.convs["g"]
 	ht.approve(p)
@@ -138,6 +150,9 @@ func TestAnchorDiscoveryStillRequiresApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	ht.run()
+	if st := ht.state("a"); st.State != kb.HistoryDone || !slices.Equal(ht.kept("a"), span(0, 44)) {
+		t.Fatalf("chat a incomplete after approval: %+v", st)
+	}
 	for _, id := range []string{"g", "new"} {
 		if st := ht.state(id); st.State != kb.HistoryDone || st.Positions == nil || !slices.Equal(ht.kept(id), []int{5}) {
 			t.Fatalf("missing approved window for %s: %+v", id, st)
@@ -153,7 +168,11 @@ func TestAnchorSearchContinuesWhileWholeWaits(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ht := interleavedHistory(t)
 			ht.d.setStatus(testSource, func(st *SourceStatus) { st.RequeueDeferred = true })
+			aPages := 0
 			ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+				if q.Chat == "a" {
+					aPages++
+				}
 				if n == 1 {
 					if mode == "retry" {
 						return retryPage(7), nil, true
@@ -168,7 +187,10 @@ func TestAnchorSearchContinuesWhileWholeWaits(t *testing.T) {
 			answer := ht.src.anchorHook
 			ht.src.anchorHook = func(q connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error, bool) {
 				st := ht.d.status(testSource)
-				if st.State != "running" || st.RequeueDeferred || st.Deferred != 1 || ht.src.pages != 1 ||
+				// Chat a must stay blocked on deferred/retry while search proceeds; listed chat g may read its
+				// known anchor window incrementally once discovered, staying running until search finishes.
+				if st.State != "running" || st.RequeueDeferred || st.Deferred != 1 || aPages != 1 ||
+					ht.state("g").State == kb.HistoryDone ||
 					mode == "deferred" && st.DeferredChats != 1 ||
 					mode == "retry" && (st.RetryChats != 1 || !ht.clock.Now().Before(ht.state("a").RetryAt)) {
 					t.Fatalf("search blocked behind %s: %+v", mode, st)
@@ -236,12 +258,29 @@ func TestWholeAndAnchorCheckpointsResumeTogether(t *testing.T) {
 				t.Fatalf("expected one backup before resume: %d, %v", len(files), err)
 			}
 			ht.d.remotePacer, ht.d.localPacer = nil, nil
-			resumesAt(t, ht, "30", 45)
+			ht.src.hook = nil
+			ht.d.instance = "test-2"
+			before := len(ht.src.queries)
 			ht.run()
+			var firstA *connectorwire.HistoryQuery
+			for i := before; i < len(ht.src.queries); i++ {
+				if ht.src.queries[i].Chat == "a" {
+					q := ht.src.queries[i]
+					firstA = &q
+					break
+				}
+			}
+			if firstA == nil || firstA.Before != "30" {
+				t.Fatalf("chat a did not resume from cursor 30: firstA=%+v queries=%+v", firstA, ht.src.queries[before:])
+			}
+			if !slices.Equal(ht.kept("a"), span(0, 44)) || ht.state("a").State != kb.HistoryDone {
+				t.Fatalf("chat a incomplete after resume: state=%+v kept=%v", ht.state("a"), ht.kept("a"))
+			}
 			if !slices.Equal(cursors, []string{"", "second", "last"}) || ht.src.pages != 4 || ht.d.status(testSource).State != "done" ||
 				!slices.Equal(ht.kept("g"), []int{5}) {
 				t.Fatalf("replayed or skipped progress: %v, %v", cursors, ht.src.calls)
 			}
+			ht.run()
 			// Each new writer run still requires its own backup. Switching work
 			// within a run and polling a finished source must not add backups.
 			if files, err := os.ReadDir(historyBackupDir(ht.data)); err != nil || len(files) != 2 {
@@ -263,7 +302,10 @@ func TestPersonalHistoryWithAndWithoutSearch(t *testing.T) {
 			}
 			q := ht.src.queries[0]
 			if mode == "positional" {
-				if ht.src.count("anchors") != 3 || q.Around != "5" || ht.src.calls[len(ht.src.calls)-1] != "page g" {
+				// Anchorless g starts after anchor page 1 discovers its hit; it reads Around="5"
+				// incrementally once (right after [archives, anchors <year>]), then finishes as
+				// done after all 3 anchor pages complete.
+				if ht.src.count("anchors") != 3 || q.Around != "5" || slices.Index(ht.src.calls, "page g") != 2 {
 					t.Fatalf("unexpected positional read: %v, %+v", ht.src.calls, q)
 				}
 			} else if ht.src.count("anchors") != 0 || q.Around != "" || ht.state("g").Filter == nil {
@@ -289,7 +331,7 @@ func TestWholeNarrowedDuringAnchorSearch(t *testing.T) {
 		return page, err, ok
 	}
 	ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
-		if n > 1 && (ht.src.count("anchors") != 3 || q.Around != "5") {
+		if n > 1 && q.Chat == "a" && (ht.src.count("anchors") != 3 || q.Around != "5") {
 			t.Fatalf("personal read escaped the search window: %+v", q)
 		}
 		return connectorwire.HistoryPage{}, nil, false
@@ -348,7 +390,9 @@ func TestWholeCursorClearedWithoutBufferedContext(t *testing.T) {
 				if n == 1 && mode == "empty page" {
 					return connectorwire.HistoryPage{More: true, Older: "9000"}, nil, true
 				}
-				if n > 1 && q.Chat == "a" && (q.Around != "5" || ht.state("a").Cursor != "" || ht.src.count("anchors") != 3) {
+				// Once anchor page 1 narrows chat a and discovers its hit at position 5, chat a reads
+				// Around="5" incrementally with the stale whole cursor cleared (and finishes only at anchors.Done).
+				if n > 1 && q.Chat == "a" && (q.Around != "5" || ht.state("a").Cursor != "" || ht.src.count("anchors") < 1) {
 					t.Fatalf("whole cursor leaked into personal read: %+v, %+v", q, ht.state("a"))
 				}
 				return connectorwire.HistoryPage{}, nil, false

@@ -56,19 +56,30 @@ func (d *historyDriver) step(ctx context.Context, work *historyWork, anchors *hi
 	case w.need.Whole:
 		return d.stepBackwards(ctx, e, w, &st)
 	case d.info.HistoryAnchors:
-		if st.Positions == nil && st.Filter == nil {
-			anchors.initPositions(e, w, &st)
-			if err := d.saveState(ctx, e, w, &st); err != nil {
-				return false, err
-			}
-			if st.Finished() {
+		searching := anchors != nil && !anchors.Done
+		if anchors != nil && (st.Positions != nil || st.Filter == nil) {
+			changed, nonNumeric := anchors.syncPositions(e, w, &st, d.droppedMentionsFor(w.chat.ID))
+			if nonNumeric && searching {
+				// Non-numeric positions fall back to backward AnchorFilter once anchor search completes.
 				return true, nil
+			}
+			if changed {
+				if err := d.saveState(ctx, e, w, &st); err != nil {
+					return false, err
+				}
+				if st.Finished() {
+					return true, nil
+				}
 			}
 		}
 		if st.Positions != nil {
-			done, err := d.stepPositional(ctx, e, w, &st)
-			work.verified = err == nil && st.State == kb.HistoryRunning && st.Retries == 0
+			done, err := d.stepPositionalMode(ctx, e, w, &st, searching)
+			work.verified = d.verifiedChats[w.id]
 			return done, err
+		}
+		if searching {
+			// No numeric anchors yet (or filter-mode chat): yield until anchor search finds hits or completes.
+			return true, nil
 		}
 	}
 	return d.stepBackwards(ctx, e, w, &st)

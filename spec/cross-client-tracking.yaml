@@ -401,8 +401,11 @@ items:
         status: shipped
         note: Validates the v17 chart fields, fills the value of a missing point, and fits extension views for older clients.
       web:
-        status: gap
-        note: Receives fitted charts until the renderer advertises UI v17.
+        status: shipped
+        note: >-
+          Advertises UI v17 and renders reference lines and bands, mixed series kinds, independent left and right
+          axes and units, and missing-point gaps with dash readouts. Legacy single-axis charts keep their existing
+          renderer and right-side tick layout.
       ios:
         status: gap
         note: Receives fitted charts until the renderer advertises UI v17.
@@ -2062,8 +2065,8 @@ items:
     client_changes:
       - Persist and validate `delegation_mode` (prefer/always) and `readonly` on a role or Agent preset, keeping omitted fields for older clients.
       - Resolve a read-only role to the read-only capability and Plan mode, refusing an explicit write dispatch before start.
-      - Expose fallback strategy, delegation mode, read-only and role permission in the Web role editor, and mark non-default policies on the role list.
-      - Add the same role-editor controls and list tags on iOS and macOS, with the unified chat role card and dispatch attempts kept in the work fold; Android and HarmonyOS follow in their own PRs.
+      - Expose fallback strategy, delegation mode, read-only and role permission in the Web and HarmonyOS role editors, and mark non-default policies on the role list.
+      - Add the same role-editor controls and list tags on iOS and macOS, with the unified chat role card and dispatch attempts kept in the work fold; Android follows in its own PR.
     impact: People can say how a role should fall back, when work should be handed to it, and be sure a read-only role cannot be widened by a dispatch.
     rollout: Optional role fields with existing defaults; untouched roles and saved profiles keep their current behavior, and the existing Collaboration roles Labs switch still gates the UI.
     clients:
@@ -2080,11 +2083,11 @@ items:
         status: gap
         note: Native role editor and list have no delegation, read-only or fallback-strategy controls yet.
       harmony:
-        status: gap
-        note: Native role editor and list have no delegation, read-only or fallback-strategy controls yet.
-    exit_bar: Server and Web ship together; iOS adds and verifies the same role controls and chat card; Android and HarmonyOS follow in their own PRs.
+        status: experiment
+        note: The native role editor and list expose fallback strategy, delegation, read-only and role permission with en/zh-Hans/ja strings; chat keeps dispatch attempts in the work fold and resolves role labels through the shared fallback order. Host tests and the API 26 HAP build are the evidence.
+    exit_bar: Server, Web and HarmonyOS ship together; iOS adds and verifies the same role controls and chat card; Android follows in its own PR.
     evidence:
-      issues: [30331]
+      issues: [30331, 30392]
       paths:
         - server/internal/assistantwire/model_profiles.go
         - server/internal/assistant/models/tier_pick.go
@@ -2099,4 +2102,7 @@ items:
         - apple/Persona/Views/Settings/CollaborationRoleDraft.swift
         - apple/Persona/Views/Settings/CollaborationRolesViews.swift
         - apple/Persona/Views/Chat/SubagentCard.swift
+        - harmony/entry/src/main/ets/core/CollaborationRoles.ts
+        - harmony/entry/src/main/ets/core/CollaborationTranscript.ts
+        - harmony/entry/src/main/ets/components/CollaborationRolesSection.ets
         - docs/assistant/model-profiles.md
