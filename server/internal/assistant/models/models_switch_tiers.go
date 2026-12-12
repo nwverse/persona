@@ -124,7 +124,7 @@ func (s *switchAllPlan) planTiers() error {
 		return nil
 	}
 	profile := profiles.Profiles[i]
-	s.out.ActiveProfileID, s.out.ActiveProfileName = profile.ID, profile.Name
+	s.out.ActiveProfileID, s.out.ActiveProfileName = assistantwire.ModelProfileID(profile.ID), profile.Name
 	launcher, ok := strings.CutPrefix(s.provider.ID, "launcher.")
 	if !ok || s.provider.Kind != "launcher" {
 		for _, name := range slices.Sorted(maps.Keys(profile.Tiers)) {
@@ -186,7 +186,7 @@ func (s *switchAllPlan) planTiers() error {
 		}
 		before[name], tiers[name] = t, next
 		s.out.Changes = append(s.out.Changes, assistantwire.ModelSwitchChange{
-			Kind: kind, ID: name, Name: label,
+			Kind: kind, ID: assistantwire.ModelSwitchTargetID(name), Name: label,
 			Before: s.summary(assistantwire.ModelBinding{Provider: LauncherProvider(t.Launcher), Model: t.Model, Effort: t.Effort}),
 			After:  s.summary(assistantwire.ModelBinding{Provider: LauncherProvider(next.Launcher), Model: next.Model, Effort: next.Effort}),
 		})

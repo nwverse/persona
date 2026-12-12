@@ -55,9 +55,15 @@ func (v ModelSwitchSourceHealth) Valid() bool {
 	return false
 }
 
+// ModelSwitchModelID: A model, as its source names it.
+type ModelSwitchModelID string
+
+// String returns the ID as it is on the wire.
+func (v ModelSwitchModelID) String() string { return string(v) }
+
 type ModelSwitchSourceModel struct {
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
+	ID   ModelSwitchModelID `json:"id"`
+	Name string             `json:"name,omitempty"`
 	// The thinking levels the model takes, weakest first. Empty when the model takes none or they are not known.
 	Efforts       []string `json:"efforts,omitempty"`
 	DefaultEffort string   `json:"default_effort,omitempty"`
@@ -165,13 +171,21 @@ func (v ModelSwitchTargetKind) Valid() bool {
 	return false
 }
 
+// ModelSwitchTargetID: what a change or a skipped row names; its kind says what kind of id it is: a purpose id for a
+// default, an override or a scheduled task, a preset's name, or a conversation's session id. Empty on a skipped row
+// that names no target.
+type ModelSwitchTargetID string
+
+// String returns the ID as it is on the wire.
+func (v ModelSwitchTargetID) String() string { return string(v) }
+
 type ModelSwitchChange struct {
 	Kind ModelSwitchTargetKind `json:"kind"`
 	// The purpose id, or the preset's name.
-	ID     string             `json:"id"`
-	Name   string             `json:"name"`
-	Before ModelSwitchBinding `json:"before"`
-	After  ModelSwitchBinding `json:"after"`
+	ID     ModelSwitchTargetID `json:"id"`
+	Name   string              `json:"name"`
+	Before ModelSwitchBinding  `json:"before"`
+	After  ModelSwitchBinding  `json:"after"`
 }
 
 // ModelSwitchSkipCode is a closed set of values.
@@ -205,7 +219,7 @@ func (v ModelSwitchSkipCode) Valid() bool {
 
 type ModelSwitchSkipped struct {
 	Kind ModelSwitchTargetKind `json:"kind"`
-	ID   string                `json:"id"`
+	ID   ModelSwitchTargetID   `json:"id"`
 	Name string                `json:"name"`
 	Code ModelSwitchSkipCode   `json:"code"`
 	// Localized in the request language.
@@ -250,8 +264,14 @@ type ModelConversationPick struct {
 	OtherEngine bool `json:"other_engine,omitempty"`
 }
 
+// ModelRoutineID: A scheduled task, as its Manager's schedule names it.
+type ModelRoutineID string
+
+// String returns the ID as it is on the wire.
+func (v ModelRoutineID) String() string { return string(v) }
+
 type ModelRoutinePick struct {
-	TaskID  string             `json:"task_id"`
+	TaskID  ModelRoutineID     `json:"task_id"`
 	Title   string             `json:"title"`
 	Current ModelSwitchBinding `json:"current"`
 }
@@ -261,6 +281,12 @@ type ModelConversationPicks struct {
 	Routines      []ModelRoutinePick      `json:"routines"`
 }
 
+// ModelProfileID: A model profile.
+type ModelProfileID string
+
+// String returns the ID as it is on the wire.
+func (v ModelProfileID) String() string { return string(v) }
+
 type ModelSwitchAllResult struct {
 	DryRun bool `json:"dry_run"`
 	// True when this call wrote something.
@@ -268,7 +294,7 @@ type ModelSwitchAllResult struct {
 	// The overrides_revision after the switch (projected in a dry run).
 	Revision          string               `json:"revision"`
 	Target            ModelSwitchBinding   `json:"target"`
-	ActiveProfileID   string               `json:"active_profile_id,omitempty"`
+	ActiveProfileID   ModelProfileID       `json:"active_profile_id,omitempty"`
 	ActiveProfileName string               `json:"active_profile_name,omitempty"`
 	Changes           []ModelSwitchChange  `json:"changes"`
 	Skipped           []ModelSwitchSkipped `json:"skipped"`

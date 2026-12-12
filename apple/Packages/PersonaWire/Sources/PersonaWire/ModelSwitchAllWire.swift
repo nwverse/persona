@@ -87,14 +87,39 @@ public nonisolated enum ModelSwitchSourceHealth: Codable, Hashable, Sendable {
     }
 }
 
+/// A model, as its source names it.
+/// It encodes as the bare string.
+public nonisolated struct ModelSwitchModelID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 public nonisolated struct ModelSwitchSourceModel: Codable, Hashable, Sendable {
-    public var id: String
+    public var id: ModelSwitchModelID
     public var name: String?
     /// The thinking levels the model takes, weakest first. Empty when the model takes none or they are not known.
     public var efforts: [String]?
     public var defaultEffort: String?
 
-    public init(id: String = "", name: String? = nil, efforts: [String]? = nil, defaultEffort: String? = nil) {
+    public init(id: ModelSwitchModelID = ModelSwitchModelID(""), name: String? = nil, efforts: [String]? = nil, defaultEffort: String? = nil) {
         self.id = id
         self.name = name
         self.efforts = efforts
@@ -110,7 +135,7 @@ public nonisolated struct ModelSwitchSourceModel: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decode(String.self, forKey: .id)
+        self.id = try c.decode(ModelSwitchModelID.self, forKey: .id)
         self.name = try c.decodeIfPresent(String.self, forKey: .name)
         self.efforts = try c.decodeIfPresent([String].self, forKey: .efforts)
         self.defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
@@ -371,15 +396,41 @@ public nonisolated enum ModelSwitchTargetKind: Codable, Hashable, Sendable {
     }
 }
 
+/// What a change or a skipped row names; its kind says what kind of id it is: a purpose id for a default, an override
+/// or a scheduled task, a preset's name, or a conversation's session id. Empty on a skipped row that names no target.
+/// It encodes as the bare string.
+public nonisolated struct ModelSwitchTargetID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 public nonisolated struct ModelSwitchChange: Codable, Hashable, Sendable {
     public var kind: ModelSwitchTargetKind
     /// The purpose id, or the preset's name.
-    public var id: String
+    public var id: ModelSwitchTargetID
     public var name: String
     public var before: ModelSwitchBinding
     public var after: ModelSwitchBinding
 
-    public init(kind: ModelSwitchTargetKind = .unknown(""), id: String = "", name: String = "", before: ModelSwitchBinding = ModelSwitchBinding(), after: ModelSwitchBinding = ModelSwitchBinding()) {
+    public init(kind: ModelSwitchTargetKind = .unknown(""), id: ModelSwitchTargetID = ModelSwitchTargetID(""), name: String = "", before: ModelSwitchBinding = ModelSwitchBinding(), after: ModelSwitchBinding = ModelSwitchBinding()) {
         self.kind = kind
         self.id = id
         self.name = name
@@ -398,7 +449,7 @@ public nonisolated struct ModelSwitchChange: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.kind = try c.decode(ModelSwitchTargetKind.self, forKey: .kind)
-        self.id = try c.decode(String.self, forKey: .id)
+        self.id = try c.decode(ModelSwitchTargetID.self, forKey: .id)
         self.name = try c.decode(String.self, forKey: .name)
         self.before = try c.decode(ModelSwitchBinding.self, forKey: .before)
         self.after = try c.decode(ModelSwitchBinding.self, forKey: .after)
@@ -468,13 +519,13 @@ public nonisolated enum ModelSwitchSkipCode: Codable, Hashable, Sendable {
 
 public nonisolated struct ModelSwitchSkipped: Codable, Hashable, Sendable {
     public var kind: ModelSwitchTargetKind
-    public var id: String
+    public var id: ModelSwitchTargetID
     public var name: String
     public var code: ModelSwitchSkipCode
     /// Localized in the request language.
     public var reason: String
 
-    public init(kind: ModelSwitchTargetKind = .unknown(""), id: String = "", name: String = "", code: ModelSwitchSkipCode = .unknown(""), reason: String = "") {
+    public init(kind: ModelSwitchTargetKind = .unknown(""), id: ModelSwitchTargetID = ModelSwitchTargetID(""), name: String = "", code: ModelSwitchSkipCode = .unknown(""), reason: String = "") {
         self.kind = kind
         self.id = id
         self.name = name
@@ -493,7 +544,7 @@ public nonisolated struct ModelSwitchSkipped: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.kind = try c.decode(ModelSwitchTargetKind.self, forKey: .kind)
-        self.id = try c.decode(String.self, forKey: .id)
+        self.id = try c.decode(ModelSwitchTargetID.self, forKey: .id)
         self.name = try c.decode(String.self, forKey: .name)
         self.code = try c.decode(ModelSwitchSkipCode.self, forKey: .code)
         self.reason = try c.decode(String.self, forKey: .reason)
@@ -590,12 +641,37 @@ public nonisolated struct ModelConversationPick: Codable, Hashable, Sendable {
     }
 }
 
+/// A scheduled task, as its Manager's schedule names it.
+/// It encodes as the bare string.
+public nonisolated struct ModelRoutineID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 public nonisolated struct ModelRoutinePick: Codable, Hashable, Sendable {
-    public var taskId: String
+    public var taskId: ModelRoutineID
     public var title: String
     public var current: ModelSwitchBinding
 
-    public init(taskId: String = "", title: String = "", current: ModelSwitchBinding = ModelSwitchBinding()) {
+    public init(taskId: ModelRoutineID = ModelRoutineID(""), title: String = "", current: ModelSwitchBinding = ModelSwitchBinding()) {
         self.taskId = taskId
         self.title = title
         self.current = current
@@ -609,7 +685,7 @@ public nonisolated struct ModelRoutinePick: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.taskId = try c.decode(String.self, forKey: .taskId)
+        self.taskId = try c.decode(ModelRoutineID.self, forKey: .taskId)
         self.title = try c.decode(String.self, forKey: .title)
         self.current = try c.decode(ModelSwitchBinding.self, forKey: .current)
     }
@@ -636,6 +712,31 @@ public nonisolated struct ModelConversationPicks: Codable, Hashable, Sendable {
     }
 }
 
+/// A model profile.
+/// It encodes as the bare string.
+public nonisolated struct ModelProfileID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 public nonisolated struct ModelSwitchAllResult: Codable, Hashable, Sendable {
     public var dryRun: Bool
     /// True when this call wrote something.
@@ -643,7 +744,7 @@ public nonisolated struct ModelSwitchAllResult: Codable, Hashable, Sendable {
     /// The overrides_revision after the switch (projected in a dry run).
     public var revision: String
     public var target: ModelSwitchBinding
-    public var activeProfileId: String?
+    public var activeProfileId: ModelProfileID?
     public var activeProfileName: String?
     public var changes: [ModelSwitchChange]
     public var skipped: [ModelSwitchSkipped]
@@ -652,7 +753,7 @@ public nonisolated struct ModelSwitchAllResult: Codable, Hashable, Sendable {
     public var conversations: [ModelConversationPick]
     public var undoReceipt: ModelOverrideUndoReceipt?
 
-    public init(dryRun: Bool = false, applied: Bool = false, revision: String = "", target: ModelSwitchBinding = ModelSwitchBinding(), activeProfileId: String? = nil, activeProfileName: String? = nil, changes: [ModelSwitchChange] = [], skipped: [ModelSwitchSkipped] = [], conversations: [ModelConversationPick] = [], undoReceipt: ModelOverrideUndoReceipt? = nil) {
+    public init(dryRun: Bool = false, applied: Bool = false, revision: String = "", target: ModelSwitchBinding = ModelSwitchBinding(), activeProfileId: ModelProfileID? = nil, activeProfileName: String? = nil, changes: [ModelSwitchChange] = [], skipped: [ModelSwitchSkipped] = [], conversations: [ModelConversationPick] = [], undoReceipt: ModelOverrideUndoReceipt? = nil) {
         self.dryRun = dryRun
         self.applied = applied
         self.revision = revision
@@ -684,7 +785,7 @@ public nonisolated struct ModelSwitchAllResult: Codable, Hashable, Sendable {
         self.applied = try c.decode(Bool.self, forKey: .applied)
         self.revision = try c.decode(String.self, forKey: .revision)
         self.target = try c.decode(ModelSwitchBinding.self, forKey: .target)
-        self.activeProfileId = try c.decodeIfPresent(String.self, forKey: .activeProfileId)
+        self.activeProfileId = try c.decodeIfPresent(ModelProfileID.self, forKey: .activeProfileId)
         self.activeProfileName = try c.decodeIfPresent(String.self, forKey: .activeProfileName)
         self.changes = try c.decode([ModelSwitchChange].self, forKey: .changes)
         self.skipped = try c.decode([ModelSwitchSkipped].self, forKey: .skipped)

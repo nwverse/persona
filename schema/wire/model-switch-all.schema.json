@@ -36,6 +36,11 @@
         "unknown"
       ]
     },
+    "ModelSwitchModelID": {
+      "type": "string",
+      "x-id": "ModelSwitchModelID",
+      "description": "A model, as its source names it."
+    },
     "ModelSwitchSourceModel": {
       "type": "object",
       "required": [
@@ -43,7 +48,7 @@
       ],
       "properties": {
         "id": {
-          "type": "string"
+          "$ref": "#/$defs/ModelSwitchModelID"
         },
         "name": {
           "type": "string"
@@ -215,6 +220,11 @@
         "conversation"
       ]
     },
+    "ModelSwitchTargetID": {
+      "type": "string",
+      "x-id": "ModelSwitchTargetID",
+      "description": "What a change or a skipped row names; its kind says what kind of id it is: a purpose id for a default, an override or a scheduled task, a preset's name, or a conversation's session id. Empty on a skipped row that names no target."
+    },
     "ModelSwitchChange": {
       "type": "object",
       "required": [
@@ -229,7 +239,7 @@
           "$ref": "#/$defs/ModelSwitchTargetKind"
         },
         "id": {
-          "type": "string",
+          "$ref": "#/$defs/ModelSwitchTargetID",
           "description": "The purpose id, or the preset's name."
         },
         "name": {
@@ -273,7 +283,7 @@
           "$ref": "#/$defs/ModelSwitchTargetKind"
         },
         "id": {
-          "type": "string"
+          "$ref": "#/$defs/ModelSwitchTargetID"
         },
         "name": {
           "type": "string"
@@ -337,6 +347,11 @@
         }
       }
     },
+    "ModelRoutineID": {
+      "type": "string",
+      "x-id": "ModelRoutineID",
+      "description": "A scheduled task, as its Manager's schedule names it."
+    },
     "ModelRoutinePick": {
       "type": "object",
       "required": [
@@ -346,7 +361,7 @@
       ],
       "properties": {
         "task_id": {
-          "type": "string"
+          "$ref": "#/$defs/ModelRoutineID"
         },
         "title": {
           "type": "string"
@@ -377,6 +392,11 @@
         }
       }
     },
+    "ModelProfileID": {
+      "type": "string",
+      "x-id": "ModelProfileID",
+      "description": "A model profile."
+    },
     "ModelSwitchAllResult": {
       "type": "object",
       "required": [
@@ -404,7 +424,7 @@
           "$ref": "#/$defs/ModelSwitchBinding"
         },
         "active_profile_id": {
-          "type": "string"
+          "$ref": "#/$defs/ModelProfileID"
         },
         "active_profile_name": {
           "type": "string"

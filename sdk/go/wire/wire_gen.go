@@ -7078,6 +7078,12 @@ const (
 // ChannelChatKinds are the values of ChannelChatKind, in order.
 var ChannelChatKinds = []string{"direct", "group", "topic"}
 
+// ChannelMachineID: A computer's id at the hub.
+type ChannelMachineID string
+
+// String returns the ID as it is on the wire.
+func (v ChannelMachineID) String() string { return string(v) }
+
 // ChannelReceiveParams: channel.receive: one of the owner's messages (only the owner's). Answered once the hub has
 // it, deduplicated by id and queued, not after the turn.
 type ChannelReceiveParams struct {
@@ -7129,7 +7135,7 @@ type ChannelMessage struct {
 	Tier string `json:"tier,omitempty"`
 	// Preferred online computer for a newly opened non-main conversation. If unavailable, the hub tries
 	// candidate_machines before the normal default computer.
-	MachineID string `json:"machine_id,omitempty"`
+	MachineID ChannelMachineID `json:"machine_id,omitempty"`
 	// Candidate computers for a newly opened non-main conversation. The hub prefers the eligible online computer with
 	// the most headroom, and uses the normal default computer if no candidate can be used.
 	CandidateMachines []string `json:"candidate_machines,omitempty"`

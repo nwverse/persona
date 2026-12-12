@@ -96,9 +96,18 @@ object ModelSwitchSourceHealthSerializer : KSerializer<ModelSwitchSourceHealth> 
     }
 }
 
+/**
+ * A model, as its source names it. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ModelSwitchModelID(val raw: String) {
+    override fun toString(): String = raw
+}
+
 @Serializable
 data class ModelSwitchSourceModel(
-    val id: String,
+    val id: ModelSwitchModelID,
     val name: String? = null,
     /**
      * The thinking levels the model takes, weakest first. Empty when the model takes none or they are not known.
@@ -281,13 +290,24 @@ object ModelSwitchTargetKindSerializer : KSerializer<ModelSwitchTargetKind> {
     }
 }
 
+/**
+ * What a change or a skipped row names; its kind says what kind of id it is: a purpose id for a default, an override
+ * or a scheduled task, a preset's name, or a conversation's session id. Empty on a skipped row that names no target.
+ * It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ModelSwitchTargetID(val raw: String) {
+    override fun toString(): String = raw
+}
+
 @Serializable
 data class ModelSwitchChange(
     val kind: ModelSwitchTargetKind,
     /**
      * The purpose id, or the preset's name.
      */
-    val id: String,
+    val id: ModelSwitchTargetID,
     val name: String,
     val before: ModelSwitchBinding,
     val after: ModelSwitchBinding,
@@ -351,7 +371,7 @@ object ModelSwitchSkipCodeSerializer : KSerializer<ModelSwitchSkipCode> {
 @Serializable
 data class ModelSwitchSkipped(
     val kind: ModelSwitchTargetKind,
-    val id: String,
+    val id: ModelSwitchTargetID,
     val name: String,
     val code: ModelSwitchSkipCode,
     /**
@@ -423,9 +443,18 @@ data class ModelConversationPick(
     @SerialName("other_engine") val otherEngine: Boolean? = null,
 )
 
+/**
+ * A scheduled task, as its Manager's schedule names it. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ModelRoutineID(val raw: String) {
+    override fun toString(): String = raw
+}
+
 @Serializable
 data class ModelRoutinePick(
-    @SerialName("task_id") val taskId: String,
+    @SerialName("task_id") val taskId: ModelRoutineID,
     val title: String,
     val current: ModelSwitchBinding,
 )
@@ -435,6 +464,15 @@ data class ModelConversationPicks(
     val conversations: List<ModelConversationPick>,
     val routines: List<ModelRoutinePick>,
 )
+
+/**
+ * A model profile. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ModelProfileID(val raw: String) {
+    override fun toString(): String = raw
+}
 
 @Serializable
 data class ModelSwitchAllResult(
@@ -448,7 +486,7 @@ data class ModelSwitchAllResult(
      */
     val revision: String,
     val target: ModelSwitchBinding,
-    @SerialName("active_profile_id") val activeProfileId: String? = null,
+    @SerialName("active_profile_id") val activeProfileId: ModelProfileID? = null,
     @SerialName("active_profile_name") val activeProfileName: String? = null,
     val changes: List<ModelSwitchChange>,
     val skipped: List<ModelSwitchSkipped>,

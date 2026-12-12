@@ -47,8 +47,17 @@ export function parseModelSwitchSourceHealth(raw: string): ModelSwitchSourceHeal
   return unknown;
 }
 
+/**
+ * A model, as its source names it.
+ */
+export type ModelSwitchModelID = string & { readonly __brand: "ModelSwitchModelID" };
+/** A ModelSwitchModelID from its raw string. */
+export function modelSwitchModelID(raw: string): ModelSwitchModelID {
+  return raw as ModelSwitchModelID;
+}
+
 export interface ModelSwitchSourceModel {
-  id: string;
+  id: ModelSwitchModelID;
   name?: string;
   /** The thinking levels the model takes, weakest first. Empty when the model takes none or they are not known. */
   efforts?: string[];
@@ -159,10 +168,20 @@ export function parseModelSwitchTargetKind(raw: string): ModelSwitchTargetKind |
   return unknown;
 }
 
+/**
+ * What a change or a skipped row names; its kind says what kind of id it is: a purpose id for a default, an override
+ * or a scheduled task, a preset's name, or a conversation's session id. Empty on a skipped row that names no target.
+ */
+export type ModelSwitchTargetID = string & { readonly __brand: "ModelSwitchTargetID" };
+/** A ModelSwitchTargetID from its raw string. */
+export function modelSwitchTargetID(raw: string): ModelSwitchTargetID {
+  return raw as ModelSwitchTargetID;
+}
+
 export interface ModelSwitchChange {
   kind: ModelSwitchTargetKind;
   /** The purpose id, or the preset's name. */
-  id: string;
+  id: ModelSwitchTargetID;
   name: string;
   before: ModelSwitchBinding;
   after: ModelSwitchBinding;
@@ -188,7 +207,7 @@ export function parseModelSwitchSkipCode(raw: string): ModelSwitchSkipCode | Unk
 
 export interface ModelSwitchSkipped {
   kind: ModelSwitchTargetKind;
-  id: string;
+  id: ModelSwitchTargetID;
   name: string;
   code: ModelSwitchSkipCode;
   /** Localized in the request language. */
@@ -234,8 +253,17 @@ export interface ModelConversationPick {
   other_engine?: boolean;
 }
 
+/**
+ * A scheduled task, as its Manager's schedule names it.
+ */
+export type ModelRoutineID = string & { readonly __brand: "ModelRoutineID" };
+/** A ModelRoutineID from its raw string. */
+export function modelRoutineID(raw: string): ModelRoutineID {
+  return raw as ModelRoutineID;
+}
+
 export interface ModelRoutinePick {
-  task_id: string;
+  task_id: ModelRoutineID;
   title: string;
   current: ModelSwitchBinding;
 }
@@ -245,6 +273,15 @@ export interface ModelConversationPicks {
   routines: ModelRoutinePick[];
 }
 
+/**
+ * A model profile.
+ */
+export type ModelProfileID = string & { readonly __brand: "ModelProfileID" };
+/** A ModelProfileID from its raw string. */
+export function modelProfileID(raw: string): ModelProfileID {
+  return raw as ModelProfileID;
+}
+
 export interface ModelSwitchAllResult {
   dry_run: boolean;
   /** True when this call wrote something. */
@@ -252,7 +289,7 @@ export interface ModelSwitchAllResult {
   /** The overrides_revision after the switch (projected in a dry run). */
   revision: string;
   target: ModelSwitchBinding;
-  active_profile_id?: string;
+  active_profile_id?: ModelProfileID;
   active_profile_name?: string;
   changes: ModelSwitchChange[];
   skipped: ModelSwitchSkipped[];

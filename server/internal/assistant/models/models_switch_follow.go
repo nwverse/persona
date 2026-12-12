@@ -94,7 +94,7 @@ func (c *Component) followDefaults(ctx context.Context, out *assistantwire.Model
 		if err := c.SetModelPick(ctx, string(pick.SessionID), nil); err != nil {
 			c.host.Logf("switch all: follow the defaults in %s: %v", textfmt.Short(string(pick.SessionID)), err)
 			out.Skipped = append(out.Skipped, assistantwire.ModelSwitchSkipped{
-				Kind: assistantwire.ModelSwitchTargetKindConversation, ID: string(pick.SessionID), Name: pick.Title,
+				Kind: assistantwire.ModelSwitchTargetKindConversation, ID: assistantwire.ModelSwitchTargetID(pick.SessionID), Name: pick.Title,
 				Code: assistantwire.ModelSwitchSkipCodeKeepsItsAgent, Reason: i18n.Localize(err, lang),
 			})
 			continue
@@ -130,7 +130,7 @@ func (c *Component) serveConversationPicks(w http.ResponseWriter, r *http.Reques
 			continue
 		}
 		out.Routines = append(out.Routines, assistantwire.ModelRoutinePick{
-			TaskID: strings.TrimPrefix(row.ID, "task."), Title: row.Name,
+			TaskID: assistantwire.ModelRoutineID(strings.TrimPrefix(row.ID, "task.")), Title: row.Name,
 			Current: assistantwire.ModelSwitchBinding{
 				Provider: row.Effective.Provider, ProviderName: overrideProvider(row.Effective.Provider, inputs.providers).Name,
 				Model: row.Effective.Model, Effort: row.Effective.Effort,

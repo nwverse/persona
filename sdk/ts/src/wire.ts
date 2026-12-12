@@ -7348,6 +7348,15 @@ export type ChannelChatKind = "direct" | "group" | "topic" | (string & {});
 export const CHANNEL_CHAT_KINDS = ["direct", "group", "topic"] as const;
 
 /**
+ * A computer's id at the hub.
+ */
+export type ChannelMachineID = string & { readonly __brand: "ChannelMachineID" };
+/** A ChannelMachineID from its raw string. */
+export function channelMachineID(raw: string): ChannelMachineID {
+  return raw as ChannelMachineID;
+}
+
+/**
  * channel.receive: one of the owner's messages (only the owner's). Answered once the hub has it, deduplicated by id
  * and queued, not after the turn.
  */
@@ -7415,7 +7424,7 @@ export interface ChannelMessage {
    * Preferred online computer for a newly opened non-main conversation. If unavailable, the hub tries
    * candidate_machines before the normal default computer.
    */
-  machine_id?: string;
+  machine_id?: ChannelMachineID;
   /**
    * Candidate computers for a newly opened non-main conversation. The hub prefers the eligible online computer with
    * the most headroom, and uses the normal default computer if no candidate can be used.
