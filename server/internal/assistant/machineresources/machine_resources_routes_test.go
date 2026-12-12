@@ -14,9 +14,11 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// fakeHost answers MachineResources with fixed values (or err) and records each excludeSpaces it was asked with.
+// fakeHost answers MachineResources with fixed values (or err, or nil lists when empty) and records each
+// excludeSpaces it was asked with.
 type fakeHost struct {
 	err   error
+	empty bool
 	asked []bool
 }
 
@@ -24,6 +26,9 @@ func (h *fakeHost) MachineResources(_ context.Context, excludeSpaces bool) ([]as
 	h.asked = append(h.asked, excludeSpaces)
 	if h.err != nil {
 		return nil, nil, false, 0, h.err
+	}
+	if h.empty {
+		return nil, nil, true, 0, nil
 	}
 	machines := []assistantwire.MachineResourceSummary{{ID: wireids.MachineID("m1"), Name: "Studio", State: assistantwire.MachineResourceStateOnline, Online: true}}
 	recs := []assistantwire.MachinePlacementRecommendation{{MachineID: wireids.MachineID("m1"), Name: "Studio", Eligible: true, Rank: 1}}
@@ -101,5 +106,20 @@ func TestRouteAnswersMachinesRecommendationsCompleteAndExcludedCount(t *testing.
 	}
 	if string(got["complete"]) != "true" || string(got["excluded_count"]) != "2" {
 		t.Fatalf("complete %s excluded_count %s", got["complete"], got["excluded_count"])
+	}
+}
+
+// With no computer to list, both lists answer [] (never null), even when the host hands over nil lists.
+func TestRouteAnswersEmptyListsAsArrays(t *testing.T) {
+	rec := get(t, &fakeHost{empty: true}, "full")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d body %s", rec.Code, rec.Body)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got["machines"]) != "[]" || string(got["recommendations"]) != "[]" {
+		t.Fatalf("machines %s recommendations %s, want [] and []", got["machines"], got["recommendations"])
 	}
 }

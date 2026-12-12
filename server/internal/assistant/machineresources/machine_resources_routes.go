@@ -39,6 +39,13 @@ func RegisterRoutes(handle func(string, http.HandlerFunc), host Host) {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
+		// Clients read both lists as arrays: a host's nil list still answers [], never null.
+		if machines == nil {
+			machines = []assistantwire.MachineResourceSummary{}
+		}
+		if recommendations == nil {
+			recommendations = []assistantwire.MachinePlacementRecommendation{}
+		}
 		apierr.WriteJSON(w, map[string]any{
 			"machines":        machines,
 			"recommendations": recommendations,
