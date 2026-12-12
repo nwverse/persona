@@ -60,13 +60,15 @@ type SourceStatus struct {
 // historyChatStatus is one conversation's line in status.json. Cursor and filter state stay in the chat's state
 // file: this is the countable progress a person reconciles.
 type historyChatStatus struct {
-	State     string    `json:"state"`
-	Read      int       `json:"read"`
-	Written   int       `json:"written"`
-	Deferred  int       `json:"deferred,omitempty"`
-	Retrying  bool      `json:"retrying,omitempty"`
-	Reason    string    `json:"reason,omitempty"`
-	UpdatedAt time.Time `json:"updated_at,omitzero"`
+	State    string `json:"state"`
+	Read     int    `json:"read"`
+	Written  int    `json:"written"`
+	Deferred int    `json:"deferred,omitempty"`
+	// RetryWaiting: the chat is still running after a page asked to be read again (kb.HistoryState.Retries > 0),
+	// so it waits for its retry. The key stays "retrying" in status.json.
+	RetryWaiting bool      `json:"retrying,omitempty"`
+	Reason       string    `json:"reason,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at,omitzero"`
 }
 
 // recomputeTotals folds Chats into the source-level counters.
@@ -77,7 +79,7 @@ func (st *SourceStatus) recomputeTotals() {
 		st.Read += c.Read
 		st.Written += c.Written
 		st.Deferred += c.Deferred
-		if c.Retrying {
+		if c.RetryWaiting {
 			st.RetryChats++
 		}
 		if c.State == kb.HistoryError {

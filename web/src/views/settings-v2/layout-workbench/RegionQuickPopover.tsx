@@ -6,9 +6,10 @@ import type { UIPlacementVisibility } from "../../../lib/ui-placements-wire";
 import { Icon } from "../../../ui/icons";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
 import { reorderableOrderOf } from "./projection";
+import { RegionLimitStepper } from "./RegionEditorBody";
 import { useRegionPopoverPosition } from "./useAnchorPosition";
 import type { WorkbenchController } from "./useWorkbenchController";
-import { formatLimitTextFor, visibilityLabelFor, visibilityModesFor } from "./workbenchFormatters";
+import { visibilityLabelFor, visibilityModesFor } from "./workbenchFormatters";
 
 const PRIVATE_MODES: readonly UIPlacementVisibility[] = ["pinned", "more", "hidden"];
 
@@ -35,7 +36,6 @@ export function RegionQuickPopover({ controller, effectiveScale }: RegionQuickPo
     handleVisibilityChange,
     handleReorder,
     handleMoveItem,
-    handleLimitChange,
     handleVariantChange,
     handleOverviewVisibilityChange,
     handleOverviewReorder,
@@ -71,13 +71,7 @@ export function RegionQuickPopover({ controller, effectiveScale }: RegionQuickPo
   const isModified = popoverIsPrivate ? privateResolved.modified : popoverResolved!.modified;
   const canResetPopover = popoverIsPrivate ? canResetPrivate : canResetRegion(popoverResolved!);
 
-  const limitRegion = !popoverIsPrivate ? popoverResolved!.region : undefined;
-  const limitVal = !popoverIsPrivate ? popoverResolved!.limit : undefined;
-  const limitOptions = limitRegion?.limitConfig?.options ?? [];
-  const limitIdx = limitVal !== undefined ? limitOptions.indexOf(limitVal) : -1;
-  const limitEditable = Boolean(
-    limitRegion?.limitConfig && !popoverIsPrivate && canWritePlacements && popoverResolved!.hubBacked,
-  );
+  const limitConfig = popoverResolved?.region.limitConfig;
 
   const offeredVariants = !popoverIsPrivate ? popoverResolved!.offeredVariants : [];
   const showVariantsControl = Boolean(
@@ -169,42 +163,12 @@ export function RegionQuickPopover({ controller, effectiveScale }: RegionQuickPo
       </div>
 
       {/* High-frequency region-level controls (display limit / server-offered style variants) */}
-      {!popoverIsPrivate && popoverResolved && (limitRegion?.limitConfig || showVariantsControl) && (
+      {!popoverIsPrivate && popoverResolved && (limitConfig || showVariantsControl) && (
         <div className="uil-rpop-controls">
-          {limitRegion?.limitConfig && limitVal !== undefined && (
-            <div className="uil-rpop-control-row" data-testid="uil-rpop-limit">
-              <span className="uil-rpop-control-label">{t(limitRegion.limitConfig.labelKey)}</span>
-              <div className="uil-stepper" role="group" aria-label={t(limitRegion.limitConfig.labelKey)}>
-                <button
-                  type="button"
-                  className="uil-step-btn"
-                  data-rpop-limit-step="dec"
-                  aria-label={t("settings-ui-layout.limit_dec")}
-                  disabled={!limitEditable || limitIdx <= 0}
-                  onClick={() => {
-                    if (!limitEditable || limitIdx <= 0) return;
-                    handleLimitChange(limitRegion, limitOptions[limitIdx - 1]!);
-                  }}
-                >
-                  <Icon name="minus" size={11} stroke={2.2} />
-                </button>
-                <span className="uil-step-val" data-rpop-limit-value={String(limitVal)}>
-                  {formatLimitTextFor(limitRegion, limitVal)}
-                </span>
-                <button
-                  type="button"
-                  className="uil-step-btn"
-                  data-rpop-limit-step="inc"
-                  aria-label={t("settings-ui-layout.limit_inc")}
-                  disabled={!limitEditable || limitIdx < 0 || limitIdx >= limitOptions.length - 1}
-                  onClick={() => {
-                    if (!limitEditable || limitIdx < 0 || limitIdx >= limitOptions.length - 1) return;
-                    handleLimitChange(limitRegion, limitOptions[limitIdx + 1]!);
-                  }}
-                >
-                  <Icon name="plus" size={11} stroke={2.2} />
-                </button>
-              </div>
+          {limitConfig && (
+            <div className="uil-rpop-control-row flex-wrap" data-testid="uil-rpop-limit">
+              <span className="uil-rpop-control-label">{t(limitConfig.labelKey)}</span>
+              <RegionLimitStepper resolved={popoverResolved} controller={controller} popover />
             </div>
           )}
 

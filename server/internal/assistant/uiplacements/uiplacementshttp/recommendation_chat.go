@@ -1,6 +1,9 @@
 package uiplacementshttp
 
-import "github.com/nwverse/persona/server/internal/assistantwire"
+import (
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+)
 
 // ConversationHeader carries the registered optional conversation actions.
 const ConversationHeader assistantwire.UIPlacementRegionID = "core/conversation.header"
@@ -153,6 +156,31 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			},
 		},
 	}
+}
+
+// The first variant is the native fallback. Web-only defaults are recommendation leaves, not
+// accepted bindings: opening settings or changing a single leaf never opts in the whole region.
+func presentationRecommendation(public assistantwire.UIPlacementRecommendation) assistantwire.UIPlacementRecommendation {
+	const region = "core/composer.actions"
+	rec := assistantwire.UIPlacementRecommendation{Baseline: uiplacementsadapt.ComposerBaseline(public.Baseline)}
+	for _, scope := range []assistantwire.UIPlacementScope{"web:regular", "web:compact"} {
+		defaults := assistantwire.UIPlacementBucket{Scope: scope, RegionID: region}
+		add := func(id assistantwire.UIPlacementID, slot assistantwire.UIPlacementSlotID, variants ...assistantwire.UIPlacementEntryVariantID) {
+			defaults.Entries = append(defaults.Entries, assistantwire.UIPlacementEntry{ID: id, Slot: slot, Variant: variants[0]})
+			rec.EntryChoices = append(rec.EntryChoices, assistantwire.UIPlacementEntryChoices{
+				Scope: scope, RegionID: region, ID: id, Slots: []assistantwire.UIPlacementSlotID{"in-composer", "bottom-bar"},
+				Variants: variants, Visibilities: []assistantwire.UIPlacementVisibility{pinned, more, hidden},
+			})
+		}
+		add("core/composer.context-meter", "bottom-bar", "bar", "ring", "percent")
+		add("core/composer.model", "in-composer", "full", "compact")
+		add("core/composer.status-quota", "bottom-bar", "summary", "percent")
+		add("core/composer.status-workspace", "bottom-bar", "workspace-branch", "branch", "compact")
+		add("core/composer.status-source", "bottom-bar", "label", "icon")
+		add("core/composer.permission-mode", "in-composer", "label", "compact")
+		rec.Baseline = append(rec.Baseline, defaults)
+	}
+	return withDigest(rec)
 }
 
 func compactHeaderDefaults() []assistantwire.UIPlacementBucket {

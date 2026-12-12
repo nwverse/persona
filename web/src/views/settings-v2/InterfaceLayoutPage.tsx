@@ -1,6 +1,7 @@
 // Settings v2 › Interface Layout Workbench (#28869 Phase 10-5).
 // Thin lazy-loaded composition shell backed by layout-workbench controller hooks, modular views,
 // scene-lazy preview canvas, and modular stylesheets.
+import { useCallback } from "react";
 import { createPortal } from "react-dom";
 import { useTheme } from "../theme";
 import { ControlFloatBar } from "./layout-workbench/ControlFloatBar";
@@ -28,6 +29,8 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     showHidden,
     activeRegionId,
     focusedItemId,
+    setFloatBar,
+    setRegionPopover,
     workbenchRef,
     handleSelectZone,
     handleSelectItem,
@@ -43,8 +46,33 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       typeof document !== "undefined" &&
       document.documentElement.classList.contains("dark"));
 
-  const { stageViewportRef, baseW, baseH, effectiveScale, scaledW, scaledH, zoomPercent, setCustomScale } =
-    useStageScale({ formFactor, fullscreen, inspectorOpen });
+  const handleCanvasInteractStart = useCallback(() => {
+    setFloatBar(null);
+    setRegionPopover(null);
+  }, [setFloatBar, setRegionPopover]);
+
+  const {
+    stageViewportRef,
+    baseW,
+    baseH,
+    effectiveScale,
+    pan,
+    scaledW,
+    scaledH,
+    zoomPercent,
+    isViewModified,
+    stepZoom,
+    zoomByFactor,
+    setPan,
+    applyPinchTransform,
+    resetView,
+  } = useStageScale({
+    formFactor,
+    fullscreen,
+    inspectorOpen,
+    scene,
+    onInteractStart: handleCanvasInteractStart,
+  });
 
   const statusBannerEl = (
     <WorkbenchStatusBanner
@@ -60,7 +88,9 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       previewDark={previewDark}
       effectiveScale={effectiveScale}
       zoomPercent={zoomPercent}
-      setCustomScale={setCustomScale}
+      isViewModified={isViewModified}
+      onStepZoom={stepZoom}
+      onResetView={resetView}
     />
   );
 
@@ -71,6 +101,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       baseW={baseW}
       baseH={baseH}
       effectiveScale={effectiveScale}
+      pan={pan}
       scaledW={scaledW}
       scaledH={scaledH}
       zoomPercent={zoomPercent}
@@ -83,6 +114,10 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       focusedItemId={focusedItemId}
       showHidden={showHidden}
       pinnedSavedPrompts={previewPinnedSavedPrompts}
+      onPanChange={setPan}
+      onZoomByFactor={zoomByFactor}
+      onPinchTransform={applyPinchTransform}
+      onInteractStart={handleCanvasInteractStart}
       onSelectZone={handleSelectZone}
       onSelectItem={handleSelectItem}
     />
