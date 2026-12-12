@@ -229,6 +229,11 @@ func asDecision(args map[string]any) {
 	if _, ok := args["cost_of_waiting"]; !ok {
 		args["cost_of_waiting"] = "任务停着等你"
 	}
+	for key, value := range map[string]string{"prior_decision": "none in the fixture", "new_context": "new fixture context"} {
+		if _, ok := args[key]; !ok {
+			args[key] = value
+		}
+	}
 }
 
 // waitsForReview has the task's agent finish a turn with reply until the judge's "done" puts the task up for review.

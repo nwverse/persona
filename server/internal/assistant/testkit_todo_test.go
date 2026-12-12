@@ -262,7 +262,7 @@ func rejectExpiredAnswerWrite(t *testing.T, database *db.DB, table, condition st
 	return remove
 }
 
-const askTodoArgs = `{"why_owner":"priority","questions":[{"question":"Merge the release PR now?","header":"Merge","options":[` +
+const askTodoArgs = `{"why_owner":"priority","prior_decision":"none","new_context":"new fixture context","questions":[{"question":"Merge the release PR now?","header":"Merge","recommend":"Merge (Recommended)","options":[` +
 	`{"label":"Merge (Recommended)","description":"CI is green"},{"label":"Wait","description":"until the review is in"}]}]}`
 
 // askTodoEnv is threadEnv (a paired bot, the main conversation m1 and the conversation c1x1x1 on server) where c1x1x1 asks.
@@ -652,7 +652,7 @@ func pastDeadline(t *testing.T, s *Service, id string) {
 	a.Deadline = time.Now().Add(-time.Minute)
 }
 
-const askDeadlineArgsJSON = `{"why_owner":"priority","deadline":"%s","reversible":%s,"questions":[{"question":"Merge the release PR now?","header":"Merge",` +
+const askDeadlineArgsJSON = `{"why_owner":"priority","prior_decision":"none","new_context":"new fixture context","deadline":"%s","reversible":%s,"questions":[{"question":"Merge the release PR now?","header":"Merge",` +
 	`"recommend":"Merge","options":[{"label":"Merge","description":"CI is green"},{"label":"Wait"}]}]}`
 
 // askWith is askTodoEnv.ask with args, the card expiring unanswered.
