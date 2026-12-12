@@ -662,7 +662,7 @@ func New(o Options) *Service {
 	s.models().LastGoodRoutes()  // execution_lastgood.go
 	s.models().ExecutionRoutes() // execution_routes.go
 	s.executionPoolRoutes()      // execpool_layer.go
-	s.entityLinksRoutes()        // entity_links.go
+	s.entityLinks().Routes()     // entitylinks/entity_links.go
 	s.agentArchiveRoutes()
 	s.spaceCloseRoutes()
 	s.idleArchiveRoutes()
@@ -673,7 +673,7 @@ func New(o Options) *Service {
 	s.trackRoutes()
 	s.captureRoutes()      // captures.go: quick capture
 	s.notifyLog().Routes() // notifylog/notifications_log.go: unified notification log
-	s.healthTellRoutes()
+	s.healthTell().Routes()
 	s.keptMessages().Routes()
 	s.standingAuthorizationRoutes()
 	s.outboundMessageRoutes()
@@ -681,9 +681,9 @@ func New(o Options) *Service {
 	s.ruleSuggestionRoutes()
 	s.northStar().Routes()
 	s.selfCheckRoutes()
-	s.urgentcall().Routes() // urgentcall/urgent_call.go
-	s.liveCallRoutes()      // live_calls.go
-	s.attentionRoutes()     // attention.go
+	s.urgentcall().Routes()  // urgentcall/urgent_call.go
+	s.liveCallsOf().Routes() // livecalls/live_calls.go
+	s.attentionRoutes()      // attention.go
 	s.reporterRoutes()
 	s.directionRoutes()
 	s.directionOutsideRoutes()
@@ -715,12 +715,12 @@ func New(o Options) *Service {
 	s.interactiveTurnWake = make(chan struct{}, 2)
 	s.startRoutes()
 	s.skillRoutes()
-	s.workoutRoutes()
+	s.workouts().Routes()
 	s.healthRoutes() // the Health module (health_layer.go)
 	s.schedule().ScheduleRoutes()
 	s.schedule().ScheduleGrantRoutes()
 	s.overviewDigestRoutes() // PR-D2: server-owned overview digest (overviewdigest component)
-	s.placeRoutes()
+	s.savedPlaces().Routes()
 	reg := s.newRegistry() // the typed seam the modules register through (seam_ports.go)
 	defer reg.Seal()       // New returns it sealed: registering later is a defect
 	// saved's legacy untyped ports, until #15222 types them; a new module takes typed ports through its NewModule.
@@ -748,7 +748,7 @@ func New(o Options) *Service {
 	s.handleTask(assistantwire.RouteTaskQuiet, s.putTaskQuiet)
 	s.taskLinkRoutes()
 	s.agentRoutes()
-	s.sessionReviewRoutes()
+	s.sessionReviewComp().Routes()
 	s.workspaceBoardRoutes()
 	s.navigationRoutes()
 	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, func(ctx context.Context, event assistantwire.UIPlacementInvalidation) {
