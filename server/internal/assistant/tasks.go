@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
+	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -511,8 +512,8 @@ type tasksState struct {
 	// to the agent it started (routeAfterStart).
 	retrying map[string]*taskStart
 	// starting: the agent_start calls on their way, for the duplicate hints of other conversations' starts
-	// (startDuplicates); under mu.
-	starting map[*startingAgent]bool
+	// (startDuplicates); under its own lock.
+	starting duphints.Starts
 	// taking: the start a plan taking a to-do over claimed, by to-do, ended with its reusing hold (releaseTakenTodo).
 	taking map[string]*taskStart
 	// outcomes: the completions whose outcome was recorded (todo_outcome.go, outcomeKey).

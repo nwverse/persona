@@ -909,7 +909,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	knownIDs := t.preStartSessionIDs
 	if knownIDs == nil {
 		lctx, lcancel := context.WithTimeout(ctx, agentStartListTimeout)
-		knownIDs = s.knownSessionIDs(lctx, m.ID)
+		knownIDs, _ = s.knownSessionIDs(lctx, m.ID)
 		lcancel()
 		t.preStartSessionIDs = knownIDs
 	}

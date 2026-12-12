@@ -39,7 +39,7 @@ plan; a repository rooted at one (a home kept in Git) counts the same. A shared 
 title and the dispatch check's refusal of a repeated title still apply there. The active-Agent reuse hint also requires
 the task's machine: the same path on another computer is another directory.
 
-`agent_start` looks across conversations too (#30249, `assistant/supervise_duplicates.go`). Right before it starts
+`agent_start` looks across conversations too (#30249, `assistant/duphints/start.go`). Right before it starts
 the Agent, it applies the same duplicate signals to every conversation's work on the computer it starts on: the open
 to-dos with a live Agent there, the Agents at work there, and the other conversations' starts still on their way. It
 reads the session list it already takes before a start, so the check costs no extra call to the computer. A start

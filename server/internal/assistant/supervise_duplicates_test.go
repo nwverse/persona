@@ -7,45 +7,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestDuplicateHintsTodoPRURL(t *testing.T) {
-	task := PlanTask{Title: "Coordinate release", Prompt: "Follow up on #1234"}
-	for _, tc := range []struct {
-		name  string
-		prURL string
-		done  bool
-		want  bool
-	}{
-		{name: "open with idle agent", prURL: "https://github.com/example/project/pull/1234", want: true},
-		{name: "completed", prURL: "https://github.com/example/project/pull/1234", done: true},
-		{name: "different PR", prURL: "https://github.com/example/project/pull/5678"},
-		{name: "no PR"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			todo := Todo{ID: "existing", Title: "Repair upload parser", Notes: "Improve parsing.", PRURL: tc.prURL,
-				Agents: []TodoAgent{{MachineID: "box", SessionID: "idle-agent"}}}
-			if tc.done {
-				todo.DoneAt = new(time.Now())
-			}
-			hints := duplicateHints(task, []Todo{todo}, []proto.Session{{
-				MachineID: "box", SessionID: "idle-agent", State: proto.StateIdle,
-			}}, nil)
-			if !tc.want {
-				if len(hints) != 0 {
-					t.Fatalf("unexpected duplicate hints: %v", hints)
-				}
-				return
-			}
-			if len(hints) != 1 || !strings.Contains(hints[0], todo.ID) || !strings.Contains(hints[0], "#1234") {
-				t.Fatalf("want one hint for %s and #1234, got %v", todo.ID, hints)
-			}
-		})
-	}
-}
 
 func TestTaskPlanSaysDuplicatesForTodoPRURL(t *testing.T) {
 	s, _ := newQuietService(t)
@@ -107,28 +71,5 @@ func TestAgentStartHintsOtherConversationsWork(t *testing.T) {
 				t.Fatalf("hint %v, want %v: %s", hinted, c.want, res)
 			}
 		})
-	}
-}
-
-// A start on its way (its hand-off card out, no to-do yet) shows in other conversations' starts on that computer
-// until it returns, never in its own conversation's (#30249).
-func TestStartDuplicatesCountStartsOnTheirWay(t *testing.T) {
-	s, _ := newQuietService(t)
-	ctx := context.Background()
-	done := s.agentStarting(&startingAgent{machine: "box", cwd: "/code/app", conversation: "conv1",
-		title: "Sign in to the example site", since: time.Now(), asks: true})
-	start := PlanTask{Machine: "box", Cwd: "/code/app", Title: "Sign in to the example site again", Prompt: "Sign in"}
-	if got := s.startDuplicates(ctx, "lead1", start, nil); !strings.Contains(got,
-		"another conversation, the main conversation (conv1), is starting an Agent here (it may be waiting for the owner's approval)") {
-		t.Fatalf("the start on its way is missing: %q", got)
-	}
-	elsewhere := start
-	elsewhere.Machine = "mac"
-	if got := s.startDuplicates(ctx, "conv1", start, nil) + s.startDuplicates(ctx, "lead1", elsewhere, nil); got != "" {
-		t.Fatalf("its own conversation or another computer was hinted: %q", got)
-	}
-	done()
-	if got := s.startDuplicates(ctx, "lead1", start, nil); got != "" {
-		t.Fatalf("a start that returned is still hinted: %q", got)
 	}
 }
