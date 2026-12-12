@@ -32,6 +32,7 @@ final class AppController {
     private var sidebarTrees: [Bool: Value] = [:]
     private var sidebarTreeRead: Task<Void, Never>?
     private var sidebarTreeRefreshPending = false
+    private var sidebarPagesRead: Task<Void, Never>?
     private var sidebarAssistantRead: Task<Void, Never>?
     private var sidebarAssistant: ConversationSidebar.AssistantRoster?
     private(set) var sessionTerminalPlacement: UIPlacementVisibility = .pinned
@@ -159,6 +160,7 @@ final class AppController {
     private func received(_ event: HubEvent) {
         switch event.type {
         case "hello":
+            refreshSidebarPages()
             refreshSidebarTree()
             refreshSidebarAssistant()
             if let client, let hello = try? JSON.decoder.decode(UIPlacementHello.self, from: event.json) {
@@ -170,6 +172,8 @@ final class AppController {
                 followPromptAssistant(reconnect: true)
                 refreshPromptManagers()
             }
+        case "navigation":
+            refreshSidebarPages()
         case "directions":
             refreshSidebarTree()
         case "assistant_settings":
@@ -288,6 +292,15 @@ final class AppController {
         }
     }
 
+    private func refreshSidebarPages() {
+        sidebarPagesRead?.cancel()
+        guard let client else { return }
+        sidebarPagesRead = Task { [weak self] in
+            guard let omitted = try? await client.sidebarOmissions(), !Task.isCancelled else { return }
+            self?.window.sidebarOmissionsChanged(omitted)
+        }
+    }
+
     private func refreshSidebarAssistant() {
         sidebarAssistantRead?.cancel()
         guard let client, settings.conversationTree else { return }
@@ -313,6 +326,9 @@ final class AppController {
     }
 
     private func resetConversationSidebar() {
+        sidebarPagesRead?.cancel()
+        sidebarPagesRead = nil
+        window.sidebarOmissionsChanged([])
         sidebarTreeRead?.cancel()
         sidebarTreeRead = nil
         sidebarTreeRefreshPending = false

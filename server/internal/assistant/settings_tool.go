@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
+	"github.com/nwverse/persona/server/internal/assistant/webfonts"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -452,6 +453,9 @@ func (s *Service) allOwnSettings() []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.claude_interactive", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.claudeInteractive(ctx)), nil },
 			set: s.setClaudeInteractive},
+		{Setting: settings.ManagerEntry("assistant.follow_defaults_across_agents", getSet),
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.followAcrossAgents(ctx)), nil },
+			set: s.setFollowAcrossAgents},
 		{Setting: settings.ManagerEntry("assistant.load_all_tools", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.loadAllTools(ctx)), nil },
 			set: s.setLoadAllTools},
@@ -616,9 +620,32 @@ func (s *Service) allOwnSettings() []ownSetting {
 		s.trustSetting(),
 		s.urgentRulesSetting(), // urgent_call_rules.go
 	}
+	if s.managerIdentity() == assistantwire.AssistantID {
+		settings = append(settings, s.webFontSetting("sans"), s.webFontSetting("mono"))
+	}
 	settings = append(settings, s.staleTodoOwnSettings()...)
 	settings = append(settings, s.idleAutoRotateSettings(getSet)...)
 	return append(settings, communicationSetting)
+}
+
+func (s *Service) webFontSetting(role string) ownSetting {
+	key := "web.fonts." + role
+	return ownSetting{Setting: settings.ManagerEntry(key, []string{"get", "set"}),
+		get: func(ctx context.Context) (string, error) { return webfonts.Current(ctx, s.store(), key) },
+		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+			before, after, apply, err := webfonts.Prepare(ctx, func() webfonts.Store { return s.store() }, role, raw)
+			if err != nil {
+				return nil, err
+			}
+			if apply == nil {
+				return &ownChange{summary: after}, nil
+			}
+			return &ownChange{applyChecksProposal: true, apply: apply,
+				cardText: func(l i18n.Lang) string {
+					return i18n.T(l, "assistant-settings_tool."+settingTitles[key]) + " · " + before + " → " + after
+				},
+				preview: &settingChangePreview{before: before, after: after}}, nil
+		}}
 }
 
 func (s *Service) managedOwnSettings(ctx context.Context) []ownSetting {
@@ -1869,6 +1896,13 @@ func (s *Service) setClaudeInteractive(ctx context.Context, v json.RawMessage) (
 		return i18n.T(l, "assistant-settings_tool.change_claude_interactive", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.ClaudeInteractive },
 		"assistant.claude_interactive is %v from each conversation's next start on.")
+}
+
+func (s *Service) setFollowAcrossAgents(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setBoolSetting(ctx, v, s.followAcrossAgents, "assistant.follow_defaults_across_agents is unchanged", func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool.change_follow_defaults_across_agents", i18n.Args{"before": before, "after": after})
+	}, func(v *Settings) **bool { return &v.FollowDefaultsAcrossAgents },
+		"assistant.follow_defaults_across_agents is %v from each conversation's next message on.")
 }
 
 func (s *Service) setAgentTasks(ctx context.Context, v json.RawMessage) (*ownChange, error) {

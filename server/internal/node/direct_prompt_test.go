@@ -105,21 +105,38 @@ func (n *Node) claudeAssistantMCPAndToolsWith(id, cwd string, legacyMCP bool, to
 	return flags
 }
 
-// The main conversation and a direction leader take the direct launch; a side chat and the background supervisor do not.
+// The main conversation and a leader the manager names (direct_leader) take the direct launch. A leader the manager
+// leaves out (a scheduled task's own conversation, an older manager) and an Inbox-origin leader keep the standard
+// launch, as do a side chat and the background supervisor.
 func TestDirectPromptRole(t *testing.T) {
 	for _, tc := range []struct {
-		main bool
-		role assistantwire.SupervisionRole
-		want bool
+		main         bool
+		role         assistantwire.SupervisionRole
+		directLeader bool
+		inbox        bool
+		want         bool
 	}{
-		{true, assistantwire.SupervisionRoleMain, true},
-		{false, assistantwire.SupervisionRoleLeader, true},
-		{false, assistantwire.SupervisionRoleSide, false},
-		{false, assistantwire.SupervisionRoleBackground, false},
-		{false, assistantwire.SupervisionRoleNone, false},
+		{true, assistantwire.SupervisionRoleMain, false, false, true},
+		{false, assistantwire.SupervisionRoleLeader, true, false, true},
+		{false, assistantwire.SupervisionRoleLeader, false, false, false},
+		{false, assistantwire.SupervisionRoleLeader, true, true, false},
+		{false, assistantwire.SupervisionRoleSide, true, false, false},
+		{false, assistantwire.SupervisionRoleBackground, true, false, false},
+		{false, assistantwire.SupervisionRoleNone, true, false, false},
 	} {
-		if got := directRole(tc.main, tc.role); got != tc.want {
-			t.Errorf("directRole(%v, %q) = %v", tc.main, tc.role, got)
+		if got := directRole(tc.main, tc.role, tc.directLeader, tc.inbox); got != tc.want {
+			t.Errorf("directRole(%v, %q, %v, %v) = %v", tc.main, tc.role, tc.directLeader, tc.inbox, got)
 		}
+	}
+}
+
+// direct_leader reaches the execution with the role, and its absence (an older manager) is no direct leader.
+func TestDirectPromptLeaderMark(t *testing.T) {
+	role := assistantwire.SupervisionRoleLeader
+	if m := (modelExecution{}).withSupervisionRole(&role).withDirectLeader(true); !m.DirectLeader || m.SupervisionRole != role {
+		t.Fatalf("named leader: %+v", m)
+	}
+	if m := (modelExecution{}).withSupervisionRole(&role); m.DirectLeader {
+		t.Fatal("a leader without direct_leader counted as direct")
 	}
 }

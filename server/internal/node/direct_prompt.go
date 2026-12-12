@@ -46,8 +46,9 @@ func (n *Node) directPrompt(cwd string) bool {
 }
 
 // directRole reports whether a conversation with these marks takes the direct launch in a direct directory: the main
-// conversation, or a direction leader (the role the manager's supervision policy names). Side chats, the background
-// supervisor and task Agents keep the standard launch.
-func directRole(isMain bool, role assistantwire.SupervisionRole) bool {
-	return isMain || role == assistantwire.SupervisionRoleLeader
+// conversation, or a direction leader the manager names for it (directLeader: its leaderDirectOn, which leaves out a
+// scheduled task's own conversation and an Inbox conversation). An Inbox-origin leader keeps the standard launch here
+// too, whatever the manager sent. Side chats, the background supervisor and task Agents keep the standard launch.
+func directRole(isMain bool, role assistantwire.SupervisionRole, directLeader, inbox bool) bool {
+	return isMain || (role == assistantwire.SupervisionRoleLeader && directLeader && !inbox)
 }
