@@ -99,7 +99,7 @@ func TestOpencodeBridgeDisabledSwitch(t *testing.T) {
 			started <- struct{}{}
 			return nil, errors.New("should not start")
 		}
-		host := NewRuntimeHost("test", "runtime.sock")
+		host := testRuntimeHost(t, "test", "runtime.sock")
 		host.setOpencodeBridge(true)
 		defer host.setOpencodeBridge(false)
 		synctest.Wait()
@@ -128,7 +128,7 @@ func TestOpencodeBridgeWakesOnExternalDisconnect(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		host := NewRuntimeHost("test", "runtime.sock")
+		host := testRuntimeHost(t, "test", "runtime.sock")
 		client, hello := startOpencodeHello(t, ctx, host, "opencode", "external")
 		if err := <-hello; err != nil {
 			t.Fatal(err)
@@ -167,7 +167,7 @@ func TestOpencodeBridgeYieldsToServePlugin(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		host := NewRuntimeHost("test", "runtime.sock")
+		host := testRuntimeHost(t, "test", "runtime.sock")
 		plugin, hello := startOpencodeHello(t, ctx, host, "opencode-4242", "opencode-4242")
 		if err := <-hello; err != nil {
 			t.Fatal(err)
@@ -270,6 +270,58 @@ func TestOpencodeBridgeSupervisesAndYieldsToExternalAndPlugin(t *testing.T) {
 	}
 }
 
+func TestOpencodeSlowHelloLeavesChildAndHealthySocketInPlace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("early checks are for the Unix runtime socket")
+	}
+	oldCmd := opencodeBridgeCommand
+	t.Cleanup(func() { opencodeBridgeCommand = oldCmd })
+	opencodeBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
+		return exec.Command("/bin/sh", "-c", "read unused"), nil
+	}
+	shortHome(t)
+	config := DefaultLocalConfig()
+	transport, err := OpenResidentTransport(t.Context(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer transport.Close()
+	rh := NewRuntimeHost("test", config.DataDir, config.RuntimePath)
+	_, stop := transport.sockets.startLocal(t.Context(), config, rh, newStandby(nil, t.Logf), t.Logf)
+	defer stop()
+	before, err := os.Lstat(rh.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = rh.runOpencodeBridge(ctx, "test-opencode", nil)
+	}()
+	defer func() { cancel(); <-done }()
+	waitWithin(t, companionHelloGrace+3*time.Second, "early socket check", func() bool {
+		rh.mu.Lock()
+		defer rh.mu.Unlock()
+		return !rh.lastCompanionCheck.IsZero()
+	})
+	select {
+	case <-done:
+		t.Fatal("the slow companion was stopped")
+	default:
+	}
+	instance := rh.builtinOpencodeInstance()
+	rt := dialRuntimeAt(t, rh.path, map[string]any{"runtime": opencodeRuntimeID, "instance": instance})
+	defer rt.conn.Close()
+	if active, ok := rh.reg.activeInstance(opencodeRuntimeID); !ok || active != instance {
+		t.Fatalf("the late hello did not register %q (active %q)", instance, active)
+	}
+	after, err := os.Lstat(rh.path)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("health check changed the healthy endpoint: %v", err)
+	}
+}
+
 func TestOpencodeBridgeCommandExtractsAndPassesFlags(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell script fixture")
@@ -300,7 +352,7 @@ func TestOpencodeBridgeCommandExtractsAndPassesFlags(t *testing.T) {
 	t.Setenv("PERSONA_NODEJS", fakeNode)
 
 	sock := filepath.Join(dir, "state", "runtime.sock")
-	rh := NewRuntimeHost("test", sock)
+	rh := testRuntimeHost(t, "test", sock)
 	cmd, err := opencodeBridgeCommand(context.Background(), rh, "/usr/local/bin/opencode", "builtin-opencode-1-1")
 	if err != nil {
 		t.Fatalf("opencodeBridgeCommand: %v", err)
@@ -378,7 +430,7 @@ func TestOpencodeBridgeBacksOffCompanionThatNeverConnects(t *testing.T) {
 		return exec.Command("/bin/sh", "-c", "exit 0"), nil
 	}
 
-	host := NewRuntimeHost("test", "runtime.sock")
+	host := testRuntimeHost(t, "test", "runtime.sock")
 	logs := &lockedLog{}
 	host.logger = log.New(logs, "", 0)
 	host.setOpencodeBridge(true)
@@ -434,7 +486,7 @@ func TestOpencodeBridgeConnectedCompanionKeepsMinuteCap(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	host := NewRuntimeHost("test", "runtime.sock")
+	host := testRuntimeHost(t, "test", "runtime.sock")
 	logs := &lockedLog{}
 	host.logger = log.New(logs, "", 0)
 	host.setOpencodeBridge(true)
@@ -512,7 +564,7 @@ func TestAttachStopsOpencodeBridgeOnShutdown(t *testing.T) {
 	started, bridgeCtxDone, release := stubOnlyOpencodeBridge(t)
 
 	ctx, cancel := context.WithCancel(t.Context())
-	rh := NewRuntimeHost("test", filepath.Join(home, ".persona", "runtime.sock"))
+	rh := testRuntimeHost(t, "test", filepath.Join(home, ".persona", "runtime.sock"))
 	rh.EnableAutoCompanions()
 	attachDone := make(chan struct{})
 	var attachErr error
@@ -526,7 +578,7 @@ func TestAttachStopsOpencodeBridgeOnShutdown(t *testing.T) {
 
 	go func() {
 		defer close(attachDone)
-		attachErr = Attach(ctx, func() (*Node, error) { return nil, io.EOF }, nil, rh)
+		attachErr = attachTestResident(ctx, func() (*Node, error) { return nil, io.EOF }, nil, rh)
 	}()
 
 	select {
@@ -609,7 +661,7 @@ func TestNodeServeStopsOpencodeBridgeOnShutdown(t *testing.T) {
 
 	go func() {
 		defer close(serveDone)
-		serveErr = n.Serve(ctx, pr, io.Discard)
+		serveErr = serveStandalone(ctx, n, DefaultLocalConfig(), pr, io.Discard)
 	}()
 
 	select {

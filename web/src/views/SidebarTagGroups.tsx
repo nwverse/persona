@@ -10,9 +10,8 @@ import { moveGroupTo, tagGroupFoldedCounts, type ConversationTagGroup } from "..
 import type { LeaderCounts } from "../lib/direction-names";
 import { hasFoldedCounts } from "../lib/folded-counts";
 import type { ConversationGroup, Session } from "../lib/types";
-import { Collapse, cx, IconButton, Menu, sidebarFoldMotion } from "../ui/atoms";
+import { Collapse, cx, IconButton, Menu, SidebarFoldChevron } from "../ui/atoms";
 import { contextMenuProps } from "../ui/context-menu";
-import { Icon } from "../ui/icons";
 import type { MenuAt } from "../ui/menu-model";
 import { StateTally } from "../ui/StatusMark";
 import { GroupCount } from "./SidebarParts";
@@ -23,7 +22,8 @@ export interface SidebarTagGroupsProps {
   isGroupFolded: (tag: string) => boolean;
   onToggleGroup: (tag: string) => void;
   counts: ReadonlyMap<string, LeaderCounts>;
-  renderRow: (s: Session) => ReactNode;
+  isExpandable?: (s: Session) => boolean;
+  renderRow: (s: Session, reserveSlot: boolean) => ReactNode;
   /** The hub edits groups (lib/conversation-groups.ts groupsSupported); without it the groups are only drawn. */
   editable?: boolean;
   onEdit?: (tag: string, anchor: HTMLElement) => void;
@@ -37,7 +37,7 @@ const DROP_LINE: CSSProperties = { position: "absolute", left: 8, right: 8, heig
 const capsuleStyle = (color: string): CSSProperties => ({ background: `color-mix(in srgb, ${hue(color)} 18%, transparent)` });
 const barStyle = (color: string): CSSProperties => ({ position: "absolute", left: 5, top: 3, bottom: 3, width: 2, borderRadius: 1, background: hue(color) });
 
-export function SidebarTagGroups({ groups, isGroupFolded, onToggleGroup, counts, renderRow, editable = false, onEdit, onReorder, onUngroup }: SidebarTagGroupsProps) {
+export function SidebarTagGroups({ groups, isGroupFolded, onToggleGroup, counts, isExpandable, renderRow, editable = false, onEdit, onReorder, onUngroup }: SidebarTagGroupsProps) {
   const [menu, setMenu] = useState<{ tag: string; at: MenuAt; anchor: HTMLElement } | null>(null);
   const [drop, setDrop] = useState<{ from: string; over: string | null; after: boolean } | null>(null);
   const dropRef = useRef(drop);
@@ -66,6 +66,7 @@ export function SidebarTagGroups({ groups, isGroupFolded, onToggleGroup, counts,
       {groups.map((group) => {
         const folded = isGroupFolded(group.tag);
         const foldedCounts = folded ? tagGroupFoldedCounts(group.items, counts, unreadShown) : null;
+        const reserveSlot = isExpandable ? group.items.some(isExpandable) : false;
         const dragging = drop?.from === group.tag;
         const line = drop && drop.over === group.tag && drop.from !== group.tag ? (drop.after ? "after" : "before") : undefined;
         return (
@@ -116,7 +117,7 @@ export function SidebarTagGroups({ groups, isGroupFolded, onToggleGroup, counts,
                   className="touch-hit relative inline-flex h-5 max-w-full min-w-0 items-center gap-1 rounded-full pr-1.5 pl-2 text-label font-semibold whitespace-nowrap text-ink [@media(pointer:coarse)]:min-h-11"
                 >
                   <span className="min-w-0 truncate">{group.tag}</span>
-                  <Icon name="chevron" size={10} stroke={2.4} className="shrink-0 text-ink-2 transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
+                  <SidebarFoldChevron open={!folded} className="shrink-0 text-ink-2 transition-transform" />
                 </button>
               </div>
               {foldedCounts && hasFoldedCounts(foldedCounts) && <StateTally chats counts={foldedCounts} />}
@@ -136,7 +137,7 @@ export function SidebarTagGroups({ groups, isGroupFolded, onToggleGroup, counts,
               <div className="sidebar-indent relative" inert={folded || undefined}>
                 <span aria-hidden style={barStyle(group.color)} />
                 {group.items.length > 0
-                  ? group.items.map(renderRow)
+                  ? group.items.map((session) => renderRow(session, reserveSlot))
                   : <p className="px-2 py-1 text-submeta text-ink-3">{t("conversation-groups.drop_here")}</p>}
               </div>
             </Collapse>

@@ -61,6 +61,7 @@ func InternalFleetAutoApproved(key string) bool {
 		"assistant.prompt_runtime_slim",
 		PromptWorkerSlimKey,
 		"assistant.prompt_context_dedup",
+		PromptDirectKey,
 		"assistant.interject_background",
 		"assistant.task_workspace_preference",
 		"assistant.close_ended_terminals",
@@ -71,12 +72,11 @@ func InternalFleetAutoApproved(key string) bool {
 		"assistant.leader_acceptance_prompt",
 		"assistant.auto_review_focus_prompt",
 		"assistant.max_rework_rounds",
-		"assistant.delivery_gate",
-		"assistant.done_needs_delivery",
 		"assistant.review_sample_percent",
 		"assistant.leaders",
 		"assistant.agent_tasks",
 		"assistant.task_lessons",
+		"assistant.sidebar_derived_nav",
 		"assistant.kb_topics",
 		"assistant.memory_dreaming",
 		"assistant.memory_extension_standing_bytes",
@@ -98,6 +98,7 @@ func InternalFleetAutoApproved(key string) bool {
 		"assistant.weekly_review",
 		"assistant.progress_away_hours",
 		"assistant.owner_words_triage_enabled",
+		"assistant.owner_words_triage_every_minutes",
 		"assistant.notes",
 		"agents.hidden_dirs",
 		"agents.blocked_herdr_sessions",
@@ -330,9 +331,11 @@ func EvaluateLimitFallbacksGuard(before, after []string, isAPILauncher func(stri
 	}
 	var spend bool
 	for _, name := range after {
+		if proto.IsAgyAccountLauncher(name) && !slices.Contains(before, name) {
+			return PayloadGuardVerdict{decisionClass: proto.DecisionInPerson, reason: "allow an Antigravity account as an automatic fallback"}
+		}
 		if isMetered(name) && !slices.Contains(before, name) {
 			spend = true
-			break
 		}
 	}
 	if !spend && len(after) > 0 && isMetered(after[0]) && (len(before) == 0 || !isMetered(before[0])) {

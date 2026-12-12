@@ -3,13 +3,13 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -202,6 +202,13 @@ func (st *infoCategoryMemStore) InfoCategories(_ context.Context, kind string, r
 	return out, nil
 }
 
+// The tagging's names (internal/assistant/infotag) as the root tests spell them, for files the move left as they were.
+var infoTaggedByModel, infoNoneTagged, infoTagTurnText, infoTagTurnTimeout = infotag.ByModel, infotag.NoneTagged, infotag.TurnText, infotag.TurnTagTimeout
+
+func (s *Service) tagConversation(ctx context.Context, sid string, cats []string, by, model string) error {
+	return infoTagOf(s).TagConversation(ctx, sid, cats, by, model)
+}
+
 // infoTagModel answers a tagging call as told, keeping what it was asked.
 type infoTagModel struct {
 	answer string
@@ -245,13 +252,11 @@ type memViewError struct {
 
 type memInlineViewStore struct {
 	*memStore
-	vmu                  sync.Mutex
-	blocks               map[string]map[string]db.AssistantViewBlockRow
-	viewErrs             map[[3]string]*memViewError
-	passMarks            map[[2]string]time.Time
-	failRegisterKey      string
-	registrationAttempts []string
-	errorWrites          int
+	vmu         sync.Mutex
+	blocks      map[string]map[string]db.AssistantViewBlockRow
+	viewErrs    map[[3]string]*memViewError
+	passMarks   map[[2]string]time.Time
+	errorWrites int
 }
 
 var (
@@ -262,11 +267,6 @@ var (
 func (m *memInlineViewStore) RegisterAssistantViewBlock(_ context.Context, row db.AssistantViewBlockRow) (bool, error) {
 	m.vmu.Lock()
 	defer m.vmu.Unlock()
-	m.registrationAttempts = append(m.registrationAttempts, row.Key)
-	if m.failRegisterKey != "" && row.Key == m.failRegisterKey {
-		m.failRegisterKey = ""
-		return false, errors.New("transient block store failure")
-	}
 	conv := m.blocks[row.Conversation]
 	if conv == nil {
 		conv = map[string]db.AssistantViewBlockRow{}

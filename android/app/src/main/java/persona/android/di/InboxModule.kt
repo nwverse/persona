@@ -98,6 +98,7 @@ class InboxDataOwner @Inject constructor(
             val groupConnection = object : HubConnection, OpenWindowReconciliationOwner {
                 override val openWindowReconciliation get() = data.openWindowReconciliation
                 override val state = stack.group.state
+                override val compatibility get() = stack.group.compatibility
                 override val resumed get() = socket.resumed
                 override val lastHello get() = socket.lastHello
                 override val currentHello get() = socket.currentHello
@@ -151,7 +152,8 @@ class InboxDataOwner @Inject constructor(
             // Persona' own transport gives plain ids, so it reads the group's own sessions and preferences; the sessions
             // as the pages show them, so a card just answered here stops saying "Needs you" on the Persona tab too (#4525).
             val assistant = RealAssistantRepository(connection, stack.repositories.shownRepository, data.coroutineScope, snapshots,
-                stack.repositories.preferences ?: preferences.takeIf { names.plain }, events = socket.events)
+                stack.repositories.preferences ?: preferences.takeIf { names.plain }, events = socket.events,
+                conversationHomesEnabled = app.appearance.sidebarConversationTreeEnabled)
             persona = assistant.inGroup(names, data.coroutineScope)
             // Hand-off work created in this pairing must never resolve the selected group again. This fixed view also
             // keeps the group's namespaced targets and preferences for memory / Done after another group is selected.

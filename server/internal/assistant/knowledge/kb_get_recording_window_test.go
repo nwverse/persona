@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -42,7 +43,7 @@ func putWindowTestRecording(t *testing.T, e *kb.Engine, start time.Time, segment
 func renderWindowTestTool(e *kb.Engine, section, from, to string, recent *int, limit, maxBytes, offset int) (string, error) {
 	return RenderKBGetTool(
 		e, kb.KindRecording, windowTestRecordingID, section, from, to, recent,
-		limit, maxBytes, offset, false, time.UTC, i18n.En, nil, nil, nil,
+		limit, maxBytes, offset, false, nil, time.UTC, i18n.En, nil, nil, nil,
 	)
 }
 
@@ -71,7 +72,7 @@ func TestKBGetRecordingWindowFiltersAndPaginates(t *testing.T) {
 			t.Fatalf("window leaked %s:\n%s", excluded, out)
 		}
 	}
-	if strings.Contains(out, "[transcript hour index]") {
+	if strings.Contains(out, "[transcript hour index;") {
 		t.Fatalf("windowed read got an hour index:\n%s", out)
 	}
 
@@ -105,7 +106,7 @@ func TestKBGetRecordingWindowFiltersAndPaginates(t *testing.T) {
 	if _, err := renderWindowTestTool(e, "", "noon", "", nil, 0, 0, 0); err == nil || !strings.Contains(err.Error(), "from: invalid clock time") {
 		t.Fatalf("invalid from error = %v", err)
 	}
-	if _, err := RenderKBGetTool(e, kb.KindChat, "any-chat", "", "11:00", "", nil, 0, 0, 0, false, time.UTC, i18n.En, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "supported only for") {
+	if _, err := RenderKBGetTool(e, kb.KindChat, "any-chat", "", "11:00", "", nil, 0, 0, 0, false, nil, time.UTC, i18n.En, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "supported only for") {
 		t.Fatalf("non-recording window error = %v", err)
 	}
 }
@@ -142,7 +143,7 @@ func TestKBGetRecordingHourIndexOnlyWhenTranscriptTruncated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(paged, "[transcript hour index]") {
+	if strings.Contains(paged, "[transcript hour index;") {
 		t.Fatalf("explicit line pagination got an index:\n%s", paged)
 	}
 
@@ -174,7 +175,7 @@ func TestKBGetRecordingShortOutputIsUnchangedAndNoIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(out, "[transcript hour index]") {
+	if strings.Contains(out, "[transcript hour index;") {
 		t.Fatalf("short recording got an index:\n%s", out)
 	}
 	d, err := e.Get(kb.KindRecording, windowTestRecordingID, kbGetDefaultRecentChars)
@@ -210,5 +211,64 @@ func TestRecordingFitDoesNotCallATranscriptCutWhenOnlyMetaIsOmitted(t *testing.T
 	plan := &recordingPlan{rec: rec, zone: time.UTC, section: ""}
 	if !plan.indexAllowed() {
 		t.Fatal("default view should allow an index")
+	}
+}
+
+func TestKBGetRecordingWindowAccessAndBytePages(t *testing.T) {
+	e := newWindowTestEngine(t)
+	start := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	putWindowTestRecording(t, e, start, []kb.RecordingSegment{
+		{Start: 1, End: 2, Text: "EARLY " + strings.Repeat("x", kbGetDefaultRecentChars)},
+		{Start: 3600, End: 3601, Text: "LATE_FIRST"},
+		{Start: 3660, End: 3661, Text: "LATE_SECOND"},
+	})
+	read := func(section, from string, offset int, allow func(string) bool) (string, error) {
+		return RenderKBGetTool(e, kb.KindRecording, kb.KindRecording+"/"+windowTestRecordingID, section,
+			from, "", nil, 0, 1024, offset, true, allow, time.UTC, i18n.En, nil, nil, nil)
+	}
+	denied, err := read("", "11:00", 0, func(id string) bool { return id != windowTestRecordingID })
+	if denied != "" || !errors.Is(err, kb.ErrNotFound) {
+		t.Fatalf("denied recording returned %q, %v", denied, err)
+	}
+	for _, section := range []string{"", "messages"} {
+		out, err := read(section, "", 0, nil)
+		if err != nil || len(out) > 1024 || !strings.Contains(out, "[transcript hour index;") ||
+			strings.Contains(out, "Path:") || strings.Contains(out, e.Store.Dir) || strings.Contains(out, "or read ") {
+			t.Fatalf("outward index for %q = %q, %v", section, out, err)
+		}
+	}
+	window, err := read("", "11:00", 0, nil)
+	offset := strings.Index(window, "LATE_SECOND")
+	if err != nil || offset < 1 || !strings.Contains(window, "LATE_FIRST") || strings.Contains(window, "EARLY") {
+		t.Fatalf("late window = %q, %v", window, err)
+	}
+	page, err := read("", "11:00", offset, nil)
+	if err != nil || !strings.Contains(page, "LATE_SECOND") || strings.Contains(page, "LATE_FIRST") ||
+		strings.Contains(page, e.Store.Dir) || strings.Contains(page, "[transcript hour index;") {
+		t.Fatalf("outward byte page = %q, %v", page, err)
+	}
+	past, err := read("", "11:00", len(window)+1, nil)
+	if err != nil || !strings.Contains(past, "past end") || strings.Contains(past, "full entry at") {
+		t.Fatalf("outward end = %q, %v", past, err)
+	}
+	recent := 22
+	clipped, err := renderWindowTestTool(e, "messages", "11:00", "", &recent, 0, 0, 0)
+	if err != nil || !strings.Contains(clipped, "LATE_FIRST") || strings.Contains(clipped, "LATE_SECOND") {
+		t.Fatalf("window with explicit recent_chars = %q, %v", clipped, err)
+	}
+}
+
+func TestKBGetRecordingIndexFitsTokenCeiling(t *testing.T) {
+	e := newWindowTestEngine(t)
+	start := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	putWindowTestRecording(t, e, start, []kb.RecordingSegment{
+		{Start: 1, End: 2, Text: strings.Repeat("é", 20000)},
+		{Start: 3600, End: 3601, Text: "Later"},
+	})
+	recent := kbGetMaxRecentChars
+	out, err := renderWindowTestTool(e, "messages", "", "", &recent, 0, 0, 0)
+	if err != nil || EstTokens(out) > GetMaxTokens || !strings.Contains(out, "[transcript hour index;") ||
+		!strings.Contains(out, "11:00-11:59") {
+		t.Fatalf("token-bound index missing or oversized (%d tokens, %v)", EstTokens(out), err)
 	}
 }

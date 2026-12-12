@@ -14,15 +14,16 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
-// RenderKBGetTool is the kb_get tool's read path: parameter validation, entity resolution, the outward-document
-// guard, recording windows and the optional truncated-transcript hour index. The assistant root only supplies the
-// locale and recording action-line callbacks.
+// RenderKBGetTool is the kb_get tool's read path: parameter validation, entity resolution, the access
+// policy, recording windows and the optional truncated-transcript hour index. The assistant root supplies the
+// access predicate, locale and recording action-line callbacks.
 func RenderKBGetTool(
 	e *kb.Engine,
 	kind, id, section, from, to string,
 	recentCharsArg *int,
 	limit, maxBytes, offset int,
 	outward bool,
+	allowEntity func(string) bool,
 	loc *time.Location,
 	lang i18n.Lang,
 	minutesActions func(id string, m *kb.Minutes) string,
@@ -41,18 +42,9 @@ func RenderKBGetTool(
 	if err != nil {
 		return "", err
 	}
-	var allowDoc func(string) bool
-	if kind == kb.KindDoc && outward {
-		allowDoc = func(docID string) bool {
-			it, ok := e.Store.Item(kb.KindDoc, docID)
-			return !ok || !DocSensitive(it.Sensitive, it.Category)
-		}
-	}
-	resolved, hint := e.ResolveEntityID(kind, id, allowDoc)
-	if kind == kb.KindDoc && outward {
-		if it, ok := e.Store.Item(kb.KindDoc, resolved); ok && DocSensitive(it.Sensitive, it.Category) {
-			return "", fmt.Errorf("%s/%s: %w", kind, id, kb.ErrNotFound)
-		}
+	resolved, hint := e.ResolveEntityID(kind, id, allowEntity)
+	if allowEntity != nil && !allowEntity(resolved) {
+		return "", fmt.Errorf("%s/%s: %w", kind, id, kb.ErrNotFound)
 	}
 	d, err := e.Get(kind, resolved, recentChars)
 	if err != nil {
@@ -80,6 +72,7 @@ func RenderKBGetTool(
 		loc:            loc,
 		lang:           lang,
 		review:         review.String(),
+		hideLocalPath:  outward,
 		minutesActions: minutesActions,
 		recapActions:   recapActions,
 		recordingsAt:   recordingsAt,
@@ -89,26 +82,27 @@ func RenderKBGetTool(
 		return out, nil
 	}
 	footer := plan.hourFooter(d)
-	if footer == "" || EstTokens(out)+EstTokens(footer)+1 > GetMaxTokens {
+	if footer == "" {
 		return out, nil
 	}
-	byteLimit := 0
+	bodyLimit := len(out)
 	if section == "" || section == "all" || maxBytes > 0 {
-		byteLimit = effectiveKBGetMaxBytes(maxBytes)
+		bodyLimit = effectiveKBGetMaxBytes(maxBytes) - len(footer)
 	}
-	if byteLimit > 0 && len(out)+len(footer) > byteLimit {
-		reduced := byteLimit - len(footer) - 1
-		if reduced < MinKBGetMaxBytes {
+	// At most 5 token quarters per two UTF-8 bytes. Reserve room for the
+	// directory even when the first render already hit the token ceiling.
+	if tokens := GetMaxTokens - EstTokens(footer); EstTokens(out) > tokens {
+		bodyLimit = min(bodyLimit, tokens*8/5)
+	}
+	if len(out) > bodyLimit {
+		if bodyLimit <= 0 {
 			return out, nil
 		}
-		candidate, _ := render.run(reduced)
-		if len(candidate)+len(footer) > byteLimit || EstTokens(candidate)+EstTokens(footer)+1 > GetMaxTokens {
-			return out, nil
+		path := d.Path
+		if outward {
+			path = ""
 		}
-		out = candidate
-	}
-	if byteLimit > 0 && len(out)+len(footer) > byteLimit {
-		return out, nil
+		out, _ = fitKBGetAtLimit(info.raw, path, bodyLimit, 0)
 	}
 	return out + footer, nil
 }
@@ -143,11 +137,11 @@ func prepareRecordingPlan(
 		zone = e.Store.Zone()
 	}
 	zone = recordingwire.RecordingZone(&rec, zone)
-	lines, err := recordingview.SelectLines(d.Segments, rec, zone, from, to)
-	if err != nil {
-		return nil, err
-	}
 	if windowActive {
+		lines, err := recordingview.SelectLines(d.Segments, rec, zone, from, to)
+		if err != nil {
+			return nil, err
+		}
 		text := strings.Join(lines, "\n")
 		if text == "" {
 			text = fmt.Sprintf("[no transcript lines in from=%q to=%q; times use the recording's local clock]", from, to)
@@ -164,14 +158,14 @@ func prepareRecordingPlan(
 		d.Recent = text
 		return nil, nil
 	}
-	if recentChars <= 0 || len(lines) == 0 {
+	if recentChars <= 0 || d.Recent == "" {
 		return nil, nil
 	}
-	fullRunes := utf8.RuneCountInString(strings.Join(lines, "\n"))
+	// Engine.Get uses textfmt.Clip, which appends one extra rune only on a cut.
 	return &recordingPlan{
 		rec:           rec,
 		zone:          zone,
-		recentClipped: fullRunes > recentChars,
+		recentClipped: utf8.RuneCountInString(d.Recent) > recentChars,
 		section:       section,
 		limit:         limit,
 		offset:        offset,
@@ -179,7 +173,7 @@ func prepareRecordingPlan(
 }
 
 func (p *recordingPlan) indexAllowed() bool {
-	if p.limit > 0 || p.offset > 0 {
+	if p.limit != 0 || p.offset != 0 {
 		return false
 	}
 	return p.section == "" || p.section == "all" || p.section == "messages"
@@ -210,6 +204,7 @@ type kbGetRender struct {
 	loc            *time.Location
 	lang           i18n.Lang
 	review         string
+	hideLocalPath  bool
 	minutesActions func(id string, m *kb.Minutes) string
 	recapActions   func(id string, rc *kb.DayRecap) string
 	recordingsAt   func(kind, id string) string
@@ -233,26 +228,33 @@ func (i kbGetRenderInfo) transcriptCut() bool {
 
 func (r kbGetRender) run(maxBytes int) (string, kbGetRenderInfo) {
 	d := r.detail
-	if (r.section == "" || r.section == "all") && r.limit == 0 {
+	displayPath := d.Path
+	if r.hideLocalPath {
+		displayPath = ""
+	}
+	if r.kind == kb.KindRecording && (r.section == "" || r.section == "all") && r.limit == 0 && r.offset == 0 {
 		raw := renderKBGetFullRaw(r.e, r.kind, d, 0, 0, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt)
-		start := -1
-		if r.kind == kb.KindRecording {
-			start = recordingTranscriptStart(raw)
+		if r.hideLocalPath {
+			raw = stripKBGetPathHeader(raw, d.Path)
 		}
-		out, fit := fitKBGetBoundedInfo(raw, d.Path, maxBytes, r.offset)
+		start := recordingTranscriptStart(raw)
+		out, fit := fitKBGetBoundedInfo(raw, displayPath, maxBytes, r.offset)
 		return out, kbGetRenderInfo{raw: raw, transcriptStart: start, fit: fit}
 	}
 	if r.section == "messages" && r.limit == 0 && r.offset == 0 && r.kind == kb.KindRecording {
 		raw := renderKBGetMessages(r.kind, d, 0, 0, r.loc)
+		if r.hideLocalPath {
+			raw = stripKBGetPathHeader(raw, d.Path)
+		}
 		start := recordingTranscriptStart(raw)
-		out, tokenCut := fitKBGetInfo(raw, d.Path)
+		out, tokenCut := fitKBGetInfo(raw, displayPath)
 		fit := kbGetFitInfo{}
 		if tokenCut {
 			fit = kbGetFitInfo{cut: true, prefixCut: true}
 		}
 		if maxBytes > 0 {
 			var byteFit kbGetFitInfo
-			out, byteFit = fitKBGetBoundedInfo(out, d.Path, maxBytes, 0)
+			out, byteFit = fitKBGetBoundedInfo(out, displayPath, maxBytes, 0)
 			if tokenCut {
 				byteFit.cut, byteFit.prefixCut = true, true
 			}
@@ -260,10 +262,7 @@ func (r kbGetRender) run(maxBytes int) (string, kbGetRenderInfo) {
 		}
 		return out, kbGetRenderInfo{raw: raw, transcriptStart: start, fit: fit}
 	}
-	out := RenderKBGet(r.e, r.kind, d, r.section, r.limit, r.offset, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt)
-	if maxBytes > 0 {
-		out = FitKBGetBounded(out, d.Path, maxBytes, 0)
-	}
+	out := renderKBGetBoundedWithPath(r.e, r.kind, d, r.section, r.limit, maxBytes, r.offset, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt, r.hideLocalPath)
 	return out, kbGetRenderInfo{}
 }
 

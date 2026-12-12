@@ -18,7 +18,7 @@ owner provenance or permission mode. Details: `docs/assistant/prompts.md` ("Agen
 
 ## Who connects to computers
 
-Product decision: **computers belong to the manager, which connects to them itself**; the hub sees no computers directly, so the bus has nothing to gate between computers and manager (physical separation). During migration there is only one manager, the chief manager (assistant process `personad assistant`), holding all computers.
+Product decision: **computers belong to the manager, which connects to them itself**; the hub sees no computers directly, so the bus has nothing to gate between computers and manager (physical separation). During migration there is only one manager, the chief manager (assistant process `personad assistant`), holding all computers. hub.json's `devices_owner` ([config.md](../operations/config.md)) can name another manager as the one that carries the computers no manager was given; unset, it is the assistant (#28466).
 
 | Part | Code |
 | --- | --- |
@@ -121,7 +121,7 @@ Computers belong to the manager, and so does everything they send: the hub's exi
 | Interactions: waiting for `interaction.create`, resumable cards (retain for 3 minutes after node disconnect for hook reclaim; recover from `interactions` after manager restart, without another push on reclaim), expiry, always allow for session, screen cards (read, keypress, recheck), Codex cards, plans answered in terminal, history table, assistant questions/cards, questions from hub-owned features (`fleet.ask`: sending mail, Cua apps, persona_settings) | `fleet_ix.go`, `fleet_ix_screen.go`, `fleet_ix_codex.go`, `fleet_ix_terminal.go`, `fleet_ix_own.go` |
 | Session lists: unified state, background tasks, model errors, seen (`session_seen`), state start time, to-do / quiet / work state / channel markers / assistant-chat titles | `fleet.go`, `fleet_sessions.go`, `fleet_seen.go`, `fleet_work.go`, `fleet_text.go` |
 | Push decisions: waiting and filtering for done notifications (seen, muted, answered through a channel, Inbox twin, notify_user already pushed, no duplicate push for one Stop), card notifications | `fleet_push.go` |
-| Live Activity content (FleetState) and Dynamic Island counts | `fleet_live.go`; which agents and cards need the owner: `server/internal/assistant/fleetcount`, their rows: `server/internal/assistant/fleetcount/fleetcountadapt/render.go` |
+| Live Activity content (FleetState), Persona Link's "Needs you" summary and Dynamic Island counts | `server/internal/assistant/fleetlive`; which agents and cards need the owner: `server/internal/assistant/fleetcount`, their rows: `server/internal/assistant/fleetcount/fleetcountadapt/render.go` |
 | Node MCP tools (`mcp.tools` / `mcp.call` dispatch) and `assistant.lark` | `fleet_tools.go` |
 | `lark.sent`: a write the node's gate proxy forwarded, kept in the sent-as-user ledger | `fleet_events.go` (`NodeRequest`), `extmgr/sent_ledger.go` |
 | `agents.owner_lines`: the user lines of the computer's Agent sessions (#22405), the manager's alone: refused, never forwarded, until the manager answers it (the next step of #22393) | `devices/machine.go` (`managerOnly`); the node's side `server/internal/node/ownerlines.go` |
@@ -436,6 +436,12 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
   so switching ranges never repaints one; the others, and `""`, are slot 0 (Other). `model_days` (the last 7 days) and
   `model_hours` (today's hours) are the columns the web stacks: each column's tokens by slot, `[0]` Other. No cost, as
   for the day above. An older manager sends none of these, and the apps show By project alone.
+- **By machine and by agent** (#29451): each range also carries `machines` (a machine's id as `key` and its name, `""`
+  for one no longer here) and `agents` (the agent as `key`, `""` for usage stored before agents were kept apart), the
+  same total split each way, largest first, so the web's one range picker (Today / 3 days / 7 days) splits the same
+  count by project, model, machine or agent. Machines come from the same rows by directory as the projects; agents
+  from `db.UsageSpans` split by agent, as `GET /api/v1/usage/hours` reads its agents. Both are left out when empty; an
+  older manager sends neither, and the web then has the last 7 days' machines and agents from the hours alone.
 - **The week before** (`node/usage_resplit.go`, `devices/usage_resplit.go`, `db.ResplitUsage`, table `usage_resplit`, migration
   `manager/20261126162313_usage_resplit.sql`): once, a few minutes after connecting to a manager that keeps directories,
   a node asks `usage.resplit.status`; unless done, it re-reads its transcripts from a week ago to where its live window
@@ -787,7 +793,7 @@ runs (#10671).
 | --- | --- |
 | Read-only local facade over the five diagnostic domains | `server/internal/node/machine_ops.go` |
 | Read-only ops CLI and on-demand stdio MCP server (`personad ops` / `persona-node ops`) | `server/internal/machineops/` (`ops.go`, `cli.go`, `mcp.go`) |
-| Opt-in built-in skill (`persona-machine-ops`) and managed installer | `server/internal/assistantskills/builtin/persona-machine-ops/` (`SKILL.md`, `ops.sh`, `references/*.md`), `server/internal/assistantskills/embed.go` |
+| Opt-in built-in skill (`persona-machine-ops`) and managed installer | `server/internal/assistantskills/builtin/persona-machine-ops/` (`SKILL.md`, `references/*.md`; its entry script is `server/internal/assistantskills/builtin/persona-machine-ops/scripts/ops.sh`), `server/internal/assistantskills/embed.go` |
 
 ### Read-only domains covered (#12349–#12353)
 

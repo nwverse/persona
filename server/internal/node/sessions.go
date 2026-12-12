@@ -78,6 +78,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	n.traexLive = curTraexLive
 	onList := n.onAgentsList // replaced whole with n.agents (setAgentsAt), never changed in place
 	n.mu.Unlock()
+	n.missingTranscripts.keepOnly(func(id string) bool { _, live := agents[id]; return live })
 
 	// Hand the row agents to the pass so per-row transcript lookup can skip the TRAE probe for non-TRAE rows.
 	if pass != nil {
@@ -108,7 +109,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	size := int(n.listRows.Load())
 	out := make([]proto.Session, 0, size+4) // room for a few new sessions; more regrow it once
 	seen := make(map[string]bool, size)
-	livePanes := map[string]bool{} // panes whose screens are read for a dialog
+	cursorLinked := map[string]string{} // cursor-cli-<uuid> -> the pane row running it (cursor_pane.go)
+	livePanes := map[string]bool{}      // panes whose screens are read for a dialog
 	liveBusyAgy := map[string]bool{}
 	now := time.Now()
 	paneDeadline := now.Add(n.codexHomeListBudget())
@@ -302,13 +304,15 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				n.setBackground(&s, m)
 				n.setBackgroundWait(&s) // bgwait.go (#6045, #13744)
 				s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
-				s.Subagents = n.subagents(id)
+				s.Subagents = n.subagentsInPass(id, pass)
 				if m.agentIntroduced {
 					s.SetAgentIntroduced(true)
 				}
 				n.orcaHeads.note(id, m.first, p) // a worker Orca dispatched (orcaworkers.go)
 			}
 		}
+		// A live Claude that worked with no transcript found: once it has for long, its page says so (transcript_missing.go).
+		n.missingTranscripts.observe(id, !onList[id] && claudeWorked(a.Agent, a.AgentStatus) && rolloutPath == "", now)
 		if codexPaneHome != "" && pass.homeUnavailable(codexPaneHome) {
 			emitUnavailableCodex()
 			continue
@@ -387,6 +391,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					caps.QueueSendNow = proto.Bool(true)
 				}
 				s.Capabilities = caps
+			}
+			if a.Agent == cursorAgent {
+				n.decorateCursorPane(&s, id, a, seen, cursorLinked) // its linked conversation (cursor_pane.go)
 			}
 			hasRuntimeRow := false
 			var companionPreview agyPreview
@@ -513,6 +520,15 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 		}
 		n.decorateIn(&s, pass)
+		// A node restart loses in-memory picks. Only a native model change in this
+		// terminal's rollout can supersede its launch choice, never a reply's model.
+		if s.Agent == "codex" && s.CodexRoute == codexRouteTerminal && s.RequestedModel != nil &&
+			!rollout.codexModelSwitchAt.IsZero() && s.Model == rollout.model && s.Model != *s.RequestedModel {
+			if st, ok := n.state.personaStart(id); ok && !rollout.codexModelSwitchAt.Before(st.StartedAt) {
+				model := rollout.model
+				s.RequestedModel = &model
+			}
+		}
 		if a.Agent == "codex" && !isCodexWaitID(id) && pass != nil && !pass.unavailable[id] {
 			if pass.liveRows == nil {
 				pass.liveRows = map[string]proto.Session{}
@@ -656,6 +672,10 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	// omp's stopped sessions (ompdisk.go)
 	out = append(out, n.ompOfflineRows(seen)...)
+	// Cursor CLI's conversations, once Cursor is on for this computer (cursor_history.go); a running companion's rows
+	// and the ones a Cursor pane runs are seen already.
+	n.cursorPanes.setLinked(cursorLinked)
+	out = append(out, n.cursorOfflineRows(seen)...)
 	for i := from; i < len(out); i++ {
 		n.decorateIn(&out[i], pass)
 		n.markStoppedIn(&out[i], pass) // read-only (stopped.go, #4754)
@@ -873,10 +893,14 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 
 // decorateState restores metadata recorded when Persona started the session.
 func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState, bool) {
+	// A launcher describes the current process, even on a same-ID external resume.
+	s.StartedByPersona = n.startedByPersona(s)
 	st, ok := n.state.personaStart(s.SessionID)
 	if ok {
-		s.StartedByPersona = true
 		s.Launcher = st.Launcher
+		if s.Agent == agyAgent && strings.HasPrefix(st.Launcher, agyProfilePrefix) {
+			s.SetQuotaScope(proto.AgyAccountScope(st.Launcher, ""))
+		}
 		if st.InheritedTitle != "" && !s.TitleManual && s.TitleSource != proto.TitleSourceManual {
 			s.Title, s.TitleManual, s.TitleSource = st.InheritedTitle, true, proto.TitleSourceManual
 		}
@@ -897,6 +921,12 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 		n.restoreSessionCwd(s, st)
 		if st.IsSubagent && !s.Assistant {
 			n.applySubagentState(s, st.ParentSessionID, st.ParentMachineID, st.SubagentOrigin)
+		}
+	} else if managesModel && n.state != nil {
+		if raw, exists := n.state.get(s.SessionID); exists && raw.ExternalResume && raw.Launcher == "" {
+			if model := cmp.Or(n.pickedModel(s.SessionID), raw.Model); model != "" {
+				s.RequestedModel = &model
+			}
 		}
 	}
 	return st, ok
@@ -982,7 +1012,18 @@ func (n *Node) recordStartSubagent(s *proto.Session, parentSID, parentMID, origi
 }
 
 func snippet(s string) string {
-	const most = 200
+	return snippetLimit(s, 200)
+}
+
+// approvalContextText is the assistant's explanation attached to a permission card as its background. It keeps
+// more of the message than the one-line preview (the card folds the rest), but stays bounded for the wire and store.
+func approvalContextText(last string) string {
+	return snippetLimit(last, approvalContextMaxRunes)
+}
+
+const approvalContextMaxRunes = 1200
+
+func snippetLimit(s string, most int) string {
 	s = wire.AssistantCardText(s)
 	// One pass instead of strings.Fields, Join and []rune over the whole reply: runs of white space become one space,
 	// leading and trailing space go, and the walk stops once there is more than most runes to show.
@@ -1268,6 +1309,7 @@ func (n *Node) visibleSessionsWithCounts(list []proto.Session) ([]proto.Session,
 	return visible, counts
 }
 
+// startedByPersona resolves the original session launch for live rows, filtering and history.
 func (n *Node) startedByPersona(row *proto.Session) bool {
 	if owned, known := n.state.launchOrigin(row.SessionID); known {
 		return owned

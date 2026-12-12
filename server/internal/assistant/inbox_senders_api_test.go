@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,9 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func inboxCallWithRole(t *testing.T, h http.Handler, method, path, body, role string) (int, map[string]any) {
@@ -312,7 +316,7 @@ func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
 		ID: "lark:s1", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
 		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 		Suggestion: &InboxSuggestion{
-			Version: 1, Kind: SuggestReply, Text: "Hi @Alice and @Bob",
+			Version: 1, Kind: SuggestReply, Text: "Hi @Alice and @Bob", ToneCard: proto.ToneCardRef{ID: "tc_00000000000000f3", Version: 2},
 			Mentions: []InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "700111", Name: "Bob"}},
 		},
 	}
@@ -340,27 +344,19 @@ func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
 		connState.mu.Lock()
 		connState.acct2Disabled = true
 		connState.mu.Unlock()
-		defer func() {
-			connState.mu.Lock()
-			connState.acct2Disabled = false
-			connState.mu.Unlock()
-		}()
+		defer func() { connState.mu.Lock(); connState.acct2Disabled = false; connState.mu.Unlock() }()
 
-		if code, _ := inboxCallWithRole(t, mux, "POST", "/api/v1/inbox/lark:s1/suggestion",
-			`{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`, "answer"); code != http.StatusForbidden {
+		if code, _ := inboxCallWithRole(t, mux, "POST", "/api/v1/inbox/lark:s1/suggestion", `{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`, "answer"); code != http.StatusForbidden {
 			t.Fatalf("answer-only confirm with selected_sender = %d, want 403", code)
 		}
-		for _, tc := range []struct {
-			name, path, body string
-		}{
+		for _, tc := range []struct{ name, path, body string }{
 			{"unknown sender", "/api/v1/inbox/lark:s1/suggestion", `{"version":1,"action":"confirm","selected_sender":"evil:user"}`},
 			{"disabled sender", "/api/v1/inbox/lark:s1/suggestion", `{"version":1,"action":"confirm","selected_sender":"lark:acct:2:user"}`},
 			{"non-confirm action", "/api/v1/inbox/lark:s1/suggestion", `{"version":1,"action":"reject","selected_sender":"larkcli:user"}`},
 			{"non-IM mail item", "/api/v1/inbox/mail:s1/suggestion", `{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`},
 			{"structured changes", "/api/v1/inbox/lark:s1/suggestion", `{"version":1,"action":"confirm","changes":[{"ref":"r1","field":"Status","value":"Done"}],"selected_sender":"larkcli:user"}`},
 		} {
-			code, out := inboxCall(t, mux, "POST", tc.path, tc.body)
-			if code != http.StatusBadRequest || out["code"] != "invalid_sender_selection" || out["delivered"] != "none" || out["retryable"] != false {
+			if code, out := inboxCall(t, mux, "POST", tc.path, tc.body); code != http.StatusBadRequest || out["code"] != "invalid_sender_selection" || out["delivered"] != "none" || out["retryable"] != false {
 				t.Fatalf("%s: got %d %v, want 400 invalid_sender_selection", tc.name, code, out)
 			}
 		}
@@ -368,8 +364,7 @@ func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
 		attempts := len(h.Service.inbox.items["lark:s1"].SuggestionAttempts)
 		h.Service.inbox.mu.Unlock()
 		if attempts != 0 || len(larkCLI.sentList()) != 0 || len(larkPlug.sentList()) != 0 {
-			t.Fatalf("rejected confirms mutated state: attempts=%d cli=%d plug=%d",
-				attempts, len(larkCLI.sentList()), len(larkPlug.sentList()))
+			t.Fatalf("rejected confirms mutated state: attempts=%d cli=%d plug=%d", attempts, len(larkCLI.sentList()), len(larkPlug.sentList()))
 		}
 	})
 
@@ -377,45 +372,27 @@ func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
 		connState.mu.Lock()
 		connState.botOutcome = connector.OutboundOutcomeRefused
 		connState.mu.Unlock()
-
-		// 1) Confirm with larkcli:bot -> refused (confirmed delivered: "none", retryable: true), zero fallback.
-		code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:s1/suggestion",
-			`{"version":1,"action":"confirm","selected_sender":"larkcli:bot"}`)
-		if code != http.StatusBadGateway || out["delivered"] != "none" || out["retryable"] != true {
+		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:s1/suggestion", `{"version":1,"action":"confirm","selected_sender":"larkcli:bot"}`); code != http.StatusBadGateway || out["delivered"] != "none" || out["retryable"] != true {
 			t.Fatalf("refused suggestion confirm = %d %v", code, out)
 		}
 		if len(larkCLI.sentList()) != 1 || len(larkPlug.sentList()) != 0 {
 			t.Fatalf("refused must not fall back: cli=%d plug=%d", len(larkCLI.sentList()), len(larkPlug.sentList()))
 		}
-
-		// 2) Switch to larkcli:user -> succeeds with SAME intent-level RequestKey, clears foreign reply_to, formats XML <at>.
-		code, out = inboxCall(t, mux, "POST", "/api/v1/inbox/lark:s1/suggestion",
-			`{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`)
-		if code != http.StatusOK {
+		h.Service.inbox.mu.Lock() // the same text suggested again with another card: the confirmed attempt keeps its own
+		h.Service.inbox.items["lark:s1"].Suggestion.ToneCard = proto.ToneCardRef{ID: "tc_00000000000000f9", Version: 1}
+		h.Service.inbox.mu.Unlock()
+		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:s1/suggestion", `{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`); code != http.StatusOK {
 			t.Fatalf("switched suggestion confirm = %d %v", code, out)
 		}
 		sent := larkCLI.sentList()
-		if len(sent) != 2 {
-			t.Fatalf("cli sent count = %d, want 2", len(sent))
+		if len(sent) != 2 || sent[0].RequestKey != sent[1].RequestKey || sent[1].Target != "oc_example_group" ||
+			sent[1].OptionKey != "user" || sent[1].ReplyTo != "" || sent[1].Text != `Hi <at user_id="ou_alice_1">Alice</at> and @Bob` {
+			t.Fatalf("switched suggestion reqs = %+v", sent)
 		}
-		if sent[0].RequestKey != sent[1].RequestKey {
-			t.Fatalf("switched retry changed RequestKey: %q vs %q", sent[0].RequestKey, sent[1].RequestKey)
-		}
-		if sent[1].Target != "oc_example_group" || sent[1].OptionKey != "user" || sent[1].ReplyTo != "" {
-			t.Fatalf("cross-channel suggestion req = %+v", sent[1])
-		}
-		if sent[1].Text != `Hi <at user_id="ou_alice_1">Alice</at> and @Bob` {
-			t.Fatalf("larkcli mention formatting = %q", sent[1].Text)
-		}
-
-		// Verify SentAsUser ledger settlement.
-		st.auditMu.Lock()
-		lastRow := st.audit[len(st.audit)-1]
-		st.auditMu.Unlock()
-		var lt map[string]string
-		_ = json.Unmarshal(lastRow.LetThrough, &lt)
+		lastRow, lt := st.lastAudit()
 		if lastRow.Connector != "larkcli" || lastRow.Action != "message_send" || lastRow.MessageRef != "om_example_user_1" ||
-			lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceSuggestion || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" {
+			lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceSuggestion || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "model" ||
+			lastRow.ToneCard != "tc_00000000000000f3" || lastRow.ToneCardVersion != 2 || st.audit[len(st.audit)-2].ToneCard != "" { // the suggestion's card (#28985); the bot's attempt none
 			t.Fatalf("suggestion SentAsUser row = %+v let_through=%v", lastRow, lt)
 		}
 	})
@@ -435,13 +412,11 @@ func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
 			got.Text != "Plugin mention @Alice and @Bob" || len(got.Mentions) != 2 {
 			t.Fatalf("plugin suggestion req = %+v", got)
 		}
-		st.auditMu.Lock()
-		lastRow := st.audit[len(st.audit)-1]
-		st.auditMu.Unlock()
+		lastRow, _ := st.lastAudit()
 		var target map[string]string
 		_ = json.Unmarshal(lastRow.Target, &target)
 		if lastRow.Connector != "lark" || lastRow.Action != "outbound_send" || lastRow.MessageRef != "700888999" ||
-			target["conversation"] != "700123456" || target["account"] != "2" {
+			target["conversation"] != "700123456" || target["account"] != "2" || lastRow.ToneCard != "" || lastRow.ToneCardVersion != 0 { // no card
 			t.Fatalf("plugin suggestion SentAsUser row = %+v target=%v", lastRow, target)
 		}
 	})
@@ -450,26 +425,47 @@ func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
 		connState.mu.Lock()
 		connState.userErr = errors.New("connection reset")
 		connState.mu.Unlock()
-		defer func() {
-			connState.mu.Lock()
-			connState.userErr = nil
-			connState.mu.Unlock()
-		}()
+		defer func() { connState.mu.Lock(); connState.userErr = nil; connState.mu.Unlock() }()
 
 		beforePlug := len(larkPlug.sentList())
-		code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:unknown/suggestion",
-			`{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`)
-		if code != http.StatusBadGateway || out["code"] != assistantwire.CodeAssistantInDoubt || out["delivered"] != "unknown" {
+		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:unknown/suggestion", `{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`); code != http.StatusBadGateway || out["code"] != assistantwire.CodeAssistantInDoubt || out["delivered"] != "unknown" {
 			t.Fatalf("unknown suggestion confirm = %d %v", code, out)
 		}
-		// Switching sender while unknown MUST stay locked with zero second transport call.
-		code, out = inboxCall(t, mux, "POST", "/api/v1/inbox/lark:unknown/suggestion",
-			`{"version":1,"action":"confirm","selected_sender":"lark:acct:2:user"}`)
-		if code != http.StatusBadGateway || out["code"] != assistantwire.CodeAssistantInDoubt || out["delivered"] != "unknown" {
+		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:unknown/suggestion", `{"version":1,"action":"confirm","selected_sender":"lark:acct:2:user"}`); code != http.StatusBadGateway || out["code"] != assistantwire.CodeAssistantInDoubt || out["delivered"] != "unknown" {
 			t.Fatalf("switched confirm while unknown = %d %v", code, out)
 		}
 		if len(larkPlug.sentList()) != beforePlug {
 			t.Fatalf("unknown suggestion allowed second send on switched connector")
+		}
+	})
+
+	t.Run("advisory suggestion strips telemetry_lint_report on wire and persists raw hard_blocks in sent_as_user", func(t *testing.T) {
+		setSettings(t, h.Service, func(v *Settings) { m := proto.OutboundVoiceGateModeAdvisory; v.OutboundVoiceGate = &m })
+		const draft = "要不我直接帮你把配置改掉" // i18n-ignore: Chinese unprompted-commitment fixture
+		h.Service.inbox.mu.Lock()
+		it := &InboxItem{ID: "lark:adv", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now, Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"}, Agent: &InboxAgent{MachineID: "server", SessionID: "s_adv"}}
+		h.Service.inbox.items["lark:adv"] = it
+		h.Service.inbox.mu.Unlock()
+		if _, err := h.Service.toolInboxSuggest(context.Background(), "s_adv", json.RawMessage(`{"kind":"reply","text":"`+draft+`"}`)); err != nil {
+			t.Fatalf("inbox_suggest err = %v", err)
+		}
+		h.Service.inbox.mu.Lock()
+		live := h.Service.inbox.items["lark:adv"]
+		listedItem := live.listed()
+		sameIgnoringTelemetry := live.Suggestion != nil && samePendingReply(live, &InboxSuggestion{Version: 99, Kind: SuggestReply, Text: draft, SourceOf: live.Suggestion.SourceOf, MailTarget: live.Suggestion.MailTarget, Owner: live.Suggestion.Owner})
+		h.Service.inbox.mu.Unlock()
+		wireJSON, _ := json.Marshal(listedItem)
+		if listedItem.Suggestion == nil || listedItem.Suggestion.LintReport == nil || len(listedItem.Suggestion.LintReport.HardBlocks) != 0 ||
+			len(listedItem.Suggestion.LintReport.SoftHints) == 0 || listedItem.Suggestion.TelemetryLintReport != nil ||
+			strings.Contains(string(wireJSON), "telemetry_lint_report") || !sameIgnoringTelemetry {
+			t.Fatalf("advisory listed=%+v same=%v wire=%s", listedItem.Suggestion, sameIgnoringTelemetry, wireJSON)
+		}
+		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/lark:adv/suggestion", `{"version":1,"action":"confirm","selected_sender":"lark:acct:2:user"}`); code != http.StatusOK {
+			t.Fatalf("advisory suggestion confirm = %d %v", code, out)
+		}
+		lastRow, _ := st.lastAudit()
+		if lastRow.LintHits == nil || len(lastRow.LintHits.HardBlocks) == 0 || lastRow.LintHits.HardBlocks[0].Code != proto.VoiceLintHardBlockCodeUNPROMPTEDCOMMITMENT {
+			t.Fatalf("advisory suggestion SentAsUser.LintHits must keep raw hard_blocks: %+v", lastRow.LintHits)
 		}
 	})
 }
@@ -484,7 +480,7 @@ func TestInboxReplySelectedSenderDispatchAndLegacyCompat(t *testing.T) {
 
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items["lark:r1"] = &InboxItem{
-		ID: "lark:r1", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now,
+		ID: "lark:r1", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now, HandedDrafts: []string{"Can we move the call to Friday?"},
 		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 	}
 	h.Service.inbox.items["mail:r1"] = &InboxItem{
@@ -531,13 +527,35 @@ func TestInboxReplySelectedSenderDispatchAndLegacyCompat(t *testing.T) {
 		if len(sent) != 1 || sent[0].Target != "oc_example_group" || sent[0].OptionKey != "user" || sent[0].ReplyTo != "" {
 			t.Fatalf("reply outbound req = %+v", sent)
 		}
-		st.auditMu.Lock()
-		lastRow := st.audit[len(st.audit)-1]
-		st.auditMu.Unlock()
-		var lt map[string]string
-		_ = json.Unmarshal(lastRow.LetThrough, &lt)
-		if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" {
-			t.Fatalf("reply SentAsUser let_through = %v", lt)
+		lastRow, lt := st.lastAudit()
+		if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "owner" ||
+			lastRow.ToneCard != "" || lastRow.ToneCardVersion != 0 {
+			t.Fatalf("reply SentAsUser let_through = %v, authored %q, card %q", lt, lastRow.Authored, lastRow.ToneCard)
+		}
+		// Made from a handed draft: its card (#28985); a tone adaptation's text as it came back: the adaptation's card.
+		h.Service.ownerstyle().SetTone(func(context.Context, assistantwire.TonePlace) assistantwire.ToneResolution {
+			return assistantwire.ToneResolution{Card: &assistantwire.ToneCard{ID: "tc_00000000000000e3", Version: 4}, Block: `<tone-card name="mine">short</tone-card>`}
+		})
+		const adapted = "I can review the release plan for next week and share what I think before the Friday meeting."
+		h.Service.ownerstyle().UseToneModel(&fakeToneModel{fn: func(context.Context, ai.Request) (ai.Reply, error) { return ai.Reply{Text: adapted}, nil }})
+		if rec, out := postToneAdapt(t, h.Service, `{"text":"Persona can review the release plan for next week and share what it thinks before the Friday meeting.","from_identity":"bot","to_identity":"user","locale":"en"}`,
+			map[string]string{RoleHeader: roleFull, assistantwire.DeviceIDHeader: "dev_web_1"}); rec.Code != http.StatusOK || out["text"] != adapted {
+			t.Fatalf("adapt: %d %v", rec.Code, out)
+		}
+		for id, c := range map[string]struct {
+			text string
+			card proto.ToneCardRef
+		}{"lark:r2": {"Can we move the call to Friday afternoon?", proto.ToneCardRef{ID: "tc_00000000000000f6", Version: 1}}, "lark:r3": {adapted, proto.ToneCardRef{ID: "tc_00000000000000e3", Version: 4}}} {
+			h.Service.inbox.mu.Lock()
+			h.Service.inbox.items[id] = &InboxItem{ID: id, Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: now, Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"}}
+			h.Service.inbox.items[id].HandedDrafts, h.Service.inbox.items[id].HandedCards = outboundvoice.HandDraftWith(nil, nil, "Can we move the call to Friday?", proto.ToneCardRef{ID: "tc_00000000000000f6", Version: 1})
+			h.Service.inbox.mu.Unlock()
+			if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/"+id+"/reply", fmt.Sprintf(`{"text":%q,"selected_sender":"larkcli:user"}`, c.text)); code != http.StatusOK {
+				t.Fatalf("%s: %d %v", id, code, out)
+			}
+			if row, _ := st.lastAudit(); row.ToneCard != c.card.ID || row.ToneCardVersion != c.card.Version {
+				t.Fatalf("%s: card %q v%d", id, row.ToneCard, row.ToneCardVersion)
+			}
 		}
 	})
 
@@ -570,6 +588,7 @@ func TestInboxHandoffCardSelectedSender(t *testing.T) {
 		Kind:         SuggestReply,
 		Text:         "Quote will arrive Friday.",
 		Conversation: &SessionRef{MachineID: "server", SessionID: "m1"},
+		ToneCard:     proto.ToneCardRef{ID: "tc_00000000000000f4", Version: 5},
 	}
 	h.Service.inbox.mu.Unlock()
 
@@ -586,7 +605,7 @@ func TestInboxHandoffCardSelectedSender(t *testing.T) {
 
 	// Valid selected_sender dispatches via InboxOutboundSend, records handoff_card surface, closes item, notifies m1.
 	code, out = inboxCall(t, mux, "POST", "/api/v1/inbox/"+it.ID+"/suggestion",
-		`{"version":1,"action":"confirm","selected_sender":"larkcli:user"}`)
+		`{"version":1,"action":"confirm","text":"Quote will arrive Friday morning.","selected_sender":"larkcli:user"}`)
 	if code != http.StatusOK || out["done_by"] != "replied" {
 		t.Fatalf("handoff confirm with selected_sender = %d %v", code, out)
 	}
@@ -594,15 +613,12 @@ func TestInboxHandoffCardSelectedSender(t *testing.T) {
 	if len(sent) != 1 || sent[0].Target != "oc_example_group" || sent[0].OptionKey != "user" {
 		t.Fatalf("handoff outbound req = %+v", sent)
 	}
-	st.auditMu.Lock()
-	lastRow := st.audit[len(st.audit)-1]
-	st.auditMu.Unlock()
-	var lt map[string]string
-	_ = json.Unmarshal(lastRow.LetThrough, &lt)
-	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceHandoff || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" {
-		t.Fatalf("handoff SentAsUser let_through = %v", lt)
+	lastRow, lt := st.lastAudit()
+	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceHandoff || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" ||
+		lastRow.Authored != "model_edited" || lastRow.ToneCard != "tc_00000000000000f4" || lastRow.ToneCardVersion != 5 { // the suggestion, edited (#28305), with its card (#28985)
+		t.Fatalf("handoff SentAsUser let_through = %v, authored %q, card %q", lt, lastRow.Authored, lastRow.ToneCard)
 	}
-	toldMain(t, h, "Quote will arrive Friday.")
+	toldMain(t, h, "Quote will arrive Friday morning.")
 }
 
 type taskCardOutboundStore struct {
@@ -707,6 +723,51 @@ func (s *taskCardOutboundStore) MarkFeedSent(_ context.Context, kind, ref string
 	return changed, nil
 }
 
+// The AI twin writes with its first message's card until the owner's override for its item rides its slot, and with it
+// again once that override is removed: its reply suggestion and its message_send name the same card (#28985). After a
+// restart forgot the note, a suggestion keeps the first message's card the item keeps.
+func TestTwinOverrideCardForSuggestionsAndSends(t *testing.T) {
+	h, st, _, it := outboundTestHub(t)
+	ctx, yes, first, override := context.Background(), true, proto.ToneCardRef{ID: "tc_00000000000000f1", Version: 3}, proto.ToneCardRef{ID: "tc_00000000000000b2", Version: 1}
+	styleFleet(h.Service, "server", proto.Session{SessionID: "s1", Origin: OriginInbox, OriginRef: it.ID})
+	h.Service.inbox.mu.Lock()
+	it.Agent.ToneCard = first
+	h.Service.inbox.mu.Unlock()
+	if err := st.PutSetting(ctx, outboundIdentityKey, "user"); err != nil {
+		t.Fatal(err)
+	}
+	place, _, _, _ := h.Service.twinPlace("s1", true)
+	for i, want := range []proto.ToneCardRef{override, first, first} {
+		switch i {
+		case 0:
+			storeToneSentinels(h.Service, assistantwire.ToneBinding{Conversation: place.Conversation, Card: "tc_00000000000000b2"})
+		case 1: // removed: the note the earlier set made stays until the twin's next message
+			storeToneSentinels(h.Service)
+			h.Service.tonecards().Spoke("s1", override)
+		case 2: // a restart: nothing noted, no message since
+			storeToneSentinels(h.Service)
+		}
+		if i < 2 {
+			if err := h.Service.call(ctx, "server", DeviceAssistantSend, map[string]any{"session_id": "s1", "text": "Wake up."}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := suggestTool(t, h, fmt.Sprintf(`{"kind":"reply","text":"Suggested reply %d."}`, i)); err != nil || it.Suggestion == nil || it.Suggestion.ToneCard != want {
+			t.Fatalf("%d: suggestion %v %+v (place %+v)", i, err, it.Suggestion, place)
+		}
+		card, done := startMessageSendCard(t, h.Service, "server", "s1", fmt.Sprintf(`{"channel":"larkcli","target":"oc_example_group","text":"Sent %d.","idempotency_key":"twin-%d"}`, i, i))
+		if _, err := h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes})}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 2 { // the send reads only what the prompt was noted to carry: none after a restart until a message
+			want = proto.ToneCardRef{}
+		}
+		if res := <-done; res.err != nil || len(st.audit) != i+1 || st.audit[i].ToneCard != want.ID || st.audit[i].ToneCardVersion != want.Version {
+			t.Fatalf("%d: message_send %v %+v", i, res.err, st.audit)
+		}
+	}
+}
+
 func TestInboxTaskDraftCardSelectedSender(t *testing.T) {
 	base := &outboundMemoryStore{inboxMemStore: newInboxMemStore()}
 	st := &taskCardOutboundStore{outboundMemoryStore: base}
@@ -721,7 +782,7 @@ func TestInboxTaskDraftCardSelectedSender(t *testing.T) {
 	it := &InboxItem{
 		ID: "lark:card1", Source: "lark", Kind: KindGroup, Last: "700999", UpdatedAt: time.Now().UTC(),
 		Lark:  &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
-		Agent: &InboxAgent{State: AgentRunning, SessionID: "s1", TodoID: todo.ID},
+		Agent: &InboxAgent{State: AgentRunning, SessionID: "s1", TodoID: todo.ID, ToneCard: proto.ToneCardRef{ID: "tc_00000000000000f1", Version: 3}},
 	}
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items[it.ID] = it
@@ -746,7 +807,7 @@ func TestInboxTaskDraftCardSelectedSender(t *testing.T) {
 	}
 
 	// Valid selected_sender sends via InboxOutboundSend, marks card sent, records task_draft surface.
-	goodBody, _ := json.Marshal(map[string]any{"text": "Fix is live, please verify.", "card": card.ID, "selected_sender": "larkcli:user"})
+	goodBody, _ := json.Marshal(map[string]any{"text": "Fix is live, please verify (owner edit).", "card": card.ID, "selected_sender": "larkcli:user"})
 	code, out = inboxCall(t, mux, "POST", "/api/v1/inbox/"+it.ID+"/reply", string(goodBody))
 	if code != http.StatusOK || out["done_by"] != "replied" {
 		t.Fatalf("card reply with selected_sender = %d %v", code, out)
@@ -754,13 +815,10 @@ func TestInboxTaskDraftCardSelectedSender(t *testing.T) {
 	if len(larkCLI.sentList()) != 1 || cardSentAt(cards(t, h, time.Time{})[0]) == nil {
 		t.Fatalf("card reply did not send or mark card sent: sent=%d", len(larkCLI.sentList()))
 	}
-	st.auditMu.Lock()
-	lastRow := st.audit[len(st.audit)-1]
-	st.auditMu.Unlock()
-	var lt map[string]string
-	_ = json.Unmarshal(lastRow.LetThrough, &lt)
-	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceTaskDraft || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" {
-		t.Fatalf("task_draft SentAsUser let_through = %v", lt)
+	lastRow, lt := st.lastAudit()
+	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceTaskDraft || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" ||
+		lastRow.Authored != "model_edited" || lastRow.ToneCard != "tc_00000000000000f1" || lastRow.ToneCardVersion != 3 { // the card's draft, edited (#28305), with the twin's card (#28985)
+		t.Fatalf("task_draft SentAsUser let_through = %v, authored %q, card %q", lt, lastRow.Authored, lastRow.ToneCard)
 	}
 
 	// Repeat with same card ID is idempotent (zero second send).
@@ -794,6 +852,7 @@ func TestInboxLegacyReplyPolicyPassthroughWithSelectedSender(t *testing.T) {
 		ReplyPolicyRev:    it.ReplyPolicyRev,
 		ReplyReviewed:     it.ReplyReviewed,
 		SourceOf:          suggestionReplyTarget(it),
+		ToneCard:          proto.ToneCardRef{ID: "tc_00000000000000f5", Version: 4},
 	}
 	h.Service.inbox.items[it.ID] = it
 	h.Service.inbox.mu.Unlock()
@@ -819,13 +878,10 @@ func TestInboxLegacyReplyPolicyPassthroughWithSelectedSender(t *testing.T) {
 	if len(sent) != 1 || sent[0].Target != "oc_example_group" || sent[0].OptionKey != "user" {
 		t.Fatalf("policy mirror outbound req = %+v", sent)
 	}
-	st.auditMu.Lock()
-	lastRow := st.audit[len(st.audit)-1]
-	st.auditMu.Unlock()
-	var lt map[string]string
-	_ = json.Unmarshal(lastRow.LetThrough, &lt)
-	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" {
-		t.Fatalf("policy mirror SentAsUser let_through = %v", lt)
+	lastRow, lt := st.lastAudit()
+	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "model" ||
+		lastRow.ToneCard != "tc_00000000000000f5" || lastRow.ToneCardVersion != 4 {
+		t.Fatalf("policy mirror SentAsUser let_through = %v, authored %q, card %q (the suggestion's, #28305, #28985)", lt, lastRow.Authored, lastRow.ToneCard)
 	}
 }
 

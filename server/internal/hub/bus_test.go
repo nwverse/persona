@@ -222,7 +222,8 @@ func TestBusHello(t *testing.T) {
 	}
 	reply.Devices = nil
 	want := busHelloReply{Name: "助手", Role: bus.RoleManager,
-		Managers: []busManagerBrief{{ID: "assistant", Name: "助手", Role: bus.RoleManager, Online: true}, {ID: "desk", Name: "工作", Role: bus.RoleManager}},
+		Managers:           []busManagerBrief{{ID: "assistant", Name: "助手", Role: bus.RoleManager, Online: true}, {ID: "desk", Name: "工作", Role: bus.RoleManager}},
+		ManagerStatusHello: assistantwire.ManagerStatusHello{LiveManagerStatus: true},
 		Hello: assistantwire.Hello{DoneDelayMS: taskSettleDelay(h.cfg.Notify).Milliseconds(), Locale: "zh-Hans", // the user's language
 			Mutes: &assistantwire.Mutes{Spaces: []string{}, Sessions: []string{}}, // the hub's mutes (none)
 			Pins:  &assistantwire.Pins{Spaces: []string{}, Sessions: []string{}},  // the hub's pins (none)
@@ -239,6 +240,8 @@ func TestBusHello(t *testing.T) {
 			ContextViewPush:          true, // input notifications with visual evidence open the question for an answer (#24465)
 			QuestionBodyPush:         true,
 			TodoAnswerDelivery:       true, // a recorded answer is pending until its delivery settles (#25416)
+			ModelOverrideWrites:      true,
+			ModelSwitchAll:           true,
 		}}
 	// Push grading is on unless the owner switched it off (#22529): the hello carries the switch and effective rules.
 	want.Hello.QuietPush, want.Hello.PushGradingCards, want.Hello.PushGrading = h.pushGradingForHello(t.Context(), assistantwire.AssistantID)

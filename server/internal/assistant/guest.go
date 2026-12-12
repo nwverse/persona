@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/compat"
 	"slices"
 	"strings"
@@ -113,8 +114,11 @@ func (s *Service) guestSet(ctx context.Context, machine, id string, tools []stri
 
 // guestSetRoom notes that conversation id on machine is recording's room (before the node starts it: its first MCP
 // calls come before the start answers).
-func (s *Service) guestSetRoom(ctx context.Context, machine, id, recording string) error {
-	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: s.meetingRoomToolNames(), Kind: guestKindMeeting, Recording: recording})
+func (s *Service) guestSetRoom(ctx context.Context, machine, id, recording string, tools ...string) error {
+	if len(tools) == 0 {
+		tools = append(s.meetingRoomToolNames(), meetingtools.WorkToolNames()...)
+	}
+	return s.guestPut(ctx, id, &guestConv{MachineID: machine, Tools: slices.Clone(tools), Kind: guestKindMeeting, Recording: recording})
 }
 
 // guestSetHandoff notes that conversation id on machine answers handoff (before the node starts it).
@@ -408,7 +412,7 @@ func (s *Service) checkGuest(ctx context.Context, g *GuestSpec) error {
 // guest conversations refuses: nothing starts there.
 func (s *Service) guestPrepare(ctx context.Context, machine string) (string, error) {
 	hello := s.hello(ctx)
-	md := prompts.RenderAssistantGuestClaudeMD(prompts.AssistantGuestClaudeMD{Owner: strings.TrimSpace(hello.Owner), Language: answerLanguage(hello.Locale)})
+	md := prompts.RenderAssistantGuestClaudeMD(prompts.AssistantGuestClaudeMD{Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Language: answerLanguage(hello.Locale)})
 	var prep struct {
 		Cwd string `json:"cwd"`
 	}

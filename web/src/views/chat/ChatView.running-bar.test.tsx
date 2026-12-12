@@ -29,6 +29,8 @@ const captured = vi.hoisted(() => ({
   conn: "online" as "online" | "connecting" | "offline",
 }));
 const transcript = vi.hoisted(() => ({ items: [] as Item[], loading: false, error: "", hasMore: false, streaming: "", streamEnded: false, streamEndedThrough: undefined as number | undefined }));
+const toast = vi.hoisted(() => vi.fn());
+vi.mock("../../ui/atoms", async (orig) => ({ ...await orig<typeof import("../../ui/atoms")>(), toast }));
 vi.mock("./useTranscript", () => ({ useTranscript: () => transcript }));
 vi.mock("../../lib/store", async (importOriginal) => {
   const store = await importOriginal<typeof import("../../lib/store")>();
@@ -61,6 +63,8 @@ const inStreamIndicator = () => liveWorkLine() ?? sendFeedback() ?? host.querySe
 
 beforeEach(async () => {
   media.clear();
+  captured.conn = "online";
+  toast.mockClear();
   localStorage.clear();
   const { setOutbox } = await import("../../lib/store");
   for (const key of Object.keys((await import("../../lib/store")).getState().outbox)) setOutbox(key, []);
@@ -143,6 +147,35 @@ describe("queued messages around a collapsible composer", () => {
     act(() => summary!.click());
     expect(panel()?.querySelector("[data-queue-relayed]")?.textContent).toContain("Relayed follow-up");
     expect(collapsed()).not.toBeNull();
+  });
+
+  it.each([false, true])("only reports admission to the originating chat (navigated away: %s)", async (navigated) => {
+    let respond!: (response: Response) => void;
+    const fetch = vi.fn((url: string, _init?: RequestInit) => url.endsWith("/relays/deliver")
+      ? new Promise<Response>((resolve) => { respond = resolve; })
+      : Promise.resolve(new Response("{}", { headers: { "Content-Type": "application/json" } })));
+    vi.stubGlobal("fetch", fetch);
+    viewport(true);
+    captured.session = { ...working, assistant: true, queued: ["来自「Review」（稍后唤醒）：Check this"], queued_relayed: 1 };
+    const deliver = () => panel()?.querySelector<HTMLButtonElement>("[data-queue-deliver-now]") ?? null;
+    captured.conn = "offline";
+    await draw();
+    expect(panel()).not.toBeNull();
+    expect(deliver()).toBeNull();
+    captured.conn = "online";
+    await draw();
+    expect(visible(deliver())).toBe(true);
+    act(() => deliver()!.click());
+    expect(fetch).toHaveBeenCalledWith("/api/v1/assistant/conversations/c1/relays/deliver", expect.objectContaining({ method: "POST", body: undefined }));
+
+    // The session push can remove the whole queue strip before the POST responds.
+    captured.session = { ...captured.session, queued: [], queued_relayed: 0 };
+    await draw();
+    expect(panel()).toBeNull();
+    if (navigated) await act(async () => root.render(null));
+    await act(async () => respond(new Response('{"queued_count":1}', { headers: { "Content-Type": "application/json" } })));
+    if (navigated) expect(toast).not.toHaveBeenCalled();
+    else expect(toast).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.delivery_queued", { count: 1 }), "ok");
   });
 
   it("keeps a local follow-up visible when folded before the hub confirms the queue", async () => {
@@ -258,6 +291,28 @@ describe("follow-up delivery while a reply is running", () => {
   const setPreference = (on: boolean) => {
     captured.assistant = { machine_id: "hub", conversations: [], interject_background: on };
   };
+
+  it.each([1, 2, 4])("keeps recovery on each bubble and sends normally with %i expired receipts", async (count) => {
+    const undelivered = Array.from({ length: count }, (_, i) => ({
+      id: `expired-${i}`, text: `Earlier message ${i}`, at: "2026-11-13T00:00:00Z",
+      state: "failed" as const, reason: "receipt_expired" as const, error: "Delivery was not confirmed",
+    }));
+    captured.session = { ...working, status: "idle", state: "needs_you", undelivered };
+    await draw();
+    expectDelivery(t("chat-chatview.reply_placeholder", { name: "Persona" }), t("chat-composer.send"), t("chat-composer.send_hint"));
+    const banner = host.querySelector("[data-delivery-banner]")!;
+    expect(banner.textContent).toBe(t("chat-undeliveredbubbles.banner_expired", { count }));
+    expect(banner.querySelector('button, [role="alert"], .text-red')).toBeNull();
+    expect(host.querySelectorAll("[data-undelivered]")).toHaveLength(count);
+    for (const message of undelivered) {
+      const bubble = host.querySelector(`[data-undelivered="${message.id}"]`)!;
+      expect(bubble.textContent).toContain(message.text);
+      expect(bubble.querySelectorAll('[role="alert"]')).toHaveLength(1);
+      expect([...bubble.querySelectorAll('[role="alert"] button')].map((b) => b.textContent)).toEqual([
+        t("chat-undeliveredbubbles.resend"), t("chat-undeliveredbubbles.ignore"),
+      ]);
+    }
+  });
 
   it("switches the Assistant composer between queue and immediate delivery in the open chat", async () => {
     captured.session = working;
@@ -900,6 +955,25 @@ describe("foreground Stop and Esc are hidden when only background work remains",
     act(() => resetMessageFeedback());
   });
 
+  it.each([
+    { assistant: true, label: "正在处理…" },
+    { assistant: false, label: "进行中" },
+  ])("shows working after a complete reply in an open turn (assistant=$assistant)", async ({ assistant, label }) => {
+    captured.session = { ...captured.session, assistant, status: "working", state: "working", state_since: "2026-11-13T01:00:01Z" };
+    transcript.items.push(
+      { id: "t1#0", seq: 2, role: "assistant", kind: "tool_use", tool_name: "Read", tool_use_id: "read" },
+      { id: "r1#0", seq: 3, role: "user", kind: "tool_result", tool_use_id: "read", text: "OK" },
+      { id: "a1#0", seq: 4, role: "assistant", kind: "text", text: "Here is the complete report." },
+    );
+
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />));
+    await flush();
+
+    expect(host.textContent).toContain("Here is the complete report.");
+    expect((liveWorkLine() ?? dockBar())?.textContent).toContain(label);
+    expect(host.querySelector('[data-answer="streaming"]')).toBeNull();
+  });
+
   it("Agent chats show the active action, completed steps and one elapsed timer together", async () => {
     const { turnCapsule } = await import("./TurnStatusCapsule");
     await turnCapsule.load();
@@ -1176,5 +1250,85 @@ describe("composer background wait slot (#21108)", () => {
     const ta = host.querySelector<HTMLTextAreaElement>("textarea");
     expect(ta?.placeholder).not.toContain("后台");
     expect(ta?.placeholder).toBe(t("chat-chatview.queue_placeholder"));
+  });
+});
+
+describe("Assistant opt-in token speed in ChatView (#26174)", () => {
+  afterEach(async () => {
+    const { setAssistantTokenSpeedShown } = await import("../../lib/assistant-token-speed");
+    const { clearRateHistories } = await import("../../lib/token-rate");
+    const { clearLive } = await import("../../lib/live");
+    setAssistantTokenSpeedShown(false);
+    clearRateHistories();
+    clearLive("hub", "c1");
+  });
+
+  it("hides TPS by default in Assistant chats and shows live & settled latest-turn tok/s + RunningSpeedCard when enabled", async () => {
+    const { setAssistantTokenSpeedShown } = await import("../../lib/assistant-token-speed");
+    const { receiveLive } = await import("../../lib/live");
+    await import("./RunningSpeedCard");
+
+    captured.session = {
+      machine_id: "hub",
+      session_id: "c1",
+      title: "Assistant Chat",
+      cwd: "/code",
+      assistant: true,
+      status: "idle",
+      state: "idle",
+      capabilities: { send: true, interrupt: true },
+    } as Session;
+    transcript.items = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Explain throughput", ts: "2026-11-13T01:00:00Z" },
+      { id: "a1#0", seq: 2, role: "assistant", kind: "text", text: "Throughput is tokens per second.", ts: "2026-11-13T01:00:05Z", usage: [{ in: 120, out: 210 }] },
+    ];
+
+    // Default OFF: zero TPS bar in Assistant chat.
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+    expect(dockBar()).toBeNull();
+    expect(host.querySelector("[data-running-rate]")).toBeNull();
+
+    // Opt-in ON while idle: shows settled latest-turn 42 tok/s (210 tok / 5s) without a left verb, and opens RunningSpeedCard on click.
+    await act(async () => setAssistantTokenSpeedShown(true));
+    await flush();
+    expect(dockBar()?.getAttribute("data-running-status")).toBe("settled");
+    expect(host.querySelector("[data-running-verb]")).toBeNull();
+    expect(host.querySelector("[data-running-rate]")?.textContent).toBe("42 tok/s");
+
+    const trigger = host.querySelector<HTMLButtonElement>("[data-running-speed]")!;
+    expect(trigger).not.toBeNull();
+    await act(async () => trigger.click());
+    expect(document.querySelector('[data-speed-card="pinned"]')).not.toBeNull();
+    expect(document.querySelector("[data-speed-latest]")?.textContent).toBe("42");
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-speed-close]")!.click());
+
+    // Live working turn with streaming SessionLive tokens: keeps single in-stream WorkGroup and surfaces live tok/s in the dock pill.
+    const baseMs = Date.now() - 6_000;
+    captured.session = { ...captured.session, status: "working", state: "working", state_since: new Date(baseMs).toISOString() };
+    transcript.items = [
+      ...transcript.items,
+      { id: "u2#0", seq: 3, role: "user", kind: "text", text: "Keep going", ts: new Date(baseMs).toISOString() },
+    ];
+    act(() => {
+      receiveLive({ machine_id: "hub", session_id: "c1", live: { verb: "Generating", elapsed_s: 1, tokens_down: 50, at: new Date(baseMs + 1_000).toISOString() } });
+      root.render(<ChatView mid="hub" sid="c1" assistant />);
+    });
+    await flush();
+    expect(liveWorkLine()).not.toBeNull();
+    expect(host.querySelector("[data-running-verb]")).toBeNull();
+
+    act(() => receiveLive({ machine_id: "hub", session_id: "c1", live: { verb: "Generating", elapsed_s: 2, tokens_down: 120, at: new Date(baseMs + 2_200).toISOString() } }));
+    await flush();
+    act(() => receiveLive({ machine_id: "hub", session_id: "c1", live: { verb: "Generating", elapsed_s: 4, tokens_down: 220, at: new Date(baseMs + 3_700).toISOString() } }));
+    await flush();
+    act(() => receiveLive({ machine_id: "hub", session_id: "c1", live: { verb: "Generating", elapsed_s: 5, tokens_down: 320, at: new Date(baseMs + 5_400).toISOString() } }));
+    await flush();
+    expect(host.querySelector("[data-running-rate]")?.textContent).toContain("tok/s");
+
+    // Toggling OFF immediately hides the TPS bar again.
+    await act(async () => setAssistantTokenSpeedShown(false));
+    await flush();
+    expect(dockBar()).toBeNull();
   });
 });

@@ -59,6 +59,7 @@ nonisolated struct HubHello: Hashable, Sendable {
     var build: Int64?
     var protocolVersion: Int?
     var minAppBuild: Int?
+    var minClientProtocol: Int? = nil
     /// The address the hub's own links use (hub.json `public_url`, #2696); nil when not set or from an older hub.
     var publicURL: URL?
     /// The send receipts this hello vouches for (`SendReceiptTrust`): none from hubs before them. Only how the hello
@@ -69,6 +70,7 @@ nonisolated struct HubHello: Hashable, Sendable {
     var imageLimits: ImageLimitsTable?
     /// True when the authenticated socket credential is read-only (`wsHello.read_only`); defaults false on older hubs.
     var readOnly: Bool = false
+    var uiPlacementsOwner: UIPlacementOwnerRef?
 }
 
 /// One hub this device paired with: its address, this device's credential there, and what the app learned about it.

@@ -559,6 +559,9 @@ type Result struct {
 	Errors   []ResourceError   `json:"errors,omitempty"`
 	// Partial: the budget ran out; the rest is read next time.
 	Partial bool `json:"partial,omitempty"`
+	// Completed are the chat and message search steps read to their end, by the Resource their errors carry. A partial
+	// run has them too: they say which earlier failures are over.
+	Completed []string `json:"completed,omitempty"`
 }
 
 // IndexRecord is the dedup index's line for one canonical key.
@@ -789,7 +792,7 @@ const (
 var (
 	SealedPrefsFields    = []string{"registration_device_enc"}
 	SealedBotsFields     = []string{"secret_enc", "registration_device_enc"}
-	SealedBindingsFields = []string{"access_token_enc", "refresh_token_enc", "auth_verifier_enc", "auth_device_enc"}
+	SealedBindingsFields = []string{"access_token_enc", "refresh_token_enc", "auth_verifier_enc", "auth_device_enc", "auth_link_enc"}
 )
 
 // OutboxRow is one row of the lark_sync_outbox table: a chat batch (OutboxChat) or a document (OutboxDoc), its

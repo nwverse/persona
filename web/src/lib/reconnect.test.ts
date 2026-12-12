@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { afterEvent, afterHello, GRACE_MS, graceUntil, isResumed, NO_CURSOR, RESTART_GRACE_MS, retryDelay, shownConn, wsQuery } from "./reconnect";
+import { afterEvent, afterHello, GRACE_MS, graceUntil, isResumed, NO_CURSOR, REFUSED_FIRST_MS, REFUSED_MAX_MS, refusedDelay, RESTART_GRACE_MS, retryDelay, shownConn, wsQuery } from "./reconnect";
 
 describe("grace window", () => {
   it("keeps an ordinary drop invisible for 8 s, then shows it as before", () => {
@@ -39,6 +39,19 @@ describe("retry delay", () => {
     expect(retryDelay(2, false, 0, 0.5)).toBe(2400);
     expect(retryDelay(10, false, 0, 0.5)).toBe(15_000);
   });
+
+  it("after refusals while the sign-in works: doubles from 5 s to a 2 min cap, ±20%, never under Retry-After (#28863)", () => {
+    expect(refusedDelay(1, 0.5)).toBe(REFUSED_FIRST_MS);
+    expect(refusedDelay(2, 0.5)).toBe(2 * REFUSED_FIRST_MS);
+    expect(refusedDelay(3, 0.5)).toBe(4 * REFUSED_FIRST_MS);
+    expect(refusedDelay(50, 0.5)).toBe(REFUSED_MAX_MS);
+    expect(refusedDelay(1, 0)).toBe(0.8 * REFUSED_FIRST_MS);
+    expect(refusedDelay(50, 0.999)).toBeLessThan(1.2 * REFUSED_MAX_MS);
+    expect(refusedDelay(50, 0)).toBeGreaterThanOrEqual(0.8 * REFUSED_MAX_MS);
+    expect(refusedDelay(1, 0.5, 900_000)).toBe(900_000);
+    // never the ordinary backoff's pace: no refused wait is under 4 s
+    for (let n = 1; n < 20; n++) expect(refusedDelay(n, 0)).toBeGreaterThanOrEqual(4_000);
+  });
 });
 
 describe("event cursor", () => {
@@ -48,6 +61,13 @@ describe("event cursor", () => {
     // The session list comes as deltas, not the whole list every half second.
     expect(wsQuery({ stream: "s1", seq: 42 }, ["sessions_delta"])).toBe("event_stream=s1&event_seq=42&features=sessions_delta");
     expect(wsQuery(NO_CURSOR, [])).toBe("");
+    // Browser WebSocket handshakes declare protocol compatibility via query params alongside features.
+    expect(wsQuery(NO_CURSOR, ["sessions_delta"], { clientProtocol: 1, minHubProtocol: 1 })).toBe(
+      "features=sessions_delta&client_protocol=1&min_hub_protocol=1",
+    );
+    expect(wsQuery({ stream: "s1", seq: 42 }, ["sessions_delta"], { clientProtocol: 1, minHubProtocol: 1 })).toBe(
+      "event_stream=s1&event_seq=42&features=sessions_delta&client_protocol=1&min_hub_protocol=1",
+    );
   });
 
   it("follows numbered broadcasts, ignores the rest and older numbers", () => {

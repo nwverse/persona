@@ -172,6 +172,30 @@ const (
 	GatedCommandUnknown GatedCommandRisk = "unknown"
 )
 
+// ApprovalMessageTargetID is the chat an outward message goes to: a conversation_id or a receive_id.
+type ApprovalMessageTargetID string
+
+// ApprovalMessageTargetKind is what kind of chat an outward message goes to. The empty kind is not known.
+type ApprovalMessageTargetKind string
+
+const (
+	ApprovalMessageTargetGroup ApprovalMessageTargetKind = "group"
+	ApprovalMessageTargetDM    ApprovalMessageTargetKind = "dm"
+	ApprovalMessageTargetTopic ApprovalMessageTargetKind = "topic"
+)
+
+// ApprovalMessagePreview is the human-readable content of one outward message a permission card asks to send.
+// Every field is optional; a nil preview means the call could not be parsed unambiguously and the card keeps its
+// ordinary detail rendering. It never carries or changes a gate decision.
+type ApprovalMessagePreview struct {
+	TargetName string                    `json:"target_name,omitempty"` // resolved chat/group/DM name when available
+	TargetID   ApprovalMessageTargetID   `json:"target_id,omitempty"`
+	TargetKind ApprovalMessageTargetKind `json:"target_kind,omitempty"`
+	Mentions   []string                  `json:"mentions,omitempty"`  // extracted @mentions when present
+	Body       string                    `json:"body,omitempty"`      // message body preserving newlines
+	Truncated  bool                      `json:"truncated,omitempty"` // true only if body exceeded the transport cap
+}
+
 // GatedCommandSummary describes the command text examined by a node's command gate. References are clues from
 // that text, including mentions in code the gate cannot follow. These fields grant no permission to execute.
 type GatedCommandSummary struct {
@@ -243,6 +267,10 @@ type Interaction struct {
 	ToolInput           json.RawMessage `json:"tool_input,omitempty"`
 	// GatedCommand is set by the node gate from the submitted command. Runtime-supplied values are discarded.
 	GatedCommand *GatedCommandSummary `json:"gated_command,omitempty"`
+	// MessagePreview is the outgoing message of a single recognized send/reply call, set by the node gate so the
+	// card can show the target, mentions and full body up front. It is display-only and grants nothing; runtime-
+	// supplied values are discarded.
+	MessagePreview *ApprovalMessagePreview `json:"message_preview,omitempty"`
 	// ReadOnlyCommand is the manager's proof that the shell command a permission card asks to run only reads
 	// (shellread): clients title it as an inspection and allow it in one step. Only the manager sets it, on a node's
 	// or Codex's permission card; values from nodes, runtimes and extensions are discarded.
@@ -332,6 +360,10 @@ type Interaction struct {
 	Agent string `json:"agent,omitempty"`
 	// Reason: why the agent asks for this permission, in its words (Codex's "Reason: …").
 	Reason string `json:"reason,omitempty"`
+	// ContextText is the assistant's own explanation immediately before the call that raised the card
+	// (the hook's last_assistant_message), bounded by the node. It lets a detached card show the background
+	// without the transcript; clients that have the conversation loaded prefer their own message anchor.
+	ContextText string `json:"context_text,omitempty"`
 	// AlwaysLabel names what "always allow" does for this request ("don't ask about this command again in this session", in Chinese); a permission card offers it
 	// only when set or for Claude.
 	AlwaysLabel string `json:"always_label,omitempty"`
@@ -343,6 +375,11 @@ type Interaction struct {
 	// answers a later card whose keys are all kept by itself: the agent's own session rule dies with its process
 	// (docs/assistant/assistant.md "Always allow in this session"). Absent on Agents sessions' cards.
 	AlwaysKeys []string `json:"always_keys,omitempty"`
+	// FamilyKeys are the coarse binary-plus-domain command families the card's "Always allow" grants
+	// globally across conversations (for example "lark-cli:base"), set by the node. Unlike AlwaysKeys
+	// they are not scoped to this conversation and are checked in assistant_command_families. A message
+	// send/reply family is never named here: such calls stay confirmed every time.
+	FamilyKeys []string `json:"family_keys,omitempty"`
 	// AlwaysHonored is the manager's word on whether an answer of "Always allow" on this permission card is kept
 	// (docs/protocol/protocol.md "Always allow"): true when it is (a node's card with AlwaysKeys the manager remembers,
 	// a card of its own that says what it keeps in AlwaysLabel), false when nothing would keep it (the manager's other

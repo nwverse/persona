@@ -168,6 +168,61 @@ test('AGY streams one assistant message at a time across tool calls', { timeout:
   await until('live text cleared at completion', () => node.last('session.delta')?.text === '', 15_000)
 })
 
+test('AGY pushes both stream boundaries and the saved reply across tool calls', { timeout: 20_000 }, async (t) => {
+  const { node, directory, update, chunk, promptCount } = await fixture(t, {}, { assistant: true })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Inspect the report.', assistant: true })
+  await promptCount(1)
+  await chunk('First')
+
+  const progress = 'First I will read the report.'
+  const tools = ['read', 'check', 'summarize']
+  const updates = [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: progress.slice('First'.length) } }]
+  for (const toolCallId of tools) {
+    updates.push(
+      { sessionUpdate: 'tool_call', toolCallId, name: toolCallId },
+      { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', rawOutput: 'Done.' },
+    )
+  }
+  const firstBoundary = node.events.length
+  appendFileSync(join(directory, 'updates.jsonl'), updates.map((event) => JSON.stringify(event)).join('\n') + '\n')
+  await until('tool results', () => node.all('session.items').flatMap(({ items }) => items)
+    .filter(({ kind }) => kind === 'tool_result').length >= tools.length)
+  const work = node.events.slice(firstBoundary)
+  assert.ok(work.some(({ event, params }) => event === 'session.delta' && params.text === ''))
+  const progressBatch = work.find(({ event, params }) => event === 'session.items' &&
+    params.items.some((item) => item.text === progress))
+  assert.ok(progressBatch)
+
+  const final = 'The report is complete. ' + 'All recorded checks passed. '.repeat(18).trimEnd()
+  await chunk(final)
+  const beforeEnd = node.events.length
+  const page = await node.peer.call('session.items', { session_id: SESSION })
+  const user = page.items.find(({ role }) => role === 'user')
+  const exported = [
+    { ...userStep(0, user.text), created_at: user.ts },
+    replyStep(1, progress),
+    ...tools.flatMap((name, index) => [
+      { ...replyStep(2 + index * 2, ''), tool_calls: [{ name, args: {} }] },
+      { step_index: 3 + index * 2, type: 'GENERIC', status: 'DONE', content: 'Done.' },
+    ]),
+    replyStep(2 + tools.length * 2, final),
+    { step_index: 3 + tools.length * 2, type: 'CHECKPOINT' },
+  ]
+  transcripts(directory, exported, exported)
+  update({ end: true })
+
+  await until('cleared the final stream', () => node.last('session.delta')?.text === '')
+  const tail = node.events.slice(beforeEnd)
+  const replyIndex = tail.findIndex(({ event, params }) => event === 'session.items' &&
+    params.items.some(({ text }) => text === final))
+  const clearIndex = tail.findIndex(({ event, params }) => event === 'session.delta' && params.text === '')
+  assert.ok(replyIndex >= 0 && replyIndex < clearIndex, 'send the complete reply before clearing the final live text')
+  assert.equal(tail[replyIndex].params.history, progressBatch.params.history)
+  assert.equal(tail[clearIndex].params.session_id, SESSION)
+  const saved = await node.peer.call('session.items', { session_id: SESSION })
+  assert.ok(saved.items.some(({ text }) => text === final))
+})
+
 for (const withTool of [true, false]) {
   test(`AGY keeps text before a following thought in event order (tool: ${withTool})`, { timeout: 20_000 }, async (t) => {
     const { node, update, chunk, promptCount, runtime } = await fixture(t)
@@ -283,259 +338,6 @@ function subagentReceipt(index, child, at) {
     }, null, 2) }
 }
 
-test('parallel subagent receipts and native summaries keep the quiet parent prompt alive', async (t) => {
-  const logs = []
-  const { node, directory, promptCount } = await fixture(t, {
-    exportPollMs: 20, promptInactivityMs: 550, log: (line) => logs.push(line),
-  })
-  const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
-  const one = '22222222-2222-4222-8222-222222222221'
-  const two = '22222222-2222-4222-8222-222222222222'
-  const unrelated = '22222222-2222-4222-8222-222222222223'
-  const put = (writes) => {
-    const db = new DatabaseSync(join(directory, 'config/conversation_summaries.db'))
-    try {
-      db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
-      const insert = db.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, 0, 0, 1, '', '[]', ?)")
-      for (const [id, status] of writes) insert.run(id, 'CASCADE_RUN_STATUS_' + status, new Date().toISOString())
-    } finally { db.close() }
-  }
-
-  await node.peer.call('session.send', { session_id: SESSION, text: 'Run two reviews.' })
-  await promptCount(1)
-  put([[one, 'RUNNING'], [two, 'RUNNING'], [unrelated, 'RUNNING']])
-  const at = new Date().toISOString()
-  const steps = [
-    userStep(0, 'Run two reviews.'),
-    { ...replyStep(1, ''), created_at: at, tool_calls: [{ name: 'invoke_subagent' }, { name: 'invoke_subagent' }] },
-    subagentReceipt(2, one, at), subagentReceipt(3, two, at), replyStep(4, 'Waiting for both reviews.'),
-    { ...replyStep(5, ''), created_at: at, tool_calls: [{ name: 'read_file' }] },
-    subagentReceipt(6, unrelated, at),
-  ]
-  transcripts(directory, steps, steps)
-  const holds = () => logs.filter((line) => line.includes('keeping the wait')).length
-  await until('first inactivity check', () => holds() || row()?.turn_error)
-  assert.equal(row()?.turn_error, undefined, 'live children must keep the parent prompt open')
-  put([[one, 'IDLE']])
-  await until('second inactivity check', () => holds() > 1 || row()?.turn_error)
-  assert.equal(row()?.turn_error, undefined, 'the second child is still running')
-  put([[two, 'IDLE']])
-  await until('a stalled parent expires once both children are idle', () => row()?.turn_error?.includes('prompt inactive'))
-  assert.equal(holds(), 2, 'completed children must no longer extend the wait')
-})
-
-test('post-restart manage_subagents(list) and send_message keep the quiet parent prompt alive while woken child works', async (t) => {
-  const logs = []
-  const { node, directory, promptCount } = await fixture(t, {
-    exportPollMs: 20, promptInactivityMs: 550, log: (line) => logs.push(line),
-  })
-  const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
-  const child1 = '22222222-2222-4222-8222-222222222231'
-  const child2 = '22222222-2222-4222-8222-222222222232'
-  const unknownPeer = '22222222-2222-4222-8222-222222222239'
-  const put = (writes) => {
-    const db = new DatabaseSync(join(directory, 'config/conversation_summaries.db'))
-    try {
-      db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
-      const insert = db.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, 0, 0, 1, '', '[]', ?)")
-      for (const [id, status] of writes) insert.run(id, 'CASCADE_RUN_STATUS_' + status, new Date().toISOString())
-    } finally { db.close() }
-  }
-
-  await node.peer.call('session.send', { session_id: SESSION, text: 'Resume existing workers.' })
-  await promptCount(1)
-  put([[child1, 'IDLE'], [child2, 'RUNNING'], [unknownPeer, 'RUNNING']])
-  const preAt = new Date(Date.now() - 60_000).toISOString()
-  const restartAt = new Date(Date.now() - 30_000).toISOString()
-  const postAt = new Date().toISOString()
-  const truncatedList = [
-    "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/output.txt.",
-    '',
-    'Here is a preview with the middle of the output truncated:',
-    `Created At: ${postAt}`,
-    `Completed At: ${postAt}`,
-    'You have 2 active subagent(s):',
-    `[{"conversationId":"${child1}","state":"idle"},`,
-    '<truncated 2048 bytes>',
-    `{"conversationId":"${child2}","state":"waiting"}]`,
-  ].join('\n')
-  const steps = [
-    { ...userStep(0, 'Initial task.'), created_at: preAt },
-    { step_index: 1, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: restartAt,
-      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${restartAt} sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart.\n</SYSTEM_MESSAGE>` },
-    { ...userStep(2, 'Resume existing workers.'), created_at: postAt },
-    { ...replyStep(3, ''), created_at: postAt, tool_calls: [{ name: 'manage_subagents', args: { Action: 'list' } }] },
-    { step_index: 4, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: postAt, content: truncatedList },
-    { ...replyStep(5, ''), created_at: postAt, tool_calls: [{ name: 'send_message', args: { Recipient: child2, Message: 'Continue review.' } }] },
-    { step_index: 6, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: postAt,
-      content: `Created At: ${postAt}\nCompleted At: ${postAt}\nMessage sent to "${child2}".` },
-    { ...replyStep(7, 'Woke the worker and waiting.'), created_at: postAt },
-  ]
-  transcripts(directory, steps, steps)
-  const holds = () => logs.filter((line) => line.includes('keeping the wait')).length
-  await until('inactivity check keeps waiting on woken child', () => holds() || row()?.turn_error)
-  assert.equal(row()?.turn_error, undefined, 'woken child from manage_subagents(list) + send_message must keep prompt open')
-  assert.equal(logs.some((line) => line.includes('replacing the process')), false)
-
-  put([[child2, 'IDLE']])
-  await until('prompt expires once woken child goes idle', () => row()?.turn_error?.includes('prompt inactive'))
-  assert.equal(holds(), 1, 'idle woken child must no longer extend the wait')
-})
-
-test('pre-restart invoke_subagent survives restart via post-restart send_message without manage_subagents(list)', async (t) => {
-  const logs = []
-  const { node, directory, promptCount } = await fixture(t, {
-    exportPollMs: 20, promptInactivityMs: 550, log: (line) => logs.push(line),
-  })
-  const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
-  const child = '22222222-2222-4222-8222-222222222241'
-  const put = (writes) => {
-    const db = new DatabaseSync(join(directory, 'config/conversation_summaries.db'))
-    try {
-      db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
-      const insert = db.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, 0, 0, 1, '', '[]', ?)")
-      for (const [id, status] of writes) insert.run(id, 'CASCADE_RUN_STATUS_' + status, new Date().toISOString())
-    } finally { db.close() }
-  }
-
-  await node.peer.call('session.send', { session_id: SESSION, text: 'Wake previous worker.' })
-  await promptCount(1)
-  put([[child, 'RUNNING']])
-  const preAt = new Date(Date.now() - 60_000).toISOString()
-  const restartAt = new Date(Date.now() - 30_000).toISOString()
-  const postAt = new Date().toISOString()
-  const steps = [
-    { ...userStep(0, 'Start worker.'), created_at: preAt },
-    { ...replyStep(1, ''), created_at: preAt, tool_calls: [{ name: 'invoke_subagent' }] },
-    { ...subagentReceipt(2, child, preAt),
-      content: subagentReceipt(2, child, preAt).content + '\nThe subagent will send you a message when it has completed its task.' },
-    { step_index: 3, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: restartAt,
-      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${restartAt} sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart.\n</SYSTEM_MESSAGE>` },
-    { ...userStep(4, 'Wake previous worker.'), created_at: postAt },
-    { ...replyStep(5, ''), created_at: postAt, tool_calls: [{ name: 'send_message', args: { Recipient: child, Message: 'Continue.' } }] },
-    { step_index: 6, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: postAt,
-      content: `Created At: ${postAt}\nCompleted At: ${postAt}\nMessage sent to "${child}".` },
-    { ...replyStep(7, 'Waiting for resumed worker.'), created_at: postAt },
-  ]
-  transcripts(directory, steps, steps)
-  const holds = () => logs.filter((line) => line.includes('keeping the wait')).length
-  await until('inactivity check keeps waiting on pre-restart child woken by send_message', () => holds() || row()?.turn_error)
-  assert.equal(row()?.turn_error, undefined)
-
-  put([[child, 'IDLE']])
-  await until('prompt expires after resumed child finishes', () => row()?.turn_error?.includes('prompt inactive'))
-  assert.equal(holds(), 1)
-})
-
-test('send_message safety guards reject unknown peers, failed sends, killed children, and pre-restart sends in watchdog', async (t) => {
-  const child = '22222222-2222-4222-8222-222222222251'
-  const peer = '22222222-2222-4222-8222-222222222259'
-  const cases = [
-    {
-      name: 'unknown peer UUID',
-      build: (preAt, _restartAt, postAt) => [
-        { ...userStep(0, 'Ping peer.'), created_at: postAt },
-        { ...replyStep(1, ''), created_at: postAt, tool_calls: [{ name: 'send_message', args: { Recipient: peer, Message: 'hello' } }] },
-        { step_index: 2, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: postAt, content: `Message sent to "${peer}".` },
-        { ...replyStep(3, 'Sent.'), created_at: postAt },
-      ],
-    },
-    {
-      name: 'self conversation UUID',
-      build: (_preAt, _restartAt, postAt) => [
-        { ...userStep(0, 'Ping self.'), created_at: postAt },
-        { ...replyStep(1, ''), created_at: postAt, tool_calls: [{ name: 'send_message', args: { Recipient: RAW, Message: 'self' } }] },
-        { step_index: 2, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: postAt, content: `Message sent to "${RAW}".` },
-        { ...replyStep(3, 'Sent.'), created_at: postAt },
-      ],
-    },
-    {
-      name: 'failed send_message to known child',
-      build: (preAt, restartAt, postAt) => [
-        { ...userStep(0, 'Start.'), created_at: preAt },
-        { ...replyStep(1, ''), created_at: preAt, tool_calls: [{ name: 'invoke_subagent' }] },
-        subagentReceipt(2, child, preAt),
-        { step_index: 3, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: restartAt,
-          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${restartAt} sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart.\n</SYSTEM_MESSAGE>` },
-        { ...userStep(4, 'Wake.'), created_at: postAt },
-        { ...replyStep(5, ''), created_at: postAt, tool_calls: [{ name: 'send_message', args: { Recipient: child, Message: 'retry' } }] },
-        { step_index: 6, type: 'GENERIC', status: 'ERROR', source: 'MODEL', created_at: postAt, error: 'delivery failed', content: 'delivery failed' },
-        { ...replyStep(7, 'Failed.'), created_at: postAt },
-      ],
-    },
-    {
-      name: 'manage_subagents(kill) after send_message',
-      build: (preAt, _restartAt, postAt) => [
-        { ...userStep(0, 'Start.'), created_at: preAt },
-        { ...replyStep(1, ''), created_at: preAt, tool_calls: [{ name: 'invoke_subagent' }] },
-        subagentReceipt(2, child, preAt),
-        { ...userStep(3, 'Wake then kill.'), created_at: postAt },
-        { ...replyStep(4, ''), created_at: postAt, tool_calls: [{ name: 'send_message', args: { Recipient: child, Message: 'go' } }] },
-        { step_index: 5, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: postAt, content: `Message sent to "${child}".` },
-        { ...replyStep(6, ''), created_at: postAt, tool_calls: [{ name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [child] } }] },
-        { step_index: 7, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: postAt, content: 'Successfully killed 1 subagent(s).' },
-        { ...replyStep(8, 'Killed.'), created_at: postAt },
-      ],
-    },
-    {
-      name: 'manage_subagents(kill_all) after send_message',
-      build: (preAt, _restartAt, postAt) => [
-        { ...userStep(0, 'Start.'), created_at: preAt },
-        { ...replyStep(1, ''), created_at: preAt, tool_calls: [{ name: 'invoke_subagent' }] },
-        subagentReceipt(2, child, preAt),
-        { ...userStep(3, 'Wake then kill all.'), created_at: postAt },
-        { ...replyStep(4, ''), created_at: postAt, tool_calls: [{ name: 'send_message', args: { Recipient: child, Message: 'go' } }] },
-        { step_index: 5, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: postAt, content: `Message sent to "${child}".` },
-        { ...replyStep(6, ''), created_at: postAt, tool_calls: [{ name: 'manage_subagents', args: { Action: 'kill_all' } }] },
-        { step_index: 7, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: postAt, content: 'Successfully killed 1 subagent(s).' },
-        { ...replyStep(8, 'Killed all.'), created_at: postAt },
-      ],
-    },
-    {
-      name: 'pre-restart send_message before serverRestartNotice',
-      build: (preAt, restartAt, postAt) => [
-        { ...userStep(0, 'Start.'), created_at: preAt },
-        { ...replyStep(1, ''), created_at: preAt, tool_calls: [{ name: 'invoke_subagent' }] },
-        subagentReceipt(2, child, preAt),
-        { ...replyStep(3, ''), created_at: preAt, tool_calls: [{ name: 'send_message', args: { Recipient: child, Message: 'earlier' } }] },
-        { step_index: 4, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: preAt, content: `Message sent to "${child}".` },
-        { step_index: 5, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: restartAt,
-          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${restartAt} sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart.\n</SYSTEM_MESSAGE>` },
-        { ...userStep(6, 'Status?'), created_at: postAt },
-        { ...replyStep(7, 'Checking.'), created_at: postAt },
-      ],
-    },
-  ]
-
-  for (const tc of cases) {
-    await t.test(tc.name, async (st) => {
-      const logs = []
-      const { node, directory, promptCount } = await fixture(st, {
-        exportPollMs: 20, promptInactivityMs: 350, log: (line) => logs.push(line),
-      })
-      const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
-      const db = new DatabaseSync(join(directory, 'config/conversation_summaries.db'))
-      try {
-        db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
-        const insert = db.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, 'CASCADE_RUN_STATUS_RUNNING', 0, 0, 1, '', '[]', ?)")
-        const nowIso = new Date().toISOString()
-        insert.run(child, nowIso)
-        insert.run(peer, nowIso)
-        insert.run(RAW, nowIso)
-      } finally { db.close() }
-      await node.peer.call('session.send', { session_id: SESSION, text: tc.name })
-      await promptCount(1)
-      const preAt = new Date(Date.now() - 60_000).toISOString()
-      const restartAt = new Date(Date.now() - 30_000).toISOString()
-      const postAt = new Date().toISOString()
-      const steps = tc.build(preAt, restartAt, postAt)
-      transcripts(directory, steps, steps)
-      await until(`${tc.name} must expire`, () => row()?.turn_error?.includes('prompt inactive'))
-      assert.equal(logs.filter((line) => line.includes('keeping the wait')).length, 0, `${tc.name} must never extend watchdog`)
-    })
-  }
-})
-
 test('send_message in BG_TOOL_NAMES and BG_PENDING_TOOL_NAMES invalidates listedIncStates across split appends', async (t) => {
   const { node, directory, runtime } = await fixture(t, { exportPollMs: 20, refreshMs: 0, watchPollMs: 5000 })
   const child = '22222222-2222-4222-8222-222222222261'
@@ -587,35 +389,35 @@ test('send_message in BG_TOOL_NAMES and BG_PENDING_TOOL_NAMES invalidates listed
   assert.equal(runtime._debugStats().listedIncCount, 1, 'listedIncStates should re-seed cleanly after split send_message receipt')
 })
 
-test('an exported subagent report renews the prompt inactivity window once', async (t) => {
-  const windowMs = 650
-  const { node, directory, chunk, promptCount, runtime } = await fixture(t, {
-    exportPollMs: 20, promptInactivityMs: windowMs,
+test('an exported subagent report stays visible without renewing the foreground deadline', async (t) => {
+  let elapsed = 0
+  const { node, directory, chunk, promptCount, calls } = await fixture(t, {
+    exportPollMs: 20, workClock: () => elapsed,
   })
-  const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
+  const row = () => node.last('runtime.sessions')?.sessions.find(session => session.session_id === SESSION)
   const send = 'Wait for a report.'
   await node.peer.call('session.send', { session_id: SESSION, text: send })
   await promptCount(1)
   await chunk('Waiting for the review.')
-  const steps = [userStep(0, send), replyStep(1, 'Waiting for the review.')]
-  transcripts(directory, steps, steps)
-  await new Promise((resolve) => setTimeout(resolve, windowMs / 2))
+  const steps = [userStep(0, send), { ...replyStep(1, 'Waiting for the review.'), status: 'RUNNING' }]
+  elapsed = 16 * 60_000 - 1
   const at = new Date().toISOString()
-  const report = { step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: at,
-    content: 'The following is a <SYSTEM_MESSAGE> from the system.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=' + at +
-      ' sender=22222222-2222-4222-8222-222222222221 priority=MESSAGE_PRIORITY_HIGH content=Review complete.' }
-  const withReport = [...steps, report]
-  transcripts(directory, withReport, withReport)
-  await new Promise((resolve) => setTimeout(resolve, windowMs * 0.7))
-  assert.equal(row()?.turn_error, undefined, 'the original deadline must not expire after a newly exported report')
-  assert.equal(runtime.idle(), false, 'the native prompt is still pending')
-  await until('an unchanged report stops extending the watchdog', () => row()?.turn_error?.includes('prompt inactive'))
-  assert.equal(row()?.status === 'working', false)
+  steps.push({ step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: at,
+    content: '<SYSTEM_MESSAGE>\n[Message] timestamp=' + at +
+      ' sender=22222222-2222-4222-8222-222222222221 priority=MESSAGE_PRIORITY_HIGH content=Review complete.\n</SYSTEM_MESSAGE>' })
+  transcripts(directory, steps, steps)
+  assert.equal(row()?.status, 'working')
+  elapsed++
+  await until('the foreground is released at its original deadline', () => row()?.status === 'idle' && row().turn_error)
+  const page = await node.peer.call('session.items', { session_id: SESSION })
+  assert.match(JSON.stringify(page.items), /Review complete./)
+  assert.equal(calls().filter(m => m.method === 'session/cancel').length, 0)
 })
 
-test('foreground settlement does not disable recovery when background work ends silently', async (t) => {
+test('foreground completion survives a silent background finish while the native prompt remains open', async (t) => {
+  let elapsed = 0
   const { node, directory, chunk, promptCount, runtime } = await fixture(t, {
-    exportPollMs: 20, bgWaitGraceMs: 0, promptInactivityMs: 400,
+    exportPollMs: 20, bgWaitGraceMs: 0, workClock: () => elapsed,
   })
   const send = 'Start a background check.'
   await node.peer.call('session.send', { session_id: SESSION, text: send })
@@ -637,7 +439,11 @@ test('foreground settlement does not disable recovery when background work ends 
   transcripts(directory, steps, steps)
   const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
   await until('background completion appears on the session', () => row()?.background_ended?.length)
-  await until('a still-stuck prompt expires after its task finishes', () => row()?.turn_error?.includes('prompt inactive'), 1200)
+  elapsed = 16 * 60_000
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Next foreground input.' })
+  await promptCount(2)
+  assert.equal(row()?.turn_error, undefined)
+  assert.equal(runtime.idle(), false)
 })
 
 test('autonomous wakes stream work and settle only once native work is idle and exported', async (t) => {
@@ -2163,8 +1969,50 @@ test('short conversation rewrite exceeding byte cap emits a lightweight history-
   assert.equal(resetBatch.to_seq, 6)
 })
 
+test('steer during a streamed reply preserves the native ordering', { timeout: 20_000 }, async (t) => {
+  const { node, directory, update, chunk, promptCount } = await fixture(t, { exportPollMs: 20 })
+  const request = 'Check the change.'
+  const steer = 'Also check the tests.'
+  const complete = 'The change is ready.'
+  await node.peer.call('session.send', { session_id: SESSION, text: request })
+  await promptCount(1)
+  await chunk('The change is ')
+
+  const ack = await node.peer.call('session.send', {
+    session_id: SESSION, text: steer, steer: true, client_msg_id: 'follow-up',
+  })
+  assert.deepEqual(ack, { ok: true })
+  await promptCount(2)
+  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ready.' } })
+  await until('second message chunk is streamed', () => node.last('session.delta')?.text?.endsWith('ready.'))
+  assert.equal(node.last('session.delta').text, complete)
+
+  const texts = async () => (await node.peer.call('session.items', { session_id: SESSION })).items
+    .filter((item) => item.kind === 'text').map(({ role, text }) => [role, text])
+  assert.deepEqual(await texts(), [['user', request]], 'sending the steer must leave the whole reply streaming')
+
+  // ACP can start the next reply before the export catches up with the input between them.
+  await chunk('The tests ', complete + 'The tests ')
+  const exported = [userStep(0, request), replyStep(1, complete), userStep(2, steer)]
+  transcripts(directory, exported, exported)
+  const ordered = [['user', request], ['assistant', complete], ['user', steer]]
+  await until('the exported input sets the live transcript order', async () => (await texts()).length === ordered.length)
+  assert.deepEqual(await texts(), ordered)
+  const live = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(live.items.find((item) => item.text === steer)?.client_msg_id, 'follow-up')
+  assert.equal(live.items.find((item) => item.text === steer)?.queued, true)
+
+  await until('only the follow-up reply remains streaming', () => node.last('session.delta')?.text === 'The tests ')
+  await chunk('pass.', 'The tests pass.')
+  exported.push(replyStep(3, 'The tests pass.'))
+  transcripts(directory, exported, exported)
+  update({ end: true })
+  await until('the steered prompt is done', () => sessionStatus(node) === 'done')
+  assert.deepEqual(await texts(), [...ordered, ['assistant', 'The tests pass.']])
+})
+
 test('mid-turn steer delivers session/prompt immediately without queuing or ending the active turn', { timeout: 20_000 }, async (t) => {
-  const { node, calls, update, chunk, promptCount } = await fixture(t)
+  const { node, calls, directory, update, chunk, promptCount } = await fixture(t, { exportPollMs: 20 })
   const row = () => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
   await node.peer.call('session.send', { session_id: SESSION, text: 'Initial task.' })
   await promptCount(1)
@@ -2177,7 +2025,14 @@ test('mid-turn steer delivers session/prompt immediately without queuing or endi
   assert.equal(row()?.queued, undefined)
   await until('session stays working across steer handoff', () => row()?.status === 'working', 10_000)
 
+  const exported = [
+    userStep(0, 'Initial task.'), replyStep(1, 'Working on step 1.'), userStep(2, 'Mid-turn interjection.'),
+  ]
+  transcripts(directory, exported, exported)
+  await until('the native transcript confirms the mid-turn boundary', () => node.last('session.delta')?.text === '')
   await chunk('Steered reply.')
+  exported.push(replyStep(3, 'Steered reply.'))
+  transcripts(directory, exported, exported)
   update({ end: true })
   await until('steered turn finishes cleanly', () => row()?.status === 'done' && node.last('session.delta')?.text === '', 10_000)
   const prompts = calls().filter((c) => c.method === 'session/prompt')

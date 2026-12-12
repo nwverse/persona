@@ -39,6 +39,7 @@ type pushOutcome struct {
 	devices, reachable, kept int
 	held                     string
 	dropped                  string
+	gradingBasis             string
 }
 
 func (o pushOutcome) reason() string {
@@ -87,7 +88,11 @@ func (h *Hub) notifyDoneUnder(owner, kind, machineID, machine, sessionID, title,
 		h.emitToExtensions(owner, "agent.finished", map[string]any{"machine_id": machineID, "machine": machine, "session_id": sessionID, "title": title})
 	}
 	policy.manager, policy.title, policy.body = owner, title, text
-	return h.notifyAcrossTransports(owner, kind, build, policy, collapseID, card, wants)
+	out := h.notifyAcrossTransports(owner, kind, build, policy, collapseID, card, wants)
+	if policy.scheduledBriefing && out.held == "" {
+		out.gradingBasis = assistantwire.GradingBasisScheduledBriefing
+	}
+	return out
 }
 
 func (h *Hub) notifyAcrossTransports(owner, kind string, build localized, policy pushPolicy, collapse, card string, wants pushWants) pushOutcome {
@@ -382,7 +387,7 @@ func notifyMessage(kind string, payload map[string]any) map[string]any {
 		"machine_id": payload["machine_id"], "session_id": payload["session_id"],
 		"title": alert["title"], "subtitle": alert["subtitle"], "body": alert["body"],
 	}
-	for _, key := range [...]string{"interaction_id", "interaction_created_at", "id", "extension_notification", "todo", "todo_id", "health", "recording_id", "link", "share_id", "target_kind", "artifact_id"} {
+	for _, key := range [...]string{"interaction_id", "interaction_created_at", "id", "extension_notification", "todo", "todo_id", "health", "recording_id", "link", "route", "share_id", "target_kind", "artifact_id"} {
 		if value, ok := payload[key]; ok {
 			msg[key] = value
 		}

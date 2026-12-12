@@ -200,8 +200,8 @@ the urgent call's voice, one turn at a time:
 Without the module (or when the review cannot be read) the call talks as an urgent one, on the urgent call page.
 
 On the review's page the meeting bar shows what came of the booked time's call ("You missed Persona's call at …") and
-**Call Me Now** while nothing rings; Settings › Weekly Review › Review Meeting offers Persona Calls You or Notification
-Only, only when the hub's settings carry `call`.
+**Call Me Now** while nothing rings. The **Review Meeting** setting offers Persona Calls You or Notification Only
+when the hub's settings carry `call`.
 
 ### On the web
 
@@ -242,8 +242,8 @@ before still reads the stored value after a rollback.
 
 | Route | Body |
 | --- | --- |
-| `GET /api/v1/weekly-reviews` | `WeeklyReviewList`: the kept reviews, newest first, without their pages |
-| `GET /api/v1/weekly-reviews/{id}` | `WeeklyReview`; 404 for an id that is none |
+| `GET /api/v1/weekly-reviews` | `WeeklyReviewList` with the kept reviews, newest first, without their pages. Available with the module off. |
+| `GET /api/v1/weekly-reviews/{id}` | `WeeklyReview` with the stored pages and live meeting options when the module is on. An unknown id returns 404. |
 | `POST /api/v1/weekly-reviews` | 202 with the `WeeklyReview` being prepared; 403 for a read-only device |
 | `POST /api/v1/weekly-reviews/{id}/meeting` | `WeeklyReviewMeetingPick`; the `WeeklyReview` with its meeting; 404 for no such review, 409 for one not ready or a time no longer free, 400 for anything else, 403 for a read-only device. `choice: "call"` (Call me now): 409 when no meeting is booked, a call rings or is on, or it is inside quiet hours; 503 when no iPhone took it |
 | `GET /api/v1/weekly-review/settings` | `WeeklyReviewSettings` in force |
@@ -251,22 +251,27 @@ before still reads the stored value after a rollback.
 
 The types come from `schema/wire/weekly-review.schema.json` (Go, TypeScript and Swift; samples in
 `spec/fixtures/weekly-review`). The routes are relayed for full credentials only; extension tokens never reach them.
-Without the module the manager answers 404 and the hello has no `module.weekly-review`.
+While the module is off, the list and detail GET routes serve retained reviews. Settings and new review or meeting
+requests are unavailable. The manager withdraws `module.weekly-review` from its advertised capabilities.
 
 ## Clients
 
-- **Web** (`web/src/modules/weekly-review`, gated on `module.weekly-review`): Settings › Weekly review holds the switch,
-  the day and time, the source switches, Review my week and the kept reviews; `/reviews/<id>` presents one review a page
-  at a time ("Presenting a weekly review" in `docs/design/DESIGN_SYSTEM.md`), and `/reviews` opens the Settings category.
+- **Web** (`web/src/modules/weekly-review`): **Settings › Integrations › Weekly review** holds the switch for the feature,
+  the schedule and sources, **Review my week**, and the saved reviews. The feature switch applies live on supporting
+  Managers. `/reviews/<id>` presents the review named in the notification one page at a time ("Presenting a weekly
+  review" in `docs/design/DESIGN_SYSTEM.md`). The presenter's back button opens the integration detail.
   It has no sidebar entry. The meeting bar under the pages says what came of the booked time's call (Persona calling,
   on the call, missed with a time to pick, held) and offers **Call Me Now** while no call rings or is on, reading the
-  review again every 5 seconds while one does; Settings › Weekly review › Review Meeting offers Persona Calls You or
+  review again every 5 seconds while one does. **Review Meeting** in the integration detail offers Persona Calls You or
   Notification Only only when the hub's settings carry `call` (#19127). A review call rings the web too where the
   owner lets urgent calls ring computers (`docs/assistant/urgent-call.md` "Who rings").
-- **iPhone and iPad** (`apple/Modules/WeeklyReview`, gated on `module.weekly-review`): Settings › Advanced › Weekly
+- **iPhone and iPad** (`apple/Modules/WeeklyReview`): Settings › Advanced › Weekly
   Review holds the same switches, Review My Week and the kept reviews; a review opens full screen, swiped a page at a
   time, its title, week and page in the header. `docs/apple/ios.md` "Modules".
 - **Android**: #19128.
+
+Web and Apple keep the history section and review links available when `module.weekly-review` is absent. Preparation,
+settings and meeting controls need the module to be active.
 
 ## Storage
 

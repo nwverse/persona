@@ -86,6 +86,13 @@ func (t *Triage) Window(ctx context.Context, w modapi.OwnerUtteranceWindow) (mod
 	if st == nil {
 		return modapi.OwnerUtteranceWindowRun{}, errNoStore
 	}
+	if w.DryRun { // a measurement: it writes nothing, so it holds no lease (drywindow.go)
+		win := &window{run: modapi.OwnerUtteranceWindowRun{Window: w, State: modapi.OwnerUtteranceWindowRunning,
+			Started: time.Now().UTC()}, done: make(chan struct{})}
+		t.win = win
+		go t.dryWindow(loop, st, win)
+		return win.snapshot(false), nil
+	}
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	holder := windowHolderPrefix + hex.EncodeToString(b)
@@ -284,8 +291,9 @@ func (g *windowGround) batch(lines []db.OwnerUtteranceRow) {
 
 // openTasks are the tasks open while the batch's lines were written, those done since included, and the ones this
 // run opened.
-func (g *windowGround) openTasks(ctx context.Context, from, to time.Time) ([]db.TriageTask, error) {
-	tasks, err := g.liveGround.tasksOf(ctx, db.TriageTaskSpan{From: from, To: to.Add(taskMadeAfter), OpenedSince: g.started})
+func (g *windowGround) openTasks(ctx context.Context, from, to time.Time, direction string) ([]db.TriageTask, error) {
+	tasks, err := g.liveGround.tasksOf(ctx, db.TriageTaskSpan{From: from, To: to.Add(taskMadeAfter), OpenedSince: g.started,
+		Direction: direction})
 	for _, t := range tasks {
 		g.titles[t.ID], g.projects[t.ID] = t.Title, t.Project
 	}

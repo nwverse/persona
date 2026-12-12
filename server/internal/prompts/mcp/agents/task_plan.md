@@ -1,6 +1,6 @@
-Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tasks and owner steps wait for 开始. Queued≠started. Edits require write mode and readonly=false. Honor org readonly. Explicit repo URL/path wins; skip lookup for non-repo work; not a required preflight. Rules: persona-work references/task-plan.md.
+Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.
 
-`wait_seconds` observes up to 50s after dispatch, inline: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out, never an unrelated reply. Only immediately dispatchable one-task plans wait.{{template "shared/mcp_language" .}}
+wait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends, cancels. task_review supervision applies. Older nodes time out (no wrong reply).{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request.{{end}}{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -17,6 +17,10 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
     "supervisor": {
       "type": "string",
       "description": "leader id; omit: planner"
+    },
+    "preview_parents": {
+      "type": "boolean",
+      "description": "Read-only parent candidates + evidence"
     },
     "tasks": {
       "type": "array",
@@ -35,13 +39,14 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
         "properties": {
           "title": {
             "type": "string",
-            "description": "{{if eq .Lang "en"}}Card title in English, under 20 characters.{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Chinese card title, <20 chars.{{end}}"
+            "description": "{{if eq .Lang "en"}}English card title, under 20 chars.{{else if eq .Lang "ja"}}カードに表示する日本語のタイトル（20文字未満）。{{else}}Chinese card title, <20 chars.{{end}}"
           },
           "context": {"type": "string", "description": "extra facts"},
           "prompt": {
             "type": "string",
             "description": "goal, bounds, facts"
           },
+          "agent_notes": {{template "shared/agent_notes_schema" .}},
           "skip_project_memory": {
             "type": "boolean",
             "description": "default false; true: no project/direction memory in prompt"
@@ -51,8 +56,7 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
             "description": "id/alias"
           },
           "machine": {
-            "type": "string",
-            "description": "machine id"
+            "type": "string"
           },
           "machine_policy": {
             "type": "string",
@@ -73,7 +77,7 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           },
           "cwd": {
             "type": "string",
-            "description": "abs or ~/ dir"
+            "description": "{{if eq .Lang "en"}}abs or ~/ dir; optional in Space{{else if eq .Lang "ja"}}絶対パスか ~/（Space は省略可）{{else}}绝对路径或 ~/；空间可省略{{end}}"
           },
           "workspace": {
             "type": ["string", "object"],
@@ -87,16 +91,15 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
               { "type": "object", "required": ["new"], "additionalProperties": false, "properties": { "new": { "type": "object", "additionalProperties": false, "properties": { "branch": { "type": "string" } } } } }
             ]
           },
-          "runtime": {"type": "string"},
-          "channel": {"type": "string"},
-          "capability": {"type": "string", "enum": ["readonly", "plan", "workspace", "full"]},
-          "launcher": {
+{{if not .CollaborationRoles}}          "runtime": {"type": "string"},
+{{end}}{{if not .CollaborationRoles}}          "channel": {"type": "string"},
+{{end}}          "capability": {"type": "string", "enum": ["readonly", "plan", "workspace", "full"]},
+{{if not .CollaborationRoles}}          "launcher": {
             "type": "string",
             "description": "legacy alias"
           },
-          "host": {
-            "type": "string",
-            "description": "agy or engine"
+{{end}}          "host": {
+            "type": "string"
           },
           "model": {
             "type": "string",
@@ -129,8 +132,7 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           },
           "multi_issue_report": {"type":"boolean","description":"needs findings"},
           "readonly": {
-            "type": "boolean",
-            "description": "true: no writes"
+            "type": "boolean"
           },
           "work_mode": {
             "type": "string",
@@ -140,11 +142,11 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           "completion_mode": {
             "type": "string",
             "enum": ["inherit", "draft", "ready", "landed", "verified"],
-            "description": "inherit: settings"
+            "description": "Omit by default"
           },
           "user_requested": {
             "type": "boolean",
-            "description": "only if the user's last message asked"
+            "description": "only if user's last message asked"
           },
           "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"]},
           "why": {
@@ -174,7 +176,7 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           "due": {"type": "string", "description": "RFC3339 or 2h/3d"},
           "continues": {
             "type": "string",
-            "description": "original todo id; needs continues_why"
+            "description": "same delivery; original todo id + continues_why"
           },
           "scope_revision": {
             "type": "string",
@@ -228,6 +230,7 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           },
           "audience": {
             "type": "string",
+            "description": "autonomous: caller; human: owner review",
             "enum": [
               "human",
               "autonomous"
@@ -238,14 +241,14 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           },
           "part_of": {
             "type": "string",
-            "description": "parent request todo"
+            "description": "matter root for separately accepted work"
           },
           "after": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "prerequisite pieces"
+            "description": "start prerequisites only"
           },
           "todo_id": {
             "type": "string",
@@ -257,16 +260,14 @@ Plan work. Main/lead, readonly, user_requested, preapproved start now. Other tas
           },
           "tier": {
             "type": "string",
-            "description": "preset; launcher/model/effort/speed win"
+            "description": "{{if .CollaborationRoles}}{{if eq .Lang "ja"}}派遣する協力ロールのハンドル。省略すると既定のロールを使う。{{else if eq .Lang "en"}}Worker collaboration role handle. Omit to use the default role.{{else}}派发角色的句柄，省略时使用默认角色。{{end}}{{else}}preset; launcher/model/effort/speed win{{end}}"
           },
           "speed": {
             "type": "string",
-            "enum": ["standard", "fast", "ultrafast"],
-            "description": "speed: standard/fast/ultrafast"
+            "enum": ["standard", "fast", "ultrafast"]
           },
           "effort": {
-            "type": "string",
-            "description": "omit: default"
+            "type": "string"
           }
         }
       }

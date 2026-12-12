@@ -13,13 +13,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // The tools on the knowledge base, which is the assistant's own (kb_*, kb.go), and on what the hub keeps: its
@@ -49,6 +49,9 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		var skipPath func(rel string) bool
 		if isOutwardReader(ctx) {
 			skipPath = knowledge.DocSkipPath(e, knowledge.DocSensitive)
+		}
+		if meetingtools.IsRoomScope(ctx) {
+			skipPath = meetingtools.SkipKBPath(e, skipPath)
 		}
 		var out string
 		switch {
@@ -86,6 +89,9 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 				}
 			}
 			items = filtered
+		}
+		if meetingtools.IsRoomScope(ctx) {
+			items = meetingtools.FilterRoomKBItems(e, a.Kind, items)
 		}
 		if a.Kind == kb.KindRecording {
 			items = s.recordingLines(ctx, e, items, a.Limit)
@@ -131,9 +137,11 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 			Offset      int    `json:"offset"`
 		}
 		_ = json.Unmarshal(args, &a)
+		outward := isOutwardReader(ctx)
+		allowEntity := meetingtools.KBEntityAllow(ctx, e, a.Kind, outward, knowledge.DocSensitive)
 		return knowledge.RenderKBGetTool(
 			e, a.Kind, a.ID, a.Section, a.From, a.To, a.RecentChars,
-			a.Limit, a.MaxBytes, a.Offset, isOutwardReader(ctx), s.location(ctx), s.lang(ctx),
+			a.Limit, a.MaxBytes, a.Offset, outward, allowEntity, s.location(ctx), s.lang(ctx),
 			func(id string, m *kb.Minutes) string { return s.minutesActionLines(ctx, id, m) },
 			func(id string, rc *kb.DayRecap) string { return s.recapActionLines(ctx, id, rc) },
 			func(kind, id string) string { return s.recordingsAt(ctx, e, kind, id) },
@@ -150,7 +158,10 @@ func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage)
 		if err := knowledge.DecodeParams(name, args, &a); err != nil {
 			return "", err
 		}
-		if a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
+		if err := kb.ValidateTimelineAckPayload(args); err != nil {
+			return "", err
+		}
+		if a.AckTimelineThrough == nil && a.LockLists == nil { // a removal keeps out just that link; locking a whole list is the user's choice in the app
 			a.LockLists = new(false)
 		}
 		if check := kbWriteCheckOf(ctx); check != nil {
@@ -636,14 +647,15 @@ func (s *Service) toolInboxDraft(ctx context.Context, self string, args json.Raw
 }
 
 // recordingsAt is what kb_get adds to calendar item kind/id (meetings or events, id as stored): the recordings matched
-// to it by time (modules/recording/writers/minutes.go matchRecordings), as their calendar item or their imported meeting (#8872), which hold
-// its minutes; "" when there are none.
+// to it (kb.Engine.RecordingsAt: by time, as their calendar item or their imported meeting, #8872, or one of its other
+// join entries, #28748), which hold its minutes; "" when there are none.
 func (s *Service) recordingsAt(ctx context.Context, e *kb.Engine, kind, id string) string {
 	var at []kb.Entry
-	for _, r := range e.Store.Recordings() {
-		if matchedAt(r.Meeting, kind, id) || matchedAt(r.ImportedMeeting, kind, id) {
-			at = append(at, kb.Entry{Kind: kb.KindRecording, ID: string(r.ID), Name: r.Name, Updated: r.StartedAt})
+	for _, r := range e.RecordingsAt(kind, id) {
+		if meetingtools.IsRoomScope(ctx) && !meetingtools.RoomRecordingAllowed(e, string(r.ID)) {
+			continue
 		}
+		at = append(at, kb.Entry{Kind: kb.KindRecording, ID: string(r.ID), Name: r.Name, Updated: r.StartedAt})
 	}
 	if len(at) == 0 {
 		return ""
@@ -654,11 +666,6 @@ func (s *Service) recordingsAt(ctx context.Context, e *kb.Engine, kind, id strin
 		fmt.Fprintf(&b, "- %s · %s %s\n", x.ID, x.Name, x.Extra)
 	}
 	return b.String()
-}
-
-// matchedAt says whether ref names calendar item kind/id (id as stored).
-func matchedAt(ref *recordingwire.MeetingRef, kind, id string) bool {
-	return ref != nil && ref.Kind == recordingwire.MeetingRefKind(kind) && kb.SafeID(string(ref.ID)) == id
 }
 
 // recordingLines is kb_list's first limit recordings newest first (what "the meeting just now" asks for), each saying

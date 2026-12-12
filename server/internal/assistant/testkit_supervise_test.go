@@ -47,6 +47,9 @@ const deployedReply = "已合入 https://github.com/o/r/pull/9 并已部署到 n
 // These acceptance fixtures start with a recorded task PR. The deploy checker tests exercise the node proof separately.
 func turnWithRecordedDeployment(t *testing.T, s *Service, f *fakeHub) {
 	t.Helper()
+	if s.deploy.forge == nil {
+		s.deploy.forge = &fakeForge{merged: true, sha: mergeSHA}
+	}
 	if todo, ok := s.openTodoOfAgent("box", "s1"); ok && todo.PRURL == "" {
 		s.setTaskStage(t.Context(), todo.ID, "", "https://github.com/o/r/pull/9")
 	}
@@ -1488,22 +1491,28 @@ func ownerDeliveryTaskWithDevs(t *testing.T, st Store, devs Devices) (*Service, 
 
 func startOwnerDeliveryTask(t *testing.T, s *Service, task PlanTask) Todo {
 	t.Helper()
+	task.Readonly, task.UserRequested = true, true
+	return startReviewPlanTask(t, s, "conv1", task)
+}
+
+func startReviewPlanTask(t *testing.T, s *Service, self string, task PlanTask) Todo {
+	t.Helper()
 	ctx := t.Context()
-	task.Machine, task.Readonly, task.UserRequested = "box", true, true
+	task.Machine = "box"
 	raw, err := json.Marshal(map[string][]PlanTask{"tasks": {task}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.toolTaskPlan(ctx, "conv1", raw); err != nil {
+	if _, err := s.toolTaskPlan(ctx, self, raw); err != nil {
 		t.Fatal(err)
 	}
-	plans, err := s.conversationPlans(ctx, "conv1")
+	plans, err := s.conversationPlans(ctx, self)
 	if err != nil {
 		t.Fatal(err)
 	}
 	index := slices.IndexFunc(plans, func(p *TaskPlan) bool { return len(p.Tasks) == 1 && p.Tasks[0].Title == task.Title })
 	if index < 0 {
-		t.Fatal("missing investigation plan")
+		t.Fatal("missing task plan")
 	}
 	plan := plans[index]
 	if plan.State == planOpen {
@@ -2097,6 +2106,7 @@ func newSupervisedServiceOnHub(t *testing.T, f *fakeHub, st Store, opts Options)
 	}
 	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 && s.taskStarting.Load() == 0 })
 	waitAgentTabNaming(t, s) // the start's detached tab naming asks agent.title: callers count model and node calls
+	f.setSessions("box", reviewWorker(proto.StatusOffline))
 	todo := onlyTodo(s)
 	if v := todo.Supervision; v == nil || len(v.DoneWhen) != 2 || v.ExpectMinutes != 30 || v.Supervisor != "conv1" {
 		t.Fatalf("supervision = %+v", todo.Supervision)

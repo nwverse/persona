@@ -58,6 +58,7 @@ func TestSettingDecisionClass(t *testing.T) {
 		{"extension.sample-ext.enabled", "set", false, DecisionIrreversible},
 		{"extension..enabled", "set", false, DecisionOwnerKnows},
 		{"assistant.outbound_identity", "set", false, DecisionOutward},
+		{"assistant.outbound_voice_gate", "set", false, DecisionOutward},
 		{"assistant.chat_reply_relay", "set", false, DecisionOutward},
 		{"assistant.launcher", "set", false, DecisionMoney},
 		{"execution.discovered_opt_in", "set", false, DecisionMoney},
@@ -78,7 +79,8 @@ func TestSettingDecisionClass(t *testing.T) {
 		{"agents.blocked_claude_dirs", "add", false, DecisionOwnerKnows},
 		{"agents.blocked_codex_dirs", "add", false, DecisionOwnerKnows},
 		{"extension.demo", "set", false, DecisionOwnerKnows},
-		{"assistant.delivery_gate", "set", false, DecisionDirection},
+		{"assistant.delivery_gate", "set", false, DecisionInPerson},
+		{"assistant.done_needs_delivery", "set", false, DecisionInPerson},
 		{"direction.d1.prompt", "set", false, DecisionDirection},
 		{"tasks.trust", "add", false, DecisionDirection},
 	}

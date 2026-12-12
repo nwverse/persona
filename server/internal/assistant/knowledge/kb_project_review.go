@@ -18,6 +18,7 @@ func WriteProjectReview(b *strings.Builder, lang i18n.Lang, mode string, freshne
 		summary := &kbwire.ProjectFreshness{}
 		if freshness != nil {
 			summary.NeedsReview, summary.TimelineEnd = freshness.NeedsReview, freshness.TimelineEnd
+			summary.TimelineHash = freshness.TimelineHash
 			summary.Fields = make(map[string]kbwire.ProjectFieldFreshness, len(freshness.Fields))
 			for name, field := range freshness.Fields {
 				if field.Cutoff != nil {

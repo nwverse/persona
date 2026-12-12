@@ -11,10 +11,13 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 vi.mock("./ConfigurationManager", () => ({ ConfigurationManager: ({ children }: { children: (id: string) => unknown }) => children("assistant") }));
-const { flags } = vi.hoisted(() => ({ flags: { features: [] as string[], assistant: null as { manager: string; collaboration_roles?: boolean } | null } }));
+const { flags } = vi.hoisted(() => ({ flags: {
+  features: [] as string[], assistant: null as { manager: string; collaboration_roles?: boolean } | null,
+  machines: [] as { id: string; manager?: string; online: boolean }[],
+} }));
 vi.mock("./ModelProfiles", () => ({ ModelProfiles: ({ onChanged, rolesSupported }: { onChanged: () => void; rolesSupported: boolean }) =>
   <button data-testid="profiles" data-roles-enabled={rolesSupported} onClick={onChanged} /> }));
-vi.mock("../../lib/store", () => ({ useStore: (select: (s: typeof flags & { machines: [] }) => unknown) => select({ machines: [], ...flags }) }));
+vi.mock("../../lib/store", () => ({ useStore: (select: (s: typeof flags) => unknown) => select(flags) }));
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 import { initI18n } from "../../i18n";
 import type { ModelProvider, ModelPurpose } from "../../lib/model-config";
@@ -27,7 +30,7 @@ const providers: ModelProvider[] = [
   { id: "launcher.default", name: "Default launcher", kind: "launcher" },
   { id: "launcher.claude", name: "Claude Code", kind: "launcher", source: "builtin", agent: "claude" },
   { id: "launcher.gateway-claude", name: "Team Gateway", kind: "launcher", source: "persona", agent: "claude" },
-  { id: "launcher.gateway-claude-2", name: "Team Gateway", kind: "launcher", source: "persona", agent: "claude" },
+  { id: "launcher.gateway-claude-2", name: "Team Gateway", kind: "launcher", source: "persona", agent: "claude", machines: ["primary-computer"] },
   { id: "launcher.codex", name: "Codex", kind: "launcher", source: "zshrc", agent: "codex" },
   { id: "launcher.gateway-codex", name: "Team Gateway", kind: "launcher", source: "persona", agent: "codex" },
 ];
@@ -114,6 +117,7 @@ beforeEach(async () => {
   mode = "detail";
   flags.features = [];
   flags.assistant = null;
+  flags.machines = [];
   patches = [];
   roleWrites = [];
   additionalRoles = {};
@@ -173,7 +177,9 @@ describe("the background supervisor's model purpose (#5082)", () => {
     expect(card.nextElementSibling?.getAttribute("data-testid")).toBe("profiles");
     expect(card.nextElementSibling?.getAttribute("data-roles-enabled")).toBe("true");
     expect(host.querySelector('[data-testid="overview-slot-coding"]')).not.toBeNull(); // older role API
-    expect(card.textContent).toContain("Linked to background supervision");
+    expect(card.textContent).toContain("Dispatch roles");
+    expect(card.textContent).toContain("System roles");
+    expect(card.textContent).toContain("System-triggered");
     expect(card.textContent).toContain("role-initial-model");
     const review = card.querySelector('[data-testid="collaboration-role-review"]')!;
     const name = document.getElementById(review.getAttribute("aria-labelledby")!)!;
@@ -182,6 +188,10 @@ describe("the background supervisor's model purpose (#5082)", () => {
     expect(description.textContent).toBe("Review critical tasks");
     expect(execution.textContent).toContain("Claude Code · Default launcher · Review model");
     expect(execution.textContent).toContain("High · Fast");
+    // Effort and speed share the model's line instead of wrapping onto one of their own.
+    const summary = execution.querySelector('[data-testid="collaboration-role-summary"]')!;
+    expect(summary.textContent).toBe("Claude Code · Default launcher · Review model · High · Fast");
+    expect(execution.querySelectorAll(":scope > span.block")).toHaveLength(1);
     expect(execution.querySelector("[title]")?.getAttribute("title")).toContain("review-model");
 
     await act(async () => [...rows()[1].querySelectorAll("button")].find((b) => b.textContent?.includes("Background supervisor"))!.click());
@@ -202,12 +212,44 @@ describe("the background supervisor's model purpose (#5082)", () => {
     const editor = document.querySelector<HTMLElement>('[data-testid="collaboration-role-editor"]')!;
     expect(editor.querySelector("input")?.disabled).toBe(true);
     expect(editor.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(editor.textContent).toContain("Persona starts this role automatically");
     expect(editor.closest('[role="dialog"]')?.textContent).not.toContain("Delete role");
-    await act(async () => editor.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
+    const inherit = editor.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    expect(inherit.getAttribute("aria-label")).toBe("Inherit main chat settings");
+    await act(async () => inherit.click());
     await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
     await flush();
     expect(roleWrites).toEqual([{ revision: 6, launcher: "", inherit: true, display_name: "Supervise" }]);
     expect(card.textContent).toContain("restored-default");
+  });
+
+  it("shows ordered fallback bindings and offers a fallback when an online computer lacks the primary source", async () => {
+    flags.features = ["model_roles"];
+    flags.assistant = { manager: "assistant", collaboration_roles: true };
+    flags.machines = [
+      { id: "primary-computer", manager: "assistant", online: true },
+      { id: "secondary-computer", manager: "assistant", online: true },
+    ];
+    mode = "listed";
+    roleDefaults = { effective_default_role: "dev" };
+    additionalRoles = {
+      dev: { launcher: "gateway-claude-2", role_kind: "worker", display_name: "Development" },
+      review: { launcher: "default", candidates: [{ launcher: "default" }, { launcher: "codex", model: "fallback-model" }] },
+    };
+    await render();
+    const worker = host.querySelector<HTMLButtonElement>('[data-testid="collaboration-role-dev"]')!;
+    expect(worker.closest("section")?.textContent).toContain("Dispatch roles");
+    expect(worker.textContent).toContain("Default");
+    expect(host.querySelector('[data-testid="collaboration-role-review"]')?.textContent).toContain("Fallback: Codex · Built-in · fallback-model");
+    await act(async () => { worker.click(); await vi.dynamicImportSettled(); });
+    const editor = document.querySelector('[data-testid="collaboration-role-editor"]')!;
+    expect(editor.querySelector("[data-role-fallback-hint]")?.textContent).toContain("Add a fallback");
+    expect(editor.textContent).not.toContain("Primary setup");
+    const add = [...editor.querySelectorAll("button")].find((button) => button.textContent?.includes("Add fallback"))!;
+    await act(async () => add.click());
+    expect(editor.querySelector("[data-role-fallback-hint]")?.textContent).toContain("in order");
+    expect(editor.textContent).toContain("Primary setup");
+    expect(editor.textContent).toContain("Fallback 1");
   });
 
   it("uses the server default, keeps the manual Agent settings, and saves two-axis choices for each binding", async () => {
@@ -261,7 +303,8 @@ describe("the background supervisor's model purpose (#5082)", () => {
     await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
     await flush();
     expect(roleWrites).toEqual([{
-      revision: 5, default: true, launcher: "codex", candidate_policy: "ordered",
+      revision: 5, default: true, launcher: "codex", candidate_policy: "pace",
+      delegation_mode: "prefer", readonly: false,
       candidates: [{ launcher: "codex" }, { launcher: "gateway-codex" }],
     }]);
     expect(role("dev").textContent).toContain("@devDefault");
@@ -306,7 +349,7 @@ describe("the background supervisor's model purpose (#5082)", () => {
     await act(async () => checkbox.click());
     await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
     await flush();
-    expect(roleWrites).toEqual([{ revision: 5, default: false, launcher: "codex" }]);
+    expect(roleWrites).toEqual([{ revision: 5, default: false, launcher: "codex", delegation_mode: "prefer", readonly: false }]);
     expect(host.querySelector('[data-testid="collaboration-role-review"]')?.textContent).toContain("@reviewDefault");
   });
 
@@ -375,6 +418,89 @@ describe("the background supervisor's model purpose (#5082)", () => {
     await render();
     expect(rows()).toEqual([]);
     expect(host.querySelector('[role="alert"]')?.textContent).toContain("hub busy");
+  });
+});
+
+describe("collaboration role policy controls", () => {
+  const enableRoles = () => {
+    flags.features = ["model_roles"];
+    flags.assistant = { manager: "assistant", collaboration_roles: true };
+  };
+  const openRole = async (id: string) => {
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>(`[data-testid="collaboration-role-${id}"]`)!.click();
+      await vi.dynamicImportSettled();
+    });
+    await flush();
+    return document.querySelector<HTMLElement>('[data-testid="collaboration-role-editor"]')!;
+  };
+  const selectByLabel = (editor: HTMLElement, label: string) =>
+    [...editor.querySelectorAll<HTMLSelectElement>("select")].find((field) => field.labels?.[0].textContent?.includes(label));
+
+  it("shows read-only, always-delegate and ordered tags on the role rows", async () => {
+    enableRoles();
+    additionalRoles = {
+      guarded: {
+        launcher: "default", readonly: true, delegation_mode: "always", candidate_policy: "ordered",
+        candidates: [{ launcher: "default" }, { launcher: "codex" }],
+      },
+    };
+    await render();
+    const row = host.querySelector('[data-testid="collaboration-role-guarded"]')!;
+    expect(row.textContent).toContain("Read-only");
+    expect(row.textContent).toContain("Always hands off");
+    expect(row.textContent).toContain("In order");
+  });
+
+  it("saves the fallback policy, delegation mode and read-only permission", async () => {
+    enableRoles();
+    additionalRoles = {
+      dev: { launcher: "default", candidates: [{ launcher: "default" }, { launcher: "default", model: "backup-model" }] },
+    };
+    await render();
+    const editor = await openRole("dev");
+    expect(editor.querySelector("[data-role-fallback-diversity]")?.textContent).toContain("same source");
+
+    const strategy = selectByLabel(editor, "Fallback strategy")!;
+    expect(strategy.value).toBe("pace");
+    await act(async () => {
+      strategy.value = "ordered";
+      strategy.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const delegation = selectByLabel(editor, "Hand-off")!;
+    expect(delegation.value).toBe("prefer");
+    await act(async () => {
+      delegation.value = "always";
+      delegation.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const readonlySwitch = editor.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    await act(async () => readonlySwitch.click());
+    expect(editor.textContent).toContain("Read-only roles run with Plan permission");
+    const permission = selectByLabel(editor, "Permission")!;
+    expect(permission.disabled).toBe(true);
+    expect(permission.value).toBe("plan");
+
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
+    await flush();
+    expect(roleWrites.at(-1)).toEqual({
+      revision: 5, launcher: "default", permission_mode: "plan",
+      delegation_mode: "always", readonly: true, candidate_policy: "ordered",
+      candidates: [{ launcher: "default", permission_mode: "plan" }, { launcher: "default", model: "backup-model" }],
+    });
+  });
+
+  it("keeps pace explicit when a multi-candidate role is saved unchanged", async () => {
+    enableRoles();
+    additionalRoles = {
+      dev: { launcher: "default", candidates: [{ launcher: "default" }, { launcher: "codex" }] },
+    };
+    await render();
+    await openRole("dev");
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="save-collaboration-role"]')!.click());
+    await flush();
+    expect(roleWrites.at(-1)).toMatchObject({
+      candidate_policy: "pace", delegation_mode: "prefer", readonly: false,
+    });
   });
 });
 
