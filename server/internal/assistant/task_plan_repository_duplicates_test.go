@@ -161,6 +161,31 @@ func TestTaskPlanParentPreviewAndExplicitSelection(t *testing.T) {
 	}
 }
 
+type failedParentPreviewFeedStore struct{ *db.DB }
+
+func (failedParentPreviewFeedStore) FeedConversations(context.Context, []string, []string) (map[string][]string, error) {
+	return nil, errors.New("test parent preview feed read failure")
+}
+
+func TestTaskPlanParentPreviewFailsClosedOnReadError(t *testing.T) {
+	database := taskRecoveryDatabase(t)
+	s, f := newQuietServiceOn(t, failedParentPreviewFeedStore{database})
+	todo, err := s.createTodo(t.Context(), "Repair the parser", "Existing work", "conv1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.todos.mu.Lock()
+	s.todos.activeBySession[[2]string{"server", "conv1"}] = todo.ID
+	s.todos.mu.Unlock()
+	input := briefTask(map[string]any{"prompt": "Check parser coverage"})
+	input["preview_parents"] = true
+	got, failed := tool(t, s, "task_plan", input)
+	if !failed || !strings.Contains(got, "test parent preview feed read failure") {
+		t.Fatalf("parent preview did not surface the read failure: %s", got)
+	}
+	assertRepositoryDuplicateNoDispatch(t, s, f, database, 0, 1)
+}
+
 func TestTaskPlanRepositoryRejectsUnsafeURLsBeforePlanning(t *testing.T) {
 	const link = "https://github.com/example/project/issues/17"
 	s, f, database, todo := repositoryDuplicateService(t, link)

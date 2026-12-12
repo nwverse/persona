@@ -3257,6 +3257,12 @@ upstream name one step away. The shared rules and the server side are in `docs/a
 
 ## Model pill and model panel (#5032)
 
+The launcher list (#30046) can hide entries on this browser for one computer and panel scope. The current launcher stays visible.
+Use the hidden launchers menu to show one or all again. This changes no model configuration or computer settings.
+The computer menu shows availability and keeps the confirmation step when moving a running chat.
+For a local Antigravity subscription, the weekly percentage follows the model's pool when identifiable. Focus or hover
+the launcher to compare weekly pools. The sidebar keeps its account-wide calculation.
+
 Who it serves: people working with coding Agents in the **Agents** chats, and everyone in a Persona chat (#5033), where it
 reads as plain choices of a model. The user asked (2026-11-12) for this part of the chat page to match Cindy's model
 selector; where Persona's earlier rules differ, Cindy's wins, built from Persona's tokens and components

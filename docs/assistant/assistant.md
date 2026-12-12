@@ -3356,7 +3356,7 @@ link. If the note changed while the form was open, saving keeps the newer copy a
   write takes it away again. A note still changing after three attempts is recorded as the memory's only if the
   memory holds a version not older than the copy's; if not, it is left for the next check. A `MEMORY.md` line
   belongs to the note its link points to (the whole file name), not to a note its description mentions.
-- **Telling the user** (`assistant/memory_merge.go`): every ten minutes the manager asks the node for its runs
+- **Telling the user** (`assistant/memorymerge/memory_merge.go`): every ten minutes the manager asks the node for its runs
   (`assistant.memory`, op `merges`). For a run it has not told about (`persona_settings` key `assistant.memory_merge`, the
   last run told for each computer, so moving the assistant to another computer and back tells only what is new) it
   writes `memory-merge.md` into the memory directory in the user's language and sends one P1 push. The report lists
