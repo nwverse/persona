@@ -319,6 +319,9 @@ func memorySourceRegistry(t *testing.T, contributes map[string]string) *extensio
 		if err := json.Unmarshal([]byte(c), &m.Contributes); err != nil {
 			t.Fatal(err)
 		}
+		if err := m.Validate(); err != nil {
+			t.Fatal(err)
+		}
 		if err := reg.AddBuiltin(m, "/opt/"+id, true); err != nil {
 			t.Fatal(err)
 		}
@@ -336,6 +339,8 @@ func memoryOutletManager(t *testing.T) *Manager {
 	h.extensions = newExtensions(t.TempDir(), nil, h.logf)
 	h.extensions.reg = memorySourceRegistry(t, map[string]string{
 		"qa-memory": `{"memory_sources": [{"id": "memory", "name": "QA memory"}], "connectors": [{"id": "qamem", "name": "QA", "capabilities": ["tools"]}],
+			"ui": [{"id": "lists", "title": "Lists", "placement": "extension_page"}],
+			"prompts": [{"id": "review-list", "kind": "quick", "title": "Review", "text": "Review this list."}],
 			"skills": [{"id": "memory-docs", "source": "data", "dir": "skills"}],
 			"mcp_servers": [{"id": "qamemrecall", "command": "qa-memory", "args": ["mcp"]}]}`,
 		"qa-other": `{"connectors": [{"id": "qaother", "name": "QA", "capabilities": ["tools"]}],
@@ -369,6 +374,54 @@ func TestMemoryWithheldTools(t *testing.T) {
 	}
 }
 
+func TestWorkspaceContractKeepsUnboundAssistantIsolated(t *testing.T) {
+	manager := memoryOutletManager(t)
+	registry := manager.extensions.reg
+	if err := registry.SetContribution(t.Context(), "qa-memory", "memory_sources", "memory", false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	example := func(definition string) []byte {
+		t.Helper()
+		raw, err := os.ReadFile("../../../schema/extension/examples/plugin/" + definition + ".checklist.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	scope, err := registry.SnapshotExact("qa-memory").ParseConversationScope(example("ConversationScope"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := scope.ParseIntent("lists", example("ConversationIntent"))
+	if err != nil || intent.PromptID != "review-list" || intent.ObjectRef != "obj_7f2a" || intent.ContextRef != "ctx_91bd" {
+		t.Fatalf("open checklist: %+v, %v", intent, err)
+	}
+	read, err := scope.CheckTarget("checklist", "obj_7f2a", wire.WorkspaceOperationRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projection, err := read.ParseProjection("ctx_91bd", example("WorkspaceProjection"))
+	if err != nil || projection.Provenance != "reference" || len(projection.Entries) != 1 || len(projection.NotAttached) != 1 {
+		t.Fatalf("read checklist: %+v, %v", projection, err)
+	}
+	write, err := scope.CheckTarget("checklist", "obj_7f2a", wire.WorkspaceOperationProposeUpdate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proposal, err := write.ParseApplyRequest("req_38ca", projection.Revision, example("WorkspaceApplyRequest"))
+	if err != nil || proposal.Operations[0].EntryID != projection.Entries[0].EntryID {
+		t.Fatalf("propose checklist change: %+v, %v", proposal, err)
+	}
+	if _, err := extension.ParseWorkspaceApplyResult(proposal, example("WorkspaceApplyResult")); err != nil {
+		t.Fatal(err)
+	}
+	result, handled := manager.CallTool(t.Context(), "qa-machine", "qa-main", "qamem_read", example("ConversationIntent"), true)
+	if !handled || !result.IsError {
+		t.Fatalf("an intent in tool arguments bypassed the unbound session's filter: %+v", result)
+	}
+	assertUnboundAssistantOutlets(t, manager)
+}
+
 func assertUnboundAssistantOutlets(t *testing.T, h *Manager) {
 	t.Helper()
 	ctx := t.Context()
@@ -390,7 +443,8 @@ func assertUnboundAssistantOutlets(t *testing.T, h *Manager) {
 		if !slices.ContainsFunc(offered, func(tl proto.Tool) bool { return tl.Name == name }) {
 			t.Errorf("%s not offered in the assistant's conversations: %s", name, names(offered))
 		}
-		if result, handled := h.CallTool(ctx, "qa-machine", "qa-main", name, json.RawMessage(`{}`), true); !handled || result.IsError || len(result.Content) != 1 || result.Content[0].Text != "qa: entries" {
+		result, handled := h.CallTool(ctx, "qa-machine", "qa-main", name, json.RawMessage(`{}`), true)
+		if !handled || result.IsError || len(result.Content) != 1 || result.Content[0].Text != "qa: entries" {
 			t.Errorf("ordinary read %s: %+v, handled=%t", name, result, handled)
 		}
 	}
