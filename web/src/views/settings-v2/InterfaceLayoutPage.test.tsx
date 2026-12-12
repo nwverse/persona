@@ -1723,22 +1723,58 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(card.querySelector("[data-limit-step]:enabled")).toBeNull();
   });
 
-  it.each([[0, "All → More (0)"], [undefined, "Unlimited"], [3, "3"]] as const)(
-    "shows the actual header limit %s in both editors", async (limit, label) => {
+  const headerRegion = "core/conversation.header";
+  const sidebarRegion = "core/navigation.sidebar-conversations";
+  const tabsRegion = "core/navigation.mobile-tab-bar";
+  it.each([
+    [sidebarRegion, 3, "3", undefined, 5],
+    [sidebarRegion, 10, "10", 8, 12],
+    [sidebarRegion, 12, "12", 8, 0],
+    [sidebarRegion, 20, "20", 12, 0],
+    [sidebarRegion, 0, "All", 12, undefined],
+    [headerRegion, 0, "All → More (0)", undefined, 2],
+    [headerRegion, 1, "1", 0, 2],
+    [headerRegion, 3, "3", 2, 4],
+    [headerRegion, 6, "6", 5, undefined],
+    [headerRegion, 9, "9", 6, undefined],
+    [headerRegion, undefined, "Unlimited", 6, undefined],
+    [tabsRegion, 0, "Unlimited", 5, undefined],
+  ] as const)(
+    "steps through %s from limit %s in catalog order in both editors", async (region, limit, label, lower, higher) => {
       const snapshot = makeSnapshot({ withSecondEntry: true });
-      snapshot.layout.baseline[0]!.limit = limit;
+      if (region === headerRegion) {
+        snapshot.layout.baseline[0]!.limit = limit;
+      } else {
+        const bucket: UIPlacementBucket = region === sidebarRegion ? sidebarConversationBucket(limit) : {
+          region_id: uIPlacementRegionID(region), scope: uIPlacementScope("compact"), limit,
+          entries: [{ id: uIPlacementID("core/navigation.phone-messages"), visibility: "pinned", binding: { hosts: ["web"] } }],
+        };
+        snapshot.layout.baseline.push(bucket);
+        snapshot.recommendation.baseline.push(bucket);
+      }
       const { patches } = await seedLivePlacements(snapshot);
       await act(async () => root.render(<InterfaceLayoutPage />));
       await flush();
-      const card = host.querySelector<HTMLElement>('[data-feed-slot="core/conversation.header"]')!;
+      if (region === tabsRegion) {
+        await act(async () => host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click());
+        await flush();
+      }
+      const card = host.querySelector<HTMLElement>(`[data-feed-slot="${region}"]`)!;
       expect(card.querySelector("[data-limit-value]")?.textContent).toBe(label);
-      await act(async () => host.querySelector<HTMLElement>('[data-uil-slot="core/conversation.header"]')!.click());
+      await act(async () => host.querySelector<HTMLElement>(`[data-uil-slot="${region}"]`)!.click());
       await flush();
       expect(document.querySelector("[data-rpop-limit-value]")?.textContent).toBe(label);
-      const step = limit === 0 ? "inc" : "dec";
-      await act(async () => document.querySelector<HTMLButtonElement>(`[data-rpop-limit-step="${step}"]`)!.click());
-      await flush();
-      expect(patches[0]?.operations).toEqual([expect.objectContaining({ op: "set_limit", limit: limit === undefined ? 6 : 2 })]);
+      for (const [step, expected] of [["inc", higher], ["dec", lower]] as const) {
+        const button = document.querySelector<HTMLButtonElement>(`[data-rpop-limit-step="${step}"]`)!;
+        expect(button.disabled).toBe(expected === undefined);
+        expect(card.querySelector<HTMLButtonElement>(`[data-limit-step="${step}"]`)!.disabled).toBe(button.disabled);
+        if (expected === undefined) continue;
+        await act(async () => button.click());
+        await flush();
+        expect(patches.at(-1)?.operations).toEqual([
+          { op: "set_limit", target: { region_id: region, scope: region === tabsRegion ? "web:compact" : "web:regular" }, limit: expected },
+        ]);
+      }
     },
   );
 
@@ -1777,6 +1813,18 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(patches[0]?.operations).toEqual([expect.objectContaining({ op: "set_visibility", visibility: "hidden" })]);
   });
 
+  function sidebarConversationBucket(limit: number): UIPlacementBucket {
+    return {
+      region_id: uIPlacementRegionID("core/navigation.sidebar-conversations"),
+      scope: uIPlacementScope("global"),
+      limit,
+      entries: [
+        { id: uIPlacementID("core/navigation.conversation-display"), visibility: "pinned", binding: { hosts: ["web"] } },
+        { id: uIPlacementID("core/navigation.conversation-create"), visibility: "pinned", binding: { hosts: ["web"] } },
+      ],
+    };
+  }
+
   async function openHeaderQuickEdit() {
     const snap = makeSnapshot({
       withSecondEntry: true,
@@ -1787,15 +1835,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
         entries: [{ id: TASKS_ID, visibility: "more" }],
       }],
     });
-    const sidebar: UIPlacementBucket = {
-      region_id: uIPlacementRegionID("core/navigation.sidebar-conversations"),
-      scope: uIPlacementScope("global"),
-      limit: 5,
-      entries: [
-        { id: uIPlacementID("core/navigation.conversation-display"), visibility: "pinned", binding: { hosts: ["web"] } },
-        { id: uIPlacementID("core/navigation.conversation-create"), visibility: "pinned", binding: { hosts: ["web"] } },
-      ],
-    };
+    const sidebar = sidebarConversationBucket(5);
     snap.layout.baseline.push(sidebar);
     snap.recommendation.baseline.push(sidebar);
 

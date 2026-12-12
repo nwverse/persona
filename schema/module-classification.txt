@@ -330,6 +330,7 @@ go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
 go server/internal/assistant/settings/integration core
 go server/internal/assistant/sharedelegation core
+go server/internal/assistant/sharedresources core
 go server/internal/assistant/sidebar core
 go server/internal/assistant/spacereview core
 go server/internal/assistant/sidebar/integration core
@@ -604,6 +605,7 @@ go server/internal/sessionlist core
 go server/internal/sessionorigin core
 go server/internal/sessionsearch core
 go server/internal/settingscatalog core
+go server/internal/settingscli core
 go server/internal/settingshape core
 go server/internal/shareproof core
 go server/internal/shareproxy core

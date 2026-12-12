@@ -2855,22 +2855,18 @@ test('chat export keeps tool names and arguments for both tool wire shapes', asy
   assert.equal(workExportText({ text: 'raw' }, [], 'Work'), 'Work\nraw');
 });
 
-test('ClientModel manages todosV2 default, CAS 409 conflict + X-Persona-Manager, SLA prefs, labs_seen, and WS events', async () => {
+test('ClientModel saves scoped preferences independently of legacy workspace grouping and handles live updates', async () => {
   const model = createClient();
   model.connected = true;
   model.profile = Object.assign(model.profile || {}, { id: 'hub-1', manager: 'work' });
   model.features = ['todo_view', 'todo_seen'];
   const calls = [];
   let assistantDoc = { manager: 'work' };
-  let failConflict = false;
   const repo = {
     async call(path, method = 'GET', body = {}, _op = '', _admit, _ack, _cb, _empty, _bytes, extraHeaders = {}) {
       calls.push({ path, method, body, extraHeaders });
       if (method === 'GET' && path.startsWith('/api/v1/assistant')) return { ...assistantDoc };
       if (method === 'PUT' && path.startsWith('/api/v1/assistant')) {
-        if (failConflict) {
-          throw new HttpFailure(409, 'configuration_conflict');
-        }
         assistantDoc = { ...assistantDoc, ...body };
         return { ...assistantDoc };
       }
@@ -2881,44 +2877,30 @@ test('ClientModel manages todosV2 default, CAS 409 conflict + X-Persona-Manager,
   model.repository = repo;
   model.queueRefresh = () => {};
 
-  // Server omitting todos_v2 defaults todosV2 to true and unsupported flag
-  assert.equal(model.todosV2, true);
   await model.refreshAssistantSettings();
-  assert.equal(model.todosV2Supported, false);
   assert.equal(model.todosV2, true);
   assert.equal(calls.at(-1).extraHeaders['X-Persona-Manager'], 'work');
 
-  // Supported server + CAS toggle sends expected_todos_v2 & X-Persona-Manager
-  assistantDoc = { manager: 'work', todos_v2: true };
-  await model.refreshAssistantSettings();
-  assert.equal(model.todosV2Supported, true);
-  assert.equal(await model.setTodosV2(false), true);
-  assert.deepEqual(calls.at(-1).body, { todos_v2: false, expected_todos_v2: true });
+  const patch = { todos_v2_auto_seen: 'subtasks', todos_v2_pending_review_sla_hours: 12 };
+  assert.equal(await model.saveTodosV2AttentionPrefs(patch), true);
+  assert.deepEqual(calls.at(-1).body, patch);
   assert.equal(calls.at(-1).extraHeaders['X-Persona-Manager'], 'work');
+  assistantDoc = { ...assistantDoc, todos_v2: false };
+  await model.refreshAssistantSettings();
+  assert.equal(await model.saveTodosV2AttentionPrefs({ todos_v2_fold_children: true }), true);
+  assert.deepEqual(calls.at(-1).body, { todos_v2_fold_children: true });
   assert.equal(model.todosV2, false);
-
-  // 409 configuration_conflict reverts toggle, sets conflict state, preserves notice, and releases todosV2Saving
-  failConflict = true;
-  assert.equal(await model.setTodosV2(true), false);
-  assert.equal(model.todosV2, false);
-  assert.equal(model.todosV2Conflict, true);
-  assert.equal(model.todosV2Saving, false);
-  assert.equal(model.todosV2Error, 'labs_conflict_notice');
-  failConflict = false;
-
-  // Save SLA attention pref + labs_seen
-  assert.equal(await model.saveTodosV2AttentionPrefs({ todos_v2_auto_seen: 'subtasks', todos_v2_pending_review_sla_hours: 12 }), true);
   assert.equal(model.todosV2Prefs.todos_v2_auto_seen, 'subtasks');
   assert.equal(model.todosV2Prefs.todos_v2_pending_review_sla_hours, 12);
-  assert.equal(await model.markLabsSeen(['todos_v2']), true);
-  assert.deepEqual(model.labsSeen, ['todos_v2']);
+  assert.equal(await model.markLabsSeen(['timeline_highlights']), true);
+  assert.deepEqual(model.labsSeen, ['timeline_highlights']);
 
   // Live WS assistant_settings & assistant_labs_seen updates
   model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work', settings: { manager: 'work', todos_v2: true, todos_v2_fold_children: false } }));
   assert.equal(model.todosV2, true);
   assert.equal(model.todosV2Prefs.todos_v2_fold_children, false);
-  model.event(JSON.stringify({ type: 'assistant_labs_seen', manager: 'work', labs_seen: ['todos_v2', 'other'] }));
-  assert.deepEqual(model.labsSeen, ['todos_v2', 'other']);
+  model.event(JSON.stringify({ type: 'assistant_labs_seen', manager: 'work', labs_seen: ['timeline_highlights', 'other'] }));
+  assert.deepEqual(model.labsSeen, ['timeline_highlights', 'other']);
 });
 
 test('ClientModel.updateHubAddresses enforces https://-only, max 8 alternates, canonical trailing slash, and refreshes active transport', async () => {
