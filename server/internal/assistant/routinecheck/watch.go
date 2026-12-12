@@ -45,24 +45,13 @@ func RunWatch(ctx context.Context, w *db.ParkWatchCondition, call func(context.C
 	return result, err
 }
 
-// WatchPermission binds approval to one exact command and computer.
-type WatchPermission struct {
-	WhyOwner  string `json:"why_owner,omitempty"`
-	Machine   string `json:"machine"`
-	Command   string `json:"command"`
-	Scope     string `json:"scope,omitempty"`
-	Requester string `json:"requester,omitempty"`
-	Reviewer  string `json:"reviewer,omitempty"`
-	TodoID    string `json:"todo_id,omitempty"`
-}
-
 const (
 	WatchScopeReviewer = "reviewer"
 	WatchScopeOwner    = "owner"
 )
 
-// ReviewerAllowed recognizes a current internal approval of a read-only query.
-func (p WatchPermission) ReviewerAllowed(ix proto.Interaction, r proto.Resolution) bool {
+// WatchReviewerAllowed recognizes a current internal approval of a read-only query.
+func WatchReviewerAllowed(p assistantwire.WatchPermission, ix proto.Interaction, r proto.Resolution) bool {
 	return r.AnsweredBy == proto.AnsweredByAssistant && r.Allow != nil && *r.Allow && !r.Late && !r.Dismiss && !r.Cancel &&
 		!ix.DecisionClass.Valid() && p.Scope == WatchScopeReviewer && p.Reviewer != "" &&
 		p.Requester == ix.SessionID && p.Reviewer != p.Requester

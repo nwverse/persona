@@ -477,7 +477,7 @@ func sameWatchRound(a, b time.Time) bool {
 	return !a.IsZero() && a.Truncate(time.Microsecond).Equal(b.Truncate(time.Microsecond))
 }
 
-type parkWatchPermission = routinecheck.WatchPermission
+type parkWatchPermission = assistantwire.WatchPermission
 
 const (
 	parkWatchScopeReviewer = routinecheck.WatchScopeReviewer
@@ -495,7 +495,7 @@ func (s *Service) recordParkWatchPermission(ctx context.Context, ix proto.Intera
 	if json.Unmarshal(ix.ToolInput, &input) != nil || input.Machine == "" || input.Command == "" {
 		return errors.New("invalid watch approval binding")
 	}
-	if !r.UserAllowed() && !input.ReviewerAllowed(ix, r) {
+	if !r.UserAllowed() && !routinecheck.WatchReviewerAllowed(input, ix, r) {
 		return nil
 	}
 	st, ok := s.store().(parkWatchStore)
