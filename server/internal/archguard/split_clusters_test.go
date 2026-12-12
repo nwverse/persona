@@ -366,6 +366,12 @@ var movedClusters = []struct {
 	// the root's agent_presets.go reads through MachinePresets) and a launcher's start options, in the models component
 	// beside the launchers and tiers they read. Nothing of them stays in the root but the two registrations in New.
 	{"assistant", "assistant/models", []string{"start_preset_routes", "session_start_options"}, nil},
+	// The shared web font choices (#7891, #14476): GET and PUT /api/v1/settings/web-fonts with the two settings they
+	// keep and the check of a choice, a leaf with no Host that New binds on s.handle and the store. The row lists the
+	// root's old names rather than none: the root declares Routes and Store (its aliases of assistantwire.Routes and
+	// platform.Store), which the package exports too.
+	{"assistant", "assistant/webfonts", []string{"web_fonts"}, []string{"webSansKey", "webMonoKey", "webFontChoice",
+		"webFonts", "webFontPreset", "webFontStore", "readWebFonts", "webFontRoutes"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
