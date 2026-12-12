@@ -231,7 +231,7 @@ func TerminalError(state State) error {
 	if state.LastError == "" {
 		return fmt.Errorf("Codex goal resume failed after %d attempts", MaxAttempts)
 	}
-	return errors.New(state.LastError)
+	return errors.New(string(state.LastError))
 }
 
 // Recover runs the remaining attempts for one wake episode and returns its terminal result. Every attempt is
@@ -250,7 +250,7 @@ func (b *Book) Recover(ctx context.Context, store Store, k Key, generation strin
 		if state.Attempts >= MaxAttempts {
 			state.Done = true
 			if state.LastError == "" {
-				state.LastError = fmt.Sprintf("Codex goal resume failed after %d attempts", MaxAttempts)
+				state.LastError = assistantwire.GoalSyncError(fmt.Sprintf("Codex goal resume failed after %d attempts", MaxAttempts))
 			}
 			if err := b.save(ctx, store, state); err != nil {
 				return Result{}, err
@@ -279,7 +279,7 @@ func (b *Book) Recover(ctx context.Context, store Store, k Key, generation strin
 		case callErr == nil:
 			state.Done, state.LastError, state.Alerted = true, "", true
 		default:
-			state.LastError = callErr.Error()
+			state.LastError = assistantwire.GoalSyncError(callErr.Error())
 			if state.Attempts >= MaxAttempts {
 				state.Done = true
 			}

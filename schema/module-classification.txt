@@ -91,6 +91,7 @@ go server/internal/assistant core
 go server/internal/assistant/a2acontinuation core
 go server/internal/assistant/a2adirectory core
 go server/internal/assistant/a2ahop core
+go server/internal/assistant/acceptgap core
 go server/internal/assistant/admissionapi core
 go server/internal/assistant/admissionline core
 go server/internal/assistant/admissionline/integration core
@@ -136,6 +137,7 @@ go server/internal/assistant/channelroute core
 go server/internal/chatsearch core
 go server/internal/assistant/coalesce core
 go server/internal/assistant/codereview core
+go server/internal/assistant/codexgoal core
 go server/internal/assistant/codexq core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/convattention core
@@ -812,6 +814,9 @@ web web/src/views/session/terminal core
 web web/src/views/settings core
 web web/src/views/settings-v2 core
 web web/src/views/settings-v2/layout-workbench core
+web web/src/views/settings-v2/layout-workbench/preview core
+web web/src/views/settings-v2/layout-workbench/preview/scenes core
+web web/src/views/settings-v2/layout-workbench/styles core
 web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
 web web/src/views/settings/integrations/compat core

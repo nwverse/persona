@@ -15,7 +15,7 @@ type CodexWakeRecovery struct {
 	Attempts      int
 	Done          bool
 	Alerted       bool
-	LastError     string
+	LastError     GoalSyncError
 	NextAttemptAt time.Time
 	UpdatedAt     time.Time
 }
