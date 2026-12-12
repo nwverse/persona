@@ -546,9 +546,9 @@ platform compiles cannot hide a violation (`TestModuleGuardsSeeEveryBuild` prove
 
 - **`TestStandardExtensionImports`**: standard built-in extensions under server/extensions/ use only the Go standard
   library and the public Go SDK, including in tests. They must also work outside the server repository.
-- **`TestExtensionGlueOnlyShrinks`**: remove retired `modapi.Host` methods, `builtinext` providers and their exported
-  records from the corresponding lists in `server/internal/archguard/testdata` in the same change. Register standard extensions
-  through the generic host instead of adding a module-specific port.
+- **`TestExtensionGlueOnlyShrinks`**: remove retired `modapi.Host` methods and `builtinext` package exports from the
+  corresponding lists in `server/internal/archguard/testdata` in the same change. Only the generic `Program` API and
+  `StandardExtension`, `RegisterStandard` and `StandardExtensions` are exempt. Use these instead of a module-specific port.
 - **`TestRootPackageSizeOnlyShrinks`**: the hub and node root packages each have separate limits for source files,
   test files, source lines and test lines. Subpackages do not count. Move code into its component and run
   `python3 scripts/ci/lower_baselines.py --only hub-root,node-root` to lower the limits.
