@@ -197,7 +197,7 @@ func TestUninstallDataIntent(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			manager, _ := extensionTestHub(t)
-			installUninstallFixture(t, manager, "intent", false)
+			installForTest(t, manager, bundleGraphPackage(t, "intent", "1.0.0"))
 			reg := manager.extensions.reg
 			file := filepath.Join(reg.DataDir("intent"), "notes")
 			mustWrite(t, file, "saved")
