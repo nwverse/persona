@@ -523,6 +523,17 @@ func companionLauncherIn(machine string, list []proto.Launcher) (string, error) 
 	return "", i18n.Err("assistant-tasks.launcher_companion_several", i18n.Args{"machine": machine, "launchers": strings.Join(names, ", ")})
 }
 
+// CheckHostLauncher refuses a start that names the companion for a launcher that does not start the Antigravity CLI:
+// the companion runs nothing else. An agent the hub could not tell ("") is the node's to judge.
+func CheckHostLauncher(params map[string]any, fit StartAgent) error {
+	if host, _ := params["host"].(string); host != proto.HostAgy || fit.Agent == "" || fit.Agent == "agy" {
+		return nil
+	}
+	launcher, _ := params["launcher"].(string)
+	return fmt.Errorf("host agy (the Antigravity companion) runs only the Antigravity CLI, and launcher %s runs %s: "+
+		"leave host out or pick an agy launcher", launcher, KindName(fit.Agent))
+}
+
 func (c *Component) HasAgyCompanion(ctx context.Context, machine string) bool {
 	if dev, ok := c.host.MachineByName(ctx, machine); ok {
 		list, known := c.LaunchersHere(WithUnhidden(ctx, proto.HostAgy), dev.ID)
