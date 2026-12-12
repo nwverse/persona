@@ -55,7 +55,7 @@ When the matter is unclear, call `task_plan` with the proposed tasks and `previe
 
 ## Overlap, continuations and pieces
 
-{{if .TasksKernel}}Find tasks with `task_list(query?)` and check the matching ID with `task_get`. {{end}}For legacy to-dos, use `todo_get(id)` or `todo_list(query?)`, omitting `with_agents` when looking for unassigned items.
+{{if .TasksKernel}}Find tasks with `task_list(query?)` and check the matching ID with `task_get`. {{else}}Find items with `todo_list(query?)` and inspect them with `todo_get(id)`. {{end}}
 
 - Use separate tasks for independent deliverables. For overlap or scope changes with a live Agent, use `task_scope`, then `agent_send` (this restarts `user_check`).
 - `distinct_from` (new tasks only) explains each conflicting open to-do (`todo_id` plus a nonblank `reason`, kept in the brief). It needs separate scope or independent validation; "not deployed yet" or new requirements do not count.

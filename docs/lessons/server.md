@@ -522,6 +522,10 @@ The local node package lookup trusted `personad-<os>-<arch>` and `persona-node-<
 
 A node update counted every session on the computer as busy: working, background tasks, running subagents, questions on the phone. On a computer whose terminal Agents always run a background workflow it never went through, and the queued update survived hub restarts. The resident node restarts by exec in place and stops only its own headless conversations (`ResidentReload.Prepare`); terminal Agents are other processes and keep running. Before adding a wait in front of a restart, list what that restart actually stops and wait for that, as the hub self-update's `updateBusy` does. When the rule lives on both sides of a connection, gate the new rule on a capability: the hub's lighter wait in front of an old node's strict commit check would re-send the whole build on every refusal. And let the side that enforces the rule report its verdict rather than have the other side rebuild it from rows: the hub first rebuilt the node's check from `sessions.list` rows, but a node never marks its headless rows `Assistant` (the hub's assistant manager adds that later), so the hub saw a busy main chat as idle and re-sent the build until it settled. The node now answers `update_busy`.
 
+## A wait for idle that says nothing (2026-12-12, #29965)
+
+An automatic update of a node started over ssh waited for idle, asking every 2 seconds and logging nothing; every hub restart cancelled it with one line ("deferred: context canceled") and the next hub began again. For days the computer stayed on its old build and nobody could tell which session held it: Claude Code in the user's own tmux panes and a Paseo daemon's Agent, none of them a descendant of the node, counted as work the restart would cut because the rule left out only the terminal hosts it named. A wait that can last hours logs when it starts and on whom, when that changes (rate-limited, not every look), and how long it waited and on whom when it ends. And what a restart interrupts is decided by whose process a session is, as the node already says where each one runs (`source_kind`, `host`), not by the hosts the rule happens to list.
+
 ## A saved position that fails must be able to expire (2026-11-13, #6310)
 
 Paginated source subscriptions (#5990) commit the next page's cursor with each page, and a failed run kept it, so every
@@ -3841,3 +3845,17 @@ initial Node configuration take their module flags from the default manager.
   block SSH relays indefinitely or hand a detached listener descriptor across `exec`. Log each repair reason once
   (both in the watchdog and in `PrepareExec`/`Exec`) and deduplicate repeated watchdog error logs per path so an
   unrepairable foreign entry logs once instead of repeating every 15 seconds.
+
+## A standalone stdio node does not notice a half-open hub link (2026-12-12, #30255)
+
+When no resident node runs, the hub's ssh session runs `personad node --stdio` directly. If the TCP path goes half-open,
+the hub misses its pings, closes its side and redials, but the old node is still blocked on stdin (#23087 explains why a
+read on it cannot be cut). It keeps its hook and runtime sockets until sshd's `ClientAliveInterval` probes end the session,
+which takes minutes at the defaults. Meanwhile every redial starts a new standalone node, which finds those sockets still
+served and exits with `preserving <path>: a node is already listening`, so the computer stays offline. Killing the old
+process frees the sockets and the next redial succeeds within seconds. A resident node does not have this problem, since
+a new connection replaces the old one.
+
+Until the node ends a connection whose hub has gone silent, set `ClientAliveInterval 30` and `ClientAliveCountMax 3` in that
+computer's sshd config. To confirm the case, look for `a node is already listening` in the hub's offline line for that
+computer.

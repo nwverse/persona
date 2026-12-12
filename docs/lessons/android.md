@@ -351,6 +351,17 @@ Test delayed reads, delayed writes, new messages during writes, pairing replacem
 Virtual-clock request timings prove ordering and request counts, not phone frame times or production latency. Run filesystem-backed
 restoration waits with a real timeout: a virtual timeout can fire before the IO dispatcher gets a turn.
 
+## A default method the production binding forgets compiles and fails silently (#30205)
+
+Contract interfaces give newer methods an Unsupported or null default so older fakes keep compiling. A hand-written
+production binding (the Hilt wrappers in `MachineManagementModule`) that does not override such a method still compiles,
+and the shipped app quietly takes the default, while feature tests and screenshots on fakes pass. Switch all models never
+showed on a phone because the model configuration binding did not forward `switchSources`, `switchAll` and
+`restoreOverrides`, and because its gate read the plain catalog, which never carries `switch_all` (only
+`?view=inheritance` does). Make the binding a named class and test it with a `java.lang.reflect.Proxy` delegate: every
+call must reach the delegate, and the test's list of calls must equal the interface's methods, so a new method fails it
+(`ForwardingModelConfigurationTest`). Test a gate's request path against the real HTTP client, not a fake catalog.
+
 ## Host-owned lifecycle controls need real application wiring (#2397)
 
 A fake `ExtensionManagement` can make Auto-upgrade tests pass while the application's handwritten facade silently uses the interface's

@@ -35,10 +35,16 @@ import {
   type UIPlacementVisibility,
 } from "../../lib/ui-placements-wire";
 import {
+  COMPOSER_ACTIONS_REGION, resolveComposerActionsBucket, type ResolvedComposerActionsPlacements,
+} from "../chat/composer-actions-placements";
+import {
   COMPOSER_SAVED_PROMPTS_REGION,
   savedPromptIDFromPlacementID,
 } from "../chat/composer-saved-prompt-placements";
-import { CONVERSATION_TASKS } from "../chat/conversation-header-placements";
+import { CONVERSATION_CHROME_REGION } from "../chat/conversation-chrome-placements";
+import {
+  CONVERSATION_HEADER_REGION, CONVERSATION_TASKS, projectHeaderBucket, type ProjectedConversationHeader,
+} from "../chat/conversation-header-placements";
 import {
   OVERVIEW_PLACEMENT_ID_BY_SECTION,
   type WorkbenchItemDef,
@@ -100,6 +106,12 @@ export interface ResolvedWorkbenchRegion {
   modified: boolean;
   /** Live entry IDs in projected order (anchors valid for move_before and copyUIPlacementRegion). */
   liveEntryIds: readonly UIPlacementID[];
+  headerPlacements?: ProjectedConversationHeader;
+  composerActions?: ResolvedComposerActionsPlacements;
+}
+
+export function supportsWorkbenchReorder(regionId: string): boolean {
+  return regionId !== CONVERSATION_CHROME_REGION;
 }
 
 function bundledVisibilityOf(item: WorkbenchItemDef, formFactor: UIPlacementFormFactor): UIPlacementVisibility {
@@ -258,9 +270,10 @@ export function resolveWorkbenchRegion(
   formFactor: UIPlacementFormFactor,
 ): ResolvedWorkbenchRegion {
   const regionId = uIPlacementRegionID(region.id);
-  const projectedBucket = snapshot
-    ? projectUIPlacements(snapshot.layout, snapshot.recommendation, scope).find((b) => b.region_id === regionId)
+  const bucketAt = (target: UIPlacementScope) => snapshot
+    ? projectUIPlacements(snapshot.layout, snapshot.recommendation, target).find((bucket) => bucket.region_id === regionId)
     : undefined;
+  const projectedBucket = bucketAt(scope);
   const recommended = recommendedEntriesAt(snapshot, regionId, scope);
   const offeredVariants = offeredVariantsAt(snapshot, regionId, scope);
   const { overriddenEntryIds, modified } = overrideState(overrideBucketsAt(snapshot, regionId, scope));
@@ -281,9 +294,10 @@ export function resolveWorkbenchRegion(
   // Preserve projected order for live entries while keeping non-live catalog entries in their canonical positions.
   const orderedCatalog: WorkbenchItemDef[] = [];
   const emitted = new Set<string>();
+  const supportsReorder = supportsWorkbenchReorder(region.id);
   let liveCursor = 0;
   for (const item of applicableItems) {
-    if (liveById.has(item.id)) {
+    if (supportsReorder && liveById.has(item.id)) {
       while (liveCursor < liveOrder.length) {
         const nextLiveId = liveOrder[liveCursor++]!;
         if (emitted.has(nextLiveId)) continue;
@@ -355,11 +369,19 @@ export function resolveWorkbenchRegion(
     Boolean(snapshot) &&
     (liveOrder.length > 0 || hasAdoptable || offeredVariants.length > 0);
 
-  const limit = projectedBucket?.limit ?? region.limitConfig?.defaultLimit;
+  let headerPlacements: ProjectedConversationHeader | undefined;
+  if (region.id === CONVERSATION_HEADER_REGION) {
+    const selected = projectHeaderBucket(projectedBucket);
+    const compact = scope === webUIPlacementScope("regular")
+      ? projectHeaderBucket(bucketAt(webUIPlacementScope("compact")))
+      : selected;
+    headerPlacements = { regular: selected, compact };
+  }
+  const limit = projectedBucket?.limit ?? (headerPlacements ? undefined : region.limitConfig?.defaultLimit);
   const variant = projectedBucket?.variant ?? region.variants[0]?.id ?? "default";
 
   return {
-    region,
+    region: supportsReorder ? region : { ...region, containerKind: "content_surface" },
     items,
     limit,
     variant,
@@ -367,6 +389,8 @@ export function resolveWorkbenchRegion(
     hubBacked,
     modified,
     liveEntryIds: liveOrder,
+    headerPlacements,
+    composerActions: regionId === COMPOSER_ACTIONS_REGION ? resolveComposerActionsBucket(projectedBucket) : undefined,
   };
 }
 
@@ -378,6 +402,7 @@ export function buildReorderOps(
   toId: UIPlacementID,
   position: "before" | "after" = "before",
 ): UIPlacementEdit[] {
+  if (!supportsWorkbenchReorder(regionId)) return [];
   const desired = reorderedIds(currentOrder, fromId, toId, position);
   return placementOrderEdits(regionId, currentOrder, desired);
 }
@@ -567,6 +592,7 @@ export function buildAdoptAndReorderOps(
   toId: UIPlacementID,
   position: "before" | "after" = "before",
 ): UIPlacementEdit[] {
+  if (!supportsWorkbenchReorder(regionId)) return [];
   const pending = new Set(adoptableIds);
   const participants = currentOrder.filter((id) => !pending.has(id) || id === fromId || id === toId);
   const desired = reorderedIds(participants, fromId, toId, position);
