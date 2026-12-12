@@ -2418,7 +2418,7 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   moved with the codemod (`server/scripts/assistant_extract/authrelay.map` has the replay command and the hand edits),
   and the root keeps no file for it. It holds no state, so the root makes it at each use through `s.authRelay()` and
   the `Service` gains no field; the accessor and the `Host` adapter are in `agents_work.go`, beside the triage's texts
-  and its turn rule. Its `Host` is `platform.Base` and five methods: the extensions as its `Relayer` (the adapter
+  and its turn rule. Its `Host` is `platform.Base` and methods for the extensions as its `Relayer` (the adapter
   makes the type assertion on the `Service`'s extensions, so no root type is in the `Host`), the manager's devices
   (nil without a fleet, when the relay asks the `Base`'s `Device`), a send to a session, a work event, and the
   triage's rule for a session still on the turn that ended (`agents_work.go`'s, not copied). `agents_work_act.go`
