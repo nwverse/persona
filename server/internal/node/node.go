@@ -737,13 +737,20 @@ func serveStandalone(ctx context.Context, n *Node, config LocalConfig, in io.Rea
 	rh.autoCompanions = n.autoCompanions
 	services, stopLocal := owner.startLocal(ctx, config, rh, nil, n.logf)
 	defer stopLocal()
-	if n.ResidentSocket != "" {
-		n.onPeer = func(p *rpc.Peer) { go n.moveToResident(ctx, p, func() { end(errMovedToResident) }) }
+	// A hub that pings and then falls silent is gone (a half-open link, #30255): the connection ends so that this
+	// process exits and frees the sockets the hub's next node needs (hubWatch, stdio_stop.go).
+	hub, moves := newHubWatch(in, time.Now), n.ResidentSocket != ""
+	n.onPeer = func(p *rpc.Peer) {
+		p.ObserveFrame = hub.observe
+		if moves {
+			go n.moveToResident(ctx, p, func() { end(errMovedToResident) })
+		}
 	}
-	r, release := readUntilDone(ctx, in)
+	go n.watchHub(ctx, hub, hubSilence, end)
+	r, release := readUntilDone(ctx, hub)
 	defer release()
 	err := n.Serve(ctx, r, out, services)
-	if errors.Is(context.Cause(ctx), errMovedToResident) {
+	if cause := context.Cause(ctx); errors.Is(cause, errMovedToResident) || errors.Is(cause, errHubSilent) {
 		return nil
 	}
 	return err
@@ -3934,7 +3941,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			WorkGuideMD       string                             `json:"work_guide_md"`
 			WorkGuideFeatures nodeproto.WorkGuideFeatures        `json:"work_guide_features"`
 			ViewsGuideMD      string                             `json:"views_guide_md"`
-			SettingsV2        bool                               `json:"settings_v2"`
+			SettingsV2        *bool                              `json:"settings_v2"`
 			// NonClaude carries runtime-neutral instructions.
 			NonClaude nodeproto.AssistantInstructionVariants `json:"non_claude_instructions"`
 			// ExtensionInstructionsIndex carries opt-in indexed extension instructions and managed reference files.
@@ -4017,7 +4024,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.assistantPrepared = map[string]assistantPrepareState{}
 		}
 		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
-			settingsV2: a.SettingsV2, trackKind: trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts,
+			settingsSkill: a.SettingsV2 == nil || *a.SettingsV2,
+			trackKind:     trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts,
 			direct: a.Space == nil && a.PromptProfile == promptProfileDirect}
 		n.mu.Unlock()
 		var need []string

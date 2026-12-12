@@ -16,6 +16,7 @@ import type { SavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
 import type { PrivatePlacements, PublicPlacements } from "../../lib/ui-placements-client";
 import { copyUIPlacementRegion, placementOrderEdits, type UIPlacementEdit } from "../../lib/ui-placements-edits";
 import { bundledConversationTasks } from "../../lib/ui-placements-legacy-compat";
+import { effectiveUIPlacements } from "../../lib/ui-placements-effective";
 import {
   projectUIPlacements,
   scopeLayers,
@@ -29,18 +30,26 @@ import {
   uIPlacementScope,
   uIPlacementVariantID,
   type UIPlacementBucket,
+  type UIPlacementEntryChoices,
   type UIPlacementID,
   type UIPlacementRegionID,
   type UIPlacementScope,
   type UIPlacementVisibility,
 } from "../../lib/ui-placements-wire";
+import { COMPOSER_ACTIONS_REGION } from "../chat/composer-actions-placements";
+import { COMPOSER_STATUS_BAR_REGION } from "../chat/composer-status-bar-placements";
+import { planComposerBuckets, type ComposerLayoutPlan } from "../chat/composer-layout/resolve";
 import {
   COMPOSER_SAVED_PROMPTS_REGION,
   savedPromptIDFromPlacementID,
 } from "../chat/composer-saved-prompt-placements";
-import { CONVERSATION_TASKS } from "../chat/conversation-header-placements";
+import { CONVERSATION_CHROME_REGION } from "../chat/conversation-chrome-placements";
+import {
+  CONVERSATION_HEADER_REGION, CONVERSATION_TASKS, projectHeaderBucket, type ProjectedConversationHeader,
+} from "../chat/conversation-header-placements";
 import {
   OVERVIEW_PLACEMENT_ID_BY_SECTION,
+  WORKBENCH_REGIONS,
   type WorkbenchItemDef,
   type WorkbenchRegionDef,
 } from "./interface-layout-catalog";
@@ -81,6 +90,7 @@ export type EntrySourceState = "live" | "adoptable" | "protected" | "bundled";
 
 export interface ResolvedWorkbenchItem {
   item: WorkbenchItemDef;
+  entryChoices?: UIPlacementEntryChoices;
   visibility: UIPlacementVisibility;
   source: EntrySourceState;
   /** True when the entry has an explicit override in the active scope (or inherited override layer). */
@@ -100,6 +110,12 @@ export interface ResolvedWorkbenchRegion {
   modified: boolean;
   /** Live entry IDs in projected order (anchors valid for move_before and copyUIPlacementRegion). */
   liveEntryIds: readonly UIPlacementID[];
+  headerPlacements?: ProjectedConversationHeader;
+  composerLayout?: ComposerLayoutPlan;
+}
+
+export function supportsWorkbenchReorder(regionId: string): boolean {
+  return regionId !== CONVERSATION_CHROME_REGION;
 }
 
 function bundledVisibilityOf(item: WorkbenchItemDef, formFactor: UIPlacementFormFactor): UIPlacementVisibility {
@@ -241,8 +257,8 @@ function overrideBucketsAt(
 function overrideState(buckets: readonly UIPlacementBucket[]) {
   const overriddenEntryIds = new Set<UIPlacementID>();
   for (const bucket of buckets) {
-    for (const { id, visibility } of bucket.entries ?? []) {
-      if (visibility !== undefined && UIPLACEMENT_VISIBILITIES.includes(visibility)) overriddenEntryIds.add(id);
+    for (const { id, visibility, slot, variant } of bucket.entries ?? []) {
+      if (slot || variant || (visibility !== undefined && UIPLACEMENT_VISIBILITIES.includes(visibility))) overriddenEntryIds.add(id);
     }
   }
   const modified = overriddenEntryIds.size > 0 || buckets.some((bucket) =>
@@ -256,11 +272,18 @@ export function resolveWorkbenchRegion(
   snapshot: PublicPlacements | undefined,
   scope: UIPlacementScope,
   formFactor: UIPlacementFormFactor,
+  projected?: readonly UIPlacementBucket[],
 ): ResolvedWorkbenchRegion {
   const regionId = uIPlacementRegionID(region.id);
-  const projectedBucket = snapshot
-    ? projectUIPlacements(snapshot.layout, snapshot.recommendation, scope).find((b) => b.region_id === regionId)
-    : undefined;
+  const unified = Boolean(snapshot?.effective);
+  if (unified && regionId === COMPOSER_ACTIONS_REGION) {
+    const status = WORKBENCH_REGIONS.find((item) => item.id === COMPOSER_STATUS_BAR_REGION)!;
+    region = { ...region, items: [...region.items, ...status.items] };
+  }
+  if (unified && regionId === COMPOSER_STATUS_BAR_REGION) region = { ...region, items: [] };
+  const bucketAt = (target: UIPlacementScope) => effectiveUIPlacements(snapshot, target).find((bucket) => bucket.region_id === regionId);
+  const sheet = projected ?? effectiveUIPlacements(snapshot, scope);
+  const projectedBucket = sheet.find((bucket) => bucket.region_id === regionId);
   const recommended = recommendedEntriesAt(snapshot, regionId, scope);
   const offeredVariants = offeredVariantsAt(snapshot, regionId, scope);
   const { overriddenEntryIds, modified } = overrideState(overrideBucketsAt(snapshot, regionId, scope));
@@ -281,9 +304,10 @@ export function resolveWorkbenchRegion(
   // Preserve projected order for live entries while keeping non-live catalog entries in their canonical positions.
   const orderedCatalog: WorkbenchItemDef[] = [];
   const emitted = new Set<string>();
+  const supportsReorder = supportsWorkbenchReorder(region.id);
   let liveCursor = 0;
   for (const item of applicableItems) {
-    if (liveById.has(item.id)) {
+    if (supportsReorder && liveById.has(item.id)) {
       while (liveCursor < liveOrder.length) {
         const nextLiveId = liveOrder[liveCursor++]!;
         if (emitted.has(nextLiveId)) continue;
@@ -349,17 +373,30 @@ export function resolveWorkbenchRegion(
     };
   });
 
+  for (const choice of snapshot?.recommendation.entry_choices ?? []) {
+    if (choice.region_id !== regionId || choice.scope !== scope) continue;
+    const row = items.find(({ item }) => item.id === choice.id);
+    if (row) row.entryChoices = choice;
+  }
   const hasAdoptable = items.some((r) => r.source === "adoptable");
   const hubBacked =
     region.owner === "ui_placements" &&
     Boolean(snapshot) &&
     (liveOrder.length > 0 || hasAdoptable || offeredVariants.length > 0);
 
-  const limit = projectedBucket?.limit ?? region.limitConfig?.defaultLimit;
+  let headerPlacements: ProjectedConversationHeader | undefined;
+  if (region.id === CONVERSATION_HEADER_REGION) {
+    const selected = projectHeaderBucket(projectedBucket);
+    const compact = scope === webUIPlacementScope("regular")
+      ? projectHeaderBucket(bucketAt(webUIPlacementScope("compact")))
+      : selected;
+    headerPlacements = { regular: selected, compact };
+  }
+  const limit = projectedBucket?.limit ?? (headerPlacements ? undefined : region.limitConfig?.defaultLimit);
   const variant = projectedBucket?.variant ?? region.variants[0]?.id ?? "default";
 
   return {
-    region,
+    region: supportsReorder ? region : { ...region, containerKind: "content_surface" },
     items,
     limit,
     variant,
@@ -367,6 +404,8 @@ export function resolveWorkbenchRegion(
     hubBacked,
     modified,
     liveEntryIds: liveOrder,
+    headerPlacements,
+    composerLayout: regionId === COMPOSER_ACTIONS_REGION ? planComposerBuckets(sheet, "agent", unified) : undefined,
   };
 }
 
@@ -378,6 +417,7 @@ export function buildReorderOps(
   toId: UIPlacementID,
   position: "before" | "after" = "before",
 ): UIPlacementEdit[] {
+  if (!supportsWorkbenchReorder(regionId)) return [];
   const desired = reorderedIds(currentOrder, fromId, toId, position);
   return placementOrderEdits(regionId, currentOrder, desired);
 }
@@ -567,6 +607,7 @@ export function buildAdoptAndReorderOps(
   toId: UIPlacementID,
   position: "before" | "after" = "before",
 ): UIPlacementEdit[] {
+  if (!supportsWorkbenchReorder(regionId)) return [];
   const pending = new Set(adoptableIds);
   const participants = currentOrder.filter((id) => !pending.has(id) || id === fromId || id === toId);
   const desired = reorderedIds(participants, fromId, toId, position);

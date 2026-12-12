@@ -389,17 +389,22 @@ var movedClusters = []struct {
 		"webFonts", "webFontPreset", "readWebFonts", "webFontRoutes"}},
 	// The machine resources read (#7891, #29570): GET /api/v1/assistant/machine-resources, a leaf shaped like
 	// admissionapi whose one-method Host (the root's machines_list.go, which keeps the snapshots) hands over wire values
-	// only. The row lists no names: the package exports Host and RegisterRoutes, which the root does not declare;
-	// roleScoped stays the root's (handler.go), and machineResourcesRoutes is a Service method, which the check does
-	// not read.
+	// only; service.go's New binds it with the Service as that Host. The row lists no names: the package exports Host
+	// and RegisterRoutes, which the root does not declare, and roleScoped stays the root's (handler.go).
 	{"assistant", "assistant/machineresources", []string{"machine_resources_routes"}, nil},
 	// The remote image route (#7891, #9473): GET /api/v1/remote-image and manager.json's remote_images.doh, a leaf with
-	// no Host beside the library internal/remoteimage. channels_images.go keeps the two names service.go's New calls
-	// (remoteImageRoutes and remoteImageDoH, Service methods, which the check does not read) and matches no prefix.
+	// no Host beside the library internal/remoteimage. service.go's New binds the route and gives the fetcher the
+	// package's DoH itself, through no root forwarder.
 	// The row lists the set's own top-level names, which the package keeps unexported, rather than none: the root
 	// declares Routes (its alias of assistantwire.Routes), which the package exports too.
 	{"assistant", "assistant/remoteimagehttp", []string{"remote_image"}, []string{"queryURL", "writeRemoteImage",
 		"writeRemoteImageError"}},
+	// The shared resources (#7891, #13110): the lease queue on resource_leases, the mirror of the external runner's
+	// queue, the routes under /api/v1/resources, the resource_* tools and the refresh loop, a component on
+	// platform.Base. The root keeps the file's name, resource_queue.go, for its side (the accessor, the Host adapter and
+	// the forwarders under the old names), so the row has no prefix. It lists the set's own top-level names that left;
+	// the rest were Service methods, which the check does not read, or names the root keeps as forwarders.
+	{"assistant", "assistant/sharedresources", nil, []string{"resourceDB", "resourceParams"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

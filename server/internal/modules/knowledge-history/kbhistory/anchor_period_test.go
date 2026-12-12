@@ -240,10 +240,20 @@ func newAnchorPeriodDriver(t *testing.T, answer func(q connectorwire.HistoryAnch
 	return d, rec
 }
 
+func gatherTestAnchors(ctx context.Context, d *historyDriver, cache *historyAnchorsCache) error {
+	search := &historyAnchorSearch{cache: cache, zone: time.UTC}
+	for !cache.Done {
+		if err := d.stepAnchors(ctx, search); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func gatherOneTestYear(t *testing.T, d *historyDriver, y historyAnchorYear) (*historyAnchorsCache, error) {
 	t.Helper()
 	c := &historyAnchorsCache{Source: testSource, Years: []historyAnchorYear{y}}
-	err := d.gatherYear(context.Background(), c, &c.Years[0], time.UTC)
+	err := gatherTestAnchors(context.Background(), d, c)
 	return c, err
 }
 

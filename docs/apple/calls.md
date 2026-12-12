@@ -173,7 +173,9 @@ Avatar, no second socket, the binary frames are the extension's PCM.
 - **Show Avatar** (`CallAvatarSwitch`, `call-avatar-switch`): a round toggle opposite Minimize, filled in the shell's
   ink while on and a switch to VoiceOver, shown only on a call with an avatar. On by default and kept on the device for
   every call (`VoiceAvatarPreference`, read once per call). Off, the assistant's own picture shows and nothing of the
-  video is asked for; the avatar still speaks the voice (the hub knows nobody watches from `avatar_view`).
+  video is asked for. Once the app has said `avatar_view{on:false}` the hub speaks the replies as plain voice and ends
+  the avatar's session (`docs/assistant/voice.md` 5.13, "Shown or not"); a call that starts with Show Avatar off sends
+  no `avatar_view` (`VoiceAvatar.update` sends `off` only after an `on`), so there the avatar still speaks the voice.
 - **The video comes only while it is seen** (`VoiceAvatar.wanted`): the avatar's place on screen (`VisibleWork`, the
   page in front, the app active, Call Details closed), Show Avatar on, the extension's avatar not `off`, and neither
   Reduce Motion nor Low Power Mode. Then `avatar_view{on:true}` goes on the call's socket and the avatar's own socket
