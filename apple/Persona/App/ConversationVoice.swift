@@ -40,8 +40,8 @@ import SwiftUI
     /// The call's captions as the thread's last rows; `held`: the chat holds back what arrives.
     func threadTail(key: SessionKey, held: Bool) -> AnyView
     /// An iPad's voice chat with a talking-head avatar (#30533): its box in a column beside `key`'s conversation while it
-    /// has one to show; nothing otherwise (no room taken).
-    func avatarColumn(key: SessionKey) -> AnyView
+    /// has one to show, from under the page's top bar (`top`, its height); nothing otherwise (no room taken).
+    func avatarColumn(key: SessionKey, top: CGFloat) -> AnyView
     /// Calls `follow` as the captions grow, as streamed words keep a following chat at its newest end. Draws nothing.
     func tailFollower(key: SessionKey, follow: @escaping () -> Void) -> AnyView
     /// The composer's side: asks the hub about voice while the app is `active`, says why a call could not start, and the

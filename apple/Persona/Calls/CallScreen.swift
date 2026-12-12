@@ -385,7 +385,7 @@ private struct CallScreenMiddle: View {
                 if !ended {
                     let shown = size.map { $0 * scale + Theme.Space.l } ?? 0
                     let left = (room - shown - who - Theme.Space.section).rounded(.down)
-                    CallCaptionLine(call: call, height: room > 0 && least > 0 ? max(least, left) : nil,
+                    CallCaptionLine(call: call, height: room > 0 && least > 0 ? captionHeight(left) : nil,
                                     least: { h in if abs(least - h) >= 1 { least = h } }) { open(.caption) }
                 }
             }
@@ -400,6 +400,16 @@ private struct CallScreenMiddle: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
             if abs(room - h) >= 1 { room = h }
         }
+    }
+
+    /// The caption's room, `left` being what the name and the line leave it. With its own face the middle keeps the
+    /// caption's least room and scrolls where the page is shorter. Beside or under the avatar's box (#30533) it takes
+    /// just the room left (at least a line): the words show the whole lines that fit, cut at the end (the whole of them
+    /// in the call's details), never a line cut through at the scroll area's edge, as the largest text sizes had it
+    /// under the banner.
+    private func captionHeight(_ left: CGFloat) -> CGFloat {
+        guard !face else { return max(least, left) }
+        return max(left, least / CGFloat(Theme.Call.captionLines))
     }
 }
 
@@ -480,11 +490,13 @@ struct CallScreenAvatar: View {
 struct CallScreenStateLine: View {
     let call: PersonaCall
     let line: CallScreenState.Line
+    /// In the primary colour (over the avatar's video at Full Screen, #30533), not the secondary.
+    var emphasis = false
     @Environment(AppModel.self) private var model
 
     var body: some View {
         let row = CallScreen.state(call, activity: .read(call, model: model)).avatar
-        CallStateLine(line: line)
+        CallStateLine(line: line, emphasis: emphasis)
             .accessibilityValue(row.words ?? "")
             .onChange(of: row == .needsYou) { _, waiting in
                 if waiting, let words = row.words { AccessibilityNotification.Announcement(words).post() }
@@ -517,11 +529,13 @@ extension CallAvatarLook.Row {
 /// wraps, whole: why a call ended can be a long sentence.
 struct CallStateLine: View {
     let line: CallScreenState.Line
+    /// The primary colour instead of the secondary (over a picture, where grey words would not read).
+    var emphasis = false
 
     var body: some View {
         CallStateWords(line: line)
             .font(Theme.Font.body)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(emphasis ? HierarchicalShapeStyle.primary : .secondary)
             .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier(Self.isDuration(line) ? "call-duration" : "call-state")

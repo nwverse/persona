@@ -470,7 +470,7 @@ struct ChatView: View {
         // itself and takes no room without one; the iPhone's page is as it was.
         if VoicePlatform.isPad, let voice = model.voice {
             return AnyView(HStack(spacing: 0) {
-                voice.avatarColumn(key: key)
+                voice.avatarColumn(key: key, top: headerRoom)
                 swipeablePanes
             })
         }

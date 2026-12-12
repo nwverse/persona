@@ -103,9 +103,9 @@ final class ConversationVoiceState: ConversationVoice {
 
     func threadTail(key: SessionKey, held: Bool) -> AnyView { AnyView(VoiceThreadTail(key: key, held: held)) }
 
-    func avatarColumn(key: SessionKey) -> AnyView {
+    func avatarColumn(key: SessionKey, top: CGFloat) -> AnyView {
         #if os(iOS)
-        AnyView(VoiceAvatarColumn(key: key))
+        AnyView(VoiceAvatarColumn(key: key, top: top))
         #else
         AnyView(EmptyView())
         #endif

@@ -174,51 +174,64 @@ struct CallScreenCovered<Top: View, Controls: View>: View {
 
     var body: some View {
         VStack(spacing: Theme.Space.l) {
-            top
-            VStack(spacing: Theme.Space.s) {
-                CallScreenName(call: call, lines: CallScreen.nameLines(typeSize)) { open(.name) }
-                CallScreenStateLine(call: call, line: state.line)
+            VStack(spacing: Theme.Space.l) {
+                top
+                VStack(spacing: Theme.Space.s) {
+                    CallScreenName(call: call, lines: CallScreen.nameLines(typeSize)) { open(.name) }
+                    CallScreenStateLine(call: call, line: state.line, emphasis: true)
+                }
             }
+            .modifier(CallScrimBand(edge: .top))
             Spacer(minLength: 0)
-            if !state.line.isEnded {
-                CallCaptionTail(call: call) { open(.caption) }
+            VStack(spacing: Theme.Space.l) {
+                if !state.line.isEnded {
+                    CallCaptionTail(call: call) { open(.caption) }
+                }
+                controls
             }
-            controls
+            .modifier(CallScrimBand(edge: .bottom))
         }
         .padding(.horizontal, Theme.Space.page)
         .padding(.vertical, Theme.Space.l)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Behind the page and its safe areas: the page's size is its own, never the picture's.
         .background {
-            ZStack {
-                CallAvatarStage(call: call, avatar: avatar, place: .cover, motion: motion, covered: covered)
-                CallScrims()
-            }
-            .ignoresSafeArea()
+            CallAvatarStage(call: call, avatar: avatar, place: .cover, motion: motion, covered: covered)
+                .ignoresSafeArea()
         }
         .environment(\.colorScheme, .dark)
     }
 }
 
-/// The black scrims at Full Screen's top and foot (`Theme.Call.scrim…`): under the words, never in a tap's way.
-private struct CallScrims: View {
-    var body: some View {
-        // Each holds most of its darkness over the words before it fades, so the words read over a light picture too.
-        let top = Theme.Call.scrim.opacity(Theme.Call.scrimTop), bottom = Theme.Call.scrim.opacity(Theme.Call.scrimBottom)
-        VStack(spacing: 0) {
-            LinearGradient(stops: [.init(color: top, location: 0), .init(color: top.opacity(0.8), location: 0.6),
-                                   .init(color: Theme.Call.scrim.opacity(0), location: 1)],
-                           startPoint: .top, endPoint: .bottom)
-                .containerRelativeFrame(.vertical) { height, _ in height * Theme.Call.scrimTopShare }
-            Spacer(minLength: 0)
-            LinearGradient(stops: [.init(color: Theme.Call.scrim.opacity(0), location: 0),
-                                   .init(color: bottom.opacity(0.75), location: 0.4), .init(color: bottom, location: 1)],
-                           startPoint: .top, endPoint: .bottom)
-                .containerRelativeFrame(.vertical) { height, _ in height * Theme.Call.scrimBottomShare }
+/// A dark band behind Full Screen's words (#30533), as the system's call screen and FaceTime lay their words over video:
+/// solid black at `Theme.Call.scrimTop` / `scrimBottom` from the screen's edge to the far side of the words (Minimize,
+/// the mode, the name and the call's line at the top; the caption and the controls at the foot), then fading over
+/// `Theme.Call.scrimFade` into the picture. Sized by the words, at every text size, so they never sit on the bare
+/// picture: white words over it read whatever the video shows, bright or dark. Never in a tap's way.
+private struct CallScrimBand: ViewModifier {
+    let edge: VerticalEdge
+
+    func body(content: Content) -> some View {
+        content.background {
+            let solid = Theme.Call.scrim.opacity(edge == .top ? Theme.Call.scrimTop : Theme.Call.scrimBottom)
+            let clear = Theme.Call.scrim.opacity(0)
+            VStack(spacing: 0) {
+                if edge == .bottom {
+                    LinearGradient(colors: [clear, solid], startPoint: .top, endPoint: .bottom).frame(height: Theme.Call.scrimFade)
+                }
+                solid
+                if edge == .top {
+                    LinearGradient(colors: [solid, clear], startPoint: .top, endPoint: .bottom).frame(height: Theme.Call.scrimFade)
+                }
+            }
+            .ignoresSafeArea(edges: edge == .top ? .top : .bottom)
+            // To the screen's sides and its edge (the page's margins), and the fade past the words toward the picture.
+            .padding(.horizontal, -Theme.Space.page)
+            .padding(edge == .top ? .top : .bottom, -Theme.Space.l)
+            .padding(edge == .top ? .bottom : .top, -Theme.Call.scrimFade)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
     }
 }
 
@@ -257,9 +270,9 @@ private struct CallCaptionTail: View {
     }
 }
 
-/// Side by Side on a wide page (#30533): the avatar's box as a column as tall as the page leaves it, as wide as the
-/// picture is at that height between 30% and 40% of the page (`VoiceAvatarLayout.columnWidth`), its corners the panel's;
-/// the words and controls beside it.
+/// Side by Side on a wide page (#30533): the avatar's box as a column at the top, as wide as the picture is at the
+/// page's height between 30% and 40% of the page (`VoiceAvatarLayout.columnWidth`) and as tall as the picture is at that
+/// width (`columnHeight`), its corners the panel's; the words and controls beside it.
 struct CallScreenColumn<Words: View>: View {
     let call: PersonaCall
     let avatar: VoiceAvatar
@@ -269,9 +282,10 @@ struct CallScreenColumn<Words: View>: View {
     @State private var size: CGSize = .zero
 
     var body: some View {
-        HStack(spacing: Theme.Space.xl) {
+        let width = VoiceAvatarLayout.columnWidth(page: size.width, height: size.height, aspect: avatar.aspect)
+        HStack(alignment: .top, spacing: Theme.Space.xl) {
             CallAvatarStage(call: call, avatar: avatar, place: .column, motion: motion, covered: covered)
-                .frame(width: VoiceAvatarLayout.columnWidth(page: size.width, height: size.height, aspect: avatar.aspect))
+                .frame(width: width, height: VoiceAvatarLayout.columnHeight(width: width, room: size.height, aspect: avatar.aspect))
                 .clipShape(.rect(cornerRadius: Theme.Radius.panel, style: .continuous))
             words
         }

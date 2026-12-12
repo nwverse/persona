@@ -64,6 +64,18 @@ struct VoiceAvatarLayoutTests {
         #expect(VoiceAvatarLayout.columnWidth(page: 0, height: height, aspect: 1) == 0)
     }
 
+    /// The column's box has the picture's shape: a portrait as tall as the column's room, a square a square (the page,
+    /// not a grey panel, around it), never taller than the room.
+    @Test func theColumnHasThePicturesShape() {
+        let portrait = VoiceAvatarLayout.columnWidth(page: 1180, height: 700, aspect: Self.portrait.aspect)
+        #expect(abs(VoiceAvatarLayout.columnHeight(width: portrait, room: 700, aspect: Self.portrait.aspect) - 700) <= 1,
+                "a portrait: the room's height")
+        let square = VoiceAvatarLayout.columnWidth(page: 1180, height: 700, aspect: 1)
+        #expect(VoiceAvatarLayout.columnHeight(width: square, room: 700, aspect: 1) == square, "a square video: a square box")
+        #expect(VoiceAvatarLayout.columnHeight(width: 400, room: 300, aspect: Self.portrait.aspect) == 300, "at most the room")
+        #expect(VoiceAvatarLayout.columnHeight(width: 0, room: 300, aspect: 1) == 0)
+    }
+
     // MARK: Modes
 
     @Test func eachModesPlace() {

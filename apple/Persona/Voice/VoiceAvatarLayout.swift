@@ -110,6 +110,15 @@ nonisolated enum VoiceAvatarLayout {
         return min(width * columnMax, max(width * columnMin, height * a)).rounded(.down)
     }
 
+    /// The column's height for a picture of `aspect` in a column `width` wide with `room` to grow into: as tall as the
+    /// picture is at that width, at most the room, so the box has the picture's shape (a square video in a tall column
+    /// is a square box, the page under it, never a square floating in a tall grey panel).
+    static func columnHeight(width: CGFloat, room: CGFloat, aspect: Double) -> CGFloat {
+        guard width > 0, room > 0 else { return 0 }
+        let a = CGFloat(aspect > 0 && aspect.isFinite ? aspect : 1)
+        return min(room, (width / a).rounded(.down))
+    }
+
     private static func centred(_ size: CGSize, in area: CGSize) -> CGRect {
         CGRect(x: (area.width - size.width) / 2, y: (area.height - size.height) / 2, width: size.width, height: size.height)
     }

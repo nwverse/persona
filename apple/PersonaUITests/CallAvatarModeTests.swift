@@ -119,7 +119,7 @@ final class CallAvatarModeTests: XCTestCase {
         let frame = box(app).frame
         XCTAssertGreaterThan(page.width, page.height, "not turned")
         XCTAssertLessThanOrEqual(frame.width, page.width * 0.41, "the column is wider than its share: \(frame)")
-        XCTAssertGreaterThan(frame.height, page.height * 0.7, "the column is not as tall as the page: \(frame)")
+        XCTAssertGreaterThan(frame.height, page.height * 0.7, "the portrait's column is not as tall as the page: \(frame)")
         XCTAssertLessThan(frame.maxX, element(app, "call-title").frame.minX, "the words are not beside the column")
         screenShot("avatar-ipad-side-landscape")
         app.terminate()
@@ -152,7 +152,10 @@ final class CallAvatarModeTests: XCTestCase {
         let page = app.windows.firstMatch.frame
         let frame = picture.frame
         XCTAssertLessThanOrEqual(frame.width, page.width * 0.41, "the column is wider than its share: \(frame)")
-        XCTAssertGreaterThan(frame.height, page.height * 0.6, "the column is not as tall as the page: \(frame)")
+        // The mock's video is square: the box is a square (no bare blocks above or below it), under the top bar.
+        XCTAssertEqual(frame.width, frame.height, accuracy: 2, "the box is not the video's shape: \(frame)")
+        let share = element(app, "assistant-share")
+        if share.exists { XCTAssertGreaterThan(frame.minY, share.frame.maxY, "the column starts under the top bar: \(frame) / \(share.frame)") }
         screenShot("avatar-ipad-voice-chat")
         app.terminate()
     }
