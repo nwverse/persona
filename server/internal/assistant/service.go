@@ -41,6 +41,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/machineresources"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/modruntime"
@@ -270,7 +271,7 @@ type Service struct {
 	trans              transcribers
 	transcriptionReady transcriptionReadiness
 	dictationReady     dictationReadiness
-	dictationSessions  atomic.Int32
+	dictationComp      dictationSocketRef // the dictation socket, made on first use (sockets.go)
 	// heard is told when the owner speaks in a conversation (extensions.go ownerHeard): the extensions' when they
 	// listen; nil: none.
 	heard ownerHeard
@@ -532,8 +533,7 @@ type Service struct {
 
 	devs          Devices // the computers (devices.go); nil: no fleet
 	devicesList   *devicelist.Cache[devicesListReply]
-	mcpWaitMu     sync.Mutex
-	mcpWaits      map[string]*mcpWaitReporter // live opted-in mcp.call requests, by their validated call id
+	mcpWaits      mcpwaitreport.Calls // live opted-in mcp.call requests, by their validated call id
 	agentArchives agentArchiveBook
 	spaceCloses   spaceCloseBook            // close a space's previews and undos (space_close.go)
 	orphans       orphanBook                // tasks_orphan.go: the open to-dos nobody works on
@@ -1456,7 +1456,7 @@ func (s *Service) Resync(ctx context.Context) {
 	})
 }
 
-func (s *Service) seedBookSessionViews(_ context.Context, cfg Settings) (map[string]*SessionView, func(string, string) *SessionView, map[string]shownTitle, bool) {
+func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[string]*SessionView, func(string, string) *SessionView, map[string]shownTitle, bool) {
 	views := map[string]*SessionView{}
 	view := func(id, machine string) *SessionView {
 		v := views[id]
@@ -1494,8 +1494,11 @@ func (s *Service) seedBookSessionViews(_ context.Context, cfg Settings) (map[str
 	}
 	picks, ok := s.models().ModelPicksSet()
 	partial = partial || !ok
+	pinned := s.models().PinnedPicks(ctx, cfg.Main, cfg.Leaders, picks) // model_pick.pinned (models/model_pick_pins.go)
 	for id, p := range picks {
-		view(id, p.MachineID).ModelPick = p.ProtoPick()
+		pick := p.ProtoPick()
+		pick.Pinned = pinned[id]
+		view(id, p.MachineID).ModelPick = pick
 	}
 	return views, view, titles, partial
 }

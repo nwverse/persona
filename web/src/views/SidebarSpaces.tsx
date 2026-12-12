@@ -23,7 +23,7 @@ const AUTO_EXPAND_MAX_SPACES = 3;
 const MORE_BUTTON = "whitespace-nowrap rounded-row px-2 py-1 text-left text-label text-ink-3 hover:text-ink-2 [@media(pointer:coarse)]:min-h-11";
 const ACTION_BUTTON = "inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink [@media(pointer:coarse)]:size-9";
 
-export function SidebarSpaces({ route, reg, hover, activeKey, go, variant = "icon-label" }: { route: Route; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; variant?: SidebarSpacesVariant }) {
+export function SidebarSpaces({ route, reg, hover, activeKey, go, onNavigate, variant = "icon-label" }: { route: Route; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onNavigate?: () => void; variant?: SidebarSpacesVariant }) {
   const { tracks, supported } = useTracks();
   const spaces = useMemo(() => (tracks ? sidebarSpaces(tracks) : []), [tracks]);
   const [editingSlug, setEditingSlug] = useState<string | null>(null);
@@ -39,6 +39,10 @@ export function SidebarSpaces({ route, reg, hover, activeKey, go, variant = "ico
     const withBadge = variant === "icon-badge";
     const baseLabel = t("sidebar.spaces");
     const ariaLabel = withBadge ? `${baseLabel} (${spaces.length})` : baseLabel;
+    const openRoute = (to: Route) => {
+      navigate(to);
+      onNavigate?.();
+    };
     const items: MenuItem[] = [
       ...spaces.map((space): MenuItem => {
         const to: Route = { name: "track", slug: space.slug };
@@ -47,7 +51,7 @@ export function SidebarSpaces({ route, reg, hover, activeKey, go, variant = "ico
           label: space.title || space.slug,
           icon: spaceIcon(space),
           checked: route.name === "track" && route.slug === space.slug,
-          onSelect: () => navigate(to),
+          onSelect: () => openRoute(to),
         };
       }),
       {
@@ -55,7 +59,7 @@ export function SidebarSpaces({ route, reg, hover, activeKey, go, variant = "ico
         label: t("sidebar.new_space"),
         icon: "plus",
         divider: true,
-        onSelect: () => navigate(newSpaceRoute),
+        onSelect: () => openRoute(newSpaceRoute),
       },
     ];
     return (

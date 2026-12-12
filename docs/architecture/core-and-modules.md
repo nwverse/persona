@@ -58,7 +58,7 @@ yet. A module that declares a slot the host does not serve is not loaded.
 `schema/module-classification.txt` (#13843) is the one list of what is Persona Core and what belongs to a module. It
 classifies every unit as `core` or a module id: each Go package directory under `server/` and `sdk/go/`, each Apple
 directory `apple/<name>`, `apple/Persona/<name>` and `apple/Packages/<name>`, each Gradle project
-`android/settings.gradle.kts` includes, and each directory under `web/src`. A unit that is a
+`android/settings.gradle.kts` includes, and each directory under `web/src` or `harmony/entry/src/main/ets`. A unit that is a
 module's future home gets the module id even while it still lives in a core path (`server/internal/lark` is `lark`), so
 the list shows how far each module is from its own directory.
 
@@ -359,6 +359,19 @@ Persona Core is a product on its own: a hub built without any module starts, ser
 
 ### Provider seams
 
+For a legacy module moving to the public extension protocol, call `builtinext.RegisterStandard` once from its
+build-tagged file in `server/internal/modules/all`. Keep the program itself on the Go standard library and `sdk/go`
+only. Pass a `builtinext.StandardExtension` literal with `Subcommand`, `Summary` and `Run` for the program entry
+point. Set `Manifest` to the `manifest.json` bytes (including configuration schema and UI contributions) and
+optionally set `Locales` to embedded translation files keyed by language tag. The host replaces only the process
+launch command with `personad <subcommand>`; the package command takes no extra arguments. No per-extension host
+code is needed. New features go directly to the marketplace.
+
+Set `Module` to the switch ID, or omit it for an unconditional build. A switched-off module leaves even a
+marketplace successor dormant at startup. `EnabledByDefault` defaults to false and applies only before the owner
+has made a choice. Official handoff is allowed unless `DisableBuiltinHandoff` is true. A verified official package with the same
+ID can take over the installation and roll back without changing its settings, storage key or installation time.
+
 Some modules are not code the manager runs but a built-in extension's program: `volc` is `personad volc` and `voice`
 is `personad voice`, which the extension host (`internal/extmgr`) starts and which reach the hub only through its API. The core needs two things of
 such a module, and it declares them in `server/internal/builtinext` in its own terms, never as the module's types:
@@ -544,6 +557,14 @@ that edits the list, the check or the guards is itself a core change. The contri
 `server/` (testdata left out), whatever its build constraint or GOOS, so a file only a `persona_core_only` build or one
 platform compiles cannot hide a violation (`TestModuleGuardsSeeEveryBuild` proves it on a fixture).
 
+- **`TestStandardExtensionImports`**: standard built-in extensions under server/extensions/ use only the Go standard
+  library and the public Go SDK, including in tests. They must also work outside the server repository.
+- **`TestExtensionGlueOnlyShrinks`**: remove retired `modapi.Host` methods and `builtinext` package exports from the
+  corresponding lists in `server/internal/archguard/testdata` in the same change. Only the generic `Program` API and
+  `StandardExtension`, `RegisterStandard` and `StandardExtensions` are exempt. Use these instead of a module-specific port.
+- **`TestRootPackageSizeOnlyShrinks`**: the hub and node root packages each have separate limits for source files,
+  test files, source lines and test lines. Subpackages do not count. Move code into its component and run
+  `python3 scripts/ci/lower_baselines.py --only hub-root,node-root` to lower the limits.
 - **`TestCoreImportsNoModule`**: no package outside `internal/modules` imports `internal/modules/…`, except the composition
   roots listed in `testdata/module_roots.txt`, which import only a list: `internal/modules/all` (the manager's) or
   `internal/modules/all/node` (the node's, imported by `internal/nodecmd`). A core package's tests may

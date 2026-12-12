@@ -145,7 +145,7 @@ separately (`backup.DiscoverDevelopment`, the same rules as the helper's invento
 runs on every failure path, including cancellation; a Hub process that dies mid-snapshot
 may leave a staging directory. The next preflight removes it under the backup lock. Snapshot JSON, SQL dumps and file history keep their existing privacy rules.
 
-The host needs Git, Python 3.11+, Node matching `web/package.json`, Go matching `server/go.mod`,
+The host needs Git with cone-mode sparse checkout, Python 3.11+, Node matching `web/package.json`, Go matching `server/go.mod`,
 and compatible `pg_dump`/`pg_restore` tools with access to every included database. The Hub runs the helper with `python3` when it is 3.11 or later, otherwise with the newest
 `python3.14` to `python3.11` on its `PATH`, and says so when there is none; a build tool that is
 not on the service's `PATH` is named in the failure. Their libpq
@@ -203,6 +203,17 @@ The helper resolves the full commit of `refs/heads/main`; a missing `main` branc
 Settings shows `main` and the installed/target commits. A detached private checkout fetches that
 exact object even if the remote advances while building. There are no repository/branch overrides
 or default-branch mappings.
+
+The Hub keeps Git objects in `update/development/repo-cache.git`, separate from the Node's mirrors.
+Each build fetches the pinned commit with up to 1,024 levels of history and checks out the Web and
+server inputs in a new detached worktree. The build holds the cache lock while it uses that worktree
+so a concurrent repair cannot remove its Git objects. The installer discards the build directory after
+staging. The next build prunes its Git registration and rebuilds an unusable cache once. Checking for
+updates still fetches only commit metadata and never waits for the build lock.
+
+The private Web build runs its usual prebuild privacy check against an index of the checked-out
+inputs, captured before dependency installation. Repository hooks, CI and release scans still check
+their original scope, including tracked files outside a sparse checkout.
 
 For Web development only, **Update version** combines the latest `main` candidate and retained
 program backup versions in one selector. **Current commit** and **Latest commit** remain two rows,
@@ -264,8 +275,10 @@ replaces the program and restarts the node, so it can interrupt work. See [node-
 The compile gate runs `npm ci` and `npm run build:development` for Web, generates runtime packages,
 then runs tagged `go build`. Package targets include the Hub's platform, the last known
 OS and architecture of computers across all owners, and the reported platforms of connected
-independent assistants. Machines on the same platform share a build. The Hub also builds
-its own `persona-hub` and `persona-manager` programs. Web assets
+independent assistants. Machines on the same platform share `personad` and `persona-node` builds.
+The Hub builds `persona-manager` only for itself and the platforms of connected independent
+assistants, and `persona-hub` only for itself. The build helper requests a nice increment of 10
+when supported. Its tools inherit that priority; the running Hub does not. Web assets
 are embedded and precompressed. No full tests, vet, mobile builds, release publication or hosted
 CI are required. The development command retains TypeScript, Vite, WebAssembly, localization
 and asset-graph checks, but skips the release's first-screen/idle performance budgets. The
@@ -308,8 +321,10 @@ Writers remain paused across **all** database dumps and the file archive. A dump
 PostgreSQL header and pass `pg_restore --list`. Once the helper saves the effective database
 connections and opens the selected program files, it runs the resume hook or requests and
 waits for the Hub's built-in resume acknowledgement. The open files preserve the selected
-binaries across atomic replacements. Compression, SHA-256 hashing of staged data and programs,
-verification, publication and retention all run with writers resumed under the snapshot lock.
+binaries across atomic replacements. Only after writers resume does the backup helper request
+the same nice increment as the build. It then compresses programs, hashes staged data, verifies
+the snapshot, publishes it and applies retention under the snapshot lock. Executables and the
+history archive use level-one gzip to trade some disk space for faster packing.
 Each private snapshot directory is synced, published and verified before cleanup. Credentials
 remain inside private config/key backups (0700 directories, 0600 files), never in receipts or
 the API. `database-0.dump` is the Hub; subsequent dumps follow sorted manager config paths,
@@ -1235,9 +1250,15 @@ The journal stays on the installation when an upgrade snapshot is restored.
   recovery record is `controlled-upgrade/attempt.json` on the Hub machine. Use the record to identify
   the retained backup and previous programs before taking a recovery action. An update check or backup apply
   cannot clear this condition.
-- The Hub reports `protocol` and `min_app_build` in `/api/v1/health` and `hello`. The protocol major version
-  changes for incompatible changes. Fine-grained capabilities use `features`. Apps record the minimum Hub
-  protocol they support. Old apps ignore the added fields and keep working.
+- The Hub reports `protocol`, `min_client_protocol` and `min_app_build` in non-public health responses and `hello`.
+  A zero floor is off. Features still describe finer capabilities. See [app admission](../protocol/protocol.md#client-capabilities-and-heartbeat).
+  Incompatible apps can still sign in, open the built-in Web app (`/?safe_ui=1`) or `/settings/hub/recovery`,
+  check the Hub version, inspect and verify recovery bundles, apply an available program backup, and download
+  the Android app. Existing permissions and recovery checks still apply. Starting an update or changing its
+  settings requires a compatible client.
+- Changing the app contract drains writes before replacing programs even when database generations stay the same.
+  The edge waits for the old process to exit before activating the new one. Reconnecting apps must pass the new
+  Hub's checks before receiving any events from the previous process.
 - When an old Hub lacks the update APIs, the app shows its version and explains that the Hub must be updated
   on the Hub machine.
 

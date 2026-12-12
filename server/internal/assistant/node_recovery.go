@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/noderecovery"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -480,11 +481,9 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 		var (
 			wokenAny       bool
 			unresumable    []string
-			queued         []string
 			unresumableRef TodoAgent
 			allGone        = true
-			rebootCut      = ev.rebooted // every unresumable Agent is one the reboot cut off
-			rebootMissing  bool          // one of them is not listed again yet
+			report         = noderecovery.NewReport(ev.rebooted)
 			orphanReason   = orphanClosed
 		)
 		for _, a := range plan.active {
@@ -505,25 +504,19 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 					res.Woken++
 					continue
 				}
-				if sendUnknown(err) {
-					// The node may have taken it (send_now_in_doubt: Claude Code shows it queued behind its current
-					// turn). It is not a failure, and a second wake would run twice.
+				if sendUnknown(err) { // queued, not failed: never sent twice (noderecovery.Report.Queued)
 					wokenAny = true
 					res.WakeQueued++
-					queued = append(queued, fmt.Sprintf("%s (wake queued behind the current turn; delivery not confirmed — do not send it again)", item.step))
+					report.Queued(item.step)
 					continue
 				}
 				unresumableRef = item.agent
-				rebootCut = false
+				report.Unresumable(false, true)
 				unresumable = append(unresumable, fmt.Sprintf("%s (auto-wake failed: %v)", item.step, err))
 				continue
 			}
 			unresumableRef = item.agent
-			if !rebootCutOff(ev, item) {
-				rebootCut = false
-			} else if !item.listed {
-				rebootMissing = true
-			}
+			report.Unresumable(noderecovery.CutOff(ev.rebooted, item.listed, item.session), item.listed)
 			why := unresumableReason(item.listed, item.session, ev.rebooted)
 			if item.listed && item.session.TurnError != "" && !proto.SilentTurnKind(item.session.TurnErrorKind) {
 				orphanReason = orphanError
@@ -534,22 +527,14 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 			res.WokenTodos = append(res.WokenTodos, t.ID)
 		}
 		if len(unresumable) == 0 {
-			if len(queued) > 0 {
-				s.logf("node recovery sweep %s: task %s: %s", ev.machine, t.ID, strings.Join(queued, "; "))
+			if len(report.QueuedNotes()) > 0 {
+				s.logf("node recovery sweep %s: task %s: %s", ev.machine, t.ID, strings.Join(report.QueuedNotes(), "; "))
 			}
 			continue
 		}
-		detail := formatRecoverySignalDetail(ev, outageMin, append(unresumable, queued...))
+		detail, rebootCut := report.Detail(formatRecoverySignalDetail(ev, outageMin, append(unresumable, report.QueuedNotes()...)))
 		kind := sigRecovered
-		switch {
-		case rebootCut:
-			// Not "closed, no wake": the reboot took their tabs, and a restart's stop lets the supervisor resume them.
-			detail += "; these Agents were interrupted by the reboot, not closed by the user or for being idle; " +
-				"they can be resumed with agent_send resume: true"
-			if rebootMissing {
-				detail += " (a missing one only once its computer lists it again)"
-			}
-		case allGone:
+		if allGone && !rebootCut {
 			kind = sigOrphaned
 		}
 		sig := superviseSignal{
@@ -745,23 +730,6 @@ func sessionResumableAfterOutage(c proto.Session) bool {
 		return false // a bare 400 is transient, but no automatic wake continues it (turn_error_desync.go)
 	}
 	return true
-}
-
-// rebootCutOff reports whether item is an Agent the node's reboot cut off: listed as interrupted (node/interrupted.go),
-// or not listed again yet, after a reboot, and not stopped by the user, so the supervisor may resume it
-// (proto.StopCause.SupervisorMayResume).
-func rebootCutOff(ev nodeRecoveryEvent, item recoveryTarget) bool {
-	if !ev.rebooted {
-		return false
-	}
-	if !item.listed {
-		return true
-	}
-	cause := proto.StopUnknown
-	if item.session.Capabilities != nil {
-		cause = item.session.Capabilities.StopCause
-	}
-	return item.session.Status == proto.StatusInterrupted && cause.SupervisorMayResume()
 }
 
 func unresumableReason(listed bool, c proto.Session, rebooted bool) string {

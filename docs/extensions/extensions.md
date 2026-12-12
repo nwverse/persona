@@ -294,6 +294,7 @@ Lives at the root of the extension package. Example (a connector for a fictional
 | `node` | No | A program that runs on computers you pick (#1830, `docs/plans/plan-extensions.md` ("Running an extension on selected computers")). `command`: per platform only, `{"darwin-<arch>" \| "linux-<arch>": path}`, same path rules as `runtime`, cannot be `personad`; the platforms listed are the computers it can run on, and every platform's program must be in the package and executable (the hub does not check its own platform). `machines`: the name of the config field that picks computers; this field must be an array of `format: machine`, its `items` must set `x-os`, and only to systems that `command` has a program for (to limit it to one computer, set `maxItems`). `args`, `env`, `rpc`, `http` as in `runtime`; `keep_running`: `lease` (default, stops if the hub hasn't renewed for half an hour) / `always`; `secrets`: names of secrets sent to the computer (must be in `secrets`), the rest stay on the hub only; `permissions`: `network` (host names), `files`, `macos_privacy`, see "Permissions". You can have `node` without `runtime` (if the extension points you contribute don't need a program on the hub). How it runs: see "Programs that run on computers" |
 | `activation_events` | No | `on_startup` / `on_call` / `on_http`, see "When it runs"; with `runtime` the default is `on_call`; `rpc: none` allows only `on_startup` |
 | `contributes` | Yes (except packs) | See "Extension points", at least one item; contributions to an extension point exported by another extension are written `"<extension id>.<extension point id>"`, see "Dependencies, exports and packs" |
+| `conversation_scopes` | No | Object types a page can ask to discuss. Each names this installation's UI contributions, optional quick prompts and allowed operations. Not a permission; requires a hub that understands [scoped workspace collaboration](../../schema/extension/README.md#scoped-workspace-collaboration). |
 | `off_by_default` | No | Contributions that start off when installed (`["ui/github"]`, #2829), see "Turning contributions on and off". Cannot list connectors or channels bound to connectors. Hubs from before this field read manifests strictly, so extensions with it can't be installed there and their marketplace entries are skipped (with a warning): extensions using it need a new hub anyway |
 | `depends`, `exports`, `extension_pack` | No | Extensions depended on, extension points opened to other extensions, members of a pack; see "Dependencies, exports and packs" |
 | `configuration` | No | JSON Schema for the config, limited to the subset below |
@@ -635,12 +636,14 @@ Stable error categories include `permission_denied`, `invalid_params`, `not_foun
 
 #### Uninstall, retention and explicit owner restore
 
-`keep_data=1` atomically detaches business data before removing the installation and its credentials. `keep_data=0` deletes its active/retained business spaces and credentials. A full retention set fails uninstall before deleting either data or credentials. Disable/logout retain business records without making a revoked scope usable. Existing plugin/connector credential stores retain their own revocation behavior and are never restored from business data.
+Uninstall defaults to `keep_data=1` and atomically detaches business data before removing the installation and its credentials. Explicit `keep_data=0` deletes its active and retained business spaces and credentials. A full retention set fails uninstall before deleting either data or credentials. Disable/logout retain business records without making a revoked scope usable. Existing plugin/connector credential stores retain their own revocation behavior and are never restored from business data.
 
 A new same-ID installation gets an empty namespace. It cannot list or read retained data on its own. Only the authenticated owner principal, not a full/paired/answer-only device role, a forged owner header or an extension token, may call:
 
 - `GET /api/v1/extensions/{id}/-/storage/retained`: opaque IDs, retirement times and encoded byte counts only.
 - `POST /api/v1/extensions/{id}/-/storage/restore` with `{source, request_id}`: explicitly bind that exact retained space to the new installation. A changed request or another extension/installation is refused. Actual new data is never overwritten; an untouched empty namespace may be replaced. A lost restore response can be replayed with the same identity and payload.
+
+Spaces retained before the hub recorded providers and versions remain recoverable only through this explicit owner request. They are never attached automatically. New uninstalls record provenance; an unknown or incompatible provider cannot use the legacy restore path.
 
 Restore commits atomically, clears old-installation replay receipts and leaves displaced leases unknown, then replaces the guest so initialization binds the restored space. Failure preserves the retained input and never silently recreates credentials.
 
@@ -1013,6 +1016,43 @@ The schema is `schema/extension/device_relay.schema.json`; the Go SDK exposes `e
 ```
 
 Code: `extmgr/extension_transcription.go`, `assistant/exttranscribe/extension_transcribe.go`, `assistantwire/transcription_rpc.go`.
+
+### Bounded activity reads
+
+An extension that needs one kind of activity, such as hourly counts, can request it without access to whole
+conversations. Declare only the corresponding rows in `permissions.hub`. Each requires its own consent. Neither
+`hub_api` nor `assistant.read`, `agents.read` or `kb.read` grants any of them. There is no HTTP route.
+
+Call `activity.read` with `selector`, `from` and `to` only. For example, with `activity.read:owner_activity`:
+
+```json
+{"selector":"owner_activity","from":"2026-11-01T00:00:00-04:00","to":"2026-11-02T00:00:00-05:00"}
+```
+
+The start is inclusive and the end exclusive. Use RFC 3339 instants, calculated in the owner's time zone. The window
+can cover one local day (23 or 25 hours across daylight saving), or up to 28 local days for `owner_activity`.
+The result carries the same selector, `truncated`, and only the named array. The Go SDK exposes `Hub.ActivityRead`
+with `wire.ActivityReadParams` and `wire.ActivityReadResult` (`schema/extension/activity.schema.json`).
+
+| Explicit grant | Result array | What it contains |
+|---|---|---|
+| `activity.read:owner_activity` | `hours` | Counts of owner messages with a recorded reply wait in visible Persona conversations. Repeated local hours share one count. No text. |
+| `activity.read:owner_words` | `words` | Up to 200 owner-authored messages from visible Persona conversations. |
+| `activity.read:agent_conclusions` | `conclusions` | Up to 150 completed turns from reachable Agents, at most the latest four per Agent. |
+| `activity.read:owner_agent_words` | `agent_words` | The latest 200 verified app sends to Agents. A transcript line is not proof of authorship. |
+| `activity.read:chat_days` | `days` | Up to 200 chat or email day excerpts from the knowledge base. |
+| `activity.read:project_activity` | `projects` | Up to 100 dated timeline entries from live projects. |
+| `activity.read:meeting_minutes` | `meetings` | Up to 10 meetings that started in the window: title, start time, points, decisions and actions only. |
+
+The host excludes Health and sensitive sources even for owner-trusted extensions. It never returns raw events,
+recording audio or transcripts. An archive entry known only to the minute must fit entirely in the window, including
+both occurrences of a repeated minute. Responses are at most 128 KiB of JSON, or 24 KiB for `chat_days` and
+`agent_conclusions`. Check `truncated` before treating the returned set as complete.
+
+An available source with no matches returns an empty array. `kb_disabled` means the owner switched off the knowledge
+base; retrying cannot enable it. `kb_unavailable`, `activity_unavailable` and `assistant_offline` mean a source could
+not be read. A missing grant or retired runtime gets `permission_denied`. Invalid windows, unknown selectors and
+extra parameters get `invalid_params`. Do not fall back to broader reads on older hosts.
 
 ### Assistant conversations (#1288)
 
@@ -2212,7 +2252,11 @@ Private extensions: clone the private repository on the hub machine and install 
 3. **Upgrade**: preview first as well; the version must be higher. The old process stops and the new version starts; if the new version fails to come up within 30 seconds (handshake fails, exits), it automatically rolls back to the old version. Only the current and previous versions' directories are kept. Config and secrets are kept.
 4. **Roll back**: back to the previous version (one step only).
 5. **Toggle**: a disabled extension runs no process and none of its contributions take effect (connectors are removed from the registry); config and secrets are kept.
-6. **Uninstall**: stops the process and deletes the database rows and secrets, the package directory and the data directory (`--keep-data` keeps the data directory); the rows for its contributed connectors in `connector_secrets` and connector settings are deleted too.
+6. **Disable, uninstall or purge.** For people trying an extension, turning it off should be reversible and removing it should not cost them their work.
+   - **Disable** withdraws navigation, pages, widgets, tools and prompt sections, stops the runtime, pauses schedules and sends computers a sync without the program. Configuration, permissions, secrets and data stay in place for re-enable. Offline computers stop on lease expiry and synchronize on reconnect.
+   - **Uninstall** also removes the package, schedule rows, grants, secret bindings and computer installation. The manager keeps business files, backups, detached storage and plain preferences by default (`--keep-data`). Connection, formatted, confirmation and secret-bearing fields, including selected computers, are not restored. Computer-local program directories are not manager backups.
+   - **Reinstall** requires fresh install consent. Before reusing files and preferences, the manager checks the origin, verified signing key (or identical package bytes for unsigned packages) and a non-downgrade in the same major version (also the same minor for 0.x). It checks preferences against the new schema. A mismatch refuses the install without deleting the retained data. Detached storage additionally requires the explicit owner restore described above, with provider and version checked again.
+   - **Purge** (`uninstall --purge`, `keep_data=0` or `keep_data=false`) deletes the manager's data directory, backups, storage spaces and preferences as part of uninstall. Only request it when the owner explicitly chooses deletion.
    Built-in ones and ones from manager.json can't be uninstalled.
    Servers that support cleanup warnings may return `{ok: true, warnings: [...]}`: the extension is uninstalled, but some files still need manual handling as indicated. The web marketplace and admin page keep the full result and refresh only after it is dismissed; the CLI keeps its success output and exit code and writes each warning to stderr. Old responses without warnings are handled as usual; cleanup warnings must not be treated as an uninstall failure and retried. The iOS / Mac market extension page (#4819) also counts it as uninstalled: an **Uninstalled** sheet lists every warning (selectable, so it can be copied) and closes only on **OK**, with no toast; for screenshots use `-tab settings -openMarketExtension <market>/<extension> -showRemovalWarnings YES`. Android shows the same result on both its catalog and installed-extension pages: the nonblank warnings stay in a sheet that closes only on **OK**, with no success toast; **Copy warnings** goes through the shared copy helper, and an empty result adds no dialog.
 
@@ -2435,6 +2479,15 @@ assistant's refusals and unavailable responses.
   cold switch is pending. A compiled module that is off keeps its canonical address and can be enabled through
   the existing Modules settings API. An approved package retains the extension's identity and domain settings
   permissions. A dormant address shows its module switch while its extension settings are held.
+- `effective` answers whether the selected assistant can use the capability now. A ready item has `usable: true`,
+  `state: ready` and `next_action: none`. Other items include one `reason_code`, a localized `reason` and a suggested
+  `next_action`. Reading the catalog never enables anything, grants access or changes settings. Older assistants omit
+  `effective`; the hub's `hello.features` cannot establish an individual assistant's permissions or device status.
+  A saved cold switch that has not loaded yet needs a restart. A still-running capability remains usable until a
+  pending disable takes effect. An approved extension can supply a missing or rejected built-in module, but its own
+  permissions, setup and runtime still apply. Read-only settings alone do not prevent use. A sole registered connection
+  can block its provider; an optional connection or subscription does not disable unrelated functions. Only a reported
+  offline dependency or an all-offline set of required computers calls for connecting a device.
 - `contributions` describes declarations and reports names only in detail. The detail's section references
   identify the settings that own connection, routing and configuration. All writes go through those settings.
 - A collection read that cannot produce complete catalog counts answers 503. A detail can still open when an
@@ -2622,7 +2675,7 @@ personad extension contributions <id>                Each contribution and its s
 personad extension contribution <id> <point>/<cid> on|off   Turn a single contribution on or off (for a connector, this is the connector's switch)
 personad extension config <id> key=value …           Values that parse as JSON are taken as JSON, otherwise as text; key= deletes the entry
 personad extension secret <id> <name> [--delete]     The value is read from stdin (not echoed in a terminal; first line from a pipe), never as a command-line argument; an empty one is refused (--delete removes it)
-personad extension uninstall <id> [--keep-data] [--cascade] [--members]   --members: also uninstall a bundle's members
+personad extension uninstall <id> [--keep-data | --purge] [--cascade] [--members]   --members: also uninstall a bundle's members
 personad extension market list                       Registered marketplaces: id, name, extension count, signing, address (the official one is marked "official")
 personad extension market add <spec> [--token | --token-from=<marketplace id>] [--key=ed25519:… …]
                                                      --token: read the token from stdin; --token-from: use the token of that registered marketplace (not shown);
@@ -3315,7 +3368,7 @@ The `-` endpoints below exist only when `features` in `/health` and hello includ
 | `POST /api/v1/extensions/{id}/-/upgrade` `{preview_id, permissions_digest?}` | Same as above | Needs the digest when permissions grow |
 | `POST /api/v1/extensions/{id}/-/rollback` | Same as above | Restores the previous package version, or the yielded compiled-in built-in predecessor on the anchored and anchor-less hand-off paths (#16263); 400 `rollback_failed` when no rollback is accepted (no previous version, `remote:` source, attached package, identity problem, or a build without the built-in). The detail's `rollback` object reports the same decision and the target version (#21926) |
 | `POST /api/v1/extensions/{id}/-/attach` `{source}`, `POST …/{id}/-/detach` | Same as above | Returns the details; a refusal is 400 `attach_failed` / `detach_failed` with the reason. See "Attaching an installed package" |
-| `DELETE /api/v1/extensions/{id}/-/` `?keep_data=1` | Same as above | |
+| `DELETE /api/v1/extensions/{id}/-/` `?keep_data=1` | Same as above | Omit or send `1`/`true` to keep data. Explicit `0`/`false` purges. |
 | `/api/v1/admin/extensions…` | Admin UI sessions | The same preview / install / upgrade / rollback / uninstall / switch, plus browser upload; see [admin.md](../operations/admin.md) ("API") |
 | Any `/api/v1/extensions/{id}/{path…}` | Full-access devices | HTTP forwarded to the extension (WebSocket too), with the app's `Authorization` and `token` removed and the caller's identity added (see below); on-demand extensions are started first |
 
@@ -6152,7 +6205,7 @@ The cases run in order, and each starts from the state the one before leaves. Wh
 9. **Downgrade.**
    - Run this before case 8's last step, while the last upgrade succeeded: an automatic rollback leaves no version to go back to. So after step 3, run `personad extension rollback github`: it goes back to B, with the takeover and the extension's settings kept. A rollback also takes back the permissions granted to C, so C now waits for you again rather than coming back by itself. Confirm C once more as in step 3, then go on with step 4.
    - To go further back, once case 8 is done:
-     1. Turn its auto-upgrade switch off and record a sandbox choice (`personad extension sandbox github off`). Then uninstall it (`--keep-data` keeps only its data directory). The hub's own comes back. Its sandbox choice, upgrade notes and the skipped version D go; its auto-upgrade switch stays off.
+     1. Turn its auto-upgrade switch off and record a sandbox choice (`personad extension sandbox github off`). Then uninstall it with `--purge` to test a fresh install from a different source. The hub's own comes back. Its sandbox choice, upgrade notes and the skipped version D go; its auto-upgrade switch stays off.
      2. Install an older package with `file:`, and run `personad extension sandbox github off`.
      3. It starts with only what the hub keeps by id, as in case 6: its own settings, `proxy` and `host` are gone.
      4. Set `proxy` again.

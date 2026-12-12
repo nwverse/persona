@@ -50,6 +50,7 @@ searchindex           8    # embeds platform.Base, platform.Routes
 suggestnext           8    # embeds platform.Base
 task/routes           8    # embeds platform.Base, platform.Routes
 infotag               7    # embeds platform.Base, platform.SessionLookup
+missingreply          7    # embeds platform.Base, platform.SessionLookup
 northstar             6    # embeds platform.Base, platform.Routes
 notifylog             6    # embeds platform.Base, platform.Routes
 ownerstyle            6    # embeds platform.Base, platform.Routes
@@ -66,6 +67,7 @@ todo/categories       4    # embeds platform.Base, platform.Routes
 workouts              4    # embeds platform.Base, platform.Routes
 botmuxowner           3    # embeds platform.Base, platform.Routes
 convattention         3    # embeds platform.Base, platform.SessionLookup
+dictationsocket       3    # embeds nothing
 exttranscribe         3    # embeds platform.Base
 memorymerge           3    # embeds platform.Base
 ownerwords            2    # embeds nothing
@@ -76,5 +78,6 @@ agentdays             1    # embeds platform.Base
 livecalls             1    # embeds platform.Base, platform.Routes
 platform.Routes       1    # the assistant's HTTP mux, as a component serves its own routes on it
 platform.Request      1    # what the request in front of the assistant says (its language)
+questionreads         1    # embeds platform.Base, platform.Routes
 savedplaces           0    # embeds platform.Base, platform.Routes
 settings              0    # embeds labsHost, tierHost, toolHost, approvalHost

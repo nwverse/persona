@@ -1,12 +1,12 @@
 // Studio workbench topbar (Global Search, Region Picker, Scene rail, Preview Device vs Editing Scope strip,
 // Copy-with-Diff Dialog, History & Restore All, Zoom & X-Ray).
-import { Suspense } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { lazyPage } from "../../../lib/lazy-page";
 import { uIPlacementScope, type UIPlacementScope } from "../../../lib/ui-placements-wire";
-import { Icon } from "../../../ui/icons";
+import { Icon, type IconName } from "../../../ui/icons";
 import { setTheme } from "../../theme";
-import { WORKBENCH_DOMAINS } from "../interface-layout-catalog";
+import { WORKBENCH_DOMAINS, type WorkbenchScene } from "../interface-layout-catalog";
 import { COPY_TARGET_OPTIONS } from "../interface-layout-model";
 import { HistoryPopover } from "./HistoryPopover";
 import { RestoreAllDialog } from "./RestoreAllDialog";
@@ -19,7 +19,23 @@ import {
 } from "./useWorkbenchNavigation";
 import { WorkbenchSearch } from "./WorkbenchSearch";
 
-const WORKBENCH_SCENES = ["chat", "files", "terminal", "inbox", "overview", "tasks", "agents"] as const;
+const PRIMARY_SCENES: readonly WorkbenchScene[] = [
+  "chat",
+  "files",
+  "terminal",
+  "inbox",
+  "overview",
+  "tasks",
+  "agents",
+];
+
+const SECONDARY_SCENES: readonly { id: WorkbenchScene; icon: IconName }[] = [
+  { id: "messages", icon: "chat" },
+  { id: "schedules", icon: "clock" },
+  { id: "devices", icon: "machine" },
+  { id: "spaces", icon: "layers" },
+  { id: "web_preview", icon: "web" },
+];
 
 const CopyDiffDialog = lazyPage(() =>
   import("./CopyDiffDialog").then((m) => m.CopyDiffDialog),
@@ -166,6 +182,37 @@ export function WorkbenchToolbar({
   const editingLabel = scopeLabelFor(editingScope);
   const previewLabel = previewLabelFor(previewHost, previewViewport);
 
+  const [moreScenesOpen, setMoreScenesOpen] = useState(false);
+  const moreScenesRef = useRef<HTMLDivElement>(null);
+  const activeSecondaryScene = SECONDARY_SCENES.find((entry) => entry.id === scene);
+
+  useEffect(() => {
+    if (!moreScenesOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (moreScenesRef.current && target && !moreScenesRef.current.contains(target)) {
+        setMoreScenesOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setMoreScenesOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [moreScenesOpen]);
+
+  useEffect(() => {
+    setMoreScenesOpen(false);
+  }, [scene]);
+
   return (
     <div className="uil-workbench-topbar" data-testid="uil-workbench-topbar">
       {/* Row 1 — Global Search, Active Region Picker & Scene Rail */}
@@ -224,9 +271,9 @@ export function WorkbenchToolbar({
 
           <span className="uil-divider" aria-hidden="true" />
 
-          {/* Scene switcher rail */}
+          {/* Scene switcher rail + compact secondary scenes menu */}
           <div className="uil-scene-tabs" role="group" aria-label={t("settings-ui-layout.scene_group_aria")}>
-            {WORKBENCH_SCENES.map((sc) => (
+            {PRIMARY_SCENES.map((sc) => (
               <button
                 key={sc}
                 type="button"
@@ -238,6 +285,62 @@ export function WorkbenchToolbar({
                 {t(`settings-ui-layout.scene_${sc}`)}
               </button>
             ))}
+          </div>
+
+          <div className="uil-locate-wrap" ref={moreScenesRef}>
+            <button
+              type="button"
+              className="uil-region-trigger"
+              data-testid="uil-scene-more-trigger"
+              data-active={activeSecondaryScene ? "true" : undefined}
+              aria-expanded={moreScenesOpen}
+              aria-haspopup="listbox"
+              aria-label={t("settings-ui-layout.scene_more_aria")}
+              onClick={() => setMoreScenesOpen((open) => !open)}
+            >
+              {activeSecondaryScene && (
+                <Icon name={activeSecondaryScene.icon} size={12} stroke={1.9} className="text-accent-ink" />
+              )}
+              <span>
+                {activeSecondaryScene
+                  ? t(`settings-ui-layout.scene_${activeSecondaryScene.id}`)
+                  : t("settings-ui-layout.scene_more_trigger")}
+              </span>
+              {!activeSecondaryScene && <span className="uil-region-trigger-count">{SECONDARY_SCENES.length}</span>}
+              <Icon name="chevron" size={11} stroke={2} />
+            </button>
+            {moreScenesOpen && (
+              <div
+                className="uil-locate-menu uil-host-menu"
+                role="listbox"
+                data-testid="uil-scene-more-menu"
+                aria-label={t("settings-ui-layout.scene_more_aria")}
+              >
+                <div className="uil-locate-group-label">{t("settings-ui-layout.scene_more_menu_title")}</div>
+                {SECONDARY_SCENES.map((entry) => {
+                  const selected = scene === entry.id;
+                  return (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      data-scene-btn={entry.id}
+                      data-active={selected ? "true" : undefined}
+                      className="uil-locate-item"
+                      onClick={() => {
+                        setScene(entry.id);
+                        setMoreScenesOpen(false);
+                      }}
+                    >
+                      <Icon name={entry.icon} size={13} stroke={1.8} />
+                      <span className="uil-locate-item-label">{t(`settings-ui-layout.scene_${entry.id}`)}</span>
+                      {selected && <Icon name="check" size={12} stroke={2.2} />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
 
