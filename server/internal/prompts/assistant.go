@@ -962,16 +962,20 @@ type SuperviseEntry struct {
 
 // SuperviseTodoReady describes an open, unstarted to-do ready to advance once all of its after prerequisites are met.
 type SuperviseTodoReady struct {
-	PartOf    string                  // parent request to-do id (when set)
-	Notes     string                  // saved notes / launch instructions on the ready to-do
-	Satisfied []SupervisePrerequisite // satisfied prerequisites, with any merged PR URLs
+	PartOf string // parent request to-do id (when set)
+	Notes  string // saved notes / launch instructions on the ready to-do
+	// Satisfied lists the resolved prerequisites, with any merged PR URLs. When Delivered is true, the entries are
+	// supervisor-accepted but still in owner user_check (Reason "user_check"): an advisory to prepare/advance, never
+	// proof the owner passed verification.
+	Satisfied []SupervisePrerequisite
+	Delivered bool // true for the non-strict "delivered, awaiting owner verification" round (#29998)
 }
 
 // SupervisePrerequisite is one satisfied after prerequisite carried on a todo_ready wake.
 type SupervisePrerequisite struct {
 	ID        string
 	Title     string
-	Reason    string // "done" or "pr_merged"
+	Reason    string // "done", "pr_merged" or "user_check"
 	MergedPRs []string
 }
 
