@@ -105,7 +105,7 @@ func TestAskUserWithdrawNoWaitOwnCardCancelsWithoutDuplicateRelay(t *testing.T) 
 	ft := newFleetTest(t)
 	preparedTestConversation(ft)
 
-	text, err := ft.s.toolAskUser(context.Background(), "mac", "s1", json.RawMessage(`{"why_owner":"priority","wait":false,"questions":[{"header":"Merge","question":"Merge the PR now?","options":[{"label":"Merge"},{"label":"Wait"}]}]}`))
+	text, err := ft.s.toolAskUser(context.Background(), "mac", "s1", json.RawMessage(`{"why_owner":"priority","prior_decision":"none","new_context":"new case","wait":false,"questions":[{"header":"Merge","question":"Merge the PR now?","recommend":"Merge","options":[{"label":"Merge"},{"label":"Wait"}]}]}`))
 	if err != nil {
 		t.Fatalf("ask_user wait:false: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 	t.Run("resumable ask_user wait:false keeps restart behavior without invalidation notice", func(t *testing.T) {
 		ft := newFleetTest(t)
 		preparedTestConversation(ft)
-		_, err := ft.s.toolAskUser(context.Background(), "mac", "s1", json.RawMessage(`{"why_owner":"priority","wait":false,"questions":[{"question":"Keep pending across restart?","options":[{"label":"Yes"},{"label":"No"}]}]}`))
+		_, err := ft.s.toolAskUser(context.Background(), "mac", "s1", json.RawMessage(`{"why_owner":"priority","prior_decision":"none","new_context":"new case","wait":false,"questions":[{"question":"Keep pending across restart?","recommend":"Yes","options":[{"label":"Yes"},{"label":"No"}]}]}`))
 		if err != nil {
 			t.Fatal(err)
 		}

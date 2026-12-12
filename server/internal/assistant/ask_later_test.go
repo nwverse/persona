@@ -200,8 +200,8 @@ func TestAskUserNoWaitCardStaysWhenTheUserWritesInTheChat(t *testing.T) {
 // With several questions, the message lists each answer given and says the others got none.
 func TestAskUserNoWaitSaysWhichQuestionsGotNoAnswer(t *testing.T) {
 	e := newAskTodoEnv(t, nil)
-	ix, _ := e.askLater(`{"why_owner":"priority","wait":false,"questions":[{"question":"Merge?","options":[{"label":"Yes"},{"label":"No"}]},` +
-		`{"question":"Tag it?","options":[{"label":"Yes"},{"label":"No"}]}]}`)
+	ix, _ := e.askLater(`{"why_owner":"priority","prior_decision":"none","new_context":"new case","wait":false,"questions":[{"question":"Merge?","recommend":"Yes","options":[{"label":"Yes"},{"label":"No"}]},` +
+		`{"question":"Tag it?","recommend":"Yes","options":[{"label":"Yes"},{"label":"No"}]}]}`)
 	e.mustEnd(ix.ID, `{"answers":{"Tag it?":"No"}}`)
 	got := e.told("c1x1x1")
 	if len(got) != 1 || !strings.Contains(got[0], "Tag it? → No") || strings.Contains(got[0], "Merge? →") || !strings.Contains(got[0], "没有答") {

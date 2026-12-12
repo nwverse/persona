@@ -2234,7 +2234,7 @@ var silentSupervisionFinish = json.RawMessage(`{"visibility":"silent","summary":
 
 // ownerDecision is a needs_user review a decision the owner can answer (#3804).
 func ownerDecision(todoID string) json.RawMessage {
-	raw, _ := json.Marshal(map[string]any{"todo_id": todoID, "verdict": "needs_user", "why_owner": "only_owner_knows",
+	raw, _ := json.Marshal(map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": todoID, "verdict": "needs_user", "why_owner": "only_owner_knows",
 		"reason": "两版公告选哪一版", "recommend": "A 版", "cost_of_waiting": "公告晚一天发",
 		"options": []map[string]string{{"label": "A 版", "leads_to": "今天发 A 版"}, {"label": "B 版", "leads_to": "今天发 B 版"}}})
 	return raw

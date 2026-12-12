@@ -120,7 +120,7 @@ func TestCardLinksTaskEscalation(t *testing.T) {
 	e.raise(ix)
 	e.noticeWith("lead1", "interaction_id="+ix.ID)
 	links := []visualLink{{Label: "Search", URL: "https://example.com/search"}, {Label: "API", URL: "https://example.com/api"}}
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "Owner choice", "recommend": "Allow", "links": links}); err != nil {
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": e.todo.ID, "reason": "Owner choice", "recommend": "Allow", "links": links}); err != nil {
 		t.Fatal(err)
 	}
 	shown := e.lastShown(ix.ID)

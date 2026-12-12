@@ -92,7 +92,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 	needsLarkLayer(t)
 	r := newToolResults(t, "task_review")
 	rollout := func() map[string]any {
-		return map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"}
+		return map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"}
 	}
 	r.run("needs_user, a Lark card and a push", func(t *testing.T) (string, error) {
 		s, f, todo, _, _ := conclusionService(t, false)
@@ -210,7 +210,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 			bg := withBackgroundBG1(t, s, f)
 			wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "legacy-review"})
 			waitFor(t, "the background supervisor's message", func() bool { return len(f.noticesTo(bg)) == 1 })
-			raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "needs_user",
+			raw, _ := json.Marshal(map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": todo.ID, "verdict": "needs_user",
 				"why_owner": "priority", "reason": "Roll out to 10% first or to everyone", "recommend": "10% first",
 				"options": []map[string]string{{"label": "10% first", "leads_to": "a day of watching before everyone gets it"},
 					{"label": "Everyone now", "leads_to": "ships today, a bad build reaches everyone"}},
@@ -257,7 +257,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 				{ID: "i2", Role: "user", Kind: proto.KindText, Text: "Yes, enable it right after maintenance.", TS: askedAt.Add(time.Second)},
 			}}, nil
 		})
-		return reviewErr(s, todo.ID, map[string]any{"verdict": "needs_user", "why_owner": whyPriority,
+		return reviewErr(s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "why_owner": whyPriority,
 			"reason": "Should we enable the daily schedule after the maintenance window?", "recommend": "Enable",
 			"cost_of_waiting": "Delays schedule.",
 			"options":         []map[string]string{{"label": "Enable", "leads_to": "Starts daily run."}, {"label": "Hold", "leads_to": "Stays manual."}}})
@@ -265,7 +265,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 	r.run("needs_user that is no decision", func(t *testing.T) (string, error) {
 		s, f, todo := newSupervisedService(t)
 		waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-		return reviewErr(s, todo.ID, map[string]any{"verdict": "needs_user", "note": "等用户恢复工具权限"})
+		return reviewErr(s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "note": "等用户恢复工具权限"})
 	})
 	r.run("needs_user without its reason", func(t *testing.T) (string, error) {
 		s, f, todo := newSupervisedService(t)

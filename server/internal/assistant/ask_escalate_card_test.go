@@ -154,7 +154,7 @@ func testAskEscalateDropsDeferredReviewerRetry(t *testing.T, legacy bool) {
 	if _, handled, err := s.logicalCall(wakeCtx, "server", DeviceAssistantSend, params); err != nil || !handled {
 		t.Fatalf("queue reviewer retry: handled=%v err=%v", handled, err)
 	}
-	if _, err := runJSON(t, s, wake.To, "ask_escalate", map[string]any{"interaction_id": ix.ID, "reason": "Owner choice"}); err != nil {
+	if _, err := runJSON(t, s, wake.To, "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "interaction_id": ix.ID, "reason": "Owner choice"}); err != nil {
 		t.Fatal(err)
 	}
 	active := activatePair(t, database)
@@ -228,7 +228,7 @@ func TestAskEscalateCardChecksCurrentReviewer(t *testing.T) {
 			e.s.ixMapLocked()[ix.ID] = p
 			e.s.fleet.mu.Unlock()
 			for _, sel := range []string{"interaction_id", "todo_id"} { // a card's id passed as todo_id is held to the same checks
-				if _, err := runJSON(t, e.s, tc.caller, "ask_escalate", map[string]any{sel: ix.ID, "reason": "Owner choice"}); err == nil || !strings.Contains(err.Error(), want) {
+				if _, err := runJSON(t, e.s, tc.caller, "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", sel: ix.ID, "reason": "Owner choice"}); err == nil || !strings.Contains(err.Error(), want) {
 					t.Fatalf("escalation refusal with %s = %v, want %q", sel, err, want)
 				}
 			}

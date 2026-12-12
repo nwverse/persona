@@ -85,7 +85,7 @@ func TestLarkSupervisedTerminalDialog(t *testing.T) {
 	if len(e.f.appParams(AppFeishu, FeishuPost)) != 0 || e.pushesOf(id) != 0 {
 		t.Fatal("the owner got the terminal card without an escalation")
 	}
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "The reader needs to choose the edition."}); err != nil {
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "The reader needs to choose the edition."}); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "owner's Lark card", func() bool { return len(e.f.appParams(AppFeishu, FeishuPost)) > 0 })

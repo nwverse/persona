@@ -146,7 +146,7 @@ func TestNeedsUserReviewKeepsTheDecisionFields(t *testing.T) {
 	} {
 		s, f, todo, _, _ := conclusionService(t, false)
 		waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-		args := map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"}
+		args := map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"}
 		for k, v := range c.args {
 			args[k] = v
 		}

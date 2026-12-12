@@ -4277,7 +4277,7 @@ func directionFilingSetSessions(e *todoEventEnv, extra ...proto.Session) {
 }
 
 func releaseDecision() map[string]any {
-	return map[string]any{
+	return map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":   "needs_user",
 		"why_owner": "priority",
 		"reason":    "When should we ship?",

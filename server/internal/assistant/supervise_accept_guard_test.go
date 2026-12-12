@@ -165,7 +165,7 @@ func TestAcceptGuardAllowsNeedsUser(t *testing.T) {
 	ctx := context.Background()
 
 	// needs_user with a decision the owner can answer.
-	raw := reviewRaw(t, todo.ID, map[string]any{
+	raw := reviewRaw(t, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": "needs_user", "why_owner": "only_owner_knows",
 		"reason": "评测没有定论，下一步选哪个方向", "recommend": "再做一轮",
 		"options": []map[string]string{
