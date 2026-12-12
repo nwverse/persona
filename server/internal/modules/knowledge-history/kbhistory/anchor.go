@@ -730,8 +730,10 @@ func (d *historyDriver) gatherAnchorPage(ctx context.Context, search *historyAnc
 				if a.Chat != "" && a.Position != "" {
 					search.noteTouched(a.Chat)
 				}
-				if cache.addAnchor(a) || y.Periods[idx].Hits == 0 {
+				if cache.addAnchor(a) {
 					y.noteNewHit(a, idx)
+				} else if j := y.periodIndexAt(historyAnchorAt(a)); j >= 0 && y.Periods[j].Hits == 0 {
+					y.Periods[j].Hits = 1
 				}
 			}
 			switch {
