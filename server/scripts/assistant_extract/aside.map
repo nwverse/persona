@@ -18,9 +18,10 @@
 #   use through the Service's atomic pointer and CompareAndSwap, so a Service a test builds as a literal gets one too),
 #   the Service field's type asideRef (declared there, so service.go gains no import), the adapter asideHost over
 #   platform.Base and platform.Routes with the Service in a field, and the forwarder DeviceAssistantAside, which
-#   logical_calls.go names. service.go's two edited lines: the field asideAnnounced becomes asideComp, the component's
-#   pointer, and New calls s.asides().Routes(). The locals named aside in aside_policy.go and aside_test.go are named
-#   side, so none hides the new import.
+#   logical_calls.go names. service.go's three edited lines: the field asideAnnounced becomes asideComp, the
+#   component's pointer, with its comment, and New calls s.asides().Routes(). The locals named aside in aside_policy.go
+#   and aside_test.go are named side (the bool aside_test.go declares beside a slice named side is isSide), so none
+#   hides the new import.
 # - Host.DirectionMachine is narrowed from the root's (ctx, cfg, id) to (ctx, id): the adapter reads the settings at
 #   each call, so Settings stays out of the Host.
 # - The origin read of asideEligible, which locked the root's originBook, becomes Host.OriginOf (ok false when the

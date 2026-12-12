@@ -45,8 +45,8 @@ func TestAsideInheritsToolsAndCaller(t *testing.T) {
 	if !slices.Equal(side, main) || !slices.Contains(side, "agent_start") || !slices.Contains(side, "interaction_answer") {
 		t.Fatalf("side tools differ from source: side=%v source=%v", side, main)
 	}
-	if parent, side, err := s.asideAuthority(ctx, "server", "side1", OriginAside); err != nil || !side || parent != "main1" {
-		t.Fatalf("source authority = %q %v %v", parent, side, err)
+	if parent, isSide, err := s.asideAuthority(ctx, "server", "side1", OriginAside); err != nil || !isSide || parent != "main1" {
+		t.Fatalf("source authority = %q %v %v", parent, isSide, err)
 	}
 	// Both entry points may use ordinary mutable tools. Agent dispatch attribution is tested separately.
 	for _, entry := range []string{"Tool", "MCP"} {
