@@ -172,14 +172,15 @@ const (
 	HubAssistantSessionPlaces = "assistant_session_places"
 	// HubStyleCards answers style.resolve, style.current, style.propose and style.proposal (tone cards, scopes
 	// style.read and style.write; docs/extensions/extensions.md "Tone cards (style.*)").
-	HubStyleCards   = "style_cards"
-	HubAppointments = "appointments"
+	HubStyleCards       = "style_cards"
+	HubAppointments     = "appointments"
+	HubAppointmentCalls = "appointment_calls"
 )
 
 // HubCapabilities are this hub's.
 func HubCapabilities() []string {
 	return []string{HubInboxGroup, HubInboxGroupState, HubToolImages, HubToolViews, HubReleaseEntities,
-		HubMemoryApplicability, HubMemoryApplicabilityReincluded, HubAssistantSessionPlaces, HubStyleCards, HubAppointments}
+		HubMemoryApplicability, HubMemoryApplicabilityReincluded, HubAssistantSessionPlaces, HubStyleCards, HubAppointments, HubAppointmentCalls}
 }
 
 // ExtensionInfo is the plugin as the hub installed it.

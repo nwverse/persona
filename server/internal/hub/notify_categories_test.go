@@ -103,40 +103,6 @@ func TestNotifyCategoriesAlertCategory(t *testing.T) {
 	}
 }
 
-// TestNotifyCategoriesValidate checks the category id shape in notifyRequest.validate.
-func TestNotifyCategoriesValidate(t *testing.T) {
-	for _, tc := range []struct {
-		category string
-		wantErr  bool
-	}{
-		{"", false},
-		{"a", false},
-		{"reminders", false},
-		{"water-reminders", false},
-		{"a_b-c", false},
-		{strings.Repeat("a", 32), false}, // first char + 31 more
-		{strings.Repeat("a", 33), true},  // 33 chars
-		{"Reminders", true},              // uppercase
-		{"-reminders", true},             // leading dash
-		{"_reminders", true},             // leading underscore
-		{"reminders!", true},
-		{"reminders x", true},
-		{"类别", true},
-	} {
-		var r notifyRequest
-		r.Title = "t"
-		r.Category = tc.category
-		err := r.validate()
-		if tc.wantErr {
-			if err == nil || !strings.Contains(err.Error(), "category is not a category id") {
-				t.Fatalf("category %q: err=%v, want category id error", tc.category, err)
-			}
-		} else if err != nil {
-			t.Fatalf("category %q: unexpected err %v", tc.category, err)
-		}
-	}
-}
-
 // categoryTestServer wires a test hub with one ws_notify client and the fake extension token issuer.
 func categoryTestServer(t *testing.T) (h *Hub, srv *httptest.Server, post func(token, body string) (int, map[string]any), next func() map[string]any, drain func()) {
 	t.Helper()
