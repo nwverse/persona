@@ -8915,25 +8915,37 @@ var ModelRoles = []string{"user", "assistant"}
 // protocol's standard no-thinking encoding; minimal is for protocols that express it, while low through max select a
 // level. The hub applies the model and provider catalog's compatibility rules and omits the result's effort when the
 // requested value cannot take effect.
+// A value this side does not know keeps its raw string and is not Valid.
+type ModelEffort string
+
 const (
-	ModelEffortOff     = "off"
-	ModelEffortMinimal = "minimal"
-	ModelEffortLow     = "low"
-	ModelEffortMedium  = "medium"
-	ModelEffortHigh    = "high"
-	ModelEffortXhigh   = "xhigh"
-	ModelEffortMax     = "max"
+	ModelEffortOff     ModelEffort = "off"
+	ModelEffortMinimal ModelEffort = "minimal"
+	ModelEffortLow     ModelEffort = "low"
+	ModelEffortMedium  ModelEffort = "medium"
+	ModelEffortHigh    ModelEffort = "high"
+	ModelEffortXhigh   ModelEffort = "xhigh"
+	ModelEffortMax     ModelEffort = "max"
 )
 
 // ModelEfforts are the values of ModelEffort, in order.
-var ModelEfforts = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+var ModelEfforts = []ModelEffort{ModelEffortOff, ModelEffortMinimal, ModelEffortLow, ModelEffortMedium, ModelEffortHigh, ModelEffortXhigh, ModelEffortMax}
+
+// Valid reports whether v is one of ModelEfforts.
+func (v ModelEffort) Valid() bool {
+	switch v {
+	case ModelEffortOff, ModelEffortMinimal, ModelEffortLow, ModelEffortMedium, ModelEffortHigh, ModelEffortXhigh, ModelEffortMax:
+		return true
+	}
+	return false
+}
 
 // ModelCandidate: one candidate model of model.complete with its optional reasoning effort. The models are tried in
 // list order, as with the legacy models field.
 type ModelCandidate struct {
 	// A model id offered by a provider the user configured in Settings › Model providers.
-	Model  string `json:"model"`
-	Effort string `json:"effort,omitempty"`
+	Model  string      `json:"model"`
+	Effort ModelEffort `json:"effort,omitempty"`
 }
 
 // ModelCompleteParams: model.complete (models): one answer to a conversation that starts and ends with the user's
@@ -8959,8 +8971,8 @@ type ModelCompleteParams struct {
 	// data {model}, nothing sent). One candidate that fails answers with its own error; when two or more all fail the
 	// error is model_candidates_failed. timeout_seconds bounds each candidate; the whole call stops at 600 seconds. The
 	// user can switch these lists off (the result then has no candidate) or replace them with a list of their own
-	// (candidate names the user's model) on the extension's purpose in Settings › Model configuration. Without models
-	// the call runs on the purpose's model, as it always did; a hub older than this field answers invalid_params
+	// (candidate names the user's model) on the extension's purpose in Settings › Model configuration. Without either
+	// list or a user override the call runs on the purpose's model; a hub older than this field answers invalid_params
 	// (unknown field "models").
 	Models []string `json:"models,omitempty"`
 	// Ordered candidate models with an optional per-candidate effort (hub capability model_candidate_effort). It is
@@ -8990,14 +9002,14 @@ type ModelCompleteResult struct {
 	Model string `json:"model"`
 	// end_turn, or max_tokens when the answer was cut off.
 	StopReason string `json:"stop_reason"`
-	// What the call spent; with models, every attempt's requests together.
+	// What the call spent; including every candidate attempt.
 	Usage ModelUsage `json:"usage"`
-	// With models (or the user's own list): the candidate that answered.
+	// The model that answered from models, candidates or the user's own list.
 	Candidate string `json:"candidate,omitempty"`
 	// Only for a request that used candidates and whose answering candidate named an effort: the effective reasoning
 	// level for that call after the model and provider capability rules. Omitted when that candidate named no effort or
 	// the requested value could not take effect. Never added to a legacy models response.
-	Effort string `json:"effort,omitempty"`
+	Effort ModelEffort `json:"effort,omitempty"`
 	// The candidates that failed before it, in order.
 	Attempts []ModelAttempt `json:"attempts,omitempty"`
 }
@@ -9009,9 +9021,9 @@ type ModelAttempt struct {
 	// Only for a request that used candidates and this failed candidate named an effort: the effective reasoning level
 	// for its attempt. Omitted when it named no effort, could not be called, or the requested value could not take
 	// effect.
-	Effort  string `json:"effort,omitempty"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Effort  ModelEffort `json:"effort,omitempty"`
+	Code    string      `json:"code"`
+	Message string      `json:"message"`
 	// model_paused: when its connection lets go, an RFC 3339 time.
 	Until   string     `json:"until,omitempty"`
 	Seconds float64    `json:"seconds"`
