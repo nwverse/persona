@@ -30,7 +30,8 @@ import (
 // Either way WriteHistory judges every message again by the selection: the read only bounds what it is handed.
 
 // step makes the chat's next call; done: the chat needs none any more.
-func (d *historyDriver) step(ctx context.Context, w historyWork) (bool, error) {
+func (d *historyDriver) step(ctx context.Context, work *historyWork) (bool, error) {
+	w := *work
 	e, err := d.eng(ctx)
 	if err != nil {
 		return false, halt(false, "kb_unavailable")
@@ -39,6 +40,10 @@ func (d *historyDriver) step(ctx context.Context, w historyWork) (bool, error) {
 	if err != nil {
 		return false, halt(true, "state_unreadable", "chat", historyHash(d.key, w.chat.FiledAs, w.chat.ID))
 	}
+	defer func() {
+		work.retryAt = st.RetryAt
+		work.retrying = st.Retries > 0
+	}()
 	if st.Finished() {
 		return true, nil
 	}
@@ -61,7 +66,9 @@ func (d *historyDriver) step(ctx context.Context, w historyWork) (bool, error) {
 			}
 		}
 		if st.Positions != nil {
-			return d.stepPositional(ctx, e, w, &st)
+			done, err := d.stepPositional(ctx, e, w, &st)
+			work.verified = err == nil && st.State == kb.HistoryRunning && st.Retries == 0
+			return done, err
 		}
 	}
 	return d.stepBackwards(ctx, e, w, &st)
@@ -233,6 +240,11 @@ func (d *historyDriver) page(ctx context.Context, w historyWork, q connectorwire
 		}
 		return len(p.Messages), pageResult(p), paceText(p.Pace), err
 	})
+	// A connector may flag an empty read budget as deferred even though its cursor
+	// proves a directional scan crossed deleted positions. Ordinary gaps still wait.
+	if page.Deferred && page.Advances(q) {
+		page.Deferred = false
+	}
 	return page, c, err
 }
 
@@ -240,10 +252,10 @@ func pageResult(p connectorwire.HistoryPage) string {
 	switch {
 	case p.Pace != nil:
 		return "paced"
-	case p.Unreadable:
-		return "unreadable"
 	case p.Deferred:
 		return "deferred"
+	case p.Unreadable:
+		return "unreadable"
 	}
 	return "ok"
 }
@@ -272,7 +284,7 @@ func (d *historyDriver) answered(ctx context.Context, e *kb.Engine, w historyWor
 	}
 	if c.err != nil {
 		outcome, code := c.Classify()
-		return d.outcome(ctx, e, w, st, c, outcome, code, unreadable)
+		return d.outcome(ctx, e, w, st, c, outcome, code, nil)
 	}
 	if p := page.Pace; p != nil {
 		if p.Stop {
@@ -284,12 +296,26 @@ func (d *historyDriver) answered(ctx context.Context, e *kb.Engine, w historyWor
 		}
 		return d.outcome(ctx, e, w, st, c, historyPauseIt, paceText(p), nil)
 	}
+
+	if page.Deferred {
+		code := historyDeferredCode(page.DeferredReason)
+		if page.Retry && code != "visibility_excluded" {
+			if scheduleRetry(st, page.Remaining, d.now()) {
+				st.State, st.LastError = kb.HistoryRunning, ""
+				st.Deferred++
+				if err := d.saveState(ctx, e, w, st); err != nil {
+					return true, false, err
+				}
+				return true, false, d.after(ctx, c)
+			}
+			code = "stalled:" + code
+		}
+		return d.outcome(ctx, e, w, st, c, historyDeferred, code, nil)
+	}
 	if page.Unreadable {
 		return d.outcome(ctx, e, w, st, c, historyUnreadable, "unreadable", unreadable)
 	}
-	if page.Deferred {
-		return d.outcome(ctx, e, w, st, c, historyDeferred, historyDeferredCode(page.DeferredReason), nil)
-	}
+	clearRetry(st)
 	return false, false, nil
 }
 
@@ -334,7 +360,12 @@ func (d *historyDriver) outcome(ctx context.Context, e *kb.Engine, w historyWork
 		}
 		return true, false, HaltWhy(true, c.stopWhy(code))
 	case historyUnreadable:
-		if unreadable != nil {
+		clearRetry(st)
+		if unreadable != nil && st.Deferred == 0 && c.err == nil {
+			if err := d.after(ctx, c); err != nil {
+				return true, false, err
+			}
+			c = Call{} // the original call's stop/rest has already been honored
 			if err := unreadable(); err != nil {
 				return true, false, err
 			}
@@ -349,6 +380,7 @@ func (d *historyDriver) outcome(ctx context.Context, e *kb.Engine, w historyWork
 		st.DeferredReason = code
 		st.DeferredFill = d.info.HistoryFill
 	default:
+		clearRetry(st)
 		st.State, st.LastError = kb.HistoryError, code
 	}
 	if err := d.saveState(ctx, e, w, st); err != nil {
