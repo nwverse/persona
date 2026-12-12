@@ -369,9 +369,10 @@ var movedClusters = []struct {
 	// The shared web font choices (#7891, #14476): GET and PUT /api/v1/settings/web-fonts with the two settings they
 	// keep and the check of a choice, a leaf with no Host that New binds on s.handle and the store. The row lists the
 	// root's old names rather than none: the root declares Routes and Store (its aliases of assistantwire.Routes and
-	// platform.Store), which the package exports too.
+	// platform.Store), which the package exports too. readWebFonts and webFontRoutes were Service methods, which the
+	// check does not read: listed, they keep out a function of either name.
 	{"assistant", "assistant/webfonts", []string{"web_fonts"}, []string{"webSansKey", "webMonoKey", "webFontChoice",
-		"webFonts", "webFontPreset", "webFontStore", "readWebFonts", "webFontRoutes"}},
+		"webFonts", "webFontPreset", "readWebFonts", "webFontRoutes"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

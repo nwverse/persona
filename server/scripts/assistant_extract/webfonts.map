@@ -6,8 +6,9 @@
 #
 # The preparation commit makes the routes a function of the route binder and the store (webFontRoutes(bind,
 # store func() webFontStore); readWebFonts(ctx, st)) and reads the role and the body with requestrole.Full,
-# reqbody.Decode and reqbody.WriteErr, which the root's fullRole, decodeBody and writeBodyErr are aliases of; New
-# hands over s.handle and the store. Replay the move from server/ on the commit before it, after that commit:
+# reqbody.Decode and reqbody.WriteErr (the root's fullRole wraps requestrole.Full; its decodeBody and writeBodyErr are
+# aliases of the other two); New hands over s.handle and the store. Replay the move from server/ on the commit before
+# it, after that commit:
 #   go run ./scripts/assistant_extract -export-members -set web_fonts.go -field zzwebfonts \
 #     -to internal/assistant/webfonts -map scripts/assistant_extract/webfonts.map rewrite
 # It runs without -tests: the root's web_fonts_test.go is ported by hand (below), so no test-only name is exported.
