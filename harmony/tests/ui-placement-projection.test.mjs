@@ -236,6 +236,25 @@ const nativeRead = (baseline = nativeRecommendation.baseline, overrides = []) =>
   ({ layout: { ...headerRead().layout, baseline, overrides }, recommendation: nativeRecommendation });
 const placement = (scope, region_id, entries, order) => ({ scope, region_id, entries, order });
 
+test('entry presentation inherits by leaf without treating unknown values as a region variant', () => {
+  const read = nativeRead(undefined, [
+    placement('global', composerID, [{ id: model, slot: 'future-slot', variant: 'compact' }]),
+    placement('compact', composerID, [{ id: model, visibility: 'more' }]),
+    placement('harmony:compact', composerID, [{ id: model, variant: 'future-style' }]),
+  ]);
+  const choice = { scope: 'harmony:compact', region_id: composerID, id: model,
+    slots: ['future-slot'], variants: ['compact', 'future-style'] };
+  read.recommendation = { ...nativeRecommendation, entry_choices: [choice, { ...choice, scope: 'web:compact' },
+    { ...choice, scope: 'harmony:regular' }, { ...choice, region_id: footerID }, { ...choice, id: 'unregistered' }] };
+  const region = { id: composerID, entries: [model], variants: [] };
+  const projected = projectUIPlacements(read.layout, read.recommendation, region, 'compact');
+  assert.deepEqual(projected.entry_choices, [choice]);
+  assert.equal(projected.variant, undefined);
+  assert.deepEqual(projected.entries[0], { id: model, visibility: 'more', binding: { group: undefined, hosts: ['harmony'] },
+    slot: 'future-slot', variant: 'future-style' });
+  assert.equal(projectUIPlacements(read.layout, read.recommendation, region, 'regular').entries[0].variant, 'compact');
+});
+
 test('fresh, upgraded and old Hubs retain native menu positions and existing tools', () => {
   for (const factor of ['compact', 'regular']) {
     for (const read of [undefined, nativeRead([]), nativeRead()]) {

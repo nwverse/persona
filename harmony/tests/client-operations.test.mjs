@@ -341,7 +341,7 @@ test('Topics goes through the real repository PATCH to the announced public owne
 test('private placement requests follow the active assistant generation and keep the public owner separate', async () => {
   const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
   const { model } = fixture();
-  const hub = 'example-hub', publicPath = '/api/v1/navigation/placements';
+  const hub = 'example-hub', publicPath = '/api/v1/navigation/placements?view=ui_placements_entry_presentation_v1';
   const privatePath = id => '/api/v1/managers/' + id + '/navigation/placements';
   const publicOwner = { kind: 'hub_public', hub_scope: hub, manager_id: 'carrier' };
   const privateOwner = id => ({ kind: 'assistant_private', hub_scope: hub, manager_id: id });
@@ -374,7 +374,7 @@ test('private placement requests follow the active assistant generation and keep
     });
   };
   const greet = (supported = true) => model.event(JSON.stringify({ type: 'hello', hub_id: hub, ...supported && {
-    ui_placements_owner: publicOwner, features: ['ui_placements_v1'],
+    ui_placements_owner: publicOwner, features: ['ui_placements_v1', 'ui_placements_entry_presentation_v1'],
   } }));
   const tick = () => new Promise(resolve => setImmediate(resolve));
   const open = async (manager, revision) => {

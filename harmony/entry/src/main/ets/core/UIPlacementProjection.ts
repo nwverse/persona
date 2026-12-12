@@ -1,5 +1,5 @@
 import { parseUIPlacementVisibility } from '../models/UIPlacementsWire';
-import type { UIPlacementBucket, UIPlacementConfirmation, UIPlacementEntry, UIPlacementID, UIPlacementLayout, UIPlacementOp, UIPlacementPatch,
+import type { UIPlacementBucket, UIPlacementConfirmation, UIPlacementEntry, UIPlacementEntryChoices, UIPlacementID, UIPlacementLayout, UIPlacementOp, UIPlacementPatch,
   UIPlacementRecommendation, UIPlacementRegionID, UIPlacementTarget, UIPlacementVariantID, UIPlacementVisibility } from '../models/UIPlacementsWire';
 import type { UIPlacementEditorStatus } from './UIPlacementReads';
 import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
@@ -14,6 +14,10 @@ export interface UIPlacementRegion {
   id: UIPlacementRegionID;
   entries: readonly UIPlacementID[];
   variants: readonly UIPlacementVariantID[];
+}
+
+export interface ProjectedPlacementBucket extends UIPlacementBucket {
+  entry_choices?: UIPlacementEntryChoices[];
 }
 
 function layers(sheet: readonly UIPlacementBucket[], region: UIPlacementRegionID, scopes: readonly string[]): UIPlacementBucket[] {
@@ -46,6 +50,8 @@ function combine(region: UIPlacementRegion, scope: string, buckets: UIPlacementB
         byId.set(entry.id, accepted);
       }
       if (Array.isArray(entry.binding?.hosts)) accepted.binding = entry.binding;
+      if (entry.slot !== undefined) accepted.slot = entry.slot;
+      if (entry.variant !== undefined) accepted.variant = entry.variant;
       if (entry.visibility !== undefined) {
         const visibility = parseUIPlacementVisibility(entry.visibility);
         if (typeof visibility === 'string') accepted.visibility = visibility;
@@ -75,8 +81,8 @@ export function resolveUIPlacementBuckets(region: UIPlacementRegion, formFactor:
 
 /** The recommendation supplies current availability. Presentation leaves come from the accepted layout. */
 export function projectUIPlacements(layout: UIPlacementLayout, recommendation: UIPlacementRecommendation,
-  region: UIPlacementRegion, formFactor: UIPlacementFormFactor): UIPlacementBucket {
-  const accepted = resolveUIPlacementBuckets(region, formFactor, layout.baseline, layout.overrides);
+  region: UIPlacementRegion, formFactor: UIPlacementFormFactor): ProjectedPlacementBucket {
+  const accepted: ProjectedPlacementBucket = resolveUIPlacementBuckets(region, formFactor, layout.baseline, layout.overrides);
   const active = resolveUIPlacementBuckets(region, formFactor, recommendation.baseline);
   const entries: UIPlacementEntry[] = [];
   for (const entry of accepted.entries ?? []) {
@@ -84,9 +90,14 @@ export function projectUIPlacements(layout: UIPlacementLayout, recommendation: U
     if (!entry.visibility || !binding?.hosts.includes('harmony')) continue;
     const available = active.entries?.find((candidate: UIPlacementEntry) => candidate.id === entry.id);
     if (!available?.binding?.hosts.includes('harmony')) continue;
-    entries.push({ id: entry.id, visibility: entry.visibility, binding: { group: binding.group, hosts: ['harmony'] } });
+    entry.binding = { group: binding.group, hosts: ['harmony'] };
+    entries.push(entry);
   }
   accepted.entries = entries;
+  if (Array.isArray(recommendation.entry_choices)) {
+    accepted.entry_choices = recommendation.entry_choices.filter((choice: UIPlacementEntryChoices) =>
+      choice.scope === accepted.scope && choice.region_id === region.id && hasHarmonyBinding(entryIn(active, choice.id)));
+  }
   return accepted;
 }
 

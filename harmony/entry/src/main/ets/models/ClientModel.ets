@@ -3074,11 +3074,11 @@ export class ClientModel {
           const transport = repo.transport;
           const current = (): boolean => this.owns(generation, scope) && this.repository === repo &&
             repo.transport === transport && this.connected && this.viewerRole === 'full';
-          void this.placementReads.connect(data, this.profile.hubId, async (): Promise<Record<string, Object> | undefined> => {
-            const value = current() ? await repo.publicUIPlacements() : undefined;
+          void this.placementReads.connect(data, this.profile.hubId, async (view: string): Promise<Record<string, Object> | undefined> => {
+            const value = current() ? await repo.publicUIPlacements(view) : undefined;
             return current() ? value : undefined;
-          }, async (patch: UIPlacementPatch): Promise<Record<string, Object> | undefined> => {
-            const value = current() ? await repo.patchPublicUIPlacements(patch) : undefined;
+          }, async (patch: UIPlacementPatch, view: string): Promise<Record<string, Object> | undefined> => {
+            const value = current() ? await repo.patchPublicUIPlacements(patch, view) : undefined;
             return current() ? value : undefined;
           });
           this.connectPrivatePlacements(data, repo, current);
