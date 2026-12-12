@@ -3,7 +3,32 @@ package connector
 import (
 	"context"
 	"slices"
+	"strings"
+
+	"github.com/nwverse/persona/sdk/go/wire"
 )
+
+type workspaceDiscovery struct{ machine, session string }
+
+func WithWorkspaceDiscovery(ctx context.Context, machine, session string) context.Context {
+	return context.WithValue(ctx, workspaceDiscovery{}, workspaceDiscovery{machine, session})
+}
+
+func WorkspaceDiscovery(ctx context.Context) (string, string) {
+	caller, _ := ctx.Value(workspaceDiscovery{}).(workspaceDiscovery)
+	return caller.machine, caller.session
+}
+
+func WorkspaceOperation(name string) wire.WorkspaceOperation {
+	_, method, _ := strings.Cut(name, "_")
+	switch method {
+	case "workspace_read":
+		return wire.WorkspaceOperationRead
+	case "workspace_apply":
+		return wire.WorkspaceOperationProposeUpdate
+	}
+	return ""
+}
 
 // CallContext is where a connector call comes from (#13246, docs/protocol/connector-protocol.md "Call context"): the
 // calling conversation's track, the track's kind, and the information categories the conversation carries. A

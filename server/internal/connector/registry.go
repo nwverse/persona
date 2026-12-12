@@ -512,7 +512,7 @@ func (r *Registry) ToolsFor(ctx context.Context, agents bool) []proto.Tool {
 		}
 		m := c.Manifest()
 		for _, t := range owned(c, allTools(c)) {
-			if m.ForAgents(t.Name) == agents && m.Listed(t.Name) {
+			if WorkspaceOperation(t.Name) == "" && m.ForAgents(t.Name) == agents && m.Listed(t.Name) {
 				localized := prompts.LocalizeTool(prompts.MCPTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema}, string(i18n.From(ctx)))
 				t.Description, t.InputSchema = localized.Description, localized.InputSchema
 				out = append(out, t)
@@ -674,7 +674,7 @@ func (r *Registry) ApplyApproved(ctx context.Context, connectorID, action string
 		args = json.RawMessage(`{}`)
 	}
 	c := r.Owner(action)
-	if c == nil || c.ID() != connectorID || !r.Enabled(c.ID()) {
+	if c == nil || c.ID() != connectorID || !r.Enabled(c.ID()) || WorkspaceOperation(action) != "" {
 		res := proto.ErrorResult(proto.ToolErrorUnavailable, fmt.Sprintf("%s is not available", action), 0)
 		return res, fmt.Errorf("%w: connector %s is unavailable or disabled", ErrPrecheckFailed, connectorID)
 	}
@@ -716,7 +716,7 @@ func (r *Registry) ApplyApproved(ctx context.Context, connectorID, action string
 // it returns a PreparedAction without executing the write yet.
 func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMessage) (*PreparedAction, *proto.ToolResult) {
 	c := r.Owner(name)
-	if c == nil {
+	if c == nil || WorkspaceOperation(name) != "" {
 		res := proto.TextResult("unknown tool "+name, true)
 		return nil, &res
 	}
@@ -806,6 +806,9 @@ func (r *Registry) Call(ctx context.Context, name string, args json.RawMessage, 
 // Run runs the tool name the user themselves asked for (the app's reply box, sent by their own hand): no gate. The
 // gate is there for what the AI writes; asking the user to allow what they just sent would be asking them twice.
 func (r *Registry) Run(ctx context.Context, name string, args json.RawMessage) proto.ToolResult {
+	if WorkspaceOperation(name) != "" {
+		return proto.TextResult("unknown tool "+name, true)
+	}
 	return r.call(ctx, name, args, nil, false)
 }
 

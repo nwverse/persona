@@ -134,6 +134,17 @@ func (c *Conn) Call(ctx context.Context, name string, args json.RawMessage) (str
 	return a.Text, err
 }
 
+func (c *Conn) WorkspaceAccount(ctx context.Context) (string, error) {
+	var status connector.Status
+	if err := c.call(ctx, serve.MStatus, struct{}{}, &status); err != nil {
+		return "", err
+	}
+	if status.State != connector.StateOK || status.Account == "" {
+		return "", errors.New("workspace: account unavailable")
+	}
+	return status.Account, nil
+}
+
 // CallImages is Call with the pictures and out-of-band views the program answered (connector.ImageTools, #8484): a
 // program that has none, or does not know the fields, answers the text alone.
 func (c *Conn) CallImages(ctx context.Context, name string, args json.RawMessage) (connector.ToolAnswer, error) {
