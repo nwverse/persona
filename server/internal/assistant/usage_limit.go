@@ -117,18 +117,7 @@ func providerRecoveryEligible(sess proto.Session, text string) bool {
 		(userTurnError(code) && !transientError(text)) {
 		return false
 	}
-	if sess.TurnErrorKind == "" {
-		t := strings.ToLower(text)
-		if userErrorStatus.MatchString(t) {
-			return false
-		}
-		for _, w := range userErrorWords {
-			if strings.Contains(t, w) {
-				return false
-			}
-		}
-	}
-	return true
+	return sess.TurnErrorKind != "" || !models.PermanentUserError(text)
 }
 
 // providerRecoveryAt extracts a trustworthy future recovery time for a terminal scheduled-run provider failure from

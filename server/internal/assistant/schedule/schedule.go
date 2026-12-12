@@ -436,6 +436,7 @@ type Followup struct {
 
 // ScheduleRun is one entry of the history: a task that ran, failed to start, or was skipped.
 type ScheduleRun struct {
+	TodoID                string                  `json:"todo_id,omitempty"` // one-off association, without a progress assessment
 	TodoProgress          *ScheduleTodoAssessment `json:"todo_progress,omitempty"`
 	Conversation          string                  `json:"conversation,omitempty"` // source / resumed / new
 	ConversationReason    string                  `json:"conversation_reason,omitempty"`
@@ -1432,7 +1433,7 @@ func (c *Component) scheduleOwn(ctx context.Context, machine, sessionID, title s
 				t.ID, t.Label(), RuleText(t, loc), next.In(loc).Format("01-02 15:04 Mon"), Until(next))
 		default:
 			// Only within the app's range (checkTask); a longer one stays a one-off, and so does one waiting for a reply.
-			if d, ok := relative(atArg); !isSOTAOnce(applyCtx) && effectiveEvery == 0 && cron.IsZero() && wakeOn == nil && ok && d >= minEvery*time.Minute && d <= MaxEvery*time.Minute {
+			if d, ok := relative(atArg); !isSOTAOnce(applyCtx) && t.TodoID == "" && link.id == nil && effectiveEvery == 0 && cron.IsZero() && wakeOn == nil && ok && d >= minEvery*time.Minute && d <= MaxEvery*time.Minute {
 				effectiveEvery = int(d.Minutes())
 			}
 			applyAt := at
@@ -3106,6 +3107,9 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	loc, kb := c.host.Location(ctx), c.host.KbReady(ctx)
 	run := ScheduleRun{Kind: t.Kind(), RefID: t.ID, Title: t.Label(), Due: due.UTC(), At: time.Now().UTC(), Manual: manual, Status: RunOK,
 		Retried: retried, Of: now.UTC(), transientAttempt: transientAttempt}
+	if t.Repeat == RepeatOnce {
+		run.TodoID = t.TodoID
+	}
 	if !c.sched.Begin(t.ID) { // the same task is being sent right now ("Run now" as it came due)
 		if t.TodoID != "" && t.Repeat != RepeatOnce {
 			run.TodoProgress = &ScheduleTodoAssessment{TodoID: t.TodoID, State: "pending"}

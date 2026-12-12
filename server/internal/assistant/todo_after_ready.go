@@ -438,6 +438,9 @@ func (s *Service) todoReadySupervisor(ctx context.Context, cfg Settings, candida
 			return cfg.Main
 		}
 	}
+	if undispatchedExternalWait(candidate) && (candidate.ConversationID == cfg.Main || isLiveConversation(candidate.ConversationID)) {
+		return candidate.ConversationID
+	}
 	if candidate.PartOf != "" {
 		if root, ok := s.todoNow(candidate.PartOf); ok {
 			if sup := supervisorOf(root); s.isLeader(ctx, sup) {

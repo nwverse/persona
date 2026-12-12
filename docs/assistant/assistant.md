@@ -1980,7 +1980,8 @@ review the new note before changing it. Saving another task field keeps the curr
 **Progress on a linked to-do** (#9755): `schedule_followup` with `every` or recurring `cron`, and `schedule_routine`,
 accept an explicit `todo_id`. Only a conversation allowed to supervise that open to-do can set the association;
 titles and the latest task never imply a link. Omission on an edit keeps it; an empty string clears it and its
-progress state. One-shot follow-ups cannot opt in. Existing unlinked schedules stay unchanged; attach an existing
+progress state. A one-shot follow-up can also link a to-do. Its run history records the `todo_id` and the run's
+outcome without assessing progress or raising recurring stall prompts. Attach an existing
 schedule through an authorized `schedule_routine` edit. This is not permission to create or widen recurring work.
 
 Each dispatched linked run starts with its to-do ID. When its watched turn settles, the hub records `todo_progress`
