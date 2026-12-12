@@ -389,7 +389,7 @@ func briefRetryRun(t *testing.T, succeedRetry bool) (*Service, *fakeHub, *briefF
 	turnSent := make(chan int, 2)
 	watching := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
 	sends := 0
-	f.onAssistantSend = func(f *fakeHub, _ map[string]any) {
+	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
 		for i := range f.sessions["server"] {
 			if f.sessions["server"][i].SessionID == "s1" {
 				f.sessions["server"][i].Status, f.sessions["server"][i].State = proto.StatusWorking, proto.StateWorking
