@@ -1,6 +1,6 @@
 package prompts
 
-// AssistantAside is the first message of an assistant side chat (assistant/aside, the manager's aside.go): the owner's
+// AssistantAside is the first message of an assistant side chat (assistant/aside, the manager's internal/assistant/aside): the owner's
 // question behind a <persona-context kind="context"> block telling the model it is a side chat that reads by default of another
 // assistant conversation. The block's title is in Language; every client draws it as one collapsed context row.
 type AssistantAside struct {
