@@ -81,6 +81,9 @@ func (c *Component) modelProfileSwitchLocked(ctx context.Context, id string, by 
 	if err := next.checkModelProfile(&p, customTierCount(p.Tiers), snapshot); err != nil {
 		return modelProfileSwitch{}, false, err
 	}
+	if err := next.checkProfileTriage(live, len(p.Launchers) > 0); err != nil {
+		return modelProfileSwitch{}, false, err
+	}
 	state, err := c.ReadModelProfileState(ctx)
 	if err != nil {
 		return modelProfileSwitch{}, false, err
@@ -112,11 +115,6 @@ func (c *Component) modelProfileSwitchLocked(ctx context.Context, id string, by 
 			return sw, false, err
 		}
 		effective := result.effective
-		if body, err := c.TriageInUse(next.ctx, cat, effective); err != nil {
-			return sw, false, err
-		} else if body != nil {
-			return sw, false, i18n.Err("assistant-model_profiles.err_cannot_run", i18n.Args{"purpose": purpose.Name, "error": body["error"]})
-		}
 		if b.Effort != "" && purpose.Kind == "api" {
 			config, err := c.ApiConfig(next.ctx, effective)
 			if err != nil {
@@ -225,6 +223,10 @@ func (c *Component) modelProfileRollbackLocked(ctx context.Context, targetID str
 	snapshot := profileLauncherSnapshot(stored, prev.Launchers)
 	next := live.prospective(prev.Purposes, snapshot)
 	if prev.Purposes, err = next.normalizeProfilePurposes(); err != nil {
+		return modelProfileSwitch{}, false, err
+	}
+	next.overlay = prev.Purposes
+	if err := next.checkProfileTriage(live, len(prev.Launchers) > 0); err != nil {
 		return modelProfileSwitch{}, false, err
 	}
 	for name := range prev.Launchers {

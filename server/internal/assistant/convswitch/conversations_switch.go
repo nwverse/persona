@@ -130,7 +130,7 @@ func (b *conversationSwitchBook) settle(state ConversationSwitchState) {
 
 // The book's own steps for the automatic batches outside it (the usage-limit fallback, limit_fallback.go; the
 // cross-machine failover, machine_fallback.go; the idle fresh_segment rotation, internal/assistant/autofresh; an
-// existing Lark /agent conversation's runtime change, models_lark_agent_existing.go): each holds the book while it
+// existing Lark /agent conversation's runtime change, internal/assistant/larkagentmodel): each holds the book while it
 // reads the state, adds a batch of its own and saves it, as executeConversationSwitches does.
 
 // Lock holds the book (Unlock lets it go).
@@ -198,6 +198,9 @@ type LogicalSwitchRequest struct {
 	ConfigDir          string `json:"config_dir,omitempty"`
 	AllowOfflineSource bool   `json:"allow_offline_source,omitempty"`
 	AutoFreshSegment   bool   `json:"auto_fresh_segment,omitempty"` // manager-owned receipt metadata
+	// FollowsDefault: a handoff of a conversation that follows the defaults onto their other kind of agent
+	// (follow_handoff.go). Manager-owned: the target segment then gets no model of its own.
+	FollowsDefault bool `json:"follows_default,omitempty"`
 }
 
 func (a *ConversationsSwitchArgs) validate(status bool) error {

@@ -446,20 +446,7 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 	}
 	ctx = WithUnhidden(ctx, name)
 	find := func(merged []assistantwire.ConfiguredLauncher) (assistantwire.ConfiguredLauncher, bool) {
-		for _, l := range merged {
-			if l.Name != name {
-				continue
-			}
-			if c, ok := s.ConfiguredLauncher(ctx, machine, name); ok {
-				if c.PermissionModes != 0 {
-					l.PermissionModes = c.PermissionModes
-				} else if c.AgentType != "" && l.Agent != "" && c.AgentType != l.Agent {
-					l.PermissionModes = 0
-				}
-			}
-			return l, true
-		}
-		return assistantwire.ConfiguredLauncher{}, false
+		return s.targetFromLaunchers(ctx, machine, name, merged)
 	}
 	var seen []proto.Launcher
 	foundMachine := false
@@ -486,9 +473,10 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 		}
 	}
 	cachedKnown := foundMachine && (name == "claude" || managedInScope || slices.ContainsFunc(seen, func(l proto.Launcher) bool { return l.Name == name }))
-	if cachedKnown {
-		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false)); ok {
-			return l, true
+	_, snapshot := inheritanceSnapshotFrom(ctx)
+	if cachedKnown || snapshot {
+		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false)); ok || snapshot {
+			return l, ok
 		}
 	}
 	// When the cached machine snapshot does not contain name (or machine is absent from the cache), query the live
@@ -506,6 +494,23 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false)); ok {
 			return l, true
 		}
+	}
+	return assistantwire.ConfiguredLauncher{}, false
+}
+
+func (s *Component) targetFromLaunchers(ctx context.Context, machine, name string, merged []assistantwire.ConfiguredLauncher) (assistantwire.ConfiguredLauncher, bool) {
+	for _, l := range merged {
+		if l.Name != name {
+			continue
+		}
+		if wrapper, ok := s.ConfiguredLauncher(ctx, machine, name); ok {
+			if wrapper.PermissionModes != 0 {
+				l.PermissionModes = wrapper.PermissionModes
+			} else if wrapper.AgentType != "" && l.Agent != "" && wrapper.AgentType != l.Agent {
+				l.PermissionModes = 0
+			}
+		}
+		return l, true
 	}
 	return assistantwire.ConfiguredLauncher{}, false
 }
@@ -647,6 +652,10 @@ func (c *Component) InboxModelCheckAgentAllowed(ctx context.Context, machine, na
 
 func (c *Component) LarkAgentModelCheckAgentAllowed(ctx context.Context, machine, name, agent string) bool {
 	l, ok := c.TargetMachineLauncher(ctx, machine, name)
+	return larkAgentLauncherAllowed(l, ok, agent)
+}
+
+func larkAgentLauncherAllowed(l assistantwire.ConfiguredLauncher, ok bool, agent string) bool {
 	if ok {
 		if src := compat.Source(l.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
 			return false
@@ -990,25 +999,4 @@ func (c *Component) ProviderModelUses(ctx context.Context, provider string) ([]s
 		uses = append(uses, p.Name)
 	}
 	return uses, nil
-}
-
-// TriageInUse refuses a change that leaves inbox.triage uncallable while plugins that need it are on: 422
-// triage_model_in_use, naming them (not 409: the apps read a 409 from model-config as an edit conflict and would hide
-// the message; a 422 they show as it is). nil when the change may go (docs/extensions/extensions.md "General rules for the Inbox").
-func (c *Component) TriageInUse(ctx context.Context, id string, effective assistantwire.ModelBinding) (map[string]any, error) {
-	if id != "inbox.triage" || c.ModelUsable(ctx, effective) {
-		return nil, nil
-	}
-	var res struct {
-		Names []string `json:"names"`
-	}
-	if err := c.host.AppCall(ctx, assistantwire.AppPlugins, assistantwire.PluginsNeedTriage, map[string]any{}, &res); err != nil {
-		return nil, err
-	}
-	if len(res.Names) == 0 {
-		return nil, nil
-	}
-	l := c.RequestCtxLang(ctx)
-	return map[string]any{"code": "triage_model_in_use", "plugins": res.Names,
-		"error": i18n.T(l, "assistant-models.triage_in_use", i18n.Args{"names": strings.Join(res.Names, i18n.T(l, "assistant-models.list_separator"))})}, nil
 }

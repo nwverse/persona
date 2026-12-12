@@ -168,6 +168,8 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("model-settings.key", "excluded", False, False, "node_model_settings_key", "Node-local signing key for generated launcher settings."),
     RuntimePathSpec("agent-plugin/", "excluded", False, False, "agent_plugin", "Generated Agent skill and hook package belongs to the Node."),
     RuntimePathSpec("agent-rules.md", "excluded", False, False, "node_agent_rules", "Optional instructions for Agent dispatch are configured on the Node."),
+    RuntimePathSpec("agent-mcp-policy.json", "excluded", False, False, "node_agent_mcp_policy", "Optional node-local launcher and workspace rules for third-party MCP exposure on new Agent sessions."),
+    RuntimePathSpec("mcp-allow-*.json", "excluded", False, False, "node_mcp_allow_config", "Generated 0600 configs containing only explicitly allowed third-party MCP definitions; rebuilt from the CLI registrations and never restored over newer local state."),
     RuntimePathSpec("agent-sandbox.on", "excluded", False, False, "node_sandbox_switch", "Local Agent sandbox opt-in belongs to the computer."),
     RuntimePathSpec("agent-sandbox-status.json", "excluded", False, False, "node_sandbox_status", "Node-local Agent sandbox status for running sessions."),
     RuntimePathSpec("agent-dirs-blocked.json", "excluded", False, False, "node_blocked_dirs", "Local policy for which Agent directories the Node exposes."),
@@ -186,6 +188,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("sessions.json.migrated", "excluded", False, False, "migrated_node_sessions", "Retained preimage of the old Node session ledger."),
     RuntimePathSpec("task-instructions/", "excluded", False, False, "task_instructions", "Node-local instructions materialized for an Agent task."),
     RuntimePathSpec("scratch/", "excluded", False, False, "node_scratch", "Node-managed scratch workspaces have their own lifecycle."),
+    RuntimePathSpec("space-work/", "excluded", False, False, "node_space_work", "Node-managed Space task execution directories with ownership receipts."),
     RuntimePathSpec("worktrees/", "excluded", False, False, "node_worktrees", "Git worktrees stored under the runtime by a terminal or Node setup."),
     RuntimePathSpec("guest-meeting/", "excluded", False, False, "guest_meetings", "Node-local work directories for short-lived meeting guests."),
     RuntimePathSpec("memory-merge/", "excluded", False, False, "memory_merge", "Node-local recovery files from Assistant memory merge runs."),
@@ -500,11 +503,6 @@ def build(request, progress=None):
     tags = (server / "build-tags.txt").read_text().strip()
     manifest = {"commit": selected["commit"], "version": request["version"], "build": request["build"],
                 "files": {}, "programs": {}, "nodes": {"persona-node": {}}}
-    declaration = server / "internal" / "upgrade" / "hub-preflight.json"
-    if declaration.is_file():
-        policy = json.loads(declaration.read_text())
-        if policy != {}:
-            manifest["hub_preflight"] = policy
     progress.step("go_build")
     # Only targets from the Go toolchain may become paths, env values or labels.
     if request["platform"] not in PLATFORMS:
@@ -557,6 +555,10 @@ def build(request, progress=None):
     if targets:
         progress.update(force=True, item_done=len(targets), item_label="")
     progress.step("manifest")
+    candidate = root / binary_name("personad", request["platform"])
+    declaration = json.loads(run([str(candidate), "hub", "preflight", "--export"], root, {}, output=True, timeout=10))
+    for field in ("protocol", "min_client_protocol", "min_app_build", "hub_preflight"):
+        manifest[field] = declaration[field]
     write_json(artifacts / "manifest.json", manifest)
     ancestors = run(["git", "rev-list", f"--max-count={HISTORY_LIMIT}", selected["commit"]], source, output=True).splitlines()
     return {"ancestors": ancestors, "artifacts": str(artifacts)}

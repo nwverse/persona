@@ -736,7 +736,7 @@ func TestPresetHostProfileRoundTrip(t *testing.T) {
 }
 
 func TestModelProfileLegacyModelOnlyBindingMigration(t *testing.T) {
-	t.Run("display save capture apply and rollback normalize legacy model-only bindings", func(t *testing.T) {
+	t.Run("model-only roots normalize and background children follow their prospective connection", func(t *testing.T) {
 		s, _, st := modelServiceL3(t)
 		ctx := context.Background()
 		key, err := s.SealKey("test-key")
@@ -791,8 +791,8 @@ func TestModelProfileLegacyModelOnlyBindingMigration(t *testing.T) {
 			"agent.new":      {Provider: "launcher.claude", Model: "agent-model"},
 			"kb":             {Provider: "launcher.api-default", Model: "kb-model"},
 			"inbox.triage":   {Provider: "launcher.triage-gw", Model: "fast-m"},
-			"agent.delegate": {Provider: "launcher.triage-gw", Model: "delegate-model"},
-			"translate":      {Provider: "launcher.triage-gw", Model: "translate-model"},
+			"agent.delegate": {Model: "delegate-model"},
+			"translate":      {Model: "translate-model"},
 		}
 		if !reflect.DeepEqual(legacyView.Purposes, wantPurposes) {
 			t.Fatalf("normalized display purposes = %+v, want %+v", legacyView.Purposes, wantPurposes)
@@ -807,7 +807,7 @@ func TestModelProfileLegacyModelOnlyBindingMigration(t *testing.T) {
 			t.Fatalf("non-model-only bindings mutated: %+v", preserveView.Purposes)
 		}
 
-		// 2. Apply writes explicit providers to live records and keeps assistant untouched (no downgrade to "").
+		// 2. Apply preserves the sparse child writes and keeps the explicit assistant binding.
 		if _, err := s.ApplyModelProfile(ctx, "legacy", ProfileActor{Kind: "hub"}); err != nil {
 			t.Fatalf("apply legacy: %v", err)
 		}
@@ -817,7 +817,7 @@ func TestModelProfileLegacyModelOnlyBindingMigration(t *testing.T) {
 			}
 		}
 
-		// 3. PUT with legacy model-only bindings persists explicit providers in storage.
+		// 3. PUT normalizes the legacy root while retaining a sparse dependent binding.
 		putBody := fmt.Sprintf(`{"revision":%d,"name":"Migrated","purposes":{"assistant":{"model":"saved-chat"},"agent.delegate":{"model":"saved-del"}}}`, profilesOf(t, s).Revision)
 		if r := request(s, http.MethodPut, "/api/v1/model-profiles/migrated", putBody); r.Code != http.StatusOK {
 			t.Fatalf("PUT migrated: %d %s", r.Code, r.Body.String())
@@ -828,7 +828,7 @@ func TestModelProfileLegacyModelOnlyBindingMigration(t *testing.T) {
 		}
 		mi := slices.IndexFunc(storedProfiles.Profiles, func(p ModelProfile) bool { return p.ID == "migrated" })
 		if mi < 0 || storedProfiles.Profiles[mi].Purposes["assistant"] != (assistantwire.ModelBinding{Provider: "launcher.gw", Model: "saved-chat"}) ||
-			storedProfiles.Profiles[mi].Purposes["agent.delegate"] != (assistantwire.ModelBinding{Provider: "launcher.triage-gw", Model: "saved-del"}) {
+			storedProfiles.Profiles[mi].Purposes["agent.delegate"] != (assistantwire.ModelBinding{Model: "saved-del"}) {
 			t.Fatalf("persisted migrated profile = %+v", storedProfiles.Profiles[mi])
 		}
 

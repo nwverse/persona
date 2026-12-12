@@ -505,7 +505,13 @@ func TestDistBudget(t *testing.T) {
 	// (454,923 B -> 458,479 B, measured with Go 1.27.1); follow-up multi-account profile
 	// metadata and cooldown wiring adds 129 B (458,479 B -> 458,608 B, measured on CI Go 1.27.1).
 	// Antigravity account-bound resumes and profile worker draining add 1,030 B (459,638 B with Go 1.27.1).
-	const budget = 459_638
+	// Refreshing idle dedicated assistant ACP workers on assistant env changes (with canonical env normalization,
+	// monotonic pending-env ordering across busy/protected/steered turns, and fresh token checks for attested
+	// inbox/guest workers) in `integrations/antigravity/lib/runtime.js` adds 861 B packed on clean main de8e09b501
+	// (454,923 B -> 455,784 B, +857 B over the 454,927 B ceiling, Go 1.27.1).
+	// Combining managed profiles with assistant environment refresh and cross-workspace quota reads
+	// adds 907 B over the profile build (459,638 B -> 460,545 B, Go 1.27.1).
+	const budget = 460_545
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

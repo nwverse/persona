@@ -77,7 +77,8 @@ describe("core/agents.row-menu live projection", () => {
     const legacy = agentRowMenuItems(sampleSession, opts).map((i) => i.key);
     const liveDefault = agentRowMenuItems(sampleSession, { ...opts, placements: makeSnapshot() }).map((i) => i.key);
     expect(liveDefault).toEqual(legacy);
-    expect(liveDefault[0]).toBe("stop");
+    // a browser's Open in new tab, host navigation, then the host-protected Interrupt
+    expect(liveDefault.slice(0, 2)).toEqual(["open-tab", "stop"]);
     expect(liveDefault).toContain("pin");
     expect(liveDefault).toContain("rename");
   });
@@ -112,8 +113,8 @@ describe("core/agents.row-menu live projection", () => {
       formFactor: "regular",
     }).map((i) => i.key);
 
-    expect(keys[0]).toBe("stop");
-    expect(keys[1]).toBe("rename");
+    // the host's own (a browser's Open in new tab, Interrupt), then the pinned entry
+    expect(keys.slice(0, 3)).toEqual(["open-tab", "stop", "rename"]);
     expect(keys).not.toContain("pin");
     expect(keys).not.toContain("mute");
     expect(keys).not.toContain("delete");
@@ -138,7 +139,8 @@ describe("core/agents.row-menu live projection", () => {
       onLinkTodo: vi.fn(),
       placements: hideAll,
     });
-    expect(items.map((i) => i.key)).toEqual(["stop"]);
+    // host navigation (a browser's Open in new tab) and Interrupt stay when every optional entry is hidden
+    expect(items.map((i) => i.key)).toEqual(["open-tab", "stop"]);
     expect(items[0]?.divider).toBeFalsy();
   });
 });

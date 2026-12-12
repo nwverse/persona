@@ -22,7 +22,11 @@ import (
 )
 
 func (c *Component) ModelBaseline(ctx context.Context, p ModelPurpose) (assistantwire.ModelBinding, string, error) {
-	return c.modelEvaluator(ctx).baseline(p, []string{p.ID})
+	b, from, err := c.modelEvaluator(ctx).baseline(p, []string{p.ID})
+	if from == modelDesktopFallback {
+		from = Mc(c.RequestCtxLang(ctx), from)
+	}
+	return b, from, err
 }
 
 // PermissionParent is the use whose permission mode p follows when p sets none: its parent, except Lark /agent. Since
@@ -38,15 +42,18 @@ func PermissionParent(p ModelPurpose) string {
 // modelAutoSource is (the catalog name of) what modelBaseline calls the default of an API use that runs on
 // fallbackAPIProvider's pick; "Inherited from" names the pick (inheritedLabel).
 const modelAutoSource = "source_auto"
+const modelDesktopFallback = "source_desktop_fallback"
 
-// inheritedLabel is what "Inherited from" says for p, whose default is base (from: what modelBaseline calls it). Nothing when
-// p picks its own connection: none of it is inherited. Where the default is not a fixed place it names what it
-// actually runs on: the connection and model used for delegation and translation, or the connection an unconfigured
-// API use falls back to.
-func inheritedLabel(l i18n.Lang, p ModelPurpose, base assistantwire.ModelBinding, from string, providers []ModelProvider) string {
+func backgroundModelChild(id string) bool {
+	return id == "inbox.triage" || id == "agent.delegate" || id == PurposeTranslate
+}
+
+// inheritedLabel describes the evaluated baseline, including any model derived from a parent's connection.
+func inheritedLabel(l i18n.Lang, p ModelPurpose, result modelEvaluation, providers []ModelProvider) string {
 	if p.Override.Provider != "" {
 		return ""
 	}
+	base, from := result.base, result.from
 	name, model := base.Provider, base.Model
 	for _, v := range providers {
 		if v.ID == base.Provider {
@@ -59,8 +66,8 @@ func inheritedLabel(l i18n.Lang, p ModelPurpose, base assistantwire.ModelBinding
 		return Mc(l, "source_delegate_connection", i18n.Args{"provider": name}) // the model is the user's pick, or the connection's own
 	case p.ID == "agent.delegate" || p.ID == PurposeTranslate:
 		return Mc(l, "source_delegate_default", i18n.Args{"provider": name, "model": model})
-	case p.modelParent != "" && from != p.modelParent: // a use that cannot follow its category's provider (models_desktop.go)
-		return from
+	case from == modelDesktopFallback:
+		return Mc(l, from)
 	case p.modelParent != "" && ModelRecordID(p) == p.ID:
 		return PurposeName(l, p.modelParent)
 	case from == Mc(l, modelAutoSource):
@@ -187,8 +194,12 @@ func MergeModel(base, over assistantwire.ModelBinding) assistantwire.ModelBindin
 	return base
 }
 
-// EffectiveModel applies purpose defaults after merging, so choosing another provider cannot clear triage's default.
+// EffectiveModel merges a sparse binding and fills purpose defaults.
 func EffectiveModel(p ModelPurpose, base, over assistantwire.ModelBinding) assistantwire.ModelBinding {
+	if p.ID == "inbox.triage" && p.modelParent != "" && over.Provider != "" {
+		// An explicit triage connection owns its model and effort, even when KB uses the same connection.
+		base = assistantwire.ModelBinding{ConfigDir: base.ConfigDir}
+	}
 	b := MergeModel(base, over)
 	if p.ID == "inbox.triage" && b.Effort == "" {
 		b.Effort = "off"
@@ -221,6 +232,12 @@ func LauncherProvider(name string) string {
 
 // ApiConfig is the connection an API binding calls, with its key opened.
 func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding) (ai.Config, error) {
+	_, snapshot := inheritanceSnapshotFrom(ctx)
+	return s.apiConfig(ctx, b, !snapshot)
+}
+
+// apiConfig also resolves the stored selection without checking node availability or opening credentials.
+func (s *Component) apiConfig(ctx context.Context, b assistantwire.ModelBinding, connect bool) (ai.Config, error) {
 	var c ai.Config
 	if err := checkExternalPurpose(b); err != nil {
 		return c, err
@@ -245,33 +262,9 @@ func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding)
 					return c, err
 				}
 				c.Model, b.Model = model, ""
-				// Routed and manager-owned calls share the selection/opening path (#23745), as do provider probes.
-				key, _, via, err := s.openRoutedManagedKey(ctx, l, l.ViaMachine)
-				if err != nil {
-					return c, err
-				}
-				c.APIKey, c.ViaMachine = key, via
-				if l.HeadersSealed != "" {
-					headers, err := s.OpenKey(l.HeadersSealed)
-					if err != nil {
-						return c, i18n.Err("assistant-models_probe.err_open_headers")
-					}
-					if err := checkHeaders(headers); err != nil {
+				if connect {
+					if err := s.openAPIConfig(ctx, l, &c); err != nil {
 						return c, err
-					}
-					if l.Kind != "api" && !l.CustomHeadersSupported() {
-						return c, errRuntimeHeaders
-					}
-					for _, header := range parseHeaders(headers) {
-						name := http.CanonicalHeaderKey(header[0])
-						if c.Headers == nil {
-							c.Headers = map[string]string{}
-						}
-						c.Headers[name] = header[1]
-						if strings.EqualFold(header[0], "User-Agent") {
-							value := header[1]
-							c.UserAgent = &value
-						}
 					}
 				}
 				found = true
@@ -283,11 +276,11 @@ func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding)
 			// backed by a CLI or the verified built-in Antigravity companion: a deleted or unsupported launcher/runtime
 			// is an error (#12027).
 			viaMachine := s.host.Settings(ctx).machineID
-			if name != "claude" && !s.modelRunViewSupported(ctx, name, viaMachine) {
+			if connect && name != "claude" && !s.modelRunViewSupported(ctx, name, viaMachine) {
 				return c, i18n.Err("assistant-models.err_not_callable")
 			}
 			c = ai.Config{RunLauncher: name, ViaMachine: viaMachine}
-			if c.ViaMachine == "" {
+			if connect && c.ViaMachine == "" {
 				return c, i18n.Err("assistant-models.err_run_no_machine")
 			}
 		}
@@ -316,6 +309,40 @@ func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding)
 	c.ReasoningEffort = apiModelEffort(c.API, providerModels, c.Model, c.ReasoningEffort)
 	c.ReasoningEffort = ai.ConnectionReasoningEffort(c.BaseURL, c.API, c.Model, c.ReasoningEffort)
 	return c, nil
+}
+
+func (s *Component) openAPIConfig(ctx context.Context, launcher StoredLauncher, c *ai.Config) error {
+	// Routed and manager-owned calls share the selection/opening path (#23745), as do provider probes.
+	key, _, via, err := s.openRoutedManagedKey(ctx, launcher, launcher.ViaMachine)
+	if err != nil {
+		return err
+	}
+	c.APIKey, c.ViaMachine = key, via
+	if launcher.HeadersSealed == "" {
+		return nil
+	}
+	headers, err := s.OpenKey(launcher.HeadersSealed)
+	if err != nil {
+		return i18n.Err("assistant-models_probe.err_open_headers")
+	}
+	if err := checkHeaders(headers); err != nil {
+		return err
+	}
+	if launcher.Kind != "api" && !launcher.CustomHeadersSupported() {
+		return errRuntimeHeaders
+	}
+	for _, header := range parseHeaders(headers) {
+		name := http.CanonicalHeaderKey(header[0])
+		if c.Headers == nil {
+			c.Headers = map[string]string{}
+		}
+		c.Headers[name] = header[1]
+		if strings.EqualFold(header[0], "User-Agent") {
+			value := header[1]
+			c.UserAgent = &value
+		}
+	}
+	return nil
 }
 
 func apiModelEffort(api string, models []proto.ProviderModel, model, effort string) string {

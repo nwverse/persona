@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -29,74 +28,25 @@ import (
 // one store. What the message needs (who asked, when, what) and whether it was told are kept in the assistant's settings
 // (askTodosKey), not on the to-do: no new column.
 
+// The book's names, kept in the root so its code and tests read as before (the component owns them now).
 const (
-	askTodosKey = "assistant.ask_todos"
-	// askTodoKeep is how long a question's record is kept after it was asked; a to-do still open after it is an ordinary
-	// to-do from then on (its decision goes to no conversation).
-	askTodoKeep = 30 * 24 * time.Hour
-	// askTodoMax bounds the records; past it the oldest go first.
-	askTodoMax = 200
-	// askAnswerTool marks a queued answer to such a question (relayMsg.Tool); relayMsg.From is then the to-do id (the
-	// card's id for a question asked without waiting, ask_later.go).
-	askAnswerTool = "ask_answer"
-	askTitleRunes = 200
-	// askSnapshotMax bounds the snapshot's line (the newest ones).
+	askAnswerTool  = "ask_answer"
+	askTitleRunes  = 200
 	askSnapshotMax = 8
+	askTodosKey    = askround.Key
+	askTodoKeep    = askround.Keep
+	askTodoMax     = askround.Max
+	askTodoPrefix  = askround.Prefix
 )
 
-// askClaimHold is how long a claimed answer holds off another before it counts as lost: longer than a send takes. A
-// variable for the tests.
-var askClaimHold = 5 * time.Minute
+var askClaimHold = askround.ClaimHold
 
-// askTodo is the record of a question that became a to-do.
-type askTodo struct {
-	TodoID      string `json:"todo_id"`
-	Interaction string `json:"interaction_id"`
-	MachineID   string `json:"machine_id"`
-	SessionID   string `json:"session_id"`
-	// Questions are the questions as asked.
-	Questions       []string         `json:"questions"`
-	QuestionDetails []proto.Question `json:"question_details,omitempty"`
-	AskedAt         time.Time        `json:"asked_at"`
-	// ClaimedAt is when the owner's call was claimed for the conversation and is being sent; AnsweredAt when it went,
-	// DroppedAt when closing the to-do without one was told: each is told once. Zero until then. A claim that did not
-	// end in AnsweredAt within askClaimHold (the assistant restarted in between) no longer holds.
-	ClaimedAt time.Time `json:"claimed_at,omitzero"`
-	// ClaimedRun is the reopen/run identity captured when the answer was claimed; it never follows a later reopen.
-	ClaimedRun *db.TodoRun `json:"claimed_run,omitempty"`
-	AnsweredAt time.Time   `json:"answered_at,omitzero"`
-	DroppedAt  time.Time   `json:"dropped_at,omitzero"`
-	// Deadline, Reversible and Recommends are the question's deadline, whether it can be undone, and each question's
-	// recommended option (#3127, decision_deadline.go). DueAt only records deadline processing: an irreversible
-	// question is reminded, not answered, and still needs the owner's decision.
-	Deadline   time.Time `json:"deadline,omitzero"`
-	Reversible bool      `json:"reversible,omitempty"`
-	Recommends []string  `json:"recommends,omitempty"`
-	DueAt      time.Time `json:"due_at,omitzero"`
-	// ByDefault reserves recommendation delivery, including recovery after a lost claim. A failed default clears it
-	// (askDefaultFailed), returning the question to the owner even though DueAt stays set.
-	ByDefault bool `json:"by_default,omitempty"`
-	// CardSource preserves the originating ask_user card's ledger source (e.g. decision_irreversible) so overdue
-	// deadline reminders keep the owner decision class instead of falling back to category-0 cardDecisionDeadline.
-	CardSource string `json:"card_source,omitempty"`
-}
+type askTodo = askround.AskTodo
 
-// held: an answer of a's is being sent.
-func (a askTodo) held(now time.Time) bool {
-	return !a.ClaimedAt.IsZero() && now.Sub(a.ClaimedAt) < askClaimHold
-}
+type askTodoBook = askround.AskTodoBook
 
-type askTodoBook struct {
-	mu     sync.Mutex
-	loaded bool
-	list   []askTodo
-	// making is held while a question's to-do is made, so two hand-overs of one expiry make one.
-	making sync.Mutex
-}
-
-const askTodoPrefix = "todo_ask_"           // prefix of every to-do a question became; the lifecycle package owns the same convention
-func askTodoID(ix proto.Interaction) string { return askTodoPrefix + strings.TrimPrefix(ix.ID, "ix_") }
-func isAskTodo(id string) bool              { return strings.HasPrefix(id, askTodoPrefix) }
+func askTodoID(ix proto.Interaction) string { return askround.ID(ix) }
+func isAskTodo(id string) bool              { return askround.IsAskTodo(id) }
 
 // askExpiredResolution: r, the end of ask_user ix, is its card expiring unanswered. The manager says so
 // (proto.DismissedExpired, askOnPhone); a hub that keeps the cards itself sends a bare dismiss, which counts once the
@@ -136,8 +86,8 @@ func (s *Service) askExpired(ctx context.Context, ix proto.Interaction) (Todo, e
 
 func (s *Service) questionTodo(ctx context.Context, ix proto.Interaction, notes string) (Todo, error) {
 	b := &s.askTodos
-	b.making.Lock()
-	defer b.making.Unlock()
+	b.Making.Lock()
+	defer b.Making.Unlock()
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return Todo{}, err
 	}
@@ -183,57 +133,31 @@ func (s *Service) askTodoNotes(ctx context.Context, ix proto.Interaction) string
 
 // ---- the records ----
 
-// loadAskTodosLocked reads the records once; s.askTodos.mu is held. A failed read leaves them unloaded.
+// loadAskTodosLocked reads the records once (askround.LoadAskTodos); s.askTodos's lock is held. A failed read leaves
+// them unloaded, and the next call tries again.
 func (s *Service) loadAskTodosLocked(ctx context.Context) bool {
-	b := &s.askTodos
-	if b.loaded {
-		return true
-	}
-	var list []askTodo
-	if st := s.store(); st != nil {
-		if _, err := st.Setting(ctx, askTodosKey, &list); err != nil {
-			s.logf("ask_user to-dos: load: %v", err)
-			return false
-		}
-	}
-	b.list, b.loaded = list, true
-	return true
+	return askround.LoadAskTodos(ctx, s, &s.askTodos)
 }
 
-// saveAskTodosLocked writes the records, the ones past askTodoKeep (and past askTodoMax) dropped first.
+// saveAskTodosLocked writes the records (askround.SaveAskTodos); s.askTodos's lock is held.
 func (s *Service) saveAskTodosLocked(ctx context.Context) error {
-	b := &s.askTodos
-	now := time.Now()
-	b.list = slices.DeleteFunc(b.list, func(a askTodo) bool { return now.Sub(a.AskedAt) > askTodoKeep })
-	if n := len(b.list) - askTodoMax; n > 0 {
-		slices.SortStableFunc(b.list, func(x, y askTodo) int { return x.AskedAt.Compare(y.AskedAt) })
-		b.list = slices.Delete(b.list, 0, n)
-	}
-	st := s.store()
-	if st == nil {
-		return nil
-	}
-	list := b.list
-	if list == nil {
-		list = []askTodo{}
-	}
-	return st.PutSetting(ctx, askTodosKey, list)
+	return askround.SaveAskTodos(ctx, s, &s.askTodos)
 }
 
 // keepAskTodo records rec unless its to-do has a record already.
 func (s *Service) keepAskTodo(ctx context.Context, rec askTodo) error {
 	b := &s.askTodos
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Lock()
+	defer b.Unlock()
 	if !s.loadAskTodosLocked(ctx) {
 		return errors.New("the records can't be read")
 	}
-	if slices.ContainsFunc(b.list, func(a askTodo) bool { return a.TodoID == rec.TodoID }) {
+	if slices.ContainsFunc(b.List(), func(a askTodo) bool { return a.TodoID == rec.TodoID }) {
 		return nil
 	}
-	b.list = append(b.list, rec)
+	b.SetList(append(b.List(), rec))
 	if err := s.saveAskTodosLocked(ctx); err != nil {
-		b.list = slices.DeleteFunc(b.list, func(a askTodo) bool { return a.TodoID == rec.TodoID })
+		b.SetList(slices.DeleteFunc(b.List(), func(a askTodo) bool { return a.TodoID == rec.TodoID }))
 		return err
 	}
 	return nil
@@ -245,16 +169,16 @@ func (s *Service) askTodoOf(ctx context.Context, id string) (askTodo, bool) {
 		return askTodo{}, false
 	}
 	b := &s.askTodos
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Lock()
+	defer b.Unlock()
 	if !s.loadAskTodosLocked(ctx) {
 		return askTodo{}, false
 	}
-	i := slices.IndexFunc(b.list, func(a askTodo) bool { return a.TodoID == id })
+	i := slices.IndexFunc(b.List(), func(a askTodo) bool { return a.TodoID == id })
 	if i < 0 {
 		return askTodo{}, false
 	}
-	return b.list[i], true
+	return b.List()[i], true
 }
 
 // claimAskTodo claims the telling of to-do id's question (answered: the owner's call, else that it was dropped), written
@@ -288,28 +212,28 @@ func (s *Service) claimAskTodoChecked(ctx context.Context, id string, answered, 
 		}
 	}
 	b := &s.askTodos
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Lock()
+	defer b.Unlock()
 	if !s.loadAskTodosLocked(ctx) {
 		return askTodo{}, false, errAcceptStore
 	}
-	i := slices.IndexFunc(b.list, func(a askTodo) bool { return a.TodoID == id })
+	i := slices.IndexFunc(b.List(), func(a askTodo) bool { return a.TodoID == id })
 	now := time.Now()
-	if i < 0 || !b.list[i].AnsweredAt.IsZero() || b.list[i].held(now) ||
-		answered && b.list[i].ByDefault || (!answered || inline) && !b.list[i].DroppedAt.IsZero() {
+	if i < 0 || !b.List()[i].AnsweredAt.IsZero() || b.List()[i].Held(now) ||
+		answered && b.List()[i].ByDefault || (!answered || inline) && !b.List()[i].DroppedAt.IsZero() {
 		return askTodo{}, false, nil
 	}
-	prev := b.list[i]
+	prev := b.List()[i]
 	if answered {
-		b.list[i].ClaimedAt = now.UTC()
-		b.list[i].ClaimedRun = run
+		b.List()[i].ClaimedAt = now.UTC()
+		b.List()[i].ClaimedRun = run
 	} else {
-		b.list[i].DroppedAt = now.UTC()
+		b.List()[i].DroppedAt = now.UTC()
 	}
 	if err := s.saveAskTodosLocked(ctx); err != nil {
 		s.logf("ask_user to-do %s: save: %v", id, err)
-		if j := slices.IndexFunc(b.list, func(a askTodo) bool { return a.TodoID == id }); j >= 0 {
-			b.list[j] = prev
+		if j := slices.IndexFunc(b.List(), func(a askTodo) bool { return a.TodoID == id }); j >= 0 {
+			b.List()[j] = prev
 		}
 		return askTodo{}, false, err
 	}
@@ -321,14 +245,14 @@ func (s *Service) claimAskTodoChecked(ctx context.Context, id string, answered, 
 // settleAskClaim ends an answer's claim on to-do id: sent (it was answered), or given back (it could not go anywhere).
 func (s *Service) settleAskClaim(ctx context.Context, id string, sent bool) {
 	b := &s.askTodos
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if i := slices.IndexFunc(b.list, func(a askTodo) bool { return a.TodoID == id }); i >= 0 {
+	b.Lock()
+	defer b.Unlock()
+	if i := slices.IndexFunc(b.List(), func(a askTodo) bool { return a.TodoID == id }); i >= 0 {
 		if sent {
-			b.list[i].AnsweredAt = time.Now().UTC()
+			b.List()[i].AnsweredAt = time.Now().UTC()
 		}
-		b.list[i].ClaimedAt = time.Time{}
-		b.list[i].ClaimedRun = nil
+		b.List()[i].ClaimedAt = time.Time{}
+		b.List()[i].ClaimedRun = nil
 		if err := s.saveAskTodosLocked(ctx); err != nil {
 			s.logf("ask_user to-do %s: save: %v", id, err)
 		}
@@ -506,13 +430,13 @@ func (s *Service) closeAskTodo(ctx context.Context, id string, runs ...*db.TodoR
 // snapshotAsked are the open to-dos that came from questions, for the live snapshot, the oldest first.
 func (s *Service) snapshotAsked(ctx context.Context) []prompts.SnapshotAsked {
 	b := &s.askTodos
-	b.mu.Lock()
+	b.Lock()
 	if !s.loadAskTodosLocked(ctx) {
-		b.mu.Unlock()
+		b.Unlock()
 		return nil
 	}
-	list := slices.Clone(b.list)
-	b.mu.Unlock()
+	list := slices.Clone(b.List())
+	b.Unlock()
 	loc := s.location(ctx)
 	var out []prompts.SnapshotAsked
 	for _, a := range list {

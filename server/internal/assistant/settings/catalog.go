@@ -44,6 +44,16 @@ func ManagerEntry(key string, actions []string) assistantwire.Setting {
 
 var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 	return map[string]assistantwire.Setting{
+		"web.fonts.sans": {
+			Title: "Shared Web interface font",
+			About: "Interface font in Appearance. The serif preset affects reading text only. Browser-specific overrides take precedence.",
+			Value: `{"preset":"jetbrains"} (choose one of ` + strings.Join(assistantwire.WebFontPresets("sans"), ", ") + `) or {"preset":"custom","family":"installed name"}`,
+		},
+		"web.fonts.mono": {
+			Title: "Shared Web code font",
+			About: "Code font in Appearance. Browser-specific overrides take precedence. Reopen terminals for the new font.",
+			Value: `{"preset":"jetbrains"} (choose one of ` + strings.Join(assistantwire.WebFontPresets("mono"), ", ") + `) or {"preset":"custom","family":"installed name"}`,
+		},
 		"assistant.wait_until": {
 			Title: "Let Agents wait for external results",
 			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
@@ -146,6 +156,17 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_cross_space_borrow"),
 			About: "Off by default. When on, the user's own turn in the main conversation may read a private space's conversation (such as health) once, read-only, after a fresh confirmation on the phone each time; the turn that holds it is skipped by memory dreaming and chat search, and it cannot write the shared knowledge base",
 			Value: "true or false (default false)",
+		},
+		PromptDirectKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_direct"),
+			About: "Only has an effect while assistant.orchestration_policy is autonomous, where unset means on: the main conversation gets the direct prompt " +
+				"(a minimal instruction file, a short pointer to its supervision policy, which is kept in a file beside the instructions, and each turn's " +
+				"context cut to the time and what needs the owner; the rest comes from tools and the persona-work skill). Direction leaders get the direct " +
+				"per-turn context too (their role, the time, what needs the owner, and the owner's rulebooks and decisions) while their complete " +
+				"supervision policy and direction notes stay in their system prompt. Store false to keep the standard " +
+				"prompt under autonomous. Under guided the standard prompt always applies, whatever is stored. The main conversation and the leaders change prompt when they " +
+				"next restart while idle. get shows the effective value, its source and the stored value; set changes the stored value",
+			Value: "true or false (unset: on under autonomous)",
 		},
 		PromptWorkerSlimKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_worker_slim"),
@@ -252,6 +273,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"with explicit confirmation, and it can never be escalated via persona_settings or any AI/MCP tool. Switching down " +
 				"to guided takes effect immediately. autonomous also turns on assistant.prompt_runtime_slim, assistant.prompt_context_dedup " +
 				"and assistant.prompt_worker_slim whatever they store, without rewriting them; under guided each applies as stored. " +
+				"autonomous also gives the main conversation the direct prompt unless assistant.prompt_direct is stored false. " +
 				"The retired balanced tier model_led is accepted on write and saved as guided",
 			Value: "guided or autonomous (persona_settings may only set guided)",
 		},
@@ -262,13 +284,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		CapabilityUsageKey: {
 			Title: "Tool and skill usage",
-			About: "seven days of capability calls, always-loaded context budget, and pin or fold recommendations",
+			About: "the main chat's last seven days of capability calls, always-loaded context budget, and pin or fold recommendations",
 			Value: "read-only (get)",
 		},
 		ToolSurfaceKey: {
 			Title: i18n.T(i18n.Default, "assistant-capabilities.tool_surface_title"),
-			About: "use the compact tool catalog in the main conversation; owner approval is required and an explicit manager.json value takes precedence",
-			Value: `"legacy" (default) or "compact"; get reports the configured and effective modes`,
+			About: "load common Assistant tools first in the main chat and direction chats. Owner approval is required. An explicit manager.json value takes precedence",
+			Value: `"legacy" (default) or "compact". Get reports the configured and effective modes`,
 		},
 		"assistant.max_rework_rounds": {
 			Title: "Maximum rework rounds",
@@ -484,6 +506,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Either way, a message the user sends into a round they did not start (supervision, a scheduled task or follow-up, another " +
 				"conversation's message, a task's notice) preempts that round at once. " +
 				"Applies from the next message",
+			Value: "true or false",
+		},
+		"assistant.follow_defaults_across_agents": {
+			Title: "Hand conversations off when the defaults move to another kind of agent",
+			About: "off (the default): a conversation that follows the defaults keeps its own agent when they move to another kind of " +
+				"agent (Claude Code and Codex, say). on: it is handed off to the defaults' launcher on its next message, through the " +
+				"conversation switch, with that message as the new agent's first turn. It never interrupts a turn, a queue or another " +
+				"switch; a handoff that fails waits 30 minutes before the same launcher is tried again. Applies from each " +
+				"conversation's next message",
 			Value: "true or false",
 		},
 		"assistant.claude_interactive": {
@@ -846,33 +877,33 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: "true or false",
 		},
 		"assistant.todos_v2_auto_seen": {
-			Title: "Auto-clear unseen badge on completed tasks (todos_v2)",
-			About: "controls whether autonomously completed to-dos auto-clear unseen badges under todos_v2=true: all_autonomous (default), subtasks (part_of children only), or off; no effect when todos_v2 is off",
+			Title: "Auto-clear unseen badge on completed tasks",
+			About: "controls whether autonomously completed to-dos auto-clear unseen badges: all_autonomous (default), subtasks (part_of children only), or off",
 			Value: "off, subtasks or all_autonomous",
 		},
 		"assistant.todos_v2_pending_review_sla_hours": {
-			Title: "Pending review quiet SLA hours (todos_v2)",
-			About: "how many hours pending_review tasks stay quiet in Working under todos_v2=true before escalating to Needs you: 0 (off, immediate Needs you), 12, 24 (default), or 48; no effect when todos_v2 is off",
+			Title: "Pending review quiet SLA hours",
+			About: "how many hours pending_review tasks stay quiet in Working before escalating to Needs you: 0 (off, immediate Needs you), 12, 24 (default), or 48",
 			Value: "0, 12, 24 or 48",
 		},
 		"assistant.todos_v2_can_wait_sla_hours": {
-			Title: "Can-wait decision aging SLA hours (todos_v2)",
-			About: "how many hours non-critical can_wait decisions wait under todos_v2=true before aging into Needs you: 0 (off, never auto-escalate), 24, 48 (default), or 72; no effect when todos_v2 is off",
+			Title: "Can-wait decision aging SLA hours",
+			About: "how many hours non-critical can_wait decisions wait before aging into Needs you: 0 (off, never auto-escalate), 24, 48 (default), or 72",
 			Value: "0, 24, 48 or 72",
 		},
 		"assistant.todos_v2_fold_children": {
-			Title: "Fold child tasks under parent goals (todos_v2)",
-			About: "on (default): non-urgent child tasks fold under their top-level parent goal in todos_v2 board projection; off: show child tasks flat; no effect when todos_v2 is off",
+			Title: "Fold child tasks under parent goals",
+			About: "on (default): non-urgent child tasks fold under their top-level parent goal on the board; off: show child tasks flat",
 			Value: "true or false",
 		},
 		"assistant.todos_v2_quiet_hours": {
-			Title: "Quiet hours for routine notifications (todos_v2)",
-			About: "optional 24-hour local-time quiet window (HH:MM-HH:MM, e.g. 22:00-08:00 or 13:00-15:00) under todos_v2=true during which routine non-card, non-P0, non-notify_user pushes downgrade to LevelP2; empty string disables quiet hours (default); P0, cards, approvals, and notify_user are never muted; no effect when todos_v2 is off",
+			Title: "Quiet hours for routine notifications",
+			About: "optional 24-hour local-time quiet window (HH:MM-HH:MM, e.g. 22:00-08:00 or 13:00-15:00) during which routine non-card, non-P0, non-notify_user pushes downgrade to LevelP2; empty string disables quiet hours (default); P0, cards, approvals, and notify_user are never muted",
 			Value: `"" (off) or "HH:MM-HH:MM"`,
 		},
 		"assistant.todos_v2_digest_window_minutes": {
-			Title: "Routine notification digest window in minutes (todos_v2)",
-			About: "optional burst-coalescing window in minutes under todos_v2=true: 0 (off, default), 30, 60, or 120; follow-up routine non-card, non-P0, non-notify_user pushes for the same session/direction within the window downgrade to LevelP2; P0, cards, approvals, and notify_user are never muted; no effect when todos_v2 is off",
+			Title: "Routine notification digest window in minutes",
+			About: "optional burst-coalescing window in minutes: 0 (off, default), 30, 60, or 120; follow-up routine non-card, non-P0, non-notify_user pushes for the same session/direction within the window downgrade to LevelP2; P0, cards, approvals, and notify_user are never muted",
 			Value: "0, 30, 60 or 120",
 		},
 		"assistant.memory_extension_standing_bytes": {
@@ -962,6 +993,8 @@ func DirectionAutoReviewPolicyID(key string) (string, bool) {
 
 // CardTitleKeys maps static persona_settings keys to assistant-settings_tool i18n title keys.
 var CardTitleKeys = map[string]string{
+	"web.fonts.sans":                                "title_web_sans",
+	"web.fonts.mono":                                "title_web_mono",
 	AgentNotesDispatchKey:                           "title_agent_notes_dispatch",
 	AgentNotesDispatchBytesKey:                      "title_agent_notes_dispatch_bytes",
 	AgentBackgroundSearchKey:                        "title_agent_background_search",
@@ -1015,6 +1048,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.chat_reply_relay_muted_chats":        "title_chat_reply_relay_muted_chats",
 	"assistant.interject_background":                "title_interject_background",
 	"assistant.claude_interactive":                  "title_claude_interactive",
+	"assistant.follow_defaults_across_agents":       "title_follow_defaults_across_agents",
 	"assistant.agent_tasks":                         "title_agent_tasks",
 	"assistant.wait_until":                          "title_wait_until",
 	"assistant.space_local_review_enabled":          "title_space_local_review",
@@ -1050,6 +1084,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.approval_plain_explain":              "title_approval_plain_explain",
 	"assistant.cross_space_borrow_enabled":          "title_cross_space_borrow",
 	PromptWorkerSlimKey:                             "title_prompt_worker_slim",
+	PromptDirectKey:                                 "title_prompt_direct",
 	"assistant.load_all_tools":                      "title_load_all_tools",
 	"assistant.tool_folding":                        "title_tool_folding",
 	"assistant.tool_folding_sensitive":              "title_tool_folding_sensitive",

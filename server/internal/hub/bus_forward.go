@@ -85,6 +85,12 @@ func relayLimit(r *http.Request) int64 {
 			return assistantwire.StarredImportBodyMax
 		case assistantwire.AiSearchPath:
 			return assistantwire.AiSearchBodyMax
+		case assistantwire.ModelOverrideResetPath:
+			return assistantwire.ModelOverrideResetBodyMax
+		case assistantwire.ModelOverrideRestorePath:
+			return assistantwire.ModelOverrideRestoreBodyMax
+		case assistantwire.ModelSwitchAllPath:
+			return assistantwire.ModelSwitchAllBodyMax
 		}
 	}
 	return busHTTPLimit

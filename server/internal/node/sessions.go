@@ -520,6 +520,15 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 		}
 		n.decorateIn(&s, pass)
+		// A node restart loses in-memory picks. Only a native model change in this
+		// terminal's rollout can supersede its launch choice, never a reply's model.
+		if s.Agent == "codex" && s.CodexRoute == codexRouteTerminal && s.RequestedModel != nil &&
+			!rollout.codexModelSwitchAt.IsZero() && s.Model == rollout.model && s.Model != *s.RequestedModel {
+			if st, ok := n.state.personaStart(id); ok && !rollout.codexModelSwitchAt.Before(st.StartedAt) {
+				model := rollout.model
+				s.RequestedModel = &model
+			}
+		}
 		if a.Agent == "codex" && !isCodexWaitID(id) && pass != nil && !pass.unavailable[id] {
 			if pass.liveRows == nil {
 				pass.liveRows = map[string]proto.Session{}
@@ -884,9 +893,10 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 
 // decorateState restores metadata recorded when Persona started the session.
 func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState, bool) {
+	// A launcher describes the current process, even on a same-ID external resume.
+	s.StartedByPersona = n.startedByPersona(s)
 	st, ok := n.state.personaStart(s.SessionID)
 	if ok {
-		s.StartedByPersona = true
 		s.Launcher = st.Launcher
 		if s.Agent == agyAgent && strings.HasPrefix(st.Launcher, agyProfilePrefix) {
 			s.SetQuotaScope(proto.AgyAccountScope(st.Launcher, ""))
@@ -1299,6 +1309,7 @@ func (n *Node) visibleSessionsWithCounts(list []proto.Session) ([]proto.Session,
 	return visible, counts
 }
 
+// startedByPersona resolves the original session launch for live rows, filtering and history.
 func (n *Node) startedByPersona(row *proto.Session) bool {
 	if owned, known := n.state.launchOrigin(row.SessionID); known {
 		return owned

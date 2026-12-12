@@ -3,6 +3,7 @@
 // WebCodecs H.264 decoding, audio-clock scheduling, 300 ms clear->idle bound, > 1 s stall fallback, PCM fallback,
 // canvas rendering (aspect-fit), prompt VideoFrame/decoder release, and numeric-only telemetry logs.
 import { avatarViewFrame } from "./frames";
+import { AvatarPosterLoader, edgeColor, type AvatarPosterDeps, type AvatarPosterSnapshot } from "./avatar-poster";
 import { AvatarSchedule } from "./avatar-schedule";
 import { AvatarVideoDecoder, type AvatarPicture, type AvatarVideoDecoding } from "./avatar-video";
 import {
@@ -18,6 +19,10 @@ export const AVATAR_STALL_MS = 1000;
 export const AVATAR_CLEAR_IDLE_MS = 300;
 /** After a PCM fallback reply with no `reply{end}`, resume video once quiet for 3 s. */
 export const AVATAR_PCM_QUIET_MS = 3000;
+/** The video fades out over the poster (or the orb) before its canvas is cleared: the stage's opacity transition. */
+export const AVATAR_FADE_MS = 240;
+/** How often the video's edge colour (the tile's backdrop behind the picture) is read again. */
+export const AVATAR_BACKDROP_EVERY_MS = 2000;
 /** Reconnect backoff for `/avatar/ws` while the avatar view is wanted. */
 export const AVATAR_RETRY_DELAYS_MS = [1000, 2000, 4000] as const;
 
@@ -32,11 +37,14 @@ export interface AvatarSocketLike {
   close(code?: number): void;
 }
 
-export interface VoiceAvatarSnapshot {
+export interface VoiceAvatarSnapshot extends AvatarPosterSnapshot {
   avatarNegotiated: boolean;
   avatarState: VoiceAvatarState;
   avatarShowing: boolean;
   avatarEnabled: boolean;
+  /** The avatar's flat backdrop colour (`rgb(r, g, b)`): the video's edge, else the poster's; null when unknown. The
+   *  tile takes it behind the picture. */
+  avatarBackdrop: string | null;
 }
 
 export interface VoiceAvatarDeps {
@@ -55,6 +63,10 @@ export interface VoiceAvatarDeps {
   writeEnabled?(on: boolean): void;
   log?(line: string): void;
   onChange(): void;
+  /** The avatar's poster (docs/assistant/voice.md 5.13 "Poster"); without it there is no poster. */
+  fetchPoster?: AvatarPosterDeps["fetchPoster"];
+  posterCacheKey?: string;
+  decodePoster?: AvatarPosterDeps["decode"];
 }
 
 interface SurfaceEntry {
@@ -89,8 +101,10 @@ function browserReducedMotion(): boolean {
   }
 }
 
-/** Draws `picture` aspect-fit into `canvas`, updating backing dimensions for crisp HiDPI rendering. */
-export function drawPictureAspectFit(canvas: HTMLCanvasElement, picture: AvatarPicture, win?: Window | null): void {
+/** Draws `picture` aspect-fit into `canvas`, updating backing dimensions for crisp HiDPI rendering. Where the picture
+ *  does not fill the square, `backdrop` (its own edge colour) fills the rest, or, unknown, the tile's background: the
+ *  canvas is never left see-through there, so nothing under it (the poster) shows between bars. */
+export function drawPictureAspectFit(canvas: HTMLCanvasElement, picture: AvatarPicture, win?: Window | null, backdrop?: string | null): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const fw = picture.displayWidth || 512;
@@ -109,7 +123,26 @@ export function drawPictureAspectFit(canvas: HTMLCanvasElement, picture: AvatarP
   const dh = fh * scale;
   const dx = (canvas.width - dw) / 2;
   const dy = (canvas.height - dh) / 2;
+  if (dw < canvas.width - 0.5 || dh < canvas.height - 0.5) {
+    const fill = backdrop ?? tileBackground(canvas, win);
+    if (fill) {
+      ctx.fillStyle = fill;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+  }
   ctx.drawImage(picture as unknown as CanvasImageSource, dx, dy, dw, dh);
+}
+
+/** The first opaque background around `canvas` (its tile's), read only when a picture leaves bars and its colour is
+ *  unknown; null when there is none to read. */
+function tileBackground(canvas: HTMLCanvasElement, win?: Window | null): string | null {
+  const view = win ?? (typeof window !== "undefined" ? window : null);
+  let el = canvas.parentElement;
+  for (let i = 0; el && view && i < 4; i++, el = el.parentElement) {
+    const bg = view.getComputedStyle(el).backgroundColor;
+    if (bg && bg !== "transparent" && !/^rgba\(.*,\s*0\)$/.test(bg)) return bg;
+  }
+  return null;
 }
 
 function clearCanvas(canvas: HTMLCanvasElement | null): void {
@@ -151,17 +184,32 @@ export class VoiceAvatarController {
   private pcmReplyEnded = false;
   private pcmAt = 0;
   private playing = false;
+  private readonly poster: AvatarPosterLoader;
+  /** The video's edge colour and when it was last read (null: not yet in this session). */
+  private videoBackdrop: string | null = null;
+  private reason: string | undefined = undefined;
+  private backdropAt: number | null = null;
+  private fadeTimer: unknown = undefined;
 
   constructor(private readonly deps: VoiceAvatarDeps) {
     this.enabled = deps.readEnabled ? deps.readEnabled() : readAvatarEnabled();
+    this.poster = new AvatarPosterLoader({
+      fetchPoster: deps.fetchPoster,
+      cacheKey: deps.posterCacheKey,
+      decode: deps.decodePoster,
+      onChange: () => this.deps.onChange(),
+    });
   }
 
   getSnapshot(): VoiceAvatarSnapshot {
+    const poster = this.poster.getSnapshot();
     return {
       avatarNegotiated: this.negotiated,
       avatarState: this.state,
       avatarShowing: this.showing,
       avatarEnabled: this.enabled,
+      ...poster,
+      avatarBackdrop: this.videoBackdrop ?? poster.avatarPosterBackdrop,
     };
   }
 
@@ -201,6 +249,9 @@ export class VoiceAvatarController {
     this.voiceAsPCM = false;
     this.pcmReplyEnded = false;
     this.loggedReplyGen = null;
+    if (has) this.poster.want(ready.avatar?.poster); // none named: the extension has no poster (any more)
+    else this.poster.end();
+    this.reason = ready.avatar?.reason;
     if (has) {
       this.state = ready.avatar?.state ?? "starting";
       this.schedule.resetAll();
@@ -216,12 +267,16 @@ export class VoiceAvatarController {
 
   onStatus(status: VoiceAvatarStatus): void {
     if (!this.negotiated) return;
+    this.poster.want(status.poster); // every avatar frame names the poster as it is now (absent: none)
+    if (status.state === this.state && status.reason === this.reason) return; // only the poster changed
+    this.reason = status.reason;
     this.log(`[voice] avatar state=${status.state}${status.reason ? ` reason=${status.reason}` : ""}`);
     if (status.state === "starting" && this.state !== "starting") {
       // New avatar session starts a fresh timeline.
       this.schedule.reset();
       this.pictureAt = null;
       this.loggedReplyGen = null;
+      this.videoBackdrop = this.backdropAt = null;
     }
     const changed = this.state !== status.state;
     this.state = status.state;
@@ -292,6 +347,7 @@ export class VoiceAvatarController {
 
   onEnded(): void {
     this.onDisconnected();
+    this.poster.end(); // the kept poster stays for the next call
     const changed = this.negotiated;
     this.negotiated = false;
     this.token = null;
@@ -337,6 +393,11 @@ export class VoiceAvatarController {
     if (this.wanted && this.socket) this.ensureTickLoop();
   }
 
+  /** The page could not show the poster at `url`: the call's own fallback instead (docs/assistant/voice.md 5.13). */
+  posterBroken(url: string): void {
+    this.poster.broken(url);
+  }
+
   /** Re-evaluates reduced-motion / visibility state (called when prefers-reduced-motion media query changes). */
   refreshVisibility(): void {
     this.syncSocket();
@@ -380,6 +441,7 @@ export class VoiceAvatarController {
             this.cancelClearTimer();
             this.log(`[voice] avatar clear->idle ${ms}ms`);
           }
+          this.readBackdrop(picture, now);
           this.paintVisibleCanvases(picture);
           this.setShowing(true);
         }
@@ -523,17 +585,39 @@ export class VoiceAvatarController {
     for (const kind of ["main", "pip"] as const) {
       const s = this.surfaces[kind];
       if (s.visible && s.canvas) {
-        drawPictureAspectFit(s.canvas, picture, s.win);
+        // Bars of a picture that is not square: the video's edge colour, else the poster's (the same portrait), else the
+        // tile's own background (drawPictureAspectFit): the poster under the canvas never shows through them.
+        drawPictureAspectFit(s.canvas, picture, s.win, this.videoBackdrop ?? this.poster.backdrop());
       }
+    }
+  }
+
+  /** Reads the video's edge colour at a run's first picture and then every AVATAR_BACKDROP_EVERY_MS (a tiny readback). */
+  private readBackdrop(picture: AvatarPicture, now: number): void {
+    if (this.backdropAt !== null && now - this.backdropAt < AVATAR_BACKDROP_EVERY_MS) return;
+    this.backdropAt = now;
+    const color = edgeColor(picture as unknown as CanvasImageSource);
+    if (color && color !== this.videoBackdrop) {
+      this.videoBackdrop = color;
+      this.deps.onChange();
     }
   }
 
   private setShowing(on: boolean): void {
     if (this.showing === on) return;
     this.showing = on;
+    if (this.fadeTimer !== undefined) {
+      this.deps.clearTimer(this.fadeTimer);
+      this.fadeTimer = undefined;
+    }
     if (!on) {
-      clearCanvas(this.surfaces.main.canvas);
-      clearCanvas(this.surfaces.pip.canvas);
+      // The last picture fades out over the poster (or the orb) with the stage's opacity transition, then goes.
+      this.fadeTimer = this.deps.setTimer(() => {
+        this.fadeTimer = undefined;
+        if (this.showing) return;
+        clearCanvas(this.surfaces.main.canvas);
+        clearCanvas(this.surfaces.pip.canvas);
+      }, AVATAR_FADE_MS);
       this.cancelStallTimer();
     }
     this.deps.onChange();

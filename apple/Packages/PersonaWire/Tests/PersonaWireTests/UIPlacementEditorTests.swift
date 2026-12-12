@@ -227,6 +227,65 @@ import Testing
         #expect(reader.currentProjection(in: footerID) == nil)
     }
 
+    @Test(arguments: [AppleUIPlacementScope.iPhone, .iPad])
+    func orderedRegionAdoptsAndMovesAtomicallyThenClearsOnlyItsDeviceOverrides(scope: AppleUIPlacementScope) async throws {
+        let thinking = UIPlacementID("core/message.thinking-block")
+        let answer = UIPlacementID("core/message.answer-body")
+        let regionID = UIPlacementRegionID("core/message.process-blocks")
+        let scopeID = UIPlacementScope(scope.rawValue)
+        let region = UIPlacementRegion(id: regionID, defaultOrder: [thinking, answer], protectedEntries: [answer])
+        let other = UIPlacementBucket(scope: .init("global"), regionId: regionID,
+                                      entries: [.init(id: thinking, binding: .init(hosts: ["web"]), visibility: .pinned)])
+        let recommended = UIPlacementBucket(scope: .init("global"), regionId: regionID,
+                                            entries: [thinking, answer].map {
+                                                .init(id: $0, binding: .init(hosts: ["web", "ios"]), visibility: .pinned)
+                                            })
+        let recommendation = UIPlacementRecommendation(digest: "digest", baseline: [recommended])
+        let initial = layout("before", baseline: [other])
+        let local = UIPlacementBucket(scope: scopeID, regionId: regionID,
+                                      entries: recommended.entries)
+        let override = UIPlacementBucket(scope: scopeID, regionId: regionID,
+                                         entries: [.init(id: thinking, visibility: .hidden), .init(id: answer, visibility: .hidden)],
+                                         order: [answer, thinking])
+        var edited = initial
+        edited.revision = .init("edited")
+        edited.baseline.append(local)
+        edited.overrides = [override]
+        var restored = edited
+        restored.revision = .init("restored")
+        restored.overrides = []
+        let reader = UIPlacementReader(scope: scope, region: region)
+        var requests: [UIPlacementPatch] = []
+        await reader.hello(hello, write: { patch in
+            requests.append(patch)
+            return try JSON.encoder.encode(UIPlacementReceipt(layout: requests.count == 1 ? edited : restored))
+        }) { try JSON.encoder.encode(Document(layout: initial, recommendation: recommendation)) }?.value
+
+        await reader.edit(.setVisibility(.hidden), entry: answer)
+        #expect(requests.isEmpty)
+        let answerTarget = UIPlacementTarget(scope: scopeID, regionId: regionID, id: answer)
+        let thinkTarget = UIPlacementTarget(scope: scopeID, regionId: regionID, id: thinking)
+        await reader.moveBefore(answer, before: thinking, in: regionID)
+        #expect(requests.first?.operations == [
+            .adoptRecommendation(.init(revision: initial.revision, recommendationDigest: recommendation.digest, confirmed: [
+                .init(target: thinkTarget, leaf: .binding), .init(target: answerTarget, leaf: .binding),
+                .init(target: answerTarget, leaf: .order),
+            ])),
+            .moveBefore(.init(target: answerTarget, beforeId: thinking)),
+        ])
+        #expect(reader.projection?.entries.map(\.id) == [answer, thinking])
+        #expect(reader.editor(for: answer).visibility == .pinned)
+        #expect(reader.editor().hasOverride)
+
+        await reader.restoreDefaults(in: regionID)
+        #expect(requests.count == 2)
+        #expect(requests.last?.operations == [answerTarget, thinkTarget].flatMap { target in
+            [.clearOverride(.init(target: target, leaf: .visibility)), .clearOverride(.init(target: target, leaf: .order))]
+        })
+        #expect(reader.projection?.entries.map(\.id) == [thinking, answer])
+        #expect(!reader.editor().hasOverride)
+    }
+
     private var hello: UIPlacementHello { UIPlacementHello(features: [UIPlacementHello.feature], owner: owner) }
     private var region: UIPlacementRegion { UIPlacementRegion(id: regionID, entries: [entry]) }
     private var recommendation: UIPlacementRecommendation {

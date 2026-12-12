@@ -190,7 +190,8 @@ export function projectAgentRowMenu(
   };
 }
 
-/** Filter and order governed Agent row menu items while preserving host-protected items (such as Interrupt/Stop). */
+/** Filter and order governed Agent row menu items while preserving host-protected items (Open in new tab, a browser's
+ *  host navigation, and Interrupt/Stop) at the top in their own order. */
 export function applyAgentRowMenuPlacements(items: readonly MenuItem[], projected: ProjectedAgentRowMenu): MenuItem[] {
   if (!projected.live) return [...items];
   const protectedLead: MenuItem[] = [];
@@ -201,7 +202,7 @@ export function applyAgentRowMenuPlacements(items: readonly MenuItem[], projecte
     const id = AGENT_ROW_MENU_KEY_TO_ID[item.key];
     if (id) {
       governed.set(id, item);
-    } else if (item.key === "stop") {
+    } else if (item.key === "open-tab" || item.key === "stop") {
       protectedLead.push(item);
     } else {
       trailing.push(item);

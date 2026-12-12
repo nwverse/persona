@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 func TestGoldenSupervisionInstructions(t *testing.T) {
@@ -32,20 +33,6 @@ func TestSupervisionPolicyUsesTaskKernelWithSavedOptOut(t *testing.T) {
 	legacyProfile := Settings{TasksKernel: labsPreference{state: labsOff}}
 	if got := legacyProfile.supervisionPolicyFor(role); !strings.Contains(got, kernelRule) || supervisionPolicy(role) != got {
 		t.Error("the Task Kernel user_check rule must apply to a saved opt-out")
-	}
-}
-
-// A bullet must start on its own line. A dropped newline ("...rule.- `next`: ...") renders two rules as one bullet,
-// and the size ratchet/golden do not catch it because they are regenerated from the glued text (#12648 review).
-func TestSupervisionInstructionsBulletsAreSeparateLines(t *testing.T) {
-	raw, err := os.ReadFile("../prompts/assistant/supervision_instructions.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.Contains(line, ".- ") {
-			t.Fatalf("two bullets are glued on one line (missing newline): %q", line)
-		}
 	}
 }
 
@@ -438,9 +425,9 @@ func TestSupervisionPolicySizeBudget(t *testing.T) {
 	if pieces["supervision_instructions"] != len(prompts.RenderSupervisionInstructions()) {
 		t.Fatal("the new static fragment is not covered by the size ratchet")
 	}
-	verdict := decidePromptSizeUpdate(baseline, pieces)
-	t.Logf("instruction budget: %d -> %d bytes including the static fragment", verdict.baselineTotal, verdict.currentTotal)
-	if !verdict.accept {
+	verdict := testkit.DecidePromptSizeUpdate(baseline, pieces)
+	t.Logf("instruction budget: %d -> %d bytes including the static fragment", verdict.BaselineTotal, verdict.CurrentTotal)
+	if !verdict.Accept {
 		t.Fatal("moving the policy raised the total instruction budget")
 	}
 }

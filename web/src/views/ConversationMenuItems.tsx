@@ -1,6 +1,9 @@
 import { lazy, Suspense } from "react";
 // Conversation-row actions load with the sidebar menu or History, not with the first screen.
 import { errorText } from "../lib/api";
+import { conversationPage } from "../lib/conversation-page";
+import { openInNewTabItems } from "../lib/open-in-tab";
+import { href, mainChatHref } from "../lib/router";
 import { activityOf, sessionTitle } from "../lib/format";
 import { manualRead } from "../lib/manual-read";
 import { markRead } from "../lib/store";
@@ -63,7 +66,10 @@ export function conversationMenuItems(s: Session, o: ConversationMenuOptions, de
         { key: "mark-read", label: t("mark-read.action"), icon: "check", onSelect: () => (deps.markRead ?? ((x: Session) => markRead(x.machine_id, x.session_id)))(s) },
       ]
     : [];
-  if (o.builtIn) return [...read, copyBase];
+  // in a browser, the row's page in a tab of its own first (the user, 2026-12-11); the main chat's at /persona, not the Start page
+  const tab = openInNewTabItems(o.main ? mainChatHref() : href(conversationPage(s.session_id, s.machine_id, s.manager, undefined, true)));
+  const first = (items: MenuItem[]) => (tab.length && items.length ? [...tab, { ...items[0], divider: true }, ...items.slice(1)] : [...tab, ...items]);
+  if (o.builtIn) return first([...read, copyBase]);
   const own: MenuItem[] = o.main
     ? assistantContextItems(s, o, true, deps)
     : [
@@ -99,7 +105,7 @@ export function conversationMenuItems(s: Session, o: ConversationMenuOptions, de
         conversationArchiveItem(s, deps),
       ];
   const copy: MenuItem = o.main && own.length > 0 ? { ...copyBase, divider: true } : copyBase;
-  return [
+  return first([
     ...read,
     ...own,
     copy,
@@ -129,7 +135,7 @@ export function conversationMenuItems(s: Session, o: ConversationMenuOptions, de
           },
         ]
       : []),
-  ];
+  ]);
 }
 
 const DeleteConversationDialog = lazy(() => import("./DeleteConversationDialog").then((m) => ({ default: m.DeleteConversationDialog })));

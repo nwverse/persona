@@ -321,10 +321,10 @@ func (c *Component) migratableProvider(ctx context.Context, provider string) str
 	return provider
 }
 
-// normalizeLegacyBinding keeps the legacy profile contract for model-only bindings. The provider is pinned
-// to the evaluated baseline when it is configured.
+// normalizeLegacyBinding keeps the legacy profile contract for model-only roots. Background children can
+// override just the model while continuing to follow their parent's connection.
 func (e modelEvaluator) normalizeLegacyBinding(id string, b assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-	if b.Provider != "" || b.Model == "" {
+	if b.Provider != "" || b.Model == "" || backgroundModelChild(id) {
 		return b, nil
 	}
 	provider, err := e.inheritedProvider(id)
@@ -534,7 +534,7 @@ func (c *Component) captureModelsWithOptions(ctx context.Context, pinResolved bo
 		}
 		b := r.Binding
 		b.ConfigDir = ""
-		if b.Provider == "" && b.Model != "" {
+		if b.Provider == "" && b.Model != "" && !backgroundModelChild(id) {
 			if provider := c.migratableProvider(ctx, effective.Provider); provider != "" {
 				b.Provider = provider
 			}
@@ -542,6 +542,11 @@ func (c *Component) captureModelsWithOptions(ctx context.Context, pinResolved bo
 		var resolvedModel, resolvedEffort string
 		if pinResolved {
 			resolvedModel, resolvedEffort = c.ResolveConcreteModelAndEffort(ctx, effective, true, stored)
+			if slices.Contains(BackgroundModelGroupIDs, id) {
+				if cfg, err := c.apiConfig(ctx, effective, false); err == nil && cfg.RunLauncher == "" {
+					resolvedModel, resolvedEffort = cfg.Model, cfg.ReasoningEffort
+				}
+			}
 			if b.Provider == "" && effective.Provider != "" {
 				b.Provider = effective.Provider
 			}

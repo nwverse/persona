@@ -124,7 +124,8 @@ func (c *Component) LauncherViews(ctx context.Context) []LauncherView {
 
 func (c *Component) launcherViewsOf(ctx context.Context, zshrc []ZshrcLaunchers) []LauncherView {
 	_, draft := ctx.Value(ManagedSnapshotKey{}).([]StoredLauncher)
-	return c.launcherViewsFrom(ctx, zshrc, c.StoredLaunchers(ctx), !draft)
+	_, snapshot := inheritanceSnapshotFrom(ctx)
+	return c.launcherViewsFrom(ctx, zshrc, c.StoredLaunchers(ctx), !draft && !snapshot)
 }
 
 func (c *Component) LauncherViewsFrom(ctx context.Context, zshrc []ZshrcLaunchers, stored []StoredLauncher) []LauncherView {
@@ -474,6 +475,10 @@ func (c *Component) PickerLaunchersKnown(ctx context.Context, machine, host stri
 }
 
 func (c *Component) readPickerLaunchers(ctx context.Context, machine, host string) ([]assistantwire.ConfiguredLauncher, bool, error) {
+	if snapshot, ok := inheritanceSnapshotFrom(ctx); ok {
+		seen := snapshot.on(machine)
+		return c.pickerLaunchersSeen(ctx, machine, seen, false), seen != nil, nil
+	}
 	ls, _, known, err := c.MachineLaunchersOn(ctx, machine, host)
 	if err != nil {
 		return nil, false, err
@@ -815,6 +820,9 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 		return res, err
 	}
 	l, managed := s.ManagedNamed(ctx, name)
+	if res.Agent == "" && managed && l.AgentType() == "agy" {
+		res.Agent = "agy"
+	}
 	if managed && canSyncGatewayModels(l) && (res.Agent == "" || res.Agent == l.AgentType()) {
 		l, _ = s.gatewayModelSnapshot(ctx, l, false, false)
 		if l.GatewayCatalog != nil {
@@ -832,7 +840,11 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 	} else {
 		l.GatewayCatalog = nil
 	}
-	res = s.oneRowPerModel(ctx, name, s.presetModels(ctx, machine, name, res, l, managed))
+	// Antigravity accepts only its own concrete IDs. Channel aliases also carry
+	// gateway recommendations, which cannot add to or rename the runtime rows.
+	if res.Agent != "agy" {
+		res = s.oneRowPerModel(ctx, name, s.presetModels(ctx, machine, name, res, l, managed))
+	}
 	res = s.ApplyChannelModelEdges(ctx, name, res)
 	claude := res.Agent == "" || res.Agent == "claude"
 	var saved map[string]proto.ProviderModel

@@ -11,6 +11,7 @@ func seg(t) = replace(replace(replace(replace(replace(replace(str(t ?? ""), "%",
 func qv(t) = replace(replace(replace(seg(t), "&", "%26"), "=", "%3D"), "+", "%2B")
 
 state params = ["sid": ""]
+state requestedChat = nil
 state chats = []
 state selected = ["machine_id": "", "session_id": "", "title": ""]
 state items = []
@@ -49,9 +50,15 @@ on appear() {
         let r = await hub.get("/api/v1/sessions")
         chats = filter(r.sessions ?? [], s => s.assistant == true && s.deleted != true)
         let wanted = params.sid ?? ""
-        let pick = wanted != "" ? first(filter(chats, s => s.session_id == wanted)) : first(chats)
+        let machine = requestedChat?.machine_id ?? ""
+        let pick = wanted != "" ? first(filter(chats, s => s.session_id == wanted && (machine == "" || s.machine_id == machine))) : first(chats)
         error = ""
         if pick != nil { emit("selectChat", pick) }
+        else if wanted != "" && requestedChat?.session_id == wanted {
+            chats = filter(chats, s => s.session_id != wanted)
+            chats.append(requestedChat)
+            emit("selectChat", requestedChat)
+        }
     } catch err {
         error = str(err)
     }

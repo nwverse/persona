@@ -6,13 +6,14 @@ import { storedValue } from "../../lib/compatibility";
 // Its bottom row is cindy's toolbar (#5324, at the owner's request): a bare round + that opens the + / @ panel
 // (ComposerPanel.tsx) and the `leading` permission picker on the left; the model pill, a module's action, dictation,
 // and the Stop and Send / Queue controls on the right.
-import { Fragment, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+import { Fragment, memo, Suspense, useCallback, useContext, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import { useQuickPrompts } from "../../lib/extension-declared";
 import { promptCommands, type ComposerCommand as Command } from "../../lib/extension-prompts";
 import { shownManager, useShownManager } from "../../lib/manager-choice";
 import { useSavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
-import { privatePlacementsGeneration, usePrivateUIPlacements, usePrivateUIPlacementsGeneration, usePublicUIPlacements } from "../../lib/ui-placements-client";
-import { getContextMeterOverflow, resolveComposerActionsPlacements, subscribeContextMeterOverflow } from "./composer-actions-placements";
+import { privatePlacementsGeneration, usePrivateUIPlacements, usePrivateUIPlacementsGeneration } from "../../lib/ui-placements-client";
+import { ComposerLayout, StandaloneLayout, StatusControl } from "./composer-layout/host";
+import { isMenuAction, isStatusControl } from "./composer-layout/resolve";
 import {
   COMPOSER_SAVED_PROMPTS_REGION,
   projectPinnedComposerSavedPrompts,
@@ -30,6 +31,7 @@ import { useComposition } from "../../lib/ime";
 import { COMPACT_COMPOSER, COMPOSER_LINES, lineCount, offersExpand } from "./composer-grow";
 import type { FollowUpDeliveryMode } from "./follow-up-delivery";
 import { INPUT_MAX } from "./dock";
+import { ComposerStagedArea } from "./ComposerStagedArea";
 import { imageLimitsFor, MAX_PICTURE_SOURCE, pictureRoom } from "../../lib/image-limits";
 import { filesBusy, getComposerFiles, readyFiles, removeFile, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../lib/composer-files";
 import {
@@ -167,7 +169,13 @@ function joinDrafts(first: InlineDocument, second: InlineDocument): InlineDocume
 }
 
 // memo: a chat renders again for each transcript item, and this box takes none of them (ChatView keeps its props stable)
-export const Composer = memo(function Composer({
+export const Composer = memo(function Composer(props: React.ComponentProps<typeof ComposerBody>) {
+  const plan = useContext(ComposerLayout);
+  const body = <ComposerBody {...props} />;
+  return plan ? body : <StandaloneLayout>{body}</StandaloneLayout>;
+});
+
+function ComposerBody({
   draftKey,
   commentImagesRef,
   editor,
@@ -315,6 +323,18 @@ export const Composer = memo(function Composer({
   const [focused, setFocused] = useState(false);
   // the + panel (#5324): open while its search box has the keys
   const [plusOpen, setPlusOpen] = useState(false);
+  const atListId = useId();
+  const [atActiveId, setAtActiveId] = useState<string | undefined>();
+  const [mentionAnnouncement, setMentionAnnouncement] = useState("");
+  const mentionAnnouncedOpen = useRef(false);
+  const mentionAnnouncedText = useRef("");
+  const mentionAnnounceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const clearMentionAnnounceTimer = useCallback(() => {
+    if (mentionAnnounceTimer.current !== undefined) {
+      clearTimeout(mentionAnnounceTimer.current);
+      mentionAnnounceTimer.current = undefined;
+    }
+  }, []);
   const panel = useRef<ComposerPanelHandle>(null);
   // `dock`: the composer's height where it sits, read before the stage lifts it (and the expanded box grows): the
   // placeholder keeps exactly that room, so the chat above neither jumps when the stage opens nor when it goes
@@ -474,7 +494,10 @@ export const Composer = memo(function Composer({
     if (editingPrompt) return;
     const from = shownKey.current;
     shownKey.current = draftKey;
-    if (from !== draftKey) closeConfirmation();
+    if (from !== draftKey) {
+      closeConfirmation();
+      setDismissed(true);
+    }
     if (carryDraft && from !== draftKey && (doc.length || getComposerImages(from).length || getComposerPreparingImages(from).length || getComposerPasted(from).length)) {
       // the same conversation re-addressed: what is being typed stays, saved under its new key only
       const previous = history.previousDraft(doc);
@@ -731,15 +754,11 @@ export const Composer = memo(function Composer({
 
   const quickPrompts = useQuickPrompts(draft.startsWith("/"));
   const activeManager = useShownManager();
-  const publicPlacements = usePublicUIPlacements();
+  const composerPlacements = useContext(ComposerLayout)!;
   const privatePlacements = usePrivateUIPlacements();
   const privateGeneration = usePrivateUIPlacementsGeneration();
   const phoneViewport = useMedia(PHONE);
   const placementFormFactor = phoneViewport ? "compact" : "regular";
-  const composerPlacements = useMemo(
-    () => resolveComposerActionsPlacements(publicPlacements, placementFormFactor),
-    [publicPlacements, placementFormFactor],
-  );
   const [overflowDictating, setOverflowDictating] = useState(false);
   const handleDictationActive = useCallback((active: boolean) => {
     setDictating(active);
@@ -748,13 +767,7 @@ export const Composer = memo(function Composer({
   useEffect(() => {
     setOverflowDictating(false);
   }, [draftKey]);
-  const wantsOverflowMeter = composerPlacements.live && composerPlacements.overflowToolbarOrder.includes("core/composer.context-meter");
-  const overflowMeter = useSyncExternalStore(
-    subscribeContextMeterOverflow,
-    () => (wantsOverflowMeter ? getContextMeterOverflow(draftKey) : null),
-    () => (wantsOverflowMeter ? getContextMeterOverflow(draftKey) : null),
-  );
-  const hasPlusTrigger = composerPlacements.showOpenAttachments || composerPlacements.pinnedMenuActions.some((id) =>
+  const hasPlusTrigger = composerPlacements.needsOverflowTrigger || composerPlacements.inComposer.some(({ id }) =>
     id === "core/composer.reference-file" || id === "core/composer.reference-session" || id === "core/composer.reference-skill",
   );
   useEffect(() => {
@@ -815,10 +828,42 @@ export const Composer = memo(function Composer({
   }
 
   // @: the token just before the caret (lib/mentions.ts)
-  const atToken = !disabled && mention && focused && !dismissed && !recall && query === null && caret >= 0 && caret <= draft.length ? mentionAt(draft, caret) : null;
+  const canMention = Boolean(mention && !disabled);
+  const atToken = canMention && focused && !dismissed && shownKey.current === draftKey && !recall && query === null && caret >= 0 && caret <= draft.length ? mentionAt(draft, caret) : null;
   const token = atToken && (!ime.composing || menusShown.current.at) ? atToken : null;
   const mOpen = Boolean(token);
+  const activeMentionId = mOpen ? atActiveId : undefined;
   menusShown.current = { slash: slashOpen, at: mOpen };
+  useEffect(() => {
+    if (!mOpen) {
+      clearMentionAnnounceTimer();
+      mentionAnnouncedOpen.current = false;
+      mentionAnnouncedText.current = "";
+      setMentionAnnouncement("");
+    }
+    return clearMentionAnnounceTimer;
+  }, [mOpen, clearMentionAnnounceTimer]);
+  const reportMentionStatus = useCallback((next: string) => {
+    clearMentionAnnounceTimer();
+    if (!next) {
+      mentionAnnouncedText.current = "";
+      setMentionAnnouncement("");
+      return;
+    }
+    if (!mentionAnnouncedOpen.current) {
+      mentionAnnouncedOpen.current = true;
+      mentionAnnouncedText.current = next;
+      setMentionAnnouncement(next);
+      return;
+    }
+    if (next === mentionAnnouncedText.current) return;
+    mentionAnnounceTimer.current = setTimeout(() => {
+      mentionAnnounceTimer.current = undefined;
+      if (next === mentionAnnouncedText.current) return;
+      mentionAnnouncedText.current = next;
+      setMentionAnnouncement(next);
+    }, 300);
+  }, [clearMentionAnnounceTimer]);
   useEffect(() => {
     const picking = mOpen || slashSkillActive || plusOpen;
     if (picking) preloadInlineField();
@@ -887,6 +932,15 @@ export const Composer = memo(function Composer({
       requestAnimationFrame(() => input.current?.focus({ preventScroll: true }));
     }
   };
+  const closeAt = useCallback((refocus: boolean) => {
+    setDismissed(true);
+    if (refocus) {
+      input.current?.focus({ preventScroll: true });
+    } else if (document.activeElement !== input.current?.element) {
+      setFocused(false);
+      onFocusChange?.(false);
+    }
+  }, [onFocusChange]);
   const closePlus = useCallback((refocus: boolean) => {
     setPlusOpen(false);
     if (refocus) input.current?.focus({ preventScroll: true });
@@ -1079,6 +1133,8 @@ export const Composer = memo(function Composer({
     const fullText = codec?.inlineBody(fullDoc) ?? editorText(fullDoc);
     const selected = codec?.inlineReferences(value) ?? [];
     if (editor || disabled || blocked || loadingDraft || (!fullText.trim() && !sent.length && !hasFiles && !refs.length && !q.length)) return;
+    setDismissed(true);
+    setPlusOpen(false);
     const commentImages = q.flatMap((quote) => quote.images ?? []);
     const images = [...sent, ...commentImages].map(({ mime, data }) => ({ mime, data }));
     const lastImage = images.at(-1);
@@ -1277,7 +1333,7 @@ export const Composer = memo(function Composer({
 
       {token && (
         <Suspense fallback={null}>
-          <MentionPanel key={skillEnvironment} memory={catalogMemory} from="at" query={token.query} source={mention} machineId={machineId} attach={disabled || editor ? undefined : machineId ? "files" : "images"} plan={planMode} onPick={(p) => pickPanel(p, token)} onClose={closePlus} handle={panel} />
+          <MentionPanel key={skillEnvironment} memory={catalogMemory} from="at" query={token.query} source={mention} machineId={machineId} attach={disabled || editor ? undefined : machineId ? "files" : "images"} plan={planMode} listId={atListId} onActiveOptionChange={setAtActiveId} onStatusChange={reportMentionStatus} onPick={(p) => pickPanel(p, token)} onClose={closeAt} handle={panel} />
         </Suspense>
       )}
       {plusOpen && !disabled && (
@@ -1291,49 +1347,18 @@ export const Composer = memo(function Composer({
             attach={editor ? undefined : machineId ? "files" : "images"}
             plan={planMode}
             menuPlacements={composerPlacements}
-            overflowControls={composerPlacements.live && composerPlacements.overflowToolbarOrder.length > 0 ? (() => {
-              const items: ReactNode[] = [];
-              for (const id of composerPlacements.overflowToolbarOrder) {
-                if (id === "core/composer.model" && trailing) {
-                  items.push(
-                    <span key={id} data-ui-placement={id} className="inline-flex shrink-0 items-center">
-                      {trailing}
-                    </span>,
-                  );
-                } else if (id === "module/voice/dictation" && !compact && !editor && !disabled && !blocked && !loadingDraft) {
-                  items.push(
-                    <OverflowDictationButton
-                      key={id}
-                      onStart={() => {
-                        setPlusOpen(false);
-                        setOverflowDictating(true);
-                      }}
-                    />,
-                  );
-                } else if (id === "core/composer.context-meter" && overflowMeter) {
-                  items.push(
-                    // ui-placement-ok: projected context meter in the attachment menu
-                    <button
-                      key={id}
-                      type="button"
-                      data-ui-placement={id}
-                      aria-label={overflowMeter.tip}
-                      title={overflowMeter.tip}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => {
-                        setPlusOpen(false);
-                        overflowMeter.open();
-                      }}
-                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-xs text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-                    >
-                      <Icon name="gauge" size={14} stroke={2} className="shrink-0" />
-                      <span className="tabular-nums">{overflowMeter.label}</span>
-                    </button>,
-                  );
-                }
-              }
-              return items.length ? items : undefined;
-            })() : undefined}
+            overflowControls={composerPlacements.overflow.filter(({ id }) => !isMenuAction(id)).map((entry) => {
+              const { id } = entry;
+              if (id === "module/voice/dictation") return !compact && !editor && !disabled && !blocked && !loadingDraft && (
+                <OverflowDictationButton key={id} onStart={() => {
+                  setPlusOpen(false);
+                  setOverflowDictating(true);
+                }} />
+              );
+              if (isStatusControl(id)) return <StatusControl key={id} entry={entry} />;
+              const control = id === "core/composer.model" ? trailing : leading;
+              return <Fragment key={id}>{control}</Fragment>;
+            })}
             onPick={(p) => pickPanel(p, null)}
             onClose={closePlus}
           />
@@ -1353,50 +1378,52 @@ export const Composer = memo(function Composer({
         )}
       >
         {dragging && <Suspense fallback={null}><ComposerOverlay dropHint /></Suspense>}
-        {editor ? <ContextChipList refs={contexts} onRemove={(id) => editor.onChange(editor.text, contexts.filter((r) => r.id !== id))} /> : <ContextChips draftKey={draftKey} />}
-        <ForwardBars draftKey={draftKey} onRemove={() => input.current?.focus()} />
-        {(quote || hasAttachments) && (
-          <div data-composer-attachments={hasAttachments || undefined} className="flex flex-wrap items-center gap-1.5 empty:hidden">
+        {/* #29430: attachments, then references, then pasted text, the order the sent bubble draws them in */}
+        {(hasAttachments || contexts.length > 0 || quote || pastedBlocks.length > 0) && (
+          <ComposerStagedArea>
+            {hasAttachments && (
+              <div data-composer-attachments className="flex flex-wrap items-center gap-1.5 empty:hidden">
+                <AttachmentTiles
+                  attachments={trayAttachments}
+                  activeId={imageExpanded ? imagePreview?.id : undefined}
+                  keepFocus
+                  onOpen={openImagePreview}
+                  onRemove={removeAttachment}
+                />
+                <FileTiles
+                  draftKey={draftKey}
+                  files={files}
+                  onReselect={(id) => { reselectFile.current = id; fileInput.current?.click(); }}
+                />
+              </div>
+            )}
+            {editor ? <ContextChipList refs={contexts} onRemove={(id) => editor.onChange(editor.text, contexts.filter((r) => r.id !== id))} /> : <ContextChips draftKey={draftKey} />}
+            <ForwardBars draftKey={draftKey} onRemove={() => input.current?.focus()} />
             {quote && (
               <Suspense fallback={null}>
-                {/* Leave room beside the comment preview for a thumbnail. Message quotes span the row. */}
-                <div className={hasAttachments && quotes.every((q) => q.comment) ? "min-w-0 max-w-[78%]" : "w-full"}>
-                  <QuoteBars
-                    draftKey={draftKey}
-                    quotes={quotes}
-                    onAddCommentImages={disabled || editor || loadingDraft ? undefined : addCommentImages}
-                    onRemove={(id) => {
-                      removeQuote(draftKey, id);
-                      input.current?.focus();
-                    }}
-                  />
-                </div>
+                <QuoteBars
+                  draftKey={draftKey}
+                  quotes={quotes}
+                  onAddCommentImages={disabled || editor || loadingDraft ? undefined : addCommentImages}
+                  onRemove={(id) => {
+                    removeQuote(draftKey, id);
+                    input.current?.focus();
+                  }}
+                />
               </Suspense>
             )}
-            <AttachmentTiles
-              attachments={trayAttachments}
-              activeId={imageExpanded ? imagePreview?.id : undefined}
-              keepFocus
-              onOpen={openImagePreview}
-              onRemove={removeAttachment}
-            />
-            <FileTiles
-              draftKey={draftKey}
-              files={files}
-              onReselect={(id) => { reselectFile.current = id; fileInput.current?.click(); }}
-            />
-          </div>
-        )}
-        {pastedBlocks.length > 0 && (
-          <div data-composer-staged className="flex flex-col gap-1.5">
-            <Suspense fallback={null}><ComposerOverlay pastedBlocks={pastedBlocks}
-              onRemove={(id) => removeComposerPasted(draftKey, id)}
-              onExpand={(id, text) => {
-                changeDocument(joinInline(doc, [draft ? "\n\n" : "", text]));
-                removeComposerPasted(draftKey, id);
-                input.current?.focus();
-              }} /></Suspense>
-          </div>
+            {pastedBlocks.length > 0 && (
+              <div data-composer-staged className="flex flex-col gap-1.5">
+                <Suspense fallback={null}><ComposerOverlay pastedBlocks={pastedBlocks}
+                  onRemove={(id) => removeComposerPasted(draftKey, id)}
+                  onExpand={(id, text) => {
+                    changeDocument(joinInline(doc, [draft ? "\n\n" : "", text]));
+                    removeComposerPasted(draftKey, id);
+                    input.current?.focus();
+                  }} /></Suspense>
+              </div>
+            )}
+          </ComposerStagedArea>
         )}
         {/* a field that turns disabled loses focus with no blur event: the keyboard is down, say so */}
         <DisabledBlur disabled={Boolean(disabled)} focused={focused} onBlur={() => { setFocused(false); onFocusChange?.(false); }} />
@@ -1408,6 +1435,10 @@ export const Composer = memo(function Composer({
           disabled={disabled}
           {...ime.handlers}
           readOnly={loadingDraft || dictating}
+          aria-haspopup={canMention ? "listbox" : undefined}
+          aria-autocomplete={canMention ? "list" : undefined}
+          aria-controls={mOpen ? atListId : undefined}
+          aria-activedescendant={activeMentionId}
           onFocus={() => {
             if (!editor) {
               activateComposer(handle);
@@ -1416,7 +1447,9 @@ export const Composer = memo(function Composer({
             setFocused(true);
             onFocusChange?.(true);
           }}
-          onBlur={() => {
+          onBlur={(e) => {
+            const next = e.relatedTarget as Element | null;
+            if (next && box.current?.contains(next) && next.closest('[data-composer-panel="at"]')) return;
             lastEscape.current = null;
             ime.onBlur();
             setFocused(false);
@@ -1639,7 +1672,7 @@ export const Composer = memo(function Composer({
             ))}
           </div>
         )}
-        <div data-dictating={dictating || undefined} className={cx("flex items-center gap-1 [@media(pointer:coarse)]:gap-2", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
+        <div data-dictating={dictating || undefined} className={cx("flex items-center gap-1 [@media(pointer:coarse)]:gap-2", composerPlacements.inComposer.some(({ id }) => isStatusControl(id)) && "flex-wrap", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
           <input
             ref={fileInput}
             type="file"
@@ -1655,7 +1688,7 @@ export const Composer = memo(function Composer({
             }}
           />
           {/* cindy's +: bare until hover, as the model pill; it opens the + / @ panel (files, Plan mode, sessions…) */}
-          {composerPlacements.showOpenAttachments && (
+          {composerPlacements.needsOverflowTrigger && (
             // ui-placement-ok: projected attachment menu trigger
             <button
               type="button"
@@ -1675,7 +1708,7 @@ export const Composer = memo(function Composer({
               {uploading ? <Spinner /> : <Icon name="plus" size={15} stroke={2} />}
             </button>
           )}
-          {leading}
+          {composerPlacements.leadingPermission && leading}
           {/* not overflow-hidden: the chips' tap areas reach past this row (touch-hit); the footer truncates its own text */}
           <div className="min-w-0 flex-1 px-1 text-[11.5px] whitespace-nowrap text-ink-3">{footer}</div>
           {(() => {
@@ -1717,20 +1750,15 @@ export const Composer = memo(function Composer({
               />
             ) : null);
             const dictationNode = makeDictationNode(false);
-            if (!composerPlacements.live) {
-              return (
-                <>
-                  {trailing}
-                  {actionNode}
-                  {dictationNode}
-                </>
-              );
-            }
-            const modelInBar = composerPlacements.toolbarOrder.includes("core/composer.model");
-            const dictationInBar = composerPlacements.toolbarOrder.includes("module/voice/dictation");
+            const toolbar = composerPlacements.inComposer;
+            const modelInBar = toolbar.some(({ id }) => id === "core/composer.model");
+            const dictationInBar = toolbar.some(({ id }) => id === "module/voice/dictation");
             return (
               <>
-                {composerPlacements.toolbarOrder.map((id) => {
+                {toolbar.map((entry) => {
+                  const { id } = entry;
+                  if (isStatusControl(id)) return <StatusControl key={id} entry={entry} />;
+                  if (id === "core/composer.permission-mode") return !composerPlacements.leadingPermission && <Fragment key={id}>{leading}</Fragment>;
                   if (id === "core/composer.model") {
                     return (
                       <Fragment key={id}>
@@ -1742,6 +1770,7 @@ export const Composer = memo(function Composer({
                   if (id === "module/voice/dictation") {
                     return <Fragment key={id}>{dictationNode}</Fragment>;
                   }
+                  if (!isMenuAction(id)) return null;
                   return (
                     <Suspense key={id} fallback={null}>
                       <ComposerPinnedTool
@@ -1848,10 +1877,15 @@ export const Composer = memo(function Composer({
           <ComposerOverlay confirm={{ ...confirmState, onConfirm: () => confirmCommand(confirmState) }} onClose={closeConfirmation} />
         </Suspense>
       )}
+      {canMention && (
+        <div aria-live="polite" aria-atomic="true" className="sr-only" data-mention-live>
+          {mentionAnnouncement}
+        </div>
+      )}
       </div>
     </>
   );
-});
+}
 
 // The toolbar uses bare tools and a solid primary action (#5324).
 const TOOL = "touch-hit flex size-[30px] shrink-0 items-center justify-center rounded-full border border-transparent transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover";

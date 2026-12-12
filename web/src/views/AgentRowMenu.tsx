@@ -10,7 +10,9 @@ import { resumeCommand, sessionCanRename, sessionMenuActions } from "../lib/form
 import { machineWithHub } from "../lib/mesh";
 import { sessionNode } from "../lib/node-menu-model";
 import { isPinned } from "../lib/pins";
-import { navigate } from "../lib/router";
+import { conversationPage } from "../lib/conversation-page";
+import { openInNewTabItems } from "../lib/open-in-tab";
+import { href, navigate } from "../lib/router";
 import { isMuted } from "../lib/session-actions";
 import { canInterruptAgentRow, getState, markRowSeen, refresh, refreshTodos, useStore } from "../lib/store";
 import { unlinkAgentFromTodo } from "../lib/todos";
@@ -41,6 +43,9 @@ export function agentRowMenuItems(
   const copy = (text: string) => (o.onCopy ? runControlled(() => o.onCopy!(text), o.onNotice) : void copyText(text));
   const showMoveToDirection = Boolean(onMoveToDirection && (o.canMoveToDirection ?? canFileSessionToDirection(s, { features })));
   const items: MenuItem[] = [
+    // in a browser, the row's page in a tab of its own (the user, 2026-12-11): host-owned navigation, as the row's own
+    // link (⌘-click, a middle click) is, so not a placement entry; lib/open-in-tab.ts, none in the desktop app
+    ...openInNewTabItems(href(s.assistant ? conversationPage(s.session_id, s.machine_id, s.manager, undefined, true) : { name: "session", mid: s.machine_id, sid: s.session_id })),
     ...(allowed.includes("stop") ? [
       // ui-placement-ok: host-protected interrupt/stop action
       {

@@ -1,5 +1,12 @@
 # Lessons: web UI and interactions
 
+## A link box belongs in a link bar (#29513)
+
+`.share-link-box` (ui/share-tokens.css) sizes itself as a flex item of a row (`flex: 1 1 16rem`). Put straight into a
+column (a link row, a stack) that basis becomes a 16rem height, and an invite's one-line link drew as a tall grey
+block. Wrap it in `.share-link-bar`, which is the row it was written for. Likewise `.share-buttons > button` takes the
+44px touch height: a dialog footer's buttons go in `.share-footer`, which puts them back to the 32px of `Button`.
+
 ## Live totals can precede the first snapshot (#26180)
 
 A settings push can arrive while the initial assistant request is pending, before there is an assistant object to
@@ -1646,6 +1653,12 @@ current sign-in. Test with a different assistant selected and let a retired read
 - A hover moment that several charts share re-renders whatever owns it on every `pointermove`. The machine page kept it in the page component, so each move rendered the page, the now tiles and all four charts, and every chart built each `points` string again (two `toFixed` a point, about 360 points a range): 20 moves cost 20 page renders and 71,505 `toFixed` calls. Keep the moment in the smallest component that renders everything following it (`Charts` in `views/machines/MachineDetail.tsx`), and draw what does not depend on it as `memo` layers (`YGrid` / `Lines` in `MetricChart.tsx`, `ThroughputLayers` / `HitRateLine` in `UsageSection.tsx`).
 - A memo holds only on stable props: memoized series, formatters at module level (an inline `(v) => ...` is new every render), primitives instead of a fresh `{ value, label }`, and memoized derived arrays (`kinds` filtered on each render recomputed the usage chart's layers on every move). Pin it in jsdom by counting `Number.prototype.toFixed` calls or renders over 20 moves, and compare the SVG markup before and after the change to show the look did not move.
 
+## A finger on a chart reads it; the drawer and the history stay out (health charts)
+
+- A touch read-out cleared on `pointerleave` vanishes the moment the finger lifts: a touch fires `pointerleave` right after `pointerup`. Clear on leave only for a mouse; keep a finger's last read-out until a `pointerdown` outside the plot, a `pointercancel` (the page took the drag for scrolling), a `scroll` anywhere (a capturing, passive listener on the document: scroll does not bubble) or a redraw with other labels.
+- `touch-action: pan-y` alone does not make a sideways drag the chart's. The drawer's root listener took it (mark the plot `[data-chart-hit]` so `yields` in `lib/drawer.ts` leaves it), and once nothing cancelled the move, Chromium read the drag as a swipe back through the history and left the page. Cancel `touchmove` on the plot only once the drag is decided sideways (8px from where the finger went down, `dragAxis`, then locked for the touch; a non-passive listener of its own: React's are passive). Deciding on the first move lets a small sideways wobble cancel a whole upright scroll on a browser that reports every move.
+- A line chart forced to zero squashes values far from it (a weight between 67 and 69 kg) into a flat line at the top. `valueAxis` hugs a line's values when zero is further away than they spread; bars and areas keep zero. Rounding the ends to a coarse step (a compact chart's two ticks) can carry them back to zero, so finer steps are tried until the axis stays off it; a compact chart then draws no zero line.
+
 ## Manual mail drafts belong to their manager and item (#1252)
 
 - The merged Inbox can contain the same item id under two managers. Scope retained drafts and the live form's React key to both owner and item; resolve an omitted owner to the roster default so explicit and implicit default stamps share one draft. The mail body's open-reply key also needs the owner, or switching managers can leave the previous reply template open. Exercise late send failures after unmount while another owner's same-id draft is open, and verify recipients, account and reply headers as well as text through mocked sends.
@@ -2189,3 +2202,47 @@ assistant's capability catalog before making the detail request. A registered pr
 the module. An older assistant's integration projection omits standalone modules, so tests should exercise both the
 catalog entry and the older module switch receipt for the same assistant. Review notifications still open the saved
 review on `/reviews/<id>` when the weekly review module is off.
+
+## A smaller lazy chunk does not make a cold deep link faster (2026-12-12, #29794)
+
+Splitting Settings into a page per chunk cut its shell from ~560 KB to ~50 KB and made opening Settings from a loaded
+app about three times faster, yet a cold `/settings` under 4x CPU throttling drew 0.3-0.5 s later. During a cold start
+the main thread is busy from first paint until the sidebar settles, and the browser runs a loaded module only when it
+gets a turn: the smaller shell arrived earlier but ran later, after the sidebar's renders instead of before them.
+Two things helped the warm path and are worth keeping in mind: React holds a suspended `React.lazy` retry back until
+300 ms after its fallback showed, which a chunk that arrives quickly then waits out (`lazyPage` draws on arrival); and
+a chunk asked for by another lazy chunk's code starts only once that code has run, so start the page a route shows
+from the shell's own module. Measure a split under CPU throttling, cold and warm; the two can move in opposite
+directions.
+
+## Tailwind scans `web/public` unless told not to (2026-12-12, #29794)
+
+Tailwind v4 writes a rule for every class-like word in the files it scans, and `web/public/` is under the project. A
+vendored `tailwindcss.min.js` there names every utility, which added about 290 unused rules to every page's blocking
+CSS. `styles.css` excludes `../public` with `@source not`; anything vendored into the web tree belongs there or under
+an excluded path.
+
+## State a reply keeps in the browser survives the tests that draw it (#29428)
+
+Remembering a reply's translation by its item id (`lib/reply-translation-memory.ts`) made the paged-answer translation
+tests restore and request a translation the previous test left showing: they draw the same `m/s/paged-reply#0`, and
+jsdom's localStorage lasts for the whole file. Tests that start from an untouched reply clear the storage in
+`beforeEach`. To test a reload, load the page's modules afresh (`vi.resetModules()` and dynamic imports of i18n, api,
+the contexts and the component) and keep localStorage: React and the other packages are not reloaded, so the fresh
+components still render with the test's `createRoot` and `act`. Check that such a test fails with the old code before
+trusting it: the "behaves as before" cases (another language, Show original) pass either way.
+
+A reloaded page fetches its lazy chunks again, so on a busy machine a fixed number of `act` rounds is not enough: wait
+for the state you expect. Do not wait with `vi.waitFor` around an `act()` call: on timeout it gives up while that
+`act()` is still running, and the next test renders inside it and fails for no reason of its own. Loop instead,
+finishing each round before checking (`until` in `views/chat/Answer.translation-memory.test.tsx`).
+
+## A short linear fade over a picture shows where it starts; a tinted band behind media reads as a bar (2026-12-11, #29853)
+
+The voice call's avatar frame sat on a full-width band one step darker than the page (`bg-canvas/60`), with a rule
+under it and a page-coloured fade below that: three edges in a row, which read as a grey bar under the video. A first
+fix that laid a `from-transparent to-page` overlay over the picture's bottom fifth drew a new line where the gradient
+began: a linear ramp over a short distance has a visible start (a Mach band), worst over a flat backdrop. What looks
+finished is the media on the page itself, and a mask with eased stops over a longer run (`.avatar-tile-fade`: opaque
+to 60%, then 86/58/26/7% to clear), which also meets any background instead of assuming the page colour. Look at it
+over a flat colour in both themes before deciding a fade is invisible.

@@ -19,7 +19,7 @@ import (
 // use and its Host. The automatic batches reach the book through its exported steps: the usage-limit fallback
 // (limit_fallback.go), the cross-machine failover (machine_fallback.go), the idle fresh_segment rotation
 // (internal/assistant/autofresh) and an existing Lark /agent conversation's runtime change
-// (models_lark_agent_existing.go). The logical switch every item runs stays in logical_switch.go.
+// (internal/assistant/larkagentmodel). The logical switch every item runs stays in logical_switch.go.
 
 // convswitch is the Service's conversation switch book (internal/assistant/convswitch). A Service gets it at its
 // first use, a Service a test builds as a literal too.

@@ -61,11 +61,44 @@ final class AssistantMinimalRepliesUITests: XCTestCase {
         guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("compact iPhone chat") }
         _ = try await mock("reset")
         let app = assistant(runningChat, pinMinimal: true)
-        let progress = work(app, value: "Working…")
+        let progress = work(app, value: "Working")
         XCTAssertTrue(progress.waitForExistence(timeout: 20))
         XCTAssertEqual(progress.label, "Expand steps")
+        XCTAssertEqual(progress.value as? String, "Working · 25 steps")
+        XCTAssertTrue(progress.isHittable)
         XCTAssertFalse(app.buttons.matching(identifier: "chat.tool-call").firstMatch.exists)
         XCTAssertFalse(app.staticTexts["前几处看完了，接着看剩下的。"].exists)
+        progress.tap()
+        XCTAssertEqual(progress.label, "Collapse steps")
+        XCTAssertTrue(app.buttons.matching(identifier: "chat.tool-call").firstMatch.waitForExistence(timeout: 5))
+        progress.tap()
+        XCTAssertEqual(progress.label, "Expand steps")
+    }
+
+    @MainActor func testStepsOnlyTurnSitsCloseToTheNextMessage() async throws {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("compact iPhone chat") }
+        _ = try await mock("reset")
+        let app = assistant(assistantChat, pinMinimal: true)
+        XCTAssertTrue(scrollProbe(app, assistantChat, containing: "newestShown=1").waitForExistence(timeout: 20))
+        _ = try await mock("say", ["user": "Check the sample draft.", "edit": "sample.txt"])
+        let steps = work(app, value: "Completed 1 step")
+        XCTAssertTrue(steps.waitForExistence(timeout: 10))
+        let nextMessage = "Summarize a different sample."
+        _ = try await mock("say", ["user": nextMessage, "text": "Checking a different sample.", "stream": "1",
+                                   "steps": "1", "ms": "80", "upto": "10"])
+        let progress = app.descendants(matching: .any)["assistant-reply-progress"].firstMatch
+        XCTAssertTrue(progress.waitForExistence(timeout: 10))
+        let next = app.staticTexts[nextMessage].firstMatch
+        XCTAssertTrue(next.waitForExistence(timeout: 5))
+        XCTAssertEqual(progress.label, "Working…")
+        let gap = next.frame.minY - steps.frame.maxY
+        XCTAssertGreaterThanOrEqual(steps.frame.height, 44)
+        XCTAssertGreaterThanOrEqual(steps.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(gap, 0)
+        XCTAssertLessThan(gap, 24, "space from the steps target to the next message text")
+        // The lower part of the target remains tappable below the text and chevron.
+        steps.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.93)).tap()
+        XCTAssertEqual(steps.label, "Collapse steps")
     }
 
     @MainActor func testReplyAndCollapsedStepsCanBeInspected() async throws {

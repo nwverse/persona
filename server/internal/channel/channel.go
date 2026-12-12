@@ -450,6 +450,7 @@ type Message struct {
 	Topic       string   `json:"topic,omitempty"`
 	ChatID      string   `json:"chat_id,omitempty"`
 	ChatKind    ChatKind `json:"chat_kind,omitempty"`
+	ChatMembers int      `json:"chat_members,omitempty"` // the chat's members, the owner included; 0 unknown
 	TopicID     string   `json:"topic_id,omitempty"`
 	Context     string   `json:"context,omitempty"`
 	Owner       *bool    `json:"owner,omitempty"`
@@ -459,7 +460,12 @@ type Message struct {
 	Forward     string   `json:"forward,omitempty"`
 	ReplyTo     string   `json:"reply_to,omitempty"`
 	Thread      string   `json:"thread,omitempty"` // the chat app's thread, an opaque key (Capabilities.Threads)
+	DefaultTags []string `json:"default_tags,omitempty"`
+	Tier        string   `json:"tier,omitempty"`
 	Unsupported []string `json:"unsupported,omitempty"`
+
+	MachineID         string   `json:"machine_id,omitempty"`
+	CandidateMachines []string `json:"candidate_machines,omitempty"`
 }
 
 // Blob is a picture or a file (Data is base64 on the wire).

@@ -45,7 +45,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/conversation.compact=more core/conversation.clear=more core/conversation.new-main=more core/conversation.pin=more
 			core/conversation.mute=more core/conversation.git=more core/conversation.review-changes=more
 			core/conversation.copy-session-id=more core/conversation.delete=more
-			core/conversation.move-direction=pinned core/conversation.background-activity=pinned`},
+			core/conversation.move-direction=more core/conversation.background-activity=more`},
 		{"core/conversation.chrome", `
 			core/conversation.nav-rail=pinned core/conversation.relation-bar=pinned core/conversation.topics-bar=pinned
 			core/conversation.pinned-anchor-bar=pinned core/conversation.goal-bar=pinned
@@ -145,6 +145,57 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 	}
 	row, _ := store.Raw(settingKey(state.Layout.Owner))
 	t.Logf("initialized public layout is %d bytes", len(row))
+}
+
+func TestPublicHeaderOverflowKeepsAcceptedVisibilityUntilAdoption(t *testing.T) {
+	const (
+		hub                                      = "example-hub"
+		scope     assistantwire.UIPlacementScope = "web:regular"
+		direction assistantwire.UIPlacementID    = "core/conversation.move-direction"
+		activity  assistantwire.UIPlacementID    = "core/conversation.background-activity"
+	)
+	owner := assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: hub, ManagerID: "carrier"}
+	layout := assistantwire.UIPlacementLayout{Owner: owner, Revision: "accepted-before-overflow-defaults", Baseline: []assistantwire.UIPlacementBucket{{
+		Scope: "global", RegionID: ConversationHeader, Entries: []assistantwire.UIPlacementEntry{
+			hostedPlacement(direction, "pinned", "web"),
+			hostedPlacement(activity, "pinned", "web"),
+		},
+	}}}
+	store := &platformtest.MemStore{}
+	key, original := settingKey(owner), encode(t, layout)
+	store.SetRaw(key, original)
+	mux := http.NewServeMux()
+	Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {}, nil)
+	get := func() assistantwire.UIPlacementState {
+		t.Helper()
+		return response[assistantwire.UIPlacementState](t,
+			uiPlacementRequest(mux, http.MethodGet, assistantwire.UIPlacementsPath, hub, "full", nil), http.StatusOK)
+	}
+	pinned := []string{direction.String() + "=pinned", activity.String() + "=pinned"}
+	before := get()
+	if raw, _ := store.Raw(key); !bytes.Equal(raw, original) {
+		t.Fatal("the overflow recommendation rewrote the accepted layout")
+	}
+	if got := placementsOn(before.Effective, "regular", ConversationHeader, "web"); !slices.Equal(got, pinned) {
+		t.Fatalf("before adoption = %v, want %v", got, pinned)
+	}
+	patch := assistantwire.UIPlacementPatch{Owner: owner, Revision: before.Layout.Revision, Operations: []assistantwire.UIPlacementOp{{
+		Op: assistantwire.UIPlacementOpAdoptRecommendation, Revision: before.Layout.Revision, RecommendationDigest: before.Recommendation.Digest,
+		Confirmed: []assistantwire.UIPlacementConfirmation{
+			{Target: assistantwire.UIPlacementTarget{Scope: scope, RegionID: ConversationHeader, ID: direction}, Leaf: assistantwire.UIPlacementLeafVisibility},
+			{Target: assistantwire.UIPlacementTarget{Scope: scope, RegionID: ConversationHeader, ID: activity}, Leaf: assistantwire.UIPlacementLeafVisibility},
+		},
+	}}}
+	response[assistantwire.UIPlacementReceipt](t,
+		uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath, hub, "full", encode(t, patch)), http.StatusOK)
+	after := get()
+	more := []string{direction.String() + "=more", activity.String() + "=more"}
+	if got := placementsOn(after.Effective, scope, ConversationHeader, "web"); !slices.Equal(got, more) {
+		t.Errorf("%s after adoption = %v, want %v", scope, got, more)
+	}
+	if got := placementsOn(after.Effective, "web:compact", ConversationHeader, "web"); !slices.Equal(got, pinned) {
+		t.Errorf("web:compact after adoption = %v, want %v", got, pinned)
+	}
 }
 
 func TestPublicRecommendationPreservesNativeHeaderDefaults(t *testing.T) {

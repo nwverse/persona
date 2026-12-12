@@ -214,6 +214,10 @@ type conversation struct {
 	// with its type byte (writeApp); set before ready, never cleared.
 	av    *avatarStage
 	typed atomic.Bool
+	// faceTold is what the current upstream session was told of the avatar's face (avatar_instructions.go); faceTellMu
+	// keeps the updates to it one at a time, in order.
+	faceTold   avatarTold
+	faceTellMu sync.Mutex
 }
 
 type outFrame struct {
@@ -465,6 +469,7 @@ func (c *conversation) negotiate(s *startFrame) error {
 		c.av = newAvatarStage()
 		c.typed.Store(true)
 		c.pl.avatarCalls.Store(c.av.token, c)
+		c.pl.posters.refresh() // the avatar's poster as the service has it now, in the background (avatar_poster.go)
 	}
 	machine, session, recent := s.Target.MachineID, s.Target.SessionID, appRecent(c.language(), s.Recent)
 	c.toneConv = session
@@ -472,7 +477,11 @@ func (c *conversation) negotiate(s *startFrame) error {
 	if meeting {
 		// The snapshot is the room's own turns, read from it: the app's recent may hold lines the room must not know
 		// (the meeting page shows Just me beside the room).
-		c.meeting, recording, recent = &meetingCall{recording: s.RecordingID, continuous: s.Continuous}, s.RecordingID, nil
+		c.meeting, recording, recent = &meetingCall{
+			recording:  s.RecordingID,
+			continuous: s.Continuous,
+			wakeNames:  cleanWakeNames(s.WakeNames),
+		}, s.RecordingID, nil
 	}
 	c.prep = make(chan prepared, 1)
 	go func() { c.prep <- c.prepare(c.ctx, machine, session, recent, recording) }()
@@ -520,6 +529,9 @@ func (c *conversation) bind(ctx context.Context) func() (online bool, err error)
 			}
 			c.mu.Lock()
 			c.target, c.snap = p.target, p.snap
+			if c.meeting != nil && len(p.artifacts) > 0 && len(c.meeting.artifacts) == 0 {
+				c.meeting.artifacts = p.artifacts
+			}
 			c.mu.Unlock()
 			online := "online"
 			if !p.online {
@@ -616,6 +628,7 @@ func (c *conversation) shutdown() {
 		c.cancelTTSLocked(false)
 	}
 	c.avatarShutdown()
+	c.cancelMeetingHoldingLocked()
 	c.finishReplyAudio(true)
 	up, w := c.up, c.w
 	lines := callLines{user: c.userSeq, model: c.asstSeq, pauses: c.sus.pauses, holds: c.sus.holds, meeting: c.meeting.meetingLog()}

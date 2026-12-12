@@ -19,6 +19,19 @@ final class MockTransport: HubTransporting {
 }
 
 final class HubClientTests: XCTestCase {
+    func testSidebarOmissionsOnlyReadEntryPreferences() async throws {
+        let transport = MockTransport([
+            (200, #"{"pages":{"hidden":["todos"]},"sidebar_omitted":["settings","inbox"]}"#),
+            (200, #"{"pages":{"hidden":["inbox"]}}"#),
+        ])
+        let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
+        let omitted = try await client.sidebarOmissions()
+        XCTAssertEqual(omitted, ["inbox"])
+        XCTAssertEqual(transport.requests.first?.url?.path, "/api/v1/navigation")
+        let legacy = try await client.sidebarOmissions()
+        XCTAssertEqual(legacy, [])
+    }
+
     func testPlacementReadUsesThePublicRouteAndOptsIntoInvalidations() async throws {
         let transport = MockTransport([(503, #"{"code":"assistant_offline"}"#)])
         let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
@@ -55,6 +68,20 @@ final class HubClientTests: XCTestCase {
         XCTAssertNil(request.value(forHTTPHeaderField: "X-Persona-Manager"))
         let data = try XCTUnwrap(request.httpBody)
         XCTAssertEqual(try JSON.decoder.decode(UIPlacementPatch.self, from: data), patch)
+    }
+
+    func testOnlyPublicPlacementsNegotiateTheViewOnReadAndWrite() async throws {
+        let transport = MockTransport(Array(repeating: (200, "{}"), count: 4))
+        let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
+        let hello = UIPlacementHello(features: ["ui_placements_v1", "ui_placements_entry_presentation_v1"], owner: nil)
+        let manager = UIPlacementManagerID("assistant")
+        for patch in [nil, UIPlacementPatch()] {
+            _ = try await client.placements(patch, hello: hello)
+            _ = try await client.placements(patch, hello: hello, privateManager: manager)
+        }
+        let query = "view=ui_placements_entry_presentation_v1"
+        XCTAssertEqual(transport.requests.map { $0.url?.query }, [query, nil, query, nil])
+        XCTAssertEqual(transport.requests.map(\.httpMethod), ["GET", "GET", "PATCH", "PATCH"])
     }
 
     func testPrivatePlacementsAndPromptLibraryUseIndependentAssistantRoutes() async throws {

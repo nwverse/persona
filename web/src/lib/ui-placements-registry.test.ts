@@ -5,9 +5,13 @@ import { agentsDirectoryPlacementBinding } from "../views/agents/agents-director
 import { agentsHistoryPlacementBinding } from "../views/agents/agents-history-placements";
 import { schedulesAutomationToolbarPlacementBinding } from "../views/assistant/schedules-automation-placements";
 import { composerActionsPlacementBinding } from "../views/chat/composer-actions-placements";
+import { composerStatusBarPlacementBinding } from "../views/chat/composer-status-bar-placements";
+import { conversationChromePlacementBinding } from "../views/chat/conversation-chrome-placements";
 import { conversationHeaderPlacementBinding } from "../views/chat/conversation-header-placements";
 import { messageFooterPlacementBinding } from "../views/chat/message-footer-placements";
+import { messageProcessBlocksPlacementBinding } from "../views/chat/message-process-blocks-placements";
 import { selectionToolbarPlacementBinding } from "../views/chat/selection-toolbar-placements";
+import { conversationTaskTrayPlacementBinding } from "../views/assistant/conversation-task-tray-placements";
 import { inboxDetailToolbarPlacementBinding } from "../views/inbox/inbox-detail-toolbar-placements";
 import { inboxListToolbarPlacementBinding } from "../views/inbox/inbox-list-toolbar-placements";
 import { webPreviewToolbarPlacementBinding } from "../views/link/web-preview-toolbar-placements";
@@ -19,12 +23,14 @@ import { fileBrowserToolbarPlacementBinding } from "../views/session/files/file-
 import { filePreviewToolbarPlacementBinding } from "../views/session/files/file-preview-toolbar-placements";
 import { workspaceTabsPlacementBinding } from "../views/session/files/workspace-tabs-placements";
 import { sidebarConversationMenuPlacementBinding } from "../views/sidebar-conversation-menu-placements";
+import { sidebarHoverCardPlacementBinding } from "../views/sidebar-hover-card-placements";
 import {
   sidebarAgentsPlacementBinding,
   sidebarConversationsPlacementBinding,
   sidebarFooterPlacementBinding,
   sidebarHeaderPlacementBinding,
 } from "../views/sidebar-placements";
+import { usagePopoverPlacementBinding } from "../views/usage-popover-placements";
 import { projectsSpacesActionsPlacementBinding } from "../views/spaces/spaces-actions-placements";
 import { tasksBoardToolbarPlacementBinding } from "../views/tasks/tasks-board-toolbar-placements";
 import { tasksDetailToolbarPlacementBinding } from "../views/tasks/tasks-detail-toolbar-placements";
@@ -33,13 +39,16 @@ import { workspaceBoardPlacementBinding } from "../views/workspace-board/workspa
 import { worktreeActionsPlacementBinding } from "../views/worktree-actions-placements";
 import { WEB_UI_PLACEMENT_REGISTRY, type WebUIPlacementRegion } from "./ui-placements-registry";
 
-const repoFile = (name: string) => new URL(`../../../${name}`, import.meta.url);
-const readJSON = (name: string) => JSON.parse(readFileSync(repoFile(name), "utf8"));
+// The files outside web/ are named as literal URLs so scripts/ci/paths.py sees what this test reads; a path built
+// from a variable under the repository root would make the web lane own every file.
+const repoRoot = new URL("../../../", import.meta.url);
+const repoFile = (name: string) => new URL(name, repoRoot);
+const readJSON = (url: URL) => JSON.parse(readFileSync(url, "utf8"));
 const inventory: Record<string, { status: "pending" | "migrated"; hosts: { web?: string[] } }> =
-  readJSON("scripts/ci/ui_placement_regions.json");
+  readJSON(new URL("../../../scripts/ci/ui_placement_regions.json", import.meta.url));
 const webAreas = Object.entries(inventory).filter(([, area]) => area.hosts.web?.length);
 const regions: WebUIPlacementRegion[] = Object.values(WEB_UI_PLACEMENT_REGISTRY).flat();
-const schema = readJSON("schema/wire/ui-placements.schema.json").$defs;
+const schema = readJSON(new URL("../../../schema/wire/ui-placements.schema.json", import.meta.url)).$defs;
 const regionIDPattern = new RegExp(schema.UIPlacementRegionID.pattern);
 const entryIDPattern = new RegExp(schema.UIPlacementID.pattern);
 const entryID = (entry: string | { id: string }) => typeof entry === "string" ? entry : entry.id;
@@ -221,8 +230,17 @@ describe("Web placement composition root", () => {
     ]);
   });
 
-  it("reconciles Phase 7-0 sidebar-agents and sidebar-footer bindings against WEB_UI_PLACEMENT_REGISTRY", () => {
-    for (const binding of [sidebarAgentsPlacementBinding, sidebarFooterPlacementBinding]) {
+  it("reconciles Phase 7-0, Phase 8-1, and Phase 8-2 bindings against WEB_UI_PLACEMENT_REGISTRY", () => {
+    for (const binding of [
+      sidebarAgentsPlacementBinding,
+      sidebarFooterPlacementBinding,
+      sidebarHoverCardPlacementBinding,
+      usagePopoverPlacementBinding,
+      conversationChromePlacementBinding,
+      conversationTaskTrayPlacementBinding,
+      composerStatusBarPlacementBinding,
+      messageProcessBlocksPlacementBinding,
+    ]) {
       const region = regions.find((r) => r.id === binding.region);
       expect(region, binding.region).toBeDefined();
       expect("entries" in region! && region.entries.map(entryID).sort()).toEqual(
