@@ -10,15 +10,15 @@
     <string name="ui_gaze_lock_status">当前注视锁定：%1$s</string>
     <string name="ui_sim_yaw_range">模拟转头水平方位角：%1$d°（左 -60° ~ 右 +60°）</string>
     <string name="ui_sim_yaw_short">模拟器视线角 %1$d°</string>
-    <string name="ui_open_orb_volume">弹出 3D 状态光球窗</string>
-    <string name="ui_close_orb_volume">收起 3D 光球体窗</string>
-    <string name="ui_enter_mr_stage">进入 MR 环绕指挥场</string>
+    <string name="ui_open_orb_volume">3D 状态光球</string>
+    <string name="ui_close_orb_volume">收起 3D 光球</string>
+    <string name="ui_enter_mr_stage">MR 环绕指挥场</string>
     <string name="ui_voice_command">语音下令</string>
     <string name="ui_voice_listening">聆听中… 点按停止</string>
     <string name="ui_voice_input">语音输入</string>
-    <string name="ui_sim_voice_approve">模拟语音：「允许并备份」</string>
+    <string name="ui_sim_voice_approve">试说「允许并备份」</string>
     <string name="ui_voice_preset_approve_backup">允许当前迁移，先备份快照再执行索引重建</string>
-    <string name="ui_trigger_blocker">触发新卡点音效</string>
+    <string name="ui_trigger_blocker">触发新卡点</string>
     <string name="ui_metric_running">运行中</string>
     <string name="ui_metric_waiting">待确认</string>
     <string name="ui_metric_completed">已完成</string>
@@ -78,4 +78,7 @@
     <string name="ui_orb_a11y">%1$s（%2$s·%3$s）</string>
     <string name="ui_orb_action_approve">注视锁定或允许放行</string>
     <string name="ui_orb_action_reject">拒绝当前待确认操作</string>
+    <string name="ui_overview_empty_title">尚未连接 Persona 服务器</string>
+    <string name="ui_overview_empty_body">此版本还没有服务器地址，因此不显示任何 Agent。可切回内置演示体验指挥舱。</string>
+    <string name="ui_back_to_demo">切回内置演示</string>
 </resources>

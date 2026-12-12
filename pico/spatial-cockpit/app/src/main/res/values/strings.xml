@@ -10,15 +10,15 @@
     <string name="ui_gaze_lock_status">Gaze lock: %1$s</string>
     <string name="ui_sim_yaw_range">Simulated head turn: %1$d° (left −60° to right +60°)</string>
     <string name="ui_sim_yaw_short">Simulated gaze %1$d°</string>
-    <string name="ui_open_orb_volume">Open 3D status orbs</string>
-    <string name="ui_close_orb_volume">Close 3D status orbs</string>
-    <string name="ui_enter_mr_stage">Enter MR command stage</string>
+    <string name="ui_open_orb_volume">3D status orbs</string>
+    <string name="ui_close_orb_volume">Close 3D orbs</string>
+    <string name="ui_enter_mr_stage">MR command stage</string>
     <string name="ui_voice_command">Voice command</string>
     <string name="ui_voice_listening">Listening… tap to stop</string>
     <string name="ui_voice_input">Voice input</string>
-    <string name="ui_sim_voice_approve">Simulate voice: "Approve and back up"</string>
+    <string name="ui_sim_voice_approve">Try “Approve and back up”</string>
     <string name="ui_voice_preset_approve_backup">Approve the current migration, but back up a snapshot before rebuilding the index</string>
-    <string name="ui_trigger_blocker">Trigger a new blocker alert</string>
+    <string name="ui_trigger_blocker">New blocker alert</string>
     <string name="ui_metric_running">Running</string>
     <string name="ui_metric_waiting">Waiting</string>
     <string name="ui_metric_completed">Done</string>
@@ -78,4 +78,7 @@
     <string name="ui_orb_a11y">%1$s (%2$s, %3$s)</string>
     <string name="ui_orb_action_approve">Lock gaze or approve</string>
     <string name="ui_orb_action_reject">Reject the pending action</string>
+    <string name="ui_overview_empty_title">Not connected to a Persona server</string>
+    <string name="ui_overview_empty_body">This build has no server address yet, so no Agents are shown. The built-in demo shows how the cockpit works.</string>
+    <string name="ui_back_to_demo">Back to the demo</string>
 </resources>

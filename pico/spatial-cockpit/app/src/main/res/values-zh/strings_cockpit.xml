@@ -53,6 +53,7 @@
     <string name="cockpit_banner_gaze_locked">已锁定注视 %1$s（%2$s · %3$s）</string>
     <string name="cockpit_banner_command_sent">已向 %1$s 发送%2$s：「%3$s」</string>
     <string name="cockpit_banner_gateway_http">已切换到 Persona 服务器连接预览（%1$s）。</string>
+    <string name="cockpit_banner_gateway_http_not_connected">已切换到 Persona 服务器：此版本尚未配置服务器。</string>
     <string name="cockpit_banner_gateway_mock">已切回内置演示。</string>
     <string name="cockpit_banner_high_risk_needs_confirm">%1$s 请求高风险操作（%2$s），请用允许按钮、语音或注视捏合明确确认。</string>
     <string name="cockpit_voice_idle">点击麦克风或示例指令向 Agent 下令</string>

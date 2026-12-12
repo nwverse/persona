@@ -13,7 +13,7 @@
 
 | 容器 | 形态 | 尺寸 | 作用 |
 | --- | --- | --- | --- |
-| `Default` | `DefaultWindowContainer`，平面，玻璃材质 | 1280 × 760 dp，正前方 | 按项目分组的总览、Needs You 待确认队列（`Subwindow`）、工具栏 |
+| `Default` | `DefaultWindowContainer`，平面，玻璃材质 | 1280 × 860 dp，正前方 | 按项目分组的总览、Needs You 待确认队列（`Subwindow`）、工具栏 |
 | `agent_window` | `WindowContainer`，平面，每个 Agent 一扇（`tag = agentId`） | 620 × 720 dp | 单个 Agent：对话、步骤、确认卡、语音与快捷指令 |
 | `orb_radar_volume` | `WindowContainer`，体积窗口 | 920 × 540 × 920 dp | ECS 驱动的 3D 状态光球（`OrbPulseSystem`） |
 | `mr_command_stage` | `Stage`，混合现实 | 半径 1.4 m，−52° 至 +52° 环绕弧 | 光球环绕在真实书桌前方，叠加紧凑 HUD |

@@ -10,15 +10,15 @@
     <string name="ui_gaze_lock_status">注視ロック：%1$s</string>
     <string name="ui_sim_yaw_range">頭の向き（シミュレーション）：%1$d°（左 −60° 〜 右 +60°）</string>
     <string name="ui_sim_yaw_short">視線角（シミュレーション）%1$d°</string>
-    <string name="ui_open_orb_volume">3D ステータス光球を開く</string>
+    <string name="ui_open_orb_volume">3D ステータス光球</string>
     <string name="ui_close_orb_volume">3D 光球を閉じる</string>
-    <string name="ui_enter_mr_stage">MR 指揮ステージに入る</string>
+    <string name="ui_enter_mr_stage">MR 指揮ステージ</string>
     <string name="ui_voice_command">音声で指示</string>
     <string name="ui_voice_listening">聞き取り中… タップで停止</string>
     <string name="ui_voice_input">音声入力</string>
-    <string name="ui_sim_voice_approve">音声をシミュレート：「承認してバックアップ」</string>
+    <string name="ui_sim_voice_approve">「承認してバックアップ」を試す</string>
     <string name="ui_voice_preset_approve_backup">現在の移行を承認します。インデックスを再構築する前にスナップショットをバックアップしてください</string>
-    <string name="ui_trigger_blocker">新しいブロック通知を鳴らす</string>
+    <string name="ui_trigger_blocker">新しいブロック通知</string>
     <string name="ui_metric_running">実行中</string>
     <string name="ui_metric_waiting">確認待ち</string>
     <string name="ui_metric_completed">完了</string>
@@ -78,4 +78,7 @@
     <string name="ui_orb_a11y">%1$s（%2$s・%3$s）</string>
     <string name="ui_orb_action_approve">視線をロック、または承認</string>
     <string name="ui_orb_action_reject">確認待ちの操作を拒否</string>
+    <string name="ui_overview_empty_title">Persona サーバーに未接続</string>
+    <string name="ui_overview_empty_body">このビルドにはまだサーバーのアドレスがないため、Agent は表示されません。内蔵デモでコックピットの動きを試せます。</string>
+    <string name="ui_back_to_demo">デモに戻る</string>
 </resources>

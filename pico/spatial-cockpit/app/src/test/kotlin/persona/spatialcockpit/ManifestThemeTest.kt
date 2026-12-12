@@ -45,7 +45,7 @@ class ManifestThemeTest {
             }
         }
         assertEquals("Default", meta["pico.spatial.windowcontainer.id"])
-        assertEquals("1280x760", meta["pico.spatial.windowcontainer.defaultsize"])
+        assertEquals("1280x860", meta["pico.spatial.windowcontainer.defaultsize"])
 
         val source = File(ResourceFiles.mainDir, "kotlin/persona/spatialcockpit/app/LaunchActivity.kt").readText()
         assertTrue(source.contains(": SpatialLaunchActivity()"))

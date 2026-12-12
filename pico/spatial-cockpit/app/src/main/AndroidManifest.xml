@@ -49,7 +49,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Main window: planar, 1280 x 760 dp, resizable, dynamic world scale, system glass background. -->
+            <!-- Main window: planar, 1280 x 860 dp, resizable, dynamic world scale, system glass background. -->
             <meta-data
                 android:name="pico.spatial.windowcontainer.id"
                 android:value="Default" />
@@ -58,7 +58,7 @@
                 android:value="1" />
             <meta-data
                 android:name="pico.spatial.windowcontainer.defaultsize"
-                android:value="1280x760" />
+                android:value="1280x860" />
             <meta-data
                 android:name="pico.spatial.windowcontainer.resizetype"
                 android:value="1" />

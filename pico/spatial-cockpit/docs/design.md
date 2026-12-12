@@ -11,7 +11,7 @@ direction → turn and look → pinch to decide → add an instruction by voice*
 
 | Container | PICO form | Default size / placement | Job |
 | --- | --- | --- | --- |
-| `Default` | `DefaultWindowContainer` (`Form.Planar`, glass) | 1280 × 760 dp, straight ahead | Overview grouped by project with progress and the "time saved" metric; Needs You `Subwindow` and bottom `Toolbar` |
+| `Default` | `DefaultWindowContainer` (`Form.Planar`, glass) | 1280 × 860 dp, straight ahead | Overview grouped by project with progress and the "time saved" metric; Needs You `Subwindow` and bottom `Toolbar` |
 | `agent_window` | `WindowContainer` (`Form.Planar`, one per `tag = agentId`) | 620 × 720 dp, free-floating around the main window | One Agent: conversation and tool stream, steps, its highlighted confirmation card, voice and quick commands |
 | `orb_radar_volume` | `WindowContainer` (`Form.Volumetric`) | 920 × 540 × 920 dp, desk-sized | 3D status orbs: ECS-driven spheres, orbit rings and point lights, with name plates |
 | `mr_command_stage` | `Stage` (mixed reality passthrough) | 1.4 m radius, −52° to +52° arc | Five orbs on an arc in front of the real desk with a compact HUD |

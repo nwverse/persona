@@ -15,7 +15,7 @@ for it, and it does not change any other build in this repository.
 
 | Container | Form | Size | Role |
 | --- | --- | --- | --- |
-| `Default` | `DefaultWindowContainer`, planar, glass | 1280 × 760 dp, ahead | Overview grouped by project, the Needs You queue (`Subwindow`), toolbar |
+| `Default` | `DefaultWindowContainer`, planar, glass | 1280 × 860 dp, ahead | Overview grouped by project, the Needs You queue (`Subwindow`), toolbar |
 | `agent_window` | `WindowContainer`, planar, one per Agent (`tag = agentId`) | 620 × 720 dp | One Agent: conversation, steps, its confirmation card, voice and quick commands |
 | `orb_radar_volume` | `WindowContainer`, volumetric | 920 × 540 × 920 dp | 3D status orbs driven by ECS (`OrbPulseSystem`) |
 | `mr_command_stage` | `Stage`, mixed reality | 1.4 m arc, −52° to +52° | Orbs around your real desk with a compact HUD |

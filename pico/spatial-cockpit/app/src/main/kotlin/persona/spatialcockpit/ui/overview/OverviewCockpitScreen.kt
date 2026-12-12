@@ -40,6 +40,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -61,6 +62,7 @@ import persona.spatialcockpit.ui.components.StatusOrbDot
 import persona.spatialcockpit.ui.components.StatusPillBadge
 import persona.spatialcockpit.ui.components.resolve
 import persona.spatialcockpit.ui.components.tonalButtonColors
+import persona.spatialcockpit.ui.components.toolbarButtonColors
 import persona.spatialcockpit.ui.viewmodel.CockpitCoordinator
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
@@ -206,7 +208,9 @@ fun OverviewCockpitScreen(
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when (selectedTab) {
-                    CockpitTab.OVERVIEW -> ProjectGroupedOverviewList(
+                    CockpitTab.OVERVIEW -> if (projects.isEmpty()) {
+                        NotConnectedEmptyState(onBackToDemo = { coordinator.setGatewayMode(false) })
+                    } else ProjectGroupedOverviewList(
                         projects = projects,
                         gazedAgentId = gazeMatch?.agentId,
                         openWindowIds = openAgentWindows,
@@ -243,7 +247,7 @@ fun OverviewCockpitScreen(
             }
 
             // Room for the floating toolbar below the content.
-            Spacer(Modifier.height(72.dp))
+            Spacer(Modifier.height(84.dp))
         }
 
         if (showQuickSubwindow) {
@@ -273,7 +277,7 @@ fun OverviewCockpitScreen(
                         .heightIn(min = SpatialPalette.HitMin)
                         .spatialHoverEffect()
                         .testTag("btn_open_3d_orb_volume"),
-                    colors = tonalButtonColors(orbAccent),
+                    colors = toolbarButtonColors(orbAccent),
                     onClick = {
                         if (isOrbVolumeOpen) {
                             spatialNavigator.closeWindowContainer(CONTAINER_ORB_VOLUME_ID, TAG_ORB_VOLUME_MAIN)
@@ -299,7 +303,7 @@ fun OverviewCockpitScreen(
                         text = stringResource(
                             if (isOrbVolumeOpen) R.string.ui_close_orb_volume else R.string.ui_open_orb_volume
                         ),
-                        fontSize = ButtonLabelSize,
+                        fontSize = ButtonLabelSize, maxLines = 1, softWrap = false,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -330,7 +334,7 @@ fun OverviewCockpitScreen(
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.ui_enter_mr_stage), fontSize = ButtonLabelSize, fontWeight = FontWeight.Bold)
+                    Text(stringResource(R.string.ui_enter_mr_stage), fontSize = ButtonLabelSize, maxLines = 1, softWrap = false, fontWeight = FontWeight.Bold)
                 }
 
                 Button(
@@ -338,7 +342,7 @@ fun OverviewCockpitScreen(
                         .heightIn(min = SpatialPalette.HitMin)
                         .spatialHoverEffect()
                         .testTag("btn_voice_command"),
-                    colors = tonalButtonColors(SpatialPalette.TealAccent),
+                    colors = toolbarButtonColors(SpatialPalette.TealAccent),
                     onClick = {
                         // A second tap ends listening instead of starting another recognizer.
                         if (voiceState.isListening) coordinator.stopVoice()
@@ -356,7 +360,7 @@ fun OverviewCockpitScreen(
                         text = stringResource(
                             if (voiceState.isListening) R.string.ui_voice_listening else R.string.ui_voice_command
                         ),
-                        fontSize = ButtonLabelSize
+                        fontSize = ButtonLabelSize, maxLines = 1, softWrap = false
                     )
                 }
 
@@ -365,7 +369,7 @@ fun OverviewCockpitScreen(
                         .heightIn(min = SpatialPalette.HitMin)
                         .spatialHoverEffect()
                         .testTag("btn_sim_voice_approve"),
-                    colors = tonalButtonColors(SpatialPalette.EmeraldCompleted),
+                    colors = toolbarButtonColors(SpatialPalette.EmeraldCompleted),
                     onClick = {
                         coordinator.sendSimulatedVoicePreset(
                             targetAgentId = null,
@@ -373,7 +377,7 @@ fun OverviewCockpitScreen(
                         )
                     }
                 ) {
-                    Text(stringResource(R.string.ui_sim_voice_approve), fontSize = ButtonLabelSize, fontWeight = FontWeight.SemiBold)
+                    Text(stringResource(R.string.ui_sim_voice_approve), fontSize = ButtonLabelSize, maxLines = 1, softWrap = false, fontWeight = FontWeight.SemiBold)
                 }
 
                 Button(
@@ -381,7 +385,7 @@ fun OverviewCockpitScreen(
                         .heightIn(min = SpatialPalette.HitMin)
                         .spatialHoverEffect()
                         .testTag("btn_trigger_blocker_demo"),
-                    colors = tonalButtonColors(SpatialPalette.AmberWaiting),
+                    colors = toolbarButtonColors(SpatialPalette.AmberWaiting),
                     onClick = { coordinator.triggerNewConfirmationNow() }
                 ) {
                     Icon(
@@ -391,7 +395,7 @@ fun OverviewCockpitScreen(
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.ui_trigger_blocker), fontSize = ButtonLabelSize, fontWeight = FontWeight.Bold)
+                    Text(stringResource(R.string.ui_trigger_blocker), fontSize = ButtonLabelSize, maxLines = 1, softWrap = false, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -556,6 +560,54 @@ private fun GazeAndGestureSimulatorStrip(
             ) {
                 Text(stringResource(R.string.ui_pinch_reject), fontSize = ButtonLabelSize, fontWeight = FontWeight.Bold)
             }
+        }
+    }
+}
+
+/** The overview with no Agents: only the server connection without a configured server gets here. */
+@Composable
+private fun NotConnectedEmptyState(onBackToDemo: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(18.dp))
+            .background(SpatialPalette.GlassCardBg)
+            .border(1.dp, SpatialPalette.GlassBorder, RoundedCornerShape(18.dp))
+            .padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_cockpit),
+            contentDescription = null,
+            tint = SpatialPalette.TextMuted,
+            modifier = Modifier.size(48.dp)
+        )
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = stringResource(R.string.ui_overview_empty_title),
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Bold,
+            color = SpatialPalette.TextPrimary
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = stringResource(R.string.ui_overview_empty_body),
+            fontSize = BodySize,
+            color = SpatialPalette.TextSecondary,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.width(560.dp)
+        )
+        Spacer(Modifier.height(20.dp))
+        Button(
+            modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = SpatialPalette.PrimaryFill,
+                contentColor = Color.White
+            ),
+            onClick = onBackToDemo
+        ) {
+            Text(stringResource(R.string.ui_back_to_demo), fontSize = ButtonLabelSize, fontWeight = FontWeight.Bold)
         }
     }
 }

@@ -122,6 +122,16 @@ fun tonalButtonColors(accent: Color, content: Color = accent) = ButtonDefaults.b
     contentColor = content
 )
 
+/**
+ * Buttons on the system Toolbar: its glass is light, so a translucent tonal fill leaves an accent label unreadable
+ * (about 1.5:1 measured on the emulator). An opaque slate fill keeps every accent label above 4.5:1.
+ */
+@Composable
+fun toolbarButtonColors(accent: Color) = ButtonDefaults.buttonColors(
+    containerColor = SpatialPalette.NeutralFill,
+    contentColor = accent
+)
+
 @Composable
 fun StatusOrbDot(status: AgentStatus, modifier: Modifier = Modifier) {
     val color = SpatialPalette.statusColor(status)

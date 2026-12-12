@@ -53,6 +53,7 @@
     <string name="cockpit_banner_gaze_locked">Looking at %1$s (%2$s · %3$s)</string>
     <string name="cockpit_banner_command_sent">Sent a %2$s to %1$s: “%3$s”</string>
     <string name="cockpit_banner_gateway_http">Now using the Persona server connection preview (%1$s).</string>
+    <string name="cockpit_banner_gateway_http_not_connected">Switched to the Persona server: none is set up in this build yet.</string>
     <string name="cockpit_banner_gateway_mock">Back on the built-in demo.</string>
     <string name="cockpit_banner_high_risk_needs_confirm">%1$s wants to do something high risk (%2$s). Use the Allow button, your voice, or look and pinch to confirm.</string>
     <string name="cockpit_voice_idle">Tap the mic or a sample command to talk to an Agent</string>

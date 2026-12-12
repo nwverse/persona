@@ -118,6 +118,13 @@ class CockpitCoordinator private constructor() {
         trackingMonitor.injectSimulatedGazeYaw(_simulatedYawDeg.value)
 
         scope.launch { audioEngine.preloadAssets() }
+        // The gaze target follows the Agents too, not only the head: after a data source switch the old target is gone,
+        // and a target that starts or stops waiting changes what a pinch does.
+        scope.launch {
+            agentsFlow.collect { agents ->
+                _gazeMatch.value = gestureArbiter.findGazedAgent(trackingSnapshot.value.gazeRay, agents)
+            }
+        }
         scope.launch {
             gatewayFlow.flatMapLatest { it.spatialAlertsFlow }.collect { alert ->
                 audioEngine.playAlertForEvent(alert)
@@ -264,10 +271,11 @@ class CockpitCoordinator private constructor() {
 
     fun setGatewayMode(useHttpContractPreview: Boolean) {
         _usingHttpAdapter.value = useHttpContractPreview
-        _lastActionBanner.value = UiText.of(
-            if (useHttpContractPreview) TextKey.BANNER_GATEWAY_HTTP else TextKey.BANNER_GATEWAY_MOCK,
-            hubConfig.redacted()
-        )
+        _lastActionBanner.value = when {
+            !useHttpContractPreview -> UiText.of(TextKey.BANNER_GATEWAY_MOCK)
+            hubConfig.baseUrl == null -> UiText.of(TextKey.BANNER_GATEWAY_HTTP_NOT_CONNECTED)
+            else -> UiText.of(TextKey.BANNER_GATEWAY_HTTP, hubConfig.redacted())
+        }
     }
 
     fun markAgentWindowOpened(agentId: String) {

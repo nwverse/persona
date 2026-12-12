@@ -28,7 +28,7 @@ fun mainSpatialCockpitApp(scope: SpatialAppScope) = with(scope) {
         PicoTheme {
             // 1280 dp: the header metrics and actions at headset text sizes do not fit 1120 dp.
             OverviewCockpitScreen(
-                modifier = Modifier.windowConstraints(minWidth = 1280.dp, minHeight = 760.dp)
+                modifier = Modifier.windowConstraints(minWidth = 1280.dp, minHeight = 860.dp)
             )
         }
     }
