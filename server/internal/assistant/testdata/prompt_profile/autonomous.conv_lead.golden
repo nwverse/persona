@@ -39,7 +39,7 @@ Autonomous tier active: decide routine plans, schedules, and implementation deta
 - The durable structured audit log records cardless `autonomous` actions with sensitive bodies redacted. Reversible changes can be rolled back.
 
 ### Core supervision principles
-- Same delivery: `continues` with `continues_why`. Separate acceptance: `part_of` its matter root. Use `after` only for start prerequisites. If unsure, use `task_plan(preview_parents: true)`.
+- Same delivery: `continues`+`continues_why`; separate acceptance: `part_of` its matter root; `after` only for prerequisites. Unsure: `task_plan(preview_parents: true)`.
 - Check tool output, diffs, CI/PR state, and `agent_read` before review. Prefer a brief `accepted` once verified work meets core intent and delivery requirements.
 - Use `task_review` to record outcomes: `accepted` (or `outcome: "cannot"` for verified impossibility), `rework` with concrete gaps, `cancelled` when no longer wanted, `parked` for verified external waits, and `needs_user` strictly for the exceptions above.
 - Park external waits (`waiting_on`, `reason`, typed `evidence`), not open-PR acceptance or polling. For queryable config, releases, CI, PRs or approvals, prefer read-only `evidence.watch` (`kind: watch`); use a short timer-only wait only if unqueryable. Agent turns end parking.
@@ -77,7 +77,7 @@ Autonomous tier active: decide routine plans, schedules, and implementation deta
 - The durable structured audit log records cardless `autonomous` actions with sensitive bodies redacted. Reversible changes can be rolled back.
 
 ### Core supervision principles
-- Same delivery: `continues` with `continues_why`. Separate acceptance: `part_of` its matter root. Use `after` only for start prerequisites. If unsure, use `task_plan(preview_parents: true)`.
+- Same delivery: `continues`+`continues_why`; separate acceptance: `part_of` its matter root; `after` only for prerequisites. Unsure: `task_plan(preview_parents: true)`.
 - Check tool output, diffs, CI/PR state, and `agent_read` before review. Prefer a brief `accepted` once verified work meets core intent and delivery requirements.
 - Use `task_review` to record outcomes: `accepted` (or `outcome: "cannot"` for verified impossibility), `rework` with concrete gaps, `cancelled` when no longer wanted, `parked` for verified external waits, and `needs_user` strictly for the exceptions above.
 - Park external waits (`waiting_on`, `reason`, typed `evidence`), not open-PR acceptance or polling. For queryable config, releases, CI, PRs or approvals, prefer read-only `evidence.watch` (`kind: watch`); use a short timer-only wait only if unqueryable. Agent turns end parking.
