@@ -345,7 +345,7 @@ func (s *Service) otherHostIssueDelivery(ctx context.Context, t Todo, issueURL s
 	if d.State == "" || strings.EqualFold(d.State, "closed") {
 		return "", nil
 	}
-	return "", issueOpenError(s, t, issueURL, d.State)
+	return "", taskapp.IssueOpenError(t.ID, issueURL, d.State)
 }
 
 // todoLinkedDeliveryRefs reads saved delivery PRs with their provenance and delivery issue URLs (#14050).

@@ -35,7 +35,6 @@ const (
 	doneReasonFallback     = "assistant-tasks.done" // a done verdict with no reason
 )
 
-// checkOf is judgment c of the work since work, as the todo keeps it, in l.
 func checkOf(l i18n.Lang, c taskDoneCheck, work, at time.Time) TodoCheck {
 	reason := c.Reason
 	if c.reasonKey != "" {
@@ -55,7 +54,8 @@ func (s *Service) ensureDeliveryEvidence(ctx context.Context, t Todo, binding, e
 	if extraCurrent != "" {
 		current = append(current, extraCurrent)
 	}
-	for _, reply := range s.taskReplies(ctx, t) {
+	replies, _, _ := s.taskReplies(ctx, t)
+	for _, reply := range replies {
 		current = append(current, reply.claimCurrent)
 		previous = append(previous, reply.claimEarlier)
 	}
