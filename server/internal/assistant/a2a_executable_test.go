@@ -514,7 +514,8 @@ func TestA2ALaunchAndDispatchStartExecutable(t *testing.T) {
 						"machine": "box", "cwd": "/code/app", "launcher": tc.launcher,
 						"prompt": "Run checks.", "message_id": "dispatch-1",
 					})
-					res := s.mcpCall(ctx, "mac", "caller-0001", "dispatch_start", args, false)
+					dCtx := devicewire.WithSourcePermission(ctx, testSourcePermission("caller-0001", "dispatch_start", args, "bypass"))
+					res := s.mcpCall(dCtx, "mac", "caller-0001", "dispatch_start", args, false)
 					if res.IsError {
 						t.Fatalf("dispatch_start failed: %s", resultText(res))
 					}

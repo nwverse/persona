@@ -481,26 +481,26 @@ func TestDispatchReadLookupErrors(t *testing.T) {
 
 func TestDispatchStartEnforcesCallerCapabilityCeiling(t *testing.T) {
 	s, f, _ := newDispatchService(t, true)
-	f.hello.Locale = "en"
-	f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude"}}
+	f.hello.Locale, f.launcherList = "en", []proto.Launcher{{Name: "claude", Agent: "claude"}}
 	ctx := context.Background()
 	s.recordCustodyResolvedLaunch(ctx, "mac", "ro-caller", assistantwire.ResolvedLaunchWire{Capability: "readonly", Runtime: "claude", LegacyMode: "plan"}, launchCustodyMeta{Origin: proto.SubagentOriginDispatch})
-	for _, raw := range []string{`{"machine":"box","cwd":"/code/app","prompt":"edit"}`, `{"machine":"box","cwd":"/code/app","capability":"full","prompt":"edit"}`} {
+	for _, raw := range []string{`{"machine":"box","cwd":"/code/app","capability":"workspace","prompt":"edit"}`, `{"machine":"box","cwd":"/code/app","capability":"full","prompt":"edit"}`} {
 		if r := s.mcpCall(ctx, "mac", "ro-caller", "dispatch_start", json.RawMessage(raw), false); !r.IsError || !strings.Contains(resultText(r), "Custody dispatch capability") {
 			t.Fatalf("readonly caller %s: %q", raw, resultText(r))
 		}
 	}
 	fullRaw := json.RawMessage(`{"machine":"box","cwd":"/code/app","capability":"full","prompt":"edit"}`)
-	wsCtx := devicewire.WithSourcePermission(ctx, testSourcePermission("caller-0001", "dispatch_start", fullRaw, "prompting"))
-	if r := s.mcpCall(wsCtx, "mac", "caller-0001", "dispatch_start", fullRaw, false); !r.IsError || !strings.Contains(resultText(r), "live node-attested evidence") {
+	if r := s.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission("caller-0001", "dispatch_start", fullRaw, "prompting")), "mac", "caller-0001", "dispatch_start", fullRaw, false); !r.IsError || !strings.Contains(resultText(r), "live node-attested evidence") {
 		t.Fatalf("workspace caller full: %q", resultText(r))
 	}
 	if len(f.starts) != 0 {
 		t.Fatalf("refused dispatches started %v", f.starts)
 	}
+	if r := s.mcpCall(ctx, "mac", "ro-caller", "dispatch_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"inspect"}`), false); r.IsError || len(f.starts) != 1 || f.starts[0]["enforce_readonly"] != true || f.starts[0]["permission_mode"] == "bypassPermissions" {
+		t.Fatalf("readonly caller omitted capability: %q starts=%v", resultText(r), f.starts)
+	}
 	omitRaw := json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"edit"}`)
-	wsOmitCtx := devicewire.WithSourcePermission(ctx, testSourcePermission("caller-0001", "dispatch_start", omitRaw, "prompting"))
-	if r := s.mcpCall(wsOmitCtx, "mac", "caller-0001", "dispatch_start", omitRaw, false); r.IsError || len(f.starts) != 1 || f.starts[0]["permission_mode"] == "bypassPermissions" {
+	if r := s.mcpCall(devicewire.WithSourcePermission(ctx, testSourcePermission("caller-0001", "dispatch_start", omitRaw, "prompting")), "mac", "caller-0001", "dispatch_start", omitRaw, false); r.IsError || len(f.starts) != 2 || f.starts[1]["permission_mode"] == "bypassPermissions" {
 		t.Fatalf("workspace caller omitted capability escalated: %q starts=%v", resultText(r), f.starts)
 	}
 }
