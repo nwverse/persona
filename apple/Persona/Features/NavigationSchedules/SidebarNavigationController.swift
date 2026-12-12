@@ -104,14 +104,27 @@ enum SidebarNavigationCatalog {
         return arrangement.orderedPages(available.map(\.id)).compactMap { byID[$0] }
     }
 
+    /// Fixed rows and pins use local route names. Accept either spelling without changing the pin or its target.
+    nonisolated static func showsEntry(_ key: String, omitting omitted: Set<NavigationPageID>) -> Bool {
+        if omitted.isEmpty || key == "settings" { return true }
+        if omitted.contains(NavigationPageID(rawValue: key)) { return false }
+        switch key {
+        case "published-pages": return !omitted.contains(NavigationPageID(rawValue: "published"))
+        case "assistant": return !omitted.contains(NavigationPageID(rawValue: "persona"))
+        default: return true
+        }
+    }
+
     /// Returns visible pages in confirmed sidebar order, honoring `hiddenFallback` before the first store load completes.
     nonisolated static func visiblePages(
         _ available: [PageItem],
         using arrangement: NavigationArrangement,
+        sidebarOmitted: Set<NavigationPageID> = [],
         hiddenFallback: Set<HubNavigationPage> = [],
         isLoaded: Bool = true
     ) -> [PageItem] {
         orderedCatalog(available, using: arrangement).filter { page in
+            guard showsEntry(page.id.rawValue, omitting: sidebarOmitted) else { return false }
             if !isLoaded, let legacy = hubVisibilityPage(for: page.id), hiddenFallback.contains(legacy) {
                 return false
             }
@@ -173,6 +186,7 @@ enum SidebarNavigationCatalog {
 /// Rebuilds the store whenever pairing, credential or link changes and publishes snapshots only from the current store.
 @MainActor @Observable final class SidebarNavigationController {
     nonisolated struct Snapshot: Equatable, Sendable {
+        var sidebarOmitted: Set<NavigationPageID> = []
         var confirmedArrangement: NavigationArrangement
         var arrangement: NavigationArrangement
         var access: NavigationViewState.Access
@@ -214,6 +228,7 @@ enum SidebarNavigationCatalog {
         }
 
         init(_ state: NavigationViewState) {
+            self.sidebarOmitted = state.sidebarOmitted
             self.confirmedArrangement = state.confirmedArrangement
             self.arrangement = state.arrangement
             self.access = state.access

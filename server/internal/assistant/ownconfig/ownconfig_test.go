@@ -169,3 +169,11 @@ func TestIsProjectReviewRef(t *testing.T) {
 		}
 	}
 }
+
+// A manager.json that is not there yet is no command gate policy, not an error.
+func TestReadCommandGatePolicyMissingFile(t *testing.T) {
+	got, err := ReadCommandGatePolicy(filepath.Join(t.TempDir(), "manager.json"), maxBatch)
+	if err != nil || !got.IsZero() {
+		t.Fatalf("missing file: policy=%+v err=%v", got, err)
+	}
+}

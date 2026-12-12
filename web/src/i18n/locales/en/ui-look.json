@@ -144,5 +144,7 @@
   "sidebar_conversation_tree_preview_recent": "Weekend trail plan",
   "sidebar_conversation_tree_preview_plain": "Library visit",
   "sidebar_conversation_tree_preview_task": "Pick a meetup time",
-  "sidebar_conversation_tree_preview_agent": "Check the forecast"
+  "sidebar_conversation_tree_preview_agent": "Check the forecast",
+  "assistant_token_speed": "Show token speed (TPS) in Assistant chats",
+  "assistant_token_speed_hint": "Display live and latest-turn generation speed (tok/s) above the composer in Persona chats, with speed history on click. Agent sessions always show it. Saved in this browser only."
 }

@@ -157,5 +157,9 @@
   "preview": "预览",
   "preview_chart_title": "本周访问量",
   "preview_chart_summary": "周五访问量最高。",
-  "preview_card_controls": "切换预览卡片位置"
+  "preview_card_controls": "切换预览卡片位置",
+  "session_insights_title": "新版对话状态栏与会话洞察",
+  "session_insights_hint": "将对话底部的多段信息整理为可自定义的单行状态栏，并提供更完整的会话洞察视图。",
+  "session_insights_activation": "立即在当前及新打开的对话中生效。",
+  "session_insights_rollback": "随时关闭即可恢复原有的对话底部栏与洞察视图，不会影响任何对话或数据。"
 }
