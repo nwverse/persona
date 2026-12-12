@@ -20,19 +20,28 @@ import { memo, Suspense, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { openBackgroundPanel } from "../../lib/background-panel";
 import { lazyPage } from "../../lib/lazy-page";
+import { useWorkflowPhaseBarsLab } from "../../lib/labs";
 import { useStore } from "../../lib/store";
 import { formatTokens } from "../../lib/tokens";
 import type { Workflow } from "../../lib/types";
 import { workDuration, type ToolStep } from "../../lib/work-groups";
 import {
+  phaseCount,
+  phaseTally,
+  phaseTitle,
+  tallyParts,
+  workflowCounts,
   workflowDurationMs,
   workflowName,
+  workflowPhaseBlocks,
   workflowProgress,
   workflowStatus,
   workflowStrip,
+  workflowTally,
   workflowTaskStatus,
   type AgentRunState,
   type StripCell,
+  type WorkflowTally,
 } from "../../lib/workflows";
 import { Collapse, cx, EASE, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -128,10 +137,64 @@ function meta(run: Workflow): ReactNode[] {
   return parts;
 }
 
-/** Under the second line: "{phase} · done/started agents", then a square per agent, the first STRIP_CELLS of them. */
+/** A tally as a bar in parts (done, running, failed, stopped), each part moved by transform as the panel's bar is:
+ *  Settings › Labs "Workflow progress by phase". `label` makes it a progress bar a screen reader reads; without it the
+ *  bar is decoration beside counts that say the same. */
+export function TallyBar({ tally, label, run }: { tally: WorkflowTally; label?: string; run?: boolean }) {
+  const parts = tallyParts(tally);
+  return (
+    <span
+      {...(label
+        ? { role: "progressbar", "aria-label": label, "aria-valuemin": 0, "aria-valuemax": tally.started, "aria-valuenow": tally.done }
+        : { "aria-hidden": true })}
+      data-workflow-bar={run ? "run" : "phase"}
+      className={cx("relative block min-w-0 flex-1 overflow-hidden rounded-full bg-field", run ? "h-1.5" : "h-1")}
+    >
+      {parts.map((p) => (
+        <span
+          key={p.key}
+          data-part={p.key}
+          className={cx("absolute inset-y-0 left-0 w-full origin-left transition-transform", PART[p.key])}
+          style={{ ...MOVE, transform: `translateX(${(p.from * 100).toFixed(3)}%) scaleX(${p.size.toFixed(5)})` }}
+        />
+      ))}
+    </span>
+  );
+}
+
+/** The card's bars in Settings › Labs "Workflow progress by phase": a thin bar per phase with its own done/started,
+ *  the phase the run is in in the ai color, then the whole run's bar with the run's done/started — the same counts
+ *  the Background tasks panel shows, so one run reads one number everywhere. */
+function PhaseBars({ run }: { run: Workflow }) {
+  const blocks = workflowPhaseBlocks(run);
+  const row = "flex min-w-0 items-center gap-2 text-[11.5px] leading-4 tabular-nums";
+  return (
+    <span className="mt-1 flex flex-col gap-1" data-workflow-phase-bars>
+      {blocks.map((b, i) => (
+        <span key={`${i}:${b.title}`} className={row} data-phase-bar={b.title}>
+          <span className={cx("w-16 shrink-0 truncate", b.current ? "font-medium text-ai" : "text-ink-3")}>{phaseTitle(b)}</span>
+          <TallyBar tally={phaseTally(b, run.running)} />
+          <span className="min-w-12 shrink-0 text-right whitespace-nowrap text-ink-3">
+            {b.started ? phaseCount(b) : <><span aria-hidden>–</span><span className="sr-only">{t("lib-workflows.phase_not_started")}</span></>}
+          </span>
+        </span>
+      ))}
+      <span className={cx(row, "font-medium")} data-run-bar>
+        <span className="w-16 shrink-0 truncate text-ink-2">{t("lib-workflows.all_agents")}</span>
+        <TallyBar tally={workflowTally(run)} run />
+        <span className="min-w-12 shrink-0 text-right whitespace-nowrap text-ink-2">{workflowCounts(run)}</span>
+      </span>
+    </span>
+  );
+}
+
+/** Under the second line: "{phase} · done/started agents", then a square per agent, the first STRIP_CELLS of them; with
+ *  Settings › Labs "Workflow progress by phase" on, a bar per phase and one for the run instead. */
 function Overview({ run }: { run: Workflow }) {
+  const bars = useWorkflowPhaseBarsLab();
   const progress = workflowProgress(run);
   if (!progress) return null;
+  if (bars) return <PhaseBars run={run} />;
   const { cells, more } = workflowStrip(run);
   return (
     <>

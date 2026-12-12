@@ -2774,6 +2774,17 @@ deliverables first, and keeps the review actions in reach. Turning it off restor
 It changes the layout of open and newly opened to-dos immediately. Turning it off restores the previous layout while
 preserving the same saved to-do data. The trial can use the existing task view or the classic to-do list.
 
+**Workflow progress by phase** (#30401, `web/src/lib/labs-workflow-phase-bars.ts`) is a browser-local experiment
+outside the seen-tracking catalog, stored under `persona.labs.workflow_phase_bars` (`web/src/lib/labs.ts`), off by default;
+nothing reaches the hub. On, a workflow run's chat card draws one thin bar per phase (from `phase_stats`) with that phase's
+done/started, then one bar for the whole run with the run's done/started, instead of the progress line and the strip of
+squares; the Background tasks detail lists the run's failed agents first (newest first, with their phase and last words),
+puts a bar under each phase head and the whole-run bar after the phases, and shows a running agent's latest tool on a second
+line at any width. Both places use the panel's existing count (`workflowCounts`, `phaseCount`), so one run shows one number;
+the parts and colors are the run bar's (done, running, failed, stopped; color means state only, #24666). An agent that has
+gone quiet is not marked: the hub has no per-agent quiet state yet. Off, both views are drawn exactly as before. Graduation
+or removal is tracked in #30401.
+
 **Clearer task reviews** (#24097, `web/src/lib/labs-review-report.ts`) is off by default and applies only in the current
 browser. Once saved, it explains who handles reviews, shows the existing check count in the Assistant tray and opens task
 conversations with a short preview of the latest report. The tray describes a current reply only for tasks assigned to
