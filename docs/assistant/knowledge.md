@@ -757,34 +757,34 @@ under way starts over when the selection widens it (what was written stays; a pa
 #### Pacing
 
 One request is in flight at any time, the driver's and the tools' alike (a shared mutex); a stop never cancels it (its context ends only on its own timeout). Every wait is
-drawn afresh, and the chat order is shuffled each run; after 20–200 pages (drawn) the driver moves to another chat. Three generic profiles, per source (`profile`):
+drawn afresh, and the chat order is shuffled each run; after 20–200 pages (drawn) the driver moves to another chat. Each source keeps two independent pacing tracks:
 
-| | `standard` | `careful` (the default) | `local` |
+- **Remote track** (`profile`, defaulting to `careful`): governs `connectors.history_anchors`, `connectors.archive_media`, `connectors.history_chats`, and every `connectors.history` page read whose active fill mode is not `"local"`. It is never accelerated by `history_fill: "local"`.
+- **Local track** (`local`): governs `connectors.history` page reads only while the connector's active fill mode is confirmed `"local"` (from `history_fill: "local"` or a page's `fill`), even when `profile` is explicitly set to `careful` or `standard` to protect remote calls. Any response reporting a non-local `fill` immediately routes subsequent `connectors.history` calls back to the remote track.
+
+Three generic profiles:
+
+| | `standard` | `careful` (the remote default) | `local` |
 | --- | --- | --- | --- |
-| Between calls | 3–8 s, uniform | 2–6 s skewed to the short end, 5% of the time 10–20 s | 0.4–1.5 s |
-| Batch, then a rest | 50–150 calls, 2–10 min | 40–120 calls, 3–15 min | 100–300 calls, 15–60 s |
+| Between calls | 3–8 s, uniform | 2–6 s skewed to the short end, 5% of the time 10–20 s | 0.1–0.3 s, skewed to the short end |
+| Batch, then a rest | 50–150 calls, 2–10 min | 40–120 calls, 3–15 min | 300–600 calls, 6–18 s |
 | Long rest | none | 30–90 min every 2–4 h | none |
 | Quiet periods | none | 1–2 a day of 1–3 h, drawn afresh each day (user's zone) | none |
+| Default page limit | 50 | 50 | 100 |
 | Between images | 3–8 s | 6–15 s | 1–3 s |
 
-`local` is for an explicitly local-only read that does not call a remote rate-limited API. An empty `profile` automatically uses it when the source reports
-`history_fill: "local"`; an explicit `standard`, `careful` or `local` always wins. STOP, `pace.stop` and the source's disk gate keep their highest priority in every
-profile. Every value can be overridden per source (`kb.history` in `docs/operations/config.md`). Images are each a call of their own (`connectors.archive_media`); a source that
-hands an image over in chunks paces those itself (the hub returns the whole image). Set `media: false` on a source to skip history attachment fetches entirely; omitted or
-`true` keeps downloading them when the connector offers media.
+`local` is for an explicitly local-only history page read that does not call a remote rate-limited API. Remote-profile interval, rest and quiet overrides stay on the remote track, while `page_limit` (capped at `connectorwire.HistoryMost`), `switch_chat_pages` and `slow_factor` still apply safely to the local track; an explicit `profile: "local"` applies all of its overrides to both tracks. STOP, `pace.stop`, source `retry_after` pauses, slowness backoff and the source's disk gate keep their highest priority in every profile. Every value can be overridden per source (`kb.history` in `docs/operations/config.md`). Images are each a call of their own (`connectors.archive_media`) on the remote track; a source that hands an image over in chunks paces those itself (the hub returns the whole image). Set `media: false` on a source to skip history attachment fetches entirely; omitted or `true` keeps downloading them when the connector offers media.
 
-**Slowness**: each method's baseline is the median of a day's first 20 calls (images apart from pages), recomputed daily. A call is slow above max(3 × baseline, 2 s). A
+**Slowness**: each track measures its own method baselines — the median of a day's first 20 calls (images apart from pages), recomputed daily. A call is slow above max(3 × baseline, 2 s). A
 page, list or anchor search is very slow above 5 s whatever its baseline (well under the 8 s a source's main-queue timeout trips at, so a source that is slow from the start
 of the day still trips it); an image, whose baseline is higher by nature, above max(3 × baseline, 5 s). One slow call doubles the interval (never past 60 s between calls);
 three among the last 20 rest 10–20 minutes and then go at the slowest pace; every 50 normal calls in a row bring the interval ×0.8 back towards the profile's. A very slow call
 rests 30 minutes; another within 30 minutes after that rest stops the import (the watch starts after the rest, or the rest itself would use it up). `kb_history_resume` with
-`slow` holds the slowest pace for two hours from the first call after it (not from the approval: a quiet period or a rest may come first). After a stop the import itself
+`slow` holds the slowest pace for two hours from the first call after it on both tracks (not from the approval: a quiet period or a rest may come first). After a stop the import itself
 caused, doubling every interval and rest is `slow_factor: 2` on the source (`docs/operations/config.md`).
 
-**Across restarts**: the pacer's state is kept in `history/status.json` (`pace`): a rest or pause under way and when it ends, the multiplier, the very-slow watch, the recent
-slow calls, the batch and long rest, today's quiet periods and baseline, and how long it has been paused. A new process waits out what is left of a rest or pause before its
-first call and goes on at that pace, so a redeploy during a `retry_after` neither shortens it nor resets the two-hour pause limit. `kb_history_resume` resets only that limit
-(a person looked); a rest a source asked for still holds.
+**Across restarts**: each track keeps its own state in `history/status.json` — `pace` for the remote track (backward-compatible with existing files) and optional `local_pace` for the local track: a rest or pause under way and when it ends, the multiplier, the very-slow watch, the recent
+slow calls, the batch and long rest, today's quiet periods and baseline, and how long the source has been paused. Track-local rests and quiet periods stay isolated to their own track (so a carried-over remote quiet period or long rest does not stall local `connectors.history` reads, and vice versa), while a source-level `paused` wait (such as `retry_after`) still holds back both tracks before the first call and preserves the two-hour pause limit. `kb_history_resume` resets only that limit (a person looked); a rest or pause a source asked for still holds.
 
 #### Errors and stops
 
@@ -824,7 +824,7 @@ configuration" is `kb.history.enabled: false`: it stops the run before its next 
 - `history/status.json`: per source, the state (`running`, `resting`, `quiet`, `paused`, `stopped`, `deferred`, `done`, `idle`, `unavailable`), when a rest ends, the last call (with
   its chat hash), the last slowdown, pause and stop with their reasons, the slow start (`slow_pending`, then `slow_until`), the last reported `history_fill`, source totals
   (`read`, `written`, `deferred`, `deferred_chats`) and a `chats` map keyed by the same 12-hex HMAC chat reference as the call log (never the raw source chat id) with each conversation's state, `read`, `written`, `deferred` count and
-  deferral reason, and the pacer's state (`pace`). `kb_history_status` reads it with the plans and chat states and prints the same totals; by default it names the deferred
+  deferral reason, and the remote and optional local pacer states (`pace`, `local_pace`). `kb_history_status` reads it with the plans and chat states and prints the same totals; by default it names the deferred
   conversations with their counts, and `chats: true` lists every conversation.
 
 #### Backups
@@ -1395,7 +1395,7 @@ and a disabled knowledge base (`kb.enabled: false`) returns 503 as before.
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/v1/kb/{kind}?tag=` | Sorted list (`items`) and common tags (`tags`); a project row also has `parent` (the parent it shows under; absent at the top level) and `milestones`; kind is projects / chats / people / docs / meetings / events / recordings / topics (topics: the most points first, `extra` is the count; docs, meetings and events: `extra` is the link and `source` the connector that supplied it, #8872; meetings leave out the other join entries of a meeting a recording carries, #28748, [meeting-minutes.md](./meeting-minutes.md)) |
+| `GET /api/v1/kb/{kind}?tag=` | Sorted list (`items`) and common tags (`tags`); a project row also has `parent` (the parent it shows under; absent at the top level) and `milestones`; kind is projects / chats / people / docs / meetings / events / recordings / topics (topics: the most points first, `extra` is the count; docs, meetings and events: `extra` is the link and `source` the connector that supplied it, #8872; meetings leave out the other join entries of a meeting a recording carries or its connector names, #28748, [meeting-minutes.md](./meeting-minutes.md)) |
 | `GET /api/v1/kb/{kind}/{id}` | `detail` (meta, summary, project timeline, last 7 days' chat messages, a topic's `points`, the links the user removed as `removed`); projects also include `agents` and `tree` (`parent`, `ancestors`, `children`: `{id, name, status, one_line, updated, children, milestones}`, `milestones`, `parent_locked`, `depth`; "Project parents and milestones"); a chat also `inbox`, its Inbox items ("A chat's Inbox items" below) |
 | `PUT /api/v1/kb/{kind}/{id}` | Edit (fields as in `kb_update`); create a project if absent. A project's `parent` / `milestone` / `milestones` change answers `undo` and `tree` too |
 | `DELETE /api/v1/kb/projects/{id}` | Soft-delete a project ("Deleting a project" above); returns its trash entry (`id`, `kind`, `slug`, `name`, `deleted_at`, `unlinked`); 404 for unknown or merged projects |

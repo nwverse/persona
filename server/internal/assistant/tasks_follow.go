@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/codexgoal"
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
+	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -650,7 +651,7 @@ func (s *Service) canFastSettleDoneReport(ctx context.Context, machine, sid stri
 	agents = currentTaskAgents(agents, supersededAgents(t, agents))
 	for _, a := range agents {
 		if a.Starting || len(a.Queued) > 0 || a.QueuedRelayed > 0 ||
-			(a.Undelivered != nil && len(*a.Undelivered) > 0) ||
+			logicalrow.HasPendingInput(&a) ||
 			limitTakenUp(a, now) || transientRateLimited(a) {
 			return false
 		}
@@ -671,7 +672,7 @@ func (s *Service) sessionReadyForFastDoneSettle(c proto.Session, reportAt, now t
 	if c.State == proto.StateWorking && !c.BackgroundWorking {
 		return false
 	}
-	if len(c.Queued) > 0 || c.QueuedRelayed > 0 || (c.Undelivered != nil && len(*c.Undelivered) > 0) {
+	if len(c.Queued) > 0 || c.QueuedRelayed > 0 || logicalrow.HasPendingInput(&c) {
 		return false
 	}
 	if s.queuedFor(c.SessionID) > 0 {

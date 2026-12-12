@@ -22,12 +22,14 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
@@ -82,6 +84,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/remoteimage"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
@@ -167,7 +170,7 @@ type Service struct {
 	moduleSwitch    moduleswitch.Set
 	compactRecovery compactRecoveryCache
 	agyNodePush     agyNodeConfigPush
-	botmuxOwnerPush botmuxOwnerPush // the BotMux Owner Union ID's pushes to the nodes (agents_botmux_owner.go)
+	botmuxOwnerComp botmuxOwnerRef // the BotMux Owner Union ID, made on first use (agents_display.go)
 	// nodeRecovery tracks node online/boot timestamps to run recovery sweeps after outages or reboots (#14781).
 	nodeRecovery nodeRecoveryBook
 	// sendFanout: whom each conversation woke with conversation_send lately (conversation_fanout.go).
@@ -191,7 +194,7 @@ type Service struct {
 	orcaChats OrcaChats
 	// remoteImages fetches the pictures replies name by address for the apps (remoteimagehttp).
 	remoteImages *remoteimage.Fetcher
-	// channelPicture fetches an answer's pictures for a channel that sends them (channels_images.go): remoteImages.Get,
+	// channelPicture fetches an answer's pictures for a channel that sends them (channelimages/fetch.go): remoteImages.Get,
 	// a fake in tests.
 	channelPicture func(ctx context.Context, caller, rawURL string, size int) (*remoteimage.Image, error)
 	// inboxExt is what the extensions wrote for the Inbox, read at most once a minute (extension_context.go).
@@ -497,7 +500,7 @@ type Service struct {
 	// deadlineSweeping: a sweep of the decisions past their deadline is running (decision_deadline.go).
 	deadlineSweeping   atomic.Bool
 	askTodos           askTodoBook                  // ask_todo.go: the questions nobody answered, now to-dos
-	askLaters          askLaterBook                 // ask_later.go: the questions asked without waiting, still out
+	askLaters          askround.Book                // ask_later.go: the questions asked without waiting, still out
 	approvals          approvalBook                 // approval_clarify.go: clarified prepared approvals and their result delivery
 	cards              cardLedger                   // card_layers.go: the cards pushed to the owner, counted by day, source and which of the six kinds
 	cardAsks           sync.Map                     // card_layers.go: the source of each card ask has up (interaction id → source)
@@ -766,7 +769,7 @@ func New(o Options) *Service {
 	s.knowledge.LoadUI()                           // the knowledge history import's module (knowledge/knowledge_ui.go)
 	reg.Register(knowledge.NewModule(s.knowledge)) // the knowledge base's entries, through its own Kernel
 	s.searchIndex().Routes()
-	s.historyRoutes()
+	s.durableHistory().Routes()
 	reg.Register(newInboxModule(s)) // the Inbox's routes, bus methods, hooks and snapshot part (inbox_module.go)
 	s.models().ModelConfigRoutes()
 	s.models().PurposeHealthRoutes()
@@ -905,6 +908,11 @@ func (s *Service) lang(ctx context.Context) i18n.Lang {
 
 // call is a DeviceCall whose answer is read into out (nil: not read).
 func (s *Service) call(ctx context.Context, device, method string, params, out any) error {
+	if !dispatchguard.WakeBypassed(ctx) {
+		if err := s.goalWakeBeforeSend(ctx, device, method, params); err != nil {
+			return beforeNodeWrite(method, rpc.NotSent(err))
+		}
+	}
 	sessionSend := method == DeviceSessionSend || method == DeviceSessionSendOnce || a2aDeliveryMethod(method)
 	// A write is checked and counted under conversationWrites; the lock is not held across the node call (#18578,
 	// conversation_inflight.go).
@@ -1614,7 +1622,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	if s.suggestDrop(r.MachineID, r.SessionID) || s.supervisedQuietUnreadEnabled() { // a message went in: its suggestion is spent (suggest_next.go) and supervised quiet-unread surfaces
 		s.publishSessions(r.MachineID)
 	}
-	s.userSpoke(r.SessionID)
+	s.userSpoke(r.SessionID, clientMsgID)
 	if s.reporterStopped(ctx, r.SessionID) { // talked to again: its tasks are told to it again (#3308)
 		s.setReporterStopped(ctx, r.SessionID, "")
 	}

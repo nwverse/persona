@@ -429,8 +429,17 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		}
 	}
 	// No tier alias on the command line for a gateway provider (#10365): its model for that tier, else its default.
+	mcpPolicy := n.agentMCPolicyForStart(id, resume, launcher, cwd)
+	mcpPolicy = n.withResolvedConfigFile(ctx, mcpPolicy, launcher, execution.ConfigDir)
 	spec := claudeLaunch{Source: execution.Source, Launcher: launcher, ConfigDir: execution.ConfigDir, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks), Model: modelArg, Effort: effort, managed: managedRestart,
-		Plugins: n.claudeLoadsPlugins(ctx), TaskInstructionFile: instructionFile}
+		Plugins: n.claudeLoadsPlugins(ctx), TaskInstructionFile: instructionFile, Cwd: cwd, MCPPolicy: mcpPolicy}
+	// A managed Space task runs in a sibling isolation directory: authorize its Space data root and exclude the
+	// Space assistant instructions and control tree. Ordinary cwds return unchanged.
+	var spaceSettingsErr error
+	spec.Settings, spec.AdditionalDirs, spaceSettingsErr = n.applySpaceClaudeLaunch(ctx, launcher, cwd, spec.Settings, spec.AdditionalDirs)
+	if spaceSettingsErr != nil {
+		return nil, spaceSettingsErr
+	}
 	if backend := backendLaunchFrom(ctx); backend != nil && mode != "plan" {
 		for _, repo := range backend.executor.journal.Repositories {
 			spec.AdditionalDirs = append(spec.AdditionalDirs, repo.CommonDir)
@@ -438,7 +447,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	lineSpec := spec
 	if execution.FastMode {
-		lineSpec.Settings, err = n.claudeFastModeSettings(ctx, launcher, settings, cwd)
+		lineSpec.Settings, err = n.claudeFastModeSettings(ctx, launcher, lineSpec.Settings, cwd)
 		if err != nil {
 			return nil, speedRefusal("agent_speed_unsupported", "Claude Code fast mode settings could not be prepared without replacing the launcher's settings; nothing started")
 		}
@@ -479,7 +488,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 
 	n.notePaneStart(launcher) // not in the agent sandbox unless a managed launcher (agentsandbox.go)
-	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, ConfigDir: execution.ConfigDir, Cwd: cwd, StartedAt: time.Now().UTC(), Model: execution.Model, ModelEffort: effort, ModelFingerprint: execution.Fingerprint,
+	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, ConfigDir: execution.ConfigDir, Cwd: cwd, MCPPolicy: cloneAgentMCPPolicy(mcpPolicy), StartedAt: time.Now().UTC(), Model: execution.Model, ModelEffort: effort, ModelFingerprint: execution.Fingerprint,
 		PlanThen: planThen, TaskInstructions: execution.TaskInstructions, TaskInstructionFile: instructionFile, TaskInstructionChannel: instructionChannel}
 	st.ExternalResume = resume != "" && !n.state.ownsLaunch(id)
 	if mode != "" {

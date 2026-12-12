@@ -30,7 +30,7 @@ import (
 // Either way WriteHistory judges every message again by the selection: the read only bounds what it is handed.
 
 // step makes the chat's next call; done: the chat needs none any more.
-func (d *historyDriver) step(ctx context.Context, work *historyWork) (bool, error) {
+func (d *historyDriver) step(ctx context.Context, work *historyWork, anchors *historyAnchorsCache) (bool, error) {
 	w := *work
 	e, err := d.eng(ctx)
 	if err != nil {
@@ -57,7 +57,7 @@ func (d *historyDriver) step(ctx context.Context, work *historyWork) (bool, erro
 		return d.stepBackwards(ctx, e, w, &st)
 	case d.info.HistoryAnchors:
 		if st.Positions == nil && st.Filter == nil {
-			d.initPositions(e, w, &st)
+			anchors.initPositions(e, w, &st)
 			if err := d.saveState(ctx, e, w, &st); err != nil {
 				return false, err
 			}
@@ -92,6 +92,11 @@ func (d *historyDriver) loadState(e *kb.Engine, w historyWork) (kb.HistoryState,
 			Deferred: st.Deferred}
 	}
 	if !st.Finished() {
+		// A whole read can advance its cursor without buffering any messages.
+		// Only an empty filter with no cursor signals a visibility recheck.
+		if d.info.HistoryAnchors && !w.need.Whole && st.Plan != nil && st.Plan.Whole && (st.Cursor != "" || st.Filter != nil && st.Filter.Read > 0) {
+			st.Cursor, st.Filter = "", nil
+		}
 		need := w.need
 		st.Plan, st.Mode = &need, mode
 	}
@@ -215,26 +220,25 @@ func (d *historyDriver) pick(w historyWork, mineSpan, mentionSpan int, mentionPr
 
 // page reads one page of the chat (one call).
 func (d *historyDriver) page(ctx context.Context, w historyWork, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, Call, error) {
+	pc := d.pagePacer()
 	q.Chat = w.chat.ID
 	if q.Limit == 0 {
-		q.Limit = d.pacer.pace.PageLimit
+		q.Limit = pc.pace.PageLimit
 	}
 	var page connectorwire.HistoryPage
-	c, err := d.call(ctx, "history", w.chat.FiledAs, w.chat.ID, false, func(cctx context.Context) (int, string, string, error) {
+	c, err := d.call(ctx, pc, "history", w.chat.FiledAs, w.chat.ID, false, func(cctx context.Context) (int, string, string, error) {
 		p, err := d.src.Page(cctx, d.source, q)
 		page = p
 		if p.Fill != "" {
 			if d.info.HistoryFill != "" && p.Fill != d.info.HistoryFill {
 				// A page-reported mode changed while other chats were still reading. Persist the new mode together
 				// with the pending-release marker (never one without the other) so a restart cannot strand deferred
-				// chats. The next scheduler round releases them; this round may stop early below.
+				// chats. The next scheduler round releases them; subsequent calls immediately route to the new track.
 				d.setStatus(d.source, func(st *SourceStatus) {
 					st.RequeueDeferred = true
 					st.HistoryFill = p.Fill
 				})
-				if d.autoLocalProfile && p.Fill != "local" {
-					d.profileFillChanged = true
-				}
+				d.log(LogLine{Event: "fill_changed", historyReason: NewReason("fill_changed")})
 			}
 			d.info.HistoryFill = p.Fill
 		}
@@ -580,7 +584,7 @@ func (d *historyDriver) download(ctx context.Context, w historyWork, page *media
 		}
 		for {
 			var m connectorwire.Media
-			c, err := d.call(ctx, historyImageMethod, filing, w.chat.ID, true, func(cctx context.Context) (int, string, string, error) {
+			c, err := d.call(ctx, d.remotePacer, historyImageMethod, filing, w.chat.ID, true, func(cctx context.Context) (int, string, string, error) {
 				got, err := d.src.Media(cctx, d.source, ref)
 				m = got
 				return 1, "ok", "", err

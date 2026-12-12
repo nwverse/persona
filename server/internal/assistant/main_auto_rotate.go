@@ -6,6 +6,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -157,7 +158,7 @@ func (s *Service) idleRotationSession(ctx context.Context, ref SessionRef, now t
 		(row.Status != proto.StatusIdle && row.Status != proto.StatusDone) || row.Compaction.Running() ||
 		row.State == proto.StateWorking || row.State == proto.StateNeedsYou || row.State == proto.StateOffline || row.State == proto.StateUnknown || row.PendingInteractions > 0 ||
 		row.BackgroundWorking || backgroundRunning(row) || len(row.Queued) > 0 ||
-		(row.Undelivered != nil && len(*row.Undelivered) > 0) {
+		logicalrow.HasPendingInput(&row) {
 		return row, false
 	}
 	last := row.UpdatedAt

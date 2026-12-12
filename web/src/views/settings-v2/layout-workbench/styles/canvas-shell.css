@@ -1,36 +1,60 @@
 /* Settings v2 › Interface Layout Workbench: Scaled Stage, Desktop/Phone Shells, Sidebar & Governed Zones. */
 
 /* Proportionally Scaled 1:1 Stage Viewport
- * Safe-centering via flex-start + child margin: auto guarantees centered framing at default zoom
- * AND complete left-to-right scrollability with zero sidebar clipping when zoomed in. */
+ * Unified embedded & fullscreen interactive pan-zoom canvas:
+ * - Controlled clamp() viewport height in embedded mode prevents zoom-in from pushing down the Settings feed.
+ * - Center-origin translate3d + scale keeps the 1280×760 / 390×844 artboard centered by default and
+ *   supports smooth drag-to-pan and pointer-anchored zoom without clipping or scrollbars. */
 .uil-stage-viewport {
   position: relative;
   display: flex;
-  align-items: flex-start;
-  justify-content: flex-start;
+  align-items: center;
+  justify-content: center;
   width: 100%;
+  height: clamp(360px, 56vh, 540px);
   min-width: 0;
-  padding: 8px 12px;
-  background: var(--canvas);
+  padding: 0;
+  background-color: var(--canvas);
+  background-image: radial-gradient(color-mix(in srgb, var(--line-strong) 48%, transparent) 1px, transparent 1px);
+  background-size: 16px 16px;
   color: var(--ink);
   border-bottom-left-radius: var(--radius-card);
   border-bottom-right-radius: var(--radius-card);
-  overflow: auto;
+  overflow: hidden;
+  touch-action: none;
+  cursor: grab;
+}
+
+.uil-stage-viewport[data-space-pan="true"],
+.uil-stage-viewport[data-space-pan="true"] * {
+  cursor: grab !important;
+  user-select: none !important;
+}
+
+.uil-stage-viewport[data-panning="true"],
+.uil-stage-viewport[data-panning="true"] * {
+  cursor: grabbing !important;
+  user-select: none !important;
 }
 
 .uil-scale-box {
   position: relative;
   flex-shrink: 0;
-  margin: auto;
   overflow: hidden;
+  transform-origin: center center;
   border-radius: var(--radius-card);
   border: 1px solid var(--line);
   background: var(--page);
   box-shadow: var(--shadow-card);
 }
 
+.uil-stage-viewport[data-panning="true"] .uil-scale-box {
+  will-change: transform;
+}
+
 .uil-scale-inner {
-  transform-origin: top left;
+  width: 100%;
+  height: 100%;
   background: var(--page);
   color: var(--ink);
 }

@@ -2,7 +2,7 @@
 import { t } from "../../../i18n";
 import { Icon } from "../../../ui/icons";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
-import { WORKBENCH_DOMAINS, WORKBENCH_REGIONS } from "../interface-layout-catalog";
+import { WORKBENCH_DOMAINS } from "../interface-layout-catalog";
 import { PrivateSavedPromptsEditor } from "./PrivateSavedPromptsEditor";
 import { RegionEditorBody } from "./RegionEditorBody";
 import type { WorkbenchController } from "./useWorkbenchController";
@@ -32,6 +32,7 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
   const {
     assistantName,
     shownManagerId,
+    visibleRegions,
     privateResolved,
     totalHiddenCount,
     modifiedRegionCount,
@@ -61,7 +62,7 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
           aria-pressed={feedFilter === "all"}
           onClick={() => setFeedFilter("all")}
         >
-          {t("settings-ui-layout.feed_all", { count: WORKBENCH_REGIONS.length + 1 })}
+          {t("settings-ui-layout.feed_all", { count: visibleRegions.length + 1 })}
         </button>
         {WORKBENCH_DOMAINS.map((domain) => (
           <button
