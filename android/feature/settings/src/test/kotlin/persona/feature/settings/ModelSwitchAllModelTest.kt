@@ -4,7 +4,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 import persona.core.contracts.api.ModelRestoreOutcome
-import persona.core.contracts.generated.ModelOverrideUndoReceipt
+import persona.core.contracts.generated.*
 
 class ModelSwitchAllModelTest {
     private fun model(hub: SwitchAllFakeHub): ModelSwitchAllModel {
@@ -82,5 +82,50 @@ class ModelSwitchAllModelTest {
             m.undo() // nothing left to send
             assertEquals(1, hub.restored.size)
         }
+    }
+
+    // The entry and the page say how many pins a switch leaves alone; an older hub says nothing.
+    @Test fun countsPinnedDirectionsAndConversations() = runTest {
+        val hub = SwitchAllFakeHub().apply {
+            pins = mutableListOf(ModelDirectionPin(SessionID("lead-1"), "launcher.claude", "claude-default"))
+            leads = listOf(ModelDirectionLead(SessionID("lead-1"), "Release lead", pinned = true), ModelDirectionLead(SessionID("lead-2"), "Docs lead"))
+            picks = listOf(conversationPick("lead-1", "Release lead", true, ModelConversationRole.Supervisor),
+                conversationPick("c1", "Trip plan", true), conversationPick("c2", "Notes", false))
+        }
+        val m = model(hub)
+        m.loadPins()
+        assertEquals(1, m.state.value.pinnedDirections)
+        assertEquals(1, m.state.value.pinnedConversations) // the lead counts once, as a direction
+        val old = model(SwitchAllFakeHub())
+        old.loadPins()
+        assertEquals(0, old.state.value.pinnedDirections + old.state.value.pinnedConversations)
+        assertNull(old.state.value.pins)
+    }
+
+    @Test fun pinsAndUnpinsADirectionAndSaysSo() = runTest {
+        val hub = SwitchAllFakeHub().apply {
+            pins = mutableListOf()
+            leads = listOf(ModelDirectionLead(SessionID("lead-2"), "Docs lead"))
+            picks = emptyList()
+        }
+        val m = model(hub)
+        m.loadSources(); m.loadPins()
+        m.editPin(ModelPinDraft("lead-2", "Docs lead", "launcher.claude", "claude-default"))
+        val saved = m.savePin { if (it == "launcher.claude") "Claude Code" else it }
+        assertEquals(R.string.settings_switch_all_direction_pin_saved, saved?.id)
+        assertEquals(listOf("Docs lead", "Claude Code · claude-default"), saved?.args)
+        assertNull(m.state.value.pinDraft)
+        assertEquals(1, m.state.value.pinnedDirections)
+        val cleared = m.clearPin(ModelDirectionLead(SessionID("lead-2"), "Docs lead", pinned = true))
+        assertEquals(R.string.settings_switch_all_direction_pin_cleared, cleared?.id)
+        assertEquals(listOf("Docs lead"), cleared?.args)
+        assertEquals(0, m.state.value.pinnedDirections)
+        assertEquals(listOf("PUT lead-2 launcher.claude claude-default", "DELETE lead-2"), hub.pinCalls)
+    }
+
+    @Test fun onlyLauncherSourcesThatAreUpCanBePinned() = runTest {
+        val m = model(SwitchAllFakeHub())
+        m.loadSources()
+        assertEquals(listOf("launcher.claude", "launcher.codex"), m.state.value.pinSources.map { it.provider })
     }
 }

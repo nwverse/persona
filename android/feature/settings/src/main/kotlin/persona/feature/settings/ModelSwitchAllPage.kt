@@ -14,8 +14,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
+import persona.core.contracts.generated.ModelDirectionLead
 import persona.core.contracts.generated.ModelSwitchBinding
+import persona.core.contracts.generated.ModelSwitchSkipCode
 import persona.core.contracts.generated.ModelSwitchSourceGroup
 import persona.core.contracts.generated.ModelSwitchSourceHealth
 import persona.core.designsystem.*
@@ -27,8 +33,12 @@ import persona.core.designsystem.*
 internal fun LazyListScope.switchAllEntry(state: ModelSwitchAllState, onOpen: () -> Unit, onUndo: () -> Unit) {
     item("switch-all") {
         JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.s)) {
+            // How many a switch leaves alone, under the hint.
+            val pinned = pinnedText(state.pinnedDirections, state.pinnedConversations,
+                R.plurals.settings_switch_all_pinned_directions, R.plurals.settings_switch_all_pinned_conversations)
             JRow(stringResource(R.string.settings_switch_all_open), Modifier.testTag("switch-all-open"),
-                subtitle = stringResource(R.string.settings_switch_all_hint), onClick = onOpen)
+                subtitle = listOfNotNull(stringResource(R.string.settings_switch_all_hint), pinned).joinToString("\n"),
+                subtitleLines = 3, onClick = onOpen)
         }
     }
     val applied = state.applied
@@ -55,7 +65,13 @@ internal fun LazyListScope.switchAllEntry(state: ModelSwitchAllState, onOpen: ()
 internal fun ModelSwitchAllPage(model: ModelSwitchAllModel, onBack: () -> Unit) {
     val state by model.state.collectAsState()
     val scope = rememberCoroutineScope()
-    LaunchedEffect(model) { model.loadSources() }
+    val feedback = LocalAppFeedback.current
+    val res = androidx.compose.ui.platform.LocalContext.current.resources
+    LaunchedEffect(model) {
+        model.loadSources()
+        model.loadPins()
+    }
+    val sourceName = { provider: String -> state.sources?.firstOrNull { it.provider == provider }?.name ?: provider.removePrefix("launcher.") }
     val choice = state.choice
     val sourceDefault = stringResource(R.string.settings_switch_all_source_default)
     val keepEffort = stringResource(R.string.settings_switch_all_keep_effort)
@@ -120,6 +136,7 @@ internal fun ModelSwitchAllPage(model: ModelSwitchAllModel, onBack: () -> Unit) 
                 }
             }
         }
+        state.pins?.leads?.let { leads -> directionPins(leads, state, model, sourceName, sourceDefault, scope) { text -> feedback?.notice(text.resolve(res)) } }
         state.error?.let { error ->
             item("error") {
                 JNotice(error.text(), Modifier.padding(top = Tokens.Space.m).testTag("switch-all-error"), status = Status.NeedsYou)
@@ -141,15 +158,40 @@ internal fun ModelSwitchAllPage(model: ModelSwitchAllModel, onBack: () -> Unit) 
                 JNotice(pluralStringResource(R.plurals.settings_switch_all_conversations, preview.conversations.size, preview.conversations.size),
                     Modifier.padding(top = Tokens.Space.s))
             }
-            if (preview.skipped.isNotEmpty()) {
-                item("skipped-header") {
-                    JSectionHeader(pluralStringResource(R.plurals.settings_switch_all_skipped, preview.skipped.size, preview.skipped.size))
+            val pinnedSkips = preview.skipped.filter(::isPinnedSkip)
+            val otherSkips = preview.skipped.filterNot(::isPinnedSkip)
+            if (pinnedSkips.isNotEmpty()) {
+                item("pinned-skipped-header") {
+                    JSectionHeader(pluralStringResource(R.plurals.settings_switch_all_pinned_skipped, pinnedSkips.size, pinnedSkips.size))
                 }
-                preview.skipped.forEachIndexed { index, skip ->
-                    item("skip-${skip.kind.raw}-${skip.id}") {
-                        JGroupItem(GroupPosition.of(index, preview.skipped.size)) { JRow(skip.name, subtitle = skip.reason, subtitleLines = 3) }
+                pinnedSkips.forEachIndexed { index, skip ->
+                    item("pinned-skip-${skip.kind.raw}-${skip.id}") {
+                        JGroupItem(GroupPosition.of(index, pinnedSkips.size)) {
+                            JRow(skip.name, Modifier.testTag("switch-all-pinned-skip-${skip.id}"), chevron = false,
+                                value = stringResource(R.string.settings_switch_all_pinned_badge))
+                        }
                     }
                 }
+            }
+            if (otherSkips.isNotEmpty()) {
+                item("skipped-header") {
+                    JSectionHeader(pluralStringResource(R.plurals.settings_switch_all_skipped, otherSkips.size, otherSkips.size))
+                }
+                otherSkips.forEachIndexed { index, skip ->
+                    item("skip-${skip.kind.raw}-${skip.id}") {
+                        JGroupItem(GroupPosition.of(index, otherSkips.size)) { JRow(skip.name, subtitle = skip.reason, subtitleLines = 3) }
+                    }
+                }
+            }
+        }
+        item("will-skip") {
+            val directions = state.pinnedDirections
+            val conversations = if (choice.followDefaults) state.pinnedConversations else 0
+            // Both: one sentence, not the verb twice.
+            (if (directions > 0 && conversations > 0) stringResource(R.string.settings_switch_all_will_skip_both, directions, conversations)
+            else pinnedText(directions, conversations,
+                R.plurals.settings_switch_all_will_skip_directions, R.plurals.settings_switch_all_will_skip_conversations))?.let {
+                JNotice(it, Modifier.padding(top = Tokens.Space.s).testTag("switch-all-will-skip"))
             }
         }
         item("actions") {
@@ -181,4 +223,84 @@ private fun healthText(health: ModelSwitchSourceHealth): Int? = when (health) {
     ModelSwitchSourceHealth.Down -> R.string.settings_switch_all_health_down
     ModelSwitchSourceHealth.UnknownValue -> R.string.settings_switch_all_health_unknown
     else -> null
+}
+
+private fun isPinnedSkip(skip: persona.core.contracts.generated.ModelSwitchSkipped) =
+    skip.code == ModelSwitchSkipCode.PinnedDirection || skip.code == ModelSwitchSkipCode.PinnedConversation
+
+/** "2 pinned directions · 1 pinned conversation", or null when nothing is pinned. */
+@Composable
+private fun pinnedText(directions: Int, conversations: Int, directionsRes: Int, conversationsRes: Int): String? =
+    listOfNotNull(
+        if (directions > 0) pluralStringResource(directionsRes, directions, directions) else null,
+        if (conversations > 0) pluralStringResource(conversationsRes, conversations, conversations) else null,
+    ).takeIf { it.isNotEmpty() }?.joinToString(" · ")
+
+/** Every direction lead with its pin or "Follows the defaults"; tapping one opens its pin, which can be saved or cleared. */
+private fun LazyListScope.directionPins(
+    leads: List<ModelDirectionLead>,
+    state: ModelSwitchAllState,
+    model: ModelSwitchAllModel,
+    sourceName: (String) -> String,
+    sourceDefault: String,
+    // The page's scope, not an item's: saving closes the editor item, which would cancel its own scope before the
+    // pins reload and the toast is shown.
+    scope: CoroutineScope,
+    say: (ResText) -> Unit,
+) {
+    item("pins-header") { JSectionHeader(stringResource(R.string.settings_switch_all_directions_title)) }
+    item("pins-desc") {
+        JNotice(stringResource(if (leads.isEmpty()) R.string.settings_switch_all_directions_empty else R.string.settings_switch_all_directions_desc),
+            Modifier.testTag("direction-pins-section"))
+    }
+    leads.forEachIndexed { index, lead ->
+        val id = lead.directionId.raw
+        val pin = state.pins?.pins.orEmpty().firstOrNull { it.directionId == lead.directionId }
+        item("pin-$id") {
+            JGroupItem(GroupPosition.of(index, leads.size), Modifier.padding(top = if (index == 0) Tokens.Space.s else 0.dp)) {
+                JRow(lead.title, Modifier.testTag("direction-pin-row-$id"),
+                    subtitle = pin?.let { pinText(it, sourceName) } ?: stringResource(R.string.settings_switch_all_direction_follows),
+                    chevron = false, enabled = state.pinBusy == null,
+                    trailing = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+                            if (pin != null) JTextButton(stringResource(R.string.settings_switch_all_direction_unpin),
+                                { scope.launch { model.clearPin(lead)?.let(say) } }, Modifier.testTag("direction-unpin-$id"))
+                            JTextButton(stringResource(if (pin != null) R.string.settings_switch_all_direction_edit else R.string.settings_switch_all_direction_pin),
+                                { model.editPin(ModelPinDraft(id, lead.title, pin?.provider ?: state.pinSources.firstOrNull()?.provider.orEmpty(), pin?.model.orEmpty())) },
+                                Modifier.testTag("direction-pin-$id"))
+                        }
+                    })
+            }
+        }
+        val draft = state.pinDraft?.takeIf { it.direction == id } ?: return@forEachIndexed
+        item("pin-editor-$id") {
+            Column(Modifier.fillMaxWidth().padding(vertical = Tokens.Space.s).testTag("direction-pin-editor")) {
+                JSectionHeader(stringResource(R.string.settings_switch_all_direction_source))
+                state.pinSources.forEachIndexed { i, source ->
+                    JGroupItem(GroupPosition.of(i, state.pinSources.size)) {
+                        JRow(source.name, Modifier.testTag("direction-pin-source-${source.provider}"), chevron = false,
+                            trailing = { JRadio(source.provider == draft.provider, null) },
+                            onClick = { model.editPin(draft.copy(provider = source.provider, model = "")) })
+                    }
+                }
+                val models = listOf("" to sourceDefault) +
+                    state.pinSources.firstOrNull { it.provider == draft.provider }?.models.orEmpty().map { it.id to (it.name ?: it.id) }
+                JSectionHeader(stringResource(R.string.settings_switch_all_model))
+                models.forEachIndexed { i, (modelId, name) ->
+                    JGroupItem(GroupPosition.of(i, models.size)) {
+                        JRow(name, Modifier.testTag("direction-pin-model-$modelId"), chevron = false,
+                            trailing = { JRadio(modelId == draft.model, null) }, onClick = { model.editPin(draft.copy(model = modelId)) })
+                    }
+                }
+                JNotice(stringResource(R.string.settings_switch_all_direction_launchers_only), Modifier.padding(top = Tokens.Space.s))
+                Row(Modifier.fillMaxWidth().padding(top = Tokens.Space.s), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s, Alignment.End)) {
+                    JButton(stringResource(R.string.settings_switch_all_direction_cancel), { model.editPin(null) },
+                        Modifier.testTag("direction-pin-cancel"), kind = JButtonKind.Secondary, size = JButtonSize.Small, enabled = state.pinBusy == null)
+                    JButton(stringResource(R.string.settings_switch_all_direction_save), { scope.launch { model.savePin(sourceName)?.let(say) } },
+                        Modifier.testTag("direction-pin-save"), size = JButtonSize.Small,
+                        enabled = draft.provider.isNotBlank() && state.pinBusy == null, loading = state.pinBusy == id)
+                }
+            }
+        }
+    }
 }
