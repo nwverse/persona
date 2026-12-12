@@ -1091,7 +1091,7 @@ func (d *historyDriver) stepPositionalMode(ctx context.Context, e *kb.Engine, w 
 		done := searching && !hasUnreadWindow(ps.Have, windows)
 		return done, d.after(ctx, c)
 	}
-	if searching && callErr == nil {
+	if searching && callErr == nil && st.Deferred == 0 {
 		isUnreadable := false
 		switch {
 		case c.err != nil:
@@ -1101,9 +1101,10 @@ func (d *historyDriver) stepPositionalMode(ctx context.Context, e *kb.Engine, w 
 			isUnreadable = true
 		}
 		if isUnreadable {
-			// While account-wide anchor search is still in progress, never invoke refreshAnchorHits with a
-			// partial anchor set or write the terminal HistoryUnreadable state. Hold the chat out of the
-			// active queue as HistoryRunning until finishSearch() converges it with all searched years.
+			// While account-wide anchor search is still in progress and refreshAnchorHits is still
+			// eligible (st.Deferred == 0), never invoke refreshAnchorHits with a partial anchor set or
+			// write the terminal HistoryUnreadable state. Hold the chat out of the active queue as
+			// HistoryRunning until finishSearch() converges it with all searched years.
 			if d.unreadableDuringSearch != nil {
 				d.unreadableDuringSearch[w.chat.ID] = true
 			}
