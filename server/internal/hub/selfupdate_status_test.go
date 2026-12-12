@@ -89,6 +89,8 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 		Image:       &imageView{Name: dsn, Tag: key, Pinned: true},
 		Development: &developmentView{Configured: true, BackupDirectory: privatePath, BackupDefaultDirectory: privatePath, Why: dsn},
 		Upgrade: &proto.HubUpgradeStatus{Epoch: fixtureEpoch, Revision: 1, CandidateID: fixtureCandidate,
+			Risk: proto.HubUpgradeRiskHardBlock, NewlyIncompatibleCount: 1,
+			AffectedClients: []proto.HubUpgradeClient{{Name: "device-name-sentinel", Version: "private-version-sentinel", Online: true}},
 			Checks: []proto.HubUpgradeCheck{{
 				Category: proto.HubUpgradeCategoryDb, Severity: proto.HubUpgradeSeverityBlocking,
 				Code: proto.HubUpgradeCode(key), NextStep: proto.HubUpgradeNextStep(output),
@@ -102,7 +104,8 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 	private.DevelopmentProgress = &step
 	checkSafe := func(event []byte) updateView {
 		t.Helper()
-		for _, sentinel := range []string{"path-sentinel", "dsn-sentinel", "key-id-sentinel", "output-sentinel"} {
+		for _, sentinel := range []string{"path-sentinel", "dsn-sentinel", "key-id-sentinel", "output-sentinel", "affected_clients",
+			"device-name-sentinel", "private-version-sentinel", "credential_id", "credential-sentinel", "confirm_client_compat", "proof-sentinel"} {
 			if bytes.Contains(event, []byte(sentinel)) {
 				t.Fatalf("broadcast leaked %q: %s", sentinel, event)
 			}
@@ -118,7 +121,7 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 	}
 	h.broadcast(newHubUpdateEvent(private))
 	live := checkSafe(nextTyped(t, app, "hub_update"))
-	if live.Upgrade == nil || live.Upgrade.CandidateID != fixtureCandidate ||
+	if live.Upgrade == nil || live.Upgrade.CandidateID != fixtureCandidate || live.Upgrade.Risk != proto.HubUpgradeRiskHardBlock || live.Upgrade.NewlyIncompatibleCount != 1 ||
 		live.Upgrade.Attempt.ID != "" || live.Upgrade.Attempt.NextStep != proto.HubUpgradeNextStepInspectLocalRecovery ||
 		len(live.Upgrade.Checks) != 1 || live.Upgrade.Checks[0].Code != proto.HubUpgradeCodeCheckRequired ||
 		len(live.Upgrade.Checks[0].Affected) != 1 || live.Upgrade.Checks[0].NextStep != proto.HubUpgradeNextStepReviewUpdate {
@@ -139,12 +142,18 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 		now := time.Now()
 		old := newEventLog()
 		old.add([]byte(`{"type":"todos"}`), false, now)
+		withDevices, err := json.Marshal(newHubUpdateEvent(private))
+		if err != nil {
+			t.Fatal(err)
+		}
+		withDevices = bytes.Replace(withDevices, []byte(`"upgrade":{`), []byte(`"upgrade":{"credential_id":"credential-sentinel","confirm_client_compat":"proof-sentinel",`), 1)
 		private.Upgrade = nil // The stored event predates the optional upgrade member.
 		raw, err := json.Marshal(map[string]any{"type": "hub_update", "update": private, "key_id": key, "stdout": output})
 		if err != nil {
 			t.Fatal(err)
 		}
 		old.add(raw, false, now)
+		old.add(withDevices, false, now)
 		docker, err := json.Marshal(newHubUpdateEvent(pinnedDockerUpdateFixture()))
 		if err != nil {
 			t.Fatal(err)
@@ -170,6 +179,9 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 		}
 		if seq := topLevel(t, replayed, "event_seq"); len(seq) != 1 || seq[0] != "2" {
 			t.Fatalf("redaction changed the replay cursor: %v", seq)
+		}
+		if got := checkSafe(nextTyped(t, c, "hub_update")); got.Upgrade == nil || got.Upgrade.Risk != live.Upgrade.Risk || got.Upgrade.NewlyIncompatibleCount != 1 {
+			t.Fatalf("replay lost public risk information: %+v", got.Upgrade)
 		}
 		assertPinnedDockerUpdate(t, testUpdateEvent(t, nextTyped(t, c, "hub_update")))
 	})
