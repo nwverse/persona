@@ -1,6 +1,9 @@
 // Loaded when a sidebar conversation menu opens; the first screen does not carry its delete and arrange controls (#12017).
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../lib/compaction";
+import { groupOf } from "../lib/conversation-group-actions";
+import { groupWriteCurrent, type GroupWriteContext } from "../lib/conversation-groups-scope";
+import type { GroupEditorSource } from "./use-sidebar-groups";
 import { useCanDeleteConversation } from "../lib/conversation-delete";
 import { canFileSessionToDirection, useDirectionSessionsOn } from "../lib/direction-sessions-gate";
 import { useDirectionTree } from "../lib/direction-tree";
@@ -148,6 +151,13 @@ export interface ConversationRowMenuProps {
    *  chat is in (""): New group… / Move to group › / Remove from group. `onGroup`'s "" takes it out of its group. */
   groups?: readonly ConversationGroup[];
   group?: string;
+  /** Captured at menu open. The row may have been decorated or replaced before this module loads. */
+  groupSource?: {
+    action: GroupWriteContext;
+    chat: Session;
+    onChoose?: () => void;
+    edit: (source: GroupEditorSource) => void;
+  };
   onGroup?: (action: { kind: "new" } | { kind: "move"; tag: string }) => void;
   onNavigate?: () => void;
   deps?: ConversationRowMenuDeps;
@@ -686,8 +696,23 @@ function ConversationRowMenuBody({
   return <ConversationRowMenuView {...viewProps} />;
 }
 
+function sidebarGroupMenu(source: NonNullable<ConversationRowMenuProps["groupSource"]>, anchor: HTMLElement): ConversationRowMenuBodyProps["groupMenu"] {
+  const { action, chat, onChoose, edit } = source;
+  if (!groupWriteCurrent(action)) return;
+  return {
+    groups: action.expected,
+    group: groupOf(chat.tags, action.expected),
+    choose: choice => {
+      if (!groupWriteCurrent(action)) return;
+      onChoose?.();
+      if (choice.kind === "new") edit({ action, anchor, chat });
+      else void import("../lib/conversation-groups-save").then(m => m.moveToGroup(action, chat, choice.tag));
+    },
+  };
+}
+
 /** The menu of a row (`at`: where a right click opened it; without it, beside `anchor`). */
-export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onClose, order, leaderOrder, groups, group, onGroup, onNavigate, deps }: ConversationRowMenuProps) {
+export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onClose, order, leaderOrder, groups, group, onGroup, groupSource, onNavigate, deps }: ConversationRowMenuProps) {
   const trackedScope = useTrackedScope(deps?.scopeKey, deps?.subscribeScopeKey);
   const rowScope = JSON.stringify([trackedScope.token, s.machine_id, s.session_id, s.manager ?? "", main, Boolean(builtIn)]);
   const [scope, setScope] = useState<{ key: string; epoch: number }>(() => ({ key: rowScope, epoch: 1 }));
@@ -883,7 +908,8 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   const recentOrderItems = useOrderItems(s, order);
   const pinnedOrderItems = useLeaderOrderItems(s, leader, main, builtIn, leaderOrder, () => depsRef.current?.saveLeaderOrder ?? saveLeaderOrder);
   const orderItems = recentOrderItems.length ? recentOrderItems : pinnedOrderItems;
-  const groupMenu = groups && onGroup ? { groups, group: group ?? "", choose: onGroup } : undefined;
+  const groupMenu = groupSource ? sidebarGroupMenu(groupSource, anchor)
+    : groups && onGroup ? { groups, group: group ?? "", choose: onGroup } : undefined;
   const renderBody = (canDelete: boolean, mainCaps: MainCapabilities, canMoveToDirection: boolean) => (
     <ConversationRowMenuBody
       s={s}

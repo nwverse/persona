@@ -2,14 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   conversationGroups,
   groupConversations,
-  groupOf,
   groupsSupported,
   nextGroupColor,
   sameTags,
   tagGroupFoldKey,
   withPendingTags,
 } from "./conversation-groups";
-import { moveGroupTo, movedTags, tagGroupFoldedCounts } from "./conversation-group-actions";
+import { groupOf, moveGroupTo, movedTags, tagGroupFoldedCounts } from "./conversation-group-actions";
 import type { ConversationGroup, Session } from "./types";
 
 const chat = (session_id: string, extra: Partial<Session> = {}): Session => ({

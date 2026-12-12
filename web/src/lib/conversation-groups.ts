@@ -51,11 +51,6 @@ export function nextGroupColor(groups: readonly Pick<ConversationGroup, "color">
   return GROUP_COLORS[(groups.length + 1) % GROUP_COLORS.length];
 }
 
-/** The group a chat with these tags is in: the first group in list order whose tag it carries; "" for none. */
-export function groupOf(tags: readonly string[] | undefined, groups: readonly Pick<ConversationGroup, "tag">[]): string {
-  return groups.find((g) => tags?.includes(g.tag))?.tag ?? "";
-}
-
 /**
  * Partitions conversations into the groups (in list order) and the ungrouped rest, keeping the input order (the user's
  * `conversation_order` or activity time). A chat carrying several group tags joins only the first, so no chat is drawn twice.

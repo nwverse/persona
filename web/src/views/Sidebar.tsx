@@ -846,7 +846,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
               onNavigate={onNavigate}
               order={activeSession.session_id !== activeOffWindowId && ownChats.includes(activeSession) ? ownChats : undefined}
               leaderOrder={isLeader(activeSession.session_id) && directionIds.length > 1 ? directionIds : undefined}
-              {...groups.rowGroups}
+              groupSource={groups.groupSource}
             />
           </Suspense>
         );

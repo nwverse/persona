@@ -1,10 +1,8 @@
 // Both sidebar layouts bind the same group actions at menu-open / pointerdown, before any lazy import.
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { groupOf } from "../lib/conversation-groups";
-import { captureGroupWrite, groupWriteCurrent, type GroupWriteContext } from "../lib/conversation-groups-scope";
+import { captureGroupWrite, type GroupWriteContext } from "../lib/conversation-groups-scope";
 import type { AssistantInfo, ConversationGroup, Session } from "../lib/types";
 import type { MenuAt } from "../ui/menu-model";
-import type { ConversationRowMenuProps } from "./ConversationRowMenu";
 import type { RowMenuFn } from "./SidebarParts";
 
 export interface GroupEditorSource { action: GroupWriteContext; anchor: HTMLElement; chat?: Session; tag?: string }
@@ -35,19 +33,9 @@ export function useSidebarGroups(profile: AssistantInfo | null, groups: readonly
       if (!tag || action.expected.some(g => g.tag === tag)) void groupWrites().then(m => m.moveToGroup(action, chat, tag));
     };
   };
-  let rowGroups: Pick<ConversationRowMenuProps, "groups" | "group" | "onGroup"> = {};
-  const action = convMenu?.action;
-  if (convMenu && action && groupWriteCurrent(action)) {
-    const { s, anchor } = convMenu;
-    rowGroups = { groups: action.expected, group: groupOf(s.tags, action.expected), onGroup: choice => {
-      if (!groupWriteCurrent(action)) return;
-      onChoose?.();
-      if (choice.kind === "new") setEditor({ action, anchor, chat: s });
-      else void groupWrites().then(m => m.moveToGroup(action, s, choice.tag));
-    } };
-  }
   return {
-    convMenu, setConvMenu, onConvMenu, onMainMenu, rowGroups, prepareDrop, editor,
+    convMenu, setConvMenu, onConvMenu, onMainMenu, prepareDrop, editor,
+    groupSource: convMenu?.action && { action: convMenu.action, chat: convMenu.s, onChoose, edit: setEditor },
     closeEditor: () => setEditor(current => current === editor ? null : current),
     capsule: { capture, onEdit: (action: GroupWriteContext, tag: string, anchor: HTMLElement) => setEditor({ action, tag, anchor }) },
   };

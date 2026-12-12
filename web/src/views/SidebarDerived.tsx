@@ -784,7 +784,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
               onClose={() => setConvMenu(null)}
               onNavigate={onNavigate}
               order={ownChats.includes(activeSession) ? ownChats : undefined}
-              {...groups.rowGroups}
+              groupSource={groups.groupSource}
             />
           </Suspense>
         );
