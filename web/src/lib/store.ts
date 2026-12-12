@@ -41,6 +41,7 @@ import { answersIn, type DelegatedAnswer, type Reanswer } from "./delegate";
 import { nextLaunchExpiry, registerLaunchRowObserver, settledLaunches } from "./launch-handoff";
 import type { AgentLaunch } from "./new-agent";
 import { isClosedForHistory, isSpacesSupported, makeSessionLookup, TODO_LIST_CLOSED_LIMIT, type SessionLookup, type Todo } from "./todos";
+import { HANDOFF_TODO_LEGACY_GRACE_MS } from "./handoff-todo-sync";
 import { releaseAttachments } from "./attachments";
 import { dropElicitationDraft } from "./elicitation-drafts";
 import type { OutboxEntry } from "./outbox";
@@ -2353,7 +2354,12 @@ export function todosPushed() {
   });
 }
 
-export async function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boolean }): Promise<boolean> {
+export function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boolean }): Promise<void> {
+  return refreshTodosApplied(opts).then(() => undefined);
+}
+
+/** The read result is for ensureTodo; the public refresh keeps its historical void result. */
+async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boolean }): Promise<boolean> {
   if (opts?.invalidate) {
     todosAsked.forget();
     keptTodos = null;
@@ -2409,7 +2415,7 @@ export function ensureTodo(id: string, writeSeq?: number): Promise<void> {
         const ids = [...pendingEnsure.entries()];
         pendingEnsure.clear();
         if (ids.length === 0) break;
-        const read = await refreshTodos({ invalidate: true });
+        const read = await refreshTodosApplied({ invalidate: true });
         for (const [missing, seq] of ids) {
           if (!read || state.todos.some((todo) => todo.id === missing)) continue;
           set({ todoRefetchDone: { ...state.todoRefetchDone, [missing]: Date.now() } });

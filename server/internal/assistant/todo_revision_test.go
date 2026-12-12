@@ -8,14 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func TestTodosListKeepsItsSettingsSnapshotDuringSLAChange(t *testing.T) {
@@ -40,7 +39,6 @@ func TestTodosListKeepsItsSettingsSnapshotDuringSLAChange(t *testing.T) {
 			if before.Code != http.StatusOK || tag == "" {
 				t.Fatalf("initial list: %d %s, revision %q", before.Code, before.Body, tag)
 			}
-
 			var changed bool
 			s.tview.now = func() time.Time {
 				if !changed {
@@ -110,7 +108,6 @@ func TestTodosRevisionCoversFullRowsAndStableViews(t *testing.T) {
 	if got := readTodosRevision(s, tag); got.Code != http.StatusNotModified {
 		t.Fatalf("the push alone changed the revision: %d %s", got.Code, got.Body.String())
 	}
-
 	// Exercise the public mark routes rather than updated_at: seen, restored and Someday all notify without an edit.
 	for _, tc := range []struct {
 		name, method, path, body string

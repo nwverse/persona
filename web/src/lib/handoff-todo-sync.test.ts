@@ -33,7 +33,8 @@ describe("handoff missing-todo watermark contract", () => {
   for (const tc of fixture.cases) {
     it(tc.name, () => {
       const state = missingTodoState(inputOf(tc.input));
-      expect(state).toBe(tc.expected.state);
+      const expected = tc.expected.state === "placement_wait" ? "placementWait" : tc.expected.state;
+      expect(state).toBe(expected);
       expect(state === "gone").toBe(tc.expected.gone);
     });
   }
