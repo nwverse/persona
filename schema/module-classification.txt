@@ -299,6 +299,7 @@ go server/internal/assistant/promisecheck core
 go server/internal/assistant/promisecheck/promisecheckadapt core
 go server/internal/assistant/prwait core
 go server/internal/assistant/pushgrade core
+go server/internal/assistant/questionreads core
 go server/internal/assistant/readiness core
 go server/internal/assistant/readonlycmd core
 go server/internal/assistant/reconcile core
