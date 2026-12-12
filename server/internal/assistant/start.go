@@ -186,7 +186,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	case trackTemplateAssistant:
 		prepExt = instprep.PrepareExtensionInstructions(settings.ExtensionInstructionsMode, plugins.Instructions, plugins.InstructionBlocks)
 	case trackTemplateHealth:
-		own = s.healthClaudeMD(ctx, machine)
+		own, viewsGuide = prompts.RenderAssistantHealthClaudeMDVariants(s.healthPrompt(ctx, machine))
 	case trackTemplateSpace:
 		own = s.spaceClaudeMD(ctx, machine, track, false)
 		if settings.workGuideOn() {
