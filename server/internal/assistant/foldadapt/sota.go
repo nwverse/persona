@@ -10,10 +10,18 @@ import (
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
-// MainSurface adapts the already-authorized catalog, creating adapter tools only when their parent operation is
-// visible. The local MCP server makes the budget decision with the final definitions and client's limit.
+// MainSurface adapts the already-authorized catalog for the main conversation.
 func MainSurface(tools []proto.Tool, lang string, denied ...string) []proto.Tool {
-	core := toolfold.SOTACore()
+	return Surface(toolfold.SceneMain, tools, lang, denied...)
+}
+
+// Surface adapts the already-authorized catalog, creating adapter tools only when their parent operation is
+// visible. The local MCP server makes the budget decision with the final definitions and client's limit.
+func Surface(scene toolfold.Scene, tools []proto.Tool, lang string, denied ...string) []proto.Tool {
+	if !scene.SupportsSOTASurface() {
+		return tools
+	}
+	core := toolfold.SOTACoreForScene(scene)
 	out := make([]proto.Tool, 0, len(tools)+2)
 	language := prompts.MCPLanguageGuidance(lang)
 	canFollowup := slices.ContainsFunc(tools, func(tool proto.Tool) bool { return tool.Name == "schedule_followup" })
@@ -40,6 +48,10 @@ func MainSurface(tools []proto.Tool, lang string, denied ...string) []proto.Tool
 			if canFollowup {
 				tool = redefine(tool, prompts.SOTATool(tool.Name, lang))
 			}
+		case "leader_progress":
+			if scene == toolfold.SceneLeader {
+				tool = redefine(tool, prompts.SOTATool(tool.Name, lang))
+			}
 		case "ask_user", "notify_user", "supervision_finish", "conversations_list", "kb_search", "kb_get", "agents_list", "interaction_answer",
 			"agent_read", "conversation_send", "task_list", "task_get", "task_create", "list_followups":
 			tool = redefine(tool, prompts.SOTATool(tool.Name, lang))
@@ -52,7 +64,7 @@ func MainSurface(tools []proto.Tool, lang string, denied ...string) []proto.Tool
 // SOTAVisibilityAllows applies an adapter's parent authority and any explicit
 // denial targeting the adapter itself.
 func SOTAVisibilityAllows(decision assistantwire.ToolVisibilityDecision, name string) bool {
-	return decision.Allows(toolfold.SOTAAuthority(name)) && !slices.Contains(decision.Denylist, name)
+	return decision.AllowsAdapter(name, toolfold.SOTAAuthority(name))
 }
 
 func redefine(tool proto.Tool, definition prompts.MCPTool) proto.Tool {

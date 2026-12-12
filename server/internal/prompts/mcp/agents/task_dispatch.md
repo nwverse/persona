@@ -1,4 +1,4 @@
-Delegate one task to a coding Agent under Persona supervision. For owner approvals, dependencies, multiple tasks, or advanced settings, discover `task_plan`.{{template "shared/mcp_language" .}}
+Delegate one task to a coding Agent. Discover `task_plan` for multiple tasks, dependencies, continuation, or approval gates.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -6,6 +6,7 @@ Delegate one task to a coding Agent under Persona supervision. For owner approva
   "required": ["title", "prompt", "readonly", "user_requested"],
   "properties": {
     "title": {"type": "string"},
+    "todo_id": {"type": "string", "minLength": 1, "description": "Existing to-do ID."},
     "prompt": {"type": "string", "description": "Instructions, context and limits."},
     "machine": {"type": "string", "description": "Omit for automatic placement."},
     "cwd": {"type": "string", "description": "Project path; required for new or existing checkouts."},

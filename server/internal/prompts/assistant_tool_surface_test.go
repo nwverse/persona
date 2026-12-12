@@ -1,6 +1,7 @@
 package prompts
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -31,8 +32,17 @@ func TestAssistantWriteDelegationLanguages(t *testing.T) {
 						t.Errorf("with guide=%v, the write restriction is missing %q", workGuide, want)
 					}
 				}
-				if !strings.Contains(line, "`task_plan`") {
-					t.Error("the compact catalog needs guidance for older clients that have only task_plan")
+				guardrails := render("assistant/work_guardrails", data)
+				if !strings.Contains(got, guardrails) {
+					t.Error("shared instructions omit work guardrails")
+				}
+				for _, want := range []string{"`todo_id`", "`task_plan`", "`every`", "`schedule_routine`"} {
+					if !strings.Contains(guardrails, want) {
+						t.Errorf("with guide=%v, compact guidance lacks %q", workGuide, want)
+					}
+				}
+				if !workGuide {
+					assertGoldenFile(t, filepath.Join("testdata", "assistant_compact_tools."+locale.name+".golden"), guardrails)
 				}
 				if len(got) > len(original) {
 					t.Errorf("with guide=%v, standing instructions grew by %d bytes", workGuide, len(got)-len(original))

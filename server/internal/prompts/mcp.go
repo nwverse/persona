@@ -35,7 +35,7 @@ type MCPData struct {
 	Sota                 bool
 }
 
-// SOTATool returns the compact main-conversation version of a tool with a distinct SOTA surface.
+// SOTATool returns the compact Assistant version of a tool with a distinct SOTA surface.
 func SOTATool(name, lang string) MCPTool {
 	path := map[string]string{
 		"agent_send": "mcp/agents/agent_send", "schedule_followup": "mcp/schedule/schedule_followup",
@@ -46,7 +46,7 @@ func SOTATool(name, lang string) MCPTool {
 		"agents_list": "mcp/agents/agents_list", "interaction_answer": "mcp/agents/interaction_answer",
 		"agent_read": "mcp/agents/agent_read", "conversation_send": "mcp/assistant/conversation_send",
 		"task_list": "mcp/task/task_list", "task_get": "mcp/task/task_get", "task_create": "mcp/task/task_create",
-		"list_followups": "mcp/schedule/list_followups",
+		"list_followups": "mcp/schedule/list_followups", "leader_progress": "mcp/agents/leader_progress",
 	}[name]
 	if path == "" {
 		return Tool(name, lang)

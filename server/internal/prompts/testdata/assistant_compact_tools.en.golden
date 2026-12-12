@@ -1,0 +1,4 @@
+- In main chat, never edit work repositories directly or run write `git` commands (clone/fetch/checkout/switch/rebase/commit/push/reset). Delegate even tiny changes and Plan/Orchestrator work with `agent_send` or `task_dispatch`.
+- Use the snapshot or read tools for status. Use `agent_send` to follow up with the same Agent.
+- Main and direction chats use `task_dispatch` for one task, with `todo_id` to reuse an item. Find `task_plan` for splits, continuations, approvals or when dispatch is unavailable. Use `schedule_routine` if `schedule_followup` lacks `every`.
+- Require owner confirmation before outward or production writes, deletion, or spending.
