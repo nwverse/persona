@@ -230,7 +230,7 @@ func (s *Service) checkRepository(ctx context.Context, id repository.Identity) e
 	if s.repositoryCheck != nil {
 		return s.repositoryCheck(ctx, id)
 	}
-	cfg, err := s.readRepositoryConfig()
+	cfg, err := readRepositoryConfig(s.repositoryConfig)
 	if err != nil {
 		return repositoryProblem("store")
 	}

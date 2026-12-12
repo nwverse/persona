@@ -49,7 +49,7 @@ func (s *Service) codeHostFor(ctx context.Context, url string) (codeHost, string
 	if info, ok, _ := registry.Provider(call, url, ""); ok {
 		return providerHost{registry: registry, info: info}, host
 	}
-	if h, ok := s.gitlabHostFor(host); ok {
+	if h, ok := gitlabHostFor(host, s.repositoryConfig, func() gitlabReviewFunc { return s.gitlabReview }); ok {
 		return h, host
 	}
 	return nil, host

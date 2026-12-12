@@ -43,13 +43,13 @@ var (
 	errGitLabTokenUnreadable = errors.New("its token_file cannot be read")
 )
 
-// readRepositoryConfig reads manager.json's repository sections; none without a manager.json.
-func (s *Service) readRepositoryConfig() (repositoryManagerConfig, error) {
+// readRepositoryConfig reads the repository sections of the manager.json at path; none without one (path "").
+func readRepositoryConfig(path string) (repositoryManagerConfig, error) {
 	var cfg repositoryManagerConfig
-	if s.repositoryConfig == "" {
+	if path == "" {
 		return cfg, nil
 	}
-	raw, err := managerconf.ReadFile(s.repositoryConfig)
+	raw, err := managerconf.ReadFile(path)
 	if err != nil || raw != nil && (len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &cfg) != nil) {
 		return cfg, errRepositoryConfig
 	}
@@ -60,13 +60,18 @@ func (c repositoryManagerConfig) checker() repository.Checker {
 	return repository.Checker{TrustedTargets: c.Targets, GitHubProxy: c.GitHub.Proxy}
 }
 
-// gitlabHostFor is built-in GitLab for host when it is gitlab.com or an instance manager.json names.
-func (s *Service) gitlabHostFor(host string) (codeHost, bool) {
-	cfg, err := s.readRepositoryConfig()
+// gitlabReviewFunc reads a GitLab merge request with token in place of the GitLab API (tests only).
+type gitlabReviewFunc func(ctx context.Context, id repository.Identity, link repository.TaskLink,
+	token string) (repository.ReviewStatus, error)
+
+// gitlabHostFor is built-in GitLab for host when it is gitlab.com or an instance the manager.json at configPath names.
+// review is asked at each read, not here, for a gitlabReviewFunc to read with; a nil one reads the GitLab API.
+func gitlabHostFor(host, configPath string, review func() gitlabReviewFunc) (codeHost, bool) {
+	cfg, err := readRepositoryConfig(configPath)
 	if err != nil {
 		cfg = repositoryManagerConfig{}
 	}
-	h := gitlabHost{s: s, cfg: cfg}
+	h := gitlabHost{cfg: cfg, review: review}
 	for _, inst := range cfg.GitLab.Instances {
 		if u, err := url.Parse(inst.InstanceURL); err == nil && u.Scheme == "https" && strings.EqualFold(u.Hostname(), host) {
 			h.instance, h.tokenFile = strings.TrimRight(inst.InstanceURL, "/"), inst.TokenFile
@@ -78,8 +83,8 @@ func (s *Service) gitlabHostFor(host string) (codeHost, bool) {
 
 // gitlabHost reads merge requests with the GitLab API (repository.Checker.GitLabReview).
 type gitlabHost struct {
-	s         *Service
 	cfg       repositoryManagerConfig
+	review    func() gitlabReviewFunc
 	instance  string // the named instance whose token this is; "" for gitlab.com without an entry
 	tokenFile string
 }
@@ -102,8 +107,10 @@ func (g gitlabHost) ReviewStatus(ctx context.Context, link string) (repository.R
 		}
 		token = strings.TrimSpace(string(raw))
 	}
-	if g.s.gitlabReview != nil {
-		return g.s.gitlabReview(ctx, id, l, token)
+	if g.review != nil {
+		if read := g.review(); read != nil {
+			return read(ctx, id, l, token)
+		}
 	}
 	return g.cfg.checker().GitLabReview(ctx, id, l, token)
 }
