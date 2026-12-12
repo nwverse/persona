@@ -347,10 +347,16 @@ func (c *Component) hydrateExecDeclTarget(
 		al, ok := d.Alias(a)
 		return a != "" && a != "claude" && !proto.IsExternalLauncher(a) && (!ok || !slices.Contains(mr.Channels, al.Spec.Channel))
 	})
-	needLive := effHost != "" || wantModel != "" || wantRO || hasPreset || len(c.StoredLaunchers(ctx)) > 0 || missingAlias ||
+	// A start on the Antigravity companion reads the list for the companion's own launchers (resolveLaunch), a hidden
+	// one included, as HasAgyCompanion reads it.
+	unhidden := aliases
+	if companionHost(host) {
+		unhidden = append(slices.Clone(aliases), proto.HostAgy)
+	}
+	needLive := effHost != "" || companionHost(host) || wantModel != "" || wantRO || hasPreset || len(c.StoredLaunchers(ctx)) > 0 || missingAlias ||
 		slices.ContainsFunc(aliases, func(a string) bool { a = strings.TrimSpace(a); return a != "" && a != "claude" })
 	if exists && needLive {
-		lctx, cancel := context.WithTimeout(WithLauncherStartRead(WithUnhidden(ctx, aliases...)), c.host.AgentStartListTimeout())
+		lctx, cancel := context.WithTimeout(WithLauncherStartRead(WithUnhidden(ctx, unhidden...)), c.host.AgentStartListTimeout())
 		res, err := c.machineLauncherListing(lctx, machine, effHost)
 		if err == nil {
 			nodeLaunchers = res.Launchers
@@ -484,9 +490,48 @@ func (c *Component) managedAgy(ctx context.Context, machine, name string) bool {
 }
 
 func hasCompanionInList(list []proto.Launcher) bool {
-	return slices.ContainsFunc(list, func(l proto.Launcher) bool {
-		return compat.Source(l.Source) == proto.HostAgy && l.Agent == "agy"
-	})
+	return slices.ContainsFunc(list, companionLauncher)
+}
+
+// companionLauncher: l is one of the Antigravity companion's own launchers (source agy, agent agy).
+func companionLauncher(l proto.Launcher) bool {
+	return compat.Source(l.Source) == proto.HostAgy && l.Agent == "agy"
+}
+
+// companionHost: a start's host names the Antigravity companion, as launch.ParseHost reads it ("agy" or "companion").
+func companionHost(host string) bool {
+	host = strings.TrimSpace(host)
+	return strings.EqualFold(host, proto.HostAgy) || strings.EqualFold(host, "companion")
+}
+
+// companionLauncherIn is the launcher a start that names the Antigravity companion as its host, and no launcher, runs
+// on machine (its name for messages): the companion's own one in list. None, or several to choose from, is refused,
+// naming them, before anything starts (#30253).
+func companionLauncherIn(machine string, list []proto.Launcher) (string, error) {
+	var names []string
+	for _, l := range list {
+		if companionLauncher(l) && !slices.Contains(names, l.Name) {
+			names = append(names, l.Name)
+		}
+	}
+	switch len(names) {
+	case 1:
+		return names[0], nil
+	case 0:
+		return "", i18n.Err("assistant-tasks.launcher_companion_none", i18n.Args{"machine": machine})
+	}
+	return "", i18n.Err("assistant-tasks.launcher_companion_several", i18n.Args{"machine": machine, "launchers": strings.Join(names, ", ")})
+}
+
+// CheckHostLauncher refuses a start that names the companion for a launcher that does not start the Antigravity CLI:
+// the companion runs nothing else. An agent the hub could not tell ("") is the node's to judge.
+func CheckHostLauncher(params map[string]any, fit StartAgent) error {
+	if host, _ := params["host"].(string); host != proto.HostAgy || fit.Agent == "" || fit.Agent == "agy" {
+		return nil
+	}
+	launcher, _ := params["launcher"].(string)
+	return fmt.Errorf("host agy (the Antigravity companion) runs only the Antigravity CLI, and launcher %s runs %s: "+
+		"leave host out or pick an agy launcher", launcher, KindName(fit.Agent))
 }
 
 func (c *Component) HasAgyCompanion(ctx context.Context, machine string) bool {
@@ -763,6 +808,30 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 				}
 			}
 			swapNotes = append(swapNotes, assistantwire.LaunchSwapNoteInput{Kind: assistantwire.LaunchSwapNoteStandIn, From: asked, To: standIn, Text: apierr.StartInstead(lang, proto.EngineNames[effHost], targetName, &proto.StartInstead{Launcher: asked, Model: dropped}, proto.Session{Launcher: standIn})})
+		}
+	}
+	if companionHost(draftIn.Host) && targetMachine != "" && selLauncher == "" && strings.TrimSpace(req.Draft.Preset) == "" &&
+		!hasLaunchSelection(draftIn.Launcher, draftIn.Runtime, draftIn.Channel) {
+		// A start that names the Antigravity companion as its host and no launcher, runtime, channel or preset runs the
+		// companion's own launcher: a default of another kind (a Claude Code launcher, say) never runs on the companion,
+		// and a planned task with one failed only when it started (#30253). A default that starts agy stays.
+		defL, defKind := cmp.Or(spaceDefs.Launcher, modelDefs.Launcher), ""
+		if i := slices.IndexFunc(list, func(l proto.Launcher) bool { return l.Name == defL }); i >= 0 {
+			defKind = snapshotRuntime(list[i])
+		} else if defL != "" {
+			defKind = c.launcherKindOn(ctx, targetMachine, defL)
+		}
+		if defKind != "agy" {
+			to, err := companionLauncherIn(targetName, list)
+			if err != nil {
+				return assistantwire.ResolvedLaunchWire{}, pick, err
+			}
+			// The default's model and effort are its own kind's; the space's capability still holds.
+			spaceDefs, modelDefs = assistantwire.LaunchDefaultsInput{Capability: spaceDefs.Capability}, assistantwire.LaunchDefaultsInput{Launcher: to}
+			if defL != "" {
+				swapNotes = append(swapNotes, assistantwire.LaunchSwapNoteInput{Kind: assistantwire.LaunchSwapNoteStandIn, From: defL, To: to,
+					Text: i18n.T(lang, "assistant-tasks.launcher_companion_default", i18n.Args{"launcher": defL, "machine": targetName, "to": to})})
+			}
 		}
 	}
 	strict := cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher)

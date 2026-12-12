@@ -83,6 +83,15 @@ request and typed bus start DTO, then preserve their canonical spec for subseque
 otherwise disappear without an error. Codex also has two start boundaries: terminal arguments and a shared daemon's
 `thread/start` parameters. A placeholder guard at only one leaves the other able to send an invalid model.
 
+## Every surface that offers a model must agree with the one that admits it (#30337)
+
+A managed provider's checked list is not every model it runs: its default and its tier slots may sit outside it. The
+web editor shows the default as checked and the New Agent picker offers the slots (`offeredGatewayModels`), but the
+execution declarations read the checked list alone, so a task that named the provider's own default was refused as
+"not available here" while a start that named nothing ran it. When a list feeds a picker and another list feeds the
+check that admits a start, derive both from one rule, and test the start path (`ResolveLaunch` with a task draft)
+with a model that only the picker's rule adds.
+
 ## Third-party price lists say less than they seem to (#25200)
 
 OpenRouter's model list (`GET /api/v1/models`) is not a list of makers' prices. Checked against the makers' price pages
