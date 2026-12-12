@@ -17,6 +17,12 @@ ROOT = Path(__file__).resolve().parents[2]
 HOST = "web/src/views/ConversationActions.tsx"
 PUBLISHER = "server/internal/extmgr/builtin_ui.go"
 MANIFEST = "integrations/example/persona-extension.json"
+CATALOG = parity.CATALOG
+
+
+def catalog_sources(root):
+    return {path: ratchet.source_without_comments((root / path).read_text(encoding="utf-8"))
+            for path in ratchet.parity_paths(root) if path.startswith(CATALOG)}
 
 
 class RawActionsTests(unittest.TestCase):
@@ -137,6 +143,10 @@ class GuardTests(unittest.TestCase):
         self.assertIn(before, source)
         self.write(path, source.replace(before, after, 1))
 
+    def replace_catalog(self, before, after):
+        path, = [path for path, text in catalog_sources(self.root).items() if before in text]
+        self.replace(path, before, after)
+
     def test_both_gates_reject_missing_extra_and_misspelled_registrations(self):
         self.git("init", "-qb", "main")
         base = self.commit("Register the current public placements")
@@ -165,13 +175,13 @@ class GuardTests(unittest.TestCase):
     def test_server_only_change_uses_scoped_bindings_not_visibility_overrides(self):
         self.git("init", "-qb", "main")
         base = self.commit("Register the current public placements")
-        self.replace(parity.SERVER, 'hostedPlacement(conversationFiles, more, "harmony")',
-                     'hostedPlacement(conversationFiles, more, "ios")')
-        self.replace(parity.SERVER, 'web(ConversationTasks, pinned)',
-                     'hostedPlacement(ConversationTasks, pinned, "web", "macos")')
+        self.replace_catalog('hostedPlacement(conversationFiles, more, "harmony")',
+                             'hostedPlacement(conversationFiles, more, "ios")')
+        self.replace_catalog('web(ConversationTasks, pinned)',
+                             'hostedPlacement(ConversationTasks, pinned, "web", "macos")')
         head = self.commit("Change a scoped and a global binding")
         self.assertEqual(self.run_guard()[0], 1)
-        self.write(parity.SERVER, (ROOT / parity.SERVER).read_text(encoding="utf-8"))
+        self.git("restore", "--source", base, "--", CATALOG)
         failures, _, _ = changed_ratchets.check(self.root, base, head)
         self.assertEqual(len(failures), 2, failures)
         self.assertIn("harmony: no server binding for core/conversation.header: core/conversation.files", "\n".join(failures))
@@ -199,8 +209,9 @@ class GuardTests(unittest.TestCase):
         self.replace(parity.APPLE_PROCESS, '[.answer]', '[.answer, .workSteps]')
         head = self.commit("Register work steps on Mac")
         self.git("switch", "-q", "main")
-        self.replace(parity.SERVER, '"core/message.work-steps", pinned, "web", "ios"',
-                     '"core/message.work-steps", pinned, "web", "ios", "macos"')
+        self.replace_catalog('"core/message.work-steps", pinned, "web", "ios"',
+                             'workStepsID, pinned, "web", "ios", "macos"')
+        self.write(CATALOG + "recommendation_steps.go", 'package uiplacementshttp\nconst workStepsID = "core/message.work-steps"\n')
         base = self.commit("Bind work steps on Mac")
         self.assertEqual(changed_ratchets.check(self.root, base, head)[0], [])
         (self.root / parity.ANDROID_HEADER).unlink()
@@ -208,6 +219,35 @@ class GuardTests(unittest.TestCase):
         failures, _, _ = changed_ratchets.check(self.root, base, removed)
         self.assertIn(parity.ANDROID_HEADER, "\n".join(failures))
         self.assertNotEqual(self.run_guard()[0], 0)
+
+    def test_split_catalog_changes_trigger_both_gates_on_every_host(self):
+        self.git("init", "-qb", "main")
+        initial = self.commit("Register the current public placements")
+        self.replace_catalog('"core/message.answer-body"', 'answerID')
+        self.replace_catalog('"core/message.use-as-context"', 'contextID')
+        identifiers = CATALOG + "recommendation_ids.go"
+        self.write(identifiers, 'package uiplacementshttp\nconst answerID = "core/message.answer-body"\n'
+                                'const contextID = "core/message.use-as-context"\n')
+        self.write(CATALOG + "recommendation_ids_test.go", 'package uiplacementshttp_test\nconst answerID = "ignored"\n')
+        base = self.commit("Move a binding ID into another file")
+        self.assertEqual(changed_ratchets.check(self.root, initial, base)[0], [])
+        self.assertEqual(self.run_guard()[0], 0)
+        self.replace(identifiers, "answer-body", "answer-typo")
+        self.replace(identifiers, "use-as-context", "context-typo")
+        head = self.commit("Misspell server IDs in the new file")
+        status, output = self.run_guard()
+        self.assertEqual(status, 1, output)
+        self.git("restore", "--source", base, "--", identifiers)
+        failures, _, _ = changed_ratchets.check(self.root, base, head)
+        for hosts, region, old, new in (
+            (("web", "ios", "macos"), "process-blocks", "answer-body", "answer-typo"),
+            (("web", "android", "harmony"), "footer", "use-as-context", "context-typo"),
+        ):
+            for host in hosts:
+                for finding in (f"missing registration for core/message.{region}: core/message.{new}",
+                                f"no server binding for core/message.{region}: core/message.{old}"):
+                    self.assertIn(f"{host}: {finding}", output)
+                    self.assertIn(f"{host}: {finding}", failures)
 
     def test_pending_region_can_activate_without_an_allowance(self):
         self.write(HOST, "const actions = <><button /><IconButton /></>;")
@@ -321,13 +361,83 @@ class GuardTests(unittest.TestCase):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_public_catalog_matches_go_projection_in_every_scope(self):
+        expected = {}
+        for line in (ROOT / CATALOG / "testdata/public_projections.golden").read_text(encoding="utf-8").splitlines():
+            scope, region, *entries = line.split()
+            if entries:
+                expected.setdefault(scope, set()).update(parity.core_pairs((region, item.split("=")[0]) for item in entries))
+        actual = dict(parity.server_scopes(catalog_sources(ROOT)))
+        self.assertEqual(actual, expected)
+        triples = {(scope.split(":")[0], *pair) for scope, pairs in actual.items() for pair in pairs}
+        self.assertEqual(len({region for _, region, _ in triples}), 35)
+        self.assertEqual(len({(region, entry) for _, region, entry in triples}), 279)
+        self.assertEqual(len(triples), 578)
+
+    def test_split_helpers_resolve_only_public_buckets_and_local_defaults(self):
+        monolith = {CATALOG + "recommendation.go": '''
+            func publicRecommendation() assistantwire.UIPlacementRecommendation {
+                return recommendation([]assistantwire.UIPlacementBucket{
+                    {Scope: "global", RegionID: "core/conversation.header", Entries: []assistantwire.UIPlacementEntry{
+                        hostedPlacement("core/conversation.tasks", pinned, "web"),
+                        hostedPlacement("core/conversation.files", more, "android"),
+                    }},
+                    {Scope: "ios:compact", RegionID: "core/conversation.header", Entries: []assistantwire.UIPlacementEntry{
+                        {ID: "core/conversation.tasks", Visibility: more},
+                        hostedPlacement("core/conversation.files", more, "ios"),
+                    }},
+                })
+            }'''}
+        sources = {
+            CATALOG + "recommendation.go": '''
+                func publicRecommendation() assistantwire.UIPlacementRecommendation {
+                    var buckets []assistantwire.UIPlacementBucket
+                    buckets = append(buckets, chatBuckets()...)
+                    buckets = append(buckets, phoneDefaults()...)
+                    return recommendation(buckets)
+                }''',
+            CATALOG + "recommendation_chat.go": '''
+                func chatBuckets() []assistantwire.UIPlacementBucket {
+                    return []assistantwire.UIPlacementBucket{{Scope: "global", RegionID: header, Entries: actions()}}
+                }
+                var fileActions = []assistantwire.UIPlacementEntry{hostedPlacement(files, more, "android")}
+                func actions() []assistantwire.UIPlacementEntry {
+                    defaults := []assistantwire.UIPlacementEntry{web(tasks, pinned)}
+                    return slices.Concat(defaults, fileActions)
+                }
+                func web(id assistantwire.UIPlacementID, visibility assistantwire.UIPlacementVisibility) assistantwire.UIPlacementEntry {
+                    return hostedPlacement(id, visibility, "web")
+                }''',
+            CATALOG + "recommendation_native.go": '''
+                const header assistantwire.UIPlacementRegionID = "core/conversation.header"
+                const tasks = "core/conversation.tasks"
+                const files = "core/conversation.files"
+                func phoneDefaults() []assistantwire.UIPlacementBucket {
+                    defaults := []assistantwire.UIPlacementEntry{{ID: tasks, Visibility: more}, hostedPlacement(files, more, "ios")}
+                    return []assistantwire.UIPlacementBucket{{Scope: "ios:compact", RegionID: header, Entries: defaults}}
+                }
+                func unused() []assistantwire.UIPlacementBucket {
+                    return []assistantwire.UIPlacementBucket{{Scope: "global", RegionID: header, Entries: unknown}}
+                }''',
+        }
+        scopes = dict(parity.server_scopes(sources))
+        self.assertEqual(scopes, dict(parity.server_scopes(monolith)))
+        self.assertEqual(scopes["web:regular"], {("core/conversation.header", "core/conversation.tasks")})
+        self.assertEqual(scopes["ios:compact"], scopes["android:regular"])
+        self.assertEqual(scopes["ios:compact"], {("core/conversation.header", "core/conversation.files")})
+        self.assertEqual(scopes["ios:regular"], set())
+        del sources[CATALOG + "recommendation_chat.go"]
+        with self.assertRaises(parity.PlacementError):
+            dict(parity.server_scopes(sources))
+
     def test_scoped_bindings_replace_instead_of_extending_inherited_hosts(self):
-        source = ratchet.source_without_comments((ROOT / parity.SERVER).read_text(encoding="utf-8"))
-        source = source.replace('{ID: ConversationTasks, Visibility: more}',
-                                '{ID: ConversationTasks, Visibility: more, '
-                                'Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"ios"}}}')
-        source = source.replace('{ID: messageCopy, Visibility: more}', 'hostedPlacement(messageCopy, more, "ios")')
-        scopes = dict(parity.server_scopes(source))
+        sources = catalog_sources(ROOT)
+        for path, source in sources.items():
+            source = source.replace('{ID: ConversationTasks, Visibility: more}',
+                                    '{ID: ConversationTasks, Visibility: more, '
+                                    'Binding: &assistantwire.UIPlacementBinding{Hosts: []string{"ios"}}}')
+            sources[path] = source.replace('{ID: messageCopy, Visibility: more}', 'hostedPlacement(messageCopy, more, "ios")')
+        scopes = dict(parity.server_scopes(sources))
         tasks = ("core/conversation.header", "core/conversation.tasks")
         copy = ("core/message.footer", "core/message.copy")
         self.assertNotIn(tasks, scopes["web:compact"])

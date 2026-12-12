@@ -3,7 +3,7 @@ from collections import defaultdict
 import re
 
 
-SERVER = "server/internal/assistant/uiplacements/uiplacementshttp/recommendation.go"
+CATALOG = "server/internal/assistant/uiplacements/uiplacementshttp/"
 WEB = "web/src/lib/ui-placements-registry.ts"
 WEB_VIEWS = "web/src/views/"
 APPLE = "apple/Packages/PersonaModuleAPI/Sources/PersonaModuleAPI/"
@@ -19,12 +19,12 @@ ANDROID_SECONDARY = "android/core/moduleapi/src/main/kotlin/persona/core/modulea
 HARMONY = "harmony/entry/src/main/ets/core/"
 HARMONY_CHAT = HARMONY + "ConversationPlacements.ts"
 HARMONY_SECONDARY = HARMONY + "SecondaryPlacements.ts"
-SOURCES = {SERVER, WEB, APPLE_HEADER, APPLE_ACTIONS, APPLE_PROCESS, APPLE_SECONDARY, *APPLE_READERS.values(),
+SOURCES = {WEB, APPLE_HEADER, APPLE_ACTIONS, APPLE_PROCESS, APPLE_SECONDARY, *APPLE_READERS.values(),
            ANDROID_HEADER, ANDROID_ACTIONS, ANDROID_SECONDARY, HARMONY_CHAT, HARMONY_SECONDARY}
 HOSTS = ("web", "ios", "macos", "android", "harmony")
 STRING = r'''["']([^"']+)["']'''
 VALUE = r'''(?:["'][\w./-]+["']|\w+)'''
-DELIMITERS = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|[{}()\[\],]''')
+DELIMITERS = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|[{}()\[\],;\n]''')
 
 
 class PlacementError(ValueError):
@@ -35,6 +35,11 @@ def web_binding(path):
     return path.startswith(WEB_VIEWS) and path.endswith("-placements.ts")
 
 
+def catalog_source(path):
+    return (path.startswith(CATALOG + "recommendation") and "/" not in path[len(CATALOG):]
+            and path.endswith(".go") and not path.endswith("_test.go"))
+
+
 def required(pattern, text):
     match = re.search(pattern, text)
     if not match:
@@ -42,8 +47,8 @@ def required(pattern, text):
     return match[1]
 
 
-def boundaries(text, start):
-    """Visit commas and the closing delimiter outside nested expressions and strings."""
+def boundaries(text, start, separators=","):
+    """Visit separators and the closing delimiter outside nested expressions and strings."""
     depth = 0
     for token in DELIMITERS.finditer(text, start):
         if token[0] in ("{", "(", "["):
@@ -53,7 +58,7 @@ def boundaries(text, start):
                 yield token
                 return
             depth -= 1
-        elif token[0] == "," and depth == 0:
+        elif token[0] in separators and depth == 0:
             yield token
 
 
@@ -72,10 +77,10 @@ def body(pattern, text):
     raise PlacementError(f"UI placement parity: cannot find {pattern}")
 
 
-def parts(text):
-    """Split a literal or argument list only at its own commas."""
+def parts(text, separators=","):
+    """Split a literal, argument list or declaration block only at its own separators."""
     start = 0
-    for token in boundaries(text + ",", 0):
+    for token in boundaries(text + separators[0], 0, separators):
         if item := text[start:token.start()].strip():
             yield item
         start = token.end()
@@ -89,36 +94,99 @@ def resolve(value, constants):
     return constants[value]
 
 
-def server_scopes(text):
+def catalog_constants(declarations):
+    return dict(re.findall(r'\b(\w+)\s*(?:assistantwire\.UIPlacement\w+|string)?\s*=\s*' + STRING,
+                           "\n".join(item for item in declarations if item.startswith("const"))))
+
+
+def catalog_literal(contents, ids, expand):
+    fields = {}
+    for field in parts(contents):
+        key, _, value = field.partition(":")
+        fields[key.strip()] = value.strip()
+    if {"Scope", "RegionID", "Entries"} <= fields.keys():
+        return resolve(fields["Scope"], ids), resolve(fields["RegionID"], ids), expand(fields["Entries"])
+    if "ID" not in fields:
+        raise PlacementError(f"{CATALOG}: incomplete placement literal: {contents[:80]}")
+    hosts = None
+    if fields.get("Binding", "nil") != "nil":
+        hosts = [resolve(host, ids) for host in parts(body(r"Hosts:\s*\[\]string\s*\{", fields["Binding"]))]
+    return resolve(fields["ID"], ids), hosts
+
+
+def public_catalog(sources):
+    """Follow only the static builders reachable from publicRecommendation, never private or unused buckets."""
+    declarations = [item for path, text in sources.items() if catalog_source(path) for item in parts(text, "\n;")]
+    constants = catalog_constants(declarations)
+    functions = {match[1]: body(r"\{", item) for item in declarations
+                 if (match := re.match(r"func\s+(\w+)\s*\(", item))}
+    variables = {match[1]: match[2] for item in declarations
+                 if (match := re.fullmatch(r"var\s+(\w+)\s*=\s*(.*)", item, re.S))}
+
+    def build(name):
+        if name in variables:
+            statements = ["return " + variables[name]]
+        elif name in functions:
+            statements = list(parts(functions[name], "\n;"))
+        else:
+            raise PlacementError(f"{CATALOG}: missing builder {name}")
+        ids = {**constants, **catalog_constants(statements)}
+        values = {}
+        helpers = dict(functions)
+
+        def expand(expr):
+            expr = expr.removesuffix("...").strip()
+            if expr in values:
+                return values[expr]
+            if expr in variables:
+                return build(expr)
+            if items := re.fullmatch(r"\[\]assistantwire\.UIPlacement(?:Bucket|Entry)\s*\{(.*)\}", expr, re.S):
+                return [value for item in parts(items[1]) for value in expand(item)]
+            if literal := re.fullmatch(r"(?:assistantwire\.UIPlacement(?:Bucket|Entry)\s*)?\{(.*)\}", expr, re.S):
+                return [catalog_literal(literal[1], ids, expand)]
+            invocation = re.fullmatch(r"([\w.]+)\s*\((.*)\)", expr, re.S)
+            if not invocation:
+                raise PlacementError(f"{CATALOG}: unknown placement expression in {name}: {expr[:80]}")
+            call, args = invocation[1], list(parts(invocation[2]))
+            if call in ("recommendation", "append", "slices.Concat"):
+                return [value for arg in args for value in expand(arg)]
+            if not args:
+                return build(call)
+            if call == "hostedPlacement":
+                hosts = args[2:]
+            elif call in helpers:
+                hosts = list(parts(body(r"return\s+hostedPlacement\s*\(", helpers[call])))[2:]
+            else:
+                raise PlacementError(f"{CATALOG}: unknown entry builder {call}")
+            return [(resolve(args[0], ids), [resolve(host, ids) for host in hosts])]
+
+        for statement in statements:
+            if re.match(r"const\b", statement):
+                continue
+            if returned := re.match(r"return\s+", statement):
+                return expand(statement[returned.end():])
+            if empty := re.fullmatch(r"var\s+(\w+)\s+\[\]assistantwire\.UIPlacement(?:Bucket|Entry)", statement):
+                values[empty[1]] = []
+                continue
+            assignment = re.fullmatch(r"(?:var\s+)?(\w+)\s*:?=\s*(.*)", statement, re.S)
+            if not assignment:
+                raise PlacementError(f"{CATALOG}: unsupported declaration in {name}: {statement[:80]}")
+            key, expr = assignment.groups()
+            if re.match(r"func\s*\(", expr):
+                helpers[key] = body(r"\{", expr)
+            else:
+                values[key] = expand(expr)
+        raise PlacementError(f"{CATALOG}: missing return in {name}")
+
+    return build("publicRecommendation")
+
+
+def server_scopes(sources):
     """Mirror Scope.layers and combine: visibility-only entries leave the inherited binding intact."""
-    public = body(r"func publicRecommendation\(\)[^{]*\{", text)
-    constants = dict(re.findall(r'\b(\w+)\s*(?:assistantwire\.UIPlacement(?:Region)?ID\s*)?=\s*' + STRING,
-                                text.split("func publicRecommendation")[0] + public))
-    web = body(r"web\s*:=\s*func\b[^{]*\{", public)
-    web_hosts = re.findall(STRING, body(r"\bhostedPlacement\(", web))
-    entry_list = r"\[\]assistantwire\.UIPlacementEntry\s*\{"
-    defaults = {match[1]: entries for match, entries in blocks(r"(\w+)\s*:=\s*" + entry_list, public)}
-    catalog = body(r"return\s+recommendation\(\s*\[\]assistantwire\.UIPlacementBucket\s*\{", public)
     layers = defaultdict(dict)
     inherited = set()
-    for bucket in parts(catalog):
-        scope = required(r'\bScope:\s*' + STRING, bucket)
-        region = resolve(required(r'\bRegionID:\s*(' + VALUE + ')', bucket), constants)
-        named = re.search(r"\bEntries:\s*(\w+)", bucket)
-        entries = defaults.get(named[1]) if named else body(r"Entries:\s*" + entry_list, bucket)
-        if entries is None:
-            raise PlacementError(f"{SERVER}: unknown entries for {scope} {region}")
-        for item in parts(entries):
-            if item.startswith("{"):
-                identifier = required(r'\bID:\s*(' + VALUE + ')', item)
-                hosts = None
-                if re.search(r"\bBinding:\s*(?!nil\b)\S", item):
-                    hosts = re.findall(STRING, body(r"Hosts:\s*\[\]string\s*\{", item))
-            else:
-                call = required(r"^(web|hostedPlacement)\s*\(", item)
-                identifier, _, *args = parts(body(r"\(", item))
-                hosts = web_hosts if call == "web" else [resolve(arg, constants) for arg in args]
-            entry = resolve(identifier, constants)
+    for scope, region, entries in public_catalog(sources):
+        for entry, hosts in entries:
             if region.startswith("core/") and entry.startswith("core/"):
                 if hosts is None:
                     inherited.add((scope, region, entry))
@@ -126,7 +194,7 @@ def server_scopes(text):
                     layers[scope][region, entry] = hosts
     for scope, region, entry in sorted(inherited):
         if not any((region, entry) in layers[layer] for layer in ("global", scope.split(":")[-1])):
-            raise PlacementError(f"{SERVER}: {scope} {region}: {entry} has no binding to inherit")
+            raise PlacementError(f"{CATALOG}: {scope} {region}: {entry} has no binding to inherit")
     for host in HOSTS:
         for size in (("regular",) if host == "macos" else ("compact", "regular")):
             scope = f"{host}:{size}"
@@ -263,7 +331,7 @@ def core_pairs(pairs):
 
 def failures(sources):
     expected = defaultdict(set)
-    for scope, entries in server_scopes(sources[SERVER]):
+    for scope, entries in server_scopes(sources):
         expected[scope.split(":")[0]].update(entries)
     runtime = core_pairs(web_runtime(sources))
     registered = {"web": core_pairs(web_registry(sources[WEB], {region for region, _ in runtime})),

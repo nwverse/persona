@@ -310,7 +310,10 @@ def scan(root, active):
 
 
 def parity_paths(root):
-    return parity.SOURCES | {file.relative_to(root).as_posix() for file in (root / parity.WEB_VIEWS).rglob("*-placements.ts")}
+    views = {file.relative_to(root).as_posix() for file in (root / parity.WEB_VIEWS).rglob("*-placements.ts")}
+    catalog = {path for file in (root / parity.CATALOG).glob("*.go")
+               if parity.catalog_source(path := file.relative_to(root).as_posix())}
+    return parity.SOURCES | views | catalog
 
 
 def parity_failures(sources):
