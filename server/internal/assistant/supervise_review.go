@@ -402,7 +402,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", reworkCapError(t.ID, safetyCap, count, reworkCap)
 		}
 	}
-
 	returned := t.Supervision != nil && slices.ContainsFunc(t.Supervision.Criteria, func(c db.TodoCriterion) bool { return c.ReturnPending })
 	if returned && a.Verdict == reviewAccepted && !a.UserCheck {
 		return "", fmt.Errorf("owner-returned criteria require owner verification; use user_check")
@@ -741,6 +740,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return findingErr == nil
 			}
 		}
+		reviewEvidence := (*assistantwire.DeliveryVerification)(nil)
+		if (verdict == reviewAccepted || verdict == reviewRework) && t.Supervision != nil {
+			reviewEvidence = reviewDeliveryEvidence(ctx, s, t)
+		}
 		v, ledgerChanged, err = s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
 			if deliveryRecheckGuard != nil {
 				pending := pendingDeliveryRecheck(v)
@@ -816,6 +819,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			r := TaskReview{Link: validWebURL(a.Link), Links: append([]visualLink(nil), a.Links...), At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, UserCheck: a.UserCheck,
 				DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, WithdrewNeedsUser: withdraw}
+			r.DeliveryVerification = reviewEvidence
 			if verdict == reviewAccepted && t.DoneAt == nil {
 				r.UnconfirmedOwnerInstructions = v.unconfirmedOwnerInstructions(t.Agents)
 			}
