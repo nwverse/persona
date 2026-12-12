@@ -164,6 +164,7 @@ go server/internal/assistant/delivered core
 go server/internal/assistant/deliveryverify core
 go server/internal/assistant/devicelist core
 go server/internal/assistant/devupdate core
+go server/internal/assistant/dictationsocket core
 go server/internal/assistant/dispatchcap core
 go server/internal/assistant/dispatchguard core
 go server/internal/assistant/dispatchlimit core
@@ -249,6 +250,7 @@ go server/internal/assistant/machineresources core
 go server/internal/assistant/maincompact core
 go server/internal/assistant/managedworkspace core
 go server/internal/assistant/mcpdedup core
+go server/internal/assistant/mcpwaitreport core
 go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorydream core
