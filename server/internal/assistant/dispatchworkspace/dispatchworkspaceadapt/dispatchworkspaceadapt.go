@@ -1,6 +1,8 @@
 package dispatchworkspaceadapt
 
 import (
+	"strings"
+
 	"github.com/nwverse/persona/server/internal/assistant/dispatchworkspace"
 	"github.com/nwverse/persona/server/internal/domainkit/fail"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
@@ -27,6 +29,10 @@ type Record struct {
 func Resolve(r Record) Record {
 	out := r
 	out.Mode, out.Space, out.TargetSubpath, out.Failure = "", "", "", ""
+	if r.CallerSpace != "" && r.SpaceDir == "" && strings.TrimSpace(r.Cwd) == "" {
+		out.Failure = "dispatchworkspace.space_dir_unknown"
+		return out
+	}
 	var caller opt.Option[dispatchworkspace.Space] = opt.None[dispatchworkspace.Space]()
 	if r.CallerSpace != "" && r.SpaceDir != "" {
 		slug, f := outcome.Unpack(dispatchworkspace.ParseSlug(r.CallerSpace))
@@ -67,6 +73,14 @@ func Resolve(r Record) Record {
 	resolution.Accept(&scan)
 	out.Mode, out.Space, out.TargetSubpath = scan.mode, scan.space, scan.target
 	return out
+}
+
+// ValidateSpaceTarget checks a persisted or tool-supplied Space delivery subpath without accepting a new Space slug.
+func ValidateSpaceTarget(raw string) Record {
+	if _, f := outcome.Unpack(dispatchworkspace.ParseSubpath(raw)); f != nil {
+		return failed(Record{}, f)
+	}
+	return Record{}
 }
 
 func failed(out Record, f dispatchworkspace.Fail) Record {

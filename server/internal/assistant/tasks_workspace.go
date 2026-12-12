@@ -140,34 +140,17 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 	if t == nil {
 		return nil
 	}
-	host := s.conversationMachine(ctx, session, hintMachine)
-	if t.spaceWorkspace() {
-		if t.Machine == "" {
-			t.Machine = host
-		}
-		t.MachinePolicy = machineFixed
-		if t.Workspace.SpaceDir == "" && t.Workspace.Space != "" {
-			if m, ok := s.machineByName(ctx, t.Machine); ok {
-				if track, ok := s.trackEntryOf(ctx, t.Workspace.Space); ok {
-					t.Workspace.SpaceDir = spaceDirOn(m, track.DirName)
-				}
-			}
-		}
-		return nil
-	}
 	caller, _ := s.selfSpace(ctx, session)
-	targetID := firstNonEmpty(t.Machine, host)
-	m, hasMachine := s.machineByName(ctx, targetID)
-	hostMachine, hasHost := m, hasMachine
-	if t.Machine != "" && host != "" && t.Machine != host {
-		hostMachine, hasHost = s.machineByName(ctx, host)
-	}
+	host := s.conversationMachine(ctx, session, hintMachine)
+	hostMachine, hasHost := s.machineByName(ctx, host)
 	spaceDir := ""
 	if caller != "" && hasHost {
 		if track, ok := s.trackEntryOf(ctx, caller); ok {
 			spaceDir = spaceDirOn(hostMachine, track.DirName)
 		}
 	}
+	targetID := firstNonEmpty(t.Machine, host)
+	m, hasMachine := s.machineByName(ctx, targetID)
 	cwd := t.Cwd
 	if hasMachine {
 		cwd = proto.ExpandHome(cwd, m.Home)
@@ -176,14 +159,47 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 	if t.Workspace != nil {
 		workspace = t.Workspace.Mode
 	}
+	if t.spaceWorkspace() {
+		if caller == "" {
+			return i18n.Err("rpc-errors.agent_assistant_workspace")
+		}
+		if t.Workspace.Space != caller {
+			return i18n.Err("assistant-tasks_workspace.space_cross")
+		}
+		if failure := dispatchworkspaceadapt.ValidateSpaceTarget(t.Workspace.TargetSubpath); failure.Failure != "" {
+			return i18n.Err("assistant-tasks_workspace.space_system_path")
+		}
+		if t.Cwd != "" {
+			w := t.WorkspaceResolved
+			if w == nil || (!w.Created && !w.Reused) || w.Path == "" || !nodePathWithin(t.Cwd, w.Path) {
+				return i18n.Err("assistant-tasks_workspace.space_system_path")
+			}
+		}
+		if host == "" || spaceDir == "" {
+			return i18n.Err("assistant-tasks_workspace.space_dir_unknown")
+		}
+		t.Cwd = ""
+		t.Workspace.SpaceDir = spaceDir
+		t.Machine, t.MachinePolicy = host, machineFixed
+		if hasHost {
+			s.pinSpaceTaskToHost(ctx, hostMachine, t)
+		}
+		return nil
+	}
+	ownSpaceCwd := identity.SpaceAt(cwd) == caller
+	if hasHost {
+		ownSpaceCwd = ownSpaceCwd || s.spaceSlugAt(ctx, hostMachine, cwd) == caller
+	}
+	if caller != "" && spaceDir == "" && (t.Cwd == "" || ownSpaceCwd) {
+		return i18n.Err("assistant-tasks_workspace.space_dir_unknown")
+	}
 	foreignSpace := ""
-	if caller != "" {
+	if hasMachine {
+		foreignSpace = s.spaceSlugAt(ctx, m, cwd)
+	} else {
 		foreignSpace = identity.SpaceAt(cwd)
 	}
-	mainAssistant := identity.IsMainAssistantDir(cwd)
-	if workspace == workspaceScratch && hasMachine && assistantWorkspace(m, cwd) {
-		mainAssistant = true // the older scratch guard also understood a custom data directory and Space roots
-	}
+	mainAssistant := identity.IsMainAssistantDir(cwd) || hasMachine && mainAssistantWorkspace(m, cwd)
 	result := dispatchworkspaceadapt.Resolve(dispatchworkspaceadapt.Record{
 		CallerSpace: caller, SpaceDir: spaceDir, Cwd: cwd, Workspace: workspace,
 		ForeignSpace: foreignSpace, MainAssistant: mainAssistant,
@@ -201,19 +217,21 @@ func (s *Service) normalizeDispatchWorkspace(ctx context.Context, hintMachine, s
 		return i18n.Err("assistant-tasks_workspace.space_cross")
 	case "dispatchworkspace.scratch_with_cwd":
 		return fmt.Errorf("workspace %q cannot be combined with cwd; omit cwd to use a managed scratch directory", workspaceScratch)
+	case "dispatchworkspace.space_dir_unknown":
+		return i18n.Err("assistant-tasks_workspace.space_dir_unknown")
 	default:
 		return i18n.Err("assistant-tasks_workspace.space_system_path")
 	}
 	switch result.Mode {
 	case "space":
+		if host == "" || spaceDir == "" {
+			return i18n.Err("assistant-tasks_workspace.space_dir_unknown")
+		}
 		t.Cwd = ""
 		t.Workspace = &TaskWorkspace{Mode: workspaceSpace, Space: result.Space, TargetSubpath: result.TargetSubpath, SpaceDir: spaceDir}
-		if t.Machine == "" && host != "" {
-			if hasHost {
-				s.pinSpaceTaskToHost(ctx, hostMachine, t)
-			} else {
-				t.Machine, t.MachinePolicy = host, machineFixed // an offline host still must not be replaced silently
-			}
+		t.Machine, t.MachinePolicy = host, machineFixed
+		if hasHost {
+			s.pinSpaceTaskToHost(ctx, hostMachine, t)
 		}
 	case "scratch":
 		if caller != "" && t.Machine == "" && t.MachinePolicy != machineFlexible && hasHost && hostMachine.ScratchWorkspace {

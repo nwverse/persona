@@ -55,7 +55,7 @@ func TestSpaceWorkspaceSiblingIsolationReuseAndClaudeAccess(t *testing.T) {
 		t.Fatalf("reuse disturbed work: %q %v", raw, err)
 	}
 
-	settingsPath, dirs, err := n.applySpaceClaudeLaunch(created.Path, "", nil)
+	settingsPath, dirs, err := n.applySpaceClaudeLaunch(context.Background(), "claude", created.Path, "", nil)
 	if err != nil {
 		t.Fatalf("Claude Space settings: %v", err)
 	}
@@ -85,6 +85,21 @@ func TestSpaceWorkspaceSiblingIsolationReuseAndClaudeAccess(t *testing.T) {
 	if env[categoriesEnv] != "health" {
 		t.Errorf("PERSONA_CATEGORIES = %v, want health", env[categoriesEnv])
 	}
+	fastPath, err := n.claudeFastModeSettings(context.Background(), "claude", settingsPath, created.Path)
+	if err != nil {
+		t.Fatalf("fast mode settings: %v", err)
+	}
+	fastRaw, err := os.ReadFile(fastPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fast map[string]any
+	if err := json.Unmarshal(fastRaw, &fast); err != nil {
+		t.Fatal(err)
+	}
+	if fast["fastMode"] != true || fast["claudeMdExcludes"] == nil || fast["permissions"] == nil || fast["env"] == nil {
+		t.Fatalf("fast-mode settings dropped Space isolation: %+v", fast)
+	}
 }
 
 func TestSpaceWorkspaceRejectsForeignSpaceAndControlSubpaths(t *testing.T) {
@@ -111,12 +126,41 @@ func TestSpaceWorkspaceRejectsForeignSpaceAndControlSubpaths(t *testing.T) {
 	if _, err := n.prepareSpaceWorkspace(context.Background(), foreign); rpcCode(err) != "cross_space" {
 		t.Fatalf("foreign Space error = %v, want cross_space", err)
 	}
-	mainDir := filepath.Join(state, "assistant")
-	if err := os.MkdirAll(mainDir, 0o700); err != nil {
+	for _, invalid := range []string{
+		state,
+		filepath.Join(state, "tracks"),
+		filepath.Join(state, "profiles"),
+		filepath.Join(state, "assistant"),
+	} {
+		if err := os.MkdirAll(invalid, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		foreign.SpaceDir = invalid
+		if _, err := n.prepareSpaceWorkspace(context.Background(), foreign); err == nil {
+			t.Fatalf("accepted non-Space data root %q", invalid)
+		}
+	}
+}
+
+func TestSpaceLaunchContextIgnoresForgedReceiptOutsideManagedTree(t *testing.T) {
+	home := t.TempDir()
+	state := filepath.Join(home, ".persona")
+	project := filepath.Join(home, "project")
+	if err := os.MkdirAll(filepath.Join(project, scratchMetaDirName), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	foreign.SpaceDir = mainDir
-	if _, err := n.prepareSpaceWorkspace(context.Background(), foreign); err == nil {
-		t.Fatal("accepted the main assistant directory as Space data")
+	fileID, err := workspaceFileID(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(spaceWorkspaceReceipt{TodoID: "project", Slug: "example-space", Path: project,
+		SpaceDir: filepath.Join(state, "tracks", "example-space"), FileID: fileID})
+	if err := os.WriteFile(filepath.Join(project, scratchMetaDirName, "project.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{home: home, dir: state}
+	settings, dirs, err := n.applySpaceClaudeLaunch(context.Background(), "claude", project, "", nil)
+	if err != nil || settings != "" || len(dirs) != 0 {
+		t.Fatalf("ordinary project accepted a forged Space receipt: settings=%q dirs=%v err=%v", settings, dirs, err)
 	}
 }

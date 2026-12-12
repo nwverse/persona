@@ -122,6 +122,12 @@ func TestSpaceSubpathSafety(t *testing.T) {
 		testRoot + "/.claude/settings.json",
 		testRoot + "/CLAUDE.md",
 		testRoot + "/AGENTS.md",
+		testRoot + "/SPACE.md",
+		testRoot + "/.SPACE/history",
+		testRoot + "/.CLAUDE/settings.json",
+		testRoot + "/.agents/skills/demo",
+		testRoot + "/claude.md",
+		testRoot + "/AGENTS.MD",
 		testRoot + "/trips/../private",
 	} {
 		t.Run(cwd, func(t *testing.T) {
@@ -139,6 +145,15 @@ func TestWindowsSpacePaths(t *testing.T) {
 	want := domaintest.Ok(t, dispatchworkspace.ParseSubpath("trips"))
 	if failure != "" || got.target != want {
 		t.Fatalf("got %+v failure %q", got, failure)
+	}
+}
+
+func TestUNCWindowsSpacePaths(t *testing.T) {
+	root := `\\Server\Share\.persona\tracks\example-space`
+	got, failure := resolve(t, testSpace, root, root+`\Trips`, "", "", false)
+	want := domaintest.Ok(t, dispatchworkspace.ParseSubpath("Trips"))
+	if failure != "" || got.target != want {
+		t.Fatalf("UNC path: got %+v failure %q", got, failure)
 	}
 }
 

@@ -206,24 +206,34 @@ func (n *Node) verifySpaceDataDir(state, slug, raw string) (string, error) {
 	if dir == "" || !filepath.IsAbs(dir) {
 		return "", refusal("space_dir_invalid", "Space directory must be an absolute path on this computer", nil)
 	}
-	info, err := os.Stat(dir)
-	if err != nil || !info.IsDir() {
-		return "", refusal("space_dir_missing", "Space directory does not exist on the space host", nil)
-	}
-	realDir, err := n.realPath(dir)
+	realDir, err := n.realPath(dir) // resolve and check the path before stat or any containment decision
 	if err != nil {
 		return "", refusal("space_path_unsafe", fmt.Sprintf("cannot resolve Space directory: %v", err), nil)
 	}
-	if !spacePathWithin(state, realDir) {
+	info, err := os.Stat(realDir)
+	if err != nil || !info.IsDir() {
+		return "", refusal("space_dir_missing", "Space directory does not exist on the space host", nil)
+	}
+	rel, err := filepath.Rel(state, realDir)
+	if err != nil || rel == "." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", refusal("space_out_of_scope", "Space directory is outside this node's data directory", nil)
 	}
-	if identity.IsMainAssistantDir(dir) || identity.IsMainAssistantDir(realDir) {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if slug == identity.SpaceHealth {
+		if len(parts) != 1 || !identity.IsManagerDirName(parts[0], identity.SpaceHealth) {
+			return "", refusal("space_out_of_scope", "the health Space root is the only accepted health directory", nil)
+		}
+	} else {
+		if len(parts) != 2 || !identity.IsManagerDirName(parts[0], "tracks") ||
+			!identity.ValidTrackSlug(strings.ToLower(parts[1])) || !strings.EqualFold(parts[1], slug) {
+			return "", refusal("space_out_of_scope", "Space directory is not the registered tracks/<slug> root", nil)
+		}
+	}
+	if identity.IsMainAssistantDir(realDir) {
 		return "", refusal("space_out_of_scope", "the main assistant directory is not a Space data directory", nil)
 	}
-	for _, candidate := range []string{dir, realDir} {
-		if told := identity.SpaceAt(candidate); told != "" && told != slug {
-			return "", refusal("cross_space", "the directory belongs to another Space", nil)
-		}
+	if told := identity.SpaceAt(realDir); told != "" && !strings.EqualFold(told, slug) {
+		return "", refusal("cross_space", "the directory belongs to another Space", nil)
 	}
 	return realDir, nil
 }
@@ -237,8 +247,8 @@ func validSpaceTargetSubpath(raw string) error {
 		return refusal("space_target_unsafe", "Space target subpath must be a clean relative path", nil)
 	}
 	for _, segment := range strings.Split(clean, "/") {
-		switch segment {
-		case "..", ".space", ".claude", "CLAUDE.md", "AGENTS.md":
+		switch strings.ToLower(segment) {
+		case "..", ".space", ".claude", ".agents", "claude.md", "agents.md", "space.md":
 			return refusal("space_target_forbidden", "Space target subpath names protected assistant metadata or escapes the Space", nil)
 		}
 	}
@@ -286,31 +296,85 @@ func spaceVisiblePath(n *Node, state, root, target string) string {
 	return target
 }
 
-// spaceLaunchContext reads the ownership receipt of a prepared cwd. It is best effort: an ordinary Agent cwd has no
-// receipt and keeps exactly the launch behavior it had before.
-func (n *Node) spaceLaunchContext(cwd string) (spaceWorkspaceReceipt, bool) {
+// spaceLaunchContext reads a receipt only for a cwd strictly below <state>/space-work/<slug>/<todo>. A malformed or
+// tampered receipt under that tree fails the launch; an ordinary Agent cwd has no Space context and stays unchanged.
+func (n *Node) spaceLaunchContext(cwd string) (spaceWorkspaceReceipt, bool, error) {
 	target := filepath.Clean(cwd)
-	scope := filepath.Dir(target)
-	todoID := filepath.Base(target)
-	raw, err := os.ReadFile(filepath.Join(scope, scratchMetaDirName, todoID+".json"))
+	baseDir := strings.TrimSpace(n.dir)
+	if baseDir == "" {
+		baseDir = identity.DataDir(n.home)
+	}
+	if target == "" || !filepath.IsAbs(target) || baseDir == "" {
+		return spaceWorkspaceReceipt{}, false, nil
+	}
+	lexRel, lexErr := filepath.Rel(filepath.Clean(baseDir), target)
+	underLex := lexErr == nil && firstPathSegment(lexRel) == spaceWorkDirName
+	realTarget, err := n.realPath(target)
 	if err != nil {
-		return spaceWorkspaceReceipt{}, false
+		if underLex {
+			return spaceWorkspaceReceipt{}, false, fmt.Errorf("resolve Space cwd: %w", err)
+		}
+		return spaceWorkspaceReceipt{}, false, nil
+	}
+	state, err := n.realPath(filepath.Clean(baseDir))
+	if err != nil {
+		return spaceWorkspaceReceipt{}, false, err
+	}
+	rel, err := filepath.Rel(state, realTarget)
+	underReal := err == nil && firstPathSegment(rel) == spaceWorkDirName
+	if !underLex && !underReal {
+		return spaceWorkspaceReceipt{}, false, nil
+	}
+	if err := managedworkspace.NoLinks(target); err != nil {
+		return spaceWorkspaceReceipt{}, false, fmt.Errorf("Space cwd contains a symbolic link: %w", err)
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) != 3 || parts[0] != spaceWorkDirName || !nodeproto.ValidScratchID(parts[1]) || !nodeproto.ValidScratchID(parts[2]) {
+		return spaceWorkspaceReceipt{}, false, fmt.Errorf("Space cwd is not <state>/space-work/<slug>/<todo_id>")
+	}
+	slug, todoID := parts[1], parts[2]
+	receiptPath := filepath.Join(state, spaceWorkDirName, slug, scratchMetaDirName, todoID+".json")
+	st, err := os.Lstat(receiptPath)
+	if err != nil {
+		return spaceWorkspaceReceipt{}, false, fmt.Errorf("read Space ownership receipt: %w", err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return spaceWorkspaceReceipt{}, false, fmt.Errorf("Space ownership receipt is not a regular file")
+	}
+	raw, err := os.ReadFile(receiptPath)
+	if err != nil {
+		return spaceWorkspaceReceipt{}, false, err
 	}
 	var receipt spaceWorkspaceReceipt
-	if json.Unmarshal(raw, &receipt) != nil || receipt.TodoID != todoID || receipt.SpaceDir == "" {
-		return spaceWorkspaceReceipt{}, false
+	if json.Unmarshal(raw, &receipt) != nil || receipt.TodoID != todoID || receipt.Slug != slug {
+		return spaceWorkspaceReceipt{}, false, fmt.Errorf("Space ownership receipt does not match this directory")
 	}
-	fileID, err := workspaceFileID(target)
+	fileID, err := workspaceFileID(realTarget)
 	if err != nil || fileID != receipt.FileID {
-		return spaceWorkspaceReceipt{}, false
+		return spaceWorkspaceReceipt{}, false, fmt.Errorf("Space cwd identity does not match its receipt")
 	}
-	return receipt, true
+	verifiedSpace, err := n.verifySpaceDataDir(state, slug, receipt.SpaceDir)
+	if err != nil {
+		return spaceWorkspaceReceipt{}, false, fmt.Errorf("verify receipt Space directory: %w", err)
+	}
+	receipt.SpaceDir = verifiedSpace
+	return receipt, true, nil
+}
+
+func firstPathSegment(rel string) string {
+	if rel == "." || rel == "" || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return strings.Split(filepath.ToSlash(rel), "/")[0]
 }
 
 // applySpaceClaudeLaunch gives a Claude Code worker access to its Space data directory while excluding the Space's
 // assistant instructions and control tree. The receipt, not the model, supplies the Space path and categories.
-func (n *Node) applySpaceClaudeLaunch(cwd, settingsPath string, dirs []string) (string, []string, error) {
-	receipt, ok := n.spaceLaunchContext(cwd)
+func (n *Node) applySpaceClaudeLaunch(ctx context.Context, launcher, cwd, settingsPath string, dirs []string) (string, []string, error) {
+	receipt, ok, err := n.spaceLaunchContext(cwd)
+	if err != nil {
+		return settingsPath, dirs, err
+	}
 	if !ok {
 		return settingsPath, dirs, nil
 	}
@@ -328,7 +392,9 @@ func (n *Node) applySpaceClaudeLaunch(cwd, settingsPath string, dirs []string) (
 	excludes := []string{
 		filepath.Join(receipt.SpaceDir, "CLAUDE.md"),
 		filepath.Join(receipt.SpaceDir, "AGENTS.md"),
+		filepath.Join(receipt.SpaceDir, "SPACE.md"),
 		filepath.Join(receipt.SpaceDir, ".claude", "**"),
+		filepath.Join(receipt.SpaceDir, ".agents", "**"),
 	}
 	settings["claudeMdExcludes"] = mergeUniqueStrings(stringSlice(settings["claudeMdExcludes"]), excludes)
 	permissions, _ := settings["permissions"].(map[string]any)
@@ -337,12 +403,12 @@ func (n *Node) applySpaceClaudeLaunch(cwd, settingsPath string, dirs []string) (
 	}
 	permissions["additionalDirectories"] = mergeUniqueStrings(stringSlice(permissions["additionalDirectories"]), []string{receipt.SpaceDir})
 	deny := stringSlice(permissions["deny"])
-	for _, file := range []string{"CLAUDE.md", "AGENTS.md"} {
+	for _, file := range []string{"CLAUDE.md", "AGENTS.md", "SPACE.md"} {
 		for _, tool := range []string{"Edit", "Write", "MultiEdit"} {
 			deny = appendUniqueStrings(deny, tool+"("+filepath.Join(receipt.SpaceDir, file)+")")
 		}
 	}
-	for _, tree := range []string{".space", ".claude"} {
+	for _, tree := range []string{".space", ".claude", ".agents"} {
 		for _, tool := range []string{"Edit", "Write", "MultiEdit"} {
 			deny = appendUniqueStrings(deny, tool+"("+filepath.Join(receipt.SpaceDir, tree, "**")+")")
 		}
@@ -361,11 +427,37 @@ func (n *Node) applySpaceClaudeLaunch(cwd, settingsPath string, dirs []string) (
 	if err != nil {
 		return settingsPath, dirs, fmt.Errorf("encode Claude settings for Space workspace: %w", err)
 	}
-	path, err := writeSettings(n.dir, "space-"+receipt.TodoID+"-settings.json", rawSettings)
+	oursPath, err := writeSettings(n.dir, "space-"+receipt.TodoID+"-settings.json", rawSettings)
 	if err != nil {
 		return settingsPath, dirs, fmt.Errorf("write Claude settings for Space workspace: %w", err)
 	}
-	return path, dirs, nil
+	if settingsPath != "" {
+		return oursPath, dirs, nil
+	}
+	if managed, ok := n.managedLauncher(launcher); ok {
+		merged, err := n.mergeManagedSettings(launcher, managed, oursPath)
+		if err != nil {
+			return settingsPath, dirs, fmt.Errorf("merge managed launcher settings for Space workspace: %w", err)
+		}
+		return merged, dirs, nil
+	}
+	if own := n.launcherOwnSettings(ctx, launcher); own != "" {
+		merged, err := n.mergeLauncherSettings(launcher, own, oursPath, cwd)
+		if err != nil {
+			return settingsPath, dirs, fmt.Errorf("merge the launcher's own settings for Space workspace: %w", err)
+		}
+		return merged, dirs, nil
+	}
+	if launcher != "" && launcher != "claude" {
+		probe, err := n.launcherProbe(ctx, launcher)
+		if err != nil {
+			return settingsPath, dirs, fmt.Errorf("inspect launcher settings for Space workspace: %w", err)
+		}
+		if settingsArg(probe.Args) != "" {
+			return settingsPath, dirs, fmt.Errorf("launcher %q has --settings that cannot be merged for a Space workspace", launcher)
+		}
+	}
+	return oursPath, dirs, nil
 }
 
 func stringSlice(v any) []string {

@@ -1148,7 +1148,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := s.normalizeDispatchWorkspace(ctx, machine, self, &dispatch); err != nil {
 			return "", fmt.Errorf("%w; no agent was started", err)
 		}
-		if a.Machine == "" {
+		if dispatch.spaceWorkspace() && a.Machine != "" && s.canonical(a.Machine) != s.canonical(dispatch.Machine) {
+			return "", i18n.Err("assistant-tasks_workspace.space_host_required")
+		}
+		if a.Machine == "" || dispatch.spaceWorkspace() {
 			a.Machine = dispatch.Machine
 		}
 		if a.Pool == "" && strings.TrimSpace(a.Machine) == "" {
@@ -1256,8 +1259,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// A managed Space worker on the Space host stays inside that Space and inherits its categories: the owner's
 		// current request is the confirmation, so do not ask again. Another computer, another Space and every outward
 		// send keep the existing boundary check.
-		internalSpaceStart := dispatch.spaceWorkspace() && s.canonical(am.ID) == s.canonical(machine) &&
-			s.verifiedOwnerRequestTurn(ctx, machine, self)
+		internalSpaceStart := dispatch.spaceWorkspace() && callerSpace != "" && dispatch.Workspace != nil &&
+			dispatch.Workspace.Space == callerSpace && s.canonical(am.ID) == s.canonical(dispatch.Machine) &&
+			s.canonical(am.ID) == s.canonical(machine) && s.verifiedOwnerRequestTurn(ctx, machine, self)
 		if !internalSpaceStart {
 			if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, a.Prompt, where+"\n\n"+a.Prompt, withoutSecretEnv(args)); err != nil {
 				return "", err

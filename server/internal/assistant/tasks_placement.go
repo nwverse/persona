@@ -65,11 +65,15 @@ func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from,
 		p.hit(alt.ID, key, args)
 		return false
 	}
-	if task.scratchWorkspace() || task.spaceWorkspace() {
-		if !alt.ScratchWorkspace && !alt.SpaceWorkspace {
+	if task.spaceWorkspace() {
+		p.hit(alt.ID, "space_host_fixed", nil)
+		return false // a Space workspace exists only on its host; health/capacity detours must not move it
+	}
+	if task.scratchWorkspace() {
+		if !alt.ScratchWorkspace {
 			p.hit(alt.ID, "scratch_unsupported", nil)
 		}
-		return alt.ScratchWorkspace || alt.SpaceWorkspace
+		return alt.ScratchWorkspace
 	}
 	if task.Cwd == "" || task.backendWorkspace() {
 		return true

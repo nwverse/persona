@@ -69,12 +69,12 @@ func ParseSubpath(raw string) (out outcome.Of[Subpath, Fail]) {
 	parts = wrong(parts, !strings.HasPrefix(clean, "/"), "dispatchworkspace.subpath.absolute", "target.subpath")
 	parts = wrong(parts, cleanPOSIX(clean) == clean && clean != ".", "dispatchworkspace.subpath.unclean", "target.subpath")
 	for _, segment := range strings.Split(clean, "/") {
-		switch segment {
+		switch strings.ToLower(segment) {
 		case "..":
 			parts = wrong(parts, false, "dispatchworkspace.subpath.parent", "target.subpath")
-		case ".space", ".claude":
+		case ".space", ".claude", ".agents":
 			parts = wrong(parts, false, "dispatchworkspace.subpath.control", "target.subpath")
-		case "CLAUDE.md", "AGENTS.md":
+		case "claude.md", "agents.md", "space.md":
 			parts = wrong(parts, false, "dispatchworkspace.subpath.instructions", "target.subpath")
 		}
 	}
@@ -94,6 +94,10 @@ func cleanPOSIX(p string) string {
 		return "."
 	}
 	rooted := p[0] == '/'
+	rootPrefix := "/"
+	if strings.HasPrefix(p, "//") {
+		rootPrefix = "//" // keep a UNC share's double leading slash
+	}
 	parts := strings.Split(p, "/")
 	out := make([]string, 0, len(parts))
 	for _, part := range parts {
@@ -112,12 +116,12 @@ func cleanPOSIX(p string) string {
 	}
 	if len(out) == 0 {
 		if rooted {
-			return "/"
+			return rootPrefix
 		}
 		return "."
 	}
 	if rooted {
-		return "/" + strings.Join(out, "/")
+		return rootPrefix + strings.Join(out, "/")
 	}
 	return strings.Join(out, "/")
 }

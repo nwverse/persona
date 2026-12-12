@@ -174,11 +174,15 @@ func managerDirName(base, id string) string {
 // IsManagerDirName: name is base or base-<id> for a manager id the hub makes ("m-" and hex digits). Other names that
 // start the same (assistant-bin, assistant-hooks) are not.
 func IsManagerDirName(name, base string) bool {
-	if name == base {
+	if strings.EqualFold(name, base) {
 		return true
 	}
-	hex, ok := strings.CutPrefix(name, base+"-m-")
-	return ok && hex != "" && strings.Trim(hex, "0123456789abcdef") == ""
+	prefix := base + "-m-"
+	if len(name) <= len(prefix) || !strings.EqualFold(name[:len(prefix)], prefix) {
+		return false
+	}
+	hex := name[len(prefix):]
+	return hex != "" && strings.Trim(hex, "0123456789abcdefABCDEF") == ""
 }
 
 // IsMainAssistantDir: path is the main assistant's own directory, <state>/assistant or <state>/assistant-<manager>.
@@ -208,7 +212,13 @@ func IsAssistantDirOf(path, id string) bool {
 // where every track whose template is space keeps its directory (#13472).
 func isTrackDir(path string) bool {
 	p := filepath.Clean(NodePath(path))
-	return ValidTrackSlug(filepath.Base(p)) && isManagerStateDir(filepath.Dir(p), "tracks")
+	return validTrackSlugFold(filepath.Base(p)) && isManagerStateDir(filepath.Dir(p), "tracks")
+}
+
+// validTrackSlugFold recognizes a track directory on case-insensitive volumes while preserving ValidTrackSlug for
+// slugs the manager itself creates.
+func validTrackSlugFold(slug string) bool {
+	return ValidTrackSlug(strings.ToLower(slug))
 }
 
 // isTrackDirOf: path is a track's directory in manager id's tracks directory.
@@ -305,8 +315,8 @@ func spaceDirSlug(path string) string {
 	if slug := namedTrackDir(p); slug != "" {
 		return slug
 	}
-	if slug := filepath.Base(p); ValidTrackSlug(slug) && isManagerStateDir(filepath.Dir(p), "tracks") {
-		return slug
+	if slug := filepath.Base(p); validTrackSlugFold(slug) && isManagerStateDir(filepath.Dir(p), "tracks") {
+		return strings.ToLower(slug)
 	}
 	return ""
 }
@@ -381,7 +391,8 @@ func isStateDir(path, name string) bool {
 	if filepath.Base(path) != name {
 		return false
 	}
-	if compat.IsStateDir(filepath.Base(filepath.Dir(path))) {
+	parent := filepath.Base(filepath.Dir(path))
+	if strings.EqualFold(parent, ".persona") || strings.EqualFold(parent, compat.StateDir) {
 		return true
 	}
 	expected := filepath.Join(HomeDir(), name)

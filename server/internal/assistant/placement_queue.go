@@ -216,6 +216,9 @@ func (s *Service) machineMatchesPlacementConstraintsWith(ctx context.Context, t 
 		m, _, _ = s.devs.MachineResources(d.ID)
 	}
 	isHub := s.isHubMachine(ctx, d, m)
+	if t.spaceWorkspace() && t.Machine != "" && s.canonical(d.ID) != s.canonical(t.Machine) {
+		return "space_host_fixed", nil, errors.New("a Space workspace cannot move to another computer")
+	}
 	c := t.PlacementConstraints
 	requireHub := c != nil && c.RequireHub
 	if !requireHub && isHub && !allowHubFallback {

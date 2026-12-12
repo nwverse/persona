@@ -53,7 +53,6 @@ func TestTaskWorkspaceScratchJSONRoundTrip(t *testing.T) {
 		t.Fatal("accepted unknown string workspace mode")
 	}
 }
-
 func TestTaskWorkspaceScratchPlanPreviewAndDispatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, f, calls := scratchTaskService(t)
@@ -110,7 +109,6 @@ func TestTaskWorkspaceScratchPlanPreviewAndDispatch(t *testing.T) {
 		}
 	})
 }
-
 func TestTaskWorkspaceScratchReuseForSameTodo(t *testing.T) {
 	s, _, calls := scratchTaskService(t)
 	ctx := context.Background()
@@ -153,7 +151,6 @@ func TestTaskWorkspaceScratchReuseForSameTodo(t *testing.T) {
 		t.Fatalf("expected machine_local refusal, got %v", err)
 	}
 }
-
 func TestTaskWorkspaceScratchGuardrailsAndValidation(t *testing.T) {
 	s, f, _ := scratchTaskService(t)
 	f.devices = []Device{{ID: "box", Name: "Box", Home: "/home/me", DataDir: "/state", Online: true, Reachable: true, ScratchWorkspace: true}}
@@ -192,7 +189,6 @@ func TestTaskWorkspaceScratchGuardrailsAndValidation(t *testing.T) {
 		t.Fatalf("expected no starts, got %v", f.starts)
 	}
 }
-
 func TestTaskWorkspaceScratchOldNodeCompatibility(t *testing.T) {
 	ctx := context.Background()
 	t.Run("capability_absent", func(t *testing.T) {
@@ -224,7 +220,6 @@ func TestTaskWorkspaceScratchOldNodeCompatibility(t *testing.T) {
 		}
 	})
 }
-
 func TestTaskWorkspaceScratchAutoPlacementAndOldNodeFiltering(t *testing.T) {
 	t.Run("skips_old_node_and_places_on_capable_node", func(t *testing.T) {
 		env := newPlacementTestEnv(t)
@@ -351,7 +346,6 @@ func TestTaskWorkspaceScratchAutoPlacementAndOldNodeFiltering(t *testing.T) {
 		assertAssignRefusal("directory_missing")
 	})
 }
-
 func TestTaskWorkspaceScratchFlexibleHealthDetour(t *testing.T) {
 	s, f := rerouteHub(t)
 	for i := range f.devices {
@@ -409,5 +403,15 @@ func TestSpaceWorkspaceFallsBackToScratchOnTheSameHost(t *testing.T) {
 	if res.Path != "/home/me/.persona/scratch/todo_space_old_node" || res.SpaceDir != task.Workspace.SpaceDir ||
 		res.TargetDir != "/home/me/.persona/tracks/example-space/trips" {
 		t.Fatalf("fallback result = %+v", res)
+	}
+}
+
+func TestSpaceWorkspaceForgedSelectionRejectedWithoutCaller(t *testing.T) {
+	s, _, _ := scratchTaskService(t)
+	task := PlanTask{Machine: "box", Workspace: &TaskWorkspace{
+		Mode: workspaceSpace, Space: "other-space", TargetSubpath: "trips",
+	}}
+	if err := s.normalizeDispatchWorkspace(context.Background(), "box", "unknown-conversation", &task); err == nil {
+		t.Fatal("accepted a forged Space selection from a conversation with no Space caller")
 	}
 }

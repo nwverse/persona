@@ -28,3 +28,14 @@ func TestResolveRecordMapsFailureCode(t *testing.T) {
 		t.Fatalf("Failure = %q", got.Failure)
 	}
 }
+
+func TestValidateSpaceTargetUsesCoreRules(t *testing.T) {
+	if got := dispatchworkspaceadapt.ValidateSpaceTarget("trips"); got.Failure != "" {
+		t.Fatalf("valid target rejected: %+v", got)
+	}
+	for _, raw := range []string{".SPACE/history", "SPACE.md", ".agents/skills/demo", "../private"} {
+		if got := dispatchworkspaceadapt.ValidateSpaceTarget(raw); got.Failure == "" {
+			t.Errorf("accepted forbidden target %q", raw)
+		}
+	}
+}

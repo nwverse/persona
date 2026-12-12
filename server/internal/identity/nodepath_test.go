@@ -71,6 +71,8 @@ func TestAssistantDirMainAndSpaceSplit(t *testing.T) {
 		{root: ".persona/assistant-m-0a1b2c", main: true},
 		{root: ".persona/health", space: true},
 		{root: ".persona/tracks/example-space", space: true},
+		{root: ".persona/ASSISTANT", main: true},
+		{root: ".persona/Tracks/Example-Space", space: true},
 		{root: "/code/app"},
 	} {
 		path := tc.root
