@@ -756,7 +756,7 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 	facts := make([]projection.Facts, len(all))
 	for i := range all {
 		f := projectionFacts(all[i], tb.sessions, loc)
-		applyTodosV2FactsConfig(&f, cfg)
+		applyTodoProjectionSettings(&f, cfg)
 		if canonical, ok := states[f.ID]; ok {
 			f.Canonical = &canonical
 		}
