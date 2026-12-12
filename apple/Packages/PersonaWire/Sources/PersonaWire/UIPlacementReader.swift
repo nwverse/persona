@@ -4,6 +4,7 @@ import Observation
 /// The optional placement capability and full-access public owner advertised by the Hub.
 public struct UIPlacementHello: Decodable, Sendable {
     public static let feature = "ui_placements_v1"
+    public static let entryPresentationFeature = "ui_placements_entry_presentation_v1"
     public static let invalidationType = "ui_placements_changed"
     public static let path = "/api/v1/navigation/placements"
 
@@ -18,6 +19,7 @@ public struct UIPlacementHello: Decodable, Sendable {
 
     public let owner: UIPlacementOwnerRef?
     public let advertisesPlacements: Bool
+    public let publicView: String?
     public var canRead: Bool { owner != nil && advertisesPlacements }
 
     public init(features: [String], owner: UIPlacementOwnerRef?) {
@@ -25,6 +27,7 @@ public struct UIPlacementHello: Decodable, Sendable {
             owner.kind == .hubPublic && !owner.hubScope.isEmpty && !owner.managerId.rawValue.isEmpty ? owner : nil
         }
         advertisesPlacements = features.contains(Self.feature)
+        publicView = advertisesPlacements && features.contains(Self.entryPresentationFeature) ? Self.entryPresentationFeature : nil
     }
 
     private enum CodingKeys: String, CodingKey {
