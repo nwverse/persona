@@ -14,6 +14,7 @@ import { tr } from '../design/Strings';
 import { ClientModel } from '../models/ClientModel';
 import { savedPromptsFor, SavedPromptsStore } from '../models/SavedPromptsStore';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { SidebarLayoutSettings } from './SidebarLayoutSettings';
 
 type LayoutSection = ConversationPlacementSection | SecondaryPlacementSection | 'prompts';
 const secondaryGroups: SecondaryPlacementGroup[] = ['inbox', 'tasks', 'agents', 'terminal', 'files'];
@@ -306,6 +307,9 @@ export struct ConversationLayoutSettings {
   build() {
     Scroll() {
       Column({ space: Tokens.inset }) {
+        this.sectionHeading('conversation_layout_sidebar')
+        SidebarLayoutSettings({ model: this.model, active: this.active, collapsible: true })
+        this.sectionHeading('conversation_layout_chat')
         this.detail(this.formFactor === 'compact' ? 'conversation_layout_scope_compact' : 'conversation_layout_scope_regular')
         if (this.noticeKey(this.model.publicPlacementEditorStatus)) this.detail(this.noticeKey(this.model.publicPlacementEditorStatus))
         if (this.model.publicPlacementEditorStatus === 'unavailable') {
@@ -319,6 +323,7 @@ export struct ConversationLayoutSettings {
         this.publicSection('messages', 'conversation_layout_messages')
         this.publicSection('composer', 'conversation_layout_composer')
         this.promptSection()
+        this.sectionHeading('conversation_layout_other')
         ForEach(secondaryGroups, (group: SecondaryPlacementGroup) => {
           this.secondaryGroup(group, this.editorKey())
         }, (group: SecondaryPlacementGroup) => this.editorKey() + ':' + group)

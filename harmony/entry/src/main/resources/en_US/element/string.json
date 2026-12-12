@@ -11510,7 +11510,19 @@
     },
     {
       "name": "phone_look_conversation_layout",
-      "value": "Conversation layout"
+      "value": "Interface layout"
+    },
+    {
+      "name": "conversation_layout_sidebar",
+      "value": "Sidebar"
+    },
+    {
+      "name": "conversation_layout_chat",
+      "value": "Chat"
+    },
+    {
+      "name": "conversation_layout_other",
+      "value": "Other areas"
     },
     {
       "name": "conversation_layout_attach_local",
@@ -11570,11 +11582,11 @@
     },
     {
       "name": "conversation_layout_scope_compact",
-      "value": "Changes apply to compact HarmonyOS windows."
+      "value": "Current window: compact. These layouts apply to compact HarmonyOS windows on this Hub."
     },
     {
       "name": "conversation_layout_scope_regular",
-      "value": "Changes apply to wide HarmonyOS windows."
+      "value": "Current window: wide. These layouts apply to wide HarmonyOS windows on this Hub."
     },
     {
       "name": "conversation_layout_in_title",
