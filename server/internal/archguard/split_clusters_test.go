@@ -441,6 +441,23 @@ var movedClusters = []struct {
 	// as forwarders.
 	{"assistant", "assistant/mcpwaitreport", nil, []string{"mcpWaitEntry", "mcpWaitReporter", "mcpWaitContextKey",
 		"mcpWaitFrom", "withMCPWaitReporter", "pushMCPWait"}},
+	// The side chats (#7891): POST .../conversations/{id}/aside and .../aside/promote, the opening, its refusals and
+	// the side's title, a component whose accessor and Host adapter are in aside_policy.go, beside the side chats'
+	// authority, which stays (so the prefixes are aside.go itself and aside_promote, neither of which aside_policy.go
+	// matches; the root's tests keep their names, which the check does not read). The row lists the set's own top-level
+	// names that left (of them the package exports only DeviceAssistantAsideLink); the root keeps DeviceAssistantAside
+	// as a forwarder, and the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/aside", []string{"aside.go", "aside_promote"}, []string{"DeviceAssistantAsideLink",
+		"asideTextCap", "asideTitleCap", "asideRequest", "asideResult", "asideNodeResult", "asideError", "asideRefused",
+		"asideTitle"}},
+	// The auth relay (#7891): the extensions are asked to complete an authorization link an Agent stopped at, once the
+	// link's source checks out; a component on platform.Base whose accessor and Host adapter are in agents_work.go,
+	// beside the triage's texts and turn rule. The root's agents_auth_relay_test.go keeps its name (the check does not
+	// read tests). The row lists the set's own top-level names, which the package keeps unexported but the extensions'
+	// interface (its Relayer); the rest were Service methods, which the check does not read.
+	{"assistant", "assistant/authrelay", []string{"agents_auth_relay"}, []string{"authRelayer", "authRelayWait",
+		"relayNotOwnMachine", "relayUnknownSession", "relayNotInSession", "memberKind", "commandPrinted", "commandTool",
+		"containsWhole", "relayWhy"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
