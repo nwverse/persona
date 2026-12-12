@@ -966,6 +966,14 @@ after it (`inDoubt` in `web/src/lib/outbox.ts`; `isEcho` in `web/src/lib/echo.ts
 `CLOCK_SLACK_MS`); one whose copy arrived before the answer did was already settled while it went (`flight.echoed()`
 in ChatView). A refusal never settles by words.
 
+## A failed input can leave an idle recipient waiting (#30212)
+
+A prepared segment needs the public conversation's role and launch settings before its first input.
+Compare the effective launch environment when deciding whether to reuse it. A writer refusal can
+end delivery before a turn starts, so no turn-end event will wake queued relays. Release only the
+matching unstarted owner turn and recheck the normal delivery gates. The retained failure belongs
+to the owner's recovery history. Only waiting logical inputs count as current work.
+
 ## A node's error keeps only its words past the bus, and a call can fail after the node did it (2026-11-19, #10465)
 
 A to-do's message or answer that fails has to say whether it typed anything, or a phone offers to send again what the
@@ -1836,9 +1844,11 @@ A real sign-in attempt through ego lite ran into four walls in a row:
 - **Snapshot refs do not carry across `browser_run` calls.** ego-browser answers `Stale ref` for a ref taken in an earlier
   call, even when the page has not changed. Take `page.snapshot()` in the same call that uses its refs, or target by CSS
   or text (#30247).
-- **A secret fill is same-origin, not same-site.** A field in a frame of another origin is refused, even on the same site.
-  Apple's web sign-in serves its form from its own sign-in host inside an iframe on every Apple site, so it cannot be
-  filled with `page.fill({secret})` today (#30246; relaxing it needs the owner's approval and a threat model).
+- **A secret fill is same-origin, not same-site.** A field in a frame of another origin was refused, even on the same site.
+  Apple's web sign-in serves its form from its own sign-in host inside an iframe on every Apple site, so it could not be
+  filled with `page.fill({secret})`. Since #30246 such a field is filled when the frame's own origin is on every item's
+  websites and the frame is in the page's renderer (the same site); a frame of another site is still refused, and the
+  fill resets the page's snapshot refs (`docs/extensions/secret-providers.md`, "Filling a page in the browser").
 - **`only an <input> field takes a secret` can mean focus went elsewhere.** The fill marks the element that has focus
   after focusing the target. If focus lands on a label, a button or a shadow host, that element is refused. Target the
   `<input>` itself (#30247).

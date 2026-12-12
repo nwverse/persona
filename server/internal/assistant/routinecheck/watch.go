@@ -116,7 +116,7 @@ func PreflightWatch(w db.ParkWatchCondition, result proto.RoutineCheckResult, ru
 	return parkwatch.Preflight(w.Trigger, result, runErr)
 }
 
-// EpisodeDecision is the caller's row/park action after one observation.
+// EpisodeDecision is the caller's row/park action after one observation; DecideEpisode makes one.
 type EpisodeDecision struct {
 	alert        bool
 	terminalStop bool
@@ -124,10 +124,17 @@ type EpisodeDecision struct {
 	wakeKey      string
 }
 
-func (d EpisodeDecision) Alert() bool        { return d.alert }
+// Alert reports whether the observation raises the one failure alert of its episode.
+func (d EpisodeDecision) Alert() bool { return d.alert }
+
+// TerminalStop reports whether a terminal failure stops the watch.
 func (d EpisodeDecision) TerminalStop() bool { return d.terminalStop }
-func (d EpisodeDecision) FailedWait() bool   { return d.failedWait }
-func (d EpisodeDecision) WakeKey() string    { return d.wakeKey }
+
+// FailedWait reports whether an open AgentWait fails after the third failure.
+func (d EpisodeDecision) FailedWait() bool { return d.failedWait }
+
+// WakeKey is the row's wake key, or "" when the observation wakes nobody.
+func (d EpisodeDecision) WakeKey() string { return d.wakeKey }
 
 // DecideEpisode maps an observation and the previous ledger to the poll row action. agentWait marks an AgentWait
 // whose outcome is still open; the fixed threshold is shared with the three-failure alert.

@@ -522,6 +522,10 @@ The local node package lookup trusted `personad-<os>-<arch>` and `persona-node-<
 
 A node update counted every session on the computer as busy: working, background tasks, running subagents, questions on the phone. On a computer whose terminal Agents always run a background workflow it never went through, and the queued update survived hub restarts. The resident node restarts by exec in place and stops only its own headless conversations (`ResidentReload.Prepare`); terminal Agents are other processes and keep running. Before adding a wait in front of a restart, list what that restart actually stops and wait for that, as the hub self-update's `updateBusy` does. When the rule lives on both sides of a connection, gate the new rule on a capability: the hub's lighter wait in front of an old node's strict commit check would re-send the whole build on every refusal. And let the side that enforces the rule report its verdict rather than have the other side rebuild it from rows: the hub first rebuilt the node's check from `sessions.list` rows, but a node never marks its headless rows `Assistant` (the hub's assistant manager adds that later), so the hub saw a busy main chat as idle and re-sent the build until it settled. The node now answers `update_busy`.
 
+## A wait for idle that says nothing (2026-12-12, #29965)
+
+An automatic update of a node started over ssh waited for idle, asking every 2 seconds and logging nothing; every hub restart cancelled it with one line ("deferred: context canceled") and the next hub began again. For days the computer stayed on its old build and nobody could tell which session held it: Claude Code in the user's own tmux panes and a Paseo daemon's Agent, none of them a descendant of the node, counted as work the restart would cut because the rule left out only the terminal hosts it named. A wait that can last hours logs when it starts and on whom, when that changes (rate-limited, not every look), and how long it waited and on whom when it ends. And what a restart interrupts is decided by whose process a session is, as the node already says where each one runs (`source_kind`, `host`), not by the hosts the rule happens to list.
+
 ## A saved position that fails must be able to expire (2026-11-13, #6310)
 
 Paginated source subscriptions (#5990) commit the next page's cursor with each page, and a failed run kept it, so every
@@ -2137,6 +2141,11 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 ## ego cookies (2026-11-04, #1304)
 
 - **`task.cdp` permits only Target / Browser**: cookies use page `page.cdp("Network.setCookies" / "getAllCookies" / "deleteCookies")`; `Storage.getCookies` reports "task.cdp only supports Target. and Browser. commands".
+- **Every `page.cdp` call makes ego forget the page's snapshot refs** (2026-12-12, #30246): ego treats raw protocol calls
+  as possibly mutating and saves the page's refs as stale, so another process's later `@N` fails with "Stale ref". A
+  node process that uses `page.cdp` mid-call (a secret fill inside a frame) costs the script its refs; keep it off the
+  common path, and `page.evaluate` (the main world, no reset) where that is enough. `page.cdp` reaches only frames in
+  the page's renderer: a frame of another site has a target of its own.
 - **ego-browser error output may echo the script**: cookie values are in the script, so report only exit code on error, never stdout / stderr back to hub.
 - **Use `byOwnDevice` (`extmgr/helpers.go`) for "the user themselves"**: hub.json pairing tokens have full role too, but CLI and assistant processes hold them; credential operations require tokens with device ids.
 - **Go nil slices become `null` in JS** (2026-11-05, #1926): list/clear with no cookies to import marshaled a nil slice as `const set = null`,

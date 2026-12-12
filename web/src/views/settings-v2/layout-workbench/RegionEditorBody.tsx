@@ -3,6 +3,11 @@ import { useState } from "react";
 import { t } from "../../../i18n";
 import { Icon } from "../../../ui/icons";
 import { supportsWorkbenchReorder, type ResolvedWorkbenchItem, type ResolvedWorkbenchRegion } from "../interface-layout-model";
+import {
+  EntryDestinationPicker,
+  EntryVariantPicker,
+  hasEntryPresentationChoices,
+} from "./EntryPresentationControls";
 import { SidebarPagesEditor } from "./SidebarPagesEditor";
 import type { WorkbenchController } from "./useWorkbenchController";
 import {
@@ -21,6 +26,19 @@ export interface RegionEditorBodyProps {
   controller: WorkbenchController;
 }
 
+function limitNeighbors(options: readonly number[], limit: number | undefined) {
+  const index = limit === undefined ? -1 : options.indexOf(limit);
+  if (index >= 0) return { lower: options[index - 1], higher: options[index + 1] };
+  if (limit === undefined || limit === 0) return { lower: options.at(-1), higher: undefined };
+
+  const allLast = options.at(-1) === 0;
+  const counts = allLast ? options.slice(0, -1) : options;
+  return {
+    lower: counts.findLast((count) => count < limit),
+    higher: counts.find((count) => count > limit) ?? (allLast ? 0 : undefined),
+  };
+}
+
 export function RegionLimitStepper({ resolved, controller, popover = false }: {
   resolved: ResolvedWorkbenchRegion;
   controller: WorkbenchController;
@@ -32,8 +50,7 @@ export function RegionLimitStepper({ resolved, controller, popover = false }: {
   const header = region.id === "core/conversation.header";
   const automatic = header && limit === undefined && !liveEntryIds.length;
   const editable = controller.status.canWritePlacements && hubBacked && !automatic;
-  const lower = options.findLast((option) => limit === undefined || option < limit);
-  const higher = options.find((option) => limit !== undefined && option > limit);
+  const { lower, higher } = limitNeighbors(options, limit);
   const value = limit ?? (automatic ? "auto" : "unlimited");
   const label = automatic ? t("execution.automatic")
     : limit === undefined ? t("settings-ui-layout.limit_unlimited")
@@ -78,9 +95,12 @@ export function RegionEditorBody({
   const { navigation, layout, sidebar, status, edits } = controller;
   const { deckFilter, setDeckFilter, focusedItemId, syncCanvasToRegion, jumpToManagement } = navigation;
   const { assistantName } = layout;
-  const { canWritePlacements } = status;
+  const { canWritePlacements, canResetEntry } = status;
   const {
     handleVisibilityChange,
+    handleEntryDestinationChange,
+    handleEntryVariantChange,
+    handleResetEntry,
     handleReorder,
     handleMoveItem,
     handleVariantChange,
@@ -116,6 +136,164 @@ export function RegionEditorBody({
     const isDragging = dragId === item.id;
     const dropPos = dropTarget?.id === item.id ? dropTarget.pos : undefined;
     const canEditRow = isOverviewCards ? true : canWritePlacements && (isLive || isAdoptable);
+    const isRichRow =
+      !isOverviewCards &&
+      source !== "protected" &&
+      !item.visibilityLocked &&
+      hasEntryPresentationChoices(entry);
+    const hasEntrySlots = (entry.entryChoices?.slots?.length ?? 0) > 0;
+    const hasEntryVariants = (entry.entryChoices?.variants?.length ?? 0) > 1;
+    const entryResettable = isRichRow && canResetEntry(region, entry);
+
+    if (isRichRow) {
+      return (
+        <div
+          key={item.id}
+          role="listitem"
+          draggable={isDraggable}
+          className="uil-linear-row uil-linear-row-rich"
+          data-deck-row={item.id}
+          data-entry-source={source}
+          data-entry-rich="true"
+          data-focused={isFocused ? "true" : undefined}
+          data-dragging={isDragging ? "true" : undefined}
+          data-drop-pos={dropPos}
+          onDragStart={(e) => {
+            if (!isDraggable) return;
+            setDragId(item.id);
+            e.dataTransfer.effectAllowed = "move";
+            e.dataTransfer.setData("text/plain", item.id);
+          }}
+          onDragOver={(e) => {
+            if (!isDraggable || !dragId || dragId === item.id) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+            const rect = e.currentTarget.getBoundingClientRect();
+            const pos: "before" | "after" = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+            setDropTarget((prev) => (prev && prev.id === item.id && prev.pos === pos ? prev : { id: item.id, pos }));
+          }}
+          onDrop={(e) => {
+            if (!isDraggable) return;
+            e.preventDefault();
+            const sourceId = dragId || e.dataTransfer.getData("text/plain");
+            if (sourceId && sourceId !== item.id) {
+              syncCanvasToRegion(region.id);
+              handleMoveItem(resolved, sourceId, item.id, dropPos ?? "before");
+            }
+            setDragId(null);
+            setDropTarget(null);
+          }}
+          onDragEnd={() => {
+            setDragId(null);
+            setDropTarget(null);
+          }}
+        >
+          <div className="uil-linear-row-top">
+            <div className="uil-linear-main" title={t(item.descKey)}>
+              {supportsReorder && (
+                <button
+                  type="button"
+                  className="uil-drag-handle"
+                  disabled={!isDraggable}
+                  aria-label={t("settings-ui-layout.drag_reorder_hint")}
+                  title={t("settings-ui-layout.drag_reorder_hint")}
+                  onKeyDown={(e) => {
+                    if (!isDraggable) return;
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      syncCanvasToRegion(region.id);
+                      handleReorder(resolved, item.id, -1);
+                    } else if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      syncCanvasToRegion(region.id);
+                      handleReorder(resolved, item.id, 1);
+                    }
+                  }}
+                >
+                  <Icon name="grip" size={12} />
+                </button>
+              )}
+              <span className="uil-linear-icon">
+                <Icon name={item.icon} size={14} stroke={1.85} />
+              </span>
+              <span className="uil-linear-name">{t(item.titleKey)}</span>
+              {entry.overridden && (
+                <span className="uil-modified-dot" title={t("settings-ui-layout.feed_modified_badge")} />
+              )}
+              {isAdoptable && visibility === "hidden" && (
+                <span
+                  className="uil-new-dot"
+                  data-default-hidden-badge={item.id}
+                  title={t("settings-ui-layout.default_hidden_hint")}
+                >
+                  {t("settings-ui-layout.new_badge")}
+                </span>
+              )}
+              {!compact && <span className="uil-linear-sub">{t(item.descKey)}</span>}
+            </div>
+
+            <div className="uil-linear-rich-actions">
+              {entryResettable && (
+                <button
+                  type="button"
+                  className="uil-subtle-btn uil-entry-reset-btn"
+                  data-entry-reset={item.id}
+                  onClick={() => {
+                    syncCanvasToRegion(region.id);
+                    handleResetEntry(region, entry);
+                  }}
+                >
+                  {t("settings-ui-layout.reset_entry")}
+                </button>
+              )}
+              {item.management && (
+                <button
+                  type="button"
+                  className="uil-setting-link"
+                  data-jump-setting={item.management.route.category}
+                  title={formatManagementLinkTitle(item.management, assistantName)}
+                  onClick={() => jumpToManagement(item.management!, t(item.titleKey))}
+                >
+                  <span>{formatManagementLinkText(item.management, assistantName, compact)}</span>
+                  <Icon name="arrowUpRight" size={11} stroke={2} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="uil-entry-pres-bar">
+            {hasEntrySlots && (
+              <div className="uil-entry-pres-group">
+                <span className="uil-entry-pres-label">{t("settings-ui-layout.entry_dest_label")}</span>
+                <EntryDestinationPicker
+                  entry={entry}
+                  disabled={!canEditRow}
+                  surface="editor"
+                  onSelect={(dest) => {
+                    syncCanvasToRegion(region.id);
+                    handleEntryDestinationChange(region, entry, dest);
+                  }}
+                />
+              </div>
+            )}
+            {hasEntryVariants && (
+              <div className="uil-entry-pres-group">
+                <span className="uil-entry-pres-label">{t("settings-ui-layout.entry_variant_label")}</span>
+                <EntryVariantPicker
+                  entry={entry}
+                  disabled={!canEditRow}
+                  surface="editor"
+                  onSelect={(variantId) => {
+                    syncCanvasToRegion(region.id);
+                    handleEntryVariantChange(region, entry, variantId);
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
 
     return (
       <div
@@ -354,15 +532,54 @@ export function RegionEditorBody({
               <p className="uil-empty-note">{t("settings-ui-layout.filter_empty")}</p>
             ) : (
               (() => {
+                const hasSlotSections =
+                  !showOnlyHidden &&
+                  region.containerKind === "ordered_with_more" &&
+                  visibleItems.some((e) => (e.entryChoices?.slots?.length ?? 0) > 0);
                 const hasOverflowSections =
                   !showOnlyHidden &&
                   region.containerKind === "ordered_with_more" &&
                   visibleItems.some((e) => e.visibility === "more" || e.item.defaultVisibility === "more");
 
-                if (!hasOverflowSections) {
+                if (!hasSlotSections && !hasOverflowSections) {
                   return (
                     <div className="uil-linear-list" role="list">
                       {visibleItems.map(renderActionRow)}
+                    </div>
+                  );
+                }
+
+                if (hasSlotSections) {
+                  const inComposerList: ResolvedWorkbenchItem[] = [];
+                  const bottomBarList: ResolvedWorkbenchItem[] = [];
+                  const moreList: ResolvedWorkbenchItem[] = [];
+                  const hiddenList: ResolvedWorkbenchItem[] = [];
+                  for (const entry of visibleItems) {
+                    if (entry.visibility === "more") moreList.push(entry);
+                    else if (entry.visibility === "hidden") hiddenList.push(entry);
+                    else if (entry.slot === "bottom-bar") bottomBarList.push(entry);
+                    else inComposerList.push(entry);
+                  }
+                  const slotSections = [
+                    { key: "in-composer", label: t("settings-ui-layout.dest_in_composer"), items: inComposerList },
+                    { key: "bottom-bar", label: t("settings-ui-layout.dest_bottom_bar"), items: bottomBarList },
+                    { key: "more", label: t("settings-ui-layout.dest_in_plus"), items: moreList },
+                    { key: "hidden", label: t("settings-ui-layout.section_hidden"), items: hiddenList },
+                  ].filter((sec) => sec.items.length > 0);
+
+                  return (
+                    <div className="uil-nav-groups" data-testid="uil-action-sections">
+                      {slotSections.map((sec) => (
+                        <div key={sec.key} className="uil-nav-group-sec" data-action-section={sec.key}>
+                          <div className="uil-nav-group-head">
+                            <span className="uil-nav-group-name">{sec.label}</span>
+                            <span className="uil-nav-group-count">{sec.items.length}</span>
+                          </div>
+                          <div className="uil-linear-list" role="list">
+                            {sec.items.map(renderActionRow)}
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   );
                 }

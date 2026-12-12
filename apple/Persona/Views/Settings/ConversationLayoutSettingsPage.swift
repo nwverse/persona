@@ -120,6 +120,9 @@ private struct PublicLayoutSettings: View {
                 }
             }
             if let reader {
+                if group == .composer {
+                    ComposerModelSettings(reader: reader)
+                }
                 Section {
                     if editor?.canRetry == true {
                         Button("Try Again") { reader.retry() }
@@ -135,6 +138,58 @@ private struct PublicLayoutSettings: View {
         .themedGroupedPage()
         .detailTitle(String(localized: group.title))
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct ComposerModelSettings: View {
+    let reader: UIPlacementReader
+    private let region = ComposerActionPlacement.region.id
+    private let model = ComposerActionPlacement.model.id
+
+    var body: some View {
+        let editor = reader.editor(for: model, in: region)
+        if !editor.variants.isEmpty {
+            let current = ComposerModelVariant(in: reader.projection(in: region))
+            Section("Model Button") {
+                ForEach(ComposerModelVariant.allCases, id: \.self) { variant in
+                    if editor.variants.contains(variant.id) {
+                        Button {
+                            Task { await reader.edit(.setEntryVariant(variant.id), entry: model, in: region) }
+                        } label: {
+                            choice(variant, selected: current == variant)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(current == variant ? .isSelected : [])
+                        .accessibilityIdentifier("composer-model-" + variant.rawValue)
+                    }
+                }
+                if editor.hasVariantOverride {
+                    Button("Restore Default") {
+                        Task { await reader.edit(.restoreEntryVariant, entry: model, in: region) }
+                    }
+                    .accessibilityIdentifier("composer-model-restore")
+                }
+            }
+            .disabled(editor.status != .ready)
+        }
+    }
+
+    private func choice(_ variant: ComposerModelVariant, selected: Bool) -> some View {
+        let name = Text(variant == .full ? "Name and Effort" : "Icon Only").lineLimit(1)
+        let preview = ComposerModelLabel(title: .init(model: String(localized: "Model [Assistant View c98e11]"),
+                                                     effort: String(localized: "High [Session Modes b1c278]")),
+                                        disclosure: true, compact: variant == .compact)
+            .accessibilityHidden(true)
+        return HStack(spacing: Theme.Space.s) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Theme.Space.s) { name; Spacer(minLength: Theme.Space.s); preview }
+                VStack(alignment: .leading, spacing: Theme.Space.xs) { name; preview }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            ThemedIcon(Theme.Icon.done).foregroundStyle(Theme.accent)
+                .opacity(selected ? 1 : 0).accessibilityHidden(true)
+        }
+        .contentShape(.rect)
     }
 }
 

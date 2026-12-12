@@ -5,6 +5,11 @@ import { t } from "../../../i18n";
 import { uIPlacementID } from "../../../lib/ui-placements-wire";
 import { Icon } from "../../../ui/icons";
 import { getWorkbenchItem, SIDEBAR_PAGE_MANAGEMENT } from "../interface-layout-catalog";
+import {
+  EntryDestinationPicker,
+  EntryVariantPicker,
+  hasEntryPresentationChoices,
+} from "./EntryPresentationControls";
 import { parseNavPagePlacementId } from "./preview/previewShared";
 import { reorderableOrderOf } from "./projection";
 import { useFloatBarPosition } from "./useAnchorPosition";
@@ -23,21 +28,20 @@ export interface ControlFloatBarProps {
 
 export function ControlFloatBar({ controller, effectiveScale }: ControlFloatBarProps) {
   const { navigation, layout, sidebar, status, edits } = controller;
-  const { fullscreen, inspectorOpen, floatBar, setFloatBar, floatBarRef, jumpToManagement } = navigation;
+  const { fullscreen, inspectorOpen, floatBar, setFloatBar, floatBarRef, workbenchRef, jumpToManagement } = navigation;
   const { assistantName, regionsById } = layout;
   const { purePages, navGroupOptions, navPageGroupOf, handlePlaceNavPage } = sidebar;
-  const { canWritePlacements } = status;
-  const { handleVisibilityChange, handleReorder, handleOverviewVisibilityChange } = edits;
+  const { canWritePlacements, canResetEntry } = status;
+  const {
+    handleVisibilityChange,
+    handleEntryDestinationChange,
+    handleEntryVariantChange,
+    handleResetEntry,
+    handleReorder,
+    handleOverviewVisibilityChange,
+  } = edits;
 
   const dismiss = useCallback(() => setFloatBar(null), [setFloatBar]);
-  const floatCoords = useFloatBarPosition({
-    floatBar,
-    floatBarRef,
-    onDismiss: dismiss,
-    effectiveScale,
-    fullscreen,
-    inspectorOpen,
-  });
 
   const floatNavKey = floatBar ? parseNavPagePlacementId(floatBar.itemId) : null;
   const floatNavPage = useMemo(
@@ -49,9 +53,124 @@ export function ControlFloatBar({ controller, effectiveScale }: ControlFloatBarP
   const floatResolvedItem = floatResolvedRegion?.items.find((e) => e.item.id === floatBar?.itemId);
   const floatLabel = floatNavPage?.label ?? (floatCatalogItem ? t(floatCatalogItem.item.titleKey) : "");
   const floatManagement = floatNavKey ? SIDEBAR_PAGE_MANAGEMENT[floatNavKey] : floatCatalogItem?.item.management;
+  const reanchorKey = floatResolvedItem
+    ? `${floatResolvedItem.visibility}:${floatResolvedItem.slot ?? ""}:${floatResolvedItem.variant ?? ""}`
+    : "";
+
+  const floatCoords = useFloatBarPosition({
+    floatBar,
+    floatBarRef,
+    workbenchRef,
+    reanchorKey,
+    onDismiss: dismiss,
+    effectiveScale,
+    fullscreen,
+    inspectorOpen,
+  });
 
   if (!floatBar || (!floatResolvedItem && !floatNavPage) || typeof document === "undefined") {
     return null;
+  }
+
+  const isRichEntry = Boolean(
+    !floatNavKey &&
+    floatResolvedRegion &&
+    floatResolvedItem &&
+    floatResolvedItem.source !== "protected" &&
+    !floatResolvedItem.item.visibilityLocked &&
+    hasEntryPresentationChoices(floatResolvedItem),
+  );
+  const entryWritable = Boolean(
+    canWritePlacements &&
+    floatResolvedItem &&
+    (floatResolvedItem.source === "live" || floatResolvedItem.source === "adoptable"),
+  );
+  const entryResettable = Boolean(
+    floatResolvedRegion && floatResolvedItem && canResetEntry(floatResolvedRegion.region, floatResolvedItem),
+  );
+
+  if (isRichEntry && floatResolvedItem && floatResolvedRegion) {
+    const hasVariants = (floatResolvedItem.entryChoices?.variants?.length ?? 0) > 1;
+    return createPortal(
+      <div
+        ref={floatBarRef}
+        className="uil-float-bar uil-float-bar-rich"
+        data-uil-float-bar="true"
+        data-uil-float-rich="true"
+        role="dialog"
+        aria-label={floatLabel}
+        data-testid="uil-quick-popover"
+        style={
+          floatCoords
+            ? { left: floatCoords.left, top: floatCoords.top }
+            : { left: 12, top: 12, visibility: "hidden" }
+        }
+      >
+        <div className="uil-float-rich-head">
+          <div className="uil-float-rich-title-wrap">
+            <Icon name={floatResolvedItem.item.icon} size={13} stroke={1.9} className="shrink-0 text-ink-2" />
+            <span className="uil-float-rich-title">{floatLabel}</span>
+          </div>
+          <div className="uil-float-rich-actions">
+            {entryResettable && (
+              <button
+                type="button"
+                className="uil-float-reset"
+                data-popover-reset-entry={floatResolvedItem.item.id}
+                onClick={() => handleResetEntry(floatResolvedRegion.region, floatResolvedItem)}
+              >
+                {t("settings-ui-layout.reset_entry")}
+              </button>
+            )}
+            {floatManagement && (
+              <button
+                type="button"
+                className="uil-float-jump"
+                data-testid="uil-popover-jump"
+                title={formatManagementLinkTitle(floatManagement, assistantName)}
+                onClick={() => jumpToManagement(floatManagement, floatLabel)}
+              >
+                <span>{formatManagementLinkText(floatManagement, assistantName, false)}</span>
+                <Icon name="arrowUpRight" size={11} stroke={2} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="uil-float-close"
+              aria-label={t("settings-ui-layout.popover_close")}
+              onClick={dismiss}
+            >
+              <Icon name="x" size={12} stroke={2.1} />
+            </button>
+          </div>
+        </div>
+
+        {(floatResolvedItem.entryChoices?.slots?.length ?? 0) > 0 && (
+          <div className="uil-float-rich-row">
+            <span className="uil-float-rich-label">{t("settings-ui-layout.entry_dest_label")}</span>
+            <EntryDestinationPicker
+              entry={floatResolvedItem}
+              disabled={!entryWritable}
+              surface="float"
+              onSelect={(dest) => handleEntryDestinationChange(floatResolvedRegion.region, floatResolvedItem, dest)}
+            />
+          </div>
+        )}
+
+        {hasVariants && (
+          <div className="uil-float-rich-row">
+            <span className="uil-float-rich-label">{t("settings-ui-layout.entry_variant_label")}</span>
+            <EntryVariantPicker
+              entry={floatResolvedItem}
+              disabled={!entryWritable}
+              surface="float"
+              onSelect={(variantId) => handleEntryVariantChange(floatResolvedRegion.region, floatResolvedItem, variantId)}
+            />
+          </div>
+        )}
+      </div>,
+      document.body,
+    );
   }
 
   return createPortal(

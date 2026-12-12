@@ -151,6 +151,8 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `model-settings.key` | [Node launchers](../../server/internal/node/launcher_settings.go) | No | No | Node-local signing key for generated launcher settings. |
 | `agent-plugin/` | [Node Agent integration](../../server/internal/node/agentplugin.go) | No | No | Generated Agent skill and hook package belongs to the Node: versioned plugin directories built from the built-in skills and the extension skills for Agents kept in `agent-plugin/extension-skills` (a round's files wait in `agent-plugin/extension-skills.incoming` until it finishes), which the manager sends again when the computer connects. |
 | `agent-rules.md` | [Node Agent dispatch](../../server/internal/node/agent_dispatch_guard.go) | No | No | Optional instructions for Agent dispatch are configured on the Node. |
+| `agent-mcp-policy.json` | [Node Agent MCP exposure](../../server/internal/node/agent_mcp_policy.go) | No | No | Optional node-local launcher and workspace rules for third-party MCP exposure on new Agent sessions. It is read on the Node and stays there during Hub upgrades and rollbacks. |
+| `mcp-allow-*.json` | [Node Agent MCP exposure](../../server/internal/node/agent_mcp_policy.go) | No | No | Generated `0600` configs with only the explicitly allowed third-party MCP definitions. They are content-addressed, may contain copied server environment values, and are rebuilt from the CLI registrations; they are never included in a backup payload. |
 | `agent-sandbox.on` | [Node Agent sandbox](../../server/internal/node/agentsandbox.go) | No | No | Local Agent sandbox opt-in belongs to the computer. |
 | `agent-sandbox-status.json` | [Node Agent sandbox](../../server/internal/node/agentsandbox.go) | No | No | Node-local Agent sandbox status for running sessions. |
 | `agent-dirs-blocked.json` | [Node Agent visibility](../../server/internal/node/agentdirs.go) | No | No | Local policy for which Agent directories the Node exposes. |
@@ -169,6 +171,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `sessions.json.migrated` | [Node session ledger](../../server/internal/node/node.go) | No | No | Retained preimage of the old Node session ledger. |
 | `task-instructions/` | [Node task execution](../../server/internal/node/task_instructions.go) | No | No | Node-local instructions materialized for an Agent task. |
 | `scratch/` | [Node workspaces](../../server/internal/node/workspace_scratch.go) | No | No | Node-managed scratch workspaces have their own lifecycle. |
+| `space-work/` | [Node Space task workspaces](../../server/internal/node/workspace_space.go) | No | No | Node-managed Space task execution directories, sibling to `tracks/`, with their own ownership receipts and lifecycle. |
 | `worktrees/` | [Node and terminal engines](../../server/internal/node/machine_storage.go) | No | No | Git worktrees stored under the runtime by a terminal or Node setup. |
 | `guest-meeting/` | [Node meeting guests](../../server/internal/node/assistant_guest.go) | No | No | Node-local work directories for short-lived meeting guests. |
 | `memory-merge/` | [Node memory merge](../../server/internal/node/memory_merge.go) | No | No | Node-local recovery files from Assistant memory merge runs. |

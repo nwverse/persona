@@ -1105,7 +1105,7 @@
   },
   {
     "name": "agent_start",
-    "description": "Start a development Agent with a directory and first prompt. Check machines_list. Returns the session ID. A failed launcher check may move the Agent and its home-relative path. The receipt names the machine. Claude-family launchers and Paseo Auto Accept use bypassPermissions. TRAE CLI takes model and effort overrides. Omp takes no effort.\n\nSend to the existing Agent, or replace it via task_plan `continues`. Separate work needs distinct_from. `todo_id` links a supervised task. A unique accessible `todo_…` in the prompt does the same.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nFor parallel work, worktree.branch has the machine engine create a visible checkout; never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, one checked out elsewhere is refused.\n\nClaude Code only: `secret_env` maps names to secret references (e.g. `op://vault/item/field`), never values. The owner approves; values reach only this Agent. The receipt lists grant status. Tell the Agent the names, never ask it to print values.\n\nGive `ultracode: true` for a large task spanning many files or needing several review angles. Claude Code runs substantial steps as a multi-agent workflow: slower and costlier; off for small work. Never write \"ultracode\" into the prompt instead. Requires Claude Code 2.1.284+ on a current node; otherwise it starts without it and says so. After confirmation, agents_list shows `ultracode=on`. If organization policy keeps the conversation read-only, the call is refused: do not retry.\n\n`wait_seconds` observes up to 50 seconds after dispatch and appends `Inline observation` JSON: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, with known input/session ids. It never answers questions, accepts tasks, resends or cancels work; normal supervision/`task_review` applies. Older nodes may time out instead of returning an unrelated reply.",
+    "description": "Start a development Agent with a directory and first prompt. Check machines_list. Returns the session ID. A failed launcher check may move the Agent and its home-relative path. The receipt names the machine. Claude-family launchers and Paseo Auto Accept use bypassPermissions. TRAE CLI takes model and effort overrides. Omp takes no effort.\n\nSend to the existing Agent, or replace it via task_plan `continues`. Separate work needs distinct_from. `todo_id` links a supervised task. A unique accessible `todo_…` in the prompt does the same.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nFor parallel work, worktree.branch has the machine engine create a visible checkout; never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, one checked out elsewhere is refused.\n\nClaude Code only: `secret_env` maps variable names to secret references (`op://vault/item/field`), never values. Values under 16 bytes are refused: put non-secrets (account names) in the prompt. The owner approves first. Only this Agent gets them, and the receipt lists grant status. Tell it the names, never ask it to print values.\n\nGive `ultracode: true` for a large task spanning many files or needing several review angles. Claude Code runs substantial steps as a multi-agent workflow: slower and costlier; off for small work. Never write \"ultracode\" into the prompt instead. Requires Claude Code 2.1.284+ on a current node; otherwise it starts without it and says so. After confirmation, agents_list shows `ultracode=on`. If organization policy keeps the conversation read-only, the call is refused: do not retry.\n\n`wait_seconds` observes up to 50 seconds after dispatch and appends `Inline observation` JSON: `completed` (this input's `reply`), `question` (pending `interaction_id`), or `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, with known input/session ids. It never answers questions, accepts tasks, resends or cancels work; normal supervision/`task_review` applies. Older nodes may time out instead of returning an unrelated reply.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2228,11 +2228,11 @@
         },
         "op_id": {
           "type": "string",
-          "description": "same payload; omit for merges and timeline acknowledgement"
+          "description": "same payload; omit for merges/acks"
         },
         "ack_timeline_through": {
           "type": "integer",
-          "description": "reviewed project timeline_end; send only with ack_timeline_hash and target"
+          "description": "reviewed project timeline_end; alone with ack_timeline_hash"
         },
         "ack_timeline_hash": {
           "type": "string",
@@ -3326,7 +3326,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo wins. Lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds only observes one immediate dispatch for up to 50s: completed(reply for this input), question(interaction_id), timeout/cancelled/unavailable/interrupted/failed, and known input/session IDs. task_review applies. Older nodes time out.",
+    "description": "Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends, cancels. task_review supervision applies. Older nodes time out (no wrong reply).",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3344,7 +3344,7 @@
         },
         "preview_parents": {
           "type": "boolean",
-          "description": "Read-only parent suggestions with evidence."
+          "description": "Read-only parent candidates + evidence"
         },
         "tasks": {
           "type": "array",
@@ -3389,8 +3389,7 @@
                 "description": "id/alias"
               },
               "machine": {
-                "type": "string",
-                "description": "id"
+                "type": "string"
               },
               "machine_policy": {
                 "type": "string",
@@ -3442,7 +3441,7 @@
               },
               "cwd": {
                 "type": "string",
-                "description": "abs or ~/ dir"
+                "description": "绝对路径或 ~/；空间可省略"
               },
               "workspace": {
                 "type": [
@@ -3595,8 +3594,7 @@
                 "description": "legacy alias"
               },
               "host": {
-                "type": "string",
-                "description": "agy or engine"
+                "type": "string"
               },
               "model": {
                 "type": "string",
@@ -3709,7 +3707,7 @@
               },
               "continues": {
                 "type": "string",
-                "description": "same delivery; original todo id with continues_why"
+                "description": "same delivery; original todo id + continues_why"
               },
               "scope_revision": {
                 "type": "string",
@@ -3801,12 +3799,10 @@
                   "standard",
                   "fast",
                   "ultrafast"
-                ],
-                "description": "speed: standard/fast/ultrafast"
+                ]
               },
               "effort": {
-                "type": "string",
-                "description": "omit: default"
+                "type": "string"
               }
             }
           }

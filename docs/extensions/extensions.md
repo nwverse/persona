@@ -1157,6 +1157,11 @@ the scopes. A full-token program, such as the voice program, reads the same reso
   group the history the same way, and a channel that knows the chat type, member count, the owner's days and the reach
   passes them in `signals` (`{"chat": "direct", "owner_days": 3, "reach": "internal"}` is `familiar`; over the route,
   `chat=direct&owner_days=3&reach=internal`).
+- **Internal sources**: an extension granted `style.write` by name may keep a top-level `internal_sources` setting, a
+  list of the sources (channel or connector ids, such as `lark`) the owner says only reach colleagues. The hub reads it
+  for every place it resolves: a place with no reach on one of those channels (Lark's family folds to `lark`) is
+  `internal`, for its own drafts and mentions and for `style.resolve` alike (`docs/assistant/tone-cards.md`,
+  "Internal sources").
 - **Defaults**: the first save into a set without bindings, when the proposal brings none, binds each card by its
   `default_use`: `owner` to the owner, `outward_casual` to `familiar`, `outward_formal` to `large_group` and
   `public_professional`, `outward` to all three; and always no card for Agents. Two cards (casual and formal) rather
