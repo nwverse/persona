@@ -60,12 +60,16 @@ public final class UIPlacementReader {
     public enum Edit: Sendable {
         case setVisibility(UIPlacementVisibility)
         case restoreDefault
+        case setEntryVariant(UIPlacementEntryVariantID)
+        case restoreEntryVariant
     }
 
     public struct Editor: Equatable, Sendable {
         public let status: Status
         public let visibility: UIPlacementVisibility?
         public let hasOverride: Bool
+        public let variants: [UIPlacementEntryVariantID]
+        public let hasVariantOverride: Bool
         public let canRetry: Bool
         public let feedback: Feedback?
     }
@@ -111,6 +115,7 @@ public final class UIPlacementReader {
     @ObservationIgnored private var read: Read?
     @ObservationIgnored private var write: Write?
     @ObservationIgnored private var canRead = false
+    @ObservationIgnored private var entryPresentation = false
     @ObservationIgnored private var refresh: Task<Void, Never>?
     @ObservationIgnored private var save: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
@@ -151,13 +156,15 @@ public final class UIPlacementReader {
         // negotiates support with the addressed assistant independently.
         let supported = privateManager == nil ? hello.canRead : target != nil
         refresh?.cancel()
-        let sameOwner = owner == target
-        if !sameOwner { reset() }
+        // An answer or pending save for a different view cannot be reused after a downgrade.
+        let presentation = privateManager == nil && hello.publicView != nil
+        if owner != target || presentation != entryPresentation { reset() }
+        entryPresentation = presentation
         owner = target
         self.read = owner == nil ? nil : read
         self.write = owner == nil ? nil : write
         canRead = supported
-        if sameOwner, status == .saving, canRead {
+        if status == .saving, canRead {
             readAfterSave = true
             return nil
         }
@@ -194,6 +201,7 @@ public final class UIPlacementReader {
         read = nil
         write = nil
         canRead = false
+        entryPresentation = false
         pendingRevision = nil
         readAfterSave = false
         feedback = nil
@@ -210,8 +218,9 @@ public final class UIPlacementReader {
         let unavailable = id != nil ? entry == nil : isOrdered && editable?.isEmpty != false
         return Editor(status: status == .ready && (write == nil || unavailable) ? .readOnly : status,
                       visibility: id.flatMap { projection(in: region)?.visibility(of: $0) },
-                      hasOverride: id == nil ? editable?.values.contains { $0.hasOverride || $0.hasOrderOverride } == true
+                      hasOverride: id == nil ? editable?.values.contains { $0.hasOverride || $0.hasOrderOverride || $0.hasVariantOverride } == true
                           : entry?.hasOverride == true,
+                      variants: entry?.variants ?? [], hasVariantOverride: entry?.hasVariantOverride == true,
                       canRetry: status == .unavailable && canRead,
                       feedback: feedback)
     }
@@ -242,6 +251,13 @@ public final class UIPlacementReader {
         case .restoreDefault:
             guard entry.hasOverride else { return }
             operations = [.clearOverride(UIPlacementClearOverride(target: target, leaf: .visibility))]
+        case .setEntryVariant(let variant):
+            guard entry.variants.contains(variant) else { return }
+            operations = adoption(in: region, editing: id, document: document)
+                + [.setEntryVariant(.init(target: target, variant: variant))]
+        case .restoreEntryVariant:
+            guard entry.hasVariantOverride else { return }
+            operations = [.clearOverride(.init(target: target, leaf: .entryVariant))]
         }
 
         await apply(operations)
@@ -282,6 +298,7 @@ public final class UIPlacementReader {
             let target = target(id, in: region)
             var result: [UIPlacementOp] = []
             if entry?.hasOverride == true { result.append(.clearOverride(.init(target: target, leaf: .visibility))) }
+            if entry?.hasVariantOverride == true { result.append(.clearOverride(.init(target: target, leaf: .entryVariant))) }
             if entry?.hasOrderOverride == true { result.append(.clearOverride(.init(target: target, leaf: .order))) }
             return result
         }
@@ -400,12 +417,13 @@ public final class UIPlacementReader {
 
     private func snapshot(_ data: Data, for owner: UIPlacementOwnerRef,
                           using recommendation: UIPlacementRecommendation? = nil) async throws -> Snapshot {
-        try await Self.decode(data, for: owner, using: recommendation, scope: scope, regions: regions)
+        try await Self.decode(data, for: owner, using: recommendation, scope: scope, regions: regions,
+                              entryPresentation: entryPresentation)
     }
 
     @concurrent private static func decode(_ data: Data, for owner: UIPlacementOwnerRef,
                                            using recommendation: UIPlacementRecommendation?, scope: AppleUIPlacementScope,
-                                           regions: [UIPlacementRegion]) async throws -> Snapshot {
+                                           regions: [UIPlacementRegion], entryPresentation: Bool) async throws -> Snapshot {
         let document: Document
         if let recommendation {
             let receipt = try JSON.decoder.decode(UIPlacementReceipt.self, from: data)
@@ -419,10 +437,11 @@ public final class UIPlacementReader {
         var projections: [UIPlacementRegionID: UIPlacementProjection] = [:]
         var entries: [UIPlacementRegionID: [UIPlacementID: UIPlacementProjection.EditEntry]] = [:]
         for region in regions {
-            projections[region.id] = UIPlacementProjection(layout: document.layout, recommendation: document.recommendation,
-                                                           scope: scope, region: region)
-            entries[region.id] = UIPlacementProjection.editEntries(layout: document.layout, recommendation: document.recommendation,
-                                                                  scope: scope, region: region)
+            let projection = UIPlacementProjection(layout: document.layout, recommendation: document.recommendation,
+                                                   scope: scope, region: region, entryPresentation: entryPresentation)
+            projections[region.id] = projection
+            entries[region.id] = projection.editEntries(layout: document.layout, recommendation: document.recommendation,
+                                                        scope: scope, region: region)
         }
         return Snapshot(document: document, projections: projections, entries: entries)
     }
