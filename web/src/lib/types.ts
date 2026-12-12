@@ -1554,7 +1554,7 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** The background supervisor's conversation (#4927, lib/background-supervisor.ts): its session id once the hub made
    *  it; absent before that and from an older hub. Read-only. */
   background_supervisor?: string;
-  /** Unified experimental To-dos & Tasks Labs toggle (#14538, #14584); off by default and absent from older hubs. */
+  /** Compatibility signal for managers using the unified to-do projection. */
   todos_v2?: boolean;
   /** Task Kernel Labs toggle (#19908). On by default and absent from older hubs. */
   tasks_kernel?: boolean;
@@ -1570,7 +1570,7 @@ export interface AssistantInfo extends TodoReadMetadata {
   todos_v2_quiet_hours?: string;
   /** Digest batching window in minutes (0, 30, 60, or 120) for non-urgent notifications under todos_v2 (#16433). */
   todos_v2_digest_window_minutes?: TodosV2DigestWindowMinutes;
-  /** Unified experimental Integrations & Extensions Labs toggle (#14802, #14805); off by default and absent from older hubs. */
+  /** Older managers may not support editing channel routes. */
   integrations_v2?: boolean;
   /** Experimental chat timeline highlights Labs toggle (#18813, #18863); off by default and absent from older hubs. */
   timeline_highlights?: boolean;
@@ -1578,8 +1578,6 @@ export interface AssistantInfo extends TodoReadMetadata {
   collaboration_roles?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
-  /** Legacy Settings preview value that older hubs can still include in their profiles. */
-  settings_v2?: boolean;
   /** Visual answer density preference: "auto" (default), "compact", or "text_only". */
   visual_answers_density?: "auto" | "compact" | "text_only";
   /** Phase 1 borderless container & semantic `--p-*` theme injection Lab toggle; off by default. */

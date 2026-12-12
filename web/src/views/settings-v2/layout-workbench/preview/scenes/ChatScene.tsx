@@ -3,11 +3,10 @@
 // with zero network, storage, or timer side effects.
 import { t } from "../../../../../i18n";
 import type { TurnCost, UsageSummary } from "../../../../../lib/turn-cost";
-import type { UIPlacementVisibility } from "../../../../../lib/ui-placements-wire";
 import { IconButton, Menu, Pill, cx, useMenu, type MenuItem } from "../../../../../ui/atoms";
 import { Icon } from "../../../../../ui/icons";
 import { ChatHeaderActions } from "../../../../chat/ChatHeaderActions";
-import { CONVERSATION_TASKS, resolveChatHeaderPlacement } from "../../../../chat/conversation-header-placements";
+import { isHeaderPlacementID, resolveConversationHeaderPlacements } from "../../../../chat/conversation-header-placements";
 import { ModelPill } from "../../../../chat/ModelPill";
 import { TurnUsageDetails } from "../../../../chat/TurnUsageDetails";
 import {
@@ -96,62 +95,17 @@ export function ChatScene({
   const pickItem = createPickItem(onSelectItem);
   const shown = (entry: ReturnType<typeof entryOf>) => isEntryShown(entry, showHidden);
 
-  // Resolve the live migrated `core/conversation.tasks` entry through the exact production helper
-  // `resolveChatHeaderPlacement` + `<ChatHeaderActions />` (#28913).
-  const tasksEntry = chatHeaderRegion.items.find((entry) => entry.item.id === CONVERSATION_TASKS);
-  const tasksVisibility: UIPlacementVisibility = tasksEntry?.visibility ?? (formFactor === "compact" ? "more" : "pinned");
-  const tasksProjected = {
-    compact: formFactor === "compact" ? tasksVisibility : ("more" as UIPlacementVisibility),
-    regular: formFactor === "regular" ? tasksVisibility : ("pinned" as UIPlacementVisibility),
-  };
-  const resolvedTasks = resolveChatHeaderPlacement(
+  const header = resolveConversationHeaderPlacements(
     chatLogicalWidth,
-    tasksVisibility === "hidden" && !showHidden
-      ? undefined
-      : {
-          id: CONVERSATION_TASKS,
-          checked: focusedItemId === CONVERSATION_TASKS,
-          onSelect: () => {
-            const anchor = document.querySelector<HTMLElement>(`[data-ui-placement="${CONVERSATION_TASKS}"]`) ?? headerMoreMenu.anchor;
-            onSelectItem("core/conversation.header", CONVERSATION_TASKS, anchor);
-          },
-        },
-    tasksVisibility === "hidden" && showHidden
-      ? { compact: "pinned", regular: "pinned" }
-      : tasksProjected,
+    chatHeaderRegion.items.flatMap(({ item }) => isHeaderPlacementID(item.id)
+      ? [{ id: item.id, label: t(item.titleKey), icon: item.icon, onSelect: () => {} }]
+      : []),
+    chatHeaderRegion.headerPlacements,
   );
-
-  // Other header controls follow the same logical width threshold (< 640px folds secondary controls into ⋯).
-  const otherHeaderItems = chatHeaderRegion.items.filter((entry) => entry.item.id !== CONVERSATION_TASKS);
-  const headerSplit = visibleForBar(
-    otherHeaderItems,
-    showHidden,
-    chatHeaderRegion.limit !== undefined && chatHeaderRegion.limit > 0
-      ? Math.max(0, chatHeaderRegion.limit - (resolvedTasks.toolbar ? 1 : 0))
-      : chatHeaderRegion.limit === 0
-        ? 0
-        : undefined,
+  const headerItem = (id: string) => entryOf(chatHeaderRegion, id)!;
+  const headerOverflowMenuItems: MenuItem[] = makeMenuItems(
+    "core/conversation.header", header.overflow.map((action) => headerItem(action.key)), onSelectItem, headerMoreMenu.anchor,
   );
-  const compactHeader = resolvedTasks.compact;
-  const exposedOtherHeader = compactHeader ? [] : headerSplit.exposed;
-  const overflowOtherHeader = compactHeader ? [...headerSplit.exposed, ...headerSplit.overflow] : headerSplit.overflow;
-
-  const headerOverflowMenuItems: MenuItem[] = [
-    ...resolvedTasks.overflow.map((action) => ({
-      key: action.key,
-      label: action.label,
-      icon: action.icon,
-      checked: action.checked,
-      onSelect: () => onSelectItem("core/conversation.header", action.key, headerMoreMenu.anchor),
-    })),
-    ...makeMenuItems("core/conversation.header", overflowOtherHeader, onSelectItem, headerMoreMenu.anchor),
-  ];
-
-  const exposedHeaderIds = [
-    ...(resolvedTasks.toolbar ? [resolvedTasks.toolbar.key] : []),
-    ...exposedOtherHeader.map((e) => e.item.id),
-  ];
-  const overflowHeaderIds = headerOverflowMenuItems.map((m) => m.key);
 
   const headerCompactStyle = chatHeaderRegion.variant === "compact";
   const headerStatusStyle = chatHeaderRegion.variant === "status";
@@ -162,22 +116,24 @@ export function ChatScene({
 
   const selectionVisible = selectionRegion.items.filter((e) => e.visibility !== "hidden" || showHidden);
 
-  const composerPinned = composerRegion.items.filter(
-    (e) =>
-      e.item.id !== "protected/composer.send" &&
-      e.item.id !== "core/composer.open-attachments" &&
-      e.item.id !== "core/composer.model" &&
-      e.item.id !== "core/composer.permission-mode" &&
-      e.item.id !== "core/composer.context-meter" &&
-      (e.visibility === "pinned" || (showHidden && e.visibility === "hidden")),
-  );
-  const composerModel = composerRegion.items.find((e) => e.item.id === "core/composer.model");
-  const composerAttach = composerRegion.items.find((e) => e.item.id === "core/composer.open-attachments");
-  const composerPermission = composerRegion.items.find((e) => e.item.id === "core/composer.permission-mode");
-  const composerContextMeter = composerRegion.items.find((e) => e.item.id === "core/composer.context-meter");
-  const composerMenuEntries = composerRegion.items.filter(
-    (e) => e.visibility === "more" || (showHidden && e.visibility === "hidden" && e.item.defaultVisibility === "more"),
-  );
+  const composer = composerRegion.composerActions!;
+  const composerItem = (id: string) => entryOf(composerRegion, id)!;
+  const composerAttach = composerItem("core/composer.open-attachments");
+  const composerPermission = composerItem("core/composer.permission-mode");
+  const composerContextMeter = composerItem("core/composer.context-meter");
+  const composerPinned = composer.toolbarOrder.map(composerItem);
+  const composerMenuEntries = [
+    ...composer.overflowToolbarOrder,
+    ...composer.plusMenuOrder.filter((id) => composer.visibility[id] === "more"),
+  ].map(composerItem);
+  if (showHidden) {
+    for (const id of composer.order) {
+      if (composer.visibility[id] !== "hidden") continue;
+      const entry = composerItem(id);
+      if (entry.item.defaultVisibility === "more") composerMenuEntries.push(entry);
+      else if (id === "core/composer.model" || id === "module/voice/dictation") composerPinned.push(entry);
+    }
+  }
   const composerPlusItems = makeMenuItems("core/composer.actions", composerMenuEntries, onSelectItem, composerPlusMenu.anchor);
 
   const chromeNavRail = entryOf(chatChromeRegion, "core/conversation.nav-rail");
@@ -206,10 +162,7 @@ export function ChatScene({
   );
 
   const visibleStatusBarEntries = composerStatusBarRegion.items.filter((e) => shown(e));
-  const showStatusContextMeter = Boolean(
-    composerContextMeter &&
-      (composerContextMeter.visibility === "pinned" || (showHidden && composerContextMeter.visibility === "hidden")),
-  );
+  const showStatusContextMeter = composer.showContextMeter || (showHidden && composerContextMeter.visibility === "hidden");
   const showStatusBarRow = visibleStatusBarEntries.length > 0 || showStatusContextMeter;
 
   return (
@@ -228,8 +181,8 @@ export function ChatScene({
           )}
           data-testid="uil-preview-chat-header"
           data-logical-width={String(chatLogicalWidth)}
-          data-header-exposed-ids={exposedHeaderIds.join(",")}
-          data-header-overflow-ids={overflowHeaderIds.join(",")}
+          data-header-exposed-ids={header.toolbar.map((action) => action.key).join(",")}
+          data-header-overflow-ids={header.overflow.map((action) => action.key).join(",")}
         >
           <div className="flex min-w-0 flex-1 items-center gap-2">
             {formFactor === "compact" && (
@@ -249,21 +202,22 @@ export function ChatScene({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            {resolvedTasks.toolbar && (
+            {header.toolbar.map((action) => (
               <div
-                data-ui-placement={CONVERSATION_TASKS}
-                data-ui-focused={focusedItemId === CONVERSATION_TASKS ? "true" : undefined}
-                data-ui-ghost={showHidden && tasksVisibility === "hidden" ? "true" : undefined}
+                key={action.key}
+                data-ui-placement={action.key}
+                data-ui-focused={focusedItemId === action.key ? "true" : undefined}
+                onClick={pickItem("core/conversation.header", action.key)}
               >
-                <ChatHeaderActions action={resolvedTasks.toolbar} />
+                <ChatHeaderActions action={action} />
               </div>
-            )}
-            {exposedOtherHeader.map((entry) => (
+            ))}
+            {showHidden && Array.from(header.hiddenIds, headerItem).map((entry) => (
               <div
                 key={entry.item.id}
                 data-ui-placement={entry.item.id}
                 data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
-                data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
+                data-ui-ghost="true"
                 onClick={pickItem("core/conversation.header", entry.item.id)}
               >
                 <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} onClick={() => {}} />
@@ -794,11 +748,11 @@ export function ChatScene({
             )}
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1">
-                {composerAttach && (composerAttach.visibility !== "hidden" || showHidden) && (
+                {(composer.showOpenAttachments || showHidden) && (
                   <div
                     data-ui-placement={composerAttach.item.id}
                     data-ui-focused={focusedItemId === composerAttach.item.id ? "true" : undefined}
-                    data-ui-ghost={showHidden && composerAttach.visibility === "hidden" ? "true" : undefined}
+                    data-ui-ghost={!composer.showOpenAttachments ? "true" : undefined}
                   >
                     <IconButton
                       icon="plus"
@@ -812,8 +766,7 @@ export function ChatScene({
                     />
                   </div>
                 )}
-                {composerPermission &&
-                  (composerPermission.visibility === "pinned" || (showHidden && composerPermission.visibility === "hidden")) && (
+                {(composer.showPermissionMode || (showHidden && composerPermission.visibility === "hidden")) && (
                     <button
                       type="button"
                       className="uil-preview-perm-chip"
@@ -842,35 +795,29 @@ export function ChatScene({
               </div>
 
               <div className="flex min-w-0 shrink items-center gap-1">
-                {composerModel && (composerModel.visibility !== "hidden" || showHidden) && (
-                  <div
-                    className={cx("min-w-0", formFactor === "compact" && "max-w-44 overflow-hidden")}
-                    data-ui-placement={composerModel.item.id}
-                    data-ui-focused={focusedItemId === composerModel.item.id ? "true" : undefined}
-                    data-ui-ghost={showHidden && composerModel.visibility === "hidden" ? "true" : undefined}
-                    onClick={pickItem("core/composer.actions", composerModel.item.id)}
-                  >
-                    <ModelPill
-                      current={{
-                        engine: "claude",
-                        provider: "anthropic",
-                        model: formFactor === "compact" ? "Sonnet 4.5" : "Claude Sonnet 4.5",
-                        effort: "high",
-                        launcherName: formFactor === "compact" ? undefined : "Anthropic",
-                      }}
-                      onOpen={() => {}}
-                    />
-                  </div>
-                )}
                 {composerPinned.map((entry) => (
                   <div
                     key={entry.item.id}
+                    className={entry.item.id === "core/composer.model" ? cx("min-w-0", formFactor === "compact" && "max-w-44 overflow-hidden") : undefined}
                     data-ui-placement={entry.item.id}
                     data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
                     data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
                     onClick={pickItem("core/composer.actions", entry.item.id)}
                   >
-                    <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} onClick={() => {}} />
+                    {entry.item.id === "core/composer.model" ? (
+                      <ModelPill
+                        current={{
+                          engine: "claude",
+                          provider: "anthropic",
+                          model: formFactor === "compact" ? "Sonnet 4.5" : "Claude Sonnet 4.5",
+                          effort: "high",
+                          launcherName: formFactor === "compact" ? undefined : "Anthropic",
+                        }}
+                        onOpen={() => {}}
+                      />
+                    ) : (
+                      <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} onClick={() => {}} />
+                    )}
                   </div>
                 ))}
                 <div

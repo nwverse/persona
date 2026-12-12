@@ -135,7 +135,9 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
 - **Names and values**: 1 to 8 variables, environment variable names that are not the computer's, Persona's or the Agent's own
   and that do not change how programs load, run or connect (`PATH`, `HOME`, `LD_*`, `DYLD_*`, `PERSONA_*`, `ANTHROPIC_*`,
   `CLAUDE_*`, `GIT_*`, `XDG_*`, proxies, CA bundles, `EDITOR` and the like); values of 16 bytes to 16 KiB, so they can be told
-  apart from ordinary text where they are hidden. Not on Windows yet.
+  apart from ordinary text where they are hidden. Not on Windows yet. A shorter value (an account name, a short PIN) is
+  refused with `too_short` once it is fetched, after the approval, and nothing starts: `secret_env` is only for secrets, so
+  a value that is not secret, such as the account name, goes in the prompt (#30248).
 - **Hidden in what the computer sends**: from staging on, the node process (every connection it makes to its manager, so a
   reconnect keeps them) replaces each value with `***` in what it sends: inside every JSON string value (transcript items,
   live text, screens, text files read from the computer, cards and their tool input, and the Agent's own requests to Persona,
@@ -151,6 +153,20 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
   (as the node's queue of events kept while its manager is away does, before they are sent). Go cannot reliably wipe memory:
   the node zeroes the copies it holds when they are no longer needed, but other copies may stay in its memory until it is
   reused.
+- **Into a browser page from the Agent**: the values reach the Agent's own process tree only. `ego-browser nodejs` runs its
+  script in a Node.js runtime that ego lite manages, not as a child of the caller, so `process.env` there does not have
+  them, in normal mode or with `--session` (#30256). To sign in to a site, prefer the assistant's own `browser_run` with
+  `page.fill(target, {secret})` ("Filling a page in the browser" below): the value never enters a script. When an Agent
+  must type it itself, it hands the value over on the script's stdin, never on a command line (visible in `ps`) or in a
+  file left behind, and the script never prints it:
+
+  ```sh
+  { node -e 'process.stdout.write("const PW = " + JSON.stringify(process.env.SITE_PASSWORD) + ";\n")'; cat fill.js; } \
+    | ego-browser nodejs
+  ```
+
+  `fill.js` uses `PW` (for example `await page.keyboard.type(PW)`). The node hides the value in what it sends, but not in
+  ego's own records or the Agent's transcript file, so a script that logs it leaks it.
 
 ## Filling a page in the browser
 
@@ -192,15 +208,15 @@ await page.click("text=Verify");
   stand in for each other.
 - **Outside the script's process**: ego runs the script in Node.js, which can run anything on the Mac, so the value never
   goes into that process. `page.fill(target, {secret})` focuses the target, marks it and asks the node over a socket of
-  the call's own; the node fills it from an ego process of its own: the field's document (a frame of the same site
-  included, never one of another site) and the top document must both be the approved site exactly, and the field an
+  the call's own; the node fills it from an ego process of its own: the field's document (a frame of the same origin
+  included, never one of another origin, even on the same site) and the top document must both be the approved origin exactly, and the field an
   `<input>` whose type fits the kind (`concealed` a password field only; a code text, tel, number or password; `text`
   text, email or tel). Refusals name what was wrong, never a value.
 - **Restricted while it runs**: the script's `page`, `task` and `taskSpace` keep navigation, waits, clicks, plain typing,
   selects and snapshots; `evaluate`, `waitForFunction`, `cdp`, `fetch`, `events`, `screenshot`, drag and drop, file
   choosers, clipboard paste and key chords with a modifier are refused (`browser_secret_mode`), on every page the task gives.
 - **Emptied at the end**: when the script ends (or fails, or times out) an ego process of the node's empties every field a
-  secret went into, in every page of the task space and their same-site frames, then takes the screenshot the call
+  secret went into, in every page of the task space and their same-origin frames, then takes the screenshot the call
   returns. Fill and submit in one call. A clearing that does not finish is done again before the conversation's next call,
   which runs restricted until it does.
 - **Hidden in what comes back**: the result, the console output, the page's address and title and any snapshot have the
@@ -214,7 +230,9 @@ state, a heap snapshot) or what the site reflects, and send it anywhere; transfo
 (reversed, split, character codes) pass the scrubbing, and a screenshot shows text a site echoes elsewhere. The
 restrictions shut the direct and accidental paths, not a sandbox. A site that matches the item's websites and is itself
 compromised gets the value, as with any password manager; a one-time code goes stale on a slow page or a clock a whole
-period off (retry). Codes split over one box per digit are not filled.
+period off (retry). Codes split over one box per digit are not filled. A sign-in form served from another origin inside an
+iframe is refused even when that origin is on the item's websites: Apple's web sign-in, whose form comes from its own
+sign-in host on every Apple site, cannot be filled this way yet (#30246).
 
 ## Filling an app
 
