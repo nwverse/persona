@@ -1,0 +1,31 @@
+package assistant
+
+import (
+	"context"
+	"time"
+)
+
+// The Service's side of the bounds on a model's tool's node calls (tool_node_wait.go): the tests' own waits (the
+// field toolNodeWait), the computer's name and its node's last report, and the names service.go and tools.go read.
+
+// errNodeSilent is the cause of a bounded tool node call's deadline.
+var errNodeSilent = errToolNodeSilent
+
+// nodeSilentError is a tool's node call that ran out of its bound while the caller still waited.
+type nodeSilentError = silentNodeError
+
+// toolNodeContext is ctx bounded for a tool's call of method, and whether it was.
+func (s *Service) toolNodeContext(ctx context.Context, method string) (context.Context, context.CancelFunc, bool) {
+	return boundToolNode(ctx, method, s.toolNodeWait)
+}
+
+// nodeSilent is the error for a bounded node call to device that ran out of its time.
+func (s *Service) nodeSilent(device, method string, err error) error {
+	lastReport := time.Duration(-1) // none known
+	if s.devs != nil {
+		if _, sample, _ := s.devs.MachineResources(device); sample != nil && sample.T > 0 {
+			lastReport = max(time.Since(time.Unix(sample.T, 0)), 0)
+		}
+	}
+	return newSilentNodeError(err, s.machineName(device), method, s.toolNodeWait, lastReport)
+}

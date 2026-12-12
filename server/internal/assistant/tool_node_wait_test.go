@@ -118,23 +118,23 @@ func TestNodeSilentErrorSaysTheLastReport(t *testing.T) {
 // send that resumes a closed agent waits minutes).
 func TestToolNodeContextBounds(t *testing.T) {
 	plain := context.Background()
-	if _, cancel, bounded := toolNodeContext(plain, DeviceSessionItems); bounded {
+	if _, cancel, bounded := boundToolNode(plain, DeviceSessionItems, nil); bounded {
 		cancel()
 		t.Fatal("a call that is not a tool's was bounded")
 	}
 	tool := asToolCall(plain)
-	if _, cancel, bounded := toolNodeContext(tool, DeviceSessionStart); bounded {
+	if _, cancel, bounded := boundToolNode(tool, DeviceSessionStart, nil); bounded {
 		cancel()
 		t.Fatal("an agent's start was bounded")
 	}
-	ctx, cancel, bounded := toolNodeContext(tool, DeviceSessionItems)
+	ctx, cancel, bounded := boundToolNode(tool, DeviceSessionItems, nil)
 	defer cancel()
 	if d, ok := ctx.Deadline(); !bounded || !ok || time.Until(d) > toolNodeWait[DeviceSessionItems] {
 		t.Fatalf("session.items: bounded=%v deadline=%v", bounded, d)
 	}
 	long, lcancel := context.WithTimeout(tool, 5*time.Minute)
 	defer lcancel()
-	if got, c, bounded := toolNodeContext(long, DeviceSessionSend); bounded || got != long {
+	if got, c, bounded := boundToolNode(long, DeviceSessionSend, nil); bounded || got != long {
 		c()
 		t.Fatal("a tool's own longer deadline was cut short")
 	}

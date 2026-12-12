@@ -26,7 +26,7 @@ func isToolCall(ctx context.Context) bool { v, _ := ctx.Value(toolCallKey{}).(bo
 
 // toolNodeWait is how long a tool's call of each node method waits for the node's answer. Methods not listed are not
 // bounded here (an agent's start, a worktree, a launcher check: they take as long as they take, and their tools bound
-// them where they need to). A var so tests shorten it.
+// them where they need to). Tests pass a map of their own instead (toolNodeWaitFor).
 var toolNodeWait = map[string]time.Duration{
 	DeviceSessionItems:  20 * time.Second, // agent_read: reading a transcript
 	DeviceSessionSend:   60 * time.Second, // agent_send to a running agent: the node types it in or queues it
@@ -36,49 +36,56 @@ var toolNodeWait = map[string]time.Duration{
 	DeviceSessionRename: 20 * time.Second,
 }
 
-// errNodeSilent is the cause of a bounded tool node call's deadline.
-var errNodeSilent = errors.New("node did not answer")
+// errToolNodeSilent is the cause of a bounded tool node call's deadline.
+var errToolNodeSilent = errors.New("node did not answer")
 
-// toolNodeContext is ctx bounded for a tool's call of method, and whether it was.
-func toolNodeContext(ctx context.Context, method string) (context.Context, context.CancelFunc, bool) {
-	return (*Service)(nil).toolNodeContext(ctx, method)
-}
-
-func (s *Service) toolNodeWaitFor(method string) (time.Duration, bool) {
-	if s != nil && s.toolNodeWait != nil {
-		wait, ok := s.toolNodeWait[method]
+// toolNodeWaitFor is how long a tool's call of method waits: waits' entry when waits is not nil (a test's), else
+// toolNodeWait's; false when the method is not bounded.
+func toolNodeWaitFor(method string, waits map[string]time.Duration) (time.Duration, bool) {
+	if waits != nil {
+		wait, ok := waits[method]
 		return wait, ok
 	}
 	wait, ok := toolNodeWait[method]
 	return wait, ok
 }
 
-func (s *Service) toolNodeContext(ctx context.Context, method string) (context.Context, context.CancelFunc, bool) {
+// boundToolNode is ctx bounded for a tool's call of method, and whether it was; waits is read as toolNodeWaitFor
+// reads it.
+func boundToolNode(ctx context.Context, method string, waits map[string]time.Duration) (context.Context, context.CancelFunc, bool) {
 	if !isToolCall(ctx) {
 		return ctx, func() {}, false
 	}
-	wait, ok := s.toolNodeWaitFor(method)
+	wait, ok := toolNodeWaitFor(method, waits)
 	if !ok {
 		return ctx, func() {}, false
 	}
 	if _, has := ctx.Deadline(); has {
 		return ctx, func() {}, false // the tool's own code chose how long
 	}
-	cctx, cancel := context.WithTimeoutCause(ctx, wait, errNodeSilent)
+	cctx, cancel := context.WithTimeoutCause(ctx, wait, errToolNodeSilent)
 	return cctx, cancel, true
 }
 
-// nodeSilentError is a tool's node call that ran out of its bound while the caller still waited. It unwraps to the
+// silentNodeError is a tool's node call that ran out of its bound while the caller still waited. It unwraps to the
 // call's own error (context.DeadlineExceeded, or rpc.ErrNotSent when not even the request went out), so what reads a
 // send's outcome tells the two apart as before; sendUnknown counts it as a send that may have arrived.
-type nodeSilentError struct {
+type silentNodeError struct {
 	err             error
 	machine, method string
 	wait            time.Duration
 	lastReport      time.Duration // since the node's last resource sample; < 0: none known
 }
 
-func (e *nodeSilentError) Error() string {
+// newSilentNodeError is the error for a bounded node call of method to machine (the computer's name) that ran out of
+// its time, waits read as toolNodeWaitFor reads it; lastReport is the time since the node's last resource sample, < 0
+// when none is known.
+func newSilentNodeError(err error, machine, method string, waits map[string]time.Duration, lastReport time.Duration) *silentNodeError {
+	wait, _ := toolNodeWaitFor(method, waits)
+	return &silentNodeError{err: err, machine: machine, method: method, wait: wait, lastReport: lastReport}
+}
+
+func (e *silentNodeError) Error() string {
 	last := "no report from it is known"
 	if e.lastReport >= 0 {
 		last = "its last report was " + roundAge(e.lastReport) + " ago"
@@ -92,7 +99,7 @@ func (e *nodeSilentError) Error() string {
 		"go on without it or try again later", e.machine, roundAge(e.wait), last, what)
 }
 
-func (e *nodeSilentError) Unwrap() error { return e.err }
+func (e *silentNodeError) Unwrap() error { return e.err }
 
 // roundAge is a duration as a person reads it: seconds under two minutes, else minutes, else hours.
 func roundAge(d time.Duration) string {
@@ -103,16 +110,4 @@ func roundAge(d time.Duration) string {
 		return fmt.Sprintf("%d min", int(d.Round(time.Minute)/time.Minute))
 	}
 	return fmt.Sprintf("%d h", int(d.Round(time.Hour)/time.Hour))
-}
-
-// nodeSilent is the error for a bounded node call to device that ran out of its time.
-func (s *Service) nodeSilent(device, method string, err error) error {
-	wait, _ := s.toolNodeWaitFor(method)
-	e := &nodeSilentError{err: err, machine: s.machineName(device), method: method, wait: wait, lastReport: -1}
-	if s.devs != nil {
-		if _, sample, _ := s.devs.MachineResources(device); sample != nil && sample.T > 0 {
-			e.lastReport = max(time.Since(time.Unix(sample.T, 0)), 0)
-		}
-	}
-	return e
 }
