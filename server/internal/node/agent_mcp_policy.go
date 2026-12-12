@@ -150,7 +150,9 @@ func loadAgentMCPolicyConfig(path, home string) (agentMCPolicyFileConfig, error)
 	if len(data) > maxAgentMCPolicyBytes {
 		return cfg, fmt.Errorf("%s is too large", path)
 	}
-	if err := json.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(&cfg); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&cfg); err != nil {
 		return cfg, err
 	}
 	if err := normalizeAgentMCPPolicy(&cfg.Default); err != nil {
