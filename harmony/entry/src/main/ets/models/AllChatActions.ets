@@ -4,6 +4,7 @@ import { memberKey, memberRowKey, reportedTags, sameTags, tagsStillMatch, withCo
 import type { RosterMembershipRead } from './ConversationMembership';
 import type { HubRepository } from './HubRepository';
 import type { MutationRecord } from './MutationStore';
+import { HttpFailure } from '../platform/HubTransport';
 import { GROUP_COLORS, GROUPS_MAX, groupNameError, makeConversationGroup, movedConversationTags, readConversationGroups } from '../core/ConversationGroups.ts';
 import type { ConversationGroup, GroupColor } from '../core/ConversationGroups.ts';
 import { generateClientUuidV4 } from '../core/PinnedProgressModel.ts';
@@ -347,15 +348,24 @@ export class ConversationGroupActions {
   private async groupReceipts(owner: GroupOwner, valid: () => boolean): Promise<MutationRecord[]> {
     const journal = owner.repo.mutations;
     const unknown: MutationRecord[] = [];
-    if (!journal || !owner.manager || !owner.client.features.includes('client_ops')) return unknown;
+    if (!journal || !owner.manager) return unknown;
     for (const record of journal.blocked()) {
       const groupRoute = record.method === 'POST' ? record.path === groupRenamePath :
         record.method === 'PUT' && (record.path === groupSettingsWritePath ||
           /^\/api\/v1\/assistant\/conversations\/[^/?#]+\/group$/.test(record.path));
-      if (!groupRoute || (record.state !== 'unknown' && !record.confirmedPending)) continue;
+      if (!groupRoute || (record.manager && record.manager !== owner.manager) ||
+        (record.state !== 'unknown' && !record.confirmedPending)) continue;
       const current = (): boolean => valid() && journal.record(record.id) === record &&
         (record.state === 'unknown' || record.confirmedPending);
       if (!current()) continue;
+      // Offline dispatch can leave no Hub row. A conditional profile read can
+      // retire an uncertain local write, never an in-flight or confirmed pending one.
+      const reviewable = (): boolean => current() && record.state === 'unknown' &&
+        !record.confirmedPending && !record.requiresReceipt;
+      if (!owner.client.features.includes('client_ops')) {
+        if (reviewable()) unknown.push(record);
+        continue;
+      }
       try {
         const result = await owner.request('/api/v1/ops/' + encodeURIComponent(record.id), 'GET', {}, current);
         if (!current()) continue;
@@ -368,7 +378,9 @@ export class ConversationGroupActions {
           await journal.finish(record, state, current);
         }
         if (state === 'unknown' && current()) unknown.push(record);
-      } catch (_) { /* A missing or unreadable receipt still blocks its own route. */ }
+      } catch (error) {
+        if (error instanceof HttpFailure && error.status === 404 && reviewable()) unknown.push(record);
+      }
     }
     if (valid()) owner.client.unresolvedWrites = journal.blocked();
     return unknown;

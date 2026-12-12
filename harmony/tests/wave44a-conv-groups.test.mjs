@@ -257,6 +257,82 @@ test('only a fresh read after an unknown group receipt releases the persisted ro
   });
 });
 
+test('a forgotten or unavailable receipt only releases the same manager group after a fresh conditional profile', async t => {
+  for (const mode of ['404', 'no client_ops']) await t.test(mode, async () => {
+    const { client, actions, snapshot } = await fixture();
+    const saved = new Map(), requests = [];
+    let profile = 'failed', receipt = 404, sends = 0;
+    client.features = mode === '404' ? ['client_ops'] : [];
+    client.profile.manager = '';
+    client.rosterDefaultId = 'desk';
+    client.operationBlocked = path => client.unresolvedWrites.some(r => r.path === path);
+    const connect = async () => {
+      const local = { get: async k => saved.get(k) || '', put: async (k, v) => saved.set(k, v), remove: async k => saved.delete(k) };
+      const transport = { async request(url, method, body, id) {
+        requests.push([url, method]);
+        if (method !== 'GET') {
+          sends++;
+          if (sends === 1) throw new HttpFailure(503, 'assistant_offline', true, false);
+          assert.deepEqual(JSON.parse(body).expected_conversation_groups, [one]);
+          return JSON.stringify({ ok: true, changed: true });
+        }
+        if (url.startsWith('/api/v1/ops/')) throw new HttpFailure(receipt, 'no_operation', false, false);
+        if (profile === 'failed') throw new Error('not connected');
+        return JSON.stringify({ manager: profile === 'wrong' ? 'other' : client.rosterDefaultId,
+          conversation_groups_conditional: profile !== 'legacy', conversation_groups: [one], conversations: [] });
+      } };
+      const repo = new HubRepository({ managerId: '', hubId: 'hub' }, local,
+        () => { client.unresolvedWrites = repo.mutations.blocked(); }, '', transport);
+      await repo.mutations.load();
+      client.unresolvedWrites = repo.mutations.blocked();
+      client.repo = () => repo;
+      actions.bind(client); await nextTurn();
+      return repo.mutations;
+    };
+    profile = 'ok';
+    const first = await connect();
+    assert.equal(await actions.create(snapshot(), 'Next', 'green'), 'result_unknown');
+    const id = first.blocked()[0].id;
+    const pending = await first.begin(renamePath, 'POST', '', '44000000-0000-4000-8000-000000000048');
+    await first.finish(pending, 'pending');
+    const unrelated = await first.begin('/api/v1/sessions/box/1/messages', 'POST', '', '44000000-0000-4000-8000-000000000049');
+    await first.finish(unrelated, 'unknown');
+    profile = 'failed';
+    client.rosterDefaultId = 'other';
+    profile = 'ok';
+    const switched = await connect();
+    assert.equal(switched.record(id).state, 'unknown', 'another default manager cannot acknowledge this edit');
+    client.rosterDefaultId = 'desk';
+    profile = 'failed';
+    const journal = await connect();
+    assert.equal(journal.record(id).manager, 'desk');
+    for (profile of ['failed', 'legacy', 'wrong']) {
+      await actions.refresh(actions.owner);
+      assert.equal(journal.record(id).state, 'unknown');
+    }
+    profile = 'ok';
+    if (mode === '404') {
+      receipt = 503;
+      await actions.refresh(actions.owner);
+      assert.equal(journal.record(id).state, 'unknown', 'a transport failure is not a missing receipt');
+      receipt = 404;
+    }
+    const start = requests.length;
+    assert.equal(await actions.refresh(actions.owner), true);
+    assert.equal(journal.record(id).state, 'checked');
+    assert.equal(client.operationBlocked(listPath), false);
+    assert.equal(journal.record(pending.id).state, 'pending');
+    assert.equal(journal.record(unrelated.id).state, 'unknown');
+    assert.equal(sends, 1);
+    assert.equal(requests.slice(start).some(([url]) => url === '/api/v1/ops/' + id), mode === '404');
+    if (mode !== '404') assert.equal(requests.some(([url]) => url.startsWith('/api/v1/ops/')), false);
+    const restored = await connect();
+    assert.equal(restored.record(id).state, 'checked');
+    assert.equal(await actions.create(snapshot(), 'Next', 'green'), '');
+    assert.equal(sends, 2);
+  });
+});
+
 test('every group route passes its exact snapshot, manager and own stable v4 ID through the real repository and journal', async () => {
   const { client, actions, target, snapshot } = await fixture();
   const calls = [];
