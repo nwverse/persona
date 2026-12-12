@@ -70,24 +70,35 @@ export struct ReviewCenterPage {
 
   private alive: boolean = false;
   private releaseStore: (() => void) | undefined = undefined;
+  private snapshotOnShow: string = '';
+  private snapshotScope: string = '';
 
   aboutToAppear(): void {
     this.alive = true;
-    this.nowMs = Date.now();
-    this.releaseStore = this.store.attach(this.model);
-    if (this.initialSnapshotId) {
-      void this.openSnapshot(this.initialSnapshotId);
-    } else {
-      this.store.closeShare();
-      void this.store.refreshList(this.model);
-    }
+    this.snapshotOnShow = this.initialSnapshotId;
+    this.snapshotScope = this.model.scope();
+    this.setPageVisible(true);
   }
 
   aboutToDisappear(): void {
     this.alive = false;
-    if (this.releaseStore) {
-      this.releaseStore();
+    this.setPageVisible(false);
+  }
+
+  private setPageVisible(visible: boolean): void {
+    if (!visible) {
+      this.releaseStore?.();
       this.releaseStore = undefined;
+      return;
+    }
+    if (!this.alive || this.releaseStore) return;
+    this.nowMs = Date.now();
+    this.releaseStore = this.store.attach(this.model, true);
+    if (this.snapshotOnShow && this.snapshotScope === this.model.scope()) {
+      void this.openSnapshot(this.snapshotOnShow);
+    } else {
+      this.snapshotOnShow = '';
+      void this.store.refreshList(this.model);
     }
   }
 
@@ -97,6 +108,9 @@ export struct ReviewCenterPage {
   }
 
   private async openSnapshot(id: string): Promise<void> {
+    if (!this.store.ownsDetailPage(this.releaseStore)) return;
+    this.snapshotOnShow = id;
+    this.snapshotScope = this.model.scope();
     this.nowMs = Date.now();
     this.sectionFilter = '';
     this.activeThreadId = '';
@@ -111,6 +125,8 @@ export struct ReviewCenterPage {
   }
 
   private backToList(): void {
+    if (!this.store.ownsDetailPage(this.releaseStore)) return;
+    this.snapshotOnShow = '';
     this.activeThreadId = '';
     this.replyDraft = '';
     this.noteDraft = '';
@@ -214,7 +230,8 @@ export struct ReviewCenterPage {
   }
 
   private confirmRevoke(snapshot: ReviewSnapshotSummary): void {
-    if (this.store.mutating) return;
+    if (!this.alive || !this.store.ownsDetailPage(this.releaseStore) || this.store.mutating || this.store.selectedId !== snapshot.id) return;
+    const model = this.model, generation = model.connectionGeneration(), scope = model.scope(), lease = this.releaseStore;
     try {
       this.getUIContext().showAlertDialog({
         title: tr('review_share_revoke_action'),
@@ -229,12 +246,15 @@ export struct ReviewCenterPage {
           value: tr('review_share_revoke_action'),
           fontColor: Colors.danger,
           action: () => {
-            void this.store.revokeShare(snapshot.id, this.model);
+            if (!this.alive) return;
+            if (!this.store.ownsDetailPage(lease) || this.releaseStore !== lease || this.model !== model ||
+                !model.owns(generation, scope) || this.store.selectedId !== snapshot.id) return;
+            void this.store.revokeShare(snapshot.id, model);
           }
         }
       });
     } catch (_) {
-      void this.store.revokeShare(snapshot.id, this.model);
+      toastCenter.error(tr('review_share_confirm_required'));
     }
   }
 
@@ -1204,7 +1224,7 @@ export struct ReviewCenterPage {
 
       if (this.detailTab === 'open' || this.detailTab === 'all' || this.detailTab === 'resolved') {
         Row({ space: Tokens.spaceS }) {
-          SymbolGlyph($r('sys.symbol.lock_shield')).fontSize('15vp').fontColor([Colors.needs]).accessibilityLevel('no')
+          SymbolGlyph($r('sys.symbol.lock_shield')).fontSize(Tokens.cappedFontVp('secondary', this.env.fontScale, this.env.isCompactSlab)).fontColor([Colors.needs]).accessibilityLevel('no')
           Text(tr('review_share_untrusted_warning'))
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
@@ -1519,6 +1539,7 @@ export struct ReviewCenterPage {
     .width('100%')
     .height('100%')
     .backgroundColor(Colors.sheetBackground)
+    .onVisibleAreaChange([0.0], (visible: boolean, ratio: number) => this.setPageVisible(visible && ratio > 0))
     .id('page.review_center')
   }
 }
