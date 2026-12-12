@@ -81,6 +81,14 @@ checks, and projection parity on its own schedule. Domain endpoints serve both m
 | Projection `credentials_read_only` and `subscription_alert` | Older clients can ignore both optional fields. The existing `edit: settings` value keeps bot controls available for file-managed credentials. With an older assistant, use its reported `edit` and use the returned availability for the catalog status. |
 | Admin extension assistant selector | An absent `X-Persona-Manager` header and `manager` query parameter keep the existing default-assistant behavior. Valid selectors use the existing manager roster and header precedence. The hub rejects an invalid or unknown selected assistant before forwarding. |
 
+### Settings approval presentation
+
+Settings approval interactions may include a display-only `tool_input.settings_diff` object (version `1`).
+It has localized labels and ordered groups with candidate rows, before/after fields, or a plain note. Its presence does
+not alter the interaction or the answer. Older clients keep using `summary` and the existing tool input. Clients that
+understand the projection fall back if it is missing, malformed, or has an unknown version. Sensitive settings keep
+their existing redacted representation without a structured diff.
+
 ### Settings v2 graduation
 
 A GA Manager returns `settings_v2: true` in every assistant profile and successful `PUT` or `PATCH` receipt from

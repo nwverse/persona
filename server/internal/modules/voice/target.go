@@ -52,6 +52,9 @@ type startFrame struct {
 	// Surface "call" (#9290): the app places this call as a system call (the iPhone's call to Persona); absent for an
 	// in-app or CarPlay call. Informational: only the call's log says it (logStart), and only "call", never the raw value.
 	Surface string `json:"surface"`
+	// Avatar (protocol 2, not dictation or a meeting call): the app takes the avatar's video and audio in these codecs
+	// (avatar_stage.go, docs/assistant/voice.md "Avatar"); absent from an app that does not show one.
+	Avatar *avatarAsk `json:"avatar"`
 }
 
 // surfaceCall is start.surface of a system call (#9290).

@@ -1,15 +1,63 @@
 package convtags
 
 import (
+	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 type group = assistantwire.ConversationGroup
+
+// Only the legacy tag writer's host ports are implemented. Its actual Editor and Book own all the state.
+type tagBookHost struct{ *platformtest.FakeBase }
+
+func (*tagBookHost) ValidConversationID(id string) bool { return id != "" }
+func (*tagBookHost) GroupFields(*struct{}) (*[]group, *[]string) {
+	panic("legacy writes never capture a profile")
+}
+func (*tagBookHost) LegacyGroups(context.Context) []group { return nil }
+func (*tagBookHost) TagTarget(_ context.Context, _ settings.RevisionStore, _ *struct{}, machine, _ string) (string, int64, error) {
+	return machine, 0, nil
+}
+func (*tagBookHost) InstallGroupProfile(context.Context, settings.RevisionStore, *struct{}) {
+	panic("legacy tag writes never install a profile")
+}
+func (*tagBookHost) GroupsChanged(context.Context) { panic("tag writes never emit a group change") }
+
+func TestConversationTagsRecordsStayStableAcrossWrites(t *testing.T) {
+	h := &tagBookHost{platformtest.NewBase(t)}
+	b := new(Book)
+	writer := NewEditor[struct{}](h, new(sync.Mutex), b)
+	set := func(id, tag string) {
+		t.Helper()
+		if changed, err := writer.ReplaceTags(t.Context(), "mac", id, []string{tag}, "user", nil); err != nil || !changed {
+			t.Fatalf("write %s: changed=%v, err=%v", id, changed, err)
+		}
+	}
+	set("a", "first")
+	snapshot, ok := b.Records(t.Context(), h)
+	if !ok || len(snapshot) != 1 {
+		t.Fatal("initial snapshot not loaded")
+	}
+	set("a", "second")
+	set("b", "other")
+	if len(snapshot) != 1 || snapshot["a"] == nil || !slices.Equal(snapshot["a"].Tags, []string{"first"}) {
+		t.Fatalf("later writes mutated the earlier publication: %v", snapshot)
+	}
+	delete(snapshot, "a")
+	current, ok := b.Records(t.Context(), h)
+	if !ok || len(current) != 2 || current["a"] == nil || !slices.Equal(current["a"].Tags, []string{"second"}) {
+		t.Fatal("editing the published map mutated the book")
+	}
+}
 
 // The write rules every path shares: trim, drop empties, de-duplicate to the first occurrence, then enforce the
 // per-tag length and per-conversation count limits.

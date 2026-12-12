@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -42,7 +43,9 @@ import (
 // snapshot (Profile), and serves GET / PUT /api/v1/assistant, the warm-up and the memory routes.
 
 // settingsKey is the setting the assistant keeps them in (the hub wrote the same JSON until 2026-11-04).
-const settingsKey = "assistant"
+const settingsKey = settings.ProfileKey
+
+type profileSave func(context.Context, settings.ProfileEdit, Settings) error
 
 var errAssistantSettingsUnread = errors.New("the assistant's settings could not be read")
 
@@ -116,11 +119,14 @@ type Settings struct {
 	// dispatched supervised task sessions (agent_start / task_plan) are treated as digested by their supervisor and
 	// stay out of Unread and finished-turn pushes unless escalated (needs_you) or replied to directly by the owner.
 	SupervisedTasksQuietUnread *bool `json:"supervised_tasks_quiet_unread,omitempty"`
-	PromptWorkerSlim           *bool `json:"prompt_worker_slim,omitempty"`
+	// PromptWorkerSlim: slim first instructions for newly started task workers. An unset preference is off;
+	// autonomous turns it on whatever is saved, without rewriting it (promptWorkerSlimOn).
+	PromptWorkerSlim *bool `json:"prompt_worker_slim,omitempty"`
 	// ApprovalMirrorMain shows eligible non-main assistant permission cards in Main too. Nil is on;
 	// changing it applies to new cards, and every existing copy still resolves with its authoritative card.
 	ApprovalMirrorMain   *bool `json:"approval_mirror_main,omitempty"`
 	ApprovalPlainExplain *bool `json:"approval_plain_explain,omitempty"`
+	CrossSpaceBorrow     *bool `json:"cross_space_borrow_enabled,omitempty"` // spaceborrow (#29609); nil is off
 	// ApprovalMirrorTools replaces the write-tool allowlist for new main-conversation and direct-bot
 	// copies. Nil uses the default; an empty list disables both routes. Existing copies still finish.
 	ApprovalMirrorTools    *[]string `json:"approval_mirror_tools,omitempty"`
@@ -158,15 +164,15 @@ type Settings struct {
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
 	// ExtensionInstructionsMode controls how extension instructions are injected ("inline" default, "indexed" opt-in).
 	ExtensionInstructionsMode string `json:"extension_instructions_mode,omitempty"`
-	// OrchestrationPolicy selects the autonomy tier: "guided" (conservative default),
-	// "model_led" (balanced), or "autonomous" (opt-in full autonomy, owner Settings REST only).
+	// OrchestrationPolicy selects the autonomy tier: "guided" (the default) or "autonomous" (opt-in full autonomy,
+	// owner Settings REST only). The retired "model_led" reads as guided (retireModelLedPolicy rewrites it once).
 	OrchestrationPolicy string `json:"orchestration_policy,omitempty"`
 
 	// These prompt overrides are saved through the owner-approved settings tool.
 	LeaderAcceptancePrompt string `json:"leader_acceptance_prompt,omitempty"`
 	AutoReviewFocusPrompt  string `json:"auto_review_focus_prompt,omitempty"`
 	// MaxReworkRounds configures the stalled/low-ROI rework cap per task before
-	// escalating to needs_user (and the model_led rework ROI reminder threshold).
+	// escalating to needs_user (and the autonomous rework ROI reminder threshold).
 	// Nil / <= 0 defaults to maxReworkRounds (2). Always bounded by [1, maxTotalReworkRounds].
 	MaxReworkRounds *int `json:"max_rework_rounds,omitempty"`
 	// SentinelRecovery enables bounded automatic resume nudges (default on) when a supervised task's turn ends on the
@@ -175,12 +181,12 @@ type Settings struct {
 	// SentinelRecoveryMaxNudges caps the automatic resume nudges per recovery episode (default 2, clamped to [1,3]).
 	SentinelRecoveryMaxNudges *int `json:"sentinel_recovery_max_nudges,omitempty"`
 	// AutopullIdleDirections is opt-in (nil/false by default): active when
-	// orchestration_policy is "model_led" or "autonomous", auto_supervision_mode is
+	// orchestration_policy is "autonomous", auto_supervision_mode is
 	// "all" or "outcomes", and this flag is true; periodically wakes idle direction
 	// leaders with open capacity and unattended-eligible ready to-dos.
 	AutopullIdleDirections *bool `json:"autopull_idle_directions,omitempty"`
 	// AutopullReplenishIdleDirections is opt-in (nil/false by default): only when
-	// orchestration_policy is "model_led" or "autonomous", auto_supervision_mode == "all",
+	// orchestration_policy is "autonomous", auto_supervision_mode == "all",
 	// autopull_idle_directions == true, and this flag is true, Persona quietly wakes
 	// idle repo-bound directions with zero active agents and zero unattended-eligible
 	// ready to-dos (at most once per 24h per direction, with quality backoff) to run
@@ -232,8 +238,13 @@ type Settings struct {
 	ConversationGroups []assistantwire.ConversationGroup `json:"conversation_groups"`
 	// WorkGuide enables the on-demand work guide and tools. Nil defaults to on.
 	WorkGuide *bool `json:"work_guide,omitempty"`
-	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off.
+	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off; autonomous turns it
+	// on whatever is saved, without rewriting it (promptRuntimeSlimOn).
 	PromptRuntimeSlim *bool `json:"prompt_runtime_slim,omitempty"`
+	// AgentNotesDispatch, AgentNotesDispatchBytes and AgentBackgroundSearch are unset by default: off, 8 KiB, off.
+	AgentNotesDispatch      *bool `json:"agent_notes_dispatch,omitempty"`
+	AgentNotesDispatchBytes *int  `json:"agent_notes_dispatch_bytes,omitempty"`
+	AgentBackgroundSearch   *bool `json:"agent_background_search,omitempty"`
 	// ConversationTopicsContext adds the conversation's open topics to <persona-context> and to compaction recovery
 	// (#24589). The topic board itself does not depend on it. An unset preference is off.
 	ConversationTopicsContext *bool `json:"conversation_topics_context,omitempty"`
@@ -282,6 +293,8 @@ type Settings struct {
 	VisualAnswersLane2B  *bool  `json:"visual_answers_lane2b,omitempty"`
 	// WorktreeBuildCache opts into reusing warm Cargo target/ build caches across Git worktrees (#26264). nil is off (the default).
 	WorktreeBuildCache *bool `json:"worktree_build_cache,omitempty"`
+	// SidebarDerivedNav enables the 3-tab Assistant sidebar and derived work navigation across clients (#25221). nil is off (the default).
+	SidebarDerivedNav *bool `json:"sidebar_derived_nav,omitempty"`
 	// MemoryExtensionStandingBytes is how many bytes of the memory extension's standing (always-in-context) entries a
 	// standing channel carries when the extension states no budget, and the most it may state above 8192
 	// (memoryExtensionBatch.standingBudget, docs/assistant/health.md "Budgets"): 4096 (4 KB, the default when nil),
@@ -331,6 +344,8 @@ type Settings struct {
 	TaskLessons *bool `json:"task_lessons,omitempty"`
 	// WaitUntil lets an execution Agent yield on a durable external condition instead of polling. nil is off.
 	WaitUntil *bool `json:"wait_until,omitempty"`
+	// SpaceLocalReview is spacereview.SettingKey: an isolated space's tool-free draft review. nil is off.
+	SpaceLocalReview *bool `json:"space_local_review_enabled,omitempty"`
 	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into
 	// dreaming.md (memory_dream.go). nil falls back to manager.json's assistant.memory_dreaming (default off).
 	MemoryDreaming *bool `json:"memory_dreaming,omitempty"`
@@ -464,6 +479,7 @@ type Settings struct {
 	// SupervisionTriage is opt-in: eligible routine signals use the Sorting model before waking a supervisor.
 	SupervisionTriage *bool `json:"supervision_triage,omitempty"`
 	// PromptContextDedup enables grouped supervision entries and omits the About Me notes from compaction recovery.
+	// autonomous turns it on whatever is saved, without rewriting it (promptContextDedupOn).
 	PromptContextDedup *bool `json:"prompt_context_dedup,omitempty"`
 	// SupervisionBatchMinutes independently batches routine supervision per final recipient, anchored at its first
 	// routine signal. Nil or 0 preserves the legacy shared gather and spacing. Immediate signals bypass the batch.
@@ -548,6 +564,9 @@ type settingsBook struct {
 	gen         uint64 // counts the changes saved: a read begun before one does not replace what it saved
 	mcpLanguage string
 	autonomy    *autonomy.Engine
+	// modelLedRetired: this manager moved a stored model_led to guided (retireModelLedPolicy), so the settings view
+	// carries orchestration_policy_notice for the clients to tell the owner once.
+	modelLedRetired atomic.Bool
 }
 
 // savedSettings are the settings as saved (zero when never written); false when they could not be read.
@@ -564,18 +583,12 @@ func (s *Service) savedSettings(ctx context.Context) (Settings, bool) {
 		gen := b.gen
 		b.mu.Unlock()
 		var v Settings
-		if st != nil {
-			var err error
-			if attention, ok := st.(attentionPreferenceStore); ok {
-				v.attentionDigest, err = attention.SettingsWithAttentionDigest(ctx, settingsKey, &v)
-			} else {
-				_, err = st.Setting(ctx, settingsKey, &v)
-			}
-			if err != nil {
-				s.logf("assistant: settings: %v", err)
-				return Settings{}, false
-			}
+		digest, err := settings.ReadProfile(ctx, st, &v)
+		if err != nil {
+			s.logf("assistant: settings: %v", err)
+			return Settings{}, false
 		}
+		v.attentionDigest = digest
 		b.mu.Lock()
 		if b.gen == gen {
 			b.cached, b.at = &v, time.Now()
@@ -613,10 +626,23 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 	b := &s.prefs
 	b.change.Lock()
 	defer b.change.Unlock()
-	// profileForEdit reads the durable row directly; a rejected edit must leave the last good cache intact.
-	v, write, err := s.profileForEdit(ctx)
+	// Edit the captured durable row, not last-good cache state. Without a database the cache is the only copy.
+	var v Settings
+	write, digest, err := settings.ReadForEdit(ctx, s.store(), &v)
 	if err != nil {
-		return Settings{}, err
+		s.logf("assistant: settings: %v", err)
+		return Settings{}, errAssistantSettingsUnread
+	}
+	v.attentionDigest = digest
+	if write.Store() == nil {
+		if save != nil {
+			return Settings{}, errors.New("no database on this hub")
+		}
+		b.mu.Lock()
+		if b.cached != nil {
+			v = *b.cached
+		}
+		b.mu.Unlock()
 	}
 	if check != nil {
 		if err := check(v); err != nil {
@@ -636,14 +662,11 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 	if proto.IsExternalLauncher(v.Launcher) {
 		return Settings{}, i18n.Err("external-adapter.purpose_unsupported")
 	}
-	if write.store == nil && save != nil {
-		return Settings{}, errors.New("no database on this hub")
-	}
-	if write.store != nil {
+	if write.Store() != nil {
 		if save != nil {
 			err = save(ctx, write, v)
 		} else {
-			err = write.put(ctx, map[string]any{settingsKey: v})
+			err = write.Put(ctx, map[string]any{settingsKey: v})
 		}
 		if err != nil {
 			return Settings{}, err
@@ -704,22 +727,25 @@ func (v Settings) hasTaskWorkspaceSettings() bool {
 		v.todosV2DigestWindowMinutes() != todosV2DefaultDigestWindowMinutes || v.todosV2QuietHours() != ""
 }
 
+func (v Settings) restartAutoResumeOn() bool  { return settings.BoolOn(v.RestartAutoResume) }
+func (v Settings) agentsHighlightsOn() bool   { return settings.BoolOn(v.AgentsHighlights) }
+func (v Settings) timelineHighlightsOn() bool { return settings.BoolOn(v.TimelineHighlights) }
+func (v Settings) collaborationRolesOn() bool { return settings.BoolOn(v.CollaborationRoles) }
+
+// promptContextDedupOn groups supervision entries and leaves About me out of compaction recovery: when saved on, or
+// under autonomous (autonomy.PromptSlimSetting).
 func (v Settings) promptContextDedupOn() bool {
-	return v.PromptContextDedup != nil && *v.PromptContextDedup
+	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptContextDedup)
 }
 
-func (v Settings) restartAutoResumeOn() bool {
-	return v.RestartAutoResume != nil && *v.RestartAutoResume
-}
-func (v Settings) agentsHighlightsOn() bool {
-	return v.AgentsHighlights != nil && *v.AgentsHighlights
-}
-func (v Settings) timelineHighlightsOn() bool {
-	return v.TimelineHighlights != nil && *v.TimelineHighlights
+// promptRuntimeSlimOn selects runtime-specific Assistant instructions: when saved on, or under autonomous.
+func (v Settings) promptRuntimeSlimOn() bool {
+	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptRuntimeSlim)
 }
 
-func (v Settings) collaborationRolesOn() bool {
-	return settings.BoolOn(v.CollaborationRoles)
+// promptWorkerSlimOn gives newly started task workers their slim first instruction: when saved on, or under autonomous.
+func (v Settings) promptWorkerSlimOn() bool {
+	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptWorkerSlim)
 }
 
 func (s *Service) collaborationRolesEnabled(ctx context.Context) bool {
@@ -809,8 +835,14 @@ func (s *Service) settings(ctx context.Context) Settings {
 }
 
 func (s *Service) effective(ctx context.Context, v Settings) Settings {
-	def := s.hello(ctx).Assistant
 	v.ConversationGroups = convtags.Groups(v.ConversationGroups, v.ConversationTagFilters)
+	return s.profileDefaults(ctx, v)
+}
+
+// Profile writers apply manager defaults, not read projections. Saving groups derived from filters would freeze
+// that list on an unrelated edit (including starting or rotating the main conversation).
+func (s *Service) profileDefaults(ctx context.Context, v Settings) Settings {
+	def := s.hello(ctx).Assistant
 	if v.MachineID == "" || !slices.Contains(def.Machines, v.MachineID) {
 		v.MachineID = def.MachineID
 	}
@@ -1313,6 +1345,7 @@ type assistantView struct {
 	ReadonlyMode                    string `json:"readonly_mode"`
 	ExtensionInstructionsMode       string `json:"extension_instructions_mode"`
 	OrchestrationPolicy             string `json:"orchestration_policy"`
+	OrchestrationPolicyNotice       string `json:"orchestration_policy_notice,omitempty"` // model_led_retired: model_led was moved to guided
 	MaxReworkRounds                 int    `json:"max_rework_rounds"`
 	AutopullIdleDirections          bool   `json:"autopull_idle_directions"`
 	AutopullReplenishIdleDirections bool   `json:"autopull_replenish_idle_directions"`
@@ -1338,6 +1371,9 @@ type assistantView struct {
 	RecentTaskChats              bool     `json:"recent_task_chats"`
 	WorkGuide                    bool     `json:"work_guide"`
 	PromptRuntimeSlim            bool     `json:"prompt_runtime_slim"`
+	AgentNotesDispatch           bool     `json:"agent_notes_dispatch"`
+	AgentNotesDispatchBytes      int      `json:"agent_notes_dispatch_bytes"`
+	AgentBackgroundSearch        bool     `json:"agent_background_search"`
 	ConversationTopicsContext    bool     `json:"conversation_topics_context"`
 	ConversationTopicsAuto       bool     `json:"conversation_topics_auto"`
 	TasksKernel                  bool     `json:"tasks_kernel"`
@@ -1357,6 +1393,7 @@ type assistantView struct {
 	IntelligentUIV1              bool     `json:"intelligent_ui_v1"`
 	VisualAnswersLane2B          bool     `json:"visual_answers_lane2b"`
 	WorktreeBuildCache           bool     `json:"worktree_build_cache"`
+	SidebarDerivedNav            bool     `json:"sidebar_derived_nav"`
 	LabsSeen                     []string `json:"labs_seen"`
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192, 16384 or 32768.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
@@ -1483,11 +1520,11 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	rotation := idleAutoRotateOf(v)
 	policy := supervisionDigestPolicyOf(v)
 	staleThresholds := staleTodoThresholdsOf(v)
-	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), ConversationGroupsConditional: conversationGroupsConditional(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
+	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), ConversationGroupsConditional: settings.Conditional(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
 		InternalFleetAutonomy: s.hello(ctx).Assistant.InternalFleetAutonomy,
 		TodoReadMetadata:      todoReadMetadataOf(v),
 		ApprovalPlainExplain:  v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
-		PromptWorkerSlim:      autonomy.BoolSetting(v.OrchestrationPolicy, settings.PromptWorkerSlimKey, v.PromptWorkerSlim),
+		PromptWorkerSlim:      v.promptWorkerSlimOn(),
 		ApprovalMirrorMain:    quietOn(v.ApprovalMirrorMain),
 		ApprovalMirrorTools:   approvalMirrorToolNames(v),
 		StartRequestedTasks:   quietOn(v.StartRequestedTasks), RecordingDays: recordingAudioDaysOf(v), RecordingAudioDays: recordingAudioDaysOf(v),
@@ -1511,6 +1548,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ReadonlyMode:                    readonlyModeOf(v),
 		ExtensionInstructionsMode:       settings.NormalizeExtensionInstructionsMode(v.ExtensionInstructionsMode),
 		OrchestrationPolicy:             orchestrationPolicyOf(v),
+		OrchestrationPolicyNotice:       s.modelLedRetiredNotice(),
 		MaxReworkRounds:                 maxReworkRoundsOf(v),
 		AutopullIdleDirections:          autopullIdleDirectionsOf(v),
 		AutopullReplenishIdleDirections: autopullReplenishIdleDirectionsOf(v),
@@ -1519,7 +1557,10 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		FoldRoutineRelayReplies:         v.foldRoutineRelayReplies(),
 		MainBackgroundHoldsTurn:         v.mainBackgroundHoldsTurn(),
 		WorkGuide:                       v.workGuideOn(),
-		PromptRuntimeSlim:               autonomy.BoolSetting(v.OrchestrationPolicy, "assistant.prompt_runtime_slim", v.PromptRuntimeSlim),
+		PromptRuntimeSlim:               v.promptRuntimeSlimOn(),
+		AgentNotesDispatch:              v.NotesEnabled(),
+		AgentNotesDispatchBytes:         v.NotesBudget(),
+		AgentBackgroundSearch:           settings.BoolOn(v.AgentBackgroundSearch),
 		ConversationTopicsContext:       settings.BoolOn(v.ConversationTopicsContext),
 		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),
 		TasksKernel:                     true,
@@ -1539,6 +1580,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		IntelligentUIV1:                 settings.BoolOn(v.IntelligentUIV1),
 		VisualAnswersLane2B:             settings.BoolOn(v.VisualAnswersLane2B),
 		WorktreeBuildCache:              settings.BoolOn(v.WorktreeBuildCache),
+		SidebarDerivedNav:               settings.BoolOn(v.SidebarDerivedNav),
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
 		MemoryEntityNonMain:             s.memoryEntityNonMainOn(ctx),
 		MemoryApplicability:             s.memoryApplicabilityOn(ctx),
@@ -1724,7 +1766,7 @@ func (s *Service) profileRoutes() {
 	s.handle(assistantwire.RoutePatchAssistantSettings, s.putSettings)
 	admissionapi.RegisterRoutes(s.handle, admissionAPIHost{s})
 	settings.CopyRoutes(s.handle, settingsHost{s, s})
-	settings.ModelLedBundleRoutes(s.handle, settingsHost{s, s})
+	settings.ModelLedBundleRoutes(s.handle)
 	s.autonomyRoutes()
 	s.approvalExplanationRoute()
 	// warm: the app opened the chat tab; get a process ready so the first message skips claude's startup, and say what

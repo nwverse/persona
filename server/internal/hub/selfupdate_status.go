@@ -220,7 +220,7 @@ func publicUpdateView(v updateView, lang i18n.Lang) updateView {
 		}
 	}
 	out.DevelopmentProgress = publicDevelopmentProgress(v.DevelopmentProgress)
-	// The layers are redacted by type (updatelayers.RedactedLayers has no title or ref field).
+	// The layers are redacted by type (assistantwire.RedactedUpdateLayers has no title or ref field).
 	out.Layers = v.Layers
 	return out
 }

@@ -32,6 +32,7 @@ PUT /api/v1/admin/managers/{id}/owner # manager-to-owner sharing binding
 DELETE /api/v1/admin/managers/{id}/owner # manager-to-owner sharing unbind
 DELETE /api/v1/admin/shares/{share_id} # audited administrator share revocation and owner notification
 GET /api/v1/admin/machines
+GET /api/v1/admin/managers
 GET /api/v1/admin/mesh
 GET /api/v1/admin/network
 GET /api/v1/admin/overview

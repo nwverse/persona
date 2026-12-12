@@ -31,6 +31,7 @@ import persona.core.designsystem.Tokens
 import persona.core.moduleapi.UIPlacementFormFactor
 import persona.core.moduleapi.UIPlacementRegion
 import persona.core.moduleapi.project
+import persona.core.moduleapi.restoreRegion
 import persona.core.moduleapi.visibilityTarget
 
 /** The shown assistant's prompts, also used in Agent chats and chats with no built-in slash commands. */
@@ -74,6 +75,8 @@ class SavedPromptPlacement(
         .take(projection?.limit?.coerceAtLeast(0) ?: prompts.size).toList()
 
     fun choice(promptId: String): UIPlacementVisibility = choices[id(promptId)] ?: UIPlacementVisibility.More
+
+    fun restore() = snapshot?.restoreRegion(region, form)
 
     fun target(promptId: String) = snapshot?.visibilityTarget(region, form, id(promptId))
 

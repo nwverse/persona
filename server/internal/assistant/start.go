@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
@@ -77,7 +76,7 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.collaborationRolesOn(), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
-		PromptRuntimeSlim: autonomy.BoolSetting(settings.OrchestrationPolicy, "assistant.prompt_runtime_slim", settings.PromptRuntimeSlim)}
+		PromptRuntimeSlim: settings.promptRuntimeSlimOn()}
 	phoneTools := s.phoneTools(ctx)
 	phoneNames := make([]string, len(phoneTools))
 	for i, tool := range phoneTools {
@@ -962,7 +961,7 @@ func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Ses
 		s.models().KeepStartPick(ctx, &sess, carried.Launcher, carried.Model, carried.Effort, carried.Runtime, carried.Channel, false)
 	}
 	if _, err := s.updateSettings(ctx, func(v *Settings) error {
-		*v = s.effective(ctx, *v)
+		*v = s.profileDefaults(ctx, *v)
 		if externalCarried && v.Main != "" && v.Main != sess.SessionID {
 			return i18n.Err("external-adapter.scope_required")
 		}
@@ -1187,7 +1186,7 @@ func (s *Service) closeMain(ctx context.Context, machine string, c proto.Session
 // (unarchiveOnSend). The caller holds s.main.mu.
 func (s *Service) putAwayMain(ctx context.Context, machine, old string, now time.Time) error {
 	if _, err := s.updateSettings(ctx, func(v *Settings) error {
-		*v = s.effective(ctx, *v)
+		*v = s.profileDefaults(ctx, *v)
 		markMainAway(v, machine, old, now)
 		v.MainRotatedFrom = nil
 		return nil
@@ -1358,7 +1357,7 @@ func (s *Service) reconcileAppConversationStart(ctx context.Context, lang i18n.L
 			if app.Start.Main {
 				s.main.mu.Lock()
 				_, _ = s.updateSettings(cctx, func(v *Settings) error {
-					*v = s.effective(cctx, *v)
+					*v = s.profileDefaults(cctx, *v)
 					v.Main, v.MainMachineID = sess.SessionID, sess.MachineID
 					return nil
 				})
@@ -1846,28 +1845,36 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 		p["idle_compaction"] = s.idleCompactionPolicy(ctx)
 	}
 	s.putCacheKeepalive(ctx, machine, sid, p["is_main"] == true, p)
-	putMainCompactWindow(cfg, p, s.isLeader(ctx, sid)) // a direction's lead is held to it too (#15318)
+	leader := s.isLeader(ctx, sid)
+	putMainCompactWindow(cfg, p, leader) // a direction's lead is held to it too (#15318)
+	supervisor := leader || s.isBackground(ctx, sid)
+	if err := s.resolveSendModel(ctx, machine, sid, p, lang, supervisor); err != nil {
+		return err
+	}
+	if _, set := p["interject_background"]; !set && cfg.InterjectBackground != nil && *cfg.InterjectBackground {
+		p["interject_background"] = true
+	}
+	putSessionProcessPolicies(cfg, p, supervisor)
+	return nil
+}
+
+func putSessionProcessPolicies(cfg Settings, p map[string]any, supervisor bool) {
+	if _, set := p["claude_interactive"]; !set && cfg.ClaudeInteractive != nil && *cfg.ClaudeInteractive {
+		p["claude_interactive"] = true // Interactive mode is part of the Claude Code process configuration (#10058).
+	}
+	// Direction leads and the background supervisor keep their configured execution during recovery (#7824).
+	// The main conversation already carries its protection in is_main.
+	p["follows_setting"] = supervisor
+}
+
+func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p map[string]any, lang i18n.Lang, supervisor bool) error {
 	if handled, err := s.larkAgentFollowsCurrentModel(ctx, machine, sid, p, lang); handled {
 		return err
 	}
 	if handled, err := s.logicalSendModel(ctx, machine, sid, p); handled {
 		return err
 	}
-	if cfg.InterjectBackground != nil && *cfg.InterjectBackground {
-		p["interject_background"] = true
-	}
-	if cfg.ClaudeInteractive != nil && *cfg.ClaudeInteractive {
-		p["claude_interactive"] = true // what the conversation's Claude runs in (#10058, node/assistant_tui.go)
-	}
-	// A leader conversation and the background supervisor follow it too: the hub's own messages (supervision, digests)
-	// drive them and pick nothing, so a model a failed turn's recovery moved one to (node/assistant_recovery.go: Opus
-	// down to Haiku on a run of 429s) was carried over as what it runs, for good.
-	followsSetting := cfg.Main != "" && cfg.Main == sid && cfg.mainRouteMachine() == machine || s.isTaskConversation(ctx, machine, sid) ||
-		s.startedByTask(sid) || s.isLeader(ctx, sid) || s.isBackground(ctx, sid)
-	// The owner-visible recovery rule (#7824) covers the main conversation and the leader/background supervisors, but
-	// not worker Agent task conversations, whose cheaper-tier behavior stays unchanged. The node marks the protected
-	// ones so it can publish and persist the model-recovery marker only for them.
-	p["follows_setting"] = s.isLeader(ctx, sid) || s.isBackground(ctx, sid)
+	followsSetting := p["is_main"] == true || s.isTaskConversation(ctx, machine, sid) || s.startedByTask(sid) || supervisor
 	inheritedLarkModel, _ := p[larkAgentInheritedModelKey].(bool)
 	delete(p, larkAgentInheritedModelKey)
 	askedEffort, _ := p["effort"].(string)

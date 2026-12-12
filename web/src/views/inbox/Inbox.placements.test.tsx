@@ -94,8 +94,11 @@ import { Inbox } from "./Inbox";
 import {
   INBOX_FILTERS,
   INBOX_FOLDERS,
+  INBOX_HISTORY,
+  INBOX_HISTORY_REFRESH,
   INBOX_LIST_TOOLBAR_REGION,
   INBOX_SEARCH,
+  INBOX_SELECTION_ACTIONS,
   INBOX_SOURCE_SCOPES,
   projectInboxListToolbar,
 } from "./inbox-list-toolbar-placements";
@@ -122,6 +125,9 @@ const defaultInboxBucket: UIPlacementBucket = {
     webEntry(INBOX_SEARCH, "pinned"),
     webEntry(INBOX_FOLDERS, "pinned"),
     webEntry(INBOX_SOURCE_SCOPES, "pinned"),
+    webEntry(INBOX_HISTORY, "pinned"),
+    webEntry(INBOX_HISTORY_REFRESH, "pinned"),
+    webEntry(INBOX_SELECTION_ACTIONS, "pinned"),
   ],
 };
 
@@ -168,6 +174,55 @@ describe("projectInboxListToolbar", () => {
     expect(cmp.visible).toEqual([INBOX_FILTERS, INBOX_SEARCH]);
     expect(cmp.showFolders).toBe(false);
     expect(cmp.showSourceScopes).toBe(false);
+    expect(cmp.showHistory).toBe(false);
+    expect(cmp.showHistoryRefresh).toBe(false);
+    expect(cmp.showSelectionActions).toBe(false);
+  });
+
+  it("keeps unadopted Phase 5-3 tail entries visible on pre-upgrade baselines and honors explicit hides", () => {
+    const preUpgradeBucket: UIPlacementBucket = {
+      scope: uIPlacementScope("global"),
+      region_id: uIPlacementRegionID(INBOX_LIST_TOOLBAR_REGION),
+      entries: [
+        webEntry(INBOX_FILTERS, "pinned"),
+        webEntry(INBOX_SEARCH, "pinned"),
+        webEntry(INBOX_FOLDERS, "pinned"),
+        webEntry(INBOX_SOURCE_SCOPES, "pinned"),
+      ],
+    };
+    const preUpgradeSnap: PublicPlacements = {
+      layout: {
+        owner,
+        revision: uIPlacementRevision("rev-pre"),
+        baseline: [preUpgradeBucket],
+        overrides: [],
+      },
+      recommendation: {
+        digest: "digest-pre",
+        baseline: [defaultInboxBucket],
+      },
+    };
+
+    const preserved = projectInboxListToolbar(preUpgradeSnap, "regular");
+    expect(preserved.showHistory).toBe(true);
+    expect(preserved.showHistoryRefresh).toBe(true);
+    expect(preserved.showSelectionActions).toBe(true);
+
+    const hiddenTail = makeSnapshot([
+      {
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(INBOX_LIST_TOOLBAR_REGION),
+        entries: [
+          { id: uIPlacementID(INBOX_HISTORY), visibility: "hidden" },
+          { id: uIPlacementID(INBOX_HISTORY_REFRESH), visibility: "hidden" },
+          { id: uIPlacementID(INBOX_SELECTION_ACTIONS), visibility: "hidden" },
+        ],
+      },
+    ]);
+    const hidden = projectInboxListToolbar(hiddenTail, "regular");
+    expect(hidden.showHistory).toBe(false);
+    expect(hidden.showHistoryRefresh).toBe(false);
+    expect(hidden.showSelectionActions).toBe(false);
   });
 });
 
@@ -306,6 +361,36 @@ describe("Inbox and InboxList runtime placement wiring", () => {
       await Promise.resolve();
     });
     expect(host.querySelector("[data-inbox-filters]")).toBeNull();
+    expect(
+      host.querySelector(`[data-inbox-toolbar] [data-ui-protected="true"] button[aria-label="${t("inbox-inboxlist.more")}"]`),
+    ).not.toBeNull();
+  });
+
+  it("governs core/inbox.history and core/inbox.selection-actions while keeping Clean up all protected", async () => {
+    placementsState.value = makeSnapshot([
+      {
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(INBOX_LIST_TOOLBAR_REGION),
+        entries: [
+          { id: uIPlacementID(INBOX_HISTORY), visibility: "hidden" },
+          { id: uIPlacementID(INBOX_SELECTION_ACTIONS), visibility: "hidden" },
+        ],
+      },
+    ]);
+
+    await act(async () => {
+      root.render(<Inbox onToggleSidebar={() => {}} />);
+    });
+    for (let i = 0; i < 6; i++) {
+      await act(async () => {
+        await Promise.resolve();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+
+    expect(host.querySelector(`[data-ui-placement="${INBOX_HISTORY}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${INBOX_SELECTION_ACTIONS}"]`)).toBeNull();
+    expect(host.querySelector('[data-inbox-toolbar] [data-ui-protected="true"] [data-clean-all]')).not.toBeNull();
     expect(
       host.querySelector(`[data-inbox-toolbar] [data-ui-protected="true"] button[aria-label="${t("inbox-inboxlist.more")}"]`),
     ).not.toBeNull();

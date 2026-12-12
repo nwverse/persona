@@ -662,29 +662,6 @@ func TestParkWatchWithoutAnyReviewerKeepsTheOwnerCard(t *testing.T) {
 	}
 }
 
-// Only a plain query is the reviewer's: a program that runs other code or writes files, a quoted program, an option
-// that writes or sends, or a query word that is not the operation keeps the command the owner's.
-func TestParkWatchReviewableIsOnlyAPlainQuery(t *testing.T) {
-	for _, command := range []string{"gh pr checks 42 --repo example/project", "gh run view 7 --json status,conclusion",
-		"kubectl get pods -n app", "kubectl get pods -o=json", "git status --porcelain", "git show --stat HEAD",
-		"systemctl status app --no-pager", "docker ps -a"} {
-		if !parkWatchReviewable(command) {
-			t.Errorf("%q is a read-only query", command)
-		}
-	}
-	for _, command := range []string{"custom-cli jobs get 42", "touch status", "mkdir logs", `python3 -c "import os; os.system('x')" status`,
-		"git diff --output=README.md", "find . -name logs -execdir touch x +", "gh pr checks 42 | head -n 5",
-		"git checkout status", "git restore status", "git tag list", "git branch logs", "git clean -fdx status",
-		"curl -XPOST https://hooks.example.com/deploy status", "curl -dstate=closed https://api.example.com/issues/1 list",
-		"wget status", "tar -xf a.tar status", "unlink status", "pkill status", "kubectl get pods -oREADME.md",
-		"kubectl delete pods app", "gh pr merge 42", "gh pr checks 42 --watch", "git log -5", "docker logs -f app",
-		"systemctl restart app", "env git status", "systemctl show app -p Environment", "docker inspect db"} {
-		if parkWatchReviewable(command) {
-			t.Errorf("%q must stay the owner's", command)
-		}
-	}
-}
-
 // wakeParkWatch (a watch hit) and applyParkWakeOn (a named external reply waking a someone_else park) tag the review
 // they raise as a park wake before gathering, persistence and dedup see it, so an unchanged worker answer cannot
 // swallow the new round (#26188).

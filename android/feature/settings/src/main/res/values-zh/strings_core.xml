@@ -498,4 +498,10 @@
     <string name="settings_ready_step_first_message_ok">已经答过一次</string>
     <string name="settings_ready_state_not_tried">还没试过</string>
     <string name="settings_ready_phone_header">这台手机</string>
+    <string name="settings_layout_message_actions">消息操作</string>
+    <string name="settings_layout_composer_tools">输入框工具</string>
+    <string name="settings_layout_toolbar">在工具栏显示</string>
+    <string name="settings_layout_restore_section">恢复此区域的默认设置</string>
+    <string name="settings_layout_move_up">上移</string>
+    <string name="settings_layout_move_down">下移</string>
 </resources>

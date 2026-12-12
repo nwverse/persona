@@ -3,6 +3,8 @@
 - When a JSONL diagnostic reports a physical line number (#21886), test invalid bytes as well as invalid JSON.
   A text reader can decode several lines at once and raise before handing the bad line to the parser. Decode UTF-8
   inside the numbered row loop so both failures identify the damaged line without an incomplete report.
+  For a report that skips malformed journal rows (#29767), decode each row inside that same skip boundary
+  so valid traffic buckets still reach the report.
 
 - Validate explicit transcript selections against physical lines before publishing a redacted fixture (#23367).
   A range may extend past the end if it starts inside the source. A selection entirely past the end is an input error,
@@ -587,6 +589,10 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 
 ## Test database setup (2026-11-10, #2786)
 
+- To prove a batch settings write rolls back after its first update (#29754), advance a sequence from the first
+  row's trigger and raise an error from the second row's trigger. A sequence advance survives the rollback, so the
+  test can confirm execution reached the first update while both rows and their revisions stayed intact. A competing
+  update can advance the database row revision while leaving the JSON revision untouched. Exercise both counters.
 - `TRUNCATE` gives every table it names new files, whether it had a row or not, so clearing two dozen mostly empty tables before each test cost more than many of the tests. Check the tables the cascade reaches in one statement and truncate only those with a row (`db.truncateNonEmpty`). Don't replace it with `DELETE`: it does not cascade, and `devices` has a `BEFORE DELETE` trigger (`devices_guarded_delete`, hub 0435) that refuses an unguarded delete with "push retirement requires a guarded writer".
 - A database copied with `CREATE DATABASE ... TEMPLATE` keeps none of its template's `ALTER DATABASE ... SET` settings: set `synchronous_commit` on every copy (`dbtest.create`). Nothing may be connected to the template; Postgres waits up to 5 s on its own for backends that are closing, so no sleep after `Close` is needed. Use `STRATEGY wal_log`: `file_copy` checkpoints the whole server twice.
 - Since Postgres 15, every `DROP DATABASE` forces a checkpoint of the whole server, which writes whatever other tests left dirty. On a loaded machine, one drop took 0.07-3.8 s. Count that before giving more tests a database of their own.
@@ -696,6 +702,10 @@ The live screen's route acceptance (#6398) ran the simulator on the same Mac as 
 The iPhone's Add to To-Dos decoded `todos[].item` as `{"id": …}` while the hub sent the bare row id, so every tap made the to-do, filed the row and then showed "The data couldn't be read because it isn't in the correct format" (`DecodingError.typeMismatch`). The app's unit test and `scripts/mock/mock_hub.py` were both written from the client's guess, so everything passed until a real hub answered. When a client starts reading a new answer, take its fixture from the hub's own handler output (a Go test's response body) or the protocol table, and pin the shape on the hub side with a test that decodes it the way the shipped client does (`TestInboxTodoReplyItemIsAnObject`). A decoding error on a 200 means the shapes disagree: fix the hub first so installed apps work again, then make the client accept both.
 
 A new `schema/wire` definition's name must be new in every language the schema generates or guards, Go included: `scripts/test/test_wire_schema.py`'s hand-copy guard reads every tracked file, so a hand-written type of the same name anywhere (`assistant.InboxHandoff`, `prompts.InboxHandoffTarget`) fails it, one hit at a time (2026-12-01, #19151). List every hit with its `hand_copies` before choosing the names.
+
+Run `scripts/ci/wire_types_ratchet.py` alongside the generator and fixture checks for new Go wire fields (#29753).
+The model reset fixture passed with `true`, `false` and `null` while the merge gate rejected the generated `*bool`.
+Reference a named `x-tristate` boolean from the nullable field to keep the closed Go type and the same JSON values.
 
 ## Live-only Go tests need their own compile pass (2026-11-11, #4654)
 
@@ -1511,9 +1521,13 @@ To check that a failure is this, move `dev.json` aside in the app's data contain
   session: a one-shot job in `gui/$(id -u)` (`launchctl bootstrap`, then `bootout`); `launchctl managername` says `Aqua`
   there.
 
-- Set the temporary HOME before calling `node.New` (#28491). Its argument is the node version, and changing a Node's
-  home field later does not move the shared socket paths. A regression test can run the real serve path inside a second
-  HOME and check that both sentinel listeners in the outer HOME still have the same inode and answer requests.
+- Every node-side package whose tests can bind Unix sockets (`server/internal/node`, `server/internal/nodecmd`,
+  `server/internal/noderunner`, `server/internal/nodeclient`) must isolate `HOME` and clear `PERSONA_HOME` (plus its
+  legacy alias) in `TestMain` (#28491, #28626). An unisolated `HOME` or inherited `PERSONA_HOME` lets `go test` bind
+  and overwrite the live node's sockets in `~/.persona`; `node.New` takes only a version string and does not relocate
+  the shared socket paths, and mutating a `Node`'s home field after construction does not move them either. Guard the
+  test binary's environment and resolved socket paths directly (for example `TestNodeTestsRunUnderThrowawayHome` in
+  `server/internal/node/test_home_isolation_test.go` and `testhome.Main` guards in `nodecmd` and `noderunner`).
 - A temporary HOME does not keep a real node to its own transcripts (#8129). Besides its own config directory, a node takes the `CLAUDE_CONFIG_DIR` of every running claude process of the user (`server/internal/node/claudedirs.go`), so an end-to-end check that runs `personad node --stdio` beside the developer's own claudes lists their transcripts too, read-only, and can match sessions it never made. Pick out the run's own sessions (by ID, folder or engine, as `integrations/paseo/e2e/run.mjs` does), or run the node with the session scope (`PERSONA_NODE_SESSION_DIR`, as `integrations/paseo/e2e/codex.mjs` does) when every session it should see is under one folder. Keeping the node from that scan is no fix either: tried for the Paseo e2e (an environment switch, since dropped), it changed the node's timing enough that races elsewhere (the node tying a message's echo before the runtime's list named its transcript, a check reading the list before the node pushed it after the bridge left) failed four runs in five on Paseo 0.15.4, where the same bridge with the scan on passed five of five.
 
 ## Fleet Live Activity tests need a live request and prompt waits (2026-11-18, #9693)

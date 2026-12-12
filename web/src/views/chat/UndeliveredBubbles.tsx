@@ -10,25 +10,45 @@
 // A logical conversation's input that has not gone in (`reason` set, #17431) is drawn the same way: queued or waiting
 // behind an unconfirmed one (no Delete: it goes by itself), awaiting its own receipt with the seconds left, or expired
 // with Resend (sent once more) and Ignore. DeliveryBanner sums them up over the composer.
+//
+// A kept message that waits for the current work (refused "busy": it has to start on new task follow-up rules or a
+// restarted worker, so it cannot be steered into the running turn) says what the conversation is doing and for how
+// long, and offers Send now beside Delete where the turn can be interrupted (#29556): it interrupts the turn as the
+// composer's Interrupt does, and the assistant sends the message as soon as the conversation settles.
 import { useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
+import { shortDuration } from "../../lib/format";
 import type { UndeliveredMessage } from "../../lib/types";
 import { deliverySummary, keptBubble, secondsLeft } from "../../lib/undelivered";
 import { deleteUndelivered, retryUndelivered, stopBackgroundTasksAndSend } from "../../lib/undelivered-actions";
 import { toast } from "../../ui/atoms";
+import { askConfirm } from "../../ui/confirm";
 import { UserBubble } from "./SegmentView";
 
-/** The clock a countdown draws with: ticks each second while `on`. */
-function useNow(on: boolean): number {
+/** The clock a countdown draws with: ticks every `every` ms (each second by default) while `on`. */
+function useNow(on: boolean, every = 1000): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!on) return;
     setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+    const timer = setInterval(() => setNow(Date.now()), every);
     return () => clearInterval(timer);
-  }, [on]);
+  }, [on, every]);
   return now;
+}
+
+/** The wait line counts whole minutes: a look twice a minute keeps it right. */
+const WAIT_TICK_MS = 30_000;
+
+/** What the conversation a kept message waits for is doing, from its session row (ChatView). */
+export interface KeptWork {
+  /** Interrupts the current turn, as the composer's Interrupt does. Set only while the conversation works and can be
+   *  interrupted: the assistant then sends the waiting kept message once it settled. */
+  interrupt?: () => Promise<void>;
+  /** The current step in the owner's language (the session's activity_summary) and when it began (activity_at). */
+  activity?: string;
+  activityAt?: string;
 }
 
 /** Runs one action at a time: a second tap while the first is on its way does nothing (it never sends twice). */
@@ -79,10 +99,27 @@ function keptLine(m: UndeliveredMessage, failed: boolean, now: number): string {
   return t(failed ? "chat-undeliveredbubbles.failed" : "chat-undeliveredbubbles.waiting", { reason: m.error || t("lib-outbox.delivery_unknown") });
 }
 
+/** How long since `iso`, in whole minutes and up ("12 min"); "" under a minute or without a time. */
+function minutesSince(iso: string | undefined, now: number): string {
+  const ms = now - Date.parse(iso ?? "");
+  return Number.isFinite(ms) && ms >= 60_000 ? shortDuration(ms) : "";
+}
+
+/** After a waiting-for-work line: the conversation's current step and for how long, or else how long the message has
+ *  waited; "" when there is nothing to say yet. */
+function waitDetail(m: UndeliveredMessage, work: KeptWork | undefined, now: number): string {
+  if (work?.activity) {
+    const duration = minutesSince(work.activityAt, now);
+    return duration ? t("chat-undeliveredbubbles.wait_activity", { activity: work.activity, duration }) : work.activity;
+  }
+  const duration = minutesSince(m.at, now);
+  return duration ? t("chat-undeliveredbubbles.waited", { duration }) : "";
+}
+
 /** What an Agent's message box says while its computer is away, on a hub that holds the messages sent meanwhile. */
 export const heldPlaceholder = (computer: string): string => t("chat-undeliveredbubbles.held_placeholder", { computer });
 
-export function UndeliveredBubble({ mid, sid, m, compacting }: { mid: string; sid: string; m: UndeliveredMessage; compacting?: boolean }) {
+export function UndeliveredBubble({ mid, sid, m, compacting, work }: { mid: string; sid: string; m: UndeliveredMessage; compacting?: boolean; work?: KeptWork }) {
   const [busy, run] = useOnce();
   const failed = m.state === "failed";
   const backgroundBlocked = isBackgroundBlocked(m);
@@ -91,6 +128,19 @@ export function UndeliveredBubble({ mid, sid, m, compacting }: { mid: string; si
   // a logical input still on its way goes by itself: nothing to delete until it expires
   const canDelete = !(m.reason && !failed);
   const now = useNow(m.reason === "awaiting_receipt");
+  // kept until the current work ends (or behind one that is): what that work is, and Send now where it can be stopped
+  const waitsForWork = queued && !m.reason && !m.computer && !backgroundBlocked && !compacting;
+  const workNow = useNow(waitsForWork, WAIT_TICK_MS);
+  const detail = waitsForWork ? waitDetail(m, work, workNow) : "";
+  const interrupt = waitsForWork ? work?.interrupt : undefined;
+  const sendNow = interrupt && (async () => {
+    const ok = await askConfirm({
+      title: t("chat-undeliveredbubbles.confirm_send_now_title"),
+      message: t("chat-undeliveredbubbles.confirm_send_now_body"),
+      confirmLabel: t("chat-undeliveredbubbles.confirm_send_now_label"),
+    });
+    if (ok) await interrupt();
+  });
   return (
     <div data-undelivered={m.id} data-undelivered-state={m.state} data-undelivered-reason={m.reason} data-undelivered-blocker={m.blocker} data-undelivered-queued={queued ? "" : undefined} data-undelivered-held={m.computer ? "" : undefined} className="flex flex-col gap-1.5">
       <UserBubble msg={keptBubble(m)} mid={mid} sid={sid} sendState={queued ? "sending" : "failed"}
@@ -99,8 +149,21 @@ export function UndeliveredBubble({ mid, sid, m, compacting }: { mid: string; si
       <div role={failed ? "alert" : "status"} className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1 pl-[12%] text-submeta">
         <span className={`min-w-0 break-words ${failed ? "text-red" : backgroundBlocked ? "text-orange" : queued ? "text-ink-2" : "text-orange"}`}>
           {queued && compacting && !backgroundBlocked ? t("chat-undeliveredbubbles.queued_default") : keptLine(m, failed, now)}
+          {detail ? ` · ${detail}` : ""}
           {m.images ? ` · ${t("chat-undeliveredbubbles.images", { count: m.images })}` : ""}
         </span>
+        {sendNow && (
+          <button
+            type="button"
+            disabled={busy}
+            aria-busy={busy}
+            data-undelivered-send-now={m.id}
+            onClick={() => void run(sendNow)}
+            className="whitespace-nowrap font-medium text-accent-ink hover:underline [@media(pointer:coarse)]:min-h-11"
+          >
+            {t("chat-undeliveredbubbles.send_now")}
+          </button>
+        )}
         {backgroundBlocked && (
           <button
             type="button"

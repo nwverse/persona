@@ -10,14 +10,6 @@ func classifyParkWatchCommand(command string) (string, string) {
 	return autonomy.ClassifyParkWatchCommand(command)
 }
 
-func parkWatchWords(s string) ([][]string, string) {
-	return autonomy.ParkWatchWords(s)
-}
-
-func parkWatchMatch(pattern, value string) bool {
-	return autonomy.ParkWatchMatch(pattern, value)
-}
-
 // privateParkWatchRisk admits only exact argv entries in the operator's existing
 // manager configuration. Missing, invalid or unreadable policy grants nothing.
 func (s *Service) privateParkWatchRisk(command string) (string, string) {
@@ -29,10 +21,6 @@ func (s *Service) privateParkWatchRisk(command string) (string, string) {
 	if err != nil {
 		return risk, reason
 	}
-	return parkWatchConfiguredRisk(command, raw)
-}
-
-func parkWatchConfiguredRisk(command string, raw []byte) (string, string) {
 	return autonomy.ParkWatchConfiguredRisk(command, raw)
 }
 

@@ -188,6 +188,17 @@ struct SettingsV2RegistryTests {
                 [.general, .appearance, .assistant, .automation])
     }
 
+    /// Two tiers (#29028): only Full Autonomy counts as modified; Guided and an older hub's retired model_led do not.
+    @Test func onlyFullAutonomyMarksTheOrchestrationTierModified() {
+        var state = APIClient.AssistantState(machineID: "node", launcher: "claude", cwd: "/work", conversations: [])
+        for policy in ["guided", "model_led"] {
+            state.orchestrationPolicy = policy
+            #expect(Registry.modifiedCategories(state: state).isEmpty, "\(policy)")
+        }
+        state.orchestrationPolicy = "autonomous"
+        #expect(Registry.modifiedCategories(state: state) == [.automation])
+    }
+
     @Test func labsModifiedFilterIgnoresTheRetiredLayoutPreference() {
         var state = APIClient.AssistantState(machineID: "node", launcher: "claude", cwd: "/work", conversations: [])
         state.settingsV2 = false

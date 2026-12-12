@@ -14,8 +14,8 @@ func (c *shellCheck) fileCommand(command string, args []shellWord, state *shellS
 		c.sed(args, state)
 		return
 	}
-	short, long := fileCommandOptions(command)
-	paths, ok := fileOperands(args, short, long)
+	short, valuedShort, long, valuedLong := fileCommandOptions(command)
+	paths, ok := fileOperandsWithArgs(args, short, valuedShort, long, valuedLong)
 	if !ok {
 		c.refuse("unverified shell file command", command)
 		return
@@ -30,35 +30,36 @@ func (c *shellCheck) fileCommand(command string, args []shellWord, state *shellS
 	}
 }
 
-func fileCommandOptions(command string) (short string, long []string) {
+func fileCommandOptions(command string) (short, valuedShort string, long, valuedLong []string) {
 	switch command {
 	case "tee":
-		return "ai", []string{"--append", "--ignore-interrupts"}
+		return "ai", "", []string{"--append", "--ignore-interrupts"}, nil
 	case "touch":
-		return "amc", []string{"--no-create"}
+		return "amc", "dt", []string{"--no-create"}, []string{"--date"}
 	case "mkdir":
-		return "pv", []string{"--parents", "--verbose"}
+		return "pv", "m", []string{"--parents", "--verbose"}, []string{"--mode"}
 	case "rm":
-		return "fdiIrRv", []string{"--force", "--recursive", "--interactive", "--verbose", "--one-file-system", "--preserve-root"}
+		return "fdiIrRv", "", []string{"--force", "--recursive", "--interactive", "--verbose", "--one-file-system", "--preserve-root"}, nil
 	case "rmdir":
-		return "v", []string{"--verbose", "--ignore-fail-on-non-empty"}
+		return "v", "", []string{"--verbose", "--ignore-fail-on-non-empty"}, nil
 	case "cp":
-		return "aPfinprRv", []string{"--archive", "--force", "--interactive", "--no-clobber", "--recursive", "--verbose"}
+		return "aPfinprRv", "", []string{"--archive", "--force", "--interactive", "--no-clobber", "--recursive", "--verbose"}, nil
 	case "mv":
-		return "finv", []string{"--force", "--interactive", "--no-clobber", "--verbose"}
+		return "finv", "", []string{"--force", "--interactive", "--no-clobber", "--verbose"}, nil
 	default:
-		return "", nil
+		return "", "", nil, nil
 	}
-}
-
-// fileOperands handles options with no arguments and never ignores unknown flags that can change an operation's target.
-func fileOperands(args []shellWord, short string, long []string) ([]shellWord, bool) {
-	return fileOperandsWithShortArgs(args, short, "", long)
 }
 
 // fileOperandsWithShortArgs additionally accepts valued short options in valuedShort
 // (either attached, e.g. -k2,2n / -t: / -L2, or consuming the next argument).
 func fileOperandsWithShortArgs(args []shellWord, short, valuedShort string, long []string) ([]shellWord, bool) {
+	return fileOperandsWithArgs(args, short, valuedShort, long, nil)
+}
+
+// fileOperandsWithArgs additionally accepts valued long options in valuedLong
+// (either inline, e.g. --key=2,2, or consuming the next argument).
+func fileOperandsWithArgs(args []shellWord, short, valuedShort string, long, valuedLong []string) ([]shellWord, bool) {
 	var paths []shellWord
 	options := true
 	for i := 0; i < len(args); i++ {
@@ -70,9 +71,24 @@ func fileOperandsWithShortArgs(args []shellWord, short, valuedShort string, long
 			if word.text == "--" {
 				options = false
 			} else if strings.HasPrefix(word.text, "--") {
-				if !slices.Contains(long, word.text) {
-					return nil, false
+				flag, val, inline := strings.Cut(word.text, "=")
+				if !inline && slices.Contains(long, flag) {
+					continue
 				}
+				if slices.Contains(valuedLong, flag) {
+					if inline {
+						if val == "" {
+							return nil, false
+						}
+						continue
+					}
+					if i+1 >= len(args) || args[i+1].dynamic {
+						return nil, false
+					}
+					i++
+					continue
+				}
+				return nil, false
 			} else {
 				flags := word.text[1:]
 				for j := 0; j < len(flags); j++ {
@@ -241,7 +257,7 @@ func isInertSedScript(script string) bool {
 	}
 	for ; i < len(s); i++ {
 		c := s[i]
-		if c != 'g' && c != 'I' && c != 'p' && (c < '0' || c > '9') {
+		if c != 'g' && c != 'i' && c != 'I' && c != 'm' && c != 'M' && c != 'p' && (c < '0' || c > '9') {
 			return false
 		}
 	}

@@ -41,7 +41,7 @@ func BuiltinDatabaseURL() (string, error) {
 }
 
 // builtinDatabaseNow is the database the built-in manager runs on, as its manager.json and hub.json say, making and
-// moving nothing (builtinDatabase does that at its start): its own once its data moved there, else the hub's.
+// moving nothing (owndb.BuiltinDatabase does that at its start): its own once its data moved there, else the hub's.
 func builtinDatabaseNow(home, shared string) (string, error) {
 	own := managerconf.ReadOwnDatabase(home)
 	switch {

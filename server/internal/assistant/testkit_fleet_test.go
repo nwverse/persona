@@ -22,12 +22,13 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
-	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
+	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/chatsearch"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -3768,19 +3769,7 @@ func (s *logicalRouteMemStore) routePending(id string) (bool, bool) {
 // use, and an observer connection to it.
 func openObservedTestDB(t *testing.T, opts ...db.OpenOption) (*db.DB, *pgx.Conn, string) {
 	t.Helper()
-	ctx, url := t.Context(), newMigratedDatabase(t, db.ManagerSet)
-	allOpts := append([]db.OpenOption{db.WithStrictReentrant(), db.WithLogf(t.Logf)}, opts...)
-	database, err := db.Open(ctx, url, db.ManagerSet, allOpts...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
-	obs, err := pgx.Connect(ctx, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = obs.Close(context.Background()) })
-	return database, obs, url
+	return pooltest.OpenObserved(t, newMigratedDatabase(t, db.ManagerSet), opts...)
 }
 
 func countIdleInTx(t *testing.T, ctx context.Context, obs *pgx.Conn, pids []int32) int {

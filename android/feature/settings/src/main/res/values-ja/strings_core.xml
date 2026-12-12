@@ -498,4 +498,10 @@
     <string name="settings_ready_step_first_message_ok">一度回答しました</string>
     <string name="settings_ready_state_not_tried">まだ試していません</string>
     <string name="settings_ready_phone_header">このスマホ</string>
+    <string name="settings_layout_message_actions">メッセージ操作</string>
+    <string name="settings_layout_composer_tools">入力ツール</string>
+    <string name="settings_layout_toolbar">ツールバーに表示</string>
+    <string name="settings_layout_restore_section">このセクションを既定に戻す</string>
+    <string name="settings_layout_move_up">上へ移動</string>
+    <string name="settings_layout_move_down">下へ移動</string>
 </resources>

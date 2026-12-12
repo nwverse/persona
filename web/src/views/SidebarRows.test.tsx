@@ -309,6 +309,8 @@ describe("Persona's main row", () => {
     expect(link(html)).toContain(`aria-label="${t("sidebar.main_chat")}"`);
     expect(link(html)).toContain(`title="${t("sidebar.main_chat")}"`);
     expect(link(html)).toContain(`aria-description="${t("sidebar.persona_main")}"`);
+    // a ⌘-click, a middle click or a new tab opens the main chat, not the Start page (`/`)
+    expect(link(html)).toContain('href="/persona"');
     // an icon: nothing written beside it, so neither the name "Persona" nor a face
     expect(html.replace(/<[^>]+>/g, "")).toBe("");
     expect(html).not.toContain("<img");
@@ -317,7 +319,8 @@ describe("Persona's main row", () => {
     const html = renderToStaticMarkup(<PersonaRow {...props} active={false} waiting={2} />);
     expect(link(html)).toContain(`aria-label="${t("sidebar.main_waiting_badge_title", { count: 2 })}"`);
     expect(link(html)).toContain('data-main-waiting="2"');
-    expect(html).toMatch(/<span aria-hidden="true" class="[^"]*text-status-needs-ink[^"]*">2<\/span>/);
+    expect(html).toContain('data-main-compact-badge="true" aria-hidden="true"');
+    expect(html).toContain(">2</span>");
   });
   it.each([true, false])("keeps the direct waiting badge and describes its unread result (row: %s)", (row) => {
     const main: Session = { ...session, assistant: true, status: "done", state: "needs_you", unseen_result: true };
@@ -338,8 +341,8 @@ describe("Persona's main row", () => {
   it("draws no ⋯ without it", () => {
     expect(renderToStaticMarkup(<PersonaRow {...props} main={undefined} active={false} />)).not.toContain("对话操作");
   });
-  it("whose menu has only 复制会话 ID and 结束…", () => {
-    expect(conversationMenuItems(main, { main: true }).map((i) => i.key)).toEqual(["copy", "end"]);
+  it("whose menu has only 复制会话 ID and 结束… after Open in new tab", () => {
+    expect(conversationMenuItems(main, { main: true }).map((i) => i.key)).toEqual(["open-tab", "copy", "end"]);
   });
 });
 

@@ -74,17 +74,8 @@ var (
 func (s *Service) historyCall(ctx context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
 	return s.durableHistory().Answer(ctx, machine, method, raw)
 }
-func (s *Service) historyGeneration(ctx context.Context, machine, sid string, through int) (string, error) {
-	return s.durableHistory().Generation(ctx, machine, sid, through)
-}
-func (s *Service) historyHandoff(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, allowPartial, skipBackground bool) (json.RawMessage, bool) {
-	return s.durableHistory().Handoff(ctx, st, h, allowPartial, skipBackground)
-}
 func (s *Service) historyKnown(ctx context.Context, machine, sid string) bool {
 	return s.durableHistory().Known(ctx, machine, sid)
-}
-func (s *Service) historyRemember(ctx context.Context, st conversationHistoryStore, machine, sid string, previous *db.ConversationHistory, p historyParams, page historyPage, revision int64) error {
-	return s.durableHistory().Remember(ctx, st, machine, sid, previous, p, page, revision)
 }
 func (s *Service) historyRoutes() { s.durableHistory().Routes() }
 func (s *Service) historySharedRead(ctx context.Context, machine string, params map[string]any) (historyPage, error) {
@@ -104,9 +95,6 @@ func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, 
 }
 func (s *Service) historyWake()                       { s.durableHistory().Wake() }
 func (s *Service) historyChanged(machine, sid string) { s.durableHistory().MarkChanged(machine, sid) }
-func (s *Service) retainArchivedHistory(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, generation string) error {
-	return s.durableHistory().RetainArchived(ctx, st, h, generation)
-}
 
 // The read marks durable history shares with the logical layer (histguard): a synchronization read of the source, a
 // call routed to one physical source of a logical conversation, a sweep that keeps only logical conversations' sources.

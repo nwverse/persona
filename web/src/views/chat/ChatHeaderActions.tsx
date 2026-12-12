@@ -47,7 +47,7 @@ function ChatHeaderActionItem({ action }: { action: ChatHeaderAction }) {
       active={action.active}
       disabled={action.disabled}
       testId={action.testId}
-      className={action.className}
+      className={cx(action.className, action.danger && "hover:text-red")}
       onClick={action.onSelect}
     />
   );
@@ -63,6 +63,19 @@ function ChatHeaderActionItem({ action }: { action: ChatHeaderAction }) {
         >
           {action.tooltip.text}
         </span>
+      </span>
+    );
+  }
+
+  if (action.attentionDot) {
+    return (
+      <span className="relative flex shrink-0" data-ui-placement={action.key} title={action.attentionDot.title}>
+        {button}
+        <span
+          aria-hidden
+          data-terminal-waits={action.attentionDot.terminalWaits || undefined}
+          className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs"
+        />
       </span>
     );
   }

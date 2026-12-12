@@ -2093,6 +2093,21 @@ func triesOf(f *fakeHub, ids *[]string) []string {
 	return append([]string(nil), (*ids)...)
 }
 
+func (s *Service) deliverRelay(ctx context.Context, machine, to string, msg relayMsg) error {
+	if s.holdMainBackground(ctx, to, msg) {
+		return nil
+	}
+	res, round, err := s.sendRelay(ctx, machine, to, msg)
+	if err != nil || res.Queued {
+		return err
+	}
+	if round {
+		s.superviseRoundAnswered(to, res)
+	}
+	s.relayDelivered(ctx, to, msg)
+	return nil
+}
+
 func drainingNow(s *Service, id string) bool {
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()

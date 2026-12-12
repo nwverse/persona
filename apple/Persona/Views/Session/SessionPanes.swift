@@ -1,5 +1,7 @@
 import BeautifulUI
 import PhotosUI
+import PersonaModuleAPI
+import PersonaWire
 import SwiftUI
 
 /// The tabs of a dev session page: the conversation, its terminal, the project's git state and its files.
@@ -45,6 +47,7 @@ struct TerminalPanel: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let key: SessionKey
+    private var layout: SecondaryLayout<TerminalPlacement> { SecondaryLayout(model.link(key.group)) }
     @State private var feed: TerminalFeed
     @State private var input = ""
     /// The key bar's ctrl / alt / shift: they also apply to what is typed (ctrl, then c → ctrl+c).
@@ -221,10 +224,13 @@ struct TerminalPanel: View {
 
     /// The key bar (over the keyboard while it is up), and in Input Field mode the text field under it.
     private var controls: some View {
-        VStack(spacing: Theme.Space.s) {
-            if !autoHideKeys || typing || keyboardUp || mods.active {
-                TerminalKeyBar(mods: $mods, visible: Set(visibleKeys.split(separator: ",").map(String.init)),
-                               shortcuts: { withAnimation(reduceMotion ? nil : Theme.Motion.springBack) { showShortcuts.toggle() } },
+        let openShortcuts: (() -> Void)? = layout.shows(.shortcuts) ? { toggleShortcuts() } : nil
+        var keys = Set(visibleKeys.split(separator: ",").map(String.init))
+        if layout.choice(.shortcuts) == .pinned { keys.insert("shortcuts") }
+        return VStack(spacing: Theme.Space.s) {
+            if !autoHideKeys || typing || keyboardUp || mods.active || (showShortcuts && layout.choice(.shortcuts) == .more) {
+                TerminalKeyBar(mods: $mods, visible: keys,
+                               shortcuts: openShortcuts,
                                shortcutsOn: showShortcuts,
                                paste: pasteClipboard,
                                photos: { pickingPhotos = true },
@@ -405,14 +411,16 @@ struct TerminalPanel: View {
     private var liveContent: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !feed.paused {
-                TerminalFeedLink(feed: feed)
+                TerminalFeedLink(feed: feed, showsRetry: layout.shows(.reconnect))
             }
             if grab == nil { cardHeader } // over the page the bar is above the screen (body)
             TerminalFeedFrame(feed: feed) { content in
                 TerminalView(content: content, wrap: wrap, fontSize: fontSize, font: font, theme: theme,
                              focused: direct ? $keyboardUp : nil,
                              onInput: inputHandler,
-                             onNearTop: { Task { await feed.loadOlder(model) } },
+                             onNearTop: {
+                                 if layout.choice(.history) == nil { Task { await feed.loadOlder(model) } }
+                             },
                              onOpenURL: { openURL($0) },
                              onCopy: { model.toast = Toast(String(localized: "Copied [Mac Hover 07d6bb]"), style: .success) },
                              onFontSize: pinched,
@@ -461,7 +469,7 @@ struct TerminalPanel: View {
             .padding(Theme.Space.m)
             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
         } else if Self.touchTips, !tipsSeen {
-            TerminalTips(direct: direct, openSettings: { tipsSeen = true; showSettings = true }) {
+            TerminalTips(direct: direct, openSettings: layout.choice(.settings) == .hidden ? nil : { tipsSeen = true; showSettings = true }) {
                 withAnimation(reduceMotion ? Theme.Motion.tabFade : Theme.Motion.standard) { tipsSeen = true }
             }
             .padding(Theme.Space.m)
@@ -505,29 +513,13 @@ struct TerminalPanel: View {
                 .accessibilityLabel("Close Terminal")
                 .accessibilityIdentifier("terminal-close")
                 if !noTerminal {
-                    if feed.wantsControl, feed.control != .off { sizeChip } else { wrapToggle }
+                    if feed.wantsControl, feed.control != .off { sizeChip }
+                    else if layout.shows(.wrap) { wrapToggle }
                     if feed.loading { ProgressView().controlSize(.mini).tint(fg) }
                 }
                 Spacer(minLength: 0)
-                if !noTerminal, let rename = g.rename {
-                    Menu {
-                        Button(action: rename) { Label("Rename… [Assistant Sidebar ec4cd0]", systemImage: Theme.Icon.edit) }
-                        Button { showSettings = true } label: { Label("Terminal Settings", systemImage: Theme.Icon.options) }
-                    } label: {
-                        ThemedIcon(Theme.Icon.more).font(Theme.Font.captionStrong).foregroundStyle(fg.opacity(0.75))
-                            .scaledFrame(width: Theme.Size.well, height: Theme.Size.iconL)
-                            .contentShape(.rect)
-                    }
-                    .labelOnlyMenu()
-                    .accessibilityLabel("Terminal actions")
-                    .accessibilityIdentifier("terminal-more")
-                } else if !noTerminal {
-                    Button { Haptics.tap(); showSettings = true } label: {
-                        ThemedIcon(Theme.Icon.options).font(Theme.Font.captionStrong).scaledFrame(width: Theme.Size.well, height: Theme.Size.iconL)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(fg.opacity(0.75))
-                    .accessibilityLabel("Terminal Settings")
+                if !noTerminal {
+                    terminalHeaderActions(rename: g.rename, compact: true)
                 }
             }
         }
@@ -542,24 +534,84 @@ struct TerminalPanel: View {
 
     private var cardHeader: some View {
         HStack(spacing: Theme.Space.s) {
-            historyStatus
-            Spacer(minLength: 8)
-            if feed.wantsControl, feed.control != .off { sizeChip } else { wrapToggle }
+            if layout.choice(.history) == nil { historyStatus }
+            Spacer(minLength: Theme.Space.s)
+            if feed.wantsControl, feed.control != .off { sizeChip }
+            else if layout.shows(.wrap) { wrapToggle }
+            terminalHeaderActions(rename: nil, compact: false)
+        }
+        .padding(.horizontal, Theme.Space.m)
+        .padding(.top, Theme.Space.s)
+    }
+
+    @ViewBuilder private func terminalHeaderActions(rename: (() -> Void)?, compact: Bool) -> some View {
+        let nativeSettings: PersonaWire.UIPlacementVisibility = rename == nil ? .pinned : .more
+        let moreRename = rename != nil && layout.shows(.renameTab, at: .more, native: .more)
+        let moreSettings = layout.shows(.settings, at: .more, native: nativeSettings)
+        let moreWrap = layout.choice(.wrap) == .more && feed.control == .off
+        let moreHistory = layout.choice(.history) == .more && !feed.drives && feed.hasOlder
+        if layout.choice(.history) == .pinned, !feed.drives, feed.hasOlder {
+            Button(action: loadEarlier) { ThemedIcon(Theme.Icon.recent).tapTargetFrame() }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Terminal History")
+        }
+        if let rename, layout.choice(.renameTab) == .pinned {
+            Button(action: rename) { ThemedIcon(Theme.Icon.edit).tapTargetFrame() }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Rename… [Assistant Sidebar ec4cd0]")
+        }
+        if moreRename || moreSettings || moreWrap || moreHistory || layout.choice(.reconnect) == .more
+            || layout.choice(.shortcuts) == .more {
+            Menu {
+                if let rename, moreRename {
+                    Button(action: rename) { Label("Rename… [Assistant Sidebar ec4cd0]", systemImage: Theme.Icon.edit) }
+                }
+                if moreSettings { Button { showSettings = true } label: { Label("Terminal Settings", systemImage: Theme.Icon.options) } }
+                if moreWrap { Toggle("Wrap Lines", isOn: $wrap) }
+                if moreHistory { Button(action: loadEarlier) { Label("Terminal History", systemImage: Theme.Icon.recent) } }
+                if layout.choice(.reconnect) == .more {
+                    Button { feed.retryNow(model) } label: { Label("Reconnect", systemImage: Theme.Icon.retry) }
+                }
+                if layout.choice(.shortcuts) == .more {
+                    Button(action: toggleShortcuts) {
+                        Label(String(localized: "Quick Commands [Terminal Keys 6f3d83]"), systemImage: Theme.Icon.speed)
+                    }
+                }
+            } label: {
+                ThemedIcon(Theme.Icon.more).font(Theme.Font.captionStrong)
+                    .scaledFrame(width: Theme.Size.well, height: Theme.Size.iconL)
+                    .contentShape(.rect)
+            }
+            .foregroundStyle(Color(hex: side.foreground).opacity(0.75))
+            .labelOnlyMenu()
+            .accessibilityLabel("Terminal actions")
+            .accessibilityIdentifier("terminal-more")
+        }
+        if layout.shows(.settings, native: nativeSettings) {
             Button { Haptics.tap(); showSettings = true } label: {
-                Label("Settings", systemImage: Theme.Icon.options)
-                    .font(Theme.Font.labelStrong)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, Theme.Space.s)
-                    .padding(.vertical, Theme.Space.xs)
-                    .background(Color(hex: side.foreground).opacity(0.1), in: .capsule)
+                if compact {
+                    ThemedIcon(Theme.Icon.options).font(Theme.Font.captionStrong)
+                        .scaledFrame(width: Theme.Size.well, height: Theme.Size.iconL)
+                } else {
+                    Label("Settings", systemImage: Theme.Icon.options)
+                        .font(Theme.Font.labelStrong).lineLimit(1).fixedSize()
+                        .padding(.horizontal, Theme.Space.s)
+                        .padding(.vertical, Theme.Space.xs)
+                        .background(Color(hex: side.foreground).opacity(0.1), in: .capsule)
+                }
             }
             .buttonStyle(.plain)
             .foregroundStyle(Color(hex: side.foreground).opacity(0.75))
             .accessibilityLabel("Terminal Settings")
         }
-        .padding(.horizontal, Theme.Space.m)
-        .padding(.top, Theme.Space.s)
+    }
+
+    private func toggleShortcuts() {
+        withAnimation(reduceMotion ? nil : Theme.Motion.springBack) { showShortcuts.toggle() }
+    }
+
+    private func loadEarlier() {
+        Task { await feed.loadOlder(model) }
     }
 
     /// Where the history ends, once nothing older is left to load: herdr keeps about 1000 lines of a pane. Nothing
@@ -831,12 +883,13 @@ struct TerminalPanel: View {
 private struct TerminalFeedLink: View {
     @Environment(AppModel.self) private var model
     let feed: TerminalFeed
+    let showsRetry: Bool
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("TerminalFeedLink")
         #endif
-        TerminalLinkStatus(lastOK: feed.lastOK, failure: feed.failure, nextTry: feed.nextTry, waitingSince: feed.waitingSince) {
+        TerminalLinkStatus(lastOK: feed.lastOK, failure: feed.failure, nextTry: feed.nextTry, waitingSince: feed.waitingSince, showsRetry: showsRetry) {
             Haptics.tap()
             feed.retryNow(model)
         }
@@ -875,7 +928,7 @@ private struct TerminalFeedFrame<Frame: View>: View {
 /// Shown on the terminal until dismissed: what can be done here that nothing on the screen says.
 struct TerminalTips: View {
     var direct: Bool
-    var openSettings: () -> Void
+    var openSettings: (() -> Void)?
     var dismiss: () -> Void
 
     var body: some View {
@@ -890,7 +943,9 @@ struct TerminalTips: View {
             }
             .font(Theme.Font.caption)
             HStack(spacing: Theme.Space.m) {
-                Button("Colors, Font, Key Bar", action: openSettings).lineLimit(1).themedButton()
+                if let openSettings {
+                    Button("Colors, Font, Key Bar", action: openSettings).lineLimit(1).themedButton()
+                }
                 Spacer(minLength: 0)
                 Button("OK [Recordings Section de32e2]", action: dismiss).lineLimit(1).themedButton(prominent: true)
             }
@@ -917,6 +972,7 @@ struct TerminalLinkStatus: View {
     var failure: String?
     var nextTry: Date
     var waitingSince: Date? = nil
+    var showsRetry = true
     var retry: () -> Void
 
     private var tint: Color { failure != nil ? Theme.danger : Theme.caution }
@@ -934,15 +990,17 @@ struct TerminalLinkStatus: View {
                             .font(Theme.Font.label).opacity(0.8).lineLimit(1)
                     }
                     Spacer(minLength: 4)
-                    Button(action: retry) {
-                        Text("Retry [Components b8784c]").font(Theme.Font.captionStrong).lineLimit(1)
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, Theme.Space.l)
-                            .scaledFrame(height: Theme.Size.wellS)
-                            .background(.white, in: .capsule)
+                    if showsRetry {
+                        Button(action: retry) {
+                            Text("Retry [Components b8784c]").font(Theme.Font.captionStrong).lineLimit(1)
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, Theme.Space.l)
+                                .scaledFrame(height: Theme.Size.wellS)
+                                .background(.white, in: .capsule)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Retry [Components b8784c]")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Retry [Components b8784c]")
                 }
                 .foregroundStyle(.black)
                 .padding(.leading, Theme.Space.m)

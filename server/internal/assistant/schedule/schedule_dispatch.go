@@ -47,6 +47,9 @@ type ScheduledRunDispatch struct {
 	QuietOK         bool      `json:"quiet_ok,omitempty"`
 	StateRunKey     string    `json:"state_run_key,omitempty"`
 	StateRevision   uint64    `json:"state_revision,omitempty"`
+	// BaselineTurnErrorHash fingerprints the session error captured before the scheduled prompt was sent. A pointer
+	// preserves captured-empty versus an older dispatch without evidence; the error text itself is never persisted.
+	BaselineTurnErrorHash *string `json:"baseline_turn_error_hash,omitempty"`
 
 	// BusySince is when the current busy-defer window started (the first confirmed busy refusal of this occurrence);
 	// BusyAttempts counts the busy re-probes. Both are additive optional JSON fields: older managers ignore them and
@@ -692,10 +695,11 @@ func (s *Component) recoverScheduledDispatchWatch(ctx context.Context, w Delayed
 		task.StateRunKey = d.StateRunKey
 	}
 	go s.WatchScheduledRun(run, task, dev, ScheduledRunWatch{
-		waitID:  w.ID,
-		token:   w.Claim,
-		rebuilt: true,
-		Timeout: remaining,
+		waitID:   w.ID,
+		token:    w.Claim,
+		rebuilt:  true,
+		Timeout:  remaining,
+		baseline: scheduledrun.NewRebuiltBaseline(d.BaselineTurnErrorHash),
 	})
 	return true
 }

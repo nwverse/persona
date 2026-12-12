@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -33,8 +34,8 @@ func (h managedWorkspaceHost) ManagerIdentity() string       { return h.s.manage
 func (h managedWorkspaceHost) TaskStartOnWay(id string) bool { return h.s.taskStartOnWay(id) }
 
 func (s *Service) workspaceRetentionWriter(value taskworkspace.Retention, digestTouched bool) profileSave {
-	return func(ctx context.Context, w profileWrite, profile Settings) error {
-		saved, err := s.managedWorkspace().RetentionEdit(ctx, w.store, value, time.Now())
+	return func(ctx context.Context, w settings.ProfileEdit, profile Settings) error {
+		saved, err := s.managedWorkspace().RetentionEdit(ctx, w.Store(), value, time.Now())
 		if err != nil {
 			return err
 		}
@@ -42,7 +43,7 @@ func (s *Service) workspaceRetentionWriter(value taskworkspace.Retention, digest
 		if digestTouched {
 			digest = profile.attentionDigest
 		}
-		return w.putWithDigest(ctx, map[string]any{settingsKey: profile, taskworkspace.RetentionSettingKey: saved}, digest)
+		return w.PutWithDigest(ctx, map[string]any{settingsKey: profile, taskworkspace.RetentionSettingKey: saved}, digest)
 	}
 }
 

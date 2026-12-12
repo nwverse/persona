@@ -11513,6 +11513,50 @@
       "value": "Conversation layout"
     },
     {
+      "name": "conversation_layout_attach_local",
+      "value": "Add photos or files"
+    },
+    {
+      "name": "conversation_layout_reference_file",
+      "value": "Reference a file"
+    },
+    {
+      "name": "conversation_layout_reference_session",
+      "value": "Reference a conversation"
+    },
+    {
+      "name": "conversation_layout_header",
+      "value": "Conversation header"
+    },
+    {
+      "name": "conversation_layout_messages",
+      "value": "Message actions"
+    },
+    {
+      "name": "conversation_layout_composer",
+      "value": "Composer tools"
+    },
+    {
+      "name": "conversation_layout_below_message",
+      "value": "Below the message"
+    },
+    {
+      "name": "conversation_layout_in_message_menu",
+      "value": "In the message menu"
+    },
+    {
+      "name": "conversation_layout_in_composer",
+      "value": "In the composer"
+    },
+    {
+      "name": "conversation_layout_in_tool_menu",
+      "value": "In the tool menu"
+    },
+    {
+      "name": "conversation_layout_restore_section",
+      "value": "Restore section defaults"
+    },
+    {
       "name": "conversation_layout_scope_compact",
       "value": "Changes apply to compact HarmonyOS windows."
     },

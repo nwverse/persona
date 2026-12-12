@@ -11,15 +11,15 @@ import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { ResourceRow, Wire } from '../models/Wire';
 import { toastCenter } from '../models/ToastCenter';
 import { orderedOpenConversationRows, assistantSidebarChats, assistantChatSource, assistantChatState, SidebarChats, ScheduledChatOrigins } from '../models/AssistantRecentChats';
+import { DirectionTreeModel } from '../models/DirectionTreeModel';
+import { SidebarDirectionEntry } from './SidebarDirectionEntry';
 import { ClientModel } from '../models/ClientModel';
 import { captureConversationOrderOwner, moveRecentConversation, PhoneRecentChatMenu, recentSessionIds, resetRecentConversationOrder, stepRecentConversation } from './PhoneRecentChatMenu';
 import type { RecentOrderSnapshot } from './PhoneRecentChatMenu';
 
 interface RecentDrag extends RecentOrderSnapshot {
   readonly owner: GroupOwner;
-  readonly roster: readonly ResourceRow[];
-  readonly revision: number;
-  readonly selected: string;
+  readonly current: () => boolean;
   readonly orderKeys: string[];
   readonly orderIds: string[];
   readonly from: number;
@@ -173,7 +173,7 @@ struct ConversationGroupRowMenu {
 export class SidebarGroupList {
   @Trace sections: SidebarGroup<BoundRow<ResourceRow>>[] = [];
   @Trace choices: GroupTagChoice[] = [];
-  /** Full globally ordered, reorderable roster; Recent remains a capped display projection. */
+  /** Reorderable roster, independent of the Recent window and any running tree homes. */
   @Trace orderBindings: BoundRow<ResourceRow>[] = [];
   @Trace action?: GroupActionSnapshot;
   private owner?: ClientModel;
@@ -186,7 +186,8 @@ export class SidebarGroupList {
     return /^(接上旧主对话|旧主对话(?:\s*·|$))/.test(row.title.trim()); // i18n-ignore
   }
 
-  project(model: ClientModel, rows: ResourceRow[], history: ScheduledChatOrigins, actions: ConversationGroupActions, filter: number): SidebarChats {
+  project(model: ClientModel, rows: ResourceRow[], history: ScheduledChatOrigins, actions: ConversationGroupActions,
+    filter: number, runningIds?: ReadonlySet<string>): SidebarChats {
     const config = Wire.parse(model.sidebarConfig);
     const pinned = new Set(Wire.strings(config, 'leaders'));
     const background = Wire.text(config, 'background_supervisor');
@@ -221,7 +222,7 @@ export class SidebarGroupList {
     this.owner = model;
     this.scope = scope;
     return assistantSidebarChats(filtered.filter(row => !grouped.has(row)), model.mainId, model.mainMachineId, config,
-      history, model.profile.id, model.profile.manager, model.conversationOrder);
+      history, model.profile.id, model.profile.manager, model.conversationOrder, runningIds);
   }
 }
 
@@ -229,6 +230,8 @@ export class SidebarGroupList {
 export struct SidebarConversationGroups {
   @Require @Param actions: ConversationGroupActions;
   @Require @Param model: ClientModel;
+  @Require @Param tree: DirectionTreeModel;
+  @Param treeEnabled: boolean = false;
   @Param groupAction: GroupActionSnapshot | undefined = undefined;
   @Require @Param sections: SidebarGroup<BoundRow<ResourceRow>>[];
   @Require @Param recent: BoundRow<ResourceRow>[];
@@ -243,18 +246,21 @@ export struct SidebarConversationGroups {
   @Event onSelectFilter: (index: number) => void = () => {};
   @Event onToggle: () => void = () => {};
   @Event onOpen: (row: ResourceRow) => void = () => {};
+  @Event onTreeTarget: (row: ResourceRow) => void = () => {};
   @Event onVisible: (row: ResourceRow, ratio: number) => void = () => {};
   @Require @Param label: (row: ResourceRow) => string;
   @Require @Param recentChatMenuAvailable: (row: BoundRow<ResourceRow>) => boolean;
-  @BuilderParam tile: (binding: BoundRow<ResourceRow>) => void;
+  @BuilderParam tile: (binding: BoundRow<ResourceRow>, showState: boolean) => void;
   @Local private folded: string[] = [];
   @Local private snap: number = 0;
   private viewRevision: number = 0;
   private recentDrag?: RecentDrag;
-  @Monitor('actions.owner') resetFolds(): void { this.folded = []; this.viewRevision++; this.recentDrag = undefined; }
+  @Monitor('actions.owner') resetFolds(): void { this.folded = []; this.retireView(); }
+  @Monitor('treeEnabled') treeModeChanged(): void { this.retireView(); }
+  private retireView(): void { this.viewRevision++; this.recentDrag = undefined; }
 
   aboutToAppear(): void { this.viewRevision++; }
-  aboutToDisappear(): void { this.viewRevision++; this.recentDrag = undefined; }
+  aboutToDisappear(): void { this.retireView(); }
 
   private toggle(tag: string): void {
     this.folded = this.folded.includes(tag) ? this.folded.filter(name => name !== tag) : this.folded.concat([tag]);
@@ -266,8 +272,13 @@ export struct SidebarConversationGroups {
 
   private menuGuard(owner: GroupOwner | undefined): () => boolean {
     const revision = this.viewRevision, selected = this.selectedKey, search = this.search, filter = this.filter, derived = this.derived;
-    return (): boolean => this.currentOrderView(owner, revision) && this.selectedKey === selected && this.search === search &&
-      this.filter === filter && this.derived === derived;
+    const tree = this.tree, enabled = this.treeEnabled, projection = enabled ? tree.directionTree : undefined;
+    const roster = this.model.conversations;
+    // A new roster or tree response can retire a row before the sidebar bindings update.
+    return (): boolean => this.currentOrderView(owner, revision) && this.model.conversations === roster &&
+      this.selectedKey === selected && this.search === search && this.filter === filter && this.derived === derived &&
+      this.tree === tree && this.treeEnabled === enabled && tree.sidebarConversationTreesEnabled() === enabled &&
+      (!enabled || tree.directionTree === projection);
   }
 
   private orderMenuView(row: ResourceRow): OrderMenuView {
@@ -344,10 +355,10 @@ export struct SidebarConversationGroups {
     } else PhoneRecentChatMenu({ model: this.model, row, bindings: this.order, orderOwner: view.owner, current: view.current })
   }
 
-  @Builder rowTile(binding: BoundRow<ResourceRow>, color: GroupColor | undefined) {
+  @Builder rowTile(binding: BoundRow<ResourceRow>, color: GroupColor | undefined, showState: boolean) {
     Row() {
       if (color) Rect().width(2).alignSelf(ItemAlign.Stretch).fill(sidebarGroupColor(color)).accessibilityLevel('no')
-      this.tile(binding)
+      this.tile(binding, showState)
     }.width('100%').constraintSize({ minHeight: Tokens.touch }).borderRadius(Tokens.radiusControl)
   }
 
@@ -360,19 +371,24 @@ export struct SidebarConversationGroups {
     return rows.filter((binding: BoundRow<ResourceRow>) => this.matchesSearch(binding));
   }
 
+  @Builder chatHeader(binding: BoundRow<ResourceRow>, pinned: boolean, color: GroupColor | undefined) {
+    if (!pinned && (this.recentChatMenuAvailable(binding) ||
+      this.groupAction && this.actions.editable(this.groupAction.owner) && this.actions.chatRow(this.groupAction.owner, new ChatActionTarget(this.model, binding.value)))) {
+      Row() { this.rowTile(binding, color, !this.treeEnabled) }
+        .bindContextMenu(this.recentChatMenu(this.groupAction, new ChatActionTarget(this.model, binding.value), binding.value, this.orderMenuView(binding.value)), ResponseType.LongPress)
+    } else this.rowTile(binding, color, pinned ? !this.tree.node('pinned', binding.value.session || binding.value.id) : !this.treeEnabled)
+  }
+
   @Builder chat(binding: BoundRow<ResourceRow>, prefix: string, color?: GroupColor) {
     ListItem() {
-      if (prefix !== 'spaces.direction.' && (this.recentChatMenuAvailable(binding) ||
-        this.groupAction && this.actions.editable(this.groupAction.owner) && this.actions.chatRow(this.groupAction.owner, new ChatActionTarget(this.model, binding.value)))) {
-        Row() { this.rowTile(binding, color) }
-          .bindContextMenu(this.recentChatMenu(this.groupAction, new ChatActionTarget(this.model, binding.value), binding.value, this.orderMenuView(binding.value)), ResponseType.LongPress)
-      } else this.rowTile(binding, color)
+      SidebarDirectionEntry({ model: this.model, tree: this.tree, row: binding.value,
+        home: prefix === 'spaces.direction.' ? 'pinned' : 'conversation', label: this.label(binding.value),
+        selected: !this.drawer && this.selectedKey === this.model.target(binding.value), onActivate: () => this.onOpen(binding.value),
+        onTarget: (row: ResourceRow) => this.onTreeTarget(row), content: () => { this.chatHeader(binding, prefix === 'spaces.direction.', color); },
+        onHeaderVisibility: (visible: boolean, ratio: number) => { if (!this.drawer) this.onVisible(binding.value, visible ? ratio : -1); } })
     }.borderRadius(Tokens.radiusControl)
       .backgroundColor(!this.drawer && this.selectedKey === this.model.target(binding.value) ? Colors.control : Colors.surfaceTransparent)
-      .selectable(!this.drawer).selected(!this.drawer && this.selectedKey === this.model.target(binding.value))
-      .accessibilityGroup(true).accessibilityText(this.label(binding.value)).onClick(() => this.onOpen(binding.value))
-      .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => { if (!this.drawer) this.onVisible(binding.value, visible ? ratio : 0); })
-      .onDisAppear(() => { if (!this.drawer) this.onVisible(binding.value, -1); }).id(prefix + binding.value.id)
+      .selectable(!this.drawer).selected(!this.drawer && this.selectedKey === this.model.target(binding.value)).id(prefix + binding.value.id)
   }
 
   private beginRecentDrag(from: number): void {
@@ -383,7 +399,7 @@ export struct SidebarConversationGroups {
     const roster = model.conversations, saved = model.conversationOrder.slice();
     const arranged = orderedOpenConversationRows(roster, model.mainId, model.mainMachineId, model.profile.id,
       model.profile.manager, saved, 'arrange').map((row: ResourceRow): string => row.session || row.id);
-    this.recentDrag = { owner, roster, revision: this.viewRevision, from, selected: this.selectedKey,
+    this.recentDrag = { owner, from, current: this.menuGuard(owner),
       orderKeys: this.order.map(binding => binding.key), orderIds: recentSessionIds(this.order),
       keys: this.recent.map(binding => binding.key), ids: recentSessionIds(this.recent), arranged, saved };
   }
@@ -391,16 +407,15 @@ export struct SidebarConversationGroups {
   private async moveRecent(from: number, to: number): Promise<void> {
     const drag = this.recentDrag;
     this.recentDrag = undefined; // Native onMove consumes one drag; the next gesture must capture a new owner.
-    if (!drag || !this.currentOrderView(drag.owner, drag.revision)) return;
-    const current = (): boolean => this.currentOrderView(drag.owner, drag.revision);
-    if (this.search || this.model.conversations !== drag.roster || this.selectedKey !== drag.selected || drag.from !== from || this.recent.length !== drag.keys.length ||
+    if (!drag || !drag.current()) return;
+    if (drag.from !== from || this.recent.length !== drag.keys.length ||
         this.order.length !== drag.orderKeys.length || !this.order.every((row, i) => row.key === drag.orderKeys[i] &&
           (row.value.session || row.value.id) === drag.orderIds[i]) ||
         !this.recent.every((row, i) => row.key === drag.keys[i] && (row.value.session || row.value.id) === drag.ids[i])) {
       this.snap++;
       return;
     }
-    if (!await moveRecentConversation(drag.owner.client, drag, from, to, drag.owner, current) && current()) this.snap++;
+    if (!await moveRecentConversation(drag.owner.client, drag, from, to, drag.owner, drag.current) && drag.current()) this.snap++;
   }
 
   @Builder retry(owner: GroupOwner) {

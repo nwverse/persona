@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -93,7 +94,7 @@ func (s *Service) createOutsideDirection(ctx context.Context, in directionCreate
 			}
 			v.Leaders = append(slices.Clone(v.Leaders), id)
 			return nil
-		}, func(ctx context.Context, w profileWrite, v Settings) error {
+		}, func(ctx context.Context, w settings.ProfileEdit, v Settings) error {
 			b := &s.directions
 			b.mu.Lock()
 			defer b.mu.Unlock()
@@ -120,7 +121,7 @@ func (s *Service) createOutsideDirection(ctx context.Context, in directionCreate
 			d := &direction{Outside: &directionOutside{MachineID: ref.MachineID, SessionID: ref.SessionID}, Project: project,
 				By: directionByUser, At: now, Name: name, NameBy: directionByUser}
 			next[id] = d
-			if err := w.createOutsideDirection(ctx, id, ref, map[string]any{settingsKey: v, directionsKey: next}); err != nil {
+			if err := createOutsideDirection(ctx, w, id, ref, map[string]any{settingsKey: v, directionsKey: next}); err != nil {
 				return err
 			}
 			b.m = next
@@ -146,21 +147,22 @@ func (s *Service) createOutsideDirection(ctx context.Context, in directionCreate
 	return view, nil
 }
 
-func (w profileWrite) createOutsideDirection(ctx context.Context, id string, ref db.OutsideDirection, values map[string]any) error {
-	if _, ok := w.store.(conversationGroupRevisionStore); ok {
-		writer, ok := w.store.(interface {
+func createOutsideDirection(ctx context.Context, w settings.ProfileEdit, id string, ref db.OutsideDirection, values map[string]any) error {
+	st := w.Store()
+	if settings.Conditional(st) {
+		writer, ok := st.(interface {
 			CreateOutsideDirectionWithRevision(context.Context, string, db.OutsideDirection, int64, map[string]any) error
 		})
 		if !ok {
-			return errConversationGroupStorage
+			return errors.New("outside directions need revision-checked storage")
 		}
-		err := writer.CreateOutsideDirectionWithRevision(ctx, id, ref, w.revision, values)
+		err := writer.CreateOutsideDirectionWithRevision(ctx, id, ref, w.Revision(), values)
 		if errors.Is(err, db.ErrSettingRevisionConflict) {
 			return fmt.Errorf("%w: %w", errDirectionConflict, err)
 		}
 		return err
 	}
-	if writer, ok := w.store.(outsideDirectionStore); ok {
+	if writer, ok := st.(outsideDirectionStore); ok {
 		return writer.CreateOutsideDirection(ctx, id, ref, values)
 	}
 	return errors.New("outside directions need the assistant manager database")

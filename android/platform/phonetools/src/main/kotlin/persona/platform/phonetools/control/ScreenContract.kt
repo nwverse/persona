@@ -49,6 +49,8 @@ data class ScreenSnapshot(
     val windowDiagnostics: String? = null,
     val screenshot: ScreenshotPayload? = null,
     val screenshotOmittedReason: String? = null,
+    /** Parts of [screenshot] were covered because they showed a verification code already handed out. */
+    val screenshotRedacted: Boolean = false,
 ) {
     fun findRef(ref: String): UiElement? = elements.firstOrNull { it.ref == ref }
 

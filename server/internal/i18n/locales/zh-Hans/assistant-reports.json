@@ -146,6 +146,7 @@
   "decision_visual_screenshot_default": "截图 {n}",
   "decision_visual_screenshot_fallback_link": "卡片暂无法内嵌此图 — 点击查看预览：{link}",
   "decision_visual_screenshot_unavailable": "截图暂不可预览（请打开任务详情核对）",
+  "decision_visual_screenshot_unavailable_badge": "图片不可用",
   "decision_visual_links_heading": "**预览与录屏链接**",
   "decision_visual_link_kind_preview": "预览",
   "decision_visual_link_kind_recording": "录屏",

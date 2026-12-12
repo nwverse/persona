@@ -19,7 +19,7 @@ import (
 
 // The idle fresh_segment rotation's side of the root package (internal/assistant/autofresh): the component on each use
 // and its Host, the policy it runs under, read from the owner's saved settings and the manager's own config
-// (auto_fresh_segment_settings.go, ownconfig.go), and the root's name for the loop service_run.go starts.
+// (auto_fresh_segment_settings.go, the ownconfig package), and the root's name for the loop service_run.go starts.
 
 // autoFresh is the idle fresh_segment rotation (internal/assistant/autofresh). It holds no state (its book is the
 // conversation switch book's Rotations), so each use makes it on the Service, a Service a test builds as a literal

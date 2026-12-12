@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -315,7 +316,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 				return disp
 			}
 			title := s.lookupOutboundChatTitle(ctx, m.Channel, m.Target)
-			disp := formatOutboundTarget(l, m.Target, title)
+			disp := outboundtext.FormatTarget(l, m.Target, title)
 			targetDisplayCache[m.Target] = disp
 			return disp
 		}

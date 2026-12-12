@@ -363,7 +363,7 @@ func readRegularFileStrict(p string) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	if parentInfo.Mode()&os.ModeSymlink != 0 || !parentInfo.IsDir() {
-		return nil, false, fmt.Errorf("%s is not a regular directory", filepath.Base(filepath.Dir(p)))
+		return nil, false, &fs.PathError{Op: "read", Path: filepath.Dir(p), Err: errors.New("not a regular directory")}
 	}
 	info, err := os.Lstat(p)
 	if err != nil {
@@ -373,7 +373,7 @@ func readRegularFileStrict(p string) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, false, fmt.Errorf("%s is not a regular file", filepath.Base(p))
+		return nil, false, &fs.PathError{Op: "read", Path: p, Err: errors.New("not a regular file")}
 	}
 	raw, err := os.ReadFile(p)
 	if err != nil {
@@ -407,7 +407,7 @@ func (s *Store) readMetaStrict(p string, out any) (bool, error) {
 	}
 	if parentInfo.Mode()&os.ModeSymlink != 0 || !parentInfo.IsDir() {
 		s.meta.drop(p)
-		return false, fmt.Errorf("%s is not a regular directory", filepath.Base(filepath.Dir(p)))
+		return false, &fs.PathError{Op: "read metadata", Path: filepath.Dir(p), Err: errors.New("not a regular directory")}
 	}
 	info, err := os.Lstat(p)
 	if err != nil {
@@ -419,7 +419,7 @@ func (s *Store) readMetaStrict(p string, out any) (bool, error) {
 	}
 	if !info.Mode().IsRegular() {
 		s.meta.drop(p)
-		return false, fmt.Errorf("%s is not a regular file", filepath.Base(p))
+		return false, &fs.PathError{Op: "read metadata", Path: p, Err: errors.New("not a regular file")}
 	}
 	st := stampOf(info)
 	if s.meta.get(p, st, out) {
@@ -435,7 +435,7 @@ func (s *Store) readMetaStrict(p string, out any) (bool, error) {
 		return false, err
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return false, err
+		return false, &fs.PathError{Op: "decode metadata", Path: p, Err: err}
 	}
 	s.meta.put(p, st, out)
 	return true, nil
@@ -627,7 +627,15 @@ func (s *Store) PutItem(it *Item) error {
 
 // IDs lists the entities of a kind (directory names, or file names without .json for items).
 func (s *Store) IDs(kind string) []string {
-	entries, _ := os.ReadDir(filepath.Join(s.Dir, kind))
+	ids, _ := s.entityIDs(kind)
+	return ids
+}
+
+func (s *Store) entityIDs(kind string) ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(s.Dir, kind))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
 	var out []string
 	for _, e := range entries {
 		name := e.Name()
@@ -638,7 +646,7 @@ func (s *Store) IDs(kind string) []string {
 		}
 	}
 	sort.Strings(out)
-	return out
+	return out, nil
 }
 
 func (s *Store) Chats() []*Chat {
@@ -694,7 +702,11 @@ func (s *Store) PutSummary(kind, id, text string) error {
 }
 
 // AppendLog adds a line to a project's timeline (its time in the archive's zone).
-func (s *Store) AppendLog(slug string, at time.Time, source, line string) (err error) {
+func (s *Store) AppendLog(slug string, at time.Time, source, line string) error {
+	return s.appendProjectLog(slug, at, source, line, "")
+}
+
+func (s *Store) appendProjectLog(slug string, at time.Time, source, line, opID string) (err error) {
 	if s.readOnly {
 		return ErrReadOnly
 	}
@@ -704,10 +716,11 @@ func (s *Store) AppendLog(slug string, at time.Time, source, line string) (err e
 		return err
 	}
 	s.mu.Lock()
+	changed := false
 	defer func() {
 		s.mu.Unlock()
 		s.metaMu.Unlock()
-		if err == nil {
+		if err == nil && changed {
 			s.notify(KindProject, slug, "log")
 		}
 	}()
@@ -715,13 +728,28 @@ func (s *Store) AppendLog(slug string, at time.Time, source, line string) (err e
 		return err
 	}
 	zone := s.zoneLocked()
-	return appendFile(s.path(KindProject, slug, "log.md"), logHeader(zone),
-		fmt.Sprintf("- %s · %s · %s\n", at.In(zone).Format("2006-01-02 15:04"), source, oneLine(line)))
+	path := s.path(KindProject, slug, "log.md")
+	timestamp := at.In(zone).Format("2006-01-02 15:04")
+	if opID == "" {
+		changed = true
+		return appendFile(path, logHeader(zone), fmt.Sprintf("- %s · %s · %s\n", timestamp, source, oneLine(line)))
+	}
+	record := fmt.Sprintf(" · %s · %s%s%s -->", oneLine(source), oneLine(line), replayLogMarker, opIDReceiptSum(opID))
+	changed, err = appendKeyedProjectLog(path, logHeader(zone), timestamp, record)
+	return err
 }
 
 // Log returns the last n lines of a project's timeline, oldest first: nil when it has none; empty when n <= 0 and it
 // has one.
 func (s *Store) Log(slug string, n int) []string {
+	lines := s.projectLog(slug, n)
+	for index, line := range lines {
+		lines[index] = withoutReplayLogMarker(line)
+	}
+	return lines
+}
+
+func (s *Store) projectLog(slug string, n int) []string {
 	var lines []string
 	s.scanLog(slug, func(l []byte) bool {
 		if n <= 0 {

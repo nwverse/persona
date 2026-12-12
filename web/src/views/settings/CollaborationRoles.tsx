@@ -13,15 +13,34 @@ import { Icon } from "../../ui/icons";
 
 const RoleEditor = lazyPage(() => import("./CollaborationRoleEditor").then((module) => module.CollaborationRoleEditor));
 
+export interface DefaultRoleSummary {
+  id: string;
+  label: string;
+}
+
 type EditorSession = { id: string; role?: ModelRole; revision: number; handles: string[]; configuredDefault?: boolean };
-type Props = { manager: string; providers: ModelProvider[]; refresh: number; onChanged: () => void; onDispatchSupport: (supported: boolean) => void };
+type Props = {
+  manager: string;
+  providers: ModelProvider[];
+  refresh: number;
+  onChanged: () => void;
+  onDispatchSupport: (supported: boolean) => void;
+  onDefaultRoleChange?: (role: DefaultRoleSummary | null) => void;
+};
+
+function defaultRoleFromCatalog(catalog: ModelRoles | null | undefined): DefaultRoleSummary | null {
+  const id = catalog?.effective_default_role;
+  if (!id) return null;
+  const role = catalog.roles?.[id];
+  return { id, label: `@${role?.display_name || id}` };
+}
 
 export function CollaborationRoles(props: Props) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   return <RolesForOwner key={owner} owner={owner} {...props} />;
 }
 
-function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispatchSupport }: Props & { owner: string }) {
+function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispatchSupport, onDefaultRoleChange }: Props & { owner: string }) {
   const [catalog, setCatalog] = useState<ModelRoles | null>();
   const [editor, setEditor] = useState<EditorSession>();
   const [readError, setReadError] = useState("");
@@ -54,11 +73,12 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispat
         if (!isCurrent()) return;
         setCatalog(result);
         onDispatchSupport(result?.effective_default_role !== undefined);
+        onDefaultRoleChange?.(defaultRoleFromCatalog(result));
         setReadError("");
       })
       .catch((error: unknown) => { if (isCurrent()) setReadError(errorText(error)); });
     return () => controller.abort();
-  }, [manager, refresh, retry, onDispatchSupport]);
+  }, [manager, refresh, retry, onDispatchSupport, onDefaultRoleChange]);
 
   const open = (id: string, role?: ModelRole) => {
     if (!catalog || writing.current) return;
@@ -80,6 +100,7 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispat
       read.current?.abort();
       setCatalog((previous) => (previous && previous.revision > result.revision ? previous : result));
       onDispatchSupport(result.effective_default_role !== undefined);
+      onDefaultRoleChange?.(defaultRoleFromCatalog(result));
       setReadError("");
       setEditor(undefined);
       toast(t("settings-collaborationroles.saved"), "ok");

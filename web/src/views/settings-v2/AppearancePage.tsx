@@ -20,6 +20,7 @@ import {
   NavRailSideRow,
   PhoneNavRow,
   RecentChatsRow,
+  SidebarConversationTreeRow,
   SidebarIconsRow,
   SidebarUsageRow,
   SurfaceStyleRow,
@@ -97,6 +98,7 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
         <AgentIconStyleRows />
         <SidebarIconsRow />
         <RecentChatsRow />
+        <SidebarConversationTreeRow />
         <SidebarUsageRow />
         <UsageSettingsRow />
         <PhoneNavRow />

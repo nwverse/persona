@@ -35,20 +35,6 @@ func TestSupervisionPolicyUsesTaskKernelWithSavedOptOut(t *testing.T) {
 	}
 }
 
-// A bullet must start on its own line. A dropped newline ("...rule.- `next`: ...") renders two rules as one bullet,
-// and the size ratchet/golden do not catch it because they are regenerated from the glued text (#12648 review).
-func TestSupervisionInstructionsBulletsAreSeparateLines(t *testing.T) {
-	raw, err := os.ReadFile("../prompts/assistant/supervision_instructions.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.Contains(line, ".- ") {
-			t.Fatalf("two bullets are glued on one line (missing newline): %q", line)
-		}
-	}
-}
-
 func TestSupervisionInstructionsDispatchIsolation(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	ctx := context.Background()
@@ -363,52 +349,6 @@ func TestRelayAcknowledgementAndSilentSupervisionInstructions(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestSupervisionEventsContainFactsNotPolicy(t *testing.T) {
-	policy := prompts.RenderSupervisionInstructions()
-	for _, name := range []string{"overdue", "estimate_due", "parked_due", "park_decided", "inbox", "ask", "escalated", "leader_stuck", "recheck", "undecidable", "owner_cannot_answer", "decide", "all_stopped", "pr_conflict"} {
-		t.Run(name, func(t *testing.T) {
-			p := prompts.Supervise{Leader: true, Side: true, Background: true, Escalated: true, BackgroundEscalated: true,
-				LeaderStuck: true, Overdue: true, ParkedDue: true, ParkDecided: true, Asked: true, AskMinutes: 5, PushGrading: true, Decisions: true, Inbox: true,
-				Entries: []prompts.SuperviseEntry{{ID: "todo_example", Title: "Example task", Kind: name, Last: "Task evidence"}}}
-			text := prompts.RenderSupervise(p)
-			for _, banned := range []string{"怎么处理", "task_review", "agent_send", "ask_escalate", "interaction_answer", "supervision_finish", "task_scope", "验收以它", "按任务本身", "Check each participant's stated wait", "Waiting on another stopped participant"} {
-				if strings.Contains(text, banned) {
-					t.Fatalf("event contains handling policy %q", banned)
-				}
-			}
-			if !strings.Contains(text, "todo_example") || !strings.Contains(text, "Task evidence") || !strings.Contains(text, "signal="+name) {
-				t.Fatal("event lost its task, signal or Agent facts")
-			}
-			if prompts.RenderSupervisionInstructions() != policy {
-				t.Fatal("policy bytes vary with task/event/role data")
-			}
-		})
-	}
-	for _, background := range []bool{false, true} {
-		common := prompts.RenderAssistantClaudeMD(prompts.AssistantClaudeMD{BackgroundSupervisor: background})
-		if common != prompts.RenderAssistantClaudeMD(prompts.AssistantClaudeMD{}) {
-			t.Fatal("supervisor-mode changes rewrote the directory shared by ordinary chats")
-		}
-		for _, banned := range []string{"## Task supervision", "visibility: \"silent\"", "cost_of_waiting", "user_check", "独立评审"} {
-			if strings.Contains(common, banned) {
-				t.Fatalf("shared instructions contain detailed policy %q", banned)
-			}
-		}
-	}
-	for _, role := range []prompts.AssistantContext{
-		{Leader: true, Owner: "Example user", LeaderName: "Example direction"},
-		{Background: true, Owner: "Example user"},
-	} {
-		text := prompts.RenderAssistantContext(role)
-		for _, banned := range []string{"task_review", "agent_send", "leader_progress", "supervision_finish", "todo_create"} {
-			if strings.Contains(text, banned) {
-				t.Fatalf("role facts repeated handling policy %q", banned)
-			}
-		}
-	}
-	// #5732 has no background startup prompt: an existing legacy conversation only finishes its old work.
 }
 
 type supervisionUnavailableStore struct {

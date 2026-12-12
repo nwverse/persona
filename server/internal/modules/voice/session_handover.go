@@ -38,7 +38,7 @@ func (c *conversation) runTool(gen int, e event) {
 		c.asst = nil
 		if c.tts != nil {
 			c.ttsDropText = true
-			if c.ttsCurGen != 0 || c.ttsPlaying(now) {
+			if c.ttsCurGen != 0 || c.ttsReplyHadTurn {
 				c.ttsCutLocked(now, true)
 				c.pace.playEnd = now
 				c.barge = barge{}
@@ -48,7 +48,7 @@ func (c *conversation) runTool(gen int, e event) {
 			if c.replyVoiced {
 				c.pace.playEnd = now
 				c.barge = barge{}
-				c.sendApp(map[string]any{"type": "clear"})
+				c.clearApp()
 				c.closeReply(true)
 			} else if c.replyOpen {
 				c.closeReply(false)

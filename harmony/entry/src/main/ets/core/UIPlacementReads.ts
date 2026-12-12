@@ -97,19 +97,19 @@ export class UIPlacementReads {
     if (connection?.available && !connection.writing && !connection.reading) await this.refresh(connection);
   }
 
-  async patch(request: UIPlacementPatch): Promise<void> {
+  async patch(request: UIPlacementPatch): Promise<boolean> {
     const connection = this.active;
     const read = connection?.current;
     if (!connection?.available || !connection.write || !read || connection.reading || connection.writing ||
       !samePlacementOwner(read.layout.owner, request.owner) ||
-      read.layout.revision !== request.revision) return;
+      read.layout.revision !== request.revision) return false;
 
     connection.writing = true;
     this.publishStatus('saving');
     let outcome: PlacementWriteOutcome = 'ready';
     try {
       const receipt = await connection.write(request);
-      if (this.active !== connection || !connection.available) return;
+      if (this.active !== connection || !connection.available) return false;
       const layout = decodePlacementLayout(receipt, connection.owner);
       if (layout && layout.revision !== request.revision) {
         this.accept(connection, { layout, recommendation: read.recommendation });
@@ -117,12 +117,12 @@ export class UIPlacementReads {
         outcome = 'failed';
       }
     } catch (error) {
-      if (this.active !== connection || !connection.available) return;
+      if (this.active !== connection || !connection.available) return false;
       const failure = error as PlacementFailure | undefined;
       if (failure?.status === 503 || failure?.status === 404 || failure?.status === 405 || failure?.status === 501) {
         connection.current = undefined;
         this.publishStatus(failure.status === 503 ? 'unavailable' : 'legacy');
-        return;
+        return false;
       }
       outcome = failure?.status === 409 || conflictCodes.includes(failure?.code ?? '') ? 'conflict' : 'failed';
     } finally {
@@ -131,6 +131,7 @@ export class UIPlacementReads {
     // Keep reads and writes ordered. A failed or unconfirmed write is reconciled by GET without replaying it.
     if (outcome !== 'ready' || connection.invalidated) await this.refresh(connection, outcome);
     else this.publishStatus('ready');
+    return outcome === 'ready' && this.active === connection && connection.current !== undefined;
   }
 
   private accept(connection: PlacementConnection, value: UIPlacementRead): void {

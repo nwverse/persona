@@ -376,7 +376,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 		return err
 	}
 	// A deleted conversation takes its user-defined tags and direction filing with it; a missing record is fine.
-	if err := s.dropConversationTags(ctx, id); err != nil {
+	if err := s.tagEditor().Drop(ctx, id); err != nil {
 		if errors.Is(err, convtags.ErrGroupsChanged) {
 			return &rpc.Error{Code: "cleanup_conflict", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.tags_changed")}
 		}

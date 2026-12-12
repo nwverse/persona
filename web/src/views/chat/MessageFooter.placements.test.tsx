@@ -21,7 +21,7 @@ import {
   type UIPlacementBucket,
   type UIPlacementOwnerRef,
 } from "../../lib/ui-placements-wire";
-import { ChatActionsContext, type ChatActions } from "./chat-actions";
+import { ChatActionsContext, liveValue, type ChatActions } from "./chat-actions";
 import { LatestReplyId } from "./latest-message-time";
 import { MessageActions } from "./MessageActions";
 import {
@@ -210,6 +210,8 @@ describe("resolveMessageFooterPlacements (pure projection)", () => {
       "core/message.quote",
       "core/message.translate",
       "core/message.turn-usage",
+      "core/message.edit",
+      "core/message.scroll-to-top",
     ]);
 
     const unadopted = resolveMessageFooterPlacements(makePublicSnapshot({ adopted: false }), "regular");
@@ -399,7 +401,154 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
 
     const sideBar = host.querySelector<HTMLElement>("[data-side-bar]")!;
     const sideIds = [...sideBar.querySelectorAll<HTMLElement>("[data-ui-placement]")].map((el) => el.dataset.uiPlacement);
-    expect(sideIds).toEqual(["core/message.save-as-prompt", "core/message.copy"]);
+    expect(sideIds).toEqual(["core/message.save-as-prompt", "core/message.copy", "core/message.edit"]);
     expect(sideBar.querySelector(`button[aria-label="${t("chat-messageactions.quote")}"]`)).toBeNull();
+  });
+
+  it("preserves pre-Phase-4 frozen baseline for unadopted message tail entries even under a limit", async () => {
+    const phase3OnlyIds = MESSAGE_FOOTER_ENTRY_IDS.slice(0, 10);
+    const phase3Bucket: UIPlacementBucket = {
+      scope: uIPlacementScope("global"),
+      region_id: MESSAGE_FOOTER_REGION,
+      limit: 2,
+      entries: phase3OnlyIds.map((id) => ({
+        id: uIPlacementID(id),
+        visibility: MESSAGE_FOOTER_DEFAULTS[id],
+        binding: { hosts: ["web"] },
+      })),
+    };
+    const frozenSnapshot: PublicPlacements = {
+      layout: {
+        owner: PUBLIC_OWNER,
+        revision: uIPlacementRevision("rev-frozen-p3"),
+        baseline: [phase3Bucket],
+        overrides: [],
+      },
+      recommendation: {
+        digest: "digest-p4",
+        baseline: [{
+          scope: uIPlacementScope("global"),
+          region_id: MESSAGE_FOOTER_REGION,
+          entries: footerDefaultEntries(),
+        }],
+      },
+    };
+    const resolved = resolveMessageFooterPlacements(frozenSnapshot, "regular");
+    expect(resolved.live).toBe(true);
+    expect(resolved.adopted.has("core/message.edit")).toBe(false);
+    expect(resolved.adopted.has("core/message.scroll-to-top")).toBe(false);
+    // Unadopted edit and scroll-to-top remain pinned without spilling under the pre-Phase-4 limit.
+    expect(resolved.visibility["core/message.edit"]).toBe("pinned");
+    expect(resolved.visibility["core/message.scroll-to-top"]).toBe("pinned");
+    expect(resolved.visibility["core/message.use-as-context"]).toBe("more");
+    expect(resolved.visibility["core/message.select-text"]).toBe("more");
+    expect(resolved.visibility["core/message.rewind-conversation"]).toBe("more");
+    expect(resolved.visibility["core/message.rewind-code"]).toBe("more");
+    expect(resolved.visibility["core/message.delete"]).toBe("more");
+  });
+
+  it("projects Phase 4-A0 message tail entries (edit, use-as-context, select-text, scroll-to-top, rewind-*, delete) in real time", async () => {
+    const rewindRun = vi.fn(async () => {});
+    const onDelete = vi.fn();
+    const richChat: ChatActions = {
+      ...chat,
+      rewind: { block: liveValue(""), code: true, run: rewindRun },
+    };
+
+    // 1. User bubble: collapse edit to More, pin use-as-context + rewind-conversation + delete; hide rewind-code.
+    let current = makePublicSnapshot({
+      revision: "rev-p4-1",
+      overrides: [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: MESSAGE_FOOTER_REGION,
+          order: [
+            uIPlacementID("core/message.use-as-context"),
+            uIPlacementID("core/message.rewind-conversation"),
+            uIPlacementID("core/message.delete"),
+            uIPlacementID("core/message.copy"),
+          ],
+          entries: [
+            { id: uIPlacementID("core/message.use-as-context"), visibility: "pinned" },
+            { id: uIPlacementID("core/message.rewind-conversation"), visibility: "pinned" },
+            { id: uIPlacementID("core/message.delete"), visibility: "pinned" },
+            { id: uIPlacementID("core/message.edit"), visibility: "more" },
+            { id: uIPlacementID("core/message.rewind-code"), visibility: "hidden" },
+            { id: uIPlacementID("core/message.quote"), visibility: "hidden" },
+          ],
+        },
+      ],
+    });
+    installPlacementsFetch(() => current);
+    await connectHub(true);
+
+    await act(async () => {
+      root.render(
+        <ChatActionsContext.Provider value={richChat}>
+          <MessageActions text="Rewindable message" isUser side messageId="u1#0" onDelete={onDelete}>
+            <p>Rewindable message</p>
+          </MessageActions>
+        </ChatActionsContext.Provider>,
+      );
+    });
+    await flush();
+
+    const sideBar = host.querySelector<HTMLElement>("[data-side-bar]")!;
+    const sideIds = [...sideBar.querySelectorAll<HTMLElement>("[data-ui-placement]")].map((el) => el.dataset.uiPlacement);
+    expect(sideIds).toEqual([
+      "core/message.use-as-context",
+      "core/message.rewind-conversation",
+      "core/message.delete",
+      "core/message.copy",
+    ]);
+
+    // Clicking pinned rewind-conversation and delete runs the real handlers.
+    act(() => sideBar.querySelector<HTMLButtonElement>('[data-ui-placement="core/message.rewind-conversation"]')!.click());
+    expect(rewindRun).toHaveBeenCalledWith("u1#0", "Rewindable message", "conversation");
+    act(() => sideBar.querySelector<HTMLButtonElement>('[data-ui-placement="core/message.delete"]')!.click());
+    expect(onDelete).toHaveBeenCalledOnce();
+
+    // More menu has collapsed edit, omits pinned delete/context/rewind-conversation and hidden rewind-code.
+    const moreBtn = sideBar.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-messageactions.more")}"]`)!;
+    act(() => moreBtn.click());
+    await flush(3);
+    const moreLabels = [...document.querySelectorAll('[role="menuitem"]')].map((el) => el.textContent?.trim());
+    expect(moreLabels).toContain(t("chat-messageactions.edit"));
+    expect(moreLabels).not.toContain(t("chat-outboxbubbles.delete"));
+    expect(moreLabels).not.toContain(t("rewind.menu"));
+
+    // 2. Corner bar: scroll-to-top defaults to pinned, and moving it to More / hidden updates in real time.
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      root.render(
+        <ChatActionsContext.Provider value={richChat}>
+          <MessageActions text="Task card summary" corner>
+            <p>Task card summary</p>
+          </MessageActions>
+        </ChatActionsContext.Provider>,
+      );
+    });
+    await flush();
+    expect(host.querySelector('[data-ui-placement="core/message.scroll-to-top"]')).not.toBeNull();
+
+    current = makePublicSnapshot({
+      revision: "rev-p4-2",
+      overrides: [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: MESSAGE_FOOTER_REGION,
+          entries: [
+            { id: uIPlacementID("core/message.scroll-to-top"), visibility: "hidden" },
+            { id: uIPlacementID("core/message.select-text"), visibility: "pinned" },
+            { id: uIPlacementID("core/message.use-as-context"), visibility: "pinned" },
+          ],
+        },
+      ],
+    });
+    FakeSocket.last.push({ type: "ui_placements_changed", owner: PUBLIC_OWNER });
+    await flush();
+    expect(host.querySelector('[data-ui-placement="core/message.scroll-to-top"]')).toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/message.select-text"]')).not.toBeNull();
+    expect(host.querySelector('[data-ui-placement="core/message.use-as-context"]')).not.toBeNull();
   });
 });

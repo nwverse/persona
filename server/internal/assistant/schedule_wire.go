@@ -173,7 +173,7 @@ func (h scheduleHost) IsInboxModelCall(ctx context.Context, machine string, sess
 }
 
 func (h scheduleHost) IsInternalScheduleCaller(ctx context.Context, machine string, session string) bool {
-	return h.s.isInternalScheduleCaller(ctx, machine, session)
+	return h.s.notifyGate().IsInternalScheduleCaller(ctx, machine, session)
 }
 
 func (h scheduleHost) IsPageRoutineSession(ctx context.Context, session string) bool {
@@ -193,7 +193,7 @@ func (h scheduleHost) KeepTrainingChat(ctx context.Context, day string, ref Sess
 }
 
 func (h scheduleHost) KeepWorkoutReceipt(ctx context.Context, t schedule.Task) error {
-	return h.s.keepWorkoutReceipt(ctx, t)
+	return h.s.workouts().KeepReceipt(ctx, t)
 }
 
 func (h scheduleHost) Knowledge() *knowledge.Component { return h.s.knowledge }
@@ -406,7 +406,7 @@ func (h scheduleHost) WaitPreparedCard(ctx context.Context, ix proto.Interaction
 func (h scheduleHost) WorkEntry(k [2]string) (db.SessionWork, bool) { return h.s.workEntry(k) }
 
 func (h scheduleHost) WorkoutPromptNow(ctx context.Context, t schedule.Task) (schedule.Task, string) {
-	return h.s.workoutPromptNow(ctx, t)
+	return h.s.workouts().PromptNow(ctx, t)
 }
 
 func (h scheduleHost) WriteAgedDecisionBrief(run schedule.ScheduleRun, task schedule.Task) {

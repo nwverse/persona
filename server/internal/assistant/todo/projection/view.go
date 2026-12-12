@@ -805,6 +805,11 @@ func (r *reading) finish() (time.Time, *assistantwire.TodoLine, bool) {
 	if a := openAsk(f); a != nil && (a.Outcome == "" || a.Outcome == outcomeDone) {
 		return a.AskedAt, line(assistantwire.TodoLineKeyFinished), true
 	}
+	// Left to the owner to verify with no ask to say so: finished only once its supervisor accepted it, read as the
+	// canonical list reads it (awaitsUserCheck). Until then it is still the work's, and a parent goes on working.
+	if review := latestReview(f.Supervision); reviewState(f) == reviewUserCheck && review != nil && review.Verdict == reviewAccepted {
+		return cmp.Or(review.At, f.Supervision.UpdatedAt), line(assistantwire.TodoLineKeyAccepted), true
+	}
 	return time.Time{}, nil, false
 }
 

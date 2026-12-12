@@ -3,7 +3,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import { GROUP_COLORS, groupNameError, groupTagChoices, movedConversationTags, readConversationGroups, sidebarGroups } from '../entry/src/main/ets/core/ConversationGroups.ts';
-import { preserveReorderedNavigationKeys, SIDEBAR_PAGES_MAX } from '../entry/src/main/ets/core/SidebarNavigation.ts';
+import { filterSidebarConversationRows, preserveReorderedNavigationKeys, SIDEBAR_PAGES_MAX } from '../entry/src/main/ets/core/SidebarNavigation.ts';
+import { isSidebarDerivedNavEnabled } from '../entry/src/main/ets/core/LabsSettings.ts';
+import { isDeletedConversation } from '../entry/src/main/ets/core/RemovalRules.ts';
 
 const root = new URL('../entry/src/main/ets/', import.meta.url);
 const source = path => readFileSync(new URL(path, root), 'utf8');
@@ -11,7 +13,7 @@ const source = path => readFileSync(new URL(path, root), 'utf8');
 // Run the component handlers and repository/journal on the host, replacing only their platform dependencies.
 const nativeImports = ['@kit.ArkUI', '@kit.ArkTS', '../platform/HubTransport', '../platform/LocalStore',
   '../design/Colors', '../design/Symbols', '../design/Tokens', '../design/Strings',
-  '../models/ClientModel', '../models/ToastCenter', '../platform/Haptics'];
+  '../models/ClientModel', '../models/ToastCenter', '../platform/Haptics', './DeviceLook', './DirectionBranch'];
 registerHooks({
   resolve(spec, context, next) {
     if (nativeImports.includes(spec)) return { url: 'wave44a:native', shortCircuit: true };
@@ -25,7 +27,8 @@ registerHooks({
   },
   load(url, context, next) {
     if (url === 'wave44a:native') return { format: 'module', shortCircuit: true, source: `
-      export const toasts = [];
+      export const toasts = [], deviceLook = { sidebarConversationTreeEnabled: false };
+      export const DirectionBranchContents = {}, DirectionBranchControl = {}, DirectionBranchStatus = {};
       export const util = { generateRandomUUID() { throw Error('group write did not supply its own operation ID'); } };
       export class HttpFailure extends Error { constructor(status, code, resultUnknown, resultPending) {
         super(code); Object.assign(this, { status, code, resultUnknown, resultPending });
@@ -38,27 +41,29 @@ registerHooks({
     ` };
     if (!url.endsWith('.ets')) return next(url, context);
     let code = readFileSync(new URL(url), 'utf8');
-    if (/\/(SidebarConversationGroups|ConversationGroupEditorSheet|PhoneRecentChatMenu)\.ets$/.test(url)) {
+    if (/\/(SidebarConversationGroups|SidebarDirectionEntry|ConversationGroupEditorSheet|PhoneRecentChatMenu)\.ets$/.test(url)) {
       // Each builder/build block closes at its declaration indentation; keep all non-UI methods intact.
       code = code.replace(/^  (?:@Builder [^\n]*|build\(\) \{)\n[\s\S]*?^  \}/gm, '')
         .replace(/@ComponentV2\s+/g, '').replace(/\bstruct /g, 'class ').replace(/@Monitor\([^)]*\)\s*/g, '');
     }
     if (url.endsWith('/SidebarConversationGroups.ets')) code += '\nexport { ConversationGroupHeadingMenu, ConversationGroupRowMenu };';
-    code = code.replace(/@(ObservedV2|Trace|Require|Param|Once|Local|Event|BuilderParam)\s+/g, '');
+    code = code.replace(/@(ObservedV2|Trace|Computed|Require|Param|Once|Local|Event|BuilderParam)\s+/g, '');
     return { format: 'module', source: stripTypeScriptTypes(code), shortCircuit: true };
   }
 });
 
 const { ConversationGroupActions, ChatActionTarget, GroupEditorTarget } = await import('../entry/src/main/ets/models/AllChatActions.ets');
-const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
+const { ResourceRow, Wire } = await import('../entry/src/main/ets/models/Wire.ets');
+const { DirectionTreeModel } = await import('../entry/src/main/ets/models/DirectionTreeModel.ets');
+const { SidebarDirectionEntry } = await import('../entry/src/main/ets/components/SidebarDirectionEntry.ets');
 const { SidebarGroupList, SidebarConversationGroups, ConversationGroupHeadingMenu, ConversationGroupRowMenu, NewConversationGroupItem } =
   await import('../entry/src/main/ets/components/SidebarConversationGroups.ets');
 const { PhoneRecentChatMenu, stepRecentConversation } = await import('../entry/src/main/ets/components/PhoneRecentChatMenu.ets');
 const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
-const { BoundRow } = await import('../entry/src/main/ets/models/RowBinding.ets');
-const { toasts } = await import('wave44a:native');
+const { BoundRow, reconcileBoundRows } = await import('../entry/src/main/ets/models/RowBinding.ets');
+const { toasts, deviceLook } = await import('wave44a:native');
 const { ConversationGroupEditorSheet } = await import('../entry/src/main/ets/components/ConversationGroupEditorSheet.ets');
-const { ScheduledChatOrigins } = await import('../entry/src/main/ets/models/AssistantRecentChats.ets');
+const { ScheduledChatOrigins, SidebarTaskHistory } = await import('../entry/src/main/ets/models/AssistantRecentChats.ets');
 const nextTurn = () => new Promise(done => setImmediate(done));
 const group = (tag, color = 'blue') => ({ tag, color });
 const one = group('One'), two = group('Two', 'green');
@@ -70,7 +75,9 @@ function chat(id, tags = [], fields = {}) {
 async function fixture(rows = [chat('chat/1', ['note', 'One'])], profile = { conversation_groups: [one, two], conversation_groups_conditional: true }) {
   const state = { profile: structuredClone(profile), calls: [], reads: 0, generation: 1, refreshes: 0 };
   const repo = {
+    transport: {}, isDefaultManager: () => true,
     async call(path, method, body, op, admit, _completed, acknowledged, _empty, _max, headers) {
+      if (path.startsWith('/api/v1/assistant/directions/tree')) return state.readTree(path);
       assert.ok(admit());
       assert.equal(headers['X-Persona-Manager'], client.profile.manager || client.rosterDefaultId);
       if (method === 'GET') { state.reads++; return state.get ? state.get() : structuredClone(state.profile); }
@@ -95,7 +102,7 @@ async function fixture(rows = [chat('chat/1', ['note', 'One'])], profile = { con
     sidebarConfig: JSON.stringify({ leaders: ['pinned'], background_supervisor: 'supervisor' }), mainId: 'main',
     mainMachineId: 'computer', conversations: rows, conversationOrder: [], assistantSettingsRevision: 0,
     scope: () => 'group/' + client.profile.manager, connectionGeneration: () => state.generation,
-    owns: (gen, scope) => gen === state.generation && scope === client.scope(), repo: () => repo,
+    owns: (gen, scope) => gen === state.generation && scope === client.scope(), repo: () => repo, observeEvents: () => () => {},
     refresh: async () => { state.refreshes++; }, operationBlocked: () => false
   };
   const actions = new ConversationGroupActions();
@@ -110,28 +117,41 @@ function refusal(status, code, detail = code) {
   return Object.assign(new Error(code), { status, code, rawBody: JSON.stringify({ code, error: detail }) });
 }
 
+// Execute the page handlers themselves, including their choice of projection inputs, row bindings and targets.
+const pageSource = source('pages/Index.ets');
+const pageMethods = ['syncConversationRows', 'sidebarRowVisible', 'hideChatTitle', 'openSidebarTreeTarget'].map(name =>
+  pageSource.match(new RegExp(`^  private ${name}\\([^\\n]*\\{[\\s\\S]*?^  \\}`, 'm'))[0]).join('\n');
+const PageProjection = new Function('Wire', 'reconcileBoundRows', 'filterSidebarConversationRows', 'isSidebarDerivedNavEnabled',
+  'isDeletedConversation', 'return ' + stripTypeScriptTypes('class PageProjection {\n' + pageMethods + '\n}'))(
+  Wire, reconcileBoundRows, filterSidebarConversationRows, isSidebarDerivedNavEnabled, isDeletedConversation);
+
 async function orderView(rows = [chat('a'), chat('b'), chat('beyond-recent', ['One'])], saved = []) {
   const f = await fixture(rows), { client, state } = f;
-  const view = new SidebarConversationGroups(), list = new SidebarGroupList();
-  view.model = client;
-  view.actions = f.actions;
+  const view = new SidebarConversationGroups(), tree = new DirectionTreeModel();
+  const page = Object.assign(new PageProjection(), { model: client, sidebarMounted: true, wide: () => false,
+    sidebarGroups: new SidebarGroupList(), sidebarTaskHistory: new SidebarTaskHistory(), sidebarDirectionTree: tree,
+    conversationGroupActions: f.actions, directionRowBindings: [], recentConversationRowBindings: [] });
+  view.model = client; view.actions = f.actions; view.tree = tree;
   client.conversationOrder = saved.slice();
   state.rosterVisits = 0;
   client.conversations = new Proxy(rows, { get(array, prop, receiver) {
     if (typeof prop === 'string' && /^\d+$/.test(prop)) state.rosterVisits++;
     return Reflect.get(array, prop, receiver);
   } });
-  const projected = list.project(client, client.conversations, new ScheduledChatOrigins([], []), f.actions, -1);
-  const bindings = rows => rows.map(row => new BoundRow(row.key(), row));
-  view.order = list.orderBindings; view.recent = bindings(projected.recent); view.directions = bindings(projected.directions);
-  view.sections = list.sections;
+  const project = () => {
+    page.syncConversationRows();
+    view.treeEnabled = deviceLook.sidebarConversationTreeEnabled;
+    view.order = page.conversationRowBindings; view.recent = page.recentConversationRowBindings;
+    view.directions = page.directionRowBindings; view.sections = page.sidebarGroups.sections; view.groupAction = page.sidebarGroups.action;
+  };
+  project();
   view.aboutToAppear();
   state.orderWrites = [];
   state.rosterVisits = 0;
   client.saveConversationOrder = async order => {
     state.orderWrites.push(order.slice()); client.conversationOrder = order.slice(); return true;
   };
-  return { ...f, view };
+  return { ...f, view, tree, page, project };
 }
 
 test('the current profile, explicit null and empty lists, and legacy filters have distinct capabilities', () => {
@@ -238,6 +258,146 @@ test('native sidebar groups all eligible chats before capping Recent and keeps p
   assert.deepEqual(list.sections[0].rows.map(r => r.value.id), ['old']);
 });
 
+const classicTree = { directions: [{ id: 'pinned', tasks: [{ id: 'pinned-task' }] }, { id: 'main', secretary: true, tasks: [{ id: 'main-task' }] }] };
+const conversationTree = { ...classicTree, conversations: [
+  { id: 'grouped', running: true, tasks: [{ id: 'group-task', agents: [{ machine_id: 'computer', session_id: 'worker' }] }] },
+  { id: 'from-tree', running: true, tasks: [{ id: 'recent-task' }] }, ...classicTree.directions
+] };
+const idsOf = bindings => bindings.map(binding => binding.value.session);
+
+// Only the device preference and Hub replies are synthetic; the tree refresh, decoder and shell projection are real.
+async function treeView(t) {
+  deviceLook.sidebarConversationTreeEnabled = false;
+  const first = Array.from({ length: 5 }, (_, i) => 'plain-' + i);
+  const saved = ['pinned', ...first, 'idle-tail', 'grouped', 'from-tree', 'supervisor', 'on-device', 'hidden-id'];
+  const fields = { updated_at: '2026-06-01T00:00:00Z' };
+  const rows = [...first.map(id => chat(id, [], fields)), chat('idle-tail', [], fields), chat('from-tree', [], { title: 'Match recent' }),
+    chat('on-device', [], { state: 'working' }), chat('grouped', ['Two', 'One'], { title: 'Match group' }),
+    chat('pinned', ['One'], { title: 'Match pinned' }), chat('main', ['Two']), chat('supervisor', ['Two'])];
+  const f = await orderView(rows, saved), { tree, view, state, project } = f;
+  const pending = [];
+  state.readTree = path => { const reply = Promise.withResolvers(); pending.push({ path, ...reply }); return reply.promise; };
+  const answer = async (body, optIn) => {
+    assert.equal(pending.length, 1);
+    const read = tree.refreshDirectionTree(), reply = pending.shift();
+    assert.equal(pending.length, 0, 'refresh reuses the in-flight read');
+    assert.equal(reply.path, '/api/v1/assistant/directions/tree' + (optIn ? '?conversation_homes=1' : ''));
+    reply.resolve(body); await read; project();
+  };
+  const mode = enabled => {
+    deviceLook.sidebarConversationTreeEnabled = enabled; tree.preferenceChanged(); project(); view.treeModeChanged();
+  };
+  t.after(() => { view.aboutToDisappear(); tree.close(); deviceLook.sidebarConversationTreeEnabled = false; });
+  tree.bind(f.client); await answer(classicTree, false);
+  return { ...f, first, saved, mode, answer };
+}
+
+test('flat, pending opt-in and authoritative tree modes share one grouped sidebar without losing running chats or order', async t => {
+  const { view, tree, client, first, saved, project, mode, answer, state } = await treeView(t);
+  const parked = view.order.slice(), groupBinding = view.sections[0].rows[0];
+  const entry = (home, row) => Object.assign(new SidebarDirectionEntry(), { model: client, tree, home, row });
+  const pinned = entry('pinned', view.directions[0].value), main = entry('main'), grouped = entry('conversation', groupBinding.value);
+  assert.deepEqual(tree.runningConversationIds(), undefined);
+  assert.deepEqual(idsOf(view.recent), first);
+  assert.deepEqual(view.sections.map(s => idsOf(s.rows)), [['grouped'], []]);
+  assert.deepEqual(idsOf(view.directions), ['pinned']);
+  assert.equal(pinned.showsBranch, true); tree.toggle('pinned', pinned.homeId);
+  assert.equal(main.showsBranch, false); assert.equal(grouped.showsBranch, false);
+
+  mode(true);
+  assert.deepEqual(tree.runningConversationIds(), new Set());
+  assert.deepEqual(idsOf(view.recent), [...first, 'on-device']);
+  assert.equal(grouped.node, undefined); assert.equal(pinned.node.id, 'pinned');
+  await answer(conversationTree, true);
+  assert.deepEqual(tree.runningConversationIds(), new Set(['grouped', 'from-tree']));
+  assert.deepEqual(idsOf(view.recent), [...first, 'from-tree', 'on-device']);
+  assert.deepEqual(idsOf(view.directions), ['pinned']); assert.deepEqual(view.sections.map(s => idsOf(s.rows)), [['grouped'], []]);
+  assert.equal(view.sections[0].rows[0], groupBinding);
+  assert.equal(main.node.tasks[0].id, 'main-task'); assert.equal(grouped.node.tasks[0].id, 'group-task');
+  tree.toggle('conversation', grouped.homeId); assert.equal(tree.isExpanded('conversation', 'grouped'), true);
+  assert.equal(entry('conversation', view.recent[5].value).node.tasks[0].id, 'recent-task');
+  view.search = ' MATCH '; project();
+  assert.deepEqual([view.directions, view.sections[0].rows, view.recent].map(part => idsOf(view.visibleRows(part))),
+    [['pinned'], ['grouped'], ['from-tree']]);
+  assert.deepEqual(view.order, parked); view.search = '';
+
+  // Drag the out-of-window home over a visible row: preserve pinned, grouped, background, idle and saved-only IDs.
+  view.beginRecentDrag(5); await view.moveRecent(5, 4); await view.moveRecent(5, 4);
+  const ordered = saved.filter(id => id !== 'from-tree'); ordered.splice(ordered.indexOf(first[4]), 0, 'from-tree');
+  assert.deepEqual(state.orderWrites, [ordered]);
+  client.conversationOrder = saved.slice(); mode(false);
+  assert.deepEqual(idsOf(view.recent), first); assert.equal(grouped.node, undefined);
+  assert.equal(tree.isExpanded('conversation', 'grouped'), false); assert.equal(tree.isExpanded('pinned', 'pinned'), true);
+  await answer(classicTree, false); assert.deepEqual(tree.runningConversationIds(), undefined); assert.deepEqual(view.order, parked);
+});
+
+test('tree refresh or mode changes fence captured row and heading menus, drag and Reset Undo without forbidding menu dismissal', async t => {
+  const { view, tree, client, actions, state, target, first, mode, answer } = await treeView(t);
+  for (const change of ['refresh', 'mode round-trip']) {
+    if (!view.treeEnabled) mode(true); else void tree.refreshDirectionTree(true);
+    await answer(conversationTree, true);
+    const i = first.length, row = view.recent[i].value, held = view.orderMenuView(row);
+    const heading = Object.assign(new ConversationGroupHeadingMenu(), { actions, action: view.groupAction, tag: 'One', current: view.menuGuard(actions.owner) });
+    const menu = Object.assign(new ConversationGroupRowMenu(), { actions, action: view.groupAction, target: target(row), view: held });
+    const reset = Object.assign(new PhoneRecentChatMenu(), { model: client, row, orderOwner: held.owner, current: held.current });
+    client.conversationOrder = ['plain-0'];
+    client.resetConversationOrder = async () => { const before = client.conversationOrder; client.conversationOrder = []; return before; };
+    toasts.length = 0; reset.reset(); reset.aboutToDisappear?.(); await nextTurn();
+    assert.equal(toasts.length, 1); assert.equal(held.current(), true); view.beginRecentDrag(i);
+    if (change === 'refresh') {
+      void tree.refreshDirectionTree(true); await answer(classicTree, true);
+      assert.ok(!idsOf(view.recent).includes('from-tree'));
+      assert.ok(idsOf(view.order).includes('from-tree'), 'global order alone cannot guard a disappeared tree row');
+    } else {
+      mode(false); await answer(classicTree, false); mode(true); await answer(conversationTree, true);
+    }
+    assert.equal(held.current(), false, change);
+    await view.moveRecent(i, 0); menu.move('Two'); await heading.ungroup(); toasts[0][3](); await nextTurn();
+    assert.deepEqual(state.orderWrites, [], change); assert.deepEqual(state.calls, [], change);
+  }
+});
+
+test('grouped headers alone own activation, menus and visibility; branch tasks and Agents open their own targets', async t => {
+  const { view, tree, page, client, mode, answer } = await treeView(t);
+  mode(true); await answer(conversationTree, true);
+  const binding = view.sections[0].rows[0], main = client.conversations.find(r => r.id === 'main');
+  const task = new ResourceRow('group-task', 'Garden plan', 'todo'), opened = [], session = new ResourceRow('worker', 'Worker', 'session');
+  session.machine = 'computer'; session.session = 'worker'; client.todos = [task]; client.sessions = [session]; client.directorySessions = [];
+  Object.assign(page, { drawerAcceptsTap: () => true, spacesShown: true, directionsSheetShown: true,
+    openLinkedResource: row => opened.push(row), openPickedChat: row => opened.push(row) });
+  const entry = Object.assign(new SidebarDirectionEntry(), { model: client, tree, home: 'conversation', row: binding.value,
+    onTarget: row => page.openSidebarTreeTarget(row) });
+  const child = entry.node.tasks[0]; entry.openTask(child.id, child.title);
+  assert.equal(opened[0], task); assert.equal(page.spacesShown, false); assert.equal(page.directionsSheetShown, false);
+  const agent = child.agents[0]; entry.openAgent(agent.machine_id, agent.session_id, agent.title, false);
+  assert.equal(opened[1], session); page.drawerAcceptsTap = () => false; entry.openTask(child.id, child.title); assert.equal(opened.length, 2);
+
+  let selected = binding.value;
+  client.target = (row = selected) => row.key();
+  Object.assign(page, { routeRow: () => selected, detailModel: client, visibilityEpoch: 0, rowVisibility: new Map(), mainRowVisible: 0,
+    peer: () => 0, wide: () => true, rail: () => false });
+  for (const row of [selected, main]) row.raw = JSON.stringify({ ...row.data(), navigation_root: true });
+  page.sidebarRowVisible(selected, 0.5); assert.equal(page.hideChatTitle('conversation', ''), false);
+  page.sidebarRowVisible(selected, 1); assert.equal(page.hideChatTitle('conversation', ''), true);
+  page.sidebarRowVisible(selected, -1); assert.equal(page.hideChatTitle('conversation', ''), false); assert.equal(page.rowVisibility.size, 0);
+  selected = main; page.sidebarRowVisible(main, 1); assert.equal(page.hideChatTitle('conversation', ''), false);
+  page.mainRowVisible = 1; assert.equal(page.hideChatTitle('conversation', ''), true);
+
+  const sidebar = source('components/SidebarConversationGroups.ets'), branch = source('components/SidebarDirectionEntry.ets');
+  const header = sidebar.slice(sidebar.indexOf('  @Builder chatHeader('), sidebar.indexOf('  @Builder chat('));
+  const item = sidebar.slice(sidebar.indexOf('  @Builder chat('), sidebar.indexOf('  private beginRecentDrag('));
+  assert.match(header, /!pinned[\s\S]*\.bindContextMenu\(this\.recentChatMenu\(/);
+  assert.match(item, /home: prefix === 'spaces\.direction\.' \? 'pinned' : 'conversation'/);
+  assert.match(item, /content: \(\) => \{ this\.chatHeader\(/);
+  assert.match(item, /onHeaderVisibility:[^\n]*!this\.drawer[^\n]*visible \? ratio : -1/);
+  assert.doesNotMatch(item, /\.onClick\(|\.bindContextMenu\(|\.accessibilityGroup\(/);
+  assert.match(branch, /Row\(\) \{ this\.content\(\) \}[\s\S]*?\.accessibilityText\(this\.label[^\n]*\n\s*\.accessibilitySelected\(this\.selected\)\s*\.onClick\(\(\) => this\.onActivate\(\)\)/);
+  assert.match(branch, /\.onVisibleAreaChange\([^\n]*onHeaderVisibility[^\n]*\n\s*\.onDisAppear\([^\n]*onHeaderVisibility\(false, 0\)\)\s*if [^\n]*\{\s*DirectionBranchContents\(/);
+  assert.match(pageSource, /content: \(\) => \{ this\.wideSidebarMainLabel\(\); \}/, 'startup requires a receiver-bound builder');
+  assert.doesNotMatch(pageSource, /content: this\.wideSidebarMainLabel\b/);
+  assert.match(pageSource, /home: 'main', selected: this\.isMainChatSelected\(\)[\s\S]*?onHeaderVisibility:[^\n]*this\.mainRowVisible = visible \? ratio : 0/);
+});
+
 test('search filters directions, group and Recent rows without truncating the global order menu for Recent row five', async () => {
   const plain = Array.from({ length: 7 }, (_, i) => `plain-${i}`);
   const rows = [...plain, 'pinned', 'grouped'].map(id => chat(id, id === 'grouped' ? ['One'] : [], {
@@ -329,7 +489,7 @@ test('drop rejects changed owner, view, search, source, visible or hidden row id
 });
 
 test('Recent Reset can finish after normal menu dismissal; Undo observes the sidebar, manager, target and post-Reset order', async () => {
-  for (const outcome of ['restore', 'new-order', 'unmount', 'new-manager', 'missing-row', 'selection', 'stale-reply']) {
+  for (const outcome of ['restore', 'new-order', 'unmount', 'new-manager', 'new-generation', 'roster', 'missing-row', 'selection', 'stale-reply']) {
     toasts.length = 0;
     const { view, client, state } = await orderView();
     const row = view.recent[0].value, captured = view.orderMenuView(row);
@@ -346,6 +506,8 @@ test('Recent Reset can finish after normal menu dismissal; Undo observes the sid
     if (outcome === 'new-order') client.conversationOrder = ['new'];
     if (outcome === 'unmount') { view.aboutToDisappear(); view.aboutToAppear(); }
     if (outcome === 'new-manager') client.profile.manager = 'other';
+    if (outcome === 'new-generation') state.generation++;
+    if (outcome === 'roster') client.conversations = client.conversations.filter(item => item !== row);
     if (outcome === 'missing-row') view.order = view.order.slice(1);
     if (outcome === 'selection') view.selectedKey = 'different';
     toasts[0][3](); await nextTurn();

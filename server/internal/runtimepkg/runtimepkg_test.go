@@ -269,7 +269,7 @@ func sha256FileHex(t *testing.T, path string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// TestAntigravityBuildManifestSync verifies that integrations/antigravity TypeScript sources and their compiled
+// TestAntigravityBuildManifestSync verifies that integrations/antigravity sources and their compiled
 // lib/*.js outputs match .build-manifest.json without requiring Node or npm in pure-Go test runs.
 func TestAntigravityBuildManifestSync(t *testing.T) {
 	integrationsDir := filepath.Join("..", "..", "..", "integrations")
@@ -327,11 +327,11 @@ func TestAntigravityBuildManifestSync(t *testing.T) {
 			typeDecls = append(typeDecls, rel)
 			return nil
 		}
-		if !strings.HasSuffix(d.Name(), ".ts") {
+		if ext := filepath.Ext(d.Name()); ext != ".ts" && ext != ".js" {
 			return nil
 		}
 		if strings.Contains(rel, "/") {
-			t.Errorf("unsupported nested TypeScript file src/%s (expected src/<name>.ts)", rel)
+			t.Errorf("unsupported nested source src/%s (expected a file directly under src/)", rel)
 			return nil
 		}
 		sources = append(sources, d.Name())
@@ -363,6 +363,7 @@ func TestAntigravityBuildManifestSync(t *testing.T) {
 	}
 
 	seenKeys := make(map[string]bool, len(sources))
+	seenOutputs := make(map[string]bool, len(sources))
 	for _, name := range sources {
 		srcKey := "src/" + name
 		seenKeys[srcKey] = true
@@ -371,7 +372,11 @@ func TestAntigravityBuildManifestSync(t *testing.T) {
 			t.Errorf("%s is missing from .build-manifest.json (run cd integrations/antigravity && npm run build)", srcKey)
 			continue
 		}
-		wantOut := "lib/" + strings.TrimSuffix(name, ".ts") + ".js"
+		wantOut := "lib/" + strings.TrimSuffix(name, filepath.Ext(name)) + ".js"
+		if seenOutputs[wantOut] {
+			t.Errorf("multiple sources build to %s", wantOut)
+		}
+		seenOutputs[wantOut] = true
 		if entry.Out != wantOut {
 			t.Errorf("%s maps to %q, want %q", srcKey, entry.Out, wantOut)
 			continue

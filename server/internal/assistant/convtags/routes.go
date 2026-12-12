@@ -17,13 +17,9 @@ import (
 // Host validates conversation IDs without reading state. The writes resolve the conversation's machine from the profile
 // they use for the mutation, not from an earlier route lookup.
 type Host interface {
-	AtomicHost
 	ValidConversationID(id string) bool
 	SetConversationTags(ctx context.Context, id string, tags []string) (bool, error)
-}
-
-// AtomicHost changes the group list and conversation tags together, conditional on the exact group snapshot supplied.
-type AtomicHost interface {
+	// Group edits commit the group list and its membership together against the caller's exact group snapshot.
 	ReplaceGroups(ctx context.Context, expected, next []assistantwire.ConversationGroup) (bool, error)
 	MoveConversationToGroup(ctx context.Context, id, group, color string, expected []assistantwire.ConversationGroup) (bool, error)
 	RenameGroup(ctx context.Context, from, to string, expected []assistantwire.ConversationGroup) (bool, error)

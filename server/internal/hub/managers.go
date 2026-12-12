@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -88,9 +89,9 @@ type managerInfo struct {
 	Version        string `json:"version,omitempty"`
 	PendingRestart bool   `json:"pending_restart,omitempty"`
 	// Switch is the manager's switch object (manager-handover.md §11), redacted: codes and counts only.
-	Switch   *updatelayers.RedactedSwitch `json:"switch,omitempty"`
-	Since    *time.Time                   `json:"since,omitempty"`     // connected since (online only)
-	LastSeen *time.Time                   `json:"last_seen,omitempty"` // last connected (offline: "last synced")
+	Switch   *assistantwire.RedactedSwitchStatus `json:"switch,omitempty"`
+	Since    *time.Time                          `json:"since,omitempty"`     // connected since (online only)
+	LastSeen *time.Time                          `json:"last_seen,omitempty"` // last connected (offline: "last synced")
 	// Installing: made with POST /api/v1/managers, its code not traded yet; until when the code is good (a time past:
 	// it expired, and POST …/code gives a new one). Dropped db.ManagerInstallKept after it expired.
 	Installing *time.Time `json:"installing,omitempty"`
@@ -128,6 +129,10 @@ type managerInfo struct {
 	ExtensionInfoAccessScoped bool `json:"extension_info_access_scoped,omitempty"`
 	// ModuleFeatures lists the connected assistant's "modules" marker and active "module.<id>" flags.
 	ModuleFeatures []string `json:"module_features,omitempty"`
+	// SessionsContentSearch: it is online and named devicewire.ContentSearchCapability in its hello, so
+	// GET /api/v1/sessions/content-search sent to this manager (named, or as the default) fans sessions.search out
+	// to its own computers (#757 step 2 PR D). Absent while it is offline or from before this PR.
+	SessionsContentSearch bool `json:"sessions_content_search,omitempty"`
 }
 
 // defaultManager is the manager the entries that belong to none go to (Siri, the shortcuts, the assistant page as
@@ -213,6 +218,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.ExtensionInfoAccessScoped = slices.Contains(p.Capabilities, assistantwire.CapabilityExtensionInfoAccessScoped)
 			m.UIPlacementsV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityUIPlacementsV1)
 			m.ModuleFeatures = h.managerModuleFeatures(p)
+			m.SessionsContentSearch = slices.Contains(p.Capabilities, devicewire.ContentSearchCapability)
 		}
 		if m.Builtin {
 			// Not hidden while it is used: the default, a computer of its own, or something in its inbox that needs

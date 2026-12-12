@@ -42,13 +42,16 @@ struct MorePage: View {
     /// The card waiting for a pin while both are taken: the replace sheet asks which one it takes the place of.
     @State private var replacing: Card?
     @State private var reordering = false
+    @State private var showingMessages = false
 
     var body: some View {
         let cards = Self.cards(model: model)
         let pins = TabPins.shown(in: cards.main + cards.away)
+        let pages = ShellTabBar.messagesPlacement(on: model) == .more
+            ? cards.main + [Self.messagesCard] : cards.main
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.l) {
-                grid(Self.matching(cards.main, query), pins: pins)
+                grid(Self.matching(pages, query), pins: pins)
                 let away = Self.matching(cards.away, query)
                 if !away.isEmpty {
                     Text("shell.more.putAway", comment: "The More tab's last group: pages the user put away on the web's sidebar")
@@ -69,6 +72,9 @@ struct MorePage: View {
         // button of the top bar
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("more-page")
+        .sheet(isPresented: $showingMessages) {
+            MessagesView(close: { showingMessages = false }).environment(\.shell, nil)
+        }
         // Both pins taken (#24480's third batch): which one the new page replaces. An alert with its own Cancel
         // (DESIGN_SYSTEM.md 7): a popover hid Cancel behind a tap outside. The rest of the list, pages this phone
         // cannot show included, stays as it was (`NavigationTabs.replacing`).
@@ -159,6 +165,7 @@ struct MorePage: View {
     private func go(_ target: Card.Target) {
         searching = false
         switch target {
+        case .messages: showingMessages = true
         case .route(let r): open(r)
         #if os(iOS) && canImport(PersonaNavigationSchedules)
         case .todos(let page): SidebarNavigationCatalog.openTodosSide(page) { open(.todos) }
@@ -173,6 +180,7 @@ struct MorePage: View {
             /// A place of the shell, pushed inside More's own stack. Health is one since #24916, so there is no
             /// target of its own for it any more.
             case route(ShellRoute)
+            case messages
             #if os(iOS) && canImport(PersonaNavigationSchedules)
             /// A side of the To-dos place, once To-dos has split (#24893): its page key, opened by the catalog.
             case todos(NavigationPageID)
@@ -185,6 +193,11 @@ struct MorePage: View {
         var count = 0
         var needs = false
         let target: Target
+    }
+
+    private static var messagesCard: Card {
+        Card(id: "messages", title: ShellTabBar.title(.messages), symbol: ShellTabBar.symbol(.messages),
+             color: Theme.Hue.blue, target: .messages)
     }
 
     /// The cards, those put away apart. Static, because the tab bar's pins are these cards too (`TabPins`).
@@ -312,32 +325,37 @@ private struct MoreCard: View {
         .buttonStyle(.plain)
         // Touch and hold (#24480's third batch): pin the page to the tab bar, or take it off, and arrange the pages.
         .contextMenu {
-            if pinned {
-                Button { unpin() } label: {
-                    Label(String(localized: "shell.pins.unpin", defaultValue: "Unpin from Tab Bar",
-                                 comment: "Menu item: take this page off the tab bar"), systemImage: Theme.Icon.unpin)
-                }
-                .accessibilityIdentifier("more-unpin")
-            } else {
-                Button { pin() } label: {
-                    Label(String(localized: "shell.pins.pin", defaultValue: "Pin to Tab Bar",
-                                 comment: "Menu item: put this page on the tab bar, between Agents and More"),
-                          systemImage: Theme.Icon.pin)
-                }
-                .accessibilityIdentifier("more-pin")
+            if card.target != .messages {
+                cardActions
             }
-            #if os(iOS) && canImport(PersonaNavigationSchedules)
-            Button { reorder() } label: {
-                Label(String(localized: "shell.pins.reorder", defaultValue: "Reorder",
-                             comment: "Menu item: arrange the order of the pages shown in More"), systemImage: Theme.Icon.upDown)
-            }
-            .accessibilityIdentifier("more-reorder")
-            #endif
         }
-        // A Button is already one element with the button trait: `accessibilityElement(children: .ignore)` over it adds a
-        // second element at the same frame (the card held a button inside a button), and a tap then lands on neither.
+        // A Button is already one element with the button trait.
         .accessibilityLabel(card.title)
         .accessibilityValue(card.count > 0 ? (card.needs ? StateName.count(.needsYou, card.count) : String(card.count)) : "")
         .accessibilityIdentifier("more-card-" + card.id)
+    }
+
+    @ViewBuilder private var cardActions: some View {
+        if pinned {
+            Button { unpin() } label: {
+                Label(String(localized: "shell.pins.unpin", defaultValue: "Unpin from Tab Bar",
+                             comment: "Menu item: take this page off the tab bar"), systemImage: Theme.Icon.unpin)
+            }
+            .accessibilityIdentifier("more-unpin")
+        } else {
+            Button { pin() } label: {
+                Label(String(localized: "shell.pins.pin", defaultValue: "Pin to Tab Bar",
+                             comment: "Menu item: put this page on the tab bar, between Agents and More"),
+                      systemImage: Theme.Icon.pin)
+            }
+            .accessibilityIdentifier("more-pin")
+        }
+        #if os(iOS) && canImport(PersonaNavigationSchedules)
+        Button { reorder() } label: {
+            Label(String(localized: "shell.pins.reorder", defaultValue: "Reorder",
+                         comment: "Menu item: arrange the order of the pages shown in More"), systemImage: Theme.Icon.upDown)
+        }
+        .accessibilityIdentifier("more-reorder")
+        #endif
     }
 }

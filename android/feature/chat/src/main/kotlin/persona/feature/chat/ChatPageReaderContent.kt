@@ -309,6 +309,7 @@ internal fun ChatPageReaderContent(
                             error = delivery?.refusal?.code ?: message.error),
                             busy = busy, onAction = onAction, receipt = receipt, canSend = canSend, onDetails = onStatusDetails)
                     }
+                    PendingMessageFooter(message.clientMessageId, deliveryState, busy, onAction, Modifier.align(Alignment.End), dontSendLabel = glass)
                     if (!readOnly && failed) {
                         // Edit puts the words back in the box and drops the refused bubble (nothing reached the computer).
                         ComposerRefusalActions(message, composerService, delivery, terminal, canSend = canSend,

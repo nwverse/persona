@@ -4,49 +4,379 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"reflect"
-	"slices"
-	"strings"
+	"errors"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/convtags"
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// tagsFleet is a fleet manager whose machine "mac" carries two assistant conversations: conv-a-0001 (the main one)
-// and conv-b-0002, both in the assistant's own space.
-func tagsFleet(t *testing.T) *fleetTest {
-	t.Helper()
-	return seedTagsFleet(t, newFleetTest(t))
+type groupCacheState struct {
+	gen                   uint64
+	at                    time.Time
+	profile, book, digest string
+	loaded                bool
 }
 
-func seedTagsFleet(t *testing.T, ft *fleetTest) *fleetTest {
+// A GET, savedSettings or Records here would refresh the very state these tests check.
+func groupCache(t *testing.T, s *Service) groupCacheState {
 	t.Helper()
-	ft.f.hello.Assistant.MachineID = "mac"
-	ft.f.hello.Assistant.Machines = []string{"mac"}
-	setSettings(t, ft.s, func(v *Settings) { v.MachineID, v.Main = "mac", "conv-a-0001" })
-	convs := []proto.Session{
-		{MachineID: "mac", SessionID: "conv-a-0001", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Main chat"},
-		{MachineID: "mac", SessionID: "conv-b-0002", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Other chat"},
+	records, loaded := s.tags.Cached()
+	s.prefs.mu.Lock()
+	defer s.prefs.mu.Unlock()
+	var digest *int
+	if s.prefs.cached != nil {
+		digest = s.prefs.cached.attentionDigest
 	}
-	ft.sessions("mac", convs...)
-	ft.f.setSessions("mac", convs...)
-	return ft
+	return groupCacheState{s.prefs.gen, s.prefs.at, g.JSON(t, s.prefs.cached), g.JSON(t, records), g.JSON(t, digest), loaded}
+}
+func (before groupCacheState) unchanged(t *testing.T, s *Service) {
+	t.Helper()
+	if after := groupCache(t, s); before != after {
+		t.Fatalf("cache changed without a commit: before=%+v after=%+v", before, after)
+	}
+}
+func primeGroupCache(t *testing.T, s *Service) groupCacheState {
+	t.Helper()
+	_, profile := s.savedSettings(t.Context())
+	_, tags := s.conversationTagsRecords()
+	if !profile || !tags {
+		t.Fatal("could not prime profile and tags")
+	}
+	return groupCache(t, s)
+}
+func groupManager(t *testing.T, st Store) *Service {
+	t.Helper()
+	n := g.Inventory("server", g.Main, g.Other)
+	s := New(Options{Hub: g.ObservedHub{Hub: n}, Store: func() Store { return st }, ModulesOff: ReadModuleSwitch(t.Context(), st, t.Logf)})
+	s.directions.after = newFakeClock().After
+	return s
 }
 
-func tagRequest(s *Service, role, id, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(http.MethodPut, "/api/v1/assistant/conversations/"+id+"/tags", strings.NewReader(body))
-	if role != "" {
-		r.Header.Set(RoleHeader, role)
+func TestConversationGroupsAtomicCache(t *testing.T) {
+	for _, mode := range []string{"success", "profile", "tags", "failure"} {
+		t.Run(mode, func(t *testing.T) {
+			st := new(g.Store)
+			g.Seed(t, st, "server")
+			s := groupManager(t, st)
+			before := primeGroupCache(t, s)
+			g.RaceMove(t, st, s, mode)
+			if mode != "success" {
+				before.unchanged(t, s)
+				return
+			}
+			after, rows := groupCache(t, s), g.Pair(t, st)
+			if after.gen != before.gen+1 || !after.loaded || after.profile != rows[0].JSON || after.book != rows[1].JSON {
+				t.Fatal("move must install the committed pair exactly once")
+			}
+		})
 	}
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	return w
+}
+
+func TestConversationGroupsAtomicRefusalCaches(t *testing.T) {
+	for _, run := range g.RefusalSchedules() {
+		t.Run(run.Name, func(t *testing.T) {
+			st := new(g.Store)
+			var store Store = st
+			if run.BatchOnly {
+				store = new(platformtest.MemStore)
+			}
+			g.Seed(t, store, "server")
+			s := groupManager(t, store)
+			if run.Alias != "" {
+				s.devs = g.Inventory("server", g.Main, g.Other).Fleet("server", run.Alias)
+			}
+			if run.PrimeTags {
+				primeGroupCache(t, s)
+			} else if run.PrimeProfile {
+				s.savedSettings(t.Context())
+				s.prefs.mu.Lock()
+				s.prefs.at = time.Time{}
+				s.prefs.mu.Unlock()
+			}
+			refuse := run.Prepare(t, st, s, groupManager(t, store), "server")
+			before, checkRows := groupCache(t, s), g.UnchangedRows(t, store)
+			if !run.PrimeTags && (before.loaded || (before.profile != "null") != run.PrimeProfile || !before.at.IsZero()) {
+				t.Fatal("expected cold tags and a cold or expired profile")
+			}
+			refuse()
+			before.unchanged(t, s)
+			checkRows()
+		})
+	}
+}
+
+func TestConversationGroupsAtomicDeleteCleanupCache(t *testing.T) {
+	for _, sibling := range []bool{true, false} {
+		st := new(g.Store)
+		g.Seed(t, st, "server")
+		s := groupManager(t, st)
+		before := primeGroupCache(t, s)
+		attempt := g.FailCleanup(t, st, s, groupManager(t, st), "server", sibling)
+		before.unchanged(t, s)
+		saved := attempt.Retry(t, st, s)
+		after := groupCache(t, s)
+		if before.gen != after.gen || !after.loaded || after.book != saved.JSON {
+			t.Fatal("retry bumped profile generation or failed to install the saved book")
+		}
+	}
+}
+
+func TestConversationGroupsPostgresRefusalCaches(t *testing.T) {
+	for _, mode := range []string{"reject book", "competing writer"} {
+		t.Run(mode, func(t *testing.T) {
+			freshDatabases(t)
+			d, obs, url := openObservedTestDB(t)
+			st := repositorystore.New(d)
+			g.Seed(t, st, "server")
+			s := groupManager(t, st)
+			before := primeGroupCache(t, s)
+			original := g.ObservedPair(t, obs)
+			if mode == "reject book" {
+				drop := g.RejectTrip(t, obs)
+				new(g.Trace).Edit(t, s, "PUT", g.Move, g.Trip, 500, false)
+				if g.ObservedPair(t, obs) != original {
+					t.Fatal("failed tag write changed a row")
+				}
+				drop()
+			} else {
+				won, res := g.BlockedMove(t, s, obs, url)
+				if res.Code != 409 || g.ObservedPair(t, obs) != won {
+					t.Fatal("failed move lost the actual winner")
+				}
+			}
+			before.unchanged(t, s)
+		})
+	}
+}
+
+func TestProfileGroupWritersRefusalCaches(t *testing.T) {
+	for _, w := range g.Writers() {
+		t.Run(w.Name, func(t *testing.T) {
+			if w.Path == g.Attention && !taskWorkspaceCompiled() {
+				t.Skip("task-workspace not compiled")
+			}
+			st := new(g.CompositeStore)
+			g.Seed(t, st, "server")
+			g.SeedSideRows(t, st)
+			s := groupManager(t, st)
+			before := primeGroupCache(t, s)
+			w.Lose(t, st, s, groupManager(t, st), "server")
+			before.unchanged(t, s)
+		})
+	}
+}
+
+func TestProfileGroupWritersStandaloneDigest(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		st := new(g.CompositeStore)
+		g.Seed(t, st, "server")
+		var store Store = st
+		if legacy {
+			store = struct {
+				Store
+				settings.DigestStore
+			}{st, st}
+		}
+		s := groupManager(t, store)
+		ctx := t.Context()
+		_, err := s.updateAttentionDigest(ctx, 60, false, new(30))
+		mustDo(t, err)
+		var profile Settings
+		digest, err := st.SettingsWithAttentionDigest(ctx, settings.ProfileKey, &profile)
+		if err != nil || digest != nil || profile.todosV2DigestWindowMinutes() != 60 {
+			t.Fatal("older client must update only the legacy field before the first workspace save")
+		}
+		before := g.ReadRow(t, st, settings.ProfileKey)
+		if got, err := (workspaceConfigPort{s}).SaveAttentionPrefs(ctx, 120); err != nil || got.DigestWindowMinutes != 120 {
+			t.Fatalf("workspace save: %v, %v", got, err)
+		}
+		_, err = s.updateAttentionDigest(ctx, 0, false, new(120))
+		mustDo(t, err)
+		digest, err = st.SettingsWithAttentionDigest(ctx, settings.ProfileKey, &profile)
+		if err != nil || digest == nil || *digest != 0 || g.ReadRow(t, st, settings.ProfileKey) != before {
+			t.Fatal("standalone save must not rewrite the profile")
+		}
+	}
+}
+
+// An obsolete read must not replace the newer group list or mark its last-good digest fresh.
+func TestConversationGroupsAtomicInFlightDigestRead(t *testing.T) {
+	for _, run := range g.HeldReads() {
+		t.Run(run.Name, func(t *testing.T) {
+			st := new(g.CompositeStore)
+			g.Seed(t, st, "server")
+			g.Put(t, st, g.DigestRow, 60)
+			s := groupManager(t, st)
+			ctx, port := t.Context(), workspaceConfigPort{s}
+			if got, err := port.AttentionPrefs(ctx); err != nil || got.DigestWindowMinutes != 60 {
+				t.Fatalf("initial digest %v, err %v", got, err)
+			}
+			before := groupCache(t, s)
+			s.prefs.mu.Lock()
+			s.prefs.at = time.Time{}
+			s.prefs.mu.Unlock()
+			got, err := port.AttentionPrefs(run.Arm(t, st, s).Context(ctx))
+			if after := groupCache(t, s); after.gen != before.gen+uint64(run.Rounds) {
+				t.Fatalf("generation %d -> %d for %d commits", before.gen, after.gen, run.Rounds)
+			}
+			if !run.Recovered {
+				if !errors.Is(err, errAssistantSettingsUnread) {
+					t.Fatalf("stale reader returned %v, %v", got, err)
+				}
+				last, ok := s.settingsLastGood(ctx)
+				if !ok || g.JSON(t, last.ConversationGroups) != run.Groups || last.todosV2DigestWindowMinutes() != 60 {
+					t.Fatal("outage lost the last committed groups or last-good digest")
+				}
+				st.FailKey(g.DigestRow, nil)
+				got, err = port.AttentionPrefs(ctx)
+			}
+			if err != nil || got.DigestWindowMinutes != run.Minutes {
+				t.Fatalf("recovered digest %v, err %v; want %d", got, err, run.Minutes)
+			}
+		})
+	}
+}
+
+func TestConversationGroupsAtomicMoveDigestCache(t *testing.T) {
+	for _, order := range g.DigestOrders() {
+		t.Run(string(order), func(t *testing.T) {
+			st := new(g.CompositeStore)
+			g.Seed(t, st, "server")
+			g.Put(t, st, g.DigestRow, 60)
+			s, other := groupManager(t, st), groupManager(t, st)
+			before := primeGroupCache(t, s)
+			port := workspaceConfigPort{s}
+			ctx := t.Context()
+			p, check := order.Arm(t, st, func() {
+				if groupCache(t, s).digest != "60" {
+					t.Fatal("capture must not refresh cached digest")
+				}
+			}, func(local bool) {
+				target := other
+				if local {
+					target = s
+				}
+				if got, err := (workspaceConfigPort{target}).SaveAttentionPrefs(ctx, 120); err != nil || got.DigestWindowMinutes != 120 {
+					t.Fatalf("interleaved digest save: %v, %v", got, err)
+				}
+			})
+			p.OnSettings = func(ctx context.Context) {
+				got, err := port.AttentionPrefs(ctx)
+				if order == g.Unreadable {
+					if !errors.Is(err, errAssistantSettingsUnread) {
+						t.Fatalf("outage returned %v,%v", got, err)
+					}
+					st.FailSettings(nil)
+				} else if err != nil || got.DigestWindowMinutes != 120 {
+					t.Fatalf("first notification: %v, %v", got, err)
+				}
+			}
+			p.Edit(t, s, "PUT", g.Move, g.Trip, 200, true)
+			check()
+			want := before.gen + 1
+			if order == g.SameService {
+				want++
+			}
+			after := groupCache(t, s)
+			if after.digest != "120" || after.gen != want {
+				t.Fatal("move lost the latest digest or advanced the generation twice")
+			}
+		})
+	}
+}
+
+func TestProfileGroupWritersDirectionAndRotation(t *testing.T) {
+	for _, mode := range []string{"outside binding", "ordinary archive", "active direction archive", "idle rotation"} {
+		t.Run(mode, func(t *testing.T) {
+			st := new(g.CompositeStore)
+			g.Seed(t, st, "server")
+			s := groupManager(t, st)
+			f := newFakeHub().withMachine()
+			var writes, sides []string
+			var lose func(*g.Trace)
+			var privateCheck func()
+			switch mode {
+			case "outside binding":
+				old := db.OutsideDirection{MachineID: "server", SessionID: "old-agent"}
+				g.Put(t, st, directionsKey, map[string]*direction{"old": {Name: "Old", By: directionByUser}})
+				g.Put(t, st, g.BindingsRow, map[string]db.OutsideDirection{"old": old})
+				f.hello.KB = &KBSettings{}
+				f.setSessions("server", proto.Session{MachineID: "server", SessionID: "agent"})
+				s = newServiceOnOpts(t, f, st, Options{Hub: g.ObservedHub{Hub: f}, KB: &knowledge.Options{Dir: t.TempDir()}})
+				t.Cleanup(s.knowledge.End)
+				_, err := kbEng(t, s).Apply(kb.KindProject, "release", kb.Update{Name: "Release", Kind: "long"})
+				mustDo(t, err)
+				if d := s.directionOf("old"); d == nil || d.Outside == nil {
+					t.Fatal("could not prime the old direction")
+				}
+				sides = []string{directionsKey, g.BindingsRow}
+				writes = []string{settings.ProfileKey, directionsKey, g.BindingsRow}
+				lose = func(p *g.Trace) {
+					p.Refusal(t, s, "POST", g.Root+"/directions", `{"name":"New","project":"release","machine_id":"server","session_id":"agent"}`)
+				}
+				privateCheck = func() {
+					s.directions.mu.Lock()
+					defer s.directions.mu.Unlock()
+					if len(s.directions.m) != 1 || s.directions.m["old"].Outside.SessionID != old.SessionID {
+						t.Fatal("refused creation changed the in-memory directions")
+					}
+				}
+			case "idle rotation":
+				s = newServiceOnOpts(t, f, st, Options{Hub: g.ObservedHub{Hub: f}})
+				now := time.Now().UTC().Truncate(time.Second)
+				row := idleRotationFixture(t, s, f, now)
+				row.SetStartedAt(now.Add(-8 * 24 * time.Hour))
+				f.setSessions("server", row)
+				g.Put(t, st, archivedKey, map[string]*convArchived{"older": {MachineID: "server"}})
+				g.Put(t, st, mainHandoffKey, mainHandoff{From: "older", Summary: "Previous summary"})
+				sides = []string{archivedKey, mainHandoffKey}
+				writes = []string{settings.ProfileKey, archivedKey, mainHandoffKey}
+				lose = func(p *g.Trace) {
+					if old, err := s.rotateMainIfIdle(p.Context(t.Context()), now, &mainRotationHistory{}); old != "" || !errors.Is(err, settings.ErrProfileConflict) {
+						t.Fatalf("rotation returned %q,%v", old, err)
+					}
+				}
+				privateCheck = func() {
+					if s.isArchived(row.SessionID) || s.loadHandoff(t.Context()).From != "older" {
+						t.Fatal("refused rotation archived the active main or replaced its handoff")
+					}
+				}
+			default:
+				writes = []string{archivedKey}
+				if mode == "active direction archive" {
+					v := g.Read[Settings](t, st, settings.ProfileKey)
+					v.Leaders = []string{g.Other}
+					g.Put(t, st, settings.ProfileKey, v)
+					writes = append(writes, settings.ProfileKey)
+				}
+				g.Put(t, st, archivedKey, map[string]*convArchived{"old": {MachineID: "server"}})
+				g.Put(t, st, directionsKey, map[string]*direction{g.Other: {MachineID: "server"}})
+				g.Put(t, st, supervisionRolesKey, map[string]string{supervisionRoleKey("server", g.Other): "leader"})
+				if !s.isArchived("old") || s.directionOf(g.Other) == nil {
+					t.Fatal("could not prime archive and directions")
+				}
+				sides = []string{archivedKey, directionsKey, supervisionRolesKey}
+				lose = func(p *g.Trace) { p.Refusal(t, s, "POST", g.Root+"/conversations/"+g.Other+"/archive", "") }
+				privateCheck = func() {
+					if s.isArchived(g.Other) || s.directionOf(g.Other).RoleInEffect != "" {
+						t.Fatal("refused archive changed direction or archive cache")
+					}
+				}
+			}
+			before := primeGroupCache(t, s)
+			g.LosingWriter(t, st, groupManager(t, st), "server", map[string]int64{settings.ProfileKey: g.ReadRow(t, st, settings.ProfileKey).Rev}, writes, sides, lose)
+			before.unchanged(t, s)
+			privateCheck()
+		})
+	}
 }
 
 func rowByID(list []proto.Session, id string) proto.Session {
@@ -56,382 +386,4 @@ func rowByID(list []proto.Session, id string) proto.Session {
 		}
 	}
 	return proto.Session{}
-}
-
-// The PUT route writes through the settings store, the decorated list shows the new tags, a second manager on the
-// same store reads them back, an empty list clears the record, and an unchanged replacement reports changed=false.
-func TestConversationTagsPutPersistsDecoratesAndClears(t *testing.T) {
-	ft := tagsFleet(t)
-	w := tagRequest(ft.s, roleFull, "conv-a-0001", `{"tags":[" planning ","trip","trip"]}`)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"changed":true`) {
-		t.Fatalf("put: %d %s", w.Code, w.Body)
-	}
-	row := rowByID(ft.s.decorated("mac"), "conv-a-0001")
-	if row.Tags == nil || strings.Join(*row.Tags, ",") != "planning,trip" {
-		t.Fatalf("decorated tags: %+v", row.Tags)
-	}
-	records, ok := ft.s.conversationTagsRecords()
-	if !ok {
-		t.Fatal("tag book not loaded")
-	}
-	rec := records["conv-a-0001"]
-	if rec == nil || rec.MachineID != "mac" || rec.By != titleByUser {
-		t.Fatalf("record provenance: %+v", rec)
-	}
-
-	// A fresh manager over the same store restores the book (no database migration, settings only).
-	next := newFleetTestOn(t, ft.st)
-	next.f.hello.Assistant.MachineID = "mac"
-	next.f.hello.Assistant.Machines = []string{"mac"}
-	setSettings(t, next.s, func(v *Settings) { v.MachineID, v.Main = "mac", "conv-a-0001" })
-	next.sessions("mac",
-		proto.Session{MachineID: "mac", SessionID: "conv-a-0001", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle},
-		proto.Session{MachineID: "mac", SessionID: "conv-b-0002", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle})
-	if row = rowByID(next.s.decorated("mac"), "conv-a-0001"); row.Tags == nil || strings.Join(*row.Tags, ",") != "planning,trip" {
-		t.Fatalf("tags lost across restart: %+v", row.Tags)
-	}
-
-	// Same content again: nothing to write.
-	if w = tagRequest(ft.s, roleFull, "conv-a-0001", `{"tags":["planning","trip"]}`); w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"changed":true`) {
-		t.Fatalf("unchanged put: %d %s", w.Code, w.Body)
-	}
-	// An empty list removes the record entirely.
-	if w = tagRequest(ft.s, roleFull, "conv-a-0001", `{"tags":[]}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"changed":true`) {
-		t.Fatalf("clear put: %d %s", w.Code, w.Body)
-	}
-	if records, _ = ft.s.conversationTagsRecords(); records["conv-a-0001"] != nil {
-		t.Fatalf("record not dropped: %+v", records["conv-a-0001"])
-	}
-	if row = rowByID(ft.s.decorated("mac"), "conv-a-0001"); row.Tags != nil {
-		t.Fatalf("cleared row still tagged: %+v", row.Tags)
-	}
-}
-
-// Route guards: only a full role writes, the id must be a session id, bodies must decode, and the limits return 400.
-func TestConversationTagsRouteGuards(t *testing.T) {
-	ft := tagsFleet(t)
-	if w := tagRequest(ft.s, "answer", "conv-a-0001", `{"tags":["x"]}`); w.Code != http.StatusForbidden {
-		t.Fatalf("role guard: %d", w.Code)
-	}
-	if w := tagRequest(ft.s, roleFull, "bad!id", `{"tags":["x"]}`); w.Code != http.StatusBadRequest {
-		t.Fatalf("id guard: %d", w.Code)
-	}
-	if w := tagRequest(ft.s, roleFull, "conv-a-0001", `{not json`); w.Code != http.StatusBadRequest {
-		t.Fatalf("body guard: %d", w.Code)
-	}
-	if w := tagRequest(ft.s, roleFull, "conv-a-0001", `{"tags":["`+strings.Repeat("好", convtags.TagMaxRunes+1)+`"]}`); w.Code != http.StatusBadRequest {
-		t.Fatalf("length guard: %d %s", w.Code, w.Body)
-	}
-	eleven := `{"tags":["t01","t02","t03","t04","t05","t06","t07","t08","t09","t10","t11"]}`
-	if w := tagRequest(ft.s, roleFull, "conv-a-0001", eleven); w.Code != http.StatusBadRequest {
-		t.Fatalf("count guard: %d %s", w.Code, w.Body)
-	}
-}
-
-// Deleting a conversation takes its tag record with it (conversation_delete.go's finishDeletedConversation).
-func TestConversationTagsDeletedWithConversation(t *testing.T) {
-	ctx := context.Background()
-	ft := tagsFleet(t)
-	if changed, err := ft.s.setConversationTags(ctx, "mac", "conv-b-0002", []string{"trip"}, titleByUser); err != nil || !changed {
-		t.Fatalf("tag before delete: changed=%v err=%v", changed, err)
-	}
-	if err := ft.s.deleteConversation(ctx, "mac", "conv-b-0002"); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-	records, _ := ft.s.conversationTagsRecords()
-	if rec := records["conv-b-0002"]; rec != nil {
-		t.Fatalf("tags outlived the conversation: %+v", rec)
-	}
-}
-
-// GET /api/v1/assistant?tag= keeps only the conversations carrying that exact tag.
-func TestProfileTagFilter(t *testing.T) {
-	ctx := context.Background()
-	ft := tagsFleet(t)
-	if _, err := ft.s.setConversationTags(ctx, "mac", "conv-b-0002", []string{"trip", "planning"}, titleByUser); err != nil {
-		t.Fatal(err)
-	}
-	ids := func(query string) []string {
-		w := serve(ft.s, http.MethodGet, "/api/v1/assistant"+query, "")
-		if w.Code != http.StatusOK {
-			t.Fatalf("GET %s: %d %s", query, w.Code, w.Body)
-		}
-		var view struct {
-			Conversations []proto.Session `json:"conversations"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
-			t.Fatal(err)
-		}
-		var out []string
-		for _, c := range view.Conversations {
-			out = append(out, c.SessionID)
-		}
-		return out
-	}
-	if got := strings.Join(ids(""), ","); got != "conv-a-0001,conv-b-0002" {
-		t.Fatalf("unfiltered: %s", got)
-	}
-	if got := strings.Join(ids("?tag=trip"), ","); got != "conv-b-0002" {
-		t.Fatalf("tag filter: %s", got)
-	}
-	if got := ids("?tag=missing"); len(got) != 0 {
-		t.Fatalf("unknown tag: %v", got)
-	}
-}
-
-// The MCP tool replaces the whole set, resolves an 8-character prefix, can tag the calling conversation itself, and
-// conversations_list filters by tag and prints each row's tags.
-func TestConversationTagsToolAndListFilter(t *testing.T) {
-	ctx := context.Background()
-	ft := tagsFleet(t)
-	tool := func(self, name, args string) proto.ToolResult {
-		return ft.s.Tool(ctx, ToolCall{MachineID: "mac", SessionID: self, Name: name, Arguments: json.RawMessage(args)})
-	}
-	// Full replacement through the 8-character prefix.
-	res := tool("conv-a-0001", "conversation_tags_set", `{"id":"conv-b-0","tags":["x","y"]}`)
-	if res.IsError {
-		t.Fatalf("tags_set: %+v", res)
-	}
-	if row := rowByID(ft.s.decorated("mac"), "conv-b-0002"); row.Tags == nil || strings.Join(*row.Tags, ",") != "x,y" {
-		t.Fatalf("tool write: %+v", row.Tags)
-	}
-	// The calling conversation itself is a valid target.
-	res = tool("conv-a-0001", "conversation_tags_set", `{"id":"conv-a-0001","tags":["self"]}`)
-	if res.IsError || !strings.Contains(res.Content[0].Text, "Tagged this conversation") {
-		t.Fatalf("self tag: %+v", res)
-	}
-	// Limits are refused before any write.
-	if res = tool("conv-a-0001", "conversation_tags_set", `{"id":"conv-a-0001","tags":["t01","t02","t03","t04","t05","t06","t07","t08","t09","t10","t11"]}`); !res.IsError || !strings.Contains(res.Content[0].Text, "10") {
-		t.Fatalf("count limit: %+v", res)
-	}
-
-	list := func(args string) string {
-		r := tool("conv-a-0001", "conversations_list", args)
-		if r.IsError {
-			t.Fatalf("conversations_list %s: %+v", args, r)
-		}
-		return r.Content[0].Text
-	}
-	out := list(`{"tag":"x"}`)
-	if !strings.Contains(out, "conv-b-0002") || strings.Contains(out, "conv-a-0001") {
-		t.Fatalf("tag-filtered list: %s", out)
-	}
-	if !strings.Contains(out, "tags: x, y") {
-		t.Fatalf("row tags not shown: %s", out)
-	}
-	if out = list(`{"tag":"missing"}`); !strings.Contains(out, "No conversation matches") {
-		t.Fatalf("empty filter: %s", out)
-	}
-	out = list(`{}`)
-	if !strings.Contains(out, "conv-a-0001") || !strings.Contains(out, "tags: self") {
-		t.Fatalf("full list loses tags: %s", out)
-	}
-}
-
-// A publication keeps the records it read while later writes replace or add tags.
-func TestConversationTagsRecordsStayStableAcrossWrites(t *testing.T) {
-	ctx := context.Background()
-	ft := tagsFleet(t)
-	set := func(id, tag string) {
-		t.Helper()
-		if _, err := ft.s.setConversationTags(ctx, "mac", id, []string{tag}, titleByUser); err != nil {
-			t.Fatal(err)
-		}
-	}
-	set("conv-a-0001", "first")
-	records, ok := ft.s.conversationTagsRecords()
-	if !ok || len(records) != 1 {
-		t.Fatalf("initial records: %v, loaded %v", records, ok)
-	}
-	set("conv-a-0001", "second")
-	set("conv-b-0002", "other")
-	if len(records) != 1 || strings.Join(records["conv-a-0001"].Tags, ",") != "first" {
-		t.Fatalf("a later write changed the published snapshot: %v", records)
-	}
-	delete(records, "conv-a-0001")
-	current, ok := ft.s.conversationTagsRecords()
-	if !ok || len(current) != 2 || strings.Join(current["conv-a-0001"].Tags, ",") != "second" {
-		t.Fatalf("editing a returned map changed the book: %v, loaded %v", current, ok)
-	}
-}
-
-// Health is hidden from other spaces; tagging out of Health takes the owner's OK on the phone; one space just works.
-func TestConversationTagsToolSpaceIsolation(t *testing.T) {
-	f := healthHub()
-	// The fixture's rows omit MachineID; a real node always sends it, and a tag record stores it.
-	for i := range f.sessions["server"] {
-		f.sessions["server"][i].MachineID = "server"
-	}
-	s := newTestService(t, f)
-	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-0000-0000" })
-	if out, isErr := spaceTool(t, s, "main-0000-0000", "conversation_tags_set", `{"id":"sleep-000-0000","tags":["x"]}`); !isErr {
-		t.Fatalf("main tagged a health conversation: %s", out)
-	}
-	answerOutbound(t, s, "sleep-000-0000", "conversation_tags_set", "工作的事", true)
-	approved, _ := spaceTool(t, s, "sleep-000-0000", "conversation_tags_set", `{"id":"work-0000-0000","tags":["approved"]}`)
-	answerOutbound(t, s, "sleep-000-0000", "conversation_tags_set", "工作的事", false)
-	if out, isErr := spaceTool(t, s, "sleep-000-0000", "conversation_tags_set", `{"id":"work-0000-0000","tags":["declined"]}`); !isErr || !strings.Contains(out, "declined") {
-		t.Fatalf("declined health->main tag: %s", out)
-	}
-	if out, isErr := spaceTool(t, s, "sleep-000-0000", "conversation_tags_set", `{"id":"steps-000-0000","tags":["sleep"]}`); isErr {
-		t.Fatalf("same-space tag refused: %s", out)
-	}
-	records, _ := s.conversationTagsRecords()
-	if rec, main := records["steps-000-0000"], records["work-0000-0000"]; rec == nil || main == nil || strings.Join(rec.Tags, ",") != "sleep" || strings.Join(main.Tags, ",") != "approved" {
-		t.Fatalf("after the writes: health %+v, main %+v (the approved call said %s)", rec, main, approved)
-	}
-}
-
-// Exercise the actual MCP tool and its owner card. A group or tag edit can finish on this very Service while the
-// card waits. Approving an obsolete card must never rebase its proposal, including one that began as a no-op.
-func TestConversationTagsToolCommitsOnlyTheConfirmedProposal(t *testing.T) {
-	const self, id, tool = "sleep-000-0000", "work-0000-0000", "conversation_tags_set"
-	const groups = `[{"tag":"planning","color":"blue"},{"tag":"trip","color":"green"}]`
-	for _, name := range []string{"approved", "group changed", "tags changed", "unchanged proposal overtaken"} {
-		t.Run(name, func(t *testing.T) {
-			st := newCASTestStore()
-			f := healthHub()
-			for i := range f.sessions["server"] {
-				f.sessions["server"][i].MachineID = "server"
-			}
-			s := newServiceOnOpts(t, f, st, Options{Hub: groupObservingHub{f}})
-			setSettings(t, s, func(v *Settings) {
-				v.MachineID, v.Main = "server", "main-0000-0000"
-				v.ConversationGroups = []assistantwire.ConversationGroup{{Tag: "planning", Color: "blue"}, {Tag: "trip", Color: "green"}}
-			})
-			args := `{"id":"work-000","tags":[" planning ","trip","keep","trip"]}`
-			before := []string{"planning"}
-			want := []string{"trip", "keep"}
-			if name == "unchanged proposal overtaken" {
-				args = `{"id":"work-000","tags":["trip","keep"]}`
-				before = want
-			}
-			if _, err := s.setConversationTags(t.Context(), "server", id, before, titleByUser); err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
-			done := make(chan proto.ToolResult, 1)
-			go func() {
-				done <- s.Tool(ctx, ToolCall{MachineID: "server", SessionID: self, Name: tool, Arguments: json.RawMessage(args)})
-			}()
-			var card proto.Interaction
-			waitFor(t, "outbound tag confirmation", func() bool {
-				select {
-				case res := <-done:
-					t.Fatalf("tool returned before confirmation: %+v", res)
-				default:
-				}
-				for _, ix := range s.pendingQuestions() {
-					if ix.ToolName == tool && ix.SessionID == self {
-						card = ix
-						return true
-					}
-				}
-				return false
-			})
-			var proposal struct {
-				ID   string   `json:"id"`
-				Tags []string `json:"tags"`
-			}
-			if err := json.Unmarshal(card.ToolInput, &proposal); err != nil || card.Kind != proto.IxPermission || proposal.ID != id || !slices.Equal(proposal.Tags, want) {
-				t.Fatalf("card did not show the resolved conversation and exact replacement: %s (%v)", card.ToolInput, err)
-			}
-			switch name {
-			case "group changed":
-				groupRequest(t, s, http.MethodPost, "conversation-groups/rename", `{"from":"trip","to":"travel","expected_conversation_groups":`+groups+`}`, http.StatusOK, true)
-			case "tags changed", "unchanged proposal overtaken":
-				groupTagRequest(t, s, id, `{"tags":["elsewhere"]}`, http.StatusOK, true)
-			}
-			profile, tags := groupRow(t, st, settingsKey), groupRow(t, st, conversationTagsKey)
-			if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: json.RawMessage(`{"allow":true}`)}); err != nil {
-				t.Fatal(err)
-			}
-			var res proto.ToolResult
-			select {
-			case res = <-done:
-			case <-ctx.Done():
-				t.Fatal("confirmed tool did not return")
-			}
-			if !reflect.DeepEqual(profile, groupRow(t, st, settingsKey)) {
-				t.Fatal("tag tool rewrote the profile")
-			}
-			after := groupRow(t, st, conversationTagsKey)
-			if name != "approved" {
-				if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, convtags.ErrGroupsChanged.Error()) || !reflect.DeepEqual(tags, after) {
-					t.Fatalf("overtaken proposal: result=%+v tag revisions %d -> %d", res, tags.revision, after.revision)
-				}
-				return
-			}
-			_, book := conversationGroupRows(t, st)
-			rec := book[id]
-			if res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, strings.Join(proposal.Tags, ", ")) || after.revision != tags.revision+1 || rec == nil || !slices.Equal(rec.Tags, proposal.Tags) || rec.By != titleByAssistant || rec.MachineID != "server" {
-				t.Fatalf("approved %v, result=%+v, saved=%+v", proposal.Tags, res, rec)
-			}
-		})
-	}
-}
-
-// conversation_new applies the initial tags to the conversation it opened, and an invalid tag set is refused before
-// any conversation starts.
-func TestConversationNewWithTags(t *testing.T) {
-	h := newSpawnHarness(t)
-	res := h.s.Tool(context.Background(), ToolCall{MachineID: "server", SessionID: "parent-1", Name: "conversation_new",
-		Arguments: json.RawMessage(`{"text":"go research","tags":[" alpha ","alpha","beta"]}`)})
-	if res.IsError {
-		t.Fatalf("conversation_new: %+v", res)
-	}
-	m := startedConvRe.FindStringSubmatch(res.Content[0].Text)
-	if m == nil {
-		t.Fatalf("no id in %q", res.Content[0].Text)
-	}
-	id := m[1]
-	records, _ := h.s.conversationTagsRecords()
-	rec := records[id]
-	if rec == nil || strings.Join(rec.Tags, ",") != "alpha,beta" || rec.By != titleByAssistant {
-		t.Fatalf("initial tags: %+v", rec)
-	}
-	if !strings.Contains(res.Content[0].Text, "tags: alpha, beta") {
-		t.Fatalf("answer omits the tags: %q", res.Content[0].Text)
-	}
-
-	// Over the count limit: nothing starts.
-	before := len(h.f.sessions["server"])
-	res = h.s.Tool(context.Background(), ToolCall{MachineID: "server", SessionID: "parent-1", Name: "conversation_new",
-		Arguments: json.RawMessage(`{"text":"go research","tags":["t01","t02","t03","t04","t05","t06","t07","t08","t09","t10","t11"]}`)})
-	if !res.IsError || !strings.Contains(res.Content[0].Text, "10") {
-		t.Fatalf("limit refused: %+v", res)
-	}
-	if len(h.f.sessions["server"]) != before {
-		t.Fatal("a refused call started a conversation")
-	}
-}
-
-// Groups through the root's book and settings (convtags' Host): the filter entries stand in until a move saves the
-// list, and a rename reaches every chat carrying the tag and the list.
-func TestConversationGroupsThroughTheBook(t *testing.T) {
-	ft := seedTagsFleet(t, newFleetTestOn(t, newCASTestStore()))
-	setSettings(t, ft.s, func(v *Settings) { v.ConversationTagFilters = []string{"planning"} })
-	tagRequest(ft.s, roleFull, "conv-a-0001", `{"tags":["planning","misc"]}`)
-	do := func(method, path, body string) *httptest.ResponseRecorder {
-		w := httptest.NewRecorder()
-		ft.s.ServeHTTP(w, httptest.NewRequest(method, "/api/v1/assistant/"+path, strings.NewReader(body)))
-		return w
-	}
-	w := do(http.MethodPut, "conversations/conv-b-0002/group", `{"group":"trip","expected_conversation_groups":[{"tag":"planning","color":"blue"}]}`)
-	groups := ft.s.settings(t.Context()).ConversationGroups
-	if w.Code != http.StatusOK || len(groups) != 2 || groups[0].Tag != "planning" || groups[1].Tag != "trip" || groups[1].Color != "green" {
-		t.Fatalf("move: %d %s %v", w.Code, w.Body, groups)
-	}
-	// a second group tag through the tags route moves the chat there: it keeps one group tag
-	if w = tagRequest(ft.s, roleFull, "conv-b-0002", `{"tags":["trip","planning","misc"]}`); w.Code != http.StatusOK || strings.Join(*rowByID(ft.s.decorated("mac"), "conv-b-0002").Tags, ",") != "planning,misc" {
-		t.Fatalf("one group: %d %+v", w.Code, rowByID(ft.s.decorated("mac"), "conv-b-0002").Tags)
-	}
-	tagRequest(ft.s, roleFull, "conv-b-0002", `{"tags":["trip"]}`)
-	w = do(http.MethodPost, "conversation-groups/rename", `{"from":"planning","to":"plans","expected_conversation_groups":[{"tag":"planning","color":"blue"},{"tag":"trip","color":"green"}]}`)
-	a, b := rowByID(ft.s.decorated("mac"), "conv-a-0001"), rowByID(ft.s.decorated("mac"), "conv-b-0002")
-	if w.Code != http.StatusOK || a.Tags == nil || strings.Join(*a.Tags, ",") != "plans,misc" || b.Tags == nil || strings.Join(*b.Tags, ",") != "trip" ||
-		ft.s.settings(t.Context()).ConversationGroups[0].Tag != "plans" || ft.s.settings(t.Context()).ConversationTagFilters[0] != "plans" {
-		t.Fatalf("rename: %d %s %+v %+v", w.Code, w.Body, a.Tags, b.Tags)
-	}
 }

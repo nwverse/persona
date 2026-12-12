@@ -1,6 +1,7 @@
 package parkconsent
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,5 +55,35 @@ func TestUnconditionalInternalDelay(t *testing.T) {
 		if got := UnconditionalInternalDelay(tc.text); got != tc.want {
 			t.Errorf("UnconditionalInternalDelay(%q) = %v, want %v", tc.text, got, tc.want)
 		}
+	}
+}
+
+// Under the autonomous tier a supervisor's own postponement parks without the owner only within the limits: a wake
+// time, at most 72 hours ahead, not past a committed deadline, and fewer than two internal postponements in a row.
+func TestAutonomousLimits(t *testing.T) {
+	now := time.Date(2026, 12, 10, 20, 0, 0, 0, time.UTC)
+	until := now.Add(8 * time.Hour)
+	for _, tc := range []struct {
+		name       string
+		until, due time.Time
+		chain      int
+		want       bool
+	}{
+		{"overnight, no deadline", until, time.Time{}, 0, true},
+		{"deadline after the wake time", until, until.Add(time.Hour), 0, true},
+		{"deadline exactly at the wake time", until, until, 0, true},
+		{"past the deadline", until, until.Add(-time.Hour), 0, false},
+		{"no wake time", time.Time{}, time.Time{}, 0, false},
+		{"exactly 72 hours ahead", now.Add(AutonomousMaxAhead), time.Time{}, 0, true},
+		{"more than 72 hours ahead", now.Add(AutonomousMaxAhead + time.Minute), time.Time{}, 0, false},
+		{"second in a row", until, time.Time{}, 1, true},
+		{"third in a row", until, time.Time{}, AutonomousMaxChain, false},
+	} {
+		if got := Autonomous(tc.until, now, tc.due, tc.chain); got != tc.want {
+			t.Errorf("%s: Autonomous = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if note := AutonomousNote(true); AutonomousNote(false) != "" || !strings.Contains(note, "72 hours") || !strings.Contains(note, "more than 2 in a row") {
+		t.Errorf("note does not name the limits: %q", note)
 	}
 }

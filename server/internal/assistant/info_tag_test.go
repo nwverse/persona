@@ -32,7 +32,7 @@ func TestConversationCategories(t *testing.T) {
 		{MachineID: "qa-machine", SessionID: "qa-health-1", Space: SpaceHealth}})
 	cats := func(sid string) []string {
 		t.Helper()
-		got, ok := s.conversationCategories(ctx, sid)
+		got, _, ok := infoTagOf(s).CategoryState(ctx, sid)
 		if !ok {
 			t.Fatalf("%s: categories not known", sid)
 		}
@@ -51,7 +51,7 @@ func TestConversationCategories(t *testing.T) {
 		}
 	}
 	must(s.tagConversation(ctx, "qa-plain-1", []string{categoryFinance, "someday"}, infoTaggedByModel, ""))
-	must(s.tagConversation(ctx, "qa-health-1", []string{categoryEmotion}, infoTaggedByAgent, ""))
+	must(s.tagConversation(ctx, "qa-health-1", []string{categoryEmotion}, "agent", "")) // an agent tags too
 	if got := cats("qa-plain-1"); !slices.Equal(got, []string{categoryFinance}) {
 		t.Errorf("tagged plain = %v", got)
 	}
@@ -69,21 +69,21 @@ func TestConversationCategories(t *testing.T) {
 	if got := cats("qa-health-1"); !slices.Contains(got, categoryHealth) {
 		t.Errorf("the health space's floor went away: %v", got)
 	}
-	must(s.tagConversation(ctx, "qa-plain-1", []string{categoryFinance}, infoTaggedByUser, ""))
+	must(s.tagConversation(ctx, "qa-plain-1", []string{categoryFinance}, db.InfoCategoryByUser, ""))
 	if got := cats("qa-plain-1"); !slices.Equal(got, []string{categoryFinance}) {
 		t.Errorf("the user added it back: %v", got)
 	}
 	st.readErr = errors.New("qa: store down")
-	if got, ok := s.conversationCategories(ctx, "qa-finance-1"); ok || !slices.Equal(got, []string{categoryFinance}) {
+	if got, _, ok := infoTagOf(s).CategoryState(ctx, "qa-finance-1"); ok || !slices.Equal(got, []string{categoryFinance}) {
 		t.Errorf("unreadable store = %v (%v), want the floor and not known", got, ok)
 	}
 }
 
 // A completed turn may be tagged by a slow Responses stream after the old 30-second deadline (every budget at 1/k: testkit.Scale).
 func TestInfoTagSettledTurnWaitsForSlowResponse(t *testing.T) {
-	turn, gate, k := infoTagTurnTimeout, outboundPrivacyTimeout, testkit.Scale(5) // the stream still outlasts gate/k and infoTagExitTimeout
-	infoTagTurnTimeout, outboundPrivacyTimeout = turn/k, gate/k
-	t.Cleanup(func() { infoTagTurnTimeout, outboundPrivacyTimeout = turn, gate })
+	turn, gate, k := *infoTagTurnTimeout, outboundPrivacyTimeout, testkit.Scale(5) // the stream still outlasts gate/k and infoTagExitTimeout
+	*infoTagTurnTimeout, outboundPrivacyTimeout = turn/k, gate/k
+	t.Cleanup(func() { *infoTagTurnTimeout, outboundPrivacyTimeout = turn, gate })
 	testInfoTagSettledResponse(t, 45*time.Second/k, 31*time.Second/k, true)
 }
 
@@ -118,7 +118,7 @@ func testInfoTagSettledResponse(t *testing.T, parentBudget, streamDelay time.Dur
 	ctx, cancel := context.WithTimeout(t.Context(), parentBudget)
 	defer cancel()
 	s.infoTagTurnEnded(ctx, "qa-main")
-	s.infoTagTurnSettled(ctx, "qa-machine", "qa-main")
+	infoTagOf(s).TurnSettled(ctx, "qa-machine", "qa-main")
 	select {
 	case <-started:
 	default:
@@ -127,7 +127,7 @@ func testInfoTagSettledResponse(t *testing.T, parentBudget, streamDelay time.Dur
 	if !wantTag && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		t.Fatal("the parent deadline did not expire")
 	}
-	cats, _ := s.conversationCategories(t.Context(), "qa-main")
+	cats, _, _ := infoTagOf(s).CategoryState(t.Context(), "qa-main")
 	if slices.Contains(cats, categoryFinance) != wantTag || s.infoTagWaiting.Has("qa-main") == wantTag {
 		t.Fatalf("settled categories = %v, pending = %t, want saved tag = %t", cats, s.infoTagWaiting.Has("qa-main"), wantTag)
 	}

@@ -1,6 +1,6 @@
 // Package convtags holds the rules for the user's conversation tags (#9719), the All chats filter entries (#12018) and
 // the sidebar's conversation groups (#25940): what a tag may be, how many a chat carries, which group a chat is in, and
-// the routes that change a chat's tags and groups. The assistant's root package applies the writes through Host.
+// the routes, tag book and conditional writes that change a chat's tags and groups.
 //
 //persona:layer application
 package convtags

@@ -245,7 +245,7 @@ func TestAssistantRunnerReclaimsWhatAnEarlierNodeLeft(t *testing.T) {
 	for _, left := range []string{"running", "names"} {
 		t.Run(left, func(t *testing.T) {
 			f := cliTestBash(t)
-			dir, err := os.MkdirTemp("", "nrr-")
+			dir, err := os.MkdirTemp("/tmp", "nrr-") // its runners' unix socket paths stay short (macOS)
 			if err != nil {
 				t.Fatal(err)
 			}

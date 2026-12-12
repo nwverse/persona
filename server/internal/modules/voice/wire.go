@@ -535,6 +535,12 @@ func (realtimeWire) start(s session) any {
 	return map[string]any{"type": "session.update", "session": sess}
 }
 
+// newInstructions is a session.update within a session that changes only its instructions (instructionsUpdater): the
+// GA wire updates only the fields a session.update names.
+func (realtimeWire) newInstructions(s string) any {
+	return map[string]any{"type": "session.update", "session": map[string]any{"type": "realtime", "instructions": s}}
+}
+
 func (realtimeWire) audio(pcm []byte) any {
 	return map[string]any{"type": "input_audio_buffer.append", "audio": base64.StdEncoding.EncodeToString(pcm)}
 }

@@ -94,49 +94,47 @@ func TestInfoTagFailureCapUsesTrackFloor(t *testing.T) {
 		s, f, st := infoUseService(t)
 		space, _ := s.conversationSpace(t.Context(), sid)
 		want, _ := s.trackFloor(t.Context(), space)
-		exit := infoTagExitTimeout
-		infoTagExitTimeout = 50 * time.Millisecond // the short deadline; the model below takes six times as long
-		t.Cleanup(func() { infoTagExitTimeout = exit })
+		shorten(t, &infoTagExitTimeout, 50*time.Millisecond) // the short deadline; the model below takes six times as long
 		f.setSessions("qa-machine", proto.Session{SessionID: sid, Assistant: true, Status: proto.StatusIdle, Space: space})
 		lock := func(body func()) { f.mu.Lock(); body(); f.mu.Unlock() }
 		f.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Tag this turn."}, proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "Reply."}, proto.Item{ID: "d1", Role: "system", Kind: "turn_duration"})
 		lock(func() { f.infoTag, f.infoTagModelDelay = `{"categories":`, 300*time.Millisecond })
 		s.infoTagTurnEnded(t.Context(), sid)
-		infoTagCheck(t, !s.infoTagLatest("qa-machine", sid, infoTagTurnTimeout)(t.Context()), "%s: first failure settled", sid)
+		infoTagCheck(t, !infoTagOf(s).Latest("qa-machine", sid, *infoTagTurnTimeout)(t.Context()), "%s: first failure settled", sid)
 		s.infoTagTurnEnded(t.Context(), sid) // duplicate close notification; transcript d1 remains the same logical turn
 		f.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Tag this turn."}, proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "Reply."}, proto.Item{ID: "tr1", Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1", Text: "late tool result"}, proto.Item{ID: "d1", Role: "system", Kind: "turn_duration"})
-		infoTagCheck(t, !s.infoTagLatest("qa-machine", sid, infoTagTurnTimeout)(t.Context()) && !s.infoTagLatest("qa-machine", sid, infoTagTurnTimeout)(t.Context()), "%s: duplicate close/late tool result created a second turn and reached the cap", sid)
+		infoTagCheck(t, !infoTagOf(s).Latest("qa-machine", sid, *infoTagTurnTimeout)(t.Context()) && !infoTagOf(s).Latest("qa-machine", sid, *infoTagTurnTimeout)(t.Context()), "%s: duplicate close/late tool result created a second turn and reached the cap", sid)
 		s.infoTags.RecordSuccess(sid)
 		f.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Tag this turn."}, proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "Reply."}, proto.Item{ID: "d1", Role: "system", Kind: "turn_duration"})
-		s.infoTagLatest("qa-machine", sid, infoTagTurnTimeout)(t.Context())
+		infoTagOf(s).Latest("qa-machine", sid, *infoTagTurnTimeout)(t.Context())
 		f.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Next turn."}, proto.Item{ID: "a2", Role: "assistant", Kind: proto.KindText, Text: "Next reply."}, proto.Item{ID: "d2", Role: "system", Kind: "turn_duration"})
 		s.infoTagTurnEnded(t.Context(), sid) // answer-again reuses the user item, but has a new transcript turn end
-		infoTagCheck(t, !s.infoTagLatest("qa-machine", sid, infoTagTurnTimeout)(t.Context()) && s.infoTags.Failures(sid) == 2, "%s: second turn did not retain two failures", sid)
-		infoTagCheck(t, !s.infoTagLatest("qa-machine", sid, infoTagExitTimeout)(t.Context()) && s.infoTags.Failures(sid) == 2 && f.infoTagCalls() == 6, "%s: short deadline advanced the failure streak", sid)
+		infoTagCheck(t, !infoTagOf(s).Latest("qa-machine", sid, *infoTagTurnTimeout)(t.Context()) && s.infoTags.Failures(sid) == 2, "%s: second turn did not retain two failures", sid)
+		infoTagCheck(t, !infoTagOf(s).Latest("qa-machine", sid, infoTagExitTimeout)(t.Context()) && s.infoTags.Failures(sid) == 2 && f.infoTagCalls() == 6, "%s: short deadline advanced the failure streak", sid)
 		p := map[string]any{}
 		s.putConversationCategories(t.Context(), "qa-machine", sid, p)
 		s.infoTagWaiting.Resolve(t.Context(), sid, 10*time.Second, func(context.Context) bool { return false }) // join the short flight without another model call
 		infoTagCheck(t, p["categories_unknown"] == true && p["categories"] == nil && s.infoTags.Failures(sid) == 2 && f.infoTagCalls() == 7 && len(st.rows[db.InfoCategoryConversation+"/"+sid]) == 0, "%s: short deadline payload=%v failures=%d", sid, p, s.infoTags.Failures(sid))
-		infoTagCheck(t, s.infoTagLatest("qa-machine", sid, infoTagTurnTimeout)(t.Context()) && f.infoTagCalls() == 8, "%s: third failure across two transcript turn ends did not settle", sid)
+		infoTagCheck(t, infoTagOf(s).Latest("qa-machine", sid, *infoTagTurnTimeout)(t.Context()) && f.infoTagCalls() == 8, "%s: third failure across two transcript turn ends did not settle", sid)
 		s.putConversationCategories(t.Context(), "qa-machine", sid, p)
 		got, ok := p["categories"].([]string)
 		infoTagCheck(t, p["categories_unknown"] == nil && ok && slices.Equal(got, want) && !s.infoTagWaiting.Has(sid) && f.infoTagCalls() == 8 && len(st.rows[db.InfoCategoryConversation+"/"+sid]) == 0, "%s: floor payload=%v", sid, p)
 		f.setItems(proto.Item{ID: "u3", Role: "user", Kind: proto.KindText, Text: "New content."}, proto.Item{ID: "a3", Role: "assistant", Kind: proto.KindText, Text: "New reply."}, proto.Item{ID: "d3", Role: "system", Kind: "turn_duration"})
 		s.infoTagTurnEnded(t.Context(), sid)
-		infoTagCheck(t, !s.infoTagLatest("qa-machine", sid, infoTagExitTimeout)(t.Context()) && s.infoTags.Failures(sid) == 3 && f.infoTagCalls() == 9, "%s: capped new content did not get a real short deadline attempt", sid)
+		infoTagCheck(t, !infoTagOf(s).Latest("qa-machine", sid, infoTagExitTimeout)(t.Context()) && s.infoTags.Failures(sid) == 3 && f.infoTagCalls() == 9, "%s: capped new content did not get a real short deadline attempt", sid)
 		f.setItems(proto.Item{ID: "u3", Role: "user", Kind: proto.KindText, Text: "New content."}, proto.Item{ID: "a3", Role: "assistant", Kind: proto.KindText, Text: "New reply."}, proto.Item{ID: "d3", Role: "system", Kind: "turn_duration"}, proto.Item{ID: "tr3", Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu3", Text: "after the native close"})
 		s.putConversationCategories(t.Context(), "qa-machine", sid, p)
 		infoTagCheck(t, p["categories_unknown"] == true && p["categories"] == nil && s.infoTagWaiting.Has(sid) && f.infoTagCalls() == 9, "%s: suppressed probe without a native close used the floor: %v", sid, p)
 		f.setItems(proto.Item{ID: "u3", Role: "user", Kind: proto.KindText, Text: "New content."}, proto.Item{ID: "a3", Role: "assistant", Kind: proto.KindText, Text: "New reply."}, proto.Item{ID: "d3", Role: "system", Kind: "turn_duration"})
-		infoTagCheck(t, s.infoTagLatest("qa-machine", sid, infoTagExitTimeout)(t.Context()) && f.infoTagCalls() == 9, "%s: repeated short send was not bounded", sid)
-		infoTagCheck(t, s.infoTagLatest("qa-machine", sid, infoTagTurnTimeout)(t.Context()) && f.infoTagCalls() == 10, "%s: short attempt consumed the full-length recovery", sid)
+		infoTagCheck(t, infoTagOf(s).Latest("qa-machine", sid, infoTagExitTimeout)(t.Context()) && f.infoTagCalls() == 9, "%s: repeated short send was not bounded", sid)
+		infoTagCheck(t, infoTagOf(s).Latest("qa-machine", sid, *infoTagTurnTimeout)(t.Context()) && f.infoTagCalls() == 10, "%s: short attempt consumed the full-length recovery", sid)
 		f.setItems(proto.Item{ID: "u4", Role: "user", Kind: proto.KindText, Text: "Final content."}, proto.Item{ID: "a4", Role: "assistant", Kind: proto.KindText, Text: "Final reply."}, proto.Item{ID: "d4", Role: "system", Kind: "turn_duration"})
 		s.infoTagTurnEnded(t.Context(), sid)
 		lock(func() { f.infoTagFails, f.infoTagModelDelay = true, 0 })
-		infoTagCheck(t, s.infoTagLatest("qa-machine", sid, infoTagExitTimeout)(t.Context()) && f.infoTagCalls() == 11, "%s: capped non-deadline short failure did not settle", sid)
-		infoTagCheck(t, s.infoTagLatest("qa-machine", sid, infoTagTurnTimeout)(t.Context()) && f.infoTagCalls() == 12, "%s: non-deadline short failure consumed the full-length recovery", sid)
+		infoTagCheck(t, infoTagOf(s).Latest("qa-machine", sid, infoTagExitTimeout)(t.Context()) && f.infoTagCalls() == 11, "%s: capped non-deadline short failure did not settle", sid)
+		infoTagCheck(t, infoTagOf(s).Latest("qa-machine", sid, *infoTagTurnTimeout)(t.Context()) && f.infoTagCalls() == 12, "%s: non-deadline short failure consumed the full-length recovery", sid)
 		lock(func() { f.infoTagFails, f.infoTag = false, `{"categories":["finance"]}` })
-		_, err := s.infoTag(t.Context(), "Final content.\n\nFinal reply.", s.infoTagFocus(t.Context(), space), infoTagTurnTimeout)
+		_, err := infoTagOf(s).Tag(t.Context(), "Final content.\n\nFinal reply.", infoTagOf(s).Focus(t.Context(), space), *infoTagTurnTimeout)
 		s.putConversationCategories(t.Context(), "qa-machine", sid, p)
 		infoTagCheck(t, err == nil && slices.Contains(p["categories"].([]string), categoryFinance) && !s.infoTagWaiting.Has(sid) && s.infoTags.Failures(sid) == 0 && f.infoTagCalls() == 13, "%s: cached success was not consumed: %v (%v)", sid, err, p)
 	}
@@ -380,9 +378,6 @@ func TestTaggingTimeoutUsesSourceSpaceDefaultCategories(t *testing.T) {
 		if got := usage(unknownInfo, sc, extensionGrant{}); got != want[sc] {
 			t.Errorf("unknown track scene %d = %d, want %d", sc, got, want[sc])
 		}
-	}
-	if got := infoTagFailure(context.DeadlineExceeded); got != "timed out" {
-		t.Errorf("infoTagFailure(DeadlineExceeded) = %q, want timed out", got)
 	}
 }
 

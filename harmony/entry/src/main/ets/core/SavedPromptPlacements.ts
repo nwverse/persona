@@ -1,5 +1,5 @@
 import type { SavedPrompt } from './SavedPrompts';
-import { harmonyPlacementRows, placementVisibilityPatch, projectUIPlacements } from './UIPlacementProjection';
+import { harmonyPlacementRows, placementResetPatch, placementVisibilityPatch, projectUIPlacements } from './UIPlacementProjection';
 import type { UIPlacementChoice, UIPlacementFormFactor, UIPlacementOption, UIPlacementRegion, UIPlacementRow } from './UIPlacementProjection';
 import type { UIPlacementEditorStatus } from './UIPlacementReads';
 import type { UIPlacementRead } from './UIPlacementsLegacyCompat';
@@ -63,4 +63,10 @@ export function savedPromptPlacementPatch(read: UIPlacementRead, formFactor: UIP
   if (read.layout.owner.kind !== 'assistant_private' ||
     !placementId.startsWith(FILL_DRAFT_PREFIX)) return undefined;
   return placementVisibilityPatch(read, promptPlacementRegion([placementId]), formFactor, placementId, choice);
+}
+
+export function savedPromptPlacementReset(read: UIPlacementRead, formFactor: UIPlacementFormFactor,
+  ids: readonly string[]): UIPlacementPatch | undefined {
+  return read.layout.owner.kind === 'assistant_private' ?
+    placementResetPatch(read, promptPlacementRegion(ids), formFactor) : undefined;
 }

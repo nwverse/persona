@@ -146,6 +146,7 @@
   "decision_visual_screenshot_default": "スクリーンショット {n}",
   "decision_visual_screenshot_fallback_link": "カード内に画像を表示できません — プレビューを開く：{link}",
   "decision_visual_screenshot_unavailable": "画像をプレビューできません（タスク詳細で確認してください）",
+  "decision_visual_screenshot_unavailable_badge": "画像を利用できません",
   "decision_visual_links_heading": "**プレビュー・録画リンク**",
   "decision_visual_link_kind_preview": "プレビュー",
   "decision_visual_link_kind_recording": "録画",

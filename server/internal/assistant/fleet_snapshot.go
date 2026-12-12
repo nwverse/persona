@@ -33,7 +33,7 @@ func (s *Service) seedFleetSessionViews(ctx context.Context) {
 	}
 	r.mu.Lock()
 	if !r.got && !r.seedComplete {
-		r.sessions, r.seedComplete = seeded, !partial
+		r.sessions, r.seedComplete = fleetinventory.WithProvisional(seeded, r.sessions), !partial // #29441
 	}
 	r.mu.Unlock()
 }

@@ -50,6 +50,7 @@
   "open_covering_todo": "查看任务",
   "images_section": "图片 · {count}",
   "image_label": "图片 {n}",
+  "image_unavailable": "图片不可用",
   "image_open": "打开「{name}」",
   "sent": "已发送并交给 Agent",
   "sent_persona": "已交给「{target}」",

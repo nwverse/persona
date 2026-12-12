@@ -1,6 +1,17 @@
 // Pure projection and atomic-edit helpers for InterfaceLayoutPage (#28869 Phase 2-a2).
 // Connects directly to ui-placements-projection.ts, ui-placements-edits.ts, and ui-placements-client.ts
 // with Option A per-client default scopes (web:regular / web:compact) and zero fake local writes.
+import {
+  arrangeOverview,
+  entryKey,
+  isSection,
+  SECTIONS,
+  sectionKey,
+  type ArrangedSection,
+  type OverviewEntry,
+  type SectionId,
+} from "../../lib/overview-cards";
+import { changeEntry, entriesOf, moveEntry, written } from "../../lib/overview-edit";
 import type { SavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
 import type { PrivatePlacements, PublicPlacements } from "../../lib/ui-placements-client";
 import { copyUIPlacementRegion, type UIPlacementEdit } from "../../lib/ui-placements-edits";
@@ -28,7 +39,11 @@ import {
   savedPromptIDFromPlacementID,
 } from "../chat/composer-saved-prompt-placements";
 import { CONVERSATION_TASKS } from "../chat/conversation-header-placements";
-import type { WorkbenchItemDef, WorkbenchRegionDef } from "./interface-layout-catalog";
+import {
+  OVERVIEW_PLACEMENT_ID_BY_SECTION,
+  type WorkbenchItemDef,
+  type WorkbenchRegionDef,
+} from "./interface-layout-catalog";
 
 /** Option A scope selector mode: default writes to this client's bucket (`web:regular` / `web:compact`). */
 export type TargetScopeMode = "client" | "regular" | "compact" | "global";
@@ -90,12 +105,85 @@ function bundledVisibilityOf(item: WorkbenchItemDef, formFactor: UIPlacementForm
   return item.defaultVisibility;
 }
 
+/**
+ * Entries that Web runtime keeps hidden until explicitly adopted into `layout.baseline`,
+ * even when the server recommendation offers a visible default (`file-preview-toolbar-placements.ts`).
+ */
+const RUNTIME_HIDDEN_UNTIL_ADOPTED = new Set<string>([
+  "core/files.preview-reload",
+  "core/files.preview-history",
+]);
+
+/**
+ * Regions whose Web runtime falls back to bundled defaults only when the region has no projected
+ * bucket at all, and hides omitted entries once the region bucket exists in `layout.baseline` /
+ * `layout.overrides`.
+ */
+const BUCKET_SCOPED_FALLBACK_REGIONS = new Set<string>([
+  "core/navigation.sidebar-header",
+  "core/navigation.mobile-tab-bar",
+  "core/schedules.automation-toolbar",
+  "core/devices.actions",
+  "core/projects.spaces-actions",
+  "core/messages.workspace-toolbar",
+  "core/web-and-document-preview.toolbar",
+]);
+
+/**
+ * Legacy sidebar-conversations action buttons that `sidebar-placements.ts` hides once the region
+ * bucket exists without them; Phase 7-0 & Phase 8-1 entries (status counts, hover card, view all,
+ * conversation sections, direction to-dos/details, and per-row metadata) fall back to `pinned` until adopted.
+ */
+const SIDEBAR_CONVERSATIONS_BUCKET_GATED_ENTRIES = new Set<string>([
+  "core/navigation.conversation-display",
+  "core/navigation.conversation-create",
+]);
+
+/**
+ * File preview header entries that `file-preview-toolbar-placements.ts` hides once the region
+ * bucket exists without them; tail entries (`preview-port`, `archive-entry-download`,
+ * `archive-filter`) still fall back to `pinned` for pre-Phase-5 baselines.
+ */
+const FILE_PREVIEW_BUCKET_GATED_ENTRIES = new Set<string>([
+  "core/files.view-mode",
+  "core/files.edit",
+  "core/files.review-comments",
+  "core/files.publish-review",
+  "core/files.preview-reload",
+  "core/files.preview-history",
+]);
+
+function adoptableVisibilityOf(
+  regionId: string,
+  item: WorkbenchItemDef,
+  recVisibility: UIPlacementVisibility | undefined,
+  hasProjectedBucket: boolean,
+  formFactor: UIPlacementFormFactor,
+): UIPlacementVisibility {
+  if (recVisibility === "hidden" || RUNTIME_HIDDEN_UNTIL_ADOPTED.has(item.id)) {
+    return "hidden";
+  }
+  if (hasProjectedBucket) {
+    if (BUCKET_SCOPED_FALLBACK_REGIONS.has(regionId)) return "hidden";
+    if (
+      regionId === "core/navigation.sidebar-conversations" &&
+      SIDEBAR_CONVERSATIONS_BUCKET_GATED_ENTRIES.has(item.id)
+    ) {
+      return "hidden";
+    }
+    if (regionId === "core/files.preview-toolbar" && FILE_PREVIEW_BUCKET_GATED_ENTRIES.has(item.id)) {
+      return "hidden";
+    }
+  }
+  return recVisibility ?? bundledVisibilityOf(item, formFactor);
+}
+
 function recommendedEntriesAt(
   snapshot: PublicPlacements | undefined,
   regionId: UIPlacementRegionID,
   scope: UIPlacementScope,
-): Map<string, { visibility: UIPlacementVisibility; hosts: string[] }> {
-  const out = new Map<string, { visibility: UIPlacementVisibility; hosts: string[] }>();
+): Map<string, { visibility: UIPlacementVisibility | undefined; hosts: string[] }> {
+  const out = new Map<string, { visibility: UIPlacementVisibility | undefined; hosts: string[] }>();
   if (!snapshot) return out;
   const layers = scopeLayers(scope);
   for (const layer of layers) {
@@ -104,7 +192,7 @@ function recommendedEntriesAt(
       for (const entry of bucket.entries ?? []) {
         const prev = out.get(entry.id);
         out.set(entry.id, {
-          visibility: entry.visibility ?? prev?.visibility ?? "hidden",
+          visibility: entry.visibility ?? prev?.visibility,
           hosts: entry.binding?.hosts ?? prev?.hosts ?? [],
         });
       }
@@ -219,7 +307,7 @@ export function resolveWorkbenchRegion(
     if (liveVis !== undefined) {
       return {
         item,
-        visibility: liveVis,
+        visibility: item.visibilityLocked ? "pinned" : liveVis,
         source: "live",
         overridden: overriddenEntryIds.has(uIPlacementID(item.id)),
       };
@@ -228,14 +316,22 @@ export function resolveWorkbenchRegion(
     if (rec && rec.hosts.includes("web")) {
       return {
         item,
-        visibility: "hidden",
+        visibility: item.visibilityLocked
+          ? "pinned"
+          : adoptableVisibilityOf(
+              region.id,
+              item,
+              rec.visibility,
+              projectedBucket !== undefined,
+              formFactor,
+            ),
         source: "adoptable",
         overridden: false,
       };
     }
     return {
       item,
-      visibility: bundledVisibilityOf(item, formFactor),
+      visibility: item.visibilityLocked ? "pinned" : bundledVisibilityOf(item, formFactor),
       source: "bundled",
       overridden: false,
     };
@@ -363,6 +459,81 @@ export function buildResetRegionOps(
   return ops;
 }
 
+export interface ScopeResetPlan {
+  /** Number of public regions with resettable overrides in the active scope. */
+  publicRegionCount: number;
+  /** Number of individual public override leaves to clear in one atomic PATCH. */
+  publicOverrideCount: number;
+  /** Single atomic PATCH operations for all customized public regions in the active scope. */
+  publicOps: UIPlacementEdit[];
+  /** Number of private saved prompt override leaves for the active assistant in this scope. */
+  privateOverrideCount: number;
+  /** Separate single-writer PATCH operations for the active assistant's private saved prompts. */
+  privateOps: UIPlacementEdit[];
+  /** Whether sidebar navigation groups/pages have customizations (`sidebar-pages.ts`). */
+  sidebarCustomized: boolean;
+  /** Whether built-in Overview cards have customizations (`overview-cards.ts`). */
+  overviewCustomized: boolean;
+  /** Whether any customizable surface can be reset right now. */
+  hasAnyCustomized: boolean;
+}
+
+/** Build a complete active-scope reset plan reusing `buildResetRegionOps` for single-writer atomic PATCHes. */
+export function buildScopeResetPlan(opts: {
+  regions: readonly WorkbenchRegionDef[];
+  publicSnapshot: PublicPlacements | undefined;
+  canWritePublic: boolean;
+  privateSnapshot: PrivatePlacements | undefined;
+  canWritePrivate: boolean;
+  privateItemIds: readonly UIPlacementID[];
+  scope: UIPlacementScope;
+  sidebarCustomized: boolean;
+  overviewCustomized: boolean;
+}): ScopeResetPlan {
+  const publicOps: UIPlacementEdit[] = [];
+  let publicRegionCount = 0;
+
+  if (opts.publicSnapshot && opts.canWritePublic) {
+    for (const region of opts.regions) {
+      if (region.owner !== "ui_placements") continue;
+      const recognized = new Set(region.items.filter((i) => !i.hostProtected).map((i) => i.id as string));
+      const ops = buildResetRegionOps(uIPlacementRegionID(region.id), opts.publicSnapshot, opts.scope, recognized);
+      if (ops.length > 0) {
+        publicRegionCount += 1;
+        publicOps.push(...ops);
+      }
+    }
+  }
+
+  let privateOps: UIPlacementEdit[] = [];
+  if (opts.privateSnapshot && opts.canWritePrivate && opts.privateItemIds.length > 0) {
+    const recognizedPrivate = new Set(opts.privateItemIds.map((id) => id as string));
+    privateOps = buildResetRegionOps(
+      COMPOSER_SAVED_PROMPTS_REGION,
+      opts.privateSnapshot,
+      opts.scope,
+      recognizedPrivate,
+    );
+  }
+
+  const hasAnyCustomized =
+    publicOps.length > 0 ||
+    privateOps.length > 0 ||
+    opts.sidebarCustomized ||
+    opts.overviewCustomized;
+
+  return {
+    publicRegionCount,
+    publicOverrideCount: publicOps.length,
+    publicOps,
+    privateOverrideCount: privateOps.length,
+    privateOps,
+    sidebarCustomized: opts.sidebarCustomized,
+    overviewCustomized: opts.overviewCustomized,
+    hasAnyCustomized,
+  };
+}
+
 /** Build an atomic adoption batch for a newly recommended entry (with optional explicit visibility). */
 export function buildAdoptEntryOps(
   snapshot: PublicPlacements,
@@ -382,6 +553,30 @@ export function buildAdoptEntryOps(
     ops.push({ op: "set_visibility", target: { region_id: regionId, id: entryId }, visibility: desiredVisibility });
   }
   return ops;
+}
+
+/** Build an atomic adoption + reorder batch when reordering a region that still contains adoptable entries. */
+export function buildAdoptAndReorderOps(
+  snapshot: PublicPlacements,
+  regionId: UIPlacementRegionID,
+  currentOrder: readonly UIPlacementID[],
+  adoptableIds: readonly UIPlacementID[],
+  fromId: UIPlacementID,
+  toId: UIPlacementID,
+  position: "before" | "after" = "before",
+): UIPlacementEdit[] {
+  const moveOps = buildReorderOps(regionId, currentOrder, fromId, toId, position);
+  if (!moveOps.length) return [];
+  if (!adoptableIds.length) return moveOps;
+  return [
+    {
+      op: "adopt_recommendation",
+      revision: snapshot.layout.revision,
+      recommendation_digest: snapshot.recommendation.digest,
+      confirmed: adoptableIds.map((id) => ({ target: { region_id: regionId, id }, leaf: "binding" })),
+    },
+    ...moveOps,
+  ];
 }
 
 /** Build a `set_variant` edit for a server-offered region variant. */
@@ -480,7 +675,7 @@ export function resolvePrivateSavedPromptsRegion(
     if (!rec.hosts.includes("web")) continue;
     const promptId = savedPromptIDFromPlacementID(rawId);
     if (!promptId) continue;
-    recommendedOrder.push({ id: uIPlacementID(rawId), promptId, visibility: rec.visibility });
+    recommendedOrder.push({ id: uIPlacementID(rawId), promptId, visibility: rec.visibility ?? "more" });
   }
 
   const liveById = new Map<string, UIPlacementVisibility>();
@@ -566,4 +761,87 @@ export function resolvePrivateSavedPromptsRegion(
     modified,
     hasRecommendedEntries: recommendedOrder.length > 0,
   };
+}
+
+// ── Overview Cards Single-Writer Helpers (`/navigation.overview`, zero `ui_placements` writes) ──
+
+/** Project the 4 built-in Overview cards directly from `overview-cards.ts` prefs without touching `ui_placements`. */
+export function resolveOverviewWorkbenchRegion(
+  region: WorkbenchRegionDef,
+  prefs: readonly OverviewEntry[],
+): ResolvedWorkbenchRegion {
+  const arranged = arrangeOverview([], prefs).filter((item): item is ArrangedSection => !("card" in item));
+  const catalogById = new Map<string, WorkbenchItemDef>(region.items.map((item) => [item.id as string, item]));
+  const items: ResolvedWorkbenchItem[] = [];
+  for (const entry of arranged) {
+    const id = OVERVIEW_PLACEMENT_ID_BY_SECTION[entry.section];
+    const catalogItem = catalogById.get(id);
+    if (!catalogItem) continue;
+    items.push({
+      item: catalogItem,
+      visibility: entry.hidden ? "hidden" : "pinned",
+      source: "live",
+      overridden: entry.hidden,
+    });
+  }
+  const modified = arranged.some((entry, idx) => entry.section !== SECTIONS[idx] || entry.hidden);
+  return {
+    region,
+    items,
+    limit: undefined,
+    variant: region.variants[0]?.id ?? "default",
+    offeredVariants: [],
+    hubBacked: false,
+    modified,
+    liveEntryIds: [],
+  };
+}
+
+/** Toggle visibility of one built-in Overview card while preserving all unedited extension cards and unknown sections. */
+export function buildOverviewVisibilityPrefs(
+  prefs: readonly OverviewEntry[],
+  section: SectionId,
+  hidden: boolean,
+): OverviewEntry[] {
+  const arranged = arrangeOverview([], prefs);
+  const nextList = changeEntry(entriesOf(arranged), sectionKey(section), { hidden });
+  return written(arranged, nextList, prefs);
+}
+
+/** Step one built-in Overview card earlier (-1) or later (+1) while preserving unedited entries. */
+export function buildOverviewStepPrefs(
+  prefs: readonly OverviewEntry[],
+  section: SectionId,
+  delta: -1 | 1,
+): OverviewEntry[] {
+  const arranged = arrangeOverview([], prefs);
+  const nextList = moveEntry(entriesOf(arranged), sectionKey(section), delta);
+  return written(arranged, nextList, prefs);
+}
+
+/** Move one built-in Overview card before or after another while preserving unedited entries. */
+export function buildOverviewMovePrefs(
+  prefs: readonly OverviewEntry[],
+  from: SectionId,
+  to: SectionId,
+  position: "before" | "after",
+): OverviewEntry[] {
+  if (from === to) return [...prefs];
+  const arranged = arrangeOverview([], prefs);
+  const current = entriesOf(arranged);
+  const fromKey = sectionKey(from);
+  const toKey = sectionKey(to);
+  const fromIdx = current.findIndex((entry) => entryKey(entry) === fromKey);
+  const toIdx = current.findIndex((entry) => entryKey(entry) === toKey);
+  if (fromIdx < 0 || toIdx < 0) return [...prefs];
+  const moved = current[fromIdx]!;
+  const rest = current.filter((_, idx) => idx !== fromIdx);
+  const insertAt = rest.findIndex((entry) => entryKey(entry) === toKey) + (position === "after" ? 1 : 0);
+  rest.splice(insertAt, 0, moved);
+  return written(arranged, rest, prefs);
+}
+
+/** Reset the 4 built-in Overview cards to default order and visibility while preserving any unedited extension cards or unknown sections. */
+export function buildOverviewResetPrefs(prefs: readonly OverviewEntry[]): OverviewEntry[] {
+  return prefs.filter((entry) => !isSection(entry) || !(SECTIONS as readonly string[]).includes(entry.section));
 }

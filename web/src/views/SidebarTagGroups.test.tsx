@@ -18,10 +18,11 @@ import { writeSidebarDerivedNav } from "../lib/labs";
 import { chooseManager, MANAGER_HEADER } from "../lib/manager-choice";
 import { OP_HEADER } from "../lib/ops";
 import { resetDirectionNames } from "../lib/direction-names";
-import { resetDirectionTree } from "../lib/direction-tree";
+import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
+import { writeSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
 import { getFeedState, type TaskPlan } from "../lib/feed";
 import { setRecentCount } from "../lib/sidebar-recent";
-import { getState, refresh, refreshAssistant, reset, upsertSession } from "../lib/store";
+import { getState, patchAssistant, refresh, refreshAssistant, reset, upsertSession } from "../lib/store";
 import type { AssistantInfo, Session } from "../lib/types";
 import { Toasts } from "../ui/atoms";
 import { Sidebar } from "./Sidebar";
@@ -48,6 +49,7 @@ let host: HTMLDivElement;
 let root: Root;
 let assistantBody: AssistantInfo;
 let plansBody: Record<string, TaskPlan>;
+let directionTree: DirectionTree | undefined;
 let writes: unknown[];
 let failPut: boolean;
 let conflictGroupWrite: boolean;
@@ -80,6 +82,7 @@ beforeEach(async () => {
   conflictGroupWrite = false;
   lostListResponse = undefined;
   plansBody = {};
+  directionTree = undefined;
   assistantBody = {
     manager: "assistant",
     machine_id: "hub",
@@ -158,6 +161,7 @@ beforeEach(async () => {
       return Promise.resolve(Response.json({ ok: true, changed: true }));
     }
     if (path === "/api/v1/assistant") return Promise.resolve(Response.json(assistantBody));
+    if (directionTree && url.endsWith("/assistant/directions/tree?conversation_homes=1")) return Promise.resolve(Response.json(directionTree));
     if (path === "/api/v1/assistant/conversations/main/feed") return Promise.resolve(Response.json({ items: [], plans: plansBody, task_cards: [] }));
     if (path === "/api/v1/machines") return Promise.resolve(Response.json({ machines: [{ id: "hub", name: "Hub", online: true }] }));
     return Promise.resolve(Response.json({}));
@@ -664,6 +668,33 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
     expect(menuItem(t("conversation-groups.new_group"))).toBeUndefined();
   });
 
+  it("moves a conversation tree from its row menu and reserves the disclosure column only in its current group", async () => {
+    const groups = twoGroups();
+    assistantBody.conversation_groups = groups;
+    writeSidebarConversationTreeEnabled(true);
+    directionTree = { directions: [], conversations: [{
+      id: "c-both", name: "", running: true, counts: { working: 1, needs_you: 0, stuck: 0, review: 0 },
+      sessions: [{ machine_id: "hub", session_id: "worker", title: "Trip notes", state: "working", source: "leader" }],
+    }] };
+    await renderSidebar();
+    const slot = (id: string) => row(id)?.closest(".group\\/row")?.querySelector<HTMLElement>("[data-conversation-slot]");
+    expect(slot("c-both")?.dataset.conversationSlot).toBe("disclosure");
+    expect(slot("c-plan")?.dataset.conversationSlot).toBe("spacer");
+    expect(slot("c-trip")).toBeNull();
+    act(() => slot("c-both")!.click());
+    await flush();
+    expect(groupEl("planning")?.querySelector('a[href="/s/hub/worker"]')).not.toBeNull();
+
+    await openMenu("c-both");
+    await choose(t("conversation-groups.move_to_group"));
+    await choose("trip");
+    expect(writes).toEqual([{ move: "c-both", group: "trip", expected_conversation_groups: groups }]);
+    expect(groupLinks("trip")).toContain("c-both");
+    expect(slot("c-both")?.dataset.conversationSlot).toBe("disclosure");
+    expect(slot("c-trip")?.dataset.conversationSlot).toBe("spacer");
+    expect(slot("c-plan")).toBeNull();
+  });
+
   it("recolors, renames and ungroups a group from its capsule", async () => {
     assistantBody.conversation_groups = [{ tag: "planning", color: "blue" }, { tag: "trip", color: "green" }];
     await renderSidebar();
@@ -813,7 +844,11 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
     await editCapsule("planning");
     const field = editor("edit")!.querySelector("input")!;
     act(() => setInput(field, "retired edit"));
-    await act(async () => { await refreshAssistant(); });
+    // Even a replacement that reuses every field (including the list references) retires the old editor.
+    const before = getState().assistant;
+    act(() => patchAssistant({}));
+    expect(getState().assistant).not.toBe(before);
+    expect(getState().assistant).toEqual(before);
     expect(editor("edit")).toBeNull();
     await openMenu("c-plain");
     await choose(t("conversation-groups.new_group"));
