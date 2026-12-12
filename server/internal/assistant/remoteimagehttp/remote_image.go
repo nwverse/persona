@@ -1,4 +1,8 @@
-package assistant
+// Package remoteimagehttp serves the remote image route, GET /api/v1/remote-image, and reads manager.json's
+// remote_images.doh for the fetcher behind it.
+//
+//persona:layer application
+package remoteimagehttp
 
 import (
 	"encoding/json"
@@ -23,9 +27,8 @@ import (
 // extension gets no scope for it (it would be a way out past its own network permissions), and a limited device has
 // no replies to draw. A caller's fetches are limited by the device it is (assistantwire.DeviceNameHeader).
 
-// bindRemoteImageRoute binds the route with bind; images fetches the pictures, logf logs a fetch that failed on our
-// side.
-func bindRemoteImageRoute(bind func(string, http.HandlerFunc), images *remoteimage.Fetcher, logf func(string, ...any)) {
+// Routes binds the route with bind; images fetches the pictures, logf logs a fetch that failed on our side.
+func Routes(bind func(string, http.HandlerFunc), images *remoteimage.Fetcher, logf func(string, ...any)) {
 	bind(assistantwire.RemoteImageRoute, func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-remote_image.forbidden"))
@@ -86,10 +89,10 @@ func queryURL(raw string) string {
 	return ""
 }
 
-// remoteImageDoHIn is remote_images.doh in managerConfig, the manager.json: the DNS-over-HTTPS JSON API the route asks
-// for a host's real addresses when this machine's resolver answers only a fake-IP proxy's (#9550, remoteimage/doh.go).
+// DoH is remote_images.doh in managerConfig, the manager.json: the DNS-over-HTTPS JSON API the route asks for a
+// host's real addresses when this machine's resolver answers only a fake-IP proxy's (#9550, remoteimage/doh.go).
 // remoteimage.DefaultDoH when it names none; "" asks none, and such pictures are refused. Read when one is needed.
-func remoteImageDoHIn(managerConfig string) string {
+func DoH(managerConfig string) string {
 	var cfg struct {
 		RemoteImages struct {
 			DoH *string `json:"doh"`
