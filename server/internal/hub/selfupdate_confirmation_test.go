@@ -2,7 +2,9 @@ package hub
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -182,6 +184,34 @@ func TestClientCompatibilityDoesNotOverrideLiveDatabaseBlock(t *testing.T) {
 	view := updater.view()
 	if view.CanUpdate || view.ConfirmClientCompat != "" || view.Upgrade.Risk != proto.HubUpgradeRiskHardBlock || len(execs()) != 0 || update.HasPendingRecovery(updater.dir) {
 		t.Fatalf("database block was bypassed: %+v", view.Upgrade)
+	}
+}
+
+func TestConfirmedClientUpgradeFailedSlot(t *testing.T) {
+	server, target, execs := compatibilityHub(t)
+	updater := server.upd
+	if _, err := updater.check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	challenge := postCompatibility(t, updater, `{}`, http.StatusConflict).ConfirmClientCompat
+	confirmed := fmt.Sprintf(`{"confirm_client_compat":%q}`, challenge)
+	var standbyStarted bool
+	updater.handover = func(ctx context.Context, program string, build int64) error {
+		standbyStarted = program == target && build == 202611021700 && update.HasPendingRecovery(updater.dir)
+		return errors.New("standby exited before it was ready")
+	}
+	postCompatibility(t, updater, confirmed, http.StatusOK)
+	waitForUpdate(t, updater, "standby rollback", func() bool { return updater.view().State == "failed" })
+	if !standbyStarted || len(execs()) != 0 || update.HasPendingRecovery(updater.dir) {
+		t.Fatal("failed handover did not return control to the original slot")
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "#!/bin/sh\necho old\n" {
+		t.Fatal("standby rollback did not restore the previous program", err)
+	}
+	for _, body := range []string{`{}`, confirmed} {
+		if token := postCompatibility(t, updater, body, http.StatusConflict).ConfirmClientCompat; token == "" || token == challenge {
+			t.Fatal("the surviving slot retained a consumed confirmation")
+		}
 	}
 }
 
