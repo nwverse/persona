@@ -37,13 +37,14 @@ type ParkWatchCondition struct {
 }
 
 type ParkWatchObservation struct {
-	Baseline    string                              `json:"baseline,omitempty"`
-	CheckedAt   time.Time                           `json:"checked_at,omitzero"`
-	Result      proto.RoutineCheckResult            `json:"result"`
-	Failure     *assistantwire.TodoWaitWatchFailure `json:"failure,omitempty"`
-	Failures    int                                 `json:"failures,omitempty"`
-	FailureTold bool                                `json:"failure_told,omitempty"`
-	Hit         bool                                `json:"hit,omitempty"`
+	Baseline        string                              `json:"baseline,omitempty"`
+	CheckedAt       time.Time                           `json:"checked_at,omitzero"`
+	Result          proto.RoutineCheckResult            `json:"result"`
+	Failure         *assistantwire.TodoWaitWatchFailure `json:"failure,omitempty"`
+	Failures        int                                 `json:"failures,omitempty"`
+	FailureTold     bool                                `json:"failure_told,omitempty"`
+	FailureTerminal bool                                `json:"failure_terminal,omitempty"`
+	Hit             bool                                `json:"hit,omitempty"`
 }
 
 // Older observations stored a string error. Only storage reads accept that shape;
