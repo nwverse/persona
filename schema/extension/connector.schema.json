@@ -1363,7 +1363,7 @@
       "required": ["contribution", "chat"]
     },
     "ConnectorHistoryPage": {
-      "description": "archive.history's answer, messages oldest first. older is the cursor to go further back and more says there is older history. Read in this order, since a paced or unreadable page is empty with more false too: pace asks the hub to wait or stop and never means the start; unreadable: the account can no longer read the conversation (left, dissolved, not found), permanent, with no messages, not an error; otherwise more false (or no messages) is the start of the conversation.",
+      "description": "archive.history returns messages oldest first. Pace takes precedence. A deferral suppresses unreadable search recovery. A deferred range waits for a mode change or manual requeue unless retry requests bounded repeats at the same cursor. Positive remaining estimates unresolved positions. Fill reports the read mode. For an empty history_around_incomplete response, proven_lo and proven_hi certify one continuous, fully deleted inclusive interval containing the requested anchor. An empty page with more and an advancing older cursor crosses deleted positions, including a history_cursor_unknown deferral without retry. An empty backward page without a cursor retains the legacy start signal.",
       "type": "object",
       "properties": {
         "messages": {"type": "array", "items": {"$ref": "#/$defs/ConnectorArchiveMessage"}},
@@ -1374,6 +1374,10 @@
         "deferred": {"type": "boolean", "description": "The range cannot be read in the current history mode; the caller keeps its cursor and does not mark the conversation done."},
         "deferred_reason": {"type": "string", "description": "Stable machine code for a deferred page, for example local_gap."},
         "fill": {"type": "string", "description": "The history read mode that produced this page, when reported."},
+        "retry": {"type": "boolean"},
+        "remaining": {"type": "integer", "minimum": 0, "x-go-type": "int64"},
+        "proven_lo": {"type": "integer", "minimum": 0, "x-go-type": "int64", "x-go-pointer": true},
+        "proven_hi": {"type": "integer", "minimum": 0, "x-go-type": "int64", "x-go-pointer": true},
         "pace": {"$ref": "#/$defs/ConnectorPace"}
       }
     },

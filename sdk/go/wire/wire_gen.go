@@ -6580,11 +6580,13 @@ type ConnectorHistoryParams struct {
 	Limit        int    `json:"limit,omitempty"`
 }
 
-// ConnectorHistoryPage: archive.history's answer, messages oldest first. older is the cursor to go further back and
-// more says there is older history. Read in this order, since a paced or unreadable page is empty with more false
-// too: pace asks the hub to wait or stop and never means the start; unreadable: the account can no longer read the
-// conversation (left, dissolved, not found), permanent, with no messages, not an error; otherwise more false (or no
-// messages) is the start of the conversation.
+// ConnectorHistoryPage: archive.history returns messages oldest first. Pace takes precedence. A deferral suppresses
+// unreadable search recovery. A deferred range waits for a mode change or manual requeue unless retry requests
+// bounded repeats at the same cursor. Positive remaining estimates unresolved positions. Fill reports the read mode.
+// For an empty history_around_incomplete response, proven_lo and proven_hi certify one continuous, fully deleted
+// inclusive interval containing the requested anchor. An empty page with more and an advancing older cursor crosses
+// deleted positions, including a history_cursor_unknown deferral without retry. An empty backward page without a
+// cursor retains the legacy start signal.
 type ConnectorHistoryPage struct {
 	Messages   []ConnectorArchiveMessage `json:"messages,omitempty"`
 	Older      string                    `json:"older,omitempty"`
@@ -6597,8 +6599,12 @@ type ConnectorHistoryPage struct {
 	// Stable machine code for a deferred page, for example local_gap.
 	DeferredReason string `json:"deferred_reason,omitempty"`
 	// The history read mode that produced this page, when reported.
-	Fill string         `json:"fill,omitempty"`
-	Pace *ConnectorPace `json:"pace,omitempty"`
+	Fill      string         `json:"fill,omitempty"`
+	Retry     bool           `json:"retry,omitempty"`
+	Remaining int64          `json:"remaining,omitempty"`
+	ProvenLo  *int64         `json:"proven_lo,omitempty"`
+	ProvenHi  *int64         `json:"proven_hi,omitempty"`
+	Pace      *ConnectorPace `json:"pace,omitempty"`
 }
 
 // ConnectorPace: how fast the program may be read: retry_after_ms is ask again no sooner (a rate limit), stop is wait
