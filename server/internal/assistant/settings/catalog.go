@@ -284,7 +284,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		CapabilityUsageKey: {
 			Title: "Tool and skill usage",
-			About: "seven days of capability calls, always-loaded context budget, and pin or fold recommendations",
+			About: "the main chat's last seven days of capability calls, always-loaded context budget, and pin or fold recommendations",
 			Value: "read-only (get)",
 		},
 		ToolSurfaceKey: {

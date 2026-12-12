@@ -463,6 +463,29 @@ type historyAnchorSearch struct {
 	zone         *time.Location
 	year, period int
 	prepared     bool
+	touched      []string
+	touchedSet   map[string]bool
+}
+
+func (s *historyAnchorSearch) noteTouched(chat string) {
+	if chat == "" {
+		return
+	}
+	if s.touchedSet == nil {
+		s.touchedSet = map[string]bool{}
+	}
+	if s.touchedSet[chat] {
+		return
+	}
+	s.touchedSet[chat] = true
+	s.touched = append(s.touched, chat)
+}
+
+func (s *historyAnchorSearch) takeTouched() []string {
+	out := s.touched
+	s.touched = nil
+	s.touchedSet = nil
+	return out
 }
 
 // stepAnchors advances at most one source request. A continuation, a pause and
@@ -494,7 +517,7 @@ func (d *historyDriver) stepAnchors(ctx context.Context, search *historyAnchorSe
 		if called {
 			return nil
 		}
-		if err := d.gatherAnchorPage(ctx, cache, y, search.period, search.zone); err != nil {
+		if err := d.gatherAnchorPage(ctx, search, y, search.period); err != nil {
 			return err
 		}
 		called = true
@@ -526,7 +549,8 @@ var historyAnchorRequestRefused = map[string]bool{
 	"search_refused":          true,
 }
 
-func (d *historyDriver) gatherAnchorPage(ctx context.Context, cache *historyAnchorsCache, y *historyAnchorYear, idx int, zone *time.Location) error {
+func (d *historyDriver) gatherAnchorPage(ctx context.Context, search *historyAnchorSearch, y *historyAnchorYear, idx int) error {
+	cache, zone := search.cache, search.zone
 	p := &y.Periods[idx]
 	// Repair a legacy oversized cursor without sending it. Apply the same split
 	// floor as for an oversized continuation returned by a new page.
@@ -586,6 +610,9 @@ func (d *historyDriver) gatherAnchorPage(ctx context.Context, cache *historyAnch
 			return d.pause(ctx, d.pauseWait(paceText(ans.Pace)), pauseFor(paceText(ans.Pace)))
 		default:
 			for _, a := range ans.Anchors {
+				if a.Chat != "" && a.Position != "" {
+					search.noteTouched(a.Chat)
+				}
 				if cache.addAnchor(a) {
 					y.noteNewHit(a, idx)
 				}
@@ -660,15 +687,42 @@ func historyAnchorKind(a connectorwire.HistoryAnchor, need kb.ReadPlan) (mine, o
 	return false, false
 }
 
-// initPositions starts a chat's personal read from the anchors gathered (within the chat's days): by position, or
-// (positions that are not numbers) through the filter. Nothing to read at all: done.
-func (cache *historyAnchorsCache) initPositions(e *kb.Engine, w historyWork, st *kb.HistoryState) {
+// addDroppedPositions merges newly excluded mention-only anchor positions into have, sorted and deduplicated.
+func addDroppedPositions(have, add []int64) []int64 {
+	if len(add) == 0 {
+		return have
+	}
+	out := append(slices.Clone(have), add...)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// syncPositions idempotently merges matching numeric anchors from cache into st.Positions while preserving
+// existing covered ranges (Have) and edge timestamps (Edges).
+//
+// While !cache.Done, a chat with no matching numeric anchors stays untouched (never marked HistoryDone),
+// Fallback is left empty, and non-numeric positions wait for cache.Done before falling back to AnchorFilter.
+// Once cache.Done is true, Fallback is populated before window finalization and an empty chat (no anchors and
+// no fallback years) transitions to HistoryDone.
+func (cache *historyAnchorsCache) syncPositions(e *kb.Engine, w historyWork, st *kb.HistoryState, dropped map[int64]bool) (changed, nonNumeric bool) {
+	if st.Positions == nil && st.Filter != nil {
+		return false, false
+	}
+	var isDropped map[int64]bool
+	if len(dropped) > 0 || (st.Positions != nil && len(st.Positions.Dropped) > 0) {
+		isDropped = make(map[int64]bool, len(dropped))
+		for p := range dropped {
+			isDropped[p] = true
+		}
+		if st.Positions != nil {
+			for _, p := range st.Positions.Dropped {
+				isDropped[p] = true
+			}
+		}
+	}
 	cut := e.CutoffFor(w.need.Days)
-	ps := &kb.PositionState{Fallback: slices.DeleteFunc(cache.uncovered(), func(y int) bool {
-		_, end := historyYearBounds(y, e.Store.Zone())
-		return !end.After(cut)
-	})}
-	at := map[int64]int{}
+	var hits []kb.PositionAnchor
+	hitIdx := map[int64]int{}
 	for _, a := range cache.Anchors {
 		if a.Chat != w.chat.ID {
 			continue
@@ -679,21 +733,129 @@ func (cache *historyAnchorsCache) initPositions(e *kb.Engine, w historyWork, st 
 		}
 		p, err := strconv.ParseInt(a.Position, 10, 64)
 		if err != nil || p < 0 {
-			st.Filter = &kb.AnchorFilterState{} // not numbers: read backwards through the filter
-			return
+			if cache.Done && st.Positions == nil {
+				st.Filter = &kb.AnchorFilterState{} // not numbers: read backwards through the filter
+				return true, true
+			}
+			return false, true
 		}
-		if i, ok := at[p]; ok {
-			ps.Anchors[i].Mine = ps.Anchors[i].Mine || mine
+		if !mine && isDropped[p] {
 			continue
 		}
-		at[p] = len(ps.Anchors)
-		ps.Anchors = append(ps.Anchors, kb.PositionAnchor{Pos: p, At: a.At, Mine: mine})
+		if i, exists := hitIdx[p]; exists {
+			hits[i].Mine = hits[i].Mine || mine
+			if hits[i].At.IsZero() && !a.At.IsZero() {
+				hits[i].At = a.At
+			}
+			continue
+		}
+		hitIdx[p] = len(hits)
+		hits = append(hits, kb.PositionAnchor{Pos: p, At: a.At, Mine: mine})
 	}
-	sort.Slice(ps.Anchors, func(i, j int) bool { return ps.Anchors[i].Pos < ps.Anchors[j].Pos })
-	st.Positions = ps
-	if len(ps.Anchors) == 0 && len(ps.Fallback) == 0 {
-		st.State = kb.HistoryDone
+	ps := st.Positions
+	psWasNil := ps == nil
+	if psWasNil {
+		if !cache.Done && len(hits) == 0 {
+			return false, false
+		}
+		ps = &kb.PositionState{}
+		st.Positions = ps
+		changed = true
 	}
+	anchorsChanged := false
+	at := make(map[int64]int, len(ps.Anchors))
+	for i, a := range ps.Anchors {
+		at[a.Pos] = i
+	}
+	for _, h := range hits {
+		if i, exists := at[h.Pos]; exists {
+			if h.Mine && !ps.Anchors[i].Mine {
+				ps.Anchors[i].Mine = true
+				anchorsChanged = true
+			}
+			if ps.Anchors[i].At.IsZero() && !h.At.IsZero() {
+				ps.Anchors[i].At = h.At
+				anchorsChanged = true
+			}
+			continue
+		}
+		at[h.Pos] = len(ps.Anchors)
+		ps.Anchors = append(ps.Anchors, h)
+		anchorsChanged = true
+	}
+	if anchorsChanged {
+		sort.Slice(ps.Anchors, func(i, j int) bool { return ps.Anchors[i].Pos < ps.Anchors[j].Pos })
+		changed = true
+		if ps.WindowsDone && hasUnreadWindow(ps.Have, historyWindows(ps.Anchors, w.need.Context, w.need.MentionContext)) {
+			ps.WindowsDone = false
+		}
+	}
+	if cache.Done {
+		// Populate Fallback when initializing PositionState after search completion, or once all known
+		// anchor windows are covered (so an existing deferred checkpoint is not mutated before its resumed
+		// page call succeeds).
+		if !ps.WindowsDone && ps.Year == 0 && !ps.Probed &&
+			(psWasNil || !hasUnreadWindow(ps.Have, historyWindows(ps.Anchors, w.need.Context, w.need.MentionContext))) {
+			fallback := slices.DeleteFunc(cache.uncovered(), func(y int) bool {
+				_, end := historyYearBounds(y, e.Store.Zone())
+				return !end.After(cut)
+			})
+			if !slices.Equal(ps.Fallback, fallback) {
+				ps.Fallback = fallback
+				changed = true
+			}
+		}
+		if len(ps.Anchors) == 0 && len(ps.Fallback) == 0 && ps.Year == 0 {
+			if st.State != kb.HistoryDone {
+				st.State = kb.HistoryDone
+				changed = true
+			}
+		}
+	}
+	return changed, false
+}
+
+// hasUnreadWindow reports whether any anchor window still has positions not covered by have.
+func hasUnreadWindow(have [][2]int64, windows []historyWindow) bool {
+	for i := len(windows) - 1; i >= 0; i-- {
+		if _, _, found := historyGap(have, windows[i]); found {
+			return true
+		}
+	}
+	return false
+}
+
+// personalStateReadyDuringSearch reports whether a personal chat checkpoint has at least one unread numeric
+// anchor window available right now while anchor search is still in progress.
+func (d *historyDriver) personalStateReadyDuringSearch(e *kb.Engine, w historyWork, st kb.HistoryState, anchors *historyAnchorsCache) bool {
+	if anchors == nil || st.Finished() || st.State == kb.HistoryDeferred || d.unreadableDuringSearch[w.chat.ID] {
+		return false
+	}
+	if st.Positions == nil && st.Filter != nil {
+		return false
+	}
+	probe := st
+	if st.Positions != nil {
+		cp := *st.Positions
+		cp.Anchors = slices.Clone(st.Positions.Anchors)
+		cp.Dropped = slices.Clone(st.Positions.Dropped)
+		cp.Have = slices.Clone(st.Positions.Have)
+		cp.Fallback = slices.Clone(st.Positions.Fallback)
+		probe.Positions = &cp
+	}
+	_, nonNumeric := anchors.syncPositions(e, w, &probe, d.droppedMentionsFor(w.chat.ID))
+	if nonNumeric || probe.Positions == nil || len(probe.Positions.Anchors) == 0 {
+		return false
+	}
+	return hasUnreadWindow(probe.Positions.Have, historyWindows(probe.Positions.Anchors, w.need.Context, w.need.MentionContext))
+}
+
+func (d *historyDriver) personalReadyDuringSearch(e *kb.Engine, w historyWork, anchors *historyAnchorsCache) bool {
+	st, err := d.loadState(e, w)
+	if err != nil {
+		return false
+	}
+	return d.personalStateReadyDuringSearch(e, w, st, anchors)
 }
 
 // historyWindow is a merged window of positions, inclusive.
@@ -829,8 +991,15 @@ func coverEmptyPage(have [][2]int64, q connectorwire.HistoryQuery, page connecto
 }
 
 func (d *historyDriver) stepPositional(ctx context.Context, e *kb.Engine, w historyWork, st *kb.HistoryState) (bool, error) {
+	return d.stepPositionalMode(ctx, e, w, st, false)
+}
+
+func (d *historyDriver) stepPositionalMode(ctx context.Context, e *kb.Engine, w historyWork, st *kb.HistoryState, searching bool) (bool, error) {
 	ps := st.Positions
 	if ps.WindowsDone {
+		if searching {
+			return true, nil
+		}
 		return d.stepFallback(ctx, e, w, st)
 	}
 	// The spans are the approved read plan's (the source's history view, resolved per the chat's filing source):
@@ -857,9 +1026,17 @@ func (d *historyDriver) stepPositional(ctx context.Context, e *kb.Engine, w hist
 		a, b, found = historyGap(ps.Have, windows[i])
 	}
 	if !found {
+		if searching {
+			// While account-wide anchor search is still in progress, never emit final omission lines,
+			// mark WindowsDone, or transition to HistoryDone: yield from the active queue as running so
+			// newly discovered anchors or finishSearch can resume cleanly.
+			st.State = kb.HistoryRunning
+			return true, d.saveState(ctx, e, w, st)
+		}
 		// A restored Have can be complete before the first page call. Never turn old
 		// edge times and counts into new omission lines without checking visibility.
-		if !w.verified && len(ps.Anchors) > 0 {
+		verified := w.verified || d.verifiedChats[w.id]
+		if !verified && len(ps.Anchors) > 0 {
 			q := connectorwire.HistoryQuery{Around: strconv.FormatInt(ps.Anchors[len(ps.Anchors)-1].Pos, 10), Limit: 1}
 			page, c, callErr := d.page(ctx, w, q)
 			if handled, done, err := d.answered(ctx, e, w, st, page, c, callErr, nil); handled {
@@ -869,6 +1046,9 @@ func (d *historyDriver) stepPositional(ctx context.Context, e *kb.Engine, w hist
 				_, done, err := d.outcome(ctx, e, w, st, c, historyDeferred, "history_around_incomplete", nil)
 				return done, err
 			}
+			if d.verifiedChats != nil {
+				d.verifiedChats[w.id] = true
+			}
 			if err := d.after(ctx, c); err != nil {
 				return false, err
 			}
@@ -877,7 +1057,7 @@ func (d *historyDriver) stepPositional(ctx context.Context, e *kb.Engine, w hist
 			return false, err
 		}
 		ps.WindowsDone = true
-		done := len(ps.Fallback) == 0
+		done := ps.Year == 0 && len(ps.Fallback) == 0
 		if done {
 			st.State = kb.HistoryDone
 		}
@@ -902,13 +1082,45 @@ func (d *historyDriver) stepPositional(ctx context.Context, e *kb.Engine, w hist
 		ps.Have = historyCover(ps.Have, lo, hi)
 		clearRetry(st)
 		st.State, st.LastError = kb.HistoryRunning, ""
+		if d.verifiedChats != nil {
+			d.verifiedChats[w.id] = true
+		}
 		if err := d.saveState(ctx, e, w, st); err != nil {
 			return false, err
 		}
-		return false, d.after(ctx, c)
+		done := searching && !hasUnreadWindow(ps.Have, windows)
+		return done, d.after(ctx, c)
+	}
+	if searching && callErr == nil && st.Deferred == 0 {
+		isUnreadable := false
+		switch {
+		case c.err != nil:
+			o, _ := c.Classify()
+			isUnreadable = o == historyUnreadable
+		case page.Pace == nil && !page.Deferred && page.Unreadable:
+			isUnreadable = true
+		}
+		if isUnreadable {
+			// While account-wide anchor search is still in progress and refreshAnchorHits is still
+			// eligible (st.Deferred == 0), never invoke refreshAnchorHits with a partial anchor set or
+			// write the terminal HistoryUnreadable state. Hold the chat out of the active queue as
+			// HistoryRunning until finishSearch() converges it with all searched years.
+			if d.unreadableDuringSearch != nil {
+				d.unreadableDuringSearch[w.chat.ID] = true
+			}
+			clearRetry(st)
+			st.State, st.LastError = kb.HistoryRunning, ""
+			if err := d.saveState(ctx, e, w, st); err != nil {
+				return false, err
+			}
+			return true, d.after(ctx, c)
+		}
 	}
 	if handled, done, err := d.answered(ctx, e, w, st, page, c, callErr, func() error { return d.refreshAnchorHits(ctx, e, w, st.Positions) }); handled {
 		return done, err
+	}
+	if d.verifiedChats != nil {
+		d.verifiedChats[w.id] = true
 	}
 	before := slices.Clone(ps.Have)
 	lo, hi := int64(math.MaxInt64), int64(-1)
@@ -958,6 +1170,8 @@ func (d *historyDriver) stepPositional(ctx context.Context, e *kb.Engine, w hist
 			}
 		}
 		if len(droppedMentionAnchors) > 0 {
+			d.noteDroppedMentions(w.chat.ID, droppedMentionAnchors)
+			ps.Dropped = addDroppedPositions(ps.Dropped, droppedMentionAnchors)
 			ps.Anchors = slices.DeleteFunc(ps.Anchors, func(x kb.PositionAnchor) bool {
 				return !x.Mine && slices.Contains(droppedMentionAnchors, x.Pos)
 			})
@@ -1050,7 +1264,8 @@ func (d *historyDriver) stepPositional(ctx context.Context, e *kb.Engine, w hist
 	if h := d.takeHalt(); h != nil {
 		return false, h
 	}
-	return false, d.after(ctx, c)
+	done := searching && !hasUnreadWindow(ps.Have, windows)
+	return done, d.after(ctx, c)
 }
 
 // markGaps writes the omission lines between the chat's windows and below the oldest, counted from the positions
