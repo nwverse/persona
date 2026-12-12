@@ -382,18 +382,18 @@ func (u *updater) checkDevelopment(ctx context.Context) (*update.Published, erro
 	if err != nil {
 		return nil, err
 	}
-	var checks []proto.HubUpgradeCheck
-	var problem string
-	if u.candidateNewer(r) {
-		checks, problem = u.candidatePreflight(ctx, r, "")
+	var preflight preflightResult
+	if u.candidateNewer(r) && r.Source != "" {
+		preflight = u.candidatePreflight(ctx, r, "")
 	}
 	if err := u.admitUpdate(); err != nil {
 		return nil, err
 	}
 	u.mu.Lock()
 	if !u.updateActiveLocked() {
+		u.discardDevelopmentStageLocked(r)
 		u.release, u.blocked, u.lastCheck = r, nil, time.Now()
-		u.setPreflightLocked(r, checks, problem)
+		u.setPreflightLocked(r, preflight)
 	}
 	u.mu.Unlock()
 	return r, nil
@@ -410,7 +410,7 @@ func (u *updater) resolveDevelopment(ctx context.Context) (*update.Published, er
 	}
 	number := update.DevelopmentNumber(u.h.build.Number)
 	m := &update.Manifest{Version: fmt.Sprintf("web-dev-%s-%d", candidate.Commit[:12], number), Build: number,
-		Commit: candidate.Commit, Released: time.Now(), Edition: u.h.build.Edition.Marker(), Protocol: proto.Protocol}
+		Commit: candidate.Commit, Released: time.Now(), Edition: u.h.build.Edition.Marker()}
 	r := &update.Published{Manifest: m, Development: &candidate}
 	u.mu.Lock()
 	// A repeated check of the same object retains the attempt identity (including
@@ -433,10 +433,8 @@ func (u *updater) resolveDevelopment(ctx context.Context) (*update.Published, er
 	return r, nil
 }
 
-// Build only this Hub and the platforms its registered computers last reported.
-// Offline computers keep their platform; never-seen computers supply none yet.
-func (u *updater) developmentPlatforms() []string {
-	platforms := u.developmentComputerPlatforms(true)
+func (u *updater) developmentManagerPlatforms() []string {
+	platforms := []string{}
 	for _, peer := range u.h.busRoster() {
 		if peer.Role == bus.RoleManager && peer.ID != assistantwire.AssistantID && peer.OS != "" && peer.Arch != "" {
 			platforms = append(platforms, peer.OS+"-"+peer.Arch)
@@ -446,6 +444,8 @@ func (u *updater) developmentPlatforms() []string {
 	return slices.Compact(platforms)
 }
 
+// Build only this Hub and the platforms its registered computers last reported.
+// Offline computers keep their platform; never-seen computers supply none yet.
 func (u *updater) developmentComputerPlatforms(allOwners bool) []string {
 	platforms := []string{runtime.GOOS + "-" + runtime.GOARCH}
 	for _, mc := range u.h.knownEntries() {
@@ -474,13 +474,6 @@ func (u *updater) buildDevelopment(ctx context.Context, r *update.Published) err
 		Ancestors []string        `json:"ancestors"`
 		Preflight json.RawMessage `json:"hub_preflight"`
 	}
-	platforms := u.developmentPlatforms()
-	if operation == "prepare_backup" {
-		platforms = []string{runtime.GOOS + "-" + runtime.GOARCH}
-		if u.nodesEnabled() {
-			platforms = u.developmentComputerPlatforms(false)
-		}
-	}
 	source := u.h.updateSource()
 	releaseURL := source.url
 	if releaseURL == "" && source.urlErr == nil && !u.h.cfg.Security.PrivateNetworkOnly {
@@ -490,7 +483,15 @@ func (u *updater) buildDevelopment(ctx context.Context, r *update.Published) err
 	input := map[string]any{
 		"candidate": r.Development, "version": r.Manifest.Version, "build": r.Manifest.Build,
 		"backup_id": r.Development.BackupID, "runtime": u.h.cfg.dir,
-		"platform": runtime.GOOS + "-" + runtime.GOARCH, "platforms": platforms, "release_url": releaseURL}
+		"platform": runtime.GOOS + "-" + runtime.GOARCH, "release_url": releaseURL}
+	if operation == "build" {
+		input["platforms"] = u.developmentComputerPlatforms(true)
+		input["manager_platforms"] = u.developmentManagerPlatforms()
+	} else if u.nodesEnabled() {
+		input["platforms"] = u.developmentComputerPlatforms(false)
+	} else {
+		input["platforms"] = []string{runtime.GOOS + "-" + runtime.GOARCH}
+	}
 	if operation == "build" && runtime.GOOS == "darwin" {
 		target, err := u.target()
 		if err != nil {
@@ -523,15 +524,20 @@ func (u *updater) buildDevelopment(ctx context.Context, r *update.Published) err
 	}
 	if operation == "build" {
 		// Compare the producer's native and archive hashes with a fresh read of every archive.
-		var produced update.Manifest
-		ok, err := update.Load(filepath.Join(built.Artifacts, "manifest.json"), &produced)
-		if err != nil || !ok || produced.Version != m.Version || produced.Build != m.Build || produced.Commit != m.Commit ||
+		raw, err := os.ReadFile(filepath.Join(built.Artifacts, "manifest.json"))
+		if err != nil {
+			return developmentPhaseError(operation, lastStep)
+		}
+		produced, err := update.ParseReleaseManifest(raw)
+		if err != nil || produced.Version != m.Version || produced.Build != m.Build || produced.Commit != m.Commit ||
 			!reflect.DeepEqual(produced.Files, m.Files) || !reflect.DeepEqual(produced.Programs, m.Programs) ||
 			!reflect.DeepEqual(produced.Nodes, m.Nodes) {
 			return developmentPhaseError(operation, lastStep)
 		}
+		m.Protocol, m.MinClientProtocol, m.MinAppBuild = produced.Protocol, produced.MinClientProtocol, produced.MinAppBuild
 		m.HubPreflight = produced.HubPreflight
 	} else {
+		m.Protocol = proto.Protocol
 		m.HubPreflight = built.Preflight
 	}
 	m.Ancestors = ancestors
@@ -674,5 +680,13 @@ func (u *updater) removeDevelopmentBuild(r *update.Published) {
 	root := filepath.Dir(parsed.Path)
 	if filepath.Dir(root) == filepath.Join(u.dir, "development") && (strings.HasPrefix(filepath.Base(root), "build-") || strings.HasPrefix(filepath.Base(root), "prepare_backup-")) {
 		_ = os.RemoveAll(root)
+	}
+}
+
+func (u *updater) discardDevelopmentStageLocked(next *update.Published) {
+	previous := u.release
+	if previous != nil && previous.Development != nil && previous.Source != "" && !samePreflightCandidate(previous, next) &&
+		!u.adoptionUnresolved() && !update.HasPendingRecovery(u.dir) {
+		u.removeDownloads(u.stagedDir(previous.Manifest.Build))
 	}
 }

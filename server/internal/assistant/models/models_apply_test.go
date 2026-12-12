@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/kb"
 )
 
 type applyBindingHost struct {
@@ -217,4 +218,93 @@ func TestApplyModelBindingDoesNotInheritGlobalEffortOnModelOverride(t *testing.T
 			t.Fatalf("launcherDefaultModel semantics changed: %v", params)
 		}
 	})
+}
+
+func TestApplyModelMeetingRoomDefaultsLowEffortWhenInherited(t *testing.T) {
+	ctx := t.Context()
+	c := New(newApplyBindingHost(t))
+	if err := c.SaveModelRecord(ctx, "assistant", 0, assistantwire.ModelBinding{
+		Provider: "launcher.claude",
+		Model:    "main-model",
+		Effort:   "high",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inherited meeting.room keeps assistant's launcher & model, defaults effort to "low", and exposes
+	// that default in both ResolveModel and the Model settings catalog view.
+	resolved, err := c.ResolveModel(ctx, kb.PurposeMeetingRoom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Effort != "low" {
+		t.Fatalf("ResolveModel(meeting.room).Effort = %q, want low", resolved.Effort)
+	}
+	if p, err := c.ModelPurpose(ctx, kb.PurposeMeetingRoom, nil); err != nil {
+		t.Fatal(err)
+	} else if p.Effective.Effort != "low" || p.EffectiveResolved == nil || p.EffectiveResolved.Effort != "low" {
+		t.Fatalf("Model settings meeting.room effective=%+v resolved=%+v, want effort=low", p.Effective, p.EffectiveResolved)
+	}
+
+	roomParams := map[string]any{}
+	if err := c.ApplyModel(ctx, kb.PurposeMeetingRoom, roomParams); err != nil {
+		t.Fatal(err)
+	}
+	if roomParams["launcher"] != "claude" || roomParams["model"] != "main-model" || roomParams["effort"] != "low" {
+		t.Fatalf("inherited meeting.room = %v, want launcher=claude model=main-model effort=low", roomParams)
+	}
+
+	// A model that takes no effort (for example claude-haiku-4-5) keeps effort empty rather than forcing "low".
+	if err := c.SaveModelRecord(ctx, "assistant", 1, assistantwire.ModelBinding{
+		Provider: "launcher.claude",
+		Model:    "claude-haiku-4-5",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	noEffortParams := map[string]any{}
+	if err := c.ApplyModel(ctx, kb.PurposeMeetingRoom, noEffortParams); err != nil {
+		t.Fatal(err)
+	}
+	if noEffortParams["effort"] != nil && noEffortParams["effort"] != "" {
+		t.Fatalf("NoEffort model meeting.room effort = %v, want empty", noEffortParams["effort"])
+	}
+	if p, err := c.ModelPurpose(ctx, kb.PurposeMeetingRoom, nil); err != nil {
+		t.Fatal(err)
+	} else if p.Effective.Effort != "" || (p.EffectiveResolved != nil && p.EffectiveResolved.Effort != "") {
+		t.Fatalf("NoEffort model settings meeting.room effective=%+v resolved=%+v, want empty effort", p.Effective, p.EffectiveResolved)
+	}
+
+	// Restore main-model on assistant before checking main assistant effort & explicit override.
+	if err := c.SaveModelRecord(ctx, "assistant", 2, assistantwire.ModelBinding{
+		Provider: "launcher.claude",
+		Model:    "main-model",
+		Effort:   "high",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Main assistant still uses "high".
+	mainParams := map[string]any{}
+	if err := c.ApplyModel(ctx, "assistant", mainParams); err != nil {
+		t.Fatal(err)
+	}
+	if mainParams["effort"] != "high" {
+		t.Fatalf("assistant effort = %v, want high", mainParams["effort"])
+	}
+
+	// Explicit meeting.room effort override is respected.
+	if err := c.SaveModelRecord(ctx, kb.PurposeMeetingRoom, 0, assistantwire.ModelBinding{
+		Provider: "launcher.claude",
+		Model:    "room-model",
+		Effort:   "medium",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	explicitParams := map[string]any{}
+	if err := c.ApplyModel(ctx, kb.PurposeMeetingRoom, explicitParams); err != nil {
+		t.Fatal(err)
+	}
+	if explicitParams["model"] != "room-model" || explicitParams["effort"] != "medium" {
+		t.Fatalf("explicit meeting.room = %v, want model=room-model effort=medium", explicitParams)
+	}
 }

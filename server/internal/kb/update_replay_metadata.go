@@ -189,10 +189,7 @@ func (s *Store) prepareReplayMetadata(kind, id string, edit replayMetadataEdit, 
 		return false, nil
 	}
 	path := s.path(kind, id, "summary.md")
-	next := []byte(strings.TrimSpace(edit.summary) + "\n")
-	if kind == KindTopic {
-		next = []byte(edit.summary)
-	}
+	next := replaySummaryBody(kind, edit.summary)
 	old, exists, err := readRegularFileStrict(path)
 	if err != nil {
 		return false, err

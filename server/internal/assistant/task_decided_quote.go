@@ -22,9 +22,9 @@ func terminationRoundCurrent(t Todo, askedAt time.Time) bool {
 
 // Only explicit task-ending choices can use the cancellation transition.
 func terminationWords(text string) bool {
-	switch strings.TrimRight(strings.ToLower(strings.TrimSpace(text)), ".!。！") {
+	switch strings.TrimRight(strings.ToLower(strings.TrimSpace(text)), ".!。！") { // i18n-ignore: punctuation matched in the owner's reply
 	case "cancel task", "cancel this task", "terminate", "terminate the task",
-		"终止", "终止任务", "终止，不再跟进", "不再跟进":
+		"终止", "终止任务", "终止，不再跟进", "不再跟进": // i18n-ignore: the owner's own words, matched as written
 		return true
 	}
 	return false

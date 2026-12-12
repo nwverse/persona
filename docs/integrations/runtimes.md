@@ -576,6 +576,7 @@ A runtime that declares `caps.assistant` must:
 OpenCode's companion follows the same dedicated-worker boundary as agy: Assistant conversations use separate ACP process trees, ordinary Agents share a process, and only dedicated worker PIDs are reported. Idle retirement revokes the MCP URL and PID; resume uses `session/resume` and replays acknowledged options. Its plugin path cannot isolate a server process and rejects ambiguous same-directory tool ownership. Its separate instruction channel is advertised only after a pinned version and effective-config startup self-check; prefer advertised ACP systemPrompt append, otherwise use process-local instructions. The plugin always lacks that capability. See `docs/integrations/opencode.md`.
 
 6. **Optional supervision policy channel (`supervisionPolicy: true` → `caps.supervision_policy`)** (#11173): only declare this if the runtime can apply `supervision_instructions` on an authoritative channel separate from user message text, persisting across compaction and isolated per session (never rewriting shared `~/.persona/assistant/AGENTS.md` and never leaking policy into concurrent ordinary chats). The runtime must refuse a policy change while the session is busy with `code: "busy"`, clear its per-session policy when `supervision_instructions` is `""` or the session closes, and fail closed with `code: "assistant_supervision_runtime"` (never sending the prompt) if the policy cannot be applied. Runtimes that do not declare `caps.supervision_policy` never receive `supervision_instructions` and keep the existing refusal boundary for supervision deliveries (`docs/assistant/assistant.md` "Role-scoped supervision instructions (#8251)").
+   A runtime that can satisfy this only by moving the conversation to a new native session when its policy changes (OpenCode 2.x, whose sessions keep their creation-time instructions in the system prompt) also declares `supervisionPolicyRotates: true` → `caps.supervision_policy_rotates`. Its conversation keeps its Persona `session_id`; the new native session has none of the model-side context, so the node sends the input that changes the policy with the full `<persona-context>` and the compaction recovery, as after a compaction. The runtime rotates exactly when the `supervision_instructions` text it receives differs from the text the conversation runs on (policy and style card as the node joins them; `spec/fixtures/runtime-policy-rotation`), and answers that `session.send` with `context_reset: true`; a `context_reset` the node did not expect makes the next input carry the full context.
 7. **Optional remote assistant runtime (`remoteAgent: true` → `caps.remote_agent`, `nwverse/persona#13305`)**: runtimes that back the assistant remotely (cloud APIs or sandboxed extensions without local filesystem access to `memory_dir`) declare `caps.remote_agent: true` alongside `caps.assistant: true`. The node advertises two additional MCP tools (`memory_read` and `memory_write`, implemented in `server/internal/node/assistant_runtime_memory.go`) in `mcp.tools {assistant: true}`, executes them in `mcp.call` scoped to the assistant shared memory directory (`memory_read` returns empty content when the memory directory or note does not exist yet; `memory_write` is refused in `plan` mode; both are refused for guest or non-assistant sessions), instructs the model in `runtime_instructions.md` to read/write shared memory via those tools, and enforces confirm-writes posture on command gates (converting configured write allow rules to confirm, ignoring `larkAlways`, and omitting `AlwaysKeys` even under `bypassPermissions`).
 
 The assistant launcher's entry in `launchers` may also carry `assistant_for`: the name of an Agent launcher on the same computer that runs the same agent with the same
@@ -905,6 +906,33 @@ agy titles only the conversations it runs interactively and leaves print-mode ru
 later titled, for example one the user went on with in agy's terminal UI, is listed. A conversation whose summary
 records no mode (an agy from before the field) is listed as before. The summary is read once per conversation and again
 only after agy updates it (`integrations/antigravity/src/summary-db.ts`, `printMode`).
+
+#### Multiple Antigravity CLI accounts
+
+Under Settings → Model providers → Antigravity, add an isolated account on the computer that runs it. A profile
+with ID `work` appears as `agy@work`. Complete sign-in on that computer with `personad node agy-profile login work`
+or add `--no-browser` for a headless computer. The Hub shows sign-in and duplicate-binding status. OAuth credentials
+stay on the node.
+
+- **Explicit isolation** is the default. Select the account for each conversation. A per-model limit leaves the
+  account selection in place and offers a manual switch. An owner can also configure `assistant.limit_fallbacks`.
+- **Automatic fallback** allows an eligible Assistant conversation to continue on another account after a limit.
+- **Pooled scheduling** also distributes eligible fresh starts across accounts on the selected computer.
+
+Both cross-account modes require owner confirmation. Use them for legitimate paid subscriptions or enterprise seats.
+Cycling free or personal accounts to bypass an individual's quota may trigger the upstream service's terms-of-service
+and abuse controls. Each managed profile still uses its own credential file and conversation index.
+
+The scheduler ranks eligible accounts by headroom for the selected model family, then by fewest active sessions and
+configured priority. Duplicate bindings are excluded from the automatic candidate pool. Changing the account for
+an existing Assistant conversation creates a new segment with a summary handoff.
+
+Removal first disables the profile and tries to stop its active workers currently connected to the node.
+If the node cannot confirm they stopped, the profile stays disabled and keeps its local credential files so you can retry.
+Removing a profile in the Hub clears its local sign-in and private conversation index. On the node,
+`personad node agy-profile remove <id>` only unregisters the profile and leaves its files on disk.
+Use `personad node agy-profile remove <id> --purge` to delete the entire private profile directory.
+All three operations preserve shared MCP configuration, skills, rules, and `brain/` artifacts.
 
 #### agy in your own terminal
 
@@ -1360,7 +1388,7 @@ The next independent turn after compaction checks a fresh list. Guest and Inbox 
 before MCP attachment. A completed model turn can also resume native OAuth recovery from its outage pause
 (#21466). If interactive authentication times out, the companion replaces that worker.
 
-With `assistant.sota_tool_surface` enabled, the compact main-conversation catalog uses the budget declared to Persona
+With `assistant.sota_tool_surface` enabled, compact catalogs in the main conversation and direction chats use the budget declared to Persona
 and the proxy forwards every selected tool with Antigravity's eager-load hint. Antigravity refreshes its list after
 `notifications/tools/list_changed`. A turn that has already sent its model declarations can still call a newly opened
 tool through `persona_tool_call`; subsequent turns can use the tool's original schema directly.

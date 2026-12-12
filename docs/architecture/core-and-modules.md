@@ -58,7 +58,7 @@ yet. A module that declares a slot the host does not serve is not loaded.
 `schema/module-classification.txt` (#13843) is the one list of what is Persona Core and what belongs to a module. It
 classifies every unit as `core` or a module id: each Go package directory under `server/` and `sdk/go/`, each Apple
 directory `apple/<name>`, `apple/Persona/<name>` and `apple/Packages/<name>`, each Gradle project
-`android/settings.gradle.kts` includes, and each directory under `web/src`. A unit that is a
+`android/settings.gradle.kts` includes, and each directory under `web/src` or `harmony/entry/src/main/ets`. A unit that is a
 module's future home gets the module id even while it still lives in a core path (`server/internal/lark` is `lark`), so
 the list shows how far each module is from its own directory.
 
@@ -334,14 +334,15 @@ Persona Core is a product on its own: a hub built without any module starts, ser
   behaviour skips without it (`needsBriefingModule`, `needsVoiceModule`, `needsVolcModule`). Locally the `other` shard
   needs Bun 1.4.2 on `PATH`, as in CI.
 - **CI** (`scripts/ci/server.sh`): the `core-other` lane runs 'Core-only install from packages'; the `build` lane runs 'Core-only hub smoke' and 'Builds without each module' (each
-  `server/internal/modules/<id>/module.json`: `go build -tags persona_without_<id> ./...` and the module list and guard
-  tests, so a module that moves is covered with no edit); the `core-node`, `core-managers` and `core-other` lanes (and
+  `server/internal/modules/<id>/module.json`: `go build -tags persona_without_<id> ./...` and the module list tests, so
+  a module that moves is covered with no edit; then the guard tests once, untagged, since no tag changes what they
+  check, #30089); the `core-node`, `core-managers` and `core-other` lanes (and
   `all`) run 'Server <shard> tests with Postgres, core only'. Measured on the hub machine (64 cores, shared): node
   about 5.5 minutes, managers about 6, other about 3.5.
   The per-module steps ('Builds without the … module(s)', 'Core-only and module-less builds') run in the `node`,
   `managers`, `core-node` and `core-other` lanes, one or two each, not in `build`: together they outgrow a hosted job's
   20 minutes. Each runs only its own `persona_without_<id>` tests (#14412): the module's `go build ./...` and the module
-  list and guard tests are 'Builds without each module', and every package's tests with `persona_core_only` are the
+  list tests are 'Builds without each module' (with the guard tests once), and every package's tests with `persona_core_only` are the
   core lanes' (the node step keeps the one `persona_core_only` build, Windows' node included). Where a module section
   below names `persona_core_only` among a step's tags, the core lanes run those tests.
 - **Size**: `python3 scripts/diag/core_size.py [--no-build] [--json] <ref> …` prints the core's non-test Go lines (every
@@ -357,6 +358,19 @@ Persona Core is a product on its own: a hub built without any module starts, ser
 `persona-hub` has no module in it, so both of its builds are the same size.
 
 ### Provider seams
+
+For a legacy module moving to the public extension protocol, call `builtinext.RegisterStandard` once from its
+build-tagged file in `server/internal/modules/all`. Keep the program itself on the Go standard library and `sdk/go`
+only. Start with `builtinext.StandardExtension{}` and call `WithProgram` with the subcommand, usage summary and
+program entry point. Pass `WithPackage` the `manifest.json` bytes (including configuration schema and UI contributions)
+and embedded translations keyed by language tag, or `nil` for no translations. The host replaces only the process
+launch command with `personad <subcommand>`; the package command takes no extra arguments. No per-extension host
+code is needed. New features go directly to the marketplace.
+
+Pass `WithModule` the switch ID, or omit it for an unconditional build. A switched-off module leaves even a
+marketplace successor dormant at startup. `EnabledByDefault` applies only before the owner has made a choice.
+Official handoff is enabled by default; pass `AllowBuiltinHandoff(false)` to opt out. A verified official package with the same
+ID can take over the installation and roll back without changing its settings, storage key or installation time.
 
 Some modules are not code the manager runs but a built-in extension's program: `volc` is `personad volc` and `voice`
 is `personad voice`, which the extension host (`internal/extmgr`) starts and which reach the hub only through its API. The core needs two things of
@@ -543,6 +557,14 @@ that edits the list, the check or the guards is itself a core change. The contri
 `server/` (testdata left out), whatever its build constraint or GOOS, so a file only a `persona_core_only` build or one
 platform compiles cannot hide a violation (`TestModuleGuardsSeeEveryBuild` proves it on a fixture).
 
+- **`TestStandardExtensionImports`**: standard built-in extensions under server/extensions/ use only the Go standard
+  library and the public Go SDK, including in tests. They must also work outside the server repository.
+- **`TestExtensionGlueOnlyShrinks`**: remove retired `modapi.Host` methods and `builtinext` package exports from the
+  corresponding lists in `server/internal/archguard/testdata` in the same change. Only the generic `Program` API and
+  `StandardExtension`, `RegisterStandard` and `StandardExtensions` are exempt. Use these instead of a module-specific port.
+- **`TestRootPackageSizeOnlyShrinks`**: the hub and node root packages each have separate limits for source files,
+  test files, source lines and test lines. Subpackages do not count. Move code into its component and run
+  `python3 scripts/ci/lower_baselines.py --only hub-root,node-root` to lower the limits.
 - **`TestCoreImportsNoModule`**: no package outside `internal/modules` imports `internal/modules/…`, except the composition
   roots listed in `testdata/module_roots.txt`, which import only a list: `internal/modules/all` (the manager's) or
   `internal/modules/all/node` (the node's, imported by `internal/nodecmd`). A core package's tests may

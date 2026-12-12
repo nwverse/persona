@@ -1,11 +1,64 @@
 package channelroute_test
 
 import (
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+func TestChannelThreadIdleHoursClampsLoadedValue(t *testing.T) {
+	if got := channelroute.ThreadIdleTTL(channel.MaxThreadIdleHours + 1); got != channel.MaxThreadIdleHours*time.Hour {
+		t.Errorf("loaded idle timeout = %v", got)
+	}
+}
+
+func TestChannelRouteKeyPartialClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		kind              channel.ChatKind
+		chat, topic, want string
+	}{
+		{"direct with stray topic", channel.ChatKindDirect, "chat", "topic", ""},
+		{"topic without chat", channel.ChatKindTopic, " ", "topic", "legacy"},
+		{"chat alone", "", "chat", "", "legacy"},
+		{"future kind", "future", "chat", "", "legacy"},
+		{"topic without topic ID", channel.ChatKindTopic, "chat", "", "legacy"},
+		{"topic pair without kind", "", "chat", "topic", channelroute.TopicKey("chat", "topic")},
+	} {
+		for _, mode := range []channel.ThreadMode{channel.ThreadModePerTopic, channel.ThreadModePerGroupAndTopic} {
+			routing := channelroute.For(channel.View{}, mode)
+			msg := channel.Message{ChatKind: tc.kind, ChatID: tc.chat, TopicID: tc.topic, Thread: " legacy "}
+			if got := routing.Keys(msg).Primary(); got != tc.want {
+				t.Errorf("%s (%s): got %q, want %q", tc.name, mode, got, tc.want)
+			}
+			msg.Thread = ""
+			if tc.want == "legacy" && routing.Keys(msg).Primary() != "" {
+				t.Errorf("%s (%s): incomplete route without a legacy thread must use the default target", tc.name, mode)
+			}
+		}
+	}
+}
+
+func TestLegacyTopicsPruneExpiredAndOldestBindings(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	threads := map[string]*assistantwire.ChannelThreadBinding{"stale": {SessionID: "stale", At: now.Add(-channelroute.ThreadsKeepFor - time.Hour)}}
+	threads["stale-alias"] = threads["stale"]
+	for i := range channelroute.ThreadsKeep + 2 {
+		threads[fmt.Sprintf("t%d", i)] = &assistantwire.ChannelThreadBinding{SessionID: wireids.SessionID(fmt.Sprintf("s%d", i)), At: now.Add(time.Duration(i) * time.Minute)}
+	}
+	topics := channelroute.RestoreTopics(threads, "seed")
+	staleID := topics.Aliases["stale"]
+	channelroute.Prune(topics, now, channelroute.ThreadsKeepFor, func(assistantwire.ChannelTopicID) bool { return false })
+	if len(topics.Entities) != channelroute.ThreadsKeep || topics.Aliases["stale"] != "" || topics.Aliases["stale-alias"] != "" ||
+		topics.Entities[staleID].Generation != 0 || topics.Aliases["t0"] != "" || topics.Aliases["t1"] != "" || topics.Aliases["t2"] == "" {
+		t.Fatalf("pruning kept %d entities and %d aliases with an unexpected route", len(topics.Entities), len(topics.Aliases))
+	}
+}
 
 // per_chat_and_topic keeps one conversation per direct chat and per topic inside one; the other modes keep sending
 // direct chats to the channel's target.

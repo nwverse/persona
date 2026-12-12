@@ -46,7 +46,7 @@ does not admit every chat or watch any document; the connector's `doc` Inbox ite
 | `Hosts` | Link hostnames (for link recognition in the App) |
 | `AgentTools` | Tools also given to Agents (not only the assistant), name globs (`mail_*` for mail) |
 | `Unlisted` | Tools and writes excluded from the model's tool list, name globs: the connector's own frontend calls them by name (the Telegram extension's `tg` CLI and skill, `docs/protocol/connector-protocol.md` ("Command line")). Not a permission |
-| `ConfirmAlways` | Writes that always require confirmation on the phone, name globs (optional): matching `allow` rules in `connector_gate` are clamped to `confirm`, while `deny` stays unchanged (see "Gate"). Written as `confirm_always` in extension manifests |
+| `ConfirmAlways` | Writes that always require confirmation on the phone, name globs (optional): matching `allow` rules in `connector_gate` are clamped to `confirm`, while `deny` stays unchanged (see "Gate"). Under the `autonomous` tier the resulting card goes to the hub's autonomous gate like any other (`docs/assistant/todos.md` "Autonomous extension writes"). Written as `confirm_always` in extension manifests |
 | `Poll` | How often to query `Archive` (0 is the hub default; mail is 6 minutes) |
 | `Kinds` | Inbox item kinds; each needs a description in `prompts/inbox/kinds/<id>.md` (`connector.CheckKinds`, each connector's `TestKindsAreDescribed`); an undeclared kind received is logged |
 | `Proxy` | Answers on behalf of another program (subprocess `proc.Conn`): implements every interface, but only declared ones are real |

@@ -821,6 +821,13 @@ nonisolated struct Launcher: Codable, Identifiable, Hashable, Sendable {
     /// has an Allow Everything (`StartModes.listed`). Nil for Claude Code's launchers, which take its five, for the
     /// others, which take none, and from an older computer.
     var permissionModes: [String]? = nil
+    /// Agy launchers the node tracks by profile: which Antigravity account/profile this launcher runs under, if any.
+    /// Older nodes and non-Agy launchers leave this out; a bare "agy" launcher also has no profile id.
+    var profileID: String? = nil
+    /// Where this Agy launcher keeps its OAuth credentials ("file" or "keychain"); nil from older nodes.
+    var isolationMode: String? = nil
+    /// Running Agy sessions this launcher has (quota consumption, health records, cross-account gating); nil from older nodes.
+    var activeSessions: Int? = nil
     var id: String { name }
     /// What the pickers show: its display name, the built-in CLI's name on older hubs, or its startup name.
     var title: String {
@@ -892,6 +899,9 @@ nonisolated struct Launcher: Codable, Identifiable, Hashable, Sendable {
         case promptOptional = "prompt_optional"
         case runHere = "run_here"
         case permissionModes = "permission_modes"
+        case profileID = "profile_id"
+        case isolationMode = "isolation_mode"
+        case activeSessions = "active_sessions"
     }
 }
 
@@ -913,6 +923,9 @@ nonisolated extension Launcher {
         source = try c.decodeIfPresent(String.self, forKey: .source)
         runHere = try c.decodeIfPresent(Bool.self, forKey: .runHere)
         permissionModes = (try? c.decodeIfPresent([String].self, forKey: .permissionModes)) ?? nil
+        profileID = try c.decodeIfPresent(String.self, forKey: .profileID)
+        isolationMode = try c.decodeIfPresent(String.self, forKey: .isolationMode)
+        activeSessions = try c.decodeIfPresent(Int.self, forKey: .activeSessions)
     }
 }
 
@@ -1305,16 +1318,20 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
     var effortModels: [String: String]? = nil
     /// Default planner/executor role models reported for Antigravity Orchestrator catalog entries.
     var orchestrator: OrchestratorSpec? = nil
+    /// The model's native context window in tokens, as the upstream catalog row says it. 0 or nil: unknown
+    /// (older runtimes and some gateways leave this out; Claude Code defaults to 200K when unknown).
+    var contextWindow: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, name, description, resolved, efforts, custom, aliases, orchestrator
         case isDefault = "default", defaultEffort = "default_effort", effortOptions = "effort_options", effortModels = "effort_models"
+        case contextWindow = "context_window"
     }
 
     init(id: String, name: String, description: String? = nil, resolved: String? = nil, isDefault: Bool = false,
          efforts: [String]? = nil, defaultEffort: String? = nil, custom: Bool = false, aliases: [String]? = nil,
          effortModels: [String: String]? = nil, orchestrator: OrchestratorSpec? = nil,
-         effortOptions: [ModelEffortOption]? = nil) {
+         effortOptions: [ModelEffortOption]? = nil, contextWindow: Int? = nil) {
         self.id = id
         self.name = name
         self.description = description
@@ -1327,6 +1344,7 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
         self.aliases = aliases
         self.effortModels = effortModels
         self.orchestrator = orchestrator
+        self.contextWindow = contextWindow
     }
 
     init(from decoder: Decoder) throws {
@@ -1343,6 +1361,7 @@ nonisolated struct AgentModel: Codable, Hashable, Sendable, Identifiable {
         aliases = try c.decodeIfPresent([String].self, forKey: .aliases)
         effortModels = try c.decodeIfPresent([String: String].self, forKey: .effortModels)
         orchestrator = try c.decodeIfPresent(OrchestratorSpec.self, forKey: .orchestrator)
+        contextWindow = try? c.decodeIfPresent(Int.self, forKey: .contextWindow)
     }
 
     /// Selectable effort IDs: server-supplied `effortOptions` verbatim when present, else `efforts`.
@@ -2824,6 +2843,12 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
 nonisolated struct WorkState: Codable, Hashable, Sendable {
     /// working / blocked / done.
     var phase: String
+    /// Unified child-work counts (#29846): managed todos, native subagents, workflows and child sessions.
+    /// A counts-only object from a newer hub keeps an empty `phase`.
+    var running: Int? = nil
+    var needsYou: Int? = nil
+    var failed: Int? = nil
+    var doneRecent: Int? = nil
     /// What a blocked one waits on: user (a decision), agent, external (a deploy, CI, a time), transient (a model error).
     var on: String? = nil
     /// One line for the lists: what it waits for, or what it concluded.
@@ -2850,12 +2875,18 @@ nonisolated struct WorkState: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case phase, on, line, wait, then, attempts, max, deferred, agent, artifacts, closeout
+        case running, failed
+        case needsYou = "needs_you", doneRecent = "done_recent"
         case wakeAt = "wake_at", resetsAt = "resets_at", justFinished = "just_finished"
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         phase = try c.decode(String.self, forKey: .phase)
+        running = try c.decodeIfPresent(Int.self, forKey: .running)
+        needsYou = try c.decodeIfPresent(Int.self, forKey: .needsYou)
+        failed = try c.decodeIfPresent(Int.self, forKey: .failed)
+        doneRecent = try c.decodeIfPresent(Int.self, forKey: .doneRecent)
         on = try c.decodeIfPresent(String.self, forKey: .on)
         line = try c.decodeIfPresent(String.self, forKey: .line)
         wait = try c.decodeIfPresent(String.self, forKey: .wait)

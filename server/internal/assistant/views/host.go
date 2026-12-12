@@ -1,9 +1,9 @@
 // Package views is the assistant's conversation cards and pages (docs/assistant/assistant-views.md,
 // docs/assistant/dashboards.md): the view tools and their stored cards, the card actions and their delivery, the inline
-// views a reply carries, the pages (Dashboards: the page tool, their UI, events, taps, alerts, Overview cards, history
-// and refresh) and the timeline's highlights and importance judge. It moved out of the root package as one component
-// (#23800): it reaches the rest of the assistant only through its Host, and the root reaches it only through its
-// exported methods.
+// views a reply carries and the problems they tell the conversation's next message (view_errors.go), the pages
+// (Dashboards: the page tool, their UI, events, taps, alerts, Overview cards, history and refresh) and the timeline's
+// highlights and importance judge. It moved out of the root package as one component (#23800): it reaches the rest of
+// the assistant only through its Host, and the root reaches it only through its exported methods.
 //
 //persona:layer application
 package views
@@ -133,14 +133,12 @@ type Host interface {
 	// ZoneName is Service.zoneName.
 	ZoneName(ctx context.Context) string
 
-	// The root's request, model-error and view-check rules the views apply as the rest of the assistant does.
+	// The root's request, model-error and card-action rules the views apply as the rest of the assistant does.
 
 	// InfoTagFailure is the root's infoTagFailure: why a model call failed, never the text.
 	InfoTagFailure(err error) string
 	// ModelPaused is the root's modelPaused: the model's connection is held; quota: its quota is used up.
 	ModelPaused(err error) (paused, quota bool)
-	// ScrubViewError is the root's scrubViewError: a view check's message without the view's own text, on one line.
-	ScrubViewError(e string) string
 	// ViewActionRetryable is the root's viewActionRetryable: a card action's failed delivery is tried again, and the
 	// words for what it waits on.
 	ViewActionRetryable(l i18n.Lang, err error) (bool, string)

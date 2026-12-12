@@ -1,7 +1,9 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { canReplayPlacementEdits } from "./ui-placements-edits";
 import { projectUIPlacements } from "./ui-placements-projection";
 import {
+  parseUIPlacementLeaf,
   parseUIPlacementVisibility,
   uIPlacementID,
   uIPlacementScope,
@@ -23,7 +25,7 @@ function fixture<T>(file: string): T[] {
 
 type WireCase = {
   name: string;
-  input: { patch: UIPlacementPatch };
+  input: { layout: UIPlacementLayout; recommendation: UIPlacementRecommendation; patch: UIPlacementPatch };
   expected: {
     receipt: UIPlacementReceipt;
     invalidation: UIPlacementInvalidation;
@@ -52,11 +54,37 @@ function expectProjection(layout: UIPlacementLayout, recommendation: UIPlacement
   expect(visible).toEqual(view.visible);
 }
 
+const legacy = fixture<WireCase>("wire");
+const presentation = fixture<{ input: { recommendation: UIPlacementRecommendation; patch: UIPlacementPatch } }>("entry-presentation");
 const upgrades = fixture<UpgradeCase>("upgrades");
 
 describe("optional UI placements", () => {
-  it.each(fixture<WireCase>("wire"))("reads all named operations and the canonical outcome for $name", ({ input, expected }) => {
-    expect(input.patch.operations.map(({ op }) => op)).toEqual(UIPLACEMENT_OP_OPS);
+  it("covers every named operation across V1 and entry presentation", () => {
+    const tags = [...legacy, ...presentation].flatMap(({ input }) => input.patch.operations.map(({ op }) => op));
+    expect(new Set(tags)).toEqual(new Set(UIPLACEMENT_OP_OPS));
+  });
+
+  it("keeps entry choices and resets distinct from the region variant", () => {
+    const { recommendation, patch } = presentation[0].input;
+    const [choice] = recommendation.entry_choices!;
+    const [region] = recommendation.baseline;
+    expect(region.variant).toBe("dense");
+    expect(region.entries?.[0]).toMatchObject({ id: choice.id, slot: "bottom-bar", variant: "bar" });
+    for (const edit of patch.operations) {
+      if (edit.op === "set_slot") expect(choice.slots).toContain(edit.slot);
+      if (edit.op === "set_entry_variant") expect(choice.variants).toContain(edit.variant);
+      if (edit.op === "clear_override") expect(parseUIPlacementLeaf(edit.leaf)).toBe(edit.leaf);
+    }
+  });
+
+  it("does not replay entry presentation writes or clears against V1 state", () => {
+    const snapshot = legacy[0].input;
+    for (const edit of presentation[0].input.patch.operations) {
+      expect(canReplayPlacementEdits(snapshot, snapshot, [edit])).toBe(false);
+    }
+  });
+
+  it.each(legacy)("reads the V1 operations and the canonical outcome for $name", ({ input, expected }) => {
     const zero = input.patch.operations.find((op) => op.op === "set_limit");
     expect(zero?.limit).toBe(0);
     expect(expected.receipt.layout.revision).toBe(expected.invalidation.revision);

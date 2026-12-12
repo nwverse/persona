@@ -9,7 +9,7 @@ import {
   effectiveOverviewItems, followedCategory, followTargetInfo, formatResetResolved,
   hasInheritanceLayout, INHERITANCE_ROOT_ORDER, inheritanceParentName, inheritanceRootName,
   modelInheritanceConfiguration, primaryInheritanceStatus, purposeGroups, purposeResetScope,
-  resetModelOverrides, resolvedPurposeRowSummary, restoreModelOverrides,
+  resetModelOverrides, resolvedOriginLine, resolvedPurposeRowSummary, restoreModelOverrides,
   withPurposeAfter, withUsesAfterCategories,
 } from "../../lib/model-config-execution";
 import type { ModelInheritanceRoot, ModelOverrideScope, ModelOverrideUndoReceipt } from "../../lib/model-inheritance-wire";
@@ -23,6 +23,8 @@ import { SEARCH_FOCUS } from "../../ui/SearchField";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { CollaborationRoles, type DefaultRoleSummary } from "./CollaborationRoles";
 import { ModelAdvancedOverrides, PurposeRow, type ResetFeedbackBanner } from "./ModelAdvancedOverrides";
+import { ModelSwitchAllCard } from "./ModelSwitchAllCard";
+import { canSwitchAll } from "../../lib/model-switch-all";
 import { ModelProfiles } from "./ModelProfiles";
 import { PurposeEditor } from "./ModelPurposeEditor";
 import { SafetyApprovalsSettings } from "./SafetyApprovalsSettings";
@@ -380,7 +382,7 @@ function ModelConfigurationForManager({
               const purpose = data.purposes.find((p) => p.id === rootId);
               const title = inheritanceRootName(rootId);
               const resolvedText = purpose ? resolvedPurposeRowSummary(purpose, data.providers, effortTitle) : "";
-              const originLabel = purpose?.effective_resolved?.origin_label || undefined;
+              const originLabel = resolvedOriginLine(purpose, data.providers);
               const slotTestId = rootId === "assistant" ? "overview-slot-assistant" : rootId === "agent.new" ? "overview-slot-coding" : "overview-slot-background";
               const body = (
                 <>
@@ -480,6 +482,9 @@ function ModelConfigurationForManager({
               );
             })}
           </div>
+          {canSwitchAll(data) && data.overrides_revision && (
+            <ModelSwitchAllCard manager={manager} revision={data.overrides_revision} onChanged={() => reload()} />
+          )}
         </div>
       )}
 

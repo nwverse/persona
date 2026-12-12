@@ -97,6 +97,8 @@ fun AppearanceSettings(modifier: Modifier = Modifier, agentsDisplay: AgentListDi
         NeedsYouAutoOpenOption(store)
         Spacer(Modifier.height(Tokens.Space.m))
         ReturnKeySendsOption(store)
+        Spacer(Modifier.height(Tokens.Space.m))
+        AssistantTokenSpeedOption(store)
         if (agentsDisplay != null) SeenAgentsOptions(agentsDisplay)
     }
 }
@@ -220,6 +222,22 @@ private fun ReturnKeySendsOption(store: AppStyleStore) {
             onCheckedChange = store::setReturnKeySends,
             modifier = Modifier.testTag("settings-return-key-sends"),
             subtitle = stringResource(R.string.settings_return_key_sends_hint),
+            subtitleLines = Int.MAX_VALUE,
+            titleLines = 3,
+        )
+    }
+}
+
+@Composable
+private fun AssistantTokenSpeedOption(store: AppStyleStore) {
+    val showTokenSpeed by store.assistantTokenSpeed.collectAsState()
+    JGroupItem(GroupPosition.Single) {
+        JSwitchRow(
+            title = stringResource(R.string.settings_assistant_token_speed),
+            checked = showTokenSpeed,
+            onCheckedChange = store::setAssistantTokenSpeed,
+            modifier = Modifier.testTag("settings-assistant-token-speed"),
+            subtitle = stringResource(R.string.settings_assistant_token_speed_hint),
             subtitleLines = Int.MAX_VALUE,
             titleLines = 3,
         )

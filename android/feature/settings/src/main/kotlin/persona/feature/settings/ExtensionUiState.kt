@@ -1280,6 +1280,14 @@ internal class ExtensionViewModel(
      * submits. A new view replaces the page; nothing back draws it again.
      */
     suspend fun press(action: ExtensionViewAction, values: Map<String, String>? = null): ExtensionActionOutcome {
+        action.set?.let { mutations ->
+            mutable.update { state ->
+                val view = state.view
+                val model = view?.model ?: return@update state
+                state.copy(view = view.copy(model = JsonObject(ViewExpr.applySet(model, mutations))))
+            }
+            return ExtensionActionOutcome()
+        }
         // A full extension page may open a validated Persona session or to-do locally without calling ui.action (#14617).
         val open = action.open?.takeIf { it.isNotEmpty() }
         if (open != null) {

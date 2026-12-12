@@ -344,6 +344,7 @@ func TestStuckOfOpenTasks(t *testing.T) {
 		{name: "handed out under an hour ago", edit: func(t *Todo) { t.CreatedAt = now.Add(-50 * time.Minute) }},
 		{name: "its agent stopped long ago", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} },
 			agents: []proto.Session{session(proto.StateIdle, 70*time.Minute)}, want: stuckStopped},
+		{name: "its agent waits for a usage limit reset", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} }, agents: []proto.Session{limitTurn("s1", now.Add(time.Hour), false)}},
 		{name: "its agent was closed", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} }, want: stuckStopped},
 		{name: "working with no progress for over an hour", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} },
 			agents: []proto.Session{session(proto.StateWorking, 65*time.Minute)}, want: stuckNoProgress},
@@ -395,8 +396,7 @@ func TestStuckOfOpenTasks(t *testing.T) {
 	}
 }
 
-// An open supervised task with no Agent progress for over an hour wakes its supervisor, then the main conversation
-// 30 minutes later; parking it until a time still to come ends the stretch and wakes nobody.
+// An open supervised task with no Agent progress for over an hour wakes its supervisor, then the main conversation 30 minutes later; parking it until a time still to come ends the stretch and wakes nobody.
 func TestStuckWatchWakesForASilentOpenTaskThenEscalates(t *testing.T) {
 	s, _ := newQuietService(t)
 	ctx := context.Background()

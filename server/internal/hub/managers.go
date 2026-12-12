@@ -115,6 +115,9 @@ type managerInfo struct {
 	IntegrationsProjectionV1 bool `json:"integrations_projection_v1,omitempty"`
 	CapabilitiesCatalogV1    bool `json:"capabilities_catalog_v1,omitempty"`
 	FeedTail                 bool `json:"feed_tail,omitempty"`
+	// Report false explicitly so reconnects can withdraw a feature and clients can distinguish older hubs.
+	AssistantSegments       bool `json:"assistant_segments"`
+	AssistantDirectionClear bool `json:"assistant_direction_clear"`
 	// UIPlacementsV1 is this manager's private placement read/write support on its current connection.
 	UIPlacementsV1 bool `json:"ui_placements_v1,omitempty"`
 	// TasksContractsV1 is this manager's active Core Task contract.
@@ -216,6 +219,8 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.TasksDecisionLaterV1 = p.offersTaskDecisionLater()
 			m.TasksSearchV1 = p.offersTaskSearch()
 			m.ExtensionInfoAccessScoped = slices.Contains(p.Capabilities, assistantwire.CapabilityExtensionInfoAccessScoped)
+			m.AssistantSegments = slices.Contains(p.Capabilities, assistantwire.CapabilityAssistantSegments)
+			m.AssistantDirectionClear = slices.Contains(p.Capabilities, assistantwire.CapabilityAssistantDirectionClear)
 			m.UIPlacementsV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityUIPlacementsV1)
 			m.ModuleFeatures = h.managerModuleFeatures(p)
 			m.SessionsContentSearch = slices.Contains(p.Capabilities, devicewire.ContentSearchCapability)

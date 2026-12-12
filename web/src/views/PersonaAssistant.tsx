@@ -450,7 +450,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
           actions={main ? <StartSessionButton compact /> : undefined}
         />
       ) : (
-      <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
+      <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4" data-chat-header>
         {/* a phone's assistant page: "Assistant | Agents" between the same side slots as ChatView's and the Agents page's */}
         {main ? (
           <ShellHeaderSlots page="assistant" onToggleSidebar={onToggleSidebar} end={<><StartSessionButton compact /><IconButton icon="info" label={t("personaassistant.profile")} onClick={() => navigate({ name: "profile" })} /></>} />
