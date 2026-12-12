@@ -11565,6 +11565,26 @@
       "value": "ツールメニュー内"
     },
     {
+      "name": "conversation_layout_sample_model",
+      "value": "サンプルモデル"
+    },
+    {
+      "name": "conversation_layout_model_hint",
+      "value": "モデル選択の表示位置とスタイルをプレビューできます。使用中のモデルは変わりません。"
+    },
+    {
+      "name": "conversation_layout_full_hint",
+      "value": "モデル名と推論の強度を表示します。"
+    },
+    {
+      "name": "conversation_layout_compact_hint",
+      "value": "「モデル」とだけ表示します。"
+    },
+    {
+      "name": "conversation_layout_restore_style",
+      "value": "標準のスタイルに戻す"
+    },
+    {
       "name": "conversation_layout_model_style",
       "value": "モデル選択の表示"
     },

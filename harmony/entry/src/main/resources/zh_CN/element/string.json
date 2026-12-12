@@ -11565,6 +11565,26 @@
       "value": "工具菜单中"
     },
     {
+      "name": "conversation_layout_sample_model",
+      "value": "示例模型"
+    },
+    {
+      "name": "conversation_layout_model_hint",
+      "value": "预览模型选择器，设置显示位置和样式。不会更换当前模型。"
+    },
+    {
+      "name": "conversation_layout_full_hint",
+      "value": "显示模型名称和推理强度。"
+    },
+    {
+      "name": "conversation_layout_compact_hint",
+      "value": "仅显示“模型”二字。"
+    },
+    {
+      "name": "conversation_layout_restore_style",
+      "value": "恢复默认样式"
+    },
+    {
       "name": "conversation_layout_model_style",
       "value": "模型选择器样式"
     },

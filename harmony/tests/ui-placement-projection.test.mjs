@@ -263,6 +263,32 @@ function modelRead(leaf = {}, choices = [modelChoices]) {
   return { ...read, entryPresentation: true, recommendation: { ...nativeRecommendation, entry_choices: choices } };
 }
 
+test('both negotiated Harmony windows preview, switch and restore the model without editing slots or other scopes', () => {
+  const choices = ['harmony:compact', 'harmony:regular'].map(scope => ({ ...modelTarget, scope,
+    variants: ['full', 'compact'], visibilities: ['pinned', 'more', 'hidden'] }));
+  for (const form of ['compact', 'regular']) {
+    const scope = 'harmony:' + form, target = { ...modelTarget, scope };
+    const read = modelRead({}, choices);
+    read.layout.overrides = [placement(scope, composerID, [{ id: model, visibility: 'more', variant: 'compact' }]),
+      placement('web:regular', composerID, [{ id: model, variant: 'full', slot: 'bottom-bar' }])];
+    const editor = composerModelEditor(read, form);
+    assert.deepEqual(editor.choices, ['full', 'compact', 'restore']);
+    assert.equal(editor.variant, composerModelVariant(conversationActionLayout(read, form, 'composer')));
+    assert.equal(editor.variant, 'compact');
+    assert.deepEqual(composerModelVariantPatch(read, form, 'full').operations, [{ op: 'set_entry_variant', target, variant: 'full' }]);
+    const clear = { op: 'clear_override', target, leaf: 'entry_variant' };
+    assert.deepEqual(composerModelVariantPatch(read, form, 'restore').operations, [clear]);
+    assert.deepEqual(conversationPlacementReset(read, form, 'composer').operations, [
+      { op: 'clear_override', target, leaf: 'visibility' }, clear,
+    ]);
+    read.layout.overrides.shift();
+    assert.deepEqual(composerModelEditor(read, form), { variant: 'full', choices: ['full', 'compact'] });
+    assert.equal(conversationPlacementReset(read, form, 'composer'), undefined);
+  }
+  const narrowed = modelRead({ variant: 'compact' }, [{ ...modelTarget, variants: ['full'] }]);
+  assert.equal(composerModelVariantPatch(narrowed, 'compact', 'restore'), undefined);
+});
+
 test('entry choices inherit per leaf in scope order, independent of recommendation order', () => {
   const region = { id: composerID, entries: [model, attach], variants: [] };
   const global = { ...modelTarget, scope: 'global', slots: ['inline'], variants: ['full'], visibilities: ['pinned'] };

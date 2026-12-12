@@ -11565,6 +11565,26 @@
       "value": "In the tool menu"
     },
     {
+      "name": "conversation_layout_sample_model",
+      "value": "Sample model"
+    },
+    {
+      "name": "conversation_layout_model_hint",
+      "value": "Preview the picker and choose where it appears. This won’t change your model."
+    },
+    {
+      "name": "conversation_layout_full_hint",
+      "value": "Shows the model name and effort level."
+    },
+    {
+      "name": "conversation_layout_compact_hint",
+      "value": "Shows only the Model label."
+    },
+    {
+      "name": "conversation_layout_restore_style",
+      "value": "Restore default style"
+    },
+    {
       "name": "conversation_layout_model_style",
       "value": "Model picker style"
     },

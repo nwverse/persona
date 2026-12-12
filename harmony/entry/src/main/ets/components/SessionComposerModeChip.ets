@@ -8,6 +8,7 @@ import { Haptics } from '../platform/Haptics';
 import { SpeedOption } from '../core/ModelSpeed';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { AssistantModelSheet } from './AssistantModelSheet';
+import { ComposerModelLabel } from './ComposerModelLabel';
 
 @ComponentV2
 export struct SessionComposerModeChip {
@@ -74,13 +75,8 @@ export struct SessionComposerModeChip {
     return ['auto', 'low', 'medium', 'high', 'xhigh', 'max'].includes(key) ? tr(key) : key;
   }
 
-  private pickerLabel(): string {
-    if (this.compact) return tr('model');
+  private modelLabel(): string {
     return this.modes.modelName(this.model) || (this.modes.usesAssistantPicker(this.model) ? tr('model') : '');
-  }
-
-  private effortLabel(): string {
-    return this.compact ? '' : this.level(this.modes.currentEffort(this.model));
   }
 
   private description(): string {
@@ -283,25 +279,8 @@ export struct SessionComposerModeChip {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .flexShrink(1)
           } else {
-            if (this.pickerLabel()) {
-              Text(this.pickerLabel())
-                .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontWeight(FontWeight.Medium)
-                .fontColor(Colors.ink)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .flexShrink(1)
-            }
-            if (this.effortLabel()) {
-              Text(this.effortLabel())
-                .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('label'))
-                .maxFontScale(Tokens.typeMaxScale('label'))
-                .fontColor(Colors.secondary)
-                .maxLines(1)
-            }
+            ComposerModelLabel({ compact: this.compact, name: this.modelLabel(), effort: this.level(this.modes.currentEffort(this.model)) })
+              .flexShrink(1)
             if (this.modes.pendingEffort(this.model)) SymbolGlyph($r('sys.symbol.clock')).fontSize('12vp').fontColor([Colors.secondary])
           }
         }.constraintSize({ maxWidth: '100%' }).justifyContent(FlexAlign.End)
