@@ -99,6 +99,12 @@ if args == ['tool', 'dist', 'list']:
         self.tool("go", fixture)
         self.tool("npm", fixture)
 
+    def assert_fast_gzip(self, path, expected_hash):
+        data = path.read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), expected_hash)
+        self.assertEqual(data[8], 4, f"{path.name} should use the fastest gzip level (XFL)")
+        return gzip.decompress(data)
+
     def test_project_main_and_fixed_compile_candidate(self):
         self.build_fixture()
         resolve_work = self.root/"resolve"
@@ -144,10 +150,11 @@ if args == ['tool', 'dist', 'list']:
                          (selected["commit"], "web-dev-fixture", 202611130001))
         for files in (manifest["files"], *manifest["nodes"].values(), *manifest["programs"].values()):
             for entry in files.values():
-                archive = (artifacts / entry["name"]).read_bytes()
-                self.assertEqual(entry["size"], len(archive))
-                self.assertEqual(entry["sha256"], hashlib.sha256(archive).hexdigest())
-                self.assertEqual(entry["binary_sha256"], hashlib.sha256(gzip.decompress(archive)).hexdigest())
+                archive = artifacts / entry["name"]
+                self.assertEqual(entry["size"], archive.stat().st_size)
+                unpacked = self.assert_fast_gzip(archive, entry["sha256"])
+                self.assertEqual(unpacked, (work / archive.stem).read_bytes())
+                self.assertEqual(entry["binary_sha256"], hashlib.sha256(unpacked).hexdigest())
         commands = [json.loads(line) for line in self.trace.read_text().splitlines()]
         self.assertFalse(any("test" in args or "vet" in args for _, args in commands))
         self.git("branch", "-m", "other")
@@ -427,8 +434,12 @@ pathlib.Path({str(resumed)!r}).touch()
         manifest = webdev.verify(snapshots[-1])
         self.assertEqual(manifest["databases"], 1)
         self.assertEqual(json.loads((snapshots[-1]/"effective-databases.json").read_text()),["effective-fixture-database"])
-        self.assertIn("personad",manifest["programs"])
-        with tarfile.open(snapshots[-1]/"files.tar.gz") as archive:
+        program = manifest["programs"]["personad"]
+        unpacked = self.assert_fast_gzip(snapshots[-1] / program["file"], manifest["files"][program["file"]])
+        self.assertEqual(unpacked, Path(request["executables"]["personad"]).read_bytes())
+        self.assertEqual(hashlib.sha256(unpacked).hexdigest(), program["sha256"])
+        history = self.assert_fast_gzip(snapshots[-1] / "files.tar.gz", manifest["files"]["files.tar.gz"])
+        with tarfile.open(fileobj=io.BytesIO(history), mode="r:") as archive:
             self.assertEqual(archive.extractfile("root-0/data/history.txt").read(), b"synthetic history")
             self.assertEqual(archive.extractfile("root-0/secret.key").read(), b"fixture-key")
             self.assertEqual(archive.extractfile("root-0/web/index.html").read(), b"saved web override")

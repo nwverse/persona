@@ -389,6 +389,15 @@ def stream_digest(stream, on_read=None):
     return h.hexdigest()
 
 
+def compress_program(source, archive):
+    checksum = hashlib.sha256()
+    with gzip.open(archive, "wb", compresslevel=zlib.Z_BEST_SPEED) as dst:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            checksum.update(chunk)
+            dst.write(chunk)
+    return checksum.hexdigest()
+
+
 def write_json(path, value):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, indent=2)
@@ -580,10 +589,10 @@ def build_artifacts(request, progress):
             run([sys.executable, str(root / "macsign.py"), "binary", str(binary), str(installed),
                  str(runtime), program, "--fallback", str(hub)])
         archive = artifacts / (binary.name + ".gz")
-        with binary.open("rb") as src, gzip.open(archive, "wb") as dst:
-            shutil.copyfileobj(src, dst)
+        with binary.open("rb") as src:
+            native = compress_program(src, archive)
         entry = {"name": archive.name, "size": archive.stat().st_size,
-                 "sha256": digest(archive), "binary_sha256": digest(binary)}
+                 "sha256": digest(archive), "binary_sha256": native}
         if program == "personad":
             manifest["files"][platform] = entry
         elif program == "persona-node":
@@ -1571,7 +1580,7 @@ def archive_history(scope, excluded, target, progress):
     by_name = {}
     links = {}
     root_paths = {f"root-{i}": str(root).rstrip("/") + "/" for i, root in enumerate(scope.roots)}
-    with tarfile.open(target, "w:gz", dereference=False, copybufsize=1024 * 1024) as archive:
+    with tarfile.open(target, "w:gz", compresslevel=zlib.Z_BEST_SPEED, dereference=False, copybufsize=1024 * 1024) as archive:
         for path, name, _ in history_entries(scope, excluded, declared):
             info = archive.gettarinfo(str(path), name)
             if info is None:
@@ -1735,12 +1744,7 @@ def archive_programs(sources, temporary, manifest):
         else:
             if compare_host:
                 source.seek(0)
-            with gzip.open(artifact, "wb") as dst:
-                checksum = hashlib.sha256()
-                for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                    checksum.update(chunk)
-                    dst.write(chunk)
-                native = checksum.hexdigest()
+            native = compress_program(source, artifact)
             manifest["files"][artifact.name] = digest(artifact)
         if program_stamp(source) != stamp:
             raise ValueError("installed program changed during backup")
