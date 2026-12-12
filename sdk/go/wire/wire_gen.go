@@ -2508,6 +2508,49 @@ const (
 // ChartKinds are the values of ChartKind, in order.
 var ChartKinds = []string{"bar", "line", "area", "candlestick", "donut", "pie"}
 
+// ChartSeriesKind: A series' own kind in a bar, line or area chart (UI version 17).
+// A value this side does not know keeps its raw string and is not Valid.
+type ChartSeriesKind string
+
+const (
+	ChartSeriesKindBar  ChartSeriesKind = "bar"
+	ChartSeriesKindLine ChartSeriesKind = "line"
+	ChartSeriesKindArea ChartSeriesKind = "area"
+)
+
+// ChartSeriesKinds are the values of ChartSeriesKind, in order.
+var ChartSeriesKinds = []ChartSeriesKind{ChartSeriesKindBar, ChartSeriesKindLine, ChartSeriesKindArea}
+
+// Valid reports whether v is one of ChartSeriesKinds.
+func (v ChartSeriesKind) Valid() bool {
+	switch v {
+	case ChartSeriesKindBar, ChartSeriesKindLine, ChartSeriesKindArea:
+		return true
+	}
+	return false
+}
+
+// ChartAxis: A chart's value axis (UI version 17): left (the default) or right.
+// A value this side does not know keeps its raw string and is not Valid.
+type ChartAxis string
+
+const (
+	ChartAxisLeft  ChartAxis = "left"
+	ChartAxisRight ChartAxis = "right"
+)
+
+// ChartAxises are the values of ChartAxis, in order.
+var ChartAxises = []ChartAxis{ChartAxisLeft, ChartAxisRight}
+
+// Valid reports whether v is one of ChartAxises.
+func (v ChartAxis) Valid() bool {
+	switch v {
+	case ChartAxisLeft, ChartAxisRight:
+		return true
+	}
+	return false
+}
+
 // CandleRising: A candlestick's rising candle: green (the default) or red, as the market writes it; the falling one
 // is the other.
 const (
@@ -2791,11 +2834,17 @@ type Component struct {
 	// donut: the words in the hole (a total).
 	Center string `json:"center,omitempty"`
 	// candlestick: the color of a rising candle.
-	Rising  string        `json:"rising,omitempty"`
-	Stats   []Stat        `json:"stats,omitempty"`
-	Columns []TableColumn `json:"columns,omitempty"`
-	Rows    [][]string    `json:"rows,omitempty"`
-	Caption string        `json:"caption,omitempty"`
+	Rising string `json:"rising,omitempty"`
+	// bar, line and area: dashed target or reference lines across the plot.
+	ReferenceLines []ChartReferenceLine `json:"reference_lines,omitempty"`
+	// bar, line and area: shaded ranges (a normal range) under the data.
+	ReferenceBands []ChartReferenceBand `json:"reference_bands,omitempty"`
+	// The unit of the right axis, when a series is on it; unit is the left axis's. Series on one axis share its unit.
+	RightUnit string        `json:"right_unit,omitempty"`
+	Stats     []Stat        `json:"stats,omitempty"`
+	Columns   []TableColumn `json:"columns,omitempty"`
+	Rows      [][]string    `json:"rows,omitempty"`
+	Caption   string        `json:"caption,omitempty"`
 	// Whether the person can sort rows by a column locally.
 	Sortable bool `json:"sortable,omitempty"`
 	// Optional styles tied to the original row and column indexes.
@@ -4000,6 +4049,28 @@ type ChartSeries struct {
 	Tone   string       `json:"tone,omitempty"`
 	Points []ChartPoint `json:"points"`
 	Color  string       `json:"color,omitempty"`
+	// bar, line and area charts: this series' own kind; the chart's kind when left out.
+	Kind ChartSeriesKind `json:"kind,omitempty"`
+	// bar, line and area charts: the value axis of this series; left when left out.
+	Axis ChartAxis `json:"axis,omitempty"`
+}
+
+// ChartReferenceLine: A dashed line at a value on one axis (UI version 17): a goal, a limit.
+type ChartReferenceLine struct {
+	Value float64   `json:"value"`
+	Label string    `json:"label,omitempty"`
+	Tone  string    `json:"tone,omitempty"`
+	Axis  ChartAxis `json:"axis,omitempty"`
+}
+
+// ChartReferenceBand: A shaded range from one value to a higher one on one axis (UI version 17): a normal range. It
+// does not stretch the axis.
+type ChartReferenceBand struct {
+	From  float64   `json:"from"`
+	To    float64   `json:"to"`
+	Label string    `json:"label,omitempty"`
+	Tone  string    `json:"tone,omitempty"`
+	Axis  ChartAxis `json:"axis,omitempty"`
 }
 
 // ChartPoint: A value at a label (a day, a model); display is how to write it ("¥1.20"), else the app writes value
@@ -4013,6 +4084,8 @@ type ChartPoint struct {
 	Low     *float64 `json:"low,omitempty"`
 	Close   *float64 `json:"close,omitempty"`
 	Volume  *float64 `json:"volume,omitempty"`
+	// No reading at this label (UI version 17): a gap, not a zero. value is then 0 and not drawn.
+	Missing bool `json:"missing,omitempty"`
 }
 
 type Stat struct {
@@ -5441,12 +5514,14 @@ type ConnectorManifest struct {
 	// assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
 	// among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
 	// action whose name sends, pays, deletes or touches credentials is refused.
-	WritePolicies   []ConnectorWritePolicy `json:"write_policies,omitempty"`
-	PollSeconds     int                    `json:"poll_seconds,omitempty"`
-	Kinds           []string               `json:"kinds,omitempty"`
-	ArchiveSources  []string               `json:"archive_sources,omitempty"`
-	MetaDescription string                 `json:"meta_description,omitempty"`
-	CLI             string                 `json:"cli,omitempty"`
+	WritePolicies  []ConnectorWritePolicy `json:"write_policies,omitempty"`
+	PollSeconds    int                    `json:"poll_seconds,omitempty"`
+	Kinds          []string               `json:"kinds,omitempty"`
+	ArchiveSources []string               `json:"archive_sources,omitempty"`
+	// Optional current history read mode, for example local or ephemeral; runtime information, not a capability.
+	HistoryFill     string `json:"history_fill,omitempty"`
+	MetaDescription string `json:"meta_description,omitempty"`
+	CLI             string `json:"cli,omitempty"`
 }
 
 // ConnectorParams: the params of a call without any of its own (status, tools.list, actions.list, inbox.collect,
@@ -6578,18 +6653,31 @@ type ConnectorHistoryParams struct {
 	Limit        int    `json:"limit,omitempty"`
 }
 
-// ConnectorHistoryPage: archive.history's answer, messages oldest first. older is the cursor to go further back and
-// more says there is older history. Read in this order, since a paced or unreadable page is empty with more false
-// too: pace asks the hub to wait or stop and never means the start; unreadable: the account can no longer read the
-// conversation (left, dissolved, not found), permanent, with no messages, not an error; otherwise more false (or no
-// messages) is the start of the conversation.
+// ConnectorHistoryPage: archive.history returns messages oldest first. Pace takes precedence. A deferral suppresses
+// unreadable search recovery. A deferred range waits for a mode change or manual requeue unless retry requests
+// bounded repeats at the same cursor. Positive remaining estimates unresolved positions. Fill reports the read mode.
+// For an empty history_around_incomplete response, proven_lo and proven_hi certify one continuous, fully deleted
+// inclusive interval containing the requested anchor. An empty page with more and an advancing older cursor crosses
+// deleted positions, including a history_cursor_unknown deferral without retry. An empty backward page without a
+// cursor retains the legacy start signal.
 type ConnectorHistoryPage struct {
 	Messages   []ConnectorArchiveMessage `json:"messages,omitempty"`
 	Older      string                    `json:"older,omitempty"`
 	Newer      string                    `json:"newer,omitempty"`
 	More       bool                      `json:"more,omitempty"`
 	Unreadable bool                      `json:"unreadable,omitempty"`
-	Pace       *ConnectorPace            `json:"pace,omitempty"`
+	// The range cannot be read in the current history mode; the caller keeps its cursor and does not mark the
+	// conversation done.
+	Deferred bool `json:"deferred,omitempty"`
+	// Stable machine code for a deferred page, for example local_gap.
+	DeferredReason string `json:"deferred_reason,omitempty"`
+	// The history read mode that produced this page, when reported.
+	Fill      string         `json:"fill,omitempty"`
+	Retry     bool           `json:"retry,omitempty"`
+	Remaining int64          `json:"remaining,omitempty"`
+	ProvenLo  *int64         `json:"proven_lo,omitempty"`
+	ProvenHi  *int64         `json:"proven_hi,omitempty"`
+	Pace      *ConnectorPace `json:"pace,omitempty"`
 }
 
 // ConnectorPace: how fast the program may be read: retry_after_ms is ask again no sooner (a rate limit), stop is wait
@@ -7101,6 +7189,10 @@ type ChannelMessage struct {
 	ChatID string `json:"chat_id,omitempty"`
 	// Kind of chat the message came from (direct, group, or topic), when known.
 	ChatKind string `json:"chat_kind,omitempty"`
+	// How many members chat_id has, the owner included, when the channel knows; omitted or 0 is unknown. The hub derives
+	// a public mention's tone card setting from it (docs/assistant/tone-cards.md): a group of at most 10 can be
+	// familiar.
+	ChatMembers int `json:"chat_members,omitempty"`
 	// Opaque topic or thread identifier within chat_id for conversation routing.
 	TopicID string `json:"topic_id,omitempty"`
 	// Context the extension gathered for this request, such as nearby chat history. It is data, not owner-authored
@@ -13422,6 +13514,8 @@ var newDef = map[string]func() any{
 	"Badge":                           func() any { return new(Badge) },
 	"Choice":                          func() any { return new(Choice) },
 	"ChartSeries":                     func() any { return new(ChartSeries) },
+	"ChartReferenceLine":              func() any { return new(ChartReferenceLine) },
+	"ChartReferenceBand":              func() any { return new(ChartReferenceBand) },
 	"ChartPoint":                      func() any { return new(ChartPoint) },
 	"Stat":                            func() any { return new(Stat) },
 	"ActionResult":                    func() any { return new(ActionResult) },

@@ -79,11 +79,14 @@ type sessionState struct {
 	OriginKnown       bool   `json:"origin_known,omitempty"`        // manager explicitly decided origin; false on pre-upgrade records
 	ConfigDir         string `json:"config_dir,omitempty"`
 	Cwd               string `json:"cwd"`
-	TaskID            string `json:"task_id,omitempty"`
-	WorkspaceID       string `json:"workspace_id,omitempty"`
-	WorkspaceHost     string `json:"workspace_host,omitempty"`
-	WorkspaceLabel    string `json:"workspace_label,omitempty"`
-	IsMain            bool   `json:"is_main,omitempty"`
+	// MCPPolicy is the third-party MCP exposure this Agent started with. Nil on a row written before the policy keeps
+	// the legacy inheritance behavior on resume; a non-nil policy is retained across restarts and launcher switches.
+	MCPPolicy      *agentMCPPolicy `json:"mcp_policy,omitempty"`
+	TaskID         string          `json:"task_id,omitempty"`
+	WorkspaceID    string          `json:"workspace_id,omitempty"`
+	WorkspaceHost  string          `json:"workspace_host,omitempty"`
+	WorkspaceLabel string          `json:"workspace_label,omitempty"`
+	IsMain         bool            `json:"is_main,omitempty"`
 	// IsLeader attests the conversation is a current direction lead (assistant.leaders) as the
 	// manager decides, symmetric with IsMain. It gates the manager's idle/turn-end compaction
 	// state on the node; a request that merely carries an idle_compaction policy cannot set it.
@@ -377,6 +380,9 @@ func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 	if v.StartedAt.IsZero() {
 		v.StartedAt = previous.StartedAt
 	}
+	if v.MCPPolicy == nil {
+		v.MCPPolicy = cloneAgentMCPPolicy(previous.MCPPolicy)
+	}
 }
 
 // observationOnly: a record holding nothing but an ultracode observation, as a node of #3782 wrote for a session the
@@ -504,6 +510,7 @@ func (s *stateFile) restoreLaunch(id string, prev sessionState, had bool, launch
 		prev.keepLaunchMetadata(v)
 		v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort = prev.Launcher, prev.Model, prev.ModelFingerprint, prev.ModelEffort
 		v.Cwd, v.StartedAt, v.PlanThen, v.EngineRuntime = prev.Cwd, prev.StartedAt, prev.PlanThen, prev.EngineRuntime
+		v.MCPPolicy = cloneAgentMCPPolicy(prev.MCPPolicy)
 	} else {
 		v.Launcher, v.Model, v.ModelFingerprint = launcher, "", ""
 	}
@@ -535,6 +542,7 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 		cur.Launcher, cur.Model, cur.ModelFingerprint, cur.ModelEffort = v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort
 		cur.Cwd, cur.StartedAt, cur.PlanThen, cur.Pane, cur.PendingSwitch = v.Cwd, v.StartedAt, v.PlanThen, v.Pane, v.PendingSwitch
 		cur.EngineHistory, cur.PendingHandoff = v.EngineHistory, v.PendingHandoff // a switch to another engine (engine_switch.go)
+		cur.MCPPolicy = cloneAgentMCPPolicy(v.MCPPolicy)
 		cur.EngineRuntime = v.EngineRuntime
 		cur.RemoteAgent = cur.RemoteAgent || v.RemoteAgent
 		if len(v.SegmentInputs) > 0 {

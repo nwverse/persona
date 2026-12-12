@@ -439,6 +439,11 @@ samples live in `schema/wire/model-switch-all.schema.json` and `spec/fixtures/mo
 - `GET /api/v1/model-config/conversation-picks` lists the conversations with a model of their own (`role`
   `main`, `supervisor` or `other`, `picked_at`, `launcher_change`, `other_engine`) and the scheduled tasks with
   their own model fields, so a client can show what following the defaults would mean before the switch.
+- **Clients.** The web offers it on the Everyday models card (`web/e2e/switch-all-models.mjs`). Android offers it in
+  Settings › Model configuration under what runs now (`ModelSwitchAllPage.kt`, shots in `ModelSwitchAllShotsTest`).
+  Both show the hub's changes and skipped rows before applying, keep every option off by default, read the catalog again
+  after a `409` so the next preview carries the new revision, and say a failed Undo where Undo was, taking Undo away
+  when the receipt expired (`410`) or the rows changed since (`409`). An older Hub or Manager hides the entry.
 
 ### Direction pins
 
@@ -478,8 +483,10 @@ default) hands such a conversation off on its next message instead (`server/inte
 - A handoff that cannot begin, or ends without taking over, is not tried again for the same launcher for 30 minutes;
   the conversation stays on its agent, where its queued messages go. A move of the defaults to another launcher is
   tried at once.
-- With the setting on, Switch all models with `follow_defaults` lists a conversation on another kind of agent in
-  `conversations` (`other_engine: true`) instead of skipping it, and marks it to follow.
+- With the setting on and conversation segments enabled, Switch all models with `follow_defaults` lists a
+  conversation on another kind of agent in `conversations` (`other_engine: true`) instead of skipping it, and marks it
+  to follow. With segments off no handoff could start, so it stays skipped as `keeps_its_agent`, as with the setting off
+  (`Service.followHandoffOn` answers both).
 - A conversation already switched by hand (a later segment) keeps the agent it was switched to.
 
 ## Editing and inheritance
