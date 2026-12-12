@@ -150,6 +150,13 @@ func TestCodexAssistantRestartWaitsForWriter(t *testing.T) {
 }
 
 func TestCodexAssistantExternalWriterIsRefused(t *testing.T) {
+	for _, method := range []string{"assistant.send", "session.send"} {
+		t.Run(method, func(t *testing.T) { testCodexAssistantExternalWriterIsRefused(t, method) })
+	}
+}
+
+func testCodexAssistantExternalWriterIsRefused(t *testing.T, method string) {
+	t.Helper()
 	n, trace, cwd := lockingCodexAssistant(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -175,8 +182,13 @@ func TestCodexAssistantExternalWriterIsRefused(t *testing.T) {
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Fatal(err)
 	}
+	params := map[string]any{"session_id": id, "client_msg_id": "writer-refused", "launcher": "codex", "origin_known": true, "text": "An undelivered turn"}
+	if method == "session.send" {
+		params["owner_input"] = true
+		params["images"] = []proto.Image{{Mime: "image/png", Data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jB9sAAAAASUVORK5CYII="}}
+	}
 	start := time.Now()
-	_, err = n.assistantSend(ctx, id, cwd, "codex", "undelivered turn", nil, "", "")
+	_, err = requestCtx(t, ctx, n, method, params)
 	elapsed := time.Since(start)
 	if elapsed >= 5*time.Second {
 		t.Fatalf("external writer refusal took %v", elapsed)

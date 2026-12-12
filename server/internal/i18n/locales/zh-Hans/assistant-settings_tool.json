@@ -1,4 +1,6 @@
 {
+  "title_web_sans": "网页共享界面字体",
+  "title_web_mono": "网页共享代码字体",
   "title_promise_check": "检查后续承诺",
   "change_promise_check": "「检查后续承诺」：{before} → {after}",
   "title_auto_fresh_segment": "自动开启新的对话分段",
@@ -117,7 +119,9 @@
   "title_interject_background": "回复中收到新消息",
   "change_interject_background": "「回复中收到新消息」：{before} → {after}",
   "title_claude_interactive": "用交互式 Claude Code 运行 Claude 对话",
+  "title_follow_defaults_across_agents": "默认模型换成另一种 Agent 时交接对话",
   "change_claude_interactive": "「用交互式 Claude Code 运行 Claude 对话」：{before} → {after}",
+  "change_follow_defaults_across_agents": "「默认模型换成另一种 Agent 时交接对话」：{before} → {after}",
   "title_load_all_tools": "一开始就加载 Persona 的全部工具",
   "change_load_all_tools": "「一开始就加载 Persona 的全部工具」：{before} → {after}",
   "title_tool_folding": "将低频 MCP 工具折叠到搜索之后",

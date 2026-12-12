@@ -166,6 +166,9 @@ type sessionState struct {
 	// GuestKind is a guest conversation's kind: "" for an extension's, guestMeeting for a meeting's room
 	// (assistant_guest.go), whose every process loads none of the owner's setup either.
 	GuestKind string `json:"guest_kind,omitempty"`
+	// GuestWebRead records whether a meeting room guest was explicitly granted WebFetch in addition to
+	// WebSearch by the hub. Absent or false keeps meeting rooms on WebSearch only.
+	GuestWebRead *bool `json:"guest_web_read,omitempty"`
 	// GuestRoomID records the deterministic new_session_id pre-registered by the manager for a meeting room running
 	// on a guest-isolated runtime under a runtime-owned session ID, so MCP calls resolve the room from turn 1.
 	GuestRoomID string `json:"guest_room_id,omitempty"`
@@ -908,6 +911,10 @@ func (s *stateFile) put(id string, v sessionState) bool {
 			v.GuestKind = k
 		} else if old.GuestKind != "" {
 			v.GuestKind = old.GuestKind
+		}
+		if old.GuestWebRead != nil {
+			wr := *old.GuestWebRead
+			v.GuestWebRead = &wr
 		}
 		if old.GuestRoomID != "" {
 			v.GuestRoomID = old.GuestRoomID

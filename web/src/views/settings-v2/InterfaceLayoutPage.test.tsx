@@ -54,6 +54,7 @@ import {
   uIPlacementScope,
   uIPlacementVariantID,
   type UIPlacementBucket,
+  type UIPlacementID,
   type UIPlacementOp,
   type UIPlacementOwnerRef,
   type UIPlacementPatch,
@@ -69,12 +70,14 @@ import {
   WORKBENCH_REGIONS,
 } from "./interface-layout-catalog";
 import {
+  buildAdoptAndReorderOps,
   buildAdoptEntryOps,
   buildCopyScopeBatch,
   buildReorderOps,
   buildResetRegionOps,
   buildSetVariantOp,
   resolveEffectiveScope,
+  resolvePrivateSavedPromptsRegion,
   resolveWorkbenchRegion,
 } from "./interface-layout-model";
 import { layoutHistoryStore } from "./interface-layout-history";
@@ -498,6 +501,58 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     ]);
   });
 
+  it("adopts only the edited item or the bindings needed for a drop, even among other recommendations", () => {
+    const snapshot = makeSnapshot();
+    const region = uIPlacementRegionID("core/conversation.header");
+    const files = uIPlacementID("core/conversation.files");
+    const share = uIPlacementID("core/conversation.share");
+    const find = uIPlacementID("core/conversation.find");
+    const order = [TASKS_ID, share, find, files];
+    const pending = [share, find];
+    const move = (id: UIPlacementID, before_id: UIPlacementID) => ({
+      op: "move_before", target: { region_id: region, id }, before_id,
+    });
+    expect(buildAdoptAndReorderOps(snapshot, region, order, pending, share, TASKS_ID)).toEqual([
+      ...buildAdoptEntryOps(snapshot, region, share), move(share, TASKS_ID),
+    ]);
+    expect(buildAdoptAndReorderOps(snapshot, region, order, pending, TASKS_ID, share, "after")).toEqual([
+      ...buildAdoptEntryOps(snapshot, region, share), move(share, TASKS_ID),
+    ]);
+    expect(buildAdoptAndReorderOps(snapshot, region, order, pending, share, files, "after")).toEqual([
+      ...buildAdoptEntryOps(snapshot, region, share), move(files, share), move(TASKS_ID, files),
+    ]);
+    expect(buildAdoptAndReorderOps(snapshot, region, order, pending, files, TASKS_ID)).toEqual([move(files, TASKS_ID)]);
+    expect(buildAdoptAndReorderOps(snapshot, region, order, pending, share, TASKS_ID, "after")).toEqual([]);
+  });
+
+  it("ignores cleared visibility stubs without hiding real region overrides or private edits", () => {
+    const scope = uIPlacementScope("web:regular");
+    const region = WORKBENCH_REGIONS.find((item) => item.id === "core/conversation.header")!;
+    const stub = { id: TASKS_ID, future: "preserved" };
+    const bucket: UIPlacementBucket = { region_id: uIPlacementRegionID(region.id), scope, entries: [stub] };
+    const snapshot = makeSnapshot({ headerRegularOverrides: [bucket] });
+    const resolve = () => resolveWorkbenchRegion(region, snapshot, scope, "regular");
+    expect(resolve().modified).toBe(false);
+    expect(resolve().items.find(({ item }) => item.id === TASKS_ID)?.overridden).toBe(false);
+    expect(buildResetRegionOps(bucket.region_id, snapshot, scope, new Set([TASKS_ID]))).toEqual([]);
+    for (const leaf of [{ order: [TASKS_ID] }, { limit: 0 }, { variant: uIPlacementVariantID("default") }]) {
+      snapshot.layout.overrides = [{ ...bucket, ...leaf }];
+      expect(resolve().modified).toBe(true);
+    }
+    const id = savedPromptPlacementID("example");
+    const manager = uIPlacementManagerID("assistant-a");
+    const prompt = { region_id: COMPOSER_SAVED_PROMPTS_REGION, scope };
+    const baseline = [{ ...prompt, entries: [{ id, visibility: "more" as const, binding: { hosts: ["web"] } }] }];
+    snapshot.layout.owner = { ...OWNER, kind: "assistant_private", manager_id: manager };
+    snapshot.layout.baseline = baseline;
+    snapshot.recommendation.baseline = baseline;
+    snapshot.layout.overrides = [{ ...prompt, entries: [{ id }] }];
+    const resolvePrivate = () => resolvePrivateSavedPromptsRegion(snapshot, scope, { manager, rows: [] }, manager);
+    expect(resolvePrivate()).toMatchObject({ modified: false, items: [{ id, overridden: false }] });
+    snapshot.layout.overrides = [{ ...prompt, entries: [{ id, visibility: "hidden" }] }];
+    expect(resolvePrivate()).toMatchObject({ modified: true, items: [{ id, overridden: true }] });
+  });
+
   it("resolves Option A scopes, anchored reorder ops, recognized reset ops, adoption ops, and copy batches", () => {
     expect(resolveEffectiveScope("regular", "client")).toBe("web:regular");
     expect(resolveEffectiveScope("compact", "client")).toBe("web:compact");
@@ -782,6 +837,12 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="uil-copy-scope-trigger"]')!.click();
     });
+    expect([...host.querySelectorAll<HTMLElement>("[data-copy-target]")].map((item) => item.dataset.copyTarget).sort()).toEqual([
+      "android:compact", "android:regular", "compact", "harmony:compact", "harmony:regular", "ios:compact", "ios:regular",
+      "macos:regular", "regular", "web:compact", "web:regular",
+    ]);
+    expect(host.querySelector('[data-copy-target="android:regular"]')?.textContent).toBe("Android · All Large Screens");
+    expect(host.querySelector('[data-copy-target="harmony:regular"]')?.textContent).toBe("HarmonyOS · All Large Screens");
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-copy-target="web:compact"]')!.click();
     });
@@ -1649,6 +1710,71 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       },
     ]);
     assertValidWireOp(patches[0].operations[0]!);
+  });
+
+  it("shows automatic placement for a bundled header with no accepted actions or limit", async () => {
+    const snapshot = makeSnapshot();
+    snapshot.layout.baseline = [];
+    await seedLivePlacements(snapshot);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    const card = host.querySelector<HTMLElement>('[data-feed-slot="core/conversation.header"]')!;
+    expect(card.querySelector("[data-limit-value]")?.textContent).toBe("Automatic");
+    expect(card.querySelector("[data-limit-step]:enabled")).toBeNull();
+  });
+
+  it.each([[0, "All → More (0)"], [undefined, "Unlimited"], [3, "3"]] as const)(
+    "shows the actual header limit %s in both editors", async (limit, label) => {
+      const snapshot = makeSnapshot({ withSecondEntry: true });
+      snapshot.layout.baseline[0]!.limit = limit;
+      const { patches } = await seedLivePlacements(snapshot);
+      await act(async () => root.render(<InterfaceLayoutPage />));
+      await flush();
+      const card = host.querySelector<HTMLElement>('[data-feed-slot="core/conversation.header"]')!;
+      expect(card.querySelector("[data-limit-value]")?.textContent).toBe(label);
+      await act(async () => host.querySelector<HTMLElement>('[data-uil-slot="core/conversation.header"]')!.click());
+      await flush();
+      expect(document.querySelector("[data-rpop-limit-value]")?.textContent).toBe(label);
+      const step = limit === 0 ? "inc" : "dec";
+      await act(async () => document.querySelector<HTMLButtonElement>(`[data-rpop-limit-step="${step}"]`)!.click());
+      await flush();
+      expect(patches[0]?.operations).toEqual([expect.objectContaining({ op: "set_limit", limit: limit === undefined ? 6 : 2 })]);
+    },
+  );
+
+  it("keeps chat chrome visibility editable without offering cross-host moves", async () => {
+    const snapshot = makeSnapshot();
+    const region_id = uIPlacementRegionID("core/conversation.chrome");
+    const rail = uIPlacementID("core/conversation.nav-rail");
+    const topics = uIPlacementID("core/conversation.topics-bar");
+    const goal = uIPlacementID("core/conversation.goal-bar");
+    const bucket: UIPlacementBucket = {
+      region_id, scope: uIPlacementScope("global"),
+      entries: [rail, topics].map((id) => ({ id, visibility: "pinned", binding: { hosts: ["web"] } })),
+    };
+    snapshot.layout.baseline.push(bucket);
+    snapshot.layout.overrides.push({ region_id, scope: uIPlacementScope("web:regular"), order: [topics, rail] });
+    snapshot.recommendation.baseline.push({ ...bucket, entries: [
+      ...bucket.entries!, { id: goal, visibility: "pinned", binding: { hosts: ["web"] } },
+    ] });
+    const chrome = WORKBENCH_REGIONS.find((region) => region.id === region_id)!;
+    const resolved = resolveWorkbenchRegion(chrome, snapshot, uIPlacementScope("web:regular"), "regular");
+    expect(resolved.region.containerKind).toBe("content_surface");
+    const { patches } = await seedLivePlacements(snapshot);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    const card = host.querySelector<HTMLElement>(`[data-feed-slot="${region_id}"]`)!;
+    expect(card.querySelector('[draggable="true"], .uil-drag-handle')).toBeNull();
+    expect(card.querySelector<HTMLElement>("[data-deck-row]")?.dataset.deckRow).toBe(rail);
+    expect(buildReorderOps(region_id, [rail, topics], topics, rail)).toEqual([]);
+    expect(buildAdoptAndReorderOps(snapshot, region_id, [rail, topics, goal], [goal], goal, rail)).toEqual([]);
+    await act(async () => host.querySelector<HTMLElement>(`[data-uil-slot="${region_id}"]`)!.click());
+    await flush();
+    const popover = document.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
+    expect(popover.querySelector('[draggable="true"], [data-rpop-move], .uil-rpop-grip')).toBeNull();
+    await act(async () => popover.querySelector<HTMLButtonElement>(`[data-rpop-vis="${rail}:hidden"]`)!.click());
+    await flush();
+    expect(patches[0]?.operations).toEqual([expect.objectContaining({ op: "set_visibility", visibility: "hidden" })]);
   });
 
   async function openHeaderQuickEdit() {
@@ -2587,6 +2713,27 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(savedOverview.at(-1)).toEqual([]);
   });
 
+  it("stops a history rollback when another device has edited the same leaf", async () => {
+    const scope = uIPlacementScope("web:regular");
+    const region_id = uIPlacementRegionID("core/conversation.header");
+    const snapshot = (revision: string, visibility: UIPlacementVisibility) => makeSnapshot({
+      revision, headerRegularOverrides: [{ region_id, scope, entries: [{ id: TASKS_ID, visibility }] }],
+    });
+    const hub = await seedLivePlacements(snapshot("original", "hidden"), () => {
+      hub.setCurrent(snapshot("other-device", "more"));
+      return Response.json({ code: "revision_conflict", reread: true }, { status: 409 });
+    });
+    layoutHistoryStore.captureBeforeAction(scope, { publicOverrides: [] }, "before_restore");
+    const entry = layoutHistoryStore.getEntries(scope)[0]!;
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-history-trigger"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>(`[data-history-restore="${entry.id}"]`)!.click());
+    await flush();
+    expect(hub.patches).toHaveLength(1);
+    expect(publicPlacementsSnapshot()?.layout.revision).toBe("other-device");
+    expect(host.querySelector('[data-testid="uil-conflict-banner"]')).not.toBeNull();
+  });
+
   it("coalesces rapid edits into anti-churn history snapshots, isolates scopes, and rolls back atomically with conflict retry", async () => {
     const scope = uIPlacementScope("web:regular");
     const baseSnap = makeSnapshot({ withSecondEntry: true });
@@ -2722,6 +2869,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush(16);
 
     // Verify rollback succeeded after automatic stale-revision retry and cleared both visibility overrides.
+    expect(patches).toHaveLength(4);
     const lastPatch = patches.at(-1)!;
     expect(lastPatch.revision).toBe("rev-stale-bumped");
     expect(lastPatch.operations).toEqual([
@@ -3053,12 +3201,13 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await act(async () => moveUpBtn.click());
     await flush();
     expect(patches).toHaveLength(1);
-    expect(patches[0].operations[0]).toMatchObject({ op: "adopt_recommendation" });
-    expect(patches[0].operations[1]).toMatchObject({
-      op: "move_before",
-      target: { region_id: "core/message.process-blocks", id: "core/message.work-steps" },
-      before_id: "core/message.turn-sources",
-    });
+    expect(patches[0].operations).toMatchObject([
+      { op: "adopt_recommendation", confirmed: [
+        { target: { id: "core/message.work-steps" }, leaf: "binding" },
+        { target: { id: "core/message.answer-body" }, leaf: "binding" },
+      ] },
+      { op: "move_before", target: { id: "core/message.answer-body" }, before_id: "core/message.work-steps" },
+    ]);
     for (const op of patches[0].operations) assertValidWireOp(op);
   });
 });

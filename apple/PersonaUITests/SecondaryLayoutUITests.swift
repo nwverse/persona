@@ -196,10 +196,7 @@ final class SecondaryLayoutUITests: XCTestCase {
             let app = launch(hub, arguments: ["-tab", "settings"])
             let appearance = element("settings-v2-category-appearance", app)
             if appearance.waitForExistence(timeout: 7) { appearance.tap() }
-            else {
-                XCTAssertTrue(app.openSettingsAdvancedPage(), app.debugDescription)
-                app.settingsAdvancedRow("settings-appearance").tap()
-            }
+            else { app.settingsEntry("settings-appearance").tap() }
             let link = element("settings-conversation-layout", app)
             func visit() throws {
                 tap(link, app)

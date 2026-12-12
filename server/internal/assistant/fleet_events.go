@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -498,15 +499,25 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if !p.WithVisibility {
 			delete(out, "tool_visibility")
 		}
-		if p.WithSOTASurface && p.ToolSet != assistantwire.ToolSetDesktop && p.Assistant && !p.Guest && s.sotaToolSurfaceOn(ctx) && !s.isGuest(ctx, machine, session) &&
-			s.toolFoldingScene(ctx, machine, session, true, false, nil) == toolfold.SceneMain {
+		if p.ToolSet == assistantwire.ToolSetDesktop {
+			return out, true, nil
+		}
+		tools, full := out["tools"].([]proto.Tool)
+		guest := p.Guest || s.isGuest(ctx, machine, session)
+		folding := s.ToolFoldingOn(ctx)
+		compact := p.WithSOTASurface && p.Assistant && !guest && s.sotaToolSurfaceOn(ctx)
+		var scene toolfold.Scene
+		if compact || folding && full {
+			scene = s.toolFoldingScene(ctx, machine, session, p.Assistant, guest, tools)
+		}
+		if compact && scene.SupportsSOTASurface() && p.WithSOTASurfaceScene {
+			s.fleet.telemetry.ApplySOTASurface(ctx, scene, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
+		} else if compact && scene == toolfold.SceneMain {
 			s.fleet.telemetry.ApplyMainSurface(ctx, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
-		} else if tools, ok := out["tools"].([]proto.Tool); ok && p.ToolSet != assistantwire.ToolSetDesktop {
+		} else if full {
 			// Legacy path defers only an assistant non-guest; with tool_folding on toolfold decides per Scene (Agents too).
-			guest := p.Guest || s.isGuest(ctx, machine, session)
 			deferring := p.Assistant && !guest
-			if s.ToolFoldingOn(ctx) {
-				scene := s.toolFoldingScene(ctx, machine, session, p.Assistant, guest, tools)
+			if folding {
 				marked, folded := s.withToolFolding(ctx, session, scene, tools, deferring)
 				out["tools"] = marked
 				if folded {
@@ -548,7 +559,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err != nil {
 			return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true), true, nil
 		}
-		if p.CompactScheduleOnce() && p.Name() == "schedule_followup" && scene == toolfold.SceneMain && !p.Guest() {
+		if p.CompactScheduleOnce() && p.Name() == "schedule_followup" && scene.SupportsSOTASurface() && !p.Guest() {
 			ctx = schedule.WithSOTAOnce(ctx)
 		}
 		ctx = s.mcpWaitContext(ctx, machine, p.CallIDString(), p.WaitUpdates())
@@ -572,6 +583,17 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return res
 			}
 			if rec, room, err := s.roomOf(ctx, machine, p.SessionID()); err == nil && room {
+				if meetingtools.IsAllowedWorkTool(p.Name()) {
+					return meetingtools.DispatchWorkTool(ctx, s.lang(ctx), p.Name(), p.Args(), withOutwardReader, s.toolKB, func(cctx context.Context, name string, args json.RawMessage) proto.ToolResult {
+						var res proto.ToolResult
+						params := map[string]any{"name": name, "args": args}
+						mcpWaitParams(cctx, params)
+						if err := s.appCall(cctx, assistantwire.AppPhone, assistantwire.PhoneCall, params, &res); err != nil {
+							return proto.TextResult(err.Error(), true)
+						}
+						return res
+					}, func(t string) string { return outwardText(true, t) })
+				}
 				return s.roomToolCall(ctx, rec, p.Name(), p.Args())
 			}
 			session := s.guestEffectiveSession(ctx, machine, p.SessionID())

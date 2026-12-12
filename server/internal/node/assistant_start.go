@@ -227,8 +227,8 @@ func (n *Node) spawnAssistantWith(id, cwd, launcher string, resume, spare bool, 
 	}
 	defer done()
 	agent := n.agentOf(launcher)
-	if isGuest, isRoom, _, guestTools, _ := n.guestSessionInfo(id, cwd); isGuest {
-		if checkGuestTools(guestTools) != nil {
+	if isGuest, isRoom, guestKind, guestTools, _ := n.guestSessionInfo(id, cwd); isGuest {
+		if checkGuestToolsForKind(guestKind, guestTools) != nil {
 			if isRoom {
 				return nil, errRoomRecord
 			}
@@ -273,8 +273,9 @@ func (n *Node) claudeAssistantMCPAndToolsFor(id, cwd string, legacyMCP bool, too
 // whole built-in tool set in place of the assistant's list. A guest, a supervision round and an Inbox conversation keep
 // theirs; the MCP servers, permission and deny rules are the same.
 func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet string, inbox bool, mounts assistantwire.AssistantMCPMounts, direct bool) ([]string, bool) {
-	if isGuest, _, _, guestTools, _ := n.guestSessionInfo(id, cwd); isGuest { // assistant_guest.go: nothing else of the below
-		return n.guestMCPAndTools(id, guestTools, legacyMCP), false
+	if isGuest, _, kind, guestTools, _ := n.guestSessionInfo(id, cwd); isGuest { // assistant_guest.go: nothing else of the below
+		st, _ := n.state.get(id)
+		return n.guestMCPAndTools(id, kind, guestTools, meetingWebReadAllowed(kind, st.GuestWebRead), legacyMCP), false
 	}
 	// Per-process MCP config: the assistant-only tools (ask_user, agents_*, lark_*…) and the conversation they act for.
 	env := assistantMCPEnv(id, n.dir)
@@ -327,7 +328,8 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 	if inbox {
 		deny = append(deny, n.inboxSecretDenyRules()...)
 	}
-	deny = append(deny, n.healthDenyRules(cwd)...) // healthdeny.go
+	deny = append(deny, n.healthDenyRules(cwd)...)    // healthdeny.go
+	deny = append(deny, spaceSystemDenyRules(cwd)...) // Space system files stay manager-owned (#29846)
 	if len(deny) > 0 {
 		toolFlags = append(toolFlags, append([]string{"--disallowedTools"}, deny...)...)
 	}
@@ -419,9 +421,9 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	if err := n.checkExternalAssistant(startCtx, id, launcher, execution, spare); err != nil {
 		return nil, err
 	}
-	isGuest, isRoom, _, guestTools, _ := n.guestSessionInfo(id, cwd)
+	isGuest, isRoom, guestKind, guestTools, _ := n.guestSessionInfo(id, cwd)
 	if isGuest {
-		if checkGuestTools(guestTools) != nil {
+		if checkGuestToolsForKind(guestKind, guestTools) != nil {
 			if isRoom {
 				return nil, errRoomRecord // a meeting's room never runs with the assistant's tools
 			}
@@ -470,7 +472,11 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	}
 	compaction := n.assistantCompactionPolicy(launcher, cwd, settings, execution)
 	// The direct prompt profile (direct_prompt.go); never a guest's or a supervision round's process.
-	compaction.direct = directRole(execution.IsMain, execution.SupervisionRole) && !guest && round.toolSet == "" && n.directPrompt(cwd)
+	procOrigin := execution.Origin
+	if procOrigin == "" && !execution.OriginKnown && id != "" {
+		procOrigin = n.assistantOrigin(id)
+	}
+	compaction.direct = directRole(execution.IsMain, execution.SupervisionRole, execution.DirectLeader, procOrigin == originInbox) && !guest && round.toolSet == "" && n.directPrompt(cwd)
 	if hooks == "" && n.launcherOwnSettings(context.Background(), launcher) != "" {
 		compaction.ownSettings = ""
 	}
@@ -543,10 +549,6 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	if !guest {
 		noAskSkills = n.assistantSkillsDir()
 		noAsk = assistantskills.NoAskKey(noAskSkills)
-	}
-	procOrigin := execution.Origin
-	if procOrigin == "" && !execution.OriginKnown && id != "" {
-		procOrigin = n.assistantOrigin(id)
 	}
 	mounts := n.preparedMCPMounts(cwd)
 	mcpFlags, privateMCP := n.claudeAssistantMCPFlags(id, cwd, legacyMCP, round.toolSet, procOrigin == originInbox, mounts, compaction.direct)
