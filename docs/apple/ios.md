@@ -553,7 +553,7 @@ Chat page:
   (at most 12, newest first, read once per opening), the session folder's entries (at most 12, folders first; `listDir`, the web's `/fs`, cached while the list is open),
   then Persona's workspaces (at most 8), then other agents' sessions (at most 8, most recently active first), 40 rows at most, scrolling past 5½ and never
   taller than 40% of the page above the keyboard (`MentionMenu`, `EnvironmentValues.mentionRoom`). In Persona's conversations the conversation's tasks lead the list
-  (`MentionRows.taskRows`, docs/design/DESIGN_SYSTEM.md "Where a message goes"), with a last row counting those left out; the order holds while the list is
+  (`MentionRows.taskRows`, docs/design/DESIGN_SYSTEM.md "Chips, badges, avatars, marks"), with a last row counting those left out; the order holds while the list is
   open and the next typed character ranks again. The cap also takes off what the page keeps besides the footer (`MentionRoom`: a conversation's `FooterRoom`, the
   new conversation page's `PageMentionRoom`). Escape or a swipe down at the list's
   top puts it away until the @word changes; ↑ ↓, Return and Tab move and pick with a hardware keyboard (`MentionKeyStep`, applied by `MentionMenuKeys`, handed the field's keys through
