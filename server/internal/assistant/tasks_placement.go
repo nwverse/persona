@@ -522,7 +522,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			return "", "", errors.New(block.QuotaNote)
 		}
 	}
-	if err := checkHostLauncher(params, fit); err != nil {
+	if err := models.CheckHostLauncher(params, fit); err != nil {
 		return "", "", err
 	}
 	// An agy task that names no host starts on the computer's Antigravity companion where that runs its launcher
