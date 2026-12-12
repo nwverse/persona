@@ -104,6 +104,16 @@ func (d ExecDecl) catalogView(machine string, lang i18n.Lang) []assistantwire.La
 
 func (d ExecDecl) executionCatalog(machine string, lang i18n.Lang) proto.ExecutionCatalog {
 	out := d.catalog(machine)
+	// Assistant offers Antigravity through its launcher catalog. A synthetic
+	// passthrough provider would expose every gateway recommendation as runnable.
+	if d.purpose == "assistant" {
+		for i := range out.Channels {
+			ch := &out.Channels[i]
+			if ch.Kind == proto.ChannelManaged && proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models) == proto.ModelPolicyPassthrough && slices.Contains(ch.Runtimes, "agy") {
+				ch.Runtimes = slices.DeleteFunc(slices.Clone(ch.Runtimes), func(r string) bool { return r == "agy" })
+			}
+		}
+	}
 	if machine != "" {
 		out.Verdicts = d.Verdicts(machine, lang)
 	}
@@ -522,6 +532,37 @@ func (c *Component) resolvedStartAgent(ctx context.Context, machine string, list
 
 // ResolveLaunch is the single unified server-side pipeline: draftFrom<entry> -> launch.Resolve -> ResolvedLaunchWire.
 func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
+	allowTierEffortFallback := req.TaskDispatch && strings.TrimSpace(req.Draft.Launcher) == "" &&
+		strings.TrimSpace(req.Draft.Runtime) == "" && strings.TrimSpace(req.Draft.Channel) == "" &&
+		strings.TrimSpace(req.Draft.Model) == "" && strings.TrimSpace(req.Draft.Effort) == ""
+	var rejected map[int]string
+	var refusals []error
+	for {
+		wire, pick, err := c.resolveLaunch(ctx, req, allowTierEffortFallback, rejected)
+		if err == nil || !allowTierEffortFallback {
+			return wire, pick, err
+		}
+		if !IsEffortRefusal(err) || pick == nil || pick.Bypass {
+			if len(refusals) > 0 && pick == nil {
+				return wire, pick, errors.Join(refusals...)
+			}
+			return wire, pick, err
+		}
+		if rejected == nil {
+			rejected = make(map[int]string, pick.Of)
+		}
+		if _, alreadyRejected := rejected[pick.Candidate]; alreadyRejected {
+			return wire, pick, errors.Join(refusals...)
+		}
+		refusals = append(refusals, err)
+		rejected[pick.Candidate] = err.Error()
+		if len(rejected) >= pick.Of {
+			return wire, pick, errors.Join(refusals...)
+		}
+	}
+}
+
+func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, allowTierEffortFallback bool, rejected map[int]string) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 	lang, draftIn := cmp.Or(req.Lang, c.RequestCtxLang(ctx)), req.Draft
 	targetMachine, targetDev, hasTargetDev := strings.TrimSpace(draftIn.Machine), assistantwire.Device{}, false
 	if req.Target != nil && (targetMachine == "" || req.Target.ID == targetMachine || strings.EqualFold(req.Target.Name, targetMachine)) {
@@ -576,6 +617,7 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 			Machine: targetMachine, Launcher: strings.TrimSpace(draftIn.Launcher), Model: strings.TrimSpace(draftIn.Model), Keep: req.Keep, TaskDispatch: req.TaskDispatch,
 			effectiveDefault: useDefaultRole, legacyLaunch: !rolesEnabled,
 			runtimeOverride: strings.TrimSpace(draftIn.Runtime), channelOverride: strings.TrimSpace(draftIn.Channel),
+			effortRejected: rejected,
 		}
 		if rolesEnabled && (useDefaultRole || req.retryDefaultRole) && !hasLaunchSelection(facts.Launcher, facts.runtimeOverride, facts.channelOverride) {
 			facts.Launcher = strings.TrimSpace(spaceDefs.Launcher)
@@ -815,8 +857,35 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 		c.loadChannelModels(ctx, &d, targetMachine, wire.LegacyLauncher, wire.Channel, effHost) {
 		wire, rf = resolve()
 	}
+	var effortAdjusted bool
+	if allowTierEffortFallback && pick != nil && !pick.Bypass && presetInput != nil && rf != nil {
+		failure := launchadapt.InspectFailure(rf)
+		levels := failure.SupportedEfforts
+		tierDefault := presetInput.Effort != "" || spaceDefs.Effort == "" && modelDefs.Effort == ""
+		if failure.Code == assistantwire.LaunchFailEffortUnsupported && tierDefault &&
+			(len(levels) == 0 || slices.Equal(levels, []string{"none"})) {
+			presetInput.Effort = "none"
+			wire, rf = resolve()
+			effortAdjusted = rf == nil
+		}
+	}
 	if rf != nil {
 		return assistantwire.ResolvedLaunchWire{}, pick, formatLaunchFailure(rf, lang, draftIn.Launcher, draftIn.Model, &d)
+	}
+	if pick != nil && (effortAdjusted || len(rejected) > 0 || allowTierEffortFallback && !pick.Bypass && wire.Effort == "none" && wire.WireEffort == "") {
+		pick.Tier.Effort = wire.Effort
+		if pick.Args == nil {
+			pick.Args = make(map[string]any)
+		}
+		key := "assistant-execution.tier_effort_fallback"
+		if wire.Effort == "none" && wire.WireEffort == "" {
+			key = "assistant-execution.tier_effort_none"
+		}
+		pick.Args["effort_routing_note"] = i18n.T(lang, key, i18n.Args{
+			"launcher": i18n.Verbatim(cmp.Or(wire.LegacyLauncher, wire.Runtime)),
+			"model":    i18n.Verbatim(cmp.Or(wire.EffectiveModel(), "—")),
+			"effort":   i18n.Verbatim(cmp.Or(wire.Effort, "—")),
+		})
 	}
 	if !personStart(ctx) && !shellChannel && wire.Runtime == "agy" && wire.Host == "" {
 		name := cmp.Or(wire.LegacyLauncher, wire.Runtime)

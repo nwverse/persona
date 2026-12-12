@@ -22,6 +22,7 @@ import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AssistantRepository
 import persona.core.contracts.api.AssistantSnapshot
+import persona.core.contracts.api.SidebarNavigationState
 import persona.core.contracts.api.SidebarNavigationStore
 import persona.core.contracts.api.SidebarPrefs
 import persona.core.designsystem.*
@@ -364,7 +365,7 @@ fun AssistantSidebarContent(
                 onSpace = { slug -> sidebarHost?.openSpace = slug; onAction(AssistantSidebarAction.Space) },
                 onNewSpace = { sidebarHost?.openSpace = SpacesModel.NEW; onAction(AssistantSidebarAction.Space) },
                 frontSpace = sidebarHost?.spaceInFront,
-                sidebarPrefs = sidebarNavigation?.state?.collectAsStateWithLifecycle()?.value?.prefs ?: sidebarPrefs,
+                navigation = sidebarNavigation?.state?.collectAsStateWithLifecycle()?.value ?: SidebarNavigationState(sidebarPrefs),
                 onOverview = onOverview, overviewCount = overviewCount, overviewDot = overviewDot,
                 tasksSplit = tasksSplit)
             JToastHost(toast, Modifier.align(Alignment.TopCenter))

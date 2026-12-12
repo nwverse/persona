@@ -1,4 +1,5 @@
 import Foundation
+import PersonaNavigationSchedules
 import PersonaWire
 
 /// What a hub call came to when it did not succeed, in the terms the screens show.
@@ -138,6 +139,12 @@ public final class HubClient {
     }
 
     public func get(_ path: String) async throws -> Data { try await call(.get, path) }
+
+    public func sidebarOmissions() async throws -> [String] {
+        let data = try await get("/api/v1/navigation")
+        let preferences = try JSON.decoder.decode(NavigationPreferences.self, from: data)
+        return preferences.sidebarOmitted?.map(\.rawValue) ?? []
+    }
 
     public func placements(_ patch: UIPlacementPatch? = nil, privateManager: UIPlacementManagerID? = nil) async throws -> Data {
         do {

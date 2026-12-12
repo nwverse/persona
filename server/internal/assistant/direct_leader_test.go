@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -56,5 +57,76 @@ func TestDirectLeaderProfile(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// directSnapshotTail is the last line of snapshot_direct.md (zh-Hans), which only the direct snapshot carries.
+const directSnapshotTail = "其余（任务、验收、跟进、知识库、Agent、电脑）需要时用工具查。" // i18n-ignore
+
+// Which leaders the direct profile covers, and that the manager's context and the node's launch mark (direct_leader)
+// agree. A leader with no main conversation gets the direct snapshot inside the direct context, never the standard
+// one (it lists every task, as snapshotScope gives it). A scheduled task's own conversation and an Inbox conversation
+// pinned as leaders keep the standard context and the standard launch (docs/assistant/assistant.md "Prompt profiles").
+func TestDirectLeaderProfileCoversOnlyOrdinaryLeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		setup  func(t *testing.T, s *Service, v *Settings)
+		direct bool
+	}{
+		{"leader", nil, true},
+		{"leader without main", func(_ *testing.T, _ *Service, v *Settings) { v.Main = "" }, true},
+		{"scheduled leader", func(t *testing.T, s *Service, _ *Settings) {
+			sc, err := s.schedule().LockedSchedule(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc.Tasks = append(sc.Tasks, schedule.Task{ID: "digest", RunMachineID: "server", RunSessionID: "conv_lead"})
+			sc.Mu.Unlock()
+		}, false},
+		{"inbox leader", func(_ *testing.T, s *Service, _ *Settings) {
+			s.originSet(context.Background(), "server", "conv_lead", OriginInbox, "item-1", "")
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := notesEnv(t)
+			ctx := context.Background()
+			setSettings(t, s, func(v *Settings) {
+				v.Main, v.MachineID, v.OrchestrationPolicy = "conv1", "server", orchestrationAutonomous
+				if tc.setup != nil {
+					tc.setup(t, s, v)
+				}
+			})
+			if !s.isLeader(ctx, "conv_lead") {
+				t.Fatal("conv_lead is not a leader")
+			}
+			if s.leaderDirectOn(ctx, "conv_lead") != tc.direct {
+				t.Fatalf("leaderDirectOn = %v, want %v", !tc.direct, tc.direct)
+			}
+			text := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "conv_lead"}).Text
+			if !strings.HasPrefix(text, "**这是 leader 对话**") || strings.Contains(text, "需要时用工具查") != tc.direct ||
+				strings.Contains(text, directSnapshotTail) != tc.direct {
+				t.Fatalf("direct=%v: context and snapshot disagree with the profile:\n%s", tc.direct, text)
+			}
+			want := map[bool]string{true: "direct leader", false: "standard leader"}[tc.direct]
+			if logged, _ := s.live.profiles.Load("conv_lead"); logged != want {
+				t.Fatalf("the logged prompt profile is %v, want %s", logged, want)
+			}
+			p := map[string]any{"direct_leader": true} // a caller's value never survives
+			if err := s.putSupervisionInstructions(ctx, "server", "conv_lead", p); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := p["direct_leader"].(bool); got != tc.direct || p["supervision_role"] != "leader" {
+				t.Fatalf("node mark direct_leader=%v role=%v, want %v", p["direct_leader"], p["supervision_role"], tc.direct)
+			}
+		})
+	}
+	// The main conversation never carries the mark: it takes the direct launch as the main conversation (is_main).
+	s, _ := notesEnv(t)
+	setSettings(t, s, func(v *Settings) {
+		v.Main, v.MachineID, v.OrchestrationPolicy = "conv1", "server", orchestrationAutonomous
+	})
+	p := map[string]any{"direct_leader": true}
+	if err := s.putSupervisionInstructions(context.Background(), "server", "conv1", p); err != nil || p["direct_leader"] != nil {
+		t.Fatalf("the main conversation carried direct_leader: %v %v", p["direct_leader"], err)
 	}
 }

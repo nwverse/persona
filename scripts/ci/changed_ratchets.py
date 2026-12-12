@@ -364,11 +364,11 @@ def ui_parity_failures(change, placement):
     """Read both sides of the placement contract from the candidate merge, not the checkout."""
     parity = placement.parity
     inputs = parity.SOURCES | {"scripts/ci/ui_placement_parity.py", "scripts/ci/ui_placement_ratchet.py"}
-    if not any(path in inputs or parity.web_binding(path) for path in change.touched):
+    if not any(path in inputs or parity.web_binding(path) or parity.catalog_source(path) for path in change.touched):
         return []
-    views = change.repo.run(["ls-tree", "-r", "--name-only", "-z", change.base, "--", parity.WEB_VIEWS])
-    candidates = views.decode("utf-8", "surrogateescape").split("\0") + change.touched
-    bindings = {path for path in candidates if parity.web_binding(path)}
+    tree = change.repo.run(["ls-tree", "-r", "--name-only", "-z", change.base, "--", parity.WEB_VIEWS, parity.CATALOG])
+    candidates = tree.decode("utf-8", "surrogateescape").split("\0") + change.touched
+    bindings = {path for path in candidates if parity.web_binding(path) or parity.catalog_source(path)}
     merged = change.as_merged(sorted(parity.SOURCES | bindings))
     sources = {}
     for path, data in merged.items():

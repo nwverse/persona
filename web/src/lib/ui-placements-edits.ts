@@ -104,9 +104,10 @@ export function placementOrderEdits(
 type LeafEdit = Exclude<UIPlacementOp, UIPlacementAdoptRecommendation>;
 const editedLeaf = {
   set_visibility: "visibility", move_before: "order", set_limit: "limit", set_variant: "variant",
+  set_slot: "slot", set_entry_variant: "entry_variant",
 } as const satisfies Record<Exclude<LeafEdit["op"], "clear_override">, UIPlacementLeaf>;
 
-function observedLeaf(state: CanonicalState, edit: LeafEdit) {
+function observedLeaf(state: CanonicalState, edit: LeafEdit, leaf: UIPlacementLeaf) {
   const { scope, region_id, id } = edit.target;
   const scopes = scopeLayers(scope);
   const atScope = (sheet: UIPlacementBucket[]) => scopes.map((layer) =>
@@ -123,7 +124,6 @@ function observedLeaf(state: CanonicalState, edit: LeafEdit) {
   const anchor = edit.op === "move_before"
     ? [binding(layers, edit.before_id), binding(available, edit.before_id)]
     : undefined;
-  const leaf = edit.op === "clear_override" ? edit.leaf : editedLeaf[edit.op];
   let values;
   if (leaf === "order") {
     const buckets = layers.filter((bucket) => bucket !== undefined);
@@ -142,8 +142,10 @@ function observedLeaf(state: CanonicalState, edit: LeafEdit) {
 export function canReplayPlacementEdits(previous: CanonicalState, latest: CanonicalState, operations: readonly UIPlacementOp[]) {
   return operations.every((edit) => {
     if (edit.op === "adopt_recommendation") return false;
-    const before = observedLeaf(previous, edit);
-    const now = observedLeaf(latest, edit);
+    const leaf = edit.op === "clear_override" ? edit.leaf : editedLeaf[edit.op];
+    if (leaf === "slot" || leaf === "entry_variant") return false;
+    const before = observedLeaf(previous, edit, leaf);
+    const now = observedLeaf(latest, edit, leaf);
     return before.anchorAvailable && now.anchorAvailable && before.values === now.values;
   });
 }

@@ -11,7 +11,6 @@ import { taskPlacementWait } from "../../lib/start-retry";
 import { taskSessionLookup, useStore, type State } from "../../lib/store";
 import { useStoreRows } from "../../lib/store-rows";
 import { cx } from "../../ui/atoms";
-import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
 import { t } from "../../i18n";
 import {
@@ -252,10 +251,6 @@ export function handoffStatusSummary(buckets: readonly HandoffBucket[]): Handoff
   return out;
 }
 
-/** How many of a group's rows show before **Show all N** (P6 N3, the owner 2026-12-06): a long dispatch keeps the chat
- *  readable, and the head's counts say what the rest are doing. */
-export const HANDOFF_ROWS_SHOWN = 5;
-
 /** The tasks a handover carried into this conversation (the main conversation's handover): one row that opens to them,
  *  folded at first, each with its task's own state. Not progress the conversation started, so not P6's group. */
 function CarriedOverGroup({ handoffs, groupKey }: { handoffs: Handoff[]; groupKey: string }) {
@@ -302,7 +297,7 @@ function HandoffGroup({ handoffs, groupKey, carriedOver }: { handoffs: Handoff[]
 
 function DispatchGroup({ handoffs, groupKey }: { handoffs: Handoff[]; groupKey: string }) {
   const groupState = useContext(HandoffGroupStateContext);
-  const [all, setAll] = useState(() => groupState?.get(groupKey) ?? false);
+  const [expanded, setExpanded] = useState(() => groupState?.get(groupKey) ?? false);
   const listId = useId();
   // Primitive string selector so unrelated store pushes never re-render the summary group.
   const bucketKey = useStore((s) => {
@@ -314,53 +309,61 @@ function DispatchGroup({ handoffs, groupKey }: { handoffs: Handoff[]; groupKey: 
   const segments = handoffStatusSummary(buckets);
   const dispatchedCount = handoffs.filter((h) => !h.planSkipped).length;
   const showSummary = (dispatchedCount > 0 || segments.length > 1 || segments[0]?.bucket !== "covered");
-  const folds = handoffs.length > HANDOFF_ROWS_SHOWN;
-  const shown = folds && !all ? handoffs.slice(0, HANDOFF_ROWS_SHOWN) : handoffs;
   const toggle = () => {
-    setAll((prev) => {
+    setExpanded((prev) => {
       const next = !prev;
       groupState?.set(groupKey, next);
       return next;
     });
   };
   return (
-    // one card: a one-line head counting the hand-offs, then each as a progress row (P6 Q3; no card inside a card, the
-    // owner 2026-12-04). overflow-clip (not hidden) rounds the corners without becoming a scroll box, so a code head in
-    // a hand-off row sticks to the conversation scroller (#25169).
-    <div data-handoff-cards={handoffs.length} data-handoff-group={folds ? (all ? "expanded" : "collapsed") : "open"} className="w-full min-w-0 overflow-clip rounded-card bg-surface shadow-card">
-      <div data-handoff-group-head className="flex min-h-8 min-w-0 items-center gap-2 px-3.5 pt-2 pb-1.5 text-label text-ink-2">
-        <Icon name="cornerDownRight" size={13} stroke={2} className="shrink-0" />
-        <span className="min-w-0 truncate font-medium tabular-nums">
-          {dispatchedCount > 0
-            ? t("assistant-tasks.multi_handoff_title", { count: dispatchedCount })
-            : t("assistant-tasks.multi_handoff_covered", { count: handoffs.length })}
-        </span>
-        {/* tabular figures: a proportional 1 is half a 2's width, so "1 个" read as unspaced beside "2 个" */}
-        {showSummary && (
-          <span data-handoff-group-summary className="ml-auto flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5 tabular-nums">
-            {segments.map((seg, i) => (
-              <Fragment key={seg.bucket}>
-                {i > 0 && <span aria-hidden className="text-ink-3">·</span>}
-                <span
-                  data-handoff-summary-state={seg.bucket}
-                  className={cx(
-                    "whitespace-nowrap",
-                    seg.tone === "danger" ? "font-medium text-red" : seg.tone === "attention" ? "font-medium text-status-needs-ink" : "text-ink-3",
-                  )}
-                >
-                  {seg.label}
-                </span>
-              </Fragment>
-            ))}
+    // one card: a collapsible summary head counting the hand-offs and live states, opening all rows in one click
+    // (#30149; no card inside a card, the owner 2026-12-04). overflow-clip (not hidden) rounds the corners without
+    // becoming a scroll box, so a code head in a hand-off row sticks to the conversation scroller (#25169).
+    <div data-handoff-cards={handoffs.length} data-handoff-group={expanded ? "expanded" : "collapsed"} className="w-full min-w-0 overflow-clip rounded-card bg-surface shadow-card">
+      <button
+        type="button"
+        data-handoff-group-head
+        data-handoff-group-toggle
+        aria-expanded={expanded}
+        aria-controls={expanded ? listId : undefined}
+        onClick={toggle}
+        className="group flex min-h-11 w-full min-w-0 items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-hover focus-visible:outline-none focus-visible:bg-hover"
+      >
+        <Icon name="cornerDownRight" size={14} stroke={2} className="shrink-0 text-ink-2" />
+        <span className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+          <span className="min-w-0 truncate text-meta leading-5 font-medium text-ink tabular-nums">
+            {dispatchedCount > 0
+              ? t("assistant-tasks.multi_handoff_title", { count: dispatchedCount })
+              : t("assistant-tasks.multi_handoff_covered", { count: handoffs.length })}
           </span>
-        )}
-      </div>
-      <div id={listId} data-handoff-group-list className="divide-y divide-line border-t border-line">
-        {shown.map((h) => <HandoffCard key={h.key} handoff={h} row />)}
-      </div>
-      {folds && (
-        <div className="border-t border-line px-2 py-1">
-          <DisclosureButton kind="all" count={handoffs.length} open={all} onToggle={toggle} controls={listId} testId="handoff-group-more" />
+          {/* tabular figures: a proportional 1 is half a 2's width, so "1 个" read as unspaced beside "2 个" */}
+          {showSummary && (
+            <span data-handoff-group-summary className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-label leading-4 tabular-nums">
+              {segments.map((seg, i) => (
+                <Fragment key={seg.bucket}>
+                  {i > 0 && <span aria-hidden className="text-ink-3">·</span>}
+                  <span
+                    data-handoff-summary-state={seg.bucket}
+                    className={cx(
+                      "whitespace-nowrap",
+                      seg.tone === "danger" ? "font-medium text-red" : seg.tone === "attention" ? "font-medium text-status-needs-ink" : "text-ink-2",
+                    )}
+                  >
+                    {seg.label}
+                  </span>
+                </Fragment>
+              ))}
+            </span>
+          )}
+        </span>
+        {/* Show all / Collapse: said to assistive technology, drawn as the chevron alone */}
+        <span className="sr-only">{expanded ? t("chat-interactions.collapse") : t("assistant-tasks.multi_handoff_expand")}</span>
+        <Icon name="chevron" size={14} stroke={2.2} className={cx("shrink-0 text-ink-3 transition-transform duration-200 group-hover:text-ink", expanded && "rotate-180")} />
+      </button>
+      {expanded && (
+        <div id={listId} data-handoff-group-list className="divide-y divide-line border-t border-line">
+          {handoffs.map((h) => <HandoffCard key={h.key} handoff={h} row />)}
         </div>
       )}
     </div>
