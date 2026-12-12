@@ -439,6 +439,27 @@ samples live in `schema/wire/model-switch-all.schema.json` and `spec/fixtures/mo
   `main`, `supervisor` or `other`, `picked_at`, `launcher_change`, `other_engine`) and the scheduled tasks with
   their own model fields, so a client can show what following the defaults would mean before the switch.
 
+### Direction pins
+
+A direction lead can pin the model it runs and the Agents it starts (`server/internal/assistant/models/direction_pins.go`).
+Pins live in their own settings key, `assistant.direction_model_pins`, which is empty until someone sets one; without
+a pin nothing below runs.
+
+- `PUT /api/v1/model-config/direction-pins/{direction}` with `{"provider", "model"?, "effort"?}` pins a launcher
+  (`launcher.<name>`, one the server knows and does not hide). Only a direction lead conversation can be pinned (400
+  otherwise); only full credentials can write (403). `DELETE` on the same path returns the direction to the
+  defaults; `GET /api/v1/model-config/direction-pins` lists the pins.
+- **Agents of the direction.** An Agent the lead starts, or a plan task of its direction (its `direction_id`, else the
+  supervisor it counts against when that is a lead), that names no preset, launcher, model, runtime or channel starts on the pin, ahead
+  of the space's dispatch defaults, the `agent.new` default and a balanced pool. A start that chose any of them keeps
+  its choice.
+- **The lead itself.** A message from the lead with no model picked runs on the pin when the conversation has no model
+  of its own and the pin runs the same kind of agent it already runs. A pin on another kind of agent applies to the
+  Agents it starts only: moving the lead would take a handoff, which pins never do.
+- **Switch all models** lists each pinned lead as skipped (`pinned_direction`) and never changes it, and
+  `follow_defaults` leaves its own model alone.
+- A pin of a conversation that is no longer a lead is kept but not applied.
+
 ## Editing and inheritance
 
 The web model, profile and scheduled task editors group launcher models when at least two catalog IDs share a base

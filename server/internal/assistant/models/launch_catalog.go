@@ -213,6 +213,7 @@ type LaunchResolveReq struct {
 	Draft          assistantwire.LaunchDraftInput
 	DraftFn        func(assistantwire.LaunchDraftInput) kitoutcome.Of[launch.LaunchDraft, launch.Fail]
 	Space          string
+	DirectionID    string // the direction lead the start is for, whose pin it follows (direction_pins.go)
 	SpaceDefaults  *assistantwire.LaunchDefaultsInput
 	Caller         assistantwire.LaunchCallerInput
 	Keep           *TierKeep
@@ -536,13 +537,31 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 	} else if req.Space != "" {
 		spaceDefs = c.host.SpaceDispatchDefaults(ctx, req.Space)
 	}
+	// A direction lead's pin goes ahead of the space's and the model defaults for a start that chose no launcher, model,
+	// runtime, channel or preset itself (direction_pins.go). Without a pin nothing here changes.
+	pinned := false
+	if req.DirectionID != "" && !req.SkipModelDefaults {
+		chose := false
+		for _, v := range []string{draftIn.Preset, draftIn.Launcher, draftIn.Model, draftIn.Runtime, draftIn.Channel} {
+			chose = chose || strings.TrimSpace(v) != ""
+		}
+		if l, model, effort, ok := c.DirectionPinLauncher(ctx, req.DirectionID); ok && !chose {
+			spaceDefs.Launcher, spaceDefs.Model, spaceDefs.Effort, spaceDefs.Speed = l, model, effort, ""
+			spaceDefs.Runtime, spaceDefs.Channel = "", ""
+			req.KeepLegacyDefaults, req.RequireLauncher, pinned = true, true, true
+		}
+	}
 	rolesEnabled := !personStart(ctx) && !req.KeepLegacyDefaults && c.collaborationRolesEnabled(ctx)
 	var modelDefs assistantwire.LaunchDefaultsInput
 	if !rolesEnabled {
 		modelDefs = c.modelStartDefaults(ctx, req.SkipModelDefaults)
 	}
-	if !rolesEnabled {
-		// A start that chose nothing itself joins the profile's balanced pool, when it has one (balanced_default_tier.go).
+	if pinned { // the agent.new default's model and effort are another launcher's
+		modelDefs.Model, modelDefs.Effort = "", ""
+	}
+	if !rolesEnabled && !pinned {
+		// A start that chose nothing itself joins the profile's balanced pool, when it has one (balanced_default_tier.go);
+		// a direction lead's pin comes first.
 		if tier := c.autoBalancedPreset(ctx, req, draftIn, spaceDefs); tier != "" {
 			draftIn.Preset = tier
 		}

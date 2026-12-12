@@ -168,8 +168,8 @@ export interface ModelSwitchChange {
   after: ModelSwitchBinding;
 }
 
-export type ModelSwitchSkipCode = "already_matches" | "incompatible" | "read_only" | "triage_in_use" | "launcher_required" | "invalid_model" | "no_active_profile" | "balanced_kept" | "keeps_its_agent";
-export const MODEL_SWITCH_SKIP_CODES: readonly ModelSwitchSkipCode[] = ["already_matches", "incompatible", "read_only", "triage_in_use", "launcher_required", "invalid_model", "no_active_profile", "balanced_kept", "keeps_its_agent"];
+export type ModelSwitchSkipCode = "already_matches" | "incompatible" | "read_only" | "triage_in_use" | "launcher_required" | "invalid_model" | "no_active_profile" | "balanced_kept" | "keeps_its_agent" | "pinned_direction";
+export const MODEL_SWITCH_SKIP_CODES: readonly ModelSwitchSkipCode[] = ["already_matches", "incompatible", "read_only", "triage_in_use", "launcher_required", "invalid_model", "no_active_profile", "balanced_kept", "keeps_its_agent", "pinned_direction"];
 
 /** A ModelSwitchSkipCode this app does not know, kept as it came. */
 export interface UnknownModelSwitchSkipCode {
@@ -262,4 +262,30 @@ export interface ModelSwitchAllResult {
    */
   conversations: ModelConversationPick[];
   undo_receipt?: ModelOverrideUndoReceipt;
+}
+
+/**
+ * A model a direction lead pinned for itself and the Agents it starts. Switch all models never changes it.
+ */
+export interface ModelDirectionPin {
+  /** The direction lead's conversation. */
+  direction_id: SessionID;
+  /** A launcher provider, such as launcher.claude. */
+  provider: string;
+  model?: string;
+  effort?: string;
+  updated_at?: string;
+}
+
+export interface ModelDirectionPins {
+  pins: ModelDirectionPin[];
+}
+
+/**
+ * The body of PUT /api/v1/model-config/direction-pins/{direction}.
+ */
+export interface ModelDirectionPinRequest {
+  provider: string;
+  model?: string;
+  effort?: string;
 }

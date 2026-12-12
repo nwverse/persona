@@ -68,10 +68,13 @@ func (c *Component) conversationPicks(e modelEvaluator, providers []ModelProvide
 }
 
 // planFollow lists the conversations follow_defaults makes follow the new defaults; one whose defaults run another
-// kind of agent keeps its own and is listed as skipped.
-func (s *switchAllPlan) planFollow() []assistantwire.ModelConversationPick {
+// kind of agent keeps its own and is listed as skipped, and a pinned direction lead is left alone (planPins).
+func (s *switchAllPlan) planFollow(pinned map[string]bool) []assistantwire.ModelConversationPick {
 	var follow []assistantwire.ModelConversationPick
 	for _, pick := range s.plan.next.c.conversationPicks(s.plan.next, s.plan.inputs.providers) {
+		if pinned[string(pick.SessionID)] {
+			continue // listed by planPins
+		}
 		if pick.OtherEngine {
 			s.skip(assistantwire.ModelSwitchTargetKindConversation, string(pick.SessionID), pick.Title, assistantwire.ModelSwitchSkipCodeKeepsItsAgent, "")
 			continue

@@ -93,6 +93,10 @@ func (c *Component) switchAll(ctx context.Context, in assistantwire.ModelSwitchA
 			return out, nil, err
 		}
 	}
+	pinned, err := sw.planPins(ctx)
+	if err != nil {
+		return out, nil, err
+	}
 	out.Revision = catalog.OverridesRevision
 	if len(plan.changes) != 0 {
 		projected, err := c.projectInheritance(plan.next, plan.inputs, false)
@@ -103,7 +107,7 @@ func (c *Component) switchAll(ctx context.Context, in assistantwire.ModelSwitchA
 	}
 	var follow []assistantwire.ModelConversationPick
 	if in.FollowDefaults {
-		follow = sw.planFollow()
+		follow = sw.planFollow(pinned)
 	}
 	if in.DryRun || len(plan.changes) == 0 && sw.tiers == nil {
 		return out, follow, nil

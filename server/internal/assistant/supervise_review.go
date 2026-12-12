@@ -1631,9 +1631,6 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 			}
 		}
 		s.onTodoWorkspaceReleased(ctx, before, accepted)
-		if accepted && row.DoneAt != nil {
-			s.evaluateTodoAfterDependents(ctx, id)
-		}
 		if s.supervisedTaskRecoveryEnabled(ctx) {
 			if recErr := s.ResetSupervisedTaskRecovery(ctx, id); recErr != nil {
 				s.logf("task %s: reset restart recovery: %v", id, recErr)
@@ -1645,6 +1642,7 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 		}
 	}
 	if row.DoneAt != nil && (before.DoneAt == nil || before.failedStart()) {
+		s.evaluateTodoAfterDependents(ctx, id)
 		s.evaluateParentCloseoutForChild(ctx, id)
 	}
 }

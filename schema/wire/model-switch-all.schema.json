@@ -255,7 +255,8 @@
         "invalid_model",
         "no_active_profile",
         "balanced_kept",
-        "keeps_its_agent"
+        "keeps_its_agent",
+        "pinned_direction"
       ]
     },
     "ModelSwitchSkipped": {
@@ -429,6 +430,67 @@
         },
         "undo_receipt": {
           "$ref": "model-inheritance.schema.json#/$defs/ModelOverrideUndoReceipt"
+        }
+      }
+    },
+    "ModelDirectionPin": {
+      "type": "object",
+      "description": "A model a direction lead pinned for itself and the Agents it starts. Switch all models never changes it.",
+      "required": [
+        "direction_id",
+        "provider"
+      ],
+      "properties": {
+        "direction_id": {
+          "$ref": "ids.schema.json#/$defs/SessionID",
+          "description": "The direction lead's conversation."
+        },
+        "provider": {
+          "type": "string",
+          "description": "A launcher provider, such as launcher.claude."
+        },
+        "model": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "ModelDirectionPins": {
+      "type": "object",
+      "required": [
+        "pins"
+      ],
+      "properties": {
+        "pins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModelDirectionPin"
+          }
+        }
+      }
+    },
+    "ModelDirectionPinRequest": {
+      "type": "object",
+      "description": "The body of PUT /api/v1/model-config/direction-pins/{direction}.",
+      "required": [
+        "provider"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
         }
       }
     }
