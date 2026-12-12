@@ -2416,7 +2416,7 @@ if os.environ.get("MOCK_AGENTS_SORT_BY_ACTIVITY") in ("0", "1"):
 if os.environ.get("MOCK_AGENTS_SORT") in AGENTS_SORTS:
     AGENTS_DISPLAY["sort"] = os.environ["MOCK_AGENTS_SORT"]
     AGENTS_DISPLAY["sort_by_activity"] = AGENTS_DISPLAY["sort"] == "updated"
-# GET /api/v1/agents/botmux-owner-candidates (server/internal/assistant/agents_botmux_owner.go): made-up union_ids only
+# GET /api/v1/agents/botmux-owner-candidates (server/internal/assistant/botmuxowner/agents_botmux_owner.go): made-up union_ids only
 BOTMUX_OWNER_CANDIDATES = [{"union_id": "on_0123456789abcdef0123456789abcdef", "bots": 3, "sole": 3, "machines": 1}]
 
 
