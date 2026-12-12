@@ -836,15 +836,15 @@ func TestScheduledTodoDelayedHistoryReplayPreservesNewerAssessment(t *testing.T)
 	}
 }
 
-// replyAfterEachSend makes f answer each assistant send in a new idle session with reply. The run's watcher first reads
-// the prompt it sent (text and source, as a node keeps them), then that prompt and the reply, whose id stays put.
+// replyAfterEachSend makes f answer each assistant send in a new idle session with reply. The run's watcher first reads the
+// prompt it sent (text and source, as a node keeps them), then that prompt, the reply (its id stays put) and the turn's end.
 func replyAfterEachSend(f *fakeHub, reply string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	sends, reads, prompt := 0, 0, proto.Item{ID: "prompt0", Kind: proto.KindText, Role: "user"}
 	f.page = func(int) []proto.Item {
 		if reads++; reads > 1 {
-			return []proto.Item{prompt, {ID: strconv.Itoa(sends), Kind: proto.KindText, Role: "assistant", Text: reply}}
+			return []proto.Item{prompt, {ID: strconv.Itoa(sends), Kind: proto.KindText, Role: "assistant", Text: reply}, {ID: "end" + strconv.Itoa(sends), Kind: "turn_duration"}}
 		}
 		return []proto.Item{prompt}
 	}
@@ -852,7 +852,7 @@ func replyAfterEachSend(f *fakeHub, reply string) {
 		sends, reads = sends+1, 0
 		text, _ := args["text"].(string)
 		source, _ := args["message_source"].(map[string]any)
-		kind, _ := source["kind"].(string)
+		kind, _ := source["kind"].(string) // without its schedule_run_id the run is matched by its run key, as for older nodes
 		prompt = proto.Item{ID: "prompt" + strconv.Itoa(sends), Kind: proto.KindText, Role: "user", Text: text, Source: &proto.MessageSource{Kind: kind}}
 		sid, _ := args["session_id"].(string)
 		if sid == "" {
