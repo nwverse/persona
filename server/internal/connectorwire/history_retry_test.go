@@ -7,6 +7,20 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
+func TestHistoryEmptyRetryWithoutCursorsIsNotStart(t *testing.T) {
+	// The source is still resolving the requested range. It has no page to deliver yet.
+	var page HistoryPage
+	if err := json.Unmarshal([]byte(`{"messages":[],"more":false,"deferred":true,"retry":true,"remaining":13}`), &page); err != nil {
+		t.Fatal(err)
+	}
+	if !page.Deferred || !page.Retry || page.Remaining != 13 || page.AtStart() {
+		t.Fatalf("empty retry mistaken for the start: %+v", page)
+	}
+	if page.Advances(HistoryQuery{Before: "9000"}) || page.Advances(HistoryQuery{After: "9000"}) {
+		t.Fatal("a retry without cursors must repeat the same query")
+	}
+}
+
 func TestHistoryRetrySDKContract(t *testing.T) {
 	lo, hi := int64(0), int64(1<<40)
 	want := wire.ConnectorHistoryPage{Deferred: true, DeferredReason: "incomplete", Fill: "local", Retry: true, Remaining: 1 << 40, ProvenLo: &lo, ProvenHi: &hi}

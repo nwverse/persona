@@ -73,6 +73,58 @@ func TestHistoryRetryProgressAndSourceRestart(t *testing.T) {
 	}
 }
 
+func TestHistoryDeepCursorSurvivesRepeatedRestarts(t *testing.T) {
+	// Four restarts each discard thirteen reads of progress. On the fifth pass
+	// the source finally gets below its previous low and delivers the older page.
+	const cursor = "9000"
+	var estimates []int64
+	for range 5 {
+		for remaining := int64(14); remaining >= 2; remaining-- {
+			estimates = append(estimates, remaining)
+		}
+	}
+	estimates = append(estimates, 1)
+	ht := retryFixture(t, "a")
+	var previous time.Time
+	ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+		now := ht.clock.Now()
+		if n == 1 {
+			previous = now
+			return connectorwire.HistoryPage{More: true, Older: cursor}, nil, true
+		}
+		seen := n - 2
+		st := ht.state("a")
+		if seen > len(estimates) || q.Before != cursor || q != ht.src.queries[1] ||
+			st.Cursor != cursor || st.State != kb.HistoryRunning || st.Retries != seen ||
+			st.Read != 0 || st.Written != 0 || st.LastError != "" {
+			t.Fatalf("query %d lost the deep checkpoint: %+v, %+v", n, q, st)
+		}
+		if now.Sub(previous) < 3*time.Second || now.Before(st.RetryAt) {
+			t.Fatalf("query %d bypassed pacing or the retry deadline", n)
+		}
+		previous = now
+		if seen > 0 {
+			last := estimates[seen-1]
+			stalled := seen == 1 || last >= estimates[seen-2]
+			if st.RetryLast != last || stalled && (st.Stalls != 1 || st.RetryAt.IsZero()) ||
+				!stalled && (st.Stalls != 0 || !st.RetryAt.IsZero()) {
+				t.Fatalf("wrong progress after %d retry answers: %+v", seen, st)
+			}
+		}
+		if seen < len(estimates) {
+			// No messages, more flag or cursors. Only the retry contract is present.
+			return connectorwire.HistoryPage{Deferred: true, Retry: true, Remaining: estimates[seen]}, nil, true
+		}
+		return connectorwire.HistoryPage{Messages: historyConv("a", 1, recentStart(1, time.Minute), time.Minute)}, nil, true
+	}
+	ht.run()
+	st := ht.state("a")
+	if ht.src.pages != len(estimates)+2 || st.State != kb.HistoryDone || st.Deferred != len(estimates) ||
+		st.Read != 1 || st.Written != 1 || st.Retries != 0 || st.Stalls != 0 || st.RetryLast != 0 || !st.RetryAt.IsZero() {
+		t.Fatalf("expected completion only after the older message: %d queries, %+v", ht.src.pages, st)
+	}
+}
+
 func TestHistoryRetryStalls(t *testing.T) {
 	for name, estimate := range map[string]int64{"constant": 7, "chat_mode_unknown": 0, "increasing": 1} {
 		t.Run(name, func(t *testing.T) {
@@ -106,15 +158,20 @@ func TestHistoryRetryStalls(t *testing.T) {
 
 func TestHistoryRetrySawtoothBound(t *testing.T) {
 	ht := retryFixture(t, "a")
-	ht.src.hook = func(n int, _ connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
-		if n > historyRetryLimit {
-			t.Fatal("unbounded retries")
+	ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+		if n > 256 || q != ht.src.queries[0] {
+			t.Fatalf("unbounded retries or changed query at call %d: %+v", n, q)
 		}
 		return retryPage(int64(1 + n%2)), nil, true
 	}
 	ht.run()
-	if st := ht.state("a"); st.State != kb.HistoryDeferred || st.Retries != historyRetryLimit || st.DeferredReason != "stalled:incomplete" {
-		t.Fatalf("state %+v", st)
+	ht.run() // A later scheduler poll cannot silently start a new budget.
+	st := ht.state("a")
+	status := ReadStatus(ht.data)[testSource]
+	if ht.src.pages != 256 || st.Retries != 256 || st.Stalls != 0 || st.Finished() ||
+		st.State != kb.HistoryDeferred || st.DeferredReason != "stalled:incomplete" ||
+		status.State != "deferred" || status.DeferredChats != 1 || status.RetryChats != 0 {
+		t.Fatalf("expected visible deferral on the total limit despite a final decrease: %+v, %+v", st, status)
 	}
 }
 
