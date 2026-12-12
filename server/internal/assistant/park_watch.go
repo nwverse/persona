@@ -299,16 +299,16 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 		row.ParkAt.Format(time.RFC3339Nano), next.CheckedAt.Format(time.RFC3339Nano), next.Baseline != "", next.Hit, next.Failures, next.FailureTerminal, next.FailureMessage())
 	agentWaitFailure := next.Failures >= 3 && p.AgentWait != nil && p.AgentWait.Outcome == ""
 	decision := routinecheck.DecideEpisode(next, prev, agentWaitFailure)
-	if decision.Alert {
+	if decision.Alert() {
 		next.FailureTold = true
 	}
-	if decision.FailedWait || decision.TerminalStop {
+	if decision.FailedWait() || decision.TerminalStop() {
 		row.Stopped = true
 	}
 	row.NextAt = time.Now().UTC().Add(time.Duration(w.Interval) * time.Second)
 	row.Observation, _ = json.Marshal(next)
-	if decision.WakeKey != "" && row.WakeKey == "" {
-		row.WakeKey = decision.WakeKey
+	if decision.WakeKey() != "" && row.WakeKey == "" {
+		row.WakeKey = decision.WakeKey()
 	}
 	changed, err := st.FinishParkWatch(ctx, row)
 	if err != nil || !changed {

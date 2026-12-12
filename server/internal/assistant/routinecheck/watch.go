@@ -210,31 +210,43 @@ func RunWatchCheck(ctx context.Context, w *db.ParkWatchCondition, call CheckCall
 	return result, err
 }
 
-// EpisodeDecision is the caller's row/park action after one observation.
+// EpisodeDecision is the caller's row/park action after one observation; DecideEpisode makes one.
 type EpisodeDecision struct {
-	Alert        bool
-	TerminalStop bool
-	FailedWait   bool
-	WakeKey      string
+	alert        bool
+	terminalStop bool
+	failedWait   bool
+	wakeKey      string
 }
+
+// Alert reports whether the observation raises the one failure alert of its episode.
+func (d EpisodeDecision) Alert() bool { return d.alert }
+
+// TerminalStop reports whether a terminal failure stops the watch.
+func (d EpisodeDecision) TerminalStop() bool { return d.terminalStop }
+
+// FailedWait reports whether an open AgentWait fails after the third failure.
+func (d EpisodeDecision) FailedWait() bool { return d.failedWait }
+
+// WakeKey is the row's wake key, or "" when the observation wakes nobody.
+func (d EpisodeDecision) WakeKey() string { return d.wakeKey }
 
 // DecideEpisode maps an observation and the previous ledger to the poll row action. agentWait marks an AgentWait
 // whose outcome is still open; the fixed threshold is shared with the three-failure alert.
 func DecideEpisode(o, prev db.ParkWatchObservation, agentWait bool) EpisodeDecision {
-	d := EpisodeDecision{FailedWait: agentWait && o.Failures >= 3}
+	d := EpisodeDecision{failedWait: agentWait && o.Failures >= 3}
 	if o.Hit {
-		d.WakeKey = "hit@" + o.Result.OutputHash
+		d.wakeKey = "hit@" + o.Result.OutputHash
 	}
 	if o.Failures >= 3 && !prev.FailureTold {
-		d.Alert = true
-		if d.WakeKey == "" {
-			d.WakeKey = "failures"
+		d.alert = true
+		if d.wakeKey == "" {
+			d.wakeKey = "failures"
 		}
 	}
-	if d.FailedWait {
-		d.WakeKey = ""
+	if d.failedWait {
+		d.wakeKey = ""
 	} else if o.Failures >= 3 && o.FailureTerminal {
-		d.TerminalStop = true
+		d.terminalStop = true
 	}
 	return d
 }
