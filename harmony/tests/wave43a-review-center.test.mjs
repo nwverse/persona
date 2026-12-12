@@ -368,7 +368,7 @@ test('ReviewCenterStore handles create, open/seen, invites, reply, optimistic re
         return { digested_count: 1, total_comments: 2, summary: '1 unresolved item', notified: true };
       }
       if (path === '/api/v1/review-shares/rev-1' && method === 'DELETE') {
-        return { review: { ...summaryInitial, status: 'revoked', unread_comment_count: 0 } };
+        return { review: { ...summaryInitial, status: 'revoked', revoked_at: '2026-12-08T09:20:00Z', unread_comment_count: 0 } };
       }
       return {};
     }
@@ -395,9 +395,10 @@ test('ReviewCenterStore handles create, open/seen, invites, reply, optimistic re
   assert.equal(createdPostBody.assets.length, 1);
   assert.equal(createdPostBody.assets[0].filename, 'arch.png');
 
-  // Open detail marks seen
+  // Opening is read-only; the explicit whole-share action receives the Hub's watermark.
   await store.openShare('rev-1', mock.model);
-  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(store.unreadTotal, 2);
+  assert.equal(await store.markAllCommentsRead('rev-1', mock.model), true);
   assert.equal(store.detail?.review.id, 'rev-1');
   assert.equal(store.unreadTotal, 0);
 

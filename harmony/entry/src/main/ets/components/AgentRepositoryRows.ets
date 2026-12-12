@@ -49,7 +49,7 @@ export struct AgentRepositoryRows {
     if (!this.workspace.isBoundTo(this.model) || this.workspace.search.trim() || this.workspace.quickFilter !== 'all') return [];
     return this.model.directoryMachines.filter((row: ResourceRow) => {
       const owner = this.model.directoryOwnerFor(row);
-      return !!owner && owner.connected && !owner.demo && row.state !== 'offline' && this.admits(row.group, row.manager, row.id);
+      return !!owner && owner.connected && !owner.demo && owner.viewerRole === 'full' && row.state !== 'offline' && this.admits(row.group, row.manager, row.id);
     });
   }
 
@@ -99,7 +99,7 @@ export struct AgentRepositoryRows {
       ForEach(this.reclaimMachines, (machine: ResourceRow) => {
         ListItem() {
           MachineWorkspaceReclaim({ owner: this.model.directoryOwnerFor(machine)!, machine: machine,
-            onReclaimed: (owner: ClientModel) => { void this.catalog.refreshAfterReclaim(this.model, owner); } })
+            onReclaimed: this.catalog.reclaimReceiver(this.model) })
         }
       }, (machine: ResourceRow): string => machine.key() + ':' + machine.title)
     },(identity:string):string => identity)
@@ -110,7 +110,7 @@ export struct AgentRepositoryRows {
 struct MachineWorkspaceReclaim {
   @Require @Param owner: ClientModel;
   @Require @Param machine: ResourceRow;
-  @Event onReclaimed: (owner: ClientModel) => void = () => {};
+  @Event onReclaimed: (owner: ClientModel, machine: string, path: string) => Promise<void> = async () => {};
   @Local private expanded: boolean = false;
   @Local private busy: boolean = false;
   @Local private items: WorkspaceStorageItem[] = [];
@@ -127,7 +127,7 @@ struct MachineWorkspaceReclaim {
   aboutToAppear(): void { this.alive = true; }
   aboutToDisappear(): void { this.alive = false; this.reset(); }
 
-  @Monitor('owner', 'owner.profile', 'owner.connected', 'machine')
+  @Monitor('owner', 'owner.profile', 'owner.connected', 'owner.viewerRole', 'machine')
   reset(): void {
     this.sequence++; this.ownsPreview = undefined; this.retentionRead = undefined;
     this.expanded = false; this.busy = false; this.items = []; this.preview = undefined;
@@ -188,17 +188,21 @@ struct MachineWorkspaceReclaim {
     if (!this.alive || this.busy || !this.expanded || !this.preview || !this.ownsPreview?.() ||
         this.preview.id !== item.id || this.preview.previewToken !== item.previewToken) return;
     const target = this.preview, owner = this.owner, machine = this.machine.id;
+    const notify = this.onReclaimed, scope = owner.scope(), epoch = owner.connectionGeneration();
     this.preview = undefined; this.busy = true; this.error = ''; this.receipt = '';
     const current = this.ticket();
     try {
       const result = await WorktreeActions.confirmWorkspaceReclaim(owner, machine, target);
+      // Replacing a filtered list retires its panel, not the operation admitted by the owning catalog.
+      if ((result.state === 'removed' || result.state === 'removed_unrecorded') && owner.connected && owner.owns(epoch, scope)) {
+        void notify(owner, machine, target.path);
+      }
       if (!current()) return;
       if (result.state === 'skipped') {
         this.receipt = this.blockerText(result.blocker) + ' · ' + target.path;
       } else {
         this.items = this.items.filter((row: WorkspaceStorageItem) => row.id !== target.id);
         this.receipt = this.workspaceText(result.state === 'removed_unrecorded' ? 'w44c_reclaimed_unrecorded' : 'w44c_reclaimed', target.path);
-        this.onReclaimed(owner);
       }
       await this.load();
     } catch (e) {

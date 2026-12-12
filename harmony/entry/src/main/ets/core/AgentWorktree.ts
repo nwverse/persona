@@ -282,10 +282,11 @@ export function parseWorkspaceInventory(raw: Record<string, Object>, machine: st
     if (!id || !kind) { partial = true; continue; }
     if (seen.has(id)) throw new Error('tree_preview_changed');
     seen.add(id);
-    const path = asStr(row, 'path') || asStr(row, 'workspace_path');
+    const checkout = asStr(row, 'path'), path = checkout || asStr(row, 'workspace_path');
     const blocker = asStr(row, 'skip_reason');
     const known = kind === 'managed_worktree' || kind === 'empty_workspace';
-    const eligible = known && asBool(row, 'can_reclaim') && !blocker &&
+    // workspace_path can be the parent of several checkouts. It is the selected physical path only for an empty workspace.
+    const eligible = known && asBool(row, 'can_reclaim') && !blocker && (kind !== 'managed_worktree' || !!checkout) &&
       (row['skip_reason'] === undefined || typeof row['skip_reason'] === 'string') && !!path;
     items.push({ id, kind, path, title: asStr(row, 'task_title') || asStr(row, 'repo_id') || path,
       eligible, blocker, previewToken: eligible ? asStr(row, 'preview_token') : '' });

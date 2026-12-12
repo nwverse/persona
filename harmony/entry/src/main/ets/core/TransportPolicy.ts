@@ -59,9 +59,11 @@ export function heldReceipt202(body: string, operation: string): string {
   return "pending";
 }
 
+const decisionAcceptPath = /^\/api\/v1\/(?:todos|tasks)\/[^/?#]+\/accept(?:\?manager=[^&#]+)?$/;
+
 /** The manager has recorded the answer, not confirmed that the Agent received it. A pending Hub operation is not that receipt. */
 export function recordedDecision202(method: string, path: string, body: string): boolean {
-  if (method !== 'POST' || !/^\/api\/v1\/todos\/[^/?]+\/accept(?:\?manager=[^&#]+)?$/.test(path)) return false;
+  if (method !== 'POST' || !decisionAcceptPath.test(path)) return false;
   try {
     const reply = JSON.parse(body) as Record<string, Object>;
     return reply.ok === true && reply.delivered === 'pending' && reply.state === undefined &&
@@ -98,7 +100,7 @@ export function publicMutationError(method: string, path: string, status: number
   const direction = method === "PUT" && status >= 400 && status < 500 &&
     /^\/api\/v1\/assistant\/sessions\/[^/]+\/[^/]+\/direction$/.test(path);
   const brief = method === "POST" && [400, 403, 409, 423, 502, 503].includes(status) &&
-    /^\/api\/v1\/(?:todos\/[^/?]+\/accept|later\/[^/?]+\/handled)(?:\?manager=[^&#]+)?$/.test(path);
+    (decisionAcceptPath.test(path) || /^\/api\/v1\/later\/[^/?]+\/handled(?:\?manager=[^&#]+)?$/.test(path));
   const planOverlap = method === "POST" && status === 409 &&
     /^\/api\/v1\/task-plans\/[^/?]+\/start(?:\?manager=[^&#]+)?$/.test(path);
   if (!direction && !brief && !planOverlap) return "";

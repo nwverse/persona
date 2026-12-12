@@ -436,11 +436,13 @@ export class ProjectBrowserState {
   showAll(key:string): void { if (!this.unlimited.includes(key)) this.unlimited = this.unlimited.concat([key]); }
 }
 
+interface ReclaimedPath { machine: string; path: string; }
+
 interface OwnerCatalogRead {
   owner: ClientModel;
   epoch: number;
   rootEpoch: number;
-  needsFresh: boolean;
+  reclaims: ReclaimedPath[];
   incomplete: boolean;
   current: () => boolean;
   pending?: Promise<void>;
@@ -464,13 +466,14 @@ export class ProjectCatalog {
   private ownerScope: string = '';
   private root?: ClientModel;
   private directoryFailed: boolean = false;
+  private binding: number = 0;
   private sequence: number = 0;
   private projectedFields: string[] = [];
   private snapshots: Map<string, ResourceRow[]> = new Map();
   private ownerReads: Map<string, OwnerCatalogRead> = new Map();
   private savedSessions: Map<string, ResourceRow[]> = new Map();
   private savedComputers: Map<string, ResourceRow[]> = new Map();
-  clear(): void { this.sequence++; this.createdSelection = undefined; this.root = undefined; this.directoryFailed = false; this.ownerScope = ''; this.projectedFields = []; this.notice = ''; this.browser.clear(); this.agentBrowser.clear(); this.foldsRestored = false; this.createdParents.clear(); this.ownerReads.clear(); this.snapshots.clear(); this.savedSessions.clear(); this.savedComputers.clear(); this.projects = []; this.partial = false; this.startError = false; this.loading = false; }
+  clear(): void { this.binding++; this.sequence++; this.createdSelection = undefined; this.root = undefined; this.directoryFailed = false; this.ownerScope = ''; this.projectedFields = []; this.notice = ''; this.browser.clear(); this.agentBrowser.clear(); this.foldsRestored = false; this.createdParents.clear(); this.ownerReads.clear(); this.snapshots.clear(); this.savedSessions.clear(); this.savedComputers.clear(); this.projects = []; this.partial = false; this.startError = false; this.loading = false; }
 
   /** Rebuild from the Agents projection's actual unpinned rows; empty workspaces come only from the owning catalog. */
   agentDirectory(model: ClientModel, sessions: ResourceRow[], includeEmpty: boolean, query: string,
@@ -580,8 +583,14 @@ export class ProjectCatalog {
       if (valid()) this.foldsRestored = true;
     }
     for (const owner of model.directoryOwners()) {
-      const key = owner.scope(), epoch = owner.connectionGeneration();
+      const key = owner.scope(), epoch = owner.connectionGeneration(), rootEpoch = model.connectionGeneration();
       const admitted = (): boolean => owner.owns(epoch, key) && model.directoryOwners().includes(owner);
+      const previous = this.ownerReads.get(key);
+      if (previous && (previous.owner !== owner || previous.epoch !== epoch || previous.rootEpoch !== rootEpoch)) {
+        // Re-open the active pairing's own saved view (Forget retires it). Never reuse a detached owner's projection or flight.
+        this.ownerReads.delete(key); this.snapshots.delete(key); this.createdParents.delete(key);
+        this.savedSessions.delete(key); this.savedComputers.delete(key);
+      }
       if (this.snapshots.has(key)) continue;
       try {
         if (!this.createdParents.has(key)) {
@@ -594,10 +603,18 @@ export class ProjectCatalog {
         if (!valid()) return;
         // A live read (including a confirmed empty directory) may have won while storage was loading.
         if (!admitted() || this.snapshots.has(key)) continue;
+        const reclaims: ReclaimedPath[] = [];
+        for (const value of Wire.rows(saved, 'reclaims')) {
+          const machine = Wire.text(value, 'machine'), path = Wire.text(value, 'path');
+          if (machine && path) reclaims.push({ machine, path });
+        }
+        if (reclaims.length) {
+          this.ownerReads.set(key, { owner, epoch, rootEpoch: model.connectionGeneration(), reclaims, incomplete: true, current: admitted });
+        }
         const rows = Wire.rows(saved, 'workspaces').map((data: Record<string, Object>) => {
           const row = this.fromHost(owner, data); row.state = 'offline'; return row;
         });
-        if (rows.length) this.snapshots.set(key, rows);
+        if (rows.length || reclaims.length) this.snapshots.set(key, rows);
         const restore = (data: Record<string, Object>, kind: string): ResourceRow => {
           const row = ResourceRow.from(data, kind); row.group = owner.profile.id; row.manager = owner.profile.manager; row.state = 'offline'; return row;
         };
@@ -608,24 +625,7 @@ export class ProjectCatalog {
     if (valid()) this.syncRows(model);
   }
 
-  private async installOwner(model: ClientModel, owner: ClientModel, key: string, result: Record<string, Object>): Promise<boolean> {
-    if (!Array.isArray(result['workspaces']) || Wire.bool(result, 'stale')) return false;
-    const failures = Wire.rows(result, 'errors'), records = Wire.rows(result, 'workspaces');
-    const rows = records.map((data: Record<string, Object>) => this.fromHost(owner, data));
-    if (failures.length) {
-      const unavailable = new Set<string>(failures.map((failure: Record<string, Object>) => Wire.text(failure, 'machine_id')));
-      const legacySources = new Set<string>(failures.filter((failure: Record<string, Object>) => !Wire.text(failure, 'machine_id'))
-        .map((failure: Record<string, Object>) => Wire.text(failure, 'source')));
-      const present = new Set<string>(rows.map((row: ResourceRow) => JSON.stringify([row.machine, Wire.text(row.data(), 'source'), Wire.text(row.data(), 'source_id')])));
-      for (const old of this.snapshots.get(key) || []) {
-        const data = old.data(), source = Wire.text(data, 'source'), id = JSON.stringify([old.machine, source, Wire.text(data, 'source_id')]);
-        if ((unavailable.has(old.machine) || legacySources.has(source) || legacySources.has('')) && !present.has(id)) {
-          const retained = this.fromHost(owner, data); retained.state = 'offline'; rows.push(retained);
-        }
-      }
-    }
-    this.snapshots.set(key, rows);
-    if (failures.length) return false;
+  private async saveCatalog(model: ClientModel, owner: ClientModel, rows: ResourceRow[], reclaims: ReclaimedPath[]): Promise<void> {
     // Store only list metadata for this authenticated manager. Conversation bodies and credentials stay outside this view.
     const metadata = (row: ResourceRow, kind: string): Record<string, Object> => {
       const value = row.data(), fields = kind === 'machine' ? ['id', 'name', 'title'] :
@@ -638,33 +638,106 @@ export class ProjectCatalog {
     const belongs = (row: ResourceRow): boolean => row.group === owner.profile.id && row.manager === owner.profile.manager;
     const sessions = model.directorySessions.filter(belongs).map((row: ResourceRow) => metadata(row, 'session'));
     const machines = model.directoryMachines.filter(belongs).map((row: ResourceRow) => metadata(row, 'machine'));
-    const encoded = JSON.stringify(Wire.payload(['workspaces', 'sessions', 'machines'], [records, sessions, machines]));
-    if (encoded.length <= 512 * 1024) {
-      try { await owner.saveView('projects-workspaces', encoded); } catch (_) { /* Keep the confirmed in-memory catalog. */ }
-    }
-    return true;
+    const records = rows.map((row: ResourceRow): Record<string, Object> => row.data());
+    const encoded = JSON.stringify(Wire.payload(['workspaces', 'sessions', 'machines', 'reclaims'], [records, sessions, machines, reclaims]));
+    try {
+      // Do not leave an older (possibly pre-removal) snapshot behind when the new directory does not fit.
+      await owner.saveView('projects-workspaces', encoded.length <= 512 * 1024 ? encoded : JSON.stringify(Wire.payload(['reclaims'], [reclaims])));
+    } catch (_) { /* Keep the admitted in-memory catalog. */ }
   }
 
-  private readOwner(model: ClientModel, owner: ClientModel, current: () => boolean, reclaimed: boolean): Promise<void> {
+  private catalogRows(owner: ClientModel, key: string, records: Record<string, Object>[], failures: Record<string, Object>[]): ResourceRow[] {
+    const rows = records.map((data: Record<string, Object>) => this.fromHost(owner, data));
+    // Today's manager already merges failed sources. Its localized {machine_id,error} is NOT a source ID.
+    // Only an older peer explicitly naming a source justifies filling an omitted row from that source.
+    const sourced = failures.filter((failure: Record<string, Object>) => !!Wire.text(failure, 'source'));
+    if (sourced.length) {
+      const identity = (row: ResourceRow): string => JSON.stringify([row.machine, Wire.text(row.data(), 'source'), Wire.text(row.data(), 'source_id')]);
+      const present = new Set<string>(rows.map(identity));
+      for (const old of this.snapshots.get(key) || []) {
+        if (!present.has(identity(old)) && sourced.some((failure: Record<string, Object>) => Wire.text(failure, 'source') === Wire.text(old.data(), 'source') &&
+          (!Wire.text(failure, 'machine_id') || Wire.text(failure, 'machine_id') === old.machine))) rows.push(old.copy(old.group, 'offline'));
+      }
+    }
+    return rows;
+  }
+
+  private async pathEvidence(owner: ClientModel, target: ReclaimedPath, active: () => boolean): Promise<'dir' | 'missing' | 'unknown'> {
+    try {
+      if (owner.viewerRole !== 'full' || !active()) return 'unknown';
+      const url = '/api/v1/machines/' + encodeURIComponent(target.machine) + '/stat?path=' + encodeURIComponent(target.path);
+      const result = await owner.repo().call(url, 'GET', {}, '', active);
+      const stats = Wire.rows(result, 'stats');
+      if (owner.viewerRole !== 'full' || !active() || stats.length !== 1 || stats[0]['path'] !== target.path) return 'unknown';
+      const item = stats[0];
+      if (item['kind'] === 'dir' && (item['missing_confirmed'] === undefined || item['missing_confirmed'] === false)) return 'dir';
+      // Older nodes also call hidden paths and timeouts "missing". Only regular (not detail) stat can confirm absence.
+      if (item['kind'] === 'missing' && item['missing_confirmed'] === true) return 'missing';
+    } catch (_) { /* Unsupported, forbidden and offline are not observations of this directory. */ }
+    return 'unknown';
+  }
+
+  private readOwner(model: ClientModel, owner: ClientModel, current: () => boolean, receipt?: ReclaimedPath): Promise<void> {
     const key = owner.scope(), epoch = owner.connectionGeneration(), rootEpoch = model.connectionGeneration();
     const previous = this.ownerReads.get(key);
-    const same = previous?.owner === owner && previous.epoch === epoch && previous.rootEpoch === rootEpoch;
-    // A poll joins a live post-reclaim discovery. A second reclaim always needs a later discovery of its own.
-    if (!reclaimed && same && previous?.needsFresh && previous.pending && previous.current()) return previous.pending;
-    const fresh = reclaimed || (same && previous?.needsFresh === true);
-    const bound = (): boolean => current() && owner.connected && owner.owns(epoch, key) && model.directoryOwners().includes(owner);
-    const read: OwnerCatalogRead = { owner, epoch, rootEpoch, needsFresh: fresh, incomplete: previous?.incomplete ?? true, current: bound };
+    const same = previous && previous.owner === owner && previous.epoch === epoch && previous.rootEpoch === rootEpoch ? previous : undefined;
+    if (!receipt && same && same.reclaims.length && same.pending && same.current()) return same.pending;
+    const reclaims: ReclaimedPath[] = same ? same.reclaims.slice() : [];
+    if (receipt && !reclaims.some((t: ReclaimedPath) => t.machine === receipt.machine && t.path === receipt.path)) reclaims.push(receipt);
+    const bound = (): boolean => current() && model.connected && owner.connected && owner.owns(epoch, key) && model.directoryOwners().includes(owner);
+    const read: OwnerCatalogRead = { owner, epoch, rootEpoch, reclaims, incomplete: true, current: bound };
     this.ownerReads.set(key, read);
     const active = (): boolean => this.ownerReads.get(key) === read && bound();
+    let checkpoint: Promise<void> | undefined;
+    if (receipt) {
+      // The verified node outcome invalidates this exact physical location, not its parent, a source ID or a sibling machine.
+      const kept = (this.snapshots.get(key) || []).filter((row: ResourceRow) => row.machine !== receipt.machine || row.path !== receipt.path);
+      this.snapshots.set(key, kept);
+      this.publishDirectory(model);
+      checkpoint = this.saveCatalog(model, owner, kept, reclaims);
+    }
     const pending = (async (): Promise<void> => {
       try {
-        const result = await owner.repo().call(fresh ? '/api/v1/workspaces?fresh=1' : '/api/v1/workspaces', 'GET', {}, '', active);
-        if (!active()) return;
-        // An older manager may ignore fresh=1; only explicit, complete rediscovery can settle a reclaim.
-        if (fresh && (result['stale'] !== false || Wire.rows(result, 'errors').length > 0)) { read.incomplete = true; return; }
-        const complete = await this.installOwner(model, owner, key, result);
-        if (active()) { read.incomplete = !complete; read.needsFresh = fresh && !complete; }
-      } catch (_) { if (active()) read.incomplete = true; }
+        const url = reclaims.length ? '/api/v1/workspaces?fresh=1' : '/api/v1/workspaces';
+        const result = await owner.repo().call(url, 'GET', {}, '', active);
+        const stale = result['stale'];
+        if (!active() || !Array.isArray(result['workspaces']) || (result['errors'] !== undefined && !Array.isArray(result['errors'])) ||
+          (stale !== undefined && typeof stale !== 'boolean') || (!reclaims.length && stale === true)) return;
+        const records = Wire.rows(result, 'workspaces'), failures = Wire.rows(result, 'errors');
+        if (!records.every((r: Record<string, Object>) => !!Wire.text(r, 'machine_id') && !!Wire.text(r, 'source') && !!Wire.text(r, 'source_id'))) return;
+        const returned = this.catalogRows(owner, key, records, failures);
+        // A timeout fallback can include yesterday's errors, indistinguishable from a source failure today.
+        // On a legacy peer let ordinary polls advance unrelated rows, not the initial unverified removal read.
+        const fallback = stale === true || (reclaims.length > 0 && stale === undefined && !!receipt);
+        let rows = fallback ? this.snapshots.get(key) || [] : returned;
+        const unresolved: ReclaimedPath[] = [];
+        for (const target of reclaims) {
+          const evidence = await this.pathEvidence(owner, target, active);
+          if (!active()) return;
+          const matches = (r: ResourceRow): boolean => r.machine === target.machine && r.path === target.path;
+          const listed = returned.filter(matches);
+          // A physical receipt does not remove a host registration. Only display it if the node agrees with its availability.
+          const agrees = (r: ResourceRow): boolean => {
+            const data = r.readData();
+            return r.state !== 'offline' && data['online'] === true &&
+              (evidence === 'dir' && data['available'] === true || evidence === 'missing' && stale === false && !failures.length && data['available'] === false);
+          };
+          if (fallback) {
+            const corroborated = listed.filter(agrees);
+            rows = rows.filter((r: ResourceRow) => !matches(r)).concat(stale === true ?
+              corroborated.map((r: ResourceRow) => r.copy(r.group, 'offline')) : corroborated);
+          } else rows = rows.filter((r: ResourceRow) => !matches(r) || agrees(r));
+          if (evidence === 'unknown' || stale !== false || !Array.isArray(result['errors']) || failures.length || !listed.every(agrees)) unresolved.push(target);
+        }
+        this.snapshots.set(key, rows); read.reclaims = unresolved; read.incomplete = failures.length > 0 || unresolved.length > 0;
+        await this.saveCatalog(model, owner, rows, unresolved);
+      } catch (_) {
+        if (active()) {
+          read.incomplete = true;
+          const saved = this.snapshots.get(key);
+          if (saved) this.snapshots.set(key, saved.map((row: ResourceRow) => row.copy(row.group, 'offline')));
+        }
+      } finally { await checkpoint; }
     })();
     read.pending = pending.finally(() => { read.pending = undefined; });
     return read.pending;
@@ -679,13 +752,18 @@ export class ProjectCatalog {
     this.syncRows(model);
   }
 
-  async refreshAfterReclaim(model: ClientModel, owner: ClientModel): Promise<void> {
-    const scope = model.scope(), generation = model.connectionGeneration(), key = owner.scope(), epoch = owner.connectionGeneration();
-    const current = (): boolean => this.root === model && this.ownerScope === scope && model.owns(generation, scope) && model.connected &&
-      owner.connected && owner.owns(epoch, key) && model.directoryOwners().includes(owner);
-    if (!current()) return;
-    await this.readOwner(model, owner, current, true);
-    if (current()) this.publishDirectory(model);
+  /** Capture the catalog binding while rendering the panel, not after a slow confirmation. */
+  reclaimReceiver(model: ClientModel): (owner: ClientModel, machine: string, path: string) => Promise<void> {
+    const binding = this.binding, scope = model.scope(), generation = model.connectionGeneration();
+    return async (owner: ClientModel, machine: string, path: string): Promise<void> => {
+      const key = owner.scope(), epoch = owner.connectionGeneration();
+      const current = (): boolean => this.binding === binding && this.root === model && this.ownerScope === scope &&
+        model.owns(generation, scope) && model.connected && owner.owns(epoch, key) && owner.connected &&
+        owner.viewerRole === 'full' && model.directoryOwners().includes(owner);
+      if (!machine || !path || !current()) return;
+      await this.readOwner(model, owner, current, { machine, path });
+      if (current()) this.publishDirectory(model);
+    };
   }
 
   async refresh(model: ClientModel): Promise<void> {
@@ -705,7 +783,7 @@ export class ProjectCatalog {
       const owners = model.directoryOwners();
       for (const owner of owners) {
         if (!current()) return;
-        if (owner.connected && model.directoryOwners().includes(owner)) await this.readOwner(model, owner, current, false);
+        if (owner.connected && model.directoryOwners().includes(owner)) await this.readOwner(model, owner, current);
       }
       if (!current()) return;
       const keep = new Set<string>(model.directoryOwners().map((owner: ClientModel) => owner.scope()));

@@ -30,6 +30,9 @@
     {"name": "w44c_audit_notice", "value": "通知"},
     {"name": "w44c_audit_routed", "value": "転送メッセージ"},
     {"name": "w44c_audit_answered", "value": "記録済みの回答"},
+    {"name": "w44c_review_page", "value": "全{total}ページ中{page}ページ目"},
+    {"name": "w44c_review_mark_all_read", "value": "すべてのコメントを既読にする"},
+    {"name": "w44c_review_receipt_unknown", "value": "変更を確認できませんでした。このレビューを再読み込みして確認してください。"},
     {"name": "w44c_event_details", "value": "詳細を表示"},
     {"name": "w44c_resend_answer", "value": "「{answer}」を再送信"}
   ]

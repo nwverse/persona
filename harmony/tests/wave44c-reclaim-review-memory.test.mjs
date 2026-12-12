@@ -447,11 +447,12 @@ test('a delayed revoke requires the same mounted owner and selected snapshot', (
     const page = new ctor(), {model} = reviewClient(()=>{}), writes=[];
     let dialog;
     const lease = () => {};
-    Object.assign(page,{alive:true,model,store:{selectedId:'a',revokeShare:id=>writes.push(id)},
-      releaseStore: lease,
+    const store = new ReviewCenterStore(); store.configure(model);
+    store.selectedId = 'a'; store.detail = {review:{id:'a'}}; store.revokeShare = id => writes.push(id);
+    Object.assign(page,{alive:true,model,store,releaseStore:lease,
       getUIContext:()=>({showAlertDialog:d=>{if(change==='dialog-failed')throw Error('closed'); dialog=d;}})});
     page.store.ownsDetailPage = (candidate) => candidate === lease;
-    page.confirmRevoke({id:'a'});
+    page.confirmRevoke('a');
     if(change==='unmount')page.alive=false;
     if(change==='switch')page.store.selectedId='b';
     if(change==='retire')model.retire();
