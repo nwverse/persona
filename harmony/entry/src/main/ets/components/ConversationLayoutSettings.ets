@@ -3,7 +3,7 @@ import type { ComposerModelChoice, ComposerModelEditor, ConversationHeaderAction
 import { savedPromptPlacementReset, savedPromptPlacementRows } from '../core/SavedPromptPlacements';
 import { secondaryPlacementReset, secondaryPlacementRows, secondaryPlacementSections, secondarySectionLabel } from '../core/SecondaryPlacements';
 import type { SecondaryPlacementGroup, SecondaryPlacementSection } from '../core/SecondaryPlacements';
-import { placementEditorWritable } from '../core/UIPlacementProjection';
+import { placementEditorWritable, placementMovePatch } from '../core/UIPlacementProjection';
 import type { UIPlacementChoice, UIPlacementFormFactor, UIPlacementRow } from '../core/UIPlacementProjection';
 import type { UIPlacementEditorStatus } from '../core/UIPlacementReads';
 import { Colors } from '../design/Colors';
@@ -15,6 +15,7 @@ import { ClientModel } from '../models/ClientModel';
 import { savedPromptsFor, SavedPromptsStore } from '../models/SavedPromptsStore';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { SidebarLayoutSettings } from './SidebarLayoutSettings';
+import { LayoutMoveButtons } from './LayoutMoveButtons';
 
 type LayoutSection = ConversationPlacementSection | SecondaryPlacementSection | 'prompts';
 const secondaryGroups: SecondaryPlacementGroup[] = ['inbox', 'tasks', 'agents', 'terminal', 'files'];
@@ -120,6 +121,16 @@ export struct ConversationLayoutSettings {
     }
   }
 
+  private move(row: UIPlacementRow, delta: -1 | 1, key: string, section: LayoutSection): void {
+    if (!this.active || key !== this.editorKey()) return;
+    const read = section === 'prompts' ? this.model.activePrivatePlacements() : this.model.publicPlacementRead;
+    const current = this.rows(section).find((entry: UIPlacementRow) => entry.id === row.id);
+    if (!read || !current || current.visibility !== row.visibility ||
+      current.moveUp !== row.moveUp || current.moveDown !== row.moveDown) return;
+    const patch = placementMovePatch(read, this.formFactor, current, delta);
+    if (patch) void this.model.movePlacement(patch);
+  }
+
   private canReset(section: ConversationPlacementSection | 'prompts'): boolean {
     if (!this.active) return false;
     const rows = this.rows(section);
@@ -193,8 +204,15 @@ export struct ConversationLayoutSettings {
         .value(this.positionLabel(row.visibility, section))
         .enabled(this.active && row.canEdit)
         .accessibilityText(label + ' · ' + this.positionLabel(row.visibility, section))
+        .accessibilityDescription(tr('conversation_layout_position_hint'))
         .onSelect((index: number) => this.edit(row, index, key, section))
         .id('settings.conversation-layout.' + row.id)
+      if (row.moveUp || row.moveDown) {
+        LayoutMoveButtons({ label: label + ' · ' + this.positionLabel(row.visibility, section),
+          identity: 'settings.conversation-layout.' + row.id,
+          canMoveUp: this.active && row.canEdit && !!row.moveUp, canMoveDown: this.active && row.canEdit && !!row.moveDown,
+          onMove: (delta: -1 | 1) => this.move(row, delta, key, section) })
+      }
     }.width('100%').padding(Tokens.inset)
   }
 
@@ -205,7 +223,8 @@ export struct ConversationLayoutSettings {
         this.positionRow(row, section === 'prompts' ? row.label : tr(row.label), this.editorKey(), section)
       }, (row: UIPlacementRow, index: number) => this.editorKey() + ':' + row.id + ':' +
         (section === 'prompts' ? row.label : tr(row.label)) + ':' + this.positionLabel(row.visibility, section) +
-        ':' + String(row.canEdit) + ':' + String(row.canRestore) + ':' + String(index === 0))
+        ':' + String(row.canEdit) + ':' + String(row.canRestore) + ':' + String(index === 0) + ':' +
+        JSON.stringify([row.moveUp, row.moveDown]))
       if (section === 'composer' && this.modelStyle) {
         Divider().strokeWidth(Tokens.divider).color(Colors.divider)
         this.modelStyleRow(this.modelStyle, this.editorKey())

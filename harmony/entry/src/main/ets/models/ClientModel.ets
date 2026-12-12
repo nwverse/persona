@@ -3490,6 +3490,15 @@ export class ClientModel {
     if (patch) await this.placementReads.patch(patch);
   }
 
+  async movePlacement(patch: UIPlacementPatch): Promise<void> {
+    if (!this.connected || this.viewerRole !== 'full') return;
+    if (patch.owner.kind === 'assistant_private') {
+      if (this.activePrivatePlacements()) await this.privatePlacementReads.patch(patch);
+    } else {
+      await this.placementReads.patch(patch);
+    }
+  }
+
   async resetConversationPlacements(formFactor: UIPlacementFormFactor, section: ConversationPlacementSection): Promise<void> {
     const read = this.publicPlacementRead;
     if (!read || !this.connected || this.viewerRole !== 'full') return;

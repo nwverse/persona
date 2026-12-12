@@ -11589,6 +11589,10 @@
       "value": "当前设备为宽窗口。以下布局适用于连接此中枢的 HarmonyOS 宽窗口。"
     },
     {
+      "name": "conversation_layout_position_hint",
+      "value": "选择此项的显示位置。"
+    },
+    {
       "name": "conversation_layout_in_title",
       "value": "显示在顶栏"
     },

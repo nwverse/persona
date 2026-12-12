@@ -76,7 +76,7 @@ export function conversationHeaderRows(read: UIPlacementRead | undefined, formFa
   const actions = headerActions(formFactor);
   return harmonyPlacementRows(read, headerRegion(actions), formFactor, status,
     actions.map((entry: ConversationHeaderBinding) => ({
-      id: entry.id, label: entry.label, defaultVisibility: entry.defaultVisibility,
+      id: entry.id, label: entry.label, defaultVisibility: entry.defaultVisibility, fixedOrder: entry.id === NEW_CHAT_PLACEMENT,
     })));
 }
 

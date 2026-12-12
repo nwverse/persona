@@ -11589,6 +11589,10 @@
       "value": "現在は広いウィンドウです。以下の設定は、このハブに接続する HarmonyOS の広いウィンドウに適用されます。"
     },
     {
+      "name": "conversation_layout_position_hint",
+      "value": "この項目の表示場所を選びます。"
+    },
+    {
       "name": "conversation_layout_in_title",
       "value": "上部バーに表示"
     },

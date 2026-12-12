@@ -11589,6 +11589,10 @@
       "value": "Current window: wide. These layouts apply to wide HarmonyOS windows on this Hub."
     },
     {
+      "name": "conversation_layout_position_hint",
+      "value": "Choose where this item appears."
+    },
+    {
       "name": "conversation_layout_in_title",
       "value": "In the top bar"
     },
