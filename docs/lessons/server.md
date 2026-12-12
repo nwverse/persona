@@ -3859,3 +3859,9 @@ a new connection replaces the old one.
 Until the node ends a connection whose hub has gone silent, set `ClientAliveInterval 30` and `ClientAliveCountMax 3` in that
 computer's sshd config. To confirm the case, look for `a node is already listening` in the hub's offline line for that
 computer.
+
+## A compatibility refusal must precede bookkeeping and replay (#30273)
+
+Looking up a device token used to schedule a `last_seen` write. A handler-level rejection could therefore change a
+row even on a GET. Keep lookup read-only and touch the credential only after admission. For sockets, exercise a
+valid resume cursor with an event waiting: an empty log cannot tell a rejected handshake from an accidental replay.

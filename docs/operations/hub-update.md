@@ -1233,9 +1233,15 @@ The journal stays on the installation when an upgrade snapshot is restored.
   recovery record is `controlled-upgrade/attempt.json` on the Hub machine. Use the record to identify
   the retained backup and previous programs before taking a recovery action. An update check or backup apply
   cannot clear this condition.
-- The Hub reports `protocol` and `min_app_build` in `/api/v1/health` and `hello`. The protocol major version
-  changes for incompatible changes. Fine-grained capabilities use `features`. Apps record the minimum Hub
-  protocol they support. Old apps ignore the added fields and keep working.
+- The Hub reports `protocol`, `min_client_protocol` and `min_app_build` in non-public health responses and `hello`.
+  A zero floor is off. Features still describe finer capabilities. See [app admission](../protocol/protocol.md#client-capabilities-and-heartbeat).
+  Incompatible apps can still sign in, open the built-in Web app (`/?safe_ui=1`) or `/settings/hub/recovery`,
+  check the Hub version, inspect and verify recovery bundles, apply an available program backup, and download
+  the Android app. Existing permissions and recovery checks still apply. Starting an update or changing its
+  settings requires a compatible client.
+- Changing the app contract drains writes before replacing programs even when database generations stay the same.
+  The edge waits for the old process to exit before activating the new one. Reconnecting apps must pass the new
+  Hub's checks before receiving any events from the previous process.
 - When an old Hub lacks the update APIs, the app shows its version and explains that the Hub must be updated
   on the Hub machine.
 
