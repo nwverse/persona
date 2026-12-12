@@ -116,8 +116,9 @@ final class CallAvatarVideoTests: XCTestCase {
     /// The screenshot's pixels in `box` (points), and the screen's scale.
     @MainActor private func pixels(_ app: XCUIApplication, _ box: (CGRect, CGFloat) -> CGRect) -> (pixels: [UInt8], width: Int, scale: CGFloat)? {
         if topFrame.width == 0 {
-            let picture = element(app, "call-avatar"), own = element(app, "call-avatar-stage")
-            topFrame = picture.exists ? picture.frame : own.exists ? own.frame : .zero
+            // The box's one element (a picture, or Interrupt Voice): absent only while the own picture shows silently.
+            let box = element(app, "call-avatar")
+            topFrame = box.exists && box.frame.width > 200 ? box.frame : .zero
             screenWidth = app.frame.width
         }
         let image = Self.upright(XCUIScreen.main.screenshot().image)

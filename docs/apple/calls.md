@@ -158,11 +158,12 @@ keyframe, and the box follows), else the size the extension said to expect (`rea
 frame without it keeps the last one said), else a square (an older service). In it the assistant's own round picture,
 the poster and the video cross-fade in place (`Theme.Motion.callAvatarCrossFade`, none with Reduce Motion), nothing
 moving: the video over the poster once a picture of it shows (`VoiceAvatar.showing`), the poster (or its plain backdrop
-while it loads) whenever a call names one, the own picture (`CallScreenAvatar`, its ring and state, a tap while it
-speaks interrupting it) only without a poster. The poster and the video are fitted the same way, so they change without
-a jump. While a picture of it or its poster shows, the box is a picture to VoiceOver ("Avatar video") and, while the
-assistant speaks (from an avatar reply's start to its end, its pauses between words included, though the player runs
-dry in them: docs/assistant/voice.md 6.13), Interrupt Voice: a tap anywhere on it stops the voice. The iPad has the same
+while it loads) whenever a call names one, the own picture (`CallScreenAvatar`, its ring and state) only without a poster. The poster and the video are fitted the
+same way, so they change without a jump. To VoiceOver and a tap the box is one element over all of it
+(`VoiceAvatarBoxAccess`; what it holds is hidden, the round head never a button there): while the assistant speaks
+(from an avatar reply's start to its end, its pauses between words included, though the player runs dry in them:
+docs/assistant/voice.md 6.13) Interrupt Voice, a tap anywhere on the box stopping the voice, its value "Avatar video"
+while a picture or the poster shows; otherwise a picture, "Avatar video", and nothing while the own picture shows. The iPad has the same
 call screen for a system call placed by Siri, Shortcuts or Spotlight ("Call Persona"), a redial from Recents or an
 urgent call; its composer's phone icon is the voice chat in the app, which shows the avatar in a column beside the
 conversation (below). A system call (`.call`) and an iPad's voice chat (`.phone` with `VoiceDeps.avatarPad`) offer it:

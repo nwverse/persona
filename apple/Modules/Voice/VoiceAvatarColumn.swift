@@ -45,13 +45,12 @@ struct VoiceAvatarColumn: View {
     private func box(_ call: VoiceConversation, _ avatar: VoiceAvatar, motion: Bool) -> some View {
         let status = VoiceBarStatus.make(phase: call.phase, link: call.link, muted: call.muted, working: false, held: call.held)
         let speaking = status.orb == .speaking
-        return VoiceAvatarBox(avatar: avatar, place: .column, motion: motion) { _, hidden in
+        return VoiceAvatarBox(avatar: avatar, place: .column, motion: motion, interrupt: speaking ? { call.interruptSpeech() } : nil,
+                              id: "voice-avatar") { _, hidden in
             // Hidden under the poster or the video, it holds still (`idle` has no clock).
             VoiceOrb(phase: hidden ? .idle : status.orb, level: { [levels = call.levels] in Double(speaking ? levels.output : levels.input) },
                      size: Theme.Size.callAvatar)
         }
-        .modifier(VoiceAvatarBoxAccess(own: VoiceAvatarBox<EmptyView>.showsOwn(avatar, motion: motion),
-                                       interrupt: speaking ? { call.interruptSpeech() } : nil, id: "voice-avatar"))
     }
 }
 #endif

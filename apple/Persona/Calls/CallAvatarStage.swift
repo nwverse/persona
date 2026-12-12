@@ -19,6 +19,10 @@ struct VoiceAvatarBox<Own: View>: View {
     let place: VoiceAvatarLayout.Place
     /// Motion is allowed (`CallMotionPolicy`): the video can show.
     let motion: Bool
+    /// What a tap on a picture of it does while the assistant speaks (nil: it does not speak), and the box's identifier
+    /// (`VoiceAvatarBoxAccess`).
+    var interrupt: (() -> Void)?
+    var id = "call-avatar"
     @ViewBuilder let own: (_ box: CGSize, _ hidden: Bool) -> Own
     @State private var box: CGSize = .zero
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -50,6 +54,9 @@ struct VoiceAvatarBox<Own: View>: View {
             .animation(fade, value: filmed)
             .animation(fade, value: shown)
             .animation(fade, value: poster)
+            // Decided with the pictures, in this one evaluation: the element over the box and the own picture under
+            // it can never both be Interrupt Voice.
+            .modifier(VoiceAvatarBoxAccess(own: shown, interrupt: interrupt, id: id))
     }
 
     @ViewBuilder private func pictures(_ picture: CGRect, poster: VoiceAvatarPosterState, filmed: Bool, shown: Bool) -> some View {
@@ -97,11 +104,15 @@ struct CallAvatarStage: View {
     let covered: Bool
     @Environment(\.dynamicTypeSize) private var typeSize
 
+    @Environment(AppModel.self) private var model
+
     var body: some View {
-        VoiceAvatarBox(avatar: avatar, place: place, motion: motion) { box, hidden in
-            CallScreenAvatar(call: call, size: ownSize(box), covered: covered || hidden, interrupts: !hidden)
+        // The conversation's state is read here, so only the box redraws as it changes (docs/apple/performance.md P5).
+        let speaking = CallScreen.state(call, activity: .read(call, model: model)).avatar == .speaking
+        let voice = speaking ? call.voice : nil
+        VoiceAvatarBox(avatar: avatar, place: place, motion: motion, interrupt: voice.map { voice in { voice.interruptSpeech() } }) { box, hidden in
+            CallScreenAvatar(call: call, size: ownSize(box), covered: covered || hidden, interrupts: false)
         }
-        .modifier(CallAvatarStageAccess(call: call, own: VoiceAvatarBox<EmptyView>.showsOwn(avatar, motion: motion)))
     }
 
     /// The own picture's box at the default text size: the call screen's, at most what the box's height leaves.
@@ -112,28 +123,13 @@ struct CallAvatarStage: View {
     }
 }
 
-/// What the box is to VoiceOver and to a tap (#30533): while a picture of the avatar or its poster shows, a picture
-/// ("Avatar video"), and Interrupt Voice while the assistant speaks (a tap anywhere on it stops the voice, as the round
-/// head does); while the assistant's own picture shows, that picture's own element (`CallAvatar`). The conversation's
-/// state is read here, so only this redraws as it changes (docs/apple/performance.md P5). Its values change, never its
-/// structure: the video layer under it stays mounted.
-private struct CallAvatarStageAccess: ViewModifier {
-    let call: PersonaCall
-    let own: Bool
-    @Environment(AppModel.self) private var model
-
-    func body(content: Content) -> some View {
-        let speaking = CallScreen.state(call, activity: .read(call, model: model)).avatar == .speaking
-        let voice = speaking ? call.voice : nil
-        content.modifier(VoiceAvatarBoxAccess(own: own, interrupt: voice.map { voice in { voice.interruptSpeech() } },
-                                              id: "call-avatar"))
-    }
-}
-
-/// The avatar's box to a tap and to VoiceOver (#30533): while it shows a picture (the video or its poster), a picture,
-/// "Avatar video", and while the assistant speaks (`interrupt` given) Interrupt Voice: a tap anywhere on it stops the
-/// voice. While the own picture shows, that picture is its own element (`own`). Its values change, never its structure:
-/// the video layer under it stays mounted.
+/// The avatar's box to a tap and to VoiceOver (#30533): one element over the whole box, whatever it shows. While the
+/// assistant speaks (`interrupt` given) it is Interrupt Voice, a tap anywhere on it stopping the voice, its value
+/// "Avatar video" while a picture of the avatar or its poster shows; otherwise a picture, "Avatar video", and nothing at
+/// all while the own picture shows (decorative then, as the round head is: the line under the name says the state).
+/// What the box holds is hidden from VoiceOver as a whole (a container's children showed through, the round head among
+/// them as a second Interrupt Voice), so VoiceOver and a tap find exactly one; the element is an overlay, so the box
+/// under it (its video layer) is never rebuilt for it.
 struct VoiceAvatarBoxAccess: ViewModifier {
     let own: Bool
     let interrupt: (() -> Void)?
@@ -142,15 +138,21 @@ struct VoiceAvatarBoxAccess: ViewModifier {
     func body(content: Content) -> some View {
         let speaking = interrupt != nil
         content
-            .contentShape(.rect)
-            .onTapGesture { interrupt?() }
-            .accessibilityElement(children: own ? .contain : .ignore)
-            .accessibilityLabel(own ? Text(verbatim: "") : speaking ? Text("Interrupt Voice") : Text("Avatar Video [Call Screen]"))
-            .accessibilityValue(!own && speaking ? Text("Avatar Video [Call Screen]") : Text(verbatim: ""))
-            .accessibilityHint(!own && speaking ? Text("Stops only the voice; the work in progress carries on") : Text(verbatim: ""))
-            .accessibilityAddTraits(own ? [] : speaking ? .isButton : .isImage)
-            .accessibilityAction { interrupt?() }
-            .accessibilityIdentifier(own ? id + "-stage" : id)
+            .accessibilityHidden(true)
+            .overlay {
+                Color.clear
+                    .contentShape(.rect)
+                    .onTapGesture { interrupt?() }
+                    .allowsHitTesting(speaking)
+                    .accessibilityElement()
+                    .accessibilityLabel(speaking ? Text("Interrupt Voice") : Text("Avatar Video [Call Screen]"))
+                    .accessibilityValue(speaking && !own ? Text("Avatar Video [Call Screen]") : Text(verbatim: ""))
+                    .accessibilityHint(speaking ? Text("Stops only the voice; the work in progress carries on") : Text(verbatim: ""))
+                    .accessibilityAddTraits(speaking ? .isButton : .isImage)
+                    .accessibilityAction { interrupt?() }
+                    .accessibilityIdentifier(id)
+                    .accessibilityHidden(own && !speaking)
+            }
     }
 }
 

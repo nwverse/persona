@@ -444,6 +444,8 @@ struct CallAvatar: View {
     var covered = false
     /// What a tap does while the assistant speaks: stop the voice. Given only then; without it this is never a button.
     var interrupt: (() -> Void)?
+    /// Its accessibility identifier: inside the avatar's box (#30533) another, the box being the call's `call-avatar`.
+    var id = "call-avatar"
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -488,11 +490,13 @@ struct CallAvatar: View {
         }
         .buttonStyle(Press())
         .allowsHitTesting(isButton)
-        // Decoration while it does not stop the voice (the line under the name says the state in words).
+        // Decoration while it does not stop the voice (the line under the name says the state in words); never a button
+        // then, even where an ancestor's hiding does not reach it.
         .accessibilityHidden(!isButton)
         .accessibilityLabel(Text("Interrupt Voice"))
         .accessibilityHint(Text("Stops only the voice; the work in progress carries on"))
-        .accessibilityIdentifier("call-avatar")
+        .accessibilityRemoveTraits(isButton ? [] : .isButton)
+        .accessibilityIdentifier(id)
     }
 
     /// As it is, enabled or not (the picture says the state); pressed, it dims as a plain button does.

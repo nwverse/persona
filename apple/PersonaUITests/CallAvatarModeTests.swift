@@ -56,10 +56,9 @@ final class CallAvatarModeTests: XCTestCase {
         app.descendants(matching: .any)[id].firstMatch
     }
 
-    /// The avatar's box, as a picture (its poster or video) or, with the own picture in it, its container.
+    /// The avatar's box: its one element, a picture while its poster or video shows (the sample has both).
     private func box(_ app: XCUIApplication) -> XCUIElement {
-        let picture = element(app, "call-avatar")
-        return picture.exists ? picture : element(app, "call-avatar-stage")
+        element(app, "call-avatar")
     }
 
     /// Full Screen fills the page behind the words and the controls; Side by Side is a banner over them, about two fifths
@@ -92,8 +91,7 @@ final class CallAvatarModeTests: XCTestCase {
 
         modes.buttons[Self.voice].tap()
         sleep(1)
-        XCTAssertFalse(element(app, "call-avatar-stage").exists, "Voice Only: still a box")
-        XCTAssertFalse(element(app, "call-avatar").exists && element(app, "call-avatar").frame.height > 300, "Voice Only: still a picture")
+        XCTAssertFalse(element(app, "call-avatar").exists && element(app, "call-avatar").frame.height > 300, "Voice Only: still a box")
         XCTAssertEqual(end.frame.minY, controls.minY, accuracy: 1, "the controls moved")
         shot("avatar-mode-voice", app)
         app.terminate()
@@ -147,13 +145,12 @@ final class CallAvatarModeTests: XCTestCase {
         let board = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let allow = board.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch // i18n-ignore: the system's own button
         if allow.waitForExistence(timeout: 5) { allow.tap() }
-        let picture = element(app, "voice-avatar"), own = element(app, "voice-avatar-stage")
-        let deadline = Date.now.addingTimeInterval(30)
-        while !picture.exists, Date.now < deadline { Thread.sleep(forTimeInterval: 0.5) }
-        XCTAssertTrue(picture.exists || own.exists, "no avatar beside the conversation\n\(app.debugDescription)")
+        // The box's one element: a picture once the mock's video shows.
+        let picture = element(app, "voice-avatar")
+        XCTAssertTrue(picture.waitForExistence(timeout: 30), "no avatar beside the conversation\n\(app.debugDescription)")
         sleep(2) // settled
         let page = app.windows.firstMatch.frame
-        let frame = (picture.exists ? picture : own).frame
+        let frame = picture.frame
         XCTAssertLessThanOrEqual(frame.width, page.width * 0.41, "the column is wider than its share: \(frame)")
         XCTAssertGreaterThan(frame.height, page.height * 0.6, "the column is not as tall as the page: \(frame)")
         screenShot("avatar-ipad-voice-chat")

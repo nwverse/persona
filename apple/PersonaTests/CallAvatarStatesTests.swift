@@ -354,7 +354,7 @@ struct CallAvatarStatesTests {
         #expect(screen.contains("size: size, covered: covered, interrupt:"))
         // The avatar's box (#30533) stops the own picture's clock where the poster or the video covers it.
         let stage = try Self.code("Persona/Calls/CallAvatarStage.swift")
-        #expect(stage.contains("CallScreenAvatar(call: call, size: ownSize(box), covered: covered || hidden, interrupts: !hidden)"))
+        #expect(stage.contains("CallScreenAvatar(call: call, size: ownSize(box), covered: covered || hidden, interrupts: false)"))
     }
 
     // MARK: The review: Low Power Mode as it is switched
