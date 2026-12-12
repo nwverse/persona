@@ -99,6 +99,9 @@ final class ReturnSendsUITests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 20), "no Appearance & Navigation on the Settings home:\n\(app.debugDescription)")
         row.tap()
         let toggle = element("settings-return-sends")
+        // The page starts with the sidebar's section now, the switch further down: scroll to it once the page is there.
+        _ = element("settings-color").waitForExistence(timeout: 10)
+        for _ in 0..<6 where !(toggle.exists && toggle.isHittable) { app.swipeUp() }
         XCTAssertTrue(toggle.waitForExistence(timeout: 10), "no Return Key Sends switch:\n\(app.debugDescription)")
         sleep(1)
         shot("settings")
