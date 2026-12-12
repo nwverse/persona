@@ -43,3 +43,17 @@ func ChangedOriginMachines(old, next map[string]proto.WorkState, sessions map[st
 func sameOriginCounts(a, b proto.WorkState) bool {
 	return a.Running == b.Running && a.NeedsYou == b.NeedsYou && a.Failed == b.Failed && a.DoneRecent == b.DoneRecent
 }
+
+// SameOriginWork reports whether two origin maps have the same keys and counts.
+func SameOriginWork(a, b map[string]proto.WorkState) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for origin, w := range b {
+		old, ok := a[origin]
+		if !ok || !sameOriginCounts(old, w) {
+			return false
+		}
+	}
+	return true
+}

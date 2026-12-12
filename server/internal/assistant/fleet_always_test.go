@@ -96,13 +96,11 @@ func TestAssistantAlwaysAnswersWaitingCards(t *testing.T) {
 		t.Fatalf("pending %+v", p)
 	}
 }
-
 func TestInboxWholeBashAlwaysNeverHonoredOrKept(t *testing.T) {
 	ft := newFleetTest(t)
 	s := ft.s
 	ctx := context.Background()
 	s.originSet(ctx, "mac", "inbox-conv", OriginInbox, "item-1", "")
-
 	// Case 1: an older node sending whole-tool ["tool:Bash"] on Inbox loses AlwaysKeys/AlwaysHonored; even Always:true clears it and grants no session-wide Bash.
 	yes := true
 	firstDone := make(chan proto.Resolution, 1)
@@ -125,7 +123,6 @@ func TestInboxWholeBashAlwaysNeverHonoredOrKept(t *testing.T) {
 		t.Fatalf("honest() did not clear Always on inbox whole-tool Bash: %+v", res)
 	}
 	ft.waitPending(0)
-
 	// A follow-up Bash call (e.g. destructive command) must still ask instead of being auto-allowed.
 	secondDone := make(chan proto.Resolution, 1)
 	go func() {
@@ -139,7 +136,6 @@ func TestInboxWholeBashAlwaysNeverHonoredOrKept(t *testing.T) {
 	if r := <-secondDone; r.Remembered {
 		t.Fatalf("second inbox Bash call was auto-allowed: %+v", r)
 	}
-
 	// Case 2: even a stale pre-existing tool:Bash grant in the store must never match for OriginInbox.
 	if err := s.fleetStore().AllowAlways(ctx, "inbox-conv", "Bash", []string{"tool:Bash"}); err != nil {
 		t.Fatal(err)
@@ -159,7 +155,6 @@ func TestInboxWholeBashAlwaysNeverHonoredOrKept(t *testing.T) {
 	if r := <-staleDone; r.Remembered {
 		t.Fatalf("stale tool:Bash grant bypassed card on OriginInbox: %+v", r)
 	}
-
 	// Case 3: a new node omitting AlwaysKeys on an Inbox Bash card must still receive AlwaysHonored=false.
 	newDone := make(chan proto.Resolution, 1)
 	go func() {
@@ -174,7 +169,6 @@ func TestInboxWholeBashAlwaysNeverHonoredOrKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-newDone
-
 	// Case 4: narrow exact-command (Codex) and directory-scoped file keys on OriginInbox remain honored.
 	narrowIx := alwaysIx("ix_inbox_codex", "inbox-conv", "codex-command:ls /tmp")
 	narrowDone := make(chan proto.Resolution, 1)
@@ -196,13 +190,11 @@ func TestInboxWholeBashAlwaysNeverHonoredOrKept(t *testing.T) {
 	if _, ok := s.alwaysAllowed(ctx, alwaysIx("ix_inbox_codex_other", "inbox-conv", "codex-command:rm -rf /tmp/x")); ok {
 		t.Fatal("different codex command unexpectedly matched narrow grant")
 	}
-
 	// Case 5: ordinary (non-Inbox) assistant sessions retain whole-tool Bash behavior unchanged.
 	ask(t, s, alwaysIx("ix_ord_1", "ordinary-conv", "tool:Bash"), &proto.Resolution{Allow: &yes, Always: true})
 	if got := ask(t, s, alwaysIx("ix_ord_2", "ordinary-conv", "tool:Bash"), nil); !got.Remembered {
 		t.Fatalf("ordinary assistant tool:Bash grant was not reused: %+v", got)
 	}
-
 	// Case 6: mixed AlwaysKeys containing tool:Bash on OriginInbox fail closed (stripped, never honored/kept).
 	mixedDone := make(chan proto.Resolution, 1)
 	go func() {
@@ -222,7 +214,6 @@ func TestInboxWholeBashAlwaysNeverHonoredOrKept(t *testing.T) {
 	if _, ok := s.alwaysAllowed(ctx, alwaysIx("ix_inbox_mixed_check", "inbox-conv", "lark:GET /foo")); ok {
 		t.Fatal("mixed tool:Bash inbox card unexpectedly stored sibling key")
 	}
-
 	// Case 7: approving a non-Bash key with Always on Inbox must not wake a waiting tool:Bash card even if a stale row exists.
 	if err := s.fleetStore().AllowAlways(ctx, "inbox-conv", "Bash", []string{"tool:Bash"}); err != nil {
 		t.Fatal(err)
@@ -247,11 +238,9 @@ func TestInboxWholeBashAlwaysNeverHonoredOrKept(t *testing.T) {
 	<-waitBash
 	ft.waitPending(0)
 }
-
 func TestInboxWholeBashHardeningEdgeCases(t *testing.T) {
 	ctx := context.Background()
 	yes := true
-
 	t.Run("first-turn interaction.create origin hint before originSet and before inAssistant", func(t *testing.T) {
 		ft := newFleetTest(t)
 		s := ft.s
@@ -290,7 +279,6 @@ func TestInboxWholeBashHardeningEdgeCases(t *testing.T) {
 			ft.waitPending(0)
 		}
 	})
-
 	t.Run("origins store error fails closed on tool:Bash without breaking non-assistant Bash", func(t *testing.T) {
 		ft := newFleetTest(t)
 		s := ft.s
@@ -408,7 +396,6 @@ func TestInboxWholeBashHardeningEdgeCases(t *testing.T) {
 		<-firstDone
 	})
 }
-
 func TestAGYRuntimeAlwaysAllowLifecycleAndRevocation(t *testing.T) {
 	ft := newFleetTest(t)
 	s := ft.s
@@ -640,8 +627,21 @@ func TestDecorateTodosConversationWork(t *testing.T) {
 	s.todos.todos = map[string]*Todo{"t1": {Origin: "conv"}}
 	rows := []proto.Session{{SessionID: "conv", Subagents: []proto.Subagent{{Running: true}}}}
 	s.decorateTodos("machine", rows)
-	s.decorateConversationWork("machine", rows, true)
+	s.decorateConversationWork("machine", rows)
 	if rows[0].Work == nil || rows[0].Work.Running != 2 {
 		t.Fatalf("work = %+v, want two running units", rows[0].Work)
+	}
+}
+func TestTodosChangedPublishesOriginWork(t *testing.T) {
+	ft := newFleetTest(t)
+	s := ft.s
+	putTodo(s, Todo{ID: "todo-origin", Origin: "space-conv"})
+	s.todosChanged(context.Background())
+	r := &s.fleet.rep
+	r.mu.RLock()
+	w := r.originWork["space-conv"]
+	r.mu.RUnlock()
+	if w.Running != 1 {
+		t.Fatalf("published origin work = %+v, want one running todo", w)
 	}
 }

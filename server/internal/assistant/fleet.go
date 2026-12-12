@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
-	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
@@ -208,7 +207,6 @@ type fleetReport struct {
 	links        map[[2]string]TodoLink
 	completed    map[[2]string]TodoLink
 	originWork   map[string]proto.WorkState // origin conversation -> its todo-only work counts
-	workDedup    convworkapply.DedupBook    // remembered todo-linked child duplicates for one-row refreshes
 	quiet        map[[2]string]bool
 	marks        map[[2]string][]string  // conversation → the channels its messages came from, newest first
 	turns        map[[2]string]time.Time // conversation → when a channel's turn in it was answered (zero: followed now)

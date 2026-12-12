@@ -149,8 +149,12 @@ func TestSpaceGuardStopsAtMainAndFollowsSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "Edit(/" + filepath.ToSlash(filepath.Join(resolved, ".space")) + "/**)"
-	if rules := spaceSystemDenyRules(link); !slices.Contains(rules, want) {
-		t.Fatalf("symlinked Space rules %q miss %s", rules, want)
+	wantLink := "Edit(/" + filepath.ToSlash(filepath.Join(filepath.Clean(link), ".space")) + "/**)"
+	wantResolved := "Edit(/" + filepath.ToSlash(filepath.Join(resolved, ".space")) + "/**)"
+	rules := spaceSystemDenyRules(link)
+	for _, want := range []string{wantLink, wantResolved} {
+		if !slices.Contains(rules, want) {
+			t.Fatalf("symlinked Space rules %q miss %s", rules, want)
+		}
 	}
 }

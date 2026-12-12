@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/identity"
 )
@@ -15,16 +16,29 @@ import (
 // As with healthDenyRules, these are absolute Edit rules: they hold over allow and bypass-permissions choices. Bash
 // is not covered by path permission rules; the command gate and the runtime write boundary remain separate layers.
 func spaceSystemDenyRules(cwd string) []string {
-	root := spaceRootAt(cwd)
-	if root == "" {
+	if cwd == "" {
 		return nil
 	}
-	roots := []string{filepath.Clean(root)}
-	if real, err := filepath.EvalSymlinks(root); err == nil {
-		roots = append(roots, real)
+	roots := map[string]bool{}
+	addRoot := func(root string) {
+		if root == "" {
+			return
+		}
+		root = filepath.Clean(root)
+		roots[root] = true // the logical path the process was started with
+		if real, err := filepath.EvalSymlinks(root); err == nil {
+			roots[real] = true // the same Space reached through its physical path
+		}
+	}
+	addRoot(findSpaceRoot(cwd))
+	if realCwd, err := filepath.EvalSymlinks(cwd); err == nil {
+		if realRoot := findSpaceRoot(realCwd); realRoot != "" {
+			addRoot(realRoot)
+			addRoot(logicalSpaceRoot(cwd, realCwd, realRoot))
+		}
 	}
 	var rules []string
-	for _, dir := range roots {
+	for dir := range roots {
 		p := filepath.ToSlash(dir)
 		if p == "" {
 			continue
@@ -46,14 +60,28 @@ func spaceSystemDenyRules(cwd string) []string {
 	return rules
 }
 
-// spaceRootAt returns the Space directory containing path, at its exact root, or "" for the main assistant and any
-// ordinary project. SpaceOf recognizes default tracks and the track directories the manager named in prepare.
-func spaceRootAt(path string) string {
-	if path == "" {
+// logicalSpaceRoot maps a physical Space root back through a symlinked cwd: cwd=link/trips and
+// realRoot=/actual/space become link for the logical root. It returns "" when the relative path is not below root.
+func logicalSpaceRoot(cwd, realCwd, realRoot string) string {
+	rel, err := filepath.Rel(realRoot, realCwd)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return ""
 	}
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		path = real // a symlinked Space entry must reach the prepared directory and its .space marker
+	root := filepath.Clean(cwd)
+	if rel == "." {
+		return root
+	}
+	for range strings.Split(rel, string(filepath.Separator)) {
+		root = filepath.Dir(root)
+	}
+	return root
+}
+
+// findSpaceRoot returns the Space directory containing path without resolving symlinks, or "" for the main
+// assistant and any ordinary project. SpaceOf recognizes default tracks and manager-named tracks.
+func findSpaceRoot(path string) string {
+	if path == "" {
+		return ""
 	}
 	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
 		if identity.IsAssistantDir(p) && identity.SpaceOf(p) == "" {

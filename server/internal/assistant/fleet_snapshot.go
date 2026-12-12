@@ -131,8 +131,7 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 			add(k[0])
 		}
 	}
-	// A todo changed under an origin conversation: refresh the machine hosting that conversation even when the
-	// todo has no linked agent or its agent runs on another computer.
+	// A todo changed under an origin conversation: refresh the machine hosting that conversation even when the todo has no linked agent or its agent runs on another computer.
 	main, mainMachine, profileMachine := "", "", ""
 	if p := r.profile; p != nil {
 		main, mainMachine, profileMachine = p.Main, p.MainMachineID, p.MachineID
@@ -211,9 +210,7 @@ func (s *Service) quietSession(mid, sid string) bool {
 	return r.quiet[[2]string{mid, sid}]
 }
 
-// withTask names, on an interaction sent to clients, the task its agent works for (the watch and the cards show it),
-// and the session its agent is folded under, whose chat shows the card, and why (a tab's worker, a side session), and
-// the side session it belongs to when it folds through one, whose chat the card is in (fleet_fold.go).
+// withTask names, on an interaction sent to clients, the task its agent works for (the watch and the cards show it), and the session its agent is folded under, whose chat shows the card, and why (a tab's worker, a side session), and the side session it belongs to when it folds through one, whose chat the card is in (fleet_fold.go).
 func (s *Service) withTask(ix proto.Interaction) proto.Interaction {
 	r := &s.fleet.rep
 	r.mu.RLock()
@@ -235,9 +232,7 @@ func (s *Service) isInboxAgent(sessionID string) bool {
 	return r.inbox[sessionID]
 }
 
-// channelAnsweredPush: the conversation's turn is (or just was) answered in a channel, so the phone's "finished" push
-// leaves it alone. "Just": within the finished push's delay, which is when it looks — not much longer, or the push of
-// the next turn, asked in the app, would be dropped too.
+// channelAnsweredPush: the conversation's turn is (or just was) answered in a channel, so the phone's "finished" push leaves it alone. "Just": within the finished push's delay, which is when it looks — not much longer, or the push of the next turn, asked in the app, would be dropped too.
 func (s *Service) channelAnsweredPush(session string) bool {
 	window := 30*time.Second + s.notifyTimings().doneDelay()
 	r := &s.fleet.rep
