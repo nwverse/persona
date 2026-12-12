@@ -1,0 +1,8 @@
+# Legacy builtinext providers and their exported records. Remove entries as modules migrate.
+ProvideCacheMonitor
+ProvideVoice
+ProvideVolc
+struct CacheMonitor
+struct Voice
+struct VoiceSources
+struct Volc
