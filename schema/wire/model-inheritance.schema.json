@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "model-inheritance.schema.json",
   "title": "Model inheritance catalog",
-  "description": "Read-only fields of GET /api/v1/model-config?view=inheritance and the inheritance member of each purpose, including purpose detail. The selected Assistant Manager owns the projection.",
+  "description": "The selected Assistant Manager's model inheritance catalog, purpose reset previews, and atomic override reset and restore commands.",
   "x-decode": "strict",
   "x-out": {
     "go": "server/internal/assistantwire/model_inheritance_gen.go",
@@ -18,7 +18,8 @@
       "properties": {
         "layout_version": {"type": "integer", "const": 1},
         "overrides_revision": {"type": "string", "description": "Opaque revision for this Manager's catalog membership, record revisions and the defaults the rows depend on."},
-        "counts": {"$ref": "#/$defs/ModelInheritanceCounts"}
+        "counts": {"$ref": "#/$defs/ModelInheritanceCounts"},
+        "override_writes": {"type": "boolean", "description": "Present and true when the Hub and selected Manager support both commands."}
       }
     },
     "ModelInheritanceCounts": {
@@ -65,7 +66,7 @@
         "capability_unknown", "launcher_out_of_scope", "meeting_guest_isolation_required",
         "inbox_launcher_unsupported", "lark_launcher_unsupported", "headless_launcher_unsupported",
         "permission_mode_unsupported", "connection_incompatible", "connection_unconfigured",
-        "plugin_default_unknown", "desktop_fallback", "desktop_fallback_unknown", "supervision_defaults"
+        "plugin_default_unknown", "desktop_fallback", "desktop_fallback_unknown", "supervision_defaults", "triage_model_in_use"
       ]
     },
     "ModelInheritanceReset": {
@@ -100,6 +101,83 @@
       "properties": {
         "planner": {"type": "string"},
         "executor": {"type": "string"}
+      }
+    },
+    "ModelOverrideScopeKind": {"type": "string", "enum": ["all", "root", "purpose", "plugins"], "x-enum": "closed"},
+    "ModelOverrideUndoReceipt": {"type": "string", "x-id": "ModelOverrideUndoReceipt", "description": "Short-lived opaque receipt. Hand it back unchanged to undo a successful reset."},
+    "ModelOverrideScope": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {"$ref": "#/$defs/ModelOverrideScopeKind"},
+        "id": {"$ref": "#/$defs/ModelPurposeID", "description": "Required for root and purpose. Omitted for all and plugins."}
+      }
+    },
+    "ModelOverrideResetRequest": {
+      "type": "object",
+      "required": ["scope", "expected_revision", "dry_run"],
+      "properties": {
+        "scope": {"$ref": "#/$defs/ModelOverrideScope"},
+        "expected_revision": {"type": "string", "description": "The overrides_revision from this Manager's inheritance catalog."},
+        "dry_run": {"type": "boolean", "description": "Preview the changes and resulting counts without writing."}
+      }
+    },
+    "ModelOverridePlanned": {
+      "type": "object",
+      "required": ["id", "target_id", "effective_resolved"],
+      "properties": {
+        "id": {"$ref": "#/$defs/ModelPurposeID"},
+        "target_id": {"$ref": "#/$defs/ModelPurposeID"},
+        "effective_resolved": {"$ref": "#/$defs/ModelResetResolved"},
+        "reason_code": {"$ref": "#/$defs/ModelResetReason", "description": "An additional effect of the reset, such as clearing the supervision role's speed and fallbacks."},
+        "reason": {"type": "string"}
+      }
+    },
+    "ModelOverrideApplied": {
+      "type": "object",
+      "required": ["id", "after_revision"],
+      "properties": {
+        "id": {"$ref": "#/$defs/ModelPurposeID"},
+        "after_revision": {"type": "integer", "x-go-type": "int64", "minimum": 1}
+      }
+    },
+    "ModelOverrideSkipped": {
+      "type": "object",
+      "required": ["id", "code", "reason"],
+      "properties": {
+        "id": {"$ref": "#/$defs/ModelPurposeID"},
+        "code": {"$ref": "#/$defs/ModelResetReason"},
+        "reason": {"type": "string"},
+        "plugins": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "ModelOverrideResetResult": {
+      "type": "object",
+      "required": ["revision", "planned", "applied", "skipped", "unchanged", "counts"],
+      "properties": {
+        "revision": {"type": "string", "description": "The current revision, including after a dry run or no-op."},
+        "planned": {"type": "array", "items": {"$ref": "#/$defs/ModelOverridePlanned"}},
+        "applied": {"type": "array", "items": {"$ref": "#/$defs/ModelOverrideApplied"}},
+        "skipped": {"type": "array", "items": {"$ref": "#/$defs/ModelOverrideSkipped"}},
+        "unchanged": {"type": "array", "items": {"$ref": "#/$defs/ModelPurposeID"}},
+        "counts": {"$ref": "#/$defs/ModelInheritanceCounts"},
+        "undo_receipt": {"$ref": "#/$defs/ModelOverrideUndoReceipt"}
+      }
+    },
+    "ModelOverrideRestoreRequest": {
+      "type": "object",
+      "required": ["undo_receipt"],
+      "properties": {
+        "undo_receipt": {"$ref": "#/$defs/ModelOverrideUndoReceipt"}
+      }
+    },
+    "ModelOverrideRestoreResult": {
+      "type": "object",
+      "required": ["revision", "restored", "counts"],
+      "properties": {
+        "revision": {"type": "string"},
+        "restored": {"type": "array", "items": {"$ref": "#/$defs/ModelOverrideApplied"}},
+        "counts": {"$ref": "#/$defs/ModelInheritanceCounts"}
       }
     }
   }

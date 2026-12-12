@@ -446,20 +446,7 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 	}
 	ctx = WithUnhidden(ctx, name)
 	find := func(merged []assistantwire.ConfiguredLauncher) (assistantwire.ConfiguredLauncher, bool) {
-		for _, l := range merged {
-			if l.Name != name {
-				continue
-			}
-			if c, ok := s.ConfiguredLauncher(ctx, machine, name); ok {
-				if c.PermissionModes != 0 {
-					l.PermissionModes = c.PermissionModes
-				} else if c.AgentType != "" && l.Agent != "" && c.AgentType != l.Agent {
-					l.PermissionModes = 0
-				}
-			}
-			return l, true
-		}
-		return assistantwire.ConfiguredLauncher{}, false
+		return s.targetFromLaunchers(ctx, machine, name, merged)
 	}
 	var seen []proto.Launcher
 	foundMachine := false
@@ -507,6 +494,23 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false)); ok {
 			return l, true
 		}
+	}
+	return assistantwire.ConfiguredLauncher{}, false
+}
+
+func (s *Component) targetFromLaunchers(ctx context.Context, machine, name string, merged []assistantwire.ConfiguredLauncher) (assistantwire.ConfiguredLauncher, bool) {
+	for _, l := range merged {
+		if l.Name != name {
+			continue
+		}
+		if wrapper, ok := s.ConfiguredLauncher(ctx, machine, name); ok {
+			if wrapper.PermissionModes != 0 {
+				l.PermissionModes = wrapper.PermissionModes
+			} else if wrapper.AgentType != "" && l.Agent != "" && wrapper.AgentType != l.Agent {
+				l.PermissionModes = 0
+			}
+		}
+		return l, true
 	}
 	return assistantwire.ConfiguredLauncher{}, false
 }

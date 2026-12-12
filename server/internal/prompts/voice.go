@@ -40,6 +40,10 @@ type VoiceInstructions struct {
 	// TTS: external streaming TTS speaks this call's text output (#17843); includes voice/tts_after_ack so the
 	// model stays quiet after a brief barge-in acknowledgement instead of adding an unprompted follow-up line.
 	TTS bool
+	// Avatar: the user's screen shows the call's avatar (docs/assistant/voice.md 5.13 "What the model is told"), an
+	// animated face made from a portrait that speaks with this voice; adds voice/avatar after the identity line. false:
+	// the instructions are byte for byte those of a call without the avatar.
+	Avatar bool
 }
 
 // VoiceTarget is the conversation a call is bound to, as its session starts (voice/target, docs/assistant/voice.md "Context for the

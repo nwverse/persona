@@ -225,6 +225,13 @@ describe("a row's title keeps its room beside end metadata", () => {
     const when = html.match(/<time [^>]*class="([^"]*)"/)?.[1] ?? "";
     expect(when).toContain("@max-[250px]:hidden");
   });
+  it("lets a chat's time truncate instead of running under its in-flow ⋯ when the title is at its floor", () => {
+    const html = render({ s: { ...session, assistant: true, updated_at: "2026-12-07T11:06:00Z" }, showState: false, keepTrailing: true });
+    const when = html.match(/<time [^>]*class="([^"]*)"/)?.[1] ?? "";
+    expect(when.split(" ")).toEqual(expect.arrayContaining(["min-w-0", "truncate"]));
+    expect(when.split(" ")).not.toContain("shrink-0");
+    expect(when).toContain("@max-[250px]:hidden");
+  });
   it("lets a source mark give way at the least widths (the switched-machine capsule goes first, from 320px)", () => {
     const html = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...session, space_kind: "codex_app", source_kind: "codex_history" }} active={false} />);
     expect(html).toMatch(/data-source="desktop"[^>]*class="[^"]*@max-\[264px\]:hidden/);

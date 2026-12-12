@@ -59,6 +59,7 @@
 | [extension-hosted-connectors](#extension-hosted-connectors) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [model-names-and-reply-model](#model-names-and-reply-model) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [model-inheritance-catalog](#model-inheritance-catalog) | `P2` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `n/a` |
+| [model-override-reset-restore](#model-override-reset-restore) | `P2` | `api-migration` | `shipped` | `gap` | `shipped` | `shipped` | `n/a` |
 | [share-first-use-and-one-dialog](#share-first-use-and-one-dialog) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [share-default-hub-address](#share-default-hub-address) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [question-option-previews](#question-option-previews) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
@@ -885,6 +886,27 @@
 6. **Evidence**:
    - Issues: [#29747](https://github.com/nwverse/persona/issues/29747), [#29753](https://github.com/nwverse/persona/issues/29753)
    - Paths: `schema/wire/model-inheritance.schema.json`, `spec/fixtures/model-inheritance/catalogs.json`, `docs/assistant/model-config.md`
+
+### model-override-reset-restore
+
+**Title:** Atomic model override reset and undo · **Priority:** `P2` · **Kind:** `api-migration`
+
+1. **Client changes** (`api-migration`):
+   - Read `override_writes` from the selected Manager's inheritance catalog before opening reset or undo.
+   - Submit the catalog revision with a reset and return the opaque receipt to the same Manager for undo.
+   - Render planned, applied and skipped uses with the counts returned by the Manager.
+2. **Impact**: People can review a reset, keep overrides needed for compatibility, and undo a committed reset from Settings.
+3. **Rollout**: The selected Manager advertises both write routes only with a supporting Hub. The existing editors work with older peers.
+4. **Client status**:
+   - **Server** (`shipped`): Plans parent first and applies or restores the accepted records in one transaction.
+   - **Web** (`gap`): The generated contract is available. Settings interaction follows in
+   - **iOS** (`shipped`): Generated PersonaWire contract for the new commands.
+   - **Android** (`shipped`): Generated Kotlin contract for the new commands.
+   - **Harmony** (`n/a`): No Harmony reader uses this catalog yet.
+5. **Exit bar**: A real Postgres run covers an interrupted transaction, concurrent revisions, compatibility skips and a Manager-bound undo.
+6. **Evidence**:
+   - Issues: [#29747](https://github.com/nwverse/persona/issues/29747), [#29754](https://github.com/nwverse/persona/issues/29754), [#29755](https://github.com/nwverse/persona/issues/29755)
+   - Paths: `schema/wire/model-inheritance.schema.json`, `spec/fixtures/model-inheritance/commands.json`, `docs/assistant/model-config.md`
 
 ### share-first-use-and-one-dialog
 

@@ -2480,6 +2480,7 @@ struct AssistantToolsRow: View {
                     switch step {
                     case .call(let c): ToolCallRow(call: c, autoExpand: false)
                     case .folded(let f): FoldedWorkRow(fold: f)
+                    case .planResult: EmptyView()
                     case .thought: EmptyView()
                     }
                 }

@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_schedule
-
-package assistant
+package schedule
 
 import (
 	"encoding/json"
@@ -9,17 +7,15 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
 )
 
 const taskStateBody = `"title":"Daily","prompt":"Example","repeat":"daily","time":"09:00","enabled":true`
 
 func TestTaskStateAPIUsesOnlyStateText(t *testing.T) {
-	s, _, store := scheduleStorageFixture(t)
+	s, _, store := scheduleStorageFixtureSK(t)
 	// Echoed response metadata, including malformed and oversized values,
 	// cannot set a note on POST or overwrite a newer note on PUT.
-	oversized, err := json.Marshal(schedule.TaskStateNote{Text: strings.Repeat("x", schedule.TaskStateMaxBytes+1), Revision: 999})
+	oversized, err := json.Marshal(TaskStateNote{Text: strings.Repeat("x", TaskStateMaxBytes+1), Revision: 999})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,14 +23,14 @@ func TestTaskStateAPIUsesOnlyStateText(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("new task: %d %s", w.Code, w.Body)
 	}
-	var created struct{ Task schedule.Task }
+	var created struct{ Task Task }
 	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil || created.Task.ID == "" || created.Task.StateNote != nil {
 		t.Fatalf("new task retained echoed note or could not be read: %s (%v)", w.Body, err)
 	}
 	if w := scheduleRequest(s, "POST", "tasks", `{`+taskStateBody+`,"state_note":`+string(oversized)+`,"state_text":"initial","state_revision":0}`); w.Code != http.StatusOK {
 		t.Fatalf("validated POST note: %d %s", w.Code, w.Body)
 	} else {
-		var note struct{ Task schedule.Task }
+		var note struct{ Task Task }
 		if err := json.Unmarshal(w.Body.Bytes(), &note); err != nil || note.Task.StateNote == nil ||
 			note.Task.StateNote.Text != "initial" || note.Task.StateNote.Revision != 1 || note.Task.StateNote.UpdatedAt.IsZero() {
 			t.Fatalf("validated POST note did not use Hub metadata: %s (%v)", w.Body, err)
@@ -60,7 +56,7 @@ func TestTaskStateAPIUsesOnlyStateText(t *testing.T) {
 }
 
 func TestTaskStateAPIConflictingRevision(t *testing.T) {
-	s, _, store := scheduleStorageFixture(t)
+	s, _, store := scheduleStorageFixtureSK(t)
 	put := func(body string) *httptest.ResponseRecorder {
 		return scheduleRequest(s, "PUT", "tasks/daily", `{`+taskStateBody+`,`+body+`}`)
 	}
