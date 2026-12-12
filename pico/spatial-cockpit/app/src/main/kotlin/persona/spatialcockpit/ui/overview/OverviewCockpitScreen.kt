@@ -327,13 +327,13 @@ fun OverviewCockpitScreen(
                                 id = STAGE_MR_COMMAND_ID,
                                 style = StageStyle.Mixed
                             )
-                            Log.i("SpatialCockpit", "openStage($STAGE_MR_COMMAND_ID) -> $result")
                             // A refused stage (another app holds the space, or the system says no) must not look like a dead button.
                             if (result is OpenStageResult.Allowed) {
                                 // The orbs stand 1.35-1.44 m around the person, behind this window: step aside while the stage is
                                 // open. The stage brings the window back when it closes (this window is stopped meanwhile).
                                 coordinator.overviewMinimizedForStage = spatialNavigator.minimizeWindowContainer()
                             } else {
+                                Log.w("SpatialCockpit", "openStage($STAGE_MR_COMMAND_ID) -> $result")
                                 coordinator.reportStageUnavailable()
                             }
                         }
