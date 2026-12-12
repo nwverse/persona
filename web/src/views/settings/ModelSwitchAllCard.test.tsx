@@ -18,9 +18,11 @@ import { ModelConfiguration } from "./ModelConfiguration";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const fixtures = (path: string) => JSON.parse(readFileSync(resolve(import.meta.dirname, "../../../../spec/fixtures", path), "utf8"));
-const catalogs = fixtures("model-inheritance/catalogs.json") as { inheritance: ModelConfigurationBody };
-const switchAll = fixtures("model-switch-all/commands.json") as Record<string, unknown[]>;
+// Each fixture is named in full, so scripts/ci/paths.py knows which two files this test reads (a path built from a
+// variable would make every file under spec/fixtures an input of the web check).
+const fixture = (file: string) => JSON.parse(readFileSync(file, "utf8"));
+const catalogs = fixture(resolve(import.meta.dirname, "../../../../spec/fixtures/model-inheritance/catalogs.json")) as { inheritance: ModelConfigurationBody };
+const switchAll = fixture(resolve(import.meta.dirname, "../../../../spec/fixtures/model-switch-all/commands.json")) as Record<string, unknown[]>;
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 
 describe("Switch all models on the Everyday models card (#30020)", () => {
