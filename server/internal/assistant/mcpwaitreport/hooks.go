@@ -14,8 +14,8 @@ func (c *Calls) PushWait(ctx context.Context, kind proto.MCPWaitKind) func() {
 	return pushMCPWait(ctx, kind)
 }
 
-// Reporting says whether ctx carries a live call's reporter.
-func (c *Calls) Reporting(ctx context.Context) bool { return mcpWaitFrom(ctx) != nil }
+// HasReporter says whether ctx carries a live call's reporter.
+func (c *Calls) HasReporter(ctx context.Context) bool { return mcpWaitFrom(ctx) != nil }
 
 // HasCall says whether callID is still a live call.
 func (c *Calls) HasCall(callID string) bool {

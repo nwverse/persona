@@ -232,7 +232,7 @@ func TestMCPWaitNodeRequestRejectsInvalidAndDuplicateIDs(t *testing.T) {
 func TestMCPWaitComputerElicitRequiresLiveCall(t *testing.T) {
 	ft, events := newMCPWaitTest(t)
 	ft.s.SetExtensions(&mcpWaitElicitExtension{answer: func(ctx context.Context) (map[string]any, error) {
-		if ft.s.mcpWaits.Reporting(ctx) {
+		if ft.s.mcpWaits.HasReporter(ctx) {
 			t.Error("an elicitation without a live registered call received a reporter")
 		}
 		return map[string]any{"action": "cancel"}, nil
@@ -337,7 +337,7 @@ func TestMCPWaitNestedWaitRestoresPreviousKind(t *testing.T) {
 	nextMCPWaitEvent(t, events, id, proto.MCPWaitApproval)
 	resumeApproval()
 	nextMCPWaitEvent(t, events, id, proto.MCPWaitComputer)
-	if ft.s.mcpWaits.Reporting(ft.s.mcpWaitContext(context.Background(), "mac", "10000000-0000-4000-8000-000000000005", false)) {
+	if ft.s.mcpWaits.HasReporter(ft.s.mcpWaitContext(context.Background(), "mac", "10000000-0000-4000-8000-000000000005", false)) {
 		t.Fatal("a call without wait_updates must not publish live state")
 	}
 }

@@ -20,9 +20,9 @@
 #   forwarders and a comment that names the package.
 # - mcpwaitreport/mcp_wait.go: the package doc with //persona:layer library above the package clause; Calls' doc
 #   comment rewrapped after its rename, and a doc comment for PushInteraction (the root's pushMCPInteraction had none).
-# - mcpwaitreport/hooks.go: what the root's tests read of the reporter, as three methods of Calls: PushWait (the push
-#   the tests nest), Reporting (whether a context carries a live call's reporter) and HasCall (whether a call id is
-#   still live).
+# - mcpwaitreport/hooks.go: what the root's tests read of the reporter, as methods of Calls: PushWait (the push the
+#   tests nest), HasReporter (whether a context carries a live call's reporter) and HasCall (whether a call id is still
+#   live).
 # - The root's mcp_wait_test.go reads the registry and pushes through the hooks;
 #   TestMCPWaitParamsPreserveFunctionalMachine, which builds a reporter on its own, moves into
 #   mcpwaitreport/mcp_wait_test.go, beside the package's own tests on a fake notify.
