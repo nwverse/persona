@@ -5,10 +5,16 @@ import { t } from "../../../i18n";
 import type { UIPlacementVisibility } from "../../../lib/ui-placements-wire";
 import { Icon } from "../../../ui/icons";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
+import {
+  EntryDestinationPicker,
+  EntryVariantPicker,
+  hasEntryPresentationChoices,
+} from "./EntryPresentationControls";
 import { reorderableOrderOf } from "./projection";
+import { RegionLimitStepper } from "./RegionEditorBody";
 import { useRegionPopoverPosition } from "./useAnchorPosition";
 import type { WorkbenchController } from "./useWorkbenchController";
-import { formatLimitTextFor, visibilityLabelFor, visibilityModesFor } from "./workbenchFormatters";
+import { visibilityLabelFor, visibilityModesFor } from "./workbenchFormatters";
 
 const PRIVATE_MODES: readonly UIPlacementVisibility[] = ["pinned", "more", "hidden"];
 
@@ -30,12 +36,14 @@ export function RegionQuickPopover({ controller, effectiveScale }: RegionQuickPo
   } = navigation;
   const { assistantName, regionsById, privateResolved } = layout;
   const { navArrangement, navGroupOptions, navPageGroupOf, handlePlaceNavPage } = sidebar;
-  const { canWritePlacements, canWritePrivate, canResetRegion, canResetPrivate } = status;
+  const { canWritePlacements, canWritePrivate, canResetRegion, canResetEntry, canResetPrivate } = status;
   const {
     handleVisibilityChange,
+    handleEntryDestinationChange,
+    handleEntryVariantChange,
+    handleResetEntry,
     handleReorder,
     handleMoveItem,
-    handleLimitChange,
     handleVariantChange,
     handleOverviewVisibilityChange,
     handleOverviewReorder,
@@ -71,13 +79,7 @@ export function RegionQuickPopover({ controller, effectiveScale }: RegionQuickPo
   const isModified = popoverIsPrivate ? privateResolved.modified : popoverResolved!.modified;
   const canResetPopover = popoverIsPrivate ? canResetPrivate : canResetRegion(popoverResolved!);
 
-  const limitRegion = !popoverIsPrivate ? popoverResolved!.region : undefined;
-  const limitVal = !popoverIsPrivate ? popoverResolved!.limit : undefined;
-  const limitOptions = limitRegion?.limitConfig?.options ?? [];
-  const limitIdx = limitVal !== undefined ? limitOptions.indexOf(limitVal) : -1;
-  const limitEditable = Boolean(
-    limitRegion?.limitConfig && !popoverIsPrivate && canWritePlacements && popoverResolved!.hubBacked,
-  );
+  const limitConfig = popoverResolved?.region.limitConfig;
 
   const offeredVariants = !popoverIsPrivate ? popoverResolved!.offeredVariants : [];
   const showVariantsControl = Boolean(
@@ -169,42 +171,12 @@ export function RegionQuickPopover({ controller, effectiveScale }: RegionQuickPo
       </div>
 
       {/* High-frequency region-level controls (display limit / server-offered style variants) */}
-      {!popoverIsPrivate && popoverResolved && (limitRegion?.limitConfig || showVariantsControl) && (
+      {!popoverIsPrivate && popoverResolved && (limitConfig || showVariantsControl) && (
         <div className="uil-rpop-controls">
-          {limitRegion?.limitConfig && limitVal !== undefined && (
-            <div className="uil-rpop-control-row" data-testid="uil-rpop-limit">
-              <span className="uil-rpop-control-label">{t(limitRegion.limitConfig.labelKey)}</span>
-              <div className="uil-stepper" role="group" aria-label={t(limitRegion.limitConfig.labelKey)}>
-                <button
-                  type="button"
-                  className="uil-step-btn"
-                  data-rpop-limit-step="dec"
-                  aria-label={t("settings-ui-layout.limit_dec")}
-                  disabled={!limitEditable || limitIdx <= 0}
-                  onClick={() => {
-                    if (!limitEditable || limitIdx <= 0) return;
-                    handleLimitChange(limitRegion, limitOptions[limitIdx - 1]!);
-                  }}
-                >
-                  <Icon name="minus" size={11} stroke={2.2} />
-                </button>
-                <span className="uil-step-val" data-rpop-limit-value={String(limitVal)}>
-                  {formatLimitTextFor(limitRegion, limitVal)}
-                </span>
-                <button
-                  type="button"
-                  className="uil-step-btn"
-                  data-rpop-limit-step="inc"
-                  aria-label={t("settings-ui-layout.limit_inc")}
-                  disabled={!limitEditable || limitIdx < 0 || limitIdx >= limitOptions.length - 1}
-                  onClick={() => {
-                    if (!limitEditable || limitIdx < 0 || limitIdx >= limitOptions.length - 1) return;
-                    handleLimitChange(limitRegion, limitOptions[limitIdx + 1]!);
-                  }}
-                >
-                  <Icon name="plus" size={11} stroke={2.2} />
-                </button>
-              </div>
+          {limitConfig && (
+            <div className="uil-rpop-control-row flex-wrap" data-testid="uil-rpop-limit">
+              <span className="uil-rpop-control-label">{t(limitConfig.labelKey)}</span>
+              <RegionLimitStepper resolved={popoverResolved} controller={controller} popover />
             </div>
           )}
 
@@ -341,6 +313,63 @@ export function RegionQuickPopover({ controller, effectiveScale }: RegionQuickPo
                   orderIdx >= 0;
                 const isDraggingRow = dragId === item.id;
                 const dropPosRow = dropTarget?.id === item.id ? dropTarget.pos : undefined;
+                const isRichRow =
+                  !isOverviewCards &&
+                  source !== "protected" &&
+                  !item.visibilityLocked &&
+                  hasEntryPresentationChoices(entry);
+                const hasEntrySlots = (entry.entryChoices?.slots?.length ?? 0) > 0;
+                const hasEntryVariants = (entry.entryChoices?.variants?.length ?? 0) > 1;
+                const entryResettable = isRichRow && canResetEntry(popoverResolved!.region, entry);
+                if (isRichRow) {
+                  return (
+                    <div
+                      key={item.id}
+                      role="listitem"
+                      className="uil-rpop-row uil-rpop-row-rich"
+                      data-rpop-row={item.id}
+                      data-entry-source={source}
+                    >
+                      <div className="uil-rpop-row-head">
+                        <div className="uil-rpop-row-main" title={t(item.descKey)}>
+                          <Icon name={item.icon} size={13} stroke={1.85} className="shrink-0 text-ink-2" />
+                          <span className="uil-rpop-row-name">{t(item.titleKey)}</span>
+                          {entry.overridden && (
+                            <span className="uil-modified-dot" title={t("settings-ui-layout.feed_modified_badge")} />
+                          )}
+                        </div>
+                        {entryResettable && (
+                          <button
+                            type="button"
+                            className="uil-rpop-reset-btn"
+                            data-rpop-reset-entry={item.id}
+                            onClick={() => handleResetEntry(popoverResolved!.region, entry)}
+                          >
+                            {t("settings-ui-layout.reset_entry")}
+                          </button>
+                        )}
+                      </div>
+                      <div className="uil-rpop-rich-controls">
+                        {hasEntrySlots && (
+                          <EntryDestinationPicker
+                            entry={entry}
+                            disabled={!canEditRow}
+                            surface="popover"
+                            onSelect={(dest) => handleEntryDestinationChange(popoverResolved!.region, entry, dest)}
+                          />
+                        )}
+                        {hasEntryVariants && (
+                          <EntryVariantPicker
+                            entry={entry}
+                            disabled={!canEditRow}
+                            surface="popover"
+                            onSelect={(variantId) => handleEntryVariantChange(popoverResolved!.region, entry, variantId)}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
                 return (
                   <div
                     key={item.id}

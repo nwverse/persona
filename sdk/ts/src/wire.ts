@@ -7393,6 +7393,12 @@ export interface ChannelMessage {
   chat_id?: string;
   /** Kind of chat the message came from (direct, group, or topic), when known. */
   chat_kind?: ChannelChatKind;
+  /**
+   * How many members chat_id has, the owner included, when the channel knows; omitted or 0 is unknown. The hub
+   * derives a public mention's tone card setting from it (docs/assistant/tone-cards.md): a group of at most 10 can be
+   * familiar.
+   */
+  chat_members?: number;
   /** Opaque topic or thread identifier within chat_id for conversation routing. */
   topic_id?: string;
   /**

@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/asktimeout"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
@@ -37,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/machineresources"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -49,6 +51,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck/promisecheckadapt"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
+	"github.com/nwverse/persona/server/internal/assistant/remoteimagehttp"
 	"github.com/nwverse/persona/server/internal/assistant/repomirrors"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -497,7 +500,7 @@ type Service struct {
 	// deadlineSweeping: a sweep of the decisions past their deadline is running (decision_deadline.go).
 	deadlineSweeping   atomic.Bool
 	askTodos           askTodoBook                  // ask_todo.go: the questions nobody answered, now to-dos
-	askLaters          askLaterBook                 // ask_later.go: the questions asked without waiting, still out
+	askLaters          askround.Book                // ask_later.go: the questions asked without waiting, still out
 	approvals          approvalBook                 // approval_clarify.go: clarified prepared approvals and their result delivery
 	cards              cardLedger                   // card_layers.go: the cards pushed to the owner, counted by day, source and which of the six kinds
 	cardAsks           sync.Map                     // card_layers.go: the source of each card ask has up (interaction id → source)
@@ -639,7 +642,7 @@ func New(o Options) *Service {
 	s.recoveryBootEpoch.Store(&bootEpoch)
 	s.setStore(o.Store)
 	s.inbox.lang = func() i18n.Lang { return s.lang(context.Background()) }
-	s.remoteImages = remoteimage.New(remoteimage.Options{CacheDir: o.RemoteImageCache, Logf: o.Logf, DoH: s.remoteImageDoH})
+	s.remoteImages = remoteimage.New(remoteimage.Options{CacheDir: o.RemoteImageCache, Logf: o.Logf, DoH: func() string { return remoteimagehttp.DoH(s.repositoryConfig) }})
 	if _, ok := s.store().(logicalConversationStore); ok && s.devs != nil {
 		s.devs = &logicalDevices{Devices: s.devs, s: s}
 	}
@@ -695,9 +698,9 @@ func New(o Options) *Service {
 	s.capabilityRoutes()
 	settings.ToolSurfaceRoutes(s.handle, s)
 	s.models().StartPresetRoutes()
-	s.startDefaultsRoutes()    // start_defaults_routes.go
-	s.machineResourcesRoutes() // machines_list.go binds machineresources/machine_resources_routes.go
-	s.placementRoutes()        // placement_queue.go
+	s.startDefaultsRoutes() // start_defaults_routes.go
+	machineresources.RegisterRoutes(s.handle, s)
+	s.placementRoutes() // placement_queue.go
 	s.directionTreeRoutes()
 	s.organizationSnapshotRoutes()
 	s.directionSessionRoutes()
@@ -716,7 +719,7 @@ func New(o Options) *Service {
 	s.handle(assistantwire.RouteHandoffLatency, handoffstats.Handler(s.location, func() any { return s.workDB() }, s.handoffsPending))
 	s.interactiveTurnWake = make(chan struct{}, 2)
 	s.startRoutes()
-	s.skillRoutes()
+	s.capabilityInventory().InventoryRoutes(s.handle)
 	s.workouts().Routes()
 	s.healthRoutes() // the Health module (health_layer.go)
 	s.schedule().ScheduleRoutes()
@@ -779,7 +782,7 @@ func New(o Options) *Service {
 	s.models().ProviderCatalogRoutes()
 	s.models().LauncherImportRoutes()
 	s.models().LauncherHealthRoutes()
-	s.remoteImageRoutes()
+	remoteimagehttp.Routes(s.handle, s.remoteImages, s.logf)
 	s.moduleSwitchRoutes()
 	// Core routes form the reserved namespace for module routes. Runtime module access starts only after New returns.
 	s.loadModules(o.Modules, o.ModulesOff)
@@ -1614,7 +1617,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	if s.suggestDrop(r.MachineID, r.SessionID) || s.supervisedQuietUnreadEnabled() { // a message went in: its suggestion is spent (suggest_next.go) and supervised quiet-unread surfaces
 		s.publishSessions(r.MachineID)
 	}
-	s.userSpoke(r.SessionID)
+	s.userSpoke(r.SessionID, clientMsgID)
 	if s.reporterStopped(ctx, r.SessionID) { // talked to again: its tasks are told to it again (#3308)
 		s.setReporterStopped(ctx, r.SessionID, "")
 	}
@@ -1684,6 +1687,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 	if !meeting {
 		// An assistant turn that failed is logged; a conversation conversation_new opened tells its parent (spawned.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.assistantTurnSettled, r.MachineID, r.SessionID)
+		s.afterSettle(context.WithoutCancel(ctx), s.schedule().ReconcileRun, r.MachineID, r.SessionID)
 		s.afterSettle(context.WithoutCancel(ctx), s.topics().TurnSettled, r.MachineID, r.SessionID)
 		s.turnSettledHooks(context.WithoutCancel(ctx), r) // the modules' (the Inbox's Agents; seam_slots.go)
 		// What the turn said is tagged with its information categories (info_tag.go).

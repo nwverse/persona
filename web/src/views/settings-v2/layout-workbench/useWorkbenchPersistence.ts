@@ -18,13 +18,17 @@ import {
   layoutHistoryStore,
   type LayoutHistoryPayload,
 } from "../interface-layout-history";
-import type { WorkbenchLayout } from "./useWorkbenchLayout";
+import { applyOptimisticPlacementEdits } from "../interface-layout-model";
+import type { PendingPublicPreview, WorkbenchLayout } from "./useWorkbenchLayout";
 import { scopeLabelFor } from "./useWorkbenchNavigation";
 
-export function useWorkbenchPersistence({
-  snapshot, privateSnapshot, sidebarPrefs, overviewPrefs, shownManagerId, assistantName,
-  effectiveScope, formFactor, explicitPatchScope, readOnlyReason, privateReadOnlyReason,
-}: WorkbenchLayout) {
+export function useWorkbenchPersistence(
+  {
+    snapshot, privateSnapshot, sidebarPrefs, overviewPrefs, shownManagerId, assistantName,
+    effectiveScope, formFactor, explicitPatchScope, readOnlyReason, privateReadOnlyReason,
+  }: WorkbenchLayout,
+  onPendingPreview?: (preview: PendingPublicPreview | null) => void,
+) {
   const [saving, setSaving] = useState(false);
   const [conflictNotice, setConflictNotice] = useState<string | null>(null);
   const [privateSaving, setPrivateSaving] = useState(false);
@@ -125,6 +129,13 @@ export function useWorkbenchPersistence({
       }
       const preEditPayload = latestSessionRef.current.payload;
       const targetScope = opts?.scope !== undefined ? opts.scope : effectiveScope;
+      if (onPendingPreview && targetScope === effectiveScope) {
+        onPendingPreview({
+          baseSnapshot: snapshot,
+          scope: effectiveScope,
+          snapshot: applyOptimisticPlacementEdits(snapshot, effectiveScope, operations),
+        });
+      }
       setSaving(true);
       setConflictNotice(null);
       try {
@@ -140,10 +151,16 @@ export function useWorkbenchPersistence({
           }
           if (opts?.successToast) toast(opts.successToast, "ok");
         } else if (result.status === "conflict") {
-          const msg = t("settings-ui-layout.conflict_refreshed");
+          onPendingPreview?.(null);
+          const msg = t(
+            result.reason === "outcome_unknown"
+              ? "settings-ui-layout.save_failed_reverted"
+              : "settings-ui-layout.conflict_refreshed",
+          );
           setConflictNotice(msg);
-          toast(msg, "info");
+          toast(msg, result.reason === "outcome_unknown" ? "error" : "info");
         } else if (result.status === "read_only") {
+          onPendingPreview?.(null);
           toast(
             t(
               result.reason === "owner_unavailable"
@@ -154,11 +171,17 @@ export function useWorkbenchPersistence({
           );
         }
         return result;
+      } catch {
+        onPendingPreview?.(null);
+        const msg = t("settings-ui-layout.save_failed_reverted");
+        setConflictNotice(msg);
+        toast(msg, "error");
+        return null;
       } finally {
         setSaving(false);
       }
     },
-    [effectiveScope, explicitPatchScope, formFactor, readOnlyReason, snapshot],
+    [effectiveScope, explicitPatchScope, formFactor, onPendingPreview, readOnlyReason, snapshot],
   );
 
   // Submit real atomic PATCH operations for the active assistant's private placements (isolated from public layout).

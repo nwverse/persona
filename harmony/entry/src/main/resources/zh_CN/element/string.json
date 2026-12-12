@@ -11553,6 +11553,18 @@
       "value": "工具菜单中"
     },
     {
+      "name": "conversation_layout_model_style",
+      "value": "模型选择器样式"
+    },
+    {
+      "name": "conversation_layout_model_full",
+      "value": "完整"
+    },
+    {
+      "name": "conversation_layout_model_compact",
+      "value": "紧凑"
+    },
+    {
       "name": "conversation_layout_restore_section",
       "value": "恢复此区域的默认设置"
     },

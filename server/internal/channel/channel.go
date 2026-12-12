@@ -444,15 +444,16 @@ const CodeCannotSend = "cannot_send"
 
 // Message is the owner's message, as a channel hands it to the hub.
 type Message struct {
-	ID       string   `json:"id"`
-	Text     string   `json:"text,omitempty"`
-	Chat     string   `json:"chat,omitempty"`
-	Topic    string   `json:"topic,omitempty"`
-	ChatID   string   `json:"chat_id,omitempty"`
-	ChatKind ChatKind `json:"chat_kind,omitempty"`
-	TopicID  string   `json:"topic_id,omitempty"`
-	Context  string   `json:"context,omitempty"`
-	Owner    *bool    `json:"owner,omitempty"`
+	ID          string   `json:"id"`
+	Text        string   `json:"text,omitempty"`
+	Chat        string   `json:"chat,omitempty"`
+	Topic       string   `json:"topic,omitempty"`
+	ChatID      string   `json:"chat_id,omitempty"`
+	ChatKind    ChatKind `json:"chat_kind,omitempty"`
+	ChatMembers int      `json:"chat_members,omitempty"` // the chat's members, the owner included; 0 unknown
+	TopicID     string   `json:"topic_id,omitempty"`
+	Context     string   `json:"context,omitempty"`
+	Owner       *bool    `json:"owner,omitempty"`
 	// Guest is an opt-in private-DM visitor descriptor. The manager verifies it; it is not owner authority.
 	Guest       *GuestIdentity `json:"guest,omitempty"`
 	Images      []Blob         `json:"images,omitempty"`

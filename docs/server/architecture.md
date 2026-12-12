@@ -2241,7 +2241,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   through one-line forwarders in the wire file. The root's integration tests run the cards through a whole `Service`
   (the fleet rig, the hand-off rig) and reach the outcome's shape, its statuses and the store's arguments through
   `hooks.go`; the checks before the card, the card's summary, its endings and the approved writes kept across the
-  component's uses are the component's own tests, on a `platformtest.FakeBase`.
+  component's uses are the component's own tests, on a `platformtest.FakeBase`. What `agent_start`'s answer says of a
+  secret hand-off's variables once their values are read after its card (`handoff.go`: each failure's cause in words,
+  the others `not_handed`, the `granted` list) joined the component later (#30248), with its tests; the root's
+  `secret_handoff.go` keeps the card, the reading and the staging.
 - **The built-in manager's own database** is the leaf `assistant/owndb` (#7891): where the built-in manager runs (its
   own database once its data moved there, else the hub's), the provisioning of that database (a second database in the
   hub's Postgres server or a container of its own), the one move of its data with its free-space check, the share a

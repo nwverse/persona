@@ -6,7 +6,7 @@ Send to the existing Agent, or replace it via task_plan `continues`. Separate wo
 
 For parallel work, worktree.branch has the machine engine create a visible checkout; never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, one checked out elsewhere is refused.
 
-Claude Code only: `secret_env` maps variable names to secret references (e.g. `op://vault/item/field`), never values. The owner approves before launch; values reach only this Agent on a connected computer. The receipt lists the grant status. Tell the Agent the names, never ask it to print values.
+Claude Code only: `secret_env` maps variable names to secret references (`op://vault/item/field`), never values. Values under 16 bytes are refused: put non-secrets (account names) in the prompt. The owner approves first; only this Agent gets them. Tell it the names, never ask it to print values.
 
 Give `ultracode: true` for a large task (many files, or checks from several angles: design/tests/review): Claude Code then runs every substantial step as a multi-agent workflow, slower and costlier; off for small work. Never write "ultracode" into the prompt instead. Claude Code 2.1.284+ on a current node only; otherwise it starts without it and the answer says so. Once Claude Code confirms, agents_list shows `ultracode=on`. In a conversation an organization policy keeps read-only, the call is refused with its reason: do not retry.{{template "shared/mcp_language" .}}
 

@@ -1,8 +1,9 @@
-import { conversationPlacementReset, conversationPlacementRows } from '../core/ConversationPlacements';
-import type { ConversationHeaderAction, ConversationPlacementSection } from '../core/ConversationPlacements';
+import { composerModelEditor, conversationPlacementReset, conversationPlacementRows } from '../core/ConversationPlacements';
+import type { ComposerModelChoice, ComposerModelEditor, ConversationHeaderAction, ConversationPlacementSection } from '../core/ConversationPlacements';
 import { savedPromptPlacementReset, savedPromptPlacementRows } from '../core/SavedPromptPlacements';
 import { secondaryPlacementReset, secondaryPlacementRows, secondaryPlacementSections, secondarySectionLabel } from '../core/SecondaryPlacements';
 import type { SecondaryPlacementGroup, SecondaryPlacementSection } from '../core/SecondaryPlacements';
+import { placementEditorWritable } from '../core/UIPlacementProjection';
 import type { UIPlacementChoice, UIPlacementFormFactor, UIPlacementRow } from '../core/UIPlacementProjection';
 import type { UIPlacementEditorStatus } from '../core/UIPlacementReads';
 import { Colors } from '../design/Colors';
@@ -87,6 +88,25 @@ export struct ConversationLayoutSettings {
     return JSON.stringify([this.model.scope(), this.model.connectionGeneration(), this.formFactor]);
   }
 
+  @Computed get modelStyle(): ComposerModelEditor | undefined {
+    return composerModelEditor(this.model.publicPlacementRead, this.formFactor);
+  }
+
+  private modelStyleLabel(choice: ComposerModelChoice): string {
+    switch (choice) {
+      case 'full': return tr('conversation_layout_model_full');
+      case 'compact': return tr('conversation_layout_model_compact');
+      case 'restore': return tr('conversation_layout_restore');
+    }
+  }
+
+  private editModelStyle(editor: ComposerModelEditor, index: number, key: string): void {
+    const choice = editor.choices[index];
+    if (!this.active || key !== this.editorKey() || !placementEditorWritable(this.model.publicPlacementEditorStatus) ||
+      !choice || choice === editor.variant || this.modelStyle?.variant !== editor.variant) return;
+    void this.model.editComposerModelVariant(this.formFactor, choice);
+  }
+
   private edit(row: UIPlacementRow, index: number, key: string, section: LayoutSection): void {
     const choice = this.choices(row)[index];
     if (!this.active || key !== this.editorKey() || !choice || choice === row.visibility) return;
@@ -139,15 +159,33 @@ export struct ConversationLayoutSettings {
       .width('100%')
   }
 
+  @Builder rowTitle(label: string) {
+    Text(label)
+      .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('cardTitle'))
+      .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+      .fontColor(Colors.ink)
+      .constraintSize({ maxWidth: '100%' })
+      .padding({ right: Tokens.inset, top: Tokens.fine, bottom: Tokens.fine })
+  }
+
+  @Builder modelStyleRow(editor: ComposerModelEditor, key: string) {
+    Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+      this.rowTitle(tr('conversation_layout_model_style'))
+      Select(editor.choices.map((choice: ComposerModelChoice): SelectOption => ({ value: this.modelStyleLabel(choice) })))
+        .attributeModifier(SelectStyles.inline)
+        .selected(editor.choices.indexOf(editor.variant))
+        .value(this.modelStyleLabel(editor.variant))
+        .enabled(this.active && placementEditorWritable(this.model.publicPlacementEditorStatus))
+        .accessibilityText(tr('conversation_layout_model_style') + ' · ' + this.modelStyleLabel(editor.variant))
+        .onSelect((index: number) => this.editModelStyle(editor, index, key))
+        .id('settings.conversation-layout.model-style')
+    }.width('100%').padding(Tokens.inset)
+  }
+
   @Builder positionRow(row: UIPlacementRow, label: string, key: string, section: LayoutSection) {
     Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
-      Text(label)
-        .fontSize(Tokens.typeSize('cardTitle', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('cardTitle'))
-        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-        .fontColor(Colors.ink)
-        .constraintSize({ maxWidth: '100%' })
-        .padding({ right: Tokens.inset, top: Tokens.fine, bottom: Tokens.fine })
+      this.rowTitle(label)
       Select(this.choices(row).map((choice: UIPlacementChoice): SelectOption => ({ value: this.positionLabel(choice, section) })))
         .attributeModifier(SelectStyles.inline)
         .selected(this.choices(row).indexOf(row.visibility))
@@ -167,6 +205,10 @@ export struct ConversationLayoutSettings {
       }, (row: UIPlacementRow, index: number) => this.editorKey() + ':' + row.id + ':' +
         (section === 'prompts' ? row.label : tr(row.label)) + ':' + this.positionLabel(row.visibility, section) +
         ':' + String(row.canEdit) + ':' + String(row.canRestore) + ':' + String(index === 0))
+      if (section === 'composer' && this.modelStyle) {
+        Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+        this.modelStyleRow(this.modelStyle, this.editorKey())
+      }
     }.backgroundColor(Colors.surface).borderRadius(Tokens.card).width('100%')
   }
 
