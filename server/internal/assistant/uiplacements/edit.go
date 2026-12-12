@@ -170,7 +170,7 @@ func (c setVisibility) edit(l *Layout, r Recommendation) Fail {
 	}
 	bucket := l.overrides.at(t.location)
 	entry := bucket.entry(t.entryID())
-	entry.visibility = opt.Some(c.visibility)
+	entry.presentation.visibility = opt.Some(c.visibility)
 	l.overrides = withBucket(l.overrides, withEntry(bucket, entry))
 	return nil
 }
@@ -242,13 +242,13 @@ func clearLeaf(l *Layout, r Recommendation, c Confirmation) Fail {
 	switch c.leaf.leaf {
 	case "visibility":
 		entry := bucket.entry(c.target.entryID())
-		if entry.visibility.IsNone() {
+		if entry.presentation.visibility.IsNone() {
 			return nil
 		}
-		if !visibilityOf(entry.visibility).editable() {
+		if !visibilityOf(entry.presentation.visibility).editable() {
 			return bad("visibility")
 		}
-		entry.visibility = opt.None[Visibility]()
+		entry.presentation.visibility = opt.None[Visibility]()
 		bucket = withEntry(bucket, entry)
 	case "order":
 		id := c.target.entryID()
@@ -309,18 +309,18 @@ func adoptLeaf(l *Layout, r Recommendation, c Confirmation) Fail {
 		entry := bucket.entry(id)
 		source := recommended.entry(id)
 		entry.binding = source.binding
-		if before.entry(id).visibility.IsNone() {
-			entry.visibility = source.visibility
+		if before.entry(id).presentation.visibility.IsNone() {
+			entry.presentation.visibility = source.presentation.visibility
 		}
 		bucket = withEntry(bucket, entry)
 	case "visibility":
 		id := t.entryID()
-		value := recommended.entry(id).visibility
+		value := recommended.entry(id).presentation.visibility
 		if !visibilityOf(value).editable() {
 			return bad("visibility")
 		}
 		entry := bucket.entry(id)
-		entry.visibility = value
+		entry.presentation.visibility = value
 		bucket = withEntry(bucket, entry)
 	case "order":
 		id := t.entryID()

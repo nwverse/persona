@@ -48,7 +48,15 @@ func (d *decoder) entry(row assistantwire.UIPlacementEntry) (entry uiplacements.
 	if row.Visibility != "" {
 		visibility = opt.Some(uiplacements.ParseVisibility(string(row.Visibility)))
 	}
-	return uiplacements.NewEntry(id, binding, visibility)
+	slot := opt.None[uiplacements.Slot]()
+	if row.Slot != "" {
+		slot = opt.Some(read(d, uiplacements.ParseSlot(row.Slot.String())))
+	}
+	variant := opt.None[uiplacements.EntryVariant]()
+	if row.Variant != "" {
+		variant = opt.Some(read(d, uiplacements.ParseEntryVariant(row.Variant.String())))
+	}
+	return uiplacements.NewEntry(id, binding, uiplacements.NewEntryPresentation(visibility, slot, variant))
 }
 
 func (d *decoder) sheet(rows []assistantwire.UIPlacementBucket) (sheet uiplacements.Sheet) {

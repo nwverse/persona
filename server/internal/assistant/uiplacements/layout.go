@@ -19,17 +19,42 @@ func NewBinding(group Label, hosts []Label) Binding {
 	return Binding{group: group, hosts: slices.Clone(hosts)}
 }
 
+// EntryPresentation holds independently inherited leaves. The zero EntryPresentation is entirely inherited.
+type EntryPresentation struct {
+	visibility opt.Option[Visibility]
+	slot       opt.Option[Slot]
+	variant    opt.Option[EntryVariant]
+}
+
+// NewEntryPresentation sets only the supplied leaves.
+func NewEntryPresentation(visibility opt.Option[Visibility], slot opt.Option[Slot], variant opt.Option[EntryVariant]) EntryPresentation {
+	return EntryPresentation{visibility: visibility, slot: slot, variant: variant}
+}
+
+func (base EntryPresentation) overlay(next EntryPresentation) EntryPresentation {
+	if !next.visibility.IsNone() {
+		base.visibility = next.visibility
+	}
+	if !next.slot.IsNone() {
+		base.slot = next.slot
+	}
+	if !next.variant.IsNone() {
+		base.variant = next.variant
+	}
+	return base
+}
+
 // Entry is an entry's properties in one layer. The zero Entry is no ID.
 type Entry struct {
-	key        Key
-	binding    opt.Option[Binding]
-	visibility opt.Option[Visibility]
+	key          Key
+	binding      opt.Option[Binding]
+	presentation EntryPresentation
 }
 
 // NewEntry adds the supplied leaves for one ID.
-func NewEntry(id Key, binding opt.Option[Binding], visibility opt.Option[Visibility]) Entry {
+func NewEntry(id Key, binding opt.Option[Binding], presentation EntryPresentation) Entry {
 	id.known()
-	return Entry{key: id, binding: binding, visibility: visibility}
+	return Entry{key: id, binding: binding, presentation: presentation}
 }
 
 // Style holds the region-wide leaves. The zero Style is entirely inherited.

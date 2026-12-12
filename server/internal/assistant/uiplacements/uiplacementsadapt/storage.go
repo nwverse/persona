@@ -25,6 +25,8 @@ type storedEntry struct {
 	ID         assistantwire.UIPlacementID                                `json:"id"`
 	Binding    *settingshape.Preserving[assistantwire.UIPlacementBinding] `json:"binding,omitempty"`
 	Visibility assistantwire.UIPlacementVisibility                        `json:"visibility,omitempty"`
+	Slot       assistantwire.UIPlacementSlotID                            `json:"slot,omitempty"`
+	Variant    assistantwire.UIPlacementEntryVariantID                    `json:"variant,omitempty"`
 }
 
 func (r storedLayout) wire() assistantwire.UIPlacementLayout {
@@ -40,7 +42,7 @@ func bucketValues(buckets []settingshape.Preserving[storedBucket]) []assistantwi
 		w := assistantwire.UIPlacementBucket{Scope: b.Scope, RegionID: b.RegionID, Order: b.Order, Limit: b.Limit, Variant: b.Variant}
 		for _, entry := range b.Entries {
 			e := entry.Value()
-			value := assistantwire.UIPlacementEntry{ID: e.ID, Visibility: e.Visibility}
+			value := assistantwire.UIPlacementEntry{ID: e.ID, Visibility: e.Visibility, Slot: e.Slot, Variant: e.Variant}
 			if e.Binding != nil {
 				binding := e.Binding.Value()
 				value.Binding = &binding
@@ -93,7 +95,7 @@ func mergeEntries(before []settingshape.Preserving[storedEntry], after []assista
 	next := make([]settingshape.Preserving[storedEntry], 0, len(after))
 	for _, w := range after {
 		entry := old[w.ID]
-		value := storedEntry{ID: w.ID, Visibility: w.Visibility}
+		value := storedEntry{ID: w.ID, Visibility: w.Visibility, Slot: w.Slot, Variant: w.Variant}
 		if w.Binding != nil {
 			var binding settingshape.Preserving[assistantwire.UIPlacementBinding]
 			if previous := entry.Value().Binding; previous != nil {

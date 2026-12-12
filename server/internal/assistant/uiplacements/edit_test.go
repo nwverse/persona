@@ -21,7 +21,8 @@ func TestClientEditsRequireAcceptedAndRecommendedHosts(t *testing.T) {
 	entry := func(id uiplacements.Key, hosts ...uiplacements.Label) uiplacements.Entry {
 		var group uiplacements.Label
 		binding := uiplacements.NewBinding(group, hosts)
-		return uiplacements.NewEntry(id, opt.Some(binding), opt.Some(uiplacements.ParseVisibility("pinned")))
+		presentation := uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("pinned")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]())
+		return uiplacements.NewEntry(id, opt.Some(binding), presentation)
 	}
 	sheet := func(hosts ...uiplacements.Label) uiplacements.Sheet {
 		location := uiplacements.NewLocation(uiplacements.ParseScope("global"), region)
