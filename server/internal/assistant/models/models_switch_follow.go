@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -21,6 +22,17 @@ import (
 // default.
 type SwitchAllConversationHost interface {
 	SwitchAllConversation(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
+}
+
+// FollowAcrossAgentsHost says whether assistant.follow_defaults_across_agents is on: a conversation whose defaults run
+// another kind of agent then follows them too, handed off on its next message. A host without it keeps it off.
+type FollowAcrossAgentsHost interface {
+	FollowAcrossAgents(ctx context.Context) bool
+}
+
+func (c *Component) followAcrossAgents(ctx context.Context) bool {
+	h, ok := c.host.(FollowAcrossAgentsHost)
+	return ok && h.FollowAcrossAgents(ctx)
 }
 
 func (c *Component) switchAllConversation(ctx context.Context, machine, sid string) (string, assistantwire.ModelConversationRole, string) {
@@ -67,11 +79,14 @@ func (c *Component) conversationPicks(e modelEvaluator, providers []ModelProvide
 }
 
 // planFollow lists the conversations follow_defaults makes follow the new defaults; one whose defaults run another
-// kind of agent keeps its own and is listed as skipped.
-func (s *switchAllPlan) planFollow() []assistantwire.ModelConversationPick {
+// kind of agent keeps its own and is listed as skipped, and a pinned direction lead is left alone (planPins).
+func (s *switchAllPlan) planFollow(pinned map[string]bool) []assistantwire.ModelConversationPick {
 	var follow []assistantwire.ModelConversationPick
 	for _, pick := range s.plan.next.c.conversationPicks(s.plan.next, s.plan.inputs.providers) {
-		if pick.OtherEngine {
+		if pinned[string(pick.SessionID)] {
+			continue // listed by planPins
+		}
+		if pick.OtherEngine && !s.plan.next.c.followAcrossAgents(s.plan.live.ctx) {
 			s.skip(assistantwire.ModelSwitchTargetKindConversation, string(pick.SessionID), pick.Title, assistantwire.ModelSwitchSkipCodeKeepsItsAgent, "")
 			continue
 		}
@@ -98,6 +113,13 @@ func (c *Component) followDefaults(ctx context.Context, out *assistantwire.Model
 		kept = append(kept, pick)
 	}
 	out.Conversations = kept
+	marks := make(map[string]string, len(kept))
+	for _, pick := range kept {
+		marks[string(pick.SessionID)] = string(pick.MachineID)
+	}
+	if err := c.markFollowDefaults(ctx, marks, time.Now()); err != nil {
+		c.host.Logf("switch all: mark the conversations following the defaults: %v", err)
+	}
 }
 
 func (c *Component) serveConversationPicks(w http.ResponseWriter, r *http.Request) {

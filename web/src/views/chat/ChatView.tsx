@@ -153,6 +153,7 @@ import { doneSideAsk, shownSide, showSide, sidesPanelOf, toggleSides, useSideAsk
 import { ASSISTANT_ASIDE_FEATURE, askOnTheSide, btwQuestion, canAskOnTheSide, isAside, openSideQuestion } from "../../lib/side-chat";
 import { statusWords } from "./running-status-words";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
+import { useAssistantTokenSpeed } from "../../lib/assistant-token-speed";
 import { latestPlan, usePlanClosed, usePlanOutOfView, withSessionPlan } from "./latest-plan";
 import { ApprovalHostChat, ChatContext, collaborationRolesEnabled, LiveClockContext, type ChatContextValue } from "./chat-context";
 import { addFreshWords, resetFreshWords } from "./fresh-words";
@@ -509,6 +510,11 @@ export type PanelChrome = {
   title?: string;
   sub?: string;
   beside?: React.ReactNode;
+  /** At the start of the header, before the title: the controls of the page the chat is a pane of (the Tasks page's
+   *  pane toggles, #30043). */
+  lead?: React.ReactNode;
+  /** A small line above the title: what the chat belongs to while that is not on screen (the Tasks page's task, #30043). */
+  eyebrow?: React.ReactNode;
 } & (
   | { kind: "agent"; items?: [] | [MenuItem] }
   | { kind: "task"; items?: MenuItem[] }
@@ -3397,6 +3403,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // A Persona chat on either route — the Persona tab's prop, or on the generic /s route the session's own assistant
   // flag — so the dock never repeats its foreground turn (#6230). Background work keeps the bar either way.
   const dockBarShown = !compactingOnly && (!isAssistantMode || backgroundOnly);
+  const assistantTokenSpeed = useAssistantTokenSpeed();
+  const assistantSpeedShown = !compactingOnly && isAssistantMode && !backgroundOnly && assistantTokenSpeed;
   const runningWorking = !withdrawnTail && (state === "working" || awaiting || streaming);
   // The dock handles foreground feedback until the timed work capsule appears. A turn with no expandable work
   // can use that feedback without adding an empty row to the transcript.
@@ -3928,14 +3936,18 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // a narrow row keeps them at its start, clear of the time's card
   const wideRow = useMedia("(min-width: 640px)");
   const centrePills = inBarRow && wideRow;
-  const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || canStopBackgroundRound) ? (
+  const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || assistantSpeedShown || canStopBackgroundRound) ? (
     <Suspense fallback={null}>
       <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail}
-        startedAt={runStart} clock={barClock.current} plain={isAssistantMode} step={step}
+        startedAt={runStart} clock={assistantSpeedShown ? false : barClock.current} plain={isAssistantMode}
+        showSpeed={isAssistantMode ? assistantTokenSpeed : undefined}
+        items={assistantSpeedShown ? tr.items : undefined}
+        step={step}
         background={!backgroundState || backgroundState.kind === "workflow" ? background : null}
         wait={wait} subtasks={subtasks} command={command}
-        hideForegroundVerb={Boolean(dockTurnClock && clocks > 0)}
-        backgroundRound={canStopBackgroundRound} onStop={canStopForeground || canStopBackgroundRound ? interrupt : undefined}
+        hideForegroundVerb={assistantSpeedShown ? true : Boolean(dockTurnClock && clocks > 0)}
+        backgroundRound={canStopBackgroundRound}
+        onStop={(!isAssistantMode && canStopForeground) || canStopBackgroundRound ? interrupt : undefined}
         stopping={stopping} onShown={setBarShown} />
     </Suspense>
   ) : null;
@@ -4934,7 +4946,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               onStop={canStopForeground ? interrupt : undefined}
               // the status bar above already offers Interrupt (Esc) while it shows: the box keeps its own stop only where
               // the bar has none (Persona's conversations, a narrow screen)
-              stopInBar={Boolean(running && canStopForeground && runningWorking)}
+              stopInBar={Boolean(dockBarShown && running && canStopForeground && runningWorking)}
               stopping={stopping}
               commands={commands}
               suggestion={session?.suggestion}
@@ -5833,12 +5845,14 @@ export const Header = memo(function Header({
           <TimelineHighlightsMenuItem onItem={setImportantItems} onOpen={onImportantTurns} />
         </Suspense>
       )}
-      <header ref={headerRef} className="@container relative z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
+      <header ref={headerRef} data-chat-header className="@container relative z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
       <div className={headerSlot(Boolean(topCenter), "start")}>
         {onToggleSidebar && <ChatSidebarButton session={session} counted={!topCenter} onClick={onToggleSidebar} />}
         {chrome && panelHeader.backButton}
+        {chrome?.lead}
       </div>
-      <div data-chat-title-row className={cx("flex min-w-0 flex-1 items-center gap-0.5", Boolean(topCenter) && "max-lg:hidden")}>
+      <EyebrowStack eyebrow={chrome?.eyebrow}>
+      <div data-chat-title-row className={cx("flex min-w-0", !chrome?.eyebrow && "flex-1", "items-center gap-0.5", Boolean(topCenter) && "max-lg:hidden")}>
         {pinned && !assistant && <span role="img" aria-label={t("chat-chatview.pinned")} title={t("chat-chatview.pinned")} className="mr-1 flex shrink-0 text-ink-3"><Icon name="pin" size={13} /></span>}
         {session?.loop && !assistant && <LoopMark session={session} now={now} onOpen={() => openBackgroundPanel(session.machine_id, session.session_id)} />}
         {session && !assistant && <AgentDeviceMark session={session} machineName={machineName} />}
@@ -5879,6 +5893,7 @@ export const Header = memo(function Header({
         )}
         {!editing && session && !assistant && <BackgroundStallHint session={session} className="ml-1.5 max-w-56 shrink rounded-full px-1.5 py-0.5 text-label @max-[800px]:hidden" />}
       </div>
+      </EyebrowStack>
       {topCenter && <div className="flex min-w-0 flex-1 justify-center lg:hidden">{topCenter}</div>}
       <div className={headerSlot(Boolean(topCenter), "end")}>
       {/* Manual mark as read (#7356): opening it left it Unread; this is how it stops being */}
@@ -6067,6 +6082,12 @@ export function spaceAgentsItem(others: Session[], open: () => void): MenuItem {
     state: others.some((s) => stateOf(s) === "needs_you") ? "needs_you" : undefined,
     onSelect: open,
   };
+}
+
+/** A pane's eyebrow line (PanelChrome.eyebrow) stacked above the header's title row; without one, the row alone. */
+function EyebrowStack({ eyebrow, children }: { eyebrow?: React.ReactNode; children: React.ReactNode }) {
+  if (!eyebrow) return <>{children}</>;
+  return <div data-chat-eyebrow-stack className="flex min-w-0 flex-1 flex-col justify-center">{eyebrow}{children}</div>;
 }
 
 /** The header's side slots around a switch in its middle (narrow screens, header.ts); wide, or without one, no boxes

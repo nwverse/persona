@@ -12,10 +12,11 @@ import (
 )
 
 type todoReadiness struct {
-	prerequisites []prompts.SupervisePrerequisite
-	after         []string
-	active        []db.TodoBlockerRow
-	blockerRound  string
+	prerequisites   []prompts.SupervisePrerequisite
+	prerequisiteIDs []string // all current todo_done targets, including unsatisfied and non-legacy edges
+	after           []string
+	active          []db.TodoBlockerRow
+	blockerRound    string
 }
 
 type todoStartBlocked struct {
@@ -114,7 +115,9 @@ func (s *Service) readTodoReadiness(ctx context.Context, todo Todo, task PlanTas
 	st := s.todoBlockerDB()
 	if st == nil {
 		// Storeless to-dos have no persisted graph.
-		return s.evaluateTodoAfter(ctx, todo, task)
+		result, err := s.evaluateTodoAfter(ctx, todo, task)
+		result.prerequisiteIDs = cleanIDs(slices.Concat(todo.After, task.After))
+		return result, err
 	}
 	rows, err := st.ListTodoBlockersByTodo(ctx, firstNonEmpty(todo.ID, task.TodoID))
 	if err != nil {
@@ -161,6 +164,9 @@ func (s *Service) evaluateTodoReadiness(ctx context.Context, todo Todo, task Pla
 		if (!row.LegacyAfter || row.EdgeEpoch > 1) && gates.LaterResolution(row, last) {
 			last = row
 		}
+		if row.Kind == topology.TodoDone && (row.State == db.TodoBlockerStateActive || row.State == db.TodoBlockerStateSatisfied) {
+			result.prerequisiteIDs = append(result.prerequisiteIDs, row.TargetRef)
+		}
 		switch row.State {
 		case db.TodoBlockerStateActive:
 			result.active = append(result.active, row)
@@ -189,6 +195,7 @@ func (s *Service) evaluateTodoReadiness(ctx context.Context, todo Todo, task Pla
 			}
 		}
 	}
+	result.prerequisiteIDs = cleanIDs(result.prerequisiteIDs)
 	result.after = cleanIDs(result.after)
 	result.blockerRound = topology.ResolutionKey(last)
 	return result, nil
