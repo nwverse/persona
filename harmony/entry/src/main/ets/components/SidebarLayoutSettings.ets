@@ -58,7 +58,7 @@ export struct SidebarLayoutSettings {
     Column() {
       ForEach(keys, (key: string, index: number) => {
         if (index > 0) Divider().strokeWidth(Tokens.divider).color(Colors.divider)
-        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, justifyContent: FlexAlign.SpaceBetween }) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, justifyContent: FlexAlign.SpaceBetween }) {
           Text(sidebarPageTitle(key)).fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
             .fontColor(Colors.ink).constraintSize({ maxWidth: '100%' })
@@ -70,7 +70,8 @@ export struct SidebarLayoutSettings {
             }
             if (key === 'settings') {
               Text(tr('navigation_always_shown')).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
-                .fontColor(Colors.secondary).id('navigation.page.locked.settings')
+                .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary).flexShrink(1).id('navigation.page.locked.settings')
             } else if (this.model.supportsSidebarVisibility() && this.model.viewerRole === 'full') {
               Button(tr(omitted ? 'navigation_restore_entry' : 'navigation_hide_entry'))
                 .attributeModifier(ButtonStyles.quiet)

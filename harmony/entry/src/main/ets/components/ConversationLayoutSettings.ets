@@ -104,9 +104,9 @@ export struct ConversationLayoutSettings {
     return this.rows('composer').find((row: UIPlacementRow) => row.id === modelID);
   }
 
-  @Monitor('active', 'model', 'model.profile', 'model.connected', 'formFactor')
+  @Monitor('active', 'model', 'model.profile', 'model.connected', 'model.publicPlacementRead', 'formFactor')
   closeStaleStyle(): void {
-    if (!this.active || !this.model.connected || this.styleOwner !== this.editorKey()) {
+    if (!this.active || !this.model.connected || this.styleOwner !== this.editorKey() || !this.modelStyle) {
       this.styleOpen = false;
       this.pendingStyle = undefined;
     }
@@ -217,14 +217,14 @@ export struct ConversationLayoutSettings {
 
   @Builder modelStyleRow(row: UIPlacementRow) {
     Button({ type: ButtonType.Normal }) {
-      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center }) {
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
         this.rowTitle(tr('model') + ' · ' + this.positionLabel(row.visibility, 'composer'))
         Row({ space: Tokens.gap }) {
           this.modelSample(this.modelStyle?.variant ?? 'full')
           SymbolGlyph(Symbols.expand).fontSize(Tokens.symbolFont).fontColor([Colors.secondary]).accessibilityLevel('no')
         }
       }.width('100%')
-    }.attributeModifier(ButtonStyles.quiet).width('100%').enabled(this.active)
+    }.attributeModifier(ButtonStyles.quiet).width('100%').enabled(this.active && this.model.connected)
       .accessibilityText(tr('conversation_layout_model_style') + ' · ' + this.positionLabel(row.visibility, 'composer') +
         ' · ' + this.modelStyleLabel(this.modelStyle?.variant ?? 'full'))
       .accessibilityDescription(tr('conversation_layout_model_hint'))
@@ -234,7 +234,7 @@ export struct ConversationLayoutSettings {
 
   @Builder styleChoice(variant: ComposerModelVariant) {
     Button({ type: ButtonType.Normal }) {
-      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center }) {
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
         Row({ space: Tokens.gap }) {
           this.rowTitle(this.modelStyleLabel(variant))
           if ((this.pendingStyle ?? this.modelStyle?.variant) === variant) {
