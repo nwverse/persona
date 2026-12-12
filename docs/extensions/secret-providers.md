@@ -88,10 +88,13 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
   and keeps no rule.
 - **After the approval**: the manager resolves each value from the provider the card named (another that claims the scheme now
   fails with `provider_changed`; purpose `{kind: "agent_run", id: <launcher>, machine}`, approved by `device:<id>` or `rule`,
-  recorded on the provider as every resolution is), stages them (below) right before the start (after a new worktree is made),
-  and the start carries the ticket alone. A start the computer refuses for ultracode is sent again without it on the same
-  ticket, and only a ticket the refused start used up is staged again. The answer lists each variable as `granted`,
-  `declined`, `expired` or `failed` (with the provider's code, such as `not_signed_in`): one that fails stops the start.
+  recorded on the provider as every resolution is) and checks them (16 bytes to 16 KiB of text, below) before the start's
+  to-do is made, so one that fails stops the start with nothing left behind (#30248). It stages them (below) right before
+  the start (after a new worktree is made), and the start carries the ticket alone. A start the computer refuses for
+  ultracode is sent again without it on the same ticket, and only a ticket the refused start used up is staged again. The
+  answer lists each variable as `granted`, `declined`, `expired`, `failed` (with its code, such as `not_signed_in` or
+  `too_short`, and the cause in words: a value under 16 bytes belongs in the prompt, or a browser fill, not `secret_env`)
+  or `not_handed` (fine, but another failed, so nothing was handed over).
   Values are never in the answer, the card, the model's context, a log or an error. The manager zeroes the byte copies it
   holds once the start is sent (at once after staging when no ultracode retry can need them); as on the node, other copies
   (the provider's answer as a string, encoder buffers) may stay in its memory until reused.

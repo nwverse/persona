@@ -38,6 +38,7 @@ type handoffSecretsFake struct {
 	resolved []string // "reference by approvedBy for purpose"
 	rules    []extmgr.HandoffRule
 	fail     map[string]string // reference → its error code
+	values   map[string]string // reference → the value it resolves to (none: a marked value of secret_env's size)
 	provider string            // the extension that claims op:// ("": example-vault)
 }
 
@@ -79,6 +80,9 @@ func (f *handoffSecretsFake) ResolveSecret(_ context.Context, ref string, purpos
 	f.resolved = append(f.resolved, ref+" by "+approvedBy+" for "+purpose.Kind+"/"+purpose.ID+"@"+purpose.Machine)
 	if code := f.fail[ref]; code != "" {
 		return "", &extmgr.SecretError{Code: code}
+	}
+	if v, ok := f.values[ref]; ok {
+		return v, nil
 	}
 	return handoffValue + "-" + ref[len(ref)-1:], nil
 }
@@ -292,6 +296,13 @@ func (r *handoffRig) leaks(answer string) {
 			r.t.Fatalf("a value in %s:\n%s", where, text)
 		}
 	}
+}
+
+// todos is how many to-dos the manager holds.
+func (r *handoffRig) todos() int {
+	r.s.todos.mu.RLock()
+	defer r.s.todos.mu.RUnlock()
+	return len(r.s.todos.todos)
 }
 
 const handoffArgs = `{"machine":"box","cwd":"/code/app","prompt":"fix CI","secret_env":{"GITHUB_TOKEN":"op://Dev/GitHub/credential1","NPM_TOKEN":"op://Dev/npm/credential2"}}`
@@ -554,8 +565,8 @@ func TestHandoffFailuresAfterTheApproval(t *testing.T) {
 	if r.stages != 0 || len(r.f.starts) != 0 {
 		t.Fatalf("staged %d, started %d", r.stages, len(r.f.starts))
 	}
-	if task := onlyTodo(r.s); task.DoneAt == nil || task.StartError == "" {
-		t.Fatalf("the pre-start failure left an open task without a start error: %+v", task)
+	if n := r.todos(); n != 0 {
+		t.Fatalf("the hand-off failure left %d to-dos behind", n)
 	}
 	r.leaks(answer)
 
@@ -589,6 +600,71 @@ func TestHandoffFailuresAfterTheApproval(t *testing.T) {
 		t.Fatalf("answer %q, error %q, starts %v, stages %d", answer, errText, starts, r.stages)
 	}
 	r.leaks(answer)
+}
+
+// A value too short for secret_env (an account name, say) is refused once it is read after the approval. The answer
+// names the variable, the floor and what to do instead (the prompt, or a browser fill), marks the variable that was
+// fine not_handed rather than granted, and carries no value; nothing is staged or started and no to-do is left behind.
+func TestHandoffTooShortValueLeavesNoTodo(t *testing.T) {
+	r := newHandoffRig(t)
+	short := "HANDOFF-VALUE-x" // 15 bytes, one under the floor; leaks() finds it wherever it shows up
+	r.secrets.values = map[string]string{"op://Dev/GitHub/credential1": short}
+	done := r.start(handoffArgs)
+	ix := r.card()
+	if w := r.post(ix.ID, `{"allow":true}`, &assistantwire.HandoffApprover{DeviceID: "d1", DeviceName: "iPhone"}); w.Code != http.StatusOK {
+		t.Fatalf("the app's approval: %d %s", w.Code, w.Body)
+	}
+	answer, errText := r.answer(done)
+	if errText != "" {
+		t.Fatalf("answer %q, error %q", answer, errText)
+	}
+	for _, want := range []string{
+		"GITHUB_TOKEN: the value is shorter than 16 bytes, so Persona could not hide it in the Agent's output; secret_env is only for secrets.",
+		"Put a non-secret value such as an account name in the prompt instead",
+		`browser_run page.fill(target, {secret: "op://…"})`,
+		`{"name":"GITHUB_TOKEN","status":"failed","code":"too_short"}`,
+		`{"name":"NPM_TOKEN","status":"not_handed"}`,
+		"No agent was started.",
+	} {
+		if !strings.Contains(answer, want) {
+			t.Fatalf("the answer lacks %q:\n%s", want, answer)
+		}
+	}
+	if strings.Contains(answer, "granted") || strings.Contains(answer, "NPM_TOKEN:") || strings.Contains(answer, "op://Dev") {
+		t.Fatalf("the answer reports a grant, blames the fine variable or names a reference:\n%s", answer)
+	}
+	r.leaks(answer)
+	r.secrets.mu.Lock()
+	resolved := len(r.secrets.resolved)
+	r.secrets.mu.Unlock()
+	r.f.mu.Lock()
+	starts := len(r.f.starts)
+	r.f.mu.Unlock()
+	if r.stages != 0 || starts != 0 || resolved != 2 {
+		t.Fatalf("staged %d, started %d, resolved %d", r.stages, starts, resolved)
+	}
+	if n := r.todos(); n != 0 {
+		t.Fatalf("the refused value left %d to-dos behind", n)
+	}
+}
+
+// Each failure code reads as its cause, with the limits secret_env holds values to.
+func TestHandoffFailureWords(t *testing.T) {
+	for code, want := range map[string]string{
+		"too_short":        "shorter than 16 bytes",
+		"too_long":         "longer than 16 KB",
+		"not_text":         "not text",
+		"provider_changed": "not the one the user approved",
+		"not_signed_in":    "Example Vault is not signed in",
+		"rate_limited":     "Example Vault could not give the value (rate_limited)",
+	} {
+		if got := handoffFailureWords(code, "Example Vault"); !strings.Contains(got, want) {
+			t.Errorf("%s: %q, want %q in it", code, got, want)
+		}
+	}
+	if got := handoffFailureWords("failed", ""); !strings.HasPrefix(got, "its secret provider could not") {
+		t.Errorf("a provider with no name: %q", got)
+	}
 }
 
 // An Always rule spares the card only for what the user asked themselves: a conversation they opened, whose turn comes

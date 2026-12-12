@@ -1379,6 +1379,17 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		lctx, lcancel := context.WithTimeout(sctx, agentStartListTimeout)
 		knownIDs := s.knownSessionIDs(lctx, am.ID)
 		lcancel()
+		// The secrets' values are read and checked before the to-do is made: one its provider cannot give, or one
+		// secret_env cannot carry (too short to hide in the Agent's output), stops the start with no to-do left behind
+		// (#30248). They are staged right before the start, below, and zeroed on every way out.
+		var values *handoffValues
+		if hand != nil {
+			var answer string
+			if values, answer = s.handoffResolve(sctx, hand, approvedBy); values == nil {
+				return answer, nil
+			}
+			defer values.wipe()
+		}
 		// The to-do predates the start. If the answer is lost, the node's creation_id still links the session back to
 		// this card instead of leaving untracked work or adopting an unrelated session (#5732).
 		task, told, tracked := s.prepareAgentTask(sctx, self, am, a.Cwd, a.Prompt, params["tab_name"], origin, intent.DistinctFrom, resolved.TaskCardBody())
@@ -1435,14 +1446,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["session_id"] = expectID
 		}
 		s.setPlanThen(ctx, am.ID, params)
-		var values *handoffValues
-		if hand != nil {
-			var answer string
-			if values, answer = s.handoffResolve(sctx, hand, approvedBy); values == nil {
-				failBeforeStart("the secret hand-off was not completed; no agent was started")
-				return answer, nil
-			}
-			defer values.wipe()
+		if values != nil {
 			if params["secret_ticket"], err = values.stage(sctx); err != nil {
 				err = fmt.Errorf("the secrets could not be staged on %s: %v; no agent was started", am.Name, err)
 				failBeforeStart(err.Error())
