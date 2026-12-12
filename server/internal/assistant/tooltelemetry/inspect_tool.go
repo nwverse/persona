@@ -60,6 +60,9 @@ func (c Catalog) inspectAggregateTool(name string, declared func(string) toolfol
 }
 
 func (c Catalog) inspectCompactTool(name string, scene toolfold.Scene, p pins, declared func(string) toolfold.Sensitivity, now time.Time) (assistantwire.CapabilityToolInspection, bool, error) {
+	// Match the discovery and report paths: a pin saved under a legacy todo_* name applies to the
+	// canonical task_* tool this surface advertises.
+	p = p.canonicalTaskPins()
 	compact := c.projectSOTASurface(scene, p, declared, now)
 	tool, ok := compact.definitions[name]
 	if !ok {

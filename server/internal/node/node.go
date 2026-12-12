@@ -737,13 +737,20 @@ func serveStandalone(ctx context.Context, n *Node, config LocalConfig, in io.Rea
 	rh.autoCompanions = n.autoCompanions
 	services, stopLocal := owner.startLocal(ctx, config, rh, nil, n.logf)
 	defer stopLocal()
-	if n.ResidentSocket != "" {
-		n.onPeer = func(p *rpc.Peer) { go n.moveToResident(ctx, p, func() { end(errMovedToResident) }) }
+	// A hub that pings and then falls silent is gone (a half-open link, #30255): the connection ends so that this
+	// process exits and frees the sockets the hub's next node needs (hubWatch, stdio_stop.go).
+	hub, moves := newHubWatch(in, time.Now), n.ResidentSocket != ""
+	n.onPeer = func(p *rpc.Peer) {
+		p.ObserveFrame = hub.observe
+		if moves {
+			go n.moveToResident(ctx, p, func() { end(errMovedToResident) })
+		}
 	}
-	r, release := readUntilDone(ctx, in)
+	go n.watchHub(ctx, hub, hubSilence, end)
+	r, release := readUntilDone(ctx, hub)
 	defer release()
 	err := n.Serve(ctx, r, out, services)
-	if errors.Is(context.Cause(ctx), errMovedToResident) {
+	if cause := context.Cause(ctx); errors.Is(cause, errMovedToResident) || errors.Is(cause, errHubSilent) {
 		return nil
 	}
 	return err
