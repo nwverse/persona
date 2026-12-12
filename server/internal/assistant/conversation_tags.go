@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -92,29 +91,12 @@ func (h tagsHost) TagTarget(ctx context.Context, st settings.RevisionStore, prof
 // A read outage after commit expires the cache, but must not report that the durable mutation failed.
 func (h tagsHost) InstallGroupProfile(ctx context.Context, st settings.RevisionStore, profile *storedSettings) {
 	digest, err := settings.ReadDigest(ctx, st)
-	b := &h.s.prefs
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	at := time.Now()
-	if err != nil {
-		at = time.Time{}
-		if b.cached != nil {
-			digest = b.cached.Value().attentionDigest
-		}
-	}
-	*profile = withProfileDigest(*profile, digest)
-	b.cached, b.at, b.pending = profile, at, nil
-	b.gen++
-	b.writeGen = b.gen
+	h.s.prefs.profile.InstallGroup(profile, digest, err, func(p storedSettings) *int { return p.Value().attentionDigest }, withProfileDigest)
 }
 
 // Keep the last confirmed retention and other settings. Only a settled read may mark them fresh again.
 func (h tagsHost) InvalidateGroupProfile(before int64) {
-	b := &h.s.prefs
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.at, b.pending = time.Time{}, &before
-	b.gen++
+	h.s.prefs.profile.Invalidate(&before)
 }
 
 func (h tagsHost) GroupsChanged(ctx context.Context) {
@@ -135,14 +117,10 @@ func (s *Service) settingsAndMembership(ctx context.Context) (Settings, convtags
 	b.change.Lock()
 	defer b.change.Unlock()
 	for retry := false; ; retry = true {
-		b.mu.Lock()
-		mark, pending := b.profileReadMark, b.pending
-		fresh := !retry && time.Since(b.at) < settingsFresh && time.Since(b.pairedAt) < settingsFresh
-		b.mu.Unlock()
-		started := time.Now()
-		p, members, err := s.tags.View(ctx, st, mark.cached, fresh, pending, func(p *storedSettings, d *int) (*storedSettings, bool) {
+		cached, fresh, pending, publish := b.profile.PairedRead(retry)
+		p, members, err := s.tags.View(ctx, st, cached, fresh, pending, func(p *storedSettings, d *int) (*storedSettings, bool) {
 			*p = withProfileDigest(*p, d)
-			return b.publishRead(mark, p, started, true)
+			return publish(p)
 		})
 		if err != nil {
 			s.logf("read conversation groups and members: %v", err)

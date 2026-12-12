@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
 	"path"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -65,10 +64,6 @@ var errAssistantSettingsUnread = errors.New("the assistant's settings could not 
 func (s *Service) assistantRel() string {
 	return path.Join(compat.StateDir, identity.AssistantDirName(s.id))
 }
-
-// settingsFresh is how long the settings read from the database are used before they are read again (the assistant
-// writes them itself; another hub sharing the database might too).
-const settingsFresh = 5 * time.Second
 
 // modelSettings are the settings in effect as the models read them (settingsView).
 func (s *Service) modelSettings(ctx context.Context) models.SettingsView {
@@ -584,13 +579,9 @@ func withProfileDigest(record storedSettings, digest *int) storedSettings {
 
 // settingsBook keeps the settings read last (with no database: the only copy).
 type settingsBook struct {
-	change sync.Mutex // one change at a time
-	mu     sync.Mutex
-	profileReadMark
-	pending     *int64 // profile revision before a group write whose commit reply was lost
-	at          time.Time
-	pairedAt    time.Time // only a joint read may renew membership's lease
-	writeGen    uint64    // generation of the last still-cached confirmed write
+	change      sync.Mutex // one change at a time
+	mu          sync.Mutex
+	profile     settings.ProfileCache[storedSettings]
 	mcpLanguage string
 	autonomy    *autonomy.Engine
 	// modelLedRetired: this manager moved a stored model_led to guided (retireModelLedPolicy), so the settings view
@@ -598,96 +589,22 @@ type settingsBook struct {
 	modelLedRetired atomic.Bool
 }
 
-// A reader takes this mark under mu before querying. A pointer identifies an immutable
-// profile (including its separate digest); it does not order two database snapshots.
-type profileReadMark struct {
-	cached *storedSettings
-	gen    uint64 // local saves and store changes
-	reads  uint64 // accepted reads and explicit invalidations, including repeated expiry
-}
-
-func (b *settingsBook) expireLocked() {
-	b.at, b.pairedAt = time.Time{}, time.Time{}
-	b.reads++
-}
-
-// An equal scalar can retain the profile paired with the book, but cannot renew the book's lease.
-// On a collision return the winner's identity, so the book can keep an earlier admitted pair.
-func (b *settingsBook) publishRead(mark profileReadMark, p *storedSettings, started time.Time, paired bool) (*storedSettings, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.profileReadMark != mark {
-		return b.cached, false
-	}
-	if !reflect.DeepEqual(b.cached, p) {
-		b.cached = p
-	}
-	if paired {
-		b.pairedAt = started
-	}
-	b.at, b.pending, b.writeGen = started, nil, 0
-	b.reads++
-	return b.cached, true
-}
-
-// savedSettings are the settings as saved (zero when never written); false when they could not be read.
+// savedSettings returns the last persisted profile and distinguishes an outage from an empty row.
 func (s *Service) savedSettings(ctx context.Context) (Settings, bool) {
-	b := &s.prefs
-	var firstGen uint64
-	for retry := false; ; retry = true {
-		st := s.store()
-		b.mu.Lock()
-		if b.cached != nil && b.pending == nil && (st == nil || !retry && time.Since(b.at) < settingsFresh) {
-			v := b.cached.Value()
-			b.mu.Unlock()
-			return v, true
-		}
-		mark, pending := b.profileReadMark, b.pending
-		if !retry {
-			firstGen = mark.gen
-		}
-		b.mu.Unlock()
-		if pending != nil {
-			if err := settings.WaitForWrite(ctx, st, settings.ProfileKey, *pending); err != nil {
-				s.logf("assistant: wait for profile write: %v", err)
-				return Settings{}, false
-			}
-		}
-		var record storedSettings
-		started := time.Now()
-		digest, err := settings.ReadProfile(ctx, st, &record)
-		if err != nil {
-			// A receipt may arrive after a newer shared-store SELECT. Always attempt the
-			// reread first. Only an outage can fall back to a fresh write confirmed since
-			// this GET began, never to an expired observation or an unconfirmed edit.
-			b.mu.Lock()
-			if ctx.Err() == nil && b.writeGen != firstGen && b.writeGen == b.gen && b.cached != nil && b.pending == nil && time.Since(b.at) < settingsFresh {
-				v := b.cached.Value()
-				b.mu.Unlock()
-				return v, true
-			}
-			b.mu.Unlock()
-			s.logf("assistant: settings: %v", err)
-			return Settings{}, false
-		}
-		record = withProfileDigest(record, digest)
-		if p, accepted := b.publishRead(mark, &record, started, false); accepted {
-			return p.Value(), true
-		}
-		if ctx.Err() != nil {
-			return Settings{}, false
-		}
+	p, ok := s.prefs.profile.Load(ctx, s.store, withProfileDigest, s.logf)
+	if !ok {
+		return Settings{}, false
 	}
+	return p.Value(), true
 }
 
 // cachedSettingsRead returns the last in-memory Settings snapshot without DB or hub RPC.
 func (s *Service) cachedSettingsRead() (Settings, bool) {
-	s.prefs.mu.Lock()
-	defer s.prefs.mu.Unlock()
-	if s.prefs.cached == nil {
+	p, _, _ := s.prefs.profile.Snapshot()
+	if p == nil {
 		return Settings{}, false
 	}
-	return s.prefs.cached.Value(), true
+	return p.Value(), true
 }
 
 // updateSettings changes the saved settings with fn (which may refuse) and saves them.
@@ -713,74 +630,27 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 	b := &s.prefs
 	b.change.Lock()
 	defer b.change.Unlock()
-	st := s.store()
-	b.mu.Lock()
-	mark, pending := b.profileReadMark, b.pending
-	b.mu.Unlock()
-	if pending != nil {
-		if err := settings.WaitForWrite(ctx, st, settings.ProfileKey, *pending); err != nil {
-			return Settings{}, errAssistantSettingsUnread
-		}
-	}
-	started := time.Now()
-	var record storedSettings
-	write, digest, err := settings.ReadForEdit(ctx, st, &record)
-	if err != nil {
-		s.logf("assistant: settings: %v", err)
-		return Settings{}, errAssistantSettingsUnread
-	}
-	record = withProfileDigest(record, digest)
-	if st == nil && mark.cached != nil {
-		record = *mark.cached
-	}
-	v := record.Value()
-	if edit.check != nil {
-		if err := edit.check(v); err != nil {
-			return Settings{}, err
-		}
-	}
 	mcpSettings := func(v Settings) settings.MCPToolSettings {
 		v = s.effective(ctx, v)
 		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.OwnerReplyApproval,
 			v.WaitUntil != nil && *v.WaitUntil, v.MachineID, v.Main, v.mainRouteMachine(),
 			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders)
 	}
-	before := mcpSettings(v)
-	if err := fn(&v); err != nil {
+	var before settings.MCPToolSettings
+	change := func(v *Settings) error {
+		before = mcpSettings(*v)
+		if err := fn(v); err != nil {
+			return err
+		}
+		if proto.IsExternalLauncher(v.Launcher) {
+			return i18n.Err("external-adapter.purpose_unsupported")
+		}
+		return nil
+	}
+	v, collided, err := settings.Update(ctx, &b.profile, s.store(), withProfileDigest, change, edit.check, edit.sideRowOnly, edit.save, errAssistantSettingsUnread, s.logf)
+	if err != nil {
 		return Settings{}, err
 	}
-	if proto.IsExternalLauncher(v.Launcher) {
-		return Settings{}, i18n.Err("external-adapter.purpose_unsupported")
-	}
-	record = record.With(v)
-	if st != nil {
-		if edit.save != nil {
-			err = edit.save(ctx, write, record)
-		} else {
-			err = write.Put(ctx, map[string]any{settingsKey: record})
-		}
-		if err != nil {
-			return Settings{}, err
-		}
-	} else if edit.save != nil {
-		// A storeless manager can reject an invalid edit, but cannot commit its side rows.
-		return Settings{}, errors.New("no database on this hub")
-	}
-	sideOnly := edit.sideRowOnly != nil && edit.sideRowOnly(v)
-	b.mu.Lock()
-	collided := sideOnly && mark != b.profileReadMark
-	b.gen++
-	if collided {
-		// Only the independent digest was committed. Neither the pre-edit profile nor
-		// the previous joint view is an authoritative result of this write.
-		b.expireLocked()
-	} else {
-		b.cached, b.at, b.pending, b.writeGen = &record, time.Now(), nil, b.gen
-		if sideOnly {
-			b.at = started
-		}
-	}
-	b.mu.Unlock()
 	if collided {
 		s.tags.Unpair() // still under change, never take the book lock while holding prefs.mu
 	}
@@ -1990,13 +1860,9 @@ func (s *Service) memory(ctx context.Context, op map[string]any, out any) error 
 // assistantDefaultLauncher returns the main chat's effective default launcher without mutating s.prefs' cache.
 func (s *Service) assistantDefaultLauncher(ctx context.Context) string {
 	var v Settings
-	s.prefs.mu.Lock()
-	if s.prefs.cached != nil && s.prefs.pending == nil && (s.store() == nil || time.Since(s.prefs.at) < settingsFresh) {
-		v = s.prefs.cached.Value()
-		s.prefs.mu.Unlock()
-		return s.effective(ctx, v).Launcher
+	if cached := s.prefs.profile.Fresh(s.store() == nil); cached != nil {
+		return s.effective(ctx, cached.Value()).Launcher
 	}
-	s.prefs.mu.Unlock()
 	if st := s.store(); st != nil {
 		_, _ = st.Setting(ctx, settingsKey, &v)
 	}

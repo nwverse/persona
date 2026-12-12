@@ -10,40 +10,24 @@ import (
 
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type groupCacheState struct {
-	gen                   uint64
-	at                    time.Time
-	profile, book, digest string
-	loaded                bool
-}
-
 // A GET, savedSettings or Records here would refresh the very state these tests check.
-func groupCache(t *testing.T, s *Service) groupCacheState {
+func groupCache(t *testing.T, s *Service) g.CacheSnapshot {
 	t.Helper()
 	records, loaded := s.tags.Cached()
-	s.prefs.mu.Lock()
-	defer s.prefs.mu.Unlock()
+	cached, at, gen := s.prefs.profile.Snapshot()
 	var digest *int
-	if s.prefs.cached != nil {
-		digest = s.prefs.cached.Value().attentionDigest
+	if cached != nil {
+		digest = cached.Value().attentionDigest
 	}
-	return groupCacheState{s.prefs.gen, s.prefs.at, g.JSON(t, s.prefs.cached), g.JSON(t, records), g.JSON(t, digest), loaded}
+	return g.CacheSnapshot{Generation: gen, At: at, Profile: g.JSON(t, cached), Book: g.JSON(t, records), Digest: g.JSON(t, digest), Loaded: loaded}
 }
-func (before groupCacheState) unchanged(t *testing.T, s *Service) {
-	t.Helper()
-	if after := groupCache(t, s); before != after {
-		t.Fatalf("cache changed without a commit: before=%+v after=%+v", before, after)
-	}
-}
-func primeGroupCache(t *testing.T, s *Service) groupCacheState {
+func primeGroupCache(t *testing.T, s *Service) g.CacheSnapshot {
 	t.Helper()
 	_, profile := s.savedSettings(t.Context())
 	_, tags := s.conversationTagsRecords()
@@ -60,118 +44,30 @@ func groupManager(t *testing.T, st Store) *Service {
 	return s
 }
 
+func groupCacheAdapter(t *testing.T, st Store) g.CacheManager {
+	s := groupManager(t, st)
+	return g.CacheManager{Handler: s, Observe: func() g.CacheSnapshot { return groupCache(t, s) }, Prime: func() g.CacheSnapshot { return primeGroupCache(t, s) },
+		ExpireProfile: func() {
+			s.savedSettings(t.Context())
+			s.prefs.profile.Expire()
+		},
+		SetAlias: func(alias string) { s.devs = g.Inventory("server", g.Main, g.Other).Fleet("server", alias) },
+	}
+}
 func TestConversationGroupsAtomicCache(t *testing.T) {
-	for _, mode := range []string{"success", "profile", "tags", "failure"} {
-		t.Run(mode, func(t *testing.T) {
-			st := new(g.Store)
-			g.Seed(t, st, "server")
-			s := groupManager(t, st)
-			before := primeGroupCache(t, s)
-			g.RaceMove(t, st, s, mode)
-			if mode != "success" {
-				before.unchanged(t, s)
-				return
-			}
-			after, rows := groupCache(t, s), g.Pair(t, st)
-			if after.gen != before.gen+1 || !after.loaded || after.profile != rows[0].JSON || after.book != rows[1].JSON {
-				t.Fatal("move must install the committed pair exactly once")
-			}
-		})
-	}
+	g.CheckConversationGroupsAtomicCache(t, groupCacheAdapter)
 }
-
 func TestConversationGroupsAtomicRefusalCaches(t *testing.T) {
-	for _, run := range g.RefusalSchedules() {
-		t.Run(run.Name, func(t *testing.T) {
-			st := new(g.Store)
-			var store Store = st
-			if run.BatchOnly {
-				store = new(platformtest.MemStore)
-			}
-			g.Seed(t, store, "server")
-			s := groupManager(t, store)
-			if run.Alias != "" {
-				s.devs = g.Inventory("server", g.Main, g.Other).Fleet("server", run.Alias)
-			}
-			if run.PrimeTags {
-				primeGroupCache(t, s)
-			} else if run.PrimeProfile {
-				s.savedSettings(t.Context())
-				s.prefs.mu.Lock()
-				s.prefs.at = time.Time{}
-				s.prefs.mu.Unlock()
-			}
-			refuse := run.Prepare(t, st, s, groupManager(t, store), "server")
-			before, checkRows := groupCache(t, s), g.UnchangedRows(t, store)
-			if !run.PrimeTags && (before.loaded || (before.profile != "null") != run.PrimeProfile || !before.at.IsZero()) {
-				t.Fatal("expected cold tags and a cold or expired profile")
-			}
-			refuse()
-			before.unchanged(t, s)
-			checkRows()
-		})
-	}
+	g.CheckConversationGroupsAtomicRefusalCaches(t, groupCacheAdapter)
 }
-
 func TestConversationGroupsAtomicDeleteCleanupCache(t *testing.T) {
-	for _, sibling := range []bool{true, false} {
-		st := new(g.Store)
-		g.Seed(t, st, "server")
-		s := groupManager(t, st)
-		before := primeGroupCache(t, s)
-		attempt := g.FailCleanup(t, st, s, groupManager(t, st), "server", sibling)
-		before.unchanged(t, s)
-		saved := attempt.Retry(t, st, s)
-		after := groupCache(t, s)
-		if before.gen != after.gen || !after.loaded || after.book != saved.JSON {
-			t.Fatal("retry bumped profile generation or failed to install the saved book")
-		}
-	}
+	g.CheckConversationGroupsAtomicDeleteCleanupCache(t, groupCacheAdapter)
 }
-
 func TestConversationGroupsPostgresRefusalCaches(t *testing.T) {
-	for _, mode := range []string{"reject book", "competing writer"} {
-		t.Run(mode, func(t *testing.T) {
-			freshDatabases(t)
-			d, obs, url := openObservedTestDB(t)
-			st := repositorystore.New(d)
-			g.Seed(t, st, "server")
-			s := groupManager(t, st)
-			before := primeGroupCache(t, s)
-			original := g.ObservedPair(t, obs)
-			if mode == "reject book" {
-				drop := g.RejectTrip(t, obs)
-				new(g.Trace).Edit(t, s, "PUT", g.Move, g.Trip, 500, false)
-				if g.ObservedPair(t, obs) != original {
-					t.Fatal("failed tag write changed a row")
-				}
-				drop()
-			} else {
-				won, res := g.BlockedMove(t, s, obs, url)
-				if res.Code != 409 || g.ObservedPair(t, obs) != won {
-					t.Fatal("failed move lost the actual winner")
-				}
-			}
-			before.unchanged(t, s)
-		})
-	}
+	g.CheckConversationGroupsPostgresRefusalCaches(t, groupCacheAdapter)
 }
-
 func TestProfileGroupWritersRefusalCaches(t *testing.T) {
-	for _, w := range g.Writers() {
-		t.Run(w.Name, func(t *testing.T) {
-			if w.Path == g.Attention && !taskWorkspaceCompiled() {
-				t.Skip("task-workspace not compiled")
-			}
-			st := new(g.CompositeStore)
-			g.Seed(t, st, "server")
-			g.SeedSideRows(t, st)
-			s := groupManager(t, st)
-			before := primeGroupCache(t, s)
-			w.Lose(t, st, s, groupManager(t, st), "server")
-			before.unchanged(t, s)
-		})
-	}
+	g.CheckProfileGroupWritersRefusalCaches(t, groupCacheAdapter, taskWorkspaceCompiled())
 }
 
 func TestProfileGroupWritersStandaloneDigest(t *testing.T) {
@@ -220,12 +116,10 @@ func TestConversationGroupsAtomicInFlightDigestRead(t *testing.T) {
 				t.Fatalf("initial digest %v, err %v", got, err)
 			}
 			before := groupCache(t, s)
-			s.prefs.mu.Lock()
-			s.prefs.at = time.Time{}
-			s.prefs.mu.Unlock()
+			s.prefs.profile.Expire()
 			got, err := port.AttentionPrefs(run.Arm(t, st, s).Context(ctx))
-			if after := groupCache(t, s); after.gen != before.gen+uint64(run.Rounds) {
-				t.Fatalf("generation %d -> %d for %d commits", before.gen, after.gen, run.Rounds)
+			if after := groupCache(t, s); after.Generation != before.Generation+uint64(run.Rounds) {
+				t.Fatalf("generation %d -> %d for %d commits", before.Generation, after.Generation, run.Rounds)
 			}
 			if !run.Recovered {
 				if !errors.Is(err, errAssistantSettingsUnread) {
@@ -256,7 +150,7 @@ func TestConversationGroupsAtomicMoveDigestCache(t *testing.T) {
 			port := workspaceConfigPort{s}
 			ctx := t.Context()
 			p, check := order.Arm(t, st, func() {
-				if groupCache(t, s).digest != "60" {
+				if groupCache(t, s).Digest != "60" {
 					t.Fatal("capture must not refresh cached digest")
 				}
 			}, func(local bool) {
@@ -281,12 +175,12 @@ func TestConversationGroupsAtomicMoveDigestCache(t *testing.T) {
 			}
 			p.Edit(t, s, "PUT", g.Move, g.Trip, 200, true)
 			check()
-			want := before.gen + 1
+			want := before.Generation + 1
 			if order == g.SameService {
 				want++
 			}
 			after := groupCache(t, s)
-			if after.digest != "120" || after.gen != want {
+			if after.Digest != "120" || after.Generation != want {
 				t.Fatal("move lost the latest digest or advanced the generation twice")
 			}
 		})
@@ -373,7 +267,7 @@ func TestProfileGroupWritersDirectionAndRotation(t *testing.T) {
 			}
 			before := primeGroupCache(t, s)
 			g.LosingWriter(t, st, groupManager(t, st), "server", map[string]int64{settings.ProfileKey: g.ReadRow(t, st, settings.ProfileKey).Rev}, writes, sides, lose)
-			before.unchanged(t, s)
+			before.AssertUnchanged(t, groupCache(t, s))
 			privateCheck()
 		})
 	}

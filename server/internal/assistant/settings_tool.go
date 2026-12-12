@@ -708,9 +708,7 @@ func settingCardTitle(o ownSetting, l i18n.Lang) string {
 func (s *Service) batchSettingsHooks(call ToolCall) settings.BatchHooks {
 	return settings.NewBatchHooks(
 		func(ctx context.Context) context.Context {
-			s.prefs.mu.Lock()
-			s.prefs.expireLocked()
-			s.prefs.mu.Unlock()
+			s.prefs.profile.Expire()
 			return models.WithOwnerProfilePlan(ctx)
 		},
 		func(ctx context.Context, action, key string, value json.RawMessage) error {

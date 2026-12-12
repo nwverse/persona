@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	"github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -418,4 +419,117 @@ func waitChannelTestSignal(t *testing.T, signal <-chan struct{}) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the channel worker did not reach its checkpoint")
 	}
+}
+
+// Keep only the adapter for private delivery and cache state in the manager test binary.
+func channelManagerForGroups(t *testing.T, gate *grouptest.AdmissionGate, aliases bool) grouptest.ChannelManager {
+	t.Helper()
+	s, f, node := admissionChannelService(t, true, gate)
+	if aliases {
+		s.devs = grouptest.Inventory("server", "m1").Fleet("server", "old-server")
+	}
+	t.Cleanup(func() { _ = s.forgetChannelTurns("examplechat") })
+	admit := func(id, thread string, tags ...string) grouptest.PendingTurn {
+		t.Helper()
+		a, err := s.admitChannelMessage(t.Context(), "examplechat", channel.Message{ID: id, Thread: thread, Text: "Request " + id, DefaultTags: tags}, "")
+		if err != nil || a == nil {
+			t.Fatalf("admit %q: %v", id, err)
+		}
+		d := &channelDelivery{store: a.store, sequence: a.seq, key: a.reservation.key}
+		return grouptest.PendingTurn{Sequence: a.seq, Settle: func() error { return s.deliverChannelAdmission(t.Context(), d) }, Dispatch: func() {
+			d.row = channelReceipt(t, gate, d.sequence)
+			run, err := s.executeChannelAdmission(t.Context(), s.storedThreadBindingForTest("examplechat", thread), d)
+			if err != nil || run == nil || run.MachineID != "server" || run.SessionID != "s1" || node.starts.Load() != 1 {
+				t.Fatalf("first turn did not reach the node once: run=%+v err=%v starts=%d", run, err, node.starts.Load())
+			}
+			d.result = &channelDeliveryResult{state: assistantwire.ChannelDelivered, run: run}
+		}}
+	}
+	return grouptest.ChannelManager{
+		Handler: s, Admit: admit, Release: node.release, Entered: node.entered, Starts: &node.starts, Cached: s.tags.Cached, Changed: errChannelAdmissionChanged,
+		Configure: func(groups []assistantwire.ConversationGroup) {
+			setSettings(t, s, func(p *Settings) {
+				p.ConversationGroups = slices.Clone(groups)
+				p.ConversationTagFilters = []string{"old"}
+			})
+		},
+		ProfileLocked: func() bool {
+			if !s.prefs.change.TryLock() {
+				return true
+			}
+			s.prefs.change.Unlock()
+			return false
+		},
+		RetryCause: func(err error) error {
+			var retry channelDeliveryRetry
+			if errors.As(err, &retry) {
+				return retry.error
+			}
+			return nil
+		},
+		Deletion: func(machine, id string) any {
+			return deletedConversation{Machine: machine, ID: id, At: time.Now().UTC()}
+		},
+		CheckCheckpoint: func(before, after, payload string) {
+			var oldCP, newCP channelDeliveryCheckpoint
+			var p channelAdmissionPayload
+			if json.Unmarshal([]byte(before), &oldCP) != nil || json.Unmarshal([]byte(after), &newCP) != nil || json.Unmarshal([]byte(payload), &p) != nil || oldCP.Turn == nil || newCP.Turn == nil || oldCP.Turn.Start == nil || newCP.Turn.Start == nil {
+				t.Fatal("missing or unreadable first-turn checkpoint")
+			}
+			if !slices.Equal(p.Message.DefaultTags, []string{"new", "ordinary", "other"}) || !slices.Equal(newCP.Turn.Start.DefaultTags, p.Message.DefaultTags) || oldCP.Turn.Start.ID != newCP.Turn.Start.ID || oldCP.Turn.Start.ID == "" {
+				t.Fatal("rename did not fence both old-format inputs and preserve execution identity")
+			}
+		},
+		SeedThread: func() {
+			registerAssistantSession(f, "s1")
+			if !s.seedThreadBinding("examplechat", "topic", "server", "s1") {
+				t.Fatal("could not seed the bound conversation")
+			}
+			if err := admit("older", "topic").Settle(); err != nil {
+				t.Fatal(err)
+			}
+			waitUntil(t, func() bool { _, live := s.channelRunByID("examplechat_older"); return live != nil })
+		},
+		CheckRuns: func(fold bool, checkOwner func(*channel.Run)) {
+			if runs := s.channelRuns("examplechat"); len(runs) != 1 {
+				t.Fatalf("retry left %d reply owners in memory, want one", len(runs))
+			} else {
+				checkOwner(&runs[0])
+			}
+			if got := boundThread(s, "topic"); got != "s1" {
+				t.Errorf("in-memory binding = %q, want s1", got)
+			}
+			if fold {
+				waitUntil(t, func() bool {
+					s.chans.mu.Lock()
+					defer s.chans.mu.Unlock()
+					return s.chans.live["examplechat_older"] == nil
+				})
+			}
+			waitUntil(t, func() bool {
+				_, live := s.channelRunByID("examplechat_lost")
+				return live != nil
+			})
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			var ids []string
+			for _, call := range f.sentOnce {
+				id, _ := call["client_msg_id"].(string)
+				ids = append(ids, id)
+			}
+			if fold && (node.starts.Load() != 0 || !slices.Equal(ids, []string{"examplechat-older", "examplechat-lost"})) || !fold && (node.starts.Load() != 1 || len(ids) != 0) {
+				t.Fatalf("duplicate or missing node dispatch: starts=%d continuation IDs=%v", node.starts.Load(), ids)
+			}
+		},
+	}
+}
+func TestChannelDefaultsPostgresRename(t *testing.T) {
+	grouptest.CheckDefaultsRename(t, channelManagerForGroups)
+}
+func TestChannelSettlementPostgresLostCommitAndRead(t *testing.T) {
+	grouptest.CheckLostSettlement(t, channelManagerForGroups)
+}
+func TestChannelDefaultsPostgresDeletionWins(t *testing.T) {
+	grouptest.CheckDeletionWins(t, channelManagerForGroups)
 }
