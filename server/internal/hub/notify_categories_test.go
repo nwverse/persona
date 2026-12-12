@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -278,8 +279,8 @@ func TestNotifyCategoriesAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, ok := out.(map[string]any)
-	if !ok || res["sent"] != true {
+	res, ok := out.(wire.NotifyResult)
+	if !ok || !res.Sent {
 		t.Fatalf("script notify: %#v", out)
 	}
 	sm := next()
