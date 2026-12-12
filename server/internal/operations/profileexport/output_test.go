@@ -2,6 +2,7 @@ package profileexport
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -53,5 +54,32 @@ func TestPublishIsAtomic(t *testing.T) {
 				t.Fatal("staging left behind", err)
 			}
 		})
+	}
+}
+
+func TestRefuseLinksAndKeepSafeText(t *testing.T) {
+	base := t.TempDir()
+	inside := filepath.Join(base, "home")
+	put(t, inside, "extensions/data/other/note.txt", "other installation")
+	if err := os.Symlink("other", filepath.Join(inside, "extensions/data/selected")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(base, filepath.Join(inside, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := destination(source{home: inside}, filepath.Join(inside, "outside", "profile")); err == nil {
+		t.Error("accepted output under an escaping link")
+	}
+	out := bundle{write: func(name string, data []byte) error { t.Errorf("leaked %s", name); return nil }}
+	err := out.walk(t.Context(), filepath.Join(inside, "extensions"), "data/selected", "extension", func(root fs.FS, name string) error { return out.copy(root, name, "extensions/data/selected/note.txt") })
+	if err == nil {
+		t.Error("followed linked installation")
+	}
+	for _, name := range []string{"auth/session.txt", "credentials/account.json", "private_key/value.txt"} {
+		put(t, inside, "extensions/data/accounts/"+name, "hidden")
+	}
+	err = out.walk(t.Context(), filepath.Join(inside, "extensions"), "data/accounts", "extension", func(root fs.FS, name string) error { return out.copy(root, name, "extensions/"+name) })
+	if err != nil {
+		t.Fatal(err)
 	}
 }

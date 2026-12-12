@@ -43,7 +43,7 @@ func (profile *profile) load(ctx context.Context, src source, todos bool) error 
 		return err
 	}
 	for _, configured := range src.configured {
-		if !extension.ValidID(configured.ID) {
+		if !extension.ValidID(configured.ID) || credentialText.MatchString(configured.ID) {
 			return errors.New("invalid configured extension ID")
 		}
 		if !slices.ContainsFunc(profile.extensions, func(item installation) bool { return item.ID == configured.ID }) {
@@ -117,37 +117,61 @@ func (profile *profile) readManager(ctx context.Context, tx pgx.Tx, todos bool) 
 		}
 	}
 	if todos && has("todos") {
-		selection := `SELECT t.title, t.notes, t.priority, t.due_at, t.due_date::text, t.remind_at, t.project, t.someday_until`
-		from := ` FROM todos t`
-		if slices.Contains(columns["todos"], "tags") {
-			selection += `, t.tags`
-		}
-		if has("pt_items") {
-			selection += `, p.todo_id IS NOT NULL AS personal`
-			if slices.Contains(columns["pt_items"], "checklist") {
-				selection += `, p.section, p.checklist`
-			}
-			from += ` LEFT JOIN pt_items p ON p.todo_id=t.id`
-		}
-		if has("todo_category_assignments") {
-			selection += `, c.category_id`
-			from += ` LEFT JOIN todo_category_assignments c ON c.todo_id=t.id`
-		}
-		rows, err := tx.Query(ctx, selection+from+` WHERE t.done_at IS NULL ORDER BY t.id`)
-		if err != nil {
+		if err := profile.readTodos(ctx, tx, columns, has); err != nil {
 			return err
-		}
-		profile.todos, err = pgx.CollectRows(rows, pgx.RowToMap)
-		if err != nil {
-			return err
-		}
-		for _, todo := range profile.todos {
-			if todo["checklist"] != nil {
-				todo["checklist"] = records(todo["checklist"], "title done")
-			}
-			portable(todo)
 		}
 	}
+	if err := profile.readRules(ctx, tx, has); err != nil {
+		return err
+	}
+	if has("plugins") {
+		if err := profile.readInstallations(ctx, tx, slices.Contains(columns["plugins"], "public_id")); err != nil {
+			return err
+		}
+	}
+	return profile.readCredentials(ctx, tx, has)
+}
+
+func (profile *profile) readTodos(ctx context.Context, tx pgx.Tx, columns map[string][]string, has func(string) bool) error {
+	selection := `SELECT t.title, t.notes`
+	for _, name := range strings.Fields("priority due_at due_date remind_at project someday_until tags") {
+		if slices.Contains(columns["todos"], name) {
+			selection += ", t." + name
+			if name == "due_date" {
+				selection += "::text"
+			}
+		}
+	}
+	from := ` FROM todos t`
+	if has("pt_items") {
+		selection += `, p.todo_id IS NOT NULL AS personal`
+		if slices.Contains(columns["pt_items"], "checklist") {
+			selection += `, p.section, p.checklist`
+		}
+		from += ` LEFT JOIN pt_items p ON p.todo_id=t.id`
+	}
+	if has("todo_category_assignments") {
+		selection += `, c.category_id`
+		from += ` LEFT JOIN todo_category_assignments c ON c.todo_id=t.id`
+	}
+	rows, err := tx.Query(ctx, selection+from+` WHERE t.done_at IS NULL ORDER BY t.id`)
+	if err != nil {
+		return err
+	}
+	profile.todos, err = pgx.CollectRows(rows, pgx.RowToMap)
+	if err != nil {
+		return err
+	}
+	for _, todo := range profile.todos {
+		if todo["checklist"] != nil {
+			todo["checklist"] = records(todo["checklist"], "title done")
+		}
+		portable(todo)
+	}
+	return nil
+}
+
+func (profile *profile) readRules(ctx context.Context, tx pgx.Tx, has func(string) bool) error {
 	for _, rule := range []struct{ table, query string }{
 		{"assistant_external_watches", `SELECT title, external_ref, pre_filter, on_match, one_shot, status, instruction, new_conversation, space FROM assistant_external_watches WHERE status <> 'completed' ORDER BY id`},
 		{"park_watches", `SELECT machine, command, condition, until_at FROM park_watches WHERE NOT stopped AND until_at > now() ORDER BY park_at`},
@@ -172,30 +196,33 @@ func (profile *profile) readManager(ctx context.Context, tx pgx.Tx, todos bool) 
 		}
 		profile.routines[rule.table] = entries
 	}
-	if has("plugins") {
-		public := "id"
-		if slices.Contains(columns["plugins"], "public_id") {
-			public = "COALESCE(NULLIF(public_id,''), id)"
-		}
-		rows, err := tx.Query(ctx, `SELECT id, `+public+`, version, source, enabled, config FROM plugins ORDER BY id`)
-		if err != nil {
-			return err
-		}
-		var item installation
-		_, err = pgx.ForEachRow(rows, []any{&item.slot, &item.ID, &item.Version, &item.Source, &item.Enabled, &item.Config}, func() error {
-			if !extension.ValidID(item.slot) || !extension.ValidID(item.ID) {
-				return errors.New("invalid extension ID")
-			}
-			item.Config = portable(item.Config)
-			item.Version = portable(item.Version).(string)
-			item.Source = portable(item.Source).(string)
-			profile.extensions = append(profile.extensions, item)
-			return nil
-		})
-		if err != nil {
-			return err
-		}
+	return nil
+}
+
+func (profile *profile) readInstallations(ctx context.Context, tx pgx.Tx, publicIDs bool) error {
+	public := "id"
+	if publicIDs {
+		public = "COALESCE(NULLIF(public_id,''), id)"
 	}
+	rows, err := tx.Query(ctx, `SELECT id, `+public+`, version, source, enabled, config FROM plugins ORDER BY id`)
+	if err != nil {
+		return err
+	}
+	var item installation
+	_, err = pgx.ForEachRow(rows, []any{&item.slot, &item.ID, &item.Version, &item.Source, &item.Enabled, &item.Config}, func() error {
+		if !extension.ValidID(item.slot) || !extension.ValidID(item.ID) || credentialText.MatchString(item.ID) {
+			return errors.New("invalid extension ID")
+		}
+		item.Config = portable(item.Config)
+		item.Version = portable(item.Version).(string)
+		item.Source = portable(item.Source).(string)
+		profile.extensions = append(profile.extensions, item)
+		return nil
+	})
+	return err
+}
+
+func (profile *profile) readCredentials(ctx context.Context, tx pgx.Tx, has func(string) bool) error {
 	for _, account := range []struct{ table, query, kind, purpose string }{
 		{"mail_accounts", `SELECT email FROM mail_accounts`, "Mail account", "mail sync"},
 		{"connector_secrets", `SELECT connector FROM connector_secrets`, "Connector", "connected service"},

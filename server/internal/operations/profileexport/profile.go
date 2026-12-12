@@ -36,7 +36,10 @@ func newProfile() *profile {
 	}
 }
 
-var credentialText = lazyre.New(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:bearer|basic)\s+\S+|[a-z]+://[^/\s@]+:[^/\s@]+@|\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9_]{12,}|github_pat_\w+|xox[baprs]-[a-z0-9-]+|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+)|(?:passw(?:or)?d|passwd|pwd|secret|token|api[ _-]?key|authorization|client[ _-]?secret|private[ _-]?key|cookie|signature|sealed)["']?\s*[:=]\s*\S+`)
+var credentialText = lazyre.New(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bbearer\s+\S+|[a-z]+://[^/\s@]+:[^/\s@]+@|` +
+	`\b(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9_]{12,}|github_pat_\w+|xox[baprs]-[a-z0-9-]+|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+)|` +
+	`(?:passw(?:or)?d|pwd|secret|token|api[ _-]?key|\bkey|authorization|private[ _-]?key|cookie|signature|sealed)["']?\s*[:=]\s*\S+|` +
+	`--(?:password|token|secret|api-key|access-token)\s+\S+`)
 
 func sensitive(name string) bool {
 	lower := strings.ToLower(name)
@@ -45,25 +48,39 @@ func sensitive(name string) bool {
 }
 
 func portable(value any) any {
+	cleaned, _ := scrub(value)
+	return cleaned
+}
+
+func scrub(value any) (any, bool) {
+	changed := false
 	switch item := value.(type) {
 	case map[string]any:
+		for _, label := range []string{"name", "key", "type"} {
+			if name, ok := item[label].(string); ok && sensitive(name) && item["value"] != nil {
+				return "[redacted]", true
+			}
+		}
 		for name, nested := range item {
 			if sensitive(name) {
 				delete(item, name)
+				changed = true
 			} else {
-				item[name] = portable(nested)
+				cleaned, removed := scrub(nested)
+				item[name], changed = cleaned, changed || removed
 			}
 		}
 	case []any:
 		for index, nested := range item {
-			item[index] = portable(nested)
+			cleaned, removed := scrub(nested)
+			item[index], changed = cleaned, changed || removed
 		}
 	case string:
 		if credentialText.MatchString(item) {
-			return "[redacted]"
+			return "[redacted]", true
 		}
 	}
-	return value
+	return value, changed
 }
 
 func fields(value any, names string) map[string]any {
@@ -99,13 +116,16 @@ assistant.weekly_review assistant.interject_background assistant.tool_folding as
 assistant.review_sample_percent assistant.question_timeout_minutes assistant.todos_v2_quiet_hours assistant.supervision_batch_minutes
 assistant.todos_v2_fold_children assistant.todos_v2_digest_window_minutes assistant.memory_applicability`)
 
-var layoutKeys = strings.Fields(`navigation look workspace_board.settings modules agents.grouping agents.sort agents.row_style
+var layoutKeys = strings.Fields(`navigation look workspace_board.settings modules agents.prefs agents.grouping agents.sort agents.row_style
 agents.sort_by_activity agents.show_filter agents.keep_seen_unread agents.hide_agent_introduced_unread agents.show_botmux
 agents.use_herdr_tab_name agents.persona_started_sessions_only agents.triage`)
 
-var modelKeys = strings.Fields(`assistant.launcher assistant.model model_profiles model_profiles.bindings model_profiles.tiers launchers.managed`)
+var modelKeys = strings.Fields(`assistant.launcher assistant.model model_profiles model_profiles.bindings model_profiles.tiers launchers.managed execution.channels`)
 
 func (profile *profile) setting(key string, value any) {
+	if credentialText.MatchString(key) {
+		return
+	}
 	switch {
 	case key == "assistant":
 		stored, _ := value.(map[string]any)
@@ -131,9 +151,11 @@ func (profile *profile) setting(key string, value any) {
 		profile.preference(key, "Preferred interface language", value)
 	case slices.Contains(catalogKeys, key):
 		profile.preference(key, settings.ManagerEntry(key, nil).About, value)
+	case key == "agents.prefs":
+		profile.layout[key] = fields(value, "view sections")
 	case slices.Contains(layoutKeys, key), strings.HasPrefix(key, "ui_placements/"):
 		profile.layout[key] = portable(value)
-	case key == "launchers.managed":
+	case key == "launchers.managed", key == "execution.channels":
 		providers := records(value, "name display_name kind agent api model small_model subagent_model effort scope_machines via_machine")
 		for _, provider := range providers {
 			if name, ok := provider["name"].(string); ok {

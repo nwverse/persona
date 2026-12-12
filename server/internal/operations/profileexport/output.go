@@ -34,7 +34,7 @@ func destination(src source, output string) (string, error) {
 	}
 	name := filepath.Join(parent, filepath.Base(abs))
 	for _, root := range []string{src.home, src.kb, src.extensions, src.memory} {
-		if within(root, name) || within(name, root) {
+		if within(root, abs) || within(abs, root) || within(root, name) || within(name, root) {
 			return "", errors.New("output overlaps a profile source")
 		}
 	}

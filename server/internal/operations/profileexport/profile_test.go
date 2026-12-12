@@ -54,3 +54,29 @@ func TestRedaction(t *testing.T) {
 		t.Fatalf("redaction = %s, %v", data, err)
 	}
 }
+
+func TestCredentialBoundaries(t *testing.T) {
+	for _, text := range []string{"--password hidden", "--api-key hidden", "Authorization: Basic hidden", "https://example.com/?access_token=hidden", "-----BEGIN OPENSSH PRIVATE KEY-----", "key=hidden", "secret.key: hidden"} {
+		if portable(text) == text {
+			t.Errorf("unfiltered credential form: %s", text)
+		}
+	}
+	if portable("Basic gardening tips") != "Basic gardening tips" {
+		t.Fatal("redacted normal prose")
+	}
+	for _, key := range catalogKeys {
+		profile := newProfile()
+		profile.setting(key, true)
+		if profile.preferences[key].(map[string]any)["description"] == "" {
+			t.Error("no description:", key)
+		}
+	}
+	profile := newProfile()
+	profile.setting("agents.prefs", map[string]any{"pins": []any{"hidden"}, "view": map[string]any{"sort": "unread"}})
+	profile.setting("execution.channels", []any{map[string]any{"name": "personal-api", "credential": "hidden", "key_reference_sealed": "hidden"}})
+	profile.setting("assistant.tasks", []any{map[string]any{"wake_on": map[string]any{"source": "feed", "woke": map[string]any{"text": "hidden"}}}})
+	raw, err := json.Marshal([]any{profile.routines, profile.models, profile.layout, profile.checklist()})
+	if err != nil || strings.Contains(string(raw), "hidden") || !strings.Contains(string(raw), "personal-api") || !strings.Contains(string(raw), "unread") || !strings.Contains(string(raw), "feed") {
+		t.Fatalf("bad projection: %s", raw)
+	}
+}

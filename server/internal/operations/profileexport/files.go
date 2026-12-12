@@ -70,6 +70,9 @@ func (out *bundle) walk(ctx context.Context, dir, start, section string, visit f
 		if err := refuseLink(root, path.Dir(start)); err != nil {
 			return err
 		}
+		if err := refuseLink(root, start); err != nil {
+			return err
+		}
 	}
 	return fs.WalkDir(root.FS(), start, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -82,7 +85,7 @@ func (out *bundle) walk(ctx context.Context, dir, start, section string, visit f
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if name != start && (excluded(entry.Name()) || recordingwire.IsMeetingAudioPath(name)) {
+		if name != start && (excluded(entry.Name()) || recordingwire.IsMeetingAudioPath(name) || start != "." && sensitive(entry.Name())) {
 			if entry.IsDir() {
 				return fs.SkipDir
 			}
@@ -111,10 +114,6 @@ func (out *bundle) copy(root fs.FS, name, target string) error {
 		return nil
 	}
 	if strings.HasPrefix(target, "extensions/") {
-		if sensitive(path.Base(name)) {
-			out.Summary.SkippedFiles++
-			return nil
-		}
 		if json.Valid(data) {
 			decoder := json.NewDecoder(bytes.NewReader(data))
 			decoder.UseNumber()
@@ -122,7 +121,10 @@ func (out *bundle) copy(root fs.FS, name, target string) error {
 			if err := decoder.Decode(&value); err != nil {
 				return err
 			}
-			return out.json(target, portable(value))
+			if cleaned, changed := scrub(value); changed {
+				return out.json(target, cleaned)
+			}
+			return out.add(target, data)
 		}
 		if strings.EqualFold(path.Ext(name), ".json") {
 			out.Summary.SkippedFiles++
@@ -138,6 +140,7 @@ func (out *bundle) copy(root fs.FS, name, target string) error {
 
 type category struct {
 	Entries       int   `json:"entries"`
+	SourceBytes   int64 `json:"source_bytes"`
 	MarkdownBytes int64 `json:"markdown_bytes"`
 	Copied        int   `json:"copied_files"`
 	names         map[string]string
@@ -158,6 +161,11 @@ func (out *bundle) knowledge(ctx context.Context, dir string) error {
 		if !markdown && !metadata {
 			return nil
 		}
+		info, err := fs.Stat(root, name)
+		if err != nil {
+			return err
+		}
+		category.SourceBytes += info.Size()
 		id := parts[1]
 		if len(parts) == 2 {
 			id = strings.TrimSuffix(id, path.Ext(id))
@@ -181,10 +189,6 @@ func (out *bundle) knowledge(ctx context.Context, dir string) error {
 		if !markdown {
 			return nil
 		}
-		info, err := fs.Stat(root, name)
-		if err != nil {
-			return err
-		}
 		category.MarkdownBytes += info.Size()
 		if out.KBMode == "none" || (out.KBMode == "no-chats" && parts[0] == "chats") {
 			return nil
@@ -201,10 +205,10 @@ func (out *bundle) knowledge(ctx context.Context, dir string) error {
 	}
 	var inventory strings.Builder
 	fmt.Fprintf(&inventory, "# Knowledge inventory\n\nSource entries include metadata-only items. Only Markdown can be copied. Selection: %s.\n\n", out.KBMode)
-	inventory.WriteString("| Category | Entries | Markdown bytes | Files copied |\n|---|---:|---:|---:|\n")
+	inventory.WriteString("| Category | Entries | Markdown + metadata bytes | Markdown bytes | Files copied |\n|---|---:|---:|---:|---:|\n")
 	for _, kind := range slices.Sorted(maps.Keys(out.Summary.KB)) {
 		stats := out.Summary.KB[kind]
-		fmt.Fprintf(&inventory, "| %s | %d | %d | %d |\n", kind, stats.Entries, stats.MarkdownBytes, stats.Copied)
+		fmt.Fprintf(&inventory, "| %s | %d | %d | %d | %d |\n", kind, stats.Entries, stats.SourceBytes, stats.MarkdownBytes, stats.Copied)
 	}
 	for _, kind := range []string{"projects", "topics"} {
 		fmt.Fprintf(&inventory, "\n## %s to discuss with the owner\n\n", kind)
