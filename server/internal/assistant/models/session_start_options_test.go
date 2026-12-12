@@ -48,9 +48,9 @@ func TestWorkSessionOptionsManagerRefusesExcludedMachine(t *testing.T) {
 	if r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), "machine_pending") || called {
 		t.Fatalf("%d %s (called %v)", r.Code, r.Body, called)
 	}
-	f.devicesFull = false
+	f.devicesFull, f.devicesOther = false, nil // only the incomplete list can refuse it now
 	r = request(s, http.MethodGet, "/api/v1/machines/server/launchers/work/start-options", "")
-	if r.Code != http.StatusConflict || called {
+	if r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), "machine_pending") || called {
 		t.Fatalf("an incomplete device list: %d %s (called %v)", r.Code, r.Body, called)
 	}
 }
