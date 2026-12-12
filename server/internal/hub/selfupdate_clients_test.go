@@ -82,9 +82,9 @@ func TestUpgradeClientInventory(t *testing.T) {
 		"revoked":   {Platform: "ios", Version: "1.0"},
 		"web":       {Platform: "web", Version: "1.0"},
 	} {
-		server.clients[&client{device: id, role: roleFull, meta: meta}] = struct{}{}
+		addTestClient(server, &client{device: id, role: roleFull, meta: meta})
 	}
-	server.clients[&client{device: "online", role: roleFull, meta: clientMeta{Platform: "ios-app", Version: "1.2+12", ClientProtocol: 1}}] = struct{}{}
+	addTestClient(server, &client{device: "online", role: roleFull, meta: clientMeta{Platform: "ios-app", Version: "1.2+12", ClientProtocol: 1}})
 	manifest := &update.Manifest{Protocol: proto.Protocol, MinClientProtocol: 2}
 	candidate := &update.Published{Manifest: manifest}
 	result := server.upd.candidatePreflight(t.Context(), candidate, "")
@@ -124,7 +124,7 @@ func TestUpgradeClientCandidateInputIsAnonymous(t *testing.T) {
 	if err := store.CreateDeviceToken(t.Context(), device, "fixture"); err != nil {
 		t.Fatal(err)
 	}
-	server.clients[&client{device: device.ID, role: roleFull, meta: clientMeta{Platform: "ios-app", Version: "version-sentinel+4", ClientProtocol: 1}}] = struct{}{}
+	addTestClient(server, &client{device: device.ID, role: roleFull, meta: clientMeta{Platform: "ios-app", Version: "version-sentinel+4", ClientProtocol: 1}})
 	program := filepath.Join(t.TempDir(), "candidate")
 	const script = `#!/bin/sh
 read -r request || :
