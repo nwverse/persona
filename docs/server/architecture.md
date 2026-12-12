@@ -1903,7 +1903,9 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `memoryMergeLoop`, which `service_run.go` calls, makes it on its `Host` over `platform.Base` and runs its loop. The
   settings reach it as two values (the assistant's computer and its main conversation), and its push stays in the
   wire file with its card source (`TellMerged`), so no root type is in its signatures. Its tests are the component's,
-  on a `platformtest.FakeBase`; the root keeps none.
+  on a `platformtest.FakeBase`; the root keeps only the test of `TellMerged`'s held push
+  (`TestSuppressedCategoryZeroPushRecordedInNotificationsLog`), and `TestAllAssistantPushesTagCardSource` reads the
+  component's files too.
 - **The conversation attention** is `assistant/convattention` (#7891): the main conversation's silent-round unread
   cache (`persona_settings` `assistant.conversation_attention.v2`), the bounded scan of the conversation's tail that
   classifies a finished revision off the node's read loop (#16214), and the main row's decoration from the cached

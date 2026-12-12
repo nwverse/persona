@@ -198,11 +198,11 @@ var movedClusters = []struct {
 		"approveMemoryDreamProposal", "rejectMemoryDreamProposal", "dreamStyleCheckpointKey", "dreamStyleMaxEntities"}},
 	// The memory merge report (#7891, #9440): the loop that asks the assistant's computer for its memory-merge runs,
 	// writes memory-merge.md and pushes once. memorymerge_wire.go (the Host, the push with its card source and the
-	// forwarder service_run.go calls) matches no prefix. The names are the set's own, which the component keeps
-	// unexported under the same names, so the root may not declare them again.
+	// forwarder service_run.go calls) matches no prefix. The names are the set's own top-level ones (the check skips
+	// methods), which the component keeps unexported under the same names, so the root may not declare them again.
 	{"assistant", "assistant/memorymerge", []string{"memory_merge"}, []string{
 		"memoryMergeKey", "memoryMergeReportName", "memoryMergeEvery", "memoryMergeProgress", "memoryMergeConflict",
-		"memoryMergeRun", "memoryMergeTell", "memoryMergeReport", "memoryMergeFence"}},
+		"memoryMergeRun", "memoryMergeReport", "memoryMergeFence"}},
 	// The main conversation's silent-round unread cache (#7891): the cache, the bounded scan of the conversation's tail
 	// off the node's read loop, and the main row's decoration from a verdict. convattention_wire.go (the Host, the
 	// accessor and the scan's page bound under the name supervise_owner_result.go reads) and conversation_fanout.go stay
