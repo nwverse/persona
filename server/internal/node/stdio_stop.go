@@ -33,15 +33,18 @@ func readUntilDone(ctx context.Context, r io.Reader) (_ io.Reader, release func(
 // read on stdin just waits: sshd notices only through its ClientAlive probes, minutes later, and until then this node
 // keeps the hook and runtime sockets, so every node the hub starts meanwhile finds them served and exits
 // (claimStandalone). So a node whose hub pings ends its connection once nothing at all has come from the hub for about
-// three ping intervals, and exits, which frees the sockets for the next one. A hub that never pings is never cut.
+// five ping intervals, and exits, which frees the sockets for the next one. A hub that never pings is never cut.
 
 // hubPingEvery mirrors the hub's pingInterval (server/internal/devices/paths_view.go): how often the hub pings every
 // computer it drives.
 const hubPingEvery = 30 * time.Second
 
 // hubSilence is how long a standalone stdio node goes without a byte from a hub that has pinged it before it ends the
-// connection: three pings, and the hub's wait for an answer to one (pingWait there). A variable so tests shorten it.
-var hubSilence = 3*hubPingEvery + 5*time.Second
+// connection: five ping intervals, and the hub's wait for an answer to one (pingWait there). The hub pings its
+// computers one after another, so slow ones ahead of this one stretch the time between its pings past hubPingEvery
+// (#10442); the margin keeps that from cutting a live link, and it is still far shorter than sshd's ClientAlive probes.
+// A variable so tests shorten it.
+var hubSilence = 5*hubPingEvery + 5*time.Second
 
 // errHubSilent is a stdio connection's end when its hub, after pinging it, sent nothing for hubSilence.
 var errHubSilent = errors.New("no frame from the hub: the link to it is gone")
