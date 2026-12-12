@@ -164,58 +164,94 @@ func (s *Component) GuidanceForTarget(ctx context.Context, target Target, caller
 	personal := s.toneCard(ctx, TonePlace(target), true)
 	lookupCtx, cancel := context.WithTimeout(ctx, ownerStyleLookupTimeout)
 	defer cancel()
-
-	e, err := s.host.Knowledge().Get(lookupCtx)
-	if err != nil || e == nil || e.Store == nil {
+	e, chats, chatTargets, visCfg, ok := s.lookup(lookupCtx, target, callerVis, hasCallerVis)
+	if !ok {
 		return Guidance{}
 	}
-
-	visCfg := callerVis
-	if !hasCallerVis {
-		cfg, cfgErr := s.host.InboxConfigFresh(lookupCtx)
-		if cfgErr != nil {
-			// Authorization boundary: unknown visibility policy must fail closed.
-			return Guidance{}
-		}
-		visCfg = cfg.Visibility
-	}
-
-	chats, okChats := ResolveChats(e, target)
-	if !okChats {
-		// Corrupted/symlink crosswalk fails closed so hidden excluded aliases cannot be missed.
-		return Guidance{}
-	}
-	for _, c := range chats {
-		if c != nil && c.Kind == "bot" {
-			return Guidance{}
-		}
-	}
-
-	chatTargets := TargetIDs(target, chats)
-	if s.VisibilityExcluded(lookupCtx, target, chats, chatTargets, visCfg) {
-		return Guidance{}
-	}
-
-	samples := func() ([]string, *int, bool) {
-		// Anti-self-pollution requires provenance verification against sent_as_user.
-		// When archive provenance configuration (manager.json / sent_ledger_days) is invalid or
-		// ledger/archive reads fail, fail closed completely rather than misclassifying a warm
-		// conversation as cold start.
-		if len(chats) > 0 {
-			if ledger, ok := s.host.Store().(ownerStyleSentStore); ok && ledger != nil {
-				windowDays, ledgerKeepDays, okWindow := s.ownerStyleWindowDays()
-				if !okWindow || windowDays <= 0 {
-					return nil, nil, true
-				}
-				return extractPureOwnerStyleSamples(lookupCtx, e, ledger, chats, chatTargets, windowDays, ledgerKeepDays, target.TargetLang, target.MsgType)
-			}
-		}
-		return nil, nil, false
-	}
+	samples := func() ([]string, *int, bool) { return s.ownerLines(lookupCtx, e, target, chats, chatTargets) }
 	profile := func() (string, bool) {
 		return s.resolveOwnerStyleColdStartProfile(lookupCtx, e, target, chats, visCfg)
 	}
 	return s.styleChain(lookupCtx, target, personal, samples, profile)
+}
+
+// OwnerDays is how many distinct days of the last 30 the owner wrote by hand in target's chat, counted as the chain
+// counts them for a draft (a lower bound: lines Persona sent as the owner are not theirs), behind the same privacy
+// checks and lookup budget; nil when it cannot be read (no such chat in the knowledge base, a bot chat, one the
+// visibility rules keep from AI handling, a failed read). The tone cards read it for a public mention's chat.
+func (s *Component) OwnerDays(ctx context.Context, target Target) *int {
+	if s == nil || target.Empty() || target.IsBot || ctx.Err() != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, ownerStyleLookupTimeout)
+	defer cancel()
+	e, chats, chatTargets, _, ok := s.lookup(ctx, target, nil, false)
+	if !ok {
+		return nil
+	}
+	if _, days, failClosed := s.ownerLines(ctx, e, target, chats, chatTargets); !failClosed {
+		return days
+	}
+	return nil
+}
+
+// ChatDays is OwnerDays for chat of source, a chat of the shape its channel said: a direct chat counts as one for the
+// visibility rules (DirectChats).
+func (s *Component) ChatDays(ctx context.Context, source, chat string, shape assistantwire.ToneChatShape) *int {
+	return s.OwnerDays(ctx, Target{Source: source, Conversation: chat, Chat: shape, IsDirect: shape == assistantwire.ToneChatDirect})
+}
+
+// lookup is the knowledge base, the chats target names with their ids, and the visibility rules (callerVis when the
+// caller has them, else the Inbox's), false when a read failed or the privacy checks refuse target: a bot chat, or one
+// the rules keep from AI handling. Unknown rules fail closed.
+func (s *Component) lookup(ctx context.Context, target Target, callerVis *assistantwire.InboxVisibilityConfig, hasCallerVis bool) (*kb.Engine, []*kb.Chat, map[string]bool, *assistantwire.InboxVisibilityConfig, bool) {
+	e, err := s.host.Knowledge().Get(ctx)
+	if err != nil || e == nil || e.Store == nil {
+		return nil, nil, nil, nil, false
+	}
+	visCfg := callerVis
+	if !hasCallerVis {
+		cfg, cfgErr := s.host.InboxConfigFresh(ctx)
+		if cfgErr != nil {
+			// Authorization boundary: unknown visibility policy must fail closed.
+			return nil, nil, nil, nil, false
+		}
+		visCfg = cfg.Visibility
+	}
+	chats, okChats := ResolveChats(e, target)
+	if !okChats {
+		// Corrupted/symlink crosswalk fails closed so hidden excluded aliases cannot be missed.
+		return nil, nil, nil, nil, false
+	}
+	for _, c := range chats {
+		if c != nil && c.Kind == "bot" {
+			return nil, nil, nil, nil, false
+		}
+	}
+	chatTargets := TargetIDs(target, chats)
+	if s.VisibilityExcluded(ctx, target, chats, chatTargets, visCfg) {
+		return nil, nil, nil, nil, false
+	}
+	return e, chats, chatTargets, visCfg, true
+}
+
+// ownerLines are the owner's recent hand-typed lines in chats, the distinct days they were written on (nil when they
+// were not read) and whether a lookup failed, which fails closed.
+func (s *Component) ownerLines(ctx context.Context, e *kb.Engine, target Target, chats []*kb.Chat, chatTargets map[string]bool) ([]string, *int, bool) {
+	// Anti-self-pollution requires provenance verification against sent_as_user.
+	// When archive provenance configuration (manager.json / sent_ledger_days) is invalid or
+	// ledger/archive reads fail, fail closed completely rather than misclassifying a warm
+	// conversation as cold start.
+	if len(chats) > 0 {
+		if ledger, ok := s.host.Store().(ownerStyleSentStore); ok && ledger != nil {
+			windowDays, ledgerKeepDays, okWindow := s.ownerStyleWindowDays()
+			if !okWindow || windowDays <= 0 {
+				return nil, nil, true
+			}
+			return extractPureOwnerStyleSamples(ctx, e, ledger, chats, chatTargets, windowDays, ledgerKeepDays, target.TargetLang, target.MsgType)
+		}
+	}
+	return nil, nil, false
 }
 
 // styleChain is the owner style chain once the privacy checks passed (tone.go lists its positions): personal is the card
