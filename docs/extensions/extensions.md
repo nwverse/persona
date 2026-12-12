@@ -4985,6 +4985,13 @@ and surrounding actions intact. Earlier rules still apply: versions 1–3 get te
 below 5 redraw instead of receiving replacement items. Native stream protocol 1 does not accept `header.thumbnail`.
 See [the complete view](../../schema/extension/examples/View.v16-header-thumbnail.json).
 
+**The web** (`web/src/lib/extension-ui.ts`, `web/src/views/extensions/CodeViews.tsx`) advertises `ui_version: 16` over
+HTTP extension views (keeping native stream protocol 1 unchanged) and renders `header.thumbnail` in `wide` (compact
+16:9 cover, stacked on narrow containers and side-by-side on wider containers) or `square` (1:1 cover, side-by-side),
+reusing `useImage` and short-lived signed hub URLs. Subtitles wrap naturally across multiple lines, and a missing or
+failed image falls back cleanly to a text-only header without an empty frame. Apple and Android rendering remain
+tracked in #30169.
+
 ## System-level placements (#1858)
 
 Extension content **outside the app**: Home Screen widgets, Lock Screen and Apple Watch complications (the `ui` slot `widget`), actions in Shortcuts and Siri (extension point `shortcuts`),
