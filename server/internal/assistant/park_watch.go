@@ -179,8 +179,7 @@ func (s *Service) runParkWatchCheck(ctx context.Context, w *parkWatch) (proto.Ro
 	return routinecheck.RunWatch(ctx, w, s.call)
 }
 
-// preflightParkWatch proves that an approved command is runnable before the task is parked. A condition already
-// satisfied by an exit_code predicate is valid; match/changed require a zero exit and parsers never count as observations.
+// preflightParkWatch validates an available execution result before parking. Polling handles temporary failures.
 func (s *Service) preflightParkWatch(ctx context.Context, w *parkWatch) error {
 	result, err := s.runParkWatchCheck(ctx, w)
 	return routinecheck.PreflightWatch(*w, result, err)

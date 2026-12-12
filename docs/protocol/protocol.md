@@ -3502,6 +3502,12 @@ and discoverable; `fold` makes high-sensitivity tools fold-only everywhere. The 
 `server/internal/toolfold/sensitivity.go` (no name heuristics); extensions declare the class through
 `contributes.mcp_tools[].sensitivity` (`normal` default / `outward` / `high`, validated at install).
 
+Compact Assistant discovery uses `with_sota_surface` and the optional `sota_client` limits on `mcp.tools`. Updated
+MCP servers also send `with_sota_surface_scene: true` through the node to accept compact declarations in direction
+chats. Full compact replies carry `sota_surface: true` and `sota_scene: "main"` or `"leader"`. A compact reply with
+no scene uses the Main selector. A request without the scene capability keeps the previous Main-only rollout and
+receives the original `task_dispatch` schema. Scene-aware peers also receive its optional `todo_id`.
+
 ### Capability usage and loading options
 
 These routes serve owners managing their tools in Settings. They require full credentials and use the Manager selected
@@ -3513,12 +3519,14 @@ by `X-Persona-Manager` or `manager`. Older Hubs and Managers answer 404 for rout
 | GET | `/api/v1/assistant/capabilities/usage` | `window=7d` (default) or `30d`. `scene=all` (default), `main`, `leader`, `ordinary`, or `space`. Returns `items`, `totals`, the inclusive UTC date range, `eager_context_bytes`, and `recommended_budget_bytes`. |
 | GET | `/api/v1/assistant/capabilities/pinning` | Returns `overrides` with the saved choices in this Manager. |
 | PUT | `/api/v1/assistant/capabilities/pinning` | Accepts `{kind,name,scene?,mode}`, `{updates:[...]}`, or `{reset_all:true}`. Commits the complete change and returns `overrides`. |
-| GET | `/api/v1/assistant/capabilities/tool-surface` | Returns `configured_mode`, `effective_mode`, `source`, and `file_mode` when an explicit file override is present. |
+| GET | `/api/v1/assistant/capabilities/tool-surface` | Returns `configured_mode`, `effective_mode`, `source`, `includes_directions` when supported, and `file_mode` when an explicit file override is present. |
 | PUT | `/api/v1/assistant/capabilities/tool-surface` | Accepts `{mode,expected_mode}` and returns the current setting. A locked file override or stale expected mode returns 409. |
 
 Tool surface modes are `legacy` and `compact`. The status `source` is `default`, `settings`, `manager_file`, or
 `load_all_tools`. The explicit Boolean in `manager.json` wins over the saved mode when present. `load_all_tools` can
 pause compact loading while preserving the saved choice. A missing mode defaults to `legacy`.
+`includes_directions: true` indicates that compact tools cover direction chats as well as the main conversation. An
+omitted field means the older Main-only setting.
 
 Pinning accepts `kind` values `tool`, `mcp_server`, and `skill`. An omitted `scene` saves `*`, which applies in all four
 Assistant entry scenes. An explicit scene choice takes precedence. `default` removes the choice at that scope, so a scene inherits
@@ -3529,7 +3537,7 @@ External MCP server and skill choices are stored here for their respective loadi
 
 Counters include admitted Persona MCP tool executions by name, with `direct` and `folded` attribution and the
 execution result and elapsed duration. `calls_discovered` counts direct calls made after a typed tool was exposed by
-search in the main conversation. It is a subset of `calls_direct`. A replayed receipt adds no call. Attribution passes
+search in the main conversation or a direction chat. It is a subset of `calls_direct`. A replayed receipt adds no call. Attribution passes
 through updated nodes and does not confer authority.
 The usage contract also recognizes `cli_tool` for native CLI tool telemetry from future observers.
 Rows contain daily rollups only and are written in batches every 30 seconds and on orderly shutdown. A failed batch
@@ -3548,18 +3556,20 @@ field. During rolling upgrades, known decisions also emit `visibility_disabled: 
 `visibility_disabled: true` for `disabled`. Readers prefer `visibility` when present and fall back to the legacy
 boolean only when it is absent. An unreadable policy leaves both fields absent, as do non-Persona-tool rows.
 
-For a compact Main loading projection, `budget_projection` identifies the byte unit (`weighted_bytes`), the client
+For a compact Main or Leader loading projection, `budget_projection` identifies the byte unit (`weighted_bytes`), the client
 profiles, and whether they use a recent session's negotiation (`session`) or reference limits (`reference`). The server
 adds 256 bytes per portable tool declaration, including the search and compatibility tools, and uses the MCP selector
-for each profile. Startup uses at most 20,000 weighted bytes. The full client limit applies to discovery. `loading_reason`
+for each scene's own core. Startup uses at most 20,000 weighted bytes. The full client limit applies to discovery. `loading_reason`
 explains the effective loading state, including when a tool cannot load due to budget, required-tool policy, visibility,
 or the high-sensitivity lock. A pin that exceeds the startup budget remains available through search. Legacy mode
 retains the original scene byte measurements and loading states.
 
-When a compatible MCP peer reports a recent list from the same Main session and catalog revision, the profile also
+Leader uses reference limits for its scene-wide projection. When a compatible MCP peer reports a recent list from
+the current Main session and catalog revision, the Main profile also
 includes `last_advertised` with the weighted bytes used, the number of temporarily promoted tools, and the remaining
-capacity. The startup numbers still describe the initial list. Without a matching report, discovery headroom is the
-full limit minus the startup projection.
+capacity. When the catalog revision advances, projections keep the recent Main peer's budget and dispatch schema
+version while it refreshes. The startup numbers describe the initial list. Without a matching report, discovery
+headroom is the full limit minus the startup projection.
 
 Suggestions apply to tools using the system default. A tool with at least five folded calls, at least half of calls
 folded, and at most one in five calls failing can be suggested for pinning if its definition fits in the available

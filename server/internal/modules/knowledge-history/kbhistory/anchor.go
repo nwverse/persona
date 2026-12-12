@@ -483,7 +483,8 @@ func (d *historyDriver) gatherAnchors(ctx context.Context) error {
 			continue
 		}
 		days = max(days, r.need.Days)
-		if !historyChatDone(d.data, kb.ChatID(r.chat.FiledAs, r.chat.ID), r.need) {
+		if !historyChatDone(d.data, kb.ChatID(r.chat.FiledAs, r.chat.ID), r.need) &&
+			!historyChatDeferred(d.data, kb.ChatID(r.chat.FiledAs, r.chat.ID), r.need) {
 			need = true
 		}
 	}

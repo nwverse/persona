@@ -815,6 +815,12 @@ export function LegacyExtensionUI({
 
   // resolves to whether the action was done: false when it did not go (a field not a number) or failed
   const run = async (action: UIAction, extra?: Record<string, string>): Promise<boolean> => {
+    if (action.set) {
+      if (!sourceModel || !liveModel) return false;
+      const next = applySetAction(liveModel, action.set);
+      if (next.ok) setLocalModel({ source: sourceModel, current: next.model });
+      return next.ok;
+    }
     // A full page may open an existing Persona session or to-do (#14617): route locally, like an assistant card.
     // The hub only keeps session and task targets on extension pages; other forms still go through ui.action.
     if (action.open) {

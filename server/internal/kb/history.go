@@ -35,6 +35,10 @@ const (
 	// HistoryUnreadable: the conversation cannot be read any more (left or dissolved: the source answers not found).
 	// Permanent, skipped, and not a failure.
 	HistoryUnreadable = "unreadable"
+	// HistoryDeferred: the source can read the conversation but not the next range in its current read mode (for
+	// example, a local-only mode and a gap that needs a remote read). The cursor and position state are kept and
+	// the conversation is not done; it is tried again when the source's read mode changes or a person requeues it.
+	HistoryDeferred = "deferred"
 )
 
 // HistoryState is how far a chat's import got, kept in history/state/<chat id>.json so a run goes on after a restart.
@@ -47,11 +51,16 @@ type HistoryState struct {
 	Cursor    string `json:"cursor,omitempty"` // the source's position to read on from (backwards)
 	// Read and Written: messages read from the source, and lines that went into the day files (Written counts only
 	// what was new: a page read twice adds nothing).
-	Read      int       `json:"read"`
-	Written   int       `json:"written"`
-	State     string    `json:"state"`
-	LastError string    `json:"last_error,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Read    int `json:"read"`
+	Written int `json:"written"`
+	// Deferred counts pages that answered deferred while reading this conversation. DeferredReason is the source's
+	// stable code from the latest one, and DeferredFill the read mode then reported ("" if unknown).
+	Deferred       int       `json:"deferred,omitempty"`
+	DeferredReason string    `json:"deferred_reason,omitempty"`
+	DeferredFill   string    `json:"deferred_fill,omitempty"`
+	State          string    `json:"state"`
+	LastError      string    `json:"last_error,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at"`
 	// Filter: an anchor import's filter between pages (AnchorFilter.State), so it resumes mid-window.
 	Filter *AnchorFilterState `json:"filter,omitempty"`
 	// Positions: an anchor import that reads windows by position around anchors a source's search found.

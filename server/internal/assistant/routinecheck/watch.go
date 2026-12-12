@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -19,6 +20,9 @@ var errInvalidWatchResult = parkwatch.ErrInvalidResult
 
 // ErrWatchUnavailable reports that the computer cannot run this observation.
 var ErrWatchUnavailable = parkwatch.ErrUnavailable
+
+// errWatchUpgradeRequired identifies a node that advertised watch support but lacks a required capability.
+var errWatchUpgradeRequired = fmt.Errorf("%w: upgrade the node", ErrWatchUnavailable)
 
 // RequireWatchCapabilities checks the features needed by the condition before calling the node.
 func RequireWatchCapabilities(w *db.ParkWatchCondition, devices any) error {
@@ -29,10 +33,10 @@ func RequireWatchCapabilities(w *db.ParkWatchCondition, devices any) error {
 		return ErrWatchUnavailable
 	}
 	if (w.Trigger == "match_any" || w.Trigger == "match_regex") && !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatchPatterns) {
-		return fmt.Errorf("%w: upgrade the node for %s", ErrWatchUnavailable, w.Trigger)
+		return fmt.Errorf("%w for %s", errWatchUpgradeRequired, w.Trigger)
 	}
 	if strings.Contains(w.Command, ">") && !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatchSinkRedirects) {
-		return fmt.Errorf("%w: upgrade the node for watch output redirection", ErrWatchUnavailable)
+		return fmt.Errorf("%w for watch output redirection", errWatchUpgradeRequired)
 	}
 	return nil
 }
@@ -100,8 +104,15 @@ func ObserveWatch(w db.ParkWatchCondition, prev db.ParkWatchObservation, result 
 
 // Preflight validates one admission execution without evaluating its trigger. An exit_code watch may already observe
 // its expected 0 or 1; match and changed must exit 0. Parse errors and invalid result shapes always reject
-// admission. A transport error is returned to the caller, which decides whether to defer it to polling.
+// admission. Polling handles temporary failures when no command result is available.
 func PreflightWatch(w db.ParkWatchCondition, result proto.RoutineCheckResult, runErr error) error {
+	if runErr != nil && !errors.Is(runErr, errWatchUpgradeRequired) && !errors.Is(runErr, errInvalidWatchResult) {
+		var remoteErr *rpc.Error
+		if !errors.As(runErr, &remoteErr) || errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, context.Canceled) ||
+			remoteErr.Message == context.DeadlineExceeded.Error() || remoteErr.Message == context.Canceled.Error() {
+			return nil
+		}
+	}
 	return parkwatch.Preflight(w.Trigger, result, runErr)
 }
 
