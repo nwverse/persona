@@ -731,7 +731,8 @@ func (cache *historyAnchorsCache) syncPositions(e *kb.Engine, w historyWork, st 
 		hits = append(hits, kb.PositionAnchor{Pos: p, At: a.At, Mine: mine})
 	}
 	ps := st.Positions
-	if ps == nil {
+	psWasNil := ps == nil
+	if psWasNil {
 		if !cache.Done && len(hits) == 0 {
 			return false, false
 		}
@@ -768,7 +769,11 @@ func (cache *historyAnchorsCache) syncPositions(e *kb.Engine, w historyWork, st 
 		}
 	}
 	if cache.Done {
-		if !ps.WindowsDone && ps.Year == 0 && !ps.Probed {
+		// Populate Fallback when initializing PositionState after search completion, or once all known
+		// anchor windows are covered (so an existing deferred checkpoint is not mutated before its resumed
+		// page call succeeds).
+		if !ps.WindowsDone && ps.Year == 0 && !ps.Probed &&
+			(psWasNil || !hasUnreadWindow(ps.Have, historyWindows(ps.Anchors, w.need.Context, w.need.MentionContext))) {
 			fallback := slices.DeleteFunc(cache.uncovered(), func(y int) bool {
 				_, end := historyYearBounds(y, e.Store.Zone())
 				return !end.After(cut)

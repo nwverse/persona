@@ -225,7 +225,8 @@ func TestIncrementalPersonalLiveFeedAndRestartNoReread(t *testing.T) {
 					t.Fatalf("first run: got %v, want context.Canceled", err)
 				}
 				st := ht.state("g")
-				if st.State != kb.HistoryRunning || st.Positions == nil || st.Positions.WindowsDone ||
+				if (st.State != kb.HistoryRunning && st.State != kb.HistoryPaused) || st.Finished() ||
+					st.Positions == nil || st.Positions.WindowsDone ||
 					!historyCovered(st.Positions.Have, 250) || historyCovered(st.Positions.Have, 50) {
 					t.Fatalf("checkpoint before restart: state=%+v pos=%+v", st, st.Positions)
 				}

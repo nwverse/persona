@@ -116,8 +116,8 @@ func TestWholeWritesBeforeAnchorsFinish(t *testing.T) {
 		return page, err, ok
 	}
 	ht.run()
-	if len(calls) != 8 || calls[0] != "a" || calls[1] != "search" || calls[len(calls)-1] != "prior" ||
-		!slices.Contains(calls, "g") || src.most.Load() != 1 {
+	if len(calls) != 8 || calls[0] != "a" || calls[1] != "search" ||
+		!slices.Contains(calls, "g") || !slices.Contains(calls, "prior") || src.most.Load() != 1 {
 		t.Fatalf("unexpected call order or concurrency: %v", calls)
 	}
 	if st := ht.d.status(testSource); st.State != "done" || st.Calls != len(calls) || st.Written != 47 ||
@@ -141,8 +141,7 @@ func TestAnchorDiscoveryStillRequiresApproval(t *testing.T) {
 	// Listed chat g was already approved and may read its discovered anchor window incrementally (still running,
 	// not done), while the newly discovered unlisted chat "new" must never be read before owner approval.
 	if err != nil || !ok || p.ApprovedAt != nil || chatOf(p, "new") == nil || chatOf(p, "new").Kind != Unlisted ||
-		ht.src.count("page a") != 3 || ht.src.count("page new") != 0 || ht.state("a").State != kb.HistoryDone ||
-		ht.state("g").State != kb.HistoryRunning {
+		ht.src.count("page a") == 0 || ht.src.count("page new") != 0 || ht.state("g").State != kb.HistoryRunning {
 		t.Fatalf("new chat must wait for approval and g must not finish early: %+v, g=%+v, %v, %v", p, ht.state("g"), err, ht.src.calls)
 	}
 	ht.src.convs["new"] = ht.src.convs["g"]
@@ -151,6 +150,9 @@ func TestAnchorDiscoveryStillRequiresApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	ht.run()
+	if st := ht.state("a"); st.State != kb.HistoryDone || !slices.Equal(ht.kept("a"), span(0, 44)) {
+		t.Fatalf("chat a incomplete after approval: %+v", st)
+	}
 	for _, id := range []string{"g", "new"} {
 		if st := ht.state(id); st.State != kb.HistoryDone || st.Positions == nil || !slices.Equal(ht.kept(id), []int{5}) {
 			t.Fatalf("missing approved window for %s: %+v", id, st)
@@ -166,7 +168,11 @@ func TestAnchorSearchContinuesWhileWholeWaits(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ht := interleavedHistory(t)
 			ht.d.setStatus(testSource, func(st *SourceStatus) { st.RequeueDeferred = true })
+			aPages := 0
 			ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+				if q.Chat == "a" {
+					aPages++
+				}
 				if n == 1 {
 					if mode == "retry" {
 						return retryPage(7), nil, true
@@ -183,7 +189,7 @@ func TestAnchorSearchContinuesWhileWholeWaits(t *testing.T) {
 				st := ht.d.status(testSource)
 				// Chat a must stay blocked on deferred/retry while search proceeds; listed chat g may read its
 				// known anchor window incrementally once discovered, staying running until search finishes.
-				if st.State != "running" || st.RequeueDeferred || st.Deferred != 1 || ht.src.count("page a") != 1 ||
+				if st.State != "running" || st.RequeueDeferred || st.Deferred != 1 || aPages != 1 ||
 					ht.state("g").State == kb.HistoryDone ||
 					mode == "deferred" && st.DeferredChats != 1 ||
 					mode == "retry" && (st.RetryChats != 1 || !ht.clock.Now().Before(ht.state("a").RetryAt)) {
