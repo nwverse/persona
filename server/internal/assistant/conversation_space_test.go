@@ -24,8 +24,6 @@ import (
 	"time"
 )
 
-// Space noting keeps ordinary tasks visible and Health hidden when their computer no longer lists them; unknown stays hidden.
-
 func quietSessions() (main, chat, lead, health, run proto.Session) {
 	main, chat = scopeSession("conv1", "Persona", ""), scopeSession("conv2", "Moving house", "")
 	lead, health = scopeSession("conv_lead", "Home", ""), scopeSession("h0", "Sleep", identity.HealthDir("/home/owner"))
@@ -33,8 +31,6 @@ func quietSessions() (main, chat, lead, health, run proto.Session) {
 	return main, chat, lead, health, scopeSession("s1", "Paperwork", "/home/owner/forms")
 }
 
-// quietTasks are a task conv2 handed out, one of the main conversation's, one conv_lead supervises, one h0 handed out and
-// one from a conversation no computer ever listed, made while their conversations are listed, and a to-do made by hand.
 type quietTasks struct{ chat, main, led, health, ghost, own Todo }
 
 func newQuietTasks(t *testing.T, e *todoEnv) quietTasks {
@@ -101,14 +97,11 @@ func wantShown(t *testing.T, e *todoEnv, when string, all []Todo, shown ...Todo)
 	}
 }
 
-// Quiet ordinary and direction chats stay visible to extensions, including the main chat during a restart; Health
-// stays hidden, and a never-noted chat answers 503 until its space can be told. The store survives manager restart.
 func TestQuietConversationsTasksStayShown(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
 		q := newQuietTasks(t, e)
 		all := []Todo{q.chat, q.main, q.led, q.health, q.ghost, q.own}
 		wantShown(t, e, "all listed", all, q.chat, q.main, q.led, q.own)
-		// A week later the computer lists only the main conversation and the run.
 		main, _, _, _, run := quietSessions()
 		e.sessions("server", main, run)
 		wantShown(t, e, "the chats quiet", all, q.chat, q.main, q.led, q.own)
@@ -135,19 +128,16 @@ func TestQuietConversationsTasksStayShown(t *testing.T) {
 			}
 		}
 		wantUntold(t, e, "the chats quiet", q.ghost.ID, q.ghost.Title)
-		// The computer lists nothing yet.
 		e.sessions("server")
 		wantShown(t, e, "nothing listed", all, q.chat, q.main, q.led, q.own)
 		if database == nil {
 			return
 		}
-		// The manager starts again on the same store; its computer has not reported.
 		again := newTodoEnv(t, database)
 		wantShown(t, again, "after a restart", all, q.chat, q.main, q.led, q.own)
 	})
 }
 
-// No event is lost to the rule: todo.changed and todo.decision of a task whose chat its computer no longer lists, or
 // of the main conversation's while it lists nothing, are told; one whose verdict cannot be told yet (its conversation
 // never listed) waits, and is told once it can be; the health conversation's is never told.
 func TestQuietConversationsEventsAreTold(t *testing.T) {

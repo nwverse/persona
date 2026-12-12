@@ -14,18 +14,15 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// conversationSpaceStore keeps the conversations' spaces (assistant_conversation_spaces).
 type conversationSpaceStore interface {
 	NoteConversationSpaces(ctx context.Context, rows []db.ConversationSpace) error
 	ConversationSpaces(ctx context.Context, sessions []string) (map[string]string, error)
 }
 
-// conversationDeletionsStore reads the records of many deleted conversations at once.
 type conversationDeletionsStore interface {
 	ConversationDeletions(ctx context.Context, machine string, sessions []string) (map[string]json.RawMessage, error)
 }
 
-// The database keeps both: a store that is it but lacked one would tell no quiet conversation.
 var (
 	_ conversationSpaceStore     = (*db.DB)(nil)
 	_ conversationDeletionsStore = (*db.DB)(nil)
@@ -33,20 +30,15 @@ var (
 
 const conversationSpaceTimeout = 5 * time.Second
 
-// convSpaceBook holds noted/written spaces, session-level known spaces, the pending list writer and the last good catalog.
-// A manager without a durable store relies on the in-memory maps alone.
 type convSpaceBook struct {
-	mu    sync.Mutex
-	noted map[[2]string]string
-	known map[string]string
-	// pending: what the computers' lists left to write, writing: a writer is on it (writeListedSpaces).
+	mu      sync.Mutex
+	noted   map[[2]string]string
+	known   map[string]string
 	pending []db.ConversationSpace
 	writing bool
-	// catalog holds the last good Space registration catalog; its cache and stale-on-error rules are in spaceretain.
 	catalog spaceretain.Catalog
 }
 
-// learnLocked takes space for session id into known: a space other than the assistant's own stays. b.mu is held.
 func (b *convSpaceBook) learnLocked(id, space string) {
 	if b.known == nil {
 		b.known = map[string]string{}
@@ -325,7 +317,6 @@ func (s *Service) writeListedSpaces() {
 	}
 }
 
-// listedSpacesWritten says whether no list waits to be written to the store (tests wait for it).
 func (s *Service) listedSpacesWritten() bool {
 	b := &s.convSpaces
 	b.mu.Lock()
@@ -341,7 +332,6 @@ func (s *Service) notedSpaces(ctx context.Context, ids []string) map[string]stri
 	return out
 }
 
-// readNotedSpaces is notedSpaces with the store's error: what the book knows is answered all the same.
 func (s *Service) readNotedSpaces(ctx context.Context, ids []string) (map[string]string, error) {
 	out := make(map[string]string, len(ids))
 	var miss []string
@@ -372,7 +362,6 @@ func (s *Service) readNotedSpaces(ctx context.Context, ids []string) (map[string
 	return out, nil
 }
 
-// spaceTold is a conversation's space ("" the assistant's own) and whether it could be told.
 type spaceTold struct {
 	space string
 	known bool
@@ -446,7 +435,6 @@ func (s *Service) conversationSpaces(ctx context.Context, ids []string) map[stri
 	}
 	listErr := listed(set.MachineID, wanted(rest))
 	rest = slices.DeleteFunc(rest, func(c string) bool { return out[c].known })
-	// The list could not be read: each on its own, as the computer lists it (selfSpace).
 	if listErr != nil {
 		rest = slices.DeleteFunc(rest, func(c string) bool {
 			l, ok := s.session(ctx, set.MachineID, c)

@@ -13,17 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Noting the conversations to-dos name that were never noted (#10941, conversation_space.go): a manager notes a
-// conversation's space when it starts one or a computer lists one, and a computer lists a quiet assistant conversation
-// only for a week and only its 100 newest. A conversation quiet since before the manager noted spaces (an upgrade) is
-// listed by no computer any more, so the to-dos it opened, supervised or wrote to could never be told (todoUntold): an
-// extension was never shown them, and what would tell it of them waited for good. The backfill asks the computers the
-// assistant ran on, and the one the origins book places each on (originSet: the Lark agent's computer, the Inbox AI
-// twin's, any start that named one), to list such conversations however quiet (the profile's keep, spaceKeep), a batch
-// at a time, so each is noted as any listed one is. One no computer listed after spaceBackfillWait while every computer
-// it is kept on was on (or is no longer the hub's) is given up (its transcript is gone) and stays untold, the rule
-// failing closed for it; it is not kept again for spaceBackfillRetry, though the manager starts again. One a computer
-// listed is never given up: it is kept until its note is written. One kept the wait while another of those computers
 // was off waits for that one (parked, not kept), and is kept again once every one is on. The conversations are those
 // of every to-do, open or done (its origin, its supervisor and those its history was written in, read once a run of
 // the manager, off the profile's way: spaceBackfillScanSoon), and any a verdict could not tell since
