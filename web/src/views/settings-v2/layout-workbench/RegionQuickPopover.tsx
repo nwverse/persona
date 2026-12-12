@@ -1,0 +1,476 @@
+// Inline Region Quick-Edit Popover portal anchored next to a clicked PreviewZone on the canvas.
+import { useCallback, useState } from "react";
+import { createPortal } from "react-dom";
+import { t } from "../../../i18n";
+import type { UIPlacementVisibility } from "../../../lib/ui-placements-wire";
+import { Icon } from "../../../ui/icons";
+import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
+import { reorderableOrderOf } from "./projection";
+import { useRegionPopoverPosition } from "./useAnchorPosition";
+import type { WorkbenchController } from "./useWorkbenchController";
+import { formatLimitTextFor, visibilityLabelFor, visibilityModesFor } from "./workbenchFormatters";
+
+const PRIVATE_MODES: readonly UIPlacementVisibility[] = ["pinned", "more", "hidden"];
+
+export interface RegionQuickPopoverProps {
+  controller: WorkbenchController;
+  effectiveScale: number;
+}
+
+export function RegionQuickPopover({ controller, effectiveScale }: RegionQuickPopoverProps) {
+  const { navigation, layout, sidebar, status, edits } = controller;
+  const {
+    fullscreen,
+    inspectorOpen,
+    setInspectorOpen,
+    regionPopover,
+    setRegionPopover,
+    regionPopoverRef,
+    focusRegion,
+  } = navigation;
+  const { assistantName, regionsById, privateResolved } = layout;
+  const { navArrangement, navGroupOptions, navPageGroupOf, handlePlaceNavPage } = sidebar;
+  const { canWritePlacements, canWritePrivate, canResetRegion, canResetPrivate } = status;
+  const {
+    handleVisibilityChange,
+    handleReorder,
+    handleMoveItem,
+    handleLimitChange,
+    handleVariantChange,
+    handleOverviewVisibilityChange,
+    handleOverviewReorder,
+    handleOverviewMoveItem,
+    handleResetRegion,
+    handlePrivateVisibilityChange,
+    handleResetPrivateSavedPrompts,
+  } = edits;
+
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ id: string; pos: "before" | "after" } | null>(null);
+
+  const dismiss = useCallback(() => setRegionPopover(null), [setRegionPopover]);
+  const regionPopoverCoords = useRegionPopoverPosition({
+    regionPopover,
+    regionPopoverRef,
+    onDismiss: dismiss,
+    effectiveScale,
+    fullscreen,
+    inspectorOpen,
+  });
+
+  const popoverIsPrivate = regionPopover?.regionId === COMPOSER_SAVED_PROMPTS_REGION;
+  const popoverResolved = !popoverIsPrivate && regionPopover ? regionsById.get(regionPopover.regionId) : undefined;
+  const popoverCanRender = Boolean(regionPopover && (popoverIsPrivate || popoverResolved) && typeof document !== "undefined");
+
+  if (!popoverCanRender || !regionPopover) return null;
+
+  const title = popoverIsPrivate
+    ? t("settings-ui-layout.slot_composer_saved_prompts")
+    : t(popoverResolved!.region.titleKey);
+  const iconName = popoverIsPrivate ? "spark" : popoverResolved!.region.icon;
+  const isModified = popoverIsPrivate ? privateResolved.modified : popoverResolved!.modified;
+  const canResetPopover = popoverIsPrivate ? canResetPrivate : canResetRegion(popoverResolved!);
+
+  const limitRegion = !popoverIsPrivate ? popoverResolved!.region : undefined;
+  const limitVal = !popoverIsPrivate ? popoverResolved!.limit : undefined;
+  const limitOptions = limitRegion?.limitConfig?.options ?? [];
+  const limitIdx = limitVal !== undefined ? limitOptions.indexOf(limitVal) : -1;
+  const limitEditable = Boolean(
+    limitRegion?.limitConfig && !popoverIsPrivate && canWritePlacements && popoverResolved!.hubBacked,
+  );
+
+  const offeredVariants = !popoverIsPrivate ? popoverResolved!.offeredVariants : [];
+  const showVariantsControl = Boolean(
+    !popoverIsPrivate && popoverResolved!.region.variants.length > 1 && offeredVariants.length > 0,
+  );
+
+  const navOrderedPages = [
+    ...navArrangement.top,
+    ...navArrangement.groups.flatMap((g) => g.pages),
+    ...navArrangement.more,
+  ];
+
+  return createPortal(
+    <div
+      ref={regionPopoverRef}
+      className="uil-region-popover"
+      data-testid="uil-region-popover"
+      data-popover-region={regionPopover.regionId}
+      role="dialog"
+      aria-label={title}
+      style={
+        regionPopoverCoords
+          ? { left: regionPopoverCoords.left, top: regionPopoverCoords.top }
+          : { left: 12, top: 12, visibility: "hidden" }
+      }
+    >
+      <div className="uil-rpop-head">
+        <div className="uil-rpop-title-wrap">
+          <Icon name={iconName} size={14} stroke={1.9} className="shrink-0 text-ink-2" />
+          <h3 className="uil-rpop-title" title={title}>
+            {title}
+          </h3>
+          {popoverIsPrivate && (
+            <span className="uil-private-badge uil-rpop-private-badge">
+              {t("settings-ui-layout.private_owner_badge", { assistant: assistantName })}
+            </span>
+          )}
+          {isModified && (
+            <span className="uil-modified-dot" title={t("settings-ui-layout.feed_modified_badge")} />
+          )}
+        </div>
+        <div className="uil-rpop-actions">
+          {!fullscreen ? (
+            <button
+              type="button"
+              className="uil-rpop-full-btn"
+              data-testid="uil-region-popover-full"
+              onClick={() => focusRegion(regionPopover.regionId, { scrollFeed: true })}
+            >
+              <span>{t("settings-ui-layout.popover_full_settings")}</span>
+              <Icon name="cornerDownRight" size={11} stroke={2} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="uil-rpop-full-btn"
+              data-testid="uil-region-popover-full"
+              onClick={() => {
+                setRegionPopover(null);
+                setInspectorOpen(true);
+              }}
+            >
+              <span>{t("settings-ui-layout.popover_open_inspector")}</span>
+              <Icon name="sidebar" size={11} stroke={1.9} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="uil-rpop-reset-btn"
+            data-testid="uil-region-popover-reset"
+            disabled={!canResetPopover}
+            onClick={() => {
+              if (popoverIsPrivate) handleResetPrivateSavedPrompts();
+              else if (popoverResolved) handleResetRegion(popoverResolved);
+            }}
+          >
+            {t("settings-ui-layout.reset_slot")}
+          </button>
+          <button
+            type="button"
+            className="uil-float-close"
+            data-testid="uil-region-popover-close"
+            aria-label={t("settings-ui-layout.popover_close")}
+            onClick={dismiss}
+          >
+            <Icon name="x" size={12} stroke={2.1} />
+          </button>
+        </div>
+      </div>
+
+      {/* High-frequency region-level controls (display limit / server-offered style variants) */}
+      {!popoverIsPrivate && popoverResolved && (limitRegion?.limitConfig || showVariantsControl) && (
+        <div className="uil-rpop-controls">
+          {limitRegion?.limitConfig && limitVal !== undefined && (
+            <div className="uil-rpop-control-row" data-testid="uil-rpop-limit">
+              <span className="uil-rpop-control-label">{t(limitRegion.limitConfig.labelKey)}</span>
+              <div className="uil-stepper" role="group" aria-label={t(limitRegion.limitConfig.labelKey)}>
+                <button
+                  type="button"
+                  className="uil-step-btn"
+                  data-rpop-limit-step="dec"
+                  aria-label={t("settings-ui-layout.limit_dec")}
+                  disabled={!limitEditable || limitIdx <= 0}
+                  onClick={() => {
+                    if (!limitEditable || limitIdx <= 0) return;
+                    handleLimitChange(limitRegion, limitOptions[limitIdx - 1]!);
+                  }}
+                >
+                  <Icon name="minus" size={11} stroke={2.2} />
+                </button>
+                <span className="uil-step-val" data-rpop-limit-value={String(limitVal)}>
+                  {formatLimitTextFor(limitRegion, limitVal)}
+                </span>
+                <button
+                  type="button"
+                  className="uil-step-btn"
+                  data-rpop-limit-step="inc"
+                  aria-label={t("settings-ui-layout.limit_inc")}
+                  disabled={!limitEditable || limitIdx < 0 || limitIdx >= limitOptions.length - 1}
+                  onClick={() => {
+                    if (!limitEditable || limitIdx < 0 || limitIdx >= limitOptions.length - 1) return;
+                    handleLimitChange(limitRegion, limitOptions[limitIdx + 1]!);
+                  }}
+                >
+                  <Icon name="plus" size={11} stroke={2.2} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {showVariantsControl && (
+            <div className="uil-rpop-control-row" data-testid="uil-rpop-variants">
+              <span className="uil-rpop-control-label">{t("settings-ui-layout.style_section")}</span>
+              <div className="uil-seg uil-seg-compact" role="group" aria-label={t("settings-ui-layout.style_section")}>
+                {popoverResolved.region.variants.map((v) => {
+                  const selected = popoverResolved.variant === v.id;
+                  const selectable =
+                    canWritePlacements &&
+                    (v.id === "default" ? offeredVariants.length > 0 : offeredVariants.includes(v.id));
+                  return (
+                    <button
+                      key={v.id}
+                      type="button"
+                      className="uil-seg-btn"
+                      data-rpop-variant={v.id}
+                      disabled={!selectable && !selected}
+                      aria-pressed={selected}
+                      title={t(v.descKey)}
+                      onClick={() => {
+                        if (!selectable) return;
+                        handleVariantChange(popoverResolved.region, v.id);
+                      }}
+                    >
+                      {t(v.titleKey)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Scrollable compact entry list */}
+      <div className="uil-rpop-body" data-testid="uil-rpop-list">
+        {popoverIsPrivate ? (
+          privateResolved.items.length === 0 ? (
+            <p className="uil-rpop-empty">
+              {t("settings-ui-layout.private_empty", { assistant: assistantName })}
+            </p>
+          ) : (
+            <div className="uil-rpop-rows" role="list">
+              {privateResolved.items.map((entry) => {
+                const displayLabel = entry.name ? `/${entry.name}` : t("settings-ui-layout.private_loading_prompt");
+                return (
+                  <div
+                    key={entry.id}
+                    role="listitem"
+                    className="uil-rpop-row"
+                    data-rpop-row={entry.id}
+                    data-entry-source={entry.source}
+                  >
+                    <div className="uil-rpop-row-main" title={entry.text || displayLabel}>
+                      <Icon name="spark" size={13} stroke={1.85} className="shrink-0 text-ink-2" />
+                      <span className="uil-rpop-row-name">{displayLabel}</span>
+                    </div>
+                    <div
+                      className="uil-seg uil-seg-compact"
+                      data-disabled={!canWritePrivate ? "true" : undefined}
+                      role="group"
+                      aria-label={displayLabel}
+                    >
+                      {PRIVATE_MODES.map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className="uil-seg-btn"
+                          disabled={!canWritePrivate}
+                          data-rpop-vis={`${entry.id}:${mode}`}
+                          aria-pressed={entry.visibility === mode}
+                          onClick={() => handlePrivateVisibilityChange(entry, mode)}
+                        >
+                          {t(`settings-ui-layout.vis_${mode}`)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : popoverResolved!.region.containerKind === "grouped_nav" ? (
+          <div className="uil-rpop-rows" role="list">
+            {navOrderedPages.map((page) => (
+              <div key={page.k} role="listitem" className="uil-rpop-row" data-rpop-nav-row={page.k}>
+                <div className="uil-rpop-row-main" title={page.label}>
+                  <Icon name={page.icon} size={13} stroke={1.85} className="shrink-0 text-ink-2" />
+                  <span className="uil-rpop-row-name">{page.label}</span>
+                </div>
+                <select
+                  className="uil-group-select"
+                  data-rpop-group-select={page.k}
+                  aria-label={`${page.label} · ${t("settings-ui-layout.nav_move_group_aria")}`}
+                  value={navPageGroupOf(page.k)}
+                  onChange={(e) => handlePlaceNavPage(page.k, { to: e.target.value })}
+                >
+                  {navGroupOptions.map((opt) => (
+                    <option key={opt.id || "__top__"} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ))}
+          </div>
+        ) : popoverResolved!.items.length === 0 ? (
+          <p className="uil-rpop-empty">{t(popoverResolved!.region.descKey)}</p>
+        ) : (
+          <div className="uil-rpop-rows" role="list">
+            {(() => {
+              const isOverviewCards = popoverResolved!.region.containerKind === "overview_cards";
+              const popoverOrder: readonly string[] = isOverviewCards
+                ? popoverResolved!.items.map((e) => e.item.id)
+                : reorderableOrderOf(popoverResolved!).order;
+              const showReorderInPopover =
+                popoverResolved!.region.id === "core/message.process-blocks" ||
+                popoverResolved!.region.id === "core/conversation.task-tray" ||
+                popoverResolved!.region.id === "core/composer.status-bar";
+              return popoverResolved!.items.map((entry) => {
+                const { item, visibility, source } = entry;
+                const canEditRow = isOverviewCards
+                  ? true
+                  : canWritePlacements && (source === "live" || source === "adoptable");
+                const modes = visibilityModesFor(popoverResolved!.region);
+                const orderIdx = popoverOrder.indexOf(item.id);
+                const canReorderRow =
+                  showReorderInPopover &&
+                  !item.hostProtected &&
+                  (isOverviewCards || (canWritePlacements && (source === "live" || source === "adoptable"))) &&
+                  popoverOrder.length > 1 &&
+                  orderIdx >= 0;
+                const isDraggingRow = dragId === item.id;
+                const dropPosRow = dropTarget?.id === item.id ? dropTarget.pos : undefined;
+                return (
+                  <div
+                    key={item.id}
+                    role="listitem"
+                    draggable={canReorderRow}
+                    className="uil-rpop-row"
+                    data-rpop-row={item.id}
+                    data-entry-source={source}
+                    data-dragging={isDraggingRow ? "true" : undefined}
+                    data-drop-pos={dropPosRow}
+                    onDragStart={(e) => {
+                      if (!canReorderRow) return;
+                      setDragId(item.id);
+                      e.dataTransfer.effectAllowed = "move";
+                      e.dataTransfer.setData("text/plain", item.id);
+                    }}
+                    onDragOver={(e) => {
+                      if (!canReorderRow || !dragId || dragId === item.id) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pos: "before" | "after" = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+                      setDropTarget((prev) => (prev && prev.id === item.id && prev.pos === pos ? prev : { id: item.id, pos }));
+                    }}
+                    onDrop={(e) => {
+                      if (!canReorderRow) return;
+                      e.preventDefault();
+                      const sourceId = dragId || e.dataTransfer.getData("text/plain");
+                      if (sourceId && sourceId !== item.id) {
+                        if (isOverviewCards) handleOverviewMoveItem(sourceId, item.id, dropPosRow ?? "before");
+                        else handleMoveItem(popoverResolved!, sourceId, item.id, dropPosRow ?? "before");
+                      }
+                      setDragId(null);
+                      setDropTarget(null);
+                    }}
+                    onDragEnd={() => {
+                      setDragId(null);
+                      setDropTarget(null);
+                    }}
+                  >
+                    <div className="uil-rpop-row-main" title={t(item.descKey)}>
+                      {showReorderInPopover && (
+                        <span className="uil-rpop-grip" aria-hidden="true">
+                          <Icon name="grip" size={11} />
+                        </span>
+                      )}
+                      <Icon name={item.icon} size={13} stroke={1.85} className="shrink-0 text-ink-2" />
+                      <span className="uil-rpop-row-name">{t(item.titleKey)}</span>
+                      {source === "adoptable" && visibility === "hidden" && (
+                        <span className="uil-new-dot" title={t("settings-ui-layout.default_hidden_hint")}>
+                          {t("settings-ui-layout.new_badge")}
+                        </span>
+                      )}
+                    </div>
+                    <div className="uil-rpop-row-controls">
+                      {showReorderInPopover && (
+                        <div className="uil-rpop-move-group">
+                          <button
+                            type="button"
+                            className="uil-rpop-move-btn"
+                            data-rpop-move={`${item.id}:up`}
+                            aria-label={t("settings-ui-layout.move_up")}
+                            disabled={!canReorderRow || orderIdx <= 0}
+                            onClick={() =>
+                              isOverviewCards
+                                ? handleOverviewReorder(item.id, -1)
+                                : handleReorder(popoverResolved!, item.id, -1)
+                            }
+                          >
+                            <Icon name="arrowUp" size={11} stroke={2.1} />
+                          </button>
+                          <button
+                            type="button"
+                            className="uil-rpop-move-btn"
+                            data-rpop-move={`${item.id}:down`}
+                            aria-label={t("settings-ui-layout.move_down")}
+                            disabled={!canReorderRow || orderIdx >= popoverOrder.length - 1}
+                            onClick={() =>
+                              isOverviewCards
+                                ? handleOverviewReorder(item.id, 1)
+                                : handleReorder(popoverResolved!, item.id, 1)
+                            }
+                          >
+                            <Icon name="arrowDown" size={11} stroke={2.1} />
+                          </button>
+                        </div>
+                      )}
+                      {source === "protected" || item.visibilityLocked ? (
+                        <span
+                          className="uil-lock-pill"
+                          data-visibility-locked={item.visibilityLocked ? "true" : undefined}
+                          title={t(item.protectedReasonKey ?? "settings-ui-layout.protected_float_hint")}
+                        >
+                          <Icon name="lock" size={11} />
+                          <span>{t("settings-ui-layout.protected_short")}</span>
+                        </span>
+                      ) : (
+                        <div
+                          className="uil-seg uil-seg-compact"
+                          data-disabled={!canEditRow ? "true" : undefined}
+                          role="group"
+                          aria-label={t(item.titleKey)}
+                        >
+                          {modes.map((mode) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              className="uil-seg-btn"
+                              disabled={!canEditRow}
+                              data-rpop-vis={`${item.id}:${mode}`}
+                              aria-pressed={visibility === mode}
+                              onClick={() => {
+                                if (isOverviewCards) handleOverviewVisibilityChange(item.id, mode);
+                                else handleVisibilityChange(popoverResolved!.region, entry, mode);
+                              }}
+                            >
+                              {visibilityLabelFor(popoverResolved!.region, mode)}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              });
+            })()}
+          </div>
+        )}
+      </div>
+    </div>,
+    document.body,
+  );
+}
