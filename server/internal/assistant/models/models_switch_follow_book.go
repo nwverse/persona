@@ -118,8 +118,9 @@ func (c *Component) markFollowDefaults(ctx context.Context, conversations map[st
 	})
 }
 
-// dropFollowMark takes conversation sid's mark away: a model was picked for it again.
-func (c *Component) dropFollowMark(ctx context.Context, sid string) {
+// DropFollowMark takes conversation sid's mark away: a model was picked for it again, in the pick book or, for a
+// conversation switched to another agent, on its segment.
+func (c *Component) DropFollowMark(ctx context.Context, sid string) {
 	if marks, ok := c.followMarks(ctx); !ok || marks[sid] == (followMark{}) {
 		return
 	}
