@@ -1,4 +1,4 @@
-package assistant
+package remoteimagehttp
 
 import (
 	"encoding/json"
@@ -10,20 +10,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/remoteimage"
 )
+
+// The roles as handler.go names them (assistantwire.RoleHeader).
+const roleFull, roleExtension = "full", "extension"
 
 // The remote image route (#9473): full devices only, addresses refused before anything is fetched, every refusal a
 // code with a sentence, a picture answered so that nothing runs or sniffs it.
 func TestRemoteImageRoute(t *testing.T) {
-	s := newTestService(t, newFakeHub())
+	images := remoteimage.New(remoteimage.Options{CacheDir: t.TempDir()})
+	mux := http.NewServeMux()
+	Routes(func(pattern string, handler http.HandlerFunc) { mux.Handle(pattern, handler) }, images, t.Logf)
 	get := func(role, addr string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodGet, "/api/v1/remote-image?size=512&url="+url.QueryEscape(addr), nil)
 		if role != "" {
-			r.Header.Set(RoleHeader, role)
+			r.Header.Set(assistantwire.RoleHeader, role)
 		}
 		w := httptest.NewRecorder()
-		s.ServeHTTP(w, r)
+		mux.ServeHTTP(w, r)
 		return w
 	}
 	codeOf := func(w *httptest.ResponseRecorder) string {
@@ -87,12 +93,10 @@ func TestRemoteImageAnswers(t *testing.T) {
 
 // manager.json's remote_images.doh (#9550): the default when it names none, off when empty, else what it names.
 func TestRemoteImageDoHFromManagerConfig(t *testing.T) {
-	s := newTestService(t, newFakeHub())
-	if got := s.remoteImageDoH(); got != remoteimage.DefaultDoH {
+	if got := DoH(""); got != remoteimage.DefaultDoH {
 		t.Fatalf("no manager.json: %q, want the default", got)
 	}
 	file := filepath.Join(t.TempDir(), "manager.json")
-	s.repositoryConfig = file
 	for body, want := range map[string]string{
 		`{}`:                           remoteimage.DefaultDoH,
 		`{"remote_images":{}}`:         remoteimage.DefaultDoH,
@@ -102,7 +106,7 @@ func TestRemoteImageDoHFromManagerConfig(t *testing.T) {
 		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := s.remoteImageDoH(); got != want {
+		if got := DoH(file); got != want {
 			t.Errorf("%s: %q, want %q", body, got, want)
 		}
 	}

@@ -403,6 +403,9 @@ def ui_placements():
         ):
             for key, definition in members.items():
                 yield definition, f"{c['name']}.{side}.{key}", c[side][key]
+    for case in cases("ui-placements/entry-presentation.json"):
+        yield "UIPlacementRecommendation", f"{case['name']}.input.recommendation", case["input"]["recommendation"]
+        yield "UIPlacementPatch", f"{case['name']}.input.patch", case["input"]["patch"]
 
 
 SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
@@ -652,6 +655,24 @@ class WireSchema(unittest.TestCase):
             raw = case["input"]
             with self.subTest(scope=raw):
                 self.assertEqual(re.fullmatch(scope["pattern"], raw) is not None, case["valid"])
+
+    def test_ui_placement_entry_presentation(self):
+        docs = wire_schemas()
+        name = "ui-placements.schema.json"
+        defs = docs[name]["$defs"]
+        validator = ext.Validator(docs)
+        sample = cases("ui-placements/entry-presentation.json")[0]["input"]
+        choice = sample["recommendation"]["entry_choices"][0]
+        for key in ("scope", "region_id", "id"):
+            with self.subTest(missing=key):
+                incomplete = {field: value for field, value in choice.items() if field != key}
+                self.assertTrue(validator.errors(defs["UIPlacementEntryChoices"], incomplete, name))
+        for tag, field in (("set_slot", "slot"), ("set_entry_variant", "variant")):
+            with self.subTest(op=tag):
+                operation = {"op": tag, "target": {key: choice[key] for key in ("scope", "region_id", "id")}}
+                self.assertTrue(validator.errors(defs["UIPlacementOp"], operation, name))
+                self.assertTrue(validator.errors(defs["UIPlacementOp"], operation | {field: ""}, name))
+                self.assertEqual(validator.errors(defs["UIPlacementOp"], operation | {field: "future-mode"}, name), [])
 
     def test_places_carry_the_list_counts(self):
         for where, c in domain_cases("todo-counts"):

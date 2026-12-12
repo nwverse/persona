@@ -76,14 +76,14 @@ func (c *Component) usageRows(ctx context.Context, window assistantwire.Capabili
 
 func summarizeUsage(reply assistantwire.CapabilityUsage, scene toolfold.Scene, rows map[capabilityKey]dailyRow, catalog Catalog,
 	p pins, declared func(string) toolfold.Sensitivity, now time.Time) assistantwire.CapabilityUsage {
-	compactMain := scene == toolfold.SceneMain && catalog.sotaMain
+	compactSurface := catalog.compactSurface(scene)
 	var compact compactProjection
 	var sizes map[string]int
 	var definitions map[string]proto.Tool
 	var states, defaultStates map[string]assistantwire.CapabilityLoadingState
 	var visibility assistantwire.ToolVisibilityDecision
-	if compactMain {
-		compact = catalog.projectSOTAMain(p, declared, now)
+	if compactSurface {
+		compact = catalog.projectSOTASurface(scene, p, declared, now)
 		sizes, definitions, visibility = compact.sizes, compact.definitions, compact.visibility
 		reply.EagerContextBytes, reply.RecommendedBudgetBytes = compact.state.UsedBytes(), compact.state.BudgetBytes()
 		reply.BudgetProjection = &compact.budget
@@ -137,7 +137,7 @@ func summarizeUsage(reply assistantwire.CapabilityUsage, scene toolfold.Scene, r
 			if visibility.Mode != assistantwire.ToolVisibilityFailClosed {
 				name := compat.MCPToolIdentity(key.name)
 				allowed := visibility.Allows(name)
-				if compactMain {
+				if compactSurface {
 					allowed = foldadapt.SOTAVisibilityAllows(visibility, name)
 				}
 				item.Visibility = assistantwire.CapabilityVisibilityDisabled
@@ -145,7 +145,7 @@ func summarizeUsage(reply assistantwire.CapabilityUsage, scene toolfold.Scene, r
 					item.Visibility = assistantwire.CapabilityVisibilityAllowed
 				}
 			}
-			if compactMain {
+			if compactSurface {
 				item = compact.describeTool(item, declared, total.CallsTotal)
 			} else {
 				item.EffectiveState = cmp.Or(states[key.name], assistantwire.CapabilityStateExcluded)

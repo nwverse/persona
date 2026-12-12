@@ -12,7 +12,7 @@ import (
 // launcher and model it already runs (Service.resolveSendModel). The main conversation, the supervisors and a scheduled
 // task's conversation follow Model configuration on every message; a conversation in this book does too, until a model
 // is picked for it again (UpdateModelPick drops its mark). A conversation whose defaults run another kind of agent is
-// never marked: it keeps its own agent.
+// marked only when assistant.follow_defaults_across_agents is on (follow_handoff.go); otherwise it keeps its own agent.
 
 // FollowDefaultsKey is the book's key in the manager's settings: session id → where and when it was marked.
 const FollowDefaultsKey = "assistant.follow_defaults"

@@ -118,7 +118,8 @@ func validateEagerTools(changes []assistantwire.CapabilityPin, sensitivity func(
 		name := change.Name
 		authority := toolfold.SOTAAuthority(name)
 		isAdapter := authority != name
-		compact := isAdapter && current().sotaMain && (change.Scene == "*" || change.Scene == toolfold.SceneMain.Name())
+		scene, _ := toolfold.ParseScene(change.Scene)
+		compact := isAdapter && (current().compactSurface(scene) || (change.Scene == "*" && current().sotaMain))
 		classified := toolfold.SensitivityOf(name, declared())
 		if compact {
 			classified = toolfold.SOTASensitivityOf(name, declared())

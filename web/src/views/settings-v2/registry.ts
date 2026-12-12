@@ -11,6 +11,7 @@ import {
   type SettingsCategoryId,
 } from "../../lib/settings/compat-routes";
 import type { IconName } from "../../ui/icons";
+import { ASSISTANT_TOKEN_SPEED_KEY } from "../../lib/assistant-token-speed";
 import { SURFACE_STYLE_KEY, TEXT_SIZE_KEY, UI_PRESET_KEY } from "../../ui/look";
 import { searchSettings } from "../settings/search";
 
@@ -187,6 +188,7 @@ export function detectModifiedCategories(
     if (read(SURFACE_STYLE_KEY) && read(SURFACE_STYLE_KEY) !== "default") modified.add("appearance");
     if (read(UI_PRESET_KEY) && read(UI_PRESET_KEY) !== "default") modified.add("appearance");
     if (read(TEXT_SIZE_KEY) && read(TEXT_SIZE_KEY) !== "standard") modified.add("appearance");
+    if (read(ASSISTANT_TOKEN_SPEED_KEY) === "1" || read(ASSISTANT_TOKEN_SPEED_KEY) === "true") modified.add("appearance");
     if (read("persona.settings.scroll-mode") === "1") modified.add("appearance");
     if (read("persona.language") && read("persona.language") !== "system") modified.add("general");
     if (read("persona.startPage")) modified.add("general");
