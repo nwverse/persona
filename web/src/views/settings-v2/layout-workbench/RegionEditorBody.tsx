@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { t } from "../../../i18n";
 import { Icon } from "../../../ui/icons";
-import type { ResolvedWorkbenchItem, ResolvedWorkbenchRegion } from "../interface-layout-model";
+import { supportsWorkbenchReorder, type ResolvedWorkbenchItem, type ResolvedWorkbenchRegion } from "../interface-layout-model";
 import { SidebarPagesEditor } from "./SidebarPagesEditor";
 import type { WorkbenchController } from "./useWorkbenchController";
 import {
@@ -21,6 +21,54 @@ export interface RegionEditorBodyProps {
   controller: WorkbenchController;
 }
 
+export function RegionLimitStepper({ resolved, controller, popover = false }: {
+  resolved: ResolvedWorkbenchRegion;
+  controller: WorkbenchController;
+  popover?: boolean;
+}) {
+  const { region, limit, hubBacked, liveEntryIds } = resolved;
+  if (!region.limitConfig) return null;
+  const { options, labelKey } = region.limitConfig;
+  const header = region.id === "core/conversation.header";
+  const automatic = header && limit === undefined && !liveEntryIds.length;
+  const editable = controller.status.canWritePlacements && hubBacked && !automatic;
+  const lower = options.findLast((option) => limit === undefined || option < limit);
+  const higher = options.find((option) => limit !== undefined && option > limit);
+  const value = limit ?? (automatic ? "auto" : "unlimited");
+  const label = automatic ? t("execution.automatic")
+    : limit === undefined ? t("settings-ui-layout.limit_unlimited")
+    : header && limit === 0 ? `${t("settings-ui-layout.limit_all_items")} → ${t("settings-ui-layout.nav_group_more")} (0)`
+    : formatLimitTextFor(region, limit);
+
+  const step = (direction: "dec" | "inc", next: number | undefined) => (
+    <button
+      type="button"
+      className="uil-step-btn"
+      data-limit-step={popover ? undefined : direction}
+      data-slot-limit-step={popover ? undefined : `${region.id}:${direction}`}
+      data-rpop-limit-step={popover ? direction : undefined}
+      aria-label={t(`settings-ui-layout.limit_${direction}`)}
+      disabled={!editable || next === undefined}
+      onClick={() => {
+        if (next === undefined) return;
+        if (!popover) controller.navigation.syncCanvasToRegion(region.id);
+        controller.edits.handleLimitChange(region, next);
+      }}
+    >
+      <Icon name={direction === "dec" ? "minus" : "plus"} size={11} stroke={2.2} />
+    </button>
+  );
+  return (
+    <div className="uil-stepper" role="group" aria-label={t(labelKey)}>
+      {step("dec", lower)}
+      <span className="uil-step-val whitespace-nowrap" data-limit-value={popover ? undefined : value} data-rpop-limit-value={popover ? value : undefined}>
+        {label}
+      </span>
+      {step("inc", higher)}
+    </div>
+  );
+}
+
 export function RegionEditorBody({
   resolved,
   compact,
@@ -35,7 +83,6 @@ export function RegionEditorBody({
     handleVisibilityChange,
     handleReorder,
     handleMoveItem,
-    handleLimitChange,
     handleVariantChange,
     handleOverviewVisibilityChange,
     handleOverviewReorder,
@@ -45,19 +92,7 @@ export function RegionEditorBody({
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; pos: "before" | "after" } | null>(null);
 
-  const { region, items, limit, variant, offeredVariants, hubBacked } = resolved;
-
-  const limitOptions = region.limitConfig?.options ?? [];
-  const limitIdx = limit !== undefined ? limitOptions.indexOf(limit) : -1;
-  const limitEditable = canWritePlacements && hubBacked && Boolean(region.limitConfig);
-
-  const stepLimit = (delta: -1 | 1) => {
-    if (!limitEditable || limitIdx < 0) return;
-    const nextIdx = limitIdx + delta;
-    if (nextIdx < 0 || nextIdx >= limitOptions.length) return;
-    syncCanvasToRegion(region.id);
-    handleLimitChange(region, limitOptions[nextIdx]!);
-  };
+  const { region, items, variant, offeredVariants } = resolved;
 
   const hiddenCount = items.filter((e) => e.visibility === "hidden").length;
   const showOnlyHidden = onlyHidden || (compact && deckFilter === "hidden");
@@ -65,6 +100,7 @@ export function RegionEditorBody({
   const modes = visibilityModesFor(region);
 
   const isOverviewCards = region.containerKind === "overview_cards";
+  const supportsReorder = supportsWorkbenchReorder(region.id);
   const reorderableCount = isOverviewCards
     ? items.length
     : items.filter((e) => !e.item.hostProtected && (e.source === "live" || e.source === "adoptable")).length;
@@ -76,7 +112,7 @@ export function RegionEditorBody({
     const isAdoptable = source === "adoptable";
     const isDraggable = isOverviewCards
       ? items.length > 1
-      : (isLive || isAdoptable) && canWritePlacements && reorderableCount > 1;
+      : supportsReorder && (isLive || isAdoptable) && canWritePlacements && reorderableCount > 1;
     const isDragging = dragId === item.id;
     const dropPos = dropTarget?.id === item.id ? dropTarget.pos : undefined;
     const canEditRow = isOverviewCards ? true : canWritePlacements && (isLive || isAdoptable);
@@ -125,7 +161,7 @@ export function RegionEditorBody({
       >
         {/* Column 1: Drag handle + Icon + Concise Name */}
         <div className="uil-linear-main" title={t(item.descKey)}>
-          <button
+          {supportsReorder && <button
             type="button"
             className="uil-drag-handle"
             disabled={!isDraggable}
@@ -147,7 +183,7 @@ export function RegionEditorBody({
             }}
           >
             <Icon name="grip" size={12} />
-          </button>
+          </button>}
           <span className="uil-linear-icon">
             <Icon name={item.icon} size={14} stroke={1.85} />
           </span>
@@ -262,36 +298,10 @@ export function RegionEditorBody({
       )}
 
       {/* Compact single-row display limit stepper */}
-      {!onlyHidden && region.limitConfig && limit !== undefined && (
+      {!onlyHidden && region.limitConfig && (
         <div className="uil-limit-row" data-testid={compact ? "uil-limit-control" : `uil-limit-${region.id}`}>
           <span className="uil-limit-row-label">{t(region.limitConfig.labelKey)}</span>
-          <div className="uil-stepper" role="group" aria-label={t(region.limitConfig.labelKey)}>
-            <button
-              type="button"
-              className="uil-step-btn"
-              data-limit-step="dec"
-              data-slot-limit-step={`${region.id}:dec`}
-              aria-label={t("settings-ui-layout.limit_dec")}
-              disabled={!limitEditable || limitIdx <= 0}
-              onClick={() => stepLimit(-1)}
-            >
-              <Icon name="minus" size={11} stroke={2.2} />
-            </button>
-            <span className="uil-step-val" data-limit-value={String(limit)}>
-              {formatLimitTextFor(region, limit)}
-            </span>
-            <button
-              type="button"
-              className="uil-step-btn"
-              data-limit-step="inc"
-              data-slot-limit-step={`${region.id}:inc`}
-              aria-label={t("settings-ui-layout.limit_inc")}
-              disabled={!limitEditable || limitIdx < 0 || limitIdx >= limitOptions.length - 1}
-              onClick={() => stepLimit(1)}
-            >
-              <Icon name="plus" size={11} stroke={2.2} />
-            </button>
-          </div>
+          <RegionLimitStepper resolved={resolved} controller={controller} />
         </div>
       )}
 

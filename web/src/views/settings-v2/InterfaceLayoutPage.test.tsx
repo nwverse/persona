@@ -1712,6 +1712,71 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     assertValidWireOp(patches[0].operations[0]!);
   });
 
+  it("shows automatic placement for a bundled header with no accepted actions or limit", async () => {
+    const snapshot = makeSnapshot();
+    snapshot.layout.baseline = [];
+    await seedLivePlacements(snapshot);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    const card = host.querySelector<HTMLElement>('[data-feed-slot="core/conversation.header"]')!;
+    expect(card.querySelector("[data-limit-value]")?.textContent).toBe("Automatic");
+    expect(card.querySelector("[data-limit-step]:enabled")).toBeNull();
+  });
+
+  it.each([[0, "All → More (0)"], [undefined, "Unlimited"], [3, "3"]] as const)(
+    "shows the actual header limit %s in both editors", async (limit, label) => {
+      const snapshot = makeSnapshot({ withSecondEntry: true });
+      snapshot.layout.baseline[0]!.limit = limit;
+      const { patches } = await seedLivePlacements(snapshot);
+      await act(async () => root.render(<InterfaceLayoutPage />));
+      await flush();
+      const card = host.querySelector<HTMLElement>('[data-feed-slot="core/conversation.header"]')!;
+      expect(card.querySelector("[data-limit-value]")?.textContent).toBe(label);
+      await act(async () => host.querySelector<HTMLElement>('[data-uil-slot="core/conversation.header"]')!.click());
+      await flush();
+      expect(document.querySelector("[data-rpop-limit-value]")?.textContent).toBe(label);
+      const step = limit === 0 ? "inc" : "dec";
+      await act(async () => document.querySelector<HTMLButtonElement>(`[data-rpop-limit-step="${step}"]`)!.click());
+      await flush();
+      expect(patches[0]?.operations).toEqual([expect.objectContaining({ op: "set_limit", limit: limit === undefined ? 6 : 2 })]);
+    },
+  );
+
+  it("keeps chat chrome visibility editable without offering cross-host moves", async () => {
+    const snapshot = makeSnapshot();
+    const region_id = uIPlacementRegionID("core/conversation.chrome");
+    const rail = uIPlacementID("core/conversation.nav-rail");
+    const topics = uIPlacementID("core/conversation.topics-bar");
+    const goal = uIPlacementID("core/conversation.goal-bar");
+    const bucket: UIPlacementBucket = {
+      region_id, scope: uIPlacementScope("global"),
+      entries: [rail, topics].map((id) => ({ id, visibility: "pinned", binding: { hosts: ["web"] } })),
+    };
+    snapshot.layout.baseline.push(bucket);
+    snapshot.layout.overrides.push({ region_id, scope: uIPlacementScope("web:regular"), order: [topics, rail] });
+    snapshot.recommendation.baseline.push({ ...bucket, entries: [
+      ...bucket.entries!, { id: goal, visibility: "pinned", binding: { hosts: ["web"] } },
+    ] });
+    const chrome = WORKBENCH_REGIONS.find((region) => region.id === region_id)!;
+    const resolved = resolveWorkbenchRegion(chrome, snapshot, uIPlacementScope("web:regular"), "regular");
+    expect(resolved.region.containerKind).toBe("content_surface");
+    const { patches } = await seedLivePlacements(snapshot);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    const card = host.querySelector<HTMLElement>(`[data-feed-slot="${region_id}"]`)!;
+    expect(card.querySelector('[draggable="true"], .uil-drag-handle')).toBeNull();
+    expect(card.querySelector<HTMLElement>("[data-deck-row]")?.dataset.deckRow).toBe(rail);
+    expect(buildReorderOps(region_id, [rail, topics], topics, rail)).toEqual([]);
+    expect(buildAdoptAndReorderOps(snapshot, region_id, [rail, topics, goal], [goal], goal, rail)).toEqual([]);
+    await act(async () => host.querySelector<HTMLElement>(`[data-uil-slot="${region_id}"]`)!.click());
+    await flush();
+    const popover = document.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
+    expect(popover.querySelector('[draggable="true"], [data-rpop-move], .uil-rpop-grip')).toBeNull();
+    await act(async () => popover.querySelector<HTMLButtonElement>(`[data-rpop-vis="${rail}:hidden"]`)!.click());
+    await flush();
+    expect(patches[0]?.operations).toEqual([expect.objectContaining({ op: "set_visibility", visibility: "hidden" })]);
+  });
+
   async function openHeaderQuickEdit() {
     const snap = makeSnapshot({
       withSecondEntry: true,
