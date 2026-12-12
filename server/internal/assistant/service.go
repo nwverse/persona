@@ -693,7 +693,7 @@ func New(o Options) *Service {
 	s.toolVisibilityRoutes()
 	s.capabilityRoutes()
 	settings.ToolSurfaceRoutes(s.handle, s)
-	s.startPresetRoutes()
+	s.models().StartPresetRoutes()
 	s.startDefaultsRoutes()    // start_defaults_routes.go
 	s.machineResourcesRoutes() // machine_resources_routes.go
 	s.placementRoutes()        // placement_queue.go
@@ -772,7 +772,7 @@ func New(o Options) *Service {
 	s.models().ModelProfileRoutes()
 	s.models().LauncherRoutes()
 	s.models().MachineLauncherRoutes()
-	s.workSessionStartRoutes()
+	s.models().WorkSessionStartRoutes()
 	s.models().LauncherQuotaRoutes()
 	s.models().ProviderProbeRoutes()
 	s.models().ProviderCatalogRoutes()
