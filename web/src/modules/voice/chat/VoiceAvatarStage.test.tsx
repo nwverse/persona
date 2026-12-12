@@ -233,6 +233,30 @@ describe("VoiceAvatarStage", () => {
     expect(q("voice-avatar-stage")!.getAttribute("data-avatar-compact")).toBe("true");
   });
 
+  it("finds the chat page's column and cover around its stage host", () => {
+    // as ChatView draws them: [data-chat-call] > (conversation > stage host), column, cover
+    const call = document.createElement("div");
+    call.setAttribute("data-chat-call", "");
+    const column = document.createElement("div");
+    const pageTop = document.createElement("div");
+    const pageSide = document.createElement("div");
+    pageSide.setAttribute("data-chat-stage-side", "");
+    const pageCover = document.createElement("div");
+    pageCover.setAttribute("data-chat-stage-cover", "");
+    column.append(pageTop);
+    call.append(column, pageSide, pageCover);
+    document.body.append(call);
+    const c = makeCall();
+    snap.value = { ...LIVE };
+    renderStage(c, { host: pageTop, visible: true, narrow: false });
+    expect(pageSide.contains(q("voice-avatar-stage"))).toBe(true);
+    snap.value = { ...LIVE, avatarMode: "full" };
+    renderStage(c, { host: pageTop, visible: true, narrow: false });
+    expect(pageCover.contains(q("voice-avatar-stage"))).toBe(true);
+    act(() => root.render(<></>));
+    call.remove();
+  });
+
   it("draws over the conversation where the page has no column or cover", () => {
     const call = makeCall();
     snap.value = { ...LIVE };

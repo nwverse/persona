@@ -2,10 +2,20 @@
 // three-way switch (VoiceBar.tsx): the mode shown, where it is drawn, and the page's state that decides both (a narrow
 // page, a card or keyboard needing room, reduced motion, the tab seen). The layout maths itself is ../avatar-layout.ts.
 import { useEffect, useRef, useState } from "react";
-import { useChatStageHost } from "../../../core/ChatSlots";
+import { useChatStageHost, type ChatStageHost } from "../../../core/ChatSlots";
 import { NARROW, useMedia } from "../../../lib/viewport";
 import { avatarPlace, shownAvatarMode, type AvatarDisplayMode, type AvatarPlace } from "../avatar-layout";
 import type { VoiceConversation, VoiceSnapshot } from "../conversation";
+
+/** The column beside the conversation and the layer over it: the host's own, else the chat page's around `host`
+ *  (ChatView.tsx draws them in `[data-chat-call]`, core/ChatSlots.tsx). */
+export function stageHosts(stage: ChatStageHost): { side: HTMLDivElement | null; cover: HTMLDivElement | null } {
+  const call = stage.host?.closest("[data-chat-call]");
+  return {
+    side: stage.side ?? call?.querySelector<HTMLDivElement>(":scope > [data-chat-stage-side]") ?? null,
+    cover: stage.cover ?? call?.querySelector<HTMLDivElement>(":scope > [data-chat-stage-cover]") ?? null,
+  };
+}
 
 /** Follows `prefers-reduced-motion`; `call` re-checks whether its video is wanted at each change. */
 export function useReducedMotion(call: VoiceConversation | null): boolean {
@@ -72,6 +82,7 @@ export function useAvatarView(call: VoiceConversation | null, snap: VoiceSnapsho
   const needsRoom = Boolean(stage.compact) || (narrow && kbOpen);
   let place = avatarPlace(mode, narrow, needsRoom);
   // a page without the places beside or over its conversation draws the stage over it
-  if ((place === "cover" && !stage.cover) || (place === "side" && !stage.side)) place = "banner";
+  const { side, cover } = stageHosts(stage);
+  if ((place === "cover" && !cover) || (place === "side" && !side)) place = "banner";
   return { available, mode, place, narrow, needsRoom, reducedMotion, posterURL };
 }

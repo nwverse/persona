@@ -23,7 +23,7 @@ import type { OrbPhase } from "../bar-line";
 import { useVoiceSnapshot } from "../calls";
 import type { VoiceConversation, VoiceSnapshot } from "../conversation";
 import { AvatarPicture, useElementSize } from "./AvatarPoster";
-import { useAvatarView } from "./avatar-view";
+import { stageHosts, useAvatarView } from "./avatar-view";
 
 function usePageVisible(): boolean {
   const [visible, setVisible] = useState(() =>
@@ -137,19 +137,20 @@ export function VoiceAvatarStage({ call, phase, statusText }: {
     "data-avatar-poster": snap.avatarPosterState,
   };
 
-  if (place === "cover" && stage.cover) {
+  const { side, cover } = stageHosts(stage);
+  if (place === "cover" && cover) {
     return createPortal(
       <div {...common} className="absolute inset-0 bg-page transition-opacity duration-200 ease-out starting:opacity-0 motion-reduce:transition-none">
         {picture(fillPicture, "w-[44%] max-w-[220px]")}
         {/* the call's bar floats over the picture's foot: a soft shade under it keeps the picture's edge calm there */}
         <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-40 bg-gradient-to-t from-black/25 to-transparent dark:from-black/45" />
       </div>,
-      stage.cover,
+      cover,
     );
   }
 
-  if (place === "side" && stage.side) {
-    return <SideColumn common={common} area={stage.side.parentElement} snap={snap} into={stage.side}>{picture(fillPicture, "w-[56%] max-w-[168px]")}</SideColumn>;
+  if (place === "side" && side) {
+    return <SideColumn common={common} area={side.parentElement} snap={snap} into={side}>{picture(fillPicture, "w-[56%] max-w-[168px]")}</SideColumn>;
   }
 
   const banner = (

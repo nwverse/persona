@@ -2633,9 +2633,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const composerAction = useComposerAction(slotPage);
   const chatBar = useChatBar(slotPage);
   const [stageEl, setStageEl] = useState<HTMLDivElement | null>(null);
-  // a live call's avatar beside the conversation, or over it with the dock floating on top (VoiceAvatarStage.tsx)
-  const [stageSide, setStageSide] = useState<HTMLDivElement | null>(null);
-  const [stageCover, setStageCover] = useState<HTMLDivElement | null>(null);
   // a module's bar in the composer's place (a live voice call): the composer and the Assistant's action rows give way
   const takeover = chatBar.taken;
   // Ctrl/⌘+Enter in the box: the queue panel's Send now (QueuePanel.tsx), after the message is queued
@@ -4386,8 +4383,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     setScrollTop(sc, sc.scrollHeight);
   }, [setScrollTop]);
   const stageHost = useMemo(
-    () => ({ host: stageEl, side: stageSide, cover: stageCover, visible: view === "chat", compact: stageCompact, narrow: compactDock, syncScroll: syncStageScroll }),
-    [stageEl, stageSide, stageCover, view, stageCompact, compactDock, syncStageScroll],
+    () => ({ host: stageEl, visible: view === "chat", compact: stageCompact, narrow: compactDock, syncScroll: syncStageScroll }),
+    [stageEl, view, stageCompact, compactDock, syncStageScroll],
   );
 
   const page = (
@@ -5003,8 +5000,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         </div>
       </div>
       </div>
-      <div ref={setStageSide} data-chat-stage-side className="flex min-h-0 shrink-0 empty:hidden" />
-      <div ref={setStageCover} data-chat-stage-cover className="absolute inset-0 z-20 empty:hidden" />
+      <div data-chat-stage-side className="flex min-h-0 shrink-0 empty:hidden" />
+      <div data-chat-stage-cover className="absolute inset-0 z-20 empty:hidden" />
       </div>
       </ViewLayer>
       </ChatStageContext.Provider>
