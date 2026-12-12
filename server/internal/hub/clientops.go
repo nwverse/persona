@@ -158,10 +158,11 @@ func normalizedOpParams(raw []byte) any {
 }
 
 type clientOpWriter struct {
-	header http.Header
-	status int
-	body   bytes.Buffer
-	lang   i18n.Lang
+	header               http.Header
+	status               int
+	body                 bytes.Buffer
+	lang                 i18n.Lang
+	managerNotDispatched bool // set by the Hub's relay, never by a manager's response body
 }
 
 func (w *clientOpWriter) Header() http.Header { return w.header }
@@ -229,7 +230,11 @@ func assistantStartOpIDSupported(ctx context.Context) bool {
 	return ok
 }
 
-func clientOpRetryFor(ctx context.Context, kind string, body []byte) bool {
+func clientOpRetryFor(ctx context.Context, kind string, capture *clientOpWriter) bool {
+	if conversationGroupOpKindIs(kind) {
+		return capture.managerNotDispatched
+	}
+	body := capture.body.Bytes()
 	if !clientOpRetry(kind, body) {
 		return false
 	}
@@ -266,7 +271,7 @@ func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id s
 	capture := &clientOpWriter{header: make(http.Header), lang: i18n.OfWriter(w)}
 	next(capture, r)
 	capture.WriteHeader(http.StatusOK)
-	state = clientOpState(capture.status, capture.body.Bytes())
+	state = clientOpState(kind, capture.status, capture.body.Bytes())
 	saved := clientOpResult{Status: capture.status, Body: capture.body.Bytes(), ContentType: capture.header.Get("Content-Type")}
 	if kind == todoAnswerOp || kind == todoRouteOp { // read as its final todo_send_state is (todo_receipts.go)
 		state = todoReceiptState(capture.status, capture.body.Bytes())
@@ -274,7 +279,7 @@ func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id s
 	}
 	result, _ = json.Marshal(saved)
 	var err error
-	if f, ok := h.store.(clientOpForgetter); ok && clientOpRetryFor(r.Context(), kind, saved.Body) {
+	if f, ok := h.store.(clientOpForgetter); ok && clientOpRetryFor(r.Context(), kind, capture) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err = f.ForgetClientOp(ctx, id)
 		cancel()
@@ -298,7 +303,7 @@ func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id s
 	writeClientOpResultForKind(w, kind, saved)
 }
 
-func clientOpState(status int, body []byte) string {
+func clientOpState(kind string, status int, body []byte) string {
 	var reply struct {
 		Delivered string `json:"delivered"`
 	}
@@ -309,7 +314,8 @@ func clientOpState(status int, body []byte) string {
 	if status >= 200 && status < 300 {
 		return "done"
 	}
-	if status == http.StatusBadRequest || status == http.StatusConflict {
+	if status == http.StatusBadRequest || status == http.StatusConflict ||
+		conversationGroupOpKindIs(kind) && (status == http.StatusNotFound || status == http.StatusGone) {
 		return "failed"
 	}
 	return "unknown"

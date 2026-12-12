@@ -91,6 +91,42 @@ func TestConversationGroupsAtomicNoOpAndRefusals(t *testing.T) {
 		t.Fatalf("saved empty groups = %#v", got)
 	}
 }
+func TestConversationGroupsFirstCreate(t *testing.T) {
+	st := new(g.Store) // no saved profile, filters, or group list
+	n := g.Inventory("mac")
+	s := manager(st, n, n.Fleet())
+	read := new(g.Trace).Do(t, s, http.MethodGet, g.Root, "", http.StatusOK)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(read.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	groups, capable := fields["conversation_groups"], fields["conversation_groups_conditional"]
+	t.Logf("GET %s: %d conversation_groups=%s conversation_groups_conditional=%s", g.Root, read.Code, groups, capable)
+	if string(capable) != "true" || string(groups) != "[]" {
+		t.Error("an empty capable manager must return a usable first-write snapshot")
+	}
+	const list = `"conversation_groups":` + g.Planning
+	for _, expected := range []string{"", `,"expected_conversation_groups":null`} {
+		body := `{` + list + expected + `}`
+		p := new(g.Trace)
+		refused := p.Do(t, s, http.MethodPut, g.Groups, body, http.StatusBadRequest)
+		p.WantCAS(t, 0, nil)
+		t.Logf("PUT %s %s: %d %s; CAS calls=%d", g.Groups, body, refused.Code, refused.Body, p.Calls)
+	}
+	if rev, found, err := st.SettingWithRevision(t.Context(), settings.ProfileKey, new(json.RawMessage)); err != nil || found || rev != 0 {
+		t.Fatalf("read or refused first write materialized a profile: found=%v rev=%d err=%v", found, rev, err)
+	}
+	body := `{` + list + `,"expected_conversation_groups":[]}`
+	p := new(g.Trace)
+	out := p.Do(t, s, http.MethodPut, g.Groups, body, http.StatusOK)
+	var answer w.ConversationGroupAnswer
+	saved := profile(t, st).ConversationGroups
+	if err := json.Unmarshal(out.Body.Bytes(), &answer); err != nil || !answer.OK || !answer.Changed || p.Calls != 1 || g.JSON(t, saved) != g.Planning || !slices.Equal(view(t, s, "").Groups, saved) {
+		t.Fatalf("first create: response=%s CAS calls=%d saved=%v", out.Body, p.Calls, saved)
+	}
+	t.Logf("PUT %s %s: %d %s; CAS calls=%d saved=%s", g.Groups, body, out.Code, out.Body, p.Calls, g.JSON(t, saved))
+}
+
 func TestConversationGroupsAtomicExpectedSnapshot(t *testing.T) {
 	st := new(g.Store)
 	s := atomicManager(t, st)

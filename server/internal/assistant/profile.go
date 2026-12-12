@@ -635,9 +635,6 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 	}
 	v.attentionDigest = digest
 	if write.Store() == nil {
-		if save != nil {
-			return Settings{}, errors.New("no database on this hub")
-		}
 		b.mu.Lock()
 		if b.cached != nil {
 			v = *b.cached
@@ -671,6 +668,9 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 		if err != nil {
 			return Settings{}, err
 		}
+	} else if save != nil {
+		// A storeless manager can reject an invalid edit, but cannot commit its side rows.
+		return Settings{}, errors.New("no database on this hub")
 	}
 	b.mu.Lock()
 	b.cached, b.at = &v, time.Now()
@@ -1628,6 +1628,10 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		SupervisionTriage:              v.supervisionTriageOn(),
 		PromptContextDedup:             v.promptContextDedupOn(),
 		NextSuggestions:                v.NextSuggestions != nil && *v.NextSuggestions}
+	if out.ConversationGroupsConditional && out.ConversationGroups == nil {
+		// An empty writable snapshot is [] on the wire. Leave the unset list in the stored profile alone.
+		out.ConversationGroups = []assistantwire.ConversationGroup{}
+	}
 	if d, ok := s.device(ctx, v.MachineID); ok {
 		out.Cwd = s.spaceCwd(ctx, d, sp)
 	}

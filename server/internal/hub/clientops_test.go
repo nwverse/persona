@@ -150,18 +150,23 @@ func TestClientOps(t *testing.T) {
 		t.Fatalf("different digest = %d %s, executions = %d", w.Code, w.Body.String(), calls.Load())
 	}
 	for _, tc := range []struct {
+		kind   string
 		status int
 		body   string
 		state  string
 	}{
-		{400, `{"error":"invalid"}`, "failed"},
-		{409, `{"code":"input_draft","delivered":"none"}`, "failed"},
-		{502, `{"delivered":"unknown"}`, "unknown"},
-		{409, `{"delivered":"unknown"}`, "unknown"},
-		{503, `{}`, "unknown"},
+		{"message", 400, `{"error":"invalid"}`, "failed"},
+		{"message", 409, `{"code":"input_draft","delivered":"none"}`, "failed"},
+		{"message", 502, `{"delivered":"unknown"}`, "unknown"},
+		{"message", 409, `{"delivered":"unknown"}`, "unknown"},
+		{"message", 503, `{}`, "unknown"},
+		{"message", 404, `{}`, "unknown"},
+		{"message", 410, `{"delivered":"none"}`, "unknown"},
+		{conversationGroupOp, 404, `{"delivered":"unknown"}`, "unknown"},
+		{conversationGroupOp, 410, `{"delivered":"yes"}`, "unknown"},
 	} {
-		if got := clientOpState(tc.status, []byte(tc.body)); got != tc.state {
-			t.Errorf("state(%d, %s) = %s", tc.status, tc.body, got)
+		if got := clientOpState(tc.kind, tc.status, []byte(tc.body)); got != tc.state {
+			t.Errorf("%s state(%d, %s) = %s, want %s", tc.kind, tc.status, tc.body, got, tc.state)
 		}
 	}
 }

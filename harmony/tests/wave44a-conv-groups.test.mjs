@@ -193,6 +193,36 @@ test('null or invalid snapshots cannot enable a write; a reply for another manag
   assert.deepEqual(f.state.calls, []);
 });
 
+test('the sidebar can create its first group without a chat; incomplete and legacy profiles stay read-only', async t => {
+  for (const [shape, profile, editable] of [
+    ['empty', { conversation_groups: [], conversation_groups_conditional: true }, true],
+    ['missing', { conversation_groups_conditional: true }, false],
+    ['null', { conversation_groups: null, conversation_groups_conditional: true }, false],
+    ['legacy filters', { conversation_tag_filters: ['Legacy'] }, false],
+    ['no conditional writes', { conversation_groups: [], conversation_groups_conditional: false }, false]
+  ]) await t.test(shape, async t => {
+    const { actions, owner, snapshot, state } = await fixture([], profile);
+    const action = snapshot(); // the shell supplies this to its new-group menu item
+    assert.equal(!!action, editable);
+    if (!action) {
+      assert.deepEqual(actions.groups, profile.conversation_tag_filters ? [group('Legacy')] : []);
+      assert.equal(await actions.create({ owner, groups: [] }, 'planning', 'blue'), 'request_updated');
+      assert.deepEqual(state.calls, []);
+      t.diagnostic(`profile=${JSON.stringify(profile)}; editable=false; writes=${state.calls.length}`);
+      return;
+    }
+    Object.assign(new NewConversationGroupItem(), { actions, action, current: () => true }).openNew();
+    const panel = Object.assign(new ConversationGroupEditorSheet(), { actions, target: actions.editor });
+    panel.aboutToAppear(); panel.name = 'planning'; await panel.submit();
+    assert.equal(panel.error, ''); assert.equal(actions.editor, undefined);
+    assert.deepEqual(state.calls.map(c => [c.method, c.path, c.body]), [
+      ['PUT', listPath, { conversation_groups: [group('planning')], expected_conversation_groups: [] }]
+    ]);
+    assert.deepEqual(actions.groups, [group('planning')]);
+    t.diagnostic(`profile=${JSON.stringify(profile)}; ${JSON.stringify(state.calls[0].body)}; groups=${JSON.stringify(actions.groups)}`);
+  });
+});
+
 test('every group route passes its exact snapshot, manager and own stable v4 ID through the real repository and journal', async () => {
   const { client, actions, target, snapshot } = await fixture();
   const calls = [], values = new Map();

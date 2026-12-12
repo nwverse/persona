@@ -34,9 +34,11 @@ func conversationGroupOpKind(pattern string) string {
 func (h *Hub) conversationGroupWrite(kind string, by ownerOf) http.HandlerFunc {
 	receipt := h.withClientOp(kind, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Persona-Op-Id") != "" {
-			// Once claimed, the manager must finish even if the app drops its HTTP response. The saved result is the
-			// authoritative answer for the next request with this operation id.
+			// The app disconnecting does not cancel the write. Losing the manager's reply after dispatch is a
+			// different failure: keep the unknown outcome, since the manager may already have committed.
 			r = r.WithContext(context.WithoutCancel(r.Context()))
+			h.forwardSend(w, r, managerOfContext(r))
+			return
 		}
 		h.forwardHTTP(w, r, managerOfContext(r))
 	})
