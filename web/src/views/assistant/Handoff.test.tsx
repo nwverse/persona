@@ -216,9 +216,9 @@ describe("hand-off cards", () => {
       body: { reason: "handover", wake: "active" },
     };
     await act(async () => root.render(<HandoffFeedRun items={[carried]} />));
-    await settle();
-    await settle();
     act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
+    await settle();
+    await settle();
     const list = host.querySelector<HTMLElement>("[data-handoff-group-list]")!;
     expect(list.textContent).toContain(t("assistant-tasks.handoff_gone"));
   });

@@ -156,7 +156,7 @@ struct DispatchHandoffCard: View {
         let missingSync = MissingTodoSync(
             loaded: todoStore.readAt != nil,
             syncedWriteSeq: todoStore.syncedWriteSeq,
-            refreshing: todoStore.loading || todoStore.pushing,
+            refreshing: todoStore.loading,
             legacyRefetchDone: missingID.map { todoStore.legacyRefetchDone.contains($0) } ?? false,
             legacyElapsed: missingID.map { todoStore.missingElapsed($0) } ?? 0
         )
