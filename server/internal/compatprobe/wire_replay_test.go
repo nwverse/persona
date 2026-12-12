@@ -2,7 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +13,9 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // wireCorpusFiles are the recorded corpora, one per release (wire_corpus_test.go says how to record one).
@@ -75,6 +81,9 @@ func TestWireCorpusReplay(t *testing.T) {
 		t.Fatalf("no recorded wire corpus (%s): %v", wireCorpusFiles, err)
 	}
 	today := wireCorpus()
+	if !slices.Contains(files, "testdata/wire-corpus-v0.16.0.json") {
+		t.Fatal("missing v0.16.0 client corpus")
+	}
 	for _, file := range files {
 		release := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(file), "wire-corpus-"), ".json")
 		raw, err := os.ReadFile(file)
@@ -84,6 +93,9 @@ func TestWireCorpusReplay(t *testing.T) {
 		var recorded map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &recorded); err != nil {
 			t.Fatalf("%s: %v", file, err)
+		}
+		if release == "v0.16.0" {
+			t.Run(release+"/app", func(t *testing.T) { replayApp(t, recorded) })
 		}
 		names := make([]string, 0, len(recorded))
 		for name := range recorded {
@@ -106,6 +118,45 @@ func TestWireCorpusReplay(t *testing.T) {
 				replayWireMessage(t, release, name, value, recorded[name])
 			})
 		}
+	}
+}
+
+func replayApp(t *testing.T, frames map[string]json.RawMessage) {
+	t.Helper()
+	var client struct {
+		Type, Platform, Version string
+		Features                []string
+		Protocol                int `json:"client_protocol"`
+	}
+	var hello struct {
+		Type     string
+		Protocol int
+		Features []string
+		Version  string `json:"server_version"`
+		Minimum  int    `json:"min_client_protocol"`
+	}
+	var conflict struct{ Code, Error string }
+	decode := func(name string, value any) {
+		if err := json.Unmarshal(frames[name], value); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		delete(frames, name)
+	}
+	decode("app.client_hello", &client)
+	decode("app.hello", &hello)
+	if client.Type != "client_hello" || client.Platform != "web" || client.Version == "" || client.Protocol != 0 ||
+		hello.Type != "hello" || hello.Version != "v0.16.0" || hello.Protocol != 1 || hello.Minimum != 0 ||
+		!slices.Contains(client.Features, "managers") || !slices.Contains(hello.Features, "locale") {
+		t.Fatalf("incompatible legacy handshake: %+v / %+v", client, hello)
+	}
+	replayWireMessage(t, hello.Version, "app.read_settings", proto.ReadSettingsResponse{}, frames["app.read_settings"])
+	delete(frames, "app.read_settings")
+	decode("app.update_conflict", &conflict)
+	response := httptest.NewRecorder()
+	apierr.Write(response, http.StatusConflict, errors.New(conflict.Error))
+	var current struct{ Code, Error string }
+	if err := json.Unmarshal(response.Body.Bytes(), &current); err != nil || conflict.Error == "" || current != conflict {
+		t.Fatalf("update refusal changed: %+v -> %s", conflict, response.Body)
 	}
 }
 
