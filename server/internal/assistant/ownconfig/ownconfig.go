@@ -251,6 +251,7 @@ func (c Config) Over(h assistantwire.Hello) assistantwire.Hello {
 		h.Models.AI = *c.AI
 	}
 	if in := c.Inbox; in != nil {
+		// Keep explicit triage configuration distinct from the global AI fallback and preserve an older hub's choice.
 		if in.TriageAI != nil {
 			h.Models.TriageAI = in.TriageAI
 		}

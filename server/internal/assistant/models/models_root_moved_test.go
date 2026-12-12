@@ -109,7 +109,7 @@ func TestDelegateModel(t *testing.T) {
 		s := newTestService(t, f)
 		ctx := context.Background()
 		b, err := s.ResolveModel(ctx, "agent.delegate")
-		if err != nil || b.Model != tc.want || b.Provider != "legacy.triage" {
+		if err != nil || b.Model != tc.want || b.Provider != "legacy.kb" {
 			t.Fatalf("%s: agent.delegate %+v %v, want %s", tc.triage, b, err, tc.want)
 		}
 		if b, _ := s.ResolveModel(ctx, "agent.triage"); b.Model != tc.triage {
@@ -120,14 +120,14 @@ func TestDelegateModel(t *testing.T) {
 			t.Fatalf("%s: settings show %+v %v", tc.triage, p, err)
 		}
 		// "Inherited From" says what it runs on: the triage's connection, and the model actually on it.
-		if want := "跟「信息筛选」同一个接入（Persona 服务器分拣 API），模型 " + tc.want; p.InheritedFrom != want {
+		if want := "跟「信息筛选」同一个接入（Persona 服务器知识 API），模型 " + tc.want; p.InheritedFrom != want {
 			t.Fatalf("%s: inherited from %q, want %q", tc.triage, p.InheritedFrom, want)
 		}
 		setModel(t, s, "agent.delegate", assistantwire.ModelBinding{Model: "claude-sonnet-5-5"})
 		if b, _ := s.ResolveModel(ctx, "agent.delegate"); b.Model != "claude-sonnet-5-5" {
 			t.Fatalf("the user's pick: %+v", b)
 		}
-		if p, _ := s.ModelPurpose(ctx, "agent.delegate", s.ModelProviders(ctx)); p.InheritedFrom != "跟「信息筛选」同一个接入（Persona 服务器分拣 API）" {
+		if p, _ := s.ModelPurpose(ctx, "agent.delegate", s.ModelProviders(ctx)); p.InheritedFrom != "跟「信息筛选」同一个接入（Persona 服务器知识 API）" {
 			t.Fatalf("%s: a model of the user's: inherited from %q", tc.triage, p.InheritedFrom)
 		}
 		setModel(t, s, "agent.delegate", assistantwire.ModelBinding{Provider: "launcher.claude", Model: "claude-sonnet-5-5"})
@@ -392,7 +392,7 @@ func TestModelProfilesInheritedOverridesAndValidation(t *testing.T) {
 		api       string
 		wantError bool
 	}{
-		{"inherited model", assistantwire.ModelBinding{Model: "test-selected"}, assistantwire.ModelBinding{Provider: "legacy.triage", Model: "test-selected"}, "responses", false},
+		{"inherited model", assistantwire.ModelBinding{Model: "test-selected"}, assistantwire.ModelBinding{Model: "test-selected"}, "responses", false},
 		{"inherited effort", assistantwire.ModelBinding{Effort: "high"}, assistantwire.ModelBinding{Effort: "high"}, "responses", false},
 		{"messages effort", assistantwire.ModelBinding{Effort: "high"}, assistantwire.ModelBinding{Effort: "high"}, "messages", false},
 		{"chat effort", assistantwire.ModelBinding{Effort: "high"}, assistantwire.ModelBinding{Effort: "high"}, "chat", false},

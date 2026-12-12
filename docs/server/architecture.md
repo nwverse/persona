@@ -1645,11 +1645,12 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   component exports no function or constant only those tests use. The tests that need no root production code are
   the component's own.
 - **The logical history component** is `assistant/logicalhistory` (#7891): a logical conversation's history read
-  across its segments (its pages, single items and images, user-input index and handoff, each checked against a
-  switch that moved them) and the branches a rewind or an edit leaves (the snapshot taken before a rewind reaches the
-  node, the versions laid over `session.items`, an archived item a client still asks for, the feed cards a branch
-  hides, and the branch route), `logical_history.go` and `conversation_branches.go` moved with the codemod
-  (`server/scripts/assistant_extract/logicalhistory.map` has the replay command). Its book (the edit groups a send
+  across its segments (its pages, single items and images, user-input index, user-input previews, window of items
+  around a position and handoff, each checked against a switch that moved them) and the branches a rewind or an edit
+  leaves (the snapshot taken before a rewind reaches the node, the versions laid over `session.items`, an archived
+  item a client still asks for, the feed cards a branch hides, and the branch route), `logical_history.go` and
+  `conversation_branches.go` moved with the codemod (`server/scripts/assistant_extract/logicalhistory.map` has the
+  replay command; the navigation reads followed later, in their own entry below). Its book (the edit groups a send
   names for a while, and the branches kept in memory without a database) is the component's; the root reaches it
   through `s.logicalHistory()` (`logicalhistory_wire.go`), which makes it on first use in the `Service`'s own
   `branches` field, so the move adds no field. Its `Host` names no root type: the hub, the physical devices and the
@@ -2236,6 +2237,56 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the database ones included, are its own, on a fixture with the parts of the root's database kit they use; the root's
   `owndb_test.go` keeps that kit, which its other tests share, and the second database's name test, which reads
   `ownDatabaseName` through `hooks.go` because the legacy name it checks is registered for that path only.
+- **The calls going on now** are `assistant/livecalls` (#7891, #21320): which of the owner's devices is on a call, the
+  conversation it talks in and since when (`docs/assistant/voice.md` "Calls going on now"), with the registry's routes
+  (the list, the voice extension's reports and ends, another device's end), the review meeting's call the urgent calls
+  register, and the sweep that tells the apps of a call no longer reported. `live_calls.go` moved with the codemod
+  (`server/scripts/assistant_extract/livecalls.map` has the replay command and the hand edits). Its one state is the
+  registry: the `Service`'s `calls` keeps its name, its type being the root's alias of the component's `Calls`, which
+  `New` is handed, so the `Service` gains no field and `service.go` is not edited. The root makes it at each use through
+  `s.liveCallsOf()` (`livecalls_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`). Beyond those, the
+  `Host` asks only for the apps' `live_calls` message, which the root's adapter builds and sends with the receiver `s`,
+  where the hub's `TestBroadcastTypes` reads it; a device's name is the hub's `devices.describe`, through `AppCall`.
+  `service.go` and `urgentcall_wire.go` compile unchanged through one-line forwarders in the wire file. The root's
+  `TestLiveReviewCall` answers a review call through the urgent calls' state route on a whole `Service` and reads the
+  registry through `hooks.go`; the registry and the routes are the component's own tests, on a `platformtest.FakeBase`.
+- **The saved places** are `assistant/savedplaces` (#7891, #1598): the places the user names (home, the office) with
+  their coordinates and reminder radius, kept in the manager's settings (`assistant.places`), the routes the app adds,
+  changes and deletes them with (`/api/v1/assistant/places`), and the `list_places` and `save_place` tools
+  (`docs/apple/phone-tools.md` "Saved places"). `places.go` moved with the codemod
+  (`server/scripts/assistant_extract/savedplaces.map` has the replay command and the hand edits). Its one state is the
+  book under which one change at a time reads, changes and writes the places: the `Service`'s `placeBook` keeps its
+  name, its type being the root's alias of the component's `Book`, which `New` is handed, so the `Service` gains no
+  field and `service.go` is not edited. The root makes it at each use through `s.savedPlaces()`
+  (`savedplaces_wire.go`), and its `Host` is `platform.Base` and `platform.Routes` and nothing else, so the adapter
+  holds no `*Service`. `service.go` and `tools.go` compile unchanged through one-line forwarders in the wire file. The
+  root's integration tests run the tools through `tools.go`'s dispatch, and reach the bound on the places and the book
+  each use takes through `hooks.go`; the routes' tests, and the book each change holds, are the component's own tests,
+  on a `platformtest.FakeBase`.
+- **An existing Lark /agent conversation following its purpose's model** is `assistant/larkagentmodel` (#7891): before
+  each new input to such a conversation it applies the Lark /agent purpose's binding when the conversation's execution
+  stays the same, and otherwise queues one automatic first-turn switch onto the purpose's launcher in the conversation
+  switch book, behind which the input waits. `models_lark_agent_existing.go` moved with the codemod
+  (`server/scripts/assistant_extract/larkagentmodel.map` has the replay command, which runs after the commit that
+  prepared the root's side, and the hand edits). It holds no state, so the root makes it at each use through
+  `s.larkAgentModel()` (`larkagentmodel_wire.go`, with its `Host` over `platform.Base`) and the `Service` gains no
+  field. Its `Host` asks in narrow words: whether a conversation is a Lark /agent one and whether its origin is the
+  unified larkx channel's (two reads of the origin book under its lock, which stay in the wire file), the execution
+  identity the node resolves for a launcher and whether it prepares a segment (rather than the logical switch's
+  target), what a conversation runs on now and the agent a session row runs (`logical_switch.go`'s, not copied), and
+  the models, the switch book and the logical send's model step. `start.go` and `logical_calls.go` compile unchanged,
+  through one-line forwarders and a constant in the wire file. The root's tests of it send through a whole `Service`
+  (the model and conversation switch rigs), one of them queuing the switch through `hooks.go`; the component's own
+  tests hold its decisions to a `platformtest.FakeBase`.
+- **Logical history's navigation reads** (#7891): a logical conversation's user-input previews and its window of
+  items around a position, each read across the conversation's segments (`logical_navigation.go`), moved into
+  `assistant/logicalhistory` as `navigation.go` with the codemod (`server/scripts/assistant_extract/lognav.map` has
+  the replay command and the hand edits). The component's `Call` already took both methods but handed them back to the
+  root through its `Host`; it now answers them itself, so the `Host` loses those two methods and gains none: the reads
+  ask for a missing transcript and an unwritten segment through the answers it already had (`logical_devices.go`'s,
+  not copied). No wire file, `Service` field or forwarder comes with it. The root's `logical_navigation_test.go` reads
+  across segments through a whole `Service`; the component's own test holds the requests' refusals to a
+  `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

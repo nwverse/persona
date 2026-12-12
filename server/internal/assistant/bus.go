@@ -250,7 +250,8 @@ func NewBusHub(o BusOptions) *BusHub {
 	}
 	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityFeedTail,
 		assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
-		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, devicewire.CapabilityTerminalOutput)
+		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityModelOverrideWrites,
+		devicewire.CapabilityTerminalOutput)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
 		svc := b.service()
 		var pages *views.Component // nil before the assistant is made: the pages are offered anyway (views/pages_ui.go)
@@ -397,15 +398,19 @@ func (b *BusHub) onHello(res json.RawMessage) error {
 		svc.invalidateDevicesList()
 	}
 	keep := func() { h = b.storeHello(h) }
-	keepHello := func() {
-		if svc == nil {
-			keep()
-		} else {
-			svc.refreshToolVisibility(ctx, func() bool { return true }, keep)
+	if svc == nil {
+		keep()
+	} else {
+		svc.refreshToolVisibility(ctx, func() bool { return true }, keep)
+		// Migrate against the merged config before the first request or background loop can use it.
+		migrationCtx, cancel := context.WithTimeout(ctx, bus.HelloTimeout)
+		err := svc.models().MigrateTriageInheritance(migrationCtx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("migrate inbox triage model inheritance: %w", err)
 		}
-		b.markHelloed()
 	}
-	keepHello()
+	b.markHelloed()
 	// The outbox waits until what follows has reported the manager's state on this connection (its extensions, its
 	// cards): a card's push needs the card, an extension's live update the extension (outbox.go).
 	reported := b.newReport()

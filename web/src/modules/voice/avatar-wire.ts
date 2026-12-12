@@ -44,12 +44,19 @@ export interface VoiceAvatarReady {
   state: VoiceAvatarState;
   token: string;
   reason?: string;
+  /** The avatar's poster version while the extension has one (docs/assistant/voice.md 5.13 "Poster"). */
+  poster?: string;
 }
 
 export interface VoiceAvatarStatus {
   state: VoiceAvatarState;
   reason?: string;
+  /** The current poster version; absent: none. A change of poster alone repeats the state. */
+  poster?: string;
 }
+
+/** Path after the extension's root that serves the avatar's poster (`GET …/avatar/poster`). */
+export const AVATAR_POSTER_PATH = "avatar/poster";
 
 /** Position on the current avatar session's shared timeline (microseconds, monotonic per track). */
 export interface AvatarMediaStamp {
