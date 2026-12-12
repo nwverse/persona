@@ -192,6 +192,7 @@ if [ -n "${SITE_ONLY:-}" ]; then
   case "$SLOT" in a|b) ;; *) echo "unexpected served dl/SLOT: $SLOT" >&2; exit 1 ;; esac
   while read -r _ name; do
     case "$name" in */*|""|.*) echo "unexpected name in the served SHA256SUMS: $name" >&2; exit 1 ;; esac
+    if [ "$name" = deployed-commits.txt ]; then get "dl/$name" "$OUT/dl/$name"; fi
   done < "$OUT/dl/SHA256SUMS"
   HAS_CORE=""
   core_status="$(curl -sSL --retry 5 --retry-delay 3 --max-time 60 "$PERSONA_PUBLISH_URL/dl/core-latest.json" -o "$OUT/dl/core-latest.json" -w '%{http_code}')" \
@@ -258,7 +259,27 @@ mkdir -p "$OUT/bin"
 # The web client goes into the binary (server/internal/hub/webdist, embedded); the placeholder stays.
 WEBDIST=server/internal/hub/webdist
 cleanup() { find "$WEBDIST" -mindepth 1 ! -name README.md -exec rm -rf {} + 2>/dev/null || true; }
-trap cleanup EXIT
+history_tmp=""
+history_overlay=""
+history_asset=""
+cleanup_build() {
+  cleanup
+  if [ -n "$history_tmp" ]; then rm -rf -- "$history_tmp"; fi
+}
+trap cleanup_build EXIT
+if [ -n "${PERSONA_RELEASE_REPOSITORY:-}" ]; then
+  if [ "$STAMP" != "$COMMIT" ] || [ "$COMMIT" != "${PERSONA_RELEASE_COMMIT:-$COMMIT}" ]; then
+    echo "GitHub release history requires the clean release commit" >&2
+    exit 1
+  fi
+  history_asset=deployed-commits.txt
+  # The first release with history can be installed by a Hub that predates the new asset.
+  # Compile the same bytes into that release without editing the source tree.
+  history_tmp="$(mktemp -d "${TMPDIR:-/tmp}/persona-release-history.XXXXXX")"
+  history_overlay="$history_tmp/overlay.json"
+  python3 scripts/deploy/deployed_commits.py --commit "$COMMIT" --repo "$PERSONA_RELEASE_REPOSITORY" \
+    --no-open-prs --out "$OUT/bin/$history_asset" --go-overlay "$history_overlay"
+fi
 # The public registry, whatever this machine's npm is set to: package-lock.json resolves there, and a mirror can miss
 # a package (2026-11-06 one lacked elkjs and the release stopped here).
 NPM_REGISTRY="${PERSONA_NPM_REGISTRY:-https://registry.npmjs.org/}"
@@ -293,7 +314,7 @@ LDFLAGS="-s -w -X main.version=$VERSION -X main.channel=release -X main.build=$B
 # constants it may skip. The ts_omit_ tags leave out the tailscale.com features persona never uses.
 TAGS="$(cat server/build-tags.txt)"
 for t in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
-  (cd server && GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go build -tags "$TAGS" -trimpath -ldflags "$LDFLAGS" \
+  (cd server && GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go build -tags "$TAGS" ${history_overlay:+"-overlay=$history_overlay"} -trimpath -ldflags "$LDFLAGS" \
     -o "../$OUT/bin/personad-${t%/*}-${t#*/}" ./cmd/personad)
   (cd server && GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go build -tags "$TAGS" -trimpath -ldflags "$LDFLAGS" \
     -o "../$OUT/bin/persona-link-${t%/*}-${t#*/}" ./cmd/persona-link)
@@ -317,7 +338,9 @@ for t in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
   # The hub's and the manager's own programs (docs/server/server.md "Programs"): the same code as personad's hub and
   # manager commands, each without the other's.
   for p in persona-hub persona-manager; do
-    (cd server && GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go build -tags "$TAGS" -trimpath -ldflags "$LDFLAGS" \
+    overlay=""
+    if [ "$p" = persona-hub ]; then overlay="$history_overlay"; fi
+    (cd server && GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go build -tags "$TAGS" ${overlay:+"-overlay=$overlay"} -trimpath -ldflags "$LDFLAGS" \
       -o "../$OUT/bin/$p-${t%/*}-${t#*/}" "./cmd/$p")
   done
 done
@@ -415,7 +438,7 @@ if [ "$RETRY_SAME_BUILD" = 1 ]; then
   "$host_bin" release verify --dir "$OUT/bin" --manifest "$OUT/served.json"
 fi
 # Only current product names are public downloads; command compatibility stays inside installed services.
-(cd "$OUT/bin" && shasum -a 256 *.gz > SHA256SUMS && printf '%s\n' "$VERSION" > VERSION)
+(cd "$OUT/bin" && shasum -a 256 -- *.gz ${history_asset:+"$history_asset"} > SHA256SUMS && printf '%s\n' "$VERSION" > VERSION)
 
 # The manifest hubs update from: version, build number, commit and every download's sha256 (not signed, the user's
 # call: it guards against a broken download over HTTPS, docs/operations/hub-update.md "Security").
@@ -445,6 +468,7 @@ mkdir -p "$OUT/site/public/dl"
 SLOT="$(select_next_slot)"
 printf '%s\n' "$SLOT" > "$OUT/bin/SLOT"
 cp "$OUT/bin/SHA256SUMS" "$OUT/bin/VERSION" "$OUT/bin/latest.json" "$OUT/bin/SLOT" "$OUT/site/public/dl/"
+if [ -n "$history_asset" ]; then cp "$OUT/bin/$history_asset" "$OUT/site/public/dl/"; fi
 cp "$OUT/install.sh" "$OUT/site/public/install.sh"
 python3 scripts/deploy/check_asset_sizes.py "$OUT/site/public"
 # The core edition goes up only when asked (PERSONA_PUBLISH_CORE=1): its small files with the site, its downloads to

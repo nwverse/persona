@@ -76,8 +76,10 @@ jobs:
         run: |
           set -euo pipefail
           BUILD="$(date -u +%Y%m%d%H%M)"
+          COMMIT="$(git rev-parse HEAD)"
           echo "build=$BUILD" >> "$GITHUB_OUTPUT"
-          echo "CLI/Web release version=${{ inputs.version }} build=$BUILD source=$(git rev-parse HEAD)"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "CLI/Web release version=${{ inputs.version }} build=$BUILD source=$COMMIT"
 
       - name: Verify the complete CLI/Web build from the exact source
         env:
@@ -90,6 +92,8 @@ jobs:
           RELEASE_CHANNEL: ${{ contains(inputs.version, '-beta.') && 'beta' || 'release' }}
           RUSTUP_TOOLCHAIN: '1.98.0'
           PERSONA_RELEASE_BUILD: ${{ steps.build.outputs.build }}
+          PERSONA_RELEASE_COMMIT: ${{ steps.build.outputs.commit }}
+          PERSONA_RELEASE_REPOSITORY: ${{ github.repository }}
           # The hosted TypeScript project needs more than Node's default 2 GB; keep the first-screen budget unchanged.
           # 8192 MB after the December typed-web wave outgrew 4096: beta.2 run 47659820187 died in `tsc -b` at the
           # 4 GB ceiling (exit 134), reproduced locally with Node v24.22.3 (#24594).
@@ -110,6 +114,10 @@ jobs:
             test -f "$path"
             cp "$path" "release/downloads/${path##*/}"
           done
+          # source_ref can name a historical checkout whose publisher predates the history asset.
+          if [ -f build-publish/bin/deployed-commits.txt ]; then
+            cp build-publish/bin/deployed-commits.txt release/downloads/
+          fi
           cp build-publish/bin/latest.json release/evidence/cli-web-latest.json
           python3 - <<'PY'
           import json, os

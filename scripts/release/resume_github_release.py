@@ -108,7 +108,7 @@ def restore(repository, tag, directory, gh, resume=None, commit=None):
         name = item["name"]
         if name.endswith(".exe.gz"):
             continue  # Native Windows verification stays with the hub publisher's exact verified bytes.
-        if not (name.endswith(".gz") or name in {"install.sh", "VERSION", "ci-latest.json", "ci-SHA256SUMS"}):
+        if not (name.endswith(".gz") or name in {"install.sh", "VERSION", "deployed-commits.txt", "ci-latest.json", "ci-SHA256SUMS"}):
             continue
         data = cached[name] if name in cached else download(repository, tag, item, gh)
         target = directory / name if name == "install.sh" else directory / "bin" / name

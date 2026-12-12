@@ -213,6 +213,8 @@ jobs:
           RELEASE_CHANNEL: ${{ needs.plan.outputs.channel }}
           RUSTUP_TOOLCHAIN: '1.98.0'
           PERSONA_RELEASE_BUILD: ${{ needs.plan.outputs.build }}
+          PERSONA_RELEASE_COMMIT: ${{ needs.plan.outputs.commit }}
+          PERSONA_RELEASE_REPOSITORY: ${{ github.repository }}
           # The hosted TypeScript project needs more than Node's default 2 GB; keep the first-screen budget unchanged.
           # 8192 MB after the December typed-web wave outgrew 4096 (beta.2 run 47659820187, #24594).
           NODE_OPTIONS: '--max-old-space-size=8192'
@@ -221,7 +223,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release/downloads
-          for path in build-publish/bin/*.gz build-publish/bin/VERSION build-publish/bin/SHA256SUMS build-publish/bin/latest.json build-publish/install.sh; do
+          for path in build-publish/bin/*.gz build-publish/bin/VERSION build-publish/bin/SHA256SUMS build-publish/bin/latest.json build-publish/bin/deployed-commits.txt build-publish/install.sh; do
             test -f "$path"
             cp "$path" "release/downloads/${path##*/}"
           done
