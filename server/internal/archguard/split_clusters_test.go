@@ -393,6 +393,13 @@ var movedClusters = []struct {
 	// roleScoped stays the root's (handler.go), and machineResourcesRoutes is a Service method, which the check does
 	// not read.
 	{"assistant", "assistant/machineresources", []string{"machine_resources_routes"}, nil},
+	// The remote image route (#7891, #9473): GET /api/v1/remote-image and manager.json's remote_images.doh, a leaf with
+	// no Host beside the library internal/remoteimage. channels_images.go keeps the two names service.go's New calls
+	// (remoteImageRoutes and remoteImageDoH, Service methods, which the check does not read) and matches no prefix.
+	// The row lists the set's own top-level names, which the package keeps unexported, rather than none: the root
+	// declares Routes (its alias of assistantwire.Routes), which the package exports too.
+	{"assistant", "assistant/remoteimagehttp", []string{"remote_image"}, []string{"queryURL", "writeRemoteImage",
+		"writeRemoteImageError"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
