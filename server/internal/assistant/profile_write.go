@@ -47,6 +47,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		ExpectedIntegrationsV2       *bool                             `json:"expected_integrations_v2"`
 		ExpectedAgentsHighlights     *bool                             `json:"expected_agents_highlights"`
 		ExpectedTimelineHighlights   *bool                             `json:"expected_timeline_highlights"`
+		ExpectedReadableWorkRows     *bool                             `json:"expected_readable_work_rows"`
 		ExpectedCollaborationRoles   *bool                             `json:"expected_collaboration_roles"`
 		ExpectedVisualAnswersDensity *string                           `json:"expected_visual_answers_density"`
 		ExpectedIntelligentUIV1      *bool                             `json:"expected_intelligent_ui_v1"`
@@ -118,7 +119,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
 		in.TodosV2QuietHoursPatch != nil || in.TodosV2DigestWindowMinutes != nil ||
-		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.CollaborationRoles != nil || in.MemoryExtensionStandingBytes != nil ||
+		in.IntegrationsV2 != nil || in.AgentsHighlights != nil || in.TimelineHighlights != nil || in.ReadableWorkRows != nil || in.CollaborationRoles != nil || in.MemoryExtensionStandingBytes != nil ||
 		settings.VisualAnswersTouched(in.VisualAnswersDensityRaw, in.IntelligentUIV1, in.VisualAnswersLane2B) ||
 		in.WorktreeBuildCache != nil || in.SidebarDerivedNav != nil ||
 		in.MemoryDreaming != nil || in.OutboundVoiceGate != nil || in.MemoryEntityNonMain != nil || in.MemoryApplicability != nil || in.MemoryHandoffStanding != nil || in.ApprovalPlainExplain != nil || in.PromptWorkerSlim != nil || in.WaitUntil != nil) && !s.explicitSettingsTarget(w, r) {
@@ -558,6 +559,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			settings.BoolLock("work guide", in.WorkGuide, in.ExpectedWorkGuide, v.workGuideOn()),
 			settings.BoolLock("agents_highlights", in.AgentsHighlights, in.ExpectedAgentsHighlights, v.agentsHighlightsOn()),
 			settings.BoolLock("timeline_highlights", in.TimelineHighlights, in.ExpectedTimelineHighlights, v.timelineHighlightsOn()),
+			settings.BoolLock("readable_work_rows", in.ReadableWorkRows, in.ExpectedReadableWorkRows, settings.BoolOn(v.ReadableWorkRows)),
 			settings.BoolLock("collaboration_roles", in.CollaborationRoles, in.ExpectedCollaborationRoles, v.collaborationRolesOn()),
 			settings.BoolLock("intelligent_ui_v1", in.IntelligentUIV1, in.ExpectedIntelligentUIV1, settings.BoolOn(v.IntelligentUIV1)),
 			settings.BoolLock("visual_answers_lane2b", in.VisualAnswersLane2B, in.ExpectedVisualAnswersLane2B, settings.BoolOn(v.VisualAnswersLane2B)),
@@ -751,6 +753,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			settings.CopyBool(&v.TodosV2FoldChildren, in.TodosV2FoldChildren),
 			settings.CopyBool(&v.AgentsHighlights, in.AgentsHighlights),
 			settings.CopyBool(&v.TimelineHighlights, in.TimelineHighlights),
+			settings.CopyBool(&v.ReadableWorkRows, in.ReadableWorkRows),
 			settings.CopyBool(&v.CollaborationRoles, in.CollaborationRoles),
 			settings.CopyBool(&v.WorktreeBuildCache, in.WorktreeBuildCache),
 			settings.CopyBool(&v.SidebarDerivedNav, in.SidebarDerivedNav),

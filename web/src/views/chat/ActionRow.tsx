@@ -7,6 +7,7 @@ import { diffLines, type Op } from "../../lib/diff-lines";
 import { fileName, toolFile } from "../../lib/files";
 import { bytes } from "../../lib/format";
 import { openPanel, useReadOnlyFile, type Panel } from "../../lib/panel";
+import { useReadableWorkRows } from "../../lib/readable-work-rows";
 import { getSession, useStore } from "../../lib/store";
 import { interactionAwaitsCall, resultIsApprovalDenied } from "../../lib/approval-wait";
 import { AwaitingMapContext } from "../../lib/awaiting-context";
@@ -460,6 +461,7 @@ function ActionRowView({
   awaitingApproval: awaitingOverride,
 }: ActionRowViewProps) {
   const { use, result, images } = step;
+  const readable = useReadableWorkRows();
   const readOnly = useReadOnlyFile();
   const name = use.tool_name ?? "";
   const narrow = useMedia(NARROW);
@@ -534,18 +536,18 @@ function ActionRowView({
     : "";
   const output = result && (trace || showsResult(readPersonaToolCall(use).name ?? "", result)) ? fullText : "";
   return (
-    <div className="flex min-w-0 flex-col" data-action-row={name} data-tool-use={call} data-items={ids.join(" ")}>
+    <div className="flex min-w-0 flex-col" data-action-row={name} data-tool-use={call} data-items={ids.join(" ")} data-readable-work-rows={readable ? "true" : undefined}>
       <button type="button" onClick={inPlace ? onToggle : openFile} onPointerEnter={structured ? preloadStepDetail : undefined} onFocus={structured ? preloadStepDetail : undefined} aria-expanded={inPlace ? open : undefined} aria-label={label || name} title={rowTitle} className={ROW}>
-        <span role="img" aria-label={awaitingApproval ? t("chat-actionrow.status_awaiting_approval") : running ? t("chat-actionrow.status_running") : denied ? t("chat-actionrow.verb_denied") : error ? t("chat-actionrow.status_error") : t("chat-actionrow.status_done")} className={cx(STATUS_SLOT, awaitingApproval ? "text-orange" : error && "text-red")}>
+        <span role="img" aria-label={awaitingApproval ? t("chat-actionrow.status_awaiting_approval") : running ? t("chat-actionrow.status_running") : denied ? t("chat-actionrow.verb_denied") : error ? t("chat-actionrow.status_error") : t("chat-actionrow.status_done")} className={cx(STATUS_SLOT, awaitingApproval ? "text-orange" : error ? "text-red" : readable && "text-ink-2")}>
           {awaitingApproval ? <Icon name="clock" size={13} /> : running ? <Spinner size={13} /> : <Icon name={error ? "x" : "check"} size={13} />}
         </span>
         {stateVerb ? (
           <span className={cx("shrink-0 whitespace-nowrap text-[length:var(--chat-secondary)] font-medium", awaitingApproval ? "text-orange" : "text-red")}>{stateVerb}</span>
         ) : !shownLiveLabel && p.verb ? (
-          <span className="shrink-0 text-[length:var(--chat-secondary)] whitespace-nowrap text-ink-3">{p.verb}</span>
+          <span className={cx("shrink-0 text-[length:var(--chat-secondary)] whitespace-nowrap", readable ? "font-medium text-work-step-ink" : "text-ink-3")}>{p.verb}</span>
         ) : null}
-        {shownLiveLabel ? <span className="min-w-0 truncate text-[length:var(--chat-secondary)] font-medium text-tool-ink">{shownLiveLabel}</span> : p.param && (
-          <span className="min-w-0 truncate font-mono text-meta font-normal text-ink-2" data-file-chip={p.file ? "" : undefined}>
+        {shownLiveLabel ? <span className={cx("min-w-0 truncate text-[length:var(--chat-secondary)] font-medium", readable ? "text-work-step-ink" : "text-tool-ink")}>{shownLiveLabel}</span> : p.param && (
+          <span className={cx("min-w-0 truncate font-mono text-meta font-normal", readable ? "text-ink" : "text-ink-2")} data-file-chip={p.file ? "" : undefined}>
             {p.param.text}
           </span>
         )}
@@ -557,12 +559,12 @@ function ActionRowView({
           </span>
         )}
         {duration && (
-          <span data-tool-duration className="max-lg:hidden shrink-0 font-mono text-label text-tool-ink tabular-nums">
+          <span data-tool-duration className={cx("max-lg:hidden shrink-0 font-mono text-label", readable ? "text-ink-2" : "text-tool-ink", "tabular-nums")}>
             {duration}
           </span>
         )}
         {bg && <span className={cx("shrink-0 rounded-[4px] px-1 text-submeta font-medium whitespace-nowrap", bg.failed ? "bg-red-tint text-red" : "bg-field text-ink-2")}>{bg.text}</span>}
-        <span aria-hidden className={CHEVRON_SLOT}>
+        <span aria-hidden className={cx(CHEVRON_SLOT, readable && "text-ink-2")}>
           <Icon name={inPlace && open ? "chevron" : "chevronRight"} size={13} stroke={2.2} />
         </span>
       </button>
@@ -581,7 +583,7 @@ function ActionRowView({
         </div>
       )}
       {open && (
-        <div className="mx-2 mt-1 mb-1 cursor-text rounded-[6px] border border-line bg-neutral-bubble px-[10px] py-2 font-mono text-label leading-[17px] text-ink select-text" data-inline-detail>
+        <div className={cx("mx-2 mt-1 mb-1 cursor-text rounded-[6px] border border-line bg-neutral-bubble px-[10px] py-2 font-mono text-ink select-text", readable ? "text-meta leading-relaxed" : "text-label leading-[17px]")} data-inline-detail>
           {hasTelemetry && (
             <Suspense fallback={null}>
               <StepTelemetry items={stepItems} durationMs={rawDurationMs} className="mb-2 border-b border-line pb-1.5" />
@@ -601,11 +603,11 @@ function ActionRowView({
           {output && (
             <>
               {(input || detail || (readOnly && diffs)) && <div className="my-2 h-px bg-tool-ink/20" />}
-              <pre className={cx("m-0 whitespace-pre-wrap [overflow-wrap:anywhere]", error ? "text-red" : "text-tool-ink")}><AnsiOutput text={output} /></pre>
+              <pre className={cx("m-0 whitespace-pre-wrap [overflow-wrap:anywhere]", error ? "text-red" : readable ? "text-ink-2" : "text-tool-ink")}><AnsiOutput text={output} /></pre>
               {fullMore}
             </>
           )}
-          {!input && !detail && !output && !(readOnly && diffs) && <span className="text-tool-ink">{t("chat-actionrow.no_content")}</span>}
+          {!input && !detail && !output && !(readOnly && diffs) && <span className={readable ? "text-ink-2" : "text-tool-ink"}>{t("chat-actionrow.no_content")}</span>}
         </div>
       )}
     </div>

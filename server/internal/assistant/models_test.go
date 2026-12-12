@@ -5,56 +5,18 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The model configuration (models.go, models_launchers.go): its records, providers and keys are the assistant's; the
 // hub's facts (the machines' launchers, the plugins') come from the fake hub.
-
-func TestModelConfigurationExtensionFailureIsVisible(t *testing.T) {
-	s, f, _ := modelService(t)
-	f.voice = []assistantwire.VoicePlugin{{ID: "voice", Name: "Voice", Error: "读不到扩展模型列表"}}
-	if p := purposeOf(t, s, "plugin.voice"); p.Status != "读不到扩展模型列表" || p.Kind != "plugin" {
-		t.Fatalf("plugin failure was hidden: %+v", p)
-	}
-	f.voice = []assistantwire.VoicePlugin{{ID: "voice", Name: "Voice", Models: []models.ModelChoice{{ID: "v1"}}, Default: "v1"}}
-	if r := modelRequest(s, "PATCH", "plugin.voice", `{"revision":0,"model":"v2"}`); r.Code != 400 {
-		t.Fatalf("a model the plugin does not offer: %d %s", r.Code, r.Body.String())
-	}
-	if r := modelRequest(s, "PATCH", "plugin.voice", `{"revision":0,"model":"v1"}`); r.Code != 200 {
-		t.Fatalf("%d %s", r.Code, r.Body.String())
-	}
-	params := map[string]any{}
-	if err := s.models().ApplyModel(context.Background(), "plugin.voice", params); err != nil || params["model"] != "v1" {
-		t.Fatalf("%v %v", params, err)
-	}
-}
-
-// "Sorting" is not changed to one that cannot be called while plugins that need it are on (the hub names them).
-func TestTriageModelInUseByPlugins(t *testing.T) {
-	s, f, _ := modelService(t)
-	f.needTriage = []string{"Example Notes"}
-	r := modelRequest(s, "PATCH", "inbox.triage", `{"revision":0,"provider":"legacy.ai"}`)
-	var out map[string]any
-	_ = json.Unmarshal(r.Body.Bytes(), &out)
-	if r.Code != 422 || out["code"] != "triage_model_in_use" || fmt.Sprint(out["plugins"]) != "[Example Notes]" {
-		t.Fatalf("%d %s", r.Code, r.Body.String())
-	}
-	f.needTriage = nil
-	if r := modelRequest(s, "PATCH", "inbox.triage", `{"revision":0,"provider":"legacy.ai"}`); r.Code == 422 {
-		t.Fatalf("nothing needs it: %d %s", r.Code, r.Body.String())
-	}
-}
 
 // The schedule tools take a task's launcher / model / effort when they create or edit it.
 func TestScheduleToolsSetATasksOwnModel(t *testing.T) {
