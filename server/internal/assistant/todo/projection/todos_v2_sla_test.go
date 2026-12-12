@@ -181,3 +181,160 @@ func TestProjectionCanWaitAgingGatedByTodosV2(t *testing.T) {
 		t.Fatalf("rollback mismatch:\ngot:  %+v\nwant: %+v", got, legacy72h)
 	}
 }
+
+func TestTodoProjectionTimeBoundariesGolden(t *testing.T) {
+	zone := time.FixedZone("owner", 8*60*60)
+	day := time.Date(2026, 11, 11, 0, 0, 0, 0, zone)
+	since := day.Add(-2 * time.Hour)
+	facts := Facts{TodosV2: true, ID: "todo_review", CreatedAt: since, UpdatedAt: since, DueDate: "2026-11-11", Loc: zone,
+		PendingReviewSLAHours: 12, Supervision: &Supervision{State: reviewPending, PendingSince: &since, UpdatedAt: since}}
+	escalation := since.Add(12 * time.Hour)
+	if got := NextReadBoundary(&facts, since); !got.Equal(day) {
+		t.Fatalf("first board wake = %v, want local midnight %v", got, day)
+	}
+	if got := NextReadBoundary(&facts, day); !got.Equal(escalation) {
+		t.Fatalf("review wake = %v, want %v", got, escalation)
+	}
+	if before := View(facts, escalation.Add(-time.Nanosecond)); before.Reason != assistantwire.TodoReasonPersonaWorking || !before.NextChangeAt.Equal(escalation) {
+		t.Fatalf("before review escalation: %+v", before)
+	}
+	if at := View(facts, escalation); at.Reason != assistantwire.TodoReasonOwnerDecides || at.Section != assistantwire.TodoListSectionNeedsYou {
+		t.Fatalf("at review escalation: %+v", at)
+	}
+	if got := NextReadBoundary(&facts, escalation); !got.Equal(day.AddDate(0, 0, 1)) {
+		t.Fatalf("next wake after escalation = %v, want end of due day", got)
+	}
+}
+
+func TestTodoProjectionStepSLAGolden(t *testing.T) {
+	since := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	deadline := since.Add(12 * time.Hour)
+	parent := Facts{TodosV2: true, ID: "todo_parent", CreatedAt: since, UpdatedAt: since, PendingReviewSLAHours: 12, Steps: []Facts{{
+		ID: "todo_step", CreatedAt: since, UpdatedAt: since, PendingReviewSLADisabled: true,
+		Supervision: &Supervision{State: reviewPending, PendingSince: &since},
+	}}}
+	for _, canonical := range []*assistantwire.TodoDisplayState{nil, {Section: "todo", Lifecycle: "open", ExecutionState: "idle"}} {
+		parent.Canonical = canonical
+		if before := View(parent, deadline.Add(-time.Nanosecond)); before.Section != assistantwire.TodoListSectionWorking {
+			t.Fatalf("step did not inherit the parent's quiet window: %+v", before)
+		}
+		if wake := NextReadBoundary(&parent, since); !wake.Equal(deadline) {
+			t.Fatalf("step wake = %v, want %v", wake, deadline)
+		}
+		want := assistantwire.TodoListSectionNeedsYou
+		if canonical != nil {
+			want = assistantwire.TodoListSectionTodo
+		}
+		if at := View(parent, deadline); at.Section != want {
+			t.Fatalf("parent with state %+v at step deadline: %+v, want %s", canonical, at, want)
+		}
+		if !parent.Steps[0].PendingReviewSLADisabled || parent.Steps[0].PendingReviewSLAHours != 0 {
+			t.Fatal("rollup mutated the step's own SLA")
+		}
+	}
+}
+
+func TestProjectionPendingReviewSLAPreferences(t *testing.T) {
+	base := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+	makeFacts := func(todosV2 bool, hours int, disabled bool) Facts {
+		since := base
+		return Facts{
+			ID:                       "todo_pr_sla",
+			Title:                    "Pending review task",
+			CreatedAt:                base.Add(-time.Hour),
+			UpdatedAt:                base,
+			TodosV2:                  todosV2,
+			PendingReviewSLAHours:    hours,
+			PendingReviewSLADisabled: disabled,
+			Supervision: &Supervision{
+				State:        reviewPending,
+				Supervisor:   "conv_sup",
+				PendingSince: &since,
+				UpdatedAt:    base,
+			},
+		}
+	}
+
+	// todos_v2=false: completely ignores SLA fields (legacy just_finished).
+	legacy := View(makeFacts(false, 0, true), base.Add(time.Minute))
+	if legacy.Section != assistantwire.TodoListSectionJustFinished {
+		t.Fatalf("todos_v2=false section = %q, want %q", legacy.Section, assistantwire.TodoListSectionJustFinished)
+	}
+
+	// todos_v2=true, SLA=0 (disabled): surfaces immediately to needs_you.
+	imm := View(makeFacts(true, 0, true), base.Add(time.Second))
+	if imm.Section != assistantwire.TodoListSectionNeedsYou || imm.Reason != assistantwire.TodoReasonOwnerDecides {
+		t.Fatalf("SLA=0 view = %+v, want needs_you/owner_decides", imm)
+	}
+
+	// todos_v2=true, SLA=12/24/48h: quiet in working before deadline, escalates to needs_you at deadline.
+	for _, hours := range []int{12, 24, 48} {
+		f := makeFacts(true, hours, false)
+		before := View(f, base.Add(time.Duration(hours)*time.Hour-time.Minute))
+		if before.Section != assistantwire.TodoListSectionWorking || before.Reason != assistantwire.TodoReasonPersonaWorking {
+			t.Fatalf("SLA=%dh before deadline: got %+v, want working/persona_working", hours, before)
+		}
+		wantChange := base.Add(time.Duration(hours) * time.Hour)
+		if !before.NextChangeAt.Equal(wantChange) {
+			t.Fatalf("SLA=%dh next_change_at = %v, want %v", hours, before.NextChangeAt, wantChange)
+		}
+		at := View(f, wantChange)
+		if at.Section != assistantwire.TodoListSectionNeedsYou || at.Reason != assistantwire.TodoReasonOwnerDecides {
+			t.Fatalf("SLA=%dh at deadline: got %+v, want needs_you/owner_decides", hours, at)
+		}
+	}
+}
+
+func TestProjectionCanWaitSLAPreferences(t *testing.T) {
+	base := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+	makeFacts := func(todosV2 bool, hours int, disabled bool) Facts {
+		return Facts{
+			ID:                 "todo_cw_sla",
+			Title:              "Can-wait decision task",
+			CreatedAt:          base.Add(-time.Hour),
+			UpdatedAt:          base,
+			TodosV2:            todosV2,
+			CanWaitSLAHours:    hours,
+			CanWaitSLADisabled: disabled,
+			Ask: &Ask{
+				Outcome:     outcomeDecide,
+				Verdict:     "decide",
+				Question:    "Pick color?",
+				AskedAt:     base,
+				ForBriefing: true,
+			},
+		}
+	}
+
+	// todos_v2=false: never escalates even after 200h.
+	legacy := View(makeFacts(false, 24, false), base.Add(200*time.Hour))
+	if legacy.Section != assistantwire.TodoListSectionNeedsYou || !legacy.CanWait {
+		t.Fatalf("todos_v2=false can_wait = %+v, want needs_you with deferred urgency", legacy)
+	}
+
+	// todos_v2=true, SLA=0 (disabled): never auto-escalates even after 200h.
+	never := View(makeFacts(true, 0, true), base.Add(200*time.Hour))
+	if never.Section != assistantwire.TodoListSectionNeedsYou || !never.CanWait {
+		t.Fatalf("SLA=0 can_wait = %+v, want needs_you with deferred urgency", never)
+	}
+	if !never.NextChangeAt.IsZero() {
+		t.Fatalf("SLA=0 can_wait next_change_at = %v, want zero", never.NextChangeAt)
+	}
+
+	// todos_v2=true, SLA=24/48/72h: stays visible and loses deferred urgency at the deadline.
+	for _, hours := range []int{24, 48, 72} {
+		f := makeFacts(true, hours, false)
+		before := View(f, base.Add(time.Duration(hours)*time.Hour-time.Minute))
+		if before.Section != assistantwire.TodoListSectionNeedsYou || !before.CanWait {
+			t.Fatalf("SLA=%dh before deadline: got %+v, want needs_you with deferred urgency", hours, before)
+		}
+		wantChange := base.Add(time.Duration(hours) * time.Hour)
+		if !before.NextChangeAt.Equal(wantChange) {
+			t.Fatalf("SLA=%dh next_change_at = %v, want %v", hours, before.NextChangeAt, wantChange)
+		}
+		at := View(f, wantChange)
+		if at.Section != assistantwire.TodoListSectionNeedsYou || at.CanWait {
+			t.Fatalf("SLA=%dh at deadline: got %+v, want needs_you (CanWait=false)", hours, at)
+		}
+	}
+}

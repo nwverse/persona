@@ -780,3 +780,71 @@ func TestTodosV2BoardFilesUnseenDeliveriesUnderDone(t *testing.T) {
 		t.Fatalf("done group = %+v with count %d, want both deliveries", done, board.Counts.Done)
 	}
 }
+
+func TestTodoProjectionGateAndBlockersGolden(t *testing.T) {
+	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	const url = "https://github.com/example/app/pull/42"
+	gate := &assistantwire.RepoGate{State: repoGateBlockedCI, TargetCount: 1, BlockingRepo: "example/app", BlockingPr: url}
+	blocker := assistantwire.TodoActiveBlocker{TargetRef: "todo_base", TargetTitle: "Prerequisite", TargetStatus: assistantwire.TodoBlockerTargetStatusOpen}
+	rows := []listedTodo{
+		{Todo: Todo{ID: "todo_b", CreatedAt: now}, RepoGate: gate, ActiveBlockers: []assistantwire.TodoActiveBlocker{blocker}},
+		{Todo: Todo{ID: "todo_a", CreatedAt: now}, ActiveBlockers: []assistantwire.TodoActiveBlocker{blocker}},
+		{Todo: Todo{ID: "todo_closed", CreatedAt: now, DoneAt: &now}, ActiveBlockers: []assistantwire.TodoActiveBlocker{blocker}},
+	}
+	facts := make([]projection.Facts, len(rows))
+	for index, row := range rows {
+		facts[index] = projectionFacts(row, nil, time.UTC)
+		applyTodosV2FactsConfig(&facts[index], Settings{TodosV2: new(false)})
+	}
+	views, waits := projection.ViewsAndWaits(facts, now)
+	wantGate := &assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindPrMerge, WaitingOn: "PR #42", URL: url,
+		PrBlockers: []assistantwire.TodoWaitPRBlocker{assistantwire.TodoWaitPRBlockerChecksFailing}}
+	if views[0].Reason != assistantwire.TodoReasonPrOpen || !reflect.DeepEqual(waits[0], wantGate) {
+		t.Fatalf("gate did not lead the idle row: %+v, %+v", views[0], waits[0])
+	}
+	wantShared := []assistantwire.TodoSharedBlocker{{Key: "todo:todo_base", Kind: assistantwire.TodoSharedBlockerKindTodo,
+		Label: "Prerequisite", TargetTodoID: "todo_base", TargetStatus: assistantwire.TodoBlockerTargetStatusOpen,
+		TodoIds: []wireids.TodoID{"todo_a", "todo_b"}, Count: 2}}
+	if got := projection.SharedBlockers(facts, views); !reflect.DeepEqual(got, wantShared) {
+		t.Fatalf("shared blockers = %+v, want %+v", got, wantShared)
+	}
+}
+
+func TestTodoProjectionExternalActivityGolden(t *testing.T) {
+	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	created := now.Add(-time.Hour)
+	row := listedTodo{Todo: Todo{ID: "todo_work", CreatedAt: created, UpdatedAt: created, Quiet: true,
+		ExternalRun: &assistantwire.TodoExternalRun{Source: "workflow", RunID: "run-1", Status: assistantwire.TodoExternalRunStatusWaiting, UpdatedAt: now}}}
+	facts := projectionFacts(row, nil, time.UTC)
+	applyTodosV2FactsConfig(&facts, Settings{TodosV2: new(false)})
+	for _, canonical := range []*assistantwire.TodoDisplayState{nil, {Section: "todo", Lifecycle: "open", ExecutionState: "idle"}} {
+		facts.Canonical = canonical
+		view := projection.View(facts, now)
+		if view.Section != assistantwire.TodoListSectionNeedsYou || view.Reason != assistantwire.TodoReasonAgentAsks || !view.Since.Equal(now) || len(view.Asks) != 0 {
+			t.Fatalf("external question with state %+v: %+v", canonical, view)
+		}
+		if got := projection.Counts([]projection.Facts{facts}, []assistantwire.TodoSummary{view}); got.Open != 1 || got.NeedsYou != 0 {
+			t.Fatalf("quiet external question: %+v", got)
+		}
+		if got := todoTriageFromProjectionView(row, view, nil); !got.Last.Equal(now) || got.Rule != ruleAgentAsks {
+			t.Fatalf("projected activity: %+v", got)
+		}
+	}
+	if last := triageLastActivity(row, nil, time.Time{}, false); !last.Equal(created) {
+		t.Fatalf("local activity included external run: %v", last)
+	}
+}
+
+func TestTodoProjectionReviewVerdictGolden(t *testing.T) {
+	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	accepted := now.Add(-time.Hour)
+	ledger := &Supervision{State: reviewAccepted, Reviews: []TaskReview{{At: accepted, Verdict: reviewAccepted}}}
+	row := Todo{ID: "todo_reopened", CreatedAt: accepted, UpdatedAt: now, ReopenedAt: &now, Supervision: ledger}
+	if got := snapshotDoneRule(row, nil, nil, nil, now, time.UTC); got != ruleAccepted {
+		t.Fatalf("reopened acceptance: %s", got)
+	}
+	ledger.Reviews = append(ledger.Reviews, TaskReview{At: now, Verdict: reviewRework})
+	if got := snapshotDoneRule(row, nil, nil, nil, now, time.UTC); got != ruleRest {
+		t.Fatalf("newer rework verdict: %s", got)
+	}
+}
