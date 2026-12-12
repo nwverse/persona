@@ -41,9 +41,9 @@ func TestReadonlyRoleRefusesWriteAndLocksReadOnlyStart(t *testing.T) {
 	readonly.Readonly = true
 	putTierProfilesL3(t, s, "economy", map[string]ModelTier{"readonly": readonly}, nil)
 
-	policy, found, err := s.RolePolicy(ctx, "@readonly")
-	if err != nil || !found || !policy.Readonly || policy.Name != "readonly" {
-		t.Fatalf("role policy = %+v, %v, found %v", policy, err, found)
+	name, policy, found, err := s.RolePolicy(ctx, "@readonly")
+	if err != nil || !found || !policy.Readonly || name != "readonly" {
+		t.Fatalf("role policy = %q %+v, %v, found %v", name, policy, err, found)
 	}
 
 	request := func(capability, mode string) LaunchResolveReq {
@@ -110,11 +110,11 @@ func TestProfileRoleContractPutPreservesOmissionAndResetsExplicitly(t *testing.T
 func TestRolePolicyDefaultAndUnknown(t *testing.T) {
 	s, _, _ := policyService(t)
 	ctx := context.Background()
-	if _, found, err := s.RolePolicy(ctx, "missing"); err != nil || found {
+	if _, _, found, err := s.RolePolicy(ctx, "missing"); err != nil || found {
 		t.Fatalf("unknown role = found %v, err %v", found, err)
 	}
 	// With collaboration roles off, an unnamed start uses the Agents binding, not a role.
-	if _, found, err := s.RolePolicy(ctx, ""); err != nil || found {
+	if _, _, found, err := s.RolePolicy(ctx, ""); err != nil || found {
 		t.Fatalf("unnamed role with roles off = found %v, err %v", found, err)
 	}
 }

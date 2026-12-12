@@ -275,40 +275,31 @@ func (c *Component) activeTiers(ctx context.Context, profile *ModelProfile, role
 	return profile, nil
 }
 
-// RolePolicy is the non-execution contract of one collaboration role: its read-only hard constraint, how work should
-// be delegated to it, and the permission mode its first candidate names as the role default.
-type RolePolicy struct {
-	Name           string
-	Readonly       bool
-	DelegationMode string
-	PermissionMode string
-}
-
-// RolePolicy returns the contract of a role by name or alias in the catalog a dispatch would use. An empty handle
-// names the effective default role when collaboration roles are enabled; with the experiment off an unnamed dispatch
-// uses the Agents binding rather than a role, so it has no role policy. An unknown role and a missing catalog are
-// (false, nil): the start itself names that failure.
-func (c *Component) RolePolicy(ctx context.Context, handle string) (RolePolicy, bool, error) {
+// RolePolicy returns the role a dispatch would use, by name or alias, and its tier contract (its read-only hard
+// constraint, delegation mode and role-level permission default). An empty handle names the effective default role
+// when collaboration roles are enabled; with the experiment off an unnamed dispatch uses the Agents binding rather
+// than a role, so it has no role policy. An unknown role and a missing catalog are found false with no error: the
+// start itself names that failure.
+func (c *Component) RolePolicy(ctx context.Context, handle string) (name string, tier ModelTier, found bool, err error) {
 	profile, err := c.ActiveTiers(ctx)
 	if err != nil || profile == nil {
-		return RolePolicy{}, false, err
+		return "", ModelTier{}, false, err
 	}
-	name := strings.TrimPrefix(strings.TrimSpace(handle), "@")
+	name = strings.TrimPrefix(strings.TrimSpace(handle), "@")
 	if name == "" {
 		if !c.collaborationRolesEnabled(ctx) {
-			return RolePolicy{}, false, nil
+			return "", ModelTier{}, false, nil
 		}
 		name = EffectiveDefaultRole(profile.Tiers, string(profile.DefaultRole))
 		if name == "" {
-			return RolePolicy{}, false, nil
+			return "", ModelTier{}, false, nil
 		}
 	}
 	own, ok := profile.LookupTier(name)
 	if !ok {
-		return RolePolicy{}, false, nil
+		return "", ModelTier{}, false, nil
 	}
-	tier := profile.Tiers[own]
-	return RolePolicy{Name: own, Readonly: tier.Readonly, DelegationMode: tier.Delegation(), PermissionMode: tier.PermissionMode}, true, nil
+	return own, profile.Tiers[own], true, nil
 }
 
 // RoleSnapshot enriches the live catalog with known model and effort defaults without probing nodes.

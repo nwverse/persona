@@ -50,8 +50,9 @@ func (s *Service) toolTaskPlanFrom(ctx context.Context, machine, sessionID strin
 
 // rolePolicyLookup caches one plan's role lookup, so several tasks naming the same role read the catalog once.
 type rolePolicyLookup struct {
-	policy models.RolePolicy
-	found  bool
+	name  string
+	tier  models.ModelTier
+	found bool
 }
 
 // enforceReadonlyRole applies a read-only collaboration role's contract while the plan is made: a task that names a
@@ -66,20 +67,20 @@ func (s *Service) enforceReadonlyRole(ctx context.Context, t *PlanTask, cache ma
 	}
 	lookup, cached := cache[tier]
 	if !cached {
-		policy, found, err := s.models().RolePolicy(ctx, tier)
+		name, roleTier, found, err := s.models().RolePolicy(ctx, tier)
 		if err != nil {
 			return nil
 		}
-		lookup = rolePolicyLookup{policy: policy, found: found}
+		lookup = rolePolicyLookup{name: name, tier: roleTier, found: found}
 		cache[tier] = lookup
 	}
-	if !lookup.found || !lookup.policy.Readonly {
+	if !lookup.found || !lookup.tier.Readonly {
 		return nil
 	}
 	if !t.Readonly {
 		if request := models.WriteIntent(t.Capability, t.Permission, ""); request != "" {
 			return i18n.Err("assistant-model_profiles.err_role_readonly_write", i18n.Args{
-				"tier": i18n.Verbatim(lookup.policy.Name), "request": i18n.Verbatim(request),
+				"tier": i18n.Verbatim(lookup.name), "request": i18n.Verbatim(request),
 			})
 		}
 	}
