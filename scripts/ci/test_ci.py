@@ -463,7 +463,8 @@ class ManualWorkflowTests(unittest.TestCase):
                 fake_bin = fixture / 'bin'
                 fake_bin.mkdir()
                 gh = fake_bin / 'gh'
-                gh.write_text('''#!/usr/bin/env python3
+                # Absolute interpreter path: the step's PATH may omit python3.
+                gh.write_text('#!' + sys.executable + '''
 import hashlib, json, os, re, sys
 from pathlib import Path
 root = Path(os.environ["FIXTURE"])
@@ -620,16 +621,16 @@ class AppleWorkflowTests(unittest.TestCase):
     def test_reusable_lane_uses_quoted_environment_not_script_interpolation(self):
         root = Path(__file__).resolve().parents[2]
         workflow = (root / '.github/workflows/apple-test.yml').read_text()
-        self.assertIn('options: [ios, ios18, ios-build, ios-core-only, packages, ios-focused, ios-regressions, ios-model-picker, ios-ipad-diagnostic, vision]', workflow)
-        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.lane == 'ios18'", workflow)
+        self.assertIn('options: [ios, ios18, ios-terminal, ios-build, ios-core-only, packages, ios-focused, ios-regressions, ios-model-picker, ios-ipad-diagnostic, vision]', workflow)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && (inputs.lane == 'ios18' || inputs.lane == 'ios-terminal')", workflow)
         # The PersonaVision smoke (#19557) runs only when its lane is picked: never in the main job, nor for CI's ios lane.
-        self.assertIn("\n  apple:\n    if: inputs.lane != 'ios18' && inputs.lane != 'ios-build' && inputs.lane != 'ios-core-only' && inputs.lane != 'vision'\n", workflow)
+        self.assertIn("\n  apple:\n    if: inputs.lane != 'ios18' && inputs.lane != 'ios-terminal' && inputs.lane != 'ios-build' && inputs.lane != 'ios-core-only' && inputs.lane != 'vision'\n", workflow)
         vision = workflow.split('\n  vision:\n', 1)[1].split('\n  ios-core-only:\n', 1)[0]
         self.assertIn("    if: inputs.lane == 'vision'\n", vision)
         self.assertIn('run: scripts/ci/apple.sh vision', vision)
         floor = workflow.split('\n  ios18:\n', 1)[1]
         for required in ('runs-on: macos-15', '/Applications/Xcode_26.3.app/Contents/Developer',
-                         'run: scripts/ci/apple.sh ios18', 'timeout-minutes: 150'):
+                         'run: scripts/ci/apple.sh ios18', 'run: scripts/ci/apple.sh ios-terminal', 'timeout-minutes: 150'):
             self.assertIn(required, floor)
         self.assertIn('APPLE_CI_LANE: ${{ inputs.lane }}', workflow)
         self.assertIn('run: scripts/ci/apple.sh "$APPLE_CI_LANE"', workflow)
@@ -698,7 +699,7 @@ if [ "$1" = run ]; then exit "$FIXTURE_RUN_STATUS"; fi
 
 class ServerShardBudgetTests(unittest.TestCase):
     def test_isolated_lanes_initialize_ordinary_and_core_budgets(self):
-        cases = [(lane, lane.removeprefix("core-"), "1800" if "managers" in lane else "600", lane.startswith("core-"))
+        cases = [(lane, lane.removeprefix("core-"), "3300" if "managers" in lane else "600", lane.startswith("core-"))
                  for lane in ("node", "managers", "other", "core-node", "core-managers", "core-other")]
         for lane, shard, seconds, core in cases:
             with self.subTest(lane=lane), tempfile.TemporaryDirectory() as directory:

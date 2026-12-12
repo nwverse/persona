@@ -10,6 +10,7 @@ import {
   writeSettingsScrollMode,
 } from "../../lib/settings/scroll-mode";
 import { ExtensionThemePicker } from "../../ui/ExtensionThemePicker";
+import { Button } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { setTheme, useTheme, type Theme } from "../theme";
 import {
@@ -19,6 +20,7 @@ import {
   NavRailSideRow,
   PhoneNavRow,
   RecentChatsRow,
+  SidebarConversationTreeRow,
   SidebarIconsRow,
   SidebarUsageRow,
   SurfaceStyleRow,
@@ -28,13 +30,15 @@ import {
   ToneRow,
   TurnLoadingStyleRows,
 } from "../settings/LookSettings";
-import { Group, Row, Switch } from "../settings/SettingsParts";
+import { ConversationPreview } from "../settings/AppearanceVisualPreviews";
+import { CompactRowHints, Group, Row, Switch } from "../settings/SettingsParts";
+import { SidebarNavVisibilityGroup } from "../settings/SidebarNavVisibility";
 import { SidebarPagesGroup } from "../settings/SidebarPages";
 import { UsageSettingsRow } from "../settings/UsageSettingsRow";
 import { WebShellPicker } from "../settings/WebShellPicker";
 import { AppearanceCustomizationSection } from "./AppearanceCustomization";
 
-export function AppearancePage() {
+export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayout?: () => void } = {}) {
   const theme = useTheme();
   const scrollMode = useSyncExternalStore(subscribeSettingsScrollMode, readSettingsScrollMode, () => false);
   const themes: { k: Theme; label: string; icon: IconName }[] = [
@@ -73,17 +77,38 @@ export function AppearancePage() {
         <FontRows />
       </Group>
 
+      {onOpenInterfaceLayout && (
+        <Group title={t("settings-v2.appearance_layout_card_title")} anchor="interface-layout-entry">
+          <Row
+            label={t("settings-v2.appearance_layout_card_row")}
+            hint={t("settings-v2.appearance_layout_card_hint")}
+            wrapHint
+          >
+            <Button size="sm" tone="secondary" onClick={onOpenInterfaceLayout}>
+              {t("settings-v2.appearance_layout_card_action")}
+            </Button>
+          </Row>
+        </Group>
+      )}
+
       <SidebarPagesGroup />
+      <SidebarNavVisibilityGroup />
 
       <Group title={t("ui-look.icons_and_nav")} anchor="icons-nav">
         <AgentIconStyleRows />
         <SidebarIconsRow />
         <RecentChatsRow />
+        <SidebarConversationTreeRow />
         <SidebarUsageRow />
         <UsageSettingsRow />
         <PhoneNavRow />
-        <ConversationTopicsBarRow />
-        <NavRailSideRow />
+        <div>
+          <CompactRowHints.Provider value={false}>
+            <ConversationTopicsBarRow />
+            <NavRailSideRow />
+          </CompactRowHints.Provider>
+          <ConversationPreview />
+        </div>
         <Row
           anchor="scroll-mode"
           label={t("settings-v2.scroll_mode_label")}

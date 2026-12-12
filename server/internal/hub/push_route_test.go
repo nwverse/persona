@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -83,7 +85,7 @@ func TestDeviceRegistrationSaysWhichWay(t *testing.T) {
 	}
 }
 
-// With the hub's own APNs key every phone with a token goes direct, whatever its relay said.
+// A legacy registration without a topic or a relay still uses the hub's own APNs key.
 func TestDirectHubRoutesDirect(t *testing.T) {
 	h := newTestHub(t)
 	h.push.direct = &apns.Client{}
@@ -94,6 +96,36 @@ func TestDirectHubRoutesDirect(t *testing.T) {
 	h.push.register(Device{DeviceID: "mac"})
 	if r, _ := h.push.routeOfID("mac"); r.Route != "none" || r.Reason != "no_token" {
 		t.Fatalf("no token %+v", r)
+	}
+}
+
+func TestPushRoutesByTopic(t *testing.T) {
+	direct := &apns.Client{Cfg: apns.Config{Topic: "custom.example"}}
+	for _, tc := range []struct {
+		name          string
+		key           *apns.Client
+		private, host bool
+		topic, want   string
+	}{
+		{name: "direct only", key: direct, topic: "custom.example", want: pushDirect},
+		{name: "relay only", host: true, topic: "official.example", want: pushRelay},
+		{name: "direct preferred", key: direct, host: true, topic: "custom.example", want: pushDirect},
+		{name: "mixed topics", key: direct, host: true, topic: "official.example", want: pushRelay},
+		{name: "legacy direct", key: direct, want: pushDirect},
+		{name: "topicless relay", key: direct, host: true, want: pushRelay},
+		{name: "unmatched direct key", key: direct, topic: "official.example", want: pushNone},
+		{name: "private rejects relay", key: direct, private: true, host: true, topic: "official.example", want: pushNone},
+		{name: "private direct", key: direct, private: true, host: true, topic: "custom.example", want: pushDirect},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Pusher{direct: tc.key, privateOnly: tc.private}
+			d := Device{APNSToken: "aa", Topic: tc.topic}
+			if tc.host {
+				d.RelayURL, d.RelayGrant, d.PushKey = refusedRelayURL, "grant", "key"
+			}
+			requireEqual(t, p.routeOf(d).Route, tc.want, "device push route")
+			requireEqual(t, p.reachable(d), tc.want != pushNone, "push reachability")
+		})
 	}
 }
 
@@ -232,7 +264,7 @@ func TestDoctorListsPushRoutes(t *testing.T) {
 	}
 	en := &doctorReport{l: i18n.En}
 	en.pushRoutes(context.Background(), get)
-	if text := reportText(en); !strings.Contains(text, "Problem | Push: The hub has no apns.json") || !strings.Contains(text, "; 1 device can’t get pushes") ||
+	if text := reportText(en); !strings.Contains(text, "Problem | Push: The Persona server has no apns.json") || !strings.Contains(text, "; 1 device can’t get pushes") ||
 		!strings.Contains(text, "  我的 iPhone (iphone): Can’t get background pushes: registering with the push relay failed (403 topic not served)") {
 		t.Fatalf("en:\n%s", text)
 	}
@@ -288,13 +320,65 @@ func TestDoctorListsPushRoutes(t *testing.T) {
 		route pushRoute
 		want  string
 	}{
-		{pushRoute{Route: pushNone, Reason: pushNoRelay}, "Can’t get background pushes: the hub has no apns.json and the device reported no relay (the build has no relay configured, or the app is too old)"},
+		{pushRoute{Route: pushNone, Reason: pushNoRelay}, "Can’t get background pushes: the Persona server has no apns.json and the device reported no relay (the build has no relay configured, or the app is too old)"},
 		{pushRoute{Route: pushDirect}, "Straight to APNs"},
 		{pushRoute{Route: pushRelay}, "Through the push relay"},
 	} {
 		if got := pushRouteLine(i18n.En, tc.route); got != tc.want {
 			t.Errorf("existing route wording %q, want %q", got, tc.want)
 		}
+	}
+}
+
+// The hub-wide direct flag no longer decides the doctor summary once #28466 routes per device: with an apns.json
+// topic, a device on another topic goes through its relay. The summary must follow the devices' routes (#28602).
+func TestDoctorPushSummaryFollowsDeviceRoutes(t *testing.T) {
+	body := func(direct bool, routes ...string) string {
+		devs := ""
+		for _, r := range routes {
+			if devs != "" {
+				devs += ","
+			}
+			devs += `{"device_id":"` + r + `","name":"` + r + `","push":{"route":"` + r + `"}}`
+		}
+		return `{"direct":` + strconv.FormatBool(direct) + `,"devices":[` + devs + `],"web":[]}`
+	}
+	get := func(payload string) func(context.Context, string) (*http.Response, error) {
+		return func(ctx context.Context, _ string) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(payload)),
+			}, nil
+		}
+	}
+	cases := []struct {
+		name    string
+		lang    i18n.Lang
+		direct  bool
+		routes  []string
+		want    string
+		notWant string
+	}{
+		{name: "mixed en", lang: i18n.En, direct: true, routes: []string{pushDirect, pushRelay}, want: "Some devices go straight to APNs and others"},
+		{name: "all relay despite key en", lang: i18n.En, direct: true, routes: []string{pushRelay, pushRelay}, want: "every device goes through the relay", notWant: "pushes straight to APNs"},
+		{name: "all direct en", lang: i18n.En, direct: true, routes: []string{pushDirect}, want: "pushes straight to APNs"},
+		{name: "no routable falls back to hub flag en", lang: i18n.En, direct: false, routes: []string{pushNone}, want: "has no apns.json"},
+		{name: "mixed zh", lang: i18n.ZhHans, direct: true, routes: []string{pushDirect, pushRelay}, want: "部分设备直连 APNs，其余"},
+		{name: "mixed ja", lang: i18n.Ja, direct: true, routes: []string{pushDirect, pushRelay}, want: "一部の端末は APNs に直接"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &doctorReport{l: tc.lang}
+			d.pushRoutes(context.Background(), get(body(tc.direct, tc.routes...)))
+			text := reportText(d)
+			if !strings.Contains(text, tc.want) {
+				t.Fatalf("summary missing %q:\n%s", tc.want, text)
+			}
+			if tc.notWant != "" && strings.Contains(text, tc.notWant) {
+				t.Fatalf("summary still says %q:\n%s", tc.notWant, text)
+			}
+		})
 	}
 }
 

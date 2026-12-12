@@ -1,44 +1,56 @@
-// Category content renderer for Settings v2 (#23352, #23508, #24153):
-// Routes all 18 Settings v2 categories and in-place subpages to their polished pages
-// while preserving lazy boundaries for heavy tabs.
-import { Suspense } from "react";
-import { lazyPage } from "../../lib/lazy-page";
+// Category content renderer for Settings v2 (#23352, #23508, #24153, #28869):
+// Routes all 18 Settings v2 categories and in-place subpages to their pages,
+// each page a chunk of its own behind a PageBoundary and Suspense.
+import { Suspense, type ReactNode } from "react";
+import type { SettingsV2Route } from "../../lib/settings/compat-routes";
 import type { IntegrationsRoute, IntegrationView } from "../../lib/settings-href";
 import { Loading } from "../../ui/atoms";
 import { PageBoundary } from "../PageBoundary";
 import type { ModelsPage } from "../settings/models-pages";
 import type { SettingsSection } from "../settings/nav";
-import { ShortcutSettings } from "../settings/ShortcutSettings";
-import { AgentsPage } from "./AgentsPage";
-import { AppearancePage } from "./AppearancePage";
-import { AssistantPage } from "./AssistantPage";
-import { AutomationPage } from "./AutomationPage";
-import { GeneralPage } from "./GeneralPage";
-import { KnowledgePage } from "./KnowledgePage";
-import { MemoryPage } from "./MemoryPage";
-import { ModelsPageV2 } from "./ModelsPageV2";
-import { NotificationsPage } from "./NotificationsPage";
-import { PermissionsPage } from "./PermissionsPage";
-import { RepositoriesPage } from "./RepositoriesPage";
-import { SkillsPage } from "./SkillsPage";
-import { DevicesPage, HubPage, IntegrationsPage, LabsPage, ModulesPage } from "./SystemIntegrationsPages";
-import type { V2CategoryId, V2ModuleSubpageMeta } from "./registry";
+import {
+  AdmissionSettingsPage,
+  AgentsPage,
+  AppearancePage,
+  AssistantPage,
+  AutomationPage,
+  DevicesPage,
+  GeneralPage,
+  HubPage,
+  IntegrationsPage,
+  InterfaceLayoutPage,
+  KnowledgePage,
+  LabsPage,
+  MemoryPage,
+  ModelsPageV2,
+  NotificationsPage,
+  PermissionsPage,
+  RepositoriesPage,
+  ShortcutSettings,
+  SkillsPage,
+} from "./category-pages";
+import type { V2CategoryId } from "./registry";
 
-const AdmissionSettingsPage = lazyPage(() =>
-  import("./AdmissionSettingsPage").then((m) => m.AdmissionSettingsPage),
-);
+/** One category's page with its own fallback, so a page still loading (or failing to) leaves the others drawn. */
+function Lazy({ page, children }: { page: string; children: ReactNode }) {
+  return (
+    <PageBoundary page={page}>
+      <Suspense fallback={<Loading />}>{children}</Suspense>
+    </PageBoundary>
+  );
+}
 
 export interface CategoryNavigationOptions {
   sub?: string | null;
   view?: ModelsPage;
   anchor?: string;
   manager?: string;
+  returnToLayout?: { sourceLabel: string };
 }
 
 export interface CategoryContentProps {
   category: V2CategoryId;
   sub: string | null;
-  activeModuleSub: V2ModuleSubpageMeta | null;
   isRecoverySubpage: boolean;
   isAdmissionSubpage?: boolean;
   modelsPage: ModelsPage;
@@ -57,10 +69,9 @@ export interface CategoryContentProps {
   onOpenSettingsUrl: (url: string, owner?: string) => void;
 }
 
-export function CategoryContent({
+function CategoryPage({
   category,
   sub,
-  activeModuleSub,
   isRecoverySubpage,
   isAdmissionSubpage = false,
   modelsPage,
@@ -85,7 +96,19 @@ export function CategoryContent({
     case "general":
       return <GeneralPage onModel={() => onNavigate("models", { sub: "translate", view: "uses" })} />;
     case "appearance":
-      return <AppearancePage />;
+      return <AppearancePage onOpenInterfaceLayout={() => onNavigate("interface-layout")} />;
+    case "interface-layout":
+      return (
+        <InterfaceLayoutPage
+          onNavigate={(route: SettingsV2Route, opts) =>
+            onNavigate(route.category, {
+              sub: route.integrationSub,
+              anchor: route.anchor,
+              returnToLayout: opts?.returnToLayout,
+            })
+          }
+        />
+      );
     case "notifications":
       return <NotificationsPage />;
     case "shortcuts":
@@ -102,21 +125,11 @@ export function CategoryContent({
     case "knowledge":
       return <KnowledgePage manager={linkedManager} />;
     case "automation":
-      if (isAdmissionSubpage) {
-        return (
-          <PageBoundary page="admission">
-            <Suspense fallback={<Loading />}>
-              <AdmissionSettingsPage manager={linkedManager} />
-            </Suspense>
-          </PageBoundary>
-        );
-      }
+      if (isAdmissionSubpage) return <AdmissionSettingsPage manager={linkedManager} />;
       return (
         <AutomationPage
           manager={linkedManager}
           onTriageModel={() => navigateForAssistant("models", { sub: "agent.triage", view: "uses" })}
-          onOpenTaskWorkspace={() => navigateForAssistant("modules", { sub: "task-workspace" })}
-          onOpenModules={() => navigateForAssistant("modules", { anchor: "manager-modules" })}
           onOpenAdmission={() => navigateForAssistant("automation", { sub: "admission" })}
         />
       );
@@ -137,7 +150,12 @@ export function CategoryContent({
     case "repositories":
       return <RepositoriesPage manager={linkedManager} />;
     case "skills":
-      return <SkillsPage manager={linkedManager} />;
+      return (
+        <SkillsPage
+          manager={linkedManager}
+          onOpenWriteBoundary={() => navigateForAssistant("safety", { anchor: "assistant-write-boundary" })}
+        />
+      );
     case "integrations":
       return (
         <IntegrationsPage
@@ -150,15 +168,6 @@ export function CategoryContent({
           onOpenIntegration={onOpenIntegration}
           onPageWide={onPageWide}
           onOpenSettingsUrl={onOpenSettingsUrl}
-        />
-      );
-    case "modules":
-      return (
-        <ModulesPage
-          activeModuleSub={activeModuleSub}
-          linkedManager={linkedManager}
-          onOpenModule={(modId) => onNavigate("modules", { sub: modId })}
-          onBackToModules={() => onNavigate("modules")}
         />
       );
     case "devices":
@@ -176,4 +185,13 @@ export function CategoryContent({
     default:
       return null;
   }
+}
+
+export function CategoryContent(props: CategoryContentProps) {
+  const page = props.category === "automation" && props.isAdmissionSubpage ? "admission" : props.category;
+  return (
+    <Lazy page={`settings-${page}`}>
+      <CategoryPage {...props} />
+    </Lazy>
+  );
 }

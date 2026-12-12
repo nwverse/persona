@@ -378,6 +378,19 @@ A view that fetches once per id cannot recover when the store puts the same id b
 - Before blaming the line limit, measure the lines: in the same session the earlier runs' calls were 2–27 KB and listed
   fine; the 69–115 KB lines near them were request blobs and attachments.
 
+## A quoted marker slows the cold line scan; a window needs the plan before it (2026-12-11, #29553)
+
+- A big transcript opened cold is parsed from a window at its end (`transcript/window.go`), so anything a result carries
+  that depends on earlier lines has to be seeded from them. Each plan call's result carries the whole plan
+  (`Item.PlanSnapshot`): without a seed, the window's first results counted only the tasks made inside the window. The
+  line scan now notes the plan calls' lines and `planSeed` parses them, and the results that answer them, before the
+  window.
+- The scan searches each marker with `bytes.Index`, which stops at every byte that starts the marker. Nearly every few
+  bytes of a transcript are a quote: five quoted markers (`"name":"TaskCreate"` …) made the cold scan of the 96 MB
+  benchmark transcript 55–95% slower. Markers that start with a rarer byte (`Task`, then a check of the rest and of the
+  quote before it; `TodoWrite"`; `__update_plan"`) add a few percent. Measure a new marker's scan with and without it
+  before adding it.
+
 ## A per-row lookup slower than its cache's life is never cached (2026-11-12)
 
 - Each row of the session list whose transcript path was found more than 30 seconds ago is looked up again
@@ -394,6 +407,25 @@ A view that fetches once per id cannot recover when the store puts the same id b
   `rolloutAgent`). Claude rows still look again every half minute; a shared read per list pass would bound them, but it
   must not hide a newer copy that appears in another config directory meanwhile
   (`TestAssistantResumeKeepsARunningProcessProfile`).
+
+## A whole-file read behind a request must not hold the file's lock, nor start over (2026-12-10, #28382)
+
+- The user input index (`items?user_inputs=1&meta_only=1`) needs every line before the parsed window
+  (`ensureColdInputStructure`). It ran under `File.mu` with the request's context. On a 1.83 GB, 158k-line live
+  transcript it took 2 min 39 s, and the hub cancels a node call at 29.5 s. Each cancelled request threw away what it had
+  read, so the next one started from line 1 and the index never finished. Meanwhile every other read of the session
+  (pages, catch-up, watch, info, the send path) queued behind the lock for up to 29.5 s. The page showed only its last few
+  messages, and sends failed with 502.
+- A read whose cost grows with the file runs off the lock on its own goroutine, keeps its progress, and is installed
+  under the lock only if the file, its window and its tree's kept roots are still the ones it read
+  (`transcript/cold_scan.go`). A request waits for it until its own deadline only.
+- Most of the 2 min 39 s was not decoding (about 5 s) but building the branch tree. `goesOnFrom` walked a line's
+  ancestry once per withdrawn message and allocated a `seen` map each time: 56k records × 13 withdrawn messages. One
+  walk that checks the withdrawn set as it goes gives the same result. The index then builds in 11 s, and the lock is
+  never held longer than 55 ms. Profile on the real file (`go test -cpuprofile` on a throwaway test that reads it, timings
+  only) before choosing what to move off the lock: moving the work to the install step held the lock for 65 s instead.
+- Paging is not cut at a compaction: `before_compact` only limits rewind and edit. When a long session seems to stop at
+  its last compaction, look for reads queuing behind one slow read first.
 
 ## Structural tool-input clipping must count its own marker (#2907)
 

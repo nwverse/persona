@@ -59,6 +59,31 @@ func TestCompactRecoveryAssemblyAndByteBudget(t *testing.T) {
 	}
 }
 
+func TestCompactRecoveryStateTruncationPreservesHTMLEntities(t *testing.T) {
+	raw := strings.Repeat(`<tag> & "q" 'a' `, 400)
+	for pad := range 8 { // each source length cuts the escaped text at a different byte
+		src := "project/p/STATE.md" + strings.Repeat("x", pad)
+		got := assembleCompactRecovery("English", "cp-1", compactRecoveryData{State: []prompts.RecoveryEntry{{Source: src, Text: raw}}}, 3072, false)
+		_, after, entry := strings.Cut(got, "[state | "+src+"]\n")
+		body, _, closed := strings.Cut(after, "\n</persona-context>")
+		prefix, cut := strings.CutSuffix(body, " …")
+		if len(got) > 3072 || !utf8.ValidString(got) || !entry || !closed || !cut || html.EscapeString(html.UnescapeString(prefix)) != prefix {
+			t.Fatalf("pad=%d: want a valid block of at most 3072 bytes whose state entry ends in \" …\" after whole HTML entities; got %d bytes: %q", pad, len(got), got)
+		}
+	}
+}
+
+func TestCompactRecoveryMultiStateEnforcesEntryLimit(t *testing.T) {
+	// At budget 3072 the state budget is about 650 and an entry's limit (cap/2) about 325: the first source alone is over
+	// that limit but inside the state budget, and must not pass the limit and starve the second entry.
+	long := strings.Repeat("s", 600)
+	got := assembleCompactRecovery("English", "cp-2", compactRecoveryData{State: []prompts.RecoveryEntry{{Source: "todo/" + long, Text: "short"},
+		{Source: "project/p/STATE.md", Text: "important project state"}}}, 3072, false)
+	if len(got) > 3072 || strings.Contains(got, long) || !strings.Contains(got, "important project state") {
+		t.Fatalf("want at most 3072 bytes, the oversized entry left out and the second one kept; got %d bytes:\n%s", len(got), got)
+	}
+}
+
 func TestCompactRecoveryAssemblyDeduplicatesEntries(t *testing.T) {
 	const original = "  Keep\t<example> together. "
 	entries := func(category string) []prompts.RecoveryEntry {

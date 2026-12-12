@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -92,6 +93,8 @@ type Service struct {
 	byMeetingID        map[string]*session
 	cards              map[string]*cardRecord
 	cachedBotID        string
+	cachedBotName      string
+	botNameFailedUntil time.Time
 	pollInterval       time.Duration
 	statusPollInterval time.Duration
 	statusPollCustom   bool
@@ -103,9 +106,15 @@ type Service struct {
 	cardRetryDelays    []time.Duration
 	eventsPageSize     int
 	audioRetry         time.Duration
+	realtimeGrace      time.Duration
+	realtimeRefused    []time.Duration
+	voiceOutdated      []time.Duration
 	voiceRetry         time.Duration
 	voiceRoomPoll      time.Duration
 	now                func() time.Time
+
+	// owners: the meetings whose owner was asked to authorize realtime audio (owner_identity.go).
+	owners ownerAsked
 
 	startOnce sync.Once
 	wg        sync.WaitGroup
@@ -127,6 +136,9 @@ func NewService(host Host) *Service {
 		cardInterval:       defaultCardInterval,
 		eventsPageSize:     defaultEventsPageSize,
 		audioRetry:         audioRetryBaseDelay,
+		realtimeGrace:      defaultRealtimeJoinGrace,
+		realtimeRefused:    defaultRealtimeRefusedDelays,
+		voiceOutdated:      defaultVoiceOutdatedDelays,
 		now:                time.Now,
 	}
 	if host != nil {
@@ -140,6 +152,68 @@ func (s *Service) ensureMinutesHandler(capPort recordingwire.Capture) {
 		return
 	}
 	capPort.RegisterMinutesHandler(recordingwire.CaptureKindLark, s.OnMinutesReady)
+	capPort.RegisterDocReader(recordingwire.CaptureKindLark, s.readDocForRoom)
+}
+
+type userSharedDocClient interface {
+	ReadSharedDocAsUser(ctx context.Context, userToken, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken) (larkmeetingwire.SharedDoc, error)
+}
+
+// readSharedDocWithFallback reads a Feishu / Lark document with the bot's tenant token first.
+// When allowOwnerFallback is true (for documents or links captured in this meeting) and the bot
+// lacks access to a recognized document, it falls back once to the owner's read-only user access
+// token if already granted, reporting usedOwner=true so callers apply outward sensitivity filtering.
+// When allowOwnerFallback is false (arbitrary URLs), only the bot's own token is used.
+func (s *Service) readSharedDocWithFallback(ctx context.Context, client meetingClient, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken, allowOwnerFallback bool) (larkmeetingwire.SharedDoc, bool, error) {
+	doc, err := client.ReadSharedDoc(ctx, rawURL, objType, token)
+	if err == nil && (doc.Content != "" || doc.UnreadableReason == "" || (doc.ObjType == "" && doc.Token == "")) {
+		return doc, false, nil
+	}
+	if !allowOwnerFallback {
+		return doc, false, err
+	}
+	uc, hasUserClient := client.(userSharedDocClient)
+	gh, hasGrantHost := s.host.(ownerGrantHost)
+	if !hasUserClient || !hasGrantHost {
+		return doc, false, err
+	}
+	userTok, ok, tokErr := gh.OwnerMeetingToken(ctx, "")
+	if tokErr != nil || !ok || strings.TrimSpace(userTok) == "" {
+		return doc, false, err
+	}
+	userDoc, uErr := uc.ReadSharedDocAsUser(ctx, userTok, rawURL, doc.ObjType, doc.Token)
+	if uErr == nil && userDoc.Content != "" {
+		return userDoc, true, nil
+	}
+	return doc, false, err
+}
+
+// readDocForRoom implements recordingwire.CaptureDocReader so a live meeting room can open
+// Feishu / Lark cloud document or wiki URLs in read-only mode on demand.
+func (s *Service) readDocForRoom(ctx context.Context, rawURL string, allowOwnerFallback bool) (recordingwire.CaptureDoc, bool, error) {
+	if s == nil || s.host == nil {
+		return recordingwire.CaptureDoc{}, false, nil
+	}
+	client, _, _, _, ok := s.host.BotClient()
+	if !ok || client == nil {
+		return recordingwire.CaptureDoc{}, false, nil
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, materialFetchTimeout)
+	defer cancel()
+	doc, usedOwner, err := s.readSharedDocWithFallback(fetchCtx, client, rawURL, "", "", allowOwnerFallback)
+	if err != nil {
+		return recordingwire.CaptureDoc{URL: strings.TrimSpace(rawURL), UnreadableReason: classifyChatError("doc", err)}, true, nil
+	}
+	if doc.ObjType == "" && doc.Token == "" {
+		return recordingwire.CaptureDoc{}, false, nil
+	}
+	return recordingwire.CaptureDoc{
+		Title:            doc.Title,
+		URL:              doc.URL,
+		Content:          doc.Content,
+		UnreadableReason: doc.UnreadableReason,
+		UsedOwnerToken:   usedOwner,
+	}, true, nil
 }
 
 // SetIntervals overrides the event poll and device-text upload intervals (primarily for tests).
@@ -250,6 +324,63 @@ func (s *Service) audioRetryDelay() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.audioRetry
+}
+
+// SetRealtimeRefusal overrides, for tests, how long after the join a realtime-endpoint refusal is taken for the join
+// race (a negative grace: none) and the waits before probing a refused meeting again (the last repeats). Zero and
+// empty keep the current values.
+func (s *Service) SetRealtimeRefusal(grace time.Duration, delays ...time.Duration) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if grace != 0 {
+		s.realtimeGrace = max(grace, 0)
+	}
+	if len(delays) > 0 {
+		s.realtimeRefused = slices.Clone(delays)
+	}
+}
+
+func (s *Service) realtimeJoinGrace() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.realtimeGrace
+}
+
+// realtimeRefusedDelay is the wait before the probe after n earlier refusals in a row (n from 0), capped at the last.
+func (s *Service) realtimeRefusedDelay(n int) time.Duration {
+	s.mu.Lock()
+	delays := s.realtimeRefused
+	s.mu.Unlock()
+	if len(delays) == 0 {
+		delays = defaultRealtimeRefusedDelays
+	}
+	return delays[min(max(n, 0), len(delays)-1)]
+}
+
+// SetVoiceOutdatedDelays overrides, for tests, the waits before asking an outdated voice extension again (the last
+// repeats). Empty keeps the current values.
+func (s *Service) SetVoiceOutdatedDelays(delays ...time.Duration) {
+	if s == nil || len(delays) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.voiceOutdated = slices.Clone(delays)
+}
+
+// voiceOutdatedDelay is the wait before the next voice call after n earlier answers in a row without continuous
+// meeting mode (n from 0), capped at the last.
+func (s *Service) voiceOutdatedDelay(n int) time.Duration {
+	s.mu.Lock()
+	delays := s.voiceOutdated
+	s.mu.Unlock()
+	if len(delays) == 0 {
+		delays = defaultVoiceOutdatedDelays
+	}
+	return delays[min(max(n, 0), len(delays)-1)]
 }
 
 func (s *Service) intervals() (poll, upload, status time.Duration, pageSize int) {
@@ -492,12 +623,65 @@ func (s *Service) resolveBotOpenID(ctx context.Context, client meetingClient, ca
 		return ""
 	}
 	id := strings.TrimSpace(info.OpenID)
-	if id != "" {
+	name := strings.TrimSpace(info.Name)
+	if id != "" || name != "" {
 		s.mu.Lock()
-		s.cachedBotID = id
+		if id != "" {
+			s.cachedBotID = id
+		}
+		if name != "" {
+			s.cachedBotName = name
+		}
 		s.mu.Unlock()
 	}
 	return id
+}
+
+var (
+	botDisplayNameTimeout = 2 * time.Second
+	botDisplayNameNegTTL  = 5 * time.Minute
+)
+
+// resolveBotDisplayName returns the Feishu bot's configured display name from BotInfo, cached on Service
+// so continuous voice calls can recognize when participants address the bot by its Feishu display name.
+// Uses a short timeout and negative cache so slow or failing BotInfo calls never stall voice connects.
+func (s *Service) resolveBotDisplayName(ctx context.Context, client meetingClient) string {
+	now := s.clock()
+	s.mu.Lock()
+	cached := s.cachedBotName
+	negUntil := s.botNameFailedUntil
+	s.mu.Unlock()
+	if cached != "" || client == nil || (!negUntil.IsZero() && now.Before(negUntil)) {
+		return cached
+	}
+	infoCtx, cancel := context.WithTimeout(ctx, botDisplayNameTimeout)
+	defer cancel()
+	info, err := client.BotInfo(infoCtx)
+	if err != nil {
+		failedUntil := s.clock().Add(botDisplayNameNegTTL)
+		s.mu.Lock()
+		s.botNameFailedUntil = failedUntil
+		s.mu.Unlock()
+		return ""
+	}
+	id := strings.TrimSpace(info.OpenID)
+	name := strings.TrimSpace(info.Name)
+	var failedUntil time.Time
+	if name == "" {
+		failedUntil = s.clock().Add(botDisplayNameNegTTL)
+	}
+	s.mu.Lock()
+	if id != "" && s.cachedBotID == "" {
+		s.cachedBotID = id
+	}
+	if name != "" {
+		s.cachedBotName = name
+		s.botNameFailedUntil = time.Time{}
+	} else {
+		s.botNameFailedUntil = failedUntil
+	}
+	s.mu.Unlock()
+	return name
 }
 
 func (s *Service) resolveMeetingPreferences(ctx context.Context) (transcription, attendance string) {
@@ -779,6 +963,7 @@ func (s *Service) finalizeRecoveredEnded(
 	}
 
 	cal := ac.Calendar
+	participants := slices.Clone(ac.Capture.Participants)
 	if info.Topic != "" || len(info.Participants) > 0 {
 		var cp recordingwire.RecordingCalendar
 		if cal != nil {
@@ -788,14 +973,30 @@ func (s *Service) finalizeRecoveredEnded(
 		if cp.Title == "" {
 			cp.Title = info.Topic
 		}
+		// A meeting room is a place, not an attendee; who joined are the participants (#28751). Names compare on one
+		// line, as the session stores them.
+		var rooms []string
+		bot := strings.TrimSpace(string(ac.Capture.BotOpenID))
 		for _, p := range info.Participants {
-			if p.UserName == "" || (ac.Capture.BotOpenID != "" && string(p.OpenID) == string(ac.Capture.BotOpenID)) {
+			name := strings.Join(strings.Fields(p.UserName), " ")
+			if name == "" || (bot != "" && strings.TrimSpace(string(p.OpenID)) == bot) {
 				continue
 			}
-			if !containsString(cp.Attendees, p.UserName) {
-				cp.Attendees = append(cp.Attendees, p.UserName)
+			if p.UserType == larkmeetingwire.ParticipantUserRoom {
+				rooms = append(rooms, name)
+				continue
+			}
+			if !containsString(cp.Attendees, name) {
+				cp.Attendees = append(cp.Attendees, name)
+			}
+			if joinedMeeting(p) && !containsString(participants, name) {
+				participants = append(participants, name)
 			}
 		}
+		isRoom := func(n string) bool { return containsString(rooms, strings.Join(strings.Fields(n), " ")) }
+		cp.Attendees = slices.DeleteFunc(cp.Attendees, isRoom)
+		participants = slices.DeleteFunc(participants, isRoom)
+		cal = nil // a calendar left with nothing but a room says nothing
 		if cp.Title != "" || len(cp.Attendees) > 0 {
 			cal = &cp
 		}
@@ -814,6 +1015,7 @@ func (s *Service) finalizeRecoveredEnded(
 		attendance = recordingwire.AttendanceListener
 	}
 	capCopy := ac.Capture
+	capCopy.Participants = participants
 	u := recordingwire.RecordingUpload{
 		Revision:      ac.Revision + 1,
 		StartedAt:     ac.StartedAt,

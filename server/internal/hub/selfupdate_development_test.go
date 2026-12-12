@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -301,12 +302,9 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 				return json.Unmarshal(encoded, result)
 			}
 			setSessions(machine, proto.Session{SessionID: "busy", Status: proto.StatusWorking})
-			api := http.NewServeMux()
-			u.routes(api)
+			api := h.routes()
 			request := func(path string) *httptest.ResponseRecorder {
-				w := httptest.NewRecorder()
-				api.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, nil))
-				return w
+				return admissionRequest(api, http.MethodPost, path, h.cfg.Token, nil)
 			}
 			if w := request("/api/v1/hub/update/backups/missing/apply"); w.Code != 409 {
 				t.Fatal(w.Code)
@@ -651,7 +649,7 @@ func TestDevelopmentBackupsAPIDistinguishesFailureFromEmptyList(t *testing.T) {
 func TestDevelopmentPlatformsFollowRegisteredMachines(t *testing.T) {
 	h := newTestHub(t)
 	own := runtime.GOOS + "-" + runtime.GOARCH
-	if got := h.upd.developmentPlatforms(); !slices.Equal(got, []string{own}) {
+	if got := h.upd.developmentComputerPlatforms(true); !slices.Equal(got, []string{own}) {
 		t.Fatalf("Hub-only platforms: %v", got)
 	}
 	for _, c := range []struct {
@@ -684,11 +682,26 @@ func TestDevelopmentPlatformsFollowRegisteredMachines(t *testing.T) {
 	if h.entryOwner("mac") != "remote" || !h.upd.developmentAvailable() {
 		t.Fatal("a remote assistant owning a computer should allow built-in quiesce")
 	}
-	h.bus.current = map[string]*busConn{"remote": {presence: busPresence{ID: "remote", Role: bus.RoleManager, OS: "windows", Arch: "amd64"}}}
-	want := []string{own, "darwin-arm64", "linux-arm64", "linux-riscv64", "windows-amd64"}
+	h.bus.current = map[string]*busConn{
+		"remote": {presence: busPresence{ID: "remote", Role: bus.RoleManager, OS: "windows", Arch: "amd64"}},
+		"second": {presence: busPresence{ID: "second", Role: bus.RoleManager, OS: "windows", Arch: "amd64"}},
+	}
+	var request map[string]any
+	h.upd.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, input map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
+		request = input
+		return context.Canceled
+	}
+	candidate := &update.Published{Manifest: &update.Manifest{}, Development: &update.DevelopmentCandidate{}}
+	if err := h.upd.buildDevelopment(t.Context(), candidate); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	want := []string{own, "darwin-arm64", "linux-arm64", "linux-riscv64"}
 	slices.Sort(want)
-	if got := h.upd.developmentPlatforms(); !slices.Equal(got, slices.Compact(want)) {
+	if got := request["platforms"].([]string); !slices.Equal(got, slices.Compact(want)) {
 		t.Fatalf("platforms %v, want %v", got, want)
+	}
+	if got := request["manager_platforms"].([]string); !slices.Equal(got, []string{"windows-amd64"}) {
+		t.Fatalf("independent manager platforms: %v", got)
 	}
 }
 
@@ -918,6 +931,11 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 					}
 					artifacts := t.TempDir()
 					script := []byte(fmt.Sprintf("#!/bin/sh\necho %s\necho 'channel release, build %d'\n", input["version"], input["build"]))
+					if failure != "upgrade_policy" {
+						script = bytes.Replace(script, []byte("#!/bin/sh\n"), []byte(`#!/bin/sh
+if [ "$1" = hub ]; then echo '{"format":1,"checks":[]}'; exit; fi
+`), 1)
+					}
 					os.WriteFile(filepath.Join(artifacts, "personad-"+runtime.GOOS+"-"+runtime.GOARCH+".gz"), gz(script), 0600)
 					// The prepared feed can include another registered computer's platform.
 					// It must come from this build even when fleet auto-update is off.
@@ -929,6 +947,7 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 					if err != nil {
 						return err
 					}
+					manifest.Protocol, manifest.HubPreflight = proto.Protocol, json.RawMessage(`{"format":1}`)
 					if failure == "upgrade_policy" {
 						manifest.HubPreflight = json.RawMessage(`{"format":1,"client":{"min_app_build":1}}`)
 					}
@@ -970,7 +989,7 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 				}
 			}
 			if failure == "upgrade_policy" {
-				if err := u.beginTarget(t.Context(), true, "latest"); err != nil {
+				if err := u.beginTarget(t.Context(), true, "latest", ""); err != nil {
 					t.Fatal(err)
 				}
 				waitForUpdate(t, u, "latest preflight refusal", func() bool { return u.view().State == "failed" })

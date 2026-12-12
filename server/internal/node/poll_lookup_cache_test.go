@@ -3,12 +3,15 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const pollAgyFirst = `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Check"}` + "\n" +
@@ -323,6 +326,84 @@ func TestAgyMetaCacheRevalidatesExportsAndDropsMissingConversation(t *testing.T)
 	}
 }
 
+func TestAgyMetaCacheSeparatesCompactAndFullTranscripts(t *testing.T) {
+	n := &Node{}
+	dir := t.TempDir()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	compact := agyTestFile(t, dir, agyTestID, pollAgyFirst)
+	full := filepath.Join(dir, "brain", agyTestID, agyFullTranscriptPath)
+	agyTestWrite(t, full, pollAgyFirst+pollAgySecond)
+	for _, f := range []string{compact, full} {
+		at := now.Add(-10 * time.Minute)
+		if err := os.Chtimes(f, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	compactKey := filepath.Join(dir, agyTestID)
+	fullKey := filepath.Join(dir, agyTestID, agyFullTranscriptPath)
+
+	metaCompact, ok := n.agyTranscriptMetaIn(dir, agyTestID, now, agyTranscriptPath)
+	if !ok || metaCompact.outputTokens != 10 {
+		t.Fatalf("compact read = (%d, %t), want (10, true)", metaCompact.outputTokens, ok)
+	}
+	pCompact := n.cachedAgyMeta(compactKey)
+	if pCompact == nil || pCompact.path != agyTranscriptPath {
+		t.Fatalf("compact cache entry = %+v", pCompact)
+	}
+
+	metaFull, ok := n.agyTranscriptMetaIn(dir, agyTestID, now, agyFullTranscriptPath)
+	if !ok || metaFull.outputTokens != 30 {
+		t.Fatalf("full read = (%d, %t), want (30, true)", metaFull.outputTokens, ok)
+	}
+	pFull := n.cachedAgyMeta(fullKey)
+	if pFull == nil || pFull.path != agyFullTranscriptPath {
+		t.Fatalf("full cache entry = %+v", pFull)
+	}
+	if got := n.cachedAgyMeta(compactKey); got != pCompact {
+		t.Fatalf("full transcript read evicted or overwrote compact cache entry: got %p, want %p", got, pCompact)
+	}
+
+	// Alternating reads must hit both cache entries without re-parsing or replacing pointers.
+	if meta, ok := n.agyTranscriptMetaIn(dir, agyTestID, now, agyTranscriptPath); !ok || meta.outputTokens != 10 {
+		t.Fatalf("second compact read = (%d, %t), want (10, true)", meta.outputTokens, ok)
+	}
+	if got := n.cachedAgyMeta(compactKey); got != pCompact {
+		t.Fatalf("second compact read missed cache: got %p, want %p", got, pCompact)
+	}
+	if meta, ok := n.agyTranscriptMetaIn(dir, agyTestID, now, agyFullTranscriptPath); !ok || meta.outputTokens != 30 {
+		t.Fatalf("second full read = (%d, %t), want (30, true)", meta.outputTokens, ok)
+	}
+	if got := n.cachedAgyMeta(fullKey); got != pFull {
+		t.Fatalf("second full read missed cache: got %p, want %p", got, pFull)
+	}
+
+	// Removing transcript_full.jsonl falls back to transcript.jsonl cleanly under fullKey without disturbing compactKey.
+	if err := os.Remove(full); err != nil {
+		t.Fatal(err)
+	}
+	if meta, ok := n.agyTranscriptMetaIn(dir, agyTestID, now, agyFullTranscriptPath); !ok || meta.outputTokens != 10 {
+		t.Fatalf("fallback full read = (%d, %t), want (10, true)", meta.outputTokens, ok)
+	}
+	pFallback := n.cachedAgyMeta(fullKey)
+	if pFallback == nil || pFallback.path != agyTranscriptPath {
+		t.Fatalf("fallback cache entry = %+v", pFallback)
+	}
+	if meta, ok := n.agyTranscriptMetaIn(dir, agyTestID, now, agyFullTranscriptPath); !ok || meta.outputTokens != 10 || n.cachedAgyMeta(fullKey) != pFallback {
+		t.Fatal("repeated fallback full read missed cache")
+	}
+
+	// Removing the conversation directory evicts both entries on lookup.
+	if err := os.RemoveAll(filepath.Join(dir, "brain", agyTestID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := n.agyTranscriptMetaIn(dir, agyTestID, now, agyTranscriptPath); ok || n.cachedAgyMeta(compactKey) != nil {
+		t.Fatal("removed conversation still cached under compact key")
+	}
+	if _, ok := n.agyTranscriptMetaIn(dir, agyTestID, now, agyFullTranscriptPath); ok || n.cachedAgyMeta(fullKey) != nil {
+		t.Fatal("removed conversation still cached under full key")
+	}
+}
+
 func TestAgyMetaCacheRejectsEscapingLogsLink(t *testing.T) {
 	n := &Node{}
 	dir := t.TempDir()
@@ -438,4 +519,82 @@ func BenchmarkAgyPollTranscriptMetadata(b *testing.B) {
 			}
 		})
 	}
+}
+
+func BenchmarkListAssistantChecks(b *testing.B) {
+	n, home := testNode(b)
+	n.hosts = herdrHosts(nil)
+	b.Setenv("PERSONA_HOME", n.dir)
+	b.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", filepath.Join(home, "agy"))
+	b.Setenv("CLAUDE_CONFIG_DIR", "")
+	now := time.Now()
+	mkdir := func(path string) {
+		b.Helper()
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			b.Fatal(err)
+		}
+	}
+	roomRoot := filepath.Join(home, "rooms")
+	mkdir(roomRoot)
+	if err := os.Symlink(roomRoot, filepath.Join(n.dir, "guest-meeting")); err != nil {
+		b.Fatal(err)
+	}
+	const runtimeCount, stoppedCount = 8, 50
+	var fixture [runtimeCount + stoppedCount]proto.Session
+	for i := range runtimeCount {
+		conversation := fmt.Sprintf("11111111-1111-4111-8111-%012d", i)
+		id := "agy-" + conversation
+		room := filepath.Join(roomRoot, conversation)
+		mkdir(room)
+		n.state.put(id, sessionState{Cwd: room, Launcher: agyAgent})
+		fixture[i] = proto.Session{SessionID: id, Cwd: room, Agent: agyAgent, SourceKind: proto.SourceRuntime, Status: proto.StatusDone, UpdatedAt: now}
+	}
+	n.runtimes = newRuntimeRegistry()
+	h := n.runtimes.add(nil)
+	h.ready, h.hello.Runtime = true, agyRuntimeID
+	n.runtimes.setSessions(h, fixture[:runtimeCount])
+	for i := range stoppedCount {
+		id := fmt.Sprintf("22222222-2222-4222-8222-%012d", i)
+		cwd := filepath.Join(home, fmt.Sprintf("project-%d", i%5))
+		mkdir(cwd)
+		projects := filepath.Join(home, ".claude", "projects", projectName(cwd))
+		mkdir(projects)
+		path := filepath.Join(projects, id+".jsonl")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			b.Fatal(err)
+		}
+		n.setPath(id, path)
+		n.state.put(id, sessionState{Cwd: cwd})
+		fixture[runtimeCount+i] = proto.Session{SessionID: id, Cwd: cwd, Agent: "claude", Status: proto.StatusOffline}
+	}
+
+	b.Run("outside_pass", func(b *testing.B) {
+		b.ReportAllocs()
+		rows := fixture
+		for b.Loop() {
+			rows = fixture
+			for _, s := range n.boundQuietAgyAssistants(rows[:runtimeCount], now) {
+				n.runtimeAssistant(s.SessionID)
+			}
+			for i := runtimeCount; i < len(rows); i++ {
+				n.markStopped(&rows[i])
+			}
+			n.markAgyExited(rows[:])
+		}
+	})
+	b.Run("in_pass", func(b *testing.B) {
+		b.ReportAllocs()
+		rows := fixture
+		for b.Loop() {
+			rows = fixture
+			pass := newCodexListPass()
+			for _, s := range n.boundQuietAgyAssistantsIn(rows[:runtimeCount], now, pass) {
+				n.runtimeAssistantIn(s.SessionID, pass)
+			}
+			for i := runtimeCount; i < len(rows); i++ {
+				n.markStoppedIn(&rows[i], pass)
+			}
+			n.markAgyExitedIn(rows[:], pass)
+		}
+	})
 }

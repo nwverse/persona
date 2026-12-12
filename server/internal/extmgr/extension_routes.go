@@ -55,9 +55,9 @@ type ExtensionDetail struct {
 	// docs/extensions/extensions.md "Programs that run on computers"): the apps show that program's state on each (Nodes) in the
 	// field's rows.
 	NodeMachines string `json:"node_machines,omitempty"`
-	// SecretsCleared are the secrets this change deleted (PUT …/-/config of the voice extension moving its address to
-	// another host deletes its key, docs/extensions/extensions.md "Built-in voice extension"; a line in Warnings says so too). An
-	// error answer carries it too when they went before the configuration could not be saved.
+	// SecretsCleared are the secrets this change deleted (PUT …/-/config moving a direct usage source's address to
+	// another host deletes its key, docs/extensions/extensions.md "Usage extensions"). An error answer carries it too when they
+	// went before the configuration could not be saved.
 	SecretsCleared []string `json:"secrets_cleared,omitempty"`
 	// SecretUsers: for a secret provider, the other extensions' secrets that hold its references (secret_refs.go).
 	SecretUsers []SecretUserView `json:"secret_users,omitempty"`
@@ -518,9 +518,6 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		d := ps().detail(r.Context(), p)
 		if len(cleared) > 0 {
 			d.SecretsCleared = cleared
-			if ps().isVoiceProvider(p) {
-				d.Warnings = append(slices.Clone(d.Warnings), i18n.T(h.contextLang(r.Context()), "hub-voice_extension.key_cleared"))
-			}
 		}
 		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
@@ -547,7 +544,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		}
 		if err := set(); err != nil {
 			code := "invalid_secret"
-			if errors.As(err, new(keyNeedsURLError)) { // the voice extension's key is for an address (voice_extension.go)
+			if errors.As(err, new(keyNeedsURLError)) { // a direct usage source's key is for its address (extension_usage_query.go)
 				code = "needs_url"
 			}
 			if writeSettingsCheckError(w, r, err) {
@@ -707,9 +704,17 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			return
 		}
 		id, q, who := r.PathValue("id"), r.URL.Query(), actorOr(r, "personad extension")
+		keepData := true
+		if values, present := q["keep_data"]; present {
+			if len(values) != 1 || !slices.Contains([]string{"1", "0", "true", "false"}, values[0]) {
+				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", i18n.Err("configuration.bad_request"))
+				return
+			}
+			keepData = values[0] == "1" || values[0] == "true"
+		}
 		// cascade=1: the extensions that depend on it are switched off (else 409 has_dependents); members=1: a pack's
 		// members go with it.
-		h.uninstallOp(w, r, id, uninstallOptions{keepData: q.Get("keep_data") == "1", members: q.Get("members") == "1", cascade: q.Get("cascade") == "1", owner: h.fromThisMachine(r), failureStatus: http.StatusBadRequest, actor: who}, q.Get("async") == "1")
+		h.uninstallOp(w, r, id, uninstallOptions{keepData: keepData, members: q.Get("members") == "1", cascade: q.Get("cascade") == "1", owner: h.fromThisMachine(r), failureStatus: http.StatusBadRequest, actor: who}, q.Get("async") == "1")
 	})
 
 	// A plugin's program on a computer: the app's requests to it (extension_nodes.go).

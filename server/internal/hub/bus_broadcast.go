@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -27,9 +28,10 @@ var managerMessageTypes = map[string]bool{
 	"model_profile": true, "navigation": true, "task_plan": true, "todos": true, "workspace_board": true, "workspace_board_settings": true, "conversation_topics": true,
 	"resources": true, "meeting_live": true, "urgent_call": true, "health_intake": true, "health_strength": true,
 	"health_items": true, "assistant_pages": true, "assistant_labs_seen": true, "assistant_settings": true, "assistant_notifications": true, "assistant_watches": true,
-	"timeline_highlights": true,
-	"assistant_tray":      true, // a conversation's tray changed (assistant conversation_tray.go, #25810)
-	"live_calls":          true, // the calls going on now changed (assistant live_calls.go, #21320)
+	"timeline_highlights":   true,
+	"ui_placements_changed": true,
+	"assistant_tray":        true, // a conversation's tray changed (assistant conversation_tray.go, #25810)
+	"live_calls":            true, // the calls going on now changed (assistant live_calls.go, #21320)
 	// its extensions' manager
 	"agents": true, "agents.prefs": true, "inbox": true, "mail_accounts": true, "messaging": true,
 	"extension_auth": true, "extension_operation": true, "extension_ui": true, "plugin_ui": true,
@@ -83,6 +85,9 @@ func (h *Hub) relayBroadcastFrom(from string, message json.RawMessage) error {
 func (h *Hub) deliverManagerBroadcast(parent context.Context, from string, event managerBroadcast) {
 	typ, out := event.typ, event.data
 	switch typ {
+	case assistantwire.UIPlacementChangedType:
+		h.toFullWanting(assistantwire.CapabilityUIPlacementsV1, out)
+		return
 	case extensionOperationEvent:
 		h.toWanting(extensionOperationsFeature, out)
 		return
@@ -115,6 +120,12 @@ func (h *Hub) managerMaySend(from, typ string) bool {
 	if hubMessageTypes[typ] {
 		return false
 	}
+	h.bus.mu.Lock()
+	c := h.bus.current[from]
+	h.bus.mu.Unlock()
+	if c != nil && c.ident.Role == bus.RoleComponent {
+		return h.componentMaySend(c, typ)
+	}
 	if managerMessageTypes[typ] {
 		return true
 	}
@@ -131,6 +142,16 @@ func (h *Hub) managerMaySend(from, typ string) bool {
 	return false
 }
 
+func (h *Hub) componentMaySend(c *busConn, typ string) bool {
+	if c == nil || hubMessageTypes[typ] || managerMessageTypes[typ] {
+		return false
+	}
+	h.bus.mu.Lock()
+	info := c.presence.component
+	h.bus.mu.Unlock()
+	return info != nil && slices.Contains(info.WSEvents, typ)
+}
+
 type managerMessageDecoder struct {
 	refs      [][3]string
 	refErr    error
@@ -140,6 +161,18 @@ type managerMessageDecoder struct {
 }
 
 func (h *Hub) rewriteManagerMessage(from string, raw []byte) (string, []byte, error) {
+	return h.rewriteMessageWith(from, raw, func(typ string) bool { return h.managerMaySend(from, typ) })
+}
+
+func (h *Hub) rewriteBusMessage(c *busConn, raw []byte) (string, []byte, error) {
+	from := c.managerID()
+	if c.ident.Role == bus.RoleComponent {
+		return h.rewriteMessageWith(from, raw, func(typ string) bool { return h.componentMaySend(c, typ) })
+	}
+	return h.rewriteMessageWith(from, raw, func(typ string) bool { return h.managerMaySend(from, typ) })
+}
+
+func (h *Hub) rewriteMessageWith(from string, raw []byte, allow func(string) bool) (string, []byte, error) {
 	var buf bytes.Buffer
 	buf.Grow(len(raw))
 	// Match the previous Go decoder's replacement of invalid Unicode.
@@ -162,8 +195,13 @@ func (h *Hub) rewriteManagerMessage(from string, raw []byte) (string, []byte, er
 	if d.typ == "" {
 		return "", nil, invalidType
 	}
-	if !h.managerMaySend(from, d.typ) {
+	if !allow(d.typ) {
 		return "", nil, fmt.Errorf("%q is not a manager's message: dropped", clip(d.typ, 64))
+	}
+	if d.typ == assistantwire.UIPlacementChangedType {
+		if err := h.checkUIPlacementInvalidation(from, buf.Bytes()); err != nil {
+			return "", nil, err
+		}
 	}
 	for _, ref := range d.refs {
 		if !h.ownsRef(from, ref[0], ref[1]) || !h.ownsRef(from, "", ref[2]) {

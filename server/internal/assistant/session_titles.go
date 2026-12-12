@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -127,16 +128,6 @@ func (s *Service) interactionSameMachine(ixMachine, otherMachine, defaultMachine
 		return def != "" && def == canonIx
 	}
 	return s.canonical(otherMachine) == canonIx
-}
-
-// cachedSettingsRead returns the last in-memory Settings snapshot without DB or hub RPC.
-func (s *Service) cachedSettingsRead() (Settings, bool) {
-	s.prefs.mu.Lock()
-	defer s.prefs.mu.Unlock()
-	if s.prefs.cached == nil {
-		return Settings{}, false
-	}
-	return *s.prefs.cached, true
 }
 
 // safeInteractionSettings returns settings without panicking when s.hub is nil (e.g. unit fixtures).
@@ -570,7 +561,7 @@ func (s *Service) feishuAgentPlaceParts(ctx context.Context, ix proto.Interactio
 	}
 	if agent == "" && ix.Kind == proto.IxScreen {
 		if listed {
-			agent = fleetview.AgentTitle(sessionTitle(&sess), 60)
+			agent = fleetview.AgentTitle(fleetlive.SessionTitle(&sess), 60)
 		}
 		if (agent == "" || agent == ".") && ix.Cwd != "" {
 			agent = path.Base(ix.Cwd)

@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -320,50 +319,6 @@ func promptSizePieces(t *testing.T) map[string]int {
 	return sizes
 }
 
-// promptSizeChange is one baseline entry that grew, with its old and new size in bytes.
-type promptSizeChange struct {
-	key      string
-	from, to int
-}
-
-// promptSizeVerdict is whether the baseline may be rewritten for the measured sizes, with the entries that grew
-// and the two totals the decision was made on.
-type promptSizeVerdict struct {
-	accept                      bool
-	raised                      []promptSizeChange
-	baselineTotal, currentTotal int
-}
-
-// decidePromptSizeUpdate reports whether the baseline may be rewritten for the measured sizes: yes when the total
-// does not grow, so text can move between entries (one rises while others fall by more, as when a rule leaves the
-// supervision events for the shared instructions), no when the total grows. The totals are the sums over the whole
-// maps less the fixed prefixes (sums of the other entries), so a new entry counts against the baseline and a removed
-// one stops counting. A fixed prefix that grows is refused whatever the total: it only goes down.
-func decidePromptSizeUpdate(baseline, current map[string]int) promptSizeVerdict {
-	verdict := promptSizeVerdict{accept: true}
-	for key, size := range baseline {
-		if !strings.HasPrefix(key, fixedPrefixKey) {
-			verdict.baselineTotal += size
-		}
-	}
-	for key, size := range current {
-		if !strings.HasPrefix(key, fixedPrefixKey) {
-			verdict.currentTotal += size
-		}
-	}
-	for key, from := range baseline {
-		if to, ok := current[key]; ok && to > from {
-			verdict.raised = append(verdict.raised, promptSizeChange{key: key, from: from, to: to})
-			if strings.HasPrefix(key, fixedPrefixKey) {
-				verdict.accept = false
-			}
-		}
-	}
-	sort.Slice(verdict.raised, func(i, j int) bool { return verdict.raised[i].key < verdict.raised[j].key })
-	verdict.accept = verdict.accept && verdict.currentTotal <= verdict.baselineTotal
-	return verdict
-}
-
 func golden(t *testing.T, name, got string) {
 	t.Helper()
 	path := filepath.Join("testdata", "prompts", name+".golden")
@@ -569,4 +524,32 @@ func agentStartTimeoutOf(t *testing.T, d time.Duration) {
 	oldTimeout, oldRetry := agentStartTimeout, agentStartAdoptRetry
 	agentStartTimeout, agentStartAdoptRetry = d, 5*time.Millisecond
 	t.Cleanup(func() { agentStartTimeout, agentStartAdoptRetry = oldTimeout, oldRetry })
+}
+
+func discoveryTools(t *testing.T, out map[string]any) ([]proto.Tool, string) {
+	t.Helper()
+	if out["unchanged"] == true {
+		t.Fatalf("watch stayed unchanged: %+v", out)
+	}
+	tools, ok := out["tools"].([]proto.Tool)
+	if !ok {
+		t.Fatalf("watch returned no full tool list: %+v", out)
+	}
+	revision, _ := out["revision"].(string)
+	if revision == "" {
+		t.Fatalf("watch returned no revision: %+v", out)
+	}
+	return tools, revision
+}
+
+func requireWatchEvent(t *testing.T, events chan string, want string) {
+	t.Helper()
+	select {
+	case got := <-events:
+		if got != want {
+			t.Fatalf("watch event %q, want %q", got, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("watch did not emit %q", want)
+	}
 }

@@ -266,6 +266,15 @@ func (r ResolvedLaunchWire) DefaultsInput() LaunchDefaultsInput {
 
 // SameExplicitChoices reports whether r and other agree on every dimension explicitly requested by the caller.
 func (r ResolvedLaunchWire) SameExplicitChoices(other ResolvedLaunchWire) bool {
+	if proto.IsAgyAccountLauncher(r.LegacyLauncher) && (r.Machine != other.Machine || r.LegacyLauncher != other.LegacyLauncher) {
+		return false
+	}
+	if r.Machine != other.Machine {
+		name, _ := proto.ShellChannelLauncher(r.Channel)
+		if proto.IsAgyAccountLauncher(name) || r.Channel == proto.NativeChannel("agy") {
+			return false
+		}
+	}
 	sameLegacy := r.LegacyLauncher != "" && r.LegacyLauncher == other.LegacyLauncher
 	if r.Sources.Runtime == "explicit" && r.Runtime != other.Runtime && !(sameLegacy && (r.Runtime == "unknown" || other.Runtime == "unknown")) {
 		return false
@@ -439,6 +448,7 @@ type LaunchFactsSnapshot struct {
 	Caller                    LaunchCallerInput         `json:"caller"`
 	EffectiveHost             string                    `json:"effective_host,omitempty"`
 	DeferNoModeExplicitEffort bool                      `json:"defer_no_mode_explicit_effort,omitempty"`
+	RequireCompatibleEffort   bool                      `json:"require_compatible_effort,omitempty"`
 }
 
 // LaunchResolveInput carries everything launchadapt.ResolveDraft needs to run launch.Resolve and wire the result.

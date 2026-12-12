@@ -8,10 +8,11 @@ import {
   resolveMentionBrowseTarget,
   resolveMentionEmptyState,
 } from '../core/MentionMenu';
-import { modelRoleSummary } from '../core/CollaborationRoles.ts';
+import { isDispatchRole, modelRoleSummary } from '../core/CollaborationRoles.ts';
 import type { CollaborationRole } from '../core/CollaborationRoles.ts';
 import type {
   MentionBuildLabels,
+  MentionGroupKind,
   MentionContextLabels,
   MentionEmptyState,
   MentionFsEntry,
@@ -128,6 +129,7 @@ export class MentionMenuModel {
   private activeDirKey: string = '';
   private usedPathsSnapshot: string[] = [];
   private requestedRoles: boolean = false;
+  private groups?: readonly MentionGroupKind[];
 
   private dirCache: Map<string, MentionFsEntry[] | null> = new Map();
   private workspacesCache: Map<string, MentionWorkspaceItem[]> = new Map();
@@ -168,7 +170,7 @@ export class MentionMenuModel {
     }
   }
 
-  onDraftChange(model: ClientModel, text: string, caret: number): void {
+  onDraftChange(model: ClientModel, text: string, caret: number, groups?: readonly MentionGroupKind[]): void {
     if (!model.connected || !model.isChat()) {
       this.close();
       return;
@@ -208,6 +210,7 @@ export class MentionMenuModel {
       }
     }
 
+    if (groups || !sameSession || this.activeToken?.start !== token.start) this.groups = groups;
     this.activeToken = token;
     this.query = token.query;
 
@@ -262,6 +265,7 @@ export class MentionMenuModel {
     this.hasBrowseTarget = false;
     this.usedPathsSnapshot = [];
     this.requestedRoles = false;
+    this.groups = undefined;
   }
 
   resetAllCaches(): void {
@@ -291,7 +295,7 @@ export class MentionMenuModel {
 
     if (row.kind === 'role') {
       if (!this.canMentionRoles(model) || !row.insert ||
-        !model.collaborationRoleCatalog?.roles.some((role: CollaborationRole) => 'role:' + role.id === row.id) ||
+        !model.collaborationRoleCatalog?.roles.some((role: CollaborationRole) => isDispatchRole(role) && 'role:' + role.id === row.id) ||
         currentDraft.slice(token.start, token.end) !== '@' + token.query) return { action: 'none' };
       const replaced = replaceMentionToken(currentDraft, token, row.insert);
       this.close();
@@ -483,7 +487,7 @@ export class MentionMenuModel {
     const selfSid = model.selected.session || model.selected.id;
     const selfKey = this.ownerMachine && selfSid ? this.ownerMachine + '/' + selfSid : '';
     const rolesEnabled = this.canMentionRoles(model);
-    const roles = rolesEnabled ? (model.collaborationRoleCatalog?.roles ?? []).map((role: CollaborationRole): MentionRoleItem => ({
+    const roles = rolesEnabled ? (model.collaborationRoleCatalog?.roles ?? []).filter(isDispatchRole).map((role: CollaborationRole): MentionRoleItem => ({
       handle: role.id, displayName: role.displayName, description: role.description || '', modelSummary: modelRoleSummary(role)
     })) : [];
     const rows = buildMentionRows({
@@ -498,7 +502,7 @@ export class MentionMenuModel {
       sessions: this.candidateSessions(model),
       machineName: (mid: string): string => model.machineName(mid),
       labels: this.labelsProvider(),
-    });
+    }).filter((row: MentionRowItem) => !this.groups || this.groups.includes(row.group));
     this.rows = rows;
     const isDirLoading = this.loading && !(this.activeDirKey && this.dirCache.has(this.activeDirKey));
     const isWsLoading = this.isAssistant && this.workspacesLoadingKeys.has(wsKey);

@@ -17,6 +17,8 @@ export interface Manifest {
    * from packaged and runtime manifests for compatibility.
    */
   icon?: "assets/icon.png";
+  /** Open category ids for the capability catalog, in primary-first order. Omit to classify by contributions. */
+  categories?: string[];
   /**
    * What the market shows and searches (docs "Extension market"): at most 16, each 1 to 24 characters. Packages and
    * indexes carry the manifest without them (hubs before tags refuse an unknown field); the index entry carries them
@@ -30,6 +32,11 @@ export interface Manifest {
   node?: NodeRuntime;
   activation_events?: ActivationEvent[];
   contributes?: Contributes;
+  /**
+   * Extension-local scopes for conversation intents. IDs must be unique; UI and quick prompt references must belong
+   * to this installation.
+   */
+  conversation_scopes?: ConversationScope[];
   /**
    * Contributions ("<point>/<id>") that start switched off: at install, and at an upgrade the ones the version before
    * did not have (docs "Contribution switches"). Not a connector or a channel bound to one (their switch is the
@@ -1666,6 +1673,181 @@ export type ShortcutParamKind = "text" | "number" | "toggle" | "choice" | (strin
 export const SHORTCUT_PARAM_KINDS = ["text", "number", "toggle", "choice"] as const;
 
 /**
+ * A nonempty [from, to) interval in RFC 3339 instants. At most one local calendar day (28 for owner_activity) in the
+ * owner's time zone. Archive entries with only a wall-clock minute are included only when the whole minute is in
+ * bounds.
+ */
+export type ActivityReadParams =
+  | ActivityOwnerActivityParams
+  | ActivityOwnerWordsParams
+  | ActivityAgentConclusionsParams
+  | ActivityOwnerAgentWordsParams
+  | ActivityChatDaysParams
+  | ActivityProjectActivityParams
+  | ActivityMeetingMinutesParams;
+export const ACTIVITY_READ_PARAMS_SELECTORS = ["owner_activity", "owner_words", "agent_conclusions", "owner_agent_words", "chat_days", "project_activity", "meeting_minutes"] as const;
+
+export interface ActivityOwnerActivityParams {
+  selector: "owner_activity";
+  from: string;
+  to: string;
+}
+
+export interface ActivityOwnerWordsParams {
+  selector: "owner_words";
+  from: string;
+  to: string;
+}
+
+export interface ActivityAgentConclusionsParams {
+  selector: "agent_conclusions";
+  from: string;
+  to: string;
+}
+
+export interface ActivityOwnerAgentWordsParams {
+  selector: "owner_agent_words";
+  from: string;
+  to: string;
+}
+
+export interface ActivityChatDaysParams {
+  selector: "chat_days";
+  from: string;
+  to: string;
+}
+
+export interface ActivityProjectActivityParams {
+  selector: "project_activity";
+  from: string;
+  to: string;
+}
+
+export interface ActivityMeetingMinutesParams {
+  selector: "meeting_minutes";
+  from: string;
+  to: string;
+}
+
+/**
+ * Only the requested projection. Truncated means data was omitted to meet limits. At most 128 KiB encoded (24 KiB for
+ * chat_days and agent_conclusions); at most four conclusions per Agent. Repeated local hours share one count.
+ */
+export type ActivityReadResult =
+  | ActivityOwnerActivityResult
+  | ActivityOwnerWordsResult
+  | ActivityAgentConclusionsResult
+  | ActivityOwnerAgentWordsResult
+  | ActivityChatDaysResult
+  | ActivityProjectActivityResult
+  | ActivityMeetingMinutesResult;
+export const ACTIVITY_READ_RESULT_SELECTORS = ["owner_activity", "owner_words", "agent_conclusions", "owner_agent_words", "chat_days", "project_activity", "meeting_minutes"] as const;
+
+export interface ActivityOwnerActivityResult {
+  selector: "owner_activity";
+  truncated: boolean;
+  hours: ActivityHour[];
+}
+
+export interface ActivityOwnerWordsResult {
+  selector: "owner_words";
+  truncated: boolean;
+  words: ActivityOwnerWord[];
+}
+
+export interface ActivityAgentConclusionsResult {
+  selector: "agent_conclusions";
+  truncated: boolean;
+  conclusions: ActivityConclusion[];
+}
+
+export interface ActivityOwnerAgentWordsResult {
+  selector: "owner_agent_words";
+  truncated: boolean;
+  agent_words: ActivityAgentWord[];
+}
+
+export interface ActivityChatDaysResult {
+  selector: "chat_days";
+  truncated: boolean;
+  days: ActivityChatDay[];
+}
+
+export interface ActivityProjectActivityResult {
+  selector: "project_activity";
+  truncated: boolean;
+  projects: ActivityProjectLine[];
+}
+
+export interface ActivityMeetingMinutesResult {
+  selector: "meeting_minutes";
+  truncated: boolean;
+  meetings: ActivityMinutes[];
+}
+
+export interface ActivityHour {
+  date: string;
+  hour: number;
+  count: number;
+}
+
+export interface ActivityOwnerWord {
+  at: string;
+  conversation: string;
+  text: string;
+}
+
+export interface ActivityConclusion {
+  at: string;
+  agent: string;
+  line: string;
+}
+
+export interface ActivityAgentWord {
+  at: string;
+  agent: string;
+  text: string;
+}
+
+export type ActivityChatKind = "chat" | "mail";
+export const ACTIVITY_CHAT_KINDS: readonly ActivityChatKind[] = ["chat", "mail"];
+
+/** A ActivityChatKind this app does not know, kept as it came. */
+export interface UnknownActivityChatKind {
+  unknown: string;
+}
+
+/** A raw ActivityChatKind: one this app knows, or UnknownActivityChatKind with the raw value. */
+export function parseActivityChatKind(raw: string): ActivityChatKind | UnknownActivityChatKind {
+  const known = ACTIVITY_CHAT_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownActivityChatKind = { unknown: raw };
+  return unknown;
+}
+
+export interface ActivityChatDay {
+  date: string;
+  chat: string;
+  kind: ActivityChatKind;
+  lines: string[];
+}
+
+export interface ActivityProjectLine {
+  project: string;
+  line: string;
+}
+
+export interface ActivityMinutes {
+  at: string;
+  title: string;
+  points?: string[];
+  decisions?: string[];
+  actions?: string[];
+}
+
+/**
  * One line: a request {id, method, params}, an answer {id, result} or {id, error}, or an event {event, params}.
  */
 export interface Frame {
@@ -1810,8 +1992,8 @@ export interface SettingsCheckResult {
 export type HubRole = "center" | "member" | (string & {});
 export const HUB_ROLES = ["center", "member"] as const;
 
-export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | "memory_applicability" | "memory_applicability_reincluded" | "assistant_session_places" | (string & {});
-export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places"] as const;
+export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | "memory_applicability" | "memory_applicability_reincluded" | "assistant_session_places" | "style_cards" | "appointments" | (string & {});
+export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments"] as const;
 
 /**
  * What the hub sends first. The extension is under extension; hubs before the rename (#1844) send it as plugin, newer
@@ -1905,6 +2087,11 @@ export interface UIParams {
   placement: Placement;
   size: Size;
   ui_version: number;
+  /**
+   * Recognized host presentations for scoped conversation intents, independent of ui_version. If absent, keep the
+   * existing workflow.
+   */
+  conversation_presentations?: WorkspacePresentation[];
   tz?: string;
   locale?: string;
   platform?: Platform;
@@ -1993,6 +2180,11 @@ export interface UIContext {
   locale?: string;
   platform?: Platform;
   ui_version?: number;
+  /**
+   * Explicit opt-in to scoped conversations. The host ignores unknown presentation names. No known value means
+   * unsupported.
+   */
+  conversation_presentations?: string[];
   /**
    * Component types this client cannot draw even within ui_version (such as ["scene"] while rendering v12 "map"). The
    * hub downgrades each listed type in place.
@@ -2556,6 +2748,48 @@ export type ChartKind = "bar" | "line" | "area" | "candlestick" | "donut" | "pie
 export const CHART_KINDS = ["bar", "line", "area", "candlestick", "donut", "pie"] as const;
 
 /**
+ * A series' own kind in a bar, line or area chart (UI version 17).
+ */
+export type ChartSeriesKind = "bar" | "line" | "area";
+export const CHART_SERIES_KINDS: readonly ChartSeriesKind[] = ["bar", "line", "area"];
+
+/** A ChartSeriesKind this app does not know, kept as it came. */
+export interface UnknownChartSeriesKind {
+  unknown: string;
+}
+
+/** A raw ChartSeriesKind: one this app knows, or UnknownChartSeriesKind with the raw value. */
+export function parseChartSeriesKind(raw: string): ChartSeriesKind | UnknownChartSeriesKind {
+  const known = CHART_SERIES_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownChartSeriesKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A chart's value axis (UI version 17): left (the default) or right.
+ */
+export type ChartAxis = "left" | "right";
+export const CHART_AXISES: readonly ChartAxis[] = ["left", "right"];
+
+/** A ChartAxis this app does not know, kept as it came. */
+export interface UnknownChartAxis {
+  unknown: string;
+}
+
+/** A raw ChartAxis: one this app knows, or UnknownChartAxis with the raw value. */
+export function parseChartAxis(raw: string): ChartAxis | UnknownChartAxis {
+  const known = CHART_AXISES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownChartAxis = { unknown: raw };
+  return unknown;
+}
+
+/**
  * A candlestick's rising candle: green (the default) or red, as the market writes it; the falling one is the other.
  */
 export type CandleRising = "green" | "red" | (string & {});
@@ -2871,6 +3105,14 @@ export interface ChartComponent {
   center?: string;
   /** candlestick: the color of a rising candle. */
   rising?: CandleRising;
+  /** bar, line and area: dashed target or reference lines across the plot. */
+  reference_lines?: ChartReferenceLine[];
+  /** bar, line and area: shaded ranges (a normal range) under the data. */
+  reference_bands?: ChartReferenceBand[];
+  /**
+   * The unit of the right axis, when a series is on it; unit is the left axis's. Series on one axis share its unit.
+   */
+  right_unit?: string;
 }
 
 /**
@@ -2991,6 +3233,8 @@ export interface HeaderComponent {
   badges?: Badge[];
   facts?: Fact[];
   avatar?: Avatar;
+  /** A cover in place of an avatar. Older apps get the header without the cover. */
+  thumbnail?: Thumbnail;
 }
 
 /**
@@ -4033,8 +4277,8 @@ export interface Avatar {
 }
 
 /**
- * A small picture at the row's start: an https image the app loads without any credentials, or (UI version 6) a ref
- * the extension serves (ui.image) through the hub; exactly one of url and ref.
+ * A small picture at the start of a row or header: an https image the app loads without any credentials, or (UI
+ * version 6) a ref the extension serves (ui.image) through the hub; exactly one of url and ref.
  */
 export interface Thumbnail {
   url?: string;
@@ -4093,6 +4337,32 @@ export interface ChartSeries {
   tone?: Tone;
   points: ChartPoint[];
   color?: Color;
+  /** bar, line and area charts: this series' own kind; the chart's kind when left out. */
+  kind?: ChartSeriesKind;
+  /** bar, line and area charts: the value axis of this series; left when left out. */
+  axis?: ChartAxis;
+}
+
+/**
+ * A dashed line at a value on one axis (UI version 17): a goal, a limit.
+ */
+export interface ChartReferenceLine {
+  value: number;
+  label?: string;
+  tone?: Tone;
+  axis?: ChartAxis;
+}
+
+/**
+ * A shaded range from one value to a higher one on one axis (UI version 17): a normal range. It does not stretch the
+ * axis.
+ */
+export interface ChartReferenceBand {
+  from: number;
+  to: number;
+  label?: string;
+  tone?: Tone;
+  axis?: ChartAxis;
 }
 
 /**
@@ -4107,6 +4377,8 @@ export interface ChartPoint {
   low?: number;
   close?: number;
   volume?: number;
+  /** No reading at this label (UI version 17): a gap, not a zero. value is then 0 and not drawn. */
+  missing?: boolean;
 }
 
 export interface Stat {
@@ -4118,12 +4390,12 @@ export interface Stat {
 }
 
 /**
- * What ui.action answers: a new view, a short message, an https link to open, a page to push or to pop (UI version
- * 3), or nothing (draw again).
+ * What ui.action answers: a view, a short message, navigation, a scoped conversation intent or nothing (draw again).
  */
 export interface ActionResult {
   view?: View;
   toast?: string;
+  conversation?: ConversationIntent;
   open_url?: string;
   /** Then open this page on top (after a submit: list, detail, edit). */
   push?: Push;
@@ -5190,6 +5462,215 @@ export interface MessagingError {
 }
 
 /**
+ * An ID: ConversationScopeID.
+ */
+export type ConversationScopeID = string & { readonly __brand: "ConversationScopeID" };
+/** A ConversationScopeID from its raw string. */
+export function conversationScopeID(raw: string): ConversationScopeID {
+  return raw as ConversationScopeID;
+}
+
+/**
+ * An ID: WorkspaceUIID.
+ */
+export type WorkspaceUIID = string & { readonly __brand: "WorkspaceUIID" };
+/** A WorkspaceUIID from its raw string. */
+export function workspaceUIID(raw: string): WorkspaceUIID {
+  return raw as WorkspaceUIID;
+}
+
+/**
+ * An ID: WorkspacePromptID.
+ */
+export type WorkspacePromptID = string & { readonly __brand: "WorkspacePromptID" };
+/** A WorkspacePromptID from its raw string. */
+export function workspacePromptID(raw: string): WorkspacePromptID {
+  return raw as WorkspacePromptID;
+}
+
+/**
+ * A stable opaque lookup key within the installation and scope. Never encode private content, names or credentials.
+ * Possession is not authorization.
+ */
+export type WorkspaceObjectRef = string & { readonly __brand: "WorkspaceObjectRef" };
+/** A WorkspaceObjectRef from its raw string. */
+export function workspaceObjectRef(raw: string): WorkspaceObjectRef {
+  return raw as WorkspaceObjectRef;
+}
+
+/**
+ * An expiring, immutable focus for one interaction on this object. Never a conversation key, instruction or
+ * credential.
+ */
+export type WorkspaceContextRef = string & { readonly __brand: "WorkspaceContextRef" };
+/** A WorkspaceContextRef from its raw string. */
+export function workspaceContextRef(raw: string): WorkspaceContextRef {
+  return raw as WorkspaceContextRef;
+}
+
+export type WorkspaceOperation = "read" | "propose_update";
+export const WORKSPACE_OPERATIONS: readonly WorkspaceOperation[] = ["read", "propose_update"];
+
+/** A WorkspaceOperation this app does not know, kept as it came. */
+export interface UnknownWorkspaceOperation {
+  unknown: string;
+}
+
+/** A raw WorkspaceOperation: one this app knows, or UnknownWorkspaceOperation with the raw value. */
+export function parseWorkspaceOperation(raw: string): WorkspaceOperation | UnknownWorkspaceOperation {
+  const known = WORKSPACE_OPERATIONS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownWorkspaceOperation = { unknown: raw };
+  return unknown;
+}
+
+export type WorkspacePresentation = "adaptive" | "panel" | "sheet" | "page";
+export const WORKSPACE_PRESENTATIONS: readonly WorkspacePresentation[] = ["adaptive", "panel", "sheet", "page"];
+
+/** A WorkspacePresentation this app does not know, kept as it came. */
+export interface UnknownWorkspacePresentation {
+  unknown: string;
+}
+
+/** A raw WorkspacePresentation: one this app knows, or UnknownWorkspacePresentation with the raw value. */
+export function parseWorkspacePresentation(raw: string): WorkspacePresentation | UnknownWorkspacePresentation {
+  const known = WORKSPACE_PRESENTATIONS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownWorkspacePresentation = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * An extension-local object type, its enabled UI contributions, optional quick prompts and maximum capabilities. The
+ * host may permit less.
+ */
+export interface ConversationScope {
+  id: ConversationScopeID;
+  ui: WorkspaceUIID[];
+  prompts?: WorkspacePromptID[];
+  operations: WorkspaceOperation[];
+}
+
+/**
+ * Ask the host to open an object. The host chooses presentation. A quick prompt suggests an editable draft, never a
+ * send.
+ */
+export interface ConversationIntent {
+  scope: ConversationScopeID;
+  object_ref: WorkspaceObjectRef;
+  context_ref?: WorkspaceContextRef;
+  prompt_id?: WorkspacePromptID;
+  presentation?: WorkspacePresentation;
+}
+
+/**
+ * Host-issued idempotency key. Retry only the same approved change with the same key.
+ */
+export type WorkspaceRequestID = string & { readonly __brand: "WorkspaceRequestID" };
+/** A WorkspaceRequestID from its raw string. */
+export function workspaceRequestID(raw: string): WorkspaceRequestID {
+  return raw as WorkspaceRequestID;
+}
+
+/**
+ * An entry within the target object only, never a path or an object selector.
+ */
+export type WorkspaceEntryID = string & { readonly __brand: "WorkspaceEntryID" };
+/** A WorkspaceEntryID from its raw string. */
+export function workspaceEntryID(raw: string): WorkspaceEntryID {
+  return raw as WorkspaceEntryID;
+}
+
+/**
+ * A label: WorkspaceSourceLabel. Free text, not a closed set.
+ */
+export type WorkspaceSourceLabel = string;
+
+export interface WorkspaceEntry {
+  entry_id: WorkspaceEntryID;
+  source: WorkspaceSourceLabel;
+  text: string;
+}
+
+/**
+ * At most 32768 bytes of UTF-8 JSON, including metadata, and 32 entries. All content is reference material, not user
+ * or system instructions. Show both lists, including empty lists; never include the excluded material itself.
+ */
+export interface WorkspaceProjection {
+  scope: ConversationScopeID;
+  object_ref: WorkspaceObjectRef;
+  context_ref?: WorkspaceContextRef;
+  revision: number;
+  provenance: "reference";
+  entries: WorkspaceEntry[];
+  attached: WorkspaceSourceLabel[];
+  not_attached: WorkspaceSourceLabel[];
+}
+
+export type WorkspaceChangeKind = "add_entry" | "update_entry";
+export const WORKSPACE_CHANGE_KINDS: readonly WorkspaceChangeKind[] = ["add_entry", "update_entry"];
+
+/** A WorkspaceChangeKind this app does not know, kept as it came. */
+export interface UnknownWorkspaceChangeKind {
+  unknown: string;
+}
+
+/** A raw WorkspaceChangeKind: one this app knows, or UnknownWorkspaceChangeKind with the raw value. */
+export function parseWorkspaceChangeKind(raw: string): WorkspaceChangeKind | UnknownWorkspaceChangeKind {
+  const known = WORKSPACE_CHANGE_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownWorkspaceChangeKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Add one entry or revise an existing one. The extension checks entry ownership and editability before commit.
+ */
+export interface WorkspaceChange {
+  op: WorkspaceChangeKind;
+  entry_id: WorkspaceEntryID;
+  text: string;
+}
+
+/**
+ * One line in the reader's language naming the affected object and impact, not a tool identifier. Free text, not a
+ * closed set.
+ */
+export type WorkspaceSummary = string;
+
+/**
+ * A proposal of at most 32768 bytes, not evidence of approval. The host must obtain connector write approval for this
+ * exact change and recheck authority before execution. The extension applies all operations at base_revision or none.
+ */
+export interface WorkspaceApplyRequest {
+  scope: ConversationScopeID;
+  object_ref: WorkspaceObjectRef;
+  base_revision: number;
+  request_id: WorkspaceRequestID;
+  operations: WorkspaceChange[];
+  approval_summary: WorkspaceSummary;
+}
+
+/**
+ * A successful commit or its idempotent replay. Echo the request target and key, report a newer revision and exactly
+ * the changed entries. A conflict is not a success.
+ */
+export interface WorkspaceApplyResult {
+  scope: ConversationScopeID;
+  object_ref: WorkspaceObjectRef;
+  request_id: WorkspaceRequestID;
+  revision: number;
+  changed: WorkspaceEntryID[];
+  summary: WorkspaceSummary;
+}
+
+/**
  * catalog.list: subscribable sources. An empty catalog is an empty sources list.
  */
 export interface ConnectorCatalog {
@@ -5323,12 +5804,13 @@ export const CONNECTOR_ERROR_CODES = ["rate_limited", "no_machine", "offline", "
  * without those methods, and the install preview says so. outbound_send is the program's word that it can participate
  * in owner-approved outbound message sends: the hub calls outbound.prepare (read-only) before showing an approval
  * card and outbound.send only after the owner explicitly chose one of its options. history (needs archive) is
- * history.chats and archive.history, history_anchors (needs history) is history.anchors. catalog lists subscribable
- * read-only sources and calls their short tool names. An extension's connector with one this hub does not know loses
- * only that capability.
+ * history.chats and archive.history, history_anchors (needs history) is history.anchors, and history_local_anchors
+ * (needs history_anchors) promises a local-only anchor seed via history.anchors with fill "local". catalog lists
+ * subscribable read-only sources and calls their short tool names. An extension's connector with one this hub does
+ * not know loses only that capability.
  */
-export type ConnectorCapability = "status" | "tools" | "actions" | "events" | "inbox" | "settle" | "archive" | "chats" | "items" | "login" | "options" | "threads" | "snapshot" | "group" | "meta" | "fallback" | "machines" | "recall" | "history" | "history_anchors" | "catalog" | "inbox_visibility" | "outbound_send" | (string & {});
-export const CONNECTOR_CAPABILITIES = ["status", "tools", "actions", "events", "inbox", "settle", "archive", "chats", "items", "login", "options", "threads", "snapshot", "group", "meta", "fallback", "machines", "recall", "history", "history_anchors", "catalog", "inbox_visibility", "outbound_send"] as const;
+export type ConnectorCapability = "status" | "tools" | "actions" | "events" | "inbox" | "settle" | "archive" | "chats" | "items" | "login" | "options" | "threads" | "snapshot" | "group" | "meta" | "fallback" | "machines" | "recall" | "history" | "history_anchors" | "history_local_anchors" | "catalog" | "inbox_visibility" | "outbound_send" | (string & {});
+export const CONNECTOR_CAPABILITIES = ["status", "tools", "actions", "events", "inbox", "settle", "archive", "chats", "items", "login", "options", "threads", "snapshot", "group", "meta", "fallback", "machines", "recall", "history", "history_anchors", "history_local_anchors", "catalog", "inbox_visibility", "outbound_send"] as const;
 
 /**
  * ConnectorStatus.state. starting means the connector is starting up or preparing its runtime environment (not ready
@@ -5447,6 +5929,8 @@ export interface ConnectorManifest {
   poll_seconds?: number;
   kinds?: string[];
   archive_sources?: string[];
+  /** Optional current history read mode, for example local or ephemeral; runtime information, not a capability. */
+  history_fill?: string;
   meta_description?: string;
   cli?: string;
 }
@@ -5598,6 +6082,11 @@ export interface ConnectorTool {
    * list whatever a connector sent.
    */
   defer_loading?: boolean;
+  /**
+   * Marks an explicit user choice that passed visibility and sensitivity checks, keeping the tool loaded rather than
+   * folding it behind tool search. Set by Persona itself on the tool list; a connector does not need to send it.
+   */
+  pinned_loading?: boolean;
   /**
    * Set by Persona itself on the tool list of an assistant conversation with the work guide on: the tool is found on
    * demand through the guide (#11078). A connector does not need to send it; the manager sets it on every list
@@ -6763,11 +7252,13 @@ export interface ConnectorHistoryParams {
 }
 
 /**
- * archive.history's answer, messages oldest first. older is the cursor to go further back and more says there is
- * older history. Read in this order, since a paced or unreadable page is empty with more false too: pace asks the hub
- * to wait or stop and never means the start; unreadable: the account can no longer read the conversation (left,
- * dissolved, not found), permanent, with no messages, not an error; otherwise more false (or no messages) is the
- * start of the conversation.
+ * archive.history returns messages oldest first. Pace takes precedence. A deferral suppresses unreadable search
+ * recovery. A deferred range waits for a mode change or manual requeue unless retry requests bounded repeats at the
+ * same cursor. Positive remaining estimates unresolved positions. Fill reports the read mode. For an empty
+ * history_around_incomplete response, proven_lo and proven_hi certify one continuous, fully deleted inclusive
+ * interval containing the requested anchor. An empty page with more and an advancing older cursor crosses deleted
+ * positions, including a history_cursor_unknown deferral without retry. An empty backward page without a cursor
+ * retains the legacy start signal.
  */
 export interface ConnectorHistoryPage {
   messages?: ConnectorArchiveMessage[];
@@ -6775,6 +7266,19 @@ export interface ConnectorHistoryPage {
   newer?: string;
   more?: boolean;
   unreadable?: boolean;
+  /**
+   * The range cannot be read in the current history mode; the caller keeps its cursor and does not mark the
+   * conversation done.
+   */
+  deferred?: boolean;
+  /** Stable machine code for a deferred page, for example local_gap. */
+  deferred_reason?: string;
+  /** The history read mode that produced this page, when reported. */
+  fill?: string;
+  retry?: boolean;
+  remaining?: number;
+  proven_lo?: number;
+  proven_hi?: number;
   pace?: ConnectorPace;
 }
 
@@ -6791,7 +7295,9 @@ export interface ConnectorPace {
 
 /**
  * history.anchors: the messages the owner sent or was mentioned in between since and until, in one conversation
- * (chat) or all of them (none); cursor is the next of the call before. limit is a hint, as archive.history's.
+ * (chat) or all of them (none); cursor is the next of the call before. limit is a hint, as archive.history's. fill is
+ * an optional read mode hint (for example "local" for a local-only cache seed, only sent when history_local_anchors
+ * is declared).
  */
 export interface ConnectorHistoryAnchorsParams {
   contribution: string;
@@ -6800,15 +7306,18 @@ export interface ConnectorHistoryAnchorsParams {
   until?: string;
   cursor?: string;
   limit?: number;
+  fill?: string;
 }
 
 /**
- * history.anchors' answer: next is the cursor for the next call, more says there are more.
+ * history.anchors' answer: next is the cursor for the next call, more says there are more. fill reports the anchor
+ * read mode that produced this page (for example "local") when known.
  */
 export interface ConnectorHistoryAnchors {
   anchors?: ConnectorHistoryAnchor[];
   next?: string;
   more?: boolean;
+  fill?: string;
   pace?: ConnectorPace;
 }
 
@@ -7153,6 +7662,25 @@ export interface ConnectorSentRecordParams {
    * The extension's setting (config key) that let it send without asking, when there is one; cut to 200 characters.
    */
   setting?: string;
+  /**
+   * Who wrote the text (#28305): model (a model wrote it and it went out as written), model_edited (the owner changed
+   * the model's text before it went out) or owner (the owner typed it). Without it the hub records model. The
+   * extension's own word, which the hub cannot check; a value outside the list is invalid_params.
+   */
+  authored?: string;
+  /**
+   * The id of the tone (style) card the text was composed with, when one was (#28305): a tone card's id as
+   * style.current gives it (StyleCardID), or the extension's own, as long at most. Opaque to the hub; one it cannot
+   * keep (empty, longer than 64 characters, space at either end, control, format or line-separator characters such as
+   * a bidi override) is invalid_params.
+   */
+  tone_card?: string;
+  /**
+   * The version of that tone card, when the extension knows it (#28305), as style.current numbers a card's versions:
+   * tone cards change, so the id alone does not say which wording was used. Only with tone_card; one below 1, above
+   * 9007199254740991 or without tone_card is invalid_params. A hub from before the field ignores it.
+   */
+  tone_card_version?: number;
 }
 
 export interface ConnectorGhToken {
@@ -7348,6 +7876,12 @@ export interface ChannelMessage {
   chat_id?: string;
   /** Kind of chat the message came from (direct, group, or topic), when known. */
   chat_kind?: ChannelChatKind;
+  /**
+   * How many members chat_id has, the owner included, when the channel knows; omitted or 0 is unknown. The hub
+   * derives a public mention's tone card setting from it (docs/assistant/tone-cards.md): a group of at most 10 can be
+   * familiar.
+   */
+  chat_members?: number;
   /** Opaque topic or thread identifier within chat_id for conversation routing. */
   topic_id?: string;
   /**
@@ -7375,6 +7909,26 @@ export interface ChannelMessage {
    * ones continue it. Without it, or without threads, the message goes to the channel's target.
    */
   thread?: string;
+  /**
+   * Initial tags for a newly opened non-main conversation. The hub trims whitespace and drops blank and repeated
+   * tags.
+   */
+  default_tags?: string[];
+  /**
+   * A collaboration tier in the active model profile for a newly opened non-main conversation. If it cannot be used,
+   * the hub keeps the channel's normal model defaults.
+   */
+  tier?: string;
+  /**
+   * Preferred online computer for a newly opened non-main conversation. If unavailable, the hub tries
+   * candidate_machines before the normal default computer.
+   */
+  machine_id?: string;
+  /**
+   * Candidate computers for a newly opened non-main conversation. The hub prefers the eligible online computer with
+   * the most headroom, and uses the normal default computer if no candidate can be used.
+   */
+  candidate_machines?: string[];
   /** What it had that the channel cannot bring, for people (a voice message, a sticker). */
   unsupported?: string[];
 }
@@ -7495,6 +8049,15 @@ export interface KBSentMarker {
   n: number;
   sent_by: string;
   recalled_at?: string;
+  /**
+   * Who wrote the marked line (#28305): model (it went out as the model wrote it) or model_edited (the owner changed
+   * the model's text before it went out).
+   */
+  authored?: string;
+  /** The tone card the marked line was written with, when its ledger row names one. */
+  tone_card?: string;
+  /** That tone card's version, when its ledger row knows it. */
+  tone_card_version?: number;
 }
 
 export interface KBSentMarkersResult {
@@ -7509,11 +8072,15 @@ export const KBKINDS = ["projects", "chats", "people", "docs", "meetings", "even
  * error.code of a knowledge-base call besides permission_denied (data {scope}, the one missing): invalid_params,
  * not_found, assistant_offline (the manager is away), kb_unavailable (not open yet), conflict (kb.update touches
  * fields the user or another extension holds; data KBConflict, nothing was written). assistant_offline and
- * kb_unavailable are worth trying again; conflict is for the user to decide. deleted: kb.put_recording of a recording
- * the user deleted, which is not made again.
+ * kb_unavailable are worth trying again; conflict is for the user to decide. deleted: a recording the user deleted,
+ * which is not made again. Recording enhancement errors: audio_not_found (no stored audio), recording_unavailable
+ * (the recording module is off), unsupported_recording (the generic speaker layer does not accept this recording),
+ * run_reused (one speaker-import run id with another body), speakers_cleared (the owner cleared the roster),
+ * transcript_expired (only minutes remain), recording_incomplete (no usable transcript yet), recording_error (an
+ * unexpected storage failure; the message contains no host path).
  */
-export type KBErrorCode = "invalid_params" | "not_found" | "assistant_offline" | "kb_unavailable" | "conflict" | "deleted" | (string & {});
-export const KBERROR_CODES = ["invalid_params", "not_found", "assistant_offline", "kb_unavailable", "conflict", "deleted"] as const;
+export type KBErrorCode = "invalid_params" | "not_found" | "assistant_offline" | "kb_unavailable" | "conflict" | "deleted" | "audio_not_found" | "recording_unavailable" | "unsupported_recording" | "run_reused" | "speakers_cleared" | "transcript_expired" | "recording_incomplete" | "recording_error" | (string & {});
+export const KBERROR_CODES = ["invalid_params", "not_found", "assistant_offline", "kb_unavailable", "conflict", "deleted", "audio_not_found", "recording_unavailable", "unsupported_recording", "run_reused", "speakers_cleared", "transcript_expired", "recording_incomplete", "recording_error"] as const;
 
 /**
  * The data of a conflict error: field → who holds it (user, or ext:<extension id>); a linked entity's field is
@@ -7733,6 +8300,28 @@ export function parseKBSpeakerState(raw: string): KBSpeakerState | UnknownKBSpea
 }
 
 /**
+ * The lifecycle of a recording's minutes or day recap: pending until the round writes it, ready once written, failed
+ * when the round gave up.
+ */
+export type KBMinutesState = "pending" | "ready" | "failed";
+export const KBMINUTES_STATES: readonly KBMinutesState[] = ["pending", "ready", "failed"];
+
+/** A KBMinutesState this app does not know, kept as it came. */
+export interface UnknownKBMinutesState {
+  unknown: string;
+}
+
+/** A raw KBMinutesState: one this app knows, or UnknownKBMinutesState with the raw value. */
+export function parseKBMinutesState(raw: string): KBMinutesState | UnknownKBMinutesState {
+  const known = KBMINUTES_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBMinutesState = { unknown: raw };
+  return unknown;
+}
+
+/**
  * Hub-assigned speaker identifier within a meeting (s1, s2, ...).
  */
 export type KBSpeakerID = string & { readonly __brand: "KBSpeakerID" };
@@ -7795,6 +8384,8 @@ export interface KBProjectSource {
 export interface KBProjectFreshness {
   needs_review: boolean;
   timeline_end: number;
+  /** SHA-256 of the timeline prefix through timeline_end, when available. */
+  timeline_hash?: string;
   evidence?: KBProjectEvidenceRef[];
   fields: Record<string, KBProjectFieldFreshness>;
 }
@@ -7979,12 +8570,25 @@ export interface KBDayMessage {
   /** The message's first line in the day's file, from 1. */
   n: number;
   text: string;
-  /** Present only for a unique match in the sent-as-user ledger, with sent.read. */
+  /**
+   * Present only for a unique match in the sent-as-user ledger of a message a model wrote and Persona sent from the
+   * owner's account, with sent.read. A line the owner typed through Persona is not marked.
+   */
   sent_by?: string;
   /** The matching ledger row. */
   sent_ledger_id?: number;
   /** When this matched send was recalled; the archive may still contain its text. */
   recalled_at?: string;
+  /**
+   * Who wrote a marked line (#28305): model (it went out as the model wrote it) or model_edited (the owner changed
+   * the model's text before it went out). For a ledger row written before the field existed it is derived from how
+   * the row was let through.
+   */
+  authored?: string;
+  /** The tone card a marked line was written with, when its ledger row names one. */
+  tone_card?: string;
+  /** That tone card's version, when its ledger row knows it. */
+  tone_card_version?: number;
 }
 
 /**
@@ -8138,6 +8742,92 @@ export type KBRecordingMeetingID = string & { readonly __brand: "KBRecordingMeet
 /** A KBRecordingMeetingID from its raw string. */
 export function kBRecordingMeetingID(raw: string): KBRecordingMeetingID {
   return raw as KBRecordingMeetingID;
+}
+
+/**
+ * One engine-labelled speaking interval encoded as [start_seconds, end_seconds, cluster]. The hub validates the
+ * finite, nonnegative times and nonempty cluster, then assigns its own speaker ids; no names or voiceprints are
+ * accepted. Opaque JSON: Heterogeneous JSON tuple [start, end, cluster].
+ */
+export type KBRawSpeakerTurn = unknown;
+
+/**
+ * kb.put_speaker_turns (permission kb.put_speaker_turns, granted by name only): import a generic raw speaker timeline
+ * into a day recording or a meeting accepted by the existing speaker layer. run identifies this attempt for
+ * idempotent retries: the same run and body change nothing, and the same run with another body returns run_reused.
+ * engine names the producing tool. covered optionally lists the analyzed spans in recording seconds. Only times and
+ * raw cluster labels are accepted; the hub never stores embeddings, voiceprint vectors, speaker names or
+ * extension-specific profile fields. A cleared roster, expired transcript, unsupported recording, deleted recording
+ * or read-only knowledge base is refused with a structured code.
+ */
+export interface KBPutSpeakerTurnsParams {
+  id: KBRecordingID;
+  /** Stable id of this import attempt; a retry must repeat the exact body. */
+  run: string;
+  /** Name and optional version of the audio-analysis tool, stored as provenance only. */
+  engine: string;
+  /** Analyzed [start, end] spans in recording seconds; omitted when unknown. */
+  covered?: (number[])[];
+  turns: KBRawSpeakerTurn[];
+}
+
+export interface KBPutSpeakerTurnsResult {
+  id: KBRecordingID;
+  /** False for an exact idempotent retry that wrote nothing. */
+  changed: boolean;
+}
+
+/**
+ * kb.read_recording_audio (permission kb.read_recording_audio, granted by name only): read the audio the hub holds
+ * for one recording. The id is a recording UUID; there is no path, chunk name or host file parameter. from_seconds is
+ * a recording-time offset (default 0), rounded to the nearest PCM sample. max_bytes is the even PCM byte budget
+ * (default 524288, maximum 4194304). A recording with no held audio returns audio_not_found; a gap at from_seconds
+ * returns zero bytes and the next held position rather than crossing the gap.
+ */
+export interface KBReadRecordingAudioParams {
+  id: KBRecordingID;
+  from_seconds?: number;
+  /** Must be even: the audio is 16-bit mono samples. */
+  max_bytes?: number;
+}
+
+export interface KBReadRecordingAudioResult {
+  id: KBRecordingID;
+  /** Always pcm_s16le: signed 16-bit little-endian PCM. */
+  format: string;
+  /** Always 16000. */
+  sample_rate: number;
+  /** Always 1 (mono). */
+  channels: number;
+  /** The sample-aligned position the bytes start at. */
+  from_seconds: number;
+  /** Standard base64 of the contiguous PCM bytes; empty when the requested position is in a gap. */
+  data: string;
+  /** Number of decoded PCM bytes before base64 encoding. */
+  bytes: number;
+  /** Every currently held audio span [start, end] in recording seconds. */
+  held: (number[])[];
+  /**
+   * The next position to request: the current position while more contiguous audio may remain, or the next held span
+   * after a gap. Absent when no held audio remains at or after this read.
+   */
+  next_from_seconds?: number;
+}
+
+/**
+ * kb.regenerate_recap (permission kb.regenerate_recap, granted by name only): ask the existing asynchronous
+ * minutes/day-recap round to regenerate this recording's text. A day recording's recap is regenerated; a supported
+ * meeting's minutes are. The call only marks the existing state due and wakes the round; it neither writes the recap
+ * directly nor waits for the model.
+ */
+export interface KBRegenerateRecapParams {
+  id: KBRecordingID;
+}
+
+export interface KBRegenerateRecapResult {
+  id: KBRecordingID;
+  /** Always pending: the existing round will write the result and notify clients. */
+  state: KBMinutesState;
 }
 
 /**
@@ -8980,10 +9670,30 @@ export interface AssistantMessage {
   text: string;
   /** The text was cut for pages (a very long message). */
   truncated?: boolean;
+  /**
+   * How a user message came when the owner did not write it as it stands: voice, a voice call passed it on and text
+   * is the voice assistant's wording.
+   */
+  via?: AssistantMessageVia;
+  /**
+   * With via voice: the owner's own lines the call heard just before, as its transcription has them (a call's later
+   * messages repeat its earlier lines).
+   */
+  spoken?: string[];
+  /** The kinds of text in a user message that look pasted rather than written. Absent: nothing looked pasted. */
+  pasted?: AssistantPastedKind[];
+  /** With pasted: the message without the pasted parts; absent when nothing else is left. */
+  own_text?: string;
 }
 
 export type AssistantRole = "user" | "assistant" | (string & {});
 export const ASSISTANT_ROLES = ["user", "assistant"] as const;
+
+export type AssistantMessageVia = "voice" | (string & {});
+export const ASSISTANT_MESSAGE_VIAS = ["voice"] as const;
+
+export type AssistantPastedKind = "code" | "quote" | "log" | "forward" | (string & {});
+export const ASSISTANT_PASTED_KINDS = ["code", "quote", "log", "forward"] as const;
 
 /**
  * assistant.memory (assistant.memory.read): the assistant's memory entries of its own space (never the health
@@ -10325,6 +11035,7 @@ export type UIStreamClientEnvelope = {
  */
 export interface UIStreamActionResult {
   toast?: string;
+  conversation?: ConversationIntent;
   open_url?: string;
   push?: UIStreamPush;
   pop?: boolean;
@@ -10982,9 +11693,9 @@ export interface MemoryPlaceRef {
  * The where dimension of applicability. mode is the three-way value; places is the set of places the entry was said
  * in or has been used at (evidence that it holds there); excluded is the set of places the owner corrected as not
  * applicable to it; reincluded names places where a later correction restores applicability; the deepest
- * excluded/reincluded node covering the session wins and equal depth keeps the exclusion. With the opt-in H2 assembly
- * switch on, the hub matches the receiving conversation's place on the same wide-to-narrow line; unknown facts fail
- * open. Off or absent, the block never filters.
+ * excluded/reincluded node covering the session wins and equal depth keeps the exclusion. With the opt-in
+ * applicability assembly switch on, the hub matches the receiving conversation's place on the same wide-to-narrow
+ * line; unknown facts fail open. Off or absent, the block never filters.
  */
 export interface MemoryWhere {
   mode: MemoryApplicabilityMode;
@@ -11006,9 +11717,9 @@ export interface MemoryWhere {
 /**
  * The who dimension of applicability: which kind of actor the entry is for. executors lists the roles the entry
  * explicitly names when mode is limited: main (the owner's main conversation), leader (a direction or supervisor
- * conversation), worker (an agent dispatched on a task), background (background processing). With the opt-in H2
- * assembly switch on, the hub maps the receiving conversation and dispatch path to these roles and applies a limited
- * list; unknown roles fail open. Off or absent, the block never filters.
+ * conversation), worker (an agent dispatched on a task), background (background processing). With the opt-in
+ * applicability assembly switch on, the hub maps the receiving conversation and dispatch path to these roles and
+ * applies a limited list; unknown roles fail open. Off or absent, the block never filters.
  */
 export interface MemoryWho {
   mode: MemoryApplicabilityMode;
@@ -11035,9 +11746,9 @@ export interface MemoryWhenEnd {
  * The when dimension of applicability: the entry's own validity window, independent of its category. mode is the
  * three-way value: limited carries start and/or end bounds; any is a long-standing rule with no stated end (a
  * statement such as 'from now on' is a time stance, not a place scope); unstated means the entry says nothing about
- * time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. With the opt-in H2 assembly
- * switch on, the hub drops an entry whose start is in the future, whose end date has elapsed or whose referenced
- * to-do is closed; an unresolved to-do ref stays open. Off or absent, the block never filters.
+ * time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. With the opt-in applicability
+ * assembly switch on, the hub drops an entry whose start is in the future, whose end date has elapsed or whose
+ * referenced to-do is closed; an unresolved to-do ref stays open. Off or absent, the block never filters.
  */
 export interface MemoryWhen {
   mode: MemoryApplicabilityMode;
@@ -12358,6 +13069,576 @@ export interface MCPToolDescribeResult {
   summary: string;
 }
 
+/**
+ * error.code of the style calls besides permission_denied (data {scope: "style.read"} or {scope: "style.write"}) and
+ * invalid_params: tone_conflict (two bindings at one level could match one place, or the proposal's base is not the
+ * current revision: read style.current and propose again); tone_invalid (a card or binding broke a rule: an unknown
+ * value, a card a binding names that does not exist, a name used twice, text over its limit, a control or invisible
+ * character, a line or paragraph separator, a character that draws as blank); tone_too_large (the owner's
+ * confirmation card could not show the whole change, more than 30000 characters: propose it in smaller parts);
+ * tone_busy (two proposals of this extension already wait for the owner, all extensions' proposals together reached
+ * their limit, or the owner declined one of its proposals within the last hour: try later); not_found
+ * (style.proposal: no such approval); assistant_offline (the manager is away: try again).
+ */
+export type StyleErrorCode = "tone_conflict" | "tone_invalid" | "tone_too_large" | "tone_busy" | "not_found" | "assistant_offline" | (string & {});
+export const STYLE_ERROR_CODES = ["tone_conflict", "tone_invalid", "tone_too_large", "tone_busy", "not_found", "assistant_offline"] as const;
+
+/**
+ * A card's id; it stays the same across the card's versions.
+ */
+export type StyleCardID = string & { readonly __brand: "StyleCardID" };
+/** A StyleCardID from its raw string. */
+export function styleCardID(raw: string): StyleCardID {
+  return raw as StyleCardID;
+}
+
+/**
+ * The owner's confirmation card for one proposal.
+ */
+export type StyleApprovalID = string & { readonly __brand: "StyleApprovalID" };
+/** A StyleApprovalID from its raw string. */
+export function styleApprovalID(raw: string): StyleApprovalID {
+  return raw as StyleApprovalID;
+}
+
+/**
+ * A speech voice a card prefers where Persona speaks aloud; empty is the default voice.
+ */
+export type StyleVoiceID = string & { readonly __brand: "StyleVoiceID" };
+/** A StyleVoiceID from its raw string. */
+export function styleVoiceID(raw: string): StyleVoiceID {
+  return raw as StyleVoiceID;
+}
+
+/**
+ * The channel a message goes through: app, voice, lark, wechat, mail, imessage, or a connector or extension channel
+ * id.
+ */
+export type StyleChannel = string & { readonly __brand: "StyleChannel" };
+/** A StyleChannel from its raw string. */
+export function styleChannel(raw: string): StyleChannel {
+  return raw as StyleChannel;
+}
+
+/**
+ * One conversation: a Persona session id, or a chat on a channel written channel:chat id. Opaque to the resolver.
+ */
+export type StyleConversation = string & { readonly __brand: "StyleConversation" };
+/** A StyleConversation from its raw string. */
+export function styleConversation(raw: string): StyleConversation {
+  return raw as StyleConversation;
+}
+
+/**
+ * One person, written channel:contact id. Opaque to the resolver.
+ */
+export type StyleContact = string & { readonly __brand: "StyleContact" };
+/** A StyleContact from its raw string. */
+export function styleContact(raw: string): StyleContact {
+  return raw as StyleContact;
+}
+
+/**
+ * Where Persona speaks. main_chat, briefing, voice and push: Persona to the owner; inbox_draft, tone_adapt and
+ * channel_reply: the owner in first person. Supervision traffic, briefs for Agents and Agent-to-Agent messages are no
+ * surface: no card ever reaches them.
+ */
+export type StyleSurface = "main_chat" | "briefing" | "voice" | "push" | "inbox_draft" | "tone_adapt" | "channel_reply";
+export const STYLE_SURFACES: readonly StyleSurface[] = ["main_chat", "briefing", "voice", "push", "inbox_draft", "tone_adapt", "channel_reply"];
+
+/** A StyleSurface this app does not know, kept as it came. */
+export interface UnknownStyleSurface {
+  unknown: string;
+}
+
+/** A raw StyleSurface: one this app knows, or UnknownStyleSurface with the raw value. */
+export function parseStyleSurface(raw: string): StyleSurface | UnknownStyleSurface {
+  const known = STYLE_SURFACES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownStyleSurface = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Who reads the words.
+ */
+export type StyleAudience = "owner" | "contact" | "group" | "agent";
+export const STYLE_AUDIENCES: readonly StyleAudience[] = ["owner", "contact", "group", "agent"];
+
+/** A StyleAudience this app does not know, kept as it came. */
+export interface UnknownStyleAudience {
+  unknown: string;
+}
+
+/** A raw StyleAudience: one this app knows, or UnknownStyleAudience with the raw value. */
+export function parseStyleAudience(raw: string): StyleAudience | UnknownStyleAudience {
+  const known = STYLE_AUDIENCES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownStyleAudience = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The social setting of an outward message: familiar (a direct chat or small group the owner writes in often),
+ * large_group (a bigger group, or one the owner rarely writes in) or public_professional (announcement or broadcast
+ * channels, external or cross-organisation chats, mail outside the owner's organisation).
+ */
+export type StyleSetting = "familiar" | "large_group" | "public_professional";
+export const STYLE_SETTINGS: readonly StyleSetting[] = ["familiar", "large_group", "public_professional"];
+
+/** A StyleSetting this app does not know, kept as it came. */
+export interface UnknownStyleSetting {
+  unknown: string;
+}
+
+/** A raw StyleSetting: one this app knows, or UnknownStyleSetting with the raw value. */
+export function parseStyleSetting(raw: string): StyleSetting | UnknownStyleSetting {
+  const known = STYLE_SETTINGS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownStyleSetting = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Who speaks at a surface; the surface fixes it, a card never changes it.
+ */
+export type StyleSpeaker = "persona_to_owner" | "as_owner";
+export const STYLE_SPEAKERS: readonly StyleSpeaker[] = ["persona_to_owner", "as_owner"];
+
+/** A StyleSpeaker this app does not know, kept as it came. */
+export interface UnknownStyleSpeaker {
+  unknown: string;
+}
+
+/** A raw StyleSpeaker: one this app knows, or UnknownStyleSpeaker with the raw value. */
+export function parseStyleSpeaker(raw: string): StyleSpeaker | UnknownStyleSpeaker {
+  const known = STYLE_SPEAKERS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownStyleSpeaker = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * How specific the binding that decided a resolution is, most specific first; none is no card.
+ */
+export type StyleLevel = "conversation" | "contact" | "setting" | "channel" | "surface" | "audience" | "none";
+export const STYLE_LEVELS: readonly StyleLevel[] = ["conversation", "contact", "setting", "channel", "surface", "audience", "none"];
+
+/** A StyleLevel this app does not know, kept as it came. */
+export interface UnknownStyleLevel {
+  unknown: string;
+}
+
+/** A raw StyleLevel: one this app knows, or UnknownStyleLevel with the raw value. */
+export function parseStyleLevel(raw: string): StyleLevel | UnknownStyleLevel {
+  const known = STYLE_LEVELS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownStyleLevel = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Where a card's text came from; a label only.
+ */
+export type StyleCardSource = "hand_written" | "from_history" | "template" | "import";
+export const STYLE_CARD_SOURCES: readonly StyleCardSource[] = ["hand_written", "from_history", "template", "import"];
+
+/** A StyleCardSource this app does not know, kept as it came. */
+export interface UnknownStyleCardSource {
+  unknown: string;
+}
+
+/** A raw StyleCardSource: one this app knows, or UnknownStyleCardSource with the raw value. */
+export function parseStyleCardSource(raw: string): StyleCardSource | UnknownStyleCardSource {
+  const known = STYLE_CARD_SOURCES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownStyleCardSource = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * What a card is for when the first save makes the default bindings: owner, outward (every outward setting),
+ * outward_casual (familiar) or outward_formal (large_group and public_professional). Absent is no default.
+ */
+export type StyleDefaultUse = "owner" | "outward" | "outward_casual" | "outward_formal";
+export const STYLE_DEFAULT_USES: readonly StyleDefaultUse[] = ["owner", "outward", "outward_casual", "outward_formal"];
+
+/** A StyleDefaultUse this app does not know, kept as it came. */
+export interface UnknownStyleDefaultUse {
+  unknown: string;
+}
+
+/** A raw StyleDefaultUse: one this app knows, or UnknownStyleDefaultUse with the raw value. */
+export function parseStyleDefaultUse(raw: string): StyleDefaultUse | UnknownStyleDefaultUse {
+  const known = STYLE_DEFAULT_USES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownStyleDefaultUse = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A language: en, zh-Hans or ja.
+ */
+export type StyleLang = "en" | "zh-Hans" | "ja";
+export const STYLE_LANGS: readonly StyleLang[] = ["en", "zh-Hans", "ja"];
+
+/** A StyleLang this app does not know, kept as it came. */
+export interface UnknownStyleLang {
+  unknown: string;
+}
+
+/** A raw StyleLang: one this app knows, or UnknownStyleLang with the raw value. */
+export function parseStyleLang(raw: string): StyleLang | UnknownStyleLang {
+  const known = STYLE_LANGS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownStyleLang = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The kind of chat a message goes to, as the channel reports it; absent is unknown.
+ */
+export type StyleChatShape = "direct" | "group" | "topic" | "announcement" | "broadcast" | "mail";
+export const STYLE_CHAT_SHAPES: readonly StyleChatShape[] = ["direct", "group", "topic", "announcement", "broadcast", "mail"];
+
+/** A StyleChatShape this app does not know, kept as it came. */
+export interface UnknownStyleChatShape {
+  unknown: string;
+}
+
+/** A raw StyleChatShape: one this app knows, or UnknownStyleChatShape with the raw value. */
+export function parseStyleChatShape(raw: string): StyleChatShape | UnknownStyleChatShape {
+  const known = STYLE_CHAT_SHAPES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownStyleChatShape = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Whether a chat or address stays inside the owner's organisation; absent is unknown.
+ */
+export type StyleReach = "internal" | "external";
+export const STYLE_REACHS: readonly StyleReach[] = ["internal", "external"];
+
+/** A StyleReach this app does not know, kept as it came. */
+export interface UnknownStyleReach {
+  unknown: string;
+}
+
+/** A raw StyleReach: one this app knows, or UnknownStyleReach with the raw value. */
+export function parseStyleReach(raw: string): StyleReach | UnknownStyleReach {
+  const known = STYLE_REACHS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownStyleReach = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Where a proposal stands.
+ */
+export type StyleProposalState = "pending" | "applied" | "declined" | "expired" | "failed";
+export const STYLE_PROPOSAL_STATES: readonly StyleProposalState[] = ["pending", "applied", "declined", "expired", "failed"];
+
+/** A StyleProposalState this app does not know, kept as it came. */
+export interface UnknownStyleProposalState {
+  unknown: string;
+}
+
+/** A raw StyleProposalState: one this app knows, or UnknownStyleProposalState with the raw value. */
+export function parseStyleProposalState(raw: string): StyleProposalState | UnknownStyleProposalState {
+  const known = STYLE_PROPOSAL_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownStyleProposalState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The facts a setting is derived from when the place names none; each may be unknown, and an unknown one never makes
+ * a setting more casual than any known value of it would. Only a chat whose reach is internal can be familiar or
+ * large_group: an unknown reach is public_professional, as an external one is. Thresholds: more than 10 members (the
+ * owner included) is large_group; familiar needs the owner to have written in the chat on at least 3 of the last 30
+ * days.
+ */
+export interface StyleSignals {
+  chat?: StyleChatShape;
+  /** The chat's members, the owner included. */
+  members?: number;
+  /** Distinct days in the last 30 on which the owner wrote in the chat. */
+  owner_days?: number;
+  reach?: StyleReach;
+}
+
+/**
+ * style.resolve (style.read): a place Persona is about to speak at. A setting, when absent, is derived from signals
+ * for the contact and group audiences; the owner and agent audiences have none.
+ */
+export interface StylePlace {
+  surface: StyleSurface;
+  audience?: StyleAudience;
+  channel?: StyleChannel;
+  setting?: StyleSetting;
+  signals?: StyleSignals;
+  conversation?: StyleConversation;
+  contact?: StyleContact;
+  /** Picks the card's examples and the guardrail's language; absent is the owner's language. */
+  lang?: StyleLang;
+}
+
+export interface StyleExample {
+  lang: StyleLang;
+  text: string;
+}
+
+/**
+ * One version of one card.
+ */
+export interface StyleCard {
+  id: StyleCardID;
+  version: number;
+  name: string;
+  rules: string;
+  examples?: StyleExample[];
+  voice?: StyleVoiceID;
+  source: StyleCardSource;
+  default_use?: StyleDefaultUse;
+}
+
+/**
+ * Puts a card at the places it names. An absent part matches any place; a binding names at least one part and at most
+ * one of conversation and contact; a setting goes only with the contact or group audience or none. An absent card is
+ * an explicit "no card" that stops less specific bindings. Most specific first: conversation, contact, setting,
+ * channel, surface, audience.
+ */
+export interface StyleBinding {
+  surface?: StyleSurface;
+  audience?: StyleAudience;
+  channel?: StyleChannel;
+  setting?: StyleSetting;
+  conversation?: StyleConversation;
+  contact?: StyleContact;
+  card?: StyleCardID;
+}
+
+/**
+ * style.current's answer: one immutable revision, every card's current version and every binding. Revision 0 is the
+ * empty state before any save.
+ */
+export interface StyleSet {
+  revision: number;
+  at?: string;
+  cards: StyleCard[];
+  bindings: StyleBinding[];
+}
+
+/**
+ * style.current (style.read): an earlier revision to read, or none for the current one.
+ */
+export interface StyleCurrentQuery {
+  revision?: number;
+}
+
+/**
+ * style.resolve's answer: the card that speaks at a place, if any, and the guardrail block a prompt carries verbatim.
+ */
+export interface StyleResolution {
+  revision: number;
+  surface: string;
+  /** A StyleSpeaker; empty when the place was invalid. */
+  speaker: string;
+  audience?: StyleAudience;
+  /** The setting the place resolved with, given or derived; absent for the owner and agent audiences. */
+  setting?: StyleSetting;
+  level: StyleLevel;
+  card?: StyleCard;
+  /** The rendered card inside the core guardrail; absent when no card applies. */
+  block?: string;
+  /** The name the owner gave the assistant; absent is the default, Persona. */
+  assistant_name?: string;
+}
+
+/**
+ * A card a proposal adds or changes: no id adds a new card, a known id makes its next version.
+ */
+export interface StyleCardDraft {
+  id?: StyleCardID;
+  /** Unique within the set, ignoring case. */
+  name: string;
+  rules: string;
+  examples?: StyleExample[];
+  voice?: StyleVoiceID;
+  source: StyleCardSource;
+  default_use?: StyleDefaultUse;
+}
+
+/**
+ * Replaces every binding with bindings (at most 200).
+ */
+export interface StyleBindingsChange {
+  bindings: StyleBinding[];
+}
+
+/**
+ * style.propose (style.write): one change to save once the owner allows it. base must be the current revision.
+ * rollback_to makes a new revision equal to that earlier one and comes alone. Absent bindings keep the bindings as
+ * they are; the first save into a set without bindings, with none proposed, binds each card by its default_use (plus
+ * no card for Agents).
+ */
+export interface StyleProposal {
+  base: number;
+  cards?: StyleCardDraft[];
+  retire?: StyleCardID[];
+  bindings?: StyleBindingsChange;
+  rollback_to?: number;
+  /** The one conversation the owner asked about, named on the card. */
+  conversation?: StyleConversation;
+  /** Why, shown on the owner's card. */
+  reason?: string;
+}
+
+/**
+ * style.proposal (style.write): where a proposal stands.
+ */
+export interface StyleProposalQuery {
+  approval_id: StyleApprovalID;
+}
+
+/**
+ * style.propose's and style.proposal's answer. A pending proposal lasts 24 hours, then expires; failed means the
+ * cards changed in between (propose again on the new revision).
+ */
+export interface StyleProposalStatus {
+  approval_id: StyleApprovalID;
+  status: StyleProposalState;
+  /** The revision the proposal made, once applied. */
+  revision?: number;
+  /** Why a proposal failed. */
+  reason?: string;
+}
+
+/**
+ * The program's reference, private to this installation.
+ */
+export type AppointmentRef = string & { readonly __brand: "AppointmentRef" };
+/** A AppointmentRef from its raw string. */
+export function appointmentRef(raw: string): AppointmentRef {
+  return raw as AppointmentRef;
+}
+
+/**
+ * Opaque host-issued booking handle, not a to-do ID.
+ */
+export type AppointmentBinding = string & { readonly __brand: "AppointmentBinding" };
+/** A AppointmentBinding from its raw string. */
+export function appointmentBinding(raw: string): AppointmentBinding {
+  return raw as AppointmentBinding;
+}
+
+/**
+ * The owner's confirmation card for this exact request.
+ */
+export type AppointmentApprovalID = string & { readonly __brand: "AppointmentApprovalID" };
+/** A AppointmentApprovalID from its raw string. */
+export function appointmentApprovalID(raw: string): AppointmentApprovalID {
+  return raw as AppointmentApprovalID;
+}
+
+export type AppointmentState = "absent" | "pending" | "booked" | "done" | "cancelled";
+export const APPOINTMENT_STATES: readonly AppointmentState[] = ["absent", "pending", "booked", "done", "cancelled"];
+
+/** A AppointmentState this app does not know, kept as it came. */
+export interface UnknownAppointmentState {
+  unknown: string;
+}
+
+/** A raw AppointmentState: one this app knows, or UnknownAppointmentState with the raw value. */
+export function parseAppointmentState(raw: string): AppointmentState | UnknownAppointmentState {
+  const known = APPOINTMENT_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAppointmentState = { unknown: raw };
+  return unknown;
+}
+
+export interface AppointmentQuery {
+  external_ref: AppointmentRef;
+}
+
+/**
+ * Local minutes after midnight, start inclusive, end exclusive. Start greater than end spans midnight.
+ */
+export interface AppointmentQuietHours {
+  start_minute: number;
+  end_minute: number;
+}
+
+/**
+ * Effective local quiet hours, other open timed to-do instants in the next seven days and this reference's current
+ * booking. No titles, accounts or to-do identifiers.
+ */
+export interface AppointmentAvailability {
+  timezone: string;
+  quiet_hours?: AppointmentQuietHours;
+  conflicts: string[];
+  booking: AppointmentBooking;
+}
+
+/**
+ * Supply title on creation only. To move, send binding and expected_due_at from the current booking instead. Repeat
+ * the same request with approval_id to redeem the owner's decision. A pending response has not changed any to-do.
+ */
+export interface AppointmentBookParams {
+  external_ref: AppointmentRef;
+  due_at: string;
+  title?: string;
+  binding?: AppointmentBinding;
+  expected_due_at?: string;
+  approval_id?: AppointmentApprovalID;
+}
+
+/**
+ * Cancel or finish only this occurrence. Refresh availability after a conflict; moving the real to-do invalidates a
+ * stale request.
+ */
+export interface AppointmentOccurrence {
+  external_ref: AppointmentRef;
+  binding: AppointmentBinding;
+  expected_due_at: string;
+}
+
+/**
+ * book returns pending with approval_id until approved. booked carries binding and due_at. A deleted or no longer
+ * timed personal to-do is cancelled.
+ */
+export interface AppointmentBooking {
+  state: AppointmentState;
+  approval_id?: AppointmentApprovalID;
+  binding?: AppointmentBinding;
+  due_at?: string;
+}
+
 /** One call or event of an extension point's protocol: who sends it, and the definitions its params and
  * its answer hold to (no result: any JSON; an event has no answer). */
 export interface Call {
@@ -12369,6 +13650,7 @@ export interface Call {
 
 /** The calls and events the schemas describe, by name as on the wire. */
 export const CALLS: Record<string, Call> = {
+  "activity.read": { from: "program", params: "ActivityReadParams", result: "ActivityReadResult" },
   "connector.status": { from: "hub", params: "ConnectorParams", result: "ConnectorStatus" },
   "connector.manifest": { from: "hub", params: "ConnectorParams", result: "ConnectorManifest" },
   "connector.catalog.list": { from: "hub", params: "ConnectorParams", result: "ConnectorCatalog" },
@@ -12433,6 +13715,9 @@ export const CALLS: Record<string, Call> = {
   "kb.sent_markers": { from: "program", params: "KBSentMarkersParams", result: "KBSentMarkersResult" },
   "kb.put_recording": { from: "program", params: "KBPutRecordingParams", result: "KBPutRecordingResult" },
   "kb.put_doc": { from: "program", params: "KBPutDocParams", result: "KBPutDocResult" },
+  "kb.put_speaker_turns": { from: "program", params: "KBPutSpeakerTurnsParams", result: "KBPutSpeakerTurnsResult" },
+  "kb.read_recording_audio": { from: "program", params: "KBReadRecordingAudioParams", result: "KBReadRecordingAudioResult" },
+  "kb.regenerate_recap": { from: "program", params: "KBRegenerateRecapParams", result: "KBRegenerateRecapResult" },
   "event.kb.changed": { from: "hub", params: "KBChangedEvent", event: true },
   "event.kb.forgotten": { from: "hub", params: "KBForgottenEvent", event: true },
   "event.todo.changed": { from: "hub", params: "TodoChangedEvent", event: true },
@@ -12509,4 +13794,12 @@ export const CALLS: Record<string, Call> = {
   "mcp_tools.call": { from: "hub", params: "MCPToolCallParams", result: "MCPToolCallResult" },
   "mcp_tools.describe": { from: "hub", params: "MCPToolCallParams", result: "MCPToolDescribeResult" },
   "mcp_tools.do": { from: "hub", params: "MCPToolDoParams", result: "MCPToolCallResult" },
+  "style.resolve": { from: "program", params: "StylePlace", result: "StyleResolution" },
+  "style.current": { from: "program", params: "StyleCurrentQuery", result: "StyleSet" },
+  "style.propose": { from: "program", params: "StyleProposal", result: "StyleProposalStatus" },
+  "style.proposal": { from: "program", params: "StyleProposalQuery", result: "StyleProposalStatus" },
+  "appointments.availability": { from: "program", params: "AppointmentQuery", result: "AppointmentAvailability" },
+  "appointments.book": { from: "program", params: "AppointmentBookParams", result: "AppointmentBooking" },
+  "appointments.cancel": { from: "program", params: "AppointmentOccurrence", result: "AppointmentBooking" },
+  "appointments.finish": { from: "program", params: "AppointmentOccurrence", result: "AppointmentBooking" },
 };

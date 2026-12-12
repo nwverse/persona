@@ -44,6 +44,7 @@ const SubagentPanel = lazy(() => import("./chat/SessionOverview").then((m) => ({
 const UsagePanel = lazy(() => import("./UsagePopover").then((m) => ({ default: m.UsagePanel })));
 // an Inbox chat item's conversation, beside the item (views/inbox/chat-panel.ts)
 const InboxChatPanel = lazy(() => import("./inbox/InboxChatPanel").then((m) => ({ default: m.InboxChatPanel })));
+const ExtensionConversationPanel = lazy(() => import("./chat/ExtensionConversationPanel"));
 const CardDetailsPanel = lazy(() => import("./chat/CardDetailsPanel").then((m) => ({ default: m.CardDetailsPanel })));
 // a pinned or referenced message opened beside the chat for side-by-side reading (#25420)
 const PinnedMessagePanel = lazy(() => import("./chat/PinnedMessagePanel"));
@@ -337,6 +338,7 @@ export function SidePanelView({
   const back = canGoBack ? onBack : undefined;
   const expanded = expandedRoom !== undefined;
   const expandButton = onToggleExpanded && (
+    // ui-placement-ok: host-protected side-panel expand/restore control
     <IconButton
       icon={expanded ? "collapse" : "expand"}
       label={t(expanded ? "sidepanel.restore_split" : "sidepanel.expand_fullscreen")}
@@ -382,9 +384,15 @@ export function SidePanelView({
         <ComposerSurfaceContext.Provider value="side-panel">
           <SidePanelHeaderContext.Provider value={{
             back,
-            backButton: back && <IconButton icon="arrowLeft" label={t("sidepanel.back")} onClick={back} />,
+            backButton: back && (
+              // ui-placement-ok: host-protected side-panel stack back navigation
+              <IconButton icon="arrowLeft" label={t("sidepanel.back")} onClick={back} />
+            ),
             expandButton,
-            closeButton: <IconButton icon="x" label={t("sidepanel.close")} onClick={onClose} />,
+            closeButton: (
+              // ui-placement-ok: host-protected side-panel close control
+              <IconButton icon="x" label={t("sidepanel.close")} onClick={onClose} />
+            ),
             openTerminal: onOpenTerminal,
           }}>
             <PageBoundary key={contentKey} page={pageKey ?? JSON.stringify(panel)}>
@@ -711,7 +719,8 @@ function SidePanelBody({
     }
   };
 
-  const pageKey = drawn ? (hasScope ? JSON.stringify([scopeEpoch, drawn]) : JSON.stringify(drawn)) : undefined;
+  const target = drawn?.kind === "extension-conversation" ? drawn.conversation.key : drawn;
+  const pageKey = target ? (hasScope ? JSON.stringify([scopeEpoch, target]) : JSON.stringify(target)) : undefined;
   const viewProps: SidePanelViewProps = {
     panel: drawn,
     floating: presence.floating,
@@ -806,6 +815,7 @@ function panelLabel(p: Panel) {
   if (p.kind === "subagent") return t("sidepanel.subagent");
   if (p.kind === "usage") return t("sidepanel.usage");
   if (p.kind === "inbox-chat") return t("sidepanel.inbox_chat");
+  if (p.kind === "extension-conversation") return t("sidepanel.inbox_chat");
   if (p.kind === "card-details") return t("ui-disclosure.details");
   if (p.kind === "message") return t("chat-messagepins.panel_title");
   if (p.kind === "screen") return t("sidepanel.screen");
@@ -815,6 +825,8 @@ function panelLabel(p: Panel) {
 
 function body(p: Panel, onClose: () => void) {
   switch (p.kind) {
+    case "extension-conversation":
+      return <ExtensionConversationPanel key={p.conversation.key} conversation={p.conversation} onClose={onClose} />;
     case "files":
       return <FilesPanel key={directoryPanelKey(p)} mid={p.mid} sid={p.sid} cwd={p.cwd} path={p.path} file={p.file} highlight={p.highlight} kept={p.kept} onClose={onClose} />;
     case "git":

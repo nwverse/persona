@@ -11,13 +11,17 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/mailport"
+	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/imessagewire"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/subscriptions"
 )
 
@@ -25,28 +29,109 @@ func (h *Manager) IntegrationExtensions(ctx context.Context) ([]assistantwire.In
 	if !h.ready(ctx) || h.extensions == nil {
 		return nil, errAssistantOffline
 	}
-	ps := h.extensions
+	snapshots := h.extensions.reg.Snapshots()
 	var out []assistantwire.IntegrationExtensionRead
-	for _, p := range ps.reg.Snapshots() {
-		v := ps.summaryView(ctx, p)
-		origin := assistantwire.IntegrationOriginInstalledExtension
-		switch p.Record.Source {
-		case extension.SourceBuiltin:
-			origin = assistantwire.IntegrationOriginBuiltinExtension
-		case extension.SourceHubJSON:
-			origin = assistantwire.IntegrationOriginConfiguredExtension
+	for _, p := range snapshots {
+		out = append(out, integrationExtension(p, h.extensions.summaryView(ctx, p)))
+	}
+	return out, nil
+}
+
+// CapabilityExtensions adds verified host ownership and metadata for the new catalog. Legacy settings
+// continue to read live registrations alone.
+func (h *Manager) CapabilityExtensions(ctx context.Context) ([]assistantwire.IntegrationExtensionRead, error) {
+	if !h.ready(ctx) || h.extensions == nil || h.extensions.loadFailed.Load() {
+		return nil, errAssistantOffline
+	}
+	snapshots, dormant := h.extensions.reg.CatalogSnapshots()
+	out := make([]assistantwire.IntegrationExtensionRead, 0, len(snapshots)+len(dormant))
+	for _, p := range snapshots {
+		view := h.extensions.summaryView(ctx, p)
+		item := integrationExtension(p, view)
+		item.Blocker = h.extensions.capabilityBlocker(p, view.NodeStatus)
+		item.Categories = p.Full.CatalogCategories()
+		item.Provider = h.integrationModuleProvider(ctx, p)
+		out = append(out, item)
+	}
+	for _, row := range dormant {
+		item := assistantwire.IntegrationExtensionRead{
+			ID: assistantwire.IntegrationResourceID(row.ID), Origin: assistantwire.IntegrationOriginInstalledExtension,
+			Availability: assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateModuleOff},
+			Dormant:      true, ReadOnly: true,
+			Provider: h.integrationModuleProvider(ctx, &extension.Extension{Record: row}),
 		}
-		item := assistantwire.IntegrationExtensionRead{ID: assistantwire.IntegrationResourceID(v.ID), Name: v.Name,
-			Origin: origin, Availability: extensionIntegrationState(v.Status),
-			Contributions: v.Contributes, ReadOnly: p.ReadOnly()}
-		for _, ch := range p.Manifest.Channels() {
-			if ch.Connector != "" {
-				item.ChannelConnectors = append(item.ChannelConnectors, ch.Connector)
-			}
+		if manifest, err := extension.Parse(row.Manifest); err == nil {
+			item.Name, item.Description = manifest.Name, manifest.Description
+			item.Categories, item.Contributions = manifest.CatalogCategories(), manifest.Contributions()
 		}
 		out = append(out, item)
 	}
 	return out, nil
+}
+
+func (ps *extensions) capabilityBlocker(p *extension.Extension, nodes *ExtensionNodeStatusView) assistantwire.CapabilityReasonCode {
+	if p.Record.Source == extension.SourceInstalled && !p.Record.Granted.Covers(p.Full.Permissions) {
+		return assistantwire.CapabilityReasonCodeNoPermission
+	}
+	if auth, known := ps.cachedAuthView(p); known && (auth.State == authSignedOut || auth.State == authExpired) {
+		return assistantwire.CapabilityReasonCodeSignedOut
+	}
+	if nodes != nil && nodes.Offline == nodes.Total {
+		return assistantwire.CapabilityReasonCodeDeviceOffline
+	}
+	return ""
+}
+
+func integrationExtension(p *extension.Extension, v ExtensionView) assistantwire.IntegrationExtensionRead {
+	origin := assistantwire.IntegrationOriginInstalledExtension
+	switch p.Record.Source {
+	case extension.SourceBuiltin:
+		origin = assistantwire.IntegrationOriginBuiltinExtension
+	case extension.SourceHubJSON:
+		origin = assistantwire.IntegrationOriginConfiguredExtension
+	}
+	item := assistantwire.IntegrationExtensionRead{ID: assistantwire.IntegrationResourceID(p.Record.ID), Name: v.Name,
+		Origin: origin, Availability: extensionIntegrationState(v.Status), Description: v.Description,
+		Contributions: v.Contributes, ReadOnly: p.ReadOnly()}
+	for _, ch := range p.Manifest.Channels() {
+		if ch.Connector != "" {
+			item.ChannelConnectors = append(item.ChannelConnectors, ch.Connector)
+		}
+	}
+	return item
+}
+
+func (h *Manager) integrationModuleProvider(ctx context.Context, p *extension.Extension) assistantwire.IntegrationModuleProvider {
+	row := p.Record
+	switch row.Source {
+	case extension.SourceBuiltin:
+		switch {
+		case h.extensions.isVoice(p):
+			return assistantwire.IntegrationModuleProvider{Module: "voice"}
+		case row.ID == imessageExtensionID:
+			return assistantwire.IntegrationModuleProvider{Module: "imessage"}
+		case row.ID == iphoneExtensionID:
+			return assistantwire.IntegrationModuleProvider{Module: "phone-extra"}
+		case isVolc(h.modules(), p):
+			return assistantwire.IntegrationModuleProvider{Module: "volc"}
+		case row.ID == builtinext.CacheMonitorID:
+			return assistantwire.IntegrationModuleProvider{Module: "cache-monitor"}
+		}
+	case extension.SourceHubJSON:
+		if row.ID == h.extensions.voiceConfigID {
+			return assistantwire.IntegrationModuleProvider{Module: "voice"}
+		}
+	case extension.SourceInstalled:
+		spec := func(id string) (string, bool) { return h.marketSpecFor(ctx, id) }
+		for _, module := range modapi.ExtensionModules() {
+			if approvedModuleProvider(module, row, spec) {
+				// A held record has no loaded manifest and cannot serve yet.
+				loaded := p.Full != nil && p.Problem == "" && h.moduleProviderOn(module, row)
+				return assistantwire.IntegrationModuleProvider{Module: assistantwire.CapabilityModuleID(module.ID), Official: true, Loaded: loaded}
+			}
+		}
+	}
+	return assistantwire.IntegrationModuleProvider{}
 }
 
 // IntegrationConfiguration reads the group hints of one readable settings form.
@@ -98,14 +183,23 @@ func (h *Manager) IntegrationChannels(ctx context.Context) ([]channel.View, erro
 }
 
 func (h *Manager) IntegrationConnectors(ctx context.Context) ([]assistantwire.IntegrationConnectorRead, error) {
+	return h.integrationConnectors(ctx, false)
+}
+
+func (h *Manager) CapabilityConnectors(ctx context.Context) ([]assistantwire.IntegrationConnectorRead, error) {
+	return h.integrationConnectors(ctx, true)
+}
+
+func (h *Manager) integrationConnectors(ctx context.Context, catalog bool) ([]assistantwire.IntegrationConnectorRead, error) {
 	if !h.ready(ctx) || h.connectors == nil {
 		return nil, errAssistantOffline
 	}
 	var out []assistantwire.IntegrationConnectorRead
 	for _, c := range h.connectors.All() {
 		manifest := c.Manifest()
+		status := connector.StatusOf(ctx, c)
 		v := assistantwire.IntegrationConnectorRead{ID: assistantwire.IntegrationResourceID(c.ID()), Name: connector.DisplayName(ctx, c),
-			Availability: connectorIntegrationState(connector.StatusOf(ctx, c)), Builtin: !manifest.Proxy,
+			Availability: connectorIntegrationState(status), Builtin: !manifest.Proxy,
 			StoresData: len(connector.Capabilities(c)) == 0 ||
 				manifest.Has(connector.CapArchive) || manifest.Has(connector.CapInbox) || manifest.InboxSwitch}
 		if owner := h.extensions.ownerOf(c); owner != nil {
@@ -121,9 +215,45 @@ func (h *Manager) IntegrationConnectors(ctx context.Context) ([]assistantwire.In
 				}
 			}
 		}
+		if catalog {
+			identifyIntegrationConnector(c, &v)
+			switch {
+			case status.State == connector.StateNoPermission:
+				v.Blocker = assistantwire.CapabilityReasonCodeNoPermission
+			case status.Reason == connector.ReasonOffline:
+				v.Blocker = assistantwire.CapabilityReasonCodeDeviceOffline
+			case status.Reason == connector.ReasonSignedOut:
+				v.Blocker = assistantwire.CapabilityReasonCodeSignedOut
+			case status.Reason == connector.ReasonMissingDependency:
+				v.Blocker = assistantwire.CapabilityReasonCodeMissingDependency
+			case status.Reason == connector.ReasonMissingMachine || status.Reason == connector.ReasonBadConfiguration:
+				v.Blocker = assistantwire.CapabilityReasonCodeNotConfigured
+			}
+		}
 		out = append(out, v)
 	}
 	return out, nil
+}
+
+func identifyIntegrationConnector(c connector.Connector, row *assistantwire.IntegrationConnectorRead) {
+	if row.OwnerExtension == "" {
+		if registered, ok := c.(connector.IdentifiedConnector); ok {
+			if owner, found := registered.ExtensionIdentity(); found && owner.Extension != "" {
+				row.OwnerExtension, row.Builtin = assistantwire.IntegrationResourceID(owner.Extension), false
+			}
+		}
+	}
+	if !row.Builtin || row.OwnerExtension != "" {
+		return
+	}
+	switch c.(type) {
+	case githubwire.Connector:
+		row.Module = "github"
+	case mailConnector:
+		row.Module = "mail"
+	case cliport.Connector:
+		row.Module = "lark"
+	}
 }
 
 func (h *Manager) IntegrationSubscriptions(ctx context.Context) ([]assistantwire.IntegrationSubscriptionRead, error) {

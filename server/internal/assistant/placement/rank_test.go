@@ -164,6 +164,19 @@ func TestBuildRecommendationsAndAutoSelectionReason(t *testing.T) {
 		}
 	}
 
+	// Without headroom figures the reason is the catalog's bare wording, in the reader's language.
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		for _, hubFallback := range []bool{false, true} {
+			want := i18n.T(lang, "assistant-tasks.placement_auto_selected_bare")
+			if hubFallback {
+				want = i18n.T(lang, "assistant-tasks.placement_auto_selected_hub_bare")
+			}
+			if got := FormatAutoSelectionReason(lang, hubFallback, nil); got != want || strings.Contains(got, "hub") {
+				t.Fatalf("lang=%s hubFallback=%v bare auto reason = %q, want %q", lang, hubFallback, got, want)
+			}
+		}
+	}
+
 	noDisk := &assistantwire.MachinePlacementHeadroom{
 		MemoryAvailableBytes: i64(12 * giB),
 		WorkingAgents:        intPtr(0),
@@ -171,5 +184,68 @@ func TestBuildRecommendationsAndAutoSelectionReason(t *testing.T) {
 	got := FormatAutoSelectionReason(i18n.En, false, noDisk)
 	if !strings.Contains(got, "12.0 GiB free RAM") || !strings.Contains(got, "0 active") || strings.Contains(got, "disk") {
 		t.Fatalf("no-disk auto reason = %q", got)
+	}
+}
+
+func TestBuildScopedRecommendationsRedactsAdmissionProcsCount(t *testing.T) {
+	headroom := &assistantwire.MachinePlacementHeadroom{
+		MemoryAvailableBytes: i64(16 * giB),
+		WorkingAgents:        intPtr(1),
+	}
+	inputs := []RecommendationInput{
+		NewRecommendationInput("busy-host", "Busy Host", false, headroom, nil, []Hit{
+			NewHit(admissionProcsKey, i18n.Args{"count": 7, "limit": 4}),
+		}),
+	}
+
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		scoped := BuildScopedRecommendations(inputs, lang, true)
+		if len(scoped) != 1 || scoped[0].Eligible || len(scoped[0].Exclusions) != 1 {
+			t.Fatalf("lang=%s scoped = %+v", lang, scoped)
+		}
+		ex := scoped[0].Exclusions[0]
+		if ex.Key != admissionProcsKey {
+			t.Fatalf("lang=%s key = %q, want %q", lang, ex.Key, admissionProcsKey)
+		}
+		if ex.Args == nil || ex.Args.Count != nil || ex.Args.Limit != "4" {
+			t.Fatalf("lang=%s scoped args = %+v, want nil count and limit 4", lang, ex.Args)
+		}
+		if strings.Contains(ex.Reason, "7") || strings.Contains(scoped[0].Summary, "7") {
+			t.Fatalf("lang=%s scoped text leaked global count: reason=%q summary=%q", lang, ex.Reason, scoped[0].Summary)
+		}
+		if !strings.Contains(ex.Reason, "4") || strings.Contains(ex.Reason, "{") {
+			t.Fatalf("lang=%s scoped reason = %q, want formatted limit 4 without placeholders", lang, ex.Reason)
+		}
+
+		unscoped := BuildScopedRecommendations(inputs, lang, false)
+		if len(unscoped) != 1 || unscoped[0].Eligible || len(unscoped[0].Exclusions) != 1 {
+			t.Fatalf("lang=%s unscoped = %+v", lang, unscoped)
+		}
+		uex := unscoped[0].Exclusions[0]
+		if uex.Args == nil || uex.Args.Count == nil || *uex.Args.Count != 7 || uex.Args.Limit != "4" {
+			t.Fatalf("lang=%s unscoped args = %+v, want count=7 limit=4", lang, uex.Args)
+		}
+		if !strings.Contains(uex.Reason, "7") || !strings.Contains(uex.Reason, "4") {
+			t.Fatalf("lang=%s unscoped reason = %q, want count 7 and limit 4", lang, uex.Reason)
+		}
+	}
+
+	noLimit := BuildScopedRecommendations([]RecommendationInput{
+		NewRecommendationInput("busy-nolim", "Busy NoLimit", false, headroom, nil, []Hit{
+			NewHit(admissionProcsKey, i18n.Args{"count": 7}),
+		}),
+	}, i18n.En, true)
+	if len(noLimit) != 1 || len(noLimit[0].Exclusions) != 1 {
+		t.Fatalf("no-limit scoped = %+v", noLimit)
+	}
+	if noLimit[0].Exclusions[0].Args != nil || strings.Contains(noLimit[0].Exclusions[0].Reason, "7") || strings.Contains(noLimit[0].Exclusions[0].Reason, "{") {
+		t.Fatalf("no-limit exclusion = %+v", noLimit[0].Exclusions[0])
+	}
+
+	if got := ResolveWorkingCount(nil, 5, true, intPtr(5), true); got != nil {
+		t.Fatalf("ResolveWorkingCount(excludeSpaces=true, summary=nil) = %v, want nil", *got)
+	}
+	if got := ResolveWorkingCount(nil, 0, false, intPtr(5), false); got == nil || *got != 5 {
+		t.Fatalf("ResolveWorkingCount(excludeSpaces=false, claudeProcs=5) = %v, want 5", got)
 	}
 }

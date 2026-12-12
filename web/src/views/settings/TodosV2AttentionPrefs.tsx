@@ -60,8 +60,6 @@ function digestWindowLabel(m: TodosV2DigestWindowMinutes): string {
 
 export interface TodosV2AttentionPrefsProps {
   manager: string;
-  /** Render even when the `todos_v2` Labs snapshot is not cached locally (used inside Task Workspace settings). */
-  alwaysShow?: boolean;
   /** Authoritative resolved preferences loaded by the host (e.g. merged with `/attention-prefs`). */
   prefsOverride?: ResolvedTodosV2AttentionPrefs;
   /** Optional custom saver for `todos_v2_digest_window_minutes` (routes to `/api/v1/modules/task-workspace/attention-prefs`). */
@@ -74,7 +72,6 @@ export interface TodosV2AttentionPrefsProps {
 
 export function TodosV2AttentionPrefs({
   manager,
-  alwaysShow = false,
   prefsOverride,
   onSaveDigestWindow,
   onPrefsSaved,
@@ -87,7 +84,6 @@ export function TodosV2AttentionPrefs({
   );
   const storeAssistant = useStore((s) => s.assistant);
   const fallbackMatches = storeAssistant !== null && sameManager(storeAssistant.manager ?? shownManager(), manager);
-  const enabled = alwaysShow || (snapshot ? snapshot.enabled : fallbackMatches && storeAssistant.todos_v2 === true);
   const [localPatch, setLocalPatch] = useState<TodosV2AttentionPrefsPatch>({});
   const basePrefs = prefsOverride
     ?? (snapshot ? snapshot.prefs : resolveTodosV2AttentionPrefs(fallbackMatches ? storeAssistant : null));
@@ -102,6 +98,8 @@ export function TodosV2AttentionPrefs({
   const [quietValidationError, setQuietValidationError] = useState<string | null>(null);
   const activeManager = useRef(manager);
   const mounted = useRef(true);
+  const savingRef = useRef(false);
+  const saveTokenRef = useRef(0);
 
   useEffect(() => {
     mounted.current = true;
@@ -112,6 +110,8 @@ export function TodosV2AttentionPrefs({
 
   useEffect(() => {
     activeManager.current = manager;
+    saveTokenRef.current += 1;
+    savingRef.current = false;
     setLocalPatch({});
     setSaving(false);
     setSaved(false);
@@ -137,10 +137,10 @@ export function TodosV2AttentionPrefs({
   const digestWindowHintId = useId();
   const foldHintId = useId();
 
-  if (!enabled) return null;
-
   const commit = async (patch: TodosV2AttentionPrefsPatch) => {
-    if (saving) return;
+    if (savingRef.current) return;
+    savingRef.current = true;
+    const token = ++saveTokenRef.current;
     const target = manager;
     setSaving(true);
     setSaved(false);
@@ -151,19 +151,22 @@ export function TodosV2AttentionPrefs({
       } else {
         await saveTodosV2AttentionPrefs(target, patch);
       }
-      if (!mounted.current || activeManager.current !== target) return;
+      if (!mounted.current || activeManager.current !== target || saveTokenRef.current !== token) return;
       setLocalPatch((prev) => ({ ...prev, ...patch }));
       onPrefsSaved?.(patch);
       setSaved(true);
     } catch (e) {
-      if (!mounted.current || activeManager.current !== target) return;
+      if (!mounted.current || activeManager.current !== target || saveTokenRef.current !== token) return;
       if (!prefsOverride && e instanceof ApiError && e.status === 409) {
         setLocalPatch({});
       }
       setError(errorText(e));
     } finally {
-      if (mounted.current && activeManager.current === target) {
-        setSaving(false);
+      if (saveTokenRef.current === token) {
+        savingRef.current = false;
+        if (mounted.current && activeManager.current === target) {
+          setSaving(false);
+        }
       }
     }
   };

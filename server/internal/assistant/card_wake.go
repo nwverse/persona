@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/assistant/missingreply"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/channel"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,17 +21,7 @@ const (
 	cardWakeKeep               = 24 * time.Hour
 	cardWakeContextRunes       = 300
 	cardWakeTitleQuestionRunes = 120
-
-	cardWakeReasonNone       = 0
-	cardWakeReasonNoReply    = 1
-	cardWakeReasonReadOnly   = 2
-	cardWakeReasonReplyError = 3
 )
-
-type cardWakeOutcome struct {
-	handled bool
-	reason  int
-}
 
 // cardWake keeps the input the hub sent, keyed by its transcript delivery ID.
 // The queue owns transport retries. This record owns the single follow-up after
@@ -223,85 +213,6 @@ func cardWakeTurns(items []proto.Item) map[string][]proto.Item {
 	return out
 }
 
-// An arbitrary owner choice may be carried out by a native tool or an
-// extension. A potentially state-changing call makes replay unsafe even
-// when the transcript did not receive its result.
-func cardAnswerAttempted(items []proto.Item) bool {
-	for _, item := range items {
-		if item.Kind != proto.KindToolUse {
-			continue
-		}
-		name := item.ToolName
-		if persona, ok := compat.PersonaMCPTool(name); ok {
-			name = persona
-		}
-		name = strings.ToLower(name)
-		switch name {
-		case "read", "glob", "grep", "websearch", "webfetch", "conversation_read", "conversations_list",
-			"agent_read", "agents_list", "todo_get", "todo_list", "todos_list", "interaction_list",
-			"supervision_finish", "todowrite", "update_plan", "toolsearch", "tool_search":
-			continue
-		default:
-			return true
-		}
-	}
-	return false
-}
-
-// classifyCardAnswerTurn decides whether the turn started by an owner's card
-// answer has already settled it. Either a potentially state-changing tool call
-// (replaying it risks repeating a side effect) or a substantive written
-// assistant reply after the last tool call settles the answer.
-//
-// When unsettled, the returned reason explains why in user-facing escalation
-// copy: a failed/cut-off/refused reply, read-only tools with no written reply,
-// or no reply at all (empty output, placeholders, thinking/narration only).
-func classifyCardAnswerTurn(items []proto.Item) cardWakeOutcome {
-	if cardAnswerAttempted(items) {
-		return cardWakeOutcome{handled: true}
-	}
-	hasReadOnlyTool := false
-	for _, item := range items {
-		if item.Kind == proto.KindToolUse {
-			hasReadOnlyTool = true
-			break
-		}
-	}
-	for i := len(items) - 1; i >= 0; i-- {
-		it := items[i]
-		if it.Kind == proto.KindToolUse || it.Kind == proto.KindToolResult {
-			break
-		}
-		if it.Role != "assistant" || it.Narration || it.CodexHeartbeatQuiet {
-			continue
-		}
-		if it.Kind == proto.KindThinking && it.FullSize == 0 && channel.Placeholder(it.Text) {
-			break
-		}
-		if it.Kind != proto.KindText {
-			continue
-		}
-		if it.IsError || it.ModelRefusal != nil {
-			return cardWakeOutcome{reason: cardWakeReasonReplyError}
-		}
-		text := strings.TrimSpace(it.Text)
-		if text == "" {
-			continue
-		}
-		if assistantwire.CutOff(text) {
-			return cardWakeOutcome{reason: cardWakeReasonReplyError}
-		}
-		if it.FullSize == 0 && channel.Placeholder(text) {
-			break
-		}
-		return cardWakeOutcome{handled: true}
-	}
-	if hasReadOnlyTool {
-		return cardWakeOutcome{reason: cardWakeReasonReadOnly}
-	}
-	return cardWakeOutcome{reason: cardWakeReasonNoReply}
-}
-
 func askAnswerSummary(ix proto.Interaction, r proto.Resolution) (question, answer string) {
 	question = clip(oneLine(questionLine(ix)), cardWakeContextRunes)
 	var pairs []prompts.AskTodoChoice
@@ -418,9 +329,9 @@ func (s *Service) cardWakeFollowupCopy(ctx context.Context, lang i18n.Lang, mach
 	}
 	var reasonText string
 	switch reason {
-	case cardWakeReasonReadOnly:
+	case turnread.CardAnswerReadOnly:
 		reasonText = i18n.T(lang, "assistant-ask_todo.followup_reason_read_only")
-	case cardWakeReasonReplyError:
+	case turnread.CardAnswerReplyError:
 		reasonText = i18n.T(lang, "assistant-ask_todo.followup_reason_reply_error")
 	default:
 		reasonText = i18n.T(lang, "assistant-ask_todo.followup_reason_no_reply")
@@ -433,7 +344,7 @@ func (s *Service) cardWakeFollowupCopy(ctx context.Context, lang i18n.Lang, mach
 }
 
 func (s *Service) recoverCardWakes(ctx context.Context, machine string, sess proto.Session) {
-	if missingReplyStopped(sess) || sess.Status == proto.StatusWorking || sess.Starting ||
+	if missingreply.Stopped(sess) || sess.Status == proto.StatusWorking || sess.Starting ||
 		sess.TurnError != "" && sess.TurnErrorKind != proto.TurnErrorNoOutput || backgroundRunning(sess) || len(sess.Queued) > 0 {
 		return
 	}
@@ -486,14 +397,13 @@ func (s *Service) recoverCardWakes(ctx context.Context, machine string, sess pro
 			s.finishCardWake(ctx, id, wake, nil)
 			continue
 		}
-		var unhandledReason int
+		unhandledReason := turnread.CardAnswerNoReply
 		if msg.Owner {
-			outcome := classifyCardAnswerTurn(turn)
-			if outcome.handled {
+			unhandledReason = turnread.ClassifyCardAnswerTurn(turn)
+			if unhandledReason == turnread.CardAnswerHandled {
 				s.finishCardWake(ctx, id, wake, nil)
 				continue
 			}
-			unhandledReason = outcome.reason
 		}
 		var todo string
 		if !msg.Owner {
@@ -569,7 +479,7 @@ func (s *Service) finishCardWake(ctx context.Context, id string, wake cardWake, 
 }
 
 func (s *Service) escalateCardWake(ctx context.Context, machine string, wake cardWake) bool {
-	return s.escalateCardWakeWithContext(ctx, machine, proto.Session{}, wake, cardWakeReasonNoReply)
+	return s.escalateCardWakeWithContext(ctx, machine, proto.Session{}, wake, turnread.CardAnswerNoReply)
 }
 
 func (s *Service) escalateCardWakeWithContext(ctx context.Context, machine string, sess proto.Session, wake cardWake, reason int) bool {

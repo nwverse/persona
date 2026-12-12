@@ -5,15 +5,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UIStreamRequest, UIStreamSnapshot, View } from "../../lib/extension-wire";
 import type { AppUIStreamPage } from "../../lib/extension-ui-app-stream";
+import * as drafts from "../../lib/drafts";
 const seam = vi.hoisted(() => ({
   entries: [] as Array<{ adapter: AppUIStreamPage; sent: UIStreamRequest[]; frame: (body: object) => void }>,
-  views: [] as View[], draws: vi.fn(), compose: vi.fn(),
+  views: [] as View[], draws: vi.fn(),
 }));
 vi.mock("../../lib/managers", () => ({ listManagers: async () => ({ default: "manager" }) }));
-vi.mock("./ExtensionView", async (original) => {
-  const mod = await original<typeof import("./ExtensionView")>();
-  return { ...mod, composeAssistant: seam.compose };
-});
 vi.mock("../../lib/extension-ui-app-stream", async (original) => {
   const mod = await original<typeof import("../../lib/extension-ui-app-stream")>();
   return { ...mod, appUIStreamPage: (options: Parameters<typeof mod.appUIStreamPage>[0], manager: string, effect: Parameters<typeof mod.appUIStreamPage>[2], failed: Parameters<typeof mod.appUIStreamPage>[3]) => {
@@ -36,12 +33,14 @@ vi.mock("../../lib/extension-ui", async (original) => ({
 import { openOverlay, overlayDepth } from "../../lib/back-close";
 import { NativeExtensionUI } from "./NativeExtensionUI";
 import { LegacyExtensionUI } from "./ExtensionView";
+import { closePanel, getPanel, useSidePanelHost } from "../../lib/panel";
+import { navigate } from "../../lib/router";
 import charts from "../../../../schema/extension/examples/View.v6-charts.json";
 import overview from "../../../../schema/extension/examples/View.overview-card.json";
 let root: Root, host: HTMLDivElement;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
-  seam.entries = []; seam.views = []; seam.draws.mockClear(); seam.compose.mockClear();
+  seam.entries = []; seam.views = []; seam.draws.mockClear();
   history.replaceState({}, "", "/extension/example/main");
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
@@ -73,6 +72,35 @@ async function click(text: string) {
   expect(button).toBeDefined(); await act(async () => button.click()); await flushSnapshots();
 }
 describe("native navigation repairs", () => {
+  it.each(["current", "departed", "conflict"])("presents a %s conversation receipt at most once on the originating visit", async (scenario) => {
+    function Host() { useSidePanelHost(); return null; }
+    await act(async () => root.render(<Host />));
+    seam.views = [{ sections: [{ key: "section", items: [{ type: "button", key: "open", title: "Discuss", action: { id: "open" } }] }] }];
+    await act(async () => root.render(<><Host /><NativeExtensionUI extension="example" ui="main" manager="manager" legacy={() => null} /></>));
+    await flushSnapshots();
+    const entry = seam.entries[0];
+    expect(entry.sent[0]).toMatchObject({ request: "open", context: { conversation_presentations: ["panel"] } });
+    await click("Discuss");
+    const request = entry.sent.find((item) => item.request === "event")!;
+    if (request.request !== "event") throw Error("event expected");
+    const { session, epoch, event_id } = request.interaction;
+    const conversation = { scope: "list", object_ref: "obj_aaaa", context_ref: "ctx_abcd" };
+    const result = scenario === "conflict" ? { conversation, push: { ui: "detail" } } : { conversation };
+    const frame = { kind: "receipt", request_id: request.request_id, receipt: { session, epoch, event_id, version: 2, status: "accepted", result } };
+    if (scenario === "departed") act(() => navigate("/settings"));
+    await act(async () => {
+      entry.frame(frame);
+      entry.frame(frame);
+      entry.frame({ kind: "delta", delta: { protocol: 1, session, epoch, base_version: 1, version: 2, operations: [] } });
+    });
+    if (scenario === "current") expect(getPanel()).toMatchObject({ kind: "extension-conversation", conversation: { intent: conversation } });
+    else expect(getPanel()).toBeNull();
+    act(() => closePanel());
+    await act(async () => entry.frame(frame));
+    expect(getPanel()).toBeNull();
+    expect(seam.entries).toHaveLength(1);
+  });
+
   it("offers a streamed push to the full-page navigator before opening a native stack entry", async () => {
     const openPage = vi.fn(() => true);
     await act(async () => root.render(<NativeExtensionUI extension="example" ui="main" openPage={openPage} legacy={(props) => <LegacyExtensionUI {...props} />} />));
@@ -172,7 +200,8 @@ describe("native navigation repairs", () => {
     expect(old.adapter.session.getState().phase).toBe("closed");
     expect(top().querySelector('[data-native-key="root"]')).not.toBeNull();
   });
-  it("puts a page's own quick prompt from its native receipt into the main composer (#16697)", async () => {
+  it("opens a new conversation draft for a page's own quick prompt from its native receipt", async () => {
+    const sendDraft = vi.spyOn(drafts, "sendDraft").mockReturnValue(true);
     const composeView: View = { sections: [{ key: "section", items: [{ type: "button", key: "compose", title: "Compose", action: { id: "compose" } }] }] };
     seam.views = [composeView];
     await mount();
@@ -186,7 +215,8 @@ describe("native navigation repairs", () => {
       entry.frame({ kind: "receipt", request_id: request.request_id, receipt: { session: initial.session, epoch: initial.epoch, event_id: request.interaction.event_id, version: 2, status: "accepted", result: { open_url: "persona://compose?prompt=today&text=What%20happened%20today%3F" } } });
       for (let i = 0; i < 12; i++) await Promise.resolve();
     });
-    expect(seam.compose).toHaveBeenCalledWith("What happened today?");
+    expect(sendDraft).toHaveBeenCalledExactlyOnceWith("persona-new", { type: "replace", text: "What happened today?" });
+    expect(location.pathname).toBe("/persona/new");
   });
   it("keeps a bare full-page chart identical to non-bare rendering, including its value axis", async () => {
     vi.stubGlobal("ResizeObserver", class {

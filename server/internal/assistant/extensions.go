@@ -8,12 +8,15 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/appointments"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -91,6 +94,39 @@ func (b *BusHub) Answer(ctx context.Context, method string, params json.RawMessa
 	return extmgr.AnswerLocalAssistant(ctx, b.answer, method, params)
 }
 
+type appointmentHost struct{ service *Service }
+
+func (host appointmentHost) request(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	store, _ := host.service.store().(appointments.Store)
+	cfg := host.service.settings(ctx)
+	return appointments.Request(ctx, method, params, host, store, cfg.todosV2QuietHours(), zoneOf(cfg.Timezone), host.service.lang(ctx))
+}
+
+func (host appointmentHost) Ask(ctx context.Context, summary string, raw json.RawMessage) (string, error) {
+	card, err := host.service.ownerSettingsCard(ctx, appointments.CardPrefix, summary, raw, proto.DecisionOwnerKnows)
+	if err == nil {
+		host.service.tellApps(card)
+	}
+	return card.ID, err
+}
+
+func (host appointmentHost) Insert(ctx context.Context, row db.TodoRow) error {
+	_, err := host.service.insertTodo(ctx, row)
+	return err
+}
+
+func (host appointmentHost) Change(ctx context.Context, row db.TodoAppointment, edit *db.TodoEdit) error {
+	if err := host.service.ensureTodosLoaded(ctx); err != nil {
+		return err
+	}
+	ctx = db.WithAppointmentGuard(ctx, row)
+	if edit == nil {
+		return host.service.deleteTodo(ctx, row.TodoID)
+	}
+	_, err := host.service.editTodo(ctx, row.TodoID, *edit)
+	return err
+}
+
 // TellLocal is an event the extensions tell the assistant in this process (feishu.owner, kb.kick…).
 func (b *BusHub) TellLocal(event string, params json.RawMessage) { b.queueEvent(event, params) }
 
@@ -154,7 +190,7 @@ func (s *Service) SetExtensions(e ExtensionTools) {
 	}
 	s.transcriptionReadinessReset()
 	s.setMemorySources(e) // the memory extensions' entries (memory_extension_source.go)
-	s.setExtensionPreparedExecutor(e)
+	s.approvalDurable().SetExtensions(e)
 }
 
 // AskCard is askHub for the extensions in this process: a card of theirs (a mail send, Cua's apps, persona_settings),
@@ -208,7 +244,7 @@ func (b *BusHub) askPreparedHub(ctx context.Context, ix proto.Interaction, repla
 		Replacement: replacement,
 		Denied:      deniedText,
 		Unanswered:  unansweredText,
-		Durable:     buildHubSettingDurable(ix, replacement, deniedText, unansweredText),
+		Durable:     approvaldurable.BuildHubSetting(ix, replacement, deniedText, unansweredText),
 		Apply: func(ctx context.Context, r proto.Resolution) (string, error) {
 			return b.applyPreparedHub(ctx, ix.ID, r)
 		},

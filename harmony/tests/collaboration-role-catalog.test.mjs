@@ -5,12 +5,17 @@ import {
   canAddCollaborationRole,
   canDeleteCollaborationRole,
   collaborationRoleDraft,
+  collaborationRoleLabel,
   collaborationRoleProblem,
   collaborationRoleDispatchSupported,
   deleteCollaborationRole,
+  fallbackDiversityIssue,
+  isDispatchRole,
   modelRoleSummary,
   parseCollaborationRoleCatalog,
   readCollaborationRoles,
+  roleDelegationMode,
+  roleFallbackPolicy,
   roleHandle,
   saveCollaborationRole
 } from '../entry/src/main/ets/core/CollaborationRoles.ts';
@@ -110,7 +115,7 @@ test('role API uses the selected assistant and revision for create, rename, inhe
     ['/api/v1/model-roles/review-new', 'PUT', {
       launcher: 'shared', model: 'portable', effort: 'high', permission_mode: 'plan', revision: 42,
       display_name: 'Review', description: 'Review drafts', prompt: 'Check each claim.',
-      candidates: [
+      delegation_mode: '', readonly: false, candidate_policy: 'pace', candidates: [
         { launcher: 'shared', model: 'portable', effort: 'high', permission_mode: 'plan' },
         { launcher: 'backup', speed: 'fast', runtime: 'local', channel: 'general' }
       ]
@@ -118,7 +123,7 @@ test('role API uses the selected assistant and revision for create, rename, inhe
     ['/api/v1/model-roles/review-next', 'PUT', {
       launcher: 'shared', model: 'portable', effort: 'high', permission_mode: 'plan', revision: 42,
       display_name: 'Review', description: 'Review drafts', prompt: 'Check each claim.', previous_id: 'review-new',
-      candidates: [
+      delegation_mode: '', readonly: false, candidate_policy: 'pace', candidates: [
         { launcher: 'shared', model: 'portable', effort: 'high', permission_mode: 'plan' },
         { launcher: 'backup', speed: 'fast', runtime: 'local', channel: 'general' }
       ]
@@ -217,13 +222,125 @@ test('the enabled card stays within the Models destination between daily models 
   assert.match(catalogPage, /if \(this\.model\.collaborationRolesEnabledFor\(''\)\)\s*\{\s*ListItem\(\)\s*\{\s*CollaborationRolesSection/);
   const editor = readFileSync(new URL('../entry/src/main/ets/components/CollaborationRolesSection.ets', import.meta.url), 'utf8');
   assert.match(editor, /if \(this\.role && canDeleteCollaborationRole\(this\.role\)\)/);
+  for (const id of ['collaboration-role-fallback-strategy', 'collaboration-role-delegation',
+    'collaboration-role-permission', 'collaboration-role-readonly']) {
+    assert.ok(editor.includes(id), 'Missing role policy control ' + id);
+  }
+  assert.match(editor, /collaboration_role_fallback_diversity_source/);
+  const subagentCards = readFileSync(new URL('../entry/src/main/ets/components/WorkflowSubagentCards.ets', import.meta.url), 'utf8');
+  assert.match(subagentCards, /collaborationRoleLabel\(/);
+  const domain = readFileSync(new URL('../entry/src/main/ets/core/Domain.ts', import.meta.url), 'utf8');
+  assert.match(domain, /standaloneCollaborationStep\(/);
   const resources = ['base', 'en_US', 'zh_CN', 'ja_JP'].map(locale => {
     const url = new URL('../entry/src/main/resources/' + locale + '/element/collaboration_roles.json', import.meta.url);
     return JSON.parse(readFileSync(url, 'utf8')).string;
   });
   const keys = resources[0].map(entry => entry.name);
+  for (const required of ['collaboration_role_policy', 'collaboration_role_delegation_always',
+    'collaboration_role_readonly', 'collaboration_role_permission', 'collaboration_role_readonly_badge',
+    'collaboration_role_always_badge', 'collaboration_role_ordered_badge']) {
+    assert.ok(keys.includes(required), 'Missing role policy key ' + required);
+  }
   for (const locale of resources) {
     assert.deepEqual(locale.map(entry => entry.name), keys);
     assert.ok(locale.every(entry => entry.value.trim()));
   }
+});
+
+test('additive role kinds group settings without losing older Hub catalogs or exposing system roles for dispatch', () => {
+  const legacy = parseCollaborationRoleCatalog({ revision: 1, roles: {
+    supervise: {}, dev: { launcher: 'codex' }, automatic: { built_in: true }
+  } });
+  assert.deepEqual(legacy.roles.filter(isDispatchRole).map(role => role.id), ['dev']);
+  assert.equal(legacy.roles.find(role => role.id === 'supervise').kind, 'system');
+  assert.equal(legacy.roles.find(role => role.id === 'automatic').kind, 'system');
+
+  const current = parseCollaborationRoleCatalog({ revision: 2, effective_default_role: 'dev', roles: {
+    supervise: { role_kind: 'system', inherited: true },
+    dev: { role_kind: 'worker', launcher: 'codex', candidates: [
+      { launcher: 'codex' }, { launcher: 'other' }, { launcher: 'third' }
+    ] },
+    system: { role_kind: 'system', launcher: 'codex' },
+    future: { role_kind: 'future', launcher: 'codex' }
+  } });
+  assert.deepEqual(current.roles.filter(isDispatchRole).map(role => role.id), ['dev']);
+  const automatic = current.roles.find(role => role.id === 'system');
+  assert.equal(automatic.kind, 'system');
+  assert.equal(canDeleteCollaborationRole(automatic), false);
+  assert.equal(collaborationRoleProblem({ ...collaborationRoleDraft(automatic), handle: 'renamed' },
+    current, 'system'), 'collaboration_role_handle_taken');
+  assert.equal(current.roles.find(role => role.id === 'future').kind, 'unknown');
+  assert.deepEqual(collaborationRoleDraft(current.roles.find(role => role.id === 'dev')).candidates
+    .map(candidate => candidate.launcher), ['codex', 'other', 'third']);
+});
+
+test('the role contract defaults, canonicalizes, and enforces a read-only boundary', async () => {
+  const raw = rawCatalog(1);
+  raw.roles['review-0'] = {
+    launcher: 'shared', candidate_policy: 'ordered', delegation_mode: 'always', readonly: true,
+    candidates: [{ launcher: 'shared', permission_mode: 'plan' }, { launcher: 'backup', permission_mode: 'readonly' }]
+  };
+  const catalog = parseCollaborationRoleCatalog(raw);
+  const role = catalog.roles.find(item => item.id === 'review-0');
+  assert.equal(roleFallbackPolicy(role), 'ordered');
+  assert.equal(roleDelegationMode(role), 'always');
+  assert.equal(role.readonly, true);
+  const legacy = catalog.roles.find(item => item.id === 'supervise');
+  assert.equal(roleFallbackPolicy(legacy), 'pace');
+  assert.equal(roleDelegationMode(legacy), 'prefer');
+  assert.equal(legacy.readonly, undefined);
+  const draft = collaborationRoleDraft(role);
+  assert.equal(draft.candidatePolicy, 'ordered');
+  assert.equal(draft.delegationMode, 'always');
+  assert.equal(draft.readonly, true);
+  assert.equal(collaborationRoleProblem({ ...draft, candidates: [
+    { launcher: 'shared', permission_mode: 'acceptEdits' }
+  ] }, catalog, 'review-0'), 'collaboration_role_readonly_permission');
+  assert.equal(collaborationRoleProblem({ ...draft, candidates: [
+    { launcher: 'shared', permission_mode: 'plan' }
+  ] }, catalog, 'review-0'), '');
+
+  const writes = [];
+  const transport = async (...request) => { writes.push(request); return rawCatalog(); };
+  const base = {
+    revision: 42, previousId: 'review-0', displayName: '', description: '', prompt: '', inherit: false,
+    candidates: [{ launcher: 'shared', permission_mode: 'acceptEdits' }, { launcher: 'backup', permission_mode: 'acceptEdits' }],
+    candidatePolicy: 'ordered', delegationMode: 'always', readonly: true, system: false
+  };
+  await saveCollaborationRole(transport, 'assistant', 'review-0', base);
+  assert.deepEqual(writes[0][2], {
+    launcher: 'shared', permission_mode: 'plan', revision: 42, display_name: '', description: '', prompt: '',
+    delegation_mode: 'always', readonly: true, candidate_policy: 'ordered',
+    candidates: [{ launcher: 'shared', permission_mode: 'plan' }, { launcher: 'backup' }]
+  });
+  writes.length = 0;
+  await saveCollaborationRole(transport, 'assistant', 'review-0', {
+    ...base, readonly: false, delegationMode: 'prefer', candidatePolicy: 'pace'
+  });
+  assert.equal(writes[0][2].delegation_mode, '');
+  assert.equal(writes[0][2].readonly, false);
+  assert.equal(writes[0][2].candidate_policy, 'pace');
+  writes.length = 0;
+  await saveCollaborationRole(transport, 'assistant', 'supervise', { ...base, inherit: false, system: true });
+  assert.equal(Object.hasOwn(writes[0][2], 'delegation_mode'), false);
+  assert.equal(Object.hasOwn(writes[0][2], 'readonly'), false);
+  assert.equal(Object.hasOwn(writes[0][2], 'candidate_policy'), false);
+});
+
+test('fallback diversity is advisory and role labels fall back name, catalog, handle, generic', () => {
+  assert.equal(fallbackDiversityIssue([]), undefined);
+  assert.equal(fallbackDiversityIssue([{ launcher: 'claude', model: 'm1' }]), undefined);
+  assert.equal(fallbackDiversityIssue([{ launcher: 'claude', model: 'm1' }, { launcher: 'claude', model: 'm2' }]), 'source');
+  assert.equal(fallbackDiversityIssue([{ launcher: 'claude', model: 'm1' }, { launcher: 'codex', model: 'm1' }]), 'model');
+  assert.equal(fallbackDiversityIssue([{ launcher: 'claude', model: 'm1' }, { launcher: 'codex' }, { launcher: 'codex', model: 'm2' }]), undefined);
+
+  const catalog = parseCollaborationRoleCatalog({
+    revision: 1,
+    roles: { review: { display_name: 'Reviewer', launcher: 'shared', aliases: ['checker'] } }
+  });
+  assert.equal(collaborationRoleLabel('review', 'Recorded', catalog), 'Recorded');
+  assert.equal(collaborationRoleLabel('checker', '', catalog), 'Reviewer');
+  assert.equal(collaborationRoleLabel('review', '', null), '@review');
+  assert.equal(collaborationRoleLabel('', '', null), '');
+  assert.equal(collaborationRoleLabel('supervise', '', null, 'Supervision'), 'Supervision');
 });

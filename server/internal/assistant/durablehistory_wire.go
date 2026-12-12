@@ -68,26 +68,15 @@ const (
 
 var (
 	errHistoryGenerationUnavailable = durablehistory.ErrGenerationUnavailable
-	finalizeHistoryItems            = durablehistory.FinalizeItems
 	isConversationDeletedErr        = durablehistory.IsConversationDeleted
 )
 
 func (s *Service) historyCall(ctx context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
 	return s.durableHistory().Answer(ctx, machine, method, raw)
 }
-func (s *Service) historyGeneration(ctx context.Context, machine, sid string, through int) (string, error) {
-	return s.durableHistory().Generation(ctx, machine, sid, through)
-}
-func (s *Service) historyHandoff(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, allowPartial, skipBackground bool) (json.RawMessage, bool) {
-	return s.durableHistory().Handoff(ctx, st, h, allowPartial, skipBackground)
-}
 func (s *Service) historyKnown(ctx context.Context, machine, sid string) bool {
 	return s.durableHistory().Known(ctx, machine, sid)
 }
-func (s *Service) historyRemember(ctx context.Context, st conversationHistoryStore, machine, sid string, previous *db.ConversationHistory, p historyParams, page historyPage, revision int64) error {
-	return s.durableHistory().Remember(ctx, st, machine, sid, previous, p, page, revision)
-}
-func (s *Service) historyRoutes() { s.durableHistory().Routes() }
 func (s *Service) historySharedRead(ctx context.Context, machine string, params map[string]any) (historyPage, error) {
 	return s.durableHistory().SharedRead(ctx, machine, params)
 }
@@ -101,13 +90,14 @@ func (s *Service) historySweep(ctx context.Context, st conversationHistoryStore)
 	s.durableHistory().Sweep(ctx, st)
 }
 func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, machine string, c proto.Session) error {
-	return s.durableHistory().Sync(ctx, st, machine, c)
+	if err := s.durableHistory().Sync(ctx, st, machine, c); err != nil {
+		return err
+	}
+	s.adoptSyncedSpaceConversation(ctx, st, machine, c)
+	return nil
 }
 func (s *Service) historyWake()                       { s.durableHistory().Wake() }
 func (s *Service) historyChanged(machine, sid string) { s.durableHistory().MarkChanged(machine, sid) }
-func (s *Service) retainArchivedHistory(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, generation string) error {
-	return s.durableHistory().RetainArchived(ctx, st, h, generation)
-}
 
 // The read marks durable history shares with the logical layer (histguard): a synchronization read of the source, a
 // call routed to one physical source of a logical conversation, a sweep that keeps only logical conversations' sources.
@@ -117,9 +107,6 @@ type logicalHistoryOnlyKey = histguard.LogicalHistoryOnlyKey
 
 // withLiveHistoryRead and withFrozenSegmentRead delegate to histguard so internal/assistant stays thin.
 func withLiveHistoryRead(ctx context.Context) context.Context { return histguard.WithLiveRead(ctx) }
-func withoutLiveHistoryRead(ctx context.Context) context.Context {
-	return histguard.WithoutLiveRead(ctx)
-}
 func withFrozenSegmentRead(ctx context.Context, history string, end int) context.Context {
 	return histguard.WithFrozenSegment(ctx, history, end)
 }
@@ -140,7 +127,6 @@ func withHistoryPageMeta(ctx context.Context, meta *historyPageMeta) context.Con
 		}
 	})
 }
-
 func (s *Service) historySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	if s.devs != nil {
 		if c, ok := s.physicalDevices().Session(machine, sid); ok {
@@ -158,7 +144,7 @@ func (s *Service) historySession(ctx context.Context, machine, sid string) (prot
 	return s.session(ctx, machine, sid)
 }
 
-// historyEligible never enrolls a coding Agent merely because its launcher also runs assistants.
+// historyEligible never enrolls a coding Agent merely because its launcher runs assistants, listed or quiet (#28304).
 func (s *Service) historyEligible(ctx context.Context, machine, sid string) bool {
 	if sid == "" || s.conversationAvailable(ctx, machine, sid) != nil {
 		return false
@@ -170,9 +156,12 @@ func (s *Service) historyEligible(ctx context.Context, machine, sid string) bool
 	if c, ok := s.historySession(ctx, machine, sid); ok {
 		return c.Assistant && c.PaneID == ""
 	}
+	if c, ok := s.durableHistory().Quiet(machine, sid); ok { // its machine lists it no more: judged as a listed one
+		m, known := s.fleetMachine(machine)
+		return c.PaneID == "" && (known && m.isAssistant(c) || !known && c.Assistant)
+	}
 	return sid == cfg.Main && machine == cfg.mainRouteMachine()
 }
-
 func intValue(p *int) int {
 	if p == nil {
 		return 0
@@ -190,7 +179,7 @@ func (s *Service) historyLoop(ctx context.Context) {
 	wake := s.durableHistory().Wakes()
 	for {
 		s.logicalSweep(ctx)
-		s.wakeConversationSwitches()
+		s.convswitch().Wake()
 		s.machineFallbackSweep(ctx, time.Now())
 		if st := s.historyDB(ctx); st != nil {
 			s.historySweep(ctx, st)
@@ -232,19 +221,21 @@ var _ durablehistory.Host = durableHistoryHost{}
 func (h durableHistoryHost) ConversationAvailable(ctx context.Context, machine, id string) error {
 	return h.s.conversationAvailable(ctx, machine, id)
 }
-
 func (h durableHistoryHost) Eligible(ctx context.Context, machine, sid string) bool {
 	return h.s.historyEligible(ctx, machine, sid)
 }
-
 func (h durableHistoryHost) ListedSession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	return h.s.historySession(ctx, machine, sid)
 }
 
+// AfterHistorySync is the production Sweep/Sync retry for a Space conversation whose first durable page did not exist
+// when it was registered. The optional durablehistory hook calls it after a successful page write.
+func (h durableHistoryHost) AfterHistorySync(ctx context.Context, st durablehistory.PageStore, machine string, c proto.Session) {
+	h.s.adoptSyncedSpaceConversation(ctx, st, machine, c)
+}
 func (h durableHistoryHost) PhysicalAliases(machine string) []string {
 	return h.s.physicalAliases(machine)
 }
-
 func (h durableHistoryHost) SameMachine(a, b string) bool { return h.s.physicalSameMachine(a, b) }
 
 // ListedSessions are machine's sessions as the history sweep reads them: the physical list, each marked an
@@ -305,6 +296,7 @@ func (h durableHistoryHost) ObserveLogical(ctx context.Context, machine, sid, pr
 	if err := logical.ObserveConversationRevision(ctx, machine, sid, revision); err != nil {
 		return err
 	}
-	s.logicalChanged()
+	// A revision-only sweep keeps the source revision immediately visible; the TTL refreshes the root revision and activity.
+	s.logical.index.ApplyRevisions(machine, map[string]int64{sid: revision}, nil)
 	return nil
 }

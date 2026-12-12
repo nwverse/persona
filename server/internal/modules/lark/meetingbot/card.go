@@ -403,7 +403,7 @@ func (sess *session) buildLiveCardData(ctx context.Context, state larkmeetingwir
 	recordingID := sess.recordingID
 	title := strings.TrimSpace(sess.topic)
 	startedAt := sess.startedAt
-	attendees := append([]string(nil), sess.attendees...)
+	attendees := sess.withoutRoomsLocked(sess.attendees)
 	sess.mu.Unlock()
 
 	var snap recordingwire.CaptureLiveSnapshot
@@ -459,9 +459,13 @@ func (sess *session) buildLiveCardData(ctx context.Context, state larkmeetingwir
 		Elapsed:     elapsed,
 		Attendees:   attendees,
 	}
-	if state == larkmeetingwire.MeetingCardRecording && sess.SupportsSpeak() {
-		data.CanSpeak = true
-		data.Attendance = larkmeetingwire.MeetingCardAttendance(sess.currentAttendance())
+	if state == larkmeetingwire.MeetingCardRecording {
+		if sess.canSpeak() {
+			data.CanSpeak = true
+			data.Attendance = larkmeetingwire.MeetingCardAttendance(sess.currentAttendance())
+		} else {
+			data.SpeakUnavailable = sess.speakUnavailable()
+		}
 	}
 	if hasSnap {
 		for _, t := range snap.Topics {

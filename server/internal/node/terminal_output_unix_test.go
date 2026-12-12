@@ -78,3 +78,76 @@ func TestTerminalOutputUsesPrivateReadOnlyNodeSocket(t *testing.T) {
 		t.Fatalf("unprotected socket opened local output: %+v", blocked)
 	}
 }
+
+func TestTerminalOutputUsesTheAcceptingSocketGeneration(t *testing.T) {
+	for _, resident := range []bool{false, true} {
+		name := "standalone"
+		if resident {
+			name = "resident"
+		}
+		t.Run(name, func(t *testing.T) {
+			shortHome(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			n := &Node{machineID: "canonical", peer: rpc.New("n", io.Discard)}
+			u := outputLease(n, localOutputSecret(5))
+			installLocalOutputWatch(ctx, n, u.WatchID)
+			path := nodeclient.SocketPath()
+			owner := newSocketOwner(AttachSocketPath()+".run", nil, path)
+			if resident {
+				owner = openTestResident(t).sockets
+			}
+			t.Cleanup(func() { owner.close(nil) })
+			if err := owner.check(ctx, path, true, 0); err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			accepted := make(chan struct{}, 2)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				owner.serve(ctx, path, t.Logf, nil, func(c net.Conn, b *socketBinding) {
+					accepted <- struct{}{}
+					go n.serveHookConn(ctx, c, b)
+				})
+			}()
+			t.Cleanup(func() { cancel(); <-done })
+			connect := func() net.Conn {
+				t.Helper()
+				c, err := net.DialTimeout("unix", path, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = c.Close() })
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				return c
+			}
+			stale := connect() // Accepted by the original listener, with no request bytes yet.
+			select {
+			case <-accepted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the original listener did not accept the connection")
+			}
+			if err := os.Rename(path, path+".old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.check(ctx, path, true, 0); err != nil {
+				t.Fatal(err)
+			}
+			fresh := connect()
+			open := func(c net.Conn) terminalOutputOpenReply {
+				t.Helper()
+				if err := json.NewEncoder(c).Encode(sockRequest{Kind: terminalOutputOpen,
+					Input: json.RawMessage(`{"nonce":"` + u.Nonce + `"}`)}); err != nil {
+					t.Fatal(err)
+				}
+				return (&outputTestSocket{Conn: c, dec: json.NewDecoder(c)}).reply(t)
+			}
+			if got := open(stale); got.Error != "terminal_output_unavailable" {
+				t.Fatalf("old connection borrowed the new binding: %+v", got)
+			}
+			if got := open(fresh); !got.Pending {
+				t.Fatalf("new connection did not use its own binding: %+v", got)
+			}
+		})
+	}
+}

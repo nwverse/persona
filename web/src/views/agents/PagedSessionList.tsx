@@ -13,7 +13,7 @@ import { SearchField } from "../../ui/SearchField";
 import { STATE_LABEL, stateName } from "../../lib/state-labels";
 import type { AgentState } from "../../lib/types";
 import type { FilterCounts } from "../../lib/agent-filter";
-import { cx, Menu, sidebarFoldMotion, useMenu, useNow, type MenuItem } from "../../ui/atoms";
+import { cx, Menu, SidebarFoldChevron, useMenu, useNow, type MenuItem } from "../../ui/atoms";
 import { ListError, ListLoading } from "../../ui/ListError";
 import { Icon } from "../../ui/icons";
 import { SegmentedTrack } from "../../ui/Segmented";
@@ -44,6 +44,8 @@ export interface PagedSessionListProps<T> {
   /** `within` and `group`: the group the row is listed under (Browse by a computer, project or space), so it need not
    *  repeat what the heading says and can say what the heading leaves open (which of a project's computers). */
   renderRow: (row: T, within?: GroupDimension, group?: SessionGroup) => ReactNode;
+  /** The sidebar's mark of the one flat list, given its rows as drawn (Forward to's order, views/SidebarOrderMark.tsx). */
+  orderMark?: (rows: readonly T[]) => ReactNode;
   personal?: boolean;
   label?: (dimension: string, value: string) => string;
   /** The personal list's Browse by account: the mark drawn before an account's name (its provider's), in its group's
@@ -101,8 +103,9 @@ export interface PagedGrouping<T> {
   /** "Sort Agents by recent activity" (Settings › Agents): the computers' and spaces' sections by their newest session,
    *  the rows in the transport's newest-first order (no `rowOrder`). */
   byUpdate?: boolean;
-  /** Keep the order the list is drawn in while someone is using the sidebar (lib/sidebar-engaged.ts); the activity
-   *  order then moves once they look away. Rows and sections still update in place. */
+  /** Keep the order the list is drawn in while someone is using the sidebar (lib/sidebar-engaged.ts) under an order that
+   *  follows activity (the latest update, priority, smart); it then moves once they look away. Rows and sections still
+   *  update in place. */
   hold?: boolean;
   /** What the Filter button narrows the list by, beyond the chips and ⌘K's words (the computer, as `machine_id`). */
   filters?: ListFilters;
@@ -142,7 +145,7 @@ export function scrollParent(el: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
-export function PagedSessionList<T>({ root, path, identity, compare, removeIdentity, event, renderRow, personal = false, label, accountMark, providerOptions = [], machineOrder, catalog = false, justFinished = false, placeOf, activeAt, needsYou, isOpen, openSession, locating = false, onLocateMiss, parentOf, excludeIdentities, grouping, holdCounts, noteRows }: PagedSessionListProps<T>) {
+export function PagedSessionList<T>({ root, path, identity, compare, removeIdentity, event, renderRow, personal = false, label, accountMark, providerOptions = [], machineOrder, catalog = false, justFinished = false, placeOf, activeAt, needsYou, isOpen, openSession, locating = false, onLocateMiss, parentOf, excludeIdentities, grouping, holdCounts, noteRows, orderMark }: PagedSessionListProps<T>) {
   const [query, setQuery] = useState("");
   const [typed, setTyped] = useState("");
   // the sidebar's groupings take ⌘K's words (#6589); every other list its own field's, once typing pauses
@@ -384,7 +387,7 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
     [page.rows, excludeIdentities, identity],
   );
   // held still while someone uses the sidebar under the activity order: a row updates in place, it does not move
-  const pageRows = useHeldOrder(visibleRows, identity, Boolean(grouping?.hold) && Boolean(grouping?.byUpdate)) as T[];
+  const pageRows = useHeldOrder(visibleRows, identity, Boolean(grouping?.hold)) as T[];
   const visiblePageTotal = Math.max(0, page.total - (page.rows.length - visibleRows.length));
   // Activity totals need their own newest-first transport groups: structural presentation can put an unrelated older
   // row between a recent side session and its parent, which must not end the transport's recent prefix (#11801).
@@ -539,8 +542,8 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
   };
   const chooseGroup = (key: string) => setPicked(key ? groups.find((g) => g.key === key) ?? null : null);
   // an open section reads the collection as the list above it does
-  const source: GroupedSource<T> = useMemo(() => ({ path, identity, compare, removeIdentity, event, summary: summaryMode, roots: rootsMode, crossMachineHierarchy: crossMachineMode, parentOf, rowOrder, excludeIdentities, hold: Boolean(grouping?.hold) && Boolean(grouping?.byUpdate), noteRows }),
-    [path, identity, compare, removeIdentity, event, summaryMode, rootsMode, crossMachineMode, parentOf, rowOrder, excludeIdentities, grouping?.hold, grouping?.byUpdate, noteRows]);
+  const source: GroupedSource<T> = useMemo(() => ({ path, identity, compare, removeIdentity, event, summary: summaryMode, roots: rootsMode, crossMachineHierarchy: crossMachineMode, parentOf, rowOrder, excludeIdentities, hold: Boolean(grouping?.hold), noteRows }),
+    [path, identity, compare, removeIdentity, event, summaryMode, rootsMode, crossMachineMode, parentOf, rowOrder, excludeIdentities, grouping?.hold, noteRows]);
   const openRow = sections && isOpen && placeOf ? (rootPage.rows.find(isOpen) ?? openSession) : undefined;
   const autoMore = useRef(0);
   useEffect(() => {
@@ -662,7 +665,7 @@ export function PagedSessionList<T>({ root, path, identity, compare, removeIdent
         {grouped.error && <ListError text={t("sidebar.agents_read_failed")} original={grouped.error} onRetry={grouped.retry} />}
         {displayGroups && !displayGroups.length && !grouped.error && <p className="px-2 py-2 text-xs text-ink-3">{t("sidebar.no_match")}</p>}
       </>}
-      {!sections && <><div ref={container} data-virtual-sessions className="relative" style={{ height: totalSize }}>
+      {!sections && <>{orderMark?.(presentedRows)}<div ref={container} data-virtual-sessions className="relative" style={{ height: totalSize }}>
         {virtual.getVirtualItems().map((item) => {
           const row = rowAt(item.index);
           return (
@@ -706,7 +709,7 @@ function EarlierHeader({ count, needs, window, folded, onToggle }: { count: numb
         className="relative z-10 flex min-h-7 min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap text-left [@media(pointer:coarse)]:min-h-11">
         <span className="min-w-0 truncate text-[12.5px] font-semibold text-ink-2">{t("paged-agents.earlier")}</span>
         <span className="shrink-0 text-[11px] text-ink-3 tabular-nums">{count}</span>
-        <Icon name="chevron" size={10} stroke={2.4} className="shrink-0 text-ink-3 transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
+        <SidebarFoldChevron open={!folded} className="shrink-0 text-ink-3 transition-transform" />
       </button>
       <NeedsCount n={needs} />
     </div>

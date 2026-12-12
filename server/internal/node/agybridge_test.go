@@ -24,6 +24,48 @@ import (
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
 
+func TestPackagedAgyCompanionLogsDialFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses an unused Unix socket path")
+	}
+	t.Setenv(runtimepkg.OverrideEnv, "")
+	pkg, err := runtimepkg.Load(agyPackage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkg == nil {
+		t.Skip("run go generate ./internal/runtimepkg to embed the companion")
+	}
+	js, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js is required to run the packaged companion")
+	}
+	t.Setenv("PERSONA_NODEJS", js)
+	home := shortHome(t)
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", filepath.Join(home, "agy"))
+	data := agyCompanionTestDir(t)
+	socket := filepath.Join(data, "runtime.sock")
+	host := NewRuntimeHost("test", data, socket)
+	companion, err := host.launchAgyCompanion(t.Context(), filepath.Join(home, "unused-agy"), "builtin-agy-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { companion.stop(data) })
+	name := "runner-" + companion.runner.conv + ".log"
+	logPath := filepath.Join(data, "logs", name)
+	want := "persona-agy: persona: dial " + socket + " failed: ENOENT"
+	waitFor(t, "the packaged companion's dial diagnostic in "+name, func() bool {
+		out, _ := os.ReadFile(logPath)
+		select {
+		case <-companion.runner.done:
+			t.Fatalf("companion exited before logging its dial failure: %s", out)
+		default:
+		}
+		return strings.Contains(string(out), want)
+	})
+	t.Logf("%s contains the missing runtime socket path and ENOENT", name)
+}
+
 func TestAgyBridgeCommandKeepsExternalRuntimeStore(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell script fixture")
@@ -98,7 +140,7 @@ func TestAgyBridgeCommandKeepsExternalRuntimeStore(t *testing.T) {
 	}
 
 	sock := filepath.Join(dir, "state", "runtime.sock")
-	rh := NewRuntimeHost("test", sock)
+	rh := testRuntimeHost(t, "test", sock)
 	lock := filepath.Join(builtinStore, ".install.lock")
 	if err := os.Mkdir(lock, 0o700); err != nil {
 		t.Fatal(err)
@@ -163,7 +205,7 @@ func TestAgyBridgeWakesOnExternalDisconnect(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		host := NewRuntimeHost("test", "runtime.sock")
+		host := testRuntimeHost(t, "test", "runtime.sock")
 		client, hello := startAgyHello(t, ctx, host, "external")
 		if err := <-hello; err != nil {
 			t.Fatal(err)
@@ -414,7 +456,7 @@ func TestAgyBridgeCancelsHandoffWhenExternalDisconnects(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		host := NewRuntimeHost("test", "runtime.sock")
+		host := testRuntimeHost(t, "test", "runtime.sock")
 		host.agy.instance = "builtin"
 		builtin, hello := startAgyHello(t, ctx, host, "builtin")
 		defer builtin.Close()
@@ -577,7 +619,7 @@ func TestAgyChannelForResolvesIsolatedPoolsOnDemand(t *testing.T) {
 	}
 
 	// Companion control-plane env never carries channel secrets or PERSONA_AGY_MODEL_PROVIDER.
-	rh := NewRuntimeHost("test", filepath.Join(t.TempDir(), "runtime.sock"))
+	rh := testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
 	bridgeEnv := agyBridgeEnv(t.Context(), rh, []string{"PATH=/usr/bin"})
 	for _, kv := range bridgeEnv {
 		if strings.HasPrefix(kv, "GEMINI_API_KEY=") || strings.HasPrefix(kv, "GOOGLE_GEMINI_BASE_URL=") || strings.HasPrefix(kv, "PERSONA_AGY_MODEL_PROVIDER=") {
@@ -735,7 +777,7 @@ func TestAgyBridgeRestartsOnANewAgyBinary(t *testing.T) {
 		started <- agyBin
 		return exec.Command("sleep", "30"), nil
 	}
-	host := NewRuntimeHost("test", filepath.Join(t.TempDir(), "runtime.sock"))
+	host := testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
 	logs := &syncBuffer{}
 	host.logger = log.New(logs, "", 0)
 	host.setAgyBridge(true)
@@ -796,7 +838,7 @@ func TestAgyBridgeRestartWaitsForAWorkingSession(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	host := NewRuntimeHost("test", filepath.Join(dir, "runtime.sock"))
+	host := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
 	logs := &syncBuffer{}
 	host.logger = log.New(logs, "", 0)
 	host.setAgyBridge(true)
@@ -992,7 +1034,7 @@ func TestAgyBridgeRestartWaitsForFiniteBackgroundWork(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	host := NewRuntimeHost("test", filepath.Join(dir, "runtime.sock"))
+	host := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
 	logs := &syncBuffer{}
 	host.logger = log.New(logs, "", 0)
 	host.setAgyBridge(true)
@@ -1114,7 +1156,7 @@ func TestAgyBridgeCommandPassesTheNodeProgram(t *testing.T) {
 	selfProgram = func(string, string) (string, string, error) { return program, program, nil }
 	t.Cleanup(func() { selfProgram = oldSelf })
 
-	rh := NewRuntimeHost("test", filepath.Join(dir, "state", "runtime.sock"))
+	rh := testRuntimeHost(t, "test", filepath.Join(dir, "state", "runtime.sock"))
 	cmd, err := agyBridgeCommand(context.Background(), rh, "/usr/local/bin/agy", "builtin-agy-1-1")
 	if err != nil {
 		t.Fatalf("agyBridgeCommand: %v", err)
@@ -1128,10 +1170,10 @@ func TestAgyBridgeCommandPassesTheNodeProgram(t *testing.T) {
 func TestManagedAgyRuntimeCallsCarryIsolatedChannelSpec(t *testing.T) {
 	n, f, home := herdrNode(t)
 	n.logger = log.New(io.Discard, "", 0)
-	n.runtimeSock = filepath.Join(filepath.Dir(f.sock), "runtime.sock")
+	path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	if _, err := n.listenRuntimeSocket(ctx); err != nil {
+	if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1243,7 +1285,7 @@ func TestAgyBridgePreemptsOutdatedExternalCompanion(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
-					host := NewRuntimeHost("test", "runtime.sock")
+					host := testRuntimeHost(t, "test", "runtime.sock")
 					host.logger = log.New(io.Discard, "", 0)
 					var launched bool
 					agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
@@ -1340,7 +1382,7 @@ func TestAgyBridgeOutdatedExternalSelfUpdate(t *testing.T) {
 
 	setupHostWithBuiltin := func(t *testing.T, ctx context.Context) (*RuntimeHost, *runtimeConn) {
 		t.Helper()
-		host := NewRuntimeHost("test-v2", "runtime.sock")
+		host := testRuntimeHost(t, "test-v2", "runtime.sock")
 		host.autoCompanions = true
 		host.logger = log.New(io.Discard, "", 0)
 		host.agy.instance = "builtin"
@@ -1375,7 +1417,7 @@ func TestAgyBridgeOutdatedExternalSelfUpdate(t *testing.T) {
 				if tc.withBuiltin {
 					host, builtin = setupHostWithBuiltin(t, ctx)
 				} else {
-					host = NewRuntimeHost("test-v2", "runtime.sock")
+					host = testRuntimeHost(t, "test-v2", "runtime.sock")
 					host.autoCompanions = true
 					host.logger = log.New(io.Discard, "", 0)
 				}
@@ -1562,7 +1604,7 @@ func TestAgyBridgeLiveBinaryCutoverWhileBusy(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	host := NewRuntimeHost("test", filepath.Join(dir, "runtime.sock"))
+	host := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
 	logs := &syncBuffer{}
 	host.logger = log.New(logs, "", 0)
 	host.setAgyBridge(true)
@@ -1652,7 +1694,7 @@ func TestAgyBridgeLiveBinaryCutoverUpdatesPathAndHandoverState(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	host := NewRuntimeHost("test", filepath.Join(dir, "runtime.sock"))
+	host := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
 	logs := &syncBuffer{}
 	host.logger = log.New(logs, "", 0)
 	host.setAgyBridge(true)
@@ -1833,5 +1875,104 @@ func TestRuntimeStartPropagatesRPCCancelOnTimeout(t *testing.T) {
 	case <-cancelled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("runtime handler was not cancelled via rpc.cancel after session.start timeout")
+	}
+}
+
+func TestAgyChannelForBaseURLOnlyInfersGeminiProvider(t *testing.T) {
+	n := &Node{bin: "/usr/local/bin/personad"}
+	n.setCatalog([]proto.ManagedLauncher{
+		{Name: "gw-keyless", Agent: "agy", BaseURL: "https://gw-keyless.example.com", Rev: "rev-k1"},
+		{Name: "gw-env-ws", Agent: "agy", Env: "GOOGLE_GEMINI_BASE_URL=https://gw-env.example.com\nPERSONA_AGY_MODEL_PROVIDER=   "},
+		{Name: "oauth-proxy", Agent: "agy", Proxy: "http://127.0.0.1:7890"},
+		{Name: "gw-custom", Agent: "agy", BaseURL: "https://gw-custom.example.com", Env: "PERSONA_AGY_MODEL_PROVIDER=custom"},
+	})
+
+	chKeyless, err := n.agyChannelFor(t.Context(), "gw-keyless")
+	if err != nil || chKeyless == nil {
+		t.Fatalf("gw-keyless channel = (%+v, %v)", chKeyless, err)
+	}
+	if chKeyless.AuthMode != "gemini-api-key" ||
+		chKeyless.Env["PERSONA_AGY_MODEL_PROVIDER"] != "gemini" ||
+		chKeyless.Env["GOOGLE_GEMINI_BASE_URL"] != "https://gw-keyless.example.com" ||
+		chKeyless.Rev != "rev-k1" {
+		t.Fatalf("gw-keyless spec = %+v, want gemini-api-key + PERSONA_AGY_MODEL_PROVIDER=gemini", chKeyless)
+	}
+
+	chEnvWS, err := n.agyChannelFor(t.Context(), "gw-env-ws")
+	if err != nil || chEnvWS == nil {
+		t.Fatalf("gw-env-ws channel = (%+v, %v)", chEnvWS, err)
+	}
+	if chEnvWS.AuthMode != "gemini-api-key" || chEnvWS.Env["PERSONA_AGY_MODEL_PROVIDER"] != "gemini" {
+		t.Fatalf("gw-env-ws spec = %+v, want gemini-api-key + PERSONA_AGY_MODEL_PROVIDER=gemini", chEnvWS)
+	}
+
+	chProxy, err := n.agyChannelFor(t.Context(), "oauth-proxy")
+	if err != nil || chProxy == nil {
+		t.Fatalf("oauth-proxy channel = (%+v, %v)", chProxy, err)
+	}
+	if chProxy.AuthMode != "oauth" || chProxy.Env["PERSONA_AGY_MODEL_PROVIDER"] != "" {
+		t.Fatalf("oauth-proxy spec = %+v, want oauth without gemini provider", chProxy)
+	}
+
+	chCustom, err := n.agyChannelFor(t.Context(), "gw-custom")
+	if err != nil || chCustom == nil {
+		t.Fatalf("gw-custom channel = (%+v, %v)", chCustom, err)
+	}
+	if chCustom.AuthMode != "oauth" || chCustom.Env["PERSONA_AGY_MODEL_PROVIDER"] != "custom" {
+		t.Fatalf("gw-custom spec = %+v, want explicit custom provider preserved", chCustom)
+	}
+}
+
+func TestRuntimeStartOnDeliversDiscoveredAgyWrapperChannel(t *testing.T) {
+	withShellLaunchers(t)
+	launcherCache.Lock()
+	launcherCache.agyEnvs = map[string]map[string]string{
+		agyAgent: {
+			"HTTPS_PROXY": "http://127.0.0.1:7890",
+			"NO_PROXY":    "localhost,127.0.0.1,::1",
+		},
+	}
+	launcherCache.Unlock()
+
+	n, _ := runtimeNode(t)
+	hello := assistantRuntimeHello()
+	hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent
+	hello["caps"].(map[string]any)["start"] = true
+	hello["caps"].(map[string]any)["supervision_policy"] = true
+	hello["launchers"] = []map[string]any{{
+		"name":  agyAgent,
+		"agent": agyAgent,
+	}}
+	host := dialRuntime(t, n, hello)
+	host.answer = func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.start" {
+			return map[string]any{"session": map[string]any{"session_id": "agy-start-1", "cwd": n.home, "status": "idle"}}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+
+	companion := n.runtimes.discoveredAgyAssistant()
+	if companion == nil {
+		t.Fatal("discoveredAgyAssistant() = nil, want connected agy companion")
+	}
+	if _, _, err := n.runtimeStartOn(t.Context(), companion, runtimeStartParams{
+		Cwd:      t.TempDir(),
+		Launcher: agyAgent,
+		Prompt:   "hello",
+	}); err != nil {
+		t.Fatalf("runtimeStartOn: %v", err)
+	}
+	starts := host.got("session.start")
+	if len(starts) != 1 {
+		t.Fatalf("session.start calls = %d, want 1", len(starts))
+	}
+	var params map[string]any
+	if err := json.Unmarshal(starts[0], &params); err != nil {
+		t.Fatal(err)
+	}
+	ch, _ := params["channel"].(map[string]any)
+	env, _ := ch["env"].(map[string]any)
+	if ch["id"] != agyAgent || ch["auth_mode"] != "oauth" || env["HTTPS_PROXY"] != "http://127.0.0.1:7890" {
+		t.Fatalf("session.start channel = %+v, want agy proxy wrapper channel", ch)
 	}
 }

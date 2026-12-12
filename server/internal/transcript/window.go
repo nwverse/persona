@@ -50,9 +50,11 @@ type window struct {
 	ultracode []int // lines mentioning ultracode attachments or local command output
 	// background: lines mentioning a backgrounded Codex command (codexPendingAt); none in most rollouts.
 	background []int
-	codex      bool
-	start      int             // the first window's first line: the File's meta parses from there
-	ids        map[string]bool // tasks whose earlier notifications the File's meta has seen
+	// plan: lines calling a plan tool (planSeed); none in a Codex rollout, whose plan is read another way.
+	plan  []int
+	codex bool
+	start int             // the first window's first line: the File's meta parses from there
+	ids   map[string]bool // tasks whose earlier notifications the File's meta has seen
 }
 
 // notifSeed is a line mentioning a background-task notification, or a subagent handing its report back, and the
@@ -77,15 +79,23 @@ var (
 	// seedMarkers are what scanLines looks for; seedBackgrounded stays last (it is left out of a Claude transcript).
 	seedMarkers = [][]byte{seedNotification, seedBash, seedUltracode, seedStdout, seedHandback, seedAgent, seedTask, seedAgentID,
 		seedAgentRecord, seedPeer, seedBackgrounded}
+	// seedPlanMarkers find the calls of the plan tools Meta.trackPlan follows (planTools), in a Claude transcript only.
+	// Unlike PlanMarkers none starts with a quote, which nearly every few bytes of a transcript hold: a search stops
+	// at each byte that starts its marker, and these start with rarer ones (a quoted marker cost the 96 MB benchmark's
+	// cold scan 30–65 ms each). The scan checks the quote before a name, and "Task" counts only before the rest of a
+	// task tool's name (seedTaskTools).
+	seedPlanMarkers = [][]byte{seedTaskTool, []byte(`TodoWrite"`), []byte(`__update_plan"`)}
+	seedTaskTool    = []byte("Task")
+	seedTaskTools   = [][]byte{[]byte(`Create"`), []byte(`Update"`), []byte(`List"`)}
 )
 
 // scanLines reads a file once without parsing it: where each complete line starts, which lines mention a seed marker,
 // the first line, and where the last complete line ends (what follows is a line still being written). Big blocks and
 // byte searches: a few hundred MB in a fraction of a second.
-func scanLines(fh *os.File, size int64) (starts []int64, notif []notifSeed, bash, ultracode, background []int, first []byte, lastNL int64, err error) {
+func scanLines(fh *os.File, size int64) (starts []int64, notif []notifSeed, bash, ultracode, background, plan []int, first []byte, lastNL int64, err error) {
 	var s scanState
 	if err := scanBlocks(fh, &s, 0, size); err != nil {
-		return nil, nil, nil, nil, nil, nil, 0, err
+		return nil, nil, nil, nil, nil, nil, nil, 0, err
 	}
 	return scanFinish(fh, s)
 }
@@ -97,11 +107,11 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 	size := st.Size()
 	scan := scanLinesCached
 	if strict {
-		scan = func(_ string, fh *os.File, _ os.FileInfo) ([]int64, []notifSeed, []int, []int, []int, []byte, int64, error) {
+		scan = func(_ string, fh *os.File, _ os.FileInfo) ([]int64, []notifSeed, []int, []int, []int, []int, []byte, int64, error) {
 			return scanLines(fh, size)
 		}
 	}
-	starts, notif, bash, ultracode, background, first, lastNL, err := scan(f.Path, fh, st)
+	starts, notif, bash, ultracode, background, plan, first, lastNL, err := scan(f.Path, fh, st)
 	if err != nil {
 		return nil, false, err
 	}
@@ -109,7 +119,7 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 	if n == 0 {
 		return nil, false, nil
 	}
-	w := &window{starts: starts, notif: notif, bash: bash, ultracode: ultracode, background: background, codex: isCodexLine(first)}
+	w := &window{starts: starts, notif: notif, bash: bash, ultracode: ultracode, background: background, plan: plan, codex: isCodexLine(first)}
 	// The window starts at the line windowBytes before the end (Codex: the turn starting there or before).
 	from := sort.Search(n, func(i int) bool { return starts[i] >= size-windowBytes })
 	b := max(from, 1)
@@ -134,11 +144,13 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 	f.tree = f.freshTree()
 	f.parseLines(data, starts[b-1], b, &meta, f.tree, &kept, &fresh)
 	tail := make([]byte, size-lastNL)
-	if _, err := fh.ReadAt(tail, lastNL); err != nil && err != io.EOF {
+	nr, err := fh.ReadAt(tail, lastNL)
+	if err != nil && err != io.EOF {
 		return nil, false, err
 	}
+	tail = tail[:nr]
 	f.meta, f.items, f.win = meta, kept, w
-	f.lines, f.base, f.offset, f.partial = n, b-1, size, tail
+	f.lines, f.base, f.offset, f.partial = n, b-1, lastNL+int64(nr), tail
 	f.firstHash = crc32.ChecksumIEEE(first)
 	f.partialMeta = true
 	return fresh, true, nil
@@ -178,8 +190,8 @@ func (f *File) seeNotifications(data []byte) {
 		}
 		last = s.line
 		line := make([]byte, w.lineStart(s.line+1, 0)-w.starts[s.line-1])
-		if _, err := fh.ReadAt(line, w.starts[s.line-1]); err == nil || err == io.EOF {
-			ParseLine(s.line, bytes.TrimRight(line, "\n"), &scratch)
+		if nr, err := fh.ReadAt(line, w.starts[s.line-1]); err == nil || err == io.EOF {
+			ParseLine(s.line, bytes.TrimRight(line[:nr], "\n"), &scratch)
 		}
 	}
 	f.meta.notified, f.meta.handbacks = scratch.notified, scratch.handbacks
@@ -224,17 +236,22 @@ func (f *File) findTurn(fh *os.File, w *window, at int, end, floor int64) int {
 			blockEnd = w.starts[hi]
 		}
 		data := make([]byte, blockEnd-w.starts[lo-1])
-		if _, err := fh.ReadAt(data, w.starts[lo-1]); err != nil && err != io.EOF {
+		nr, err := fh.ReadAt(data, w.starts[lo-1])
+		if err != nil && err != io.EOF {
 			return 0
 		}
+		data = data[:nr]
 		for n := hi; n >= lo; n-- {
 			if w.starts[n-1] < floor {
 				return 0
 			}
 			a := w.starts[n-1] - w.starts[lo-1]
+			if a >= int64(len(data)) {
+				continue
+			}
 			z := int64(len(data))
 			if n < hi {
-				z = w.starts[n] - w.starts[lo-1]
+				z = min(w.starts[n]-w.starts[lo-1], int64(len(data)))
 			}
 			line := bytes.TrimRight(data[a:z], "\n")
 			if f.startsTurn(n, line, w.codex) {
@@ -258,10 +275,11 @@ func (f *File) startsTurn(_ int, line []byte, _ bool) bool {
 func (f *File) seeded(fh *os.File, w *window, b int, end int64, ids map[string]bool) Meta {
 	readLine := func(n int) []byte {
 		line := make([]byte, w.lineStart(n+1, end)-w.starts[n-1])
-		if _, err := fh.ReadAt(line, w.starts[n-1]); err != nil && err != io.EOF {
+		nr, err := fh.ReadAt(line, w.starts[n-1])
+		if err != nil && err != io.EOF {
 			return nil
 		}
-		return bytes.TrimRight(line, "\n")
+		return bytes.TrimRight(line[:nr], "\n")
 	}
 	scratch := Meta{Sidechain: f.meta.Sidechain, Codex: w.codex}
 	last := 0
@@ -307,13 +325,18 @@ func (f *File) seeded(fh *os.File, w *window, b int, end int64, ids map[string]b
 		}
 	}
 	size := func(n int) int64 { return w.lineStart(n+1, end) - w.starts[n-1] }
+	var plan Meta
+	if !w.codex {
+		plan = planSeed(w.plan, b, f.meta.Sidechain, chunkReader(fh, w, end), size)
+	}
 	usage, codexTotal := f.seedUsage(seedLines{line: readLine, size: size,
 		head: func(n int, most int64) []byte {
 			head := make([]byte, min(size(n), most))
-			if _, err := fh.ReadAt(head, w.starts[n-1]); err != nil && err != io.EOF {
+			nr, err := fh.ReadAt(head, w.starts[n-1])
+			if err != nil && err != io.EOF {
 				return nil
 			}
-			return head
+			return head[:nr]
 		},
 		tokenCount: func(before int) int {
 			at := w.lineStart(before, end)
@@ -339,7 +362,39 @@ func (f *File) seeded(fh *os.File, w *window, b int, end int64, ids map[string]b
 		handbacks: scratch.handbacks, agentCalls: scratch.agentCalls, bashInput: bash,
 		Ultracode: ultra.Ultracode, UltracodeAt: ultra.UltracodeAt, UltracodeSince: ultra.UltracodeSince, ultracodeCommand: ultra.ultracodeCommand,
 		usage: usage, codexTotal: tokenuse.CodexTotalFrom(codexTotal), sawUser: sawUser,
-		codexPending: pending, codexPendingIDs: pendingIDs}
+		codexPending: pending, codexPendingIDs: pendingIDs,
+		planItems: plan.planItems, desktopPlanDeltas: plan.desktopPlanDeltas, planUses: plan.planUses, planPending: plan.planPending, Plan: plan.Plan}
+}
+
+// planSeedChunk is how much chunkReader reads at once: a plan call and the lines up to its result, as a rule.
+const planSeedChunk = 32 << 10
+
+// chunkReader reads the lines before the parsed ones (line n, nil when it cannot be read) a chunk at a time into one
+// buffer, for planSeed, which reads a plan call and then the lines after it. A read per line, or a new buffer per chunk,
+// cost a cold page of a transcript with 5,000 task calls about 70 ms in system calls and page faults. A line handed out
+// is good until the next call: ParseLine copies what it keeps.
+func chunkReader(fh io.ReaderAt, w *window, end int64) func(int) []byte {
+	var buf []byte
+	var from int64
+	return func(n int) []byte {
+		start, stop := w.starts[n-1], w.lineStart(n+1, end)
+		if start < from || stop > from+int64(len(buf)) {
+			size := min(max(stop-start, planSeedChunk), end-start)
+			if int64(cap(buf)) < size {
+				buf = make([]byte, size)
+			}
+			nr, err := fh.ReadAt(buf[:size], start)
+			if err != nil && err != io.EOF {
+				buf = buf[:0]
+				return nil
+			}
+			buf, from = buf[:nr], start
+			if stop > from+int64(nr) {
+				return nil
+			}
+		}
+		return bytes.TrimRight(buf[start-from:stop-from], "\n")
+	}
 }
 
 // codexPendingAt is the backgrounded Codex commands a full read has pending when it reaches line b: started in the
@@ -478,11 +533,11 @@ func (f *File) loadOlder() int64 {
 		return 0
 	}
 	defer fh.Close()
-	if st, err := statOpenedTranscript(fh); err != nil || (f.ino != 0 && inode(st) != f.ino) {
-		return 0 // replaced: the next Refresh starts over
-	}
 	w := f.win
 	end := w.starts[f.base] // where the parsed lines start
+	if st, err := statOpenedTranscript(fh); err != nil || (f.ino != 0 && inode(st) != f.ino) || st.Size() < end {
+		return 0 // replaced or truncated: the next Refresh starts over
+	}
 	from := sort.Search(f.base, func(i int) bool { return w.starts[i] >= end-windowBytes })
 	b := max(min(from+1, f.base), 1)
 	if w.codex {
@@ -491,7 +546,7 @@ func (f *File) loadOlder() int64 {
 		}
 	}
 	data := make([]byte, end-w.starts[b-1])
-	if _, err := fh.ReadAt(data, w.starts[b-1]); err != nil && err != io.EOF {
+	if nr, err := fh.ReadAt(data, w.starts[b-1]); err != nil || nr != len(data) {
 		return 0
 	}
 	meta := f.seeded(fh, w, b, end, seedTaskIDs(data))
@@ -506,18 +561,22 @@ func (f *File) loadOlder() int64 {
 	}
 	if f.coldInputs != nil || f.coldHighlights != nil {
 		older = withoutLines(older, f.tree.hidden)
+		f.tree.syncWithdrawn(older)
 	} else {
 		if len(f.tree.prepend(pre.recs)) > 0 || len(pre.hidden) > 0 {
 			older = withoutLines(older, f.tree.hidden)
 			f.items = withoutLines(f.items, f.tree.hidden)
 		}
-		f.tree.drainFlips(older, f.items) // withdrawn messages as the whole tree has them (withdrawn.go)
+		f.tree.syncWithdrawn(older)
+		f.tree.syncWithdrawn(f.items)
+		f.tree.flips = nil
 	}
 	f.items = append(older, f.items...)
 	f.base = b - 1
 	if f.base == 0 {
 		f.coldInputs = nil
 		f.coldHighlights = nil
+		f.dropColdScans()
 	}
 	if f.base == 0 && !f.partialMeta {
 		f.win = nil
@@ -629,18 +688,19 @@ func (f *File) findOlder(id string) (proto.Item, bool, error) {
 // claudeLineUUID is the uuid of line n (1-based, starts as in window) of a Claude transcript, which names the line's
 // items by it; "" when it has none or cannot be read. The caller knows the file is not a Codex rollout, so the line is
 // not tested again.
-func claudeLineUUID(fh *os.File, starts []int64, n int) string {
+func claudeLineUUID(fh io.ReaderAt, starts []int64, n int) string {
 	if n < 1 || n >= len(starts) {
 		return ""
 	}
 	data := make([]byte, starts[n]-starts[n-1])
-	if _, err := fh.ReadAt(data, starts[n-1]); err != nil && err != io.EOF {
+	nr, err := fh.ReadAt(data, starts[n-1])
+	if err != nil && err != io.EOF {
 		return ""
 	}
 	var e struct {
 		UUID string `json:"uuid"`
 	}
-	if unmarshalLine(data, &e) != nil {
+	if unmarshalLine(data[:nr], &e) != nil {
 		return ""
 	}
 	return e.UUID
@@ -655,15 +715,20 @@ func quoteID(s string) []byte {
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n"))
 }
 
+var lastMentionBlock int64 = 4 << 20
+
 // lastMention is the line (1-based, starts as in window) holding the last of the needles found in the file's bytes
 // before end, read back a block at a time; 0 when none is (or the file cannot be read).
-func lastMention(fh *os.File, starts []int64, end int64, needles [][]byte) int {
+func lastMention(fh io.ReaderAt, starts []int64, end int64, needles [][]byte) int {
 	return lastMentionWithin(fh, starts, end, 0, needles)
 }
 
 // lastMentionWithin is lastMention looking back only to floor.
-func lastMentionWithin(fh *os.File, starts []int64, end, floor int64, needles [][]byte) int {
-	const block = 4 << 20
+func lastMentionWithin(fh io.ReaderAt, starts []int64, end, floor int64, needles [][]byte) int {
+	if end <= floor {
+		return 0
+	}
+	block := lastMentionBlock
 	keep := 0 // a needle split across two blocks
 	for _, n := range needles {
 		keep = max(keep, len(n)-1)
@@ -672,9 +737,11 @@ func lastMentionWithin(fh *os.File, starts []int64, end, floor int64, needles []
 	for hi := end; hi > floor; {
 		lo := max(hi-block, floor)
 		data := buf[:min(hi+int64(keep), end)-lo]
-		if _, err := fh.ReadAt(data, lo); err != nil && err != io.EOF {
+		nr, err := fh.ReadAt(data, lo)
+		if err != nil && err != io.EOF {
 			return 0
 		}
+		data = data[:nr]
 		at := -1
 		for _, n := range needles { // the last one, by forward searches: bytes.Index is much faster than LastIndex
 			for i := 0; ; {

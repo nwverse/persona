@@ -271,7 +271,7 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 			}
 		}
 		if len(failures) > 0 {
-			r.planProblem = &PlanError{"恢复未完成，已保留包和备份，请重新加载 hub 后核对", errors.Join(append([]error{cause}, failures...)...)}
+			r.planProblem = &PlanError{"恢复未完成，已保留包和备份，请重新加载 Persona 服务器后核对", errors.Join(append([]error{cause}, failures...)...)}
 			return nil, nil, r.planProblem
 		}
 		_ = os.RemoveAll(backupRoot)
@@ -333,7 +333,7 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 		}
 		var unknown *CommitUnknownError
 		if errors.As(err, &unknown) {
-			r.planProblem = &PlanError{"提交确认丢失，未激活；已保留包和备份，请重新加载 hub 后核对", err}
+			r.planProblem = &PlanError{"提交确认丢失，未激活；已保留包和备份，请重新加载 Persona 服务器后核对", err}
 			return nil, nil, r.planProblem
 		}
 		return restore(err)
@@ -532,6 +532,12 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		}
 		// Overwrite on every install/upgrade, including a return to unsigned code.
 		row.MarketKey = pv.verifiedMarketKey
+		row.PackageDigest = pv.fingerprint
+		if row.NewInstallation || pv.builtinHandoff || r.yielding(old) {
+			if err := r.prepareReinstall(ctx, &row); err != nil {
+				return nil, err
+			}
+		}
 		row.WebBundleLineage = nextWebBundleLineage(old, row.MarketKey, pv.webBundles)
 		row.Manifest, _ = json.Marshal(m)
 		if pv.source.Kind == "remote" {
@@ -565,6 +571,14 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		candidate.Schema, err = ParseSchema(m.Configuration)
 		if err != nil {
 			return nil, err
+		}
+		if !row.ExpectedRetention.IsZero() {
+			if pv.builtinHandoff && string(compactConfig(old.Record.Config)) != "{}" {
+				row.Config = old.Record.Config
+			} else {
+				row.Config = candidate.Schema.preferences(row.Config)
+			}
+			candidate.Record.Config = row.Config
 		}
 		if err = candidate.Schema.CheckSaved(row.Config); err != nil {
 			return nil, fmt.Errorf("扩展 %s 的已保存配置不符合新清单：%w", m.ID, err)

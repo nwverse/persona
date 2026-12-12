@@ -51,8 +51,7 @@ func TestClaudePowerShellGeneratedHooksPreserveLegacyBash(t *testing.T) {
 		hooks := s["hooks"].(map[string]any)
 		pre := hooks["PreToolUse"].([]any)
 		// Every Bash call reaches the readonly pre-execution guard for both assistants and Agents.
-		want := []string{"AskUserQuestion", "Bash"}
-		want = append(want, dispatchReadonlyToolMatcher)
+		want := []string{"AskUserQuestion", "Bash", dispatchReadonlyToolMatcher}
 		if len(pre) != len(want) {
 			t.Fatalf("assistant=%v: wrong PreToolUse lifecycle: %v", assistant, pre)
 		}
