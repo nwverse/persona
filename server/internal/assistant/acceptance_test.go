@@ -625,7 +625,6 @@ func TestAcceptanceSweepKeepsANewRound(t *testing.T) {
 // the assistant accepted deployed work itself (#3205).
 func deployedForReview(t *testing.T, s *Service, f *fakeHub, todo string) {
 	t.Helper()
-	s.deploy.forge = &fakeForge{merged: true, sha: mergeSHA}
 	s.ownerVerifiesAll = true
 	f.judge = `{"changed":"飞书机器人多了任务进展开关","link":"https://hub.example.com/settings?tab=feishu","how":"打开设置看开关"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)

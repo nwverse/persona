@@ -527,6 +527,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		if t.DoneAt == nil && !a.UserCheck {
 			if ownerDelivery, err = s.checkOwnerResultBeforeAccept(ctx, self, t, conclusion); err != nil {
+				if a.Outcome == outcomeCannot && errors.Is(err, errOwnerResultNeedsReview) {
+					return "", errors.New("the owner needs this task's result: explain what could not be delivered in the original conversation, or use needs_user if the owner must decide")
+				}
 				return "", err
 			}
 		}
