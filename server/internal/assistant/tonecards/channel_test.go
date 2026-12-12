@@ -81,7 +81,7 @@ func TestMentionBlockPlaces(t *testing.T) {
 }
 
 // fakeChats is what the component reads of a chat: the sources the owner marked internal, and the days the owner wrote
-// in each chat (a chat missing from days is unknown), noting every chat whose days were read.
+// in each chat (a chat missing from days is unknown), noting every chat whose days were read and the sources asked.
 type fakeChats struct {
 	internal []string
 	days     map[string]int
@@ -91,10 +91,10 @@ type fakeChats struct {
 
 func (f *fakeChats) InternalSources(context.Context) []string { return f.internal }
 
-func (f *fakeChats) OwnerDays(_ context.Context, source, chat string, shape assistantwire.ToneChatShape) *int {
+func (f *fakeChats) OwnerDays(_ context.Context, sources []string, chat string, shape assistantwire.ToneChatShape) *int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.asked = append(f.asked, source+" "+chat+" "+string(shape))
+	f.asked = append(f.asked, strings.Join(sources, ",")+" "+chat+" "+string(shape))
 	if d, ok := f.days[chat]; ok {
 		return &d
 	}
@@ -152,7 +152,8 @@ func TestMentionBlockPicksTheCardBySetting(t *testing.T) {
 		if !strings.Contains(got, tc.rules) || ref != (proto.ToneCardRef{ID: want, Version: 1}) || !strings.Contains(got, "in first person") {
 			t.Errorf("%s: card %+v, block %q, want the card with %q", tc.name, ref, got, tc.rules)
 		}
-		if asked := slices.Equal(f.asked, []string{tc.channel + " " + tc.chat + " " + tc.kind}); asked != tc.days || !tc.days && len(f.asked) > 0 {
+		// The days are read under the channel's own id and its family's: larkx's own archive and Lark's connectors.
+		if asked := slices.Equal(f.asked, []string{tc.channel + ",lark " + tc.chat + " " + tc.kind}); asked != tc.days || !tc.days && len(f.asked) > 0 {
 			t.Errorf("%s: days read for %q", tc.name, f.asked)
 		}
 		_, ref = sessionComponent(settings...).SetChats(chats()).MentionBlock(ctx, true, tc.channel, tc.kind, tc.chat, tc.members)

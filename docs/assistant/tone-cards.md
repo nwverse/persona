@@ -306,15 +306,19 @@ channel and the chat as the conversation, its setting derived from the signals a
 member count as the channel sends them (`chat_kind`, `chat_members`), the reach from the owner's internal sources, and,
 only where they can make the chat `familiar` (an internal direct chat or small group), the days the owner wrote there,
 counted from the knowledge base as an Inbox draft's are, within the same lookup budget and privacy checks
-(`ChatDays` in `server/internal/assistant/ownerstyle/owner_style_samples.go`). A live voice call reads its block from
-`GET /api/v1/style/resolve` (`surface=voice`, audience owner, channel voice, the bound conversation) while its upstream
-socket connects, within the snapshot budget, and puts it before the owner's voice notes; meeting calls, dictation and
-read-aloud get no card, and a failed read keeps the call's last good answer. While the program's last read said no card
-was ever saved (revision 0), a session does not wait for its read: it starts with no card and the name it last heard,
-and the read lands for the next session, so the first card ever saved speaks from the session after the one that read
-it. Read-aloud names the assistant as the same reads heard it, and reads it itself (within the same budget) when
-nothing was heard yet. Extensions read a resolution with the
-block ready to use ("Extensions" below).
+(`ChatDays` in `server/internal/assistant/ownerstyle/owner_style_samples.go`). The chat is looked up under the channel's
+own id and, for a channel of a family, the family's as well (`chatSources` in
+`server/internal/assistant/tonecards/channel.go`): a `larkx` mention reads `larkx-<chat id>` (larkx's own archive) and,
+under `lark`, every Lark connector's chat of that id (the Lark gateway's `lark-<chat id>`, the id space of Lark's web
+client that larkx sends) with the `larksync-oc_…` chats `chats/.crosswalk.json` pairs with them. Each source passes the
+privacy checks over all the chats found, and the days are counted over them together. A live voice call reads its block
+from `GET /api/v1/style/resolve` (`surface=voice`, audience owner, channel voice, the bound conversation) while its
+upstream socket connects, within the snapshot budget, and puts it before the owner's voice notes; meeting calls,
+dictation and read-aloud get no card, and a failed read keeps the call's last good answer. While the program's last read
+said no card was ever saved (revision 0), a session does not wait for its read: it starts with no card and the name it
+last heard, and the read lands for the next session, so the first card ever saved speaks from the session after the one
+that read it. Read-aloud names the assistant as the same reads heard it, and reads it itself (within the same budget)
+when nothing was heard yet. Extensions read a resolution with the block ready to use ("Extensions" below).
 
 ## Outward drafting
 
@@ -506,8 +510,10 @@ it had before and compares the hashes with ones the same test wrote on the code 
 - A `lark_agent` or `extension` conversation's first start does not know its extension's channel, so a binding that
   names only that channel applies from its second message (setting bindings, the defaults, apply from the first).
 - A public mention's group is `large_group` at most unless its channel sends `chat_members`, and its owner's days are
-  known only when the knowledge base archives the chat under the mention channel's id (or a Lark connector's, for a
-  Lark-family channel id); otherwise an internal direct chat is `large_group` at most.
+  known only when the knowledge base keeps the chat under the mention channel's id or its family's (for Lark, a Lark
+  connector's chat of the same id or a `larksync` chat the crosswalk pairs with one); otherwise an internal direct chat
+  is `large_group` at most. A Lark chat archived only by the open-platform sync (`larksync-oc_…`) with no gateway chat
+  paired to it cannot be found from the web client's chat id a `larkx` mention carries.
 - Conversations started by `lark_agent` and `extension` origins carry no chat facts: their place is audience `group`
   on the extension's channel with no conversation and no signals, so they resolve `public_professional`, and a
   conversation or contact binding cannot single one out.

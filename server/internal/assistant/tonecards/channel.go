@@ -18,10 +18,10 @@ import (
 // as the group audience and any other (a direct chat, or one the channel did not name) as a contact. The setting is
 // derived from the signals an Inbox draft's is: the chat's shape and members as the channel said them, its reach from
 // the sources the owner marked internal (reached), and, where they can make it familiar (an internal direct chat or
-// small group), the days the owner wrote there (Chats.OwnerDays). Whatever is not known reads as the more formal
-// setting, so a chat nothing says stays inside the organisation is public_professional. The message is pinned when the
-// turn is checkpointed, so a changed card speaks from the next mention on. card is the card in the block
-// (outboundvoice.ToneCardOf), which the turn keeps so the ledger rows of its answer name it.
+// small group), the days the owner wrote there (Chats.OwnerDays, under chatSources). Whatever is not known reads as the
+// more formal setting, so a chat nothing says stays inside the organisation is public_professional. The message is
+// pinned when the turn is checkpointed, so a changed card speaks from the next mention on. card is the card in the
+// block (outboundvoice.ToneCardOf), which the turn keeps so the ledger rows of its answer name it.
 func (c *Component) MentionBlock(ctx context.Context, public bool, channelID, chatKind, chatID string, members int) (block string, card proto.ToneCardRef) {
 	if !public || !c.HasCards(ctx) {
 		return "", proto.ToneCardRef{}
@@ -43,10 +43,21 @@ func (c *Component) MentionBlock(ctx context.Context, public bool, channelID, ch
 	}
 	place = c.reached(ctx, place)
 	if c.couldBeFamiliar(place) && id != "" {
-		place.Signals.OwnerDays = c.chats.OwnerDays(ctx, channelID, id, place.Signals.Chat)
+		place.Signals.OwnerDays = c.chats.OwnerDays(ctx, chatSources(channelID, ch), id, place.Signals.Chat)
 	}
 	res := c.Resolve(ctx, place)
 	return res.Block, outboundvoice.ToneCardOf(res)
+}
+
+// chatSources are the sources the knowledge base may keep a chat of channel id under: the channel's own id, where a
+// connector of that id archives its chats (larkx does), and, when the id folds into a family as places name channels
+// (ch: Lark's family is lark), the family's, which the owner style lookup reads as every connector of the family and
+// the chats its crosswalk pairs with theirs (ownerstyle.ResolveChats).
+func chatSources(id string, ch assistantwire.ToneChannel) []string {
+	if id = strings.TrimSpace(id); ch == "" || id == string(ch) {
+		return []string{id}
+	}
+	return []string{id, string(ch)}
 }
 
 // couldBeFamiliar says whether the days the owner wrote in place's chat can decide its setting: it would be familiar

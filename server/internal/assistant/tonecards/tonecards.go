@@ -51,9 +51,10 @@ type Chats interface {
 	// InternalSources are the sources (channel or connector ids) the owner said only ever reach people inside their
 	// organisation: the internal_sources setting of the extensions they let write tone cards (style.write).
 	InternalSources(ctx context.Context) []string
-	// OwnerDays is how many distinct days of the last 30 the owner wrote by hand in chat of source (its shape as the
-	// channel said), counted as the owner style chain counts them for a draft; nil when it cannot be read.
-	OwnerDays(ctx context.Context, source, chat string, shape assistantwire.ToneChatShape) *int
+	// OwnerDays is how many distinct days of the last 30 the owner wrote by hand in chat (its shape as the channel said),
+	// kept in the knowledge base under any of sources, counted as the owner style chain counts them for a draft; nil
+	// when it cannot be read.
+	OwnerDays(ctx context.Context, sources []string, chat string, shape assistantwire.ToneChatShape) *int
 }
 
 // Sets is the store of every revision: tonecardstore.Store, a fake in tests.

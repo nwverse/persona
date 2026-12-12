@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -164,7 +166,7 @@ func (s *Component) GuidanceForTarget(ctx context.Context, target Target, caller
 	personal := s.toneCard(ctx, TonePlace(target), true)
 	lookupCtx, cancel := context.WithTimeout(ctx, ownerStyleLookupTimeout)
 	defer cancel()
-	e, chats, chatTargets, visCfg, ok := s.lookup(lookupCtx, target, callerVis, hasCallerVis)
+	e, chats, chatTargets, visCfg, ok := s.lookup(lookupCtx, callerVis, hasCallerVis, target)
 	if !ok {
 		return Guidance{}
 	}
@@ -175,36 +177,51 @@ func (s *Component) GuidanceForTarget(ctx context.Context, target Target, caller
 	return s.styleChain(lookupCtx, target, personal, samples, profile)
 }
 
-// OwnerDays is how many distinct days of the last 30 the owner wrote by hand in target's chat, counted as the chain
-// counts them for a draft (a lower bound: lines Persona sent as the owner are not theirs), behind the same privacy
-// checks and lookup budget; nil when it cannot be read (no such chat in the knowledge base, a bot chat, one the
+// OwnerDays is how many distinct days of the last 30 the owner wrote by hand in the chat targets name (one chat, as
+// each source it may be kept under names it), counted over every chat they resolve to as the chain counts them for a
+// draft (a lower bound: lines Persona sent as the owner are not theirs), behind the same privacy checks for each target
+// and the same lookup budget; nil when it cannot be read (no such chat in the knowledge base, a bot chat, one the
 // visibility rules keep from AI handling, a failed read). The tone cards read it for a public mention's chat.
-func (s *Component) OwnerDays(ctx context.Context, target Target) *int {
-	if s == nil || target.Empty() || target.IsBot || ctx.Err() != nil {
+func (s *Component) OwnerDays(ctx context.Context, targets ...Target) *int {
+	if s == nil || len(targets) == 0 || ctx.Err() != nil {
 		return nil
+	}
+	for _, target := range targets {
+		if target.Empty() || target.IsBot {
+			return nil
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, ownerStyleLookupTimeout)
 	defer cancel()
-	e, chats, chatTargets, _, ok := s.lookup(ctx, target, nil, false)
+	e, chats, chatTargets, _, ok := s.lookup(ctx, nil, false, targets...)
 	if !ok {
 		return nil
 	}
-	if _, days, failClosed := s.ownerLines(ctx, e, target, chats, chatTargets); !failClosed {
+	if _, days, failClosed := s.ownerLines(ctx, e, targets[0], chats, chatTargets); !failClosed {
 		return days
 	}
 	return nil
 }
 
-// ChatDays is OwnerDays for chat of source, a chat of the shape its channel said: a direct chat counts as one for the
-// visibility rules (DirectChats).
-func (s *Component) ChatDays(ctx context.Context, source, chat string, shape assistantwire.ToneChatShape) *int {
-	return s.OwnerDays(ctx, Target{Source: source, Conversation: chat, Chat: shape, IsDirect: shape == assistantwire.ToneChatDirect})
+// ChatDays is OwnerDays for chat as each of sources names it, a chat of the shape its channel said: a direct chat
+// counts as one for the visibility rules (DirectChats). A channel's chat may be kept under the channel's own id and
+// under its family's (a Lark-family channel's under lark, which ResolveChats widens to Lark's connectors and the chats
+// the crosswalk pairs), so the tone cards give both.
+func (s *Component) ChatDays(ctx context.Context, sources []string, chat string, shape assistantwire.ToneChatShape) *int {
+	var targets []Target
+	for _, src := range sources {
+		if !slices.ContainsFunc(targets, func(t Target) bool { return t.Source == src }) {
+			targets = append(targets, Target{Source: src, Conversation: chat, Chat: shape, IsDirect: shape == assistantwire.ToneChatDirect})
+		}
+	}
+	return s.OwnerDays(ctx, targets...)
 }
 
-// lookup is the knowledge base, the chats target names with their ids, and the visibility rules (callerVis when the
-// caller has them, else the Inbox's), false when a read failed or the privacy checks refuse target: a bot chat, or one
-// the rules keep from AI handling. Unknown rules fail closed.
-func (s *Component) lookup(ctx context.Context, target Target, callerVis *assistantwire.InboxVisibilityConfig, hasCallerVis bool) (*kb.Engine, []*kb.Chat, map[string]bool, *assistantwire.InboxVisibilityConfig, bool) {
+// lookup is the knowledge base, the chats targets name (one conversation, as each source it may be kept under names
+// it) with their ids, and the visibility rules (callerVis when the caller has them, else the Inbox's), false when a
+// read failed or the privacy checks refuse a target over all those chats: a bot chat, or one the rules keep from AI
+// handling. Unknown rules fail closed.
+func (s *Component) lookup(ctx context.Context, callerVis *assistantwire.InboxVisibilityConfig, hasCallerVis bool, targets ...Target) (*kb.Engine, []*kb.Chat, map[string]bool, *assistantwire.InboxVisibilityConfig, bool) {
 	e, err := s.host.Knowledge().Get(ctx)
 	if err != nil || e == nil || e.Store == nil {
 		return nil, nil, nil, nil, false
@@ -218,19 +235,33 @@ func (s *Component) lookup(ctx context.Context, target Target, callerVis *assist
 		}
 		visCfg = cfg.Visibility
 	}
-	chats, okChats := ResolveChats(e, target)
-	if !okChats {
-		// Corrupted/symlink crosswalk fails closed so hidden excluded aliases cannot be missed.
-		return nil, nil, nil, nil, false
+	var chats []*kb.Chat
+	for _, target := range targets {
+		found, okChats := ResolveChats(e, target)
+		if !okChats {
+			// Corrupted/symlink crosswalk fails closed so hidden excluded aliases cannot be missed.
+			return nil, nil, nil, nil, false
+		}
+		for _, c := range found {
+			if !slices.ContainsFunc(chats, func(have *kb.Chat) bool { return have.ID == c.ID }) {
+				chats = append(chats, c)
+			}
+		}
 	}
+	sort.Slice(chats, func(i, j int) bool { return chats[i].ID < chats[j].ID })
 	for _, c := range chats {
 		if c != nil && c.Kind == "bot" {
 			return nil, nil, nil, nil, false
 		}
 	}
-	chatTargets := TargetIDs(target, chats)
-	if s.VisibilityExcluded(ctx, target, chats, chatTargets, visCfg) {
-		return nil, nil, nil, nil, false
+	chatTargets := map[string]bool{}
+	for _, target := range targets {
+		maps.Copy(chatTargets, TargetIDs(target, chats))
+	}
+	for _, target := range targets {
+		if s.VisibilityExcluded(ctx, target, chats, chatTargets, visCfg) {
+			return nil, nil, nil, nil, false
+		}
 	}
 	return e, chats, chatTargets, visCfg, true
 }

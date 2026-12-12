@@ -190,8 +190,8 @@ func (h tonecardsHost) InternalSources(ctx context.Context) []string {
 	return tonecards.ExtensionSources(ctx, h.s.ext)
 }
 
-func (h tonecardsHost) OwnerDays(ctx context.Context, source, chat string, shape assistantwire.ToneChatShape) *int {
-	return h.s.ownerstyle().ChatDays(ctx, source, chat, shape)
+func (h tonecardsHost) OwnerDays(ctx context.Context, sources []string, chat string, shape assistantwire.ToneChatShape) *int {
+	return h.s.ownerstyle().ChatDays(ctx, sources, chat, shape)
 }
 
 // Changed: every send resolves from the component's cache, which Commit already refreshed.

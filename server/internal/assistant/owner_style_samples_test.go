@@ -129,7 +129,7 @@ func TestOwnerStyleSamplesSelfPollutionAndBoundedLookback(t *testing.T) {
 		t.Fatalf("ownerStyleSamples:\n got = %#v\nwant = %#v", got, want)
 	}
 	// Batched ledger reads (5 days in batch 1, one read per Lark connector); a mention's card counts the same 5 days.
-	if reads, days := ledger.reads.Load(), h.Service.ownerstyle().ChatDays(ctx, "lark", "f_team", assistantwire.ToneChatGroup); reads > 3 || days == nil || *days != 5 {
+	if reads, days := ledger.reads.Load(), h.Service.ownerstyle().ChatDays(ctx, []string{"lark"}, "f_team", assistantwire.ToneChatGroup); reads > 3 || days == nil || *days != 5 {
 		t.Fatalf("expected batched ledger reads <= 3, got %d; owner days %v, want 5", reads, days)
 	}
 }
