@@ -121,6 +121,13 @@ func (b *ProfileCache[P]) InstallGroup(p *P, digest *int, err error, previous fu
 	b.cached, b.at, b.pending, b.writeGen = p, at, nil, b.gen
 }
 
+// Reload checks the durable profile even when a recent read is cached.
+// A storeless manager keeps its in-memory profile as the authoritative copy.
+func (b *ProfileCache[P]) Reload(ctx context.Context, store func() platform.Store, withDigest func(P, *int) P, logf func(string, ...any)) (*P, bool) {
+	b.Expire()
+	return b.Load(ctx, store, withDigest, logf)
+}
+
 func (b *ProfileCache[P]) Load(ctx context.Context, store func() platform.Store, withDigest func(P, *int) P, logf func(string, ...any)) (*P, bool) {
 	var firstGen uint64
 	for retry := false; ; retry = true {
