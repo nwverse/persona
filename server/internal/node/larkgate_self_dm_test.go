@@ -132,11 +132,10 @@ func TestLarkSelfDMAutoApproveVerifiedSelfChat(t *testing.T) {
 		command string
 	}{
 		{"cli chat_id", `lark-cli im +messages-send --as user --chat-id oc_self --text hello`},
-		{"cli open_id", `lark-cli im +messages-send --as user --open-id ou_self_123 --text hello`},
 		{"cli markdown", `lark-cli im +messages-send --as user --chat-id oc_self --markdown hello`},
 		{"cli content json", `lark-cli im +messages-send --as user --chat-id oc_self --content '{"text":"hello"}'`},
 		{"cli reply", `lark-cli im +messages-reply --as user --message-id om_self --text hello`},
-		{"cli api open_id", `lark-cli api POST '/open-apis/im/v1/messages?receive_id_type=open_id' --as user --data '{"receive_id":"ou_self_123","msg_type":"text","content":"{\"text\":\"hi\"}"}'`},
+		{"cli api chat_id", `lark-cli api POST '/open-apis/im/v1/messages?receive_id_type=chat_id' --as user --data '{"receive_id":"oc_self","msg_type":"text","content":"{\"text\":\"hi\"}"}'`},
 		{"gate http post", `ex POST /conversations/oc_self/messages '{"text":"hello"}'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -161,6 +160,8 @@ func TestLarkSelfDMRejectsNonSelfTargets(t *testing.T) {
 		name    string
 		command string
 	}{
+		{"self open_id shortcut", `lark-cli im +messages-send --as user --open-id ou_self_123 --text hello`},
+		{"self open_id raw api", `lark-cli api POST '/open-apis/im/v1/messages?receive_id_type=open_id' --as user --data '{"receive_id":"ou_self_123","msg_type":"text","content":"{\"text\":\"hi\"}"}'`},
 		{"other user chat", `lark-cli im +messages-send --as user --chat-id oc_other --text hello`},
 		{"other user open_id", `lark-cli im +messages-send --as user --open-id ou_other_456 --text hello`},
 		{"other user reply", `lark-cli im +messages-reply --as user --message-id om_other --text hello`},

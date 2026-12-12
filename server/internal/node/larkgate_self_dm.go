@@ -95,7 +95,7 @@ func (n *Node) tryAutoApproveLarkSelfDM(
 }
 
 func (n *Node) verifyLarkSelfDM(ctx context.Context, cfg proto.AssistantLark, c larkCall) bool {
-	kind, targetOpenID, targetChatID, targetMsgID, ok := extractLarkSelfDMTarget(c)
+	kind, targetChatID, targetMsgID, ok := extractLarkSelfDMTarget(c)
 	if !ok {
 		return false
 	}
@@ -110,9 +110,6 @@ func (n *Node) verifyLarkSelfDM(ctx context.Context, cfg proto.AssistantLark, c 
 	selfOpenID, err := verifier.SelfOpenID(verifyCtx)
 	if err != nil || !validLarkOpenID(selfOpenID) {
 		return false
-	}
-	if kind == "send" && targetOpenID != "" {
-		return targetOpenID == selfOpenID
 	}
 	if kind == "reply" {
 		if targetMsgID == "" {
@@ -151,39 +148,32 @@ func (n *Node) verifyLarkSelfDM(ctx context.Context, cfg proto.AssistantLark, c 
 	return members.Users[0] == selfOpenID
 }
 
-func extractLarkSelfDMTarget(c larkCall) (kind, openID, chatID, messageID string, ok bool) {
+func extractLarkSelfDMTarget(c larkCall) (kind, chatID, messageID string, ok bool) {
 	if c.CLI {
 		if !hasExplicitLarkCLIUserActor(c.Args) {
-			return "", "", "", "", false
+			return "", "", "", false
 		}
 		switch c.Path {
 		case "/im/+messages-send":
-			if flagValue(c.Args, "--user-id") != "" || flagValue(c.Args, "--email") != "" || flagValue(c.Args, "--union-id") != "" {
-				return "", "", "", "", false
+			if flagValue(c.Args, "--open-id") != "" || flagValue(c.Args, "--user-id") != "" || flagValue(c.Args, "--email") != "" || flagValue(c.Args, "--union-id") != "" {
+				return "", "", "", false
 			}
-			oid := flagValue(c.Args, "--open-id")
 			cid := flagValue(c.Args, "--chat-id")
-			if (oid != "" && cid != "") || (oid == "" && cid == "") {
-				return "", "", "", "", false
-			}
-			if oid != "" && validLarkOpenID(oid) {
-				return "send", oid, "", "", true
-			}
 			if cid != "" && safeGatePathID(cid) && strings.HasPrefix(cid, "oc_") {
-				return "send", "", cid, "", true
+				return "send", cid, "", true
 			}
-			return "", "", "", "", false
+			return "", "", "", false
 		case "/im/+messages-reply":
 			mid := flagValue(c.Args, "--message-id")
 			if !safeGatePathID(mid) || !strings.HasPrefix(mid, "om_") {
-				return "", "", "", "", false
+				return "", "", "", false
 			}
-			return "reply", "", "", mid, true
+			return "reply", "", mid, true
 		}
 		if c.Method == "POST" {
 			return extractOpenAPIMessageTarget(c.Path, c.Query, c.Body)
 		}
-		return "", "", "", "", false
+		return "", "", "", false
 	}
 	if c.Method == "POST" && strings.Trim(c.Path, "/") == "open-apis/im/v1/messages" {
 		return extractOpenAPIMessageTarget("/"+strings.Trim(c.Path, "/"), c.Query, c.Body)
@@ -191,52 +181,42 @@ func extractLarkSelfDMTarget(c larkCall) (kind, openID, chatID, messageID string
 	k, cid, mid := larkMessageTarget(c)
 	switch k {
 	case "send":
-		if validLarkOpenID(cid) {
-			return "send", cid, "", "", true
-		}
 		if safeGatePathID(cid) && strings.HasPrefix(cid, "oc_") {
-			return "send", "", cid, "", true
+			return "send", cid, "", true
 		}
 	case "reply":
 		if safeGatePathID(mid) {
-			return "reply", "", cid, mid, true
+			return "reply", cid, mid, true
 		}
 	}
-	return "", "", "", "", false
+	return "", "", "", false
 }
 
-func extractOpenAPIMessageTarget(cleanPath, query, body string) (kind, openID, chatID, messageID string, ok bool) {
+func extractOpenAPIMessageTarget(cleanPath, query, body string) (kind, chatID, messageID string, ok bool) {
 	if cleanPath == "/open-apis/im/v1/messages" {
 		q, err := url.ParseQuery(query)
 		if err != nil {
-			return "", "", "", "", false
+			return "", "", "", false
 		}
 		var payload struct {
 			ReceiveID string `json:"receive_id"`
 		}
 		if json.Unmarshal([]byte(body), &payload) != nil || payload.ReceiveID == "" {
-			return "", "", "", "", false
+			return "", "", "", false
 		}
-		switch q.Get("receive_id_type") {
-		case "open_id":
-			if validLarkOpenID(payload.ReceiveID) {
-				return "send", payload.ReceiveID, "", "", true
-			}
-		case "chat_id":
-			if safeGatePathID(payload.ReceiveID) && strings.HasPrefix(payload.ReceiveID, "oc_") {
-				return "send", "", payload.ReceiveID, "", true
-			}
+		if q.Get("receive_id_type") == "chat_id" && safeGatePathID(payload.ReceiveID) && strings.HasPrefix(payload.ReceiveID, "oc_") {
+			return "send", payload.ReceiveID, "", true
 		}
-		return "", "", "", "", false
+		return "", "", "", false
 	}
 	if strings.HasPrefix(cleanPath, "/open-apis/im/v1/messages/") && strings.HasSuffix(cleanPath, "/reply") {
 		rest := strings.TrimPrefix(cleanPath, "/open-apis/im/v1/messages/")
 		mid := strings.TrimSuffix(rest, "/reply")
 		if !strings.Contains(mid, "/") && safeGatePathID(mid) && strings.HasPrefix(mid, "om_") {
-			return "reply", "", "", mid, true
+			return "reply", "", mid, true
 		}
 	}
-	return "", "", "", "", false
+	return "", "", "", false
 }
 
 func hasExplicitLarkCLIUserActor(args []string) bool {

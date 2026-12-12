@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -418,5 +420,69 @@ func TestCustomCwdHubStartedAssistantAuthorization(t *testing.T) {
 		want   bool
 	}{{"server", "local-custom", true}, {"other", "remote-custom", true}, {"twin", "remote-nohome", true}, {"server", "pane-custom", false}, {"server", "guest-expired", false}} {
 		checkAuth(restarted, tc.m, tc.sid, tc.want)
+	}
+}
+
+func TestAssistantLarkInjectsPolicyAndForwardsToOtherMachine(t *testing.T) {
+	ctx := context.Background()
+	cfgFile := filepath.Join(t.TempDir(), "manager.json")
+	if err := os.WriteFile(cfgFile, []byte(`{"assistant":{"command_gate":{"allow_local_download_paths":true}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// s.ext == nil still returns Policy.
+	sNoExt := newTestService(t, &fakeHub{})
+	sNoExt.repositoryConfig = cfgFile
+	gotNoExt, err := sNoExt.assistantLark(ctx, "server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPolicy := proto.CommandGatePolicy{AllowLocalDownloadPaths: true}
+	if !gotNoExt.Policy.Equal(wantPolicy) {
+		t.Fatalf("s.ext == nil policy = %+v, want %+v", gotNoExt.Policy, wantPolicy)
+	}
+
+	// s.ext != nil injects Policy for both primary and other machines while stripping credentials on other machines.
+	s, _, _, ext := privacyService(t)
+	s.repositoryConfig = cfgFile
+	ext.lark = proto.AssistantLark{
+		Rules:      []proto.LarkRule{{Method: "CLI", Path: "/im/+messages-send", Action: "confirm"}},
+		CLI:        &proto.LarkCLI{Bin: "/opt/lark/bin/lark-cli", Profile: "secret-profile"},
+		Gates:      []proto.CommandGate{{Command: "direct", Env: map[string]string{"TOKEN": "secret-val"}}},
+		MCPServers: []proto.AssistantMCPServer{{ID: "ext", Command: "ext-mcp"}},
+	}
+
+	primary, err := s.assistantLark(ctx, "server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !primary.Policy.Equal(wantPolicy) {
+		t.Fatalf("primary policy = %+v, want %+v", primary.Policy, wantPolicy)
+	}
+
+	other, err := s.assistantLark(ctx, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOther := proto.AssistantLark{
+		Rules:  ext.lark.Rules,
+		CLI:    &proto.LarkCLI{Bin: "lark-cli"},
+		Policy: wantPolicy,
+	}
+	if !reflect.DeepEqual(other, wantOther) {
+		t.Fatalf("other machine:\n got: %+v\nwant: %+v", other, wantOther)
+	}
+	wire, _ := json.Marshal(other)
+	for _, secret := range []string{"secret-profile", "secret-val", "ext-mcp"} {
+		if strings.Contains(string(wire), secret) {
+			t.Fatalf("other machine leaked %q: %s", secret, wire)
+		}
+	}
+	setSettings(t, s, func(v *Settings) { m := proto.OutboundVoiceGateModeStrict; v.OutboundVoiceGate = &m })
+	if pStrict, err := s.assistantLark(ctx, "server"); err != nil || pStrict.OutboundVoiceGate != proto.OutboundVoiceGateModeStrict {
+		t.Fatalf("primary strict voice gate = %q, err=%v", pStrict.OutboundVoiceGate, err)
+	}
+	if oStrict, err := s.assistantLark(ctx, "other"); err != nil || oStrict.OutboundVoiceGate != proto.OutboundVoiceGateModeStrict {
+		t.Fatalf("other strict voice gate = %q, err=%v", oStrict.OutboundVoiceGate, err)
 	}
 }
