@@ -168,7 +168,7 @@ func TestUninstallOperationWarnings(t *testing.T) {
 		}
 	})
 
-	id := opCall(t, h.routes(), "DELETE", "/api/v1/extensions/solo/-/?async=1", phone, "")
+	id := opCall(t, h.routes(), "DELETE", "/api/v1/extensions/solo/-/?async=1&keep_data=0", phone, "")
 	v := waitOp(t, h, id, opSucceeded, opFailed)
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && d.IsDir() && d.Name() == "locked" {

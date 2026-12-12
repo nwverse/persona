@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- Send the chosen `keep_data` value explicitly in both directions (#30447). An omitted flag used to delete files;
+  now it keeps them. A late node state can also follow the stop sync, so check the live switch as well as identity
+  before publishing it: older nodes send revision zero even after the switch changes.
+
 - A module switch that removes a connector must join its workers even if the connector preference already canceled
   them (#28871). The registry keeps those workers joinable after cancellation. Apply the saved switch and token source
   before starting a new connector, and leave an extension holding the same id in place.
