@@ -663,10 +663,12 @@ func TestHistoryDualTrackShortRetryWaitDoesNotPanicOrReadEarly(t *testing.T) {
 						ht.d.remotePacer.waiting = "quiet"
 						ht.d.remotePacer.notBeforeLogged = true
 					}
-					hit := connectorwire.HistoryAnchor{Chat: "g", Position: "5", Mention: true, At: src.convs["g"][5].At}
-					return connectorwire.HistoryAnchors{Anchors: []connectorwire.HistoryAnchor{hit}, More: true, Next: "p2"}, nil, true
+					// Keep chat g anchorless on page 1 so chat a stays the sole active work item in retry backoff
+					// when the dual-track loop evaluates the 50 ms retry_wait boundary.
+					return connectorwire.HistoryAnchors{More: true, Next: "p2"}, nil, true
 				}
-				return connectorwire.HistoryAnchors{}, nil, true
+				hit := connectorwire.HistoryAnchor{Chat: "g", Position: "5", Mention: true, At: src.convs["g"][5].At}
+				return connectorwire.HistoryAnchors{Anchors: []connectorwire.HistoryAnchor{hit}}, nil, true
 			}
 
 			ht.run()
