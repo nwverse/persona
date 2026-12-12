@@ -377,13 +377,24 @@ export function WorkbenchSearch({ controller }: WorkbenchSearchProps) {
     setActiveIndex(0);
   }, [query, onlyHidden, open]);
 
-  // Global `/` shortcut to focus search without hijacking form inputs.
+  // Global `/` shortcut to focus workbench search without hijacking active form inputs.
+  // SettingsV2Shell registers an earlier capture-phase `/` listener on window that moves focus to its
+  // sidebar search box without stopping propagation; when the keydown originated on a non-editable
+  // target and that capture listener moved focus away, reclaim focus for the workbench search input.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      if (isEditableTarget(e.target)) return;
+      const active = document.activeElement;
+      const reclaimedFromShellSearch =
+        e.defaultPrevented &&
+        active instanceof HTMLInputElement &&
+        active !== inputRef.current &&
+        !wrapRef.current?.contains(active);
+      if (isEditableTarget(active) && !reclaimedFromShellSearch) return;
+      if (!inputRef.current) return;
       e.preventDefault();
-      inputRef.current?.focus();
+      inputRef.current.focus();
       setOpen(true);
     };
     const onPointerDown = (e: PointerEvent) => {
