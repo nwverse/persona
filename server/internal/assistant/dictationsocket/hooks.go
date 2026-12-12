@@ -8,5 +8,6 @@ import "time"
 // package"). The component's own code and tests keep its unexported names; a hook production code could name by
 // accident can never be deleted.
 
-// StopWait is how long a stop waits for the job's last text, which a root test shortens.
-func (c *Component) StopWait() *time.Duration { return &dictationStopWait }
+// StopWait is the package's wait, shared by every Component: how long a stop waits for the job's last text, which a
+// root test shortens.
+func (s *Component) StopWait() *time.Duration { return &dictationStopWait }
