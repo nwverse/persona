@@ -18,8 +18,17 @@ import (
 	"github.com/nwverse/persona/server/internal/upgrade"
 )
 
+func publishedCandidateRequest(t *testing.T, facts string) string {
+	t.Helper()
+	declaration, err := upgrade.PublishedHubPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d%s}}`, declaration, proto.Protocol, facts)
+}
+
 func TestCandidatePreflightChecksProjectedMilestones(t *testing.T) {
-	const snapshot = `"build":10,"protocol":1,"database_generations":{"hub":2,"manager":1}`
+	const generations = `,"database_generations":{"hub":2,"manager":1}`
 	const ledgers = `,"database_ledgers":{
 		"hub":{"generation":1,"latest_migration":419,"unified_versions":[419]},
 		"manager":{"generation":1,"latest_migration":419,"unified_versions":[419]}}`
@@ -45,7 +54,7 @@ func TestCandidatePreflightChecksProjectedMilestones(t *testing.T) {
 		{"legacy generation-only caller", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			request := `{"format":1,"policy":{"format":1},"snapshot":{` + snapshot + tc.facts + `}}`
+			request := publishedCandidateRequest(t, generations+tc.facts)
 			var out bytes.Buffer
 			err := upgrade.ServeHubPreflightWithChecks(t.Context(), strings.NewReader(request), &out, 10, upgrade.Registry{}, compatibility, nil)
 			if err != nil {
@@ -150,21 +159,26 @@ func TestPublishedPolicyAndCandidateAgree(t *testing.T) {
 }
 
 func TestCandidateRejectsInconsistentDeclarations(t *testing.T) {
+	declaration, err := upgrade.PublishedHubPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
-		name, policy, protocol string
+		name, policy string
+		protocol     int
 	}{
-		{"missing declaration", `{}`, `1`},
-		{"null declaration", `null`, `1`},
-		{"unknown format", `{"format":2}`, `1`},
-		{"undeclared protocol", `{"format":1}`, `0`},
-		{"different protocol", `{"format":1}`, `2`},
-		{"different build floor", `{"format":1,"client":{"min_app_build":50}}`, `1`},
-		{"different protocol floor", `{"format":1,"client":{"min_client_protocol":2}}`, `1`},
-		{"different reverse check", `{"format":1,"client":{"check_client_hub_floor":true}}`, `1`},
-		{"different extension check", `{"format":1,"extensions":true}`, `1`},
+		{"missing declaration", `{}`, proto.Protocol},
+		{"null declaration", `null`, proto.Protocol},
+		{"unknown format", `{"format":2}`, proto.Protocol},
+		{"undeclared protocol", string(declaration), 0},
+		{"different protocol", string(declaration), proto.Protocol + 1},
+		{"different build floor", fmt.Sprintf(`{"format":1,"client":{"min_app_build":%d}}`, proto.MinAppBuild+1), proto.Protocol},
+		{"different protocol floor", fmt.Sprintf(`{"format":1,"client":{"min_client_protocol":%d}}`, proto.MinClientProtocol+1), proto.Protocol},
+		{"different reverse check", `{"format":1,"client":{"check_client_hub_floor":true}}`, proto.Protocol},
+		{"different extension check", `{"format":1,"extensions":true}`, proto.Protocol},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			payload := fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%s}}`, test.policy, test.protocol)
+			payload := fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d}}`, test.policy, test.protocol)
 			var output bytes.Buffer
 			err := upgrade.ServeHubPreflight(t.Context(), strings.NewReader(payload), &output, 10)
 			if err == nil || output.Len() != 0 {
@@ -285,7 +299,7 @@ func assertHubChecks(t *testing.T, policy upgrade.HubPolicy, snapshot upgrade.Hu
 }
 
 func TestCandidatePreflightProtocolIsReadOnlyAndBounded(t *testing.T) {
-	payload := `{"format":1,"policy":{"format":1},"snapshot":{"build":10,"protocol":1}}`
+	payload := publishedCandidateRequest(t, "")
 	var output bytes.Buffer
 	if err := upgrade.ServeHubPreflight(t.Context(), strings.NewReader(payload), &output, 10); err != nil ||
 		!strings.Contains(output.String(), `"checks":[]`) {
@@ -333,8 +347,7 @@ printf '%s' '{"format":1,"checks":[]}'`, true, false},
 }
 
 func TestCandidatePreflightChecksActiveDatabaseWrites(t *testing.T) {
-	const payload = `{"format":1,"policy":{"format":1},"snapshot":{"build":10,"protocol":1,
-		"database_generations":{"hub":1,"manager":2}}}`
+	payload := publishedCandidateRequest(t, `,"database_generations":{"hub":1,"manager":2}`)
 	var out bytes.Buffer
 	if err := upgrade.ServeHubPreflight(t.Context(), strings.NewReader(payload), &out, 10); err != nil {
 		t.Fatal(err)
@@ -379,8 +392,7 @@ func TestCandidatePreflightChecksActiveDatabaseWrites(t *testing.T) {
 }
 
 func TestCandidatePreflightBlocksContractMigrationDDL(t *testing.T) {
-	const payload = `{"format":1,"policy":{"format":1},"snapshot":{"build":10,"protocol":1,
-		"database_generations":{"hub":1,"manager":1}}}`
+	payload := publishedCandidateRequest(t, `,"database_generations":{"hub":1,"manager":1}`)
 	contractCheck := func(track db.MigrationTrack) ([]db.MigrationContractViolation, error) {
 		if track == db.ManagerMigrationTrack() {
 			return []db.MigrationContractViolation{{
