@@ -6,19 +6,19 @@ import (
 	"testing"
 )
 
-// kb.history.sources.<source>.media is a closed set: "on", "off" or unset. A manager.json written while #30028's
-// boolean was out (true / false) reads as "on" / "off" and is written back as the string; only "off" stops history
-// attachment fetches, and a value outside the set is refused, as the boolean field refused it.
-func TestKBHistoryMediaReadsTheOldBooleanAndWritesTheString(t *testing.T) {
+// kb.history.sources.<source>.media is a closed set in memory: "on", "off" or unset. In manager.json it stays the
+// boolean #30028 shipped, so a build that only knows the boolean still reads what a newer manager writes. "on" / "off"
+// read too; only "off" stops history attachment fetches, and a value outside the set is refused, as the boolean was.
+func TestKBHistoryMediaReadsBothSpellingsAndWritesTheBoolean(t *testing.T) {
 	for _, tc := range []struct {
 		name, in, out string
 		want          KBHistoryMedia
 		allows        bool
 	}{
-		{"old true", `{"media":true}`, `{"media":"on"}`, KBHistoryMediaOn, true},
-		{"old false", `{"media":false}`, `{"media":"off"}`, KBHistoryMediaOff, false},
-		{"new on", `{"media":"on"}`, `{"media":"on"}`, KBHistoryMediaOn, true},
-		{"new off", `{"media":"off"}`, `{"media":"off"}`, KBHistoryMediaOff, false},
+		{"boolean true", `{"media":true}`, `{"media":true}`, KBHistoryMediaOn, true},
+		{"boolean false", `{"media":false}`, `{"media":false}`, KBHistoryMediaOff, false},
+		{"string on", `{"media":"on"}`, `{"media":true}`, KBHistoryMediaOn, true},
+		{"string off", `{"media":"off"}`, `{"media":false}`, KBHistoryMediaOff, false},
 		{"left out", `{}`, `{}`, KBHistoryMediaUnset, true},
 		{"null", `{"media":null}`, `{}`, KBHistoryMediaUnset, true},
 	} {
@@ -30,6 +30,14 @@ func TestKBHistoryMediaReadsTheOldBooleanAndWritesTheString(t *testing.T) {
 			b, err := json.Marshal(s)
 			if err != nil || string(b) != tc.out {
 				t.Fatalf("write %s = %s, %v; want %s", tc.in, b, err, tc.out)
+			}
+			// What is written is what the boolean field of #30028 reads.
+			var old struct {
+				Media *bool `json:"media,omitempty"`
+			}
+			if err := json.Unmarshal(b, &old); err != nil || (old.Media == nil) != (tc.want == KBHistoryMediaUnset) ||
+				old.Media != nil && *old.Media != tc.allows {
+				t.Fatalf("an older build reads %s as %v, %v; want media %q", b, old.Media, err, tc.want)
 			}
 			var back KBHistorySource
 			if err := json.Unmarshal(b, &back); err != nil || back.Media != tc.want {
@@ -46,7 +54,7 @@ func TestKBHistoryMediaReadsTheOldBooleanAndWritesTheString(t *testing.T) {
 }
 
 // The same through manager.json's kb.history, which reads sources in order with its own decoder and writes them back.
-func TestKBHistoryKeepsAnOldMediaBooleanThroughAWrite(t *testing.T) {
+func TestKBHistoryWritesMediaAsTheBoolean(t *testing.T) {
 	in := `{"enabled":true,"sources":{"a":{"media":false},"b":{"media":"on"},"c":{"profile":"careful"}}}`
 	var h KBHistory
 	if err := json.Unmarshal([]byte(in), &h); err != nil {
@@ -59,7 +67,7 @@ func TestKBHistoryKeepsAnOldMediaBooleanThroughAWrite(t *testing.T) {
 		t.Fatalf("media read as a=%q b=%q c=%q", a.Media, b.Media, c.Media)
 	}
 	out, err := json.Marshal(h)
-	want := `{"enabled":true,"sources":{"a":{"media":"off"},"b":{"media":"on"},"c":{"profile":"careful"}}}`
+	want := `{"enabled":true,"sources":{"a":{"media":false},"b":{"media":true},"c":{"profile":"careful"}}}`
 	if err != nil || string(out) != want {
 		t.Fatalf("written as %s, %v; want %s", out, err, want)
 	}

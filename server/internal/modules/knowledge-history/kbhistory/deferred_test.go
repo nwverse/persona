@@ -139,7 +139,7 @@ func TestHistoryStopWinsOverDeferred(t *testing.T) {
 	}
 }
 
-// media: "off" skips attachment fetches for that source without changing the connector's media capability.
+// media: false skips attachment fetches for that source without changing the connector's media capability.
 func TestHistoryMediaDisabledPerSource(t *testing.T) {
 	msgs := historyConv("a", 20, recentStart(20, time.Hour), time.Hour)
 	msgs[5].Type, msgs[5].Media = "IMAGE", []string{"img-5"}
