@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 var errInvalidWatchResult = parkwatch.ErrInvalidResult
@@ -74,11 +75,17 @@ func ValidateStoredWatch(w *db.ParkWatchCondition) error {
 	return err
 }
 
-// ObserveWatch evaluates only a successful execution. The first changed result establishes the baseline.
+// ObserveWatch evaluates one poll. Exit code 1 is a legal predicate for exit_code triggers; match and changed
+// require a zero exit, and a nonzero exit there is an execution failure rather than a non-match/unchanged value.
+// Parser diagnostics fail every trigger because they describe the command rather than the observed object.
+// Terminal failures (parse/usage/invalid result) are marked so the caller can stop polling a broken command;
+// transport failures stay retryable. A successful observation resets the streak and FailureTold so a repaired command
+// can alert on a later episode. The first changed result establishes the baseline.
 func ObserveWatch(w db.ParkWatchCondition, prev db.ParkWatchObservation, result proto.RoutineCheckResult, runErr error, now time.Time) db.ParkWatchObservation {
 	v := parkwatch.Observe(w.Trigger, w.ExitCode, prev.Baseline, result, runErr)
 	next := prev
 	next.CheckedAt, next.Result, next.Hit = now, result, v.Hit()
+	next.FailureTerminal = v.Terminal()
 	if v.FailureCode() != "" {
 		next.Failure = &assistantwire.TodoWaitWatchFailure{Code: v.FailureCode(), Message: v.FailureMessage()}
 		next.Failures++
@@ -89,4 +96,50 @@ func ObserveWatch(w db.ParkWatchCondition, prev db.ParkWatchObservation, result 
 		next.Baseline = v.Baseline()
 	}
 	return next
+}
+
+// Preflight validates one admission execution without evaluating its trigger. An exit_code watch may already observe
+// its expected 0 or 1; match and changed must exit 0. Parse errors and invalid result shapes always reject
+// admission. A transport error is returned to the caller, which decides whether to defer it to polling.
+func PreflightWatch(w db.ParkWatchCondition, result proto.RoutineCheckResult, runErr error) error {
+	return parkwatch.Preflight(w.Trigger, result, runErr)
+}
+
+// EpisodeDecision is the caller's row/park action after one observation.
+type EpisodeDecision struct {
+	Alert        bool
+	TerminalStop bool
+	FailedWait   bool
+	WakeKey      string
+}
+
+// DecideEpisode maps an observation and the previous ledger to the poll row action. agentWait marks an AgentWait
+// whose outcome is still open; the fixed threshold is shared with the three-failure alert.
+func DecideEpisode(o, prev db.ParkWatchObservation, agentWait bool) EpisodeDecision {
+	d := EpisodeDecision{FailedWait: agentWait && o.Failures >= 3}
+	if o.Hit {
+		d.WakeKey = "hit@" + o.Result.OutputHash
+	}
+	if o.Failures >= 3 && !prev.FailureTold {
+		d.Alert = true
+		if d.WakeKey == "" {
+			d.WakeKey = "failures"
+		}
+	}
+	if d.FailedWait {
+		d.WakeKey = ""
+	} else if o.Failures >= 3 && o.FailureTerminal {
+		d.TerminalStop = true
+	}
+	return d
+}
+
+// FailureAlertDetail renders the one supervisor signal detail for a failed episode.
+func FailureAlertDetail(o db.ParkWatchObservation, threshold int, limit int) string {
+	if o.Hit || o.Failures < threshold {
+		return ""
+	}
+	return textfmt.Clip(fmt.Sprintf(
+		"Watch command failed %d consecutive times and cannot satisfy the wait; the command may be broken. Last diagnostic: %s",
+		o.Failures, o.FailureMessage()), limit)
 }

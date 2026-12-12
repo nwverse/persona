@@ -93,10 +93,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 	if err != nil {
 		return err
 	}
-	if approved {
-		return s.preflightParkWatch(ctx, w)
-	}
-	if s.tryAutonomousParkWatch(ctx, ask, w) {
+	if approved || s.tryAutonomousParkWatch(ctx, ask, w) {
 		return s.preflightParkWatch(ctx, w)
 	}
 	if ask.Session == "" {
@@ -186,7 +183,7 @@ func (s *Service) runParkWatchCheck(ctx context.Context, w *parkWatch) (proto.Ro
 // satisfied by an exit_code predicate is valid; match/changed require a zero exit and parsers never count as observations.
 func (s *Service) preflightParkWatch(ctx context.Context, w *parkWatch) error {
 	result, err := s.runParkWatchCheck(ctx, w)
-	return parkwatch.Preflight(w.Trigger, result, err)
+	return routinecheck.PreflightWatch(*w, result, err)
 }
 
 // approveParkWatchOrRecheck turns a validated watch into a timed external wait only when a new approval is needed.
@@ -302,28 +299,22 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 		result, runErr = s.runParkWatchCheck(ctx, &w)
 	}
 	next := routinecheck.ObserveWatch(w, prev, result, runErr, time.Now().UTC())
-	s.logf("task %s: watch observation park=%s checked=%s baseline=%t hit=%t failures=%d error=%q", row.TodoID,
-		row.ParkAt.Format(time.RFC3339Nano), next.CheckedAt.Format(time.RFC3339Nano), next.Baseline != "", next.Hit, next.Failures, next.FailureMessage())
+	s.logf("task %s: watch observation park=%s checked=%s baseline=%t hit=%t failures=%d terminal=%t error=%q", row.TodoID,
+		row.ParkAt.Format(time.RFC3339Nano), next.CheckedAt.Format(time.RFC3339Nano), next.Baseline != "", next.Hit, next.Failures, next.FailureTerminal, next.FailureMessage())
 	interval := max(60, w.Interval)
-	agentWaitFailure := next.Failures >= 3 && p.AgentWait != nil && p.AgentWait.Outcome == ""
-	wake := ""
-	if next.Hit {
-		wake = "hit@" + result.OutputHash
-	}
-	if next.Failures >= 3 && !prev.FailureTold {
-		wake = "failures"
+	decision := routinecheck.DecideEpisode(next, prev, p.AgentWait != nil && p.AgentWait.Outcome == "")
+	if decision.Alert {
 		next.FailureTold = true
 	}
-	if agentWaitFailure {
+	if decision.FailedWait || decision.TerminalStop {
 		row.Stopped = true
-		wake = ""
 	}
 	row.NextAt = time.Now().UTC().Add(time.Duration(interval) * time.Second)
 	row.Observation, _ = json.Marshal(next)
-	if wake != "" && row.WakeKey == "" {
-		row.WakeKey = wake
+	if decision.WakeKey != "" && row.WakeKey == "" {
+		row.WakeKey = decision.WakeKey
 	}
-	if agentWaitFailure {
+	if decision.FailedWait {
 		s.todos.writing.Lock()
 		_, _, publishErr := s.updateSupervision(ctx, row.TodoID, func(v *Supervision) bool {
 			p := v.parking()
@@ -348,7 +339,7 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 	if err != nil || !changed {
 		return
 	}
-	if agentWaitFailure {
+	if decision.FailedWait {
 		s.startAgentWaitSweep(ctx, time.Now())
 		return
 	}
@@ -360,21 +351,11 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 			return false
 		}
 		p.WatchObservation = &next
-		if agentWaitFailure {
-			p.WatchStopped = true
-			p.ParkEndedAt = now.UTC()
-			p.AgentWait.Outcome = agentWaitOutcomeFailed
-			p.AgentWait.Failure = next.FailureMessage()
-		}
 		return true
 	})
 	s.todos.writing.Unlock()
 	if publishErr != nil {
 		s.logf("task %s: publish watch observation: %v", row.TodoID, publishErr)
-	}
-	if agentWaitFailure && publishErr == nil {
-		s.startAgentWaitSweep(ctx, time.Now())
-		return
 	}
 	if row.WakeKey != "" {
 		s.wakeParkWatch(ctx, row, next)
@@ -398,12 +379,10 @@ func (s *Service) wakeParkWatch(ctx context.Context, row db.ParkWatchRow, o park
 		s.logf("task %s: watch wake: %v", row.TodoID, err)
 	}
 	if changed {
-		s.logf("task %s: watch requested review park=%s hit=%t failures=%d", row.TodoID, row.ParkAt.Format(time.RFC3339Nano), o.Hit, o.Failures)
-		detail := ""
-		if o.Failures >= 3 && !o.Hit {
-			detail = fmt.Sprintf("Watch command has failed %d consecutive times; the command is broken. %s", o.Failures, clip(o.FailureMessage(), 1200))
-		}
-		s.signal(superviseSignal{Todo: row.TodoID, Kind: sigReview, Key: reviewKey(&v), ParkWake: true, Detail: detail})
+		s.logf("task %s: watch requested review park=%s hit=%t failures=%d terminal=%t", row.TodoID, row.ParkAt.Format(time.RFC3339Nano), o.Hit, o.Failures, o.FailureTerminal)
+		signal := superviseSignal{Todo: row.TodoID, Kind: sigReview, Key: reviewKey(&v), ParkWake: true}
+		signal.Detail = routinecheck.FailureAlertDetail(o, 3, 600)
+		s.signal(signal)
 	}
 }
 

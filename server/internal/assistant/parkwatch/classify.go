@@ -31,6 +31,7 @@ type Verdict struct {
 	baseline       string
 	failureCode    assistantwire.TodoWaitWatchFailureCode
 	failureMessage string
+	terminal       bool
 }
 
 func (v Verdict) Result() proto.RoutineCheckResult                    { return v.result }
@@ -38,6 +39,7 @@ func (v Verdict) Hit() bool                                           { return v
 func (v Verdict) Baseline() string                                    { return v.baseline }
 func (v Verdict) FailureCode() assistantwire.TodoWaitWatchFailureCode { return v.failureCode }
 func (v Verdict) FailureMessage() string                              { return v.failureMessage }
+func (v Verdict) Terminal() bool                                      { return v.terminal }
 
 // NormalizeBlocker ignores punctuation, whitespace and case, but keeps meaningful numbers and words.
 func NormalizeBlocker(s string) string {
@@ -119,7 +121,11 @@ func executionFailureCode(runErr error) assistantwire.TodoWaitWatchFailureCode {
 // successful zero exit: their exit 1 is an execution failure, not a non-match or an unchanged value. Parse diagnostics
 // fail every trigger, including exit_code, because they describe the command rather than the observed object.
 func Observe(trigger string, wantExit int, previousBaseline string, result proto.RoutineCheckResult, runErr error) (out Verdict) {
-	defer func() { out.result = result }()
+	defer func() {
+		out.result = result
+		out.terminal = out.failureCode == assistantwire.TodoWaitWatchFailureCodeInvalidResult ||
+			(runErr == nil && out.failureCode != "" && ParseError(OutputText(result)))
+	}()
 	if runErr != nil {
 		return failure(runErr, result, executionFailureCode(runErr), "")
 	}

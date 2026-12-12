@@ -4304,10 +4304,12 @@ var apiErrorMarkers = assistantwire.APIErrorMarkers
 // CutOff: an agent's answer is the model API error that ended its turn.
 func CutOff(answer string) bool { return assistantwire.CutOff(answer) }
 
-// ApiErrorText: what Claude Code answers when the model call itself failed (an error card in the app).
+// ApiErrorText: what Claude Code answers when the model call itself failed (an error card in the app). Only a marker
+// at the start of the answer is the runtime's own error; a report that quotes or discusses one is ordinary prose.
 func ApiErrorText(text string) bool {
+	text = strings.TrimSpace(text)
 	for _, marker := range apiErrorMarkers {
-		if strings.Contains(text, marker) {
+		if strings.HasPrefix(text, marker) {
 			return true
 		}
 	}
