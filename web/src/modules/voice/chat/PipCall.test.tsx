@@ -106,6 +106,26 @@ describe("the small call window", () => {
     expect(host.querySelector('[data-testid="voice-pip-avatar-fallback"]')?.className).toContain("opacity-100");
   });
 
+  it("shows the avatar's poster in place of the orb in both avatar layouts", () => {
+    const call = { setMuted: vi.fn(), interruptSpeech: vi.fn(), setAvatarSurface: vi.fn(), refreshAvatarVisibility: vi.fn() };
+    const posterSnap = {
+      ...live(false), avatarNegotiated: true, avatarState: "starting", avatarShowing: false, avatarEnabled: true,
+      avatarPosterState: "ready", avatarPoster: "blob:p1", avatarBackdrop: "rgb(0, 160, 170)",
+    };
+    for (const height of [356, 96]) {
+      const win = makePipWindow(height);
+      snap.value = posterSnap;
+      act(() => root.render(<PipCall o={{ call: call as never, label: "Persona", since: Date.now(), end: () => {} }} win={win as never} />));
+      expect(host.querySelector('[data-testid="voice-pip"]')?.getAttribute("data-pip-layout")).toBe(height > 200 ? "stacked" : "avatar-strip");
+      expect(host.querySelector('[data-testid="voice-pip-avatar-poster"]')?.getAttribute("src")).toBe("blob:p1");
+      expect(host.querySelector('[data-testid="voice-pip-avatar-fallback"]')?.className).toContain("opacity-0");
+      const frame = host.querySelector('[data-testid="voice-pip-avatar-poster"]')!.parentElement as HTMLElement;
+      expect(frame.style.backgroundColor).toBe("rgb(0, 160, 170)");
+      expect(frame.className).toContain("rounded-stage");
+      expect(frame.className).toContain("avatar-tile-fade");
+    }
+  });
+
   it("adapts cleanly when avatar turns on in a short strip or turns off in a tall window, and re-attaches canvas on resize", () => {
     const setAvatarSurface = vi.fn();
     const call = { setMuted: vi.fn(), interruptSpeech: vi.fn(), setAvatarSurface, refreshAvatarVisibility: vi.fn() };

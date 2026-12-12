@@ -14,7 +14,7 @@ import { firstAndCurrent } from "../lib/persona-nav";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../lib/mesh";
 import { pickMainChat } from "../lib/handoff";
 import { stripBase } from "../lib/base";
-import { href, navigate, parse, routePath, type Route } from "../lib/router";
+import { href, mainChatHref, navigate, parse, routePath, type Route } from "../lib/router";
 import { recordSmartSessionFocus } from "../lib/smart-agent-sort";
 import { endSplitDrag, startSplitDrag } from "../lib/split-drag";
 import { rememberSessionRow, useStore } from "../lib/store";
@@ -146,7 +146,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
     const anchor = (
       <a
         ref={reg ? reg("persona") : undefined}
-        href={href(to)}
+        href={mainChatHref()}
         onClick={open}
         data-main-chat-row
         {...(onMenu ? contextMenuProps((at, el) => onMenu(el, at)) : {})}
@@ -200,7 +200,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   return (
     <a
       data-compact-main-chat
-      href={href(to)}
+      href={mainChatHref()}
       onClick={open}
       {...(onMenu ? contextMenuProps((at, el) => onMenu(el, at)) : {})}
       {...hover}
@@ -807,6 +807,8 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       {...destination}
       {...splitDragProps}
       data-arrange-row={arrangeId}
+      // the row's outermost element carries its key (ui/motion.ts useReorderGlide): this link when nothing wraps it
+      data-row-key={unified || onMenu ? undefined : k}
       // right click (at the pointer), the menu key and Shift+F10 (beside the row): the row's menu, the same as its ⋯
       {...(onMenu ? contextMenuProps((at, el) => onMenu(s, el, at, readSource)) : {})}
       {...sidebarRowHover(() => ({
@@ -1019,7 +1021,9 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
           {pendingBadge}
         </span>
       ) : pendingBadge}
-      {rowDisplay.timestamp && chatRow && !tail && s.updated_at && <When at={s.updated_at} placementId={NAV_CONVERSATION_ROW_TIMESTAMP} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3 [@media(pointer:coarse)_and_(width<64rem)]:hidden", aside, timeGiveWay)} />}
+      {/* A chat's time shrinks and truncates once the title is down to its floor, as the hint beside it does: shrink-0, a
+          long time ("50 minutes ago") beside an origin mark ran out of the row and under its in-flow ⋯. */}
+      {rowDisplay.timestamp && chatRow && !tail && s.updated_at && <When at={s.updated_at} placementId={NAV_CONVERSATION_ROW_TIMESTAMP} className={cx("min-w-0 shrink-[20] truncate text-submeta text-ink-3 [@media(pointer:coarse)_and_(width<64rem)]:hidden", aside, timeGiveWay)} />}
     </RowTag>
   );
   // 常驻 rows keep their counts on hover (#6214): the ⋯ lives in a reserved end slot that fades in instead of an
@@ -1044,6 +1048,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
     return (
       <div
         ref={regRow}
+        data-row-key={k}
         data-sidebar-trailing={keepTrailing ? (onMenu ? "menu" : "plain") : undefined}
         onMouseEnter={() => hover(k)}
         onFocus={() => hover(k)}
@@ -1065,7 +1070,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
   }
   if (!onMenu) return link;
   return (
-    <div className={cx("group/row relative rounded-row", inFill && "transition-colors", inFill && !active && "hover:bg-hover")}>
+    <div data-row-key={k} className={cx("group/row relative rounded-row", inFill && "transition-colors", inFill && !active && "hover:bg-hover")}>
       {link}
       {menuButton(false)}
     </div>

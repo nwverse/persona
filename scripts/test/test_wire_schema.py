@@ -254,6 +254,21 @@ def machine_handoffs():
         yield "MachineHandoffJob", f"{where}.expected.job", c["expected"]["job"]
 
 
+def model_inheritance():
+    fixture = json.loads((FIXTURES / "model-inheritance/catalogs.json").read_text())
+    catalog = fixture["inheritance"]
+    yield "ModelInheritanceCatalog", "catalog", {
+        key: catalog[key] for key in ("layout_version", "overrides_revision", "counts")
+    }
+    for row in catalog["purposes"]:
+        yield "ModelPurposeInheritance", row["id"], row["inheritance"]
+    yield "ModelPurposeInheritance", "purpose detail", fixture["detail"]["purpose"]["inheritance"]
+    commands = json.loads((FIXTURES / "model-inheritance/commands.json").read_text())
+    for definition, samples in commands.items():
+        for i, sample in enumerate(samples):
+            yield definition, f"commands.json {definition}[{i}]", sample
+
+
 def plan_starts():
     """(definition, sample) of every open-plan start presentation plan-start expects (#17853)."""
     for where, c in domain_cases("plan-start"):
@@ -397,6 +412,7 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections, "live-calls.schema.json": live_calls_values,
            "machine-handoff.schema.json": machine_handoffs, "map-tiles.schema.json": map_tiles, "memory-dream.schema.json": memory_dream_statuses, "memory-dream-proposals.schema.json": memory_dream_proposals, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
+           "model-inheritance.schema.json": model_inheritance,
            "recents.schema.json": recent_setups, "session-clear-support.schema.json": session_clear_support,
            "speech-setup.schema.json": speech_setups,
            "urgent-call.schema.json": urgent_call_values,
