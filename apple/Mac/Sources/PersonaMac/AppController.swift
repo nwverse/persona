@@ -49,7 +49,8 @@ final class AppController {
 
     private lazy var uiPlacements: UIPlacementReader = {
         let reader = UIPlacementReader(scope: .mac, region: ConversationHeaderPlacement.region,
-                                       additionalRegions: SecondaryPlacementRegion.registrations(on: .mac))
+                                       additionalRegions: [MessageProcessBlock.registration(on: .mac)]
+                                           + SecondaryPlacementRegion.registrations(on: .mac))
         reader.onProjectionChanged = { [weak self] in
             guard let self else { return }
             self.window.secondaryLayoutChanged()

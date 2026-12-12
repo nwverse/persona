@@ -573,7 +573,9 @@ struct TerminalPanel: View {
                     Button { feed.retryNow(model) } label: { Label("Reconnect", systemImage: Theme.Icon.retry) }
                 }
                 if layout.choice(.shortcuts) == .more {
-                    Button(action: toggleShortcuts) { Label("Quick Commands", systemImage: Theme.Icon.speed) }
+                    Button(action: toggleShortcuts) {
+                        Label(String(localized: "Quick Commands [Terminal Keys 6f3d83]"), systemImage: Theme.Icon.speed)
+                    }
                 }
             } label: {
                 ThemedIcon(Theme.Icon.more).font(Theme.Font.captionStrong)

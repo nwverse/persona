@@ -61,37 +61,38 @@ func (c *Component) serveInheritanceCatalog(ctx context.Context, w http.Response
 }
 
 func (c *Component) readInheritanceCatalog(ctx context.Context) (inheritanceCatalog, error) {
-	providers := c.ModelProviders(ctx)
-	catalog := inheritanceCatalog{Providers: providers, DefaultPermissionMode: c.host.Settings(ctx).defaultPermissionMode}
-	catalog.LayoutVersion = 1
-	catalog.Counts.ByRoot = make(map[string]int, len(assistantwire.ModelInheritanceRoots))
-	for _, root := range assistantwire.ModelInheritanceRoots {
-		catalog.Counts.ByRoot[string(root)] = 0
+	inputs, err := c.inheritanceInputs(ctx)
+	if err != nil {
+		return inheritanceCatalog{}, err
 	}
-	var revisions []inheritanceRevisionRow
+	catalog, err := c.projectInheritance(c.modelEvaluator(ctx), inputs, true)
+	if err != nil {
+		return inheritanceCatalog{}, err
+	}
+	_, canWrite := c.host.Store().(overrideStore)
+	catalog.OverrideWrites = canWrite && c.models.secret != nil && c.host.Hello(ctx).ModelOverrideWrites
+	catalog.SwitchAll = catalog.OverrideWrites && c.host.Hello(ctx).ModelSwitchAll
+	c.addModelUsage(ctx, catalog.Purposes)
+	return catalog, nil
+}
+
+type inheritanceInputs struct {
+	purposes  []ModelPurpose
+	providers []ModelProvider
+}
+
+func (c *Component) inheritanceInputs(ctx context.Context) (inheritanceInputs, error) {
+	inputs := inheritanceInputs{providers: c.ModelProviders(ctx)}
 	seen := make(map[string]bool)
-	add := func(p ModelPurpose) error {
+	add := func(p ModelPurpose) {
 		if seen[p.ID] {
-			return nil
+			return
 		}
-		p, evaluated, err := c.modelPurpose(ctx, p, providers)
-		if err != nil {
-			return err
+		if p.Kind == "api" && p.ID != PurposeReviewPlan {
+			p.MachineID = c.host.Settings(ctx).machineID // where a launcher picked for it runs
 		}
 		seen[p.ID] = true
-		p.Inheritance = c.purposeInheritance(ctx, p, evaluated, providers)
-		catalog.Purposes = append(catalog.Purposes, p)
-		revisions = append(revisions, c.inheritanceRevisionRow(ctx, p, evaluated, providers))
-		if len(p.Inheritance.OverriddenFields) > 0 {
-			switch {
-			case p.Inheritance.Kind == assistantwire.ModelInheritanceKindChild:
-				catalog.Counts.ByRoot[string(p.Inheritance.RootID)]++
-				catalog.Counts.Total++
-			case p.Kind == "plugin":
-				catalog.Counts.Plugins++
-			}
-		}
-		return nil
+		inputs.purposes = append(inputs.purposes, p)
 	}
 	addBuiltin := func(id string) error {
 		if seen[id] {
@@ -101,46 +102,88 @@ func (c *Component) readInheritanceCatalog(ctx context.Context) (inheritanceCata
 		if err != nil {
 			return err
 		}
-		return add(p)
+		add(p)
+		return nil
 	}
 	for _, id := range ModelConfigIDs {
 		if err := addBuiltin(id); err != nil {
-			return catalog, err
+			return inputs, err
 		}
 	}
 	lang := c.RequestCtxLang(ctx)
 	for _, x := range c.ModelExtensions(ctx) {
 		p := extensionModelPurpose(assistantwire.ExtensionPurposePrefix + x.StorageKey())
 		p.Name, p.Group = x.Name, Mc(lang, "group_extensions")
-		if err := add(p); err != nil {
-			return catalog, err
-		}
+		add(p)
 	}
 	for _, p := range ModelPurposes {
 		if err := addBuiltin(p.ID); err != nil {
-			return catalog, err
+			return inputs, err
 		}
 	}
-	for _, v := range providers {
+	for _, v := range inputs.providers {
 		if v.Kind == "plugin" {
-			if err := add(catalogPluginPurpose(lang, v.ID, v.Name)); err != nil {
-				return catalog, err
-			}
+			add(catalogPluginPurpose(lang, v.ID, v.Name))
 		}
 	}
 	tasks := c.host.TaskViews(ctx)
 	if tasks == nil {
-		return catalog, i18n.Err("assistant-models.err_read_tasks")
+		return inputs, i18n.Err("assistant-models.err_read_tasks")
 	}
 	for _, task := range tasks {
-		p := c.catalogTaskPurpose(ctx, task)
-		record, err := c.ModelRecord(ctx, p.ID)
-		if err != nil {
-			return catalog, i18n.Err("assistant-models.err_read_config", i18n.Args{"error": err.Error()})
+		add(c.catalogTaskPurpose(ctx, task))
+	}
+	return inputs, nil
+}
+
+// projectInheritance serves the catalog and derives revisions and counts for a projected command before it writes.
+func (c *Component) projectInheritance(e modelEvaluator, inputs inheritanceInputs, details bool) (inheritanceCatalog, error) {
+	ctx, providers := e.ctx, inputs.providers
+	catalog := inheritanceCatalog{Providers: providers, DefaultPermissionMode: c.host.Settings(ctx).defaultPermissionMode}
+	catalog.LayoutVersion = 1
+	catalog.Counts.ByRoot = make(map[string]int, len(assistantwire.ModelInheritanceRoots))
+	for _, root := range assistantwire.ModelInheritanceRoots {
+		catalog.Counts.ByRoot[string(root)] = 0
+	}
+	stored, known := c.StoredLaunchersKnown(ctx)
+	if known {
+		ctx = WithManagedSnapshot(ctx, stored)
+		e.ctx = ctx
+	}
+	revisions := make([]inheritanceRevisionRow, 0, len(inputs.purposes))
+	for _, p := range inputs.purposes {
+		if IsTaskPurpose(p.ID) {
+			rec, err := e.record(p.ID)
+			if err != nil {
+				return catalog, i18n.Err("assistant-models.err_read_config", i18n.Args{"error": err.Error()})
+			}
+			if len(modelOverrideFields(rec.Binding)) == 0 {
+				continue
+			}
 		}
-		if len(modelOverrideFields(record.Binding)) > 0 {
-			if err := add(p); err != nil {
-				return catalog, err
+		evaluated, err := e.evaluate(p, nil, nil)
+		if err != nil {
+			return catalog, err
+		}
+		p.Revision, p.Effective = evaluated.record.Revision, evaluated.effective
+		if ModelRecordID(p) == p.ID {
+			p.Override = evaluated.record.Binding
+		}
+		revisions = append(revisions, c.inheritanceRevisionRow(ctx, p, evaluated, providers))
+		if details {
+			p = c.describeModelPurpose(ctx, p, providers, stored, evaluated)
+			p.Inheritance = c.purposeInheritance(ctx, p, evaluated, providers)
+		} else {
+			p.Inheritance = inheritanceMetadata(p)
+		}
+		catalog.Purposes = append(catalog.Purposes, p)
+		if len(p.Inheritance.OverriddenFields) > 0 {
+			switch {
+			case p.Inheritance.Kind == assistantwire.ModelInheritanceKindChild:
+				catalog.Counts.ByRoot[string(p.Inheritance.RootID)]++
+				catalog.Counts.Total++
+			case p.Kind == "plugin":
+				catalog.Counts.Plugins++
 			}
 		}
 	}
@@ -155,7 +198,6 @@ func (c *Component) readInheritanceCatalog(ctx context.Context) (inheritanceCata
 	}
 	sum := sha256.Sum256(raw)
 	catalog.OverridesRevision = hex.EncodeToString(sum[:])
-	c.addModelUsage(ctx, catalog.Purposes)
 	return catalog, nil
 }
 
@@ -188,6 +230,14 @@ func modelInheritanceRoot(p ModelPurpose) assistantwire.ModelInheritanceRoot {
 }
 
 func (c *Component) purposeInheritance(ctx context.Context, p ModelPurpose, evaluated modelEvaluation, providers []ModelProvider) *assistantwire.ModelPurposeInheritance {
+	view := inheritanceMetadata(p)
+	if len(view.OverriddenFields) > 0 && (view.Kind == assistantwire.ModelInheritanceKindChild || p.Kind == "plugin") {
+		view.Reset = c.inheritanceReset(ctx, p, evaluated, providers)
+	}
+	return view
+}
+
+func inheritanceMetadata(p ModelPurpose) *assistantwire.ModelPurposeInheritance {
 	view := &assistantwire.ModelPurposeInheritance{
 		RootID:           modelInheritanceRoot(p),
 		ParentID:         assistantwire.ModelPurposeID(p.modelParent),
@@ -195,7 +245,7 @@ func (c *Component) purposeInheritance(ctx context.Context, p ModelPurpose, eval
 		OverriddenFields: modelOverrideFields(p.Override),
 	}
 	switch {
-	case len(p.Fields) == 0:
+	case ModelRecordID(p) != p.ID:
 		view.Kind = assistantwire.ModelInheritanceKindReadOnly
 	case view.RootID == assistantwire.ModelInheritanceRoot(p.ID):
 		view.Kind = assistantwire.ModelInheritanceKindRoot
@@ -207,9 +257,6 @@ func (c *Component) purposeInheritance(ctx context.Context, p ModelPurpose, eval
 	switch {
 	case len(view.OverriddenFields) > 0:
 		view.ModelState = assistantwire.ModelInheritanceStateOverridden
-		if view.Kind == assistantwire.ModelInheritanceKindChild || p.Kind == "plugin" {
-			view.Reset = c.inheritanceReset(ctx, p, evaluated, providers)
-		}
 	case view.ParentID != "":
 		view.ModelState = assistantwire.ModelInheritanceStateInherited
 	case p.ID == PurposeReviewPlan:
@@ -232,17 +279,19 @@ type inheritanceRevisionBinding struct {
 func (c *Component) inheritanceRevisionRow(ctx context.Context, p ModelPurpose, evaluated modelEvaluation, providers []ModelProvider) inheritanceRevisionRow {
 	// Use the shared execution fingerprints for the connection defaults and provider settings. They omit the
 	// gateway's discovered catalog. Usage, status, launcher capabilities and display labels never enter the digest.
-	base := evaluated.base
+	base, effective := evaluated.base, evaluated.effective
 	for _, v := range providers {
 		if v.ID == base.Provider {
 			base.Model = cmp.Or(base.Model, v.Model)
 			base.Effort = cmp.Or(base.Effort, v.Effort)
-			break
+		}
+		if v.ID == effective.Provider {
+			effective.Model = cmp.Or(effective.Model, v.Model)
 		}
 	}
 	return inheritanceRevisionRow{
 		ID: p.ID, ParentID: p.modelParent, MachineID: p.MachineID, Revision: p.Revision,
-		Effective: c.inheritanceRevisionBinding(ctx, p.MachineID, p.Effective),
+		Effective: c.inheritanceRevisionBinding(ctx, p.MachineID, effective),
 		Baseline:  c.inheritanceRevisionBinding(ctx, p.MachineID, base),
 	}
 }

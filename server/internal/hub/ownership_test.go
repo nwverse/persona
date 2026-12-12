@@ -26,12 +26,13 @@ import (
 // fakeManager is a manager on the bus that answers every http.request with who it is and a list of one item of its
 // own under each list key, and every devices.call with who it is.
 type fakeManager struct {
-	id  string
-	bus *rawBus
-	got chan string // "METHOD path" of each http.request
+	id    string
+	bus   *rawBus
+	got   chan string // "METHOD path" of each http.request
+	hello assistantwire.Hello
 }
 
-func connectFakeManager(t *testing.T, h *Hub, srv *httptest.Server, id string) *fakeManager {
+func connectFakeManager(t *testing.T, h *Hub, srv *httptest.Server, id string, capabilities ...string) *fakeManager {
 	t.Helper()
 	f := &fakeManager{id: id, got: make(chan string, 64)}
 	token := busToken(t, h, id, id)
@@ -64,7 +65,7 @@ func connectFakeManager(t *testing.T, h *Hub, srv *httptest.Server, id string) *
 		}
 		return nil, &rpc.Error{Code: "no_such_thing", Message: "the fake manager has no " + method}
 	})
-	if err := f.bus.call("manager.hello", map[string]any{"id": id}, nil); err != nil {
+	if err := f.bus.call("manager.hello", map[string]any{"id": id, "capabilities": capabilities}, &f.hello); err != nil {
 		t.Fatal(err)
 	}
 	return f
@@ -100,6 +101,62 @@ func ownershipGet(t *testing.T, h *Hub, srv *httptest.Server, method, path strin
 	var out map[string]any
 	_ = json.Unmarshal(b, &out)
 	return resp.StatusCode, out
+}
+
+func TestModelOverrideWritesRelayToTheExplicitCapableManager(t *testing.T) {
+	h, srv, store := newBusHub(t)
+	const target = "m-0a0b0c"
+	defaultManager := connectFakeManager(t, h, srv, assistantwire.AssistantID)
+	capable := connectFakeManager(t, h, srv, target, assistantwire.CapabilityModelOverrideWrites)
+	if !capable.hello.ModelOverrideWrites {
+		t.Fatal("Hub hello did not announce the forwarding routes")
+	}
+	const phone, watch = "synthetic-override-phone", "synthetic-override-watch"
+	for _, d := range []struct{ token, role, kind string }{{phone, roleFull, "phone"}, {watch, roleAnswer, "watch"}} {
+		credential := db.DeviceToken{ID: d.token, Role: d.role, Kind: d.kind, Name: "Fixture"}
+		requireNoError(t, store.CreateDeviceToken(t.Context(), credential, hashToken(d.token)))
+		t.Cleanup(func() { _, _ = store.RevokeDeviceToken(context.Background(), credential.ID) })
+	}
+	for _, path := range []string{assistantwire.ModelOverrideResetPath, assistantwire.ModelOverrideRestorePath} {
+		for _, tc := range []struct {
+			name, token, manager, query string
+			want                        int
+		}{
+			{"full", phone, target, "", http.StatusOK},
+			{"watch", watch, target, "", http.StatusForbidden},
+			{"missing", phone, "", "?manager=" + target, http.StatusBadRequest},
+			{"mismatch", phone, target, "?manager=" + assistantwire.AssistantID, http.StatusBadRequest},
+			{"old-manager", phone, assistantwire.AssistantID, "", http.StatusNotFound},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+path+tc.query, strings.NewReader(`{}`))
+				requireNoError(t, err)
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(ManagerHeader, tc.manager)
+				req.Header.Set(assistantwire.RoleHeader, roleFull) // caller-supplied metadata does not elevate the watch
+				resp, err := srv.Client().Do(req)
+				requireNoError(t, err)
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				requireNoError(t, err)
+				if resp.StatusCode != tc.want || tc.want == http.StatusOK && !strings.Contains(string(body), `"who":"`+target+`"`) {
+					t.Fatalf("response = %d %s, want %d", resp.StatusCode, body, tc.want)
+				}
+			})
+		}
+		select {
+		case got := <-capable.got:
+			if got != "POST "+path {
+				t.Fatalf("relayed %s, want POST %s", got, path)
+			}
+		default:
+			t.Fatalf("capable Manager did not receive POST %s", path)
+		}
+		if len(capable.got) != 0 || len(defaultManager.got) != 0 {
+			t.Fatalf("a refused POST %s crossed the Hub", path)
+		}
+	}
 }
 
 // With two managers on the bus, a request goes to the manager its thing belongs to, or the one it names, else the

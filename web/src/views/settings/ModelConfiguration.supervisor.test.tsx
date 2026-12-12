@@ -188,6 +188,10 @@ describe("the background supervisor's model purpose (#5082)", () => {
     expect(description.textContent).toBe("Review critical tasks");
     expect(execution.textContent).toContain("Claude Code · Default launcher · Review model");
     expect(execution.textContent).toContain("High · Fast");
+    // Effort and speed share the model's line instead of wrapping onto one of their own.
+    const summary = execution.querySelector('[data-testid="collaboration-role-summary"]')!;
+    expect(summary.textContent).toBe("Claude Code · Default launcher · Review model · High · Fast");
+    expect(execution.querySelectorAll(":scope > span.block")).toHaveLength(1);
     expect(execution.querySelector("[title]")?.getAttribute("title")).toContain("review-model");
 
     await act(async () => [...rows()[1].querySelectorAll("button")].find((b) => b.textContent?.includes("Background supervisor"))!.click());

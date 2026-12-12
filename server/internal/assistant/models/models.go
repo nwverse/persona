@@ -483,7 +483,7 @@ func (c *Component) WriteModelRecord(ctx context.Context, id string, revision in
 		if id == PurposeSupervise {
 			if old.Role != nil {
 				role := *old.Role
-				if b == (assistantwire.ModelBinding{}) {
+				if len(modelOverrideFields(b)) == 0 {
 					role.Speed, role.Fallbacks = "", nil
 				} else if b.Provider != old.Binding.Provider {
 					role.Speed = ""

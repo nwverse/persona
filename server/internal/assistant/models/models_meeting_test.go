@@ -95,7 +95,8 @@ func TestMeetingPurposesInTheCatalog(t *testing.T) {
 // Each has its own revision from 0: a save, a sparse update, a stale revision refused by both verbs, explicit nulls
 // back to following its category (and its later changes). Its record is model_config.<id>; neither category moves.
 func TestMeetingPurposesEditAndReset(t *testing.T) {
-	s, _, st := modelService(t)
+	s, f, st := modelService(t)
+	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "claude", Source: "builtin"}}}
 	ctx := context.Background()
 	putLaunchers(t, s, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "room-cc", Model: "room-default"}}, apiProviderL1(t, s, "direct", "messages"))
 	setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.claude", Model: "main-model", Effort: "high"})
@@ -234,7 +235,9 @@ func TestMeetingRoomRunsOnlyOnClaudeCode(t *testing.T) {
 	f.hello.Models.AI.Model = "legacy-model"
 	f.hello.Models.AI.ReasoningEffort = "low"
 	f.mu.Lock()
-	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "cc-wrapper", Source: "zshrc"}, {Name: "cx", Agent: "codex", Source: "zshrc"}}}
+	f.zshrc = map[string][]proto.Launcher{"server": {
+		{Name: "claude", Source: "builtin"}, {Name: "cc-wrapper", Source: "zshrc"}, {Name: "cx", Agent: "codex", Source: "zshrc"},
+	}}
 	f.mu.Unlock()
 	putLaunchers(t, s, withFreshGatewayCatalogL1(t, apiProviderL1(t, s, "msgs", "messages")), withFreshGatewayCatalogL1(t, apiProviderL1(t, s, "resp", "responses")),
 		withFreshGatewayCatalogL1(t, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "codex-gw", Agent: "codex", BaseURL: "https://gw.example.invalid/v1", Model: "gpt"}}))
@@ -300,7 +303,8 @@ func TestMeetingRoomRunsOnlyOnClaudeCode(t *testing.T) {
 // explicit one while the minutes follow it, the room's own. One Information processing only picks by itself, with
 // another it would pick without it, is no use of the minutes either.
 func TestMeetingPurposesProtectTheirProviders(t *testing.T) {
-	s, _, _ := modelService(t)
+	s, f, _ := modelService(t)
+	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "claude", Source: "builtin"}}}
 	ctx := context.Background()
 	putLaunchers(t, s, apiProviderL1(t, s, "api1", "messages"), apiProviderL1(t, s, "api2", "messages"),
 		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "room-only"}})

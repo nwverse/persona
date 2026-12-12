@@ -203,9 +203,12 @@ public final class UIPlacementReader {
         let region = region ?? defaultRegion
         let editable = entries[region]
         let entry = id.flatMap { editable?[$0] }
-        return Editor(status: status == .ready && (write == nil || (id != nil && entry == nil)) ? .readOnly : status,
+        let isOrdered = regions.contains { $0.id == region && !$0.defaultOrder.isEmpty }
+        let unavailable = id != nil ? entry == nil : isOrdered && editable?.isEmpty != false
+        return Editor(status: status == .ready && (write == nil || unavailable) ? .readOnly : status,
                       visibility: id.flatMap { projection(in: region)?.visibility(of: $0) },
-                      hasOverride: id == nil ? editable?.values.contains(where: \.hasOverride) == true : entry?.hasOverride == true,
+                      hasOverride: id == nil ? editable?.values.contains { $0.hasOverride || $0.hasOrderOverride } == true
+                          : entry?.hasOverride == true,
                       canRetry: status == .unavailable && canRead,
                       feedback: feedback)
     }
@@ -223,23 +226,16 @@ public final class UIPlacementReader {
     }
 
     public func edit(_ edit: Edit, entry id: UIPlacementID, in region: UIPlacementRegionID? = nil) async {
-        let region = region ?? defaultRegion
-        guard status == .ready, let document, let entry = entries[region]?[id] else { return }
-        let layout = document.layout
-        let target = UIPlacementTarget(scope: UIPlacementScope(scope.rawValue), regionId: region, id: id)
+        guard status == .ready, let document,
+              let region = regions.first(where: { $0.id == region ?? defaultRegion }),
+              let entry = entries[region.id]?[id] else { return }
+        let target = target(id, in: region.id)
         let operations: [UIPlacementOp]
         switch edit {
         case .setVisibility(let visibility):
-            guard UIPlacementVisibility.all.contains(visibility) else { return }
-            var batch: [UIPlacementOp] = []
-            if entry.requiresAdoption {
-                batch.append(.adoptRecommendation(UIPlacementAdoptRecommendation(
-                    revision: layout.revision, recommendationDigest: document.recommendation.digest,
-                    confirmed: [UIPlacementConfirmation(target: target, leaf: .binding)]
-                )))
-            }
-            batch.append(.setVisibility(UIPlacementSetVisibility(target: target, visibility: visibility)))
-            operations = batch
+            guard !region.protectedEntries.contains(id), UIPlacementVisibility.all.contains(visibility) else { return }
+            operations = adoption(in: region, editing: id, document: document)
+                + [.setVisibility(UIPlacementSetVisibility(target: target, visibility: visibility))]
         case .restoreDefault:
             guard entry.hasOverride else { return }
             operations = [.clearOverride(UIPlacementClearOverride(target: target, leaf: .visibility))]
@@ -248,19 +244,48 @@ public final class UIPlacementReader {
         await apply(operations)
     }
 
-    /// Clears this device's visibility choices while preserving the accepted bindings and the other scopes.
+    public func moveBefore(_ id: UIPlacementID, before anchor: UIPlacementID, in region: UIPlacementRegionID) async {
+        guard status == .ready, let document, id != anchor,
+              let registration = regions.first(where: { $0.id == region }), !registration.defaultOrder.isEmpty,
+              entries[region]?[id] != nil, entries[region]?[anchor] != nil else { return }
+        await apply(adoption(in: registration, editing: id, document: document)
+            + [.moveBefore(UIPlacementMoveBefore(target: target(id, in: region), beforeId: anchor))])
+    }
+
+    private func adoption(in region: UIPlacementRegion, editing id: UIPlacementID, document: Document) -> [UIPlacementOp] {
+        let ids = region.defaultOrder.isEmpty ? [id] : region.defaultOrder
+        let missing = ids.filter { entries[region.id]?[$0]?.requiresAdoption == true }
+        guard !missing.isEmpty else { return [] }
+        // Adopt the ordered region together. New IDs receive their recommended positions while existing IDs
+        // keep the order already accepted by this device or inherited from a broader scope.
+        let bindings = missing.map { UIPlacementConfirmation(target: target($0, in: region.id), leaf: .binding) }
+        let order = region.defaultOrder.filter { entries[region.id]?[$0]?.requiresOrderAdoption == true }
+            .map { UIPlacementConfirmation(target: target($0, in: region.id), leaf: .order) }
+        return [.adoptRecommendation(UIPlacementAdoptRecommendation(
+            revision: document.layout.revision, recommendationDigest: document.recommendation.digest, confirmed: bindings + order
+        ))]
+    }
+
+    private func target(_ id: UIPlacementID, in region: UIPlacementRegionID) -> UIPlacementTarget {
+        UIPlacementTarget(scope: UIPlacementScope(scope.rawValue), regionId: region, id: id)
+    }
+
+    /// Clears this device's choices while preserving the accepted bindings and the other scopes.
     public func restoreDefaults(in region: UIPlacementRegionID) async {
         guard status == .ready, let entries = entries[region] else { return }
         let generation = self.generation
-        let ids = entries.keys.filter { entries[$0]?.hasOverride == true }.sorted { $0.rawValue < $1.rawValue }
+        let operations: [UIPlacementOp] = entries.keys.sorted { $0.rawValue < $1.rawValue }.flatMap { id in
+            let entry = entries[id]
+            let target = target(id, in: region)
+            var result: [UIPlacementOp] = []
+            if entry?.hasOverride == true { result.append(.clearOverride(.init(target: target, leaf: .visibility))) }
+            if entry?.hasOrderOverride == true { result.append(.clearOverride(.init(target: target, leaf: .order))) }
+            return result
+        }
         // The protocol accepts 64 operations per PATCH. Saved prompt libraries may be larger.
         let limit = 64
-        for start in stride(from: 0, to: ids.count, by: limit) {
-            let batch = ids[start..<min(start + limit, ids.count)]
-            await apply(batch.map { id in
-                let target = UIPlacementTarget(scope: UIPlacementScope(scope.rawValue), regionId: region, id: id)
-                return .clearOverride(UIPlacementClearOverride(target: target, leaf: .visibility))
-            })
+        for start in stride(from: 0, to: operations.count, by: limit) {
+            await apply(Array(operations[start..<min(start + limit, operations.count)]))
             guard self.generation == generation, status == .ready, feedback == nil else { return }
         }
     }

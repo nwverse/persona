@@ -3367,6 +3367,14 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
   official office package's skill, which the hub sends with `granted` and which then takes the place of the built-in and of a
   user's skill of that name (`docs/assistant/office.md` "From the office extension").
   In the skill list their source is `plugin`. One extension's skills total at most 8 MB.
+  **Write a skill's approval wording tier-neutral**: a `SKILL.md` describes how to use its tools, what each write does and
+  where its risk lies (what cannot be undone, what leaves the owner's hands), not who approves it. Do not write "every
+  write must first be confirmed on the user's phone": whether a write shows a card is decided at run time by the owner's
+  orchestration tier (`assistant.orchestration_policy`), `connector_gate`, `confirm_always`, write policies and the hub's
+  gates, never by the skill's text. Under `guided` such a write still shows its card; under `autonomous` the assistant is
+  told that a skill's approval wording does not override the tier, calls the tool, and the hub's autonomous gate either
+  runs it with an audit entry or keeps the owner's card (`docs/assistant/todos.md` "Autonomous extension writes"). An
+  older skill that still says it keeps working unchanged.
 - `instructions`: a markdown file in the package, appended after the assistant's CLAUDE.md (starting with `<!-- plugin <id> -->`).
 - `gate`: a JSON file in the package, a **command gate** (#1468): a command in the extension's skills that calls an HTTP API as the user (`<command> METHOD PATH [BODY] [curl args]`; the command carries its own credentials).
   Every time the assistant calls it via Bash, the node reads the command and, call by call, allows / asks for confirmation on the phone / denies by rule (`node/larkgate.go`), the same gate as lark-cli:
@@ -6369,12 +6377,12 @@ can set addresses, keys and switches; admin has a switch too:
 | `tts_sample_rate` | Optional fallback PCM sample rate (`8000`–`48000` Hz) when the TTS response omits a rate header. Also accepted in manager.json |
 | Secret `key` | API key sent as `Authorization: Bearer`; encrypted with `secret.key` in `plugin_secrets`, write-only, endpoint reports only "set" |
 | Secret `tts_key` | Optional Bearer key sent to the form's `tts_url`; write-only secret in `plugin_secrets` (never manager.json). Kept when `tts_url` changes or is cleared, as `key` is when `url` is (#17843, #28946) |
-| `avatar_url` | Optional talking-head avatar service's start endpoint (`http://` or `https://`, no userinfo, query or fragment; #29340, `docs/assistant/voice.md` 5.13). Empty: no avatar. Form only |
+| `avatar_url` | Optional talking-head avatar service's start endpoint (`http://` or `https://`, no userinfo, query or fragment; #29340, `docs/assistant/voice.md` 5.13). Empty: no avatar. Form only. The avatar's portrait comes from `GET <avatar_url>/poster` when the service has it (5.13, "Poster") |
 | `avatar_dialect` | How the session starts and ends at the service: `generic` (default, the only one in v1); another value warns `avatar_dialect` and leaves the avatar off |
 | `avatar_id` | Optional avatar id at the service (`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`, else warns `avatar_id` and is not sent) |
 | `avatar_room_url` | The LiveKit server (`ws://` or `wss://`) where calls meet the avatar; its RoomService is called on the same host over `http(s)://` |
 | `avatar_video` | `<max side>@<fps>` asked of the service, default `720@25` (128–1920, 1–60; else warns `avatar_video`) |
-| Secret `avatar_key` | Optional key sent only to `avatar_url` (`generic`: `Authorization: Bearer`) |
+| Secret `avatar_key` | Optional key sent only to `avatar_url` and its `/poster` (`generic`: `Authorization: Bearer`) |
 | Secrets `avatar_room_api_key`, `avatar_room_api_secret` | The LiveKit server's API key and secret: they sign each call's room tokens on the hub's machine and are never sent. Without both (or without `avatar_room_url`) the avatar is off with warning `avatar_room_keys` |
 
 `ssh`, `key_file`, `key_command`, an explicit `tools` and additional upstreams are manager.json-only (`key_command` executes on the hub machine). Additional upstreams do not fit the deliberately restricted entry-list shape or its current web-only editing support, so the form still exposes the one upstream above.

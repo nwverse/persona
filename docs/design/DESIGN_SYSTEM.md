@@ -308,6 +308,9 @@ Android has a device setting, Settings › Appearance › Layout density (#5564)
 | `appIcon(side)` | side x 0.2237 | home-screen squircle | mark 8/12 | n/a |
 
 Outside the scale: composer 32 (`Shell.composerRadius`, `apple/Shared/Design/Theme.swift:852`), sidebar rows 6-10, watch card 16, chart 4. Styles differ in color and surface, not in corners (only preview tiles vary). Android varies shapes per style (DS-13). The docs list five radii; the code has seven plus `appIcon` (DS-03). On the web the sidebar's two corners are tokens of their own, for the sidebar only: `rounded-row` (`--radius-row`, 7 px) for a row and its highlight, and `rounded-row-group` (`--radius-row-group`, 11 px) for the fill a group of rows sits on (the row's 7 px plus the fill's 4 px padding).
+A media stage has a radius proportional to its width, so its corners keep their look as it resizes: `rounded-stage`
+(`--radius-stage`, 8% of the side: about 24 px on the voice call's 304 px avatar tile, 9 px on its 112 px compact size,
+the scale's `bubble` to `panel` range at full size; #29853).
 
 ### 2.5 Sizes
 
@@ -6379,29 +6382,43 @@ advertises the `avatar` feature and the browser supports WebCodecs H.264 and Opu
 unsupported browsers stay visually identical.
 
 - **Collapsible square stage above chat** (`web/src/modules/voice/chat/VoiceAvatarStage.tsx` rendered via
-  `ChatStageContext` into `web/src/views/chat/ChatView.tsx`): displays a large rounded 1:1 square (`rounded-card`,
-  `bg-inset`, `border-line`, `shadow-raised`, `aspect-square` sized by `min(304px, 36dvh, 72vw)`) above the chat
-  transcript so the 512×512 video renders aspect-fit without obscuring the transcript or `VoiceBar` controls. A soft
-  top fade (`from-page via-page/80 to-transparent`) underneath the stage softens scrolled message edges. A collapse
-  control anchored beside the frame's top-right corner (`aria-expanded`) folds it to a slim single-line bar and closes
-  the video socket (`avatar_view{on: false}`); expanding reopens it. On narrow screens only while an open waiting card
-  needs an answer on screen or the on-screen keyboard (`:root[data-kb]`) is up, the stage smoothly shrinks to a compact
-  square (`min(112px, 22dvh)`) without hiding or stopping video, and restores afterwards while syncing the transcript
-  scroll every frame so the waiting card and latest message stay readable without dipping or scrolling.
-- **Zero-layout-jump fallback**: a centered stage-sized decorative `VoiceOrb` composition (`variant="stage"`, scaled
-  proportionally inside an ambient `--ai` radial backdrop) and the live `<canvas role="img">` occupy the exact same
-  square box and cross-fade by opacity (`duration-200`, disabled under `prefers-reduced-motion`). The stage stays
-  mounted while the call negotiated `avatar`, **Show avatar** is on, and `prefers-reduced-motion` is off, so before the
-  first frame, after more than 1 s without frames, during PCM fallback, on `clear` timeout, or when the avatar state
-  goes `off` (`lost`, `no_video`, or `paused` on hold/wake), the transcript never jumps without user action.
-- **Picture-in-Picture** (`web/src/modules/voice/chat/PipCall.tsx`, `web/src/modules/voice/outside.ts`): opens at
+  `ChatStageContext` into `web/src/views/chat/ChatView.tsx`): displays a large 1:1 tile (`rounded-stage`, no outline,
+  `aspect-square` sized by `min(304px, 36dvh, 72vw)`) on the page itself above the chat transcript: no band, rule or
+  surface behind it (#29853), so the 512×512 video renders aspect-fit without obscuring the transcript or `VoiceBar`
+  controls. A tile showing a picture (video or poster) has no lift and dissolves into the page over its lower 40% on an
+  eased curve (`.avatar-tile-fade` in `web/src/styles.css`, a mask, so it meets the page colour in either theme whatever
+  the portrait ends in; the picture itself is never recoloured), and its backdrop is the picture's own edge colour, read
+  from the poster once and from the video every 2 s, which also fills any letterbox so a non-square picture shows no
+  bars (unknown: the poster's colour, else the tile's background; never see-through over the poster). A soft top fade (`from-page via-page/80 to-transparent`) underneath the stage softens scrolled message edges.
+  A collapse control anchored beside the frame's top-right corner (`aria-expanded`) folds it to a slim single-line bar
+  and closes the video socket (`avatar_view{on: false}`); expanding reopens it. On narrow screens only while an open
+  waiting card needs an answer on screen or the on-screen keyboard (`:root[data-kb]`) is up, the stage smoothly shrinks
+  to a compact square (`min(112px, 22dvh)`) without hiding or stopping video, and restores afterwards while syncing the
+  transcript scroll every frame so the waiting card and latest message stay readable without dipping or scrolling.
+- **Poster, then zero-layout-jump fallback** (`docs/assistant/voice.md` 5.13 "Poster", `web/src/modules/voice/avatar-poster.ts`,
+  `chat/AvatarPoster.tsx`): with a poster the avatar's portrait (`<img>`, `object-contain`, fading in once when first
+  painted; a new portrait mid-call replaces it in place, no fade)
+  sits under the live `<canvas role="img">` in the same square; without one (or when it does not load) a centered
+  stage-sized decorative `VoiceOrb` composition (`variant="stage"`, scaled proportionally inside an ambient `--ai`
+  radial backdrop, the orb's tile keeping `shadow-raised`) does, as before. The canvas fades over them by opacity
+  (`duration-200`, disabled under `prefers-reduced-motion`) and fades back out before it is cleared (240 ms), so
+  video and poster change in place with no dip. While a poster's version is known but its picture is still loading
+  the tile shows its plain backdrop, never the orb. The stage stays mounted while the call negotiated `avatar` and
+  **Show avatar** is on, so before the first frame, after more than 1 s without frames, during PCM fallback, on
+  `clear` timeout, or when the avatar state goes `off` (`lost`, `no_video`, or `paused` on hold/wake), the transcript
+  never jumps without user action.
+- **Picture-in-Picture** (`web/src/modules/voice/chat/PipCall.tsx`, `web/src/modules/voice/outside.ts`): its avatar
+  square is the same tile (`rounded-stage`, the poster under the canvas, the lower edge dissolving); opens at
   296×356 with avatar or 340×96 without, asks Document PiP to resize when avatar mode changes after opening, and adapts
   cleanly to the window's actual height (`stacked` square over controls, horizontal `avatar-strip` in a short window,
   centered `tall-audio` card in a tall window when avatar is off, or compact `strip` without avatar).
 - **User control & Reduce Motion**: a persisted **Show avatar** toggle (`persona.voice.avatar`, default on) lives in
   `VoiceBar` (distinct `video` / `videoOff` glyphs) and its `⋯` menu, hidden when the call did not negotiate `avatar`.
-  Turning it off or enabling `prefers-reduced-motion: reduce` removes the stage immediately, sends
-  `avatar_view{on: false}`, closes the video socket, and leaves `VoiceBar`'s orb as the sole interrupt control. All new
+  Turning it off removes the stage immediately, sends `avatar_view{on: false}`, closes the video socket, and leaves
+  `VoiceBar`'s orb as the sole interrupt control. `prefers-reduced-motion: reduce` does the same to the video, but a
+  call with a poster keeps the stage with the still poster (the web cannot see Low Power Mode; a browser that pauses
+  the page closes the video the same way). All new
   strings (`avatar_toggle`, `avatar_label`, `avatar_collapse`, `avatar_expand`) ship in `en`, `zh-Hans`, and `ja`
-  inside the lazy `voice` namespace so `FIRST_SCREEN_BUDGET` stays within headroom. Reuses existing tokens and icons
-  (`video`, `videoOff`, `chevron`); no new design tokens are added.
+  inside the lazy `voice` namespace so `FIRST_SCREEN_BUDGET` stays within headroom; the poster reuses
+  `avatar_label` and adds no string. Reuses existing icons (`video`, `videoOff`, `chevron`); the tile's one new token is
+  `--radius-stage` (2.4).

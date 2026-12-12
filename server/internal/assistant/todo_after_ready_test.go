@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -442,6 +443,31 @@ func TestTodoAfterReadyPromptRendering(t *testing.T) {
 	for _, want := range []string{"todo_dep1", "Batch 2 task", "todo_pre1", "https://github.com/example/app/pull/42", "Run migration script on box"} {
 		if !strings.Contains(worker, want) {
 			t.Errorf("RenderWorkerSupervise missing %q:\n%s", want, worker)
+		}
+	}
+
+	// The delivered level keeps the same signal kind but says owner verification is still pending.
+	delivered := prompts.SuperviseEntry{
+		ID:    "todo_dep2",
+		Title: "Follow-up",
+		Kind:  sigTodoReady,
+		TodoReady: &prompts.SuperviseTodoReady{
+			Delivered: true,
+			Satisfied: []prompts.SupervisePrerequisite{
+				{ID: "todo_pre2", Title: "Stats", Reason: "user_check"},
+			},
+		},
+	}
+	zh := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{delivered}})
+	for _, want := range []string{"已交付，待用户验收", "待用户最终确认", "todo_pre2"} {
+		if !strings.Contains(zh, want) {
+			t.Errorf("delivered RenderSupervise missing %q:\n%s", want, zh)
+		}
+	}
+	en := prompts.RenderWorkerSupervise([]prompts.SuperviseEntry{delivered})
+	for _, want := range []string{"awaits the owner's verification", "user_check", "do not auto-start", "delivered, awaiting owner verification"} {
+		if !strings.Contains(en, want) {
+			t.Errorf("delivered worker render missing %q:\n%s", want, en)
 		}
 	}
 }
@@ -986,4 +1012,147 @@ func requireNoTodoReadyQueued(t *testing.T, s *Service, why string) {
 			t.Fatalf("%s: a todo_ready wake for %s is queued", why, g.Todo)
 		}
 	}
+}
+
+// setTodoUserCheckForTest puts a prerequisite into the effective reviewUserCheck state with a fixed round timestamp.
+func setTodoUserCheckForTest(t *testing.T, s *Service, id string, at time.Time) {
+	t.Helper()
+	s.todos.mu.Lock()
+	defer s.todos.mu.Unlock()
+	cur := s.todos.todos[id]
+	if cur == nil {
+		t.Fatalf("todo %s missing", id)
+	}
+	cur.Supervision = &Supervision{State: reviewUserCheck, UpdatedAt: at,
+		Reviews: []TaskReview{{At: at, Verdict: reviewAccepted, UserCheck: true}}}
+	s.todos.todos[id] = cur
+}
+
+func TestTodoDeliveredUserCheckAdvisory(t *testing.T) {
+	ctx := context.Background()
+	roundAt := time.Date(2026, 12, 12, 3, 0, 0, 0, time.UTC)
+
+	t.Run("ordinary after edge emits one supervisor advisory and never starts", func(t *testing.T) {
+		st := &memStore{}
+		s, f := newTodoReadyService(t, st)
+		root := createRequestAndPiece(t, s, "conv1", "Release train", "", "", nil)
+		pre := createRequestAndPiece(t, s, "conv1", "Stats delivered", "", root.ID, nil)
+		dep := createRequestAndPiece(t, s, "conv1", "Follow-up investigation", "Read the stats", root.ID, []string{pre.ID})
+		setTodoUserCheckForTest(t, s, pre.ID, roundAt)
+
+		prereqs, key, err := s.checkTodoDeliveredRound(ctx, todoNow(s, dep.ID))
+		if err != nil || key == "" || len(prereqs) != 1 || prereqs[0].Reason != "user_check" {
+			t.Fatalf("delivered round = %+v %q err=%v", prereqs, key, err)
+		}
+		if want := "delivered:after:" + pre.ID + "@uc:" + pre.ID + "@2026-12-12T03:00:00Z"; key != want {
+			t.Fatalf("delivered key = %q, want %q", key, want)
+		}
+
+		s.evaluateTodoDeliveredDependents(ctx, pre.ID)
+		waitFor(t, "one delivered advisory", func() bool { return len(sendsToConversation(f, "conv1")) == 1 })
+		msg := sendsToConversation(f, "conv1")[0]
+		for _, want := range []string{"signal=todo_ready", dep.ID, pre.ID, pre.Title, "已交付，待用户验收"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("delivered wake missing %q:\n%s", want, msg)
+			}
+		}
+		if len(f.starts) != 0 {
+			t.Fatalf("delivered advisory auto-started agents: %d", len(f.starts))
+		}
+		if after := todoNow(s, dep.ID); after.DoneAt != nil || todoHasActiveAgent(after) {
+			t.Fatalf("dependent was closed or started: %+v", after)
+		}
+
+		// Repeated evaluation and a sweep must not duplicate the advisory.
+		s.evaluateTodoDeliveredDependents(ctx, pre.ID)
+		s.sweepTodoAfterReady(ctx)
+		requireNoTodoReadyQueued(t, s, "duplicate delivered advisory")
+		if got := len(sendsToConversation(f, "conv1")); got != 1 {
+			t.Fatalf("delivered advisory count = %d, want 1", got)
+		}
+	})
+
+	t.Run("request-gated part_of edge stays blocked", func(t *testing.T) {
+		st := &memStore{}
+		s, f := newTodoReadyService(t, st)
+		root := createRequestAndPiece(t, s, "conv1", "Gated request", "", "", nil)
+		s.todos.mu.Lock()
+		rootRow := s.todos.todos[root.ID]
+		rootRow.RequireAcceptedAfter = true
+		s.todos.todos[root.ID] = rootRow
+		s.todos.mu.Unlock()
+		pre := createRequestAndPiece(t, s, "conv1", "Gated prereq", "", root.ID, nil)
+		dep := createRequestAndPiece(t, s, "conv1", "Gated dependent", "", root.ID, []string{pre.ID})
+		setTodoUserCheckForTest(t, s, pre.ID, roundAt)
+
+		if _, key, err := s.checkTodoDeliveredRound(ctx, todoNow(s, dep.ID)); err != nil || key != "" {
+			t.Fatalf("gated edge must not get a delivered advisory: key=%q err=%v", key, err)
+		}
+		s.evaluateTodoDeliveredDependents(ctx, pre.ID)
+		requireNoTodoReadyQueued(t, s, "gated edge emitted delivered advisory")
+		if got := len(sendsToConversation(f, "conv1")); got != 0 {
+			t.Fatalf("gated edge got %d wakes", got)
+		}
+	})
+
+	t.Run("new user_check round rotates the key after rework", func(t *testing.T) {
+		st := &memStore{}
+		s, _ := newTodoReadyService(t, st)
+		root := createRequestAndPiece(t, s, "conv1", "Root", "", "", nil)
+		pre := createRequestAndPiece(t, s, "conv1", "Prereq", "", root.ID, nil)
+		dep := createRequestAndPiece(t, s, "conv1", "Dependent", "", root.ID, []string{pre.ID})
+		setTodoUserCheckForTest(t, s, pre.ID, roundAt)
+		_, first, err := s.checkTodoDeliveredRound(ctx, todoNow(s, dep.ID))
+		if err != nil || first == "" {
+			t.Fatalf("first round err=%v key=%q", err, first)
+		}
+		// Owner rejects and the supervisor accepts a fresh user_check round later.
+		setTodoUserCheckForTest(t, s, pre.ID, roundAt.Add(time.Hour))
+		_, second, err := s.checkTodoDeliveredRound(ctx, todoNow(s, dep.ID))
+		if err != nil || second == "" || second == first {
+			t.Fatalf("re-acceptance must rotate the advisory key: first=%q second=%q err=%v", first, second, err)
+		}
+	})
+
+	t.Run("persistent blocker store stays strict while the advisory fires", func(t *testing.T) {
+		st := newMemBlockerStore()
+		s, f := newTodoReadyService(t, st)
+		root := createRequestAndPiece(t, s, "conv1", "Root", "", "", nil)
+		pre := createRequestAndPiece(t, s, "conv1", "Prereq", "", root.ID, nil)
+		dep := createRequestAndPiece(t, s, "conv1", "Dependent", "", root.ID, []string{pre.ID})
+		setTodoUserCheckForTest(t, s, pre.ID, roundAt)
+		if _, err := st.UpsertTodoBlocker(ctx, db.TodoBlockerRow{
+			ID: "blk_test_delivered", TodoID: dep.ID, Kind: topology.TodoDone, TargetRef: pre.ID,
+			State: db.TodoBlockerStateActive, LegacyAfter: true, CreatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// The strict readiness predicate still sees the active blocker: user_check is not final closure.
+		strict, err := s.readTodoReadiness(ctx, todoNow(s, dep.ID), PlanTask{}, true)
+		if err != nil || strict.ready() {
+			t.Fatalf("strict readiness must stay false under user_check: %+v err=%v", strict, err)
+		}
+
+		// Reconciliation must not resolve the blocker from a user_check observation.
+		if _, err := s.ReconcileTodoBlockers(ctx, pre.ID); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := st.ListTodoBlockersByTodo(ctx, dep.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			if row.Kind == topology.TodoDone && row.State != db.TodoBlockerStateActive {
+				t.Fatalf("user_check must not satisfy the persisted blocker: %+v", row)
+			}
+		}
+
+		// The separate advisory still reaches the supervisor exactly once.
+		s.sweepTodoAfterReady(ctx)
+		waitFor(t, "blocker-store delivered advisory", func() bool { return len(sendsToConversation(f, "conv1")) == 1 })
+		if len(f.starts) != 0 {
+			t.Fatalf("advisory under blocker store auto-started agents: %d", len(f.starts))
+		}
+	})
 }

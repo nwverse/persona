@@ -263,6 +263,17 @@ def model_inheritance():
     for row in catalog["purposes"]:
         yield "ModelPurposeInheritance", row["id"], row["inheritance"]
     yield "ModelPurposeInheritance", "purpose detail", fixture["detail"]["purpose"]["inheritance"]
+    commands = json.loads((FIXTURES / "model-inheritance/commands.json").read_text())
+    for definition, samples in commands.items():
+        for i, sample in enumerate(samples):
+            yield definition, f"commands.json {definition}[{i}]", sample
+
+
+def model_switch_all():
+    commands = json.loads((FIXTURES / "model-switch-all/commands.json").read_text())
+    for definition, samples in commands.items():
+        for i, sample in enumerate(samples):
+            yield definition, f"model-switch-all/commands.json {definition}[{i}]", sample
 
 
 def plan_starts():
@@ -409,6 +420,7 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "integrations-projection.schema.json": integrations_projections, "live-calls.schema.json": live_calls_values,
            "machine-handoff.schema.json": machine_handoffs, "map-tiles.schema.json": map_tiles, "memory-dream.schema.json": memory_dream_statuses, "memory-dream-proposals.schema.json": memory_dream_proposals, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
            "model-inheritance.schema.json": model_inheritance,
+           "model-switch-all.schema.json": model_switch_all,
            "recents.schema.json": recent_setups, "session-clear-support.schema.json": session_clear_support,
            "speech-setup.schema.json": speech_setups,
            "urgent-call.schema.json": urgent_call_values,

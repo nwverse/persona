@@ -1117,7 +1117,10 @@ func TestBackgroundSupervisorModelPurpose(t *testing.T) {
 // A Persona-managed provider only the background supervisor runs on is not deleted underneath it: 409 with the
 // "still used" error naming the use, in the request's language, and nothing changed (#5806).
 func TestProviderOfBackgroundSupervisorIsNotDeleted(t *testing.T) {
-	s, _, _ := modelService(t)
+	s, f, _ := modelService(t)
+	f.mu.Lock()
+	f.launcherList = []proto.Launcher{{Name: "claude", Source: "builtin"}}
+	f.mu.Unlock()
 	ctx := context.Background()
 	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "supervise-only"}}, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "unused"}})
 	if uses, err := s.models().ProviderModelUses(ctx, "launcher.supervise-only"); err != nil || len(uses) != 0 {
