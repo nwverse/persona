@@ -206,7 +206,7 @@ import { ChatActionEntry, TitleSessionActionsMenu } from '../components/SessionR
 import { ConversationHeaderShortcuts, guardConversationLayoutActions, overflowConversationActions, pinnedConversationActions } from '../components/ConversationHeaderShortcuts';
 import { isHubStateKey } from '../core/StorageOwnership';
 import { isHubPageHidden, parseHiddenHubPages } from '../core/HubModules';
-import { arrangeHarmonyNavigationPages, DEFAULT_HARMONY_SIDEBAR_KEYS, harmonySpaceForPageKey, isCanonicalPageHidden } from '../core/SidebarNavigation';
+import { harmonySpaceForPageKey, isCanonicalPageHidden } from '../core/SidebarNavigation';
 import type {
   AgentStartBlocker,
   NewAgentLauncherMeta,
@@ -4236,8 +4236,7 @@ struct Index {
       if (kind === 'applications') return this.applications.visible;
       return true;
     });
-    const arranged = arrangeHarmonyNavigationPages(gated, this.model.sidebarPagesConfig(), parseHiddenHubPages(this.model.sidebarConfig));
-    return arranged.shownSpaces;
+    return this.model.arrangedSidebarSpaces(gated);
   }
 
   @Builder spacesContent() {

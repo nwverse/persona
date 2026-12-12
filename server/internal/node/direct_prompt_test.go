@@ -105,7 +105,7 @@ func (n *Node) claudeAssistantMCPAndToolsWith(id, cwd string, legacyMCP bool, to
 	return flags
 }
 
-// Only the main conversation takes the direct launch; a side chat, the background supervisor and a leader do not.
+// The main conversation and a direction leader take the direct launch; a side chat and the background supervisor do not.
 func TestDirectPromptRole(t *testing.T) {
 	for _, tc := range []struct {
 		main bool
@@ -113,7 +113,7 @@ func TestDirectPromptRole(t *testing.T) {
 		want bool
 	}{
 		{true, assistantwire.SupervisionRoleMain, true},
-		{false, assistantwire.SupervisionRoleLeader, false},
+		{false, assistantwire.SupervisionRoleLeader, true},
 		{false, assistantwire.SupervisionRoleSide, false},
 		{false, assistantwire.SupervisionRoleBackground, false},
 		{false, assistantwire.SupervisionRoleNone, false},

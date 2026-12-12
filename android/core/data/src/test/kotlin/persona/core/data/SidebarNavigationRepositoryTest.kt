@@ -25,6 +25,7 @@ import persona.core.contracts.api.NavigationFetchResult
 import persona.core.contracts.api.NavigationPreferencesApi
 import persona.core.contracts.api.NavigationSaveResult
 import persona.core.contracts.api.NavigationSyncStatus
+import persona.core.contracts.api.NavigationWire
 import persona.core.contracts.api.SidebarPageGroup
 import persona.core.contracts.api.SidebarPrefs
 import java.io.IOException
@@ -62,6 +63,35 @@ class SidebarNavigationRepositoryTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test fun maskOnlyFetchPushAndClearSurvivePageEditsResetAndRestart() = withScope { scope ->
+        val disk = ListSnapshotStore(temporary.newFolder())
+        val conn = FakeConnection()
+        val api = FakeNavigationApi(fetch = { NavigationFetchResult.Loaded(null, listOf("inbox")) })
+        val repo = SidebarNavigationRepository(api, conn, scope, disk)
+        withTimeout(5000) { repo.state.first { it.syncStatus == NavigationSyncStatus.Synced } }
+        assertEquals(listOf("inbox"), repo.state.value.sidebarOmitted)
+        assertTrue(api.puts.isEmpty())
+        withTimeout(5000) { conn.events.subscriptionCount.first { it > 0 } }
+        val pages = SidebarPrefs.parse("""{"shown":["inbox"],"future":true}""")
+        conn.events.emit(NavigationEvent(pages = pages))
+        withTimeout(5000) { repo.state.first { it.prefs == pages } }
+        assertEquals(listOf("inbox"), repo.state.value.sidebarOmitted)
+        assertTrue(repo.reset())
+        assertEquals(SidebarPrefs.parse("""{"future":true}"""), api.puts.single())
+        assertEquals(listOf("inbox"), repo.state.value.sidebarOmitted)
+        val edited = pages.copy(hidden = listOf("kb"))
+        assertTrue(repo.update(edited))
+        conn.events.emit(NavigationEvent(NavigationWire.decode("""{"sidebar_omitted":["settings","kb"]}""")))
+        withTimeout(5000) { repo.state.first { it.sidebarOmitted == listOf("kb") } }
+        val offline = SidebarNavigationRepository(null, null, scope, disk)
+        offline.refresh()
+        assertEquals(edited, offline.state.value.prefs)
+        assertEquals(listOf("kb"), offline.state.value.sidebarOmitted)
+        conn.events.emit(NavigationEvent(NavigationWire.decode("""{"sidebar_omitted":[]}""")))
+        withTimeout(5000) { repo.state.first { it.sidebarOmitted.isEmpty() } }
+        assertEquals(edited, repo.state.value.prefs)
     }
 
     @Test fun restoresCachedPrefsOnStartupAndSyncsFromHubAndWebSocketPush() = withScope { scope ->
@@ -258,10 +288,15 @@ class SidebarNavigationRepositoryTest {
 
         // Reconnect hello retries pending upload rather than overwriting with stale remote state.
         withTimeout(5000) { conn.events.subscriptionCount.first { it > 0 } }
+        conn.events.emit(NavigationEvent(NavigationWire.decode("""{"pages":{},"sidebar_omitted":["inbox"]}""")))
+        withTimeout(5000) { repo.state.first { it.sidebarOmitted == listOf("inbox") } }
+        assertEquals(edited, repo.state.value.prefs)
+        assertEquals(NavigationSyncStatus.Error, repo.state.value.syncStatus)
         failWrite = false
         conn.events.emit(Hello(hubId = "test-hub", resumed = false))
         withTimeout(5000) { repo.state.first { it.syncStatus == NavigationSyncStatus.Synced } }
         assertEquals(edited, repo.state.value.prefs)
+        assertEquals(listOf("inbox"), repo.state.value.sidebarOmitted)
         assertEquals(NavigationSyncStatus.Synced, repo.state.value.syncStatus)
         assertEquals(2, api.puts.size)
     }

@@ -44,6 +44,16 @@ func ManagerEntry(key string, actions []string) assistantwire.Setting {
 
 var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 	return map[string]assistantwire.Setting{
+		"web.fonts.sans": {
+			Title: "Shared Web interface font",
+			About: "Interface font in Appearance. The serif preset affects reading text only. Browser-specific overrides take precedence.",
+			Value: `{"preset":"jetbrains"} (choose one of ` + strings.Join(assistantwire.WebFontPresets("sans"), ", ") + `) or {"preset":"custom","family":"installed name"}`,
+		},
+		"web.fonts.mono": {
+			Title: "Shared Web code font",
+			About: "Code font in Appearance. Browser-specific overrides take precedence. Reopen terminals for the new font.",
+			Value: `{"preset":"jetbrains"} (choose one of ` + strings.Join(assistantwire.WebFontPresets("mono"), ", ") + `) or {"preset":"custom","family":"installed name"}`,
+		},
 		"assistant.wait_until": {
 			Title: "Let Agents wait for external results",
 			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
@@ -151,9 +161,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_direct"),
 			About: "Only has an effect while assistant.orchestration_policy is autonomous, where unset means on: the main conversation gets the direct prompt " +
 				"(a minimal instruction file, a short pointer to its supervision policy, which is kept in a file beside the instructions, and each turn's " +
-				"context cut to the time and what needs the owner; the rest comes from tools and the persona-work skill). Store false to keep the standard " +
-				"prompt under autonomous. Under guided the standard prompt always applies, whatever is stored. The main conversation changes prompt when it " +
-				"next restarts while idle. get shows the effective value, its source and the stored value; set changes the stored value",
+				"context cut to the time and what needs the owner; the rest comes from tools and the persona-work skill). Direction leaders get the direct " +
+				"per-turn context too (their role, the time, what needs the owner, and the owner's rulebooks and decisions) while their complete " +
+				"supervision policy and direction notes stay in their system prompt. Store false to keep the standard " +
+				"prompt under autonomous. Under guided the standard prompt always applies, whatever is stored. The main conversation and the leaders change prompt when they " +
+				"next restart while idle. get shows the effective value, its source and the stored value; set changes the stored value",
 			Value: "true or false (unset: on under autonomous)",
 		},
 		PromptWorkerSlimKey: {
@@ -972,6 +984,8 @@ func DirectionAutoReviewPolicyID(key string) (string, bool) {
 
 // CardTitleKeys maps static persona_settings keys to assistant-settings_tool i18n title keys.
 var CardTitleKeys = map[string]string{
+	"web.fonts.sans":                                "title_web_sans",
+	"web.fonts.mono":                                "title_web_mono",
 	AgentNotesDispatchKey:                           "title_agent_notes_dispatch",
 	AgentNotesDispatchBytesKey:                      "title_agent_notes_dispatch_bytes",
 	AgentBackgroundSearchKey:                        "title_agent_background_search",
