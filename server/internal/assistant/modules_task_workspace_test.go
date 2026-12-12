@@ -207,11 +207,15 @@ func TestTaskWorkspaceBoardPostgres(t *testing.T) {
 		t.Fatal("board reads changed the legacy list or its revision")
 	}
 	stale := read(t, "?stale=true")
-	setSettings(t, e.s, func(v *Settings) { v.TodosV2 = new(false) })
-	if got := read(t, "?stale=true"); !reflect.DeepEqual(got, stale) {
-		t.Fatalf("module board changed with a saved To-dos v2 opt-out: got %+v, want %+v", got, stale)
+	for _, enabled := range []bool{false, true} {
+		setSettings(t, e.s, func(settings *Settings) { settings.TodosV2 = &enabled })
+		if got := read(t, ""); !reflect.DeepEqual(got, board) {
+			t.Errorf("board with saved todos_v2=%t differs from the unset projection: got %+v, want %+v", enabled, got, board)
+		}
+		if got := read(t, "?stale=true"); !reflect.DeepEqual(got, stale) {
+			t.Errorf("stale board with saved todos_v2=%t differs from the unset projection: got %+v, want %+v", enabled, got, stale)
+		}
 	}
-
 }
 
 func TestTaskWorkspaceBoardRepositoryUnionPostgres(t *testing.T) {
