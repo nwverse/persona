@@ -95,7 +95,8 @@ func RenderKBGetTool(
 		bodyLimit = min(bodyLimit, tokens*8/5)
 	}
 	if len(out) > bodyLimit {
-		if bodyLimit <= 0 {
+		// Keep the original page if the index would crowd out the transcript.
+		if bodyLimit < 256 {
 			return out, nil
 		}
 		path := d.Path
@@ -143,12 +144,10 @@ func prepareRecordingPlan(
 			return nil, err
 		}
 		text := strings.Join(lines, "\n")
+		// An explicit prefix cap applies to selected lines, never to the empty-window notice.
 		if text == "" {
 			text = fmt.Sprintf("[no transcript lines in from=%q to=%q; times use the recording's local clock]", from, to)
-		}
-		// Without an explicit recent_chars the window selects from the complete retained transcript; max_bytes, the
-		// token ceiling and offset/limit still bound the answer. An explicit recent_chars keeps its old hard prefix.
-		if explicitRecent {
+		} else if explicitRecent {
 			if recentChars <= 0 {
 				text = ""
 			} else {

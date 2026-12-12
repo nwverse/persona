@@ -272,3 +272,41 @@ func TestKBGetRecordingIndexFitsTokenCeiling(t *testing.T) {
 		t.Fatalf("token-bound index missing or oversized (%d tokens, %v)", EstTokens(out), err)
 	}
 }
+
+func TestKBGetRecordingEmptyWindowKeepsNotice(t *testing.T) {
+	e := newWindowTestEngine(t)
+	start := time.Date(2030, 1, 2, 10, 0, 0, 0, time.UTC)
+	putWindowTestRecording(t, e, start, []kb.RecordingSegment{{Start: 1, End: 2, Text: "Outside"}})
+	for _, recent := range []int{0, 1} {
+		out, err := renderWindowTestTool(e, "messages", "11:00", "12:00", &recent, 0, 0, 0)
+		const notice = `[no transcript lines in from="11:00" to="12:00"; times use the recording's local clock]`
+		if err != nil || !strings.Contains(out, notice) || strings.Contains(out, "Outside") {
+			t.Fatalf("empty window with recent_chars=%d returned %q, %v", recent, out, err)
+		}
+	}
+}
+
+func TestKBGetRecordingSmallBudgetKeepsBodyInsteadOfIndex(t *testing.T) {
+	e := newWindowTestEngine(t)
+	start := time.Date(2030, 1, 2, 0, 0, 0, 0, time.UTC)
+	var segments []kb.RecordingSegment
+	for hour := 0; hour < 20; hour++ {
+		at := float64(hour * 3600)
+		segments = append(segments, kb.RecordingSegment{Start: at, End: at + 1, Text: strings.Repeat("sample ", 20)})
+	}
+	putWindowTestRecording(t, e, start, segments)
+	d, err := e.Get(kb.KindRecording, windowTestRecordingID, kbGetDefaultRecentChars)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const budget = 1024
+	plan := recordingPlan{rec: kb.Recording{StartedAt: start}, zone: time.UTC}
+	if left := budget - len(plan.hourFooter(d)); left <= 0 || left >= 256 {
+		t.Fatalf("fixture leaves %d bytes for the body, want 1 to 255", left)
+	}
+	want := RenderKBGetBounded(e, kb.KindRecording, d, "messages", 0, budget, 0, time.UTC, i18n.En, "", nil, nil, nil)
+	out, err := renderWindowTestTool(e, "messages", "", "", nil, 0, budget, 0)
+	if err != nil || out != want || !strings.Contains(out, "sample") {
+		t.Fatalf("small budget should preserve the original transcript page, got %q, %v", out, err)
+	}
+}
