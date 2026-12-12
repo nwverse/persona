@@ -3851,3 +3851,7 @@ Live Activity for calls: the Dynamic Island there is the system's call, not an a
   reached up under the status bar, yet the words under it started a status bar's height lower, leaving a gap. Give the stack
   a clear slot of the banner's height and draw the banner as that slot's `background`, ignoring the top safe area.
 - Both showed only in a screenshot; the layout tests passed. Look at each mode before calling a layout done.
+- **`accessibilityHidden(true)` did not hide a SwiftUI `Button` drawn at opacity 0 inside an overlaid `ZStack`.** The round
+  head hidden under the video stayed a second "Interrupt Voice" button beside the box's own (the real-path UI test's tap
+  found two). What held: one element decided with the pictures over the whole box, the box's contents hidden as a whole,
+  and the inner button losing its button trait (`accessibilityRemoveTraits(.isButton)`) and taking its own identifier.
