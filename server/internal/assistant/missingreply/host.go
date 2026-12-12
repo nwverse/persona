@@ -12,26 +12,24 @@ package missingreply
 
 import (
 	"context"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Host is what the recovery takes from the rest of the assistant: the platform's base, and what it asks of the other
-// parts in its own words (docs/server/architecture.md "The assistant root package"). The root's missing_reply.go
-// implements it.
+// Host is what the recovery takes from the rest of the assistant: the platform's base, the session lookup (its
+// DecoratedSession, for the conversation a recheck looks at again), and what it asks of the other parts in its own
+// words (docs/server/architecture.md "The assistant root package"). The root's missing_reply.go implements it.
 type Host interface {
 	platform.Base
+	platform.SessionLookup
 
 	// AfterSettle runs settled for machine's conversation sid once its turn stayed still, on a timer.
 	AfterSettle(ctx context.Context, settled func(context.Context, string, string), machine string, sid string)
 	// AppendFeedOnce writes a line with this id to conversation's feed, once whoever writes it and however often; fresh
 	// is false when the feed has it already.
 	AppendFeedOnce(ctx context.Context, id string, conversation string, kind string, ref string, body any) (bool, error)
-	// DecoratedSession is machine's session sid with the assistant's decorations on it; false when there is none.
-	DecoratedSession(machine string, sid string) (proto.Session, bool)
 	// HeldBy is the card that holds machine's conversation session's turn; nil when none does.
 	HeldBy(ctx context.Context, machine string, session string) *proto.Interaction
 	// HistorySource reads a conversation's history (method, a device method such as
@@ -52,12 +50,7 @@ type Host interface {
 // the store, and the in-memory record of the owner's sends is the Host's), so the root makes one on each use.
 type Component struct {
 	host Host
-	// ownerTurnMax is the relay's longest owner turn: an input recorded longer ago than that is no candidate for a
-	// recheck.
-	ownerTurnMax time.Duration
 }
 
-// New is the recovery on h; ownerTurnMax bounds how old a recorded input Recheck still looks at.
-func New(h Host, ownerTurnMax time.Duration) *Component {
-	return &Component{host: h, ownerTurnMax: ownerTurnMax}
-}
+// New is the recovery on h.
+func New(h Host) *Component { return &Component{host: h} }

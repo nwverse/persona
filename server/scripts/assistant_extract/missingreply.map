@@ -24,12 +24,15 @@
 #   the record of the owner's sends (secret_handoff.go, start.go and two root tests use it; the moved code does not).
 #   Its declaration stays in the root's missing_reply.go, byte for byte, and the component keeps no copy of it.
 # - The generated zzmissingreply_wire.go becomes the root's missing_reply.go, so the root gains no file name:
-#   firstReplySendID, the accessor, the three forwarders and the adapter missingReplyHost over platform.Base with the
-#   Service in a field.
+#   firstReplySendID, the accessor, the three forwarders and the adapter missingReplyHost over platform.Base and
+#   platform.SessionLookup with the Service in a field.
+# - The Host embeds platform.SessionLookup for the decorated session, as availability, infotag and convattention do,
+#   rather than declaring DecoratedSession itself.
 # - s.humanSent.claimReply (the in-memory record of the owner's sends, a root type) becomes the Host's ClaimReply,
 #   narrowed to the one method the recovery calls, so no root type is in the Host.
-# - relay_drain.go's ownerTurnMax, which the relay keeps using and a root test helper changes, is handed to New (the
-#   accessor reads it at each use), not copied: the ident line below.
+# - relay_drain.go's ownerTurnMax, which the relay keeps using and a root test helper changes, is not copied: the
+#   ident line below keeps the name, and Recheck takes it as a parameter, which the root's forwarder passes when the
+#   recheck runs, where the code read it.
 # - The import of todo/runtime is named todoruntime.
 # - recheckMissingReply, the settled callback, is the component's own method; the root's
 #   TestMissingReplyOnFirstInventoryAfterRestart runs it through hooks.go's RecheckSession.
@@ -37,14 +40,15 @@
 #   doc comments on Stopped and RememberInput, which had none.
 # - card_wake.go calls missingreply.Stopped itself (the rewrite's edit, kept).
 # - missingreply/missing_reply_test.go (new) tests the exchange, the final reply's check, the durable claim and the
-#   input's currency on a fake Host over platformtest.FakeBase.
+#   input's currency, the recheck's bound, and a recovery left alone while a card holds the turn or the relay queue
+#   holds a message, on a fake Host over platformtest.FakeBase.
 #
 # What stays in the root, and why: missing_reply.go, the side described above, which keeps the file's name;
 # missing_reply_test.go (above). The debt: the three forwarders, until spawned.go, start.go and fleet_sessions.go call
 # s.missingReply() themselves.
 
-# The relay's owner turn cap, handed to New.
-ident ownerTurnMax c.ownerTurnMax
+# The relay's owner turn cap, Recheck's parameter (a hand edit adds it).
+ident ownerTurnMax ownerTurnMax
 
 # Root functions the set calls, reached in the packages they forward to.
 ident backgroundRunning runtime.BackgroundRunning github.com/nwverse/persona/server/internal/assistant/todo/runtime

@@ -2357,14 +2357,15 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `missing_reply_input.go` moved with the codemod (`server/scripts/assistant_extract/missingreply.map` has the replay
   command and the hand edits). It holds no state, so the root makes it at each use through `s.missingReply()` and the
   `Service` gains no field; `relay_drain.go`'s `ownerTurnMax`, the bound on how old an input the recheck looks at, is
-  handed to `New`. The root keeps `missing_reply.go` for its side: `firstReplySendID`, the ledger key of a first
+  handed to `Recheck`. The root keeps `missing_reply.go` for its side: `firstReplySendID`, the ledger key of a first
   message, which the record of the owner's sends uses (`secret_handoff.go`, `start.go`); the accessor; the `Host`
-  over `platform.Base` (beyond it, the settled-turn timer, the feed's once-only write, a decorated session, the card
-  that holds a turn, the history read, the relay queue's length, a message's params, and the one claim of the
+  over `platform.Base` and `platform.SessionLookup` (beyond them, the settled-turn timer, the feed's once-only write,
+  the card that holds a turn, the history read, the relay queue's length, a message's params, and the one claim of the
   in-memory record of the owner's sends it makes); and one-line forwarders for `spawned.go`, `start.go` and
   `fleet_sessions.go`. `card_wake.go` calls `missingreply.Stopped` itself. The root's `missing_reply_test.go` runs the
   recovery on a whole `Service` and runs one conversation's recheck through `hooks.go`; the exchange, the final reply's
-  check and the durable claim are the component's own tests, on a `platformtest.FakeBase`.
+  check, the durable claim and a recovery left alone while a card holds the turn or the relay queue holds a message
+  are the component's own tests, on a `platformtest.FakeBase`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

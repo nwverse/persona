@@ -17,12 +17,19 @@ import (
 )
 
 // fakeHost is the recovery's Host on a platformtest.FakeBase, whose MemStore keeps the recorded inputs. ClaimReply
-// answers claim and counts its calls; AfterSettle records the conversations it would recheck.
+// answers claim and counts its calls; AfterSettle records the conversations it would recheck. HistorySource answers
+// page as the turn's transcript (none fails), HeldBy held and QueuedFor queued; SendParams counts the messages the
+// recovery would write, and AppendFeedOnce records the notices' ids.
 type fakeHost struct {
 	*platformtest.FakeBase
 	claim   bool
 	claims  int
 	settled []string
+	page    []proto.Item
+	held    *proto.Interaction
+	queued  int
+	sends   int
+	feed    []string
 }
 
 var _ Host = (*fakeHost)(nil)
@@ -30,16 +37,25 @@ var _ Host = (*fakeHost)(nil)
 func (h *fakeHost) AfterSettle(_ context.Context, _ func(context.Context, string, string), machine, sid string) {
 	h.settled = append(h.settled, machine+"/"+sid)
 }
-func (h *fakeHost) AppendFeedOnce(context.Context, string, string, string, string, any) (bool, error) {
-	return false, errors.New("no feed in this test")
+func (h *fakeHost) AppendFeedOnce(_ context.Context, id, _, _, _ string, _ any) (bool, error) {
+	h.feed = append(h.feed, id)
+	return true, nil
 }
-func (h *fakeHost) HeldBy(context.Context, string, string) *proto.Interaction { return nil }
-func (h *fakeHost) HistorySource(context.Context, string, string, any, any) error {
-	return errors.New("no history in this test")
+func (h *fakeHost) HeldBy(context.Context, string, string) *proto.Interaction { return h.held }
+func (h *fakeHost) HistorySource(_ context.Context, _, _ string, _, out any) error {
+	if h.page == nil {
+		return errors.New("no history in this test")
+	}
+	raw, err := json.Marshal(map[string]any{"items": h.page, "has_more": false})
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, out)
 }
-func (h *fakeHost) QueuedFor(string) int { return 0 }
-func (h *fakeHost) SendParams(context.Context, assistantwire.SendParams) (map[string]any, error) {
-	return nil, errors.New("no sends in this test")
+func (h *fakeHost) QueuedFor(string) int { return h.queued }
+func (h *fakeHost) SendParams(_ context.Context, p assistantwire.SendParams) (map[string]any, error) {
+	h.sends++
+	return map[string]any{"session_id": p.SessionID}, nil
 }
 func (h *fakeHost) ClaimReply(string, proto.Item) bool {
 	h.claims++
@@ -48,7 +64,7 @@ func (h *fakeHost) ClaimReply(string, proto.Item) bool {
 
 func newFake(t *testing.T) (*Component, *fakeHost) {
 	h := &fakeHost{FakeBase: platformtest.NewBase(t)}
-	return New(h, 30*time.Minute), h
+	return New(h), h
 }
 
 func TestMissingReplyExchange(t *testing.T) {
@@ -228,8 +244,57 @@ func TestRecheckTakesRecentInputs(t *testing.T) {
 	c.RememberInput(ctx, "server", "recent", "app-1", now)
 	c.RememberInput(ctx, "server", "old", "app-2", now.Add(-31*time.Minute))
 	c.RememberInput(ctx, "laptop", "elsewhere", "app-3", now)
-	c.Recheck(ctx, "server", []proto.Session{{SessionID: "recent"}, {SessionID: "old"}, {SessionID: "unrecorded"}, {SessionID: "elsewhere"}})
+	c.Recheck(ctx, "server", []proto.Session{{SessionID: "recent"}, {SessionID: "old"}, {SessionID: "unrecorded"}, {SessionID: "elsewhere"}},
+		30*time.Minute)
 	if !slices.Equal(h.settled, []string{"server/recent"}) {
 		t.Fatalf("rechecked %v, want only server/recent", h.settled)
+	}
+}
+
+// A settled turn with only tools after the owner's recorded input is asked once to answer again; while a card holds the
+// turn or the relay queue holds a message for the conversation, the turn is not over, and the recovery writes nothing,
+// asks nothing and leaves the input unclaimed.
+func TestRecoverLeavesAHeldOrQueuedTurn(t *testing.T) {
+	const machine, sid = "server", "main-chat"
+	owner := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Summarize today's usage.", ClientMsgID: "app-1"}
+	tool := proto.Item{ID: "t2#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tool", ToolName: "Bash"}
+	result := proto.Item{ID: "r3#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool", Text: "24 requests"}
+	for _, tc := range []struct {
+		name   string
+		held   *proto.Interaction
+		queued int
+		asked  bool
+	}{
+		{name: "nothing holds the turn", asked: true},
+		{name: "a card holds the turn", held: &proto.Interaction{}},
+		{name: "the relay queue holds a message", queued: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			c, h := newFake(t)
+			h.page, h.held, h.queued = []proto.Item{owner, tool, result}, tc.held, tc.queued
+			var calls []string
+			h.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+				calls = append(calls, method)
+				return nil, nil
+			})
+			c.RememberInput(ctx, machine, sid, owner.ClientMsgID, time.Now())
+			c.Recover(ctx, machine, proto.Session{SessionID: sid, Status: proto.StatusIdle})
+			want := 0
+			if tc.asked {
+				want = 1
+			}
+			if h.sends != want || len(calls) != want || len(h.feed) != 0 {
+				t.Fatalf("messages %d, calls %v, notices %v; want %d message, %d call, no notice", h.sends, calls, h.feed, want, want)
+			}
+			if tc.asked && calls[0] != assistantwire.DeviceAssistantAnswerAgain {
+				t.Fatalf("called %q, want %q", calls[0], assistantwire.DeviceAssistantAnswerAgain)
+			}
+			raw, _ := h.MemStore().Raw(replyInputPrefix + machine + "/" + sid)
+			var rec replyInput
+			if err := json.Unmarshal(raw, &rec); err != nil || rec.Attempted != tc.asked {
+				t.Fatalf("record = %s (%v), want attempted %v", raw, err, tc.asked)
+			}
+		})
 	}
 }

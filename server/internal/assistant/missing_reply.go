@@ -20,9 +20,9 @@ const firstReplySendID = assistantwire.FirstMessageIDPrefix + "answer-again"
 
 // missingReply is the Service's missing reply recovery (internal/assistant/missingreply). It holds no state of its own
 // (the inputs it arbitrates are settings), so each use makes it on the Service, a Service a test builds as a literal
-// too; it reads relay_drain.go's ownerTurnMax, which a test may change, then.
+// too.
 func (s *Service) missingReply() *missingreply.Component {
-	return missingreply.New(missingReplyHost{s, s}, ownerTurnMax)
+	return missingreply.New(missingReplyHost{s, s, s})
 }
 
 // recoverMissingReply looks at machine's settled conversation sess for a reply its turn left out (spawned.go).
@@ -35,14 +35,16 @@ func (s *Service) rememberReplyInput(ctx context.Context, machine, sid, id strin
 	s.missingReply().RememberInput(ctx, machine, sid, id, received)
 }
 
-// recheckMissingReplies looks again at machine's conversations with a recent recorded input (fleet_sessions.go).
+// recheckMissingReplies looks again at machine's conversations with a recent recorded input (fleet_sessions.go): one
+// recorded within relay_drain.go's ownerTurnMax, which a test may change, read here as the recheck always did.
 func (s *Service) recheckMissingReplies(ctx context.Context, machine string, list []proto.Session) {
-	s.missingReply().Recheck(ctx, machine, list)
+	s.missingReply().Recheck(ctx, machine, list, ownerTurnMax)
 }
 
 // missingReplyHost is the recovery's Host: the Service it forwards to, held in a field (platform_host.go says why).
 type missingReplyHost struct {
 	platform.Base
+	platform.SessionLookup
 	s *Service
 }
 
@@ -54,10 +56,6 @@ func (h missingReplyHost) AfterSettle(ctx context.Context, settled func(context.
 
 func (h missingReplyHost) AppendFeedOnce(ctx context.Context, id, conversation, kind, ref string, body any) (bool, error) {
 	return h.s.appendFeedOnce(ctx, id, conversation, kind, ref, body)
-}
-
-func (h missingReplyHost) DecoratedSession(machine, sid string) (proto.Session, bool) {
-	return h.s.decoratedSession(machine, sid)
 }
 
 func (h missingReplyHost) HeldBy(ctx context.Context, machine, session string) *proto.Interaction {

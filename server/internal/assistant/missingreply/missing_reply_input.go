@@ -93,8 +93,9 @@ func (c *Component) replyInputCurrent(ctx context.Context, machine, sid string, 
 }
 
 // Recheck covers a manager that comes up after a node stopped
-// reporting a live owner turn. Only recent recorded inputs are candidates.
-func (c *Component) Recheck(ctx context.Context, machine string, list []proto.Session) {
+// reporting a live owner turn. Only recent recorded inputs are candidates: ownerTurnMax is the relay's
+// longest owner turn, and an input recorded longer ago than that is none.
+func (c *Component) Recheck(ctx context.Context, machine string, list []proto.Session, ownerTurnMax time.Duration) {
 	st, ok := c.host.Store().(models.SettingsPrefixStore)
 	if !ok {
 		return
@@ -107,7 +108,7 @@ func (c *Component) Recheck(ctx context.Context, machine string, list []proto.Se
 	for _, row := range list {
 		raw := records[prefix+row.SessionID]
 		var input replyInput
-		if len(raw) == 0 || json.Unmarshal(raw, &input) != nil || time.Since(input.At) > c.ownerTurnMax {
+		if len(raw) == 0 || json.Unmarshal(raw, &input) != nil || time.Since(input.At) > ownerTurnMax {
 			continue
 		}
 		c.host.AfterSettle(ctx, c.recheckMissingReply, machine, row.SessionID)
