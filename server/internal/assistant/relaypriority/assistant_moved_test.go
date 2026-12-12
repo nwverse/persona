@@ -10,8 +10,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Autopull keeps its own copy of the stop causes a cold start for a message refuses (the autopull package cannot
-// import this one). Whatever a2aStopped refuses, autopull must refuse too.
+// Autopull keeps its own copy of the stop causes a cold start for a message refuses. Whatever
+// relaypriority.A2AStopped refuses, autopull must refuse too.
 func TestAutopullWakeRefusesEveryStopA2ARefuses(t *testing.T) {
 	causes := []proto.StopCause{
 		proto.StopUnknown, proto.StopUser, proto.StopIdle, proto.StopTaskCompleted, proto.StopRestart, proto.StopExit,
@@ -26,10 +26,10 @@ func TestAutopullWakeRefusesEveryStopA2ARefuses(t *testing.T) {
 		}
 		refused++
 		if autopull.SessionWakeable(c) || !autopull.StopBarsWake(c) {
-			t.Errorf("stop cause %q: a2aStopped refuses it, so autopull must not wake it", cause)
+			t.Errorf("stop cause %q: relaypriority.A2AStopped refuses it, so autopull must not wake it", cause)
 		}
 	}
 	if refused != 4 {
-		t.Fatalf("a2aStopped refused %d stop causes, want the four this test was written against", refused)
+		t.Fatalf("relaypriority.A2AStopped refused %d stop causes, want the four this test was written against", refused)
 	}
 }
