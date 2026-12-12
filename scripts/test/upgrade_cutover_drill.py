@@ -60,7 +60,7 @@ class DrillError(Exception):
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--scenario", choices=("all", *SCENARIOS, "client-compat"), default="all",
-                        help="client-compat is opt-in: requires v0.16.0, web/npm ci and Chromium (CHROME_BIN); "
+                        help="client-compat is opt-in: requires v0.16.0, npm ci in web/ and Chromium (CHROME_BIN); "
                              "waits for the real 15-minute confirmation expiry and Watchdog rollback")
     parser.add_argument("--from-bin", type=Path, help="trusted predecessor personad release binary")
     parser.add_argument("--to-bin", type=Path,
@@ -952,13 +952,17 @@ class Lab:
         app = self.client("new-on-previous", 2)
         hello = self.events("new-on-previous")[0]
         self.read_write()
-        require(hello["server_version"] == PREVIOUS and hello["protocol"] == 1 and "min_client_protocol" not in hello,
+        frozen = self.wire["app.hello"]
+        require(hello["server_version"] == PREVIOUS and hello["protocol"] == frozen["protocol"]
+                and "min_client_protocol" not in hello,
                 "N-1 hello without optional admission metadata")
         require(finish_command(self.open_tab(hello), 60) == 0, "Web capability check on v0.16.0")
-        check(self.api(READ_SETTINGS) == self.wire["app.read_settings"],
-              "E1: protocol 2 / minimum 1 on v0.16.0, core read/write and absent feature disabled")
+        check(self.api(READ_SETTINGS) == self.wire["app.read_settings"]
+              and self.api(UPDATE, {"now": True}, expect=409) == self.wire["app.update_conflict"],
+              "E1: protocol 2 / minimum 1 on v0.16.0, core read/write, frozen 409 and absent feature disabled")
         stop_process(app)
         self.api("/api/v1/assistant", {"notes": "N-1 notes", "timezone": "UTC"}, method="PUT")
+        self.release(releases)
         self.api(UPDATE + "/check", {})
         self.api(UPDATE, {"now": True})
         self.connected(self.new, self.new)
@@ -1020,6 +1024,7 @@ class Lab:
     def renew_confirmation(self, names):
         refused = self.api(UPDATE, {}, expect=409)
         proof = warning(refused, names)
+        emit(phase="confirmation_expiry", status="WAIT", seconds=901)
         with timing("confirmation_expiry", scenario=self.scenario):
             time.sleep(15 * 60 + 1)
         renewed = self.api(UPDATE, {"now": True, "confirm_client_compat": proof}, expect=409)
@@ -1040,7 +1045,7 @@ class Lab:
         live = wait("live public warning", lambda: warned("live"))
         replay = self.client("replay", 2, cursor=self.events("live")[0])
         missed = wait("replayed public warning", lambda: warned("replay"))
-        private = [device["token"], device["id"], device["name"], "1.4.7", proof, "affected_clients",
+        private = [self.token, self.password, device["token"], device["id"], device["name"], "1.4.7", proof, "affected_clients",
                    "confirm_client_compat", "credential_id"]
         check(self.events("replay")[0]["resumed"] and live[0]["event_seq"] == missed[0]["event_seq"]
               and all(public_event(event, private) for event in updates("live") + updates("replay"))
@@ -1053,8 +1058,11 @@ class Lab:
         hello = self.events("admitted")[0]
         require(hello["min_client_protocol"] == 2 and hello["server_version"] == self.new["version"], "C WS admission")
         self.read_write()
-        wait("replayable business event", lambda: any(event.get("type") == "read_settings"
-                                                      for event in self.events("admitted")))
+
+        def changes():
+            return [event for event in self.events("admitted") if event.get("type") == "read_settings"]
+
+        delivered = wait("replayable business event", changes)
         self.client("denied", 1, cursor=hello, reject=True)
         check(rejection(self.events("denied"), self.new),
               "E6: six-field diagnostic hello, app_too_old, close 1008; no subscription or queued replay")
@@ -1064,8 +1072,9 @@ class Lab:
         for method, body in (("GET", None), ("PUT", {"manual": attempted})):
             refused = self.api(READ_SETTINGS, body, method=method, protocol=1, expect=409)
             require(refused["code"] == "app_too_old", "business admission refusal")
-        check(before and self.sql("hub", query) == before and self.api(READ_SETTINGS)["manual"] != attempted,
-              "E7: protocol-1 GET and PUT denied; PostgreSQL xmin, value and updated_at unchanged")
+        check(before and self.sql("hub", query) == before and self.api(READ_SETTINGS)["manual"] != attempted
+              and changes() == delivered,
+              "E7: protocol-1 GET and PUT denied; PostgreSQL xmin, value and updated_at unchanged, no business event")
         apk = self.home / "apps/android"
         apk.mkdir(parents=True, exist_ok=True)
         payload = secrets.token_bytes(128)
@@ -1078,7 +1087,7 @@ class Lab:
               and self.api(download, protocol=1, raw=True) == payload, "E7: auth, diagnostics and APK bytes accessible")
         (self.directory / "tab-resume").touch()
         check(finish_command(tab, 60) == 0 and b"tab.js" in self.api("/", protocol=1, raw=True)
-              and before == self.sql("hub", query),
+              and before == self.sql("hub", query) and changes() == delivered,
               "E8: new socket and writes work; Chromium tab open across B -> C stopped writes, kept draft and offered reload")
         stop_process(current)
 
@@ -1159,7 +1168,7 @@ class Lab:
         for label, patch in (("ordinary", {}), ("atomic", {"todos_v2_digest_window_minutes": 60})):
             self.api(path, {"notes": label, **patch}, method="PUT")
             after = saved()
-            check(after["notes"] == label and future.items() <= after.items(),
+            check(after["notes"] == label and after["timezone"] == "UTC" and future.items() <= after.items(),
                   f"E10: {label} profile save preserved unknown nested, null, false and large integer values")
         require(self.api(path)["todos_v2_digest_window_minutes"] == 60, "atomic digest committed")
         stop_process(self.hub_process)
@@ -1554,7 +1563,7 @@ def run_case(root, scenario, variant):
                 lab.env["PERSONA_HUB_EDGE"] = "0"
         with timing("start_fleet", **labels):
             lab.boot(fresh=scenario == "fresh-install")
-            if scenario not in ("dev-confirm-restart", "fresh-install"):
+            if scenario not in ("dev-confirm-restart", "fresh-install", "client-compat") or variant == "watchdog":
                 lab.release(releases)
         with timing("cutover", **labels):
             if scenario == "client-compat":
