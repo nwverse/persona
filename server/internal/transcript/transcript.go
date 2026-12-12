@@ -133,6 +133,9 @@ type Meta struct {
 	// line, in a terminal), "" when the transcript does not say (an SDK, an older version). Claude Code writes its
 	// entrypoint on every line, a Codex rollout its originator on the first (surface.go).
 	Surface string
+	// Entrypoint is the entrypoint the latest Claude Code line that named one was written through ("cli", "sdk-cli"…):
+	// a line of a one-shot run says "sdk-cli" (ClaudeOneShot) whatever the session said before or says after it.
+	Entrypoint string
 	// VersionAt is when the line that said Version was written (zero when it had no timestamp).
 	VersionAt      time.Time
 	PermissionMode string
@@ -217,6 +220,10 @@ type Meta struct {
 	desktopPlanDeltas []string              // accepted relative updates to the current checklist
 	planUses          map[string]proto.Item // tool_use_id → a plan tool's call, waiting for its result
 	planPending       [][]byte              // planUses' ids (PlanPending)
+	// planSeeding: planSeed's Meta, which only needs the list: results count Plan and make no snapshot, and planAt keeps
+	// the time of the last one, for planSeed to count Plan once at the end.
+	planSeeding bool
+	planAt      time.Time
 	// LastActivity is the time of the last real exchange (user input, assistant output, tool calls). Claude Code
 	// also appends recaps, titles and mode lines to idle sessions, so the file mtime is not "last used".
 	LastActivity time.Time
@@ -587,7 +594,7 @@ func ParseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			meta.observeActivity(*it)
 		}
 		meta.trackActivity(*it)
-		meta.trackPlan(*it)
+		it.PlanSnapshot = meta.trackPlan(*it)
 		if it.Wake || it.Role == "user" && !it.Queued && (it.Kind == proto.KindText || it.Kind == proto.KindImage) {
 			// A new turn's words start afresh (TurnAnswer): a photo with no caption and a command that runs the model
 			// start one too, though they do not reach ClaudeTurnStarted.
@@ -684,7 +691,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		meta.Version, meta.VersionAt = e.Version, e.Timestamp
 	}
 	if e.Entrypoint != "" {
-		meta.Surface = ClaudeSurface(e.Entrypoint)
+		meta.Surface, meta.Entrypoint = ClaudeSurface(e.Entrypoint), e.Entrypoint
 	}
 	if meta.StartedAt.IsZero() && !e.Timestamp.IsZero() {
 		meta.StartedAt = e.Timestamp

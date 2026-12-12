@@ -1,5 +1,140 @@
 schema_version: 1
 items:
+  - id: scheduled-task-tags
+    title: Scheduled task tags and tag filtering
+    priority: P2
+    kind: feature
+    client_changes:
+      - Show task tags as badges and filter the list by a selected label.
+      - Edit tags while treating missing older-hub fields as empty lists.
+    impact: People can organize recurring tasks and one-off reminders without title prefixes.
+    rollout: Additive optional tags and tag query; old edits preserve tags. Not deployed.
+    clients:
+      server:
+        status: experiment
+        note: Normalizes and persists tags; HTTP filtering and MCP/CLI writes supported.
+      web:
+        status: experiment
+        note: Existing pills and tokens, tag filter and editor with en, zh-Hans and ja strings.
+      ios:
+        status: gap
+        note: Native decoding, editing, badges and filters not implemented; no native build validation.
+      android:
+        status: gap
+        note: Native editing, badges and filters not implemented; no native build validation.
+      harmony:
+        status: gap
+        note: Native editing, badges and filters not implemented; no native build validation.
+    exit_bar: Verify and ship server and Web; implement and verify native tag controls.
+    evidence:
+      issues: [28758]
+      paths:
+        - server/internal/assistant/schedule/schedule_tags.go
+        - server/internal/toolcli/schedule_tags.go
+        - web/src/views/assistant/Routines.tsx
+        - web/src/views/assistant/TaskEditor.tsx
+        - docs/protocol/protocol.md
+  - id: progressive-context-inspector
+    title: Progressive context inspector
+    priority: P2
+    kind: feature
+    client_changes:
+      - Keep the context overview compact and open category and payload details only on demand.
+      - Attribute only loaded transcript data; private runtime prompts, schemas and cache boundaries remain unavailable.
+      - Bound previews and support message navigation when the client provides a locator.
+    impact: People can inspect large visible calls and injected context before compacting a conversation.
+    rollout: Web presentation only; no wire changes. Not deployed.
+    clients:
+      server:
+        status: gap
+        note: Does not expose private runtime payloads, schema catalogs or cache and delta boundaries.
+      web:
+        status: experiment
+        note: Three-layer inspector over loaded messages with explicit estimates and bounded previews.
+      ios:
+        status: gap
+        note: Progressive context inspection is not implemented.
+      android:
+        status: gap
+        note: Progressive context inspection is not implemented.
+      harmony:
+        status: gap
+        note: Progressive context inspection is not implemented.
+    exit_bar: Verify Web; add authoritative runtime attribution and native client inspection in follow-up work.
+    evidence:
+      issues: [28760]
+      paths:
+        - web/src/lib/context-inspector.ts
+        - web/src/views/chat/ContextInspector.tsx
+        - web/src/views/chat/SessionInsightsPopover.tsx
+  - id: persona-chat-total
+    title: Server-owned View All Chats total
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read sidebar.unarchived_chat_count from the assistant response and assistant_settings events.
+      - Preserve explicit zero; only older hubs use the Web local-list fallback or omit native counts.
+    impact: People see one authoritative total for available unarchived Persona chats across devices.
+    rollout: Additive optional sidebar object; old clients ignore it. Not deployed.
+    clients:
+      server:
+        status: experiment
+        note: Computes the manager-scoped total and broadcasts inventory changes, including explicit zero.
+      web:
+        status: experiment
+        note: Both sidebars and All Chats prefer the server total, with older-hub fallback.
+      ios:
+        status: gap
+        note: Trailing secondary-color count and optional decoder remain unimplemented; Xcode unavailable locally. Tracked by issue 26180.
+      android:
+        status: gap
+        note: Consume the same field when the drawer has View All Chats. Tracked by issue 26180.
+      harmony:
+        status: gap
+        note: Sidebar count presentation is not implemented. Tracked by issue 26180.
+    exit_bar: Verify and ship Hub and Web; implement and verify native decoding and rendering.
+    evidence:
+      issues: [26180]
+      paths:
+        - server/internal/assistant/sidebar/sidebar.go
+        - server/internal/assistantwire/sidebar.go
+        - web/src/views/Sidebar.tsx
+        - web/src/views/assistant/History.tsx
+        - docs/protocol/protocol.md
+  - id: subscription-quota-account-label
+    title: Subscription quota product titles and readable account labels
+    priority: P2
+    kind: feature
+    client_changes:
+      - Keep product and plan in the primary title and an optional account_label below it.
+      - Accept missing account_label and ignore unknown optional fields during rolling upgrades.
+    impact: People can distinguish subscription accounts without confusing their email with their plan.
+    rollout: Additive optional display metadata; account keys and existing quota fields remain unchanged. Native secondary-label rendering remains follow-up work under issue 28999.
+    clients:
+      server:
+        status: experiment
+        note: Collects bounded Codex display claims, preserves Antigravity account keys, and carries labels through persistence and merging. Not deployed.
+      web:
+        status: experiment
+        note: Cards, table, and timeline display the same secondary account label; old responses remain supported.
+      ios:
+        status: gap
+        note: Existing decoder ignores the new field; secondary-label rendering is not implemented in this change. Tracked by issue 28999.
+      android:
+        status: gap
+        note: Existing decoder ignores the new field; secondary-label rendering is not implemented in this change. Tracked by issue 28999.
+      harmony:
+        status: gap
+        note: Existing decoder ignores the new field; secondary-label rendering is not implemented in this change. Tracked by issue 28999.
+    exit_bar: Verify and ship the server and Web change; add native secondary-label rendering or record a product decision.
+    evidence:
+      issues: [28999]
+      paths:
+        - server/internal/proto/usagewindows.go
+        - server/internal/node/usagewindows_codex.go
+        - integrations/antigravity/src/usage.ts
+        - web/src/views/UsagePopover.tsx
+        - docs/server/usage-windows.md
   - id: quiet-relay-deliver-now
     title: Deliver kept quiet conversation messages now
     priority: P2
@@ -145,7 +280,7 @@ items:
     client_changes:
       - Show the default-off communication switch and complete grant scope with revocation on Settings, task and Agent surfaces.
       - Reuse the existing owner-only permission card for one complete grant approval.
-    impact: Native clients can answer the existing permission card but do not yet expose the new setting or scoped grant panel.
+    impact: Owners can inspect and revoke a grant for the task or session they are viewing.
     rollout: Default off; exact-session grants enforce recipient, identity, deadline, task completion and revocation on the server. Delivery remains Draft pending owner acceptance and supervised deployment.
     clients:
       server:
@@ -161,11 +296,11 @@ items:
         status: gap
         note: Existing permission card can confirm a scope; dedicated switch and scoped grant panel are pending.
       harmony:
-        status: gap
-        note: Settings default-off agent communication switch (`202` owner-approval flow), scoped delegation list, and one-tap revocation shipped; Task Detail and Agent Session Info inline scope panels remain pending for Wave 44.
+        status: experiment
+        note: Settings exposes the default-off switch and owner approval. Task details and Agent session information show grants for that task or exact machine and session, with confirmed revocation on the selected manager. Device and deployed acceptance remain pending.
     exit_bar: Owner accepts the scoped workflow after deployment and mobile settings and revocation surfaces match the server contract.
     evidence:
-      issues: [22464]
+      issues: [22464, 29288]
       paths:
         - server/internal/assistant/agent_communication.go
         - server/internal/assistant/agent_communication_test.go
@@ -173,7 +308,15 @@ items:
         - web/src/views/settings/StandingAuthorizations.tsx
         - harmony/entry/src/main/ets/core/AgentCommunication.ts
         - harmony/entry/src/main/ets/components/AgentCommunicationScopesCard.ets
+        - harmony/entry/src/main/ets/components/PhoneAgentSettingsPage.ets
+        - harmony/entry/src/main/ets/components/SettingsV2Subpages.ets
+        - harmony/entry/src/main/ets/components/CoreTasksView.ets
+        - harmony/entry/src/main/ets/components/PhoneTodoDetailForm.ets
+        - harmony/entry/src/main/ets/components/AgentListPage.ets
+        - harmony/entry/src/main/ets/components/SessionTools.ets
+        - harmony/entry/src/main/ets/components/PhoneSessionHeading.ets
         - harmony/tests/wave43b-autonomy-comms-held.test.mjs
+        - harmony/tests/wave44b-comms-discovery-1pw.test.mjs
   - id: assistant-view-v15
     title: UI v15 visual answers contract
     priority: P2
@@ -278,7 +421,7 @@ items:
       paths:
         - server/internal/assistant/profile.go
         - server/internal/assistant/profile_write.go
-        - server/internal/assistant/settings/mcp_tools_integration_test.go
+        - server/internal/assistant/settings/integration/mcp_tools_integration_test.go
         - web/src/views/Settings.tsx
         - web/src/views/settings-v2/SettingsV2Entry.tsx
         - web/src/views/settings-v2/registry.ts
@@ -1466,14 +1609,14 @@ items:
         status: shipped
         note: "Integrations uses the hub projection when available. Legacy lists group connectors under installed extensions by `extension_id` with a connector-ID fallback, and extension actions open This iPhone or This iPad settings for the exact phone link."
       android:
-        status: gap
-        note: "`IntegrationsState.kt` still matches connectors to extensions by id and `contributes`; routing the link to the phone settings page is not done yet."
+        status: shipped
+        note: "`HubConnector.extensionId` decodes `extension_id`; `IntegrationsState.kt` groups a connector under the extension it names (id and `contributes` fallback); `ExtensionUiScreen.kt` and `NativeExtensionStreamPage.kt` open Settings › Connectors › This Phone for the exact `persona://settings/connectors/phone` (`ExtensionViewText.isPhoneSettings`)."
       harmony:
         status: shipped
         note: "`IntegrationsV2.ts`, `IntegrationsV2Page.ets`, `ExtensionLinks.ts`, `ExtensionUI.ets`, `ExtensionPage.ets`, and `Index.ets` (#25611) group connectors under installed extensions by `extension_id` (with `contributes.connectors` fallback and deduplicated counts), and route exact `persona://settings/connectors/phone` extension `open_url` actions to HarmonyOS phone settings."
     exit_bar: Every client that lists connectors from `GET /api/v1/connectors` groups them by `extension_id`, and the Android app opens its phone settings page for the exact link.
     evidence:
-      issues: [24928, 25439]
+      issues: [24928, 25439, 28917]
       paths:
         - server/internal/extmgr/connectors_list.go
         - server/internal/extmgr/extension_ui.go
@@ -1489,6 +1632,8 @@ items:
         - harmony/entry/src/main/ets/core/IntegrationsV2.ts
         - harmony/entry/src/main/ets/components/IntegrationsV2Page.ets
         - harmony/entry/src/main/ets/core/ExtensionLinks.ts
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/IntegrationsState.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionUiScreen.kt
         - docs/extensions/extensions.md
   - id: model-names-and-reply-model
     title: Friendly model names, the answering model on each reply, and switches that are no message
@@ -1527,6 +1672,72 @@ items:
         - web/src/lib/model-display.ts
         - web/src/views/chat/ReplyModel.tsx
         - docs/assistant/model-config.md
+  - id: model-inheritance-catalog
+    title: Read-only model inheritance and reset previews
+    priority: P2
+    kind: api-migration
+    client_changes:
+      - Use `layout_version` from the selected Manager to identify the inheritance catalog.
+      - Share model roots, override counts and reset previews through the generated contract.
+      - Keep the six legacy slots, detail redirects and platform grouping compatible.
+    impact: Model Settings can explain what a use follows and preview its reset from the same Manager-owned facts on each client.
+    rollout: Clients that request the inheritance view can use version 1. An older Manager omits the version.
+    clients:
+      server:
+        status: shipped
+        note: Projects the opt-in catalog and purpose detail from saved settings and capability snapshots.
+      web:
+        status: shipped
+        note: Optional types and legacy-selector fixtures for the read contract.
+      ios:
+        status: shipped
+        note: PersonaWire types and compatibility fixtures for the existing decoder and Settings grouping.
+      android:
+        status: shipped
+        note: Generated contract and compatibility fixtures for the existing decoder and Settings grouping.
+      harmony:
+        status: n/a
+        note: This change introduces no Harmony client reader for the opt-in catalog.
+    exit_bar: The shared fixture reads through the legacy selectors and the generated types preserve verified, incompatible and unknown reset targets.
+    evidence:
+      issues: [29747, 29753]
+      paths:
+        - schema/wire/model-inheritance.schema.json
+        - spec/fixtures/model-inheritance/catalogs.json
+        - docs/assistant/model-config.md
+  - id: model-override-reset-restore
+    title: Atomic model override reset and undo
+    priority: P2
+    kind: api-migration
+    client_changes:
+      - Read `override_writes` from the selected Manager's inheritance catalog before opening reset or undo.
+      - Submit the catalog revision with a reset and return the opaque receipt to the same Manager for undo.
+      - Render planned, applied and skipped uses with the counts returned by the Manager.
+    impact: People can review a reset, keep overrides needed for compatibility, and undo a committed reset from Settings.
+    rollout: The selected Manager advertises both write routes only with a supporting Hub. The existing editors work with older peers.
+    clients:
+      server:
+        status: shipped
+        note: Plans parent first and applies or restores the accepted records in one transaction.
+      web:
+        status: gap
+        note: The generated contract is available. Settings interaction follows in #29755.
+      ios:
+        status: shipped
+        note: Generated PersonaWire contract for the new commands.
+      android:
+        status: shipped
+        note: Generated Kotlin contract for the new commands.
+      harmony:
+        status: n/a
+        note: No Harmony reader uses this catalog yet.
+    exit_bar: A real Postgres run covers an interrupted transaction, concurrent revisions, compatibility skips and a Manager-bound undo.
+    evidence:
+      issues: [29747, 29754, 29755]
+      paths:
+        - schema/wire/model-inheritance.schema.json
+        - spec/fixtures/model-inheritance/commands.json
+        - docs/assistant/model-config.md
   - id: share-first-use-and-one-dialog
     title: First share on a single-owner hub, one Share entry, and the prerequisite-first Share dialog
     priority: P1
@@ -1547,7 +1758,7 @@ items:
         note: "`web/src/sharing/SharingDialog.tsx`, `web/src/sharing/model.ts`, the header Share button and menu layout (`web/src/views/agent-menu-layout.ts`), and Settings › Hub › Sharing links (#26515)."
       ios:
         status: shipped
-        note: "`AgentSharingSheet`, `AgentSharingModel`, `AssistantTopBar`, `ChatView`, `AgentActionMenu`, and Settings › Hub › Sharing links (`SharingSiteSettingsView`) (#26838, #26899)."
+        note: "`AgentSharingSheet`, `AgentSharingModel`, `AssistantTopBar`, `ChatView`, `AgentActionMenu`, and Settings › Hub › Sharing links (`SharingSiteSettingsView`) (#26838, #26899). On a phone's drawer bar (the Tab Bar and Sidebar layouts) a Persona conversation has no header Share button (#29040); the Share entry is still in the conversation's top area, as the title menu's first item."
       android:
         status: gap
         note: "`AgentShareSheet` still follows the earlier flow (#26554)."
@@ -1708,3 +1919,38 @@ items:
         - web/src/modules/recording/RecordingConversation.tsx
         - apple/Persona/Recording/HubMeetingAttendance.swift
         - apple/Persona/Views/Knowledge/KBRecordingDetailSections.swift
+  - id: cursor-agent-acp-runtime
+    title: First-class Cursor CLI runtime via cursor-agent ACP
+    priority: P1
+    kind: feature
+    client_changes:
+      - Drive cursor-agent acp over stdio with initialize/session/new/load/prompt/cancel, surfacing approvals, _cursor/ask_question, images and classified turn errors.
+      - Decode queue_edit/queue_send_now capabilities and gate native queue edit and send-now controls on Android and iOS.
+      - Add discovered-local-tools enablement plus Cursor default permission mode and model/effort settings on Android, iOS and Web.
+    impact: Cursor CLI users get the same supervised chat, approval, queue and image experience as Claude and Codex instead of read-only disk history.
+    rollout: Additive optional wire fields and node configuration; Cursor stays off until enabled in Settings > Discovered tools; older hubs and clients keep the prior behavior.
+    clients:
+      server:
+        status: experiment
+        note: ACP bridge and protocol, per-conversation AlwaysKeys approvals, injected Persona MCP servers with worker PID reporting, queue edit/send_now, image persistence and turn_error/stop_cause classification; Go tests pass on Go 1.27.1.
+      web:
+        status: experiment
+        note: Discovered-tools enablement, Cursor default permission mode and model/effort wiring, plus settings search copy; focused settings tests pass.
+      ios:
+        status: experiment
+        note: Queue capability gating, Discovered Tools screen and Cursor launcher/permission/model settings; real Xcode 27.2 simulator build and queue/discovered-tools unit tests pass.
+      android:
+        status: experiment
+        note: Wire capabilities, ChatQueueStrip gating, DiscoveredTools screen and permission/model settings; Robolectric/Compose tests run in GitHub Actions because no Android SDK exists on the Linux build box.
+      harmony:
+        status: gap
+        note: No Cursor ACP integration or native settings yet.
+    exit_bar: Land on main and pass upstream CI on every platform; device-level Android/iOS acceptance and usage/quota metering remain follow-up work.
+    evidence:
+      issues: [199, 20082]
+      paths:
+        - server/internal/node/cursoracp_bridge.go
+        - server/internal/node/cursoracp_protocol.go
+        - server/internal/node/cursoracp_route.go
+        - android/core/contracts/src/main/kotlin/persona/core/contracts/Models.kt
+        - apple/Shared/Models.swift

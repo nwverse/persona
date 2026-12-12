@@ -1,11 +1,21 @@
+import { Fragment } from "react";
 import { t } from "../../i18n";
 import { shortPath, sourceSubtitle } from "../../lib/format";
 import { currentContextTokens } from "../../lib/context-usage";
 import { togglePanel } from "../../lib/panel";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { countdown, liveAccounts, resetLabel, useUsageWindows, windowKey, type UsageAccount } from "../../lib/usage-windows";
+import { PHONE, useMedia } from "../../lib/viewport";
 import type { Item, Session } from "../../lib/types";
 import { copyText, IconButton, Menu, useMenu, useNow, type MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { resolveComposerActionsPlacements } from "./composer-actions-placements";
+import {
+  COMPOSER_STATUS_QUOTA,
+  COMPOSER_STATUS_SOURCE,
+  COMPOSER_STATUS_WORKSPACE,
+  projectComposerStatusBar,
+} from "./composer-status-bar-placements";
 import { ContextMeter, hasSessionTokenUsage } from "./ContextMeter";
 
 function pathParts(path: string | undefined): string[] {
@@ -54,23 +64,39 @@ export function sessionQuota(accounts: UsageAccount[], session: Session, now: nu
   return windows.length ? { account, windows } : null;
 }
 
-export function AgentStatusLine({ session, showSource, assistant, items, onCompact, compactBlocked }: {
+export function AgentStatusLine({ session, showSource, assistant, items, onCompact, compactBlocked, onJumpToItem }: {
   session: Session;
   showSource?: boolean;
   assistant?: boolean;
   items?: readonly Item[];
   onCompact?: () => boolean | void | Promise<boolean | void | unknown>;
   compactBlocked?: boolean;
+  onJumpToItem?: (id: string) => void;
 }) {
   const isAssistant = Boolean(assistant || session.assistant);
-  const source = showSource && sourceSubtitle(session) ? <ComposerSource session={session} assistant /> : undefined;
-  const place = isAssistant ? null : workingLocation(session);
+  const publicPlacements = usePublicUIPlacements();
+  const phoneViewport = useMedia(PHONE);
+  const formFactor = phoneViewport ? "compact" : "regular";
+  const statusPlacements = projectComposerStatusBar(publicPlacements, formFactor);
+  const meterVisibility = resolveComposerActionsPlacements(publicPlacements, formFactor).visibility["core/composer.context-meter"];
+
+  const source = statusPlacements.showSource && showSource && sourceSubtitle(session)
+    ? <ComposerSource session={session} assistant />
+    : undefined;
+  const place = statusPlacements.showWorkspace && !isAssistant ? workingLocation(session) : null;
   const hasContext = currentContextTokens(session) > 0 || hasSessionTokenUsage(items);
-  const accounts = useUsageWindows(!isAssistant);
-  const now = useNow(30_000, !isAssistant && accounts.length > 0);
-  const quota = isAssistant ? null : sessionQuota(accounts, session, now);
+  const showContextInline = hasContext && meterVisibility === "pinned";
+  const mountContextMeter = hasContext && meterVisibility !== "hidden";
+  const accounts = useUsageWindows(!isAssistant && statusPlacements.showQuota);
+  const now = useNow(30_000, !isAssistant && statusPlacements.showQuota && accounts.length > 0);
+  const quota = statusPlacements.showQuota && !isAssistant ? sessionQuota(accounts, session, now) : null;
   const externalTrigger = Boolean(session.botmux_external_trigger);
-  if (!place && !hasContext && !quota && !source && !externalTrigger) return null;
+  const hasVisibleRowItem = Boolean(place || showContextInline || quota || source);
+  if (!hasVisibleRowItem && !externalTrigger) {
+    return mountContextMeter ? (
+      <ContextMeter session={session} items={items} assistant={isAssistant} onCompact={onCompact} compactBlocked={compactBlocked} onJumpToItem={onJumpToItem} />
+    ) : null;
+  }
 
   const placeLabel = place && [place.folder || place.name, place.branch].filter(Boolean).join(" · ");
   const placeContent = place && (
@@ -84,43 +110,65 @@ export function AgentStatusLine({ session, showSource, assistant, items, onCompa
     </>
   );
   const placeClass = "flex min-w-0 items-center gap-1 whitespace-nowrap text-submeta text-ink-3";
+  const placeNode = place && (session.repo_root || session.worktree || session.current_worktree || session.current_cwd ? (
+    <button
+      type="button"
+      data-composer-source
+      data-ui-placement={COMPOSER_STATUS_WORKSPACE}
+      className={`touch-hit ${placeClass}`}
+      title={placeLabel || undefined}
+      aria-label={`${t("chat-agent-status.agent_status_repository")}: ${placeLabel}`}
+      onClick={() => togglePanel({ kind: "git", mid: session.machine_id, sid: session.session_id, cwd: gitPanelCwd(session) })}
+    >
+      {placeContent}
+    </button>
+  ) : (
+    <span data-composer-source data-ui-placement={COMPOSER_STATUS_WORKSPACE} className={placeClass} title={placeLabel || undefined}>{placeContent}</span>
+  ));
+  const quotaNode = quota && (
+    <a
+      href="/admin/usage"
+      data-ui-placement={COMPOSER_STATUS_QUOTA}
+      className="touch-hit hidden min-w-0 shrink-0 items-center gap-2 whitespace-nowrap text-submeta text-ink-3 @min-[36rem]/agent-status:flex"
+      aria-label={t("usage.title")}
+      title={quota.windows.map((window) => [window.label, `${Math.round(window.used_percent)}%`, resetLabel(window.resets_at, now)].filter(Boolean).join(" ")).join(" · ")}
+    >
+      {quota.windows.slice(0, 2).map((window) => (
+        <span key={windowKey(window)} className="tabular-nums">
+          {window.label} {Math.round(window.used_percent)}%
+          {window.resets_at && ` ↻${countdown(window.resets_at, now)}`}
+        </span>
+      ))}
+    </a>
+  );
+  const contextNode = mountContextMeter ? (
+    <ContextMeter session={session} items={items} assistant={isAssistant} onCompact={onCompact} compactBlocked={compactBlocked} onJumpToItem={onJumpToItem} />
+  ) : null;
 
   return (
     <div data-composer-usage className="@container/agent-status min-w-0 px-2 pt-0.5">
-      <div className="flex min-w-0 items-center gap-3">
-        {place && (session.repo_root || session.worktree || session.current_worktree || session.current_cwd ? (
-          <button
-            type="button"
-            data-composer-source
-            className={`touch-hit ${placeClass}`}
-            title={placeLabel || undefined}
-            aria-label={`${t("chat-agent-status.agent_status_repository")}: ${placeLabel}`}
-            onClick={() => togglePanel({ kind: "git", mid: session.machine_id, sid: session.session_id, cwd: gitPanelCwd(session) })}
-          >
-            {placeContent}
-          </button>
-        ) : (
-          <span data-composer-source className={placeClass} title={placeLabel || undefined}>{placeContent}</span>
-        ))}
-        {isAssistant && source}
-        {hasContext && <ContextMeter session={session} items={items} assistant={isAssistant} onCompact={onCompact} compactBlocked={compactBlocked} />}
-        {!isAssistant && source}
-        {quota && (
-          <a
-            href="/admin/usage"
-            className="touch-hit hidden min-w-0 shrink-0 items-center gap-2 whitespace-nowrap text-submeta text-ink-3 @min-[36rem]/agent-status:flex"
-            aria-label={t("usage.title")}
-            title={quota.windows.map((window) => [window.label, `${Math.round(window.used_percent)}%`, resetLabel(window.resets_at, now)].filter(Boolean).join(" ")).join(" · ")}
-          >
-            {quota.windows.slice(0, 2).map((window) => (
-              <span key={windowKey(window)} className="tabular-nums">
-                {window.label} {Math.round(window.used_percent)}%
-                {window.resets_at && ` ↻${countdown(window.resets_at, now)}`}
-              </span>
-            ))}
-          </a>
-        )}
-      </div>
+      {hasVisibleRowItem ? (
+        <div className="flex min-w-0 items-center gap-3">
+          {statusPlacements.live ? (
+            <>
+              {statusPlacements.order.map((id) => {
+                if (id === COMPOSER_STATUS_WORKSPACE) return <Fragment key={id}>{placeNode}</Fragment>;
+                if (id === COMPOSER_STATUS_SOURCE) return <Fragment key={id}>{source}</Fragment>;
+                return <Fragment key={id}>{quotaNode}</Fragment>;
+              })}
+              {contextNode}
+            </>
+          ) : (
+            <>
+              {placeNode}
+              {isAssistant && source}
+              {contextNode}
+              {!isAssistant && source}
+              {quotaNode}
+            </>
+          )}
+        </div>
+      ) : contextNode}
       {externalTrigger && (
         <div role="status" data-testid="botmux-external-trigger-note" className="truncate pt-0.5 text-submeta text-ink-3">
           {t(session.botmux_external_trigger_reason === "owner_unset" ? "chat-botmux.owner_unset_notice" : "chat-botmux.external_trigger_notice")}
@@ -143,7 +191,7 @@ export function ComposerSource({ session, assistant }: { session: Session; assis
   const info = useMenu();
   if (!parts.length) return <span />;
   return (
-    <span data-composer-source className="flex min-w-0 items-center gap-1 text-xs text-ink-3">
+    <span data-composer-source data-ui-placement={COMPOSER_STATUS_SOURCE} className="flex min-w-0 items-center gap-1 text-xs text-ink-3">
       <span className="flex min-w-0 items-center gap-1 max-sm:hidden" title={[sourceSubtitle(session), session.cwd].filter(Boolean).join(" · ")}>
         {!assistant && session.cwd && <Icon name="folder" size={12} className="shrink-0" />}
         <span className="min-w-0 truncate">{parts.join(" · ")}</span>

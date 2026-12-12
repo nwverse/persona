@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -88,7 +89,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 	if ownerReplyApprovalOn(cfg) {
 		tools = append(tools, toolsNamed([]string{ownerActionPrepareTool})...)
 	}
-	tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge", "todo_external_run"})...)
+	tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge", "todo_external_run", "todo_evidence_add"})...)
 	tools = append(tools, toolsNamed(toolfold.TaskKernelToolNames)...)
 	if s.urgentcall().On(ctx) {
 		tools = append(tools, toolsNamed([]string{"urgent_call"})...)
@@ -120,8 +121,12 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	if err != nil {
 		return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
 	}
-	ctx, record := s.fleet.telemetry.BeginTool(ctx, scene, call.Name, false)
+	ctx, record := s.fleet.telemetry.BeginTool(ctx, scene, call.Name)
 	defer func() { record(ret) }()
+	call.Name, call.Arguments, err = toolfold.AdaptSOTACall(call.Name, call.Arguments)
+	if err != nil {
+		return proto.TextResult(err.Error(), true)
+	}
 	if err := s.guardRefusal(ctx, call.MachineID, call.SessionID, call.Name); err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
@@ -203,6 +208,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	// whose policy says so writes nothing to the knowledge base, nor changes or starts what is imported into it
 	// (kb_history_status only reads).
 	if name == "kb_update" || strings.HasPrefix(name, "kb_history_") && name != "kb_history_status" {
+		if err := s.borrow().KBWrite(ctx, self); err != nil { // a turn that holds a private space's borrow (#29609)
+			return "", err
+		}
 		if space, _ := s.selfSpace(ctx, self); s.trackPolicy(ctx, space).NoKBWrite {
 			if space == SpaceHealth {
 				return "", errors.New("the health space doesn't write the knowledge base: health information stays in its conversations and memory")
@@ -221,6 +229,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolEntries(ctx, machine, self, name, args)
 	case "rulebook_read":
 		return s.rulebooks().ToolRead(ctx, machine, self, args, time.Now()) // rulebooks/rulebook_tool.go
+	case spacereview.ToolName: // an isolated space's conversations only, opt-in (spacereview)
+		return spacereview.New(secondOpinionHost{s: s}).Call(ctx, machine, self, args)
 	case spaceStateTool: // a space track's conversations only (track_space_md.go)
 		return s.toolSpaceStateUpdate(ctx, machine, self, args)
 	case "health_intake", "health_strength":
@@ -284,6 +294,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return res, err
 	case "todo_workspace":
 		return s.toolTodoWorkspace(ctx, machine, self, args)
+	case "todo_evidence_add":
+		return s.toolTodoEvidenceAdd(ctx, self, args)
 	case "todo_repository_links_add":
 		return s.toolTodoRepositoryLinksAdd(ctx, machine, self, name, args)
 	case "todo_repositories_get", "todo_repositories_set", "todo_repository_links_set":
@@ -322,7 +334,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "skill_import":
 		return s.toolSkillImport(ctx, machine, self, args)
 	case "list_places":
-		return s.toolListPlaces(ctx) // places.go
+		return s.toolListPlaces(ctx) // savedplaces_wire.go
 	case "save_place":
 		return s.toolSavePlace(ctx, args)
 	case "inbox_draft":
@@ -393,7 +405,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		notifID := "ntf_" + randomHex(8)
 		suppressWake := s.inDeliveryFollowupTurn(self)
 		res, err := s.pushResult(withCard(ctx, decision.CardSource), Notification{ID: notifID, Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
-			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space, GateClass: decision.GateClass})
+			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space, GateClass: decision.GateClass,
+			ScheduledBriefing: s.schedule().ScheduledBriefingTurn(ctx, machine, self)})
 		if err != nil {
 			return "", err
 		}
@@ -484,6 +497,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", err
 		}
 		if name == "schedule_routine" {
+			if s.sotaToolSurfaceOn(ctx) && s.toolFoldingScene(ctx, machine, self, true, s.isGuest(ctx, machine, self), nil) == toolfold.SceneMain {
+				return s.schedule().ToolSOTARoutine(ctx, machine, self, args, s.toolVisibilityDecision(ctx, machine, self, false).Allows("schedule_followup"))
+			}
 			return s.schedule().ToolScheduleRoutine(ctx, machine, self, args)
 		}
 		return s.schedule().ToolScheduleFollowup(ctx, machine, self, args)
@@ -1044,6 +1060,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Machine           string             `json:"machine"`
 			Cwd               string             `json:"cwd"`
 			Prompt            string             `json:"prompt"`
+			AgentNotes        []string           `json:"agent_notes"`
 			DistinctFrom      []TaskDistinctFrom `json:"distinct_from"`
 			SkipProjectMemory bool               `json:"skip_project_memory"`
 			ModelAliases      proto.ModelAliases `json:"model_aliases"`
@@ -1331,6 +1348,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["cwd"], params["workspace_id"] = wt.Path, wt.WorkspaceID
 			note = fmt.Sprintf(" It runs in a new worktree on branch %s.", wt.Branch) + note
 		}
+		if s.settings(sctx).NotesEnabled() && self != "" {
+			if _, guest, err := s.guestOf(sctx, machine, self); err == nil && !guest {
+				params["prompt"] = s.withAgentNotes(sctx, am, a.Cwd, a.AgentNotes, params["prompt"].(string))
+			}
+		}
 		// The user's attachments, after any detour: to the machine the agent starts on (#2437).
 		if mentioned := s.mentionedAttachments(ctx, machine, self, a.Prompt, atts); len(atts)+len(mentioned) > 0 {
 			handed := s.handAttachments(sctx, machine, am.ID, atts, mentioned)
@@ -1492,7 +1514,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		finish := func(receipt string) string {
 			return s.waitAgentReply(ctx, receipt, inputID, wait, fixedWaitTarget(am.ID, res.Session.SessionID))
 		}
-		s.inboxAgentStarted(ctx, self, am.ID, res.Session.SessionID, a.Prompt) // an inbox event's conversation: its chain
+		s.inboxAgentStarted(ctx, self, am.ID, res.Session.SessionID, a.Prompt, task.ID) // an inbox event's conversation: its chain
 		closedDuringStart, linkErr := s.linkStartedAgentTask(ctx, task, am, a.Cwd, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.Snapshot), startRun)
 		warning := agentStartTaskWarning(closedDuringStart, linkErr)
 		note += dispatchcap.EchoLaunchPermission(params, resolved.Capability, resolved.LegacyMode)
@@ -1754,6 +1776,9 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	now := time.Now()
 	a, da, deadline, err := parseAskUserArgs(args, now)
 	if err != nil {
+		return "", err
+	}
+	if err := s.maybeRedirectTaskAcceptanceAsk(ctx, sessionID, args); err != nil {
 		return "", err
 	}
 	if a.DecisionScope == "internal" && s.justMeNow(machine, sessionID) {
@@ -2789,6 +2814,9 @@ func (s *Service) healthTools(ctx context.Context, machine, session string) []pr
 }
 
 type askUserCall struct {
+	// TodoID optionally links an owner-facing acceptance/verification question to its task.
+	// It never grants task access; an unauthorized or unknown id keeps ordinary ask_user behavior.
+	TodoID    string `json:"todo_id,omitempty"`
 	Questions []struct {
 		Question    string                 `json:"question"`
 		Body        string                 `json:"body,omitempty"`

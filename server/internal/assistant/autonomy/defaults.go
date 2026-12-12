@@ -2,6 +2,7 @@ package autonomy
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -22,7 +23,6 @@ const (
 	AutonomousSnapshotBudget = 9000
 
 	prEventsRouteToAgentKey = "assistant.pr_events_route_to_agent"
-	promptRuntimeSlimKey    = "assistant.prompt_runtime_slim"
 
 	// The stall policy and waiting kind under which a scheduled check's stall stays with the supervisor (the values of
 	// schedule.StallPolicyKeepWaiting and db.WaitingKindExternal).
@@ -30,23 +30,47 @@ const (
 	waitingKindExternal    = "external"
 )
 
-// autonomousOn are the boolean settings that are off by default and on by default under autonomous.
+// autonomousOn are the boolean settings that are off by default and on by default under autonomous. The three
+// prompt-slimming switches are not here: autonomous turns them on whatever is saved (PromptSlimSetting).
 var autonomousOn = map[string]bool{
-	prEventsRouteToAgentKey:      true,
-	promptRuntimeSlimKey:         true,
-	settings.PromptWorkerSlimKey: true,
+	prEventsRouteToAgentKey: true,
 }
 
 func autonomous(policy string) bool { return settings.IsAutonomousOrchestration(policy) }
 
 // BoolSetting is the effective value of the off-by-default boolean setting key: the saved value when the owner set
-// one, else on under autonomous for assistant.pr_events_route_to_agent, assistant.prompt_runtime_slim and
-// assistant.prompt_worker_slim, else off.
+// one, else on under autonomous for assistant.pr_events_route_to_agent, else off.
 func BoolSetting(policy, key string, saved *bool) bool {
 	if saved != nil {
 		return *saved
 	}
 	return autonomous(policy) && autonomousOn[key]
+}
+
+// PromptSlimSetting is the effective value of one of the off-by-default prompt-slimming switches
+// (assistant.prompt_runtime_slim, assistant.prompt_context_dedup, assistant.prompt_worker_slim): on when the owner
+// turned it on, and always on under autonomous, which turns them on together with it. The saved value is never
+// rewritten by a tier change, so under guided each switch is exactly what is saved.
+func PromptSlimSetting(policy string, saved *bool) bool {
+	return (saved != nil && *saved) || autonomous(policy)
+}
+
+// PromptSlimStatus is what persona_settings' get says about a prompt-slimming switch: the effective value first (as
+// before), then the effective value, where it comes from and what is saved, e.g.
+// "true (effective: true, source: orchestration_policy=autonomous, stored: false)".
+func PromptSlimStatus(policy string, saved *bool) string {
+	stored, source := "unset", "default"
+	if saved != nil {
+		stored, source = strconv.FormatBool(*saved), "setting"
+	}
+	if autonomous(policy) {
+		source = "orchestration_policy=" + settings.OrchestrationAutonomous
+		if saved != nil && *saved {
+			source = "setting+" + source
+		}
+	}
+	on := strconv.FormatBool(PromptSlimSetting(policy, saved))
+	return on + " (effective: " + on + ", source: " + source + ", stored: " + stored + ")"
 }
 
 // ReworkRounds is assistant.max_rework_rounds before the caller's range check: the saved value when set, else

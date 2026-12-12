@@ -1,5 +1,23 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- Owner presence is a recovery trigger for a missing card. Check both the task's decision ledger and the fleet's
+  pending deliveries. A worker's wait or completion judgment must recheck the decision under the ledger write lock.
+  Recheck queued stuck reminders against current owner verification before letting them wake a supervisor.
+
+- Sidebar totals must not turn every assistant snapshot into an inventory read (#29223). Read the local Fleet
+  inventory only for list publication, and replay an observed total for resync. Early reads populate device and
+  deletion caches before the relevant change; they also reach unrelated decoration dependencies. Deduplicate
+  authoritative conversation copies before excluding archived rows, or an old remote copy reappears.
+
+- Stateful lazy components must stay shared by routes, background loops and recovery, even on a zero-value
+  `Service` (#29102). Group related component pointers without changing their atomic initialization; preserve
+  in-flight tracking and check both the Service-field limit and root source/test line deltas before merging.
+
+- An inherited Antigravity variant model still obeys an explicit segment effort (#29106). When the effort selects
+  another variant, assert the resulting model ID and absence of the separate effort key, not the original configured
+  ID paired with a conflicting effort. Keep non-variant and non-Antigravity coverage in the models subpackage so
+  strengthening the regression does not grow the assistant root package.
+
 - A short model-led review note is not proof that an explicit acceptance gap disappeared (#21611). Check the
   current final work report's Missing field and review checks before closing; keep deferred or declined checks unmet
   in the review history. Link an open follow-up or record `No follow-up: <exact gap>` with the decision's reason.
@@ -927,9 +945,9 @@ written it after the first of two session-list rebuilds inside the send and was 
 time ran out, so every later drain wrote it again: one conversation read the same message 32 times in an hour, and the
 messages queued behind it waited. A send in doubt is not a failure. Relays now carry one `once_id` per message
 (`relayMsgID`), which the node sends once while it remembers the id (`sentLog`). Save the attempt with the queued
-message before sending (#10690). Look for its line in the latest turns (`relayArrived`) using its text, time and
-sending conversation. A context-only relay also carries its `once_id` in its message-source metadata, so it can be
-found even if the transcript reader removes its original context. A failed read or
+message before sending (#10690). Look for its line in the latest turns (`relayArrived`) using the relay ID when
+available. Older transcripts can still match by text, time and sending conversation. Message-source metadata keeps
+the relay ID even when the transcript reader removes the original context. A failed read or
 a late transcript write can hide the line, so check again on a bounded schedule before retrying. The send pushes
 the session list in the background, waiting for it only briefly
 (`notifySessionsSoon`, `listPushWait`). The id is deliberately not a `client_msg_id`: a line tied to one reads as the
@@ -994,6 +1012,10 @@ keyed to the event that told of the turn, not to the turn.
   lock, ask who reads it and what they hold: in-memory state that a hot path needs gets a lock that is held across
   nothing, and the order is written on the struct in one sentence a reader can check. Test it by stalling the store,
   not by reading the code.
+
+When the node replies with `queued: true`, keep that exact attempt in the durable queue and check for its transcript
+item before retiring it (#29501). An escalation for the original supervision reminder uses a confirmed transcript
+receipt to say the supervisor received it. Without a receipt, report the observed queue or the uncertainty.
 
 ## Reconciling a lost start needs an exact id, not a shape match (2026-11-13, #6908)
 
@@ -1724,6 +1746,23 @@ progress. The projection now reads those rows from their runs (`unsettledStop` i
 and test the case where that event never comes. Compare a stuck view with the linked sessions (`GET /api/v1/sessions`)
 before trusting the stored state.
 
+## An unrelated turn must not spend a valid park (2026-12-10)
+
+A parked task's Agent starting *any* turn ends the park (`taskWorks` -> `supervisedWorking`), because a send
+normally means the task has work again. The same long-lived session can instead run an unrelated peer turn; its
+final reply is then classified by `taskDoneWithoutModel` as the deterministic `checkReasonSideTurn` not_done
+(the localized "last reply did not report this task"), and `superviseJudged` raised the idle stop all the way
+to the owner's Needs you even though the park's deadline and events were still pending. The fix is at the
+completion-check exit (`restoreParkAfterSideTurn` in `parked.go`, called from `applyTaskDone`), keyed only on
+that mechanical reason key (never on a model verdict or on judging relevance): when the ledger's last review is
+the park this stretch ended (`ParkEndedAt` at/after the judged `work`), its deadline is future and no observer
+trace landed, clear `ParkEndedAt`, stamp `ParkRestoredAt`, set `State=parked`, and drop the side-turn `Check`.
+Restoring the same review preserves its `At/Until/Reason/Evidence` and its original `parked_due` key and
+deadline. Agent-owned waits, handoffs, expired parks, parks an event already woke, tasks that were never parked,
+and model-judged `not_done` follow their existing paths. Verify with the full
+20:16 park -> 21:10 unrelated turn -> 21:12 check -> 22:40 parked_due timeline, plus expired and never-parked
+controls; a mutation run with the `applyTaskDone` hook removed must fail the timeline test.
+
 ## A rule in the canonical projection misses rows with no stored state (2026-12-10, #27864)
 
 #27083 taught `canonicalStepRollup` to lift a To-do parent to Just finished when a subtask's finished work is unseen.
@@ -1751,3 +1790,33 @@ answer it can refuse, not a dead process.
 When a worker launch names execution fields, check the whole candidate list and retain the original candidate index.
 If none match, resolve those fields normally and carry the role's identity and instruction without applying a candidate's
 execution defaults. Dispatch receipts and handoffs read the resolved role even when it ran outside its configured candidates.
+
+## A fail-open media degradation must still be observable (2026-12-10, #28548)
+
+`prepareVisualEvidence` deliberately never blocks a decision card on reading or uploading a screenshot: a path
+outside the agent Cwd/artifact roots, an unreadable/oversized/wrong-type file, or an upload failure is recorded only as
+`Screenshot.UploadError` and the card falls back to a label. That is correct for delivery, but two renderers then made
+the rejection invisible: the sanitized `ToTodoView` still assigned a `FileIndex`/`image_url` to the rejected shot (the
+decision-image endpoint can only 404 it), and the Web component swallowed the blob error in `.catch(() => {})`, so the
+owner saw just the labels behind "Images · N" while the `task_review` tool result was an ordinary success. Fail-open
+is a delivery policy, not a silence policy: keep the card sending, but classify deterministic rejections
+(`invalid_path`/`invalid_format`/`too_large`/`read_failed`, distinct from retryable `timeout`/`upload_failed`), mark the
+sanitized view `unavailable` and withhold the dead URL, render a localized "Image unavailable" marker next to the label,
+and append a per-item warning to the tool result the supervisor actually reads. Never echo the path or machine id into
+the card or result; name the label and the reason class. When adding a wire field, also update every client that renders
+the evidence (Web and Harmony consume `visual_evidence.screenshots`; Apple gets the localized plain-text `question`).
+
+## New visual-evidence policy belongs in a component package, not the root (2026-12-10, #28548)
+
+The root `internal/assistant` package is line-count ratcheted: a PR that adds net source or test lines there is
+refused by `merge_assistant_root.py` even when it is well under the baseline limit, because the merge is judged
+against the merge base. The #28548 rejection policy, notice wording, path syntax/containment predicates and the
+unresolved-evidence classifier therefore live in `internal/assistant/visualevidence` (`//persona:layer library`),
+with their own `_test.go`; the root keeps the `Service` reader, the privacy gate, persistence and thin call sites.
+Two traps worth recording. First, a library package's exported struct with exported fields is counted by
+`app-exported-record`; keep the component API to functions and index/string callbacks and leave the record type in
+the root (an aliased type still declares no struct here, but the callback shape is what keeps the domain ratchet
+quiet). Second, the merge script's `--head HEAD` form can report a false pass in a worktree: it merges the ref
+inside a throwaway worktree where the short name resolves to the base; pass the full head SHA
+(`git rev-parse HEAD`), or run `CI_BASE_SHA=origin/main go test -run TestAssistantRootOnlyShrinks ./internal/archguard`
+in the working tree for the same merge-base verdict.

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
@@ -1111,12 +1112,16 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		where := [2]string{cut.MachineID, cut.SessionID}
 		body := receiptBody{Title: t.Title, State: "interrupted", Summary: i18n.T(s.lang(cctx), "assistant-tasks.interrupted"), Machine: name,
 			Error: clip(strings.TrimSpace(cut.TurnError), 300)}
+		providerFailure := t.Supervision != nil && launcherTurnFailed(cut)
 		launcherRecovery := cut.Work != nil && stoppedOnTransientRateLimit(cut, *cut.Work)
 		if transientRateLimited(cut) {
 			body.Cause = causeRateLimited
 		}
 		if launcherRecovery {
 			body.Summary = rateLimitRecoveryText(s.lang(cctx))
+		}
+		if providerFailure {
+			body.Summary = i18n.T(s.lang(cctx), "assistant-tasks.supervised_launcher_failure")
 		}
 		s.appendInterrupted(cctx, t, SessionRef{MachineID: cut.MachineID, SessionID: cut.SessionID}, body, false)
 		if s.closedWhileRead(t.ID) {
@@ -1126,9 +1131,14 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			return settleTaken
 		}
 		if !launcherRecovery || t.Supervision == nil || !hasOtherTaskAgent(t, cut.MachineID, cut.SessionID) {
-			s.taskInterruptedNotice(cctx, t, name, body, launcherRecovery)
+			if providerFailure {
+				body.Summary += " " + workT(s.lang(cctx), "rate_limit_recovery")
+			}
+			s.taskInterruptedNotice(cctx, t, name, body, launcherRecovery || providerFailure)
 		}
-		s.taskReport(t, reportInterrupted, name, where, body.Error, nil)
+		if !providerFailure {
+			s.taskReport(t, reportInterrupted, name, where, body.Error, nil)
+		}
 		return settleTaken
 	}
 	if read && taskTurnAwaitingAnswer(items) && quiet == "" {
@@ -1765,7 +1775,7 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 	body := map[string]string{"text": text, "machine_id": c.MachineID, "session_id": c.SessionID}
 	if relay != "" {
 		body["relay"] = relay
-		if short := clip(oneLine(answer), answeredLineMax); short != "" {
+		if short := clip(oneLine(answer), cardanswer.LineMax); short != "" {
 			body["answer"] = short
 		}
 	}

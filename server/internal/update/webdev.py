@@ -127,7 +127,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("runtime-packages/", "excluded", False, False, "node_runtime_packages", "Agent bridge packages installed and managed by the Node."),
     RuntimePathSpec("cache/", "excluded", False, False, "runtime_cache", "Derived images, media, downloads, and package caches can be fetched or rebuilt."),
     RuntimePathSpec("logs/", "excluded", False, False, "runtime_logs", "Local service diagnostics have their own lifecycle."),
-    RuntimePathSpec("run/", "excluded", False, False, "runtime_processes", "Runtime sockets and live process coordination are recreated on restart."),
+    RuntimePathSpec("run/", "excluded", False, False, "runtime_processes", "Runtime sockets and live process coordination, including the atomic runner-root record and its temporary staging files. The record preserves a private runner directory across restarts; it is not portable backup state."),
     RuntimePathSpec("update/", "excluded", False, True, "hub_update_files", "Hub updater staging, journals, and earlier development snapshots."),
     RuntimePathSpec("controlled-upgrade/", "excluded", False, True, "controlled_upgrade", "The installation's controlled-upgrade journal, recovery checklist, and private database backups."),
     RuntimePathSpec("backups/", "excluded", False, False, "prior_backups", "Previous backups and database exports have their own retention."),
@@ -191,6 +191,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("memory-dream/", "excluded", False, False, "memory_dream", "Node-local receipts and recovery copies for Assistant memory organization."),
     RuntimePathSpec("agy-proxy", "excluded", False, False, "agy_proxy", "Node-local Antigravity bridge endpoint information."),
     RuntimePathSpec("agy-hooks.off", "excluded", False, False, "agy_hooks_opt_out", "Local preference to leave Antigravity hooks uninstalled."),
+    RuntimePathSpec("cursor-hooks.off", "excluded", False, False, "cursor_hooks_opt_out", "Local preference to leave Cursor CLI hooks uninstalled."),
     RuntimePathSpec("traex/", "excluded", False, False, "traex_runtime", "Files owned by the Node's local TraeX runtime."),
     RuntimePathSpec("attachments/mail/", "excluded", False, False, "mail_downloads", "Mail attachments downloaded on the Node can be fetched again."),
     RuntimePathSpec("browser-downloads/", "excluded", False, False, "browser_downloads", "Files downloaded by the browser tool live on the Node."),
@@ -966,7 +967,7 @@ def inventory(request, *, inspect=False):
             if not manager.get("moved_to_own_database", {}).get("at"):
                 database = None  # Its live tables are still in the Hub database.
             elif manager.get("database_name"):
-                # Match provisionOwn: a named database on the effective Hub
+                # Match owndb.ProvisionOwn: a named database on the effective Hub
                 # server takes precedence over a previously saved URL.
                 url = urlsplit(hub_database)
                 database = urlunsplit(url._replace(path="/" + manager["database_name"]))

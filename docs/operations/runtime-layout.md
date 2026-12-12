@@ -106,10 +106,10 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `finished-terminal-tails/` | [Node terminal reclaim](../../server/internal/node/finished_close.go) | No | No | Node-local terminal tails saved before reclaiming finished Agent panes. |
 | `start-evidence/` | [Node start diagnostics](../../server/internal/node/startevidence_bundle.go) | No | No | Capped local bundles (start script, pane capture, record) kept after a failed Agent start for diagnosis; safe to delete. |
 | `repos/` | [Node Git mirrors](../../server/internal/node/repo_mirror.go) | No | No | Git mirrors and the repository locks shared with Node work stores. |
-| `runtime-packages/` | [Node Agent bridges](../../server/internal/node/opencodebridge.go) | No | No | Agent bridge packages installed and managed by the Node. |
+| `runtime-packages/` | Node Agent bridges ([opencode](../../server/internal/node/opencodebridge.go), [Kiro](../../server/internal/node/kirobridge.go)) | No | No | Agent bridge packages installed and managed by the Node. |
 | `cache/` | [Hub, Manager, and Node](../../server/internal/identity/paths.go) | No | No | Derived images, media, downloads, package caches, and Hub What's New highlights can be fetched or rebuilt. |
 | `logs/` | [Local services](../../server/internal/node/machine_storage.go) | No | No | Local service diagnostics have their own lifecycle. |
-| `run/` | [Hub edge and local services](../../server/internal/hub/hub_edge.go) | No | No | Runtime sockets and live process coordination are recreated on restart. |
+| `run/` | [Hub edge and local services](../../server/internal/hub/hub_edge.go) | No | No | Runtime sockets and live process coordination, including the atomic runner-root record and its temporary staging files. The record preserves a private runner directory across restarts; it is not portable backup state. |
 | `update/` | [Hub updater](../../server/internal/update/install.go) | Yes | No | Hub updater staging, journals, and earlier development snapshots. |
 | `controlled-upgrade/` | [Controlled upgrades](../../server/internal/upgrade/install_state.go) | Yes | No | The installation's live commit fence and private recovery checklist. These survive rollback in place. |
 | `controlled-upgrade/backups/` | [Controlled upgrades](../../server/internal/upgrade/cutover.go) | Yes | No | Three private cutover snapshots with selected database dumps, matching executables, configuration, keys, and the local restore manifest. They survive rollback in place. |
@@ -144,7 +144,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `node-plugins/` | [Node extension host](../../server/internal/node/plugins.go) | No | No | Node-side extension programs and local data belong to the computer. |
 | `health/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Private health workspace on the Node is outside Hub upgrade recovery. |
 | `health-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Another Manager's private health workspace on the Node. |
-| `usage/` | [Node usage](../../server/internal/node/usagewindows.go) | No | No | Local usage measurements belong to the Node and its runtimes. |
+| `usage/` | [Node usage](../../server/internal/node/usagewindows.go) and local collectors | No | No | The Node keeps its usage cache in `usage/windows.json`. Collectors can publish [local usage snapshots](../server/usage-windows.md#local-usage-snapshots) in `usage/sources/`. These files belong to the computer and stay in place during Hub upgrades and rollbacks. |
 | `assistant-bin/` | [Node Assistant launcher](../../server/internal/node/clicall.go) | No | No | Generated Node launcher shims for the Assistant. |
 | `assistant-bins/` | [Node Assistant launcher](../../server/internal/node/clicall.go) | No | No | Generated per-launcher variants of Assistant shims. |
 | `launcher-settings/` | [Node launchers](../../server/internal/node/launcher_settings.go) | No | No | Merged launcher settings are regenerated on launch by the Node. |
@@ -175,6 +175,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `memory-dream/` | [Node memory organization](../../server/internal/node/memory_dream_change.go) | No | No | Node-local receipts and recovery copies for Assistant memory organization. |
 | `agy-proxy` | [Node Antigravity bridge](../../server/internal/node/agybridge.go) | No | No | Node-local Antigravity bridge endpoint information. |
 | `agy-hooks.off` | [Node Antigravity hooks](../../server/internal/node/agyhooks.go) | No | No | Local preference to leave Antigravity hooks uninstalled. |
+| `cursor-hooks.off` | [Node Cursor CLI hooks](../../server/internal/node/cursorhooks.go) | No | No | Local preference to leave Cursor CLI hooks uninstalled. |
 | `traex/` | [Node TraeX runtime](../../server/internal/node/traex.go) | No | No | Files owned by the Node's local TraeX runtime. |
 | `attachments/mail/` | [Node mail tools](../../server/internal/node/mailattachment.go) | No | No | Mail attachments downloaded on the Node can be fetched again. |
 | `browser-downloads/` | [Node browser tool](../../server/internal/node/browser.go) | No | No | Files downloaded by the browser tool live on the Node. |
@@ -202,6 +203,12 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `.persona-backup-publish-*` | [Whole-install backup](../../server/internal/operations/backup/bundle.go) | No | No | Temporary tar file for publishing a whole-install backup. |
 | `.node-packages.*/` | [Deployment script](../../scripts/deploy/deploy.sh) | Yes | No | Deployment staging for publishing platform Node packages. |
 | `deployed-commits.txt` | [Deployment script](../../scripts/deploy/deploy.sh) | No | No | Historical deployment log is separate from the installed program identity. |
+
+### Runner socket directories
+
+The standard `run/runners/` directory is used while the longest socket name fits. Otherwise `run/runner-root` records the selected private mirror, or a random 0700 `/tmp/pr-*` directory on Unix when no mirror fits. Readers reuse the record across environment changes only after checking the directory type, owner, permissions and socket length. Windows checks the owner and protected DACL and keeps the readable length error when no mirror fits.
+
+The `run/` directory lock serializes selection across processes; `.runner-root.tmp-*` staging files are published by atomic rename. Windows uses `run/.lock` for the lock. These files are covered by the excluded `run/` registry entry. A missing or invalid directory is replaced on the next resolution. System temporary-directory cleanup can remove a live runner's names, preventing adoption; the next start then uses a new directory rather than recovering that runner.
 
 ## Configured sources and other snapshot artifacts
 

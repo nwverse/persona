@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -128,6 +129,13 @@ type inboxBook struct {
 	forwardPending  map[string]inboxTodoForwardRecord
 	forwardInFlight map[string]bool
 	taskTerm        taskapp.TerminalQueue
+	autoStarting    map[string]bool                  // due auto-start Agent launches in flight by item id, under mu
+	debounceWake    inboxautoagent.WakeAlarm         // single coalesced timer waking handInbox when chat debounce elapses
+	autoStartWake   inboxautoagent.WakeAlarm         // single coalesced timer waking checkInboxAutoAgents for sub-minute delays
+	deliveryWake    inboxautoagent.WakeAlarm         // single coalesced timer waking handInbox when deliveryAfter backoff elapses
+	activeChats     inboxautoagent.ActiveChatTracker // recent owner direct replies per chat for active-chat cooldown
+	hardBrakes      inboxautoagent.HardBrakeQueue    // post-commit interrupt / auto-agent stop queue & approval suppression
+	sessionReuses   inboxautoagent.ChatSessionReuseTracker
 }
 
 // inboxVia is what the last round said a subscription reads (the connector's id and the source's name), for the AI
@@ -146,6 +154,7 @@ func (b *inboxBook) init() {
 		b.vias = map[string]inboxVia{}
 		b.retriaged, b.settleAsked, b.settleSeen = map[string]bool{}, map[string]time.Time{}, map[string]string{}
 		b.settleNoGroup, b.settleGrouped = map[string]bool{}, map[string]bool{}
+		b.autoStarting = map[string]bool{}
 	})
 }
 
@@ -219,6 +228,7 @@ func (b *inboxBook) drop(id string) {
 	delete(b.items, id)
 	delete(b.listMemo.kept, id)
 	delete(b.filing, id)
+	delete(b.autoStarting, id)
 	b.replies.Delete(id)
 	b.telling.Delete(id)
 	b.handingOff.Delete(id)

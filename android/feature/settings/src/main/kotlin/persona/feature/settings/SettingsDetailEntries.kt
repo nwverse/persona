@@ -101,6 +101,7 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
             onPush = { navigator.navigate(it.copy(manager = it.manager ?: route.manager)) }, manager = route.manager,
             notificationActionToken = route.notificationActionToken,
             onSettings = { id, owner -> navigator.navigate(ExtensionRoute(id, manager = owner)) },
+            onPhoneSettings = { navigator.navigate(persona.core.navigation.SettingsPageRoute(persona.core.navigation.SettingsPage.PhoneData)) },
             onAsk = if (route.extensionId == persona.core.contracts.api.SUBSCRIPTIONS_UI) askPersona?.let { ask -> { text -> ask(navigator, text) } } else null,
             onCompose = composePersona?.let { compose -> { text, owner -> compose(navigator, text, owner) } },
             onConversation = { machine, session ->

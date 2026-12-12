@@ -189,7 +189,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		go s.reconnectedTurnEnd(machine, sess, now)
 	}
 	s.roundsSeen(list)      // whose round each conversation is on (owner_preempt.go)
-	s.ownerRoundsSeen(list) // the owner-turn gates end with their rounds (relay_presence.go, #6394)
+	s.ownerRoundsSeen(list) // the owner-turn gates end with their rounds (relay_drain.go, #6394)
 	for _, ref := range a2aIdleRefs {
 		s.inOrder(func() { s.a2aRecipientIdle(context.Background(), ref) })
 	}
@@ -459,6 +459,7 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) ([]p
 		f.sent.Forget(machine) // the next change may only be sent against a list known to have been written
 	}
 	s.liveChanged(false)
+	s.publishSidebar(context.Background())
 	return list, true
 }
 
@@ -734,6 +735,15 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		if list[i].StartErrorCode != "" {
 			list[i].StartError = startfailure.Text(lang, cmp.Or(m.Name, machine), list[i])
 		}
+		launcherFailure := false
+		if launcherTurnFailed(list[i]) {
+			s.fleet.rep.mu.RLock()
+			launcherFailure = s.fleet.rep.links[[2]string{machine, list[i].SessionID}].Supervised
+			s.fleet.rep.mu.RUnlock()
+		}
+		if launcherFailure && list[i].Status == proto.StatusBlocked {
+			list[i].Status = proto.StatusDone
+		}
 		list[i].State, list[i].BackgroundWorking = stateWithBackground(agentState(list[i], list[i].SeenAt), list[i])
 		if waiting[list[i].SessionID] && list[i].PendingInteractions == 0 && list[i].State == proto.StateNeedsYou {
 			list[i].State = proto.StateWorking
@@ -764,6 +774,9 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			}
 		}
 		s.decorateWork(machine, &list[i], asking, finishedSince)
+		if launcherFailure && list[i].Work != nil && list[i].Work.On == proto.WaitUser {
+			list[i].Work = nil
+		}
 		decorateAwaits(&list[i], asks)
 		archiveread.Settle(&list[i])
 		if list[i].SessionID == mainSession && list[i].MachineID == mainMachine &&
@@ -791,22 +804,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 	return s.deletionRows(context.Background(), machine, list, false)
 }
 
-// reconcileFoldedEffort aligns row.Effort with the active folded suffix effort when the session is already running a
-// model ID carrying that suffix (for example gemini-4-neon-high with model_pick {model: "gemini-4-neon", effort: "high"}),
-// preventing an older node or stale transcript mode from displaying the previous model's effort.
-func reconcileFoldedEffort(row *proto.Session) {
-	if row == nil || row.ModelPick == nil || row.ModelPick.Effort == "" || row.Model == "" {
-		return
-	}
-	base, suffixEffort, ok := models.SplitEffortSuffix(proto.TrimModelWindow(row.Model))
-	if !ok || suffixEffort != row.ModelPick.Effort {
-		return
-	}
-	pickModel := proto.TrimModelWindow(row.ModelPick.Model)
-	if pickModel == base || pickModel == proto.TrimModelWindow(row.Model) {
-		row.Effort = suffixEffort
-	}
-}
+func reconcileFoldedEffort(row *proto.Session) { models.ReconcileFoldedEffort(row) }
 
 // decoratedSession is one of the machine's sessions as the apps get it. Each row is decorated on its own, so the one
 // the node lists is decorated alone (listedSession, as readinessMain does), not the machine's whole list for each

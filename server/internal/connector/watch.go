@@ -38,13 +38,27 @@ func (r *Registry) Stop() {
 	defer r.lifecycle.Unlock()
 	r.mu.Lock()
 	r.run = nil
-	stops := r.stop
-	r.stop = make(map[string]context.CancelFunc)
+	var stops []context.CancelFunc
+	for id := range r.running {
+		if cancel := r.takeCancelLocked(id); cancel != nil {
+			stops = append(stops, cancel)
+		}
+	}
 	r.mu.Unlock()
 	for _, cancel := range stops {
 		cancel()
 	}
 	r.workers.Wait()
+}
+
+// takeCancelLocked detaches the active cancellation from the ID while retaining its workers for joins.
+func (r *Registry) takeCancelLocked(id string) context.CancelFunc {
+	if running := r.running[id]; running != nil {
+		cancel := running.cancel
+		running.cancel = nil
+		return cancel
+	}
+	return nil
 }
 
 // startOne runs c unless Start has not been called, c is no longer registered, it is switched off or it runs already.
@@ -57,7 +71,8 @@ func (r *Registry) startOne(c Connector) {
 // startOneLocked starts c if it is still the registered connector under its id. Callers hold r.mu.
 func (r *Registry) startOneLocked(c Connector) {
 	id := c.ID()
-	if r.run == nil || r.off[id] || r.stop[id] != nil {
+	running := r.running[id]
+	if r.run == nil || r.off[id] || (running != nil && running.cancel != nil) {
 		return
 	}
 	cur := r.currentLocked(id)
@@ -69,14 +84,26 @@ func (r *Registry) startOneLocked(c Connector) {
 		return
 	}
 	ctx, cancel := context.WithCancel(r.run.ctx)
-	r.stop[id] = cancel
+	if running == nil {
+		running = &connectorRun{}
+		r.running[id] = running
+	}
+	running.cancel = cancel
 	run := r.run
 	if rn, ok := c.(Runner); ok {
-		r.workers.Go(func() { rn.Run(ctx) })
+		r.startWorker(running, func() { rn.Run(ctx) })
 	}
 	if e, ok := c.(Events); ok {
-		r.workers.Go(func() { watchOne(ctx, id, e, run.changed, run.logf, run.backoff) })
+		r.startWorker(running, func() { watchOne(ctx, id, e, run.changed, run.logf, run.backoff) })
 	}
+}
+
+func (r *Registry) startWorker(running *connectorRun, f func()) {
+	running.workers.Add(1)
+	r.workers.Go(func() {
+		defer running.workers.Done()
+		f()
+	})
 }
 
 // watchBackoff is the restart backoff of the Watches of one Start.

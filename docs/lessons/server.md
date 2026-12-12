@@ -1,5 +1,30 @@
 # Lessons: hub / node and networking
 
+## Scope requested reconnects to the peer that closed (2026-12-10, #28449)
+
+An SSH update closes its current RPC peer before waiting for the replacement. Treat that close as planned using a
+local error sentinel and the peer's first close cause, not a machine-wide flag or an error string. A later reconnect
+request must not overwrite an earlier network failure or exempt the next failed dial. Keep the existing detach and
+restart behavior separate from path-health accounting. Test with the production backoff unit and inspect health
+before the next dial, rather than accepting a reconnect that only succeeds after waiting out the penalty.
+
+## Count a peer's refusal only on its word, and a 101 skips WriteHeader (2026-12-10, #28863)
+
+A mesh member counted every 401 from its center as a failed credential of the client's address. The member updated
+past its center, the center did not read the newer web app's socket sign-in, and it answered a valid token with 401;
+ten of those in a minute blocked the address for 15 minutes. The member checked that block before anything checked a
+token, so the owner's phone on the same address was refused as well.
+
+- A status code is no verdict across versions: a credential in a form an older server cannot read looks exactly like a
+  wrong one. Count only what the other side says it read and refused (`X-Persona-Peer-Auth: refused`), and never let a
+  source's block refuse a request whose credential nobody has checked yet.
+- `httputil.ReverseProxy` writes a 101 straight to the hijacked connection with the writer's headers and never calls
+  `WriteHeader`, so a wrapper that strips or rewrites headers in `WriteHeader` misses every upgrade. Change a 101's
+  headers in the proxy's `ModifyResponse` (`finishUpgrade`).
+- A client may name any header in `Connection`, and `httputil.ReverseProxy` drops what it names: a check made on the
+  request as it came in (a credential is there) can disagree with what reaches the upstream. Decide on the request as
+  it will be sent, or take the headers that matter out of `Connection` first (`keepCredentials`).
+
 ## A finished turn can still have a terminal picker (2026-12-10, #28855)
 
 Herdr's `done` describes the turn, not ownership of the terminal keyboard. Codex's rate-limit picker must use the
@@ -1759,6 +1784,8 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 
 ## Unified model configuration
 
+- Profile previews and alias migration must resolve a purpose against the full prospective records and launcher settings (#29751). A translation model without a provider belongs to its effective screening connection. An empty translation entry follows that connection's Haiku policy, including a Haiku value the profile will write in the same switch. Exercise both paths through the real save or switch and compare the preview with the next live resolution.
+
 - Provider deletion must check dynamic extension purposes as well as the fixed category and Lark /agent IDs (#1839). Resolve the current extensions' effective bindings and use their display names in the existing localized refusal; an extension-only override is otherwise invisible to the guard. Build purpose IDs with `StorageKey()`, so a renamed extension still protects its saved provider. Regress deletion through HTTP, assert the provider and override remain unchanged on 409, and check deletion succeeds after switching or resetting the binding when no current purpose still uses it.
 
 - A managed-provider read failure is not an empty list (#1365). Read the whole raw setting reliably before changing providers, deciding assignments or resolving deletion dependencies; preserve readable sealed records so users can explicitly replace or remove corrupt credentials. Keep the confirmed snapshot through nested model resolution under the configuration lock, and publish that same committed snapshot to nodes. Decrypt only where import matching or node publication needs credentials. Reconnects and profile/trust notifications must omit a replacement on read or credential errors, and a safe committed edit must log and defer unsafe publication; only a genuinely missing setting permits first creation. Regress with selective failures at individual reads while writes remain available, full sealed-record equality, zero writes or node pushes on rejection, and a healthy retry.
@@ -2284,6 +2311,9 @@ Voice-extension keys bind to service addresses (delete on host change). The firs
 allowing concurrent "set key" to pair a key with an unintended address; and only this endpoint enforced it, so other `SetConfig` callers (assistant settings edits) bypassed it. Move to registry hooks (`BoundSecrets` / `SecretNeeds`),
 checking/deleting under the same operation lock in `SetConfig` / `SetSecret`. Address changes delete unconditionally (idempotent); `SecretsSet` only decides response wording.
 For future safety-driven delete/reject decisions, don't rely on error-swallowing read APIs or split check-then-write in handlers.
+
+Later (#28946) the voice extension stopped binding its keys; the hooks now hold only a direct usage source's key. Clearing `tts_url` for a while to try the realtime service's own voice deleted `tts_key` silently, and every TTS request after `tts_url` came back answered 401: calls showed text with no sound, and nothing on the settings page said why.
+A rule that deletes an owner's credential as a side effect of another field costs more than it protects when that field is often emptied or switched for a while. Before adding one, ask whether the change itself is already the owner's own act (the settings page, or a settings card they approve that shows the old and new address).
 
 ## One large message on the bus holds up everything behind it (2026-11-13, #6574)
 
@@ -3802,3 +3832,12 @@ initial Node configuration take their module flags from the default manager.
 - With a live stream and a stale socket path, time path recovery, the next runtime hello and a successful business
   request independently. For exec, also check runner identity and the applied cursor across both images. A probe
   that accepts a connection during descriptor validation can consume a real client from the inherited backlog.
+  The three-field attach ticket carries no path identity. The receiver dials and closes without writing, and an
+  explicit refusal triggers repair under the inherited run lock. If repair fails, handover keeps the inherited
+  listener and the watchdog retries.
+- Keep `node-attach.sock` in the same periodic watchdog and pre-exec identity check that #28553 and #28672 use for
+  `node.sock` and `runtime.sock` (`server/internal/node/local_services.go`, `server/internal/node/resident_transport_unix.go`):
+  because the resident already holds `node-attach.sock.run`, a replaced or deleted `node-attach.sock` would otherwise
+  block SSH relays indefinitely or hand a detached listener descriptor across `exec`. Log each repair reason once
+  (both in the watchdog and in `PrepareExec`/`Exec`) and deduplicate repeated watchdog error logs per path so an
+  unrepairable foreign entry logs once instead of repeating every 15 seconds.

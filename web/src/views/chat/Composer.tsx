@@ -6,21 +6,31 @@ import { storedValue } from "../../lib/compatibility";
 // Its bottom row is cindy's toolbar (#5324, at the owner's request): a bare round + that opens the + / @ panel
 // (ComposerPanel.tsx) and the `leading` permission picker on the left; the model pill, a module's action, dictation,
 // and the Stop and Send / Queue controls on the right.
-import { memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
+import { Fragment, memo, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
 import { useQuickPrompts } from "../../lib/extension-declared";
 import { promptCommands, type ComposerCommand as Command } from "../../lib/extension-prompts";
-import { useSavedPromptRows } from "../../lib/saved-prompt-rows";
+import { shownManager, useShownManager } from "../../lib/manager-choice";
+import { useSavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
+import { privatePlacementsGeneration, usePrivateUIPlacements, usePrivateUIPlacementsGeneration, usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { getContextMeterOverflow, resolveComposerActionsPlacements, subscribeContextMeterOverflow } from "./composer-actions-placements";
+import {
+  COMPOSER_SAVED_PROMPTS_REGION,
+  projectPinnedComposerSavedPrompts,
+  resolvePinnedComposerSavedPrompts,
+  type PinnedSavedPromptAction,
+} from "./composer-saved-prompt-placements";
 import { LOOP_TEXT, loopHint } from "../../lib/loop-command";
 import { WORKFLOWS_COMMAND } from "../../lib/background-panel";
 import { credentialOwner } from "../../lib/api";
 import { baseName } from "../../lib/format";
 import { lazyPage } from "../../lib/lazy-page";
-import { enterSends, hasFinePointer, useMedia } from "../../lib/viewport";
+import { enterSends, hasFinePointer, PHONE, useMedia } from "../../lib/viewport";
 import { focusTaken } from "../../lib/dock-focus";
 import { useComposition } from "../../lib/ime";
 import { COMPACT_COMPOSER, COMPOSER_LINES, lineCount, offersExpand } from "./composer-grow";
 import type { FollowUpDeliveryMode } from "./follow-up-delivery";
 import { INPUT_MAX } from "./dock";
+import { ComposerStagedArea } from "./ComposerStagedArea";
 import { imageLimitsFor, MAX_PICTURE_SOURCE, pictureRoom } from "../../lib/image-limits";
 import { filesBusy, getComposerFiles, readyFiles, removeFile, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../lib/composer-files";
 import {
@@ -57,7 +67,8 @@ import { cx, EASE, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { ContextChips, ContextChipList } from "../link/ContextChips";
 import { ForwardBars } from "./ForwardCard";
-import { ComposerDictation } from "./ComposerDictation";
+import { ComposerDictation, dictationAvailable } from "./ComposerDictation";
+import { useDictationConfig } from "../../lib/dictation-config";
 import { ComposerField, preloadInlineField } from "./ComposerField";
 import type { ComposerImageStageHandle } from "./ComposerImageStage";
 import type { InlineMentionInputHandle } from "./InlineMentionInput";
@@ -74,6 +85,8 @@ import type { ComposerAction } from "../../core/module-host";
 // The + / @ panel loads on picker intent.
 const ComposerPanel = lazyPage(() => import("./ComposerPanel").then((m) => m.ComposerPanel));
 const AssistantComposerPanel = lazyPage(() => import("./AssistantComposerPanel").then((m) => m.AssistantComposerPanel));
+// Promoted + menu shortcuts stay lazy so chat-composerpanel keys never enter client-early.
+const ComposerPinnedTool = lazyPage(() => import("./ComposerPinnedTool").then((m) => m.ComposerPinnedTool));
 // The quote tray and its labels only load for a draft that has a quote or comment.
 const QuoteBars = lazyPage(() => import("./ComposerQuoteBars").then((m) => m.QuoteBars));
 let overlaysMod: Promise<typeof import("./ComposerOverlays")> | undefined;
@@ -718,8 +731,55 @@ export const Composer = memo(function Composer({
   }, [expanded]);
 
   const quickPrompts = useQuickPrompts(draft.startsWith("/"));
-  // your saved prompts (#7329) after the chat's own commands, read once a box has the focus or a "/"
-  const savedPrompts = useSavedPromptRows(focused || draft.startsWith("/"));
+  const activeManager = useShownManager();
+  const publicPlacements = usePublicUIPlacements();
+  const privatePlacements = usePrivateUIPlacements();
+  const privateGeneration = usePrivateUIPlacementsGeneration();
+  const phoneViewport = useMedia(PHONE);
+  const placementFormFactor = phoneViewport ? "compact" : "regular";
+  const composerPlacements = useMemo(
+    () => resolveComposerActionsPlacements(publicPlacements, placementFormFactor),
+    [publicPlacements, placementFormFactor],
+  );
+  const [overflowDictating, setOverflowDictating] = useState(false);
+  const handleDictationActive = useCallback((active: boolean) => {
+    setDictating(active);
+    if (!active) setOverflowDictating(false);
+  }, []);
+  useEffect(() => {
+    setOverflowDictating(false);
+  }, [draftKey]);
+  const wantsOverflowMeter = composerPlacements.live && composerPlacements.overflowToolbarOrder.includes("core/composer.context-meter");
+  const overflowMeter = useSyncExternalStore(
+    subscribeContextMeterOverflow,
+    () => (wantsOverflowMeter ? getContextMeterOverflow(draftKey) : null),
+    () => (wantsOverflowMeter ? getContextMeterOverflow(draftKey) : null),
+  );
+  const hasPlusTrigger = composerPlacements.showOpenAttachments || composerPlacements.pinnedMenuActions.some((id) =>
+    id === "core/composer.reference-file" || id === "core/composer.reference-session" || id === "core/composer.reference-skill",
+  );
+  useEffect(() => {
+    if (!hasPlusTrigger) setPlusOpen(false);
+  }, [hasPlusTrigger]);
+  const pinnedPromptEntries = useMemo(
+    () => (editingPrompt ? [] : projectPinnedComposerSavedPrompts(privatePlacements, placementFormFactor, activeManager)),
+    [editingPrompt, privatePlacements, placementFormFactor, activeManager],
+  );
+  // your saved prompts (#7329) after the chat's own commands, read once a box has the focus, a "/", or a pinned shortcut
+  const savedPromptCatalog = useSavedPromptRowSnapshot(focused || draft.startsWith("/") || pinnedPromptEntries.length > 0);
+  const savedPrompts = savedPromptCatalog.rows;
+  const pinnedSavedPrompts = useMemo(
+    () => (editingPrompt || !pinnedPromptEntries.length
+      ? []
+      : resolvePinnedComposerSavedPrompts({
+          placements: privatePlacements,
+          formFactor: placementFormFactor,
+          activeManager,
+          generation: privateGeneration,
+          catalog: savedPromptCatalog,
+        })),
+    [editingPrompt, pinnedPromptEntries.length, privatePlacements, placementFormFactor, activeManager, privateGeneration, savedPromptCatalog],
+  );
   const allCommands = useMemo(() => [...commands, ...savedPrompts, ...promptCommands(quickPrompts)], [commands, savedPrompts, quickPrompts]);
   const query = dismissed || hasInline || recall ? null : parseSlash(draft);
   // A /loop draft gets a line under the box saying what it will do (only where the menu offers /loop: Claude agents).
@@ -798,17 +858,11 @@ export const Composer = memo(function Composer({
       return;
     }
     let ref: ContextRef | undefined;
-    if (r.kind === "session") {
-      const q = r.toContext();
-      ref = newContext("context", q.title, q.url, q.text);
+    if ("toContext" in r) {
+      const { kind, title, url, text, attrs } = r.toContext();
+      ref = { ...newContext(kind, title, url, text), attrs };
     } else if (r.kind === "skill") {
       ref = skillContext(r.skill);
-    } else if (r.kind === "workspace") {
-      const w = r.toContext();
-      ref = { ...newContext("workspace", w.title, w.url, w.text), attrs: w.attrs };
-    } else if (r.kind === "repository") {
-      const c = r.context;
-      ref = { ...newContext("repository", c.title, c.url, c.text), attrs: c.attrs };
     } else if (r.kind === "file") {
       if (r.dir && mention?.referenceFiles) return;
       ref = fileReference(r.insert.slice(1, r.dir ? undefined : -1), r.name);
@@ -955,6 +1009,25 @@ export const Composer = memo(function Composer({
       if (!el) return;
       el.focus({ preventScroll: true });
       el.setSelectionRange(text.length, text.length);
+    });
+  };
+  // Pinned saved prompts (`saved-prompt/fill_draft/<id>`): verify active assistant generation and target box, fill draft only.
+  const fillSavedPromptDraft = (item: PinnedSavedPromptAction) => {
+    if (editingPrompt || disabled || loadingDraft || dictating) return;
+    if (!mounted.current || keyNow.current !== draftKey || !canWriteDraft()) return;
+    if (!input.current) return;
+    if (item.manager !== shownManager() || item.generation !== privatePlacementsGeneration()) return;
+    const next = readInlineDraft(item.text);
+    setDraft(next);
+    setDismissed(true);
+    setPlusOpen(false);
+    const end = editorText(next).length;
+    setCaret(end);
+    requestAnimationFrame(() => {
+      const target = input.current;
+      if (!target || !mounted.current || keyNow.current !== draftKey) return;
+      target.focus({ preventScroll: true });
+      target.setSelectionRange(end, end);
     });
   };
   const typed = Boolean(draft.trim() || pastedBlocks.length || hasAttachments || contexts.length || quote);
@@ -1128,7 +1201,7 @@ export const Composer = memo(function Composer({
     input.current?.focus({ preventScroll: true });
   };
 
-  const MentionPanel = mention?.workspaces || mention?.repositories ? AssistantComposerPanel : ComposerPanel;
+  const MentionPanel = mention?.workspaces || mention?.repositories || mention?.directions ? AssistantComposerPanel : ComposerPanel;
   const slashProps = {
     rows, active, onHover: setActive, onPick: pick, onClose: closeSlash,
     query, source: mention, machineId, within: box, memory: catalogMemory, ime: ime.tracker,
@@ -1210,7 +1283,67 @@ export const Composer = memo(function Composer({
       )}
       {plusOpen && !disabled && (
         <Suspense fallback={null}>
-          <MentionPanel key={skillEnvironment} memory={catalogMemory} from="plus" source={mention} machineId={machineId} attach={editor ? undefined : machineId ? "files" : "images"} plan={planMode} onPick={(p) => pickPanel(p, null)} onClose={closePlus} />
+          <MentionPanel
+            key={skillEnvironment}
+            memory={catalogMemory}
+            from="plus"
+            source={mention}
+            machineId={machineId}
+            attach={editor ? undefined : machineId ? "files" : "images"}
+            plan={planMode}
+            menuPlacements={composerPlacements}
+            overflowControls={composerPlacements.live && composerPlacements.overflowToolbarOrder.length > 0 ? (() => {
+              const items: ReactNode[] = [];
+              for (const id of composerPlacements.overflowToolbarOrder) {
+                if (id === "core/composer.model" && trailing) {
+                  items.push(
+                    <span key={id} data-ui-placement={id} className="inline-flex shrink-0 items-center">
+                      {trailing}
+                    </span>,
+                  );
+                } else if (id === "module/voice/dictation" && !compact && !editor && !disabled && !blocked && !loadingDraft) {
+                  items.push(
+                    <OverflowDictationButton
+                      key={id}
+                      onStart={() => {
+                        setPlusOpen(false);
+                        setOverflowDictating(true);
+                      }}
+                    />,
+                  );
+                } else if (id === "core/composer.context-meter" && overflowMeter) {
+                  items.push(
+                    // ui-placement-ok: projected context meter in the attachment menu
+                    <button
+                      key={id}
+                      type="button"
+                      data-ui-placement={id}
+                      aria-label={overflowMeter.tip}
+                      title={overflowMeter.tip}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setPlusOpen(false);
+                        overflowMeter.open();
+                      }}
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-xs text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+                    >
+                      <Icon name="gauge" size={14} stroke={2} className="shrink-0" />
+                      <span className="tabular-nums">{overflowMeter.label}</span>
+                    </button>,
+                  );
+                } else if (id === "core/composer.permission-mode" && leading) {
+                  items.push(
+                    <span key={id} data-ui-placement={id} className="inline-flex shrink-0 items-center">
+                      {leading}
+                    </span>,
+                  );
+                }
+              }
+              return items.length ? items : undefined;
+            })() : undefined}
+            onPick={(p) => pickPanel(p, null)}
+            onClose={closePlus}
+          />
         </Suspense>
       )}
 
@@ -1227,50 +1360,52 @@ export const Composer = memo(function Composer({
         )}
       >
         {dragging && <Suspense fallback={null}><ComposerOverlay dropHint /></Suspense>}
-        {editor ? <ContextChipList refs={contexts} onRemove={(id) => editor.onChange(editor.text, contexts.filter((r) => r.id !== id))} /> : <ContextChips draftKey={draftKey} />}
-        <ForwardBars draftKey={draftKey} onRemove={() => input.current?.focus()} />
-        {(quote || hasAttachments) && (
-          <div data-composer-attachments={hasAttachments || undefined} className="flex flex-wrap items-center gap-1.5 empty:hidden">
+        {/* #29430: attachments, then references, then pasted text, the order the sent bubble draws them in */}
+        {(hasAttachments || contexts.length > 0 || quote || pastedBlocks.length > 0) && (
+          <ComposerStagedArea>
+            {hasAttachments && (
+              <div data-composer-attachments className="flex flex-wrap items-center gap-1.5 empty:hidden">
+                <AttachmentTiles
+                  attachments={trayAttachments}
+                  activeId={imageExpanded ? imagePreview?.id : undefined}
+                  keepFocus
+                  onOpen={openImagePreview}
+                  onRemove={removeAttachment}
+                />
+                <FileTiles
+                  draftKey={draftKey}
+                  files={files}
+                  onReselect={(id) => { reselectFile.current = id; fileInput.current?.click(); }}
+                />
+              </div>
+            )}
+            {editor ? <ContextChipList refs={contexts} onRemove={(id) => editor.onChange(editor.text, contexts.filter((r) => r.id !== id))} /> : <ContextChips draftKey={draftKey} />}
+            <ForwardBars draftKey={draftKey} onRemove={() => input.current?.focus()} />
             {quote && (
               <Suspense fallback={null}>
-                {/* Leave room beside the comment preview for a thumbnail. Message quotes span the row. */}
-                <div className={hasAttachments && quotes.every((q) => q.comment) ? "min-w-0 max-w-[78%]" : "w-full"}>
-                  <QuoteBars
-                    draftKey={draftKey}
-                    quotes={quotes}
-                    onAddCommentImages={disabled || editor || loadingDraft ? undefined : addCommentImages}
-                    onRemove={(id) => {
-                      removeQuote(draftKey, id);
-                      input.current?.focus();
-                    }}
-                  />
-                </div>
+                <QuoteBars
+                  draftKey={draftKey}
+                  quotes={quotes}
+                  onAddCommentImages={disabled || editor || loadingDraft ? undefined : addCommentImages}
+                  onRemove={(id) => {
+                    removeQuote(draftKey, id);
+                    input.current?.focus();
+                  }}
+                />
               </Suspense>
             )}
-            <AttachmentTiles
-              attachments={trayAttachments}
-              activeId={imageExpanded ? imagePreview?.id : undefined}
-              keepFocus
-              onOpen={openImagePreview}
-              onRemove={removeAttachment}
-            />
-            <FileTiles
-              draftKey={draftKey}
-              files={files}
-              onReselect={(id) => { reselectFile.current = id; fileInput.current?.click(); }}
-            />
-          </div>
-        )}
-        {pastedBlocks.length > 0 && (
-          <div data-composer-staged className="flex flex-col gap-1.5">
-            <Suspense fallback={null}><ComposerOverlay pastedBlocks={pastedBlocks}
-              onRemove={(id) => removeComposerPasted(draftKey, id)}
-              onExpand={(id, text) => {
-                changeDocument(joinInline(doc, [draft ? "\n\n" : "", text]));
-                removeComposerPasted(draftKey, id);
-                input.current?.focus();
-              }} /></Suspense>
-          </div>
+            {pastedBlocks.length > 0 && (
+              <div data-composer-staged className="flex flex-col gap-1.5">
+                <Suspense fallback={null}><ComposerOverlay pastedBlocks={pastedBlocks}
+                  onRemove={(id) => removeComposerPasted(draftKey, id)}
+                  onExpand={(id, text) => {
+                    changeDocument(joinInline(doc, [draft ? "\n\n" : "", text]));
+                    removeComposerPasted(draftKey, id);
+                    input.current?.focus();
+                  }} /></Suspense>
+              </div>
+            )}
+          </ComposerStagedArea>
         )}
         {/* a field that turns disabled loses focus with no blur event: the keyboard is down, say so */}
         <DisabledBlur disabled={Boolean(disabled)} focused={focused} onBlur={() => { setFocused(false); onFocusChange?.(false); }} />
@@ -1447,6 +1582,7 @@ export const Composer = memo(function Composer({
           className={cx("min-h-[calc(1lh+var(--spacing)*1.5)] w-full resize-none overflow-y-auto bg-transparent px-2 pt-1.5 text-[14px] leading-[21px] text-ink outline-none [@media(pointer:coarse)]:text-[16px] [@media(pointer:coarse)]:leading-[24px] [overflow-wrap:anywhere] placeholder:text-ink-3 disabled:opacity-50 aria-disabled:opacity-50", showExpand && "pr-8")}
         />
         {showExpand && (
+          // ui-placement-ok: expands the current draft editor
           <button
             type="button"
             data-testid="composer-expand"
@@ -1472,6 +1608,7 @@ export const Composer = memo(function Composer({
             <span role="status">{t("composer.history_list")}{recall.count > 0 && ` · ${recall.position}/${recall.count}`}</span>
           )}
           {recall && (
+            // ui-placement-ok: clears the current recalled draft
             <button type="button" aria-label={t("composer.recall_clear")} onClick={history.clear} onKeyDown={history.dismissOnEscape} className={TOOL}>
               <Icon name="x" size={14} />
             </button>
@@ -1481,6 +1618,34 @@ export const Composer = memo(function Composer({
           <div role="status" data-testid="composer-nudge" className="flex items-center gap-1.5 px-2 text-[11.5px] text-ink-2" style={{ animation: "fade-in 160ms ease-out both" }}>
             <Icon name="info" size={12} stroke={2.2} className="shrink-0 text-accent-ink" />
             <span className="min-w-0 truncate">{t("chat-composer.blocked_hint", { label: blocked.label })}</span>
+          </div>
+        )}
+        {!editingPrompt && !dictating && pinnedSavedPrompts.length > 0 && (
+          <div
+            data-testid="composer-saved-prompts"
+            data-ui-region={COMPOSER_SAVED_PROMPTS_REGION}
+            role="group"
+            aria-label={t("chat-composer.saved_prompts_bar")}
+            className="flex min-w-0 items-center gap-1 overflow-x-auto px-1 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
+            {pinnedSavedPrompts.map((item) => (
+              // ui-placement-ok: renders a projected assistant-private saved prompt
+              <button
+                key={item.placementId}
+                type="button"
+                data-testid={`composer-saved-prompt-${item.promptId}`}
+                data-ui-placement={item.placementId}
+                data-ui-action="fill_draft"
+                disabled={disabled || loadingDraft}
+                title={`/${item.name}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => fillSavedPromptDraft(item)}
+                className="inline-flex h-6 max-w-44 shrink-0 items-center gap-1 rounded-full border border-line bg-inset/80 px-2.5 text-xs font-medium whitespace-nowrap text-ink-2 transition-colors duration-150 hover:border-line-strong hover:bg-hover hover:text-ink active:scale-[0.98] disabled:opacity-50"
+              >
+                <Icon name="spark" size={11} stroke={2} className="shrink-0 text-ink-3" />
+                <span className="truncate">{item.name}</span>
+              </button>
+            ))}
           </div>
         )}
         <div data-dictating={dictating || undefined} className={cx("flex items-center gap-1 [@media(pointer:coarse)]:gap-2", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
@@ -1499,62 +1664,126 @@ export const Composer = memo(function Composer({
             }}
           />
           {/* cindy's +: bare until hover, as the model pill; it opens the + / @ panel (files, Plan mode, sessions…) */}
-          <button
-            type="button"
-            data-composer-plus
-            aria-label={t("chat-composer.add_more")}
-            title={t("chat-composer.more_actions")}
-            aria-haspopup="listbox"
-            aria-expanded={plusOpen}
-            disabled={disabled || Boolean(editor && !mention)}
-            onPointerDown={() => { if (!editor && !disabled) preloadImagePipeline(); }}
-            onFocus={() => { if (!editor && !disabled) preloadImagePipeline(); }}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={togglePlus}
-            className={cx(TOOL, "text-ink-2 disabled:opacity-50")}
-          >
-            {uploading ? <Spinner /> : <Icon name="plus" size={15} stroke={2} />}
-          </button>
-          {leading}
-          {/* not overflow-hidden: the chips' tap areas reach past this row (touch-hit); the footer truncates its own text */}
-          <div className="min-w-0 flex-1 px-1 text-[11.5px] whitespace-nowrap text-ink-3">{footer}</div>
-          {trailing}
-          {action && !roundAction && (
+          {composerPlacements.showOpenAttachments && (
+            // ui-placement-ok: projected attachment menu trigger
             <button
               type="button"
-              data-testid="composer-action"
-              {...action.attributes}
-              aria-label={action.name}
-              title={action.label}
-              onClick={action.onClick}
-              className={cx(TOOL, action.primary ? "text-ink-2" : "text-ink-3")}
+              data-composer-plus
+              data-ui-placement="core/composer.open-attachments"
+              aria-label={t("chat-composer.add_more")}
+              title={t("chat-composer.more_actions")}
+              aria-haspopup="listbox"
+              aria-expanded={plusOpen}
+              disabled={disabled || Boolean(editor && !mention)}
+              onPointerDown={() => { if (!editor && !disabled) preloadImagePipeline(); }}
+              onFocus={() => { if (!editor && !disabled) preloadImagePipeline(); }}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={togglePlus}
+              className={cx(TOOL, "text-ink-2 disabled:opacity-50")}
             >
-              <Icon name={action.icon} size={15} stroke={2} />
+              {uploading ? <Spinner /> : <Icon name="plus" size={15} stroke={2} />}
             </button>
           )}
-          {!compact && !editor && !disabled && !blocked && !loadingDraft && (
-            <ComposerDictation
-              key={draftKey}
-              className={TOOL}
-              onActive={setDictating}
-              draft={{
-                key: draftKey,
-                keyNow,
-                docNow: draftNow,
-                input,
-                canWrite: canWriteDraft,
-                apply: (next) => {
-                  draftNow.current = next;
-                  setDraft(next);
-                  const text = history.previousDraft(next) ?? skillDraft(getContexts(draftKey), writeInlineDraft(next));
-                  unsaved.current = { key: draftKey, text, current: canWriteDraft };
-                  storeDraft(draftKey, text);
-                },
-              }}
-            />
-          )}
+          {composerPlacements.showPermissionMode && leading}
+          {/* not overflow-hidden: the chips' tap areas reach past this row (touch-hit); the footer truncates its own text */}
+          <div className="min-w-0 flex-1 px-1 text-[11.5px] whitespace-nowrap text-ink-3">{footer}</div>
+          {(() => {
+            const actionNode = action && !roundAction ? (
+              // ui-placement-ok: renders the composer's module action slot
+              <button
+                key="composer-module-action"
+                type="button"
+                data-testid="composer-action"
+                {...action.attributes}
+                aria-label={action.name}
+                title={action.label}
+                onClick={action.onClick}
+                className={cx(TOOL, action.primary ? "text-ink-2" : "text-ink-3")}
+              >
+                <Icon name={action.icon} size={15} stroke={2} />
+              </button>
+            ) : null;
+            const makeDictationNode = (autoStart: boolean) => (!compact && !editor && !disabled && !blocked && !loadingDraft ? (
+              <ComposerDictation
+                key={draftKey}
+                className={TOOL}
+                autoStart={autoStart}
+                onActive={handleDictationActive}
+                draft={{
+                  key: draftKey,
+                  keyNow,
+                  docNow: draftNow,
+                  input,
+                  canWrite: canWriteDraft,
+                  apply: (next) => {
+                    draftNow.current = next;
+                    setDraft(next);
+                    const text = history.previousDraft(next) ?? skillDraft(getContexts(draftKey), writeInlineDraft(next));
+                    unsaved.current = { key: draftKey, text, current: canWriteDraft };
+                    storeDraft(draftKey, text);
+                  },
+                }}
+              />
+            ) : null);
+            const dictationNode = makeDictationNode(false);
+            if (!composerPlacements.live) {
+              return (
+                <>
+                  {trailing}
+                  {actionNode}
+                  {dictationNode}
+                </>
+              );
+            }
+            const modelInBar = composerPlacements.toolbarOrder.includes("core/composer.model");
+            const dictationInBar = composerPlacements.toolbarOrder.includes("module/voice/dictation");
+            return (
+              <>
+                {composerPlacements.toolbarOrder.map((id) => {
+                  if (id === "core/composer.model") {
+                    return (
+                      <Fragment key={id}>
+                        {trailing}
+                        {actionNode}
+                      </Fragment>
+                    );
+                  }
+                  if (id === "module/voice/dictation") {
+                    return <Fragment key={id}>{dictationNode}</Fragment>;
+                  }
+                  return (
+                    <Suspense key={id} fallback={null}>
+                      <ComposerPinnedTool
+                        id={id}
+                        className={TOOL}
+                        disabled={disabled || Boolean(editor && !mention)}
+                        editor={editingPrompt}
+                        machineId={machineId}
+                        planMode={planMode}
+                        hasMention={Boolean(mention)}
+                        hasSessions={mention?.sessions !== false}
+                        hasSkills={Boolean(mention?.skills)}
+                        onAttachLocal={() => {
+                          if (!editor && !disabled) preloadImagePipeline();
+                          reselectFile.current = null;
+                          fileInput.current?.click();
+                        }}
+                        onOpenPanel={() => {
+                          if (!editor && !disabled) preloadImagePipeline();
+                          togglePlus();
+                        }}
+                      />
+                    </Suspense>
+                  );
+                })}
+                {!modelInBar && actionNode}
+                {!dictationInBar && (dictating || overflowDictating) && makeDictationNode(overflowDictating)}
+              </>
+            );
+          })()}
           {showStop && <StopButton stopping={stopping} onStop={onStop!} />}
           {editor || (showStop && !typed) ? null : roundAction ? (
+            // ui-placement-ok: module action occupying the delivery slot
             <button
               type="button"
               data-testid="composer-action"
@@ -1568,6 +1797,7 @@ export const Composer = memo(function Composer({
               <Icon name={action!.icon} size={15} stroke={2.2} />
             </button>
           ) : blocked ? (
+            // ui-placement-ok: opens the explanation for blocked delivery
             <button
               key={nudge}
               type="button"
@@ -1581,6 +1811,7 @@ export const Composer = memo(function Composer({
               <Icon name="chevronRight" size={11} stroke={2.4} className="shrink-0" />
             </button>
           ) : (
+            // ui-placement-ok: sends or queues the current draft
             <button
               type="button"
               data-testid="composer-send"
@@ -1639,6 +1870,7 @@ const ROUND = "button-press touch-hit flex size-7 shrink-0 items-center justify-
 function StopButton({ stopping, onStop }: { stopping?: boolean; onStop: () => void }) {
   const label = stopping ? t("chat-composer.stopping") : t("chat-composer.interrupt");
   return (
+    // ui-placement-ok: stops the active turn
     <button
       type="button"
       data-testid="composer-stop"
@@ -1649,6 +1881,27 @@ function StopButton({ stopping, onStop }: { stopping?: boolean; onStop: () => vo
       className="touch-hit flex size-7 shrink-0 items-center justify-center rounded-full bg-hover text-red transition-colors hover:bg-hover-2"
     >
       {stopping ? <Spinner /> : <Icon name="stop" size={20} />}
+    </button>
+  );
+}
+
+/** Overflow dictation button rendered inside the `+` panel when `module/voice/dictation` is set to `more`. */
+function OverflowDictationButton({ onStart }: { onStart: () => void }) {
+  useDictationConfig();
+  if (!dictationAvailable()) return null;
+  return (
+    // ui-placement-ok: projected dictation action in the attachment menu
+    <button
+      type="button"
+      data-ui-placement="module/voice/dictation"
+      aria-label={t("chat-composer.dictate")}
+      title={t("chat-composer.dictate")}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={onStart}
+      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-xs text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+    >
+      <Icon name="mic" size={14} stroke={2} className="shrink-0" />
+      <span>{t("chat-composer.dictate")}</span>
     </button>
   );
 }

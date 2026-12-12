@@ -61,10 +61,6 @@ func (s *Service) toolTodo(ctx context.Context, machine, self, name string, args
 
 // ---- reading ----
 
-func (s *Service) toolTodoList(ctx context.Context, args json.RawMessage) (string, error) {
-	return s.toolTodoListFor(ctx, "", args)
-}
-
 func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		Status         string `json:"status"`
@@ -219,6 +215,9 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		}
 	}
 	fmt.Fprintf(&b, "created %s, updated %s\n", t.CreatedAt.In(loc).Format(toolTimeLayout), t.UpdatedAt.In(loc).Format(toolTimeLayout))
+	if t.Audience != "" {
+		fmt.Fprintf(&b, "audience: %s\n", t.Audience)
+	}
 	if brief, ok := s.briefOfTodo(t.ID); ok {
 		fmt.Fprintf(&b, "scope_revision: %s\n", brief.scopeRevision().Format(time.RFC3339Nano))
 	}
@@ -564,6 +563,9 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		if leader || piece {
 			row.Origin, row.Quiet = self, s.quietTask(ctx, self)
 		}
+		if row.WaitingKind == db.WaitingKindExternal && row.WaitingOn != "" && row.ConversationID == "" {
+			row.ConversationID = self
+		}
 		sameDir := strings.TrimSpace(row.DirectionID) == "" || strings.TrimSpace(row.DirectionID) == self
 		if leader && sameDir && s.autopullReplenishTurnActive(machine, self) {
 			replenishTurn = true
@@ -578,6 +580,9 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	if err != nil {
 		return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
 	}
+	if !leader && !duplicate {
+		t = s.reconcileUndispatchedWait(ctx, t, now)
+	}
 	switch {
 	case duplicate:
 		return "Already there, not created again: " + saved(t, ""), nil
@@ -591,6 +596,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		if replenishTurn {
 			s.recordAutopullReplenishTodoCreated(ctx, self, t.ID)
 		}
+		t = s.reconcileUndispatchedWait(ctx, t, now)
 		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
 			"): " + saved(t, reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3))), nil
 	case piece:
@@ -706,6 +712,9 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	if err := validateTodoWaitingEdit(t.WaitingKind, t.WaitingOn, e); err != nil {
 		return "", err
 	}
+	if e.WaitingOn != nil && *e.WaitingOn != "" && (e.WaitingKind != nil && *e.WaitingKind == db.WaitingKindExternal || e.WaitingKind == nil && t.WaitingKind == db.WaitingKindExternal) && len(t.Agents) == 0 && t.Origin == "" && t.ConversationID == "" && e.ConversationID == nil {
+		e.ConversationID = &self
+	}
 	var move tododir.MovePlan
 	if a.TransferSupervision {
 		if move, err = s.planTodoSupervisionMove(ctx, self, t, e.DirectionID); err != nil {
@@ -741,6 +750,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		}
 		out, _ = s.todoNow(t.ID)
 	}
+	out = s.reconcileUndispatchedWait(ctx, out, now)
 	receipt := "Updated: " + todoLine(out, now, loc) + tododir.SavedReceipt(s.savedStatus(ctx, out.ID), tododir.UnknownArgs(args, a))
 	if notMoved != "" {
 		receipt += "\n" + notMoved
