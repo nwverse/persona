@@ -44,6 +44,16 @@ func ManagerEntry(key string, actions []string) assistantwire.Setting {
 
 var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 	return map[string]assistantwire.Setting{
+		"web.fonts.sans": {
+			Title: "Shared Web interface font",
+			About: "Interface font in Appearance. The serif preset affects reading text only. Browser-specific overrides take precedence.",
+			Value: `{"preset":"jetbrains"} (choose one of ` + strings.Join(assistantwire.WebFontPresets("sans"), ", ") + `) or {"preset":"custom","family":"installed name"}`,
+		},
+		"web.fonts.mono": {
+			Title: "Shared Web code font",
+			About: "Code font in Appearance. Browser-specific overrides take precedence. Reopen terminals for the new font.",
+			Value: `{"preset":"jetbrains"} (choose one of ` + strings.Join(assistantwire.WebFontPresets("mono"), ", ") + `) or {"preset":"custom","family":"installed name"}`,
+		},
 		"assistant.wait_until": {
 			Title: "Let Agents wait for external results",
 			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
@@ -974,6 +984,8 @@ func DirectionAutoReviewPolicyID(key string) (string, bool) {
 
 // CardTitleKeys maps static persona_settings keys to assistant-settings_tool i18n title keys.
 var CardTitleKeys = map[string]string{
+	"web.fonts.sans":                                "title_web_sans",
+	"web.fonts.mono":                                "title_web_mono",
 	AgentNotesDispatchKey:                           "title_agent_notes_dispatch",
 	AgentNotesDispatchBytesKey:                      "title_agent_notes_dispatch_bytes",
 	AgentBackgroundSearchKey:                        "title_agent_background_search",

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
+	"github.com/nwverse/persona/server/internal/assistant/webfonts"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -616,9 +617,32 @@ func (s *Service) allOwnSettings() []ownSetting {
 		s.trustSetting(),
 		s.urgentRulesSetting(), // urgent_call_rules.go
 	}
+	if s.managerIdentity() == assistantwire.AssistantID {
+		settings = append(settings, s.webFontSetting("sans"), s.webFontSetting("mono"))
+	}
 	settings = append(settings, s.staleTodoOwnSettings()...)
 	settings = append(settings, s.idleAutoRotateSettings(getSet)...)
 	return append(settings, communicationSetting)
+}
+
+func (s *Service) webFontSetting(role string) ownSetting {
+	key := "web.fonts." + role
+	return ownSetting{Setting: settings.ManagerEntry(key, []string{"get", "set"}),
+		get: func(ctx context.Context) (string, error) { return webfonts.Current(ctx, s.store(), key) },
+		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+			before, after, apply, err := webfonts.Prepare(ctx, func() webfonts.Store { return s.store() }, role, raw)
+			if err != nil {
+				return nil, err
+			}
+			if apply == nil {
+				return &ownChange{summary: after}, nil
+			}
+			return &ownChange{applyChecksProposal: true, apply: apply,
+				cardText: func(l i18n.Lang) string {
+					return i18n.T(l, "assistant-settings_tool."+settingTitles[key]) + " · " + before + " → " + after
+				},
+				preview: &settingChangePreview{before: before, after: after}}, nil
+		}}
 }
 
 func (s *Service) managedOwnSettings(ctx context.Context) []ownSetting {

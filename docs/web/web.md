@@ -985,6 +985,13 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     live streaming rates when sampled. With transcript data alone, each rate uses the current agent's recorded output
     over the observed time from a prompt or background wake to the last work timestamp, including first-token and tool waits.
     The average divides total output by total elapsed time across the loaded turns with both measurements. A peak requires streaming samples.
+    A category missing from a partial breakdown is unreported. A reported zero still reads zero. A partial breakdown
+    does not name a top consumer because some of the window may be unaccounted for.
+    The optional **Settings → Labs** trial (#30151) separates conversation messages and tool outputs so a large result
+    is easy to find. Select a category to inspect the loaded text. Back or Escape returns to the overview.
+    The status line menu shows, hides, reorders and resets fields in this browser. It shows the latest generation sample
+    when available and labels an observed turn average separately. Quota starts in the menu. Turn off the trial to
+    restore the original layout.
   - Interaction cards (questions / plans / permissions / terminal dialogs / MCP forms and links) sit above the input, styled as an Approval Card; **Leave to computer**, a text button on its own row under the card's body (Android's words), hands the request back to the computer's terminal (`dismiss`): one click, no confirmation, and it goes into the answered line naming the request, as an answer does (the hub answers that card only with 410 afterwards, so there is nothing to undo; #2450).
     When a terminal dialog card can't be answered on this page, **Close Agent** is available below the explanation if the session can close. Closing requires confirmation, and the button is disabled while an answer is pending (#27041).
     While the current chat has a pending command-input card (#14571), the composer says **A command is waiting for your input**. **Answer** opens and focuses that existing card, with its single entry in Needs you. The compact dock gives the card more room above its sticky footer until the command ends or the composer takes focus. The composer can still send a message. If Antigravity explicitly reports that its queue is held by background work, the chat shows the background wait and explains that messages wait until the work ends, even when there is no command-input card.

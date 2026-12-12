@@ -2,9 +2,25 @@ package assistantwire
 
 import "github.com/nwverse/persona/server/internal/wireids"
 
+type ParentEvidenceKind string
+
+const (
+	ParentEvidenceSourceTask        ParentEvidenceKind = "source_task"
+	ParentEvidenceRepositoryLink    ParentEvidenceKind = "repository_link"
+	ParentEvidencePossibleDuplicate ParentEvidenceKind = "possible_duplicate"
+)
+
+func (k ParentEvidenceKind) Valid() bool {
+	switch k {
+	case ParentEvidenceSourceTask, ParentEvidenceRepositoryLink, ParentEvidencePossibleDuplicate:
+		return true
+	}
+	return false
+}
+
 type ParentEvidence struct {
-	Kind   string `json:"kind"`
-	Detail string `json:"detail"`
+	Kind   ParentEvidenceKind `json:"kind"`
+	Detail string             `json:"detail"`
 }
 
 type ParentCandidate struct {

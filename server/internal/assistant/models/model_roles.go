@@ -513,7 +513,7 @@ func (c *Component) editRole(ctx context.Context, catalog *liveRoleCatalog, id s
 		if input.CandidatePolicy == "" {
 			tier.CandidatePolicy = previous.CandidatePolicy
 		}
-		tier.Balanced = tier.Balanced || previous.Balanced // the role editor does not show balanced pools
+		tier.Balanced = tier.Balanced || keepBalanced(tier, *previous) // the role editor does not show balanced pools
 
 	}
 	if len(tier.Candidates) > 1 && tier.CandidatePolicy == "" && (previous == nil || len(previous.Candidates) < 2) {

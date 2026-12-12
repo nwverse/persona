@@ -115,8 +115,9 @@ func TestTaskPlanParentPreviewAndExplicitSelection(t *testing.T) {
 	}
 	candidate := row.ParentCandidates[0]
 	if string(candidate.TodoID) != matched.ID || string(candidate.SuggestedPartOf) != root.ID ||
-		len(candidate.Evidence) != 3 || candidate.Evidence[0].Kind != "source_task" ||
-		candidate.Evidence[1] != (assistantwire.ParentEvidence{Kind: "repository_link", Detail: issue}) || candidate.Evidence[2].Kind != "possible_duplicate" {
+		len(candidate.Evidence) != 3 || candidate.Evidence[0].Kind != assistantwire.ParentEvidenceSourceTask ||
+		candidate.Evidence[1] != (assistantwire.ParentEvidence{Kind: assistantwire.ParentEvidenceRepositoryLink, Detail: issue}) ||
+		candidate.Evidence[2].Kind != assistantwire.ParentEvidencePossibleDuplicate {
 		t.Fatalf("wrong parent or evidence: %+v", candidate)
 	}
 	fields["part_of"] = root.ID

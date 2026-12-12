@@ -1,4 +1,6 @@
 {
+  "title_web_sans": "网页共享界面字体",
+  "title_web_mono": "网页共享代码字体",
   "title_promise_check": "检查后续承诺",
   "change_promise_check": "「检查后续承诺」：{before} → {after}",
   "title_auto_fresh_segment": "自动开启新的对话分段",

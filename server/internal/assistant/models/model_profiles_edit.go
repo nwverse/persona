@@ -234,6 +234,9 @@ func checkModelTiers(tiers map[string]ModelTier, tierCount int, stored []StoredL
 		if _, ok := assistantwire.CanonicalCandidatePolicy(t.CandidatePolicy); !ok {
 			return i18n.Err("assistant-model_profiles.err_tier_candidate_policy", i18n.Args{"tier": name, "policy": t.CandidatePolicy})
 		}
+		if t.Balanced && !workingBalancedPool(t) {
+			return i18n.Err("assistant-model_profiles.err_tier_balanced", i18n.Args{"tier": name})
+		}
 		if CheckStartHostName(t.StartHost()) != nil {
 			return i18n.Err("assistant-model_profiles.err_value", i18n.Args{"where": name, "field": "host"})
 		}
