@@ -19,18 +19,20 @@ import (
 // any profile is told to (autoMemoryDirectory, memory_merge.go), so it is one memory either way.
 
 type memoryOp struct {
-	Op            string                   `json:"op"` // list | write | edit | delete | dream-read | dream-write | dream-apply | dream-undo | merges
-	Cwd           string                   `json:"cwd"`
-	Name          string                   `json:"name"`
-	Content       string                   `json:"content"`
-	Previous      *string                  `json:"previous"`
-	PreviousIndex string                   `json:"previous_index"`
-	OperationID   string                   `json:"operation_id"`
-	Revision      string                   `json:"revision"`
-	ResumeOnly    bool                     `json:"resume_only"`
-	After         string                   `json:"after"` // merges: only the runs after this id
-	Cards         bool                     `json:"cards"`
-	Edit          assistantwire.MemoryEdit `json:"edit"`
+	Op            string  `json:"op"` // list | write | edit | delete | dream-read | dream-write | dream-apply | dream-undo | merges
+	Cwd           string  `json:"cwd"`
+	Name          string  `json:"name"`
+	Content       string  `json:"content"`
+	Previous      *string `json:"previous"`
+	PreviousIndex string  `json:"previous_index"`
+	OperationID   string  `json:"operation_id"`
+	Revision      string  `json:"revision"`
+	ResumeOnly    bool    `json:"resume_only"`
+	After         string  `json:"after"` // merges: only the runs after this id
+	Cards         bool    `json:"cards"`
+	// Names limits a list to exact memory filenames. The guest context uses it so unselected entries are not read.
+	Names []string                 `json:"names,omitempty"`
+	Edit  assistantwire.MemoryEdit `json:"edit"`
 }
 
 type MemoryFile struct {
@@ -80,13 +82,20 @@ func (n *Node) assistantMemory(a memoryOp) (any, error) {
 	case "merges":
 		return map[string]any{"runs": n.memoryMerges(a.Cwd, a.After), "dir": dir}, nil
 	case "list":
+		selected := map[string]bool{}
+		for _, name := range a.Names {
+			if name == "MEMORY.md" || !memoryNameRe.MatchString(name) {
+				return nil, errors.New("bad memory file name")
+			}
+			selected[name] = true
+		}
 		entries, err := os.ReadDir(dir)
 		if err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
 		files := []MemoryFile{}
 		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") || len(selected) > 0 && !selected[e.Name()] {
 				continue
 			}
 			path := filepath.Join(dir, e.Name())
