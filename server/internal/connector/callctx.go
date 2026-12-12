@@ -30,6 +30,28 @@ func WorkspaceOperation(name string) wire.WorkspaceOperation {
 	return ""
 }
 
+type workspaceWriter struct {
+	provider Connector
+	request  wire.WorkspaceRequestID
+}
+
+func WithWorkspaceWriter(ctx context.Context, provider Connector, request wire.WorkspaceRequestID) context.Context {
+	return context.WithValue(ConfirmEach(ctx), workspaceWriter{}, workspaceWriter{provider, request})
+}
+
+func WorkspaceWriteID(ctx context.Context, provider Connector) string {
+	writer, _ := ctx.Value(workspaceWriter{}).(workspaceWriter)
+	if writer.provider != provider {
+		return ""
+	}
+	return string(writer.request)
+}
+
+func permittedWriter(ctx context.Context, provider Connector, name string) bool {
+	operation := WorkspaceOperation(name)
+	return operation == "" || operation == wire.WorkspaceOperationProposeUpdate && WorkspaceWriteID(ctx, provider) != "" && ConfirmsEach(ctx)
+}
+
 // CallContext is where a connector call comes from (#13246, docs/protocol/connector-protocol.md "Call context"): the
 // calling conversation's track, the track's kind, and the information categories the conversation carries. A
 // connector may refuse a call by them; whether the phone confirms a write stays the platform's decision.

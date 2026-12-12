@@ -613,7 +613,7 @@ func (p *PreparedAction) Apply(ctx context.Context, cardID string) (proto.ToolRe
 		return proto.TextResult(p.action+" was already applied", true), ErrAlreadyApplied
 	}
 	c := p.r.Owner(p.action)
-	if c == nil || c.ID() != p.connectorID || !p.r.Enabled(c.ID()) {
+	if c == nil || c.ID() != p.connectorID || !p.r.Enabled(c.ID()) || !permittedWriter(ctx, c, p.action) {
 		p.Discard()
 		res := proto.ErrorResult(proto.ToolErrorUnavailable, fmt.Sprintf("%s is not available", p.action), 0)
 		return res, fmt.Errorf("%w: connector %s is unavailable or disabled", ErrPrecheckFailed, p.connectorID)
@@ -674,7 +674,7 @@ func (r *Registry) ApplyApproved(ctx context.Context, connectorID, action string
 		args = json.RawMessage(`{}`)
 	}
 	c := r.Owner(action)
-	if c == nil || c.ID() != connectorID || !r.Enabled(c.ID()) || WorkspaceOperation(action) != "" {
+	if c == nil || c.ID() != connectorID || !r.Enabled(c.ID()) || !permittedWriter(ctx, c, action) {
 		res := proto.ErrorResult(proto.ToolErrorUnavailable, fmt.Sprintf("%s is not available", action), 0)
 		return res, fmt.Errorf("%w: connector %s is unavailable or disabled", ErrPrecheckFailed, connectorID)
 	}
@@ -716,7 +716,7 @@ func (r *Registry) ApplyApproved(ctx context.Context, connectorID, action string
 // it returns a PreparedAction without executing the write yet.
 func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMessage) (*PreparedAction, *proto.ToolResult) {
 	c := r.Owner(name)
-	if c == nil || WorkspaceOperation(name) != "" {
+	if c == nil || !permittedWriter(ctx, c, name) {
 		res := proto.TextResult("unknown tool "+name, true)
 		return nil, &res
 	}
@@ -735,7 +735,7 @@ func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMe
 		res := proto.ErrorResult(kind, fmt.Sprintf("%s is not available: %s", c.Name(), why), 0)
 		return nil, &res
 	}
-	if t, ok := As[ReadTools](c); ok && has(t.Tools(), name) {
+	if t, ok := As[ReadTools](c); ok && WorkspaceOperation(name) == "" && has(t.Tools(), name) {
 		if it, ok := t.(ImageTools); ok { // its answer may carry pictures for the model (#8484)
 			a, err := it.CallImages(ctx, name, args)
 			if err != nil {

@@ -30,11 +30,13 @@ type workspaceProvider interface {
 }
 
 type workspaceAccess struct {
-	provider workspaceProvider
-	binding  *db.ExtensionConversationBinding
-	target   extension.WorkspaceTarget
-	updated  int64
-	account  string
+	provider   workspaceProvider
+	binding    *db.ExtensionConversationBinding
+	target     extension.WorkspaceTarget
+	readTarget extension.WorkspaceTarget
+	version    string
+	updated    int64
+	account    string
 }
 
 func workspaceRefused() proto.ToolResult {
@@ -76,7 +78,15 @@ func (manager *Manager) workspaceAccess(ctx context.Context, by asker, name stri
 	if err != nil {
 		return workspaceAccess{}, errWorkspaceUnavailable
 	}
-	return workspaceAccess{provider: provider, binding: row, target: target, updated: identity.UpdatedAt.UnixMicro()}, nil
+	readTarget := target
+	if operation == wire.WorkspaceOperationProposeUpdate {
+		readName := provider.ID() + "_workspace_read"
+		readTarget, err = scope.CheckTarget(wire.ConversationScopeID(row.ScopeKind), wire.WorkspaceObjectRef(row.ObjectRef), wire.WorkspaceOperationRead)
+		if err != nil || !provider.Manifest().Listed(readName) || !workspaceOffers(provider, readName, wire.WorkspaceOperationRead) {
+			return workspaceAccess{}, errWorkspaceUnavailable
+		}
+	}
+	return workspaceAccess{provider: provider, binding: row, target: target, readTarget: readTarget, version: identity.Version, updated: identity.UpdatedAt.UnixMicro()}, nil
 }
 
 func workspaceOffers(provider connector.Connector, name string, operation wire.WorkspaceOperation) bool {
@@ -101,6 +111,10 @@ func (manager *Manager) workspaceTools(ctx context.Context) []proto.Tool {
 		}
 		if _, err := manager.workspaceAccess(ctx, asker{machine, session}, name, wire.WorkspaceOperationRead); err == nil {
 			tools = append(tools, proto.Tool{Name: name, Description: name, InputSchema: json.RawMessage(`{"type":"object","properties":{"object_ref":{"type":"string"}},"additionalProperties":false}`)})
+			writeName := provider.ID() + "_workspace_apply"
+			if _, err := manager.workspaceAccess(ctx, asker{machine, session}, writeName, wire.WorkspaceOperationProposeUpdate); err == nil {
+				tools = append(tools, proto.Tool{Name: writeName, Description: writeName, InputSchema: json.RawMessage(workspaceChangeSchema)})
+			}
 		}
 	}
 	return tools
@@ -124,8 +138,11 @@ func (manager *Manager) authorizeWorkspace(ctx context.Context, by asker, name s
 
 func (manager *Manager) callWorkspace(ctx context.Context, by asker, name string, args json.RawMessage, operation wire.WorkspaceOperation) proto.ToolResult {
 	access, err := manager.authorizeWorkspace(ctx, by, name, operation)
-	if err != nil || operation != wire.WorkspaceOperationRead {
+	if err != nil {
 		return workspaceRefused()
+	}
+	if operation == wire.WorkspaceOperationProposeUpdate {
+		return manager.proposeWorkspace(ctx, by, name, access, args)
 	}
 	fields, err := extension.ParseWorkspaceArguments(args, "object_ref")
 	if err != nil {
@@ -149,7 +166,7 @@ func (manager *Manager) callWorkspace(ctx context.Context, by asker, name string
 }
 
 func (access workspaceAccess) same(other workspaceAccess) bool {
-	return access.provider == other.provider && access.updated == other.updated && access.account == other.account &&
+	return access.provider == other.provider && access.version == other.version && access.updated == other.updated && access.account == other.account &&
 		access.binding.ExtensionConversationKey == other.binding.ExtensionConversationKey && access.binding.Revision == other.binding.Revision
 }
 
@@ -163,7 +180,7 @@ func (access workspaceAccess) projection(ctx context.Context) (wire.WorkspacePro
 	if err != nil {
 		return wire.WorkspaceProjection{}, err
 	}
-	projection, err := access.target.ParseProjection("", []byte(raw))
+	projection, err := access.readTarget.ParseProjection("", []byte(raw))
 	if err != nil || slices.ContainsFunc(projection.Attached, func(label wire.WorkspaceSourceLabel) bool { return label != "object" }) {
 		return wire.WorkspaceProjection{}, errWorkspaceUnavailable
 	}

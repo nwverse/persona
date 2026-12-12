@@ -206,13 +206,22 @@ func (c *Conn) DoWithApproval(ctx context.Context, name string, args json.RawMes
 	if approval.Mode != "" && approval.Mode != connector.ApprovalModeAutoConfirm {
 		return connector.DoResult{}, fmt.Errorf("actions.do: unsupported approval_mode %q", approval.Mode)
 	}
-	var id [16]byte
-	_, _ = rand.Read(id[:])
+	var requestID string
+	if connector.WorkspaceOperation(name) != "" {
+		requestID = connector.WorkspaceWriteID(ctx, c)
+		if requestID == "" {
+			return connector.DoResult{}, connector.ErrPrecheckFailed
+		}
+	} else {
+		var id [16]byte
+		_, _ = rand.Read(id[:])
+		requestID = hex.EncodeToString(id[:])
+	}
 	var out serve.CallResult
 	err := c.call(ctx, serve.MDo, serve.DoParams{
 		Name:          name,
 		Args:          args,
-		RequestID:     hex.EncodeToString(id[:]),
+		RequestID:     requestID,
 		ApprovalMode:  approval.Mode,
 		ApprovalToken: approval.Token,
 		CallFrom:      serve.CallFromContext(ctx),

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -33,6 +34,49 @@ func readBinding(t *testing.T, store *DB, key ExtensionConversationKey, status s
 		t.Fatalf("want %s binding to %+v, got %+v, %v", status, root, row, err)
 	}
 	return row
+}
+
+func TestExtensionBindingWriteReceipt(t *testing.T) {
+	store, _ := historyDB(t)
+	ctx, key := t.Context(), bindingKey("obj_aaaa")
+	revision, err := store.CreateExtensionConversationBinding(ctx, key, bindingRoot(t, store, "root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Minute)
+	if err := store.ClaimExtensionWrite(ctx, "expired", revision, time.Now().Add(-time.Minute)); !errors.Is(err, ErrExtensionBindingConflict) {
+		t.Fatalf("expired claim: %v", err)
+	}
+	if err := store.ClaimExtensionWrite(ctx, "request", revision, deadline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ExtensionWriteReceipt(ctx, "request"); !errors.Is(err, ErrExtensionBindingConflict) {
+		t.Fatalf("in-flight replay: %v", err)
+	}
+	if err := store.CompleteExtensionWrite(ctx, "request", json.RawMessage(`{"revision":19}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteExtensionWrite(ctx, "request", json.RawMessage(`{"revision":20}`)); !errors.Is(err, ErrExtensionBindingConflict) {
+		t.Fatalf("receipt overwritten: %v", err)
+	}
+	if _, err := store.pool.Exec(ctx, `UPDATE extension_write_receipts SET expires_at=now() WHERE request_id='request'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClaimExtensionWrite(ctx, "another", revision, deadline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ExtensionWriteReceipt(ctx, "request"); !errors.Is(err, ErrExtensionBindingConflict) {
+		t.Fatalf("expired replay: %v", err)
+	}
+	if err := store.ClaimExtensionWrite(ctx, "request", revision, deadline); !errors.Is(err, ErrExtensionBindingConflict) {
+		t.Fatalf("reused request: %v", err)
+	}
+	if err := store.UnbindExtensionConversation(ctx, key, revision); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClaimExtensionWrite(ctx, "revoked", revision, deadline); !errors.Is(err, ErrExtensionBindingConflict) {
+		t.Fatalf("revoked claim: %v", err)
+	}
 }
 
 func TestExtensionBindingSameSessionAcrossMachines(t *testing.T) {

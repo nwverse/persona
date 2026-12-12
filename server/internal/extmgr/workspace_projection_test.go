@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,7 +25,10 @@ type workspaceTestConnector struct {
 	identity   connector.ExtensionIdentity
 	projection string
 	onRead     func()
-	reads      int
+	reads      atomic.Int32
+	described  wire.WorkspaceApplyRequest
+	writeErr   error
+	wrongID    bool
 }
 
 func (*workspaceTestConnector) Manifest() connector.Manifest {
@@ -44,7 +48,7 @@ func (*workspaceTestConnector) Tools() []proto.Tool {
 }
 
 func (provider *workspaceTestConnector) Call(_ context.Context, name string, raw json.RawMessage) (string, error) {
-	provider.reads++
+	provider.reads.Add(1)
 	if name != workspaceRead || string(raw) != `{"object_ref":"obj_7f2a","scope":"checklist"}` {
 		return "", fmt.Errorf("unexpected read %s: %s", name, raw)
 	}
@@ -133,7 +137,7 @@ func TestWorkspaceProjectionCallerAndDiscovery(t *testing.T) {
 	if result, _ := manager.CallTool(ctx, root.MachineID, root.SessionID, workspaceRead, json.RawMessage(`{}`), false); !result.IsError {
 		t.Fatal("agent inherited binding")
 	}
-	if !fixture.call(ctx, "sample_private", `{}`).IsError || fixture.provider.reads != 0 {
+	if !fixture.call(ctx, "sample_private", `{}`).IsError || fixture.provider.reads.Load() != 0 {
 		t.Fatal("raw memory read escaped")
 	}
 	result := fixture.call(ctx, workspaceRead, `{"object_ref":"obj_7f2a"}`)
@@ -177,7 +181,7 @@ func TestWorkspaceProjectionRejectsRevocation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !fixture.call(ctx, workspaceRead, `{}`).IsError || change != "during-read" && fixture.provider.reads != 0 {
+			if !fixture.call(ctx, workspaceRead, `{}`).IsError || change != "during-read" && fixture.provider.reads.Load() != 0 {
 				t.Fatal("revoked read succeeded")
 			}
 		})
