@@ -52,7 +52,7 @@ func builtinextExports(file *ast.File) []string {
 		entry := kind + " " + name.Name
 		switch entry {
 		case "type Program", "func AddProgram", "func ProgramOff", "func LookupProgram", "func ProgramUsage",
-			"struct StandardExtension", "func RegisterStandard", "func StandardExtensions":
+			"func RegisterStandard", "func StandardExtensions":
 			return
 		}
 		exports = append(exports, entry)
@@ -68,6 +68,9 @@ func builtinextExports(file *ast.File) []string {
 				switch spec := spec.(type) {
 				case *ast.TypeSpec:
 					if _, ok := spec.Type.(*ast.StructType); ok {
+						if spec.Name.Name == "StandardExtension" {
+							continue
+						}
 						record("struct", spec.Name)
 					} else {
 						record("type", spec.Name)
@@ -136,7 +139,7 @@ type Other interface { Unrelated() }`),
 			t.Fatalf("new Host ports: %q", added)
 		}
 	})
-	t.Run("generic APIs", func(t *testing.T) {
+	t.Run("program APIs", func(t *testing.T) {
 		got := extensionGlueNames(t, "builtinext", map[string][]byte{
 			"program.go": []byte(`package builtinext
 type Program func()
@@ -144,10 +147,6 @@ func AddProgram() {}
 func ProgramOff() {}
 func LookupProgram() {}
 func ProgramUsage() {}`),
-			"standard.go": []byte(`package builtinext
-type StandardExtension struct{}
-func RegisterStandard(StandardExtension) {}
-func StandardExtensions() []StandardExtension { return nil }`),
 		})
 		if len(got) != 0 {
 			t.Fatalf("generic APIs counted as glue: %q", got)
@@ -155,17 +154,22 @@ func StandardExtensions() []StandardExtension { return nil }`),
 	})
 	t.Run("providers", func(t *testing.T) {
 		got := extensionGlueNames(t, "builtinext", map[string][]byte{
+			"standard.go": []byte(`package builtinext
+import "github.com/nwverse/persona/server/internal/moduleswitch"
+type StandardExtension struct{}
+func RegisterStandard(desc StandardExtension) {}
+func StandardExtensions(switches moduleswitch.Set) []StandardExtension { return nil }`),
 			"voice.go": []byte(`package builtinext; func ProvideVoice() {}`),
 			"extra_windows.go": []byte(`package builtinext
 type (Weather struct{}; WeatherView func(); WeatherAlias = Weather; private struct{})
-type RegisterStandard struct{}
+type AddProgram struct{}
 const WeatherID = "weather"
 var privateValue, WeatherSource = 0, 1
 func ProvideWeather() {}
 func WeatherExtension() {}`),
 			"fake_test.go": []byte(`package builtinext; func ProvideFake() {}`),
 		})
-		want := []string{"const WeatherID", "func ProvideWeather", "func WeatherExtension", "struct RegisterStandard",
+		want := []string{"const WeatherID", "func ProvideWeather", "func WeatherExtension", "struct AddProgram",
 			"struct Weather", "type WeatherAlias", "type WeatherView", "var WeatherSource"}
 		if added := missing(got, []string{"func ProvideVoice"}); !slices.Equal(added, want) {
 			t.Fatalf("new builtinext exports: got %q, want %q", added, want)
