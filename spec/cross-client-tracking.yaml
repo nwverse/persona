@@ -1755,14 +1755,14 @@ items:
         status: shipped
         note: Plans the defaults, overrides, scheduled tasks and presets with the override evaluator and writes them in one transaction.
       web:
-        status: gap
-        note: The generated contract is available. The Everyday models card entry follows in a separate PR (#30020).
+        status: shipped
+        note: The Everyday models card previews, applies and undoes; a 409 reloads the catalog for the new revision, and a failed Undo is said on its banner (#30107, #30154).
       ios:
         status: gap
         note: Generated PersonaWire contract only; no Settings entry yet.
       android:
-        status: gap
-        note: The generated Kotlin contract is available. The Settings screen follows in a separate PR (#30020).
+        status: shipped
+        note: Settings › Model configuration has a Switch all models page (source, model, thinking level, options off by default, preview, apply) and Undo on its result; a 409 reloads the catalog, and an expired or outdated receipt is said and takes Undo away.
       harmony:
         status: n/a
         note: No Harmony reader uses the model catalog yet.
