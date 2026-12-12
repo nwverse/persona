@@ -240,9 +240,10 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	if agent == "" && rec != nil {
 		agent = rec.Agent
 	}
-	agyModel := (agent == "agy" || proto.IsAgyAccountLauncher(launcher)) && r.Model != ""
-	if agyModel {
-		families = []string{"model:" + strings.ToLower(r.Model)}
+	agyModel := ""
+	if (agent == "agy" || proto.IsAgyAccountLauncher(launcher)) && r.Model != "" {
+		agyModel = "model:" + strings.ToLower(r.Model)
+		families = []string{agyModel}
 	}
 	kind := ""
 	nativeNotLoggedIn := false
@@ -277,11 +278,9 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	if !r.At.IsZero() && r.At.Before(now) {
 		at = r.At.UTC()
 	}
-	if agyModel && rec != nil && r.Source == HealthSourceSession && kind == ErrKindUsageLimit &&
-		strings.EqualFold(rec.Model, r.Model) && !at.After(rec.CheckedAt) {
-		if _, blocked := rec.AgyModelQuota(r.Model); !blocked {
-			return keep(false)
-		}
+	if agyModel != "" && scopeMatches && r.Source == HealthSourceSession && kind == ErrKindUsageLimit &&
+		!at.After(rec.ModelSucceededAt[stripNUL(agyModel)]) {
+		return keep(false)
 	}
 	if o := r.Observed; o != nil {
 		stale := false
@@ -332,7 +331,8 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 				rec.Model = r.Model
 				rec.recordModelCooldown(r, at)
 			}
-			return keep(shrunk)
+			recorded := agyModel != "" && rec.recordModelSuccess(agyModel, at)
+			return keep(shrunk || recorded)
 		}
 	}
 	if rec == nil {
@@ -357,6 +357,12 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		// The check runs in the login shell, where the launcher works; the terminal is what cannot run it. Only a
 		// start says otherwise (#1642): a session already running says nothing of a new terminal tab.
 		return keep(false)
+	}
+	if !scopeMatches {
+		rec.ModelSucceededAt = nil
+	}
+	if agyModel != "" && r.Ok {
+		rec.recordModelSuccess(agyModel, at)
 	}
 	if !transientHealthKind(kind) && len(rec.TransientMisses) > 0 {
 		if target.multiProto && target.protocol != "" {
@@ -402,13 +408,12 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 			merged = old
 		}
 		FoldLimit(&merged, families, LimitResetOf(r, at))
-		if agyModel && !at.Before(old.CheckedAt) {
+		if agyModel != "" && !at.Before(old.ModelCooldowns[agyModel].CheckedAt) {
 			resets := merged.limitResets()
-			key := "model:" + strings.ToLower(r.Model)
 			if reset := LimitResetOf(r, at); reset != nil {
-				resets[key] = *reset
+				resets[agyModel] = *reset
 			} else {
-				delete(resets, key)
+				delete(resets, agyModel)
 			}
 			merged.LimitResets, merged.ResetsAt = resets, familiesReset(merged.LimitModels, resets)
 		}
@@ -781,8 +786,8 @@ func (c *Component) LauncherLimitTurnSettled(ctx context.Context, machine, sid s
 		if text, _ := c.host.LatestTurnError(sess); text == "" {
 			c.ClearModelCapacityCooldown(ctx, machine, sess.Launcher, sess.QuotaScope(), sess.Model, sess.UpdatedAt)
 			if sess.Agent == "agy" || proto.IsAgyAccountLauncher(sess.Launcher) {
-				if h, found := c.LauncherHealth(ctx, machine, sess.Launcher); found && h.Kind == ErrKindUsageLimit && sess.UpdatedAt.After(h.CheckedAt) {
-					if _, blocked := h.AgyModelQuota(sess.Model); blocked {
+				if h, found := c.LauncherHealth(ctx, machine, sess.Launcher); found && h.Kind == ErrKindUsageLimit {
+					if _, blocked := h.AgyModelQuota(sess.Model); blocked && sess.UpdatedAt.After(h.agyModelCooldown("model:"+strings.ToLower(sess.Model)).CheckedAt) {
 						c.RecordHealth(ctx, machine, sess.Launcher, HealthResult{Ok: true, Agent: "agy", Model: sess.Model, Scope: cmp.Or(sess.QuotaScope(), h.QuotaScope), Source: HealthSourceSession, At: sess.UpdatedAt})
 					}
 				}

@@ -149,7 +149,8 @@ type LauncherHealth struct {
 	// none: the limit names no family, and any model's answer shows it is over (recordHealth's merge rules).
 	LimitModels []string `json:"limit_models,omitempty"`
 	// ModelCooldowns keeps each AGY model's retry independent of other models and estimated resets.
-	ModelCooldowns map[string]modelQuotaCooldown `json:"model_cooldowns,omitempty"`
+	ModelCooldowns   map[string]modelQuotaCooldown `json:"model_cooldowns,omitempty"`
+	ModelSucceededAt map[string]time.Time          `json:"model_succeeded_at,omitempty"`
 	// LimitResets: when each of LimitModels resets, for those whose reset is known. Without it a known ResetsAt is every
 	// family's reset (limitResets: records from before it).
 	LimitResets map[string]time.Time `json:"limit_resets,omitempty"`
@@ -1378,7 +1379,7 @@ func (c *Component) launcherHealthWithSessionLimits(ctx context.Context, machine
 		agy := sess.Agent == "agy" || proto.IsAgyAccountLauncher(launcher)
 		return sess.Launcher == launcher && sess.TurnErrorKind == proto.TurnErrorUsageLimit && sess.TurnError != "" &&
 			(agy || sess.QuotaScope() == "" && sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now())) &&
-			(!ok || r.State != HealthOK || sess.UpdatedAt.After(r.CheckedAt))
+			(agy || !ok || r.State != HealthOK || sess.UpdatedAt.After(r.CheckedAt))
 	})
 	for _, sess := range limited {
 		c.RecordLauncherSessionLimit(ctx, machine, sess)

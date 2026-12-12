@@ -121,6 +121,37 @@ func TestAgyProfileQuotaSurvivesMixedScopeProbeAndReplay(t *testing.T) {
 	}
 }
 
+func TestAgyProfileReplayUsesEachModelsLastSuccess(t *testing.T) {
+	component, _ := launcherHealthHub(t)
+	ctx := t.Context()
+	const launcher = "agy@work"
+	now := time.Now().UTC()
+	limited := proto.Session{Agent: "agy", Launcher: launcher, Model: "carbon", UpdatedAt: now.Add(-4 * time.Minute),
+		TurnErrorKind: proto.TurnErrorUsageLimit, TurnError: "Individual quota reached."}
+	component.RecordLauncherSessionLimit(ctx, "l4", limited)
+	component.RecordHealth(ctx, "l4", launcher, HealthResult{Agent: "agy", Model: "CARBON", Ok: true,
+		Source: HealthSourceCheck, At: now.Add(-3 * time.Minute)})
+	sibling := limited
+	sibling.Model, sibling.UpdatedAt = "neon", now.Add(-time.Minute)
+	component.RecordLauncherSessionLimit(ctx, "l4", sibling)
+	component.health.Mu.Lock()
+	component.health.Loaded = false
+	component.health.Mu.Unlock()
+	component.RecordLauncherSessionLimit(ctx, "l4", limited)
+	if _, blocked := healthState(component, "l4", launcher).AgyModelQuota(limited.Model); blocked {
+		t.Fatal("pre-recovery replay revived the cleared limit")
+	}
+	limited.UpdatedAt = now.Add(-2 * time.Minute)
+	component.RecordLauncherSessionLimit(ctx, "l4", limited)
+	health := healthState(component, "l4", launcher)
+	for _, session := range []proto.Session{limited, sibling} {
+		if _, blocked := health.AgyModelQuota(session.Model); !blocked ||
+			!health.ModelCooldowns["model:"+session.Model].CheckedAt.Equal(session.UpdatedAt) {
+			t.Errorf("lost %s quota from %v: %+v", session.Model, session.UpdatedAt, health)
+		}
+	}
+}
+
 func TestAgyProfileCatalogReadsPendingSessionQuota(t *testing.T) {
 	s, fixture := launcherHealthHub(t)
 	devices := newFleetDevsT5()

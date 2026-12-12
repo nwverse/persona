@@ -174,6 +174,19 @@ func (r LauncherHealth) AgyQuotaProbe(now time.Time) (model string, due bool) {
 	return model, !now.Before(earliest)
 }
 
+func (r *LauncherHealth) recordModelSuccess(key string, at time.Time) bool {
+	key = stripNUL(key)
+	if !at.After(r.ModelSucceededAt[key]) {
+		return false
+	}
+	r.ModelSucceededAt = maps.Clone(r.ModelSucceededAt)
+	if r.ModelSucceededAt == nil {
+		r.ModelSucceededAt = make(map[string]time.Time)
+	}
+	r.ModelSucceededAt[key] = at
+	return true
+}
+
 func (r *LauncherHealth) recordModelCooldown(result HealthResult, at time.Time) {
 	if !r.AgyQuota() || r.State == HealthOK {
 		r.ModelCooldowns = nil

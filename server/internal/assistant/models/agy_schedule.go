@@ -30,7 +30,7 @@ func (c *Component) AgyProfiles(ctx context.Context, machine string) assistantwi
 func (c *Component) LimitFallbackOrder(ctx context.Context, current ConversationExecution, configured []string, isQuota, auto bool, limit int, launchers func(context.Context) ([]proto.Launcher, error)) []string {
 	if proto.IsAgyAccountLauncher(current.Launcher) {
 		profiles := c.AgyProfiles(ctx, current.Machine)
-		if !auto || current.Launcher != "agy" || slices.ContainsFunc(profiles.Profiles, func(profile assistantwire.AgyProfileView) bool {
+		if profiles.PoolMode == "" || !auto || current.Launcher != "agy" || slices.ContainsFunc(profiles.Profiles, func(profile assistantwire.AgyProfileView) bool {
 			return profile.ID != "" || strings.HasPrefix(profile.Launcher, "agy@")
 		}) {
 			return c.agyLimitFallbackOrder(ctx, current, profiles, configured, isQuota)
@@ -55,10 +55,11 @@ func (c *Component) agyLimitFallbackOrder(ctx context.Context, current Conversat
 			choices = append(choices, name)
 		}
 	}
-	if profiles.PoolMode == "" || profiles.PoolMode == assistantwire.AgyPoolAutoFallback && !isQuota {
+	if profiles.PoolMode == "" {
 		return other
 	}
-	if profiles.PoolMode.CrossAccount() {
+	automatic := profiles.PoolMode.CrossAccount() && isQuota
+	if automatic {
 		for _, profile := range profiles.Profiles {
 			if profile.Launcher != current.Launcher && !slices.Contains(choices, profile.Launcher) {
 				choices = append(choices, profile.Launcher)
@@ -75,7 +76,7 @@ func (c *Component) agyLimitFallbackOrder(ctx context.Context, current Conversat
 		}
 	}
 	eligible := c.RankAgyAccounts(ctx, current.Machine, current.Model, profiles, choices)
-	if profiles.PoolMode == assistantwire.AgyPoolExplicit {
+	if !automatic {
 		return slices.DeleteFunc(slices.Clone(configured), func(name string) bool {
 			return proto.IsAgyAccountLauncher(name) && !slices.Contains(eligible, name)
 		})
@@ -83,17 +84,20 @@ func (c *Component) agyLimitFallbackOrder(ctx context.Context, current Conversat
 	return append(eligible, other...)
 }
 
+func (c *Component) LimitFallbackStillAllowed(ctx context.Context, target string) bool {
+	settings := c.host.Settings(ctx)
+	return settings.automaticLimitFallbacks || slices.Contains(CleanLimitFallbacks(settings.limitFallbacks), target)
+}
+
 func (c *Component) AgyFallbackStillAllowed(ctx context.Context, machine, target string, row proto.Session) (allowed, known bool) {
-	switch c.AgyProfiles(ctx, machine).PoolMode {
-	case assistantwire.AgyPoolExplicit:
-		return slices.Contains(CleanLimitFallbacks(c.host.Settings(ctx).limitFallbacks), target), true
-	case assistantwire.AgyPoolAutoFallback:
-		return c.host.LimitOfTurn(row).TurnErrorKind == proto.TurnErrorUsageLimit, true
-	case assistantwire.AgyPoolPooled:
-		return true, true
-	default:
+	mode := c.AgyProfiles(ctx, machine).PoolMode
+	if mode == "" {
 		return false, false
 	}
+	if mode.CrossAccount() && c.host.LimitOfTurn(row).TurnErrorKind == proto.TurnErrorUsageLimit {
+		return true, true
+	}
+	return slices.Contains(CleanLimitFallbacks(c.host.Settings(ctx).limitFallbacks), target), true
 }
 
 type agyAccountRank struct {

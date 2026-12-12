@@ -57,8 +57,7 @@ func TestAgyProfileFallbackOrderAndRevalidation(t *testing.T) {
 	}{
 		{assistantwire.AgyPoolExplicit, proto.TurnErrorUsageLimit, configured, false},
 		{assistantwire.AgyPoolAutoFallback, proto.TurnErrorUsageLimit, []string{"agy@spare", "agy@home", "claude", "codex"}, true},
-		{assistantwire.AgyPoolAutoFallback, proto.TurnErrorModelRoute, []string{"claude", "codex"}, false},
-		{assistantwire.AgyPoolAutoFallback, proto.TurnErrorTransient, []string{"claude", "codex"}, false},
+		{assistantwire.AgyPoolPooled, proto.TurnErrorUsageLimit, []string{"agy@spare", "agy@home", "claude", "codex"}, true},
 		{"", proto.TurnErrorUsageLimit, []string{"claude", "codex"}, false},
 	} {
 		profiles.PoolMode = test.mode
@@ -71,6 +70,41 @@ func TestAgyProfileFallbackOrderAndRevalidation(t *testing.T) {
 		if allowed != test.allowed || known != (test.mode != "") {
 			t.Errorf("%s %s: allowed %t, known %t", test.mode, test.kind, allowed, known)
 		}
+	}
+	for _, mode := range []assistantwire.AgyPoolMode{assistantwire.AgyPoolAutoFallback, assistantwire.AgyPoolPooled} {
+		profiles.PoolMode = mode
+		for _, kind := range []string{proto.TurnErrorModelRoute, proto.TurnErrorTransient} {
+			row := proto.Session{Launcher: current.Launcher, TurnError: "failed", TurnErrorKind: kind}
+			for _, saved := range [][]string{{"claude"}, {"claude", "agy@home"}} {
+				setSettings(t, component, func(settings *rootSettings) { settings.LimitFallbacks = saved })
+				got := component.LimitFallbackOrder(t.Context(), current, saved, false, false, 8, nil)
+				if !slices.Equal(got, saved) {
+					t.Errorf("%s %s: order %v, want %v", mode, kind, got, saved)
+				}
+				for _, target := range []string{"agy@home", "agy@spare"} {
+					allowed, known := component.AgyFallbackStillAllowed(t.Context(), current.Machine, target, row)
+					if !known || allowed != slices.Contains(saved, target) {
+						t.Errorf("%s %s: %s allowed=%t known=%t with %v", mode, kind, target, allowed, known, saved)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestAgyProfileTimeoutDoesNotEnableAutonomousFallback(t *testing.T) {
+	component, host := launcherHealthHub(t)
+	devices := newFleetDevsT5()
+	node := devices.add("l4", "l4")
+	host.setDevsT5(devices)
+	node.call = func(string, json.RawMessage) (any, error) { return nil, context.DeadlineExceeded }
+	current := ConversationExecution{Machine: "l4", Launcher: "agy"}
+	available := func(context.Context) ([]proto.Launcher, error) {
+		t.Fatal("profile timeout triggered autonomous launcher discovery")
+		return nil, nil
+	}
+	if got := component.LimitFallbackOrder(t.Context(), current, nil, true, true, 8, available); len(got) != 0 {
+		t.Fatalf("unexpected fallback on timeout: %v", got)
 	}
 }
 

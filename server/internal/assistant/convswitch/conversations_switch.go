@@ -642,6 +642,16 @@ func conversationSwitchBusyError(err error) bool {
 	return errors.As(err, &re) && re.Code == assistantwire.CodeConversationBusy
 }
 
+func (s *Component) agyFallbackStillAllowed(ctx context.Context, machine string, target models.ConversationExecution, row proto.Session) (allowed, known bool) {
+	if !proto.IsAgyAccountLauncher(target.Launcher) {
+		return s.host.Models().LimitFallbackStillAllowed(ctx, target.Launcher), true
+	}
+	if target.Machine != "" && target.Machine != machine {
+		return false, true
+	}
+	return s.host.Models().AgyFallbackStillAllowed(ctx, machine, target.Launcher, row)
+}
+
 func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.LogicalSwitchStore, state *ConversationSwitchState, batch *ConversationSwitchBatch, item *ConversationSwitchItem) bool {
 	if item.Cancel {
 		return s.runConversationSwitchCancel(ctx, st, batch.ID, item)
@@ -734,12 +744,12 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, st ports.Logi
 	}
 	target := item.Target
 	target.PermissionMode = permission
-	if batch.Fallback != nil && proto.IsAgyAccountLauncher(current.Launcher) && proto.IsAgyAccountLauncher(target.Launcher) {
-		allowed, known := s.host.Models().AgyFallbackStillAllowed(ctx, current.Machine, target.Launcher, row)
+	if batch.Fallback != nil && proto.IsAgyAccountLauncher(current.Launcher) {
+		allowed, known := s.agyFallbackStillAllowed(ctx, current.Machine, target, row)
 		if !known {
 			return false
 		}
-		if !allowed || target.Machine != "" && target.Machine != current.Machine {
+		if !allowed {
 			item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the Antigravity account fallback is no longer enabled"
 			return true
 		}
