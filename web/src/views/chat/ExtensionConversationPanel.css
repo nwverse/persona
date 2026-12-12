@@ -1,0 +1,115 @@
+/* Lazy-loaded stylesheet for ExtensionConversationPanel (0 B in first-screen CSS).
+   All colors, radii, spacing and shadows read Persona's shared CSS tokens from styles.css. */
+
+.ext-collab-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+  background: var(--page);
+  color: var(--ink);
+}
+
+.ext-collab-sheet-handle {
+  display: none;
+}
+
+.ext-collab-chat-host {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ext-collab-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+
+.ext-collab-dock {
+  flex-shrink: 0;
+  border-top: 1px solid var(--line);
+  background: var(--page);
+  padding: 0.625rem 0.75rem 0.75rem;
+}
+
+.ext-collab-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  border: 1px solid var(--line);
+  padding: 0.625rem 0.75rem;
+  transition: border-color 150ms var(--ease-out-strong), box-shadow 150ms var(--ease-out-strong);
+}
+
+.ext-collab-composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.ext-collab-textarea {
+  width: 100%;
+  min-width: 0;
+  resize: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  outline: none;
+}
+
+.ext-collab-textarea::placeholder {
+  color: var(--ink-3);
+}
+
+/* Narrow / mobile sheet presentation (max-lg: < 1024px, matching NARROW / PHONE). */
+@media (max-width: 1023px) {
+  [data-side-panel][data-panel-kind="extension-conversation"] {
+    padding-top: env(safe-area-inset-top, 0px);
+    border-top-left-radius: var(--radius-card);
+    border-top-right-radius: var(--radius-card);
+    overflow-x: hidden;
+  }
+
+  .ext-collab-sheet-handle {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    flex-shrink: 0;
+    padding: 0.5rem 0 0.125rem;
+  }
+
+  .ext-collab-sheet-handle-bar {
+    width: 2.25rem;
+    height: 0.25rem;
+    border-radius: 9999px;
+    background: var(--line-strong);
+  }
+
+  /* Keep bottom composer clear of home indicator when soft keyboard is down; flush above keyboard when data-kb is active. */
+  :root:not([data-kb]) .ext-collab-dock {
+    padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ext-collab-composer {
+    transition: none;
+  }
+}
