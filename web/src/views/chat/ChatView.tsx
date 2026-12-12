@@ -153,6 +153,7 @@ import { doneSideAsk, shownSide, showSide, sidesPanelOf, toggleSides, useSideAsk
 import { ASSISTANT_ASIDE_FEATURE, askOnTheSide, btwQuestion, canAskOnTheSide, isAside, openSideQuestion } from "../../lib/side-chat";
 import { statusWords } from "./running-status-words";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
+import { useAssistantTokenSpeed } from "../../lib/assistant-token-speed";
 import { latestPlan, usePlanClosed, usePlanOutOfView, withSessionPlan } from "./latest-plan";
 import { ApprovalHostChat, ChatContext, collaborationRolesEnabled, LiveClockContext, type ChatContextValue } from "./chat-context";
 import { addFreshWords, resetFreshWords } from "./fresh-words";
@@ -3402,6 +3403,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // A Persona chat on either route — the Persona tab's prop, or on the generic /s route the session's own assistant
   // flag — so the dock never repeats its foreground turn (#6230). Background work keeps the bar either way.
   const dockBarShown = !compactingOnly && (!isAssistantMode || backgroundOnly);
+  const assistantTokenSpeed = useAssistantTokenSpeed();
+  const assistantSpeedShown = !compactingOnly && isAssistantMode && !backgroundOnly && assistantTokenSpeed;
   const runningWorking = !withdrawnTail && (state === "working" || awaiting || streaming);
   // The dock handles foreground feedback until the timed work capsule appears. A turn with no expandable work
   // can use that feedback without adding an empty row to the transcript.
@@ -3933,14 +3936,18 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // a narrow row keeps them at its start, clear of the time's card
   const wideRow = useMedia("(min-width: 640px)");
   const centrePills = inBarRow && wideRow;
-  const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || canStopBackgroundRound) ? (
+  const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || assistantSpeedShown || canStopBackgroundRound) ? (
     <Suspense fallback={null}>
       <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail}
-        startedAt={runStart} clock={barClock.current} plain={isAssistantMode} step={step}
+        startedAt={runStart} clock={assistantSpeedShown ? false : barClock.current} plain={isAssistantMode}
+        showSpeed={isAssistantMode ? assistantTokenSpeed : undefined}
+        items={assistantSpeedShown ? tr.items : undefined}
+        step={step}
         background={!backgroundState || backgroundState.kind === "workflow" ? background : null}
         wait={wait} subtasks={subtasks} command={command}
-        hideForegroundVerb={Boolean(dockTurnClock && clocks > 0)}
-        backgroundRound={canStopBackgroundRound} onStop={canStopForeground || canStopBackgroundRound ? interrupt : undefined}
+        hideForegroundVerb={assistantSpeedShown ? true : Boolean(dockTurnClock && clocks > 0)}
+        backgroundRound={canStopBackgroundRound}
+        onStop={(!isAssistantMode && canStopForeground) || canStopBackgroundRound ? interrupt : undefined}
         stopping={stopping} onShown={setBarShown} />
     </Suspense>
   ) : null;
@@ -4939,7 +4946,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               onStop={canStopForeground ? interrupt : undefined}
               // the status bar above already offers Interrupt (Esc) while it shows: the box keeps its own stop only where
               // the bar has none (Persona's conversations, a narrow screen)
-              stopInBar={Boolean(running && canStopForeground && runningWorking)}
+              stopInBar={Boolean(dockBarShown && running && canStopForeground && runningWorking)}
               stopping={stopping}
               commands={commands}
               suggestion={session?.suggestion}

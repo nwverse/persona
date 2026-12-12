@@ -29,6 +29,18 @@
       "minLength": 1,
       "description": "An opaque native variant ID declared by the region."
     },
+    "UIPlacementSlotID": {
+      "type": "string",
+      "x-id": "UIPlacementSlotID",
+      "minLength": 1,
+      "description": "An opaque position within a region offered for an entry."
+    },
+    "UIPlacementEntryVariantID": {
+      "type": "string",
+      "x-id": "UIPlacementEntryVariantID",
+      "minLength": 1,
+      "description": "An opaque presentation variant for one entry, independent of the region variant."
+    },
     "UIPlacementRevision": {
       "type": "string",
       "x-id": "UIPlacementRevision",
@@ -82,7 +94,9 @@
       "properties": {
         "id": {"$ref": "#/$defs/UIPlacementID"},
         "binding": {"$ref": "#/$defs/UIPlacementBinding"},
-        "visibility": {"$ref": "#/$defs/UIPlacementVisibility"}
+        "visibility": {"$ref": "#/$defs/UIPlacementVisibility"},
+        "slot": {"$ref": "#/$defs/UIPlacementSlotID"},
+        "variant": {"$ref": "#/$defs/UIPlacementEntryVariantID"}
       }
     },
     "UIPlacementBucket": {
@@ -119,6 +133,19 @@
         "variants": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementVariantID"}}
       }
     },
+    "UIPlacementEntryChoices": {
+      "type": "object",
+      "description": "Presentation choices offered for one entry in a region and scope. These choices contribute to the recommendation digest.",
+      "required": ["scope", "region_id", "id"],
+      "properties": {
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "region_id": {"$ref": "#/$defs/UIPlacementRegionID"},
+        "id": {"$ref": "#/$defs/UIPlacementID"},
+        "slots": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementSlotID"}},
+        "variants": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementEntryVariantID"}},
+        "visibilities": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementVisibility"}}
+      }
+    },
     "UIPlacementRecommendation": {
       "type": "object",
       "description": "Current recommendations and registered choices for this owner. Registered entries without a visible default appear as hidden. Newly available entries and implementations have no effect on an accepted baseline until adopted.",
@@ -126,7 +153,8 @@
       "properties": {
         "digest": {"type": "string", "minLength": 1, "description": "An opaque digest of the current recommendation, compared for equality."},
         "baseline": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementBucket"}},
-        "variant_choices": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementVariantChoices"}}
+        "variant_choices": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementVariantChoices"}},
+        "entry_choices": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementEntryChoices"}}
       }
     },
     "UIPlacementTarget": {
@@ -141,8 +169,8 @@
     "UIPlacementLeaf": {
       "type": "string",
       "x-enum": "closed",
-      "enum": ["binding", "visibility", "order", "limit", "variant"],
-      "description": "A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry has none. Order is addressed by entry. Limit and variant are addressed by region."
+      "enum": ["binding", "visibility", "order", "limit", "variant", "slot", "entry_variant"],
+      "description": "A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry has none. Order, slot and entry_variant are addressed by entry. Limit and variant are addressed by region."
     },
     "UIPlacementConfirmation": {
       "type": "object",
@@ -158,6 +186,8 @@
         {"$ref": "#/$defs/UIPlacementMoveBefore"},
         {"$ref": "#/$defs/UIPlacementSetLimit"},
         {"$ref": "#/$defs/UIPlacementSetVariant"},
+        {"$ref": "#/$defs/UIPlacementSetSlot"},
+        {"$ref": "#/$defs/UIPlacementSetEntryVariant"},
         {"$ref": "#/$defs/UIPlacementClearOverride"},
         {"$ref": "#/$defs/UIPlacementAdoptRecommendation"}
       ],
@@ -195,11 +225,30 @@
     },
     "UIPlacementSetVariant": {
       "type": "object",
+      "description": "Set the variant of a region, not an individual entry.",
       "required": ["op", "target", "variant"],
       "properties": {
         "op": {"const": "set_variant"},
         "target": {"$ref": "#/$defs/UIPlacementTarget"},
         "variant": {"$ref": "#/$defs/UIPlacementVariantID"}
+      }
+    },
+    "UIPlacementSetSlot": {
+      "type": "object",
+      "required": ["op", "target", "slot"],
+      "properties": {
+        "op": {"const": "set_slot"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "slot": {"$ref": "#/$defs/UIPlacementSlotID"}
+      }
+    },
+    "UIPlacementSetEntryVariant": {
+      "type": "object",
+      "required": ["op", "target", "variant"],
+      "properties": {
+        "op": {"const": "set_entry_variant"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "variant": {"$ref": "#/$defs/UIPlacementEntryVariantID", "x-go-field": "EntryVariant", "x-go-pointer": true}
       }
     },
     "UIPlacementClearOverride": {

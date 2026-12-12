@@ -24,17 +24,17 @@ func (c Catalog) inspectTool(tool proto.Tool, scene toolfold.Scene, p pins, decl
 	})
 }
 
-func (c Catalog) inspectCompactTool(name string, p pins, declared func(string) toolfold.Sensitivity, now time.Time) (assistantwire.CapabilityToolInspection, bool, error) {
-	compact := c.projectSOTAMain(p, declared, now)
+func (c Catalog) inspectCompactTool(name string, scene toolfold.Scene, p pins, declared func(string) toolfold.Sensitivity, now time.Time) (assistantwire.CapabilityToolInspection, bool, error) {
+	compact := c.projectSOTASurface(scene, p, declared, now)
 	tool, ok := compact.definitions[name]
 	if !ok {
 		return assistantwire.CapabilityToolInspection{}, false, nil
 	}
 	entry := compact.describeTool(assistantwire.CapabilityUsageEntry{Name: name, SchemaBytes: compact.sizes[name]}, declared, 0)
 	out, err := renderToolInspection(tool, assistantwire.CapabilityToolInspection{
-		Kind: assistantwire.CapabilityTool, Name: name, Source: c.source(name, true), LoadingScene: toolfold.SceneMain.Name(),
+		Kind: assistantwire.CapabilityTool, Name: name, Source: c.source(name, true), LoadingScene: scene.Name(),
 		DefaultState: entry.DefaultState, EffectiveState: entry.EffectiveState, LoadingReason: entry.LoadingReason,
-		PinOverride: p.mode(capabilityKey{assistantwire.CapabilityTool, name}, toolfold.SceneMain), SensitiveLocked: entry.SensitiveLocked,
+		PinOverride: p.mode(capabilityKey{assistantwire.CapabilityTool, name}, scene), SensitiveLocked: entry.SensitiveLocked,
 	})
 	out.Breakdown.TotalBytes = entry.SchemaBytes
 	out.Breakdown.DeclarationOverheadBytes = toolfold.DeclarationOverhead

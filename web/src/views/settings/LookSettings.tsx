@@ -41,6 +41,7 @@ import {
 } from "../../lib/turn-loading-style";
 import { TurnStatusCapsuleBody as TurnStatusCapsule, TurnStatusLeading } from "../chat/TurnStatusCapsuleBody";
 import { setConversationTopicsBarShown, useConversationTopicsBarShown } from "../../lib/conversation-topics-bar";
+import { setAssistantTokenSpeedShown, useAssistantTokenSpeed } from "../../lib/assistant-token-speed";
 import { usePersona } from "../assistant/Persona";
 import { Segmented } from "../assistant/parts";
 import { SegmentedTrack } from "../../ui/Segmented";
@@ -704,7 +705,27 @@ export function TurnLoadingStyleRows() {
         </SegmentedTrack>
       </Row>
       <TurnLoadingPreview icon={icon} surface={surface} />
+      <AssistantTokenSpeedRow />
     </>
+  );
+}
+
+/** "Show token speed (TPS) in Assistant chats": browser-local opt-in switch (default off) (#26174). */
+export function AssistantTokenSpeedRow() {
+  const shown = useAssistantTokenSpeed();
+  const label = t("ui-look.assistant_token_speed");
+  const hintId = useId();
+  return (
+    <Row
+      label={label}
+      hint={t("ui-look.assistant_token_speed_hint")}
+      hintId={hintId}
+      wrapHint
+      wrapLabel
+      anchor="assistant-token-speed"
+    >
+      <Switch on={shown} onChange={setAssistantTokenSpeedShown} label={label} describedBy={hintId} />
+    </Row>
   );
 }
 
