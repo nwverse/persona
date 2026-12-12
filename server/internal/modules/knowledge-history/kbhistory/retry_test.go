@@ -1,0 +1,253 @@
+package kbhistory
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/kb"
+)
+
+func retryPage(n int64) connectorwire.HistoryPage {
+	return connectorwire.HistoryPage{Deferred: true, Retry: true, DeferredReason: "incomplete", Remaining: n}
+}
+
+func retryFixture(t *testing.T, ids ...string) *historyTest {
+	src := &fakeHistory{}
+	for _, id := range ids {
+		src.chats = append(src.chats, connectorwire.HistoryChat{ID: id, Kind: "dm"})
+	}
+	ht := newHistoryTest(t, src)
+	ht.plan(true, nil)
+	return ht
+}
+
+func retryStatus(ht *historyTest) string {
+	tools := NewTools(Host{Location: func(context.Context) *time.Location { return time.UTC }})
+	return tools.historyStatusText(context.Background(), i18n.En, ht.e, ht.cfg, testSource)
+}
+
+func TestHistoryRetryProgressAndSourceRestart(t *testing.T) {
+	for name, estimates := range map[string][]int64{
+		"decreasing": {3, 2, 1},
+		"restart":    {3, 2, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ht := retryFixture(t, "a")
+			var last time.Time
+			ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+				now := ht.clock.Now()
+				if n > 1 {
+					st := ht.state("a")
+					if st.Retries != n-1 || st.State != kb.HistoryRunning || st.RetryLast != estimates[n-2] || q != ht.src.queries[0] {
+						t.Fatalf("attempt %d: %+v, query %+v", n, st, q)
+					}
+					if now.Sub(last) < 3*time.Second || now.Before(st.RetryAt) {
+						t.Fatal("pacing or deadline bypassed")
+					}
+					if n > 2 && estimates[n-2] < estimates[n-3] && (!st.RetryAt.IsZero() || st.Stalls != 0 || now.Sub(last) > 8*time.Second) {
+						t.Fatalf("decrease was delayed: %+v", st)
+					}
+				}
+				last = now
+				if n <= len(estimates) {
+					return retryPage(estimates[n-1]), nil, true
+				}
+				return connectorwire.HistoryPage{}, nil, true
+			}
+			ht.run()
+			if st := ht.state("a"); st.State != kb.HistoryDone || st.Retries != 0 || st.Deferred != len(estimates) {
+				t.Fatalf("final %+v", st)
+			}
+			entries, err := os.ReadDir(historyBackupDir(ht.data))
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("backups %d: %v", len(entries), err)
+			}
+		})
+	}
+}
+
+func TestHistoryRetryStalls(t *testing.T) {
+	for name, estimate := range map[string]int64{"constant": 7, "chat_mode_unknown": 0, "increasing": 1} {
+		t.Run(name, func(t *testing.T) {
+			ht := retryFixture(t, "a")
+			ht.src.hook = func(n int, _ connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+				if n > 6 {
+					t.Fatal("stall limit bypassed")
+				}
+				if n > 1 {
+					st := ht.state("a")
+					if st.Stalls != n-1 || st.RetryAt.Sub(st.UpdatedAt) != time.Duration([]int{5, 10, 20, 40, 60}[n-2])*time.Minute {
+						t.Fatalf("backoff %+v", st)
+					}
+				}
+				page := retryPage(estimate)
+				if name == "increasing" {
+					page.Remaining = int64(n)
+				}
+				page.DeferredReason = name
+				return page, nil, true
+			}
+			ht.run()
+			ht.run()
+			st := ht.state("a")
+			if st.State != kb.HistoryDeferred || st.DeferredReason != "stalled:"+name || st.Stalls != 6 || ht.src.pages != 6 || st.Finished() {
+				t.Fatalf("state %+v", st)
+			}
+		})
+	}
+}
+
+func TestHistoryRetrySawtoothBound(t *testing.T) {
+	ht := retryFixture(t, "a")
+	ht.src.hook = func(n int, _ connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+		if n > historyRetryLimit {
+			t.Fatal("unbounded retries")
+		}
+		return retryPage(int64(1 + n%2)), nil, true
+	}
+	ht.run()
+	if st := ht.state("a"); st.State != kb.HistoryDeferred || st.Retries != historyRetryLimit || st.DeferredReason != "stalled:incomplete" {
+		t.Fatalf("state %+v", st)
+	}
+}
+
+func TestHistoryRetryYieldsAndWaitsOnce(t *testing.T) {
+	ht := retryFixture(t, "a", "b")
+	var first string
+	ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+		switch n {
+		case 1:
+			first = q.Chat
+			return retryPage(9), nil, true
+		case 2:
+			if q.Chat == first || !ht.clock.Now().Before(ht.state(first).RetryAt) {
+				t.Fatal("blocked the other chat")
+			}
+			if !strings.Contains(retryStatus(ht), "1 retrying") {
+				t.Fatal(retryStatus(ht))
+			}
+		case 3:
+			if q.Chat != first || ht.clock.Now().Before(ht.state(first).RetryAt) {
+				t.Fatal("wrong wakeup")
+			}
+		}
+		return connectorwire.HistoryPage{}, nil, true
+	}
+	ht.run()
+	if ht.src.pages != 3 || ReadStatus(ht.data)[testSource].State != "done" {
+		t.Fatalf("calls %v", ht.src.calls)
+	}
+}
+
+func TestHistoryRetryStopAndReload(t *testing.T) {
+	ht := retryFixture(t, "a")
+	ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+		if n == 1 {
+			return retryPage(12), nil, true
+		}
+		if n != 2 || ht.clock.Now().Before(ht.state("a").RetryAt) || q != ht.src.queries[0] {
+			t.Fatal("early or changed query after restart")
+		}
+		return connectorwire.HistoryPage{}, nil, true
+	}
+	var stopped time.Time
+	ht.d.sleep = func(ctx context.Context, dur time.Duration) error {
+		if ss := ReadStatus(ht.data)[testSource]; ss.State == "retry_wait" {
+			if ss.RetryChats != 1 || !ss.Until.Equal(ht.state("a").RetryAt) {
+				t.Fatalf("wait status %+v", ss)
+			}
+			stopped = ht.clock.Now()
+			if err := WriteStop(ht.data, Stop{At: stopped, By: "tool", historyReason: NewReason("stop_file")}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return ht.clock.Sleep(ctx, dur)
+	}
+	ht.run()
+	if stopped.IsZero() || ht.clock.Now().Sub(stopped) > 30*time.Second || ht.src.pages != 1 {
+		t.Fatal("STOP missed")
+	}
+	if err := RemoveStop(ht.data); err != nil {
+		t.Fatal(err)
+	}
+	// Discard transient scheduling state and even the status mirror before reloading.
+	ht.d.sleep = ht.clock.Sleep
+	ht.d.pacer = nil
+	if err := os.Remove(historyStatusPath(ht.data)); err != nil {
+		t.Fatal(err)
+	}
+	ht.run()
+	if ht.state("a").State != kb.HistoryDone {
+		t.Fatal("did not resume")
+	}
+}
+
+func TestHistoryRetryCheckpointBytes(t *testing.T) {
+	ht := retryFixture(t, "a")
+	ht.d.source = testSource
+	w := historyWork{id: kb.ChatID(testSource, "a"), chat: planChat{ID: "a", FiledAs: testSource}}
+	st := kb.HistoryState{Source: testSource, State: kb.HistoryRunning, Cursor: "81", Filter: &kb.AnchorFilterState{Older: 4, Ring: []kb.SourceMessage{{ID: "x", Text: "example"}}}, Positions: &kb.PositionState{Have: [][2]int64{{90, 91}}, Anchors: []kb.PositionAnchor{{Pos: 90}}}}
+	snapshot := func(st kb.HistoryState) string {
+		b, err := json.Marshal([]any{st.Cursor, st.Filter, st.Positions})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	before := snapshot(st)
+	for _, remaining := range []int64{7, 6, 5} {
+		page := retryPage(remaining)
+		page.More, page.Older = true, "42"
+		page.Messages = []kb.SourceMessage{{Text: "discard"}}
+		handled, done, err := ht.d.answered(context.Background(), ht.e, w, &st, page, Call{}, nil, nil)
+		st = ht.state("a")
+		if err != nil || !handled || done || st.State != kb.HistoryRunning || st.LastError != "" || snapshot(st) != before || st.Written != 0 || st.Read != 0 {
+			t.Fatalf("checkpoint %+v: %v", st, err)
+		}
+	}
+}
+
+func TestHistoryDeletedThousandPositions(t *testing.T) {
+	ht := retryFixture(t, "a")
+	ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+		switch n {
+		case 1:
+			return connectorwire.HistoryPage{More: true, Older: "1100"}, nil, true
+		case 2:
+			return connectorwire.HistoryPage{More: true, Older: "700", Deferred: true, DeferredReason: "history_cursor_unknown"}, nil, true
+		case 3:
+			return connectorwire.HistoryPage{More: true, Older: "300", Deferred: true, DeferredReason: "history_cursor_unknown"}, nil, true
+		case 4:
+			return connectorwire.HistoryPage{More: true, Older: "100"}, nil, true
+		}
+		return connectorwire.HistoryPage{Messages: historyConv("a", 1, recentStart(1, time.Minute), time.Minute)}, nil, true
+	}
+	ht.run()
+	var cursors []string
+	for _, q := range ht.src.queries {
+		cursors = append(cursors, q.Before)
+	}
+	if !slices.Equal(cursors, []string{"", "1100", "700", "300", "100"}) || ht.state("a").Written != 1 || ht.state("a").State != kb.HistoryDone {
+		t.Fatalf("queries %v, state %+v", cursors, ht.state("a"))
+	}
+}
+
+func TestHistoryErrorIsNotCompletion(t *testing.T) {
+	ht := retryFixture(t, "a")
+	ht.src.hook = func(int, connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+		return connectorwire.HistoryPage{More: true, Older: "stuck"}, nil, true
+	}
+	ht.run()
+	ht.run()
+	ss := ReadStatus(ht.data)[testSource]
+	if ht.src.pages != 2 || ss.State != "error" || ss.ErrorChats != 1 || !strings.Contains(retryStatus(ht), "chat: in error") {
+		t.Fatalf("%+v %s", ss, retryStatus(ht))
+	}
+}

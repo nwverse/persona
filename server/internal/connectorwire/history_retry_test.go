@@ -1,0 +1,48 @@
+package connectorwire
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+)
+
+func TestHistoryRetrySDKContract(t *testing.T) {
+	lo, hi := int64(0), int64(1<<40)
+	want := wire.ConnectorHistoryPage{Deferred: true, DeferredReason: "incomplete", Fill: "local", Retry: true, Remaining: 1 << 40, ProvenLo: &lo, ProvenHi: &hi}
+	if err := wire.Validate("ConnectorHistoryPage", want); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page HistoryPage
+	if err := json.Unmarshal(raw, &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.ProvenLo == nil || *page.ProvenLo != 0 || page.ProvenHi == nil || *page.ProvenHi != hi || !page.Deferred || !page.Retry || page.Remaining != 1<<40 || page.Fill != "local" || page.DeferredReason != "incomplete" || page.AtStart() {
+		t.Fatalf("lost SDK fields: %+v", page)
+	}
+	if raw, err := json.Marshal(HistoryPage{}); err != nil || string(raw) != "{}" {
+		t.Fatalf("legacy page %s: %v", raw, err)
+	}
+}
+
+func TestHistoryEmptyPageAdvance(t *testing.T) {
+	page := HistoryPage{More: true, Older: "older"}
+	if page.AtStart() || !page.Advances(HistoryQuery{Before: "newer"}) || page.Advances(HistoryQuery{Before: "older"}) {
+		t.Fatal("advancing and stuck empty pages must differ")
+	}
+	page.Deferred, page.DeferredReason = true, "history_cursor_unknown"
+	if !page.Advances(HistoryQuery{}) || page.Advances(HistoryQuery{Around: "5"}) {
+		t.Fatal("unproved range")
+	}
+	page.Retry = true
+	if page.Advances(HistoryQuery{}) {
+		t.Fatal("a retry must keep its cursor")
+	}
+	if !(HistoryPage{More: true}).AtStart() {
+		t.Fatal("legacy empty page without a cursor")
+	}
+}
