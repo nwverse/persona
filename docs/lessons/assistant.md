@@ -1824,3 +1824,21 @@ quiet). Second, the merge script's `--head HEAD` form can report a false pass in
 inside a throwaway worktree where the short name resolves to the base; pass the full head SHA
 (`git rev-parse HEAD`), or run `CI_BASE_SHA=origin/main go test -run TestAssistantRootOnlyShrinks ./internal/archguard`
 in the working tree for the same merge-base verdict.
+
+## Browser sign-in: refs last one call, and an Agent's secrets do not reach ego's scripts (2026-12-12, #30246, #30247, #30256)
+
+A real sign-in attempt through ego lite ran into four walls in a row:
+
+- **Snapshot refs do not carry across `browser_run` calls.** ego-browser answers `Stale ref` for a ref taken in an earlier
+  call, even when the page has not changed. Take `page.snapshot()` in the same call that uses its refs, or target by CSS
+  or text (#30247).
+- **A secret fill is same-origin, not same-site.** A field in a frame of another origin is refused, even on the same site.
+  Apple's web sign-in serves its form from its own sign-in host inside an iframe on every Apple site, so it cannot be
+  filled with `page.fill({secret})` today (#30246; relaxing it needs the owner's approval and a threat model).
+- **`only an <input> field takes a secret` can mean focus went elsewhere.** The fill marks the element that has focus
+  after focusing the target. If focus lands on a label, a button or a shadow host, that element is refused. Target the
+  `<input>` itself (#30247).
+- **`secret_env` does not reach `ego-browser nodejs`.** ego runs the script in a Node.js runtime it manages, which does not
+  inherit the caller's environment. The value has to go in on the script's stdin (`docs/extensions/secret-providers.md`,
+  "The hand-off to one Agent run"). `secret_env` also refuses values under 16 bytes, so an account name goes in the prompt
+  (#30248, #30256).
