@@ -157,5 +157,9 @@
   "preview": "Preview",
   "preview_chart_title": "Visits this week",
   "preview_chart_summary": "Visits were highest on Friday.",
-  "preview_card_controls": "Preview card position"
+  "preview_card_controls": "Preview card position",
+  "session_insights_title": "Refined chat status line & session insights",
+  "session_insights_hint": "Replaces the footer under chat with a customizable one-line status bar and an expanded session insights view.",
+  "session_insights_activation": "Immediately in open and newly opened chats.",
+  "session_insights_rollback": "Turn this off anytime to restore the previous chat footer and insights view. Your chats and data are kept."
 }

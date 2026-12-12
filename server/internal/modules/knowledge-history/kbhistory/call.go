@@ -72,7 +72,11 @@ func (d *historyDriver) wait(ctx context.Context, dur time.Duration, state strin
 	end := d.now().Add(dur)
 	if state != "" {
 		d.lastOK = false
-		d.pacer.notBefore, d.pacer.waiting = end, state
+		// Retry deadlines belong to individual chats. Restoring one as a source-wide
+		// pace restriction would block newly available work after a restart.
+		if state != "retry_wait" {
+			d.pacer.notBefore, d.pacer.waiting = end, state
+		}
 		d.setStatus(d.source, func(st *SourceStatus) {
 			st.State = state
 			st.Until = end.UTC()
@@ -260,6 +264,7 @@ const (
 	StopIt                                  // stop the whole import for a person
 	historyChatError                        // this chat cannot be read as asked: error, permanent
 	historyUnreadable                       // this chat cannot be read any more: skipped, not a failure
+	historyDeferred                         // this chat waits for a read mode that can serve its next range
 )
 
 // Codes a source answers that pass by themselves (the import waits and reads the same again).

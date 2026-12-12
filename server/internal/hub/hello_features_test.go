@@ -7,6 +7,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,6 +45,48 @@ func TestHelloAndHealthCarryTheHubsFeatures(t *testing.T) {
 	for _, f := range wireFeatures {
 		if listed := slices.Contains(want, f); listed != (f != wireUnknownFeature) {
 			t.Errorf("wire samples' flag %q listed by the hub: %v", f, listed)
+		}
+	}
+}
+
+func TestSidebarVisibilityFollowsDefaultManagerCapability(t *testing.T) {
+	const feature = "navigation_sidebar_visibility_v1"
+	hub := newTestHub(t)
+	hub.keepExtReport("extension", &extwire.Report{Features: []string{feature}})
+	primary := &busConn{presence: busPresence{ID: assistantwire.AssistantID, Features: []string{feature}}}
+	hub.bus.current = map[string]*busConn{
+		assistantwire.AssistantID: primary,
+		"other":                   {presence: busPresence{ID: "other", Capabilities: []string{feature}}},
+	}
+	if slices.Contains(hub.hello().Features, feature) {
+		t.Fatal("a report, unnegotiated feature or non-default Manager enabled sidebar edits")
+	}
+	primary.presence.Capabilities = []string{feature}
+	if !slices.Contains(hub.hello().Features, feature) {
+		t.Fatal("the default Manager's sidebar capability is missing from hello")
+	}
+	primary.presence.Capabilities = nil
+	if slices.Contains(hub.hello().Features, feature) {
+		t.Fatal("a Manager downgrade retained sidebar edits")
+	}
+}
+
+func TestSidebarVisibilityManagerRelay(t *testing.T) {
+	hub := newTestHub(t)
+	connectAssistant(t, hub, &platformtest.MemStore{})
+	if !slices.Contains(hub.hello().Features, "navigation_sidebar_visibility_v1") {
+		t.Fatal("the connected Manager did not offer sidebar edits")
+	}
+	mux := hub.routes()
+	const path = "/api/v1/navigation"
+	for _, step := range []struct{ method, body string }{
+		{"PATCH", `{"op":"omit_page","page":"inbox"}`},
+		{"PUT", `{"pages":{"shown":["inbox"],"hidden":["tasks"],"order":["inbox","tasks"]}}`},
+		{"GET", ""},
+	} {
+		code, out := call(t, mux, step.method, path, hub.cfg.Token, step.body)
+		if keys, _ := out["sidebar_omitted"].([]any); code != http.StatusOK || len(keys) != 1 || keys[0] != "inbox" {
+			t.Fatalf("relayed %s: %d %v", step.method, code, out)
 		}
 	}
 }

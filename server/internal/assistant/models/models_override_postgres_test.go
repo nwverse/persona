@@ -27,9 +27,11 @@ type overrideTestHost struct {
 	triagePlugins []string
 	triageErr     error
 	leads         map[string]bool // direction leads (direction_pins.go)
+	acrossAgents  bool            // assistant.follow_defaults_across_agents
 }
 
 func (h *overrideTestHost) IsDirectionLead(_ context.Context, sid string) bool { return h.leads[sid] }
+func (h *overrideTestHost) FollowAcrossAgents(context.Context) bool            { return h.acrossAgents }
 
 func (h *overrideTestHost) AppCall(ctx context.Context, app, method string, params, out any) error {
 	if app == assistantwire.AppPlugins && method == assistantwire.PluginsNeedTriage {
