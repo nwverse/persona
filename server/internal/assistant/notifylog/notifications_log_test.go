@@ -275,6 +275,54 @@ func TestWaitingSkipRecordKeepsSkippedRunAndDedups(t *testing.T) {
 	}
 }
 
+// A busy skip (RunSkipped, not owner- or condition-skipped) is a run that never happened: the list must not synthesize
+// a warning-sounding row for it, because nobody was ever told about it (only a skip that waits on the owner is pushed,
+// and that push records a schedule_skipped row with the run's id, which this list shows instead).
+func TestBusySkipRunsStayOutOfTheNotificationList(t *testing.T) {
+	l := newTestLog(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	sc, err := l.h.LockedSchedule(ctx)
+	if err != nil {
+		t.Fatalf("LockedSchedule: %v", err)
+	}
+	sc.Tasks = []schedule.Task{
+		{ID: "job-busy", Title: "Busy routine", RunMachineID: "mac", RunSessionID: "sess-busy"},
+	}
+	sc.Runs = []schedule.ScheduleRun{
+		{ID: "run-busy-1", Kind: "routine", RefID: "job-busy", Title: "Busy routine", At: now.Add(-2 * time.Minute),
+			Status: schedule.RunSkipped, Error: "busy_skipped", MachineID: "mac", SessionID: "sess-busy"},
+		{ID: "run-failed-1", Kind: "routine", RefID: "job-busy", Title: "Busy routine", At: now.Add(-10 * time.Minute),
+			Status: schedule.RunFailed, Error: "upstream timeout", MachineID: "mac", SessionID: "sess-busy"},
+	}
+	sc.Mu.Unlock()
+
+	got := listNotificationsForTest(t, l)
+	if _, ok := got["run:run-busy-1"]; ok {
+		t.Fatalf("a busy skip with no notice became a notification row: %+v", got["run:run-busy-1"])
+	}
+	if _, ok := got["run:run-failed-1"]; !ok {
+		t.Fatalf("the failed run is missing from the list: %+v", got)
+	}
+
+	// The skip that waits on the owner IS told: its recorded notice carries the skipped run's id and is shown as such.
+	l.Record(ctx, assistantwire.NotificationRecord{
+		ID: "ntf_skip_busy_1", Kind: assistantwire.NotificationKindRoutinePush, Source: "schedule_skipped",
+		Title: "Busy routine waits on you", Body: "waiting_skipped_body", At: now.Add(-time.Minute),
+		MachineID: "mac", SessionID: "sess-busy", TaskID: "job-busy", TaskTitle: "Busy routine",
+		RunID: "run-busy-1", RunStatus: assistantwire.NotificationRunStatusSkipped,
+	}, false)
+	got = listNotificationsForTest(t, l)
+	notice, ok := got["ntf_skip_busy_1"]
+	if !ok || string(notice.RunID) != "run-busy-1" || notice.RunStatus != assistantwire.NotificationRunStatusSkipped {
+		t.Fatalf("the waiting-skip notice is missing or lost its run: %+v", notice)
+	}
+	if _, ok := got["run:run-busy-1"]; ok {
+		t.Fatal("the waiting-skip notice and no synthetic row: the run is shown once")
+	}
+}
+
 func TestNotificationsLogFailedLoadDoesNotOverwritePersistedLog(t *testing.T) {
 	l := newTestLog(t)
 	st := l.h.MemStore()
