@@ -173,6 +173,13 @@ func newFakeEgo(t *testing.T, p1 string) *fakeEgo {
 		{"id": "show", "tag": "BUTTON", "reveal": "pw"},
 		{"id": "go", "tag": "BUTTON", "navigate": fillSite + "/home"},
 		{"tag": "IFRAME", "id": "widget", "origin": "https://widget.example", "fields": []map[string]any{{"id": "wpw", "name": "wpw", "type": "password"}}},
+		// A sign-in form served from another host of the site (browser_fill_frame_test.go), and a frame of another
+		// site, which runs in a renderer of its own.
+		{"tag": "IFRAME", "id": "signin", "origin": fillFrameSite, "fields": []map[string]any{
+			{"id": "fuser", "name": "fuser", "type": "email"}, {"id": "fpw", "name": "fpw", "type": "password"},
+			{"id": "fq", "name": "fq", "type": "search"}}},
+		{"tag": "IFRAME", "id": "remote", "origin": "https://login.example.org", "oopif": true, "fields": []map[string]any{
+			{"id": "rpw", "name": "rpw", "type": "password"}}},
 	}
 	sites := map[string]any{
 		fillSite + "/":               map[string]any{"title": "Sign in", "fields": login},
@@ -332,6 +339,10 @@ return { blocked, snapshot: values, after: await page.snapshot() };`)
 	logRaw, _ := os.ReadFile(ego.logf)
 	if strings.Count(string(logRaw), `"fill":"p1"`) != 3 {
 		t.Fatalf("fills seen by the fake: %s", logRaw)
+	}
+	// Outside frames the node never uses the debugging protocol, which makes ego forget the page's snapshot refs.
+	if used := ego.cdpBy(); len(used) != 0 {
+		t.Fatalf("a fill outside frames used %v", used)
 	}
 	// A later look in the conversation is scrubbed too.
 	state := ego.read()

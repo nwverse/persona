@@ -193,7 +193,7 @@ await page.click("text=Verify");
   (never from the kept words) with its `websites` and the field's `kind`; the page `p1` shows when the call starts (a
   `browser.call` probe) is https and on every item's websites: the website's host or a subdomain of it, "www." left off
   the website, the same port when the website names one, never under a website that is a public suffix (`com`,
-  `co.uk`) or below an IP address (`fillSiteMatches`). An item with no websites is refused with words saying to add the
+  `co.uk`) or below an IP address (`extension.FillSiteMatches`). An item with no websites is refused with words saying to add the
   site in the provider. So the sign-in page is opened in an earlier call.
 - **The card** is the hand-off card (`secret_handoff`, approved only on iPhone or the web, "Who may approve a hand-off"):
   `variables` are the fields (`name` the field, `title` the item as the provider describes it), `agent` the browser,
@@ -209,14 +209,27 @@ await page.click("text=Verify");
 - **Outside the script's process**: ego runs the script in Node.js, which can run anything on the Mac, so the value never
   goes into that process. `page.fill(target, {secret})` focuses the target, marks it and asks the node over a socket of
   the call's own; the node fills it from an ego process of its own: the field's document (a frame of the same origin
-  included, never one of another origin, even on the same site) and the top document must both be the approved origin exactly, and the field an
+  included; one of another origin only as the next point says) and the top document must both be the approved origin exactly, and the field an
   `<input>` whose type fits the kind (`concealed` a password field only; a code text, tel, number or password; `text`
   text, email or tel). Refusals name what was wrong, never a value.
+- **Inside a frame of another origin** (#30246: a sign-in form a company serves from another of its hosts): filled only
+  when the frame's own origin is on the websites of every item of the call, matched as the page is
+  (`extension.FillSiteMatches`, the public-suffix rule included; never "the same registrable domain"), and the manager
+  sent those websites (`browser.call`'s `frame_websites`; an older manager or node refuses such a field as before). The
+  script's process only marks the frame's element. The node, from ego processes of its own
+  (`server/internal/node/browser_fill_frame.go`), names the frame and reads its document's `location.origin` in an
+  isolated world of the browser's debugging protocol (never the frame's `src`), checks it, then in one step checks it
+  again and sets the value of the field focused in the frame from that isolated world (input and change events, as a
+  password manager's extension does; never typed, so a frame that takes the focus meanwhile gets nothing). A frame of
+  another site runs in a renderer of its own that the page's session does not reach and is refused, as is a frame with
+  an opaque origin (`about:blank`, `srcdoc`, `data:`). ego forgets a page's snapshot refs on every debugging-protocol
+  call, so after a fill inside a frame a script takes a new snapshot or uses CSS targets.
 - **Restricted while it runs**: the script's `page`, `task` and `taskSpace` keep navigation, waits, clicks, plain typing,
   selects and snapshots; `evaluate`, `waitForFunction`, `cdp`, `fetch`, `events`, `screenshot`, drag and drop, file
   choosers, clipboard paste and key chords with a modifier are refused (`browser_secret_mode`), on every page the task gives.
 - **Emptied at the end**: when the script ends (or fails, or times out) an ego process of the node's empties every field a
-  secret went into, in every page of the task space and their same-origin frames, then takes the screenshot the call
+  secret went into, in every page of the task space and their same-origin frames (after a fill inside a frame of another
+  origin, also every frame the page's session reaches, through isolated worlds), then takes the screenshot the call
   returns. Fill and submit in one call. A clearing that does not finish is done again before the conversation's next call,
   which runs restricted until it does.
 - **Hidden in what comes back**: the result, the console output, the page's address and title and any snapshot have the
@@ -229,10 +242,10 @@ start its own ego process with the page at hand, read the field, the page's copi
 state, a heap snapshot) or what the site reflects, and send it anywhere; transforms other than base64 and URL encoding
 (reversed, split, character codes) pass the scrubbing, and a screenshot shows text a site echoes elsewhere. The
 restrictions shut the direct and accidental paths, not a sandbox. A site that matches the item's websites and is itself
-compromised gets the value, as with any password manager; a one-time code goes stale on a slow page or a clock a whole
-period off (retry). Codes split over one box per digit are not filled. A sign-in form served from another origin inside an
-iframe is refused even when that origin is on the item's websites: Apple's web sign-in, whose form comes from its own
-sign-in host on every Apple site, cannot be filled this way yet (#30246).
+compromised gets the value, as with any password manager, and so does a frame on them: the card names the page's site,
+not the frame's origin, which is known only once the script runs. A one-time code goes stale on a slow page or a clock a
+whole period off (retry). Codes split over one box per digit are not filled. A sign-in form in a frame of another site
+(a renderer of its own) is still refused, even when that site is on the item's websites.
 
 ## Filling an app
 

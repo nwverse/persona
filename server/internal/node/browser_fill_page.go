@@ -1,12 +1,15 @@
 package node
 
 // browserSecretModeJS is prepended to a browser call that fills secrets (browser_fill.go), or that runs while an earlier
-// call's fields are not cleared yet. __personaSecretModeInit(sock, refs) gives the assistant's script a task, a page and
-// a taskSpace of its own:
+// call's fields are not cleared yet. __personaSecretModeInit(sock, refs, frames) gives the assistant's script a task, a
+// page and a taskSpace of its own:
 //
 //   - page.fill(target, {secret: "<reference>", otp?: true}) focuses the target, marks it (fillTargetAttr) and asks
 //     the node on sock to fill it; the node fills it from a process of its own, so the value never enters this one.
 //     Only references in refs, the string literals the manager read in the script and the user approved, are asked.
+//     When the focus is inside a frame this process cannot read (another origin), it marks that frame's element
+//     instead and asks with frame: true, only when frames (the manager sent the items' websites); the node reads the
+//     frame's origin and fills inside it itself (browser_fill_frame.go). This process never reaches into the frame.
 //   - Navigation, waits, clicks, plain typing and snapshots go through as they are; page JavaScript (evaluate,
 //     waitForFunction), CDP, fetch, events, screenshots, drag and drop, files, clipboard paste and key chords with a
 //     modifier are refused, on every page the task gives.
@@ -14,7 +17,7 @@ package node
 // It is plain JS in the node's wrapper, written before the script runs: what it captures, the script cannot change.
 // It is no sandbox (the script can import node:child_process); it keeps the direct and accidental paths shut.
 const browserSecretModeJS = `
-function __personaSecretModeInit(sockPath, refs) {
+function __personaSecretModeInit(sockPath, refs, frames) {
   const nativeApply = Reflect.apply;
   const nativeArrayIsArray = Array.isArray;
   const nativeArrayMap = Array.prototype.map;
@@ -36,6 +39,7 @@ function __personaSecretModeInit(sockPath, refs) {
   const nativeWeakMapHas = WeakMap.prototype.has;
   const nativeWeakMapSet = WeakMap.prototype.set;
   const allowed = new nativeSet(nativeArrayIsArray(refs) ? refs : []);
+  const framesAsked = frames === true;
   const toSafe = new nativeWeakMap();
   const toRaw = new nativeWeakMap();
   const chord = /(^|\+)\s*(control|ctrl|meta|command|cmd|alt|option|controlormeta)\s*\+/i;
@@ -119,17 +123,21 @@ function __personaSecretModeInit(sockPath, refs) {
       while (el && (el.tagName === "IFRAME" || el.tagName === "FRAME")) {
         let inner = null;
         try { inner = el.contentDocument; } catch (e) {}
-        if (!inner) return "frame";
+        if (!inner) {
+          if (!a.frames) return "frame";
+          el.setAttribute(a.attr, a.nonce); // the frame that holds the focus: the node fills inside it, or refuses
+          return "inframe";
+        }
         doc = inner;
         el = doc.activeElement;
       }
       if (!el || el === doc.body || el === doc.documentElement) return "none";
       el.setAttribute(a.attr, a.nonce);
       return "ok";
-    }, { attr: targetAttr, nonce }]);
+    }, { attr: targetAttr, nonce, frames: framesAsked }]);
     if (tagged === "frame") throw new nativeError("secret: the field is inside a frame from another site; Persona fills only the page's own frames");
-    if (tagged !== "ok") throw new nativeError("secret: that target could not be focused");
-    const answer = await ask({ label, nonce, ref, otp: opts.otp === true });
+    if (tagged !== "ok" && tagged !== "inframe") throw new nativeError("secret: that target could not be focused");
+    const answer = await ask({ label, nonce, ref, otp: opts.otp === true, frame: tagged === "inframe" });
     if (!answer || answer.ok !== true) {
       const e = new nativeError("secret: " + nativeString(answer && answer.error || "not filled"));
       e.code = answer && answer.code || "secret_fill_failed";
