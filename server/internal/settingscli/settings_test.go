@@ -1,4 +1,4 @@
-package hubcli
+package settingscli
 
 import (
 	"bytes"

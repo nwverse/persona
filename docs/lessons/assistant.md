@@ -1,5 +1,9 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- Keep pending worker reports across reconnects without changing the worker’s permissions (#30130). A missing reply
+  can follow a successful write. Reuse the same report identity for the entry and the retry, and describe a queued
+  report as pending until it has confirmation.
+
 - Owner presence is a recovery trigger for a missing card. Check both the task's decision ledger and the fleet's
   pending deliveries. A worker's wait or completion judgment must recheck the decision under the ledger write lock.
   Recheck queued stuck reminders against current owner verification before letting them wake a supervisor.
