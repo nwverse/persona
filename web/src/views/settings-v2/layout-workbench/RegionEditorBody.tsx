@@ -22,9 +22,9 @@ export interface RegionEditorBodyProps {
 }
 
 function limitNeighbors(options: readonly number[], limit: number | undefined) {
-  if (limit === undefined) return { lower: options.at(-1), higher: undefined };
-  const index = options.indexOf(limit);
+  const index = limit === undefined ? -1 : options.indexOf(limit);
   if (index >= 0) return { lower: options[index - 1], higher: options[index + 1] };
+  if (limit === undefined || limit === 0) return { lower: options.at(-1), higher: undefined };
 
   const allLast = options.at(-1) === 0;
   const counts = allLast ? options.slice(0, -1) : options;

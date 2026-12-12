@@ -1725,6 +1725,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
 
   const headerRegion = "core/conversation.header";
   const sidebarRegion = "core/navigation.sidebar-conversations";
+  const tabsRegion = "core/navigation.mobile-tab-bar";
   it.each([
     [sidebarRegion, 3, "3", undefined, 5],
     [sidebarRegion, 10, "10", 8, 12],
@@ -1737,19 +1738,27 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     [headerRegion, 6, "6", 5, undefined],
     [headerRegion, 9, "9", 6, undefined],
     [headerRegion, undefined, "Unlimited", 6, undefined],
+    [tabsRegion, 0, "Unlimited", 5, undefined],
   ] as const)(
     "steps through %s from limit %s in catalog order in both editors", async (region, limit, label, lower, higher) => {
       const snapshot = makeSnapshot({ withSecondEntry: true });
-      if (region === sidebarRegion) {
-        const sidebar = sidebarConversationBucket(limit);
-        snapshot.layout.baseline.push(sidebar);
-        snapshot.recommendation.baseline.push(sidebar);
-      } else {
+      if (region === headerRegion) {
         snapshot.layout.baseline[0]!.limit = limit;
+      } else {
+        const bucket: UIPlacementBucket = region === sidebarRegion ? sidebarConversationBucket(limit) : {
+          region_id: uIPlacementRegionID(region), scope: uIPlacementScope("compact"), limit,
+          entries: [{ id: uIPlacementID("core/navigation.phone-messages"), visibility: "pinned", binding: { hosts: ["web"] } }],
+        };
+        snapshot.layout.baseline.push(bucket);
+        snapshot.recommendation.baseline.push(bucket);
       }
       const { patches } = await seedLivePlacements(snapshot);
       await act(async () => root.render(<InterfaceLayoutPage />));
       await flush();
+      if (region === tabsRegion) {
+        await act(async () => host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click());
+        await flush();
+      }
       const card = host.querySelector<HTMLElement>(`[data-feed-slot="${region}"]`)!;
       expect(card.querySelector("[data-limit-value]")?.textContent).toBe(label);
       await act(async () => host.querySelector<HTMLElement>(`[data-uil-slot="${region}"]`)!.click());
@@ -1763,7 +1772,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
         await act(async () => button.click());
         await flush();
         expect(patches.at(-1)?.operations).toEqual([
-          { op: "set_limit", target: { region_id: region, scope: "web:regular" }, limit: expected },
+          { op: "set_limit", target: { region_id: region, scope: region === tabsRegion ? "web:compact" : "web:regular" }, limit: expected },
         ]);
       }
     },
