@@ -15,7 +15,6 @@ import { colorOf } from "./extension-ui-colors";
 import { imageLoadable, isImagePath } from "./extension-ui-v6";
 import { readV6 } from "./extension-ui-v6-read";
 import { isHttps, isObject, readAction, readPush } from "./extension-ui-read";
-import { panelPresentations, readConversation } from "./extension-conversation";
 import type { ConversationIntent, UIParams } from "./extension-wire";
 import { decodeSettingsPrefill } from "./settings-prefill";
 import { currentLanguage, t } from "../i18n";
@@ -528,7 +527,7 @@ export function uiContext(context?: UIContext): UIContextSent {
   // the existing render context for compatibility with older hubs and pages.
   const platform = typeof window !== "undefined" && window.personaDesktop ? "desktop" : CLIENT_PLATFORM;
   const out: UIContextSent = { platform, ui_version: UI_VERSION };
-  if (context?.conversationPanel) out.conversation_presentations = [...panelPresentations];
+  if (context?.conversationPanel) out.conversation_presentations = ["panel"];
   if (tz) out.tz = tz;
   if (locale) out.locale = locale;
   if (context?.launcher) out.launcher = context.launcher;
@@ -633,8 +632,7 @@ export function outcome(
   r: UIActionResult,
   item?: string,
   extension?: string,
-): { view?: UIView; items?: UIItem[]; reload: boolean; toast?: string; conversation?: ConversationIntent; url?: string; source?: true; settings?: ExtensionSettingsIntent; ask?: string; compose?: string; track?: Route; push?: UIPush; pop?: true } {
-  if (r.conversation !== undefined) return { view: r.view, items: r.items, toast: r.toast, reload: false, conversation: readConversation(r) };
+): { view?: UIView; items?: UIItem[]; reload: boolean; toast?: string; url?: string; source?: true; settings?: ExtensionSettingsIntent; ask?: string; compose?: string; track?: Route; push?: UIPush; pop?: true } {
   const url = r.open_url && isHttps(r.open_url) ? r.open_url : undefined;
   const track = r.open_url ? extensionTrackRoute(r.open_url) : undefined;
   const source = !!item && !!r.open_url && inboxSourceItem(r.open_url) === item;

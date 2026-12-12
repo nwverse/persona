@@ -1,8 +1,7 @@
 import { $defs } from "../../../schema/extension/workspace.schema.json";
 import { isObject } from "./extension-ui-read";
-import { WORKSPACE_PRESENTATIONS, type ConversationIntent, type UIParams } from "./extension-wire";
-
-export const panelPresentations = ["panel"] satisfies UIParams["conversation_presentations"];
+import { WORKSPACE_PRESENTATIONS, type ConversationIntent } from "./extension-wire";
+import { outcome, type UIActionResult } from "./extension-ui";
 
 const scope = new RegExp($defs.ConversationScopeID.pattern);
 const objectRef = new RegExp($defs.WorkspaceObjectRef.pattern);
@@ -18,6 +17,11 @@ export function readConversation(result: { conversation?: unknown; open_url?: st
   if (raw.prompt_id !== undefined && (typeof raw.prompt_id !== "string" || !prompt.test(raw.prompt_id))) return;
   if (raw.presentation !== undefined && !WORKSPACE_PRESENTATIONS.some((value) => value === raw.presentation)) return;
   return raw as unknown as ConversationIntent;
+}
+
+export function pageOutcome(result: UIActionResult, item?: string, extension?: string): ReturnType<typeof outcome> & { conversation?: ConversationIntent } {
+  if (result.conversation === undefined) return outcome(result, item, extension);
+  return { view: result.view, items: result.items, toast: result.toast, reload: false, conversation: readConversation(result) };
 }
 
 export type ConversationOrigin = { manager: string; extension: string; ui: string };

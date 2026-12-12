@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import example from "../../../schema/extension/examples/ActionResult.conversation.json";
-import { ExtensionConversation, readConversation } from "./extension-conversation";
-import { actUI, outcome, renderUI, uiContext } from "./extension-ui";
+import { ExtensionConversation, pageOutcome, readConversation } from "./extension-conversation";
+import { actUI, renderUI, uiContext } from "./extension-ui";
 
 const intent = readConversation(example)!;
 const origin = { manager: "first", extension: "example", ui: "lists" };
@@ -20,7 +20,7 @@ describe("extension conversation requests", () => {
       await renderUI("example", "lists", context);
       const result = await actUI("example", "lists", "discuss", { context });
       expect(requests).toEqual([["panel"], ["panel"]]);
-      expect(outcome(result)).toMatchObject({ conversation: example.conversation, reload: false });
+      expect(pageOutcome(result)).toMatchObject({ conversation: example.conversation, reload: false });
     } finally { vi.unstubAllGlobals(); }
   });
 
@@ -35,7 +35,7 @@ describe("extension conversation requests", () => {
 
   it("never combines a conversation with another navigation effect", () => {
     for (const effect of [{ open_url: "https://example.com" }, { push: { ui: "next" } }, { pop: true }]) {
-      const result = outcome({ conversation: intent, ...effect });
+      const result = pageOutcome({ conversation: intent, ...effect });
       expect(result.reload).toBe(false);
       expect([result.conversation, result.url, result.push, result.pop].filter(Boolean)).toEqual([]);
     }
