@@ -392,23 +392,23 @@ type Service struct {
 	// interrupts: the interrupted receipts re-sent when their tasks change (interruptions.go).
 	interrupts interruptBook
 
-	titles           titleBook             // titles.go
-	extEvents        extEventBook          // extension_event.go
-	phoneKept        keptPhoneTools        // fleet_tools.go: the phone's tools as the hub last listed them
-	agentNames       agentNamingRef        // agentnaming_wire.go: the naming component, made at its first use
-	taskActivity     taskActivityBook      // task_close_activity.go: owner input/view activity, not read receipts
-	taskCloseStops   taskCloseStopBook     // tasks_close_stops.go: stopped Agents of completed tasks
-	spawnedDone      spawnedDoneBook       // tasks_spawned_close.go: completed task_spawn sessions on open to-dos
-	prefs            settingsBook          // profile.go
-	guard            dispatchGuardBook     // dispatch_guard.go
-	main             mainBook              // start.go
-	mainAutoCompact  maincompact.Book      // main_auto_compact.go
-	archived         archiveBook           // conversations.go
-	tags             conversationTagsBook  // conversation_tags.go
-	directionFilings directionSessionsBook // direction_sessions.go
-	origins          originBook            // origins.go
-	guests           guestBook             // guest.go
-	larkxDM          larkxDMBook           // larkx_dm_guest.go
+	titles           titleBook                     // titles.go
+	extEvents        extEventBook                  // extension_event.go
+	phoneKept        keptPhoneTools                // fleet_tools.go: the phone's tools as the hub last listed them
+	agentNames       agentNamingRef                // agentnaming_wire.go: the naming component, made at its first use
+	taskActivity     taskActivityBook              // task_close_activity.go: owner input/view activity, not read receipts
+	taskCloseStops   taskCloseStopBook             // tasks_close_stops.go: stopped Agents of completed tasks
+	spawnedDone      spawnedDoneBook               // tasks_spawned_close.go: completed task_spawn sessions on open to-dos
+	prefs            settingsBook                  // profile.go
+	guard            dispatchGuardBook             // dispatch_guard.go
+	main             mainBook                      // start.go
+	mainAutoCompact  maincompact.Book              // main_auto_compact.go
+	archived         archiveBook                   // conversations.go
+	tags             convtags.Book[storedSettings] // conversation_tags.go
+	directionFilings directionSessionsBook         // direction_sessions.go
+	origins          originBook                    // origins.go
+	guests           guestBook                     // guest.go
+	larkxDM          larkxDMBook                   // larkx_dm_guest.go
 	larkxDMReview    func(context.Context, string, string) (larkxDMReview, error)
 	relays           relayBook              // conversations.go
 	quietMessages    keptwatch.RateBook     // quiet_messages.go: external quiet note rate limiting
@@ -454,8 +454,8 @@ type Service struct {
 	// briefsOptional: task_plan takes a task without done_when / expect_minutes (briefRequired). Only the tests of
 	// what a plan does once it exists set it; the hub never does.
 	briefsOptional bool
-	// asideAnnounced replaces the nodes' assistant_aside_v1 announcement in tests (aside.go); nil asks the devices.
-	asideAnnounced func(machine string) bool
+	// asideComp is the side chats (internal/assistant/aside), made on first use by asides() (aside_policy.go).
+	asideComp asideRef
 	// mainPlansWait: a plan from the main conversation waits on its card as an ordinary conversation's does, as before
 	// decision rights (task_plan). Only the tests written before then, which start the main conversation's plans from
 	// their cards, set it; the hub never does.
@@ -658,7 +658,7 @@ func New(o Options) *Service {
 	// The kept old keys too while a rotation keeps them (keyrotate.go).
 	s.models().SetModelsSecret(secretkey.NewWithFallback(o.SecretKey))
 	s.archiveRoutes()
-	convtags.Routes(s.handle, tagsHost{s})
+	convtags.Routes(s.handle, s.tagEditor())
 	s.topics().Routes()
 	s.conversationDeleteRoutes()
 	s.logicalSwitchRoutes()
@@ -712,7 +712,7 @@ func New(o Options) *Service {
 	s.directionNameRoutes()
 	s.directionNotesRoutes()
 	s.originRoutes()
-	s.asideRoutes()
+	s.asides().Routes()
 	s.profileRoutes()
 	s.entriesRoutes()
 	s.skillImportRoutes()
@@ -1490,7 +1490,7 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 	tagRecords, ok := s.conversationTagsRecords()
 	partial = partial || !ok
 	for id, rec := range tagRecords {
-		if len(rec.Tags) > 0 {
+		if rec != nil && len(rec.Tags) > 0 {
 			view(id, rec.MachineID).Tags = slices.Clone(rec.Tags)
 		}
 	}
