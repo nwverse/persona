@@ -31,7 +31,7 @@ func TestAskUserWithdrawWaitingOwnCardDeliversReasonAndIsIdempotent(t *testing.T
 	}
 	done := make(chan askResult, 1)
 	go func() {
-		text, err := ft.s.toolAskUser(ctx, "mac", "s1", json.RawMessage(`{"why_owner":"priority","questions":[{"header":"Deploy","question":"Deploy release v2 now?","options":[{"label":"Yes"},{"label":"No"}]}]}`))
+		text, err := ft.s.toolAskUser(ctx, "mac", "s1", json.RawMessage(`{"prior_decision":"none","new_context":"new case","why_owner":"priority","questions":[{"header":"Deploy","recommend":"Yes","question":"Deploy release v2 now?","options":[{"label":"Yes"},{"label":"No"}]}]}`))
 		done <- askResult{text: text, err: err}
 	}()
 
@@ -163,7 +163,7 @@ func TestAskUserWithdrawRejectsCrossOriginAndUserOwnedCards(t *testing.T) {
 
 	// 1. Another conversation's ask_user card (different session and different machine).
 	go func() {
-		_, _ = ft.s.toolAskUser(ctx, "mac", "s1", json.RawMessage(`{"why_owner":"priority","questions":[{"question":"Keep going?","options":[{"label":"Yes"},{"label":"No"}]}]}`))
+		_, _ = ft.s.toolAskUser(ctx, "mac", "s1", json.RawMessage(`{"prior_decision":"none","new_context":"new case","why_owner":"priority","questions":[{"recommend":"Yes","question":"Keep going?","options":[{"label":"Yes"},{"label":"No"}]}]}`))
 	}()
 	ownAsk := ft.waitPending(1)[0]
 
@@ -213,7 +213,7 @@ func TestAskUserWithdrawAlreadyAnsweredIsIdempotent(t *testing.T) {
 
 	done := make(chan string, 1)
 	go func() {
-		text, _ := ft.s.toolAskUser(ctx, "mac", "s1", json.RawMessage(`{"why_owner":"priority","questions":[{"question":"Ship today?","options":[{"label":"Yes"},{"label":"Later"}]}]}`))
+		text, _ := ft.s.toolAskUser(ctx, "mac", "s1", json.RawMessage(`{"prior_decision":"none","new_context":"new case","why_owner":"priority","questions":[{"recommend":"Yes","question":"Ship today?","options":[{"label":"Yes"},{"label":"Later"}]}]}`))
 		done <- text
 	}()
 	asked := ft.waitPending(1)[0]
@@ -244,7 +244,7 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 		t.Cleanup(cancel)
 
 		go func() {
-			_, _ = ft.s.toolAskUser(ctx, "mac", "s1", json.RawMessage(`{"why_owner":"priority","questions":[{"header":"Rollout","question":"Roll out the new billing flag?","options":[{"label":"Roll out"},{"label":"Hold"}]}]}`))
+			_, _ = ft.s.toolAskUser(ctx, "mac", "s1", json.RawMessage(`{"prior_decision":"none","new_context":"new case","why_owner":"priority","questions":[{"header":"Rollout","recommend":"Yes","question":"Roll out the new billing flag?","options":[{"label":"Roll out"},{"label":"Hold"}]}]}`))
 		}()
 		asked := ft.waitPending(1)[0]
 
