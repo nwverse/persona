@@ -72,7 +72,7 @@ func TestModelCandidateEffortValidation(t *testing.T) {
 func effortGateway(t *testing.T, s *Component, api string, models ...proto.ProviderModel) func() []string {
 	t.Helper()
 	calls := make(chan string, 32)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(noCatalog(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Model     string
 			Thinking  struct{ Type string }
@@ -81,7 +81,9 @@ func effortGateway(t *testing.T, s *Component, api string, models ...proto.Provi
 			Reasoning struct{ Effort string }
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
+			t.Errorf("%s %s: %v", r.Method, r.URL.Path, err)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
 		}
 		calls <- body.Model + ":" + body.Thinking.Type + body.Output.Effort + body.Chat + body.Reasoning.Effort
 		switch body.Model {
