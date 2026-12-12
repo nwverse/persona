@@ -2969,21 +2969,21 @@
   },
   {
     "name": "conversations_list",
-    "description": "List your conversations, newest activity first: id, title, tags, last activity, main/running/this marks, last-message gist. Find one here before acting on it.",
+    "description": "List your Persona conversations, newest activity first: id, title, tags, last activity, main/running state and last-message gist. Archived ones need `include_archived`; this conversation is marked. Use it to identify the user's conversation before reading, renaming, archiving, tagging or messaging it.",
     "input_schema": {
       "type": "object",
       "properties": {
         "query": {
           "type": "string",
-          "description": "title or last message, any case"
+          "description": "case-insensitive match on title or last message"
         },
         "tag": {
           "type": "string",
-          "description": "exact tag"
+          "description": "exact tag to match"
         },
         "include_archived": {
           "type": "boolean",
-          "description": "include archived"
+          "description": "include archived conversations (marked as such)"
         },
         "former_main": {
           "type": "boolean",
