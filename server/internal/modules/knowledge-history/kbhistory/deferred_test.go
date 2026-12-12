@@ -49,7 +49,7 @@ func TestHistoryDeferredKeepsCursorAndWaits(t *testing.T) {
 	chatRef := historyHash(ht.d.key, testSource, "a")
 	chat, ok := status.Chats[chatRef]
 	if !ok || chat.Read != st.Read || chat.Written != st.Written || chat.Deferred != 1 || chat.State != kb.HistoryDeferred {
-		t.Fatalf("status chat %q: %+v (all %+v)", id, chat, status.Chats)
+		t.Fatalf("status chat %q: %+v (all %+v)", chatRef, chat, status.Chats)
 	}
 	if status.Read != st.Read || status.Written != st.Written || status.Deferred != 1 || status.DeferredChats != 1 || status.HistoryFill != "local" {
 		t.Fatalf("status totals %+v", status)
