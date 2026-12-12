@@ -426,9 +426,10 @@ func TestWholeWritesBeforeResumingJournalMonth(t *testing.T) {
 	src.info.HistoryAnchors = true
 	ht.plan(true, nil)
 	now := ht.clock.Now()
-	start := time.Date(now.Year()-2, 1, 1, 0, 0, 0, 0, time.UTC)
+	sel, ret := Selection(ht.e)
+	start := ht.e.CutoffFor(unlistedNeed(sel, ret, testSource).Days)
 	cache := &historyAnchorsCache{Source: testSource, Since: start, Years: historyYears(now, start, time.UTC)}
-	// Leave one month unfinished in the middle year. Its cursor and hit
+	// Leave one month unfinished in the previous year. Its cursor and hit
 	// are in a delta, while the completed months are in the snapshot.
 	for i := range cache.Years {
 		y := &cache.Years[i]
