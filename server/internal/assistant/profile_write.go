@@ -85,7 +85,6 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	// Old Web tabs edited just the list. A full-profile echo must still fail before any side effect.
 	if jsonHasKey(raw, "conversation_groups") && settings.Conditional(s.store()) {
 		if s.tagEditor().PutLegacyGroupList(w, r, raw) {
 			apierr.WriteJSON(w, s.view(ctx, false))

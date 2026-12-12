@@ -48,6 +48,7 @@ func decodeGroupCommand[T assistantwire.ConversationGroupMove | assistantwire.Co
 
 // PutLegacyGroupList handles only Web's standalone profile PUT. On success the caller
 // returns an assistant profile, just as it did before the dedicated group route.
+// Reject full-profile echoes before applying any other setting or side effect.
 func (e Editor[P]) PutLegacyGroupList(w http.ResponseWriter, r *http.Request, raw []byte) bool {
 	var in struct {
 		Groups []assistantwire.ConversationGroup `json:"conversation_groups"`
