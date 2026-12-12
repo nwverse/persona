@@ -454,18 +454,29 @@ type Message struct {
 	TopicID     string   `json:"topic_id,omitempty"`
 	Context     string   `json:"context,omitempty"`
 	Owner       *bool    `json:"owner,omitempty"`
-	Images      []Blob   `json:"images,omitempty"`
-	Files       []Blob   `json:"files,omitempty"`
-	Quote       string   `json:"quote,omitempty"`
-	Forward     string   `json:"forward,omitempty"`
-	ReplyTo     string   `json:"reply_to,omitempty"`
-	Thread      string   `json:"thread,omitempty"` // the chat app's thread, an opaque key (Capabilities.Threads)
-	DefaultTags []string `json:"default_tags,omitempty"`
-	Tier        string   `json:"tier,omitempty"`
-	Unsupported []string `json:"unsupported,omitempty"`
+	// Guest is an opt-in private-DM visitor descriptor. The manager verifies it; it is not owner authority.
+	Guest       *GuestIdentity `json:"guest,omitempty"`
+	Images      []Blob         `json:"images,omitempty"`
+	Files       []Blob         `json:"files,omitempty"`
+	Quote       string         `json:"quote,omitempty"`
+	Forward     string         `json:"forward,omitempty"`
+	ReplyTo     string         `json:"reply_to,omitempty"`
+	Thread      string         `json:"thread,omitempty"` // the chat app's thread, an opaque key (Capabilities.Threads)
+	DefaultTags []string       `json:"default_tags,omitempty"`
+	Tier        string         `json:"tier,omitempty"`
+	Unsupported []string       `json:"unsupported,omitempty"`
 
 	MachineID         string   `json:"machine_id,omitempty"`
 	CandidateMachines []string `json:"candidate_machines,omitempty"`
+}
+
+// GuestIdentity identifies a visitor request on an opt-in private-DM channel.
+type GuestIdentity struct {
+	Version   int    `json:"version"`
+	SenderID  string `json:"sender_id"`
+	ChatID    string `json:"chat_id"`
+	Trigger   string `json:"trigger"`
+	RequestID string `json:"request_id"`
 }
 
 // Blob is a picture or a file (Data is base64 on the wire).

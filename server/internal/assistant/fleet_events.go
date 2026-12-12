@@ -571,6 +571,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			if id, handoff, err := s.handoffOf(ctx, machine, p.SessionID()); err == nil && handoff {
 				return s.larkModule().HandoffToolCall(ctx, id, p.Name(), p.Args())
 			}
+			if key, dm, err := s.larkxDMGuestOf(ctx, machine, p.SessionID()); err == nil && dm {
+				if p.Name() != larkxDMReplyTool {
+					return s.larkxWorkspaceRead(ctx, key, p.SessionID(), p.Name(), p.Args())
+				}
+				return s.larkxDMReplyCall(ctx, key, p.SessionID(), p.Name(), p.Args())
+			}
 			if key, group, err := s.groupGuestOf(ctx, machine, p.SessionID()); err == nil && group {
 				lark := s.larkModule()
 				session := s.guestEffectiveSession(ctx, machine, p.SessionID())

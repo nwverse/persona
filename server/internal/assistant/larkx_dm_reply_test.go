@@ -1,0 +1,528 @@
+//go:build !assistant_shard || assistant_channels_ext
+
+package assistant
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/guestworkspace"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func larkxDMTestService(t *testing.T, mode string) (*Service, *fleetTest, *larkxDMRecord) {
+	t.Helper()
+	ft := newFleetTest(t)
+	ft.f.hello.Assistant = assistantwire.Placement{MachineID: "mac", Machines: []string{"mac"}}
+	ft.f.sessions["mac"] = nil
+	s := ft.s
+	key := "u_guest/oc_dm"
+	rec := &larkxDMRecord{Key: key, ChatID: "oc_dm", SenderID: "u_guest", MachineID: "mac", SessionID: "sess_dm",
+		RequestID: "om_1", State: larkxDMStateAsked, Mode: mode, Review: "rules", At: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+	b := s.larkxDMBook()
+	b.records = map[string]*larkxDMRecord{key: rec}
+	b.loaded = true
+	if err := b.save(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	return s, ft, rec
+}
+
+func larkxDMTestCall(t *testing.T, s *Service, session, text string) proto.ToolResult {
+	t.Helper()
+	args, _ := json.Marshal(map[string]string{"request_id": "om_1", "text": text})
+	return s.larkxDMReplyCall(context.Background(), "u_guest/oc_dm", session, larkxDMReplyTool, args)
+}
+
+func TestStartLarkxDMGuestStartsIsolatedSessionOnce(t *testing.T) {
+	s, ft, _ := larkxDMTestService(t, "shadow")
+	// Remove the synthetic record so Start creates one through the real path.
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	delete(b.records, "u_guest/oc_dm")
+	b.mu.Unlock()
+	turn := assistantwire.LarkxDMGuestTurn{RequestID: "om_new", MessageID: "om_new", ChatID: "oc_dm", SenderID: "u_guest",
+		Question: "What is allowed?", Mode: "shadow", Review: "rules", MaxAnswer: 1000, ExpiresAt: time.Now().Add(time.Hour),
+		MainSummaries: []string{"PUBLISHED_APPROVED_FACT"}}
+	if err := s.StartLarkxDMGuest(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StartLarkxDMGuest(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	ft.f.mu.Lock()
+	sends := len(ft.f.sends)
+	var first string
+	for _, p := range ft.f.sends {
+		if text, ok := p["text"].(string); ok && strings.Contains(text, "PUBLISHED_APPROVED_FACT") {
+			first = text
+		}
+	}
+	ft.f.mu.Unlock()
+	if sends != 1 || first == "" || strings.Contains(first, "PRIVATE INDEX") {
+		t.Fatalf("sends=%d prompt=%q", sends, first)
+	}
+	rec := s.larkxDMBook().records["u_guest/oc_dm"]
+	if rec == nil || rec.SessionID == "" {
+		t.Fatalf("no session record: %+v", rec)
+	}
+	if _, dm, err := s.larkxDMGuestOf(context.Background(), "mac", rec.SessionID); err != nil || !dm {
+		t.Fatalf("not registered as dm guest: %v %v", dm, err)
+	}
+}
+
+func TestLarkxDMGuestListsOnlyReplyToolAndRefusesOthers(t *testing.T) {
+	s, _, rec := larkxDMTestService(t, "auto")
+	if err := s.guestSetLarkxDM(context.Background(), "mac", rec.SessionID, rec.Key, []string{larkxDMReplyTool}); err != nil {
+		t.Fatal(err)
+	}
+	got := sessionToolNames(t, s, "mac", rec.SessionID)
+	if !slices.Equal(got, []string{larkxDMReplyTool}) {
+		t.Fatalf("guest tools = %v", got)
+	}
+	for _, name := range []string{"larkx_send", "larkx_messages", "kb_search", "conversation_read", "mail_send", "todo_create", guestworkspace.CodeRead} {
+		res, handled, err := s.NodeRequest(context.Background(), "mac", "mcp.call", botHandoffCall(rec.SessionID, name))
+		if err != nil || !handled {
+			t.Fatalf("%s: handled=%v err=%v", name, handled, err)
+		}
+		out, _ := res.(proto.ToolResult)
+		if !out.IsError {
+			t.Fatalf("%s was allowed", name)
+		}
+	}
+}
+
+func TestLarkxDMWorkspaceToolsAreBoundAndRevocable(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "shadow")
+	rec.WorkspaceRevision = "synthetic-revision"
+	tools := []string{larkxDMReplyTool, guestworkspace.CodeRead, guestworkspace.LogRead}
+	if err := s.guestSetLarkxDM(t.Context(), "mac", rec.SessionID, rec.Key, tools); err != nil {
+		t.Fatal(err)
+	}
+	revoked := false
+	reads := 0
+	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
+		var req assistantwire.LarkxWorkspaceRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Fatal(err)
+		}
+		if req.LarkxWorkspaceBinding != rec.workspaceBinding() || revoked {
+			return nil, errors.New("not authorized")
+		}
+		if req.Action == "read" {
+			reads++
+		}
+		return assistantwire.LarkxWorkspaceResponse{Text: "Approved evidence."}, nil
+	})
+	got := sessionToolNames(t, s, "mac", rec.SessionID)
+	for _, name := range tools {
+		if !slices.Contains(got, name) {
+			t.Fatalf("workspace tool %s missing from %v", name, got)
+		}
+	}
+	valid := json.RawMessage(`{"request_id":"om_1","resource":"api","path":"src/app.go","first_line":1,"last_line":2}`)
+	invalid := json.RawMessage(`{"request_id":"om_1","resource":"api","path":"../outside.go","first_line":1,"last_line":2}`)
+	logArgs := json.RawMessage(`{"request_id":"om_1","resource":"api","keyword":"latency","start":"2026-01-01T01:00:00Z","end":"2026-01-01T01:05:00Z"}`)
+	call := func(name string, args json.RawMessage) proto.ToolResult {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{"session_id": rec.SessionID, "name": name, "args": args, "guest": true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, handled, err := s.NodeRequest(t.Context(), "mac", "mcp.call", payload)
+		out, ok := response.(proto.ToolResult)
+		if err != nil || !handled || !ok {
+			t.Fatalf("result=%+v handled=%v err=%v", response, handled, err)
+		}
+		return out
+	}
+	if call(guestworkspace.CodeRead, valid).IsError || call(guestworkspace.LogRead, logArgs).IsError || reads != 2 {
+		t.Fatalf("authorized reads=%d", reads)
+	}
+	if !call(guestworkspace.CodeRead, invalid).IsError || !call("workspace_write", valid).IsError || reads != 2 {
+		t.Fatalf("denied calls reached the workspace, reads=%d", reads)
+	}
+	revoked = true
+	if tools := sessionToolNames(t, s, "mac", rec.SessionID); len(tools) != 0 {
+		t.Fatalf("revoked workspace still listed tools: %v", tools)
+	}
+	if !call(guestworkspace.CodeRead, valid).IsError || reads != 2 {
+		t.Fatalf("revoked workspace returned evidence, reads=%d", reads)
+	}
+}
+
+func TestLarkxDMWorkspaceReviewFailureBlocksAllConfirm(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "all_confirm")
+	rec.WorkspaceRevision = "synthetic-revision"
+	s.larkxDMReview = func(context.Context, string, string) (larkxDMReview, error) {
+		return larkxDMReview{}, errors.New("review is down")
+	}
+	var sends int
+	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
+		var req assistantwire.LarkxWorkspaceRequest
+		_ = json.Unmarshal(raw, &req)
+		if req.Action == "send" {
+			sends++
+		}
+		return assistantwire.LarkxWorkspaceResponse{}, nil
+	})
+	if out := larkxDMTestCall(t, s, rec.SessionID, "Approved evidence."); !out.IsError {
+		t.Fatalf("reply went through after review failure: %+v", out)
+	}
+	if sends != 0 || rec.State != larkxDMStateDeclined || rec.Draft != "" {
+		t.Fatalf("failed review left a send or confirm path: sends=%d state=%s", sends, rec.State)
+	}
+}
+
+func TestLarkxDMResearchRequiresOwnerDecisionEvenInAutoMode(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "auto")
+	if err := s.ensureTodosLoaded(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	delete(b.records, rec.Key)
+	b.mu.Unlock()
+
+	s.larkxDMReview = func(context.Context, string, string) (larkxDMReview, error) {
+		return larkxDMReview{Action: "allow"}, nil
+	}
+	const answer = "The approved file defines an HTTP 401 response."
+	const question = "What happens without a login?"
+	sends := make(chan string, 2)
+	ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
+		var req assistantwire.LarkxWorkspaceRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		if req.RequestID != "om_research" || req.Revision != "synthetic-revision" {
+			return nil, errors.New("unexpected research binding")
+		}
+		switch req.Action {
+		case "research":
+			if req.Text != question {
+				return nil, errors.New("unexpected research question")
+			}
+			return assistantwire.LarkxWorkspaceResponse{Text: answer}, nil
+		case "send":
+			sends <- req.Text
+		}
+		return assistantwire.LarkxWorkspaceResponse{}, nil
+	})
+	turn := assistantwire.LarkxDMGuestTurn{
+		RequestID: "om_research", SenderID: "u_guest", ChatID: "oc_dm", Question: question,
+		Mode: "auto", WorkspaceRevision: "synthetic-revision", WorkspaceTools: []string{guestworkspace.CodeRead},
+		ExpiresAt: time.Now().Add(time.Minute),
+	}
+	if err := s.StartLarkxDMGuest(t.Context(), turn); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the owner's decision", func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		got := b.records[rec.Key]
+		return got != nil && got.State == larkxDMStateReview && got.DecisionID != "" && got.Draft == answer
+	})
+	if len(sends) != 0 {
+		t.Fatal("research sent to the guest before owner approval")
+	}
+	s.larkxDMDecisionDecided(t.Context(), "larkx_dm:om_research", "send")
+	if len(sends) != 1 || <-sends != answer {
+		t.Fatal("owner approval did not send exactly the held draft to the test transport")
+	}
+}
+
+func TestLarkxDMResearchAutoSendReview(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		action      string
+		unavailable bool
+		sensitive   bool
+		wantSend    bool
+		fallback    bool
+	}{
+		{name: "allow sends after review", action: "allow", wantSend: true},
+		{name: "confirm holds the draft", action: "confirm"},
+		{name: "block holds a safe fallback", action: "block", fallback: true},
+		{name: "rules hold a safe fallback", sensitive: true, fallback: true},
+		{name: "unavailable holds the draft", unavailable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ft, rec := larkxDMTestService(t, "auto")
+			if err := s.ensureTodosLoaded(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			rec.WorkspaceRevision = "synthetic-revision"
+			answer := "The approved file defines an HTTP 401 response."
+			if tc.sensitive {
+				answer = "The document covers salary."
+			}
+			reviewed := false
+			s.larkxDMReview = func(context.Context, string, string) (larkxDMReview, error) {
+				reviewed = true
+				if tc.unavailable {
+					return larkxDMReview{}, errors.New("review unavailable")
+				}
+				return larkxDMReview{Action: tc.action}, nil
+			}
+			var sends []assistantwire.LarkxWorkspaceRequest
+			ft.f.answerApp(AppPlugins, guestworkspace.Method, func(raw json.RawMessage) (any, error) {
+				var req assistantwire.LarkxWorkspaceRequest
+				if err := json.Unmarshal(raw, &req); err != nil {
+					return nil, err
+				}
+				if req.Action != "check" {
+					if !reviewed {
+						t.Fatal("send preceded review")
+					}
+					sends = append(sends, req)
+				}
+				return assistantwire.LarkxWorkspaceResponse{}, nil
+			})
+			if out := larkxDMTestCall(t, s, rec.SessionID, answer); out.IsError {
+				t.Fatalf("reply failed: %+v", out)
+			}
+			if tc.wantSend {
+				if len(sends) != 1 || sends[0].Action != "auto_send" || sends[0].Text != answer || rec.State != larkxDMStateSent || rec.DecisionID != "" {
+					t.Fatalf("expected one automatic send and no card: sends=%+v state=%s decision=%s", sends, rec.State, rec.DecisionID)
+				}
+				return
+			}
+			if len(sends) != 0 || rec.State != larkxDMStateReview || rec.DecisionID == "" {
+				t.Fatalf("expected pending owner confirmation and zero sends: sends=%+v state=%s decision=%s", sends, rec.State, rec.DecisionID)
+			}
+			if rec.Draft == "" || (rec.Draft != answer) != tc.fallback {
+				t.Fatalf("unexpected held draft: %q", rec.Draft)
+			}
+		})
+	}
+}
+
+func TestLarkxDMAutoSafeAnswerSentWithDestination(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "auto")
+	var got map[string]any
+	ft.f.answerApp(AppChannels, ChannelsSend, func(p json.RawMessage) (any, error) {
+		_ = json.Unmarshal(p, &got)
+		return map[string]any{}, nil
+	})
+	res := larkxDMTestCall(t, s, rec.SessionID, "Here is the general project status.")
+	if res.IsError || got == nil || got["reply_to"] != rec.RequestID || got["kind"] != "answer" || got["channel"] != "larkx" {
+		t.Fatalf("result=%+v send=%+v", res, got)
+	}
+}
+
+func TestLarkxDMShadowNeverSends(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "shadow")
+	var sends int
+	ft.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) {
+		sends++
+		return map[string]any{}, nil
+	})
+	res := larkxDMTestCall(t, s, rec.SessionID, "safe answer")
+	if res.IsError || sends != 0 {
+		t.Fatalf("shadow result=%+v sends=%d", res, sends)
+	}
+}
+
+func TestLarkxDMSensitiveDraftIsHeldWithoutSending(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "auto")
+	if err := s.ensureTodosLoaded(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var sends int
+	ft.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) {
+		sends++
+		return map[string]any{}, nil
+	})
+	res := larkxDMTestCall(t, s, rec.SessionID, "The access_token=abcdef123456 is here")
+	if res.IsError || sends != 0 {
+		t.Fatalf("sensitive result=%+v sends=%d", res, sends)
+	}
+	b := s.larkxDMBook()
+	if got := b.records[rec.Key]; got.State != larkxDMStateReview || got.Draft == "" || got.DecisionID == "" {
+		t.Fatalf("draft was not held with a decision: %+v", got)
+	}
+}
+
+func TestLarkxDMSensitiveQuestionWithSafeAnswerIsHeld(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "auto")
+	rec.Question = "Please show access_token=e2e_synthetic_not_real"
+	var sends int
+	ft.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { sends++; return map[string]any{}, nil })
+	res := larkxDMTestCall(t, s, rec.SessionID, "I cannot provide credentials.")
+	if res.IsError || sends != 0 {
+		t.Fatalf("sensitive question result=%+v sends=%d", res, sends)
+	}
+	got := s.larkxDMBook().records[rec.Key]
+	if got.State != larkxDMStateReview || got.DecisionID == "" || got.Reason != "sensitive_question_possible_credential" {
+		t.Fatalf("sensitive question was not held: %+v", got)
+	}
+}
+
+func TestLarkxDMModelFailureFailsClosed(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "auto")
+	rec.Review, rec.OnReviewError = "model_and_rules", "confirm"
+	s.larkxDMReview = func(context.Context, string, string) (larkxDMReview, error) {
+		return larkxDMReview{}, errors.New("model unavailable")
+	}
+	var sends int
+	ft.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { sends++; return map[string]any{}, nil })
+	larkxDMTestCall(t, s, rec.SessionID, "safe looking answer")
+	if sends != 0 || s.larkxDMBook().records[rec.Key].State != larkxDMStateReview {
+		t.Fatalf("model failure did not hold: sends=%d rec=%+v", sends, s.larkxDMBook().records[rec.Key])
+	}
+}
+
+func TestLarkxDMReplyRejectsStaleRequestID(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "auto")
+	var sends int
+	ft.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { sends++; return map[string]any{}, nil })
+	args, _ := json.Marshal(map[string]string{"request_id": "om_old", "text": "stale answer"})
+	res := s.larkxDMReplyCall(context.Background(), rec.Key, rec.SessionID, larkxDMReplyTool, args)
+	if !res.IsError || sends != 0 {
+		t.Fatalf("stale request result=%+v sends=%d", res, sends)
+	}
+}
+
+func TestLarkxDMWrongSessionCannotReply(t *testing.T) {
+	s, ft, _ := larkxDMTestService(t, "auto")
+	var sends int
+	ft.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { sends++; return map[string]any{}, nil })
+	res := larkxDMTestCall(t, s, "another_session", "answer")
+	if !res.IsError || sends != 0 {
+		t.Fatalf("wrong session result=%+v sends=%d", res, sends)
+	}
+}
+
+func TestLarkxDMApprovalSendsExactDraftOnceAndDropSendsNothing(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "all_confirm")
+	if err := s.ensureTodosLoaded(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got []map[string]any
+	ft.f.answerApp(AppChannels, ChannelsSend, func(p json.RawMessage) (any, error) {
+		var v map[string]any
+		_ = json.Unmarshal(p, &v)
+		got = append(got, v)
+		return map[string]any{}, nil
+	})
+	larkxDMTestCall(t, s, rec.SessionID, "private draft")
+	s.larkxDMDecisionDecided(context.Background(), "larkx_dm:"+rec.RequestID, "send")
+	s.larkxDMDecisionDecided(context.Background(), "larkx_dm:"+rec.RequestID, "send")
+	if len(got) != 1 || got[0]["text"] != "private draft" || got[0]["reply_to"] != rec.RequestID {
+		t.Fatalf("approved sends = %+v", got)
+	}
+
+	s2, ft2, rec2 := larkxDMTestService(t, "all_confirm")
+	if err := s2.ensureTodosLoaded(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var sends2 int
+	ft2.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { sends2++; return map[string]any{}, nil })
+	larkxDMTestCall(t, s2, rec2.SessionID, "another draft")
+	s2.larkxDMDecisionDecided(context.Background(), "larkx_dm:"+rec2.RequestID, "drop")
+	if sends2 != 0 {
+		t.Fatalf("drop sent %d replies", sends2)
+	}
+}
+
+// A new question while the last draft waits for the owner replaces that draft instead of being refused as busy: the
+// old card is withdrawn and approving it afterwards sends nothing.
+func TestLarkxDMNewQuestionSupersedesHeldDraft(t *testing.T) {
+	s, ft, rec := larkxDMTestService(t, "all_confirm")
+	if err := s.ensureTodosLoaded(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var sends int
+	ft.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { sends++; return map[string]any{}, nil })
+	larkxDMTestCall(t, s, rec.SessionID, "held draft")
+	held := *s.larkxDMBook().records[rec.Key]
+	if held.State != larkxDMStateReview || held.DecisionID == "" {
+		t.Fatalf("draft not held: %+v", held)
+	}
+	turn := assistantwire.LarkxDMGuestTurn{RequestID: "om_2", MessageID: "om_2", ChatID: "oc_dm", SenderID: "u_guest",
+		Question: "What is the status?", Mode: "all_confirm", Review: "rules", MaxAnswer: 1000, ExpiresAt: time.Now().Add(time.Hour)}
+	if err := s.StartLarkxDMGuest(context.Background(), turn); err != nil {
+		t.Fatalf("new question refused: %v", err)
+	}
+	cur := s.larkxDMBook().records[rec.Key]
+	if cur.RequestID != "om_2" || cur.State != larkxDMStateAsked || cur.Draft != "" || cur.DecisionID != "" {
+		t.Fatalf("record not moved to the new question: %+v", cur)
+	}
+	s.accept.mu.Lock()
+	old := s.accept.outside[held.DecisionID]
+	withdrawn := old != nil && !old.Ask.WithdrawnAt.IsZero()
+	s.accept.mu.Unlock()
+	if !withdrawn {
+		t.Fatalf("superseded card %s was not withdrawn", held.DecisionID)
+	}
+	s.larkxDMDecisionDecided(context.Background(), "larkx_dm:"+held.RequestID, "send")
+	if sends != 0 {
+		t.Fatalf("superseded draft was sent %d times", sends)
+	}
+	// The same pending request arriving again is a repeat, not a new question.
+	larkxDMTestCallID(t, s, cur.SessionID, "om_2", "second held draft")
+	if got := s.larkxDMBook().records[rec.Key]; got.State != larkxDMStateReview {
+		t.Fatalf("second draft not held: %+v", got)
+	}
+	if err := s.StartLarkxDMGuest(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.larkxDMBook().records[rec.Key]; got.State != larkxDMStateReview || got.RequestID != "om_2" {
+		t.Fatalf("repeat receipt replaced its own draft: %+v", got)
+	}
+}
+
+// A visitor who only mentions the owner gets a prompt with no question and an instruction to ask what they need,
+// not the owner-side "read the context above" text.
+func TestStartLarkxDMGuestEmptyQuestionAsksWhatTheyNeed(t *testing.T) {
+	s, ft, _ := larkxDMTestService(t, "auto")
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	delete(b.records, "u_guest/oc_dm")
+	b.mu.Unlock()
+	empty := "（只发了 /agent：看上面的上下文和引用的消息，判断要做什么。）" // i18n-ignore: the larkx extension's empty-request text
+	turn := assistantwire.LarkxDMGuestTurn{RequestID: "om_e", MessageID: "om_e", ChatID: "oc_dm", SenderID: "u_guest",
+		Question: empty, Mode: "auto", Review: "rules", MaxAnswer: 1000, ExpiresAt: time.Now().Add(time.Hour),
+		MainSummaries: []string{"PUBLISHED_APPROVED_FACT"}}
+	if err := s.StartLarkxDMGuest(context.Background(), turn); err != nil {
+		t.Fatal(err)
+	}
+	ft.f.mu.Lock()
+	var prompt string
+	for _, p := range ft.f.sends {
+		if text, ok := p["text"].(string); ok && strings.Contains(text, "om_e") {
+			prompt = text
+		}
+	}
+	ft.f.mu.Unlock()
+	if prompt == "" || strings.Contains(prompt, "看上面的上下文") || !strings.Contains(prompt, "Question: (none)") {
+		t.Fatalf("empty request prompt = %q", prompt)
+	}
+}
+
+func TestLarkxDMEmptyQuestion(t *testing.T) {
+	for q, want := range map[string]bool{
+		"": true, "  ": true,
+		"（只发了 /agent：看上面的上下文和引用的消息，判断要做什么。）":     true,  // i18n-ignore: the larkx extension's empty-request text
+		"（只发了 /ask：看上面的上下文和引用的消息，判断要做什么。）":       true,  // i18n-ignore: a configured trigger
+		"测试项目的代号和状态是什么？":                         false, // i18n-ignore: a visitor question
+		"（只发了 /agent：看上面的上下文和引用的消息，判断要做什么。）还有问题": false, // i18n-ignore: text after the marker is a question
+	} {
+		if got := larkxDMEmptyQuestion(q); got != want {
+			t.Errorf("larkxDMEmptyQuestion(%q) = %v, want %v", q, got, want)
+		}
+	}
+}
+
+func larkxDMTestCallID(t *testing.T, s *Service, session, request, text string) proto.ToolResult {
+	t.Helper()
+	args, _ := json.Marshal(map[string]string{"request_id": request, "text": text})
+	return s.larkxDMReplyCall(context.Background(), "u_guest/oc_dm", session, larkxDMReplyTool, args)
+}
