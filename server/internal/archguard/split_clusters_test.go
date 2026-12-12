@@ -107,10 +107,12 @@ var movedClusters = []struct {
 	{"assistant", "assistant/topics", []string{"conversation_topics.go", "conversation_topics_context",
 		"conversation_topics_evidence", "conversation_topics_list", "conversation_topics_routes",
 		"conversation_topics_worker"}, nil},
-	// Logical history (#7891): a logical conversation's history read across its segments, and the branches a rewind
-	// or an edit leaves. logicalhistory_wire.go is the root's side (the Host and the forwarders the files of #19908's
-	// lane and the conversation topics still read it by) and matches neither of these prefixes.
-	{"assistant", "assistant/logicalhistory", []string{"logical_history", "conversation_branches"}, nil},
+	// Logical history (#7891): a logical conversation's history read across its segments, its navigation reads (the
+	// user-input previews and the window of items), and the branches a rewind or an edit leaves.
+	// logicalhistory_wire.go is the root's side (the Host and the forwarders the files of #19908's lane and the
+	// conversation topics still read it by) and matches none of these prefixes.
+	{"assistant", "assistant/logicalhistory", []string{"logical_history", "logical_navigation",
+		"conversation_branches"}, nil},
 	// The managed rulebooks (#7891): the rulebooks' and factbooks' settings, the extensions' managed calls, the
 	// rulebook_read tool, the rendering and the copies on computers. leader_rulebooks.go (a leader's rulebooks in its
 	// context) and rulebooks_wire.go stay in the root and match none of these prefixes.
@@ -347,6 +349,12 @@ var movedClusters = []struct {
 	// logical_calls.go call) matches no prefix; the root's models_lark_agent_existing_test.go is a test, which this
 	// check does not read.
 	{"assistant", "assistant/larkagentmodel", []string{"models_lark_agent_existing"}, nil},
+	// The Orca chat default (#7891, #17650): a person's New Agent start that keeps New Agent's default sent to the
+	// computer's Orca chat launcher, and default_opens on New Agent's launchers route, in the models component beside
+	// the launchers it reads. models_wire.go (the OrcaChats interface service.go names, the devices' switch as the
+	// Host's OrcaChatStarts and the forwarder agents_start.go calls) matches no prefix; the root's integration tests
+	// keep their file's name.
+	{"assistant", "assistant/models", []string{"orca_chat_default"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

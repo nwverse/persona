@@ -219,6 +219,9 @@ func (c *Component) launcherLocalDefault(ctx context.Context, machine, launcherN
 	if hit, ok := c.cachedLocalDefault(machine, launcherName, agent); ok {
 		return hit
 	}
+	if _, snapshot := inheritanceSnapshotFrom(ctx); snapshot {
+		return nil
+	}
 	memo, probeEnabled := ctx.Value(localDefaultMemoKey{}).(*localDefaultMemo)
 	if !probeEnabled || machine == "" {
 		return nil
@@ -672,7 +675,7 @@ func (c *Component) resolveBindingFacts(
 		out.OriginLabel = Mc(l, "source_hub_config")
 	default:
 		out.OriginKind = "native_default"
-		out.OriginLabel = Mc(l, "origin_native_default", i18n.Args{"provider": providerName})
+		out.OriginLabel = nativeDefaultOrigin(l, effective.Provider, providerName)
 	}
 
 	if local != nil && local.Warning != "" {
@@ -700,6 +703,15 @@ func (c *Component) resolveBindingFacts(
 		}
 	}
 	return out
+}
+
+// nativeDefaultOrigin names a launcher's own default as the origin of a binding. The plain claude launcher is already
+// named for its default ("Claude Code default"), so it stands as its own origin instead of reading "… default default".
+func nativeDefaultOrigin(l i18n.Lang, provider, providerName string) string {
+	if provider == "launcher.claude" && providerName == Mc(l, "provider_claude_default") {
+		return providerName
+	}
+	return Mc(l, "origin_native_default", i18n.Args{"provider": providerName})
 }
 
 func (c *Component) resolvePurposeBinding(ctx context.Context, l i18n.Lang, p ModelPurpose, providers []ModelProvider, stored []StoredLauncher) *resolvedBinding {

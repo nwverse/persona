@@ -19,7 +19,7 @@ views                 53   # embeds platform.Base, platform.Routes, platform.Ses
 knowledge             30   # embeds platform.Base
 topics                28   # embeds platform.Base, platform.Routes
 memorydream           25   # embeds platform.Base, platform.Routes
-logicalhistory        24   # embeds platform.Base, platform.Routes
+logicalhistory        22   # embeds platform.Base, platform.Routes
 convswitch            21   # embeds platform.Base, platform.Routes
 feed                  19   # embeds platform.Base
 approvaldurable       18   # embeds platform.Base

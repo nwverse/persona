@@ -35,10 +35,14 @@ let pipAvatarMode: boolean | null = null;
 let pipOpening = false;
 let pipGen = 0;
 
+/** Whether the PiP window shows the avatar's square: the same rule as PipCall's frame (under Reduce Motion only with a
+ *  poster, which it shows still; docs/assistant/voice.md 5.13 "Poster"), so the window opens at, and resizes to, the
+ *  size of the layout it will hold. */
 function wantsPipAvatar(o: Outside): boolean {
   const snap = o.call.getSnapshot();
   const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-  return Boolean(snap.avatarNegotiated && snap.avatarEnabled && !reduced);
+  const poster = snap.avatarPosterState === "ready" && Boolean(snap.avatarPoster);
+  return Boolean(snap.avatarNegotiated && snap.avatarEnabled && (!reduced || poster));
 }
 
 /** Asks Document PiP to resize when avatar mode changes after opening (safe no-op when the browser disallows resize). */

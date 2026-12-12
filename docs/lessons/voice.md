@@ -739,3 +739,61 @@ box and building the stage taught:
   missed there (phase 0: about 0.8 s against 0.6 s), while the hub next to the LiveKit server met every target.
 - **Binary size.** The SDK brings pion's WebRTC stack and LiveKit's protobufs with their validation (`cel-go`): `personad`
   grew by about 18 MB (9 %). A build without the voice module (`persona_without_voice`) has none of it.
+
+## The call's avatar video (#29298, 2026-12-11)
+
+- **Keyframes are rare.** The measured avatar (an `AvatarRunner` publishing H.264 through libwebrtc's OpenH264) sent three
+  IDR frames in 4670 access units over a 3-minute session: one at the start and one per keyframe request. So every
+  access unit is decoded in order, even one the schedule will drop, or the pictures after it break; after a decoder
+  reset or a decode error nothing decodes until the next keyframe, and a socket opened mid-call can show nothing until
+  one comes. The hub starts every `/avatar/ws` and every `avatar_view{on:true}` at a keyframe (it asks for one).
+- **Opus DTX leaves holes in a reply's times.** The avatar's voice suppresses silence (its leading silence and pauses
+  between words come as no packets). Played back to back, the words after a pause run ahead of their pictures by the
+  pause's length, and the playout clock with them. Filling the whole hole with silence when the next packet came was
+  wrong the other way: the pause had already passed in real time while the player ran dry, so every word after it
+  played late by up to the pause (on the web, 550 ms instead of 130 ms after a 500 ms pause) until the reply ended,
+  pulling the pictures and the hub's real-time accounting off. The player schedules only what of the pause is still
+  ahead of it (`VoicePlayout.pause`, `VoicePlayerClock.pauseAhead`), and the pause is no stall of the jitter buffer.
+  Every hole over 30 ms inside one reply is such a pause, however long: a reply is one timeline whose times only grow
+  (5.13). Taking a hole over 2 s for a new timeline made it a stall, which raised the lead for the rest of the call and,
+  through `VoiceLeadMemory`, for the calls after it.
+- **A dry player is not the end of the avatar's reply.** The call reads as speaking (and offers Interrupt Voice) while
+  the voice plays, by the player's `.playing` events. The extension's PCM carries its silences as audio, so the player
+  ran dry only between replies; the avatar's Opus sends nothing in a pause, so every pause longer than the jitter lead
+  ran it dry mid-reply: the call read Listening and Interrupt Voice went away until the next word (a UI test's tap
+  landed in the mock's 500 ms pause and did nothing). On a call with the avatar the span from `reply{start}` to
+  `reply{end}` speaks (`VoiceConversation.replyOpen`); Interrupt Voice, a `clear`, a drop or 10 s of nothing ends it.
+- **A width measured through what it sizes holds itself.** The call screen took the video's side from its middle's
+  width, read off the middle's scroll view, and a vertical scroll view is as wide as what it holds: once the video was
+  480 pt the width read 480 pt. An iPad window narrowed during a call kept the video, and the page with it, at 480 pt
+  past the window's edges; a window that launched narrow was right. The width now comes from a frame with a minimum of
+  0, which is the proposal's whatever the content. `testTheVideoInANarrowWindow` narrows the window by the springboard's
+  `resize-grabber` and puts it back with its window controls' Zoom: iPadOS keeps a window's size for the next launch,
+  and the screen-pixel checks of the tests after it assume the window fills the screen.
+- **A reconnect is a new conversation.** The extension makes a new conversation and avatar stage for every `/ws`
+  connection, so reply generations start again at 1. Keeping what a clear cut across a reconnect dropped the new
+  connection's first replies as cut: nothing was heard after an interrupt and a network handover. Every `ready` starts
+  the generation-keyed state afresh (`VoiceAvatar.newConversation`) and the Opus decoder's timeline (else the new
+  reply 1, far into the old one's times, reads as a pause of seconds); a new avatar session within a connection does
+  not.
+- **What the player rendered is not what is heard.** `AVAudioPlayerNode`'s render position is ahead of the speaker by
+  the route's output latency and the I/O buffer (tens of ms on the speaker, more on Bluetooth); the playhead subtracts
+  both, read when the player is wired, or the mouth moves before the sound.
+- **A clear stopped the player on the main thread.** `PhoneVoiceAudio.clear` (Interrupt Voice, the extension's `clear`)
+  called `AVAudioPlayerNode.stop()` on the main actor, the same wait on the engine's timer queue #28858 moved off it at
+  hang-up: on a loaded simulator it held the main thread for 9.2 s after Interrupt Voice (timed around the call), with
+  the call screen and the avatar's picture frozen on the cut reply and every socket message queued behind it. The clear
+  now mutes the player, stops it on `VoiceAudioTeardown.queue` and plays what came meanwhile once it is down
+  (`PhoneVoiceAudio.flush`); a new route or engine waits for such a stop before it touches the node, the engine's own
+  stop included (`reconfigure` and `resume` settle it first: they once stopped the engine while the player still
+  stopped). This is every voice call's player, not only the avatar's.
+- **A reply's PCM can still be playing when the avatar's next reply arrives.** The extension sends PCM ahead of time,
+  and a reply begun as PCM stays PCM to its end (5.13), so the next reply's Opus can come while seconds of that PCM are
+  still queued in the player. Taking "the avatar's voice came" as the end of the PCM reply brought the video back over
+  the old voice; it ends when the voice stops or when the avatar's voice is heard (the player plays in order).
+- **The call screen can be seen before the call's voice exists.** The avatar's visibility went to `call.voice?.avatar`
+  on change only; the page became visible before the voice (and its avatar) was made, nothing changed after, and the
+  video never came. `CallAvatarSeen` watches the avatar's identity with the visibility.
+- **Building for `generic/platform=iOS Simulator` links x86_64 too**, and the Rust core's simulator slice
+  (`build-apple.sh --simulator`) is arm64 only: the app compiles, then fails to link with "Undefined symbols for
+  architecture x86_64". Build for a simulator's id (`-destination id=<udid>`), as `scripts/app/sim.sh` does.

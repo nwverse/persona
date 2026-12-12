@@ -17,6 +17,12 @@ struct ConversationLayoutSettingsPage: View {
             Section("Conversation [Interface Layout]") {
                 group(.header)
                 group(.messages)
+                NavigationLink {
+                    MessageProcessLayoutSettings()
+                } label: {
+                    Text("Message Blocks & Order")
+                }
+                .accessibilityIdentifier("conversation-layout-message-blocks")
                 group(.composer)
                 if scope == .iPhone { group(.phoneTabs) }
                 NavigationLink {

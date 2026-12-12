@@ -331,6 +331,68 @@ only the prompt and the answer travel.
   "Send through" (#4775) belongs to HTTP connections and is not involved; the upstream rate-limit gate does not apply
   (the CLI's own subscription limits do).
 
+## Model inheritance catalog
+
+Settings clients can request `GET /api/v1/model-config?view=inheritance` to show where a purpose's model comes from
+and what it would use after clearing an override. The selected Assistant Manager computes the response. Version 1
+adds `layout_version`, an opaque `overrides_revision` scoped to that Manager, and `counts` to the catalog. The
+revision covers the listed purposes, record revisions and the configuration their defaults depend on. Usage,
+health and localized text are excluded.
+
+Each listed purpose includes `inheritance`, and `GET /api/v1/model-config/purposes/{id}` includes the same
+projection. The `kind` is `root`, `child`, `independent` or `read_only`. `root_id` and `parent_id` describe
+the model tree. The legacy `parent` and `category_id` still serve existing clients and profiles. Lark /agent
+follows `assistant` for its model and `agent.new` for its permission mode. Information screening follows `kb`.
+Question delegation, translation and owner-words triage follow information screening directly.
+
+`model_state` is `overridden` when a purpose saves any of the four `overridden_fields` (`provider`, `model`,
+`effort`, `orchestrator`). Other rows report `inherited` when they follow a model parent, `disabled` for an
+unconfigured plan reviewer, or `default` when they use their own default. `counts.total` adds up `counts.by_root`
+for `assistant`, `agent.new` and `kb`. Each writable child with an explicit model field contributes one, even
+when it explicitly selects a value it already inherits. The three roots, independent reviewers, read-only uses,
+permission-only changes, extension candidate chains and role text contribute zero. The view includes eligible voice
+plugins and existing tasks with model overrides. `counts.plugins` counts voice plugin overrides separately.
+
+A child or voice plugin with a model override carries `reset`. Its `target_kind` and `target_id` name the direct
+parent purpose or the plugin's own default. `effective_resolved` previews the actual model after the purpose's
+policy runs, such as translation's Haiku and question delegation's Opus on a Claude Messages connection. Compatibility
+uses the execution computer's saved capability facts. `compatible` is `true`, `false` or `null` when the facts
+cannot confirm it. `reason_code` identifies the reason and `reason` uses the request language (English, Simplified
+Chinese or Japanese). The compatibility check makes no node or model probes. It checks guest isolation for meeting
+rooms, Inbox support for the AI twin, and background execution for Lark /agent. A desktop default can fall back to
+Claude Code, which is shown as the target provider. The preview also identifies the supervision role's speed and
+fallback choices that a reset would clear when those choices are saved.
+
+An unqualified catalog GET retains the original six category slots and their order, grouping and field presence.
+Older Managers omit `layout_version` even when asked for the inheritance view, so clients can use their legacy
+catalog. A detail request with `?view=inheritance` also reads the existing launcher and local default snapshots for
+its other fields. The shared types and compatibility samples live in `schema/wire/model-inheritance.schema.json`
+and `spec/fixtures/model-inheritance/catalogs.json`.
+
+### Reset and undo model overrides
+
+The inheritance catalog includes `override_writes: true` when both the Hub and the selected Manager support reset
+and undo. Settings clients use a full device credential and name the Manager in `X-Persona-Manager` on both writes.
+
+- `POST /api/v1/model-config/overrides/reset` takes `scope`, `expected_revision` from the inheritance catalog, and
+  `dry_run`. A scope of `all` covers visible overrides across the three everyday defaults. Use `root` with a root
+  `id` for one group, `purpose` with a purpose `id` for one use, or `plugins` for independent voice plugins. The
+  everyday default rows and both independent review models stay outside these scopes.
+- The Manager evaluates parents first and keeps any override whose replacement is incompatible or unverified. Bulk
+  resets also keep overrides whose replacement would require a desktop-to-Claude-Code fallback. The response lists
+  `planned`, `applied`, `skipped` and `unchanged` rows. A dry run returns projected counts and an empty `applied`
+  list. A committed change returns its new revision and an `undo_receipt`. A dry run or no-op keeps the current
+  revision and omits the receipt.
+- Reset clears the model override fields, retaining permission mode, configuration directory, execution pool, and
+  extension candidate settings. Supervision also clears its saved speed and fallbacks while retaining the role text.
+  If a parent change would leave a retained use incompatible, or information screening would stop working for an
+  enabled plugin, the Manager returns `422`. An unreadable screening dependency list returns `503`.
+- `POST /api/v1/model-config/overrides/restore` takes the same `undo_receipt` within ten minutes. The Manager
+  authenticates it, resolves the earlier choices against the current configuration, and returns the new revision,
+  restored rows and counts. A changed row, stale catalog revision or reused receipt returns `409`. An expired
+  receipt returns `410`. A choice that cannot be restored returns `422`. Both commands write all accepted
+  rows in one revision-checked transaction.
+
 ## Editing and inheritance
 
 The web model, profile and scheduled task editors group launcher models when at least two catalog IDs share a base
