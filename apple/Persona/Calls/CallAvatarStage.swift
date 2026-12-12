@@ -99,7 +99,7 @@ struct CallAvatarStage: View {
 
     var body: some View {
         VoiceAvatarBox(avatar: avatar, place: place, motion: motion) { box, hidden in
-            CallScreenAvatar(call: call, size: ownSize(box), covered: covered || hidden)
+            CallScreenAvatar(call: call, size: ownSize(box), covered: covered || hidden, interrupts: !hidden)
         }
         .modifier(CallAvatarStageAccess(call: call, own: VoiceAvatarBox<EmptyView>.showsOwn(avatar, motion: motion)))
     }

@@ -446,6 +446,9 @@ struct CallScreenAvatar: View {
     let size: CGFloat
     /// The call's details over the page (`CallAvatar.covered`).
     let covered: Bool
+    /// A tap while it speaks interrupts the voice. Off where it sits hidden under the avatar's poster or video (#30533):
+    /// the box is Interrupt Voice there, and VoiceOver finds one.
+    var interrupts = true
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var policy = CallMotionPolicy.shared
@@ -464,7 +467,7 @@ struct CallScreenAvatar: View {
         CallAvatar(look: look, assistant: call.assistant, agent: call.conversation?.agent, level: { [levels = voice?.levels] in
             guard let levels else { return sample() }
             return Double(speaking ? levels.output : levels.input)
-        }, size: size, covered: covered, interrupt: speaking ? voice.map { voice in { voice.interruptSpeech() } } : nil)
+        }, size: size, covered: covered, interrupt: speaking && interrupts ? voice.map { voice in { voice.interruptSpeech() } } : nil)
     }
 }
 
