@@ -872,6 +872,9 @@ func (d *DB) RestoreAssistantPage(ctx context.Context, id string, at time.Time) 
 			owner_machine = CASE WHEN removed_by = 'conversation_deleted' THEN '' ELSE owner_machine END,
 			owner_ref = CASE WHEN removed_by = 'conversation_deleted' THEN '' ELSE owner_ref END
 			WHERE id = $1 RETURNING `+assistantPageSummary, id, at), false)
+		if err == nil {
+			_, err = appendBehavior(ctx, tx, behaviorEvent{Actor: "owner", Entity: "page", Target: id, Version: p.Version, Event: "undo"})
+		}
 		changed = err == nil
 		return err
 	})
