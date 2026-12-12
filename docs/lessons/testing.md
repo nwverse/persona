@@ -12,6 +12,8 @@
   inside the numbered row loop so both failures identify the damaged line without an incomplete report.
   For a report that skips malformed journal rows (#29767), decode each row inside that same skip boundary
   so valid traffic buckets still reach the report.
+  For elapsed-time replay (#30566), check each physical timestamp before filtering events. A backwards clock
+  invalidates the pacing calculation, while several pushes in the same millisecond are valid.
 
 - Validate explicit transcript selections against physical lines before publishing a redacted fixture (#23367).
   A range may extend past the end if it starts inside the source. A selection entirely past the end is an input error,
@@ -25,6 +27,10 @@
   `build-publish/install.sh`, while archives and indexes live in `build-publish/bin/`. A receipt that only hashes files
   that happened to be copied cannot detect an omitted installer. Stop on failed copies, require bootstrap files before
   binding the CLI/Web receipt, and test missing outputs as well as a complete build.
+
+- When a restore drill report must be new and complete (#30564), finish the write beside its destination and publish
+  it without replacing that destination. Exercise a partial write and a competing publisher so both retry behavior
+  and the existing report are protected.
 
 - New relayed routes need both extension-scope inventories checked (#7100): `TestRouteScopes` records the exact
   scope, and `TestEveryExtensionRouteIsBounded` records how ownership is enforced. Updating `extwire.RouteScopes`
