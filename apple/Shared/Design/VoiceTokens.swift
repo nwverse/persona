@@ -102,13 +102,15 @@ nonisolated extension Theme {
         /// the whole of it in the call's details.
         static let captionLinesCovered = 2
         /// The bands under the call's words and controls over the avatar's video at Full Screen (#30533): black at
-        /// these opacities behind the words, from the screen's edge to their far side, then fading to nothing over
-        /// `scrimFade`, so white words read over any picture (white over a white picture under 0.6 black is about 5.8:1).
+        /// these opacities behind the words, from the screen's edge to `scrimHold` past their far side, then fading to
+        /// nothing over `scrimFade` (eased, no hard edge), so white words read over any picture (white over a white
+        /// picture under 0.6 black is about 5.8:1).
         /// The words and controls there are drawn as in dark mode, the call's line in the primary colour.
         static let scrim = Color.black
         static let scrimTop = 0.6
         static let scrimBottom = 0.68
-        static let scrimFade: CGFloat = 64
+        static let scrimHold: CGFloat = 20
+        static let scrimFade: CGFloat = 120
         /// Over a banner's picture (#30533): only Minimize and the display mode sit on it.
         static let scrimBanner = 0.35
         /// A package's or an uploaded picture's idle frame on hold (#9887 avatar states): dimmed to this, still, under the

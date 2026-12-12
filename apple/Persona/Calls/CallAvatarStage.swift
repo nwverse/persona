@@ -213,22 +213,26 @@ private struct CallScrimBand: ViewModifier {
 
     func body(content: Content) -> some View {
         content.background {
-            let solid = Theme.Call.scrim.opacity(edge == .top ? Theme.Call.scrimTop : Theme.Call.scrimBottom)
-            let clear = Theme.Call.scrim.opacity(0)
+            let opacity = edge == .top ? Theme.Call.scrimTop : Theme.Call.scrimBottom
+            // Solid past the words by `scrimHold`, then an eased fade: no hard edge, and the picture never meets them.
+            let fade = Gradient(stops: [.init(color: Theme.Call.scrim.opacity(opacity), location: 0),
+                                        .init(color: Theme.Call.scrim.opacity(opacity * 0.72), location: 0.3),
+                                        .init(color: Theme.Call.scrim.opacity(opacity * 0.3), location: 0.65),
+                                        .init(color: Theme.Call.scrim.opacity(0), location: 1)])
             VStack(spacing: 0) {
                 if edge == .bottom {
-                    LinearGradient(colors: [clear, solid], startPoint: .top, endPoint: .bottom).frame(height: Theme.Call.scrimFade)
+                    LinearGradient(gradient: fade, startPoint: .bottom, endPoint: .top).frame(height: Theme.Call.scrimFade)
                 }
-                solid
+                Theme.Call.scrim.opacity(opacity)
                 if edge == .top {
-                    LinearGradient(colors: [solid, clear], startPoint: .top, endPoint: .bottom).frame(height: Theme.Call.scrimFade)
+                    LinearGradient(gradient: fade, startPoint: .top, endPoint: .bottom).frame(height: Theme.Call.scrimFade)
                 }
             }
             .ignoresSafeArea(edges: edge == .top ? .top : .bottom)
             // To the screen's sides and its edge (the page's margins), and the fade past the words toward the picture.
             .padding(.horizontal, -Theme.Space.page)
             .padding(edge == .top ? .top : .bottom, -Theme.Space.l)
-            .padding(edge == .top ? .bottom : .top, -Theme.Call.scrimFade)
+            .padding(edge == .top ? .bottom : .top, -(Theme.Call.scrimHold + Theme.Call.scrimFade))
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }

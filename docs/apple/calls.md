@@ -178,18 +178,23 @@ the binary frames are the extension's PCM.
   iPad Side by Side, and an old Show Avatar off reads as Voice Only. Where each goes (`VoiceAvatarLayout.place`, pure):
   - **Full Screen** (`cover`): the box behind the whole page, the picture filling it where that cuts at most a quarter
     off it (`fillCropMax`: a 7:12 portrait on a phone loses about a fifth of its sides), else whole on its backdrop (a
-    square, a portrait on a wide iPad). The page's words and controls stay where they always are, over it on black
-    scrims at its top and foot (`Theme.Call.scrim…`), drawn as in dark mode (`CallScreenCovered`): Minimize and the mode
-    at the top, the name and the call's line under them, the latest words' last two lines (`captionLinesCovered`, cut
-    at the start) and the round controls at the foot; the controls never hide. A tap on the picture while the assistant
+    square, a portrait on a wide iPad). The page's words and controls stay where they always are, drawn as in dark mode
+    (`CallScreenCovered`): Minimize and the mode at the top, the name and the call's line (in the primary colour, not
+    grey) under them, the latest words' last two lines (`captionLinesCovered`, cut at the start) and the round controls
+    at the foot; the controls never hide. Each group sits on a black band sized by its words (`CallScrimBand`: solid at
+    `Theme.Call.scrimTop` / `scrimBottom` from the screen's edge to `scrimHold` past the words, fading over `scrimFade` into
+    the picture), as the system's call screen and FaceTime do, so the words read over any video, bright or dark, at
+    every text size, and never sit on the bare picture. A tap on the picture while the assistant
     speaks interrupts it.
   - **Side by Side**: on a phone (and an upright iPad) a banner at the top, 40% of the page's height
     (`VoiceAvatarLayout.bannerShare`) and under the status bar, a portrait cut from its top down to its face and shoulders
     (`bannerShown`: 58% of it), centred on its backdrop; Minimize and the mode over it on a light scrim; under it the
     name, the line and the caption in the room left, and the controls where they always are. On a page wider than tall
-    (an iPad turned, `columnFrom`) a column beside the words and controls (`CallScreenColumn`), as tall as the page leaves
-    it and as wide as the picture is at that height, between 30% and 40% of the page (`columnWidth`), its corners the
-    panel's. Full Screen turns into this while a card waits for the owner (`CallActivity.asking`; the in-app chat's
+    (an iPad turned, `columnFrom`) a column beside the words and controls (`CallScreenColumn`), at the top, as wide as the
+    picture is at the page's height between 30% and 40% of the page (`columnWidth`) and as tall as the picture is at that
+    width (`columnHeight`): the box has the video's shape, its corners the panel's. Under the banner or beside the
+    column the caption takes the whole lines its room holds, cut at the end (never a line cut at the scroll area's edge,
+    the largest text sizes included). Full Screen turns into this while a card waits for the owner (`CallActivity.asking`; the in-app chat's
     keyboard counts too where there is one), and back after.
   - **Voice Only** (`none`): the page as it always was, the round head with its ring; no video is asked for
     (`avatar_view{on:false}`). The same page shows whenever there is nothing of the avatar to show
@@ -210,8 +215,9 @@ the binary frames are the extension's PCM.
   call naming none, or a version that does not load (the own picture then), forgets it.
 - **An iPad's voice chat** (#30533, `VoiceAvatarColumn` in the voice module, `ConversationVoice.avatarColumn`): on a
   regular width, while the voice chat bound to the conversation is on and has an avatar to show, its box in a column
-  beside the whole conversation (`ChatView.buildSwipeablePanes`, iPad only), with the voice's orb in the own picture's
-  place; ⋯ › Avatar Display on the voice bar chooses the mode (Full Screen and Side by Side both show the column: the
+  beside the whole conversation (`ChatView.buildSwipeablePanes`, iPad only) from under its top bar (`headerRoom`),
+  shaped as the video as on the call screen (`columnWidth`, `columnHeight`: a square video is a square box), with the
+  voice's orb in the own picture's place; ⋯ › Avatar Display on the voice bar chooses the mode (Full Screen and Side by Side both show the column: the
   conversation is the page; Voice Only shows none). No new rendering: the same box, display layer and decoder.
 - **The video comes only while it is seen** (`VoiceAvatar.wanted`): the avatar's place on screen (`VisibleWork`, the
   page in front, the app active, Call Details closed), a mode with video (not Voice Only), the extension's avatar not `off`, and neither
