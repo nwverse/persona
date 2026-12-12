@@ -6,7 +6,7 @@ import {
 } from "../../lib/inline-mentions";
 import { composing } from "../../lib/send-history";
 import { COMPOSITION_TAIL_MS } from "../../lib/ime";
-import type { ContextRef } from "../../lib/links";
+import { contextTextLabel, type ContextRef } from "../../lib/links";
 import { Icon } from "../../ui/icons";
 import { referenceIcon } from "./reference-icon";
 import "./inline-reference.css";
@@ -107,7 +107,7 @@ function preview(ref: ContextRef): string {
   if (ref.kind === "file" && path) return cwd && !/^(?:[~/\\]|[A-Za-z]:)/.test(path) ? `${cwd.replace(/[\\/]$/, "")}/${path}` : path;
   if (ref.kind === "workspace") return [cwd, branch].filter(Boolean).join(" · ");
   if (ref.kind === "repository") return ref.url || path || ref.title;
-  return ref.text.split("\n").slice(0, ref.kind === "skill" ? 1 : 2).join(" · ") || ref.title;
+  return contextTextLabel(ref.text).split("\n").slice(0, ref.kind === "skill" ? 1 : 2).join(" · ") || ref.title;
 }
 
 /** The browser owns draft text and composition nodes. React only renders icons in the atomic spans we create. */

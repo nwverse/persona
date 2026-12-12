@@ -312,11 +312,16 @@ type SnapshotMiss struct {
 
 // SnapshotTask is a task opened from an assistant conversation: a todo and its agents (docs/assistant/unified-entry.md).
 type SnapshotTask struct {
-	ID, Title, State string
-	Unstarted        bool   // the projected state is not_started
-	Machine, Session string // its latest agent, when it has one
-	Last             string // what that agent said last, in a line
-	PlacementWait    string // additional placement detail when another state takes precedence
+	ID, Title, State    string
+	Unstarted           bool   // the projected state is not_started
+	Machine, Session    string // its latest agent, when it has one
+	Last                string // what that agent said last, in a line
+	PlacementWait       string // additional placement detail when another state takes precedence
+	ChildrenDone        int
+	ChildrenTotal       int
+	ChildrenCancelled   int
+	ChildrenStartFailed int
+	After               *SnapshotAfter
 	// Doing: the step that agent is on (its latest tool call, transcript.Activity) while it works or has said nothing
 	// yet, and DoingFor how long that step has gone on ("3 minutes"), "" when unknown or not working.
 	Doing, DoingFor string
@@ -348,6 +353,12 @@ type SnapshotTask struct {
 	OriginID, OriginTitle, OriginLink string
 	// SupervisedElsewhere marks a task supervised by another conversation, shown read-only in the main overview.
 	SupervisedElsewhere bool
+}
+
+// SnapshotAfter describes a to-do's prerequisite wait when no Agent is attached.
+type SnapshotAfter struct {
+	Ready                  bool
+	Cancelled, StartFailed int
 }
 
 // SnapshotOwner is whose a task in the snapshot is, never rendered: the conversation that handed it out (its todo's
@@ -575,8 +586,9 @@ type AssistantContext struct {
 	// BackgroundStarted: for the main conversation, once: that legacy supervisor's id, when it began following old tasks.
 	Background        bool
 	BackgroundStarted string
-	// Direct: the direct prompt profile's main conversation (assistant/context_direct): the marker and Snapshot
-	// (RenderSnapshotDirect) only, in Language ("" is Chinese).
+	// Direct: the direct prompt profile's main conversation or, under the same profile, a direction leader
+	// (assistant/context_direct): the marker (with LeaderName and LeaderStatus for a leader) and Snapshot
+	// (RenderSnapshotDirect, with a leader's rulebooks and decisions) only, in Language ("" is Chinese).
 	Direct bool
 	// ToneCard: the conversation's tone card (RenderToneCard), "" for none. A section of its own under a fixed heading,
 	// so the node's section diff sends it again only when it changes: Claude keeps a resumed conversation's system
@@ -992,23 +1004,29 @@ type SuperviseEntry struct {
 	DriftCheck string
 }
 
-// SuperviseTodoReady describes an open, unstarted to-do ready to advance once all of its after prerequisites are met.
+// SuperviseTodoReady describes an open, unstarted to-do whose prerequisites are settled.
 type SuperviseTodoReady struct {
 	PartOf string // parent request to-do id (when set)
 	Notes  string // saved notes / launch instructions on the ready to-do
 	// Satisfied lists the resolved prerequisites, with any merged PR URLs. When Delivered is true, the entries are
 	// supervisor-accepted but still in owner user_check (Reason "user_check"): an advisory to prepare/advance, never
 	// proof the owner passed verification.
-	Satisfied []SupervisePrerequisite
-	Delivered bool // true for the non-strict "delivered, awaiting owner verification" round (#29998)
+	Satisfied      []SupervisePrerequisite
+	NeedsAttention bool // a prerequisite was cancelled or failed to start
+	Delivered      bool // true for the non-strict "delivered, awaiting owner verification" round (#29998)
 }
 
-// SupervisePrerequisite is one satisfied after prerequisite carried on a todo_ready wake.
+// SupervisePrerequisite is the outcome of one after prerequisite.
 type SupervisePrerequisite struct {
 	ID        string
 	Title     string
-	Reason    string // "done", "pr_merged" or "user_check"
+	Reason    string // "done", "pr_merged", "user_check", "cancelled", "start_failed", or empty while unresolved
 	MergedPRs []string
+}
+
+// NeedsAttention reports a terminal outcome that leaves the dependency blocked.
+func (p SupervisePrerequisite) NeedsAttention() bool {
+	return p.Reason == ParentCloseoutOutcomeCancelled || p.Reason == ParentCloseoutOutcomeStartFailed
 }
 
 // SuperviseLastReview is a task's last task_review as a Fresh supervision message repeats it: the verdict, when (local
