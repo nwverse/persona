@@ -45,6 +45,8 @@ type EnhancementProvider interface {
 	AudioHeld(rawID string) ([][2]float64, error)
 	// AudioRead reads at most len(p) bytes of contiguous held PCM from fromSeconds.
 	AudioRead(rawID string, fromSeconds float64, p []byte) (int, error)
+	// AckRecordingAudio closes a day recording only if the consumer saw every held span.
+	AckRecordingAudio(rawID string, held [][2]float64) error
 	// AskMinutes asks the existing asynchronous minutes/day-recap round to regenerate the recording's text.
 	AskMinutes(rawID string) error
 }

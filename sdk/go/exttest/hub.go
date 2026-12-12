@@ -267,7 +267,7 @@ func refuses(m *wire.Manifest, method string, params json.RawMessage) error {
 		switch rest {
 		case "update", "put_recording", "put_doc":
 			scope = "kb.write"
-		case "put_speaker_turns", "read_recording_audio", "regenerate_recap":
+		case "put_speaker_turns", "read_recording_audio", "ack_recording_audio", "regenerate_recap":
 			// These three scopes have the same name as their RPC and are never implied by the legacy grant.
 			scope, namedOnly = method, true
 		}
