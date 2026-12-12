@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -59,7 +60,7 @@ func WithStartupDelivery(err error) error {
 		}
 	}
 	switch code {
-	case assistantwire.CodeAssistantStartFailed, assistantwire.CodeCodexWriterBusy:
+	case assistantwire.CodeAssistantStartFailed, assistantwire.CodeCodexWriterBusy, proto.CodeClaudeMissing, proto.CodeLauncherMissing:
 		if data["delivered"] != nil {
 			return err
 		}

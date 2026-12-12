@@ -338,6 +338,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if withDiagnostic {
 		p["text"] = diagnostic.plain
 	}
+	ownerMsg, _ := p["client_msg_id"].(string) // before a relay's once_id acquires a synthetic queue id
 	dispatched := false
 	deliver := func(lease *heldLease, current *db.LogicalConversation) error {
 		ctx := lease.ctx
@@ -587,6 +588,13 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		return nil, true, logicalRefusal(ctx, "busy")
 	}
 	if err != nil {
+		// The send lease is released. A refused owner input starts no turn,
+		// so relays waiting for it need an explicit idle check.
+		if ownerMsg != "" && dispatched && logicalSendMethod(method) && logicalNotTaken(err) {
+			if queue, ok := st.(logicalSwitchStore); ok {
+				s.logicalInputFailed(ctx, queue, machine, id, ownerMsg)
+			}
+		}
 		if a2aMachine != "" && !dispatched {
 			return nil, true, logicalRefusal(ctx, "busy")
 		}

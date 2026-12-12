@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -51,6 +52,20 @@ func TestStartupDeliveryPreservesUncertainOrUnrelatedErrors(t *testing.T) {
 	} {
 		if got := WithStartupDelivery(err); got != err {
 			t.Fatalf("rewrote uncertain error %v as %v", err, got)
+		}
+	}
+}
+
+func TestStartupDeliveryRestoresMissingLauncherEvidence(t *testing.T) {
+	for _, code := range []string{proto.CodeClaudeMissing, proto.CodeLauncherMissing} {
+		got := WithStartupDelivery(&rpc.Error{Code: code})
+		var refusal *rpc.Error
+		if !errors.As(got, &refusal) || refusal.Code != code || Delivered(got) != "none" {
+			t.Fatalf("lost missing launcher refusal %q: %v", code, got)
+		}
+		unknown := &rpc.Error{Code: code, Data: json.RawMessage(`{"delivered":"unknown"}`)}
+		if WithStartupDelivery(unknown) != unknown {
+			t.Fatalf("overwrote explicit delivery evidence for %q", code)
 		}
 	}
 }

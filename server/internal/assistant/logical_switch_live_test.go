@@ -94,6 +94,7 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool) {
 	f.setSessions("server", proto.Session{SessionID: "side-chat", Assistant: true, Agent: "claude", Title: "Project notes", Rev: 100})
 	setSettings(t, s, func(cfg *Settings) { cfg.Leaders = append(cfg.Leaders, "side-chat") })
 	s.directionRolesChanged(ctx, nil, []string{"side-chat"})
+	s.originSet(ctx, "server", "side-chat", OriginUser, "", "")
 	if err := d.ResolveConversationSwitch(ctx, "server", "side-chat", "operation", "rejected", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -128,6 +129,9 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool) {
 	}
 	if source, _ := prepared["model_source"].(map[string]any); source["role"] != "leader" || source["session"] != "side-chat" || prepared["follows_setting"] != true {
 		t.Fatalf("preparation lost the public conversation role: %v", source)
+	}
+	if prepared["origin_known"] != true || prepared["origin"] != "" {
+		t.Fatal("preparation lost the manager's ordinary origin decision")
 	}
 	if prepared["title"] != "Project notes" {
 		t.Fatalf("preparation title: %v", prepared["title"])
@@ -171,7 +175,7 @@ func logicalPreparationPolicy(t *testing.T, directFirst bool) {
 		return map[string]any{"session_id": p["session_id"]}, nil
 	})
 	for _, msg := range []string{"first", "second"} {
-		p := map[string]string{"session_id": "side-chat", "text": msg, "client_msg_id": msg}
+		p := map[string]any{"session_id": "side-chat", "text": msg, "client_msg_id": msg, "model_source": map[string]any{}}
 		inputCtx := ctx
 		if directFirst && msg == "first" {
 			delete(p, "client_msg_id")

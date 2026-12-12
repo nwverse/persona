@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -915,6 +916,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalSwitchStor
 		if method == "assistant.segment.prepare" {
 			row, _ := s.session(ctx, c.MachineID, c.SessionID)
 			params["title"] = row.Title
+			params["origin"], params["origin_known"] = s.managerOriginDecision(ctx, c.MachineID, c.SessionID, "", false)
 			maps.Copy(params, instructions)
 			s.putSegmentProcessPolicies(ctx, c, params, clear != nil)
 			if p.ConfigDir != "" {
@@ -1396,8 +1398,10 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalSwitchStore, 
 		}
 	}
 	s.historyWake()
-	if startupRefused {
+	if startupRefused || outcome == "rejected" {
 		s.logicalInputFailed(ctx, st, c.MachineID, c.SessionID, input.ClientMsgID)
+	}
+	if startupRefused {
 		s.logf("assistant: queued input %s of %s/%s refused before startup completed", short(input.ClientMsgID), c.MachineID, short(c.SessionID))
 		return nil
 	}
@@ -1428,7 +1432,13 @@ func (s *Service) putSegmentProcessPolicies(ctx context.Context, c *db.LogicalCo
 	main := c.SessionID == cfg.Main && c.MachineID == cfg.mainRouteMachine()
 	leader := s.isLeader(ctx, c.SessionID)
 	p["is_main"] = main
-	if _, set := p["model_source"]; !set {
+	// A queued source has crossed JSON. Preserve explicit task and routine
+	// attribution in either representation, but reconstruct an empty source.
+	source, _ := p["model_source"].(modelhttp.Source)
+	if raw, ok := p["model_source"].(map[string]any); ok {
+		source.Role, _ = raw["role"].(string)
+	}
+	if strings.TrimSpace(source.Role) == "" {
 		p["model_source"] = s.conversationModelSource(ctx, c.MachineID, c.SessionID)
 	}
 	putSessionProcessPolicies(cfg, p, leader || s.isBackground(ctx, c.SessionID))
