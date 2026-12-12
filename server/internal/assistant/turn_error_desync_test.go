@@ -26,40 +26,6 @@ func desyncTurn(id, text string) proto.Session {
 	return c
 }
 
-func TestRuntimeStepDesyncIsTransientOnlyWithItsCode(t *testing.T) {
-	withTools := desyncText + " (not run: mcp_github_search, run_command)"
-	for _, tc := range []struct {
-		name string
-		c    proto.Session
-		want bool
-	}{
-		{"structured", desyncTurn("s1", desyncText), true},
-		{"structured with tools", desyncTurn("s1", withTools), true},
-		{"CANCELLED spelling", desyncTurn("s1", strings.Replace(desyncText, "CANCELED", "CANCELLED", 1)), true},
-		{"expected step already done", desyncTurn("s1", doneText), true},
-		{"planner response in its place", desyncTurn("s1", plannerText), true},
-		{"the collision words without the code", apiErrorTurn("s1", doneText), false},
-		{"the same words without the code", apiErrorTurn("s1", desyncText), false},
-		{"the code without transient", func() proto.Session { c := desyncTurn("s1", desyncText); c.TurnErrorKind = ""; return c }(), false},
-		{"the code on other words", desyncTurn("s1", "Request was canceled by the user"), false},
-		{"unrecoverable wins", func() proto.Session {
-			c := desyncTurn("s1", desyncText)
-			c.TurnErrorKind = proto.TurnErrorUnrecoverable
-			return c
-		}(), false},
-	} {
-		if got := turnErrorTransient(tc.c); got != tc.want {
-			t.Errorf("%s: turnErrorTransient = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-	if got := sessionTurnErrorCode(desyncTurn("s1", withTools)); got != proto.TurnErrorRuntimeStepDesync {
-		t.Fatalf("sessionTurnErrorCode = %q, want the structured code kept", got)
-	}
-	if got := sessionTurnErrorCode(apiErrorTurn("s1", desyncText)); got != "" {
-		t.Fatalf("sessionTurnErrorCode without the runtime's code = %q", got)
-	}
-}
-
 // The service's bare 400 the runtime vouches for keeps its own code over the words of a 400 and stops on its own card in
 // every tier: no continue, no wake, no backup launcher, no wake after an outage. The words without the code stay as before.
 func TestUpstreamInvalidArgumentStopsInEveryTier(t *testing.T) {

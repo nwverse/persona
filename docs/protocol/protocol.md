@@ -1335,6 +1335,9 @@ view to the selected Assistant Manager. Purpose details also include the read-on
 The Hub announces `model_override_writes` to the Manager and relays reset and restore to Managers that announce
 `model_override_writes_v1`. The selected Manager exposes the negotiated write contract as `override_writes` in
 its inheritance catalog. See [Reset and undo model overrides](../assistant/model-config.md#reset-and-undo-model-overrides).
+The Hub also announces `model_switch_all` and relays `POST /api/v1/model-config/switch-all` only to the Manager the
+request names, when that Manager announces `model_switch_all_v1` (an older one answers `404`). The catalog's
+`switch_all` says both support it. See [Switch all models](../assistant/model-config.md#switch-all-models).
 
 The original `/api/v1/launchers` stays compatible. Providers gain `kind` (`launcher` / `api`) and `api` (`messages` / `responses`). An API connection using the Messages protocol can also serve as a launcher for the main chat and Agents (the node starts claude with its URL and Key, #2455); Responses ones can't.
 

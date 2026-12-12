@@ -613,7 +613,6 @@
   "item_tray_bar_desc": "Show or hide the entire assistant task tray strip above the composer.",
   "item_tray_finished": "Finished",
   "item_tray_finished_desc": "Show recently completed tasks in the task tray.",
-  "item_tray_needs": "Needs you",
   "item_tray_needs_desc": "Show items waiting for your decision or reply in the task tray.",
   "item_tray_parked": "Parked",
   "item_tray_parked_desc": "Show parked or snoozed tasks in the task tray.",

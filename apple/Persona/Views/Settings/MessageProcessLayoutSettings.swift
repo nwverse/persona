@@ -5,7 +5,6 @@ import SwiftUI
 
 struct MessageProcessLayoutSettings: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dynamicTypeSize) private var typeSize
     private let region = MessageProcessBlock.regionID
 
     var body: some View {
@@ -42,10 +41,7 @@ struct MessageProcessLayoutSettings: View {
 
     private func row(_ block: MessageProcessBlock, at position: Int, in layout: MessageProcessLayout, reader: UIPlacementReader?) -> some View {
         let enabled = reader?.editor(for: block.id, in: region).status == .ready
-        let rowLayout = typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.s))
-            : AnyLayout(HStackLayout(spacing: Theme.Space.s))
-        return rowLayout {
+        return HStack(spacing: Theme.Space.s) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(block.title)
                 if !block.canHide {

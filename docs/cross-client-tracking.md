@@ -60,6 +60,7 @@
 | [model-names-and-reply-model](#model-names-and-reply-model) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [model-inheritance-catalog](#model-inheritance-catalog) | `P2` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `n/a` |
 | [model-override-reset-restore](#model-override-reset-restore) | `P2` | `api-migration` | `shipped` | `gap` | `shipped` | `shipped` | `n/a` |
+| [model-switch-all](#model-switch-all) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `n/a` |
 | [share-first-use-and-one-dialog](#share-first-use-and-one-dialog) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [share-default-hub-address](#share-default-hub-address) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [question-option-previews](#question-option-previews) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
@@ -907,6 +908,28 @@
 6. **Evidence**:
    - Issues: [#29747](https://github.com/nwverse/persona/issues/29747), [#29754](https://github.com/nwverse/persona/issues/29754), [#29755](https://github.com/nwverse/persona/issues/29755)
    - Paths: `schema/wire/model-inheritance.schema.json`, `spec/fixtures/model-inheritance/commands.json`, `docs/assistant/model-config.md`
+
+### model-switch-all
+
+**Title:** Switch all models, defaults only, with one Undo · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Read `switch_all` from the selected Manager's inheritance catalog before offering Switch all models.
+   - Preview with `dry_run`, show each change and skipped row, then apply with the same catalog revision.
+   - Keep "Make all current conversations follow the defaults" a separate, off-by-default choice.
+   - Return the opaque receipt to the override restore route for Undo.
+2. **Impact**: People can move every default to another model source in one reviewed step and undo it, without a conversation silently changing its model.
+3. **Rollout**: The selected Manager advertises the route only with a supporting Hub. An older Hub or Manager hides the entry (404).
+4. **Client status**:
+   - **Server** (`shipped`): Plans the defaults, overrides, scheduled tasks and presets with the override evaluator and writes them in one transaction.
+   - **Web** (`gap`): The generated contract is available. The Everyday models card entry follows in a separate PR (#30020).
+   - **iOS** (`gap`): Generated PersonaWire contract only; no Settings entry yet.
+   - **Android** (`gap`): The generated Kotlin contract is available. The Settings screen follows in a separate PR (#30020).
+   - **Harmony** (`n/a`): No Harmony reader uses the model catalog yet.
+5. **Exit bar**: A real Postgres run covers a preview, an apply with overrides, scheduled tasks and presets, an Undo, a stale revision and follow_defaults staying off by default.
+6. **Evidence**:
+   - Issues: [#30020](https://github.com/nwverse/persona/issues/30020), [#29747](https://github.com/nwverse/persona/issues/29747), [#29754](https://github.com/nwverse/persona/issues/29754)
+   - Paths: `schema/wire/model-switch-all.schema.json`, `spec/fixtures/model-switch-all/commands.json`, `docs/assistant/model-config.md`
 
 ### share-first-use-and-one-dialog
 
