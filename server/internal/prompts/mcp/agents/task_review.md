@@ -192,7 +192,7 @@ Review criteria/findings/scope; evidence.wake_on for replies. Park CI, release, 
     },
     "evidence": {
       "type": "object",
-      "required": ["kind", "target", "wake", "next_actor"],
+      "required": ["kind", "next_actor"],
       "properties": {
         "kind": {
           "type": "string",
@@ -200,7 +200,7 @@ Review criteria/findings/scope; evidence.wake_on for replies. Park CI, release, 
         },
         "target": {"type": "string", "maxLength": 200},
         "wake": {"type": "string", "maxLength": 600},
-        "next_actor": {"type": "string", "enum": ["external", "internal", "owner"], "description": "internal date needs consent; owner needs_user"},
+        "next_actor": {"type": "string", "enum": ["external", "internal", "owner"], "description": "internal date needs consent; owner: link card by ID or use needs_user"},
         "url": {"type": "string", "maxLength": 2000},
         "interaction_id": {"type": "string", "maxLength": 200},
         "pr_event": {

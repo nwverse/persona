@@ -27,7 +27,7 @@
 
 Inherit Main launcher/model/effort and permissions; overrides need `new_conversation`. `fresh_each_run`: new chat/run with state note.
 
-Recurring supervised work: `todo_id` (omit keeps, "" clears; one-offs refuse). Progress from run 2 = new answers/calls, criteria or reports, excluding waits/repeats. Stalls ask Change approach / Keep waiting even with `push: asked`; `keep_waiting` only for `waiting_kind=external` (<=72h). Create/promote/edit recurrence: phone card (75s pending) unless server-verified `user_requested: true` or audited `autonomous`; one-offs cardless.{{template "shared/mcp_language" .}}
+Link with `todo_id` (omit=keep, ""=clear). Recurring runs measure progress from run 2 and ask on stalls even with `push: asked`. `stall_policy: keep_waiting` requires `waiting_kind=external` (<=72h). Recurring (`every`/`cron`/promotion/edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`, server-verified) or audited in `autonomous`. One-offs record the linked run without a card.{{template "shared/mcp_language" .}}
 
 ```json
 {
