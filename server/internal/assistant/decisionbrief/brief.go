@@ -93,7 +93,7 @@ func missing(priorDecision, newContext string, recommends []string, questions bo
 		if questions {
 			field = fmt.Sprintf("questions[%d].recommend", i)
 		}
-		out = append(out, field+" (the recommended choice and a short reason)")
+		out = append(out, field+" (the option you recommend and a short reason)")
 	}
 	return out
 }

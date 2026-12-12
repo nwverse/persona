@@ -40,6 +40,10 @@ func TestNeedsUserIsRefusedWithoutEachPartOfADecision(t *testing.T) {
 		{"no reason", func(a map[string]any) { delete(a, "reason") }, "reason (one sentence"},
 		{"the matter only in note", func(a map[string]any) { delete(a, "reason"); a["note"] = "要你选方案" }, "reason (one sentence"},
 		{"no recommend", func(a map[string]any) { delete(a, "recommend") }, "recommend (the option"},
+		{"no prior decision", func(a map[string]any) { delete(a, "prior_decision") }, "prior_decision"},
+		{"blank prior decision", func(a map[string]any) { a["prior_decision"] = "  \n" }, "prior_decision"},
+		{"no new context", func(a map[string]any) { delete(a, "new_context") }, "new_context"},
+		{"blank new context", func(a map[string]any) { a["new_context"] = "   " }, "new_context"},
 		{"no options", func(a map[string]any) { delete(a, "options") }, "options (2 to 4"},
 		{"one option", func(a map[string]any) { a["options"] = one }, "options (2 to 4"},
 		{"five options", func(a map[string]any) { a["options"] = five }, "options (2 to 4"},
@@ -59,7 +63,7 @@ func TestNeedsUserIsRefusedWithoutEachPartOfADecision(t *testing.T) {
 	}
 	// Everything missing is named at once, so one retry is enough.
 	_, err := reviewErr(s, todo.ID, map[string]any{"verdict": "needs_user", "note": "等用户恢复工具权限"})
-	for _, want := range []string{"why_owner", "reason (", "recommend (", "options (", "cost_of_waiting ("} {
+	for _, want := range []string{"why_owner", "reason (", "prior_decision", "new_context", "recommend (", "options (", "cost_of_waiting ("} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("a bare needs_user: %v, want %q named", err, want)
 		}

@@ -1247,13 +1247,13 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	if !main && !terminalOnly && a.WhyOwner == "" && s.conversationSpaces(ctx, []string{self})[self].space != "" {
 		return s.climbTaskAsks(ctx, t.ID, self, ids, d) // M4: a space's conversation hands them up its chain, not to the owner
 	}
-	cards := make([]proto.Interaction, 0, len(ids))
+	targets := make([]proto.Interaction, 0, len(ids))
 	for _, id := range ids {
 		if ix, ok := s.pendingIx(id); ok {
-			cards = append(cards, ix)
+			targets = append(targets, ix)
 		}
 	}
-	if err := decisionbrief.CheckEscalation(cards, p.PriorDecision, p.NewContext, recommend); err != nil {
+	if err := decisionbrief.CheckEscalation(targets, p.PriorDecision, p.NewContext, recommend); err != nil {
 		return "", err
 	}
 	rung := s.ringAsks(t.ID, ids, &d, esc)
