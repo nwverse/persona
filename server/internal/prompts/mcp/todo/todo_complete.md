@@ -1,4 +1,4 @@
-Mark a Persona to-do done when the user says so or asks you to close it. Their own closes at once; a task's, or one agents work on, is confirmed on the phone first (its idle agents stop too; declined: no change). A concern: use concern_report. Your own question's to-do (todo_ask_…): close it once the user answered it in chat or later work overtook it, saying why in your reply.{{template "shared/mcp_language" .}}
+Close to-dos at the user's request. Leaders may close own agentless to-dos once the work or all children are done; note the outcome. Another conversation's to-dos and tasks with active Agents need phone confirmation (declined: no change). Concerns: concern_report. Your todo_ask_… to-do: close once answered in chat or overtaken, saying why.{{template "shared/mcp_language" .}}
 
 ```json
 {
