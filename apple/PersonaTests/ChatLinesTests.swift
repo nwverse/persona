@@ -78,6 +78,24 @@ struct ChatLinesTests {
         #expect(!AssistantReplyPresentation.enabledByDefault)
     }
 
+    @Test func minimalRunningSummaryUpdatesWhenAnotherToolStepArrives() throws {
+        let input = Array(oneTurn.dropLast()).map { $0(self) }
+        let renderer = ChatLines(openWork: [], minimalReplies: true)
+        func header(_ items: [Item]) throws -> WorkLine {
+            let lines = renderer.build(blocks(items), live: "1#0")
+            let head = try #require(lines.last)
+            guard case .work(_, let work, let live, let start, let end) = head.content else {
+                throw CocoaError(.coderInvalidValue)
+            }
+            return WorkLine(items: work, live: live, start: start, end: end, open: false,
+                            minimal: true, openTerminal: nil) {}
+        }
+        let oneStep = try header(Array(input.prefix(3)))
+        let twoSteps = try header(input)
+        // The equatable header must redraw for a new count even when both states have inspectable work.
+        #expect(oneStep != twoSteps)
+    }
+
     @Test func minimalRepliesShowProgressThenTheAnswerWithOneExpandableSummary() throws {
         let narration = item(5, .text, text: "Checking the records")
         let input = [item(1, .text, role: "user", text: "Summarize the sample records"),
