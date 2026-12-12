@@ -159,3 +159,69 @@ export function assistantContextItems(
       : []),
   ];
 }
+
+const MAIN_CONTEXT_KEYS = new Set(["compact", "clear", "newmain"]);
+
+/** Group main-chat sidebar menu context controls + prior mains under Context and copy actions under Developer (#30048).
+ *  Pinned placement entries remain top-level without duplication. */
+export function groupMainSidebarMenu(
+  items: readonly MenuItem[],
+  pinnedKeys: ReadonlySet<string>,
+  priorMains: readonly MenuItem[],
+  priorMainsLoading = false,
+): MenuItem[] {
+  const contextControls: MenuItem[] = [];
+  const developerItems: MenuItem[] = [];
+  const out: MenuItem[] = [];
+  let contextSlot = -1;
+  let developerSlot = -1;
+
+  for (const item of items) {
+    if (MAIN_CONTEXT_KEYS.has(item.key) && !pinnedKeys.has(item.key)) {
+      if (contextSlot < 0) contextSlot = out.length;
+      contextControls.push({ ...item, divider: false });
+      continue;
+    }
+    if (item.key === "copy" && !pinnedKeys.has(item.key)) {
+      if (developerSlot < 0) developerSlot = out.length;
+      developerItems.push({ ...item, divider: false });
+      continue;
+    }
+    out.push(item);
+  }
+
+  const priorRows = priorMains.map((item) => ({ ...item, divider: false }));
+  const priorSection: MenuItem[] = priorRows.length
+    ? [
+        { key: "section:previous-main-chats", label: t("assistant-assistantchat.previous_main_chats"), heading: true, divider: contextControls.length > 0, onSelect: () => {} },
+        ...priorRows,
+      ]
+    : priorMainsLoading
+      ? [{ key: "former-main-loading", label: t("common.loading"), note: true, divider: contextControls.length > 0, onSelect: () => {} }]
+      : [];
+  const contextChildren = [...contextControls, ...priorSection];
+
+  const contextItem: MenuItem | null = contextChildren.length
+    ? { key: "context", label: t("assistant-assistantchat.context_menu"), icon: "layers", children: contextChildren, onSelect: () => {} }
+    : null;
+  const developerItem: MenuItem | null = developerItems.length
+    ? { key: "developer", label: t("agentmenus.developer"), icon: "code", children: developerItems, onSelect: () => {} }
+    : null;
+
+  if (developerItem) {
+    const at = developerSlot >= 0 ? developerSlot : out.findIndex((item) => item.key === "end");
+    const insertAt = at >= 0 ? at : out.length;
+    out.splice(insertAt, 0, { ...developerItem, divider: insertAt > 0 });
+    if (contextSlot > insertAt) contextSlot++;
+  }
+  if (contextItem) {
+    const devIdx = out.findIndex((item) => item.key === "developer");
+    const endIdx = out.findIndex((item) => item.key === "end");
+    const fallback = devIdx >= 0 ? devIdx : endIdx >= 0 ? endIdx : out.length;
+    const insertAt = contextSlot >= 0 ? contextSlot : fallback;
+    out.splice(insertAt, 0, { ...contextItem, divider: insertAt > 0 });
+  }
+
+  if (out[0]?.divider) out[0] = { ...out[0], divider: false };
+  return out;
+}

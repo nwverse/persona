@@ -54,7 +54,7 @@ function ChatHeaderActionItem({ action }: { action: ChatHeaderAction }) {
 
   if (action.tooltip) {
     return (
-      <span className="relative flex shrink-0" data-ui-placement={action.key}>
+      <span className="relative flex shrink-0" data-ui-placement={action.key} onPointerEnter={action.onIntent} onFocus={action.onIntent}>
         {button}
         <span
           aria-hidden
@@ -69,13 +69,21 @@ function ChatHeaderActionItem({ action }: { action: ChatHeaderAction }) {
 
   if (action.attentionDot) {
     return (
-      <span className="relative flex shrink-0" data-ui-placement={action.key} title={action.attentionDot.title}>
+      <span className="relative flex shrink-0" data-ui-placement={action.key} title={action.attentionDot.title} onPointerEnter={action.onIntent} onFocus={action.onIntent}>
         {button}
         <span
           aria-hidden
           data-terminal-waits={action.attentionDot.terminalWaits || undefined}
           className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-status-needs"
         />
+      </span>
+    );
+  }
+
+  if (action.onIntent) {
+    return (
+      <span className="relative flex shrink-0" onPointerEnter={action.onIntent} onFocus={action.onIntent}>
+        {button}
       </span>
     );
   }

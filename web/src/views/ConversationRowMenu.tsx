@@ -5,6 +5,7 @@ import { useCanDeleteConversation } from "../lib/conversation-delete";
 import { canFileSessionToDirection, useDirectionSessionsOn } from "../lib/direction-sessions-gate";
 import { useDirectionTree } from "../lib/direction-tree";
 import { CLEAR_MAIN_FEATURE, clearMainContext, useMainClearing } from "../lib/main-clear";
+import { formerMainMenuItems, useFormerMainChats } from "../lib/former-main";
 import { leaderOrderAfterStep, saveLeaderOrder } from "../lib/leader-order-save";
 import { navigate, routeAt, type Route } from "../lib/router";
 import { sameValue } from "../lib/stable-lines";
@@ -17,10 +18,11 @@ import { NARROW, useMedia } from "../lib/viewport";
 import { Dialog, Loading, Menu, type MenuItem, type ToastAction } from "../ui/atoms";
 import type { MenuAt } from "../ui/menu-model";
 import { t } from "../i18n";
-import { conversationMenuDeps, type ConversationMenuDeps, type ConversationMenuOptions } from "./ConversationMenu";
+import { conversationMenuDeps, groupMainSidebarMenu, type ConversationMenuDeps, type ConversationMenuOptions } from "./ConversationMenu";
 import { ConversationDeleteConfirmation, conversationMenuItems } from "./ConversationMenuItems";
 import {
   applySidebarConversationMenuPlacements,
+  placementIDForConversationMenuKey,
   resolveSidebarConversationMenuPlacements,
   type ResolvedSidebarConversationMenuPlacements,
 } from "./sidebar-conversation-menu-placements";
@@ -654,10 +656,34 @@ function ConversationRowMenuBody({
     baseItems.splice(at < 0 ? baseItems.length : at, 0, ...moves);
   }
 
+  const mainContextMenuOn = useStore((st) => Boolean(main && !builtIn && !hasCustomItems && st.assistant?.main_context_menu));
+  const { items: priorMainSessions, loading: priorMainsLoading } = useFormerMainChats(mainContextMenuOn, s.manager, s.session_id);
+  const priorMainItems = useMemo(
+    () => formerMainMenuItems(priorMainSessions, s.manager, (to) => {
+      (depsRef.current?.navigate ?? navigate)(to);
+      onNavigateRef.current?.();
+    }),
+    [priorMainSessions, s.manager],
+  );
   const projectedItems = hasCustomItems
     ? baseItems
     : applySidebarConversationMenuPlacements(baseItems, menuPlacements);
-  const items = fenceMenuItems(projectedItems, effectiveEpoch, pendingActionsRef.current, isMenuCurrent, isOpCurrent);
+  const groupedItems = mainContextMenuOn
+    ? groupMainSidebarMenu(
+        projectedItems,
+        new Set(
+          projectedItems
+            .filter((item) => {
+              const id = placementIDForConversationMenuKey(item.key);
+              return Boolean(id && menuPlacements.pinned.includes(id));
+            })
+            .map((item) => item.key),
+        ),
+        priorMainItems,
+        priorMainsLoading,
+      )
+    : projectedItems;
+  const items = fenceMenuItems(groupedItems, effectiveEpoch, pendingActionsRef.current, isMenuCurrent, isOpCurrent);
   const viewProps: ConversationRowMenuViewProps = {
     s,
     at,

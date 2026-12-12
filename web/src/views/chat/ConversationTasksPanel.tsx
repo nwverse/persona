@@ -20,7 +20,11 @@ export function conversationTasks(todos: readonly Todo[], sid: string, manager: 
 }
 
 export function ConversationTasksPanel({ sid, manager, onClose }: { sid: string; manager: string; onClose: () => void }) {
-  const todos = useStore((s) => conversationTasks(s.todos, sid, manager, defaultManager()));
+  const allTodos = useStore((s) => s.todos);
+  const todos = useMemo(
+    () => conversationTasks(allTodos, sid, manager, defaultManager()),
+    [allTodos, sid, manager],
+  );
   const loaded = useStore((s) => s.todosLoaded);
   const error = useStore((s) => s.todosError);
   const lookup = useTaskLookup();
@@ -33,9 +37,11 @@ export function ConversationTasksPanel({ sid, manager, onClose }: { sid: string;
       id: `task:${todo.id}`, todo_id: todo.id, at: todo.created_at, updated_at: todo.updated_at, state: "not_started",
     })),
   }).needsYou, [sid, todos, interactions, plans, lookup, deferred]);
-  const waiting = new Set(needsYou.flatMap((item) => item.kind === "task" ? [item.todo.id] : []));
-  const rows = todos.filter((todo) => !waiting.has(todo.id))
-    .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+  const rows = useMemo(() => {
+    const waiting = new Set(needsYou.flatMap((item) => item.kind === "task" ? [item.todo.id] : []));
+    return todos.filter((todo) => !waiting.has(todo.id))
+      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+  }, [todos, needsYou]);
 
   return <>
     <PanelHeader icon="todo" title={t("sidepanel.conversation_tasks")} onClose={onClose} />

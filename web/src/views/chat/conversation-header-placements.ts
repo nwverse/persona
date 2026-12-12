@@ -173,6 +173,7 @@ export interface ChatHeaderAction {
   ariaDescription?: string;
   ariaControls?: string;
   badgeCount?: number;
+  onIntent?: () => void;
   onSelect: () => void;
 }
 
@@ -198,6 +199,7 @@ export interface ChatHeaderOfferedAction {
   ariaDescription?: string;
   ariaControls?: string;
   badgeCount?: number;
+  onIntent?: () => void;
   onSelect: () => void;
 }
 
@@ -270,6 +272,7 @@ function toHeaderAction(offered: ChatHeaderOfferedAction): ChatHeaderAction {
     ariaDescription: offered.ariaDescription,
     ariaControls: offered.ariaControls,
     badgeCount: offered.badgeCount,
+    onIntent: offered.onIntent,
     onSelect: offered.onSelect,
   };
 }

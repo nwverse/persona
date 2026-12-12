@@ -88,13 +88,22 @@ export function listAgentMenu(items: MenuItem[], panelItems: MenuItem[] = []): M
   ];
 }
 
+export interface AssistantMenuLayoutOptions {
+  /** Group main-chat context controls and prior main chats under Context (#30048). */
+  mainContextMenu?: boolean;
+  /** Resolved previous main chats (newest first) shown inside Context when `mainContextMenu` is on. */
+  priorMains?: readonly MenuItem[];
+  /** True while on-demand previous main chats are still loading. */
+  priorMainsLoading?: boolean;
+}
+
 // A Persona conversation's ⋯ (#26515, after the owner's 2026-12-02 "grouped, the same items in the same order" as the
 // phone): Share… first; the conversation's places (Knowledge, Details, Background activity; the web's own panes and
 // pages; Back to Main Chat last); its context (Ask on the side, Clear, New Main Chat…); the conversation itself
 // (Rename…, Export, Interrupt); then one **Developer** submenu with what only someone looking under the hood needs
 // (Session Info, Compact, Copy Folder Path, Copy Info, Copy Session ID, the resume command); Archive and any other way
 // out last. Every item offered is drawn once: one this list does not know closes the places.
-export function groupAssistantMenu(items: MenuItem[]): MenuItem[] {
+export function groupAssistantMenu(items: MenuItem[], options?: AssistantMenuLayoutOptions): MenuItem[] {
   const remaining = new Map(items.map((item) => [item.key, item]));
   const take = (...keys: string[]) => keys.flatMap((key) => {
     const item = remaining.get(key);
@@ -103,8 +112,33 @@ export function groupAssistantMenu(items: MenuItem[]): MenuItem[] {
   });
   const share = take("share");
   const last = take("archive", "restore", "close", "delete");
-  const developer = take("info", "compact", "cwd", "copyinfo", "sid", "resume");
-  const context = take("side-chat", "clear", "newmain");
+  const mainContextMenu = Boolean(options?.mainContextMenu);
+  const developer = mainContextMenu
+    ? take("info", "cwd", "copyinfo", "sid", "resume")
+    : take("info", "compact", "cwd", "copyinfo", "sid", "resume");
+  let context: MenuItem[];
+  if (mainContextMenu) {
+    const sideChat = take("side-chat");
+    const contextControls = take("compact", "clear", "newmain").map((item) => ({ ...item, divider: false }));
+    const priorMains = (options?.priorMains ?? []).map((item) => ({ ...item, divider: false }));
+    const priorSection: MenuItem[] = priorMains.length
+      ? [
+          { key: "section:previous-main-chats", label: t("assistant-assistantchat.previous_main_chats"), heading: true, divider: contextControls.length > 0, onSelect: () => {} },
+          ...priorMains,
+        ]
+      : options?.priorMainsLoading
+        ? [{ key: "former-main-loading", label: t("common.loading"), note: true, divider: contextControls.length > 0, onSelect: () => {} }]
+        : [];
+    const contextChildren = [...contextControls, ...priorSection];
+    context = [
+      ...sideChat,
+      ...(contextChildren.length
+        ? [{ key: "context", label: t("assistant-assistantchat.context_menu"), icon: "layers" as const, children: contextChildren, onSelect: () => {} }]
+        : []),
+    ];
+  } else {
+    context = take("side-chat", "clear", "newmain");
+  }
   const session = take("rename", "export", "stop");
   const back = take("main");
   const places = [

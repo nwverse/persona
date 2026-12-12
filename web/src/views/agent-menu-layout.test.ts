@@ -92,3 +92,13 @@ it("lays an Agent's sections out the same in More and in a task panel's full lis
   expect(listed.find((it) => it.key === "archive")).toMatchObject({ disabled: true, detail: "busy" });
   expect(listAgentMenu([])).toEqual([]);
 });
+
+it("groups only offered context controls and keeps copy actions separate during the main chat trial", () => {
+  const items = groupAssistantMenu(["compact", "newmain", "sid", "copyinfo", "cwd"].map(action), {
+    mainContextMenu: true,
+    priorMains: [action("prior-1"), action("prior-2")],
+  });
+  expect(keys(items)).toEqual(["context", "developer"]);
+  expect(rows(items[0].children as MenuItem[])).toEqual(["compact", "newmain", "prior-1", "prior-2"]);
+  expect(rows(items[1].children as MenuItem[])).toEqual(["cwd", "copyinfo", "sid"]);
+});
