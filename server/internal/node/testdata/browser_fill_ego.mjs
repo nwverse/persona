@@ -1,7 +1,9 @@
 // A fake `ego-browser nodejs` for the secret fill tests (browser_fill_test.go): it runs the script on stdin with a
 // task space whose pages live in a JSON file (PERSONA_FAKE_EGO_STATE), so the node's processes (the wrapped script, a
 // fill, a clearing) see one browser, as with ego. Pages hold flat lists of fields; a field may sit in a frame of
-// another origin. Each process's script is saved in PERSONA_FAKE_EGO_SCRIPTS, for the tests to read what went where.
+// another origin, and a frame marked oopif runs in a renderer of its own (another site), which page.cdp does not
+// reach. page.cdp answers the few methods the node's own processes use (fakeCdp). Each process's script is saved in
+// PERSONA_FAKE_EGO_SCRIPTS, for the tests to read what went where.
 import { appendFileSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -27,6 +29,7 @@ class FakeElement {
   removeAttribute(n) { if (this.data.attrs) delete this.data.attrs[n]; }
   get disabled() { return !!this.data.disabled; }
   get readOnly() { return !!this.data.readonly; }
+  get maxLength() { return this.data.maxlength ?? -1; }
   get type() { return (this.data.type || "text").toLowerCase(); }
   dispatchEvent(e) { (this.data.events ||= []).push(e.type); return true; }
   focus() { this.ownerDocument.focus(this); }
@@ -125,6 +128,83 @@ function resolve(state, doc, label, target) {
 
 function remember(p, el) { p.active = [0, el.data.id]; }
 
+// rememberFocus keeps the focused field, inside frames too, for the next process.
+function rememberFocus(p, doc) {
+  let active = doc.activeElement;
+  while (active && active.tagName === "IFRAME" && active.child) active = active.child.doc.activeElement;
+  if (active && active.data && active.data.id) remember(p, active);
+}
+
+// ---- the debugging protocol, as page.cdp sends it to the page's own session ----
+
+const worlds = new Map(); // an isolated world's execution context id → its frame's id, for this process
+let nextWorld = 100;
+const frameIdOf = (el) => "frame-" + el.data.id;
+const frameOf = (doc, frameId) => doc.allFrames().find((f) => frameIdOf(f) === frameId) || null;
+const inside = (doc, fn) => {
+  const saved = [globalThis.document, globalThis.location];
+  globalThis.document = doc;
+  globalThis.location = doc.location;
+  try { return fn(); } finally { [globalThis.document, globalThis.location] = saved; }
+};
+const byValue = (v) => ({ type: typeof v, value: v === undefined ? undefined : JSON.parse(JSON.stringify(v)) });
+function worldDoc(doc, contextId) {
+  const f = frameOf(doc, worlds.get(contextId));
+  if (!f) throw new Error("Cannot find context with specified id");
+  return f.child.doc;
+}
+function anyElement(doc, id) {
+  for (const d of [doc, ...doc.allFrames().map((f) => f.child.doc)]) {
+    const el = d.elements.find((x) => x.data.id === id);
+    if (el) return el;
+  }
+  return null;
+}
+
+function fakeCdp(s, p, doc, method, params) {
+  if (s.failClear && source.includes("let cleared = 0")) throw new Error("fake ego: the page did not answer");
+  log({ cdp: method, pid: process.pid });
+  switch (method) {
+    case "Page.getFrameTree": {
+      const tree = (d, id) => ({ frame: { id, securityOrigin: d.origin },
+        childFrames: d.elements.filter((el) => el.tagName === "IFRAME" && !el.data.oopif).map((el) => tree(el.child.doc, frameIdOf(el))) });
+      return { frameTree: tree(doc, "main") };
+    }
+    case "Runtime.evaluate": {
+      const target = params.contextId === undefined ? doc : worldDoc(doc, params.contextId);
+      const out = inside(target, () => (0, eval)(params.expression));
+      if (!params.returnByValue && out instanceof FakeElement) return { result: { type: "object", subtype: "node", objectId: "node:" + out.data.id } };
+      return { result: byValue(out) };
+    }
+    case "DOM.describeNode": {
+      const el = anyElement(doc, String(params.objectId || "").replace(/^node:/, ""));
+      if (!el) throw new Error("Could not find node with given id");
+      return { node: { nodeName: el.tagName, ...(el.tagName === "IFRAME" ? { frameId: frameIdOf(el) } : {}) } };
+    }
+    case "Runtime.releaseObject":
+      return {};
+    case "Page.createIsolatedWorld": {
+      const f = frameOf(doc, params.frameId);
+      if (!f || f.data.oopif) throw new Error("No frame for given id found");
+      const id = nextWorld++;
+      worlds.set(id, params.frameId);
+      return { executionContextId: id };
+    }
+    case "Runtime.callFunctionOn": {
+      const target = worldDoc(doc, params.executionContextId);
+      const fn = (0, eval)("(" + params.functionDeclaration + ")");
+      try {
+        const out = inside(target, () => fn(...(params.arguments || []).map((a) => a.value)));
+        rememberFocus(p, doc);
+        return { result: byValue(out) };
+      } catch (e) {
+        return { result: { type: "object", subtype: "error" }, exceptionDetails: { text: String(e && e.message || e) } };
+      }
+    }
+  }
+  return {};
+}
+
 function makePage(label) {
   const act = (fn) => async (...args) => {
     const state = load();
@@ -176,7 +256,7 @@ function makePage(label) {
     waitForLoadState: act(() => undefined),
     waitForURL: act(() => undefined),
     waitForFunction: act(() => true),
-    cdp: act(() => ({})),
+    cdp: act((s, p, doc, method, params) => fakeCdp(s, p, doc, method, params || {})),
     fetch: act(() => ({})),
     events: act(() => []),
     screenshot: act((s, p, doc, opts) => {
@@ -192,8 +272,7 @@ function makePage(label) {
       globalThis.location = doc.location;
       try {
         const out = typeof fn === "function" ? await fn(arg) : null;
-        const active = doc.activeElement;
-        if (active && active.data && active.data.id) remember(p, active);
+        rememberFocus(p, doc);
         return out === undefined ? undefined : JSON.parse(JSON.stringify(out));
       } finally {
         [globalThis.document, globalThis.location] = saved;

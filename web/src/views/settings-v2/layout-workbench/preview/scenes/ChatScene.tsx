@@ -6,6 +6,8 @@ import type { TurnCost, UsageSummary } from "../../../../../lib/turn-cost";
 import { IconButton, Menu, Pill, cx, useMenu, type MenuItem } from "../../../../../ui/atoms";
 import { Icon } from "../../../../../ui/icons";
 import { ChatHeaderActions } from "../../../../chat/ChatHeaderActions";
+import { isMenuAction, isStatusControl, meterVariant, type ComposerEntry } from "../../../../chat/composer-layout/resolve";
+import { ContextMeter } from "../../../../chat/ContextMeter";
 import { isHeaderPlacementID, resolveConversationHeaderPlacements } from "../../../../chat/conversation-header-placements";
 import { ModelPill } from "../../../../chat/ModelPill";
 import { TurnUsageDetails } from "../../../../chat/TurnUsageDetails";
@@ -18,6 +20,11 @@ import {
   visibleForBar,
   type PreviewSceneCommonProps,
 } from "../previewShared";
+
+const SAMPLE_SESSION = {
+  machine_id: "preview", session_id: "preview", agent: "claude", status: "idle", cwd: "", title: "",
+  context_tokens: 71_800, context_window: 1_000_000,
+} as const;
 
 const SAMPLE_USAGE_SUMMARY: UsageSummary = {
   models: [
@@ -116,25 +123,53 @@ export function ChatScene({
 
   const selectionVisible = selectionRegion.items.filter((e) => e.visibility !== "hidden" || showHidden);
 
-  const composer = composerRegion.composerActions!;
-  const composerItem = (id: string) => entryOf(composerRegion, id)!;
+  const composer = composerRegion.composerLayout!;
+  const regionFor = (id: string) => entryOf(composerRegion, id) ? composerRegion : composerStatusBarRegion;
+  const composerItem = (id: string) => entryOf(regionFor(id), id)!;
   const composerAttach = composerItem("core/composer.open-attachments");
-  const composerPermission = composerItem("core/composer.permission-mode");
-  const composerContextMeter = composerItem("core/composer.context-meter");
-  const composerPinned = composer.toolbarOrder.map(composerItem);
-  const composerMenuEntries = [
-    ...composer.overflowToolbarOrder,
-    ...composer.plusMenuOrder.filter((id) => composer.visibility[id] === "more"),
-  ].map(composerItem);
-  if (showHidden) {
-    for (const id of composer.order) {
-      if (composer.visibility[id] !== "hidden") continue;
-      const entry = composerItem(id);
-      if (entry.item.defaultVisibility === "more") composerMenuEntries.push(entry);
-      else if (id === "core/composer.model" || id === "module/voice/dictation") composerPinned.push(entry);
-    }
-  }
-  const composerPlusItems = makeMenuItems("core/composer.actions", composerMenuEntries, onSelectItem, composerPlusMenu.anchor);
+  const hidden = showHidden ? composer.hidden : [];
+  const composerPinned = [...composer.inComposer, ...hidden.filter(({ slot, id }) => slot === "in-composer" && !isMenuAction(id))];
+  const bottom = [...composer.bottomBar, ...hidden.filter(({ slot }) => slot === "bottom-bar")];
+  const menuEntries = [...composer.overflow, ...hidden.filter(({ id }) => isMenuAction(id))];
+  const composerPlusItems = makeMenuItems("core/composer.actions", menuEntries.map(({ id }) => composerItem(id)), onSelectItem, composerPlusMenu.anchor);
+  const previewControl = ({ id, variant, visibility }: ComposerEntry) => {
+    const { item } = composerItem(id);
+    const attributes = {
+      "data-ui-focused": focusedItemId === id ? "true" : undefined,
+      "data-ui-ghost": visibility === "hidden" ? "true" : undefined,
+      onClick: pickItem(regionFor(id).region.id, id),
+    };
+    if (id === "core/composer.model") return (
+      <div key={id} {...attributes} className={cx("min-w-0", formFactor === "compact" && "max-w-44 overflow-hidden")}>
+        <ModelPill variant={variant} current={{
+          engine: "claude", provider: "anthropic", model: formFactor === "compact" ? "Sonnet 4.5" : "Claude Sonnet 4.5",
+          effort: "high", launcherName: formFactor === "compact" ? undefined : "Anthropic",
+        }} onOpen={() => {}} />
+      </div>
+    );
+    if (id === "core/composer.context-meter") return (
+      <div key={id} {...attributes}>
+        <ContextMeter session={SAMPLE_SESSION} variant={meterVariant(variant)} open={false} />
+      </div>
+    );
+    if (id === "core/composer.permission-mode") return (
+      <button key={id} {...attributes} type="button" className="uil-preview-perm-chip" data-testid="uil-preview-permission-picker"
+        data-ui-placement={id} aria-label={t(item.titleKey)}>
+        <Icon name="shield" size={12} stroke={2} className="shrink-0" />
+        {variant !== "compact" && <><span className="truncate">{t("settings-ui-layout.sample_permission_default")}</span>
+          <Icon name="chevron" size={11} stroke={2} className="shrink-0 text-ink-3" /></>}
+      </button>
+    );
+    if (isStatusControl(id)) return (
+      <button key={id} {...attributes} type="button" className="uil-preview-status-item tabular-nums" data-ui-placement={id} aria-label={t(item.titleKey)}>
+        {id === "core/composer.status-source" && (variant === "icon" ? <Icon name="info" size={12} /> : t("settings-ui-layout.sample_status_source"))}
+        {id === "core/composer.status-workspace" && <><Icon name="git" size={11} className="shrink-0" />
+          {variant !== "compact" && <span className="truncate">{variant === "branch" ? "main" : "persona · main"}</span>}</>}
+        {id === "core/composer.status-quota" && (variant === "percent" ? "18%" : "5h 18%")}
+      </button>
+    );
+    return <div key={id} {...attributes} data-ui-placement={id}><IconButton icon={item.icon} label={t(item.titleKey)} onClick={() => {}} /></div>;
+  };
 
   const chromeNavRail = entryOf(chatChromeRegion, "core/conversation.nav-rail");
   const chromeRelationBar = entryOf(chatChromeRegion, "core/conversation.relation-bar");
@@ -160,10 +195,6 @@ export function ChatScene({
   const visibleProcessBlocks = messageProcessBlocksRegion.items.filter(
     (e) => e.item.visibilityLocked || e.visibility !== "hidden" || showHidden,
   );
-
-  const visibleStatusBarEntries = composerStatusBarRegion.items.filter((e) => shown(e));
-  const showStatusContextMeter = composer.showContextMeter || (showHidden && composerContextMeter.visibility === "hidden");
-  const showStatusBarRow = visibleStatusBarEntries.length > 0 || showStatusContextMeter;
 
   return (
     <div className="uil-real-main-col">
@@ -748,11 +779,11 @@ export function ChatScene({
             )}
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1">
-                {(composer.showOpenAttachments || showHidden) && (
+                {(composer.needsOverflowTrigger || showHidden) && (
                   <div
                     data-ui-placement={composerAttach.item.id}
                     data-ui-focused={focusedItemId === composerAttach.item.id ? "true" : undefined}
-                    data-ui-ghost={!composer.showOpenAttachments ? "true" : undefined}
+                    data-ui-ghost={!composer.needsOverflowTrigger ? "true" : undefined}
                   >
                     <IconButton
                       icon="plus"
@@ -766,21 +797,7 @@ export function ChatScene({
                     />
                   </div>
                 )}
-                {(composer.showPermissionMode || (showHidden && composerPermission.visibility === "hidden")) && (
-                    <button
-                      type="button"
-                      className="uil-preview-perm-chip"
-                      data-testid="uil-preview-permission-picker"
-                      data-ui-placement={composerPermission.item.id}
-                      data-ui-focused={focusedItemId === composerPermission.item.id ? "true" : undefined}
-                      data-ui-ghost={showHidden && composerPermission.visibility === "hidden" ? "true" : undefined}
-                      onClick={pickItem("core/composer.actions", composerPermission.item.id)}
-                    >
-                      <Icon name="shield" size={12} stroke={2} className="shrink-0" />
-                      <span className="truncate">{t("settings-ui-layout.sample_permission_default")}</span>
-                      <Icon name="chevron" size={11} stroke={2} className="shrink-0 text-ink-3" />
-                    </button>
-                  )}
+                {composer.leadingPermission && composerPinned.filter(({ id }) => id === "core/composer.permission-mode").map(previewControl)}
                 {composerPlusMenu.anchor && composerPlusItems.length > 0 && (
                   <Menu
                     anchor={composerPlusMenu.anchor}
@@ -794,32 +811,8 @@ export function ChatScene({
                 )}
               </div>
 
-              <div className="flex min-w-0 shrink items-center gap-1">
-                {composerPinned.map((entry) => (
-                  <div
-                    key={entry.item.id}
-                    className={entry.item.id === "core/composer.model" ? cx("min-w-0", formFactor === "compact" && "max-w-44 overflow-hidden") : undefined}
-                    data-ui-placement={entry.item.id}
-                    data-ui-focused={focusedItemId === entry.item.id ? "true" : undefined}
-                    data-ui-ghost={showHidden && entry.visibility === "hidden" ? "true" : undefined}
-                    onClick={pickItem("core/composer.actions", entry.item.id)}
-                  >
-                    {entry.item.id === "core/composer.model" ? (
-                      <ModelPill
-                        current={{
-                          engine: "claude",
-                          provider: "anthropic",
-                          model: formFactor === "compact" ? "Sonnet 4.5" : "Claude Sonnet 4.5",
-                          effort: "high",
-                          launcherName: formFactor === "compact" ? undefined : "Anthropic",
-                        }}
-                        onOpen={() => {}}
-                      />
-                    ) : (
-                      <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} onClick={() => {}} />
-                    )}
-                  </div>
-                ))}
+              <div className="flex min-w-0 shrink flex-wrap items-center gap-1">
+                {composerPinned.filter(({ id }) => id !== "core/composer.open-attachments" && !(composer.leadingPermission && id === "core/composer.permission-mode")).map(previewControl)}
                 <div
                   data-ui-placement="protected/composer.send"
                   data-ui-protected="true"
@@ -836,81 +829,16 @@ export function ChatScene({
         </PreviewZone>
 
         {/* Bottom AgentStatusLine (source · workspace · context meter · inline quota) */}
-        {showStatusBarRow && (
+        {bottom.length > 0 && (
           <PreviewZone
-            regionId="core/composer.status-bar"
+            regionId={composerStatusBarRegion.items.length ? "core/composer.status-bar" : "core/composer.actions"}
             activeRegionId={activeRegionId}
             focusedItemId={focusedItemId}
             onSelectZone={onSelectZone}
             className="mt-1"
           >
             <div className="uil-preview-status-bar" data-testid="uil-preview-composer-status-bar">
-              {visibleStatusBarEntries.map((entry) => {
-                const id = entry.item.id;
-                const ghost = showHidden && entry.visibility === "hidden";
-                if (id === "core/composer.status-source") {
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      className="uil-preview-status-item"
-                      data-ui-placement={id}
-                      data-ui-focused={focusedItemId === id ? "true" : undefined}
-                      data-ui-ghost={ghost ? "true" : undefined}
-                      onClick={pickItem("core/composer.status-bar", id)}
-                    >
-                      <span>{t("settings-ui-layout.sample_status_source")}</span>
-                    </button>
-                  );
-                }
-                if (id === "core/composer.status-workspace") {
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      className="uil-preview-status-item"
-                      data-ui-placement={id}
-                      data-ui-focused={focusedItemId === id ? "true" : undefined}
-                      data-ui-ghost={ghost ? "true" : undefined}
-                      onClick={pickItem("core/composer.status-bar", id)}
-                    >
-                      <Icon name="git" size={11} className="shrink-0" />
-                      <span className="truncate">persona · main</span>
-                    </button>
-                  );
-                }
-                if (id === "core/composer.status-quota") {
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      className="uil-preview-status-item tabular-nums"
-                      data-ui-placement={id}
-                      data-ui-focused={focusedItemId === id ? "true" : undefined}
-                      data-ui-ghost={ghost ? "true" : undefined}
-                      onClick={pickItem("core/composer.status-bar", id)}
-                    >
-                      <span>5h 18%</span>
-                    </button>
-                  );
-                }
-                return null;
-              })}
-              {showStatusContextMeter && composerContextMeter && (
-                <button
-                  type="button"
-                  className="uil-preview-status-item tabular-nums"
-                  data-ui-placement={composerContextMeter.item.id}
-                  data-ui-focused={focusedItemId === composerContextMeter.item.id ? "true" : undefined}
-                  data-ui-ghost={showHidden && composerContextMeter.visibility === "hidden" ? "true" : undefined}
-                  onClick={pickItem("core/composer.actions", composerContextMeter.item.id)}
-                >
-                  <span className="uil-preview-ctx-bar" aria-hidden="true">
-                    <span className="uil-preview-ctx-fill" />
-                  </span>
-                  <span>{t("settings-ui-layout.sample_status_context")}</span>
-                </button>
-              )}
+              {bottom.map(previewControl)}
             </div>
           </PreviewZone>
         )}

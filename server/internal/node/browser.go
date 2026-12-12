@@ -632,7 +632,7 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		} else {
 			clearNote = "fields a secret was filled into by an earlier call could not be cleared yet (" + err.Error() + ")"
 			if !p.Look && !p.Probe {
-				mode.secret = secretModeJS("", nil)
+				mode.secret = secretModeJS("", nil, false)
 			}
 		}
 	}
@@ -652,7 +652,7 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		for _, it := range p.Secrets.Items {
 			refs = append(refs, it.Ref)
 		}
-		mode.secret = secretModeJS(fill.sock, refs)
+		mode.secret = secretModeJS(fill.sock, refs, len(fill.frameSites) > 0)
 	}
 	// With secrets, the node takes the screenshot itself once the fields are emptied (clearScript).
 	wrapped := browserScriptMode(p.Session, p.Script, p.Look, p.Full, (p.Screenshot || p.Look) && fill == nil && !p.Probe, shot, dlDir,
