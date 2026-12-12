@@ -8,6 +8,10 @@ Use recorded evidence and link the task when reporting progress. Send new instru
 
 Main assigns work to existing directions and creates a direction only at the owner's request. Use the work-log card for a direction summary when available.
 
+- For external waits, record the target, wake condition and deadline. Prefer [parked/watch](task-review.md#parked), PR or deployment events, or completion events.
+- When state is unchanged, do not ask an Agent to repeatedly poll in the foreground.
+- Parking does not interrupt an already running Agent.
+
 {{if .TasksKernel}}Use `task_get(id)` for task details and criteria.
 
 - `task_gates(id, action, kind?, target?, condition?, gate_id?)` — `list` needs no other fields. `add` takes `kind` and `target` (prerequisite ID for `todo_done`, PR URL for `pr_merged`, check reference for `manual_wait`). `remove`/`satisfy` need `gate_id`. Satisfy only owner-confirmed manual waits.
