@@ -2,13 +2,16 @@
 import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { initI18n, t } from "../../i18n";
 import {
   captureReturnTarget,
   ExtensionConversation,
   readConversation,
+  type ConversationBinding,
 } from "../../lib/extension-conversation";
 import { closePanel, openPanel, useSidePanelHost } from "../../lib/panel";
 import { SidePanel } from "../SidePanel";
+import ExtensionConversationPanel from "./ExtensionConversationPanel";
 
 const chatSpies = vi.hoisted(() => ({
   mounts: 0,
@@ -193,6 +196,208 @@ describe("ExtensionConversationPanel C14 + C15", () => {
         expect(scroller.scrollTop).toBe(260);
       } finally {
         scroller.remove();
+      }
+    },
+  );
+});
+
+describe("ExtensionConversationPanel C18 everyday-user states & context scope", () => {
+  const FORBIDDEN_JARGON = [
+    "manager",
+    "scope",
+    "object_ref",
+    "context_ref",
+    "RPC",
+    "memory_sources",
+    "obj_7f2a",
+    "ctx_91bd",
+    "mgr-main",
+    "hub-1",
+    "conv-42",
+  ];
+
+  const renderPanel = (conversation: ExtensionConversation) => {
+    act(() =>
+      root.render(
+        <ExtensionConversationPanel
+          conversation={conversation}
+          onClose={() => {}}
+          renderChat={({ mid, sid }) => <div data-testid="rendered-chat">{`${mid}/${sid}`}</div>}
+        />,
+      ),
+    );
+  };
+
+  it("renders collapsible context scope summary bar with included/excluded items", () => {
+    const conversation = new ExtensionConversation(origin, intent, undefined, {
+      binding: { status: "unbound" },
+      context: {
+        title: "Weekend reading list",
+        focus: "Chapter notes",
+        included: ["Current reading list", "Chapter notes"],
+        excluded: ["Other lists", "Private journal"],
+      },
+    });
+
+    renderPanel(conversation);
+
+    const toggle = host.querySelector<HTMLButtonElement>("[data-ext-collab-scope] button")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toContain(t("sidepanel.ext_scope_selected_only"));
+
+    act(() => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const details = host.querySelector("[data-ext-collab-scope-details]")!;
+    expect(details.textContent).toContain("Current reading list");
+    expect(details.textContent).toContain("Private journal");
+    expect(details.textContent).toContain(t("sidepanel.ext_scope_reassurance"));
+  });
+
+  it("handles unbound draft state honestly when send callback is absent or connected", async () => {
+    const conversation = new ExtensionConversation(origin, intent, undefined, {
+      binding: { status: "unbound", suggestedPrompt: "Summarize the top priorities for this week." },
+      context: { title: "Weekly plan" },
+    });
+
+    renderPanel(conversation);
+    expect(host.querySelector('[data-ext-collab-state="unbound"]')).not.toBeNull();
+
+    // Clicking the suggested starter fills the draft; typing first preserves existing text when appending.
+    act(() => conversation.setDraft("My note:"));
+    act(() => host.querySelector<HTMLButtonElement>("[data-ext-collab-suggestion]")!.click());
+    expect(conversation.getSnapshot().draft).toBe("My note:\nSummarize the top priorities for this week.");
+
+    // Without a wired send callback, clicking Send gives honest feedback and preserves the draft.
+    const sendBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("sidepanel.ext_send")))!;
+    act(() => sendBtn.click());
+    expect(host.querySelector("[data-ext-collab-feedback]")?.textContent).toContain(t("sidepanel.ext_send_not_connected"));
+    expect(conversation.getSnapshot().draft).toBe("My note:\nSummarize the top priorities for this week.");
+    expect(conversation.getSnapshot().binding.status).toBe("unbound");
+
+    // When a send callback fails, the draft is preserved and an alert is shown.
+    act(() =>
+      conversation.setActions({
+        sendDraft: async () => {
+          throw new Error("network");
+        },
+      }),
+    );
+    await act(async () => {
+      sendBtn.click();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-ext-collab-feedback][role="alert"]')?.textContent).toContain(t("sidepanel.ext_action_failed"));
+    expect(conversation.getSnapshot().draft).toBe("My note:\nSummarize the top priorities for this week.");
+
+    // When a send callback returns an active binding, the panel transitions to embedded chat and clears the sent draft.
+    const sendSpy = vi.fn(async (): Promise<ConversationBinding> => ({ status: "active", mid: "hub-1", sid: "conv-42" }));
+    act(() => conversation.setActions({ sendDraft: sendSpy }));
+    await act(async () => {
+      sendBtn.click();
+      await Promise.resolve();
+    });
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-testid="rendered-chat"]')).not.toBeNull();
+    expect(conversation.getSnapshot().draft).toBe("");
+  });
+
+  it("shows soft archived banner above embedded history and supports starting a new discussion", async () => {
+    const startNew = vi.fn(async (): Promise<ConversationBinding> => ({ status: "unbound" }));
+    const conversation = new ExtensionConversation(origin, intent, undefined, {
+      binding: { status: "archived", mid: "hub-1", sid: "conv-42" },
+      context: { title: "Archived plan" },
+    });
+
+    renderPanel(conversation);
+    expect(host.querySelector('[data-ext-collab-state="archived"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="rendered-chat"]')).not.toBeNull();
+
+    const startBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("sidepanel.ext_start_new")))!;
+    act(() => startBtn.click());
+    expect(host.querySelector("[data-ext-collab-feedback]")?.textContent).toContain(t("sidepanel.ext_action_unavailable"));
+
+    act(() => conversation.setActions({ startNew }));
+    await act(async () => {
+      startBtn.click();
+      await Promise.resolve();
+    });
+    expect(startNew).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-ext-collab-state="unbound"]')).not.toBeNull();
+  });
+
+  it("preserves user draft in invalidated and unsupported states and invokes reconnect/retry callbacks", async () => {
+    const reconnect = vi.fn(async (): Promise<ConversationBinding> => ({ status: "active", mid: "hub-1", sid: "conv-42" }));
+    const retry = vi.fn(async (): Promise<ConversationBinding> => ({ status: "unbound" }));
+
+    const conversation = new ExtensionConversation(origin, intent, undefined, {
+      binding: { status: "invalidated" },
+      actions: { reconnect, retry },
+    });
+    conversation.setDraft("Keep this exact draft");
+
+    renderPanel(conversation);
+    expect(host.querySelector('[data-ext-collab-state="invalidated"]')).not.toBeNull();
+    expect(host.querySelector("textarea")?.value).toBe("Keep this exact draft");
+
+    // Unsupported state also keeps draft and invokes retry.
+    act(() => conversation.applyBinding({ status: "unsupported", reason: "Service temporarily unavailable." }));
+    expect(host.querySelector('[data-ext-collab-state="unsupported"]')).not.toBeNull();
+    expect(host.querySelector("textarea")?.value).toBe("Keep this exact draft");
+    const retryBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("sidepanel.ext_retry")))!;
+    await act(async () => {
+      retryBtn.click();
+      await Promise.resolve();
+    });
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(conversation.getSnapshot().binding.status).toBe("unbound");
+    expect(conversation.getSnapshot().draft).toBe("Keep this exact draft");
+
+    // Reconnect from invalidated transitions to active.
+    act(() => conversation.applyBinding({ status: "invalidated" }));
+    const reconnectBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("sidepanel.ext_reconnect")))!;
+    await act(async () => {
+      reconnectBtn.click();
+      await Promise.resolve();
+    });
+    expect(reconnect).toHaveBeenCalledTimes(1);
+    expect(conversation.getSnapshot().binding.status).toBe("active");
+  });
+
+  it.each(["en", "zh-Hans", "ja"] as const)(
+    "never exposes internal jargon across all five states in %s",
+    async (lang) => {
+      await initI18n(lang);
+      const states: ConversationBinding[] = [
+        { status: "active", mid: "hub-1", sid: "conv-42" },
+        { status: "unbound" },
+        { status: "archived", mid: "hub-1", sid: "conv-42" },
+        { status: "invalidated" },
+        { status: "unsupported" },
+      ];
+      try {
+        for (const binding of states) {
+          const conversation = new ExtensionConversation(origin, intent, undefined, {
+            binding,
+            context: { title: "Project overview", focus: "Summary section" },
+          });
+          act(() =>
+            root.render(
+              <ExtensionConversationPanel
+                conversation={conversation}
+                onClose={() => {}}
+                renderChat={() => <div data-testid="safe-chat">Chat messages</div>}
+              />,
+            ),
+          );
+          const toggle = host.querySelector<HTMLButtonElement>("[data-ext-collab-scope] button")!;
+          if (toggle.getAttribute("aria-expanded") === "false") act(() => toggle.click());
+          const visibleText = host.textContent ?? "";
+          for (const term of FORBIDDEN_JARGON) {
+            expect(visibleText.toLowerCase()).not.toContain(term.toLowerCase());
+          }
+        }
+      } finally {
+        await initI18n("zh-Hans");
       }
     },
   );
