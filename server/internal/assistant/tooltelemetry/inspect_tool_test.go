@@ -94,7 +94,7 @@ func TestInspectCompactToolMatchesTypedSurfaceAndUsage(t *testing.T) {
 	}
 	for _, name := range []string{"task_dispatch", "agent_send", "agent_send_advanced", "task_plan"} {
 		t.Run(name, func(t *testing.T) {
-			got, ok, err := catalog.inspectCompactTool(name, p, nil, now)
+			got, ok, err := catalog.inspectCompactTool(name, scene, p, nil, now)
 			if err != nil || !ok {
 				t.Fatalf("inspect %q: %v, found=%t", name, err, ok)
 			}
@@ -104,7 +104,7 @@ func TestInspectCompactToolMatchesTypedSurfaceAndUsage(t *testing.T) {
 				got.Breakdown.DeclarationOverheadBytes != toolfold.DeclarationOverhead {
 				t.Fatalf("inspection disagrees with usage: inspect %+v, usage %+v", got, entry)
 			}
-			if (name == "task_dispatch" && len(got.Properties) != 10) || (name == "agent_send" && len(got.Properties) != 6) {
+			if (name == "task_dispatch" && len(got.Properties) != 11) || (name == "agent_send" && len(got.Properties) != 6) {
 				t.Fatalf("wrong compact schema: %s", got.InputSchema)
 			}
 		})

@@ -182,6 +182,7 @@ type Component struct {
 	health             healthBook
 	lastGood           lastGoodBook
 	modelPicks         ModelPickBook
+	follow             followBook // conversations Switch all models made follow the defaults (models_switch_follow_book.go)
 	models             modelsState
 	gatewayModels      gatewayModelRefreshes
 	purposeHealth      PurposeHealthBook

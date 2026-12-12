@@ -68,6 +68,13 @@
   "timeline_highlights_rollback": "关闭后，时间轴恢复统一标记。消息与收藏照常保留。",
   "timeline_highlights_saved": "已保存，当前对话会立即更新。",
   "timeline_highlights_unsupported": "请更新当前助手以使用此设置。",
+  "readable_work_rows_title": "更清晰易读的对话工作行",
+  "readable_work_rows_hint": "使用正体状态文字、更高对比度、更醒目的步骤动词，以及展开后行距更舒适的等宽详情。默认关闭。",
+  "readable_work_rows_scope": "适用于当前助手（目前在网页版与桌面端展示）。",
+  "readable_work_rows_activation": "立即生效，当前打开和新打开的对话都会应用。",
+  "readable_work_rows_rollback": "随时可以关闭以恢复默认工作行样式，对话与历史记录完整保留。",
+  "readable_work_rows_saved": "已保存，当前对话会立即更新。",
+  "readable_work_rows_unsupported": "请更新当前助手以使用此设置。",
   "collaboration_roles_title": "按角色协作并交接任务",
   "collaboration_roles_hint": "用 @ 选择谁来帮忙。交给另一个角色或工具时，会一并带上你的要求、已有进展、决定和参考资料。",
   "collaboration_roles_scope": "适用于当前选中的助手。",
@@ -150,5 +157,9 @@
   "preview": "预览",
   "preview_chart_title": "本周访问量",
   "preview_chart_summary": "周五访问量最高。",
-  "preview_card_controls": "切换预览卡片位置"
+  "preview_card_controls": "切换预览卡片位置",
+  "session_insights_title": "新版对话状态栏与会话洞察",
+  "session_insights_hint": "将对话底部的多段信息整理为可自定义的单行状态栏，并提供更完整的会话洞察视图。",
+  "session_insights_activation": "立即在当前及新打开的对话中生效。",
+  "session_insights_rollback": "随时关闭即可恢复原有的对话底部栏与洞察视图，不会影响任何对话或数据。"
 }

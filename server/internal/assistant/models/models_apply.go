@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -28,7 +29,7 @@ func (c *Component) ApplyModelBinding(ctx context.Context, id string, params map
 		return err
 	}
 	var record *ModelRecord
-	if id == PurposeSupervise {
+	if id == PurposeSupervise || id == kb.PurposeMeetingRoom {
 		read, err := c.ModelRecord(ctx, id)
 		if err != nil {
 			return err

@@ -15,6 +15,8 @@ type ModelInheritanceCatalog struct {
 	Counts            ModelInheritanceCounts `json:"counts"`
 	// Present and true when the Hub and selected Manager support both commands.
 	OverrideWrites bool `json:"override_writes,omitempty"`
+	// Present and true when the Hub and selected Manager support Switch all models (model-switch-all.schema.json).
+	SwitchAll bool `json:"switch_all,omitempty"`
 }
 
 type ModelInheritanceCounts struct {
@@ -357,7 +359,9 @@ type ModelOverrideRestoreRequest struct {
 type ModelOverrideRestoreResult struct {
 	Revision string                 `json:"revision"`
 	Restored []ModelOverrideApplied `json:"restored"`
-	Counts   ModelInheritanceCounts `json:"counts"`
+	// The Agent presets of the active profile a Switch all receipt put back.
+	RestoredPresets []string               `json:"restored_presets,omitempty"`
+	Counts          ModelInheritanceCounts `json:"counts"`
 }
 
 // modelInheritanceDefs makes a value of each definition, for tests that read examples by definition name.

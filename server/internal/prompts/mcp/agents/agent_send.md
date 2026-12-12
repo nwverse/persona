@@ -14,7 +14,7 @@
   },
   "additionalProperties": false
 }
-```{{else}}Send the user's request; busy Agents may queue it. Resume stopped Agents with resume and resume_why, including unknown stops; user/exit stops need the owner's Resume. Give task unless it has your open task. Full contexts compact first. Use agent_start for unrelated work; ask_user if unsure. Unused branches start on first send. /exit or /quit stops and keeps the tab. Only the owner closes other chats' Agents.
+```{{else}}Send the request; busy Agents may queue it. Resume stopped Agents with resume and resume_why; owner/exit stops need owner Resume. Give task unless it has your open task. For new work with part_of or after, use task_plan or todo_create. Full contexts compact first. Unused branches start on first send. /exit or /quit stops and keeps the tab. Only the owner closes other chats' Agents.
 
 For dialog_open, retry with dismiss_notice only when Enter alone closes the notice. For permissions and pickers, tell the user or use interaction_answer.
 

@@ -189,8 +189,14 @@ function RolesForOwner({ manager, owner, providers, refresh, onChanged, onDispat
                       {role.description && <span id={descriptionId} className="line-clamp-2 break-words text-meta leading-snug text-ink-2 @md/roles:line-clamp-1" title={role.description}>{role.description}</span>}
                     </span>
                     <span id={detailId} className="min-w-0 text-label leading-snug text-ink-2 @md/roles:text-right">
-                      {setup && <span className="block break-words" title={rawModel && !role.inherited ? `${setup} (${rawModel})` : setup}>{setup}</span>}
-                      {pace && <span className="block truncate text-ink-3" title={pace}>{pace}</span>}
+                      {(setup || pace) && (
+                        // Effort and speed follow the model on the same line, as in Everyday models, instead of a line of their own.
+                        <span data-testid="collaboration-role-summary" className="block break-words" title={[rawModel && !role.inherited ? `${setup} (${rawModel})` : setup, pace].filter(Boolean).join(" · ")}>
+                          {setup}
+                          {setup && pace && <span className="text-ink-3"> · </span>}
+                          {pace && <span className="whitespace-nowrap text-ink-3">{pace}</span>}
+                        </span>
+                      )}
                       {fallback && <span className="block break-words text-ink-3" title={fallback}>{fallback}</span>}
                       {!setup && !pace && <span className="text-ink-3">{t("settings-modelconfiguration.not_configured")}</span>}
                     </span>

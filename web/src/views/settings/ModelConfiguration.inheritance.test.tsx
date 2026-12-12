@@ -23,7 +23,7 @@ import { ModelConfiguration } from "./ModelConfiguration";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const sharedFixture = JSON.parse(
-  readFileSync(resolve(process.cwd(), "../spec/fixtures/model-inheritance/catalogs.json"), "utf8"),
+  readFileSync(resolve(import.meta.dirname, "../../../../spec/fixtures/model-inheritance/catalogs.json"), "utf8"),
 ) as {
   legacy: ModelConfigurationBody;
   inheritance: ModelConfigurationBody;

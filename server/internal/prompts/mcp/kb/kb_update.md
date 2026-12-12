@@ -31,7 +31,15 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
     },
     "op_id": {
       "type": "string",
-      "description": "same payload; omit for merges"
+      "description": "same payload; omit for merges and timeline acknowledgement"
+    },
+    "ack_timeline_through": {
+      "type": "integer",
+      "description": "reviewed project timeline_end; send only with ack_timeline_hash and target"
+    },
+    "ack_timeline_hash": {
+      "type": "string",
+      "description": "matching freshness.timeline_hash"
     },
     "merge_into": {
       "type": "string"
@@ -94,9 +102,7 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
     },
     "tags": {
       "type": "array",
-      "items": {
-        "type": "string"
-      }
+      "items": { "type": "string" }
     },
     "summary": {
       "type": "string",
@@ -108,9 +114,7 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
     },
     "aliases": {
       "type": "array",
-      "items": {
-        "type": "string"
-      }
+      "items": { "type": "string" }
     },
     "remove_aliases": {
       "type": "array",
@@ -121,39 +125,27 @@ Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. re
     },
     "chats": {
       "type": "array",
-      "items": {
-        "type": "string"
-      }
+      "items": { "type": "string" }
     },
     "remove_chats": {
       "type": "array",
-      "items": {
-        "type": "string"
-      }
+      "items": { "type": "string" }
     },
     "people": {
       "type": "array",
-      "items": {
-        "type": "string"
-      }
+      "items": { "type": "string" }
     },
     "remove_people": {
       "type": "array",
-      "items": {
-        "type": "string"
-      }
+      "items": { "type": "string" }
     },
     "dirs": {
       "type": "array",
-      "items": {
-        "type": "string"
-      }
+      "items": { "type": "string" }
     },
     "projects": {
       "type": "array",
-      "items": {
-        "type": "string"
-      }
+      "items": { "type": "string" }
     }
   }
 }

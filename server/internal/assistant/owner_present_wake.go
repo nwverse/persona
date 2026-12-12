@@ -122,7 +122,13 @@ func (s *Service) hasPendingOwnerOnlyCard(todo *Todo, sessionID string) bool {
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	for _, p := range s.fleet.interactions {
-		if p.claimed || !ownerOnlyTimedCard(p.ix) {
+		if p.claimed {
+			continue
+		}
+		if todo != nil && p.route != nil && p.route.todo == todo.ID && (p.told || p.route.wakeInFlight) {
+			return true
+		}
+		if !ownerOnlyTimedCard(p.ix) {
 			continue
 		}
 		if sessionID != "" && p.ix.SessionID == sessionID {
@@ -143,6 +149,25 @@ func (s *Service) hasPendingOwnerOnlyCard(todo *Todo, sessionID string) bool {
 		}
 	}
 	return false
+}
+
+// The acceptance book and fleet track different kinds of pending owner cards.
+func (s *Service) ownerCardAlreadyPending(t Todo) bool {
+	return s.currentDecisionCardPending(t) || s.hasPendingOwnerOnlyCard(&t, t.Supervision.Supervisor)
+}
+
+func (s *Service) currentDecisionCardPending(t Todo) bool {
+	b := &s.accept
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.loadAcceptLocked(context.Background()) {
+		return true // Cannot establish that the task needs a new card.
+	}
+	a := b.asks[t.ID]
+	if a != nil && a.prepared != nil {
+		a = a.prepared
+	}
+	return a != nil && decisionOpen(a, t) && !acceptAskEnded(a, t)
 }
 
 // ownerAppeared is called when the hub observes that the user is present (an app came online or
@@ -182,7 +207,8 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 			}
 			todoPtr = &t
 		}
-		if s.hasPendingOwnerOnlyCard(todoPtr, w.SessionID) {
+		if s.hasPendingOwnerOnlyCard(todoPtr, w.SessionID) ||
+			todoPtr != nil && s.ownerCardAlreadyPending(*todoPtr) {
 			continue
 		}
 		if !s.ownerWaits.claimNotify(w.MatterKey, now) {
@@ -212,7 +238,7 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 		if !ok || recentOwnerInput(t, now) {
 			continue
 		}
-		if s.hasPendingOwnerOnlyCard(&t, t.Supervision.Supervisor) {
+		if s.ownerCardAlreadyPending(t) {
 			continue
 		}
 		if !s.ownerWaits.claimNotify(key, now) {
@@ -234,7 +260,7 @@ func ownerPresentCardDetail(w ownerActionWait) string {
 // action, returning its deduplication key and a short detail line.
 func ownerPresentTodoWait(t Todo) (key, detail string, ok bool) {
 	v := t.Supervision
-	if v == nil || t.DoneAt != nil {
+	if v == nil || t.DoneAt != nil || t.Cancelled() || v.state(t) == reviewUserCheck {
 		return "", "", false
 	}
 	if v.Waits != nil {
@@ -255,10 +281,10 @@ func ownerPresentTodoWait(t Todo) (key, detail string, ok bool) {
 
 // ownerPresentStillHolds revalidates a sigOwnerPresent signal at digest delivery time.
 func (s *Service) ownerPresentStillHolds(t Todo, g superviseSignal) bool {
-	if t.DoneAt != nil || t.Supervision == nil {
+	if t.DoneAt != nil || t.Cancelled() || t.Supervision == nil || t.Supervision.state(t) == reviewUserCheck {
 		return false
 	}
-	if s.hasPendingOwnerOnlyCard(&t, t.Supervision.Supervisor) {
+	if s.ownerCardAlreadyPending(t) {
 		return false
 	}
 	if strings.Contains(g.Key, ":card:") {

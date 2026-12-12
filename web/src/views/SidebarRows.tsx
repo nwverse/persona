@@ -1021,7 +1021,9 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
           {pendingBadge}
         </span>
       ) : pendingBadge}
-      {rowDisplay.timestamp && chatRow && !tail && s.updated_at && <When at={s.updated_at} placementId={NAV_CONVERSATION_ROW_TIMESTAMP} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3 [@media(pointer:coarse)_and_(width<64rem)]:hidden", aside, timeGiveWay)} />}
+      {/* A chat's time shrinks and truncates once the title is down to its floor, as the hint beside it does: shrink-0, a
+          long time ("50 minutes ago") beside an origin mark ran out of the row and under its in-flow ⋯. */}
+      {rowDisplay.timestamp && chatRow && !tail && s.updated_at && <When at={s.updated_at} placementId={NAV_CONVERSATION_ROW_TIMESTAMP} className={cx("min-w-0 shrink-[20] truncate text-submeta text-ink-3 [@media(pointer:coarse)_and_(width<64rem)]:hidden", aside, timeGiveWay)} />}
     </RowTag>
   );
   // 常驻 rows keep their counts on hover (#6214): the ⋯ lives in a reserved end slot that fades in instead of an

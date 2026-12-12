@@ -36,8 +36,8 @@ func ValidTierName(name string) bool { return modelTierName.MatchString(name) }
 // tierEdit is model_profiles.tiers' set value. A field left out keeps the tier's own. The flat fields are the first
 // candidate's: a different launcher drops its old model and effort (they were the old launcher's), as a provider change
 // does in Model Settings, and keeps the other candidates. Candidates, when given, replace the whole ordered list (the
-// flat fields then edit its first); aliases, when given, replace the older names the tier answers to. Tier may name a
-// tier by an alias.
+// flat fields then edit its first); aliases, when given, replace the older names the tier answers to. Balanced, when
+// given, turns the tier's balanced pool on or off; left out it keeps the tier's own. Tier may name a tier by an alias.
 type tierEdit struct {
 	Tier            string                         `json:"tier"`
 	Launcher        *string                        `json:"launcher"`
@@ -46,6 +46,7 @@ type tierEdit struct {
 	Speed           *string                        `json:"speed"`
 	PermissionMode  *string                        `json:"permission_mode"`
 	CandidatePolicy *string                        `json:"candidate_policy"`
+	Balanced        *bool                          `json:"balanced"`
 	Host            *string                        `json:"host"`
 	Description     *string                        `json:"description"`
 	DisplayName     *string                        `json:"display_name"`
@@ -129,7 +130,13 @@ func editTiers(ctx context.Context, h tierHost, profiles []assistantwire.ModelPr
 			if e.Aliases != nil {
 				t.Aliases = slices.Clone(*e.Aliases)
 			}
+			if e.Balanced != nil {
+				t.Balanced = *e.Balanced
+			}
 			t.Normalize()
+			if err := checkBalancedTier(e, t); err != nil {
+				return nil, fmt.Errorf("%s (%s): %w", p.Name, p.ID, err)
+			}
 			if !had && t.Launcher == "" {
 				return nil, fmt.Errorf("%s (%s) has no tier %s yet: give its launcher to add it there, or name other profiles", p.Name, p.ID, e.Tier)
 			}
@@ -166,6 +173,22 @@ func editTiers(ctx context.Context, h tierHost, profiles []assistantwire.ModelPr
 		return nil, fmt.Errorf("no profile named has a tier %s", e.Tier)
 	}
 	return changes, nil
+}
+
+// checkBalancedTier refuses a balanced pool that cannot pace: one under the ordered policy or with fewer than two
+// candidates. It reads only an edit that names balanced, candidates or candidate_policy, so an edit of something else
+// never trips over a tier saved before.
+func checkBalancedTier(e tierEdit, t assistantwire.ModelTier) error {
+	if !t.Balanced || e.Balanced == nil && e.Candidates == nil && e.CandidatePolicy == nil {
+		return nil
+	}
+	if t.CandidatePolicy == assistantwire.CandidatePolicyOrdered {
+		return fmt.Errorf("tier %s: a balanced pool paces its candidates, so it cannot use the ordered candidate_policy (send balanced: false, or candidate_policy: pace)", e.Tier)
+	}
+	if len(t.List()) < 2 {
+		return fmt.Errorf("tier %s: a balanced pool needs at least two candidates (send candidates, or balanced: false)", e.Tier)
+	}
+	return nil
 }
 
 // sameTierChanges: whether two sets of changes are the same, profile by profile.
@@ -369,7 +392,7 @@ func PrepareTierEdit(ctx context.Context, h tierHost, v json.RawMessage) (*TierP
 		return nil, i18n.Err("assistant-model_profiles.err_tier_name", i18n.Args{"tier": e.Tier})
 	}
 	given := e.Launcher != nil || e.Model != nil || e.Effort != nil || e.Speed != nil || e.PermissionMode != nil || e.CandidatePolicy != nil ||
-		e.Host != nil || e.Description != nil || e.DisplayName != nil || e.Prompt != nil || e.Candidates != nil || e.Aliases != nil
+		e.Balanced != nil || e.Host != nil || e.Description != nil || e.DisplayName != nil || e.Prompt != nil || e.Candidates != nil || e.Aliases != nil
 	switch {
 	case e.Remove && given:
 		return nil, errors.New("remove takes only tier and profiles")
@@ -451,6 +474,9 @@ func TierCardText(l i18n.Lang, t *assistantwire.ModelTier) string {
 	}
 	if t.CandidatePolicy == assistantwire.CandidatePolicyOrdered {
 		text += " — " + i18n.T(l, "assistant-model_profiles.candidate_policy_ordered")
+	}
+	if t.Balanced {
+		text += " — " + i18n.T(l, "assistant-model_profiles.candidate_policy_balanced")
 	}
 	text = ClipCardValue(l, text)
 	if t.Prompt != "" {
@@ -549,6 +575,9 @@ func ListModelTiers(ctx context.Context, h tierHost) (string, error) {
 			if t.CandidatePolicy == assistantwire.CandidatePolicyOrdered {
 				b.WriteString(" [ordered candidates]")
 			}
+			if t.Balanced {
+				b.WriteString(" [balanced pool]")
+			}
 			if len(t.Aliases) > 0 {
 				b.WriteString(" (also answers to " + strings.Join(t.Aliases, ", ") + ")")
 			}
@@ -556,13 +585,13 @@ func ListModelTiers(ctx context.Context, h tierHost) (string, error) {
 		b.WriteByte('\n')
 	}
 
-	b.WriteString("Effort levels: " + strings.Join(proto.EffortLevels, ", ") + ".")
+	b.WriteString("Effort levels depend on the model. Use none where supported, or an empty value for the default.")
 	return b.String(), nil
 }
 
 // ModelTiersValue is the shape of model_profiles.tiers' set value, as the setting's list entry says it.
 const ModelTiersValue = `{"tier": a name (lowercase letters, digits, _ -), "launcher": a launcher name, "model": a model id ("" the launcher's default), ` +
-	`"effort": a level ("" the launcher's), "speed": standard | fast | ultrafast ("" the launcher's), ` +
+	`"effort": a model-supported level (including "none" where supported, "" for the default), "speed": standard | fast | ultrafast ("" the launcher's), ` +
 	`"host": agy or an enabled engine such as herdr ("" clears the tier host), ` +
 	`"permission_mode": default | acceptEdits | plan | auto | bypassPermissions ("" the launcher's), "display_name": optional label (at most 80 characters), "description": when to use or avoid it (one line, at most 500 characters), "prompt": optional role instruction (at most 2000 characters), ` +
 	`"candidate_policy": pace | ordered ("" or "pace" is the default linear pacing; "ordered" prefers the declared order while every window is above its reserve), ` +

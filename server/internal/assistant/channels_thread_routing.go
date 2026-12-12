@@ -2,25 +2,19 @@ package assistant
 
 import (
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
-	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// A channel message's route keys come from channelroute; these names keep the root package's callers as they were.
-type channelThreadRouting struct{ r channelroute.Routing }
+type (
+	channelTopicID      = assistantwire.ChannelTopicID
+	channelThread       = assistantwire.ChannelThreadBinding
+	channelTopic        = assistantwire.ChannelTopic
+	channelThreadTopics = assistantwire.ChannelTopics
+)
 
-type threadRouteKeys struct {
-	primary, alias string
-	topic          string
-}
+const channelThreadsKeepFor = channelroute.ThreadsKeepFor
 
-func threadRouting(v channel.View, configured channel.ThreadMode) channelThreadRouting {
-	return channelThreadRouting{channelroute.For(v, configured)}
-}
-
-func (r channelThreadRouting) keys(m channel.Message) threadRouteKeys {
-	k := r.r.Keys(m)
-	return threadRouteKeys{primary: k.Primary(), alias: k.Alias(), topic: k.Topic()}
-}
+func newChannelTopicID() channelTopicID { return channelTopicID(randomHex(16)) }
 
 func channelTopicRouteKey(chatID, topicID string) string {
 	return channelroute.TopicKey(chatID, topicID)

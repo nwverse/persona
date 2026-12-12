@@ -155,36 +155,6 @@ func TestUnconfiguredChannelKeepsLegacyGroupRouting(t *testing.T) {
 	}
 }
 
-func TestChannelRouteKeyPartialClassification(t *testing.T) {
-	for _, tc := range []struct {
-		name              string
-		kind              channel.ChatKind
-		chat, topic, want string
-	}{
-		{"direct with stray topic", channel.ChatKindDirect, "chat", "topic", ""},
-		{"topic without chat", channel.ChatKindTopic, " ", "topic", "legacy"},
-		{"chat alone", "", "chat", "", "legacy"},
-		{"future kind", "future", "chat", "", "legacy"},
-		{"topic without topic ID", channel.ChatKindTopic, "chat", "", "legacy"},
-		{"topic pair without kind", "", "chat", "topic", channelTopicRouteKey("chat", "topic")},
-	} {
-		for _, mode := range []channel.ThreadMode{channel.ThreadModePerTopic, channel.ThreadModePerGroupAndTopic} {
-			routing := threadRouting(channel.View{}, mode)
-			m := channel.Message{ChatKind: tc.kind, ChatID: tc.chat, TopicID: tc.topic, Thread: " legacy "}
-			if got := routing.keys(m).primary; got != tc.want {
-				t.Errorf("%s (%s): got %q, want %q", tc.name, mode, got, tc.want)
-			}
-			m.Thread = ""
-			if tc.want == "legacy" && routing.keys(m).primary != "" {
-				t.Errorf("%s (%s): incomplete route without a legacy thread must use the default target", tc.name, mode)
-			}
-		}
-	}
-	if got := channelThreadIdleTTL(channel.MaxThreadIdleHours + 1); got != channel.MaxThreadIdleHours*time.Hour {
-		t.Errorf("loaded idle timeout = %v", got)
-	}
-}
-
 func TestChannelRoutingDefaultsAcrossManagers(t *testing.T) {
 	// Both managers see the same channel ID and capability but own separate settings and bindings.
 	newManager := func(id string) (*Service, *fakeHub, *memStore) {

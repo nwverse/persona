@@ -10,12 +10,15 @@ public nonisolated struct ModelInheritanceCatalog: Codable, Hashable, Sendable {
     public var counts: ModelInheritanceCounts
     /// Present and true when the Hub and selected Manager support both commands.
     public var overrideWrites: Bool?
+    /// Present and true when the Hub and selected Manager support Switch all models (model-switch-all.schema.json).
+    public var switchAll: Bool?
 
-    public init(layoutVersion: Int = 0, overridesRevision: String = "", counts: ModelInheritanceCounts = ModelInheritanceCounts(), overrideWrites: Bool? = nil) {
+    public init(layoutVersion: Int = 0, overridesRevision: String = "", counts: ModelInheritanceCounts = ModelInheritanceCounts(), overrideWrites: Bool? = nil, switchAll: Bool? = nil) {
         self.layoutVersion = layoutVersion
         self.overridesRevision = overridesRevision
         self.counts = counts
         self.overrideWrites = overrideWrites
+        self.switchAll = switchAll
     }
 
     enum CodingKeys: String, CodingKey {
@@ -23,6 +26,7 @@ public nonisolated struct ModelInheritanceCatalog: Codable, Hashable, Sendable {
         case overridesRevision = "overrides_revision"
         case counts
         case overrideWrites = "override_writes"
+        case switchAll = "switch_all"
     }
 
     public init(from decoder: Decoder) throws {
@@ -31,6 +35,7 @@ public nonisolated struct ModelInheritanceCatalog: Codable, Hashable, Sendable {
         self.overridesRevision = try c.decode(String.self, forKey: .overridesRevision)
         self.counts = try c.decode(ModelInheritanceCounts.self, forKey: .counts)
         self.overrideWrites = try c.decodeIfPresent(Bool.self, forKey: .overrideWrites)
+        self.switchAll = try c.decodeIfPresent(Bool.self, forKey: .switchAll)
     }
 }
 
@@ -776,17 +781,21 @@ public nonisolated struct ModelOverrideRestoreRequest: Codable, Hashable, Sendab
 public nonisolated struct ModelOverrideRestoreResult: Codable, Hashable, Sendable {
     public var revision: String
     public var restored: [ModelOverrideApplied]
+    /// The Agent presets of the active profile a Switch all receipt put back.
+    public var restoredPresets: [String]?
     public var counts: ModelInheritanceCounts
 
-    public init(revision: String = "", restored: [ModelOverrideApplied] = [], counts: ModelInheritanceCounts = ModelInheritanceCounts()) {
+    public init(revision: String = "", restored: [ModelOverrideApplied] = [], restoredPresets: [String]? = nil, counts: ModelInheritanceCounts = ModelInheritanceCounts()) {
         self.revision = revision
         self.restored = restored
+        self.restoredPresets = restoredPresets
         self.counts = counts
     }
 
     enum CodingKeys: String, CodingKey {
         case revision
         case restored
+        case restoredPresets = "restored_presets"
         case counts
     }
 
@@ -794,6 +803,7 @@ public nonisolated struct ModelOverrideRestoreResult: Codable, Hashable, Sendabl
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.revision = try c.decode(String.self, forKey: .revision)
         self.restored = try c.decode([ModelOverrideApplied].self, forKey: .restored)
+        self.restoredPresets = try c.decodeIfPresent([String].self, forKey: .restoredPresets)
         self.counts = try c.decode(ModelInheritanceCounts.self, forKey: .counts)
     }
 }

@@ -578,6 +578,11 @@ func (s *Service) todosLoaded() bool {
 // (todosPushSoon).
 func (s *Service) todosChanged(ctx context.Context) {
 	s.syncCodexGoalsSoon(ctx)
+	if s.originWorkChanged() {
+		// New unlinked todos, supervision waits and start failures change TodoReport.Origins; publish them so the
+		// hub refreshes the origin conversation even when no agent link changed.
+		s.publish(context.WithoutCancel(ctx))
+	}
 	s.bumpTodoOverlapVersion()
 	s.todoRevisionChanged() // seen/restored/Someday come through here too, without moving updated_at
 	s.todoChangedSoon()
@@ -2753,6 +2758,7 @@ func (s *Service) failTodoIf(ctx context.Context, id, reason string, keep func(T
 	s.todosChanged(ctx)
 	s.onTodoWorkspaceReleased(ctx, before, false)
 	if becameFailed {
+		s.evaluateTodoAfterDependents(ctx, id)
 		s.evaluateParentCloseoutForChild(ctx, id)
 	}
 	return true, nil

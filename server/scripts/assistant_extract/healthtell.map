@@ -28,7 +28,8 @@
 # beside false); every caller reads the ref only when true.
 #
 # What stays in the root, and why: healthtell_wire.go (the accessor, the Host, the push and the routes' forwarder);
-# health_layer.go and health_deep.go, the healthhost module's adapter; the root's tests (health_tell_test.go,
+# health_layer.go, the healthhost module's adapter, and health_deep.go (the manager's deep-health report, which
+# dbleaf.map later moved into internal/assistant/dbpools); the root's tests (health_tell_test.go,
 # health_tell_delivery_test.go, health_tell_retry_test.go, health_training_report_test.go, health_module_test.go,
 # card_decision_classes_test.go and the fixture in testkit_schedule_test.go), which run the delivery through the whole
 # Service on the fake hub, and reach it through s.healthTell() and the hooks; ageHealthTellAttempt moves from

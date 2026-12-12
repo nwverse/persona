@@ -1007,7 +1007,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     ],
     items: [
       { id: "core/conversation.task-tray-bar", titleKey: "settings-ui-layout.item_tray_bar", descKey: "settings-ui-layout.item_tray_bar_desc", icon: "layers", defaultVisibility: "pinned" },
-      { id: "core/conversation.task-tray-needs", titleKey: "settings-ui-layout.item_tray_needs", descKey: "settings-ui-layout.item_tray_needs_desc", icon: "flag", defaultVisibility: "pinned" },
+      { id: "core/conversation.task-tray-needs", titleKey: "lib-state-labels.needs_you", descKey: "settings-ui-layout.item_tray_needs_desc", icon: "flag", defaultVisibility: "pinned" },
       { id: "core/conversation.task-tray-running", titleKey: "settings-ui-layout.item_tray_running", descKey: "settings-ui-layout.item_tray_running_desc", icon: "activity", defaultVisibility: "pinned" },
       { id: "core/conversation.task-tray-verify", titleKey: "settings-ui-layout.item_tray_verify", descKey: "settings-ui-layout.item_tray_verify_desc", icon: "check", defaultVisibility: "pinned" },
       { id: "core/conversation.task-tray-parked", titleKey: "settings-ui-layout.item_tray_parked", descKey: "settings-ui-layout.item_tray_parked_desc", icon: "clock", defaultVisibility: "pinned" },

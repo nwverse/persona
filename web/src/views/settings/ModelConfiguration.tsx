@@ -20,8 +20,11 @@ import { Button, IconButton, Loading, toast } from "../../ui/atoms";
 import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { SEARCH_FOCUS } from "../../ui/SearchField";
+import { scrollBehavior } from "../../ui/stream/motion";
 import { CollaborationRoles, type DefaultRoleSummary } from "./CollaborationRoles";
 import { ModelAdvancedOverrides, PurposeRow, type ResetFeedbackBanner } from "./ModelAdvancedOverrides";
+import { ModelSwitchAllCard } from "./ModelSwitchAllCard";
+import { canSwitchAll } from "../../lib/model-switch-all";
 import { ModelProfiles } from "./ModelProfiles";
 import { PurposeEditor } from "./ModelPurposeEditor";
 import { SafetyApprovalsSettings } from "./SafetyApprovalsSettings";
@@ -342,7 +345,7 @@ function ModelConfigurationForManager({
       ? document.querySelector<HTMLElement>(`[data-testid="collaboration-role-${defaultRole.id}"]`)
       : null) ?? document.querySelector<HTMLElement>('[data-testid="collaboration-roles-card"]');
     if (!target) return;
-    target.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    target.scrollIntoView?.({ behavior: scrollBehavior(), block: "nearest" });
     if (typeof target.focus === "function") target.focus({ preventScroll: true });
   };
 
@@ -479,6 +482,9 @@ function ModelConfigurationForManager({
               );
             })}
           </div>
+          {canSwitchAll(data) && data.overrides_revision && (
+            <ModelSwitchAllCard manager={manager} revision={data.overrides_revision} onChanged={() => reload()} />
+          )}
         </div>
       )}
 

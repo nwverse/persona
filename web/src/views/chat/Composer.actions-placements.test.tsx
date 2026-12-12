@@ -622,6 +622,28 @@ describe("Composer + ComposerPanel + ContextMeter live `core/composer.actions` i
     expect(host.querySelector('[data-ui-placement="core/composer.context-meter"]')).toBeNull();
   });
 
+  it("opens the model picker through + when every other action is hidden", async () => {
+    installMockHub({ getPublic: () => makePublicSnapshot({ overrides: [{
+      scope: uIPlacementScope("web:regular"), region_id: COMPOSER_ACTIONS_REGION,
+      entries: COMPOSER_ACTIONS_ENTRY_IDS.map((id) => ({
+        id: uIPlacementID(id), visibility: id === "core/composer.model" ? "more" : "hidden",
+      })),
+    }] }) });
+    await connectHub(true);
+    const openModel = vi.fn();
+    await act(async () => root.render(
+      <Composer draftKey="m1/s1" placeholder="Message…" onSend={async () => true}
+        trailing={<button type="button" data-testid="model-pill" onClick={openModel}>Sonnet</button>} />,
+    ));
+    await flush();
+    expect(host.querySelector('[data-testid="model-pill"]')).toBeNull();
+    act(() => host.querySelector<HTMLButtonElement>("[data-composer-plus]")!.click());
+    await flush();
+    expect(host.querySelector("[data-panel-action]")).toBeNull();
+    act(() => host.querySelector<HTMLButtonElement>('[data-composer-overflow] [data-testid="model-pill"]')!.click());
+    expect(openModel).toHaveBeenCalledOnce();
+  });
+
   it("keeps open-attachments, model, dictation, and context-meter reachable inside + overflow when set to more", async () => {
     installMockHub({
       getPublic: () => makePublicSnapshot({
