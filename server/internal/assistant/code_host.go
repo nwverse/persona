@@ -2,13 +2,12 @@ package assistant
 
 import (
 	"context"
-	"slices"
-	"strconv"
-
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/repositorywire"
+	"slices"
+	"strconv"
 )
 
 // Code hosts (#11584) are where a task's review requests live. The link's host picks one (codeHostFor): built-in
@@ -80,15 +79,34 @@ func (g githubHost) ReviewStatus(ctx context.Context, url string) (repository.Re
 	if err != nil {
 		return repository.ReviewStatus{}, errNotReviewRequest
 	}
-	if statusForge, ok := g.forge.(prStatusForge); ok {
-		if st, statusErr := statusForge.PRStatus(ctx, m[1], number); statusErr == nil {
-			out := repository.ReviewStatus{State: st.State, Title: st.Title, Draft: st.Draft, HeadSHA: st.HeadOID,
-				TerminalAt: st.terminalAt, MergeProof: st.mergeProof}
-			if st.mergeProof != nil {
-				out.MergeCommit = string(st.mergeProof.ResultOID)
-			}
-			return out, nil
+	if gh, ok := g.forge.(githubForge); ok {
+		var raw struct {
+			State          string               `json:"state"`
+			Draft          bool                 `json:"draft"`
+			Merged         bool                 `json:"merged"`
+			MergeCommitSHA string               `json:"merge_commit_sha"`
+			Head           struct{ SHA string } `json:"head"`
 		}
+		if err := gh.get(ctx, "/repos/"+m[1]+"/pulls/"+strconv.Itoa(number), &raw); err != nil {
+			return repository.ReviewStatus{}, err
+		}
+		out := repository.ReviewStatus{State: raw.State, Draft: raw.Draft, HeadSHA: raw.Head.SHA}
+		if raw.Merged {
+			out.State, out.MergeCommit = repository.ReviewMerged, raw.MergeCommitSHA
+		}
+		return out, nil
+	}
+	if statusForge, ok := g.forge.(prStatusForge); ok {
+		st, err := statusForge.PRStatus(ctx, m[1], number)
+		if err != nil {
+			return repository.ReviewStatus{}, err
+		}
+		out := repository.ReviewStatus{State: st.State, Title: st.Title, Draft: st.Draft, HeadSHA: st.HeadOID,
+			TerminalAt: st.terminalAt, MergeProof: st.mergeProof}
+		if st.mergeProof != nil {
+			out.MergeCommit = string(st.mergeProof.ResultOID)
+		}
+		return out, nil
 	}
 	merged, sha, err := g.forge.PRMerge(ctx, m[1], number)
 	if err != nil || !merged {

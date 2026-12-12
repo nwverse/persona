@@ -5,12 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
-	"slices"
-	"strings"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
@@ -25,6 +19,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
 )
 
 // Closing a finished task (docs/assistant/todos.md "Automatic completion", #1092). When a task's agents have all stopped and its receipt
@@ -66,9 +65,10 @@ var (
 
 type taskDoneReply struct {
 	prompts.TaskDoneReply
-	pr         string
-	otherPR    bool
-	structured bool
+	pr                         string
+	otherPR                    bool
+	structured                 bool
+	claimCurrent, claimEarlier string // unclipped current and earlier-turn claim text
 }
 
 func doneSignals(replies []taskDoneReply) taskDoneSignals {
@@ -89,14 +89,14 @@ func doneSignals(replies []taskDoneReply) taskDoneSignals {
 
 // taskDoneCheck is one judgment, as POST /api/v1/todos/{id}/done-check answers it.
 type taskDoneCheck struct {
-	run        *db.TodoRun     // the execution observed before judging
-	claimText  string          // the judged replies, for the review-time delivery claim check
-	Verdict    string          `json:"verdict"`
-	Reason     string          `json:"reason"`
-	WouldClose bool            `json:"would_close"`
-	Skip       string          `json:"skip"` // why the automatic pass would not judge it now; "" when it would
-	Replies    int             `json:"replies"`
-	Signals    taskDoneSignals `json:"signals"`
+	run                        *db.TodoRun     // the execution observed before judging
+	claimCurrent, claimEarlier string          // before display clipping; current closeouts win over earlier ones
+	Verdict                    string          `json:"verdict"`
+	Reason                     string          `json:"reason"`
+	WouldClose                 bool            `json:"would_close"`
+	Skip                       string          `json:"skip"` // why the automatic pass would not judge it now; "" when it would
+	Replies                    int             `json:"replies"`
+	Signals                    taskDoneSignals `json:"signals"`
 	// Delivery: how far the work went out, when the delivery is judged (done_needs_delivery).
 	Delivery             *TodoDelivery                       `json:"delivery,omitempty"`
 	DeliveryVerification *assistantwire.DeliveryVerification `json:"delivery_verification,omitempty"`
@@ -176,7 +176,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 		}
 		r := taskDoneReply{
 			TaskDoneReply: prompts.TaskDoneReply{Machine: m.Name, From: from, Source: source, Ask: clipMiddle(ask, 500), Text: clipMiddle(text, 1500)},
-			structured:    t.hasTaskRuntime(),
+			structured:    t.hasTaskRuntime(), claimCurrent: clipMiddle(text, 20000),
 		}
 		if !r.structured {
 			r.pr = t.PRURL
@@ -190,6 +190,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 			// all done"; the report of the work is in the turn before, which the judge reads with it (#3111).
 			if _, before := turnread.Exchange(earlier); before != "" && before != text {
 				r.Earlier = clipMiddle(before, 1500)
+				r.claimEarlier = clipMiddle(before, 20000)
 				r.otherPR = r.otherPR || !r.structured && replyNamesOtherPR(before, r.pr)
 			}
 		}
@@ -341,7 +342,8 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 	}
 	c, err := judgeTaskDoneWith(ctx, s.models().PurposeModel("inbox.judge"), in)
 	for _, reply := range replies {
-		c.claimText += reply.Text + "\n" + reply.Earlier + "\n"
+		c.claimCurrent += reply.claimCurrent + "\n"
+		c.claimEarlier += reply.claimEarlier + "\n"
 	}
 	return c, err
 }
@@ -626,15 +628,6 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 		c = taskDoneCheck{Verdict: verdictWaiting, Reason: models.Mc(s.lang(ctx), s.models().NoAPIStatus(ctx))}
 	}
 	if err == nil || ai.IsNotConfigured(err) {
-		if c.Verdict == verdictDone && t.Supervision != nil {
-			if prs, prErr := s.todoDeliveryPRs(ctx, t); prErr == nil {
-				t.PRs = prs // include delivery PRs bound through repository links, not only legacy stage fields
-			}
-			if deliveryverify.HasTarget(t.PRURL, t.PRs, c.claimText) {
-				c.DeliveryVerification = deliveryverify.CheckPtr(ctx, s.call, s.codeHostFor, t.PRURL, t.PRs, c.claimText,
-					s.taskAgents(ctx, t), time.Now().UTC())
-			}
-		}
 		s.keepTaskCheck(ctx, t, work, c) // why it is (not) done, on the todo (task_check.go)
 	}
 	if err == nil && c.Delivery != nil && c.Verdict != verdictNotDone {
@@ -734,6 +727,19 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 		// Do not mark the turn judged before its owner wait exists: recovery must apply this same work again after
 		// the supervision store returns. A successful write makes the second note below idempotent, push included.
 		return
+	}
+	if err == nil && c.Verdict == verdictDone {
+		if prs, prErr := s.todoDeliveryPRs(ctx, t); prErr == nil {
+			t.PRs = prs // include delivery PRs bound through repository links, not only legacy stage fields
+		}
+		if deliveryverify.HasTargetSources(t.PRURL, t.PRs, []string{c.claimCurrent}, []string{c.claimEarlier}) {
+			c.DeliveryVerification = deliveryverify.CheckSourcesPtr(ctx, s.call, s.codeHostFor, t.PRURL, t.PRs,
+				[]string{c.claimCurrent}, []string{c.claimEarlier}, s.taskAgents(ctx, t), time.Now().UTC())
+			if c.DeliveryVerification != nil {
+				c.DeliveryVerification.Binding = "work@" + work.UTC().Format(time.RFC3339Nano)
+			}
+			s.keepTaskCheck(ctx, t, work, c)
+		}
 	}
 	s.turnJudged(ctx, t.ID, c, err, "")     // on the turn's ledger before its signal: judged once, told once (task_turns.go)
 	s.superviseJudged(ctx, t, work, c, err) // never closed here: its supervisor reviews it (supervise.go)

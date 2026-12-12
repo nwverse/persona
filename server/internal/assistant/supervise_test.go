@@ -6,14 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"slices"
-	"strings"
-	"sync"
-	"testing"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -21,6 +13,13 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
 )
 
 // The first signal waits superviseGather; after a message, a notice waits superviseEvery from it, and a signal that
@@ -150,7 +149,6 @@ func TestWatchSignalsSettledAgents(t *testing.T) {
 	for _, c := range agents {
 		todo.Agents = append(todo.Agents, TodoAgent{MachineID: c.MachineID, SessionID: c.SessionID, LinkedAt: c.StateSince})
 	}
-
 	if got := watchSignals(todo, agents, now); len(got) != 0 {
 		t.Errorf("while the newer agent works, want no signals, got %+v", got)
 	}
@@ -170,7 +168,6 @@ func TestWatchSignalsSettledAgents(t *testing.T) {
 			}
 		})
 	}
-
 	agents[2].State, agents[2].Status, agents[2].UpdatedAt = proto.StateUnread, proto.StatusDone, old
 	if got := watchSignals(todo, agents, now); len(got) != 0 {
 		t.Errorf("before the all-stopped interval, want no signals, got %+v", got)
@@ -272,7 +269,6 @@ func TestSupervisedTaskRound(t *testing.T) {
 	if !strings.Contains(prompt, "验收标准") || !strings.Contains(prompt, "- 浅色 / 深色截图贴进 PR") {
 		t.Fatalf("the agent was not told the criteria:\n%s", prompt)
 	}
-
 	// It stops to ask: the judge says it waits for the user; the main conversation is told so.
 	f.judge = `{"verdict":"needs_user","reason":"问用两种部署走法里的哪一种"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
@@ -304,14 +300,12 @@ func TestSupervisedTaskRound(t *testing.T) {
 	delete(s.relays.ownerTurns, "conv1")
 	delete(s.relays.st.Spoke, "conv1")
 	s.relays.mu.Unlock()
-
 	// The same stop is told once.
 	s.taskTurnEnded(ctx, "box", "s1")
 	time.Sleep(4 * shortSuperviseTimings.every)
 	if got := len(f.notices()); got != 1 {
 		t.Fatalf("%d messages", got)
 	}
-
 	// The assistant decided; the agent works and is done: waits for review, told again.
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
@@ -323,7 +317,6 @@ func TestSupervisedTaskRound(t *testing.T) {
 	if now := todoNow(s, todo.ID); now.DoneAt != nil || now.Supervision.State != reviewPending {
 		t.Fatalf("not waiting for review: %+v", now.Supervision)
 	}
-
 	review := func(verdict, note string, checks ...ReviewCheck) string {
 		t.Helper()
 		raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": verdict, "note": note, "checks": checks})
@@ -415,7 +408,6 @@ func TestDigestBatches(t *testing.T) {
 	if !strings.Contains(n, "有 2 个要你处理") || strings.Index(n, "任务「乙」") > strings.Index(n, "任务「甲」") {
 		t.Fatalf("message:\n%s", n)
 	}
-
 	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	f.setSessions("server", busy)
 	s.signal(superviseSignal{Todo: ids[0], Kind: sigStalled, Key: "a", Minutes: 25})

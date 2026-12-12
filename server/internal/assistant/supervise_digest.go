@@ -4,11 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"maps"
-	"slices"
-	"strings"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/delivered"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
@@ -17,6 +12,10 @@ import (
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"maps"
+	"slices"
+	"strings"
+	"time"
 )
 
 // ---- the supervision message ----
@@ -145,7 +144,6 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 		return
 	}
 	b.mu.Unlock()
-
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	here := s.settings(ctx)
@@ -263,7 +261,6 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	if gating || len(held) > 0 {
 		defer s.schedulePendingSupervision() // an early return must not strand another batch or held outage signal
 	}
-
 	list = s.screenMechanicalSignals(ctx, list, now, prev)
 	if len(list) == 0 {
 		return
@@ -1584,8 +1581,15 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	}
 	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: g.Kind, Detail: g.Detail, Minutes: g.Minutes, DoneWhen: v.DoneWhen,
 		Round: v.Round, Link: todoLink(web, t.ID), Quiet: t.Quiet, DriftCheck: driftCheck}
-	if g.Kind == sigReview && t.Check != nil {
-		e.Detail = strings.TrimSpace(e.Detail + "\n\n" + deliveryverify.RenderSummaryPtr(t.Check.DeliveryVerification))
+	if g.Kind == sigReview || g.Kind == sigReport && g.Report == upReportDone {
+		binding, extra, primary := "report:"+g.Key, "", g.DeliveryAssociationPR
+		if g.Kind == sigReview {
+			binding = "review:" + reviewKey(v)
+		} else {
+			extra = strings.Join(append([]string{g.Detail}, g.Evidence...), "\n")
+		}
+		report := s.ensureDeliveryEvidence(ctx, t, binding, extra, primary)
+		e.Detail = strings.TrimSpace(e.Detail + "\n\n" + deliveryverify.RenderSummaryPtr(report))
 	}
 	if g.Kind == sigOutageRecovery {
 		e.Detail = ""

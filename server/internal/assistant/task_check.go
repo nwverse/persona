@@ -2,10 +2,10 @@ package assistant
 
 import (
 	"context"
-	"time"
-
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"time"
 )
 
 // The completion check on a task (#3180, docs/assistant/todos.md "Automatic completion"): every automatic judgment of a
@@ -47,8 +47,27 @@ func checkOf(l i18n.Lang, c taskDoneCheck, work, at time.Time) TodoCheck {
 	return TodoCheck{Verdict: c.Verdict, Reason: reason, At: at, WorkSince: work, DeliveryVerification: c.DeliveryVerification}
 }
 
-// keepTaskCheck keeps judgment c of t's work since work on the todo, unless a new turn started meanwhile (a turn that
-// starts after this takes it off again, taskWorking).
+func (s *Service) ensureDeliveryEvidence(ctx context.Context, t Todo, binding, extraCurrent, primary string) *assistantwire.DeliveryVerification {
+	if t.Check != nil && deliveryverify.Fresh(t.Check.DeliveryVerification, binding) {
+		return t.Check.DeliveryVerification
+	}
+	current, previous := []string(nil), []string(nil)
+	if extraCurrent != "" {
+		current = append(current, extraCurrent)
+	}
+	for _, reply := range s.taskReplies(ctx, t) {
+		current = append(current, reply.claimCurrent)
+		previous = append(previous, reply.claimEarlier)
+	}
+	agents := s.taskAgents(ctx, t)
+	if primary == "" {
+		primary = t.PRURL
+	}
+	report := deliveryverify.CheckSourcesPtr(ctx, s.call, s.codeHostFor, primary, t.PRs, current, previous, agents, time.Now().UTC())
+	return deliveryverify.Bind(report, binding)
+}
+
+// keepTaskCheck keeps c unless a new turn started meanwhile (taskWorking clears the check).
 func (s *Service) keepTaskCheck(ctx context.Context, t Todo, work time.Time, c taskDoneCheck) {
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()

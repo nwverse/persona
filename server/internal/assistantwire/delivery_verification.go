@@ -65,9 +65,12 @@ const (
 // zero report means the task had no delivery target to check. Clients that do not know this type ignore it; the
 // supervision message carries the same facts as plain text.
 type DeliveryVerification struct {
-	SchemaVersion int             `json:"schema_version"`
-	CheckedAt     time.Time       `json:"checked_at"`
-	Checks        []DeliveryCheck `json:"checks"`
+	SchemaVersion int       `json:"schema_version"`
+	CheckedAt     time.Time `json:"checked_at"`
+	// Binding identifies the review round or report stretch this observation belongs to. Empty on reports from
+	// before binding was recorded; consumers treat an empty binding as usable only when no newer round exists.
+	Binding string          `json:"binding,omitempty"`
+	Checks  []DeliveryCheck `json:"checks"`
 }
 
 // DeliveryCheck is one observed fact and how it compares with the Agent's claim. Reason is a stable machine code;

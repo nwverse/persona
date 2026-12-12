@@ -6,17 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
-	"strconv"
-	"strings"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
 )
 
 // A supervisor's accepted closes a task. Draft and ready completion use the task's acceptance criteria.
@@ -131,7 +130,6 @@ func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outco
 			}
 		}
 	}
-
 	prs := make([]string, 0, 1+len(repoPRs))
 	seenPR := map[string]bool{}
 	addPR := func(u string) {
@@ -158,7 +156,6 @@ func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outco
 	if (explicitLinkPR || otherReviewCandidate(link)) && !referencePRs[normalizePRKey(link)] {
 		addPR(link)
 	}
-
 	var notes []string
 	allowLegacyCleanup := legacyRecovery
 	for _, curPR := range prs {
@@ -180,7 +177,6 @@ func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outco
 			notes = append(notes, n)
 		}
 	}
-
 	for _, issueURL := range repoIssues {
 		n, err := s.checkIssueDelivery(ctx, t, issueURL, gate)
 		if err != nil {
@@ -190,7 +186,6 @@ func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outco
 			notes = append(notes, n)
 		}
 	}
-
 	if s.todoDB() == nil {
 		if current, _ := s.committedBriefOfTodo(t.ID); current.CompletionModeNow != brief.CompletionModeNow {
 			return "", nil, fmt.Errorf("task %s changed its completion mode during delivery verification. Read its current brief and retry the review", t.ID)
@@ -228,11 +223,10 @@ func (s *Service) checkGitHubPRDelivery(ctx context.Context, t Todo, pr, gate st
 				i18n.Args{"task": t.ID, "pr": pr, "reason": fmt.Sprint(err)}))
 		}
 		if !merged {
-			return "", nil, notMergedError(s, t, pr)
+			return "", nil, taskapp.NotMergedError(t.ID, pr)
 		}
 		return "", nil, nil
 	}
-
 	r := s.checkDeployed(ctx, pr)
 	if r.State == deployUnverified {
 		// Nothing to check it against: it is at least merged.
@@ -261,7 +255,7 @@ func (s *Service) checkGitHubPRDelivery(ctx context.Context, t Todo, pr, gate st
 		return "", nil, fmt.Errorf("%s", i18n.T(s.lang(ctx), "assistant-reports.delivery_verification_unavailable",
 			i18n.Args{"task": t.ID, "pr": pr, "reason": fmt.Sprint(r.Err)}))
 	}
-	return "", nil, notLiveError(s, t, pr, r)
+	return "", nil, taskapp.NotLiveError(t.ID, pr, r.State, r.Err)
 }
 
 // tryForgetNonPR checks whether a failing PR lookup on pr was actually a non-PR (e.g. an issue number saved as a PR);
@@ -314,7 +308,7 @@ func (s *Service) checkIssueDelivery(ctx context.Context, t Todo, issueURL, gate
 				i18n.Args{"task": t.ID, "pr": issueURL, "reason": fmt.Sprint(err)}))
 		}
 		if state != "closed" {
-			return "", issueOpenError(s, t, issueURL, state)
+			return "", taskapp.IssueOpenError(t.ID, issueURL, state)
 		}
 		return "", nil
 	}
@@ -399,47 +393,6 @@ func (s *Service) todoLinkedDeliveryRefs(ctx context.Context, id, pr string) (pr
 	return prs, issues, referencePRs, &set.Revision, nil
 }
 
-// notMergedError refuses accepting t under delivery_gate=merged while its PR is not merged yet.
-func notMergedError(s *Service, t Todo, pr string) error {
-	s.logf("task %s: accepted refused (merged gate): %s: unmerged", t.ID, pr)
-	return fmt.Errorf("task %s is not accepted: %s is not merged yet, and this task's delivery gate "+
-		"keeps PR/Issue tasks open until the PR is merged and linked issues are closed. Keep it open: park it with "+
-		"waiting_on external_event (evidence.kind=external_event, url=%s, pr_event=terminal) or waiting_on someone_else "+
-		"(evidence.kind=merge_review) until merge, send what is missing to its agent (rework / agent_send), or cancel it "+
-		"if the work is dropped. If nothing could be delivered at all, accept it with outcome cannot", t.ID, pr, pr)
-}
-
-// issueOpenError refuses accepting t while a linked issue is still open.
-func issueOpenError(s *Service, t Todo, issueURL, state string) error {
-	st := cmp.Or(strings.TrimSpace(state), "open")
-	s.logf("task %s: accepted refused (delivery gate): %s: %s", t.ID, issueURL, st)
-	return fmt.Errorf("task %s is not accepted: linked issue %s is still %s, and the delivery gate keeps PR/Issue "+
-		"tasks open until linked issues are closed. Keep it open: park it with waiting_on external_event or someone_else "+
-		"until the PR merges and closes the issue (or close the issue once verified), send what is missing to its agent "+
-		"(rework / agent_send), or cancel it if the work is dropped. If nothing could be delivered at all, accept it with "+
-		"outcome cannot. If the work is delivered and only the issue was left open (a follow-up PR merged without closing "+
-		"it, or it is broader than this task), ask its maintainer to close it, or set that issue link's role to reference "+
-		"with todo_repository_links_set and accept again: a reference issue is not checked", t.ID, issueURL, st)
-}
-
-// notLiveError refuses accepting t while its PR pr is held as r says.
-func notLiveError(s *Service, t Todo, pr string, r deployResult) error {
-	why := map[string]string{
-		deployUnmerged: "the PR is not merged",
-		deployOut:      "the PR is merged but the running hub does not contain it yet",
-		deployNotIn:    "the running hub's deployed commits do not name the PR",
-		deployUnknown:  "whether the PR is merged and live could not be checked",
-	}[r.State]
-	if r.Err != nil {
-		why += " (" + r.Err.Error() + ")"
-	}
-	s.logf("task %s: accepted refused: %s: %s", t.ID, pr, cmp.Or(r.State, "held"))
-	return fmt.Errorf("task %s is not accepted: %s is not live: %s. This task's delivery gate requires a live result. "+
-		"Keep it open: send what is missing to its agent (rework, or agent_send to merge and "+
-		"deploy), park it with waiting_on external_event until the merge or deploy, or cancel it if the work is dropped. "+
-		"If nothing could be delivered at all, accept it with outcome cannot", t.ID, pr, why)
-}
-
 // otherReviewLink: link is a review request on a host other than GitHub.
 func otherReviewLink(link string) bool {
 	if link == "" || ciPRURL.MatchString(link) {
@@ -502,7 +455,7 @@ func (s *Service) otherHostDelivery(ctx context.Context, t Todo, pr, gate string
 		return "", nil
 	}
 	if gate == deliveryGateMerged {
-		return "", notMergedError(s, t, pr)
+		return "", taskapp.NotMergedError(t.ID, pr)
 	}
-	return "", notLiveError(s, t, pr, deployResult{State: deployUnmerged})
+	return "", taskapp.NotLiveError(t.ID, pr, deployUnmerged, nil)
 }

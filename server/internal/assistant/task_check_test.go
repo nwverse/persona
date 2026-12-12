@@ -4,12 +4,13 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // judgedTask is a started task whose agent (s1 on box) worked and stopped saying text, the judge answering judge: the
@@ -72,13 +73,22 @@ func TestAutoFinishKeepsTheCheck(t *testing.T) {
 			if c == nil || c.Verdict != tc.verdict || c.Reason != tc.reason || !c.WorkSince.Equal(work) || c.At.Before(work) {
 				t.Fatalf("check = %+v, want %s %q since %v", c, tc.verdict, tc.reason, work)
 			}
-			if kept := keptCheck(s, todo.ID); kept == nil || *kept != *c {
+			if kept := keptCheck(s, todo.ID); kept == nil || !reflect.DeepEqual(*kept, *c) {
 				t.Fatalf("kept check = %+v, on the todo %+v", kept, c)
 			}
 			if closed := got.DoneAt != nil; closed != tc.closed || tc.closed && got.DoneReason != tc.reason {
 				t.Fatalf("closed = %v (%q), want %v", closed, got.DoneReason, tc.closed)
 			}
 		})
+	}
+}
+
+func TestEnsureDeliveryEvidenceReusesCurrentBinding(t *testing.T) {
+	report := &assistantwire.DeliveryVerification{SchemaVersion: 1, Binding: "review:current"}
+	s := &Service{}
+	todo := Todo{Check: &TodoCheck{DeliveryVerification: report}}
+	if got := s.ensureDeliveryEvidence(context.Background(), todo, "review:current", "", ""); got != report {
+		t.Fatalf("fresh report = %p, want reused %p", got, report)
 	}
 }
 
@@ -125,7 +135,6 @@ func TestTaskCheckClearedByANewTurnAndAReopen(t *testing.T) {
 	if got := todoNow(s, todo.ID); got.Check != nil || keptCheck(s, todo.ID) != nil || got.Stage != "develop" {
 		t.Fatalf("after a new turn: %+v %+v", got.Check, keptCheck(s, todo.ID))
 	}
-
 	s2, f2 := newTaskService(t)
 	todo, work = judgedTask(t, s2, f2, "PR 已合并", `{"verdict":"done","reason":"PR 已合并"}`)
 	s2.autoFinishTask(todo, work, true)
@@ -160,7 +169,6 @@ func TestSupervisedTaskKeepsTheCheck(t *testing.T) {
 	if n := f.notices()[0]; !strings.Contains(n, "在等别人或别的事：等 App 审核") {
 		t.Fatalf("message:\n%s", n)
 	}
-
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	if c := todoNow(s, todo.ID).Check; c != nil {

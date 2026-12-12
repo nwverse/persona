@@ -8,10 +8,12 @@ package deliveryverify
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -34,8 +36,9 @@ type PRHostFunc func(context.Context, string) (PRHost, string)
 type NodeCall func(ctx context.Context, machine, method string, params, out any) error
 
 const (
-	overallBudget  = 12 * time.Second
-	nodeCallBudget = 6 * time.Second
+	overallBudget  = 45 * time.Second
+	nodeCallBudget = 20 * time.Second
+	prCallBudget   = 10 * time.Second
 	maxPRs         = 3
 	maxCommits     = 3
 	maxNodes       = 2
@@ -44,9 +47,10 @@ const (
 )
 
 var (
-	fullSHA   = regexp.MustCompile(`(?i)(^|[^0-9a-f])([0-9a-f]{40})([^0-9a-f]|$)`)
-	shortSHA  = regexp.MustCompile(`(?i)^[0-9a-f]{7,40}$`)
-	prURLText = regexp.MustCompile(`https?://[^\s<>"']+`)
+	commitContext = regexp.MustCompile(`(?i)\b(?:commit|head|sha)\s*[:=]?\s*([0-9a-f]{7,40})\b`)
+	shortSHA      = regexp.MustCompile(`(?i)^[0-9a-f]{7,40}$`)
+	prURLText     = regexp.MustCompile(`https?://[^\s<>"']+`)
+	errNoNode     = errors.New("no task node is available")
 )
 
 type claims struct {
@@ -67,20 +71,36 @@ type commitObservation struct {
 	source string
 }
 
-// HasTarget reports whether the result names a PR or commit worth checking. It lets the manager avoid listing
-// agents for read-only work that has no delivery target.
-func HasTarget(primary string, earlier []string, claimText string) bool {
-	c := extractClaims(primary, earlier, claimText)
+type repoIdentity struct {
+	host      string
+	path      string
+	canonical string
+}
+
+// HasTarget reports whether the result names a PR or commit worth checking.
+func HasTarget(primary string, earlierPRs []string, claimText string) bool {
+	return HasTargetSources(primary, earlierPRs, []string{claimText}, nil)
+}
+
+// HasTargetSources reports whether any preferred or earlier turn names a delivery target.
+func HasTargetSources(primary string, earlierPRs, current, previous []string) bool {
+	c := extractClaims(primary, earlierPRs, current, previous)
 	return len(c.prURLs) > 0 || len(c.commits) > 0
 }
 
-// Check observes the claims in claimText plus the task's known PRs. It returns the zero report when the result has
-// no PR and no commit claim, so read-only work keeps its existing review surface. Every unavailable source is an
-// explicit unverified check.
-func Check(ctx context.Context, call NodeCall, hostFor PRHostFunc, primary string, earlier []string, claimText string,
+// Check observes one concatenated claim text. New callers with separate turns should use CheckSources so the
+// current turn's closeout wins over an earlier turn's.
+func Check(ctx context.Context, call NodeCall, hostFor PRHostFunc, primary string, earlierPRs []string, claimText string,
+	agents []proto.Session, now time.Time) assistantwire.DeliveryVerification {
+	return CheckSources(ctx, call, hostFor, primary, earlierPRs, []string{claimText}, nil, agents, now)
+}
+
+// CheckSources observes current and previous turn claims. Current closeouts are authoritative; previous turns are
+// used only when the current turn has no closeout. PR bindings are tried before free-form prose.
+func CheckSources(ctx context.Context, call NodeCall, hostFor PRHostFunc, primary string, earlierPRs, current, previous []string,
 	agents []proto.Session, now time.Time) assistantwire.DeliveryVerification {
 	var none assistantwire.DeliveryVerification
-	c := extractClaims(primary, earlier, claimText)
+	c := extractClaims(primary, earlierPRs, current, previous)
 	if len(c.prURLs) == 0 && len(c.commits) == 0 {
 		return none
 	}
@@ -90,44 +110,59 @@ func Check(ctx context.Context, call NodeCall, hostFor PRHostFunc, primary strin
 	ctx, cancel := context.WithTimeout(ctx, overallBudget)
 	defer cancel()
 	report := assistantwire.DeliveryVerification{SchemaVersion: assistantwire.DeliveryVerificationSchemaVersion, CheckedAt: now}
-	repoPath, repoURL := repositoryOf(firstNonEmpty(c.prURLs...))
-
-	commitFacts := verifyCommits(ctx, call, c.commits, repoPath, repoURL, agents, now)
-	prChecks := verifyPRs(ctx, hostFor, c, now)
+	repos := repositoriesFor(c.prURLs)
+	var prChecks []assistantwire.DeliveryCheck
+	var commits []commitObservation
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		prChecks = verifyPRs(ctx, hostFor, c, now)
+	}()
+	go func() {
+		defer wg.Done()
+		commits = verifyCommits(ctx, call, c.commits, repos, agents)
+	}()
+	wg.Wait()
 	report.Checks = append(report.Checks, prChecks...)
-	report.Checks = append(report.Checks, verifyGate(ctx, call, c, commitFacts, prChecks, repoPath, repoURL, agents, now))
-	report.Checks = append(report.Checks, commitChecks(c, commitFacts, prChecks, now)...)
+	report.Checks = append(report.Checks, verifyGate(ctx, call, c, commits, prChecks, repos, agents, now))
+	report.Checks = append(report.Checks, commitChecks(c, commits, prChecks, now)...)
 	return report
 }
 
 // CheckPtr is Check with absence represented by nil, for wire fields that keep a struct comparable.
-func CheckPtr(ctx context.Context, call NodeCall, hostFor PRHostFunc, primary string, earlier []string, claimText string,
+func CheckPtr(ctx context.Context, call NodeCall, hostFor PRHostFunc, primary string, earlierPRs []string, claimText string,
 	agents []proto.Session, now time.Time) *assistantwire.DeliveryVerification {
-	report := Check(ctx, call, hostFor, primary, earlier, claimText, agents, now)
+	return CheckSourcesPtr(ctx, call, hostFor, primary, earlierPRs, []string{claimText}, nil, agents, now)
+}
+
+// CheckSourcesPtr is CheckSources with nil for no target.
+func CheckSourcesPtr(ctx context.Context, call NodeCall, hostFor PRHostFunc, primary string, earlierPRs, current, previous []string,
+	agents []proto.Session, now time.Time) *assistantwire.DeliveryVerification {
+	report := CheckSources(ctx, call, hostFor, primary, earlierPRs, current, previous, agents, now)
 	if report.SchemaVersion == 0 {
 		return nil
 	}
 	return &report
 }
 
-func extractClaims(primary string, earlier []string, text string) claims {
+func extractClaims(primary string, earlierPRs, current, previous []string) claims {
 	var c claims
-	addPR := func(raw string) {
+	var textPRs []string
+	addPR := func(raw string, bound bool) {
 		raw = strings.TrimSpace(strings.TrimRight(raw, ".,;:!?)"))
 		if raw == "" {
 			return
 		}
-		canonical := ""
-		if _, link, err := repositorywire.ParseTaskLink(raw); err == nil && link.Kind == "pull_request" {
-			canonical = link.CanonicalURL
-		} else if u, err := url.Parse(raw); err == nil && (u.Scheme == "https" || u.Scheme == "http") &&
-			(strings.Contains(u.Path, "/pull/") || strings.Contains(u.Path, "/-/merge_requests/")) {
-			canonical = raw
-		}
-		if canonical == "" || containsFold(c.prURLs, canonical) || len(c.prURLs) >= maxPRs {
+		canonical := canonicalPRURL(raw)
+		if canonical == "" || containsFold(c.prURLs, canonical) || containsFold(textPRs, canonical) || len(c.prURLs)+len(textPRs) >= maxPRs {
 			return
 		}
-		c.prURLs = append(c.prURLs, canonical)
+		if bound {
+			c.prURLs = append(c.prURLs, canonical)
+		} else {
+			textPRs = append(textPRs, canonical)
+		}
 	}
 	addCommit := func(raw string) {
 		raw = strings.ToLower(strings.TrimSpace(raw))
@@ -136,47 +171,103 @@ func extractClaims(primary string, earlier []string, text string) claims {
 		}
 		c.commits = append(c.commits, raw)
 	}
-	// Current closeout links come first: t.PRs can contain up to twenty historical URLs and must not crowd out the
-	// result being reviewed.
-	if closeout, artifacts, ok := closeout.Parse(text); ok {
-		switch closeout.Merged {
-		case "yes":
-			c.mergedYes = true
-		case "no":
-			c.mergedNo = true
-		}
-		for _, artifact := range artifacts {
-			switch artifact.Kind {
-			case proto.WorkArtifactPR:
-				before := len(c.prURLs)
-				addPR(artifact.Ref)
-				if c.claimPR == "" && len(c.prURLs) > before {
-					c.claimPR = c.prURLs[before]
-				}
-			case proto.WorkArtifactCommit:
-				for _, match := range fullSHA.FindAllStringSubmatch(artifact.Ref, -1) {
-					addCommit(match[2])
-				}
-				if shortSHA.MatchString(artifact.Ref) {
-					addCommit(artifact.Ref)
+	scan := func(texts []string) (found bool, yes, no bool, commitArtifacts int) {
+		for _, text := range texts {
+			closeout, artifacts, ok := closeout.Parse(text)
+			if !ok {
+				continue
+			}
+			found = true
+			switch closeout.Merged {
+			case "yes":
+				yes = true
+			case "no":
+				no = true
+			}
+			for _, artifact := range artifacts {
+				switch artifact.Kind {
+				case proto.WorkArtifactPR:
+					before := len(c.prURLs)
+					addPR(artifact.Ref, true)
+					if c.claimPR == "" && len(c.prURLs) > before {
+						c.claimPR = c.prURLs[before]
+					}
+				case proto.WorkArtifactCommit:
+					commitArtifacts++
+					for _, match := range commitContext.FindAllStringSubmatch(artifact.Ref, -1) {
+						addCommit(match[1])
+					}
+					if shortSHA.MatchString(strings.TrimSpace(artifact.Ref)) {
+						addCommit(artifact.Ref)
+					}
 				}
 			}
 		}
+		return found, yes, no, commitArtifacts
 	}
-	for _, match := range fullSHA.FindAllStringSubmatch(text, -1) {
-		addCommit(match[2])
+	found, yes, no, artifacts := scan(current)
+	if !found {
+		_, yes, no, artifacts = scan(previous)
 	}
-	for _, raw := range prURLText.FindAllString(text, -1) {
-		addPR(raw)
+	// Ambiguous claims from several Agents must not create a merged contradiction.
+	if yes && !no {
+		c.mergedYes = true
+	} else if no && !yes {
+		c.mergedNo = true
 	}
-	addPR(primary)
-	for _, u := range earlier {
-		addPR(u)
+	if artifacts == 0 {
+		for _, text := range current {
+			for _, match := range commitContext.FindAllStringSubmatch(text, -1) {
+				addCommit(match[1])
+			}
+		}
+	}
+	addPR(primary, true)
+	for _, u := range earlierPRs {
+		addPR(u, true)
+	}
+	for _, text := range current {
+		for _, raw := range prURLText.FindAllString(text, -1) {
+			addPR(raw, false)
+		}
+	}
+	for _, u := range textPRs {
+		if len(c.prURLs) >= maxPRs {
+			break
+		}
+		if !containsFold(c.prURLs, u) {
+			c.prURLs = append(c.prURLs, u)
+		}
 	}
 	if c.claimPR == "" && len(c.prURLs) > 0 {
 		c.claimPR = c.prURLs[0]
 	}
 	return c
+}
+
+func canonicalPRURL(raw string) string {
+	if _, link, err := repositorywire.ParseTaskLink(raw); err == nil && link.Kind == "pull_request" {
+		return link.CanonicalURL
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || u.Scheme != "https" && u.Scheme != "http" || u.User != nil {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	for i, part := range parts {
+		if part == "pull" || part == "pull-requests" || part == "merge_requests" || part == "-" {
+			if i > 0 {
+				parts = parts[:i]
+				break
+			}
+		}
+	}
+	if len(parts) < 2 {
+		return ""
+	}
+	u.Path = "/" + strings.Join(parts, "/")
+	u.RawQuery, u.Fragment = "", ""
+	return u.String()
 }
 
 func verifyPRs(ctx context.Context, hostFor PRHostFunc, c claims, now time.Time) []assistantwire.DeliveryCheck {
@@ -202,7 +293,7 @@ func verifyPRs(ctx context.Context, hostFor PRHostFunc, c claims, now time.Time)
 			out = append(out, check)
 			continue
 		}
-		callCtx, cancel := context.WithTimeout(ctx, nodeCallBudget)
+		callCtx, cancel := context.WithTimeout(ctx, prCallBudget)
 		st, err := host.ReviewStatus(callCtx, prURL)
 		cancel()
 		if err != nil {
@@ -221,9 +312,8 @@ func verifyPRs(ctx context.Context, hostFor PRHostFunc, c claims, now time.Time)
 			continue
 		}
 		check.PRState, check.HeadSHA, check.MergeCommit = state, st.HeadSHA, st.MergeCommit
-		repoPath, _ := repositoryOf(prURL)
-		check.Repository, check.Source = repoPath, hostName
-		check.Claim = ""
+		repo := repositoryOf(prURL)
+		check.Repository, check.Source = repo.path, hostName
 		claimedPR := strings.EqualFold(prURL, c.claimPR)
 		if claimedPR {
 			check.Claim = mergedClaim(c)
@@ -235,6 +325,9 @@ func verifyPRs(ctx context.Context, hostFor PRHostFunc, c claims, now time.Time)
 		case claimedPR && c.mergedNo && state == assistantwire.DeliveryPRMerged:
 			check.Status, check.Reason = assistantwire.DeliveryMismatch, "pr_unexpectedly_merged"
 			check.Summary = "The closeout says merged=no, but the PR is merged."
+		case state == assistantwire.DeliveryPRClosed:
+			check.Status, check.Reason = assistantwire.DeliveryMismatch, "pr_closed_unmerged"
+			check.Summary = "The PR is closed without being observed as merged."
 		default:
 			check.Status, check.Reason = assistantwire.DeliveryVerified, "pr_observed"
 			check.Summary = "PR observed as " + string(state) + "."
@@ -263,48 +356,58 @@ func prState(st repository.ReviewStatus) (assistantwire.DeliveryPRState, bool) {
 	}
 }
 
-func verifyCommits(ctx context.Context, call NodeCall, commits []string, repoPath, repoURL string,
-	agents []proto.Session, now time.Time) []commitObservation {
+func verifyCommits(ctx context.Context, call NodeCall, commits []string, repos []repoIdentity, agents []proto.Session) []commitObservation {
 	if len(commits) == 0 {
 		return nil
 	}
 	out := make([]commitObservation, 0, len(commits))
 	for _, sha := range commits {
 		observation := commitObservation{claim: sha}
-		if call == nil || len(nodeCandidates(agents)) == 0 {
-			observation.reason, observation.err = "no_node", context.DeadlineExceeded
+		candidates := commitCandidates(agents)
+		if call == nil || len(candidates) == 0 {
+			observation.err = errNoNode
+			observation.reason = "no_node"
 			out = append(out, observation)
 			continue
 		}
 		var lastErr error
-		for _, session := range nodeCandidates(agents) {
-			params := repositorywire.DeliveryEvidenceParams{Repository: repoPath, RepositoryURL: repoURL,
-				Commit: repositorywire.CommitOID(sha), Cwd: session.Cwd}
-			var result repositorywire.DeliveryCommitExistsResult
-			callCtx, cancel := context.WithTimeout(ctx, nodeCallBudget)
-			err := call(callCtx, session.MachineID, repositorywire.MethodDeliveryCommitExists, params, &result)
-			cancel()
-			if err != nil {
-				lastErr = err
-				continue
+		repoList := repos
+		if len(repoList) == 0 {
+			repoList = []repoIdentity{{}}
+		}
+		for _, session := range candidates {
+			for _, repo := range repoList {
+				params := repositorywire.DeliveryEvidenceParams{Repository: repo.path, RepositoryURL: repo.canonical,
+					Commit: repositorywire.CommitOID(sha), Cwd: session.Cwd}
+				var result repositorywire.DeliveryCommitExistsResult
+				callCtx, cancel := context.WithTimeout(ctx, nodeCallBudget)
+				err := call(callCtx, session.MachineID, repositorywire.MethodDeliveryCommitExists, params, &result)
+				cancel()
+				if err != nil {
+					lastErr = err
+					if isRepositoryMismatch(err) {
+						continue
+					}
+					break
+				}
+				observation.exists, observation.head = result.Exists, string(result.HeadSHA)
+				observation.full = strings.ToLower(string(result.FullSHA))
+				if observation.full == "" && len(sha) == 40 {
+					observation.full = sha
+				}
+				observation.source = "node:" + session.MachineID
+				observation.err = nil
+				lastErr = nil
+				break
 			}
-			if result.Origin != "" && repoPath != "" && !originMatches(result.Origin, repoPath) {
-				lastErr = errRepositoryMismatch
-				continue
+			if observation.source != "" {
+				break
 			}
-			observation.exists, observation.head = result.Exists, string(result.HeadSHA)
-			observation.full = strings.ToLower(string(result.FullSHA))
-			if observation.full == "" && len(sha) == 40 {
-				observation.full = sha
-			}
-			observation.source = "node:" + session.MachineID
-			observation.err = nil
-			break
 		}
 		if observation.source == "" {
 			observation.err = lastErr
 			if lastErr == nil {
-				observation.err = context.DeadlineExceeded
+				observation.err = errNoNode
 			}
 		}
 		out = append(out, observation)
@@ -319,19 +422,7 @@ func commitChecks(c claims, observations []commitObservation, prs []assistantwir
 			Summary: "No commit SHA was claimed in this result.", ObservedAt: now,
 		}}
 	}
-	var pr *assistantwire.DeliveryCheck
-	for i := range prs {
-		if prs[i].Kind != assistantwire.DeliveryCheckPR {
-			continue
-		}
-		if pr == nil {
-			pr = &prs[i]
-		}
-		if strings.EqualFold(prs[i].URL, c.claimPR) {
-			pr = &prs[i]
-			break
-		}
-	}
+	pr := relevantPR(c, prs)
 	var heads, merges []string
 	prKnown := false
 	if pr != nil {
@@ -388,29 +479,37 @@ func commitChecks(c claims, observations []commitObservation, prs []assistantwir
 }
 
 func verifyGate(ctx context.Context, call NodeCall, c claims, commits []commitObservation,
-	prs []assistantwire.DeliveryCheck, repoPath, repoURL string, agents []proto.Session, now time.Time) assistantwire.DeliveryCheck {
-	check := assistantwire.DeliveryCheck{Kind: assistantwire.DeliveryCheckGate, Repository: repoPath, ObservedAt: now}
-	commit := gateSubject(c, commits, prs)
-	if commit == "" {
-		check.Status, check.Reason = assistantwire.DeliveryUnverified, "no_commit"
-		check.Summary = "Gate status was not checked: no full claimed or PR-head commit is available."
+	prs []assistantwire.DeliveryCheck, repos []repoIdentity, agents []proto.Session, now time.Time) assistantwire.DeliveryCheck {
+	check := assistantwire.DeliveryCheck{Kind: assistantwire.DeliveryCheckGate, ObservedAt: now}
+	pr := relevantPR(c, prs)
+	repo := repoForPR(pr, repos)
+	check.Repository = repo.path
+	commit, problem := gateSubject(c, commits, pr)
+	if problem != "" {
+		check.Status = assistantwire.DeliveryUnverified
+		check.Reason = problem
+		check.Summary = "Gate status was not checked: no trustworthy commit subject is available."
+		if problem == "gate_claim_not_pr_revision" {
+			check.Status = assistantwire.DeliveryMismatch
+			check.Summary = "The claimed commit is not the relevant PR head or merge commit; a gate result for another SHA cannot verify this delivery."
+		}
 		return check
 	}
-	check.Commit = commit
-	check.Subject = commit
-	if repoPath == "" {
+	check.Commit, check.Subject = commit, commit
+	if repo.path == "" {
 		check.Status, check.Reason = assistantwire.DeliveryUnverified, "no_repository"
 		check.Summary = "Gate status was not checked: the repository could not be identified from the PR link."
 		return check
 	}
-	if call == nil || len(nodeCandidates(agents)) == 0 {
+	candidates := gateCandidates(agents)
+	if call == nil || len(candidates) == 0 {
 		check.Status, check.Reason = assistantwire.DeliveryUnverified, "no_node"
 		check.Summary = "Gate status was not checked: no task node is available."
 		return check
 	}
 	var lastErr error
-	for _, session := range nodeCandidates(agents) {
-		params := repositorywire.DeliveryEvidenceParams{Repository: repoPath, RepositoryURL: repoURL,
+	for _, session := range candidates {
+		params := repositorywire.DeliveryEvidenceParams{Repository: repo.path, RepositoryURL: repo.canonical,
 			Commit: repositorywire.CommitOID(commit), Cwd: session.Cwd}
 		var result repositorywire.DeliveryGateStatusResult
 		callCtx, cancel := context.WithTimeout(ctx, nodeCallBudget)
@@ -449,23 +548,54 @@ func verifyGate(ctx context.Context, call NodeCall, c claims, commits []commitOb
 	return check
 }
 
-func gateSubject(c claims, commits []commitObservation, prs []assistantwire.DeliveryCheck) string {
-	for _, sha := range c.commits {
-		if len(sha) == 40 {
-			return sha
+func gateSubject(c claims, commits []commitObservation, pr *assistantwire.DeliveryCheck) (string, string) {
+	var heads, merges []string
+	if pr != nil {
+		if pr.HeadSHA != "" {
+			heads = append(heads, pr.HeadSHA)
 		}
+		if pr.MergeCommit != "" {
+			merges = append(merges, pr.MergeCommit)
+		}
+	}
+	if len(heads) > 0 || len(merges) > 0 {
+		for _, claim := range c.commits {
+			if !matchesRevision("", claim, append(heads, merges...)) {
+				return "", "gate_claim_not_pr_revision"
+			}
+		}
+		if len(heads) > 0 {
+			return strings.ToLower(heads[0]), ""
+		}
+		return strings.ToLower(merges[0]), ""
 	}
 	for _, ob := range commits {
-		if len(ob.full) == 40 {
-			return ob.full
+		if ob.err == nil && ob.exists && len(ob.full) == 40 {
+			return ob.full, ""
 		}
 	}
-	for _, pr := range prs {
-		if len(pr.HeadSHA) == 40 {
-			return strings.ToLower(pr.HeadSHA)
+	for _, sha := range c.commits {
+		if len(sha) == 40 {
+			return "", "gate_commit_unverified"
 		}
 	}
-	return ""
+	return "", "no_commit"
+}
+
+func relevantPR(c claims, prs []assistantwire.DeliveryCheck) *assistantwire.DeliveryCheck {
+	var first *assistantwire.DeliveryCheck
+	for i := range prs {
+		if prs[i].Kind != assistantwire.DeliveryCheckPR {
+			continue
+		}
+		if first == nil {
+			first = &prs[i]
+		}
+		if strings.EqualFold(prs[i].URL, c.claimPR) {
+			return &prs[i]
+		}
+	}
+	return first
 }
 
 func gateSummary(summary, fallback string) string {
@@ -475,8 +605,8 @@ func gateSummary(summary, fallback string) string {
 	return fallback
 }
 
-// RenderSummary is the plain-text supervision fallback. It deliberately includes the stable status tokens and
-// labels external output as untrusted data; no client-specific branch is involved.
+// RenderSummary is the plain-text supervision fallback. External strings are one-line and quoted so they cannot
+// forge another evidence entry; no client-specific branch is involved.
 func RenderSummary(report assistantwire.DeliveryVerification) string {
 	if report.SchemaVersion == 0 || len(report.Checks) == 0 {
 		return ""
@@ -493,11 +623,13 @@ func RenderSummary(report assistantwire.DeliveryVerification) string {
 		summary := check.Summary
 		if check.Kind == assistantwire.DeliveryCheckGate && check.GateState != "" {
 			summary = "untrusted verifier summary " + strconv.Quote(clipText(summary, 300))
+		} else {
+			summary = strconv.Quote(clipText(summary, 360))
 		}
-		b.WriteString(clipText(summary, 420))
+		b.WriteString(summary)
 		if source := firstNonEmpty(check.URL, check.Source); source != "" {
 			b.WriteString(" [source: ")
-			b.WriteString(clipText(source, 240))
+			b.WriteString(strconv.Quote(clipText(source, 240)))
 			b.WriteByte(']')
 		}
 		if check.Output != "" {
@@ -509,12 +641,25 @@ func RenderSummary(report assistantwire.DeliveryVerification) string {
 	return b.String()
 }
 
-// RenderSummaryPtr is RenderSummary for an optional report; nil and zero reports render nothing.
+// RenderSummaryPtr is RenderSummary for an optional report.
 func RenderSummaryPtr(report *assistantwire.DeliveryVerification) string {
 	if report == nil {
 		return ""
 	}
 	return RenderSummary(*report)
+}
+
+// Bind stamps binding on a report and returns it, preserving nil.
+func Bind(report *assistantwire.DeliveryVerification, binding string) *assistantwire.DeliveryVerification {
+	if report != nil {
+		report.Binding = binding
+	}
+	return report
+}
+
+// Fresh reports whether report belongs to binding; an empty binding never satisfies a known current round.
+func Fresh(report *assistantwire.DeliveryVerification, binding string) bool {
+	return report != nil && binding != "" && report.Binding == binding
 }
 
 func mergedClaim(c claims) string {
@@ -528,7 +673,27 @@ func mergedClaim(c claims) string {
 	}
 }
 
-func nodeCandidates(agents []proto.Session) []proto.Session {
+func commitCandidates(agents []proto.Session) []proto.Session {
+	out := make([]proto.Session, 0, min(len(agents), maxNodes))
+	seen := map[string]bool{}
+	for _, a := range agents {
+		if a.MachineID == "" {
+			continue
+		}
+		key := a.MachineID + "\x00" + a.Cwd
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, a)
+		if len(out) == maxNodes {
+			break
+		}
+	}
+	return out
+}
+
+func gateCandidates(agents []proto.Session) []proto.Session {
 	out := make([]proto.Session, 0, min(len(agents), maxNodes))
 	seen := map[string]bool{}
 	for _, a := range agents {
@@ -544,18 +709,9 @@ func nodeCandidates(agents []proto.Session) []proto.Session {
 	return out
 }
 
-var errRepositoryMismatch = &repositoryMismatchError{}
-
-type repositoryMismatchError struct{}
-
-func (*repositoryMismatchError) Error() string {
-	return "the checkout belongs to a different repository"
-}
-
-func originMatches(origin, repoPath string) bool {
-	origin = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(origin), ".git"))
-	repoPath = strings.ToLower(strings.Trim(strings.TrimSpace(repoPath), "/"))
-	return origin == repoPath || strings.HasSuffix(origin, "/"+repoPath) || strings.HasSuffix(origin, ":"+repoPath)
+func isRepositoryMismatch(err error) bool {
+	text := strings.ToLower(errorString(err))
+	return strings.Contains(text, "repository_mismatch") || strings.Contains(text, "different repository")
 }
 
 func matchesRevision(full, claim string, revisions []string) bool {
@@ -569,22 +725,65 @@ func matchesRevision(full, claim string, revisions []string) bool {
 	return false
 }
 
-func repositoryOf(prURL string) (path, canonical string) {
+func repositoriesFor(prURLs []string) []repoIdentity {
+	var out []repoIdentity
+	seen := map[string]bool{}
+	for _, u := range prURLs {
+		repo := repositoryOf(u)
+		if repo.path == "" || seen[repo.host+"\x00"+repo.path] {
+			continue
+		}
+		seen[repo.host+"\x00"+repo.path] = true
+		out = append(out, repo)
+	}
+	return out
+}
+
+func repositoryOf(prURL string) repoIdentity {
 	if prURL == "" {
-		return "", ""
+		return repoIdentity{}
 	}
 	if id, _, err := repositorywire.ParseTaskLink(prURL); err == nil {
-		return id.Path, id.CanonicalURL
+		u, _ := url.Parse(id.CanonicalURL)
+		host := ""
+		if u != nil {
+			host = strings.ToLower(u.Host)
+		}
+		return repoIdentity{host: host, path: id.Path, canonical: id.CanonicalURL}
 	}
 	u, err := url.Parse(prURL)
-	if err != nil {
-		return "", ""
+	if err != nil || u.Host == "" {
+		return repoIdentity{}
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(parts) < 2 {
-		return "", ""
+	for i, part := range parts {
+		if part == "pull" || part == "pull-requests" || part == "merge_requests" || part == "-" {
+			if i > 0 {
+				parts = parts[:i]
+				break
+			}
+		}
 	}
-	return strings.Join(parts[:2], "/"), u.Scheme + "://" + u.Host + "/" + strings.Join(parts[:2], "/")
+	if len(parts) < 2 {
+		return repoIdentity{}
+	}
+	path := strings.Join(parts, "/")
+	u.Path = "/" + path
+	u.RawQuery, u.Fragment = "", ""
+	return repoIdentity{host: strings.ToLower(u.Host), path: path, canonical: u.String()}
+}
+
+func repoForPR(pr *assistantwire.DeliveryCheck, repos []repoIdentity) repoIdentity {
+	if pr != nil {
+		repo := repositoryOf(pr.URL)
+		if repo.path != "" {
+			return repo
+		}
+	}
+	if len(repos) > 0 {
+		return repos[0]
+	}
+	return repoIdentity{}
 }
 
 func nodeFailureReason(err error, fallback string) string {
@@ -617,12 +816,12 @@ func clipError(s string) string { return clipText(s, maxError) }
 func clipText(s string, limit int) string {
 	s = strings.ToValidUTF8(s, "")
 	s = strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' || r >= 0x20 && r != 0x7f {
-			return r
+		if r == '\n' || r == '\r' || r == '\t' || r < 0x20 || r == 0x7f {
+			return ' '
 		}
-		return -1
+		return r
 	}, s)
-	s = strings.TrimSpace(s)
+	s = strings.Join(strings.Fields(s), " ")
 	runes := []rune(s)
 	if len(runes) > limit {
 		return string(runes[:limit]) + "…"
@@ -631,11 +830,15 @@ func clipText(s string, limit int) string {
 }
 
 func safeHTTPURL(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" || u.Scheme != "https" && u.Scheme != "http" {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Scheme != "https" && u.Scheme != "http" || u.User != nil {
 		return ""
 	}
-	return raw
+	if strings.ContainsAny(raw, "[]\"'\\\r\n\t") || strings.ContainsFunc(raw, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return ""
+	}
+	return u.String()
 }
 
 func short(sha string) string {
