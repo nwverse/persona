@@ -13,7 +13,7 @@ registerHooks({
   }
 });
 
-const { nativeActionOrder, projectUIPlacements } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
+const { nativeActionOrder, placementMovePatch, projectUIPlacements } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
 const { composerModelEditor, composerModelVariant, composerModelVariantPatch,
   conversationActionLayout, conversationHeaderLayout, conversationHeaderPatch, conversationHeaderRows,
   conversationPlacementPatch, conversationPlacementReset, conversationPlacementRows } =
@@ -263,6 +263,32 @@ function modelRead(leaf = {}, choices = [modelChoices]) {
   return { ...read, entryPresentation: true, recommendation: { ...nativeRecommendation, entry_choices: choices } };
 }
 
+test('both negotiated Harmony windows preview, switch and restore the model without editing slots or other scopes', () => {
+  const choices = ['harmony:compact', 'harmony:regular'].map(scope => ({ ...modelTarget, scope,
+    variants: ['full', 'compact'], visibilities: ['pinned', 'more', 'hidden'] }));
+  for (const form of ['compact', 'regular']) {
+    const scope = 'harmony:' + form, target = { ...modelTarget, scope };
+    const read = modelRead({}, choices);
+    read.layout.overrides = [placement(scope, composerID, [{ id: model, visibility: 'more', variant: 'compact' }]),
+      placement('web:regular', composerID, [{ id: model, variant: 'full', slot: 'bottom-bar' }])];
+    const editor = composerModelEditor(read, form);
+    assert.deepEqual(editor.choices, ['full', 'compact', 'restore']);
+    assert.equal(editor.variant, composerModelVariant(conversationActionLayout(read, form, 'composer')));
+    assert.equal(editor.variant, 'compact');
+    assert.deepEqual(composerModelVariantPatch(read, form, 'full').operations, [{ op: 'set_entry_variant', target, variant: 'full' }]);
+    const clear = { op: 'clear_override', target, leaf: 'entry_variant' };
+    assert.deepEqual(composerModelVariantPatch(read, form, 'restore').operations, [clear]);
+    assert.deepEqual(conversationPlacementReset(read, form, 'composer').operations, [
+      { op: 'clear_override', target, leaf: 'visibility' }, clear,
+    ]);
+    read.layout.overrides.shift();
+    assert.deepEqual(composerModelEditor(read, form), { variant: 'full', choices: ['full', 'compact'] });
+    assert.equal(conversationPlacementReset(read, form, 'composer'), undefined);
+  }
+  const narrowed = modelRead({ variant: 'compact' }, [{ ...modelTarget, variants: ['full'] }]);
+  assert.equal(composerModelVariantPatch(narrowed, 'compact', 'restore'), undefined);
+});
+
 test('entry choices inherit per leaf in scope order, independent of recommendation order', () => {
   const region = { id: composerID, entries: [model, attach], variants: [] };
   const global = { ...modelTarget, scope: 'global', slots: ['inline'], variants: ['full'], visibilities: ['pinned'] };
@@ -398,6 +424,70 @@ test('the native order applies scoped order leaves without moving host-owned slo
     [model, 'send', attach]);
   assert.deepEqual(nativeActionOrder(composerSlots, conversationActionLayout(read, 'compact', 'composer')), composerSlots);
   assert.equal(conversationActionLayout(read, 'regular', 'composer').visibility.get(attach), 'hidden');
+});
+
+test('arrows swap neighbors in one visible destination and follow the acknowledged native order', () => {
+  for (const form of ['compact', 'regular']) {
+    const scope = 'harmony:' + form;
+    const read = nativeRead();
+    const composer = () => conversationPlacementRows(read, form, 'ready', 'composer');
+    const move = (id, delta) => placementMovePatch(read, form, composer().find(row => row.id === id), delta);
+    const target = { scope, region_id: composerID, id: model };
+    const expected = { owner: read.layout.owner, revision: read.layout.revision,
+      operations: [{ op: 'move_before', target, before_id: attach }] };
+    assert.deepEqual(move(attach, 1), expected);
+    assert.deepEqual(move(model, -1), expected);
+    assert.equal(move(attach, -1), undefined);
+    assert.equal(move(model, 1), undefined);
+    assert.equal(move(local, -1), undefined);
+    read.layout.overrides = [placement(scope, composerID, [], [model, attach])];
+    assert.deepEqual(composer().slice(0, 2).map(row => row.id), [model, attach]);
+    assert.deepEqual(move(attach, -1).operations, [{ op: 'move_before', target: { ...target, id: attach }, before_id: model }]);
+    assert.deepEqual(conversationPlacementReset(read, form, 'composer').operations.map(op => op.leaf), ['order', 'order']);
+    read.layout.overrides[0].entries = [{ id: model, visibility: 'hidden' }];
+    assert.equal(move(attach, -1), undefined);
+    assert.equal(move(model, 1), undefined);
+    const messages = conversationPlacementRows(read, form, 'ready', 'messages');
+    assert.equal(messages.find(row => row.id === copy).moveDown, useContext);
+    assert.equal(messages.find(row => row.id === translate).moveDown, usage);
+    for (const status of ['legacy', 'saving', 'offline']) {
+      const locked = conversationPlacementRows(read, form, status, 'messages').find(row => row.id === usage);
+      assert.equal(placementMovePatch(read, form, locked, -1), undefined);
+    }
+  }
+});
+
+test('first move adopts only the two required bindings, and fixed title actions have no arrows', () => {
+  const read = nativeRead([]);
+  const rows = conversationPlacementRows(read, 'regular', 'ready', 'composer');
+  const operations = placementMovePatch(read, 'regular', rows[0], 1).operations;
+  assert.deepEqual(operations.flatMap(op => op.confirmed ?? []).map(item => [item.target.id, item.leaf]),
+    [[model, 'binding'], [attach, 'binding']]);
+  assert.equal(operations.at(-1).op, 'move_before');
+  const title = headerRead(undefined, [{ scope: 'harmony:regular', region_id: header.id, entries: [
+    { id: conversation + 'topics', visibility: 'pinned' }, { id: conversation + 'share', visibility: 'pinned' }
+  ] }]);
+  const actions = conversationHeaderRows(title, 'regular', 'ready');
+  assert.equal(actions[0].moveDown, undefined);
+  assert.equal(actions.find(row => row.id === conversation + 'export').moveDown, undefined);
+  assert.equal(actions.find(row => row.id === conversation + 'share').moveDown, conversation + 'topics');
+});
+
+test('saved shortcut moves stay with the current assistant and only reorder pinned prompts', async () => {
+  const { savedPromptPlacementRows, savedPromptPlacementID } = await import('../entry/src/main/ets/core/SavedPromptPlacements.ts');
+  const prompts = ['first', 'second', 'third'].map(id => ({ id, name: id }));
+  const [first, second, third] = prompts.map(prompt => savedPromptPlacementID(prompt.id));
+  const region_id = 'core/composer.saved-prompts', scope = 'harmony:regular';
+  const baseline = [placement('global', region_id, [bound(first, 'pinned'), bound(second, 'more'), bound(third, 'pinned')])];
+  const owner = { kind: 'assistant_private', manager_id: 'assistant', hub_scope: 'example' };
+  const read = { layout: { owner, revision: 'saved', baseline, overrides: [placement(scope, region_id, [], [third, first])] },
+    recommendation: { digest: 'prompt-list', baseline } };
+  const rows = savedPromptPlacementRows(read, 'regular', 'ready', prompts);
+  assert.deepEqual(rows.map(row => row.id), [third, second, first]);
+  assert.deepEqual(placementMovePatch(read, 'regular', rows[2], -1), { owner, revision: 'saved', operations: [
+    { op: 'move_before', target: { scope, region_id, id: first }, before_id: third }
+  ] });
+  assert.equal(rows[1].moveUp, undefined);
 });
 
 test('the first edit and section reset use only the registered region and current window scope', () => {

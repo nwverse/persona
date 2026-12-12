@@ -68,14 +68,15 @@ type historyDriver struct {
 	source      string
 	sourceCfg   assistantwire.KBHistorySource
 	info        assistantwire.ArchiveSource
-	pacer       *historyPacer
+	remotePacer *historyPacer // governs history_anchors, archive_media, and all non-local archive.history calls
+	localPacer  *historyPacer // governs archive.history only while info.HistoryFill == "local"
+	// localPaceUsed tracks whether localPacer was restored or used, so non-local runs omit local_pace from status.json.
+	localPaceUsed bool
+	// dualTrack is true inside workLoop when local archive.history and remote anchor search run side by side.
+	dualTrack   bool
 	pausedSince time.Time
 	halted      error // a halt an image download met inside a page's write, acted on after it
 	beatAt      time.Time
-	// autoLocalProfile: this run selected the faster local profile implicitly (not by an explicit setting).
-	// profileFillChanged: a page then reported a different mode, so the run ends before it sends more fast calls.
-	autoLocalProfile   bool
-	profileFillChanged bool
 	// lastOK: the call before went through, with nothing but the interval since (no rest, pause or quiet period).
 	lastOK bool
 }

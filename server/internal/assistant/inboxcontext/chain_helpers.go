@@ -142,6 +142,7 @@ func RuledDueBatch[T any](ruled []T, now, retryAt time.Time, fails int, minWait,
 }
 
 // TriageOutcome maps a triage model response/error into normalized state, reason, tier, summary, and urgency.
+// The states are the assistant root's triage* constants (inbox_triage.go): its retry checks compare against them.
 func TriageOutcome(
 	l i18n.Lang,
 	paused, quota, unconfigured, slow bool,
@@ -163,7 +164,7 @@ func TriageOutcome(
 	case slow:
 		return "timeout", i18n.T(l, "assistant-inbox_triage.slow"), "", "", "", false
 	default:
-		return "failed", i18n.T(l, "assistant-inbox_triage.failed"), "", "", "", false
+		return "error", i18n.T(l, "assistant-inbox_triage.failed"), "", "", "", false
 	}
 }
 

@@ -533,10 +533,10 @@ func (d *historyDriver) gatherAnchorPage(ctx context.Context, cache *historyAnch
 	split := len(p.Cursor) > maxAnchorCursorBytes
 	var c Call
 	if !split {
-		q := connectorwire.HistoryAnchorsQuery{Since: p.Since, Until: p.Until, Cursor: p.Cursor, Limit: d.pacer.pace.PageLimit}
+		q := connectorwire.HistoryAnchorsQuery{Since: p.Since, Until: p.Until, Cursor: p.Cursor, Limit: d.remotePacer.pace.PageLimit}
 		var ans connectorwire.HistoryAnchors
 		var callErr error
-		c, callErr = d.call(ctx, "history_anchors", d.source, "", false, func(cctx context.Context) (int, string, string, error) {
+		c, callErr = d.call(ctx, d.remotePacer, "history_anchors", d.source, "", false, func(cctx context.Context) (int, string, string, error) {
 			a, err := d.src.Anchors(cctx, d.source, q)
 			ans = a
 			res := "ok"
@@ -1127,9 +1127,9 @@ func (d *historyDriver) refreshAnchorHits(ctx context.Context, e *kb.Engine, w h
 	if first.IsZero() {
 		return nil
 	}
-	q := connectorwire.HistoryAnchorsQuery{Chat: w.chat.ID, Since: first, Until: last.Add(time.Second), Limit: d.pacer.pace.PageLimit}
+	q := connectorwire.HistoryAnchorsQuery{Chat: w.chat.ID, Since: first, Until: last.Add(time.Second), Limit: d.remotePacer.pace.PageLimit}
 	var fresh connectorwire.HistoryAnchors
-	c, err := d.call(ctx, "history_anchors", w.chat.FiledAs, w.chat.ID, false, func(ctx context.Context) (int, string, string, error) {
+	c, err := d.call(ctx, d.remotePacer, "history_anchors", w.chat.FiledAs, w.chat.ID, false, func(ctx context.Context) (int, string, string, error) {
 		a, err := d.src.Anchors(ctx, d.source, q)
 		fresh = a
 		return len(a.Anchors), "refresh", paceText(a.Pace), err

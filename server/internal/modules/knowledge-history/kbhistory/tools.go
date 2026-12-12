@@ -588,6 +588,9 @@ func (s *Tools) historyResume(ctx context.Context, l i18n.Lang, e *kb.Engine, sr
 		if st.Pace != nil { // a person looked: the two hours of pausing count from now; rests asked for still hold
 			st.Pace.PausedSince = time.Time{}
 		}
+		if st.LocalPace != nil {
+			st.LocalPace.PausedSince = time.Time{}
+		}
 		if st.State == "stopped" || (requeued > 0 && st.State == "deferred") {
 			st.State = "idle"
 		}

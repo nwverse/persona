@@ -10,7 +10,7 @@ import {
 } from "../../../lib/ui-placements-client";
 import type { UIPlacementEdit } from "../../../lib/ui-placements-edits";
 import type { UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
-import type { UIPlacementScope } from "../../../lib/ui-placements-wire";
+import { uIPlacementScope, type UIPlacementScope } from "../../../lib/ui-placements-wire";
 import { toast } from "../../../ui/atoms";
 import {
   captureLayoutHistoryPayload,
@@ -129,6 +129,17 @@ export function useWorkbenchPersistence(
       }
       const preEditPayload = latestSessionRef.current.payload;
       const targetScope = opts?.scope !== undefined ? opts.scope : effectiveScope;
+      const preTargetPayload =
+        targetScope === effectiveScope
+          ? preEditPayload
+          : captureLayoutHistoryPayload({
+              publicSnapshot: snapshot,
+              privateSnapshot,
+              scope: uIPlacementScope(targetScope),
+              managerId: shownManagerId,
+              sidebarPrefs,
+              overviewPrefs,
+            });
       if (onPendingPreview && targetScope === effectiveScope) {
         onPendingPreview({
           baseSnapshot: snapshot,
@@ -146,8 +157,8 @@ export function useWorkbenchPersistence(
           operations,
         });
         if (result.status === "saved") {
-          if (!opts?.skipHistory && targetScope === effectiveScope) {
-            layoutHistoryStore.recordEdit(effectiveScope, preEditPayload);
+          if (!opts?.skipHistory) {
+            layoutHistoryStore.recordEdit(targetScope, preTargetPayload);
           }
           if (opts?.successToast) toast(opts.successToast, "ok");
         } else if (result.status === "conflict") {
@@ -181,7 +192,18 @@ export function useWorkbenchPersistence(
         setSaving(false);
       }
     },
-    [effectiveScope, explicitPatchScope, formFactor, onPendingPreview, readOnlyReason, snapshot],
+    [
+      effectiveScope,
+      explicitPatchScope,
+      formFactor,
+      onPendingPreview,
+      overviewPrefs,
+      privateSnapshot,
+      readOnlyReason,
+      shownManagerId,
+      sidebarPrefs,
+      snapshot,
+    ],
   );
 
   // Submit real atomic PATCH operations for the active assistant's private placements (isolated from public layout).
