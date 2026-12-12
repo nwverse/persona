@@ -306,6 +306,16 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if !ok {
 		return "", fmt.Errorf("no task %q", a.TodoID)
 	}
+	var prAdmissionWarn string
+	// Only a brand-new wait gets the draft/closed admission fact check. Reparking an existing round is the
+	// supervisor correcting a captured wait; the PR sweep fence owns terminal facts there and must not be refused.
+	if parkRequested && park.Evidence != nil && t.Supervision.parking() == nil {
+		warn, admitErr := s.admitPRWait(ctx, park.Evidence)
+		if admitErr != nil {
+			return "", admitErr
+		}
+		prAdmissionWarn = warn
+	}
 	s.reviewDismissals.actions.acquire(t.ID)
 	defer s.reviewDismissals.actions.release(t.ID)
 	t, _ = s.todoNow(t.ID)
@@ -1266,6 +1276,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			s.schedule().WatchWakeOn(p.Evidence.WakeOn)
 		}
 		ans := parkedAnswerForPolicy(t.ID, park, s.location(ctx), modelLed) + parkconsent.AutonomousNote(autonomousDelay)
+		if prAdmissionWarn != "" {
+			ans += " " + prAdmissionWarn
+		}
 		if mrTimedRecheck {
 			ans += " The provider has no source for the requested MR event. A timed recheck is registered for the deadline above."
 		}
