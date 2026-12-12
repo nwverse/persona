@@ -145,31 +145,31 @@ func TestObserveWatchBrokenCommandAndEpisodeReset(t *testing.T) {
 func TestDecideEpisodeTerminalAndAlertOnce(t *testing.T) {
 	broken := db.ParkWatchObservation{Failures: 3, FailureTerminal: true, Result: proto.RoutineCheckResult{OutputHash: strings.Repeat("c", 64)}}
 	d := DecideEpisode(broken, db.ParkWatchObservation{Failures: 2}, false)
-	if !d.Alert || !d.TerminalStop || d.WakeKey != "failures" {
+	if !d.Alert() || !d.TerminalStop() || d.WakeKey() != "failures" {
 		t.Fatalf("terminal episode decision: %+v", d)
 	}
 	// The alert is one-shot: once FailureTold is set, a later poll keeps the row stopped but does not re-alert.
 	told := broken
 	told.FailureTold = true
 	d2 := DecideEpisode(told, told, false)
-	if d2.Alert || !d2.TerminalStop {
+	if d2.Alert() || !d2.TerminalStop() {
 		t.Fatalf("second episode decision: %+v", d2)
 	}
 	// Transient failures keep polling and alert at three but do not stop the row.
 	transient := db.ParkWatchObservation{Failures: 3}
 	d3 := DecideEpisode(transient, db.ParkWatchObservation{Failures: 2}, false)
-	if !d3.Alert || d3.TerminalStop || d3.FailedWait {
+	if !d3.Alert() || d3.TerminalStop() || d3.FailedWait() {
 		t.Fatalf("transient decision: %+v", d3)
 	}
 	// AgentWait failure ends the wait and suppresses the generic wake key.
 	d4 := DecideEpisode(broken, db.ParkWatchObservation{Failures: 2}, true)
-	if !d4.FailedWait || d4.WakeKey != "" || d4.TerminalStop {
+	if !d4.FailedWait() || d4.WakeKey() != "" || d4.TerminalStop() {
 		t.Fatalf("agent wait decision: %+v", d4)
 	}
 	// A hit takes the hit key and is not an alert.
 	hit := db.ParkWatchObservation{Hit: true, Result: proto.RoutineCheckResult{OutputHash: "abc"}}
 	d5 := DecideEpisode(hit, db.ParkWatchObservation{}, false)
-	if d5.Alert || d5.WakeKey != "hit@abc" {
+	if d5.Alert() || d5.WakeKey() != "hit@abc" {
 		t.Fatalf("hit decision: %+v", d5)
 	}
 	detail := FailureAlertDetail(broken, 3, 600)

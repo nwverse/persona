@@ -55,6 +55,7 @@ func ParseError(output string) bool {
 	for _, marker := range []string{
 		"cli_parse_error", "unknown option", "unknown flag", "unrecognized option", "unrecognized arguments",
 		"unrecognised option", "unexpected argument", "invalid option", "invalid argument value",
+		"unknown json field", "unsupported field",
 	} {
 		if strings.Contains(lower, marker) {
 			return true
