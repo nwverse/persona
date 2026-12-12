@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
 func prepareAssistantForTest(t *testing.T, n *Node, dir string, connectors []string, clis map[string]string) string {
@@ -158,6 +159,15 @@ func TestAssistantPrepareScopesSkillConsumers(t *testing.T) {
 		if hasOffice != (cwd == "" || cwd == first) {
 			t.Fatalf("skills.list for %q: %v", cwd, skills)
 		}
+	}
+}
+
+func TestAssistantSettingsSkillDefaultCapability(t *testing.T) {
+	node, _ := testNode(t)
+	info := node.info(t.Context())
+	const capability = "assistant_settings_skill_default"
+	if !slices.Contains(info.Capabilities, capability) || slices.Contains(nodeproto.Required, capability) {
+		t.Fatalf("node.info must advertise %q as optional", capability)
 	}
 }
 
