@@ -12,7 +12,7 @@ import (
 // launcher and model it already runs (Service.resolveSendModel). The main conversation, the supervisors and a scheduled
 // task's conversation follow Model configuration on every message; a conversation in this book does too, until a model
 // is picked for it again (UpdateModelPick drops its mark). A conversation whose defaults run another kind of agent is
-// never marked: it keeps its own agent.
+// marked only when assistant.follow_defaults_across_agents is on (follow_handoff.go); otherwise it keeps its own agent.
 
 // FollowDefaultsKey is the book's key in the manager's settings: session id → where and when it was marked.
 const FollowDefaultsKey = "assistant.follow_defaults"
@@ -118,8 +118,9 @@ func (c *Component) markFollowDefaults(ctx context.Context, conversations map[st
 	})
 }
 
-// dropFollowMark takes conversation sid's mark away: a model was picked for it again.
-func (c *Component) dropFollowMark(ctx context.Context, sid string) {
+// DropFollowMark takes conversation sid's mark away: a model was picked for it again, in the pick book or, for a
+// conversation switched to another agent, on its segment.
+func (c *Component) DropFollowMark(ctx context.Context, sid string) {
 	if marks, ok := c.followMarks(ctx); !ok || marks[sid] == (followMark{}) {
 		return
 	}

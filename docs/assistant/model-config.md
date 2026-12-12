@@ -426,7 +426,8 @@ samples live in `schema/wire/model-switch-all.schema.json` and `spec/fixtures/mo
   preset it wrote (`restored_presets` names the presets) if nothing changed them since, else returns `409`.
 - **Following the defaults is a separate choice, off by default.** With `follow_defaults`, every conversation that
   runs on a model of its own drops it and follows the defaults from its next turn. A conversation whose defaults
-  run another kind of agent (Claude Code and Codex, say) keeps its own agent and is listed as `keeps_its_agent`.
+  run another kind of agent (Claude Code and Codex, say) keeps its own agent and is listed as `keeps_its_agent`,
+  unless `assistant.follow_defaults_across_agents` is on (below).
   Undo does not give conversations their old model back. Without `follow_defaults`, no conversation is touched.
   Each conversation it made follow is marked in `assistant.follow_defaults` (`models_switch_follow_book.go`): without
   the mark an ordinary conversation with no pick would keep the launcher and model it already runs. A marked
@@ -459,6 +460,27 @@ a pin nothing below runs.
 - **Switch all models** lists each pinned lead as skipped (`pinned_direction`) and never changes it, and
   `follow_defaults` leaves its own model alone.
 - A pin of a conversation that is no longer a lead is kept but not applied.
+
+### Handing off to another kind of agent
+
+A conversation that follows Model configuration on every message (the main conversation, the supervisors, a scheduled
+task's conversation, one Switch all models made follow) cannot move by itself when the defaults go to another kind of
+agent: Claude Code cannot resume a Codex session. By default it keeps its own agent. The setting
+`assistant.follow_defaults_across_agents` (`follow_defaults_across_agents` in `GET/PUT /api/v1/assistant`, off by
+default) hands such a conversation off on its next message instead (`server/internal/assistant/follow_handoff.go`):
+
+- The handoff is the conversation switch, begun for the defaults' launcher with `follows_default`; the message waits
+  in the switch's queue and goes as the new agent's first turn. The new segment has no model of its own, so it keeps
+  following the defaults' model and effort on that launcher.
+- It runs only for a message that says something (not one that only asks what it would run on) and that picked no
+  model, and only with conversation segments enabled. It never interrupts: a turn under way, a queue or another
+  switch leaves it for a later message.
+- A handoff that cannot begin, or ends without taking over, is not tried again for the same launcher for 30 minutes;
+  the conversation stays on its agent, where its queued messages go. A move of the defaults to another launcher is
+  tried at once.
+- With the setting on, Switch all models with `follow_defaults` lists a conversation on another kind of agent in
+  `conversations` (`other_engine: true`) instead of skipping it, and marks it to follow.
+- A conversation already switched by hand (a later segment) keeps the agent it was switched to.
 
 ## Editing and inheritance
 
@@ -579,7 +601,10 @@ conversation that answers the questions asked there ([meeting-minutes.md](meetin
 Before #7980 the minutes ran as `kb.compress`, together with translation, titles and knowledge organization, and the room on
 the main chat's launcher and model, so moving either one meant moving the rest with it. Each is now a purpose set apart
 from its category like Lark /agent and the AI twin: a record and revision of its own, sparse `provider`, `model` and
-`effort`, empty = follow the category (including later changes there), and one step back to following it.
+`effort`, empty = follow the category (including later changes there), and one step back to following it. For
+`meeting.room`, when `effort` is left empty, its inherited default effort is `low` (visible in Model settings) whenever
+the inherited model supports `low` effort, so live in-meeting answers stay responsive while explicit overrides still win
+and models that take no effort keep effort empty.
 
 | | Meeting minutes | In-meeting conversation |
 | --- | --- | --- |
