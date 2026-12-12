@@ -20,16 +20,45 @@ type KBHistory struct {
 
 // KBHistoryMedia says whether a source's history pages may download and store their attachments. The zero value is
 // unset, which keeps the connector's capability, as before the setting existed; "on" is the same. Only "off" skips
-// every history image and attachment fetch for the source, so a value outside the set never turns them off.
+// every history image and attachment fetch for the source. #30028 shipped the setting as a JSON boolean, so a
+// manager.json written then may say true or false: those still read as "on" and "off", and it is written as the string.
 type KBHistoryMedia string
 
 const (
-	KBHistoryMediaOn  KBHistoryMedia = "on"
-	KBHistoryMediaOff KBHistoryMedia = "off"
+	KBHistoryMediaUnset KBHistoryMedia = ""
+	KBHistoryMediaOn    KBHistoryMedia = "on"
+	KBHistoryMediaOff   KBHistoryMedia = "off"
 )
 
 // Allows reports whether the setting lets the source fetch history attachments: every value but "off" does.
 func (m KBHistoryMedia) Allows() bool { return m != KBHistoryMediaOff }
+
+// MarshalJSON writes "on" or "off" (null when unset; a struct field omits it then).
+func (m KBHistoryMedia) MarshalJSON() ([]byte, error) {
+	switch m {
+	case KBHistoryMediaOn, KBHistoryMediaOff:
+		return json.Marshal(string(m))
+	case KBHistoryMediaUnset:
+		return []byte("null"), nil
+	}
+	return nil, fmt.Errorf("kb.history media %q", string(m))
+}
+
+// UnmarshalJSON reads "on" or "off", the boolean #30028 wrote (true is "on", false is "off"), or null for unset;
+// anything else is refused, as the boolean field refused it.
+func (m *KBHistoryMedia) UnmarshalJSON(b []byte) error {
+	switch string(bytes.TrimSpace(b)) {
+	case `"on"`, "true":
+		*m = KBHistoryMediaOn
+	case `"off"`, "false":
+		*m = KBHistoryMediaOff
+	case "null":
+		*m = KBHistoryMediaUnset
+	default:
+		return fmt.Errorf("media: want \"on\" or \"off\", got %s", b)
+	}
+	return nil
+}
 
 // KBHistorySource is one connector's entry in kb.history.sources: its pacing profile and overrides. Every range is
 // [least, most], drawn afresh each time; a field left out keeps the profile's.
