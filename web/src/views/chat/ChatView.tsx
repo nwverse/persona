@@ -2633,6 +2633,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const composerAction = useComposerAction(slotPage);
   const chatBar = useChatBar(slotPage);
   const [stageEl, setStageEl] = useState<HTMLDivElement | null>(null);
+  // a live call's avatar beside the conversation, or over it with the dock floating on top (VoiceAvatarStage.tsx)
+  const [stageSide, setStageSide] = useState<HTMLDivElement | null>(null);
+  const [stageCover, setStageCover] = useState<HTMLDivElement | null>(null);
   // a module's bar in the composer's place (a live voice call): the composer and the Assistant's action rows give way
   const takeover = chatBar.taken;
   // Ctrl/⌘+Enter in the box: the queue panel's Send now (QueuePanel.tsx), after the message is queued
@@ -4383,8 +4386,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     setScrollTop(sc, sc.scrollHeight);
   }, [setScrollTop]);
   const stageHost = useMemo(
-    () => ({ host: stageEl, visible: view === "chat", compact: stageCompact, syncScroll: syncStageScroll }),
-    [stageEl, view, stageCompact, syncStageScroll],
+    () => ({ host: stageEl, side: stageSide, cover: stageCover, visible: view === "chat", compact: stageCompact, narrow: compactDock, syncScroll: syncStageScroll }),
+    [stageEl, stageSide, stageCover, view, stageCompact, compactDock, syncStageScroll],
   );
 
   const page = (
@@ -4466,6 +4469,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       <div data-chat-pane className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <ChatStageContext.Provider value={stageHost}>
       <ViewLayer bare={!switchable} on={view === "chat"} from="start">
+      {/* the conversation, and beside it the column a module's stage may take (a live call's avatar, Side by side); over
+          it the stage's cover, under which only the dock stays (styles.css [data-chat-call]) */}
+      <div data-chat-call className="relative flex min-h-0 min-w-0 flex-1">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {/* what a stopped agent said of its own work, above the transcript and not part of it (#3612) */}
       {closeoutShown && session && (
         <Suspense fallback={null}>
@@ -4994,6 +5001,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         )}
         </ComposerLayout.Provider>
         </div>
+      </div>
+      </div>
+      <div ref={setStageSide} data-chat-stage-side className="flex min-h-0 shrink-0 empty:hidden" />
+      <div ref={setStageCover} data-chat-stage-cover className="absolute inset-0 z-20 empty:hidden" />
       </div>
       </ViewLayer>
       </ChatStageContext.Provider>
