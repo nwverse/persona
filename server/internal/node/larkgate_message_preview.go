@@ -37,7 +37,7 @@ func larkPreviewVerdictEligible(v larkVerdict) bool {
 }
 
 func larkPreviewEnabled(cfg proto.AssistantLark) bool {
-	return cfg.ApprovalInlinePreview == nil || *cfg.ApprovalInlinePreview
+	return cfg.ApprovalInlinePreview.Shown()
 }
 
 func larkPreviewMaxRunes(cfg proto.AssistantLark) int {
