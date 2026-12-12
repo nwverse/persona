@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { isHubPageHidden, parseHiddenHubPages } from '../entry/src/main/ets/core/HubModules.ts';
 import {
   arrangeHarmonyNavigationPages,
   buildNavigationPutPayload,
@@ -46,4 +47,47 @@ test('Saving mixed aliases deduplicates pages and keeps the assignment under the
     pages: { ...web, order: [...web.order, 'schedules', 'knowledge'], assign: { ...web.assign, knowledge: '' } }
   });
   assert.deepEqual(buildNavigationPutPayload({ pages: readSidebarPages(merged.pages) }).pages, web);
+});
+
+test('Omission removes main, grouped and More entries without changing their saved placements', () => {
+  const pages = readSidebarPages(fixture.web);
+  const available = ['p:notes/index', ...spaces];
+  const project = omitted => arrangeHarmonyNavigationPages(available, pages, new Set(), omitted);
+  const original = project([]);
+  assert.deepEqual(project(['schedules', 'p:notes/index', 'kb', 'settings']), {
+    shownSpaces: ['overview', 'settings'], hiddenSpaces: [], orderedCanonicalKeys: ['home', 'settings']
+  });
+  assert.deepEqual(project([]), original);
+  assert.deepEqual(buildNavigationPutPayload({ pages }).pages, fixture.web);
+});
+
+test('Navigation writes retain the independent mask and unknown fields, not unrelated preferences or assistant data', () => {
+  const future = { version: 2, hints: ['a', 'b'] };
+  const merged = mergeNavigationRecord({ main: 'chat', leaders: ['chat'] }, {
+    start: 'knowledge', pages: fixture.web, overview: [], tabs: ['inbox'], future,
+    sidebar_omitted: ['knowledge', 'kb', 'schedules', 'settings', 'p:notes/index', 'future-page']
+  });
+  const expected = ['kb', 'routines', 'p:notes/index', 'future-page'];
+  assert.deepEqual(merged.sidebar_omitted, expected);
+  const partial = mergeNavigationRecord(merged, { type: 'navigation', start: 'inbox', conversations: [{ id: 'chat' }] });
+  assert.equal(Object.hasOwn(partial, 'conversations'), false);
+  assert.deepEqual(buildNavigationPutPayload({ pages: readSidebarPages(partial.pages) }, partial), {
+    pages: fixture.web, sidebar_omitted: expected, future
+  });
+  assert.deepEqual(mergeNavigationRecord(partial, { sidebar_omitted: null }).sidebar_omitted, expected);
+  const cleared = mergeNavigationRecord(partial, { sidebar_omitted: [] });
+  assert.deepEqual(buildNavigationPutPayload({ start: '' }, cleared), { start: '', sidebar_omitted: [], future });
+  assert.deepEqual(buildNavigationPutPayload({ start: '' }, {}), { start: '' });
+});
+
+test('Sidebar omission never enters legacy access checks, including startup and extension links', () => {
+  const record = { pages: { hidden: ['health'] }, sidebar_omitted: ['inbox', 'todos', 'kb', 'p:notes/index'] };
+  const config = JSON.stringify(record);
+  const hidden = parseHiddenHubPages(config);
+  assert.deepEqual([...hidden], ['health']);
+  for (const key of ['inbox', 'todo', 'knowledge', 'p:notes/index']) {
+    assert.equal(isHubPageHidden(key, config), false);
+    assert.equal(isCanonicalPageHidden(key, readSidebarPages(record.pages), hidden), false);
+  }
+  assert.equal(isHubPageHidden('health', config), true);
 });
