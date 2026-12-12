@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -173,37 +172,20 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 
 // runParkWatchCheck executes once through the same capability and node path as polling. It never runs on the hub.
 func (s *Service) runParkWatchCheck(ctx context.Context, w *parkWatch) (proto.RoutineCheckResult, error) {
-	cctx, cancel := context.WithTimeout(ctx, time.Duration(w.Timeout+3)*time.Second)
-	defer cancel()
-	call := s.call
 	if s.devs != nil {
-		call = s.nodeCall
+		if err := routinecheck.RequireWatchCapabilities(w, s.physicalDevices()); err != nil {
+			return proto.RoutineCheckResult{}, err
+		}
+		return routinecheck.RunWatch(ctx, w, s.nodeCall)
 	}
-	var result proto.RoutineCheckResult
-	if s.devs != nil {
-		nodes, announced := s.physicalDevices().(nodeAnnouncer)
-		if !announced || !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatch) {
-			return result, errWatchUnavailable
-		}
-		if (w.Trigger == "match_any" || w.Trigger == "match_regex") && !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatchPatterns) {
-			return result, fmt.Errorf("%w: upgrade the node for %s", errWatchUnavailable, w.Trigger)
-		}
-		if strings.Contains(w.Command, ">") && !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatchSinkRedirects) {
-			return result, fmt.Errorf("%w: upgrade the node for watch output redirection", errWatchUnavailable)
-		}
-	}
-	err := call(cctx, w.Machine, proto.MethodWatchCheck, proto.RoutineCheckParams{Command: w.Command, Timeout: w.Timeout, Match: w.Match, MatchAny: w.MatchAny, MatchRegex: w.MatchRegex}, &result)
-	return result, err
+	return routinecheck.RunWatch(ctx, w, s.call)
 }
 
 // preflightParkWatch proves that an approved command is runnable before the task is parked. A condition already
 // satisfied by an exit_code predicate is valid; match/changed require a zero exit and parsers never count as observations.
 func (s *Service) preflightParkWatch(ctx context.Context, w *parkWatch) error {
 	result, err := s.runParkWatchCheck(ctx, w)
-	if err := parkwatch.Preflight(w.Trigger, result, err); err != nil {
-		return err
-	}
-	return nil
+	return parkwatch.Preflight(w.Trigger, result, err)
 }
 
 // approveParkWatchOrRecheck turns a validated watch into a timed external wait only when a new approval is needed.
@@ -495,23 +477,11 @@ func sameWatchRound(a, b time.Time) bool {
 	return !a.IsZero() && a.Truncate(time.Microsecond).Equal(b.Truncate(time.Microsecond))
 }
 
-// Approval authorizes only the exact command/computer. It never parks a task on its own. Scope, Requester, Reviewer and
-// TodoID are set on a card that goes to an internal reviewer first; WhyOwner only on the older owner card.
-type parkWatchPermission struct {
-	WhyOwner  string `json:"why_owner,omitempty"`
-	Machine   string `json:"machine"`
-	Command   string `json:"command"`
-	Scope     string `json:"scope,omitempty"`
-	Requester string `json:"requester,omitempty"`
-	Reviewer  string `json:"reviewer,omitempty"`
-	TodoID    string `json:"todo_id,omitempty"`
-}
+type parkWatchPermission = routinecheck.WatchPermission
 
-// The two scopes of a reviewed watch command: a read-only query the internal reviewer may approve, or a command only
-// the owner approves (the reviewer may still decline it, or escalate it).
 const (
-	parkWatchScopeReviewer = "reviewer"
-	parkWatchScopeOwner    = "owner"
+	parkWatchScopeReviewer = routinecheck.WatchScopeReviewer
+	parkWatchScopeOwner    = routinecheck.WatchScopeOwner
 )
 
 // recordParkWatchPermission keeps the approval of the exact computer and command: the owner's own allow, or the internal
@@ -525,7 +495,7 @@ func (s *Service) recordParkWatchPermission(ctx context.Context, ix proto.Intera
 	if json.Unmarshal(ix.ToolInput, &input) != nil || input.Machine == "" || input.Command == "" {
 		return errors.New("invalid watch approval binding")
 	}
-	if !r.UserAllowed() && !parkWatchReviewerAllowed(ix, input, r) {
+	if !r.UserAllowed() && !input.ReviewerAllowed(ix, r) {
 		return nil
 	}
 	st, ok := s.store().(parkWatchStore)
@@ -533,11 +503,4 @@ func (s *Service) recordParkWatchPermission(ctx context.Context, ix proto.Intera
 		return errors.New("watch approval requires durable storage")
 	}
 	return st.ApproveParkWatch(ctx, input.Machine, input.Command, ix.ID, time.Now().UTC())
-}
-
-// parkWatchReviewerAllowed is the internal reviewer's allow of a read-only query on its own card.
-func parkWatchReviewerAllowed(ix proto.Interaction, input parkWatchPermission, r proto.Resolution) bool {
-	return r.AnsweredBy == proto.AnsweredByAssistant && r.Allow != nil && *r.Allow && !r.Late && !r.Dismiss && !r.Cancel &&
-		!ix.DecisionClass.Valid() && input.Scope == parkWatchScopeReviewer && input.Reviewer != "" &&
-		input.Requester == ix.SessionID && input.Reviewer != input.Requester
 }
