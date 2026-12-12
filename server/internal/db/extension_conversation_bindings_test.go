@@ -168,7 +168,11 @@ func TestExtensionBindingIsolationAndDisable(t *testing.T) {
 	if err := store.InvalidateExtensionInstallation(ctx, key.ExtensionInstallation); err != nil {
 		t.Fatal(err)
 	}
-	readBinding(t, store, key, "invalidated", assistantwire.SessionRef{})
+	invalidated := readBinding(t, store, key, "invalidated", assistantwire.SessionRef{})
+	var revoked bool
+	if err := store.pool.QueryRow(ctx, `SELECT installation_revoked FROM extension_conversation_bindings WHERE revision=$1`, invalidated.Revision).Scan(&revoked); err != nil || !revoked {
+		t.Fatalf("installation revocation treated as object deletion: %v", err)
+	}
 	readBinding(t, store, other, "active", second)
 }
 

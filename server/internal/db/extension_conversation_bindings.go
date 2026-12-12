@@ -94,7 +94,7 @@ func (store *DB) InvalidateExtensionConversation(ctx context.Context, key Extens
 }
 
 func (store *DB) InvalidateExtensionInstallation(ctx context.Context, installation ExtensionInstallation) error {
-	_, err := store.pool.Exec(ctx, `UPDATE extension_conversation_bindings SET status='invalidated', revision=DEFAULT, updated_at=now()
+	_, err := store.pool.Exec(ctx, `UPDATE extension_conversation_bindings SET status='invalidated', installation_revoked=true, revision=DEFAULT, updated_at=now()
 		WHERE `+extensionBindingInstallation+` AND status='active'`, installation.OwnerScope, installation.ManagerScope,
 		installation.InstallationScope, installation.ExtensionID)
 	return err
