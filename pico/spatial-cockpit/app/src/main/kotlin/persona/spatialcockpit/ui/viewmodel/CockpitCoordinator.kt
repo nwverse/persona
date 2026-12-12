@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -95,6 +96,10 @@ class CockpitCoordinator private constructor() {
 
     private val _isOrbVolumeOpen = MutableStateFlow(false)
     val isOrbVolumeOpen: StateFlow<Boolean> = _isOrbVolumeOpen.asStateFlow()
+
+    /** True while the overview window is minimized so the MR stage around the person is not hidden behind it. */
+    @Volatile
+    var overviewMinimizedForStage: Boolean = false
 
     private val _isSpatialAudioEnabled = MutableStateFlow(true)
     val isSpatialAudioEnabled: StateFlow<Boolean> = _isSpatialAudioEnabled.asStateFlow()
@@ -278,6 +283,10 @@ class CockpitCoordinator private constructor() {
         }
     }
 
+    fun reportStageUnavailable() {
+        _lastActionBanner.value = UiText.of(TextKey.BANNER_STAGE_UNAVAILABLE)
+    }
+
     fun markAgentWindowOpened(agentId: String) {
         _openAgentWindowIds.value = _openAgentWindowIds.value + agentId
     }
@@ -288,11 +297,29 @@ class CockpitCoordinator private constructor() {
 
     fun markOrbVolumeOpen(open: Boolean) {
         _isOrbVolumeOpen.value = open
+        if (open) _orbVolumeClosing.value = false
+    }
+
+    private val _orbVolumeClosing = MutableStateFlow(false)
+    /** True just before the orb volume closes: its name plates (attachment windows) leave first, or they leak. */
+    val orbVolumeClosing: StateFlow<Boolean> = _orbVolumeClosing.asStateFlow()
+
+    /** Takes the volume's name plates out of the scene, waits for them to detach, then runs [close]. */
+    fun closeOrbVolume(close: () -> Unit) {
+        _orbVolumeClosing.value = true
+        scope.launch {
+            delay(ATTACHMENT_DETACH_MS)
+            markOrbVolumeOpen(false)
+            close()
+        }
     }
 
     companion object {
         /** The demo opens looking at Cipher-DB, the Agent that is already waiting. */
         private const val INITIAL_YAW_DEG = 26f
+
+        /** A few frames at 72-90 Hz: long enough for attachment windows to detach, short enough to feel immediate. */
+        private const val ATTACHMENT_DETACH_MS = 120L
 
         val instance: CockpitCoordinator by lazy { CockpitCoordinator() }
 

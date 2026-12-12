@@ -17,6 +17,8 @@ import com.pico.spatial.ui.foundation.dsl.WindowContainerSize
 import com.pico.spatial.ui.foundation.dsl.WorldScale
 import com.pico.spatial.ui.platform.resize.ContainerResizeType
 
+/** The manifest id of the default window container (pico.spatial.windowcontainer.id). */
+const val MAIN_WINDOW_ID = "Default"
 const val CONTAINER_AGENT_WINDOW_ID = "agent_window"
 const val CONTAINER_ORB_VOLUME_ID = "orb_radar_volume"
 const val STAGE_MR_COMMAND_ID = "mr_command_stage"

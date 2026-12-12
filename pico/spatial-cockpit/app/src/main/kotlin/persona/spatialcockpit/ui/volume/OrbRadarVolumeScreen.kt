@@ -1,5 +1,6 @@
 package persona.spatialcockpit.ui.volume
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -13,6 +14,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -21,7 +24,7 @@ import androidx.compose.ui.unit.sp
 import persona.spatialcockpit.R
 import persona.spatialcockpit.spatial.ecs.AgentOrbConstellationView
 import persona.spatialcockpit.ui.components.SpatialPalette
-import persona.spatialcockpit.ui.components.tonalButtonColors
+import persona.spatialcockpit.ui.components.toolbarButtonColors
 import persona.spatialcockpit.ui.viewmodel.CockpitCoordinator
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
@@ -40,6 +43,7 @@ fun WindowContainerScope.OrbRadarVolumeScreen(
     val gazeMatch by coordinator.gazeMatch.collectAsState()
     val isAmbientOn by coordinator.isAmbientAudioEnabled.collectAsState()
     val isSpatialAudioOn by coordinator.isSpatialAudioEnabled.collectAsState()
+    val closing by coordinator.orbVolumeClosing.collectAsState()
 
     LaunchedEffect(Unit) {
         // The system can restore this volume on its own; the coordinator start is idempotent.
@@ -57,7 +61,8 @@ fun WindowContainerScope.OrbRadarVolumeScreen(
         AgentOrbConstellationView(
             isFullStage = false,
             coordinator = coordinator,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.fillMaxSize(),
+            showAttachments = !closing
         )
 
         Toolbar(cornerSize = 28.dp) {
@@ -71,13 +76,19 @@ fun WindowContainerScope.OrbRadarVolumeScreen(
                         ?: stringResource(R.string.ui_volume_hint),
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = SpatialPalette.TextPrimary
+                    color = SpatialPalette.TextPrimary,
+                    maxLines = 1,
+                    // White on the toolbar's light glass is unreadable; the label gets the same slate as the buttons.
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(SpatialPalette.HitMin / 2))
+                        .background(SpatialPalette.NeutralFill)
+                        .padding(horizontal = 18.dp, vertical = 12.dp)
                 )
                 // Ambient sound follows the spatial-audio master switch, so the toggle is off while that is off.
                 Button(
                     modifier = Modifier.heightIn(min = SpatialPalette.HitMin).spatialHoverEffect(),
                     enabled = isSpatialAudioOn,
-                    colors = tonalButtonColors(if (isAmbientOn) SpatialPalette.CyanRunning else SpatialPalette.TextSecondary),
+                    colors = toolbarButtonColors(if (isAmbientOn) SpatialPalette.CyanRunning else SpatialPalette.TextSecondary),
                     onClick = { coordinator.toggleAmbientAudio(!isAmbientOn) }
                 ) {
                     Text(
@@ -102,8 +113,7 @@ fun WindowContainerScope.OrbRadarVolumeScreen(
                         contentColor = Color.White
                     ),
                     onClick = {
-                        coordinator.markOrbVolumeOpen(false)
-                        spatialNavigator.closeWindowContainer()
+                        coordinator.closeOrbVolume { spatialNavigator.closeWindowContainer() }
                     }
                 ) {
                     Text(stringResource(R.string.ui_close_orb_volume), fontSize = 16.sp)

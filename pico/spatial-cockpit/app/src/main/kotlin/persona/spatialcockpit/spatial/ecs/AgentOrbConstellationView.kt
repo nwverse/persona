@@ -32,7 +32,9 @@ import persona.spatialcockpit.ui.components.StatusOrbDot
 import persona.spatialcockpit.ui.components.resolve
 import persona.spatialcockpit.ui.viewmodel.CockpitCoordinator
 import com.pico.spatial.core.ecs.CollisionComponent
+import com.pico.spatial.core.ecs.AnchorComponent
 import com.pico.spatial.core.ecs.Entity
+import com.pico.spatial.core.ecs.anchor.AnchorTarget
 import com.pico.spatial.core.ecs.InteractableComponent
 import com.pico.spatial.core.ecs.ModelEntity
 import com.pico.spatial.core.ecs.PointLightComponent
@@ -100,7 +102,11 @@ private object OrbPulseSystemRegistry {
 fun AgentOrbConstellationView(
     isFullStage: Boolean,
     coordinator: CockpitCoordinator = CockpitCoordinator.instance,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /** False just before the container closes, so its attachment windows are detached first. */
+    showAttachments: Boolean = true,
+    /** Controls shown in the scene below the orbs; the MR stage has no window, so they travel with the constellation. */
+    stagePanel: (@Composable () -> Unit)? = null
 ) {
     val context = LocalContext.current
     val agents by coordinator.agentsFlow.collectAsState()
@@ -173,7 +179,18 @@ fun AgentOrbConstellationView(
                 )
             },
         initial = { content, attachments ->
+            if (isFullStage) {
+                // Stage coordinates start on the floor, but the slots are around the head ("above eye level"):
+                // pin the constellation to where the head is when the stage opens, so the orbs surround the person.
+                rootEntity.components.set(
+                    AnchorComponent(AnchorTarget.createCameraTarget(), AnchorComponent.TrackingMode.ONCE)
+                )
+            }
             content.addEntity(rootEntity)
+            attachments.entity(STAGE_PANEL_ID)?.apply {
+                components[TransformComponent::class.java]?.position = Vector3(0f, STAGE_PANEL_Y, STAGE_PANEL_Z)
+                rootEntity.addChild(this)
+            }
             rootEntity.addChild(ambientEntity)
             coordinator.audioEngine.bindAmbientEntity(audioOwner, ambientEntity)
 
@@ -340,12 +357,15 @@ fun AgentOrbConstellationView(
             }
         },
         attachments = {
-            agents.forEach { agent ->
-                AttachmentPanel(id = "orb_tag_${agent.id}") {
-                    OrbFloatingTag(
-                        agent = agent,
-                        isGazed = gazeMatch?.agentId == agent.id
-                    )
+            if (showAttachments) {
+                stagePanel?.let { panel -> AttachmentPanel(id = STAGE_PANEL_ID) { panel() } }
+                agents.forEach { agent ->
+                    AttachmentPanel(id = "orb_tag_${agent.id}") {
+                        OrbFloatingTag(
+                            agent = agent,
+                            isGazed = gazeMatch?.agentId == agent.id
+                        )
+                    }
                 }
             }
         }
@@ -388,3 +408,9 @@ private fun OrbFloatingTag(agent: AgentSession, isGazed: Boolean) {
         )
     }
 }
+
+private const val STAGE_PANEL_ID = "stage_panel"
+
+/** Below eye level and a little closer than the orbs (1.35-1.44 m), so it reads as a desk in front of the person. */
+private const val STAGE_PANEL_Y = -0.30f
+private const val STAGE_PANEL_Z = -0.95f

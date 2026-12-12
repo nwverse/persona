@@ -1,6 +1,7 @@
 package persona.spatialcockpit.ui.overview
 
 import android.os.Bundle
+import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -80,6 +81,7 @@ import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import com.pico.spatial.ui.platform.Material
 import com.pico.spatial.ui.platform.ViewPoint
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
+import com.pico.spatial.ui.platform.containers.OpenStageResult
 import com.pico.spatial.ui.platform.containers.StageStyle
 import kotlinx.coroutines.launch
 
@@ -280,8 +282,9 @@ fun OverviewCockpitScreen(
                     colors = toolbarButtonColors(orbAccent),
                     onClick = {
                         if (isOrbVolumeOpen) {
-                            spatialNavigator.closeWindowContainer(CONTAINER_ORB_VOLUME_ID, TAG_ORB_VOLUME_MAIN)
-                            coordinator.markOrbVolumeOpen(false)
+                            coordinator.closeOrbVolume {
+                                spatialNavigator.closeWindowContainer(CONTAINER_ORB_VOLUME_ID, TAG_ORB_VOLUME_MAIN)
+                            }
                         } else {
                             spatialNavigator.openWindowContainer(
                                 CONTAINER_ORB_VOLUME_ID,
@@ -320,10 +323,19 @@ fun OverviewCockpitScreen(
                     ),
                     onClick = {
                         coroutineScope.launch {
-                            spatialNavigator.openStage(
+                            val result = spatialNavigator.openStage(
                                 id = STAGE_MR_COMMAND_ID,
                                 style = StageStyle.Mixed
                             )
+                            Log.i("SpatialCockpit", "openStage($STAGE_MR_COMMAND_ID) -> $result")
+                            // A refused stage (another app holds the space, or the system says no) must not look like a dead button.
+                            if (result is OpenStageResult.Allowed) {
+                                // The orbs stand 1.35-1.44 m around the person, behind this window: step aside while the stage is
+                                // open. The stage brings the window back when it closes (this window is stopped meanwhile).
+                                coordinator.overviewMinimizedForStage = spatialNavigator.minimizeWindowContainer()
+                            } else {
+                                coordinator.reportStageUnavailable()
+                            }
                         }
                     }
                 ) {

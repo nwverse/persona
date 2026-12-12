@@ -98,6 +98,7 @@ enum class TextKey {
     BANNER_GATEWAY_HTTP,
     BANNER_GATEWAY_HTTP_NOT_CONNECTED,
     BANNER_GATEWAY_MOCK,
+    BANNER_STAGE_UNAVAILABLE,
     BANNER_HIGH_RISK_NEEDS_CONFIRM,
 
     // Voice capture and tracking status.

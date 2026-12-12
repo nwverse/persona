@@ -55,6 +55,7 @@
     <string name="cockpit_banner_gateway_http">Persona サーバー接続プレビューに切り替えました（%1$s）。</string>
     <string name="cockpit_banner_gateway_http_not_connected">Persona サーバーに切り替えました：このビルドにはまだサーバーが設定されていません。</string>
     <string name="cockpit_banner_gateway_mock">内蔵デモに戻しました。</string>
+    <string name="cockpit_banner_stage_unavailable">MR 指揮ステージを今は開けません。ほかの没入型アプリを閉じてから、もう一度お試しください。</string>
     <string name="cockpit_banner_high_risk_needs_confirm">%1$s が高リスクの操作（%2$s）を求めています。許可ボタン、音声、または注視とピンチで確定してください。</string>
     <string name="cockpit_voice_idle">マイクかサンプルコマンドをタップして Agent に指示</string>
     <string name="cockpit_voice_no_permission">マイクへのアクセスがオフです。下のサンプルコマンドは使えます。</string>
