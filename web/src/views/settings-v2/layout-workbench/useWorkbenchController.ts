@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { t } from "../../../i18n";
 import { getOverviewPrefs, saveOverview } from "../../../lib/overview-cards";
 import { resetSidebarPrefs } from "../../../lib/sidebar-pages";
@@ -14,42 +14,55 @@ import { OVERVIEW_SECTION_BY_PLACEMENT_ID, type WorkbenchRegionDef } from "../in
 import {
   buildAdoptAndReorderOps,
   buildAdoptEntryOps,
-  buildCopyScopeBatch,
+  buildEntryDestinationOps,
+  buildEntryVariantOps,
   buildOverviewMovePrefs,
   buildOverviewResetPrefs,
   buildOverviewStepPrefs,
   buildOverviewVisibilityPrefs,
   buildReorderOps,
+  buildResetEntryOps,
   buildResetRegionOps,
   buildSetVariantOp,
+  type ComposerDestination,
   type ResolvedSavedPromptPlacement,
   type ResolvedWorkbenchItem,
   type ResolvedWorkbenchRegion,
 } from "../interface-layout-model";
 import { reorderableOrderOf } from "./projection";
-import { useWorkbenchLayout } from "./useWorkbenchLayout";
+import { planCopyScopeDiff, type CopyScopeDiffPlan } from "./scope-diff";
+import { useWorkbenchLayout, type PendingPublicPreview } from "./useWorkbenchLayout";
 import { scopeLabelFor, useWorkbenchNavigation, type InterfaceLayoutPageProps } from "./useWorkbenchNavigation";
 import { useWorkbenchPersistence } from "./useWorkbenchPersistence";
 import { useWorkbenchRestore } from "./useWorkbenchRestore";
 import { useWorkbenchSidebar } from "./useWorkbenchSidebar";
 
 export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
+  const [pendingPreview, setPendingPreview] = useState<PendingPublicPreview | null>(null);
   const navigation = useWorkbenchNavigation(props);
-  const layout = useWorkbenchLayout(navigation);
-  const persistence = useWorkbenchPersistence(layout);
+  const layout = useWorkbenchLayout(navigation, pendingPreview);
+  const persistence = useWorkbenchPersistence(layout, setPendingPreview);
   const sidebar = useWorkbenchSidebar(layout.sidebarPrefs, persistence.applyLocalEdit);
   const restore = useWorkbenchRestore(layout, persistence, navigation.toolbar);
   const {
-    snapshot, privateSnapshot, effectiveScope, resolvedRegions, privateResolved, publicWritable, privateWritable,
+    snapshot, displaySnapshot, privateSnapshot, effectiveScope, resolvedRegions, privateResolved, publicWritable, privateWritable,
   } = layout;
   const { runPlacementPatch, runPrivatePlacementPatch, applyLocalEdit, saving, privateSaving } = persistence;
   const { restoringAll, restoringHistoryId } = restore;
   const { closeMenu, setConfirmClearHistory } = navigation.toolbar;
+  const { pendingCopyTarget, setPendingCopyTarget } = navigation;
   const restoring = restoringAll || restoringHistoryId !== null;
   const canWritePlacements = publicWritable && !saving && !restoring;
   const canWritePrivate = privateWritable && !privateSaving && !restoring;
   const canResetRegion = ({ region, modified }: ResolvedWorkbenchRegion) =>
     modified && (region.owner === "navigation" || canWritePlacements);
+  const canResetEntry = (region: WorkbenchRegionDef, entry: ResolvedWorkbenchItem) =>
+    Boolean(
+      canWritePlacements &&
+      displaySnapshot &&
+      entry.overridden &&
+      buildResetEntryOps(uIPlacementRegionID(region.id), uIPlacementID(entry.item.id), displaySnapshot, effectiveScope).length > 0,
+    );
 
   const handleVisibilityChange = useCallback(
     (region: WorkbenchRegionDef, entry: ResolvedWorkbenchItem, visibility: UIPlacementVisibility) => {
@@ -63,6 +76,38 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       void runPlacementPatch([{ op: "set_visibility", target: { region_id, id }, visibility }]);
     },
     [runPlacementPatch, snapshot],
+  );
+
+  const handleEntryDestinationChange = useCallback(
+    (region: WorkbenchRegionDef, entry: ResolvedWorkbenchItem, destination: ComposerDestination) => {
+      if (!snapshot) return;
+      const ops = buildEntryDestinationOps(snapshot, uIPlacementRegionID(region.id), entry, destination, effectiveScope);
+      if (!ops.length) return;
+      void runPlacementPatch(ops);
+    },
+    [effectiveScope, runPlacementPatch, snapshot],
+  );
+
+  const handleEntryVariantChange = useCallback(
+    (region: WorkbenchRegionDef, entry: ResolvedWorkbenchItem, variantId: string) => {
+      if (!snapshot) return;
+      const ops = buildEntryVariantOps(snapshot, uIPlacementRegionID(region.id), entry, variantId);
+      if (!ops.length) return;
+      void runPlacementPatch(ops);
+    },
+    [runPlacementPatch, snapshot],
+  );
+
+  const handleResetEntry = useCallback(
+    (region: WorkbenchRegionDef, entry: ResolvedWorkbenchItem) => {
+      if (!snapshot) return;
+      const ops = buildResetEntryOps(uIPlacementRegionID(region.id), uIPlacementID(entry.item.id), snapshot, effectiveScope);
+      if (!ops.length) return;
+      void runPlacementPatch(ops, {
+        successToast: t("settings-ui-layout.reset_entry_done", { item: t(entry.item.titleKey) }),
+      });
+    },
+    [effectiveScope, runPlacementPatch, snapshot],
   );
 
   const handleReorder = useCallback(
@@ -174,22 +219,43 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     [effectiveScope, applyLocalEdit, runPlacementPatch, snapshot],
   );
 
-  const handleCopyToScope = useCallback(
+  const copyDiffPlan = useMemo<CopyScopeDiffPlan | null>(() => {
+    if (!pendingCopyTarget || !snapshot) return null;
+    return planCopyScopeDiff(snapshot, resolvedRegions, effectiveScope, pendingCopyTarget);
+  }, [effectiveScope, pendingCopyTarget, resolvedRegions, snapshot]);
+
+  const handleRequestCopyToScope = useCallback(
     (targetScope: UIPlacementScope) => {
       closeMenu("copy");
-      if (!snapshot) return;
-      const batch = buildCopyScopeBatch(snapshot, resolvedRegions, effectiveScope, targetScope);
-      if (!batch.operations.length) {
-        toast(t("settings-ui-layout.copy_scope_noop", { target: scopeLabelFor(targetScope) }), "info");
-        return;
-      }
-      void runPlacementPatch(batch.operations, {
-        scope: batch.scope,
-        successToast: t("settings-ui-layout.copy_scope_done", { target: scopeLabelFor(targetScope) }),
-      });
+      if (!snapshot || targetScope === effectiveScope) return;
+      setPendingCopyTarget(targetScope);
     },
-    [closeMenu, effectiveScope, resolvedRegions, runPlacementPatch, snapshot],
+    [closeMenu, effectiveScope, setPendingCopyTarget, snapshot],
   );
+
+  const handleCancelCopyToScope = useCallback(() => {
+    setPendingCopyTarget(null);
+  }, [setPendingCopyTarget]);
+
+  const handleConfirmCopyToScope = useCallback(async () => {
+    if (!copyDiffPlan || !snapshot) return;
+    const { targetScope, operations } = copyDiffPlan;
+    if (!operations.length) {
+      setPendingCopyTarget(null);
+      toast(t("settings-ui-layout.copy_scope_noop", { target: scopeLabelFor(targetScope) }), "info");
+      return;
+    }
+    const result = await runPlacementPatch(operations, {
+      scope: targetScope,
+      successToast: t("settings-ui-layout.copy_scope_done", { target: scopeLabelFor(targetScope) }),
+    });
+    if (result?.status === "saved") {
+      setPendingCopyTarget(null);
+    }
+  }, [copyDiffPlan, runPlacementPatch, setPendingCopyTarget, snapshot]);
+
+  // Alias kept for direct controller callers; opens confirmation diff dialog first (#28869 Phase 12-5).
+  const handleCopyToScope = handleRequestCopyToScope;
 
   const handlePrivateVisibilityChange = useCallback(
     (entry: ResolvedSavedPromptPlacement, visibility: UIPlacementVisibility) => {
@@ -254,7 +320,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
   return {
     navigation, layout, sidebar, restore,
     status: {
-      canWritePlacements, canWritePrivate, canResetRegion,
+      canWritePlacements, canWritePrivate, canResetRegion, canResetEntry,
       canResetPrivate: canWritePrivate && privateResolved.modified,
       busy: saving || privateSaving || restoring,
       conflictNotice: persistence.conflictNotice,
@@ -271,8 +337,15 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
         setConfirmClearHistory(false);
       },
     },
+    copyDiff: {
+      plan: copyDiffPlan,
+      requestCopy: handleRequestCopyToScope,
+      cancelCopy: handleCancelCopyToScope,
+      confirmCopy: handleConfirmCopyToScope,
+    },
     edits: {
-      handleVisibilityChange, handleReorder, handleMoveItem, handleLimitChange, handleVariantChange,
+      handleVisibilityChange, handleEntryDestinationChange, handleEntryVariantChange, handleResetEntry,
+      handleReorder, handleMoveItem, handleLimitChange, handleVariantChange,
       handleOverviewVisibilityChange, handleOverviewReorder, handleOverviewMoveItem, handleResetRegion, handleCopyToScope,
       handlePrivateVisibilityChange, handlePrivateReorder, handlePrivateMoveItem, handleResetPrivateSavedPrompts,
     },

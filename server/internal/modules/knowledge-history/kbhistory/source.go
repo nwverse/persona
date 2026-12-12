@@ -285,9 +285,7 @@ func (d *historyDriver) stopAll(ctx context.Context, why historyReason) {
 	d.setStatus(d.source, func(st *SourceStatus) {
 		st.State = "stopped"
 		st.LastStop = &Event{At: now.UTC(), historyReason: why}
-		if d.pacer != nil {
-			st.Pace = d.paceState()
-		}
+		d.savePaceStates(st)
 	})
 	if d.notify != nil {
 		d.notify(ctx, d.source, why)
@@ -321,32 +319,40 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 		info.HistoryFill = status.HistoryFill
 		d.info.HistoryFill = status.HistoryFill
 	}
-	d.autoLocalProfile = src.Profile == "" && info.HistoryFill == "local"
-	d.profileFillChanged = false
+	d.localPaceUsed = status.LocalPace != nil || info.HistoryFill == "local"
+	d.dualTrack = false
 	// Do not clear RequeueDeferred or replace status.HistoryFill here: an interruption during the wait or
 	// state loading must leave the release evidence for the next round. They are committed only after
 	// every deferred chat below has been saved as running.
-	// The pace goes on where it was: a rest or pause that is not over yet is waited out first, whatever stopped the
-	// process meanwhile, and how slowly it reads, what it watches for and today's quiet periods carry over.
+	// Both tracks carry over their own saved state: remotePacer governs history_anchors, archive_media and
+	// non-local archive.history calls; localPacer governs archive.history only while fill is "local". A carried-over
+	// source-level pause ("paused", e.g. retry_after) applies to both tracks immediately, while a track-local rest or
+	// quiet period only holds back that track.
 	now := d.now()
-	d.pacer = newHistoryPacer(historyPaceForSource(src, info.HistoryFill), d.rng, d.zone, now, status.SlowUntil)
-	d.pacer.slowPending = status.SlowPending
+	d.remotePacer = newHistoryPacer(PaceFor(src), d.rng, d.zone, now, status.SlowUntil)
+	d.remotePacer.slowPending = status.SlowPending
 	if ps := status.Pace; ps != nil {
-		d.pacer.restore(*ps, now)
-		d.pausedSince = ps.PausedSince
+		d.remotePacer.restore(*ps, now)
+		if !ps.PausedSince.IsZero() {
+			d.pausedSince = ps.PausedSince
+		}
 	}
-	d.log(LogLine{Event: "start", historyReason: NewReason("start", "profile", d.pacer.pace.Profile)})
+	d.localPacer = newHistoryPacer(localPaceFor(src), d.rng, d.zone, now, status.SlowUntil)
+	d.localPacer.slowPending = status.SlowPending
+	if lps := status.LocalPace; lps != nil {
+		d.localPacer.restore(*lps, now)
+		if !lps.PausedSince.IsZero() && (d.pausedSince.IsZero() || lps.PausedSince.Before(d.pausedSince)) {
+			d.pausedSince = lps.PausedSince
+		}
+	}
+	d.log(LogLine{Event: "start", historyReason: NewReason("start", "profile", d.remotePacer.pace.Profile)})
 	d.setStatus(src.Name, func(st *SourceStatus) { st.State = "running"; st.Since = now.UTC() })
 	if err := d.beat(true); err != nil {
 		return err
 	}
-	if ps := status.Pace; ps != nil && ps.NotBefore.After(now) {
-		state := ps.Waiting
-		if state == "" {
-			state = "resting"
-		}
-		d.log(LogLine{Event: "rest", historyReason: NewReason("carried_over", "state", state)})
-		if err := d.wait(ctx, ps.NotBefore.Sub(now), state, historyReason{}); err != nil {
+	if pauseEnd := carriedPauseUntil(status, now); pauseEnd.After(now) {
+		d.log(LogLine{Event: "rest", historyReason: NewReason("carried_over", "state", "paused")})
+		if err := d.wait(ctx, nil, pauseEnd.Sub(now), "paused", historyReason{}); err != nil {
 			return err
 		}
 	}
@@ -390,9 +396,88 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 		}
 	}
 	d.rng.Shuffle(len(work), func(i, j int) { work[i], work[j] = work[j], work[i] })
+	defer func() { d.dualTrack = false }()
 	anchorTurn := false
-workLoop:
+	finishSearch := func() ([]historyWork, error) {
+		if err := d.addUnlisted(ctx, search.cache); err != nil {
+			return nil, err
+		}
+		if err := d.gate(ctx); err != nil {
+			return nil, err
+		}
+		// Reconcile the updated plan and checkpoints. Never release chats
+		// deferred during this run a second time.
+		search = nil
+		reloaded, _, err := d.sourceWork(ctx, e, anchors, false, "")
+		if err != nil {
+			return nil, err
+		}
+		d.rng.Shuffle(len(reloaded), func(i, j int) { reloaded[i], reloaded[j] = reloaded[j], reloaded[i] })
+		return reloaded, nil
+	}
 	for i := 0; len(work) > 0 || search != nil; {
+		// Dual-track scheduling: when local archive.history and remote anchor search run side by side, each track
+		// runs on its own pacer so remote rests/quiet periods never stall local reads, and local rests never stall
+		// remote anchor searches.
+		d.dualTrack = d.useLocalHistoryPace() && search != nil && len(work) > 0
+		if d.dualTrack {
+			now := d.now()
+			next, delay := nextHistoryWork(work, i, now)
+			remoteAt, remoteHold := d.preparePacer(d.remotePacer, now)
+			localAt, localHold := d.preparePacer(d.localPacer, now)
+			workAt, workHold, workWaitPacer := localAt, localHold, d.localPacer
+			if delay > 0 {
+				retryAt := now.Add(delay)
+				if workHold == "" || retryAt.After(workAt) {
+					workAt, workHold, workWaitPacer = retryAt, "retry_wait", nil
+				}
+			}
+			switch {
+			case workHold != "" && remoteHold != "":
+				if !workAt.After(remoteAt) {
+					if err := d.wait(ctx, workWaitPacer, workAt.Sub(now), workHold, historyReason{}); err != nil {
+						return err
+					}
+				} else {
+					if err := d.wait(ctx, d.remotePacer, remoteAt.Sub(now), remoteHold, historyReason{}); err != nil {
+						return err
+					}
+				}
+				continue
+			case remoteHold == "" && (workHold != "" || !remoteAt.After(now) || remoteAt.Before(workAt)):
+				if err := d.stepAnchors(ctx, search); err != nil {
+					return err
+				}
+				if search.cache.Done {
+					work, err = finishSearch()
+					if err != nil {
+						return err
+					}
+					i = 0
+				}
+				continue
+			default:
+				i = next
+				w := &work[i]
+				c, need, ok := d.chatNeed(ctx, w.chat.ID)
+				if !ok || !need.Read || !need.Whole {
+					work = append(work[:i], work[i+1:]...)
+					continue
+				}
+				w.chat, w.need = c, need
+				done, err := d.step(ctx, w, anchors)
+				if err != nil {
+					return err
+				}
+				if done {
+					work = append(work[:i], work[i+1:]...)
+					continue
+				}
+				i++
+				continue
+			}
+		}
+
 		// Retry deadlines are per chat. Even when every chat is waiting,
 		// deferred or finished, the source still owes the remaining search.
 		var next int
@@ -406,27 +491,17 @@ workLoop:
 			}
 			anchorTurn = false
 			if search.cache.Done {
-				if err := d.addUnlisted(ctx, search.cache); err != nil {
-					return err
-				}
-				if err := d.gate(ctx); err != nil {
-					return err
-				}
-				// Reconcile the updated plan and checkpoints. Never release chats
-				// deferred during this run a second time.
-				search = nil
-				work, _, err = d.sourceWork(ctx, e, anchors, false, "")
+				work, err = finishSearch()
 				if err != nil {
 					return err
 				}
-				d.rng.Shuffle(len(work), func(i, j int) { work[i], work[j] = work[j], work[i] })
 				i = 0
 			}
 			continue
 		}
 		if delay > 0 {
 			// Keep the lease and backup for this run. The normal gate checks STOP during the wait.
-			if err := d.wait(ctx, delay, "retry_wait", historyReason{}); err != nil {
+			if err := d.wait(ctx, nil, delay, "retry_wait", historyReason{}); err != nil {
 				return err
 			}
 			continue
@@ -435,7 +510,7 @@ workLoop:
 		w := &work[i]
 		pages := 1
 		if search == nil {
-			pages = d.pacer.switchPages()
+			pages = d.pagePacer().switchPages()
 		} else {
 			anchorTurn = true
 		}
@@ -460,15 +535,13 @@ workLoop:
 				break
 			}
 			w.chat, w.need = c, need
+			wasLocal := d.useLocalHistoryPace()
 			done, err := d.step(ctx, w, anchors)
 			if err != nil {
 				return err
 			}
 			gone = done
-			if d.profileFillChanged {
-				break workLoop
-			}
-			if w.retrying {
+			if w.retrying || d.useLocalHistoryPace() != wasLocal {
 				break
 			}
 		}
@@ -477,13 +550,6 @@ workLoop:
 			continue
 		}
 		i++
-	}
-	if d.profileFillChanged {
-		// The mode no longer matches the implicit fast profile. End this round without claiming the source is
-		// done; the next scheduler round starts with the new mode's slower profile.
-		d.log(LogLine{Event: "fill_changed", historyReason: NewReason("fill_changed")})
-		d.setStatus(src.Name, func(st *SourceStatus) { st.State = "idle"; st.Until = time.Time{} })
-		return nil
 	}
 	status = d.status(src.Name)
 	if n := status.DeferredChats; n > 0 {
@@ -499,6 +565,19 @@ workLoop:
 	d.log(LogLine{Event: "done"})
 	d.setStatus(src.Name, func(st *SourceStatus) { st.State = "done" })
 	return nil
+}
+
+// carriedPauseUntil returns the latest active source-level "paused" deadline persisted in status.json (e.g. a
+// source retry_after or transient pause), or zero if none applies. Pacer-local "resting" or "quiet" waits remain on
+// their own pacer so a remote quiet period never blocks local archive.history reads.
+func carriedPauseUntil(status SourceStatus, now time.Time) time.Time {
+	var end time.Time
+	for _, ps := range []*historyPaceState{status.Pace, status.LocalPace} {
+		if ps != nil && ps.Waiting == "paused" && ps.NotBefore.After(now) && ps.NotBefore.After(end) {
+			end = ps.NotBefore
+		}
+	}
+	return end
 }
 
 // sourceWork restores the queue and its status mirror from authoritative chat

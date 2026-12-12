@@ -37,8 +37,10 @@ type SourceStatus struct {
 	// start with the next call (the first after the resume).
 	SlowUntil   time.Time `json:"slow_until,omitzero"`
 	SlowPending bool      `json:"slow_pending,omitempty"`
-	// Pace is the pacer's state, so a restart goes on at the same pace (kbhistory/pace.go).
+	// Pace is the remote pacer's state, kept under "pace" for backward compatibility across restarts (kbhistory/pace.go).
 	Pace *historyPaceState `json:"pace,omitempty"`
+	// LocalPace is the local-read pacer's state for archive.history when history_fill is "local".
+	LocalPace *historyPaceState `json:"local_pace,omitempty"`
 	// HistoryFill is the read mode last reported by the source. A different value releases conversations deferred
 	// under the previous mode.
 	HistoryFill string `json:"history_fill,omitempty"`
@@ -96,14 +98,28 @@ type Event struct {
 	historyReason
 }
 
-// paceState is the pacer's state with the pause the driver counts, for status.json.
-func (d *historyDriver) paceState() *historyPaceState {
-	if d.pacer == nil {
+// paceStateOf snapshots one pacer with the driver's source-wide pause counter, for status.json.
+func (d *historyDriver) paceStateOf(pc *historyPacer) *historyPaceState {
+	if pc == nil {
 		return nil
 	}
-	ps := d.pacer.snapshot()
+	ps := pc.snapshot()
 	ps.PausedSince = d.pausedSince
 	return &ps
+}
+
+// savePaceStates copies the active remote and local pacer snapshots onto st.
+func (d *historyDriver) savePaceStates(st *SourceStatus) {
+	if d.remotePacer != nil {
+		st.Pace = d.paceStateOf(d.remotePacer)
+	}
+	if d.localPacer != nil && d.localPaceUsed {
+		st.LocalPace = d.paceStateOf(d.localPacer)
+	}
+}
+
+func (d *historyDriver) persistPaceStates() {
+	d.setStatus(d.source, func(st *SourceStatus) { d.savePaceStates(st) })
 }
 
 func historyStatusPath(data string) string { return filepath.Join(Dir(data), "status.json") }

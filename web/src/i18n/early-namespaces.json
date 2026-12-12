@@ -75,6 +75,7 @@
   "assistant-tasks.retry",
   "assistant-tasks.send_result_now",
   "chat-agent-status.agent_status_repository",
+  "chat-agent-status.item_context",
   "chat-attachedphotos.more",
   "chat-attachedphotos.photo",
   "chat-botmux.attachments",

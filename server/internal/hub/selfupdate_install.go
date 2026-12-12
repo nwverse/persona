@@ -361,18 +361,18 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 		}
 	}
 	preflight := func() error {
-		checks, problem, plan := u.preflightCandidate(ctx, r, preflightProgram)
-		cutover = plan
+		result := u.candidatePreflight(ctx, r, preflightProgram)
+		cutover = result.plan
 		selection := candidate
 		if r.Development != nil {
 			selection = r
 		}
 		u.mu.Lock()
-		u.setPreflightLocked(selection, checks, problem)
+		u.setPreflightLocked(selection, result)
 		u.mu.Unlock()
-		if preflightBlocked(checks) {
-			if problem != "" {
-				return i18n.Err("hub-selfupdate." + problem)
+		if preflightBlocked(result.checks) {
+			if result.problem != "" {
+				return i18n.Err("hub-selfupdate." + result.problem)
 			}
 			return errUpgradePreflight
 		}
