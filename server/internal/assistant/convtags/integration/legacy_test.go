@@ -114,3 +114,33 @@ func TestLegacyConversationGroupWritesStillCompareRevisions(t *testing.T) {
 		})
 	}
 }
+
+// A second manager can still have a warm profile after the first removed a group.
+// A matching PUT must return the stored list without saving or broadcasting it again.
+func TestLegacyConversationGroupListNoOpRefreshesCachedProfile(t *testing.T) {
+	st := new(g.Store)
+	first := atomicManager(t, st)
+	second := manager(st, g.Inventory("mac", g.Main, g.Other), nil)
+	if got := view(t, second, "").Groups; g.JSON(t, got) != g.Planning {
+		t.Fatalf("expected the initial planning group, got %v", got)
+	}
+	new(g.Trace).Edit(t, first, "PUT", g.Groups, g.Clear, 200, true)
+	unchanged := g.UnchangedRows(t, st)
+	again := new(g.Trace)
+	out := again.Do(t, second, "PUT", g.Root, `{"conversation_groups":[]}`, 200)
+	var reply struct {
+		Groups []w.ConversationGroup `json:"conversation_groups"`
+	}
+	if err := json.Unmarshal(out.Body.Bytes(), &reply); err != nil {
+		t.Fatal(err)
+	}
+	again.WantEvents(t, 0)
+	again.WantCAS(t, 0, nil)
+	unchanged()
+	if got := g.JSON(t, reply.Groups); got != "[]" {
+		t.Errorf("no-op returned a cached group list: %s", got)
+	}
+	if got := g.JSON(t, view(t, second, "").Groups); got != "[]" {
+		t.Errorf("subsequent list read kept a stale membership view: %s", got)
+	}
+}

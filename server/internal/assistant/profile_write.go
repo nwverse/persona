@@ -86,7 +86,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if jsonHasKey(raw, "conversation_groups") && settings.Conditional(s.store()) {
-		if s.tagEditor().PutLegacyGroupList(w, r, raw) {
+		if s.tagEditor().PutLegacyGroupList(w, r, raw, s.prefs.profile.Expire) {
 			apierr.WriteJSON(w, s.view(ctx, false))
 		}
 		return

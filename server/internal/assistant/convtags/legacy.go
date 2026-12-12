@@ -49,7 +49,7 @@ func decodeGroupCommand[T assistantwire.ConversationGroupMove | assistantwire.Co
 // PutLegacyGroupList handles only Web's standalone profile PUT. On success the caller
 // returns an assistant profile, just as it did before the dedicated group route.
 // Reject full-profile echoes before applying any other setting or side effect.
-func (e Editor[P]) PutLegacyGroupList(w http.ResponseWriter, r *http.Request, raw []byte) bool {
+func (e Editor[P]) PutLegacyGroupList(w http.ResponseWriter, r *http.Request, raw []byte, expireProfile func()) bool {
 	var in struct {
 		Groups []assistantwire.ConversationGroup `json:"conversation_groups"`
 	}
@@ -58,13 +58,19 @@ func (e Editor[P]) PutLegacyGroupList(w http.ResponseWriter, r *http.Request, ra
 		apierr.Write(w, http.StatusConflict, settings.ErrProfileConflict)
 		return false
 	}
+	var changed bool
 	next, err := NormalizeGroups(in.Groups)
 	if err == nil {
-		_, err = e.replaceGroups(r.Context(), nil, next)
+		changed, err = e.replaceGroups(r.Context(), nil, next)
 	}
 	if err != nil {
 		writeResult(w, false, err)
 		return false
+	}
+	if !changed {
+		// A no-op read the durable list but installed no profile. Another manager
+		// may have changed the list during this manager's cache lifetime.
+		expireProfile()
 	}
 	return true
 }
