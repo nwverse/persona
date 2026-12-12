@@ -10,7 +10,7 @@ export function useExtensionConversation(manager: string | undefined, extension:
   const hosted = useSidePanelHosted();
   const route = useSyncExternalStore(subscribeRoute, address, address);
   const visit = useMemo(() => {
-    if (!hosted) return;
+    if (!hosted || !manager) return;
     let conversation: ExtensionConversation | undefined;
     let live = false;
     return {
@@ -22,7 +22,7 @@ export function useExtensionConversation(manager: string | undefined, extension:
         };
       },
       open(intent: ConversationIntent) {
-        if (!manager || !live || !active || address() !== route) return;
+        if (!live || !active || address() !== route) return;
         conversation = new ExtensionConversation({ manager, extension, ui }, intent, conversation);
         openPanel({ kind: "extension-conversation", conversation }, { push: false });
       },
