@@ -43,7 +43,7 @@ func supervisionTriageEligible(g superviseSignal) bool {
 	switch g.Kind {
 	case sigIdle:
 		return !g.Handoff && !g.supervisorFollowUp()
-	case sigStalled, sigNoProgress, sigEstimateDue, sigOverdue, sigOrphaned, sigUnjudged, sigDraftPR:
+	case sigStalled, sigNoProgress, sigEstimateDue, sigOverdue, sigOrphaned, sigUnjudged, sigDraftPR, sigStaleTodo:
 		return true
 	case sigPREvent:
 		return g.Report != prEventKindConflict
@@ -141,6 +141,18 @@ func (s *Service) screenModelSupervision(ctx context.Context, recipient string, 
 	var wake, deferred, obsolete, retry []superviseSignal
 	for i, g := range signals {
 		id, eligible := index[i]
+		// A new next step may have arrived during the sorting request.
+		if eligible && g.Kind == sigStaleTodo && verdicts[id] == supervisionWake {
+			current, err := s.staleTodoSignalCurrent(ctx, g, time.Now())
+			if err != nil {
+				retry = append(retry, g)
+				continue
+			}
+			if !current {
+				obsolete = append(obsolete, g)
+				continue
+			}
+		}
 		switch {
 		case eligible && s.routineSignalSuppressed(g, time.Now()):
 			obsolete = append(obsolete, g) // the task changed while the verdict was pending

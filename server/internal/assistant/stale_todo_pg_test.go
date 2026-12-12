@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 func TestStaleTodoPostgresDigestAndDedup(t *testing.T) {
@@ -87,4 +88,68 @@ func TestStaleTodoPostgresDigestAndDedup(t *testing.T) {
 			t.Fatalf("replacement Service repeated an acknowledged stale phase: %s", text)
 		}
 	}
+}
+
+func TestStaleTodoPostgresTriage(t *testing.T) {
+	ctx := t.Context()
+	database := todoTestDB(t)
+	s, f := newQuietServiceOn(t, database)
+	stopSupervisionTimers(s)
+	setSettings(t, s, func(v *Settings) {
+		v.Main = "conv1"
+		v.SupervisionTriage = new(true)
+	})
+	old := time.Now().UTC().Add(-30 * time.Hour)
+	const id = "todo_stale_triage"
+	if err := database.CreateTodo(ctx, db.TodoRow{ID: id, Title: "Check shipment", Origin: "conv1", CreatedAt: old, UpdatedAt: old}); err != nil {
+		t.Fatal(err)
+	}
+	reloadTodos(t, s)
+	s.sweepStaleTodos(ctx, time.Now())
+	g := queuedStaleSignal(t, s, id)
+	// A fresh model request with no usable verdict must leave the item in the briefing.
+	dispatchSupervisionNow(t, s, g)
+	verdicts, err := database.SupervisionTriage(ctx, []string{supervisionTriageID(g)})
+	if err != nil || verdicts[supervisionTriageID(g)] != supervisionDefer {
+		t.Fatalf("missing durable deferral: %v, %v", verdicts, err)
+	}
+	dispatchSupervisionNow(t, s, g)
+	if got := f.noticesTo("conv1"); len(got) != 0 {
+		t.Fatalf("deferred stale check woke main: %v", got)
+	}
+	rows, err := database.DeferredSupervision(ctx, old, time.Now().Add(time.Second))
+	if err != nil || len(rows) != 1 || rows[0].TodoID != id || rows[0].Signal != sigStaleTodo {
+		t.Fatalf("expected one briefing entry: %+v, %v", rows, err)
+	}
+}
+
+func TestStaleTodoPostgresTriageRechecksWake(t *testing.T) {
+	ctx := t.Context()
+	database := todoTestDB(t)
+	s, _ := newQuietServiceOn(t, database)
+	stopSupervisionTimers(s)
+	setSettings(t, s, func(v *Settings) { v.SupervisionTriage = new(true) })
+	at := time.Now().Add(-30 * time.Hour)
+	task := Todo{ID: "todo_triage_recheck", Title: "Review due today", CreatedAt: at, UpdatedAt: at}
+	installStaleTestTodo(s, task)
+	key, _, _ := staleTodoCandidate(task, time.Now(), defaultStaleTodoAfter)
+	g := superviseSignal{Todo: task.ID, Kind: sigStaleTodo, Key: key}
+	row := db.SupervisionTriageRow{ID: supervisionTriageID(g), TodoID: task.ID, Signal: g.Kind, SignalKey: g.Key,
+		Recipient: "conv1", Decision: supervisionWake, Reason: "Time sensitive", At: time.Now()}
+	if _, err := database.SaveSupervisionTriage(ctx, []db.SupervisionTriageRow{row}); err != nil {
+		t.Fatal(err)
+	}
+	entry := prompts.SuperviseEntry{ID: task.ID, Kind: g.Kind}
+	check := func(want int) {
+		t.Helper()
+		out, kept := s.screenModelSupervision(ctx, "conv1", []prompts.SuperviseEntry{entry}, []superviseSignal{g}, time.Now(), time.Time{})
+		if len(out) != want || len(kept) != want {
+			t.Fatalf("got %d entries and %d signals, want %d of each", len(out), len(kept), want)
+		}
+	}
+	check(1)
+	next := time.Now().Add(time.Hour)
+	task.RemindAt = &next
+	installStaleTestTodo(s, task)
+	check(0)
 }
