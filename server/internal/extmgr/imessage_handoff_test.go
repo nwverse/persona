@@ -854,6 +854,9 @@ func TestIMessageProviderModuleFlagFollowsRegistry(t *testing.T) {
 	if err := h.store.(extension.Store).PutExtension(ctx, row); err != nil {
 		t.Fatal(err)
 	}
+	if err := h.store.PutSetting(ctx, officialMarketKey, map[string]string{"spec": extension.Official.Spec}); err != nil {
+		t.Fatal(err)
+	}
 	reg := restartExtensions(h)
 	seedIMessageOfficialMarket(h)
 	h.applyIMessage()
