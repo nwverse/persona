@@ -2,6 +2,7 @@ package uiplacements
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
@@ -149,17 +150,22 @@ func (t Target) knownRegion(r Recommendation) bool {
 	return t.location.scope.editable() && r.baseline.defines(t.location)
 }
 
-func (t Target) accepted(l Layout, r Recommendation) bool {
-	if t.key.IsNone() {
+func (scope Scope) allowsBinding(binding opt.Option[Binding]) bool {
+	if binding.IsNone() {
 		return false
 	}
-	id := t.entryID()
-	return !t.active(r).entry(id).binding.IsNone() && !l.effective(t.location).entry(id).binding.IsNone()
+	separator := strings.IndexByte(scope.scope, ':')
+	return separator < 0 || slices.Contains(bindingOf(binding).hosts, ParseLabel(scope.scope[:separator]))
+}
+
+func (scope Scope) accepted(id Key, present, active Bucket) bool {
+	return scope.allowsBinding(present.entry(id).binding) && scope.allowsBinding(active.entry(id).binding)
 }
 
 func (c setVisibility) edit(l *Layout, r Recommendation) Fail {
 	t := c.target
-	if !t.knownRegion(r) || !t.accepted(*l, r) || !c.visibility.editable() {
+	if !t.knownRegion(r) || t.key.IsNone() || !c.visibility.editable() ||
+		!t.location.scope.accepted(t.entryID(), l.effective(t.location), t.active(r)) {
 		return bad("visibility")
 	}
 	bucket := l.overrides.at(t.location)
@@ -171,11 +177,15 @@ func (c setVisibility) edit(l *Layout, r Recommendation) Fail {
 
 func (c moveBefore) edit(l *Layout, r Recommendation) Fail {
 	t := c.target
-	if !t.knownRegion(r) || !t.accepted(*l, r) || c.before == t.entryID() {
+	if !t.knownRegion(r) || t.key.IsNone() || c.before == t.entryID() {
 		return bad("order")
 	}
-	present := l.effective(t.location)
-	if c.before == (Key{}) || present.entry(c.before).binding.IsNone() || t.active(r).entry(c.before).binding.IsNone() {
+	present, active := l.effective(t.location), t.active(r)
+	scope := t.location.scope
+	if !scope.accepted(t.entryID(), present, active) {
+		return bad("order")
+	}
+	if c.before == (Key{}) || !scope.accepted(c.before, present, active) {
 		return reread("anchor_unavailable")
 	}
 	bucket := l.overrides.at(t.location)
@@ -220,7 +230,7 @@ func (c Confirmation) valid(r Recommendation) bool {
 	}
 	switch c.leaf.leaf {
 	case "binding", "visibility", "order":
-		return !t.key.IsNone() && !t.active(r).entry(t.entryID()).binding.IsNone()
+		return !t.key.IsNone() && t.location.scope.allowsBinding(t.active(r).entry(t.entryID()).binding)
 	case "limit", "variant":
 		return t.key.IsNone()
 	}
