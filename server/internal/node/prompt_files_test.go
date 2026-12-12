@@ -142,7 +142,10 @@ func TestPromptFileRefusalKeepsWarmSpareAndConversationState(t *testing.T) {
 	n := f.n
 	n.machineID = "fixture"
 	cwd := resolved(t, t.TempDir())
-	warm := map[string]any{"cwd": cwd, "launcher": "claude", "model_fingerprint": "file-refusal-spare"}
+	// The spare is prepared for the model source the task send below resolves to (role background): process keys
+	// compare effective sources (#30223), and a task conversation never takes a spare warmed for the main chat.
+	warm := map[string]any{"cwd": cwd, "launcher": "claude", "model_fingerprint": "file-refusal-spare",
+		"model_source": map[string]any{"role": "background"}}
 	if _, err := nodeCall(t, n, "assistant.warm", warm); err != nil {
 		t.Fatal(err)
 	}
