@@ -629,16 +629,22 @@ func (s *Service) updateSettingsSave(ctx context.Context, fn func(*Settings) err
 func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settings) error, edit profileEditOptions) (Settings, error) {
 	b := &s.prefs
 	b.change.Lock()
-	defer b.change.Unlock()
+	gateChanged := false
+	defer func() {
+		b.change.Unlock()
+		if gateChanged {
+			s.reconcileDeploymentPolicy(ctx)
+		}
+	}()
 	mcpSettings := func(v Settings) settings.MCPToolSettings {
 		v = s.effective(ctx, v)
 		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.OwnerReplyApproval,
 			v.WaitUntil != nil && *v.WaitUntil, v.MachineID, v.Main, v.mainRouteMachine(),
 			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders)
 	}
-	var before settings.MCPToolSettings
+	before, floor := settings.MCPToolSettings{}, ""
 	change := func(v *Settings) error {
-		before = mcpSettings(*v)
+		before, floor = mcpSettings(*v), deliveryGateOf(*v)
 		if err := fn(v); err != nil {
 			return err
 		}
@@ -654,6 +660,7 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 	if collided {
 		s.tags.Unpair() // still under change, never take the book lock while holding prefs.mu
 	}
+	gateChanged = floor != deliveryGateOf(v)
 	if before.Changed(mcpSettings(v)) {
 		s.mcpChanges.Notify()
 	}

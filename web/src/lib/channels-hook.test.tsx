@@ -12,8 +12,10 @@ const reads: { path: string; resolve: (v: { channels: Channel[] }) => void }[] =
 
 vi.mock("./api", () => ({
   api: vi.fn((path: string) => new Promise((resolve) => reads.push({ path, resolve }))),
-  enc: encodeURIComponent, onCredentialChange: () => () => {}, onClientCompatRefusal: () => () => {}, credentialOwner: () => "test-owner",
+  enc: encodeURIComponent, onCredentialChange: () => () => {}, credentialOwner: () => "test-owner",
   isTemporaryViewSession: () => false,
+  // lib/store.ts listens for the hub refusing this client (#30569) as it loads
+  onClientCompatRefusal: () => () => {},
 }));
 
 const ch = (id: string, name: string): Channel => ({

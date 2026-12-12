@@ -7,8 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const api = vi.fn();
 vi.mock("../lib/api", () => ({
   api: (...a: unknown[]) => api(...a),
-  enc: encodeURIComponent, onCredentialChange: () => () => {}, onClientCompatRefusal: () => () => {}, credentialOwner: () => "test-owner",
+  enc: encodeURIComponent, onCredentialChange: () => () => {}, credentialOwner: () => "test-owner",
   getToken: () => "tok", isTemporaryViewSession: () => false,
+  // lib/store.ts listens for the hub refusing this client (#30569) as it loads
+  onClientCompatRefusal: () => () => {},
   fileDownloadURL: (mid: string, path: string) => `/dl/${mid}?path=${encodeURIComponent(path)}`,
   ApiError: class extends Error {},
 }));
