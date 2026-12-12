@@ -563,6 +563,45 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     expect(layoutHistoryStore.getEntries(IOS_COMPACT)).toHaveLength(1);
   });
 
+  it("focuses workbench search on `/` even when SettingsV2Shell runs an earlier capture-phase `/` listener", async () => {
+    const shellInput = document.createElement("input");
+    document.body.appendChild(shellInput);
+    const shellCaptureHandler = (e: KeyboardEvent) => {
+      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+      const active = document.activeElement as HTMLElement | null;
+      const tag = (active?.tagName ?? "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || active?.isContentEditable) return;
+      e.preventDefault();
+      shellInput.focus();
+    };
+    window.addEventListener("keydown", shellCaptureHandler, true);
+
+    try {
+      await act(async () => root.render(<InterfaceLayoutPage />));
+      await flush();
+
+      const searchInput = host.querySelector<HTMLInputElement>('[data-testid="uil-search-input"]')!;
+      // 1. Pressing `/` on non-editable page body reclaims focus from SettingsV2Shell's capture listener
+      await act(async () => {
+        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "/", bubbles: true, cancelable: true }));
+      });
+      await flush();
+      expect(document.activeElement).toBe(searchInput);
+      expect(host.querySelector('[data-testid="uil-search-results"]')).not.toBeNull();
+
+      // 2. Pressing `/` while already typing inside shellInput must NOT steal focus
+      await act(async () => {
+        shellInput.focus();
+        shellInput.dispatchEvent(new KeyboardEvent("keydown", { key: "/", bubbles: true, cancelable: true }));
+      });
+      await flush();
+      expect(document.activeElement).toBe(shellInput);
+    } finally {
+      window.removeEventListener("keydown", shellCaptureHandler, true);
+      shellInput.remove();
+    }
+  });
+
   it("keeps WorkbenchSearch lightweight without importing preview scenes (first-screen / lazy chunk guard)", () => {
     const searchSrc = readFileSync(resolve(__dirname, "WorkbenchSearch.tsx"), "utf-8");
     expect(searchSrc).not.toMatch(/preview\/scenes\//);
