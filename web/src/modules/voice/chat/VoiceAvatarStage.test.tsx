@@ -200,6 +200,74 @@ describe("VoiceAvatarStage", () => {
     expect(stageHost.querySelector('[data-testid="voice-avatar-stage"]')).toBeNull();
   });
 
+  it("shows the avatar's poster instead of the orb, fades the tile's lower edge into the page, and keeps a still poster under reduced motion", () => {
+    const call = makeCall();
+    const base = { avatarNegotiated: true, avatarState: "starting", avatarShowing: false, avatarEnabled: true };
+    const render = (phase: "listening" | "speaking" = "listening") =>
+      act(() => {
+        root.render(
+          <ChatStageContext.Provider value={{ host: stageHost, visible: true }}>
+            <VoiceAvatarStage call={call as never} phase={phase} statusText="Listening" />
+          </ChatStageContext.Provider>,
+        );
+      });
+    const q = (id: string) => stageHost.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+
+    // The poster is known but its picture is still loading: the tile's plain backdrop, never the orb.
+    snap.value = { ...base, avatarPosterState: "loading", avatarPoster: null, avatarBackdrop: null };
+    render();
+    const stage = q("voice-avatar-stage")!;
+    expect(stage.getAttribute("data-avatar-poster")).toBe("loading");
+    // No band behind the tile: the stage sits on the page itself, with no rule under it.
+    expect(stage.className).toContain("bg-page");
+    expect(stage.className).not.toContain("border-b");
+    expect(stage.className).not.toContain("bg-canvas");
+    expect(q("voice-avatar-fallback")!.className).toContain("opacity-0");
+    expect(q("voice-avatar-fallback")!.getAttribute("aria-hidden")).toBe("true");
+    expect(q("voice-avatar-poster")).toBeNull();
+    expect(q("voice-avatar-frame")!.className).toContain("rounded-stage");
+    expect(q("voice-avatar-frame")!.className).not.toContain("border-line");
+
+    // Ready: the poster fills the frame, and the tile takes the avatar's backdrop colour behind it.
+    snap.value = { ...base, avatarPosterState: "ready", avatarPoster: "blob:p1", avatarBackdrop: "rgb(0, 160, 170)" };
+    render();
+    const poster = q("voice-avatar-poster") as HTMLImageElement;
+    expect(poster.getAttribute("src")).toBe("blob:p1");
+    expect(poster.getAttribute("alt")).toBeTruthy(); // the same label as the video canvas
+    expect(poster.getAttribute("aria-hidden")).toBeNull();
+    expect(poster.className).toContain("object-contain");
+    expect(q("voice-avatar-fallback")!.className).toContain("opacity-0");
+    expect(q("voice-avatar-frame")!.style.backgroundColor).toBe("rgb(0, 160, 170)");
+    // The picture's tile dissolves into the page at its bottom; no lift that would draw the edge again.
+    expect(q("voice-avatar-frame")!.className).toContain("avatar-tile-fade");
+    expect(q("voice-avatar-frame")!.className).not.toContain("shadow-raised");
+
+    // Video shows over it: the poster stays beneath (hidden from screen readers), the tile still dissolves at its bottom.
+    snap.value = { ...base, avatarState: "live", avatarShowing: true, avatarPosterState: "ready", avatarPoster: "blob:p1", avatarBackdrop: "rgb(0, 160, 170)" };
+    render("speaking");
+    expect(q("voice-avatar-poster")!.getAttribute("aria-hidden")).toBe("true");
+    expect(q("voice-avatar-canvas")!.className).toContain("opacity-100");
+    expect(q("voice-avatar-frame")!.className).toContain("avatar-tile-fade");
+
+    // A poster that did not load: the orb, as without one.
+    snap.value = { ...base, avatarState: "off", avatarPosterState: "failed", avatarPoster: null, avatarBackdrop: null };
+    render();
+    expect(q("voice-avatar-fallback")!.className).toContain("opacity-100");
+    expect(q("voice-avatar-poster")).toBeNull();
+    expect(q("voice-avatar-frame")!.className).not.toContain("avatar-tile-fade");
+    expect(q("voice-avatar-frame")!.className).toContain("shadow-raised");
+
+    // Reduced motion: no video, but the still poster keeps the frame; without a poster there is no stage, as before.
+    snap.value = { ...base, avatarState: "live", avatarPosterState: "ready", avatarPoster: "blob:p1", avatarBackdrop: "rgb(0, 160, 170)" };
+    act(() => setReducedMotion(true));
+    render();
+    expect(q("voice-avatar-stage")).not.toBeNull();
+    expect(q("voice-avatar-poster")!.getAttribute("src")).toBe("blob:p1");
+    snap.value = { ...base, avatarState: "live", avatarPosterState: "loading", avatarPoster: null, avatarBackdrop: null };
+    render();
+    expect(q("voice-avatar-stage")).toBeNull();
+  });
+
   it("shrinks smoothly to compact size only when hostCompact (visible card/keyboard) or narrow data-kb is active, syncing scroll and keeping video running", async () => {
     const call = makeCall();
     const syncScroll = vi.fn();

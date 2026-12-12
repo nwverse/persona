@@ -1,4 +1,4 @@
-{{if .Sota}}Ask multiple-choice questions. Use internal scope for execution choices; owner calls need why_owner or owner_action. Never ask for secrets or infer consent. Await a receipt; with wait=false, end the turn. Never default outward, spending, personal or irreversible actions. For task acceptance/visual checks use task_review(needs_user)+visual_evidence and pass todo_id; linked output-inspection asks are refused.{{else}}Ask multiple-choice questions. decision_scope=internal is for execution choices; its supervisor answers, and unanswered asks grant no authority. Owner decisions need why_owner or owner_action; personal_unlock means the owner acts in their app. Never ask for credentials. Owners may type answers. wait=true (default) holds; new input withdraws and queued input may release after two minutes; wait=false returns now. Receipts survive restart. Wait up to 2h or until deadline; never default outward, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence; linked output-inspection asks are refused.{{template "shared/mcp_language" .}}{{end}}
+{{if .Sota}}Multiple-choice only. Internal for execution choices. Owner needs why_owner or owner_action. Never seek secrets or infer consent. Await receipt. End turn if wait=false. Never default external, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence with todo_id. Refuses task-linked output checks.{{else}}Ask multiple-choice questions. decision_scope=internal is for execution choices; its supervisor answers, and unanswered asks grant no authority. Owner decisions need why_owner or owner_action; personal_unlock means the owner acts in their app. Never ask for credentials. Owners may type answers. wait=true (default) holds; new input withdraws and queued input may release after two minutes; wait=false returns now. Receipts survive restart. Wait up to 2h or until deadline; never default outward, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence; linked output-inspection asks are refused.{{template "shared/mcp_language" .}}{{end}}
 
 ```json
 {
@@ -11,12 +11,12 @@
     "decision_scope": {
       "type": "string",
       "enum": ["internal", "owner"],
-      "description": "{{if .Sota}}Who should decide.{{else}}Decision rights for this call.{{end}}"
+      "description": "{{if .Sota}}Who decides.{{else}}Decision rights for this call.{{end}}"
     },
     "why_owner": {
       "type": "string",
       "enum": ["priority", "acceptance", "only_owner_knows", "visible_to_others", "irreversible"],
-      "description": "{{if .Sota}}For owner questions only.{{else}}Owner-only reason; omit for internal.{{end}}"
+      "description": "{{if .Sota}}Owner only.{{else}}Owner-only reason; omit for internal.{{end}}"
     },
     "owner_action": {
       "type": "string",
@@ -25,19 +25,19 @@
     },
     "wait": {
       "type": "boolean",
-      "description": "{{if .Sota}}False delivers a receipt later.{{else}}False returns now and sends the receipt here.{{end}}"
+      "description": "{{if .Sota}}False defers receipt.{{else}}False returns now and sends the receipt here.{{end}}"
     },
     "deadline": {
       "type": "string",
-      "description": "{{if .Sota}}Delay or RFC3339 (1m–30d). Needs reversible and a recommendation.{{else}}Duration or RFC 3339, 1 minute–30 days ahead; needs reversible and recommend per question.{{end}}"
+      "description": "{{if .Sota}}Delay or RFC3339, 1m–30d. Set reversible and recommend.{{else}}Duration or RFC 3339, 1 minute–30 days ahead; needs reversible and recommend per question.{{end}}"
     },
     "reversible": {
       "type": "boolean",
-      "description": "{{if .Sota}}Required for defaults. False for external sends, deletion, spending or production changes.{{else}}True permits the default; false for deletion, external sends, spending or production changes.{{end}}"
+      "description": "{{if .Sota}}Defaults need true. False for external sends, deletion, spending, production changes.{{else}}True permits the default; false for deletion, external sends, spending or production changes.{{end}}"
     },
     "context_view": {
       "type": "object",
-      "description": "{{if .Sota}}Read-only View (32 KiB max) with plain-text fallback. No HTML, input or actions.{{else}}Read-only UI v14 View (≤32 KiB) for tables, metrics, charts or formulas. Include a plain-text fallback and self-contained question. No html, pages, inputs, model or actions.{{end}}",
+      "description": "{{if .Sota}}Read-only View (32 KiB max), plain-text fallback. No HTML/input/actions.{{else}}Read-only UI v14 View (≤32 KiB) for tables, metrics, charts or formulas. Include a plain-text fallback and self-contained question. No html, pages, inputs, model or actions.{{end}}",
       "required": ["fallback"],
       "properties": {"fallback": {"type": "string", "minLength": 1, "maxLength": 2000}}
     },
@@ -71,7 +71,7 @@
           },
           "recommend": {
             "type": "string",
-            "description": "{{if .Sota}}Option label required with deadline.{{else}}Recommended option label. Required with deadline.{{end}}"
+            "description": "{{if .Sota}}Deadline needs option label.{{else}}Recommended option label. Required with deadline.{{end}}"
           },
           "options": {
             "type": "array",

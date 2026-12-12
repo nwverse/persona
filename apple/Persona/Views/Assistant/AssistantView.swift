@@ -1012,7 +1012,7 @@ struct AssistantView: View {
             } else if let route = value.base as? SidebarRoute {
                 sidebarPage(route)
             } else {
-                SidebarAgentsRootPage(value: value)
+                SidebarAgentsRootPage(value: value, path: navPath)
             }
         }
         .id(value)
@@ -2480,6 +2480,7 @@ struct AssistantToolsRow: View {
                     switch step {
                     case .call(let c): ToolCallRow(call: c, autoExpand: false)
                     case .folded(let f): FoldedWorkRow(fold: f)
+                    case .planResult: EmptyView()
                     case .thought: EmptyView()
                     }
                 }
