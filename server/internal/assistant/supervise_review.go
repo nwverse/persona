@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -539,9 +540,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", fmt.Errorf("task %s is supervised by a task leader agent: parking applies to tasks a conversation supervises", t.ID)
 	}
 	var target parkTarget
+	var mrTimedRecheck bool
 	if parkRequested {
 		if e := park.Evidence; e != nil && e.PREvent != "" && githubParkPRURL(e.URL) == "" {
-			if host, _ := s.codeHostFor(ctx, e.URL); host == nil {
+			host, _ := s.codeHostFor(ctx, e.URL)
+			if schedule.BareMergeRequestURL(e.URL) && (host == nil || e.PREvent == prEventTerminalOrReview) {
+				e.PREvent, mrTimedRecheck = "", true
+			} else if host == nil {
 				return "", errors.New("evidence.pr_event: no registered observer reads this external MR; use evidence.kind watch, or omit pr_event and give an explicit until recheck")
 			}
 		}
@@ -558,7 +563,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return "", err
 			}
 		}
-		if err := s.verifyParkInteraction(t, park.Evidence); err != nil {
+		if err := s.verifyParkInteraction(ctx, t, self, park.Evidence); err != nil {
 			return "", err
 		}
 		target, err = s.resolveParkTarget(ctx, t, park.Evidence)
@@ -1225,6 +1230,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			s.schedule().WatchWakeOn(p.Evidence.WakeOn)
 		}
 		ans := parkedAnswerForPolicy(t.ID, park, s.location(ctx), modelLed) + parkconsent.AutonomousNote(autonomousDelay)
+		if mrTimedRecheck {
+			ans += " The provider has no source for the requested MR event. A timed recheck is registered for the deadline above."
+		}
 		if waitReading == nil && modelLed && park.Count > maxReparks {
 			left := max(0, 1+reparkLimitForPolicy(true)-park.Count)
 			if left > 0 {
