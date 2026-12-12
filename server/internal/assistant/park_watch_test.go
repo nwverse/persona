@@ -31,6 +31,7 @@ func TestParkWatchPatternAdmissionThroughTools(t *testing.T) {
 				condition := map[string]any{"machine": "box", "command": "gh run list", "trigger": trigger, trigger: pattern}
 				if tool == "task_review" {
 					a := parkEvidenceArgs("watch")
+					a["waiting_on"] = parkExternalEvent
 					a["evidence"].(map[string]any)["watch"] = condition
 					if _, err := reviewErr(s, task.ID, a); err != nil {
 						t.Fatal(err)
