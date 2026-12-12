@@ -159,7 +159,7 @@ func patchPageViewItems(storedView, rawItems json.RawMessage) (json.RawMessage, 
 	if len(trimmedView) == 0 || bytes.Equal(trimmedView, []byte("{}")) || bytes.Equal(trimmedView, []byte("null")) {
 		return nil, 0, errors.New("items: this page has no view components to patch")
 	}
-	v, err := wire.ParseAgentPage(trimmedView)
+	v, err := wire.ParseStoredAgentPage(trimmedView)
 	if err != nil {
 		return nil, 0, fmt.Errorf("stored view: %w", err)
 	}
@@ -192,6 +192,14 @@ func patchPageViewItems(storedView, rawItems json.RawMessage) (json.RawMessage, 
 		var comp wire.Component
 		if err := json.Unmarshal(rawItem, &comp); err != nil {
 			return nil, 0, fmt.Errorf("items[%d]: %w", i, err)
+		}
+		replacement := wire.View{Sections: []wire.Section{{Items: []wire.Component{comp}}}}
+		for _, action := range wire.Actions(&replacement) {
+			if action.Open != "" {
+				if err := wire.CheckAgentPageOpen(action.Open); err != nil {
+					return nil, 0, fmt.Errorf("items[%d].action.%s.open: %w", i, action.ID, err)
+				}
+			}
 		}
 		if strings.TrimSpace(comp.Key) == "" {
 			return nil, 0, fmt.Errorf("items[%d]: key is required", i)
@@ -228,7 +236,7 @@ func patchPageViewItems(storedView, rawItems json.RawMessage) (json.RawMessage, 
 	if err != nil {
 		return nil, 0, err
 	}
-	checked, err := wire.ParseAgentPage(patched)
+	checked, err := wire.ParseStoredAgentPage(patched)
 	if err != nil {
 		return nil, 0, fmt.Errorf("items: patched view failed page floor: %w", err)
 	}
