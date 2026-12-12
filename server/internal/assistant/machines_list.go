@@ -305,6 +305,22 @@ func (s *Service) machinePlacementRecommendations(ctx context.Context, snaps []m
 	return placementrank.BuildScopedRecommendations(inputs, s.lang(ctx), excludeSpaces)
 }
 
+// machineResourcesRoutes binds GET /api/v1/assistant/machine-resources on the manager's mux; New calls it.
+func (s *Service) machineResourcesRoutes() { machineResourcesRoutesOn(s.handle, s) }
+
+// MachineResources is the route's read: each snapshot's summary and the placement recommendations over the snapshots.
+func (s *Service) MachineResources(ctx context.Context, excludeSpaces bool) ([]assistantwire.MachineResourceSummary, []assistantwire.MachinePlacementRecommendation, bool, int, error) {
+	snaps, complete, excluded, err := s.collectMachineSnapshots(ctx, excludeSpaces)
+	if err != nil {
+		return nil, nil, false, 0, err
+	}
+	machines := make([]assistantwire.MachineResourceSummary, 0, len(snaps))
+	for _, snap := range snaps {
+		machines = append(machines, snap.summary)
+	}
+	return machines, s.machinePlacementRecommendations(ctx, snaps, excludeSpaces), complete, excluded, nil
+}
+
 func (s *Service) toolMachinesList(ctx context.Context) (string, error) {
 	snaps, complete, excluded, err := s.collectMachineSnapshots(ctx, false)
 	if err != nil {

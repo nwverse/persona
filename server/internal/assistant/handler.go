@@ -103,3 +103,6 @@ const roleAnswer = "answer"
 
 // roleExtension is an extension's token (ExtensionHeader says which).
 const roleExtension = "extension"
+
+// roleScoped is a device token issued with scopes: it opens only what its scopes name.
+const roleScoped = "scoped"
