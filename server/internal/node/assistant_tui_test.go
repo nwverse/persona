@@ -266,6 +266,57 @@ func TestBackgroundTasksFromTheScreen(t *testing.T) {
 	}
 }
 
+func TestBackgroundTasksIgnoreCountsAboveThePrompt(t *testing.T) {
+	const screen = "· Previous activity · 1 shell\n❯ \n"
+	for _, tt := range []struct {
+		footer string
+		want   int
+	}{
+		{"  ⏵⏵ bypass permissions on · 1 shell", 1},
+		{"  ⏵⏵ bypass permissions on", 0},
+	} {
+		if got := backgroundTasks(screen + tt.footer); len(got) != tt.want {
+			t.Errorf("footer %q: got %d tasks, want %d", tt.footer, len(got), tt.want)
+		}
+	}
+}
+
+func TestTUIInitializeReportsUnchangedBackgroundTasks(t *testing.T) {
+	for _, tt := range []struct {
+		name, screen string
+		count        int
+	}{
+		{"finished", "bypass permissions on", 0},
+		{"running", "bypass permissions on · 1 shell", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			b := &tuiBridge{out: &tuiOut{w: &out}, tr: newTUITranslator()}
+			b.screenState(tt.screen)
+			out.Reset()
+			b.control(context.Background(), []byte(`{"type":"control_request","request_id":"refresh","request":{"subtype":"initialize"}}`), true)
+			b.screenState(tt.screen)
+			decoder := json.NewDecoder(&out)
+			for decoder.More() {
+				var event struct {
+					Subtype string
+					Tasks   []json.RawMessage
+				}
+				if err := decoder.Decode(&event); err != nil {
+					t.Fatal(err)
+				}
+				if event.Subtype == "background_tasks_changed" {
+					if event.Tasks == nil || len(event.Tasks) != tt.count {
+						t.Fatalf("expected an explicit snapshot with %d tasks, got %s", tt.count, event.Tasks)
+					}
+					return
+				}
+			}
+			t.Fatal("initialize did not return a background task snapshot")
+		})
+	}
+}
+
 // The /compact a compaction writes has a plain string for content (assistant_compact.go, assistant_reap.go); it is
 // typed like any message, never dropped, and a line that is no user message is refused.
 func TestTUIUserContentTakesStringAndBlocks(t *testing.T) {

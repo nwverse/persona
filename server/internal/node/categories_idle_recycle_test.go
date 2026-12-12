@@ -1,9 +1,11 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -13,7 +15,7 @@ import (
 // accumulated stricter tags. The categories transition must re-sync the inventory and recycle
 // the idle process with the new categories instead of refusing every message with
 // assistant_categories_busy until the process is killed by hand.
-func TestCategoriesStaleIdleResidentResyncsTasksAndRecycles(t *testing.T) {
+func TestCategoriesStaleIdleTUIResyncDeliversFollowUp(t *testing.T) {
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	f := cliTest(t)
@@ -39,12 +41,17 @@ func TestCategoriesStaleIdleResidentResyncsTasksAndRecycles(t *testing.T) {
 	p1.written = nil
 	p1.mu.Unlock()
 
-	// When the recycle path re-asks Claude for the current inventory (initialize control),
-	// the fake CLI emits the authoritative empty task set through control-extra before its
-	// control response; the reader clears p.tasks and bumps the revision.
-	extra := `{"type":"system","subtype":"background_tasks_changed","tasks":[]}` + "\n"
+	// The bridge already published the cleared inventory, but the resident missed it.
+	// Relay the bridge's actual refresh output through the fake CLI's control stream.
+	var output bytes.Buffer
+	bridge := &tuiBridge{out: &tuiOut{w: &output}, tr: newTUITranslator()}
+	const idleScreen = "bypass permissions on"
+	bridge.screenState(idleScreen)
+	output.Reset()
+	bridge.control(ctx, []byte(`{"type":"control_request","request_id":"snapshot","request":{"subtype":"initialize"}}`), true)
+	bridge.screenState(idleScreen)
 	extraPath := filepath.Join(f.dir, "control-extra.jsonl")
-	if err := os.WriteFile(extraPath, []byte(extra), 0o644); err != nil {
+	if err := os.WriteFile(extraPath, output.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Remove(extraPath) })
@@ -68,6 +75,9 @@ func TestCategoriesStaleIdleResidentResyncsTasksAndRecycles(t *testing.T) {
 	}
 	if val, ok := envCategories(p2.cmd.Env); !ok || val != "emotion,finance" {
 		t.Fatalf("recycled process categories env: ok=%v val=%q, want emotion,finance", ok, val)
+	}
+	if !strings.Contains(f.file("stdin.jsonl"), "promoted categories") {
+		t.Fatal("replacement process did not receive the follow-up")
 	}
 }
 
