@@ -517,6 +517,26 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return fmt.Sprint(parkWatchAutoApproveOn(s.settings(ctx))), nil
 			},
 			set: s.setParkWatchAutoApprove},
+		{Setting: settings.ManagerEntry("assistant.watch_stall_guard", getSet),
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(watchStallGuardOn(s.settings(ctx))), nil
+			},
+			set: s.setWatchStallGuard},
+		{Setting: settings.ManagerEntry("assistant.watch_max_wait_minutes", getSet),
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(watchMaxWaitMinutesOf(s.settings(ctx))), nil
+			},
+			set: s.setWatchMaxWaitMinutes},
+		{Setting: settings.ManagerEntry("assistant.watch_stall_after_minutes", getSet),
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(watchStallAfterMinutesOf(s.settings(ctx))), nil
+			},
+			set: s.setWatchStallAfterMinutes},
+		{Setting: settings.ManagerEntry("assistant.watch_stall_escalate_minutes", getSet),
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(int(s.watchStallEscalateAfter(ctx) / time.Minute)), nil
+			},
+			set: s.setWatchStallEscalateMinutes},
 		{Setting: settings.ManagerEntry("assistant.background_supervisor_keeps_context", getSet),
 			get: func(ctx context.Context) (string, error) {
 				return fmt.Sprint(backgroundKeepsContext(s.settings(ctx))), nil

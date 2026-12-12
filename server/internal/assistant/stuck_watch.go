@@ -61,6 +61,9 @@ type stuckIncident struct {
 	HandledAt   time.Time `json:"handled_at,omitzero"`
 	ReceivedAt  time.Time `json:"received_at,omitzero"`
 	QueuedAt    time.Time `json:"queued_at,omitzero"`
+	// EscalateAfterSeconds pins the supervisor-no-action window for this stretch. Zero falls back
+	// to stuckEscalateAfter; watch stalls use the configurable watch_stall_escalate_minutes.
+	EscalateAfterSeconds int `json:"escalate_after_seconds,omitempty"`
 }
 
 func (inc stuckIncident) matchesWake(g superviseSignal) bool {
@@ -211,6 +214,8 @@ type stuckCase struct {
 	since   time.Time
 	key     string
 	minutes int
+	// detail optionally overrides the generated cause detail (watch stalls carry bounds and reading).
+	detail string
 }
 
 // stuckHandledAt is the latest time its supervisor did something with the task: a review of any verdict (rework,
@@ -457,6 +462,14 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 		}
 		if ok {
 			cases = append(cases, found{t: t, c: c, sup: s.effectiveSupervisor(ctx, cfg, t)})
+			continue
+		}
+		// Watch-backed parks whose Until is still future are exempt from the generic stuck rule
+		// (stuckOf returns early); the watch stall guard fills that gap with its own max-wait and
+		// unchanged-reading bounds. It only runs when the generic path found nothing, so one
+		// to-do keeps one ledger incident.
+		if wc, wok := s.watchStallCaseFor(ctx, t, now); wok {
+			cases = append(cases, found{t: t, c: wc, sup: s.effectiveSupervisor(ctx, cfg, t)})
 		}
 	}
 	retries := map[string]*startAutoRetries{}
@@ -480,8 +493,14 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 					continue // the next pass takes it
 				}
 				woke++
-				inc = &stuckIncident{Key: c.key, Cause: c.cause, Supervisor: f.sup, WokeAt: now.UTC(),
-					Detail: stuckDetail(t, c, retries[t.ID])}
+				detail := c.detail
+				if detail == "" {
+					detail = stuckDetail(t, c, retries[t.ID])
+				}
+				inc = &stuckIncident{Key: c.key, Cause: c.cause, Supervisor: f.sup, WokeAt: now.UTC(), Detail: detail}
+				if isWatchStallCause(c.cause) {
+					inc.EscalateAfterSeconds = int(s.watchStallEscalateAfter(ctx) / time.Second)
+				}
 				if doc.Incidents == nil {
 					doc.Incidents = map[string]*stuckIncident{}
 				}
@@ -497,7 +516,11 @@ func (s *Service) stuckWatch(ctx context.Context, now time.Time, reads *stuckWat
 				inc.HandledAt, changed = now.UTC(), true // its supervisor took it up, or it went to another one
 				continue
 			}
-			if now.Sub(inc.WokeAt) < stuckEscalateAfter || cfg.Main == "" {
+			escalateAfter := stuckEscalateAfter
+			if inc.EscalateAfterSeconds > 0 {
+				escalateAfter = time.Duration(inc.EscalateAfterSeconds) * time.Second
+			}
+			if now.Sub(inc.WokeAt) < escalateAfter || cfg.Main == "" {
 				continue
 			}
 			inc.EscalatedAt, changed = now.UTC(), true
@@ -562,8 +585,18 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool 
 	if !ok || t.Supervision == nil || t.Cancelled() || t.Supervision.state(t) == reviewUserCheck {
 		return false
 	}
-	if t.DoneAt != nil && !t.failedStart() || t.Supervision.Waits != nil || s.stuckStartQueued(ctx, t) {
-		return false
+	// Watch-stall signals are validated against the live watch round below; the generic start/queue
+	// gates do not apply to a parked command watch.
+	watchCause := false
+	s.readStuckLedger(ctx, func(doc *stuckLedger) {
+		if inc := doc.Incidents[g.Todo]; inc != nil && isWatchStallCause(inc.Cause) {
+			watchCause = true
+		}
+	})
+	if !watchCause {
+		if t.DoneAt != nil && !t.failedStart() || t.Supervision.Waits != nil || s.stuckStartQueued(ctx, t) {
+			return false
+		}
 	}
 	holds := false
 	var cause string
@@ -590,7 +623,16 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool 
 		}
 		cause, wokeAt = inc.Cause, inc.WokeAt
 	})
-	if !holds || cause != stuckNotStarted && cause != stuckOverdue {
+	if !holds {
+		return false
+	}
+	if isWatchStallCause(cause) {
+		// Re-validate against the live watch round: a hit, a stop, a newer park or a reading that
+		// moved must suppress the queued reminder even if the ledger has not been pruned yet.
+		_, still := s.watchStallCaseFor(ctx, t, time.Now())
+		return still
+	}
+	if cause != stuckNotStarted && cause != stuckOverdue {
 		return holds
 	}
 	// A signal restored from the outbox can reach delivery before the first watch pass prunes the old incident.

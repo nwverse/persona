@@ -515,6 +515,19 @@ type Settings struct {
 	// ParkWatchAutoApprove admits every non-forbidden command watch without an approval card while true. Nil is off.
 	// It never changes forbidden-command refusal and never writes the exact-command approval ledger.
 	ParkWatchAutoApprove *bool `json:"park_watch_auto_approve,omitempty"`
+	// WatchStallGuard enables the max-wait and unchanged-reading stall guards plus supervisor-to-main escalation.
+	// Nil defaults to on; an explicit false preserves the previous watch behavior exactly.
+	WatchStallGuard *bool `json:"watch_stall_guard,omitempty"`
+	// WatchMaxWaitMinutes is the default outer bound for a watch wait, independent of the park until.
+	// Nil or 0 uses the built-in 240 minute default; 0 is not stored as an explicit disable here
+	// (see WatchMaxWaitMinutesSet for an explicit zero). The wire value is *int to distinguish unset.
+	WatchMaxWaitMinutes *int `json:"watch_max_wait_minutes,omitempty"`
+	// WatchStallAfterMinutes is the default unchanged-reading threshold. Nil or 0 uses the 90 minute default;
+	// an explicit 0 disables the unchanged detector by default (per-watch values still apply).
+	WatchStallAfterMinutes *int `json:"watch_stall_after_minutes,omitempty"`
+	// WatchStallEscalateMinutes is how long a woken supervisor may leave a stall unhandled before the main
+	// conversation is told. Nil or 0 uses the 30 minute default.
+	WatchStallEscalateMinutes *int `json:"watch_stall_escalate_minutes,omitempty"`
 	// BackgroundSupervisorKeepsContext: the background supervisor is one long conversation again from its next round,
 	// keeping each later round in context, as before #7315 (rounds already run from the first turn stay on their own
 	// branches). nil is off (the default): each round starts from its first turn with only that round's facts and tools
@@ -1455,6 +1468,12 @@ type assistantView struct {
 	QuestionTimeoutMinutes int `json:"question_timeout_minutes"`
 	// ParkWatchAutoApprove is in effect (false by default), so older clients can show the switch.
 	ParkWatchAutoApprove bool `json:"park_watch_auto_approve"`
+	// WatchStallGuard and the three minute bounds are the effective values for clients that render
+	// the watch stall settings; older clients ignore the additive fields.
+	WatchStallGuard          bool `json:"watch_stall_guard"`
+	WatchMaxWaitMinutes      int  `json:"watch_max_wait_minutes"`
+	WatchStallAfterMinutes   int  `json:"watch_stall_after_minutes"`
+	WatchStallEscalateMinute int  `json:"watch_stall_escalate_minutes"`
 	// UrgentRelay and RelayQueueAlertMinutes are in effect (false / 0 when off).
 	UrgentRelay            bool `json:"urgent_relay"`
 	RelayQueueAlertMinutes int  `json:"relay_queue_alert_minutes"`
@@ -1607,6 +1626,10 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		StaleTodoOwnerAfterMinutes:     int(staleThresholds.Owner / time.Minute),
 		QuestionTimeoutMinutes:         questionTimeoutMinutesOf(v),
 		ParkWatchAutoApprove:           parkWatchAutoApproveOn(v),
+		WatchStallGuard:                watchStallGuardOn(v),
+		WatchMaxWaitMinutes:            watchMaxWaitMinutesOf(v),
+		WatchStallAfterMinutes:         watchStallAfterMinutesOf(v),
+		WatchStallEscalateMinute:       int(watchStallEscalateMinutesOf(v) / time.Minute),
 		UrgentRelay:                    v.UrgentRelay,
 		RelayQueueAlertMinutes:         relayQueueAlertMinutesOf(v),
 		AutoSupervisionMessages:        autoSupervisionOf(v),

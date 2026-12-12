@@ -383,6 +383,18 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_question_timeout_minutes"))
 		return
 	}
+	if m := in.WatchMaxWaitMinutes; m != nil && (*m < 0 || *m > watchMaxWaitMaxMinutes) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("watch_max_wait_minutes must be an integer from 0 to 1440"))
+		return
+	}
+	if m := in.WatchStallAfterMinutes; m != nil && (*m < 0 || *m > watchStallAfterMaxMinutes) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("watch_stall_after_minutes must be an integer from 0 to 1440"))
+		return
+	}
+	if m := in.WatchStallEscalateMinutes; m != nil && (*m < watchStallEscalateMin || *m > watchStallEscalateMax) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("watch_stall_escalate_minutes must be an integer from 1 to 120"))
+		return
+	}
 	if m := in.RelayQueueAlertMinutes; m != nil && (*m < 0 || *m > relaypriority.MaxQueueAlertMinutes) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_relay_queue_alert_minutes"))
 		return
@@ -936,6 +948,18 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.ParkWatchAutoApprove != nil {
 			v.ParkWatchAutoApprove = in.ParkWatchAutoApprove
+		}
+		if in.WatchStallGuard != nil {
+			v.WatchStallGuard = in.WatchStallGuard
+		}
+		if in.WatchMaxWaitMinutes != nil {
+			v.WatchMaxWaitMinutes = in.WatchMaxWaitMinutes
+		}
+		if in.WatchStallAfterMinutes != nil {
+			v.WatchStallAfterMinutes = in.WatchStallAfterMinutes
+		}
+		if in.WatchStallEscalateMinutes != nil {
+			v.WatchStallEscalateMinutes = in.WatchStallEscalateMinutes
 		}
 		if in.RelayQueueAlertMinutes != nil {
 			v.RelayQueueAlertMinutes = in.RelayQueueAlertMinutes

@@ -152,6 +152,12 @@ func readPark(reason, until, waitingOn string, evidence *ParkEvidence, now time.
 			strings.Join(missing, "; "), parkElse)
 	}
 	p.Until, p.Evidence = at, e
+	if e != nil && e.Watch != nil && e.Watch.MaxWaitS > 0 {
+		if maxWait := time.Duration(e.Watch.MaxWaitS) * time.Second; maxWait >= at.Sub(now) {
+			return Parked{}, fmt.Errorf("watch max_wait_s (%d seconds) must be shorter than the park until (%s); the until deadline owns the final wake",
+				e.Watch.MaxWaitS, at.Format(time.RFC3339))
+		}
+	}
 	return p, nil
 }
 
