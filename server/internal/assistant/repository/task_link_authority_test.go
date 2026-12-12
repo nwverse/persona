@@ -12,7 +12,7 @@ func TestPreserveDeliveryOnlyProtectsExistingObligations(t *testing.T) {
 			t.Fatal(err)
 		}
 		row := TaskRepository{RepoID: "app", SourceSnapshot: SourceSnapshot{Identity: identity}, Links: []TaskLink{link}}
-		set := TaskSet{Revision: 2, Repositories: []TaskRepository{row}}
+		before := []TaskRepository{row}
 		for _, edit := range []struct {
 			rows    []TaskInput
 			blocked bool
@@ -23,12 +23,16 @@ func TestPreserveDeliveryOnlyProtectsExistingObligations(t *testing.T) {
 			{[]TaskInput{{RepoID: "app"}}, false},
 			{[]TaskInput{{RepoID: "app", Links: []LinkInput{{URL: url, Title: "Edited"}}}}, false},
 		} {
-			if err := PreserveDelivery(set, &set.Revision, "", edit.rows); (err != nil) != edit.blocked {
+			after, err := Bind(before, edit.rows, Catalog{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := PreserveDelivery(before, after); (err != nil) != edit.blocked {
 				t.Errorf("%s: %+v: %v", url, edit.rows, err)
 			}
 		}
-		set.Repositories[0].Links[0].Role = LinkRoleReference
-		if err := PreserveDelivery(set, &set.Revision, "app", []TaskInput{{RepoID: "app", Links: []LinkInput{}}}); err != nil {
+		before[0].Links[0].Role = LinkRoleReference
+		if err := PreserveDelivery(before, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

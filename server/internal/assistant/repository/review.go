@@ -63,39 +63,23 @@ func CanonicalPR(raw string) string {
 	return raw
 }
 
-func PreserveDelivery(current TaskSet, revision *int64, repoID string, edits []TaskInput) error {
-	if revision == nil || *revision != current.Revision {
-		return Problem("revision_conflict")
-	}
-	for _, row := range current.Repositories {
-		if repoID != "" && row.RepoID != repoID {
-			continue
-		}
-		index := slices.IndexFunc(edits, func(edit TaskInput) bool { return edit.RepoID == row.RepoID })
-		var next []TaskLink
-		if index >= 0 {
-			input := edits[index].Links
-			if input == nil {
-				continue
-			}
-			links, err := NormalizeLinks(row.SourceSnapshot.Identity, input)
-			if err != nil {
-				return err
-			}
-			ReconcileLinkEdits(row.Links, links, input)
-			next = links
-		}
-		for _, old := range row.Links {
-			role, _ := NormalizeLinkRole(old.Role)
-			if role != LinkRoleDelivery || old.Kind != "pull_request" && old.Kind != "issue" {
-				continue
-			}
-			if !slices.ContainsFunc(next, func(link TaskLink) bool {
+func PreserveDelivery(before, after []TaskRepository) error {
+	obligations := func(rows []TaskRepository) map[string]string {
+		links := make(map[string]string)
+		for _, row := range rows {
+			for _, link := range row.Links {
 				role, _ := NormalizeLinkRole(link.Role)
-				return link.Kind == old.Kind && link.CanonicalURL == old.CanonicalURL && role == LinkRoleDelivery
-			}) {
-				return fmt.Errorf("only the owner can remove or reclassify an existing delivery: %s; keep the link or ask the owner to change it", old.CanonicalURL)
+				if role == LinkRoleDelivery && (link.Kind == "pull_request" || link.Kind == "issue") {
+					links[link.CanonicalURL] = link.Kind
+				}
 			}
+		}
+		return links
+	}
+	retained := obligations(after)
+	for url, kind := range obligations(before) {
+		if retained[url] != kind {
+			return fmt.Errorf("only the owner can remove or reclassify an existing delivery: %s; keep the link or ask the owner to change it", url)
 		}
 	}
 	return nil
