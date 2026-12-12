@@ -83,6 +83,9 @@ type HistoryState struct {
 // HistoryState.Cursor and Filter).
 type PositionState struct {
 	Anchors []PositionAnchor `json:"anchors,omitempty"`
+	// Dropped: mention-only anchor positions excluded by selection rules (such as bot senders or @all mentions)
+	// after reading their full messages, sorted and deduplicated so incremental anchor syncs never re-insert them.
+	Dropped []int64 `json:"dropped,omitempty"`
 	// Have: the position ranges read so far, merged ([least, most], inclusive).
 	Have [][2]int64 `json:"have,omitempty"`
 	// Edges: the time of the message at a window's edge, by its position.
