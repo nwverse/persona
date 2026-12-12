@@ -3567,8 +3567,9 @@ retains the original scene byte measurements and loading states.
 Leader uses reference limits for its scene-wide projection. When a compatible MCP peer reports a recent list from
 the current Main session and catalog revision, the Main profile also
 includes `last_advertised` with the weighted bytes used, the number of temporarily promoted tools, and the remaining
-capacity. The startup numbers still describe the initial list. Without a matching report, discovery headroom is the
-full limit minus the startup projection.
+capacity. When the catalog revision advances, projections keep the recent Main peer's budget and dispatch schema
+version while it refreshes. The startup numbers describe the initial list. Without a matching report, discovery
+headroom is the full limit minus the startup projection.
 
 Suggestions apply to tools using the system default. A tool with at least five folded calls, at least half of calls
 folded, and at most one in five calls failing can be suggested for pinning if its definition fits in the available
