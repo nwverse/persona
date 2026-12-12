@@ -1,4 +1,9 @@
-package assistant
+// Package webfonts serves the default manager's shared web font choices (#14476): GET and PUT
+// /api/v1/settings/web-fonts, a sans and a mono choice kept as two settings, so that a write of one does not overwrite
+// the other.
+//
+//persona:layer application
+package webfonts
 
 import (
 	"context"
@@ -16,8 +21,8 @@ import (
 const webSansKey = "web.fonts.sans"
 const webMonoKey = "web.fonts.mono"
 
-// webFontStore is what the routes need of the manager's store: its settings.
-type webFontStore interface {
+// Store is what the routes need of the manager's store: its settings.
+type Store interface {
 	Setting(context.Context, string, any) (bool, error)
 	PutSetting(context.Context, string, any) error
 }
@@ -50,7 +55,7 @@ func (c *webFontChoice) normalize() bool {
 }
 
 // readWebFonts uses separate settings so updates to the two font choices do not overwrite one another.
-func readWebFonts(ctx context.Context, st webFontStore) (webFonts, error) {
+func readWebFonts(ctx context.Context, st Store) (webFonts, error) {
 	out := webFonts{Sans: webFontChoice{Preset: "default"}, Mono: webFontChoice{Preset: "default"}}
 	if st == nil {
 		return out, errors.New("web font settings need a database")
@@ -62,8 +67,8 @@ func readWebFonts(ctx context.Context, st webFontStore) (webFonts, error) {
 	return out, err
 }
 
-// webFontRoutes binds GET and PUT /api/v1/settings/web-fonts; store is the manager's store, nil without a database.
-func webFontRoutes(bind func(string, http.HandlerFunc), store func() webFontStore) {
+// Routes binds GET and PUT /api/v1/settings/web-fonts; store is the manager's store, nil without a database.
+func Routes(bind func(string, http.HandlerFunc), store func() Store) {
 	read := func(w http.ResponseWriter, r *http.Request) {
 		out, err := readWebFonts(r.Context(), store())
 		if err != nil {
