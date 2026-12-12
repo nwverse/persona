@@ -508,6 +508,9 @@ type tasksState struct {
 	// (todo_id, takeTodoForTask: taking). A message on the card that would start another waits for that one and goes
 	// to the agent it started (routeAfterStart).
 	retrying map[string]*taskStart
+	// starting: the agent_start calls on their way, for the duplicate hints of other conversations' starts
+	// (startDuplicates); under mu.
+	starting map[*startingAgent]bool
 	// taking: the start a plan taking a to-do over claimed, by to-do, ended with its reusing hold (releaseTakenTodo).
 	taking map[string]*taskStart
 	// outcomes: the completions whose outcome was recorded (todo_outcome.go, outcomeKey).

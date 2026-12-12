@@ -428,6 +428,22 @@ func TestHandoffNotApprovedStartsNothing(t *testing.T) {
 	}
 }
 
+// A start waiting on its hand-off card has no to-do yet: another conversation's start on that computer names it all
+// the same (#30249).
+func TestHandoffWaitingStartShowsInOtherStarts(t *testing.T) {
+	r := newHandoffRig(t)
+	done := r.start(handoffArgs)
+	ix := r.card()
+	res, err := r.s.runTool(context.Background(), "server", "conv2", "agent_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"fix CI"}`))
+	if err != nil || !strings.Contains(res, "conversation s1, is starting an Agent here (it may be waiting for the owner's approval)") {
+		t.Fatalf("the waiting start is not named: %q, %v", res, err)
+	}
+	if w := r.post(ix.ID, `{"allow":false}`, nil); w.Code != http.StatusOK {
+		t.Fatalf("the no: %d %s", w.Code, w.Body)
+	}
+	r.answer(done)
+}
+
 // A hand-off card that expired unanswered says how long it waited and, from the hub's answer to its push, why the user
 // may not have seen it: no device could take the push, the settings filtered it, grading held it, or it failed (#14736).
 func TestHandoffExpiredExplainsWaitAndPushOutcome(t *testing.T) {
