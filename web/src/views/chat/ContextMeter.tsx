@@ -12,12 +12,79 @@ import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { PHONE, useMedia } from "../../lib/viewport";
 import { cx } from "../../ui/atoms";
 import { ContextUsageBar } from "../../ui/ContextUsageBar";
+import { Icon } from "../../ui/icons";
 import type { Item, Session } from "../../lib/types";
 import { registerContextMeterOverflow, resolveComposerActionsPlacements } from "./composer-actions-placements";
+import "./ContextMeter.css";
 
 const SessionInsightsPopover = lazy(() => import("./SessionInsightsPopover").then((m) => ({ default: m.SessionInsightsPopover })));
 
+export type ContextMeterVariant = "bar" | "ring" | "percent";
+
 const TIER_TEXT: Record<ContextTier, string> = { ok: "", warn: "font-medium text-orange", danger: "font-medium text-orange" };
+
+const RING_SIZE = 14;
+const RING_VIEWBOX = 18;
+const RING_RADIUS = 7;
+const RING_STROKE = 2.2;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+function ContextUsageRing({ usage, tip }: { usage: ContextUsage; tip: string }) {
+  const clamped = Math.min(100, Math.max(0, usage.used));
+  const dashOffset = RING_CIRCUMFERENCE * (1 - clamped / 100);
+  const center = RING_VIEWBOX / 2;
+  return (
+    <span
+      role="progressbar"
+      aria-label={tip}
+      aria-valuenow={usage.used}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      className="inline-flex shrink-0 items-center justify-center"
+    >
+      <svg
+        width={RING_SIZE}
+        height={RING_SIZE}
+        viewBox={`0 0 ${RING_VIEWBOX} ${RING_VIEWBOX}`}
+        fill="none"
+        aria-hidden="true"
+        className="context-meter-ring-svg"
+      >
+        <circle
+          cx={center}
+          cy={center}
+          r={RING_RADIUS}
+          strokeWidth={RING_STROKE}
+          className="context-meter-ring-track"
+        />
+        <circle
+          cx={center}
+          cy={center}
+          r={RING_RADIUS}
+          strokeWidth={RING_STROKE}
+          strokeLinecap="round"
+          strokeDasharray={RING_CIRCUMFERENCE}
+          strokeDashoffset={dashOffset}
+          strokeOpacity={clamped > 0 ? 1 : 0}
+          className="context-meter-ring-arc"
+        />
+      </svg>
+    </span>
+  );
+}
+
+function ContextTierCue({ tier }: { tier: ContextTier }) {
+  if (tier === "ok") return null;
+  return (
+    <span
+      aria-hidden="true"
+      data-context-alert={tier}
+      className={cx("inline-flex shrink-0 items-center", tier === "danger" ? "text-red" : "text-orange")}
+    >
+      <Icon name={tier === "danger" ? "alertCircle" : "warning"} size={11} stroke={2.1} />
+    </span>
+  );
+}
 
 const positive = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
 
@@ -86,6 +153,8 @@ export interface ContextMeterPopoverProps {
 export interface ContextMeterProps {
   session: Session;
   compact?: boolean;
+  /** Visual variant: default bar (status row), compact SVG ring + %, or standalone % badge. */
+  variant?: ContextMeterVariant;
   items?: readonly Item[];
   assistant?: boolean;
   onCompact?: () => boolean | void | Promise<boolean | void | unknown>;
@@ -106,6 +175,7 @@ export interface ContextMeterProps {
 export function ContextMeter({
   session,
   compact = false,
+  variant = "bar",
   items,
   assistant,
   onCompact,
@@ -178,6 +248,12 @@ export function ContextMeter({
   const description = usage ? contextHint(usage) : undefined;
   const title = description ? [tip, description].join("\n") : tip;
   const anchorRef = showInline ? buttonRef : overflowAnchorRef;
+  const compactTokenLabel = !usage && tokens > 0 ? t("chat-runningstatusbar.token_count", { tokens: formatTokens(tokens) }) : "";
+  const buttonClass = variant === "ring"
+    ? "context-meter-ring-btn touch-hit inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 text-submeta whitespace-nowrap transition-colors duration-150 focus-visible:rounded-full!"
+    : variant === "percent"
+      ? "context-meter-percent-btn touch-hit inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 text-submeta whitespace-nowrap transition-colors duration-150"
+      : cx("touch-hit -mx-1.5 flex shrink-0 items-center gap-1.5 rounded-chip px-1.5 text-submeta whitespace-nowrap text-ink-3 transition-colors", isOpen && "bg-hover");
 
   return (
     <>
@@ -193,15 +269,42 @@ export function ContextMeter({
           aria-label={tip}
           aria-description={description}
           title={isOpen ? undefined : title}
-          className={cx("touch-hit -mx-1.5 flex shrink-0 items-center gap-1.5 rounded-chip px-1.5 text-submeta whitespace-nowrap text-ink-3 transition-colors", isOpen && "bg-hover")}
+          data-context-variant={variant}
+          data-context-tier={usage ? tier : undefined}
+          className={buttonClass}
         >
-          {usage ? (
-            <>
-              {!compact && <ContextUsageBar usage={usage} className="h-1 w-10" />}
-              <span className={cx("tabular-nums", TIER_TEXT[tier])}>{label}</span>
-            </>
+          {variant === "bar" ? (
+            usage ? (
+              <>
+                {!compact && <ContextUsageBar usage={usage} className="h-1 w-10" />}
+                <span className={cx("tabular-nums", TIER_TEXT[tier])}>{label}</span>
+              </>
+            ) : (
+              <span className="tabular-nums" data-context-tokens>{label}</span>
+            )
+          ) : variant === "ring" ? (
+            usage ? (
+              <>
+                <ContextUsageRing usage={usage} tip={tip} />
+                <span className={cx("tabular-nums", tier === "danger" ? "font-semibold" : tier === "warn" ? "font-medium" : "")}>
+                  {usage.used}%
+                </span>
+                <ContextTierCue tier={tier} />
+              </>
+            ) : (
+              <span className="tabular-nums" data-context-tokens>{compactTokenLabel}</span>
+            )
           ) : (
-            <span className="tabular-nums" data-context-tokens>{label}</span>
+            usage ? (
+              <>
+                <ContextTierCue tier={tier} />
+                <span className={cx("tabular-nums", tier === "danger" ? "font-semibold" : "font-medium")}>
+                  {usage.used}%
+                </span>
+              </>
+            ) : (
+              <span className="tabular-nums" data-context-tokens>{compactTokenLabel}</span>
+            )
           )}
         </button>
       ) : (
