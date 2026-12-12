@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -65,16 +65,6 @@ var errHandoffElsewhere = i18n.Err("hub-secret_handoff.approve_elsewhere")
 // handoffCardWait is how long a hand-off card waits for its answer.
 var handoffCardWait = 10 * time.Minute
 
-// The statuses of a variable in agent_start's answer.
-const (
-	handoffGranted  = "granted"
-	handoffDeclined = "declined"
-	handoffExpired  = "expired"
-	handoffFailed   = "failed"
-	// handoffNotHanded: its value was fine, but another variable failed, so nothing was handed over.
-	handoffNotHanded = "not_handed"
-)
-
 // handoffVar is one variable to hand over.
 type handoffVar struct {
 	Name, Reference string
@@ -90,19 +80,6 @@ type secretHandoff struct {
 	launcherKind  proto.HandoffLauncherKind
 	launcherShown string
 	vars          []handoffVar
-}
-
-// handoffResult is one variable's outcome, for the model: never a value or a reference.
-type handoffResult struct {
-	Name   string `json:"name"`
-	Status string `json:"status"`
-	Code   string `json:"code,omitempty"`
-}
-
-// handoffAnswer is agent_start's answer when the hand-off stopped the start.
-func handoffAnswer(results []handoffResult, why string) string {
-	b, _ := json.Marshal(results)
-	return why + " No agent was started. secret_env: " + string(b)
 }
 
 func (s *Service) handoffSecrets() handoffSecrets {
@@ -690,13 +667,12 @@ type handoffValues struct {
 }
 
 // handoffResolve resolves and checks h's values, approved by approvedBy. A variable that fails stops the start: the
-// answer names each one with its cause in words and its code, and marks the others not_handed (nothing was handed
-// over), never with a value.
+// answer (secrets.HandoffCheck) names each one with its cause in words and its code, and marks the others not_handed
+// (nothing was handed over), never with a value.
 func (s *Service) handoffResolve(ctx context.Context, h *secretHandoff, approvedBy string) (*handoffValues, string) {
 	hs := s.handoffSecrets()
 	out := &handoffValues{s: s, machine: h.machine}
-	results := make([]handoffResult, 0, len(h.vars))
-	var why []string
+	var check secrets.HandoffCheck
 	for _, v := range h.vars {
 		code := ""
 		if p, ok := hs.SecretProviderOf(v.Reference); !ok || p.Extension != v.Provider.Extension {
@@ -704,56 +680,17 @@ func (s *Service) handoffResolve(ctx context.Context, h *secretHandoff, approved
 			code = "provider_changed"
 		} else {
 			val, err := hs.ResolveSecret(ctx, v.Reference, wire.SecretPurpose{Kind: "agent_run", ID: h.launcher, Machine: h.machine}, approvedBy)
-			code = sharedelegation.ValidateSecretValue(val)
-			if err != nil {
-				code = "failed"
-				var se *extmgr.SecretError
-				if errors.As(err, &se) {
-					code = se.Code
-				}
-			}
-			if code == "" {
+			if code = secrets.HandoffValueCode(val, err); code == "" {
 				out.env = append(out.env, proto.SecretEnvVar{Name: v.Name, Value: []byte(val)})
 			}
 		}
-		if code != "" {
-			why = append(why, v.Name+": "+handoffFailureWords(code, v.Provider.Name)+".")
-			results = append(results, handoffResult{Name: v.Name, Status: handoffFailed, Code: code})
-			continue
-		}
-		results = append(results, handoffResult{Name: v.Name, Status: handoffNotHanded})
+		check.Note(v.Name, code, v.Provider.Name)
 	}
-	if len(why) > 0 {
+	if answer := check.Answer(); answer != "" {
 		out.wipe()
-		return nil, handoffAnswer(results, "The secrets were not handed over. "+strings.Join(why, " "))
+		return nil, answer
 	}
 	return out, ""
-}
-
-// handoffFailureWords is why a variable's value was not handed over, for the model: from code and the provider's name
-// alone, never the provider's own words, a reference or a value.
-func handoffFailureWords(code, provider string) string {
-	provider = cmp.Or(provider, "its secret provider")
-	switch code {
-	case "too_short":
-		return fmt.Sprintf("the value is shorter than %d bytes, so Persona could not hide it in the Agent's output; "+
-			"secret_env is only for secrets. Put a non-secret value such as an account name in the prompt instead; "+
-			"to sign in to a website, the assistant can fill the field itself with browser_run "+
-			`page.fill(target, {secret: "op://…"})`, proto.SecretEnvValueLeast)
-	case "too_long":
-		return fmt.Sprintf("the value is longer than %d KB, the most a variable can carry; hand over a shorter field of "+
-			"the item instead", proto.SecretEnvValueMost>>10)
-	case "not_text":
-		return "the value is not text (it is not UTF-8 or holds a NUL byte), so no environment variable can carry it; " +
-			"hand over a text field of the item instead"
-	case "provider_changed":
-		return "the provider of its reference was switched off or replaced after the approval, so it is not the one " +
-			"the user approved; call agent_start again to ask again"
-	case "not_signed_in":
-		return provider + " is not signed in; the user signs in to it, then agent_start can be called again"
-	default:
-		return provider + " could not give the value (" + code + ")"
-	}
 }
 
 // stage seals the values to a one-time key of the computer's node and stages them there, over the manager's own
@@ -789,12 +726,11 @@ func (v *handoffValues) wipe() {
 }
 
 func (h *secretHandoff) granted(approvedBy string) string {
-	results := make([]handoffResult, 0, len(h.vars))
+	names := make([]string, 0, len(h.vars))
 	for _, v := range h.vars {
-		results = append(results, handoffResult{Name: v.Name, Status: handoffGranted})
+		names = append(names, v.Name)
 	}
-	b, _ := json.Marshal(results)
-	return sharedelegation.FormatHandoffGranted(b, approvedBy)
+	return secrets.HandoffGranted(names, approvedBy)
 }
 
 func checkSecretEnvArg(args json.RawMessage) error { return sharedelegation.CheckSecretEnvArg(args) }

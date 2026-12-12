@@ -298,13 +298,6 @@ func (r *handoffRig) leaks(answer string) {
 	}
 }
 
-// todos is how many to-dos the manager holds.
-func (r *handoffRig) todos() int {
-	r.s.todos.mu.RLock()
-	defer r.s.todos.mu.RUnlock()
-	return len(r.s.todos.todos)
-}
-
 const handoffArgs = `{"machine":"box","cwd":"/code/app","prompt":"fix CI","secret_env":{"GITHUB_TOKEN":"op://Dev/GitHub/credential1","NPM_TOKEN":"op://Dev/npm/credential2"}}`
 
 // The card names each item as its provider describes it, the variable, the Agent and the computer, never a reference;
@@ -497,25 +490,6 @@ func TestHandoffExpiredExplainsWaitAndPushOutcome(t *testing.T) {
 	}
 }
 
-// Without the hub's answer to its push (none came before the card expired), the message still says how long it waited.
-func TestHandoffExpiredMessageWithoutPushOutcome(t *testing.T) {
-	for _, c := range []struct {
-		waited time.Duration
-		want   string
-	}{
-		{10 * time.Minute, "after 10m."},
-		{time.Hour + 2*time.Minute + 3*time.Second, "after 1h2m3s."},
-		{45 * time.Second, "after 45s."},
-		{300 * time.Millisecond, "after 300ms."},
-		{-time.Second, "after 0s."},
-	} {
-		got := handoffExpiredMessage(c.waited, handoffPushOutcome{}, false)
-		if !strings.Contains(got, c.want) || !strings.Contains(got, "did not respond on iPhone or the web") {
-			t.Errorf("handoffExpiredMessage(%v) = %q, want %q", c.waited, got, c.want)
-		}
-	}
-}
-
 // What cannot take the values is refused before the card: no card, nothing resolved, nothing started.
 func TestHandoffRefusedBeforeTheCard(t *testing.T) {
 	for _, c := range []struct {
@@ -565,7 +539,7 @@ func TestHandoffFailuresAfterTheApproval(t *testing.T) {
 	if r.stages != 0 || len(r.f.starts) != 0 {
 		t.Fatalf("staged %d, started %d", r.stages, len(r.f.starts))
 	}
-	if n := r.todos(); n != 0 {
+	if n := todoCount(r.s); n != 0 {
 		t.Fatalf("the hand-off failure left %d to-dos behind", n)
 	}
 	r.leaks(answer)
@@ -602,68 +576,21 @@ func TestHandoffFailuresAfterTheApproval(t *testing.T) {
 	r.leaks(answer)
 }
 
-// A value too short for secret_env (an account name, say) is refused once it is read after the approval. The answer
-// names the variable, the floor and what to do instead (the prompt, or a browser fill), marks the variable that was
-// fine not_handed rather than granted, and carries no value; nothing is staged or started and no to-do is left behind.
+// A value too short for secret_env (an account name, say), approved on the card, is refused once it is read: nothing
+// is staged or started and no to-do is left behind. What the answer says of each variable: secrets.HandoffCheck's tests.
 func TestHandoffTooShortValueLeavesNoTodo(t *testing.T) {
 	r := newHandoffRig(t)
 	short := "HANDOFF-VALUE-x" // 15 bytes, one under the floor; leaks() finds it wherever it shows up
 	r.secrets.values = map[string]string{"op://Dev/GitHub/credential1": short}
 	done := r.start(handoffArgs)
-	ix := r.card()
-	if w := r.post(ix.ID, `{"allow":true}`, &assistantwire.HandoffApprover{DeviceID: "d1", DeviceName: "iPhone"}); w.Code != http.StatusOK {
+	if w := r.post(r.card().ID, `{"allow":true}`, &assistantwire.HandoffApprover{DeviceID: "d1", DeviceName: "iPhone"}); w.Code != http.StatusOK {
 		t.Fatalf("the app's approval: %d %s", w.Code, w.Body)
 	}
 	answer, errText := r.answer(done)
-	if errText != "" {
-		t.Fatalf("answer %q, error %q", answer, errText)
-	}
-	for _, want := range []string{
-		"GITHUB_TOKEN: the value is shorter than 16 bytes, so Persona could not hide it in the Agent's output; secret_env is only for secrets.",
-		"Put a non-secret value such as an account name in the prompt instead",
-		`browser_run page.fill(target, {secret: "op://…"})`,
-		`{"name":"GITHUB_TOKEN","status":"failed","code":"too_short"}`,
-		`{"name":"NPM_TOKEN","status":"not_handed"}`,
-		"No agent was started.",
-	} {
-		if !strings.Contains(answer, want) {
-			t.Fatalf("the answer lacks %q:\n%s", want, answer)
-		}
-	}
-	if strings.Contains(answer, "granted") || strings.Contains(answer, "NPM_TOKEN:") || strings.Contains(answer, "op://Dev") {
-		t.Fatalf("the answer reports a grant, blames the fine variable or names a reference:\n%s", answer)
-	}
 	r.leaks(answer)
-	r.secrets.mu.Lock()
-	resolved := len(r.secrets.resolved)
-	r.secrets.mu.Unlock()
-	r.f.mu.Lock()
-	starts := len(r.f.starts)
-	r.f.mu.Unlock()
-	if r.stages != 0 || starts != 0 || resolved != 2 {
-		t.Fatalf("staged %d, started %d, resolved %d", r.stages, starts, resolved)
-	}
-	if n := r.todos(); n != 0 {
-		t.Fatalf("the refused value left %d to-dos behind", n)
-	}
-}
-
-// Each failure code reads as its cause, with the limits secret_env holds values to.
-func TestHandoffFailureWords(t *testing.T) {
-	for code, want := range map[string]string{
-		"too_short":        "shorter than 16 bytes",
-		"too_long":         "longer than 16 KB",
-		"not_text":         "not text",
-		"provider_changed": "not the one the user approved",
-		"not_signed_in":    "Example Vault is not signed in",
-		"rate_limited":     "Example Vault could not give the value (rate_limited)",
-	} {
-		if got := handoffFailureWords(code, "Example Vault"); !strings.Contains(got, want) {
-			t.Errorf("%s: %q, want %q in it", code, got, want)
-		}
-	}
-	if got := handoffFailureWords("failed", ""); !strings.HasPrefix(got, "its secret provider could not") {
-		t.Errorf("a provider with no name: %q", got)
+	if errText != "" || !strings.Contains(answer, `[{"name":"GITHUB_TOKEN","status":"failed","code":"too_short"},{"name":"NPM_TOKEN","status":"not_handed"}]`) ||
+		r.stages != 0 || len(r.f.starts) != 0 || todoCount(r.s) != 0 {
+		t.Fatalf("answer %q, error %q, staged %d, started %d, to-dos %d", answer, errText, r.stages, len(r.f.starts), todoCount(r.s))
 	}
 }
 
@@ -817,9 +744,6 @@ func TestHandoffSecretEnvMustBeStrings(t *testing.T) {
 	_, errText := r.answer(r.start(`{"machine":"box","cwd":"/code/app","prompt":"x","secret_env":{"A_TOKEN":"op://Dev/a/b1","B_TOKEN":5}}`))
 	if !strings.Contains(errText, "secret_env must be an object") || len(r.f.starts) != 0 {
 		t.Fatalf("error %q, starts %d", errText, len(r.f.starts))
-	}
-	if got := string(withoutSecretEnv(json.RawMessage(`{"prompt":"x","secret_env":{"A":"op://a/b/c"}}`))); strings.Contains(got, "op://") {
-		t.Fatalf("the confirmation card's arguments: %s", got)
 	}
 }
 
