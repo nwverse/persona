@@ -170,6 +170,34 @@ func TestContextDirectGoldens(t *testing.T) {
 	}
 }
 
+// A direction leader under the direct prompt profile gets the direct context: its role line (with the direction's name and
+// its project's status), the direct snapshot, nothing of the main conversation's directions and no tier line. The
+// standard leader context is unchanged.
+func TestContextDirectLeaderGoldens(t *testing.T) {
+	snapshot := RenderSnapshotDirect(directSnapshotFixture(), "")
+	for _, tc := range directLanguages {
+		t.Run(tc.name, func(t *testing.T) {
+			c := AssistantContext{Direct: true, Leader: true, Language: tc.lang, Owner: "Alex", Snapshot: snapshot, Autonomous: true,
+				LeaderName: "Research", LeaderStatus: "Beta out on Android"}
+			got := RenderAssistantContext(c)
+			checkDirectGolden(t, "context_direct_leader."+tc.name, got)
+			for _, want := range []string{"leader", "Research", "Beta out on Android", "needs_user", snapshot} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("direct leader context misses %q:\n%s", want, got)
+				}
+			}
+			if strings.Contains(got, "Autonomous tier active") || strings.Contains(got, "主对话**") {
+				t.Fatalf("direct leader context keeps standard lines:\n%s", got)
+			}
+			c.Direct = false
+			standard := RenderAssistantContext(c)
+			if !strings.HasPrefix(standard, "**这是 leader 对话**（主管，方向「Research」）") || !strings.Contains(standard, "Autonomous tier active") {
+				t.Fatalf("the standard leader context changed:\n%s", standard)
+			}
+		})
+	}
+}
+
 func TestSupervisionPointerReplacesOnlyTheDirectMainPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name string
