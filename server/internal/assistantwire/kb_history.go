@@ -22,7 +22,7 @@ type KBHistory struct {
 // [least, most], drawn afresh each time; a field left out keeps the profile's.
 type KBHistorySource struct {
 	Name string `json:"-"` // the connector id (the key in sources)
-	// Profile: "standard" or "careful" ("" careful, the safer one).
+	// Profile: "standard", "careful" ("" careful, the safer one), or "local" for explicitly local-only reads.
 	Profile string `json:"profile,omitempty"`
 	// NeedsSearchIndex (default true): the source waits for the knowledge base's persistent search index, since its
 	// history is large enough to make search too slow without one. false runs it before the index exists.

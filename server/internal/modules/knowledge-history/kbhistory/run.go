@@ -100,7 +100,7 @@ func (d *historyDriver) saveState(ctx context.Context, e *kb.Engine, w historyWo
 	if err := e.Store.PutHistoryState(w.id, *st); err != nil {
 		return failed(ctx, "state_save_failed", err)
 	}
-	d.recordChatProgress(w.id, *st)
+	d.recordChatProgress(w.chat.FiledAs, w.chat.ID, *st)
 	return nil
 }
 
@@ -218,9 +218,16 @@ func (d *historyDriver) page(ctx context.Context, w historyWork, q connectorwire
 		page = p
 		if p.Fill != "" {
 			if d.info.HistoryFill != "" && p.Fill != d.info.HistoryFill {
-				// A page-reported mode changed while other chats were still reading. Let the next scheduler round
-				// release the chats deferred under the old mode; do not mutate this run's work queue mid-flight.
-				d.setStatus(d.source, func(st *SourceStatus) { st.RequeueDeferred = true })
+				// A page-reported mode changed while other chats were still reading. Persist the new mode together
+				// with the pending-release marker (never one without the other) so a restart cannot strand deferred
+				// chats. The next scheduler round releases them; this round may stop early below.
+				d.setStatus(d.source, func(st *SourceStatus) {
+					st.RequeueDeferred = true
+					st.HistoryFill = p.Fill
+				})
+				if d.autoLocalProfile && p.Fill != "local" {
+					d.profileFillChanged = true
+				}
 			}
 			d.info.HistoryFill = p.Fill
 		}

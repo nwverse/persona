@@ -35,6 +35,7 @@
   "resume_done": "{source}：計画を承認しました。1 分以内に通常のペースで取り込みを始めます。",
   "resume_done_slow": "{source}：計画を承認しました。1 分以内に始め、最初の 2 時間は最も遅いペースで取り込みます。",
   "resume_requeued": "保留中の {count} 件の会話を、保存済みの位置から再開するために再キューに入れました。",
+  "resume_requeue_pending": "取り込み実行中のため、保留中の会話は次の安全な再キュー地点でまとめて再開します。",
   "needs_index": "ナレッジベースの検索インデックスを待っています。インデックスより先に取り込むには、このソースの needs_search_index を false にしてください。",
   "status_stop_file": "停止中（{reason}、{at}）：再開するまで読み込みません。",
   "status_other_process": "別のプロセスが取り込み中です（最後のハートビート {at}）。",

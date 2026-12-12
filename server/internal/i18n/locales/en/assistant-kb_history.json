@@ -35,6 +35,7 @@
   "resume_done": "{source}: plan approved. The import starts within a minute at its usual pace.",
   "resume_done_slow": "{source}: plan approved. The import starts within a minute, at the slowest pace for the first two hours.",
   "resume_requeued": "{count} deferred conversations were queued again from their saved positions.",
+  "resume_requeue_pending": "The import is running, so deferred conversations will be queued again at its next safe requeue point.",
   "needs_index": "It waits for the knowledge base's search index; set needs_search_index to false for this source to import before it exists.",
   "status_stop_file": "Stopped ({reason}, {at}): nothing is read until it is resumed.",
   "status_other_process": "Another process is importing (last heartbeat {at}).",

@@ -46,8 +46,8 @@ func TestHistoryDeferredKeepsCursorAndWaits(t *testing.T) {
 		t.Fatalf("pages %d, want 2: %v", got, src.calls)
 	}
 	status := ReadStatus(ht.data)[testSource]
-	id := kb.ChatID(testSource, "a")
-	chat, ok := status.Chats[id]
+	chatRef := historyHash(ht.d.key, testSource, "a")
+	chat, ok := status.Chats[chatRef]
 	if !ok || chat.Read != st.Read || chat.Written != st.Written || chat.Deferred != 1 || chat.State != kb.HistoryDeferred {
 		t.Fatalf("status chat %q: %+v (all %+v)", id, chat, status.Chats)
 	}
@@ -98,16 +98,7 @@ func TestHistoryDeferredRequeuedOnFillChange(t *testing.T) {
 func TestHistoryDeferredRequeueArgument(t *testing.T) {
 	ht, _ := deferredHistory(t)
 	before := ht.state("a").Cursor
-	running := ht.d.running
-	tools := NewTools(Host{
-		Lang:     func(context.Context) i18n.Lang { return i18n.En },
-		Engine:   func(context.Context) (*kb.Engine, error) { return ht.e, nil },
-		Settings: func(context.Context) *assistantwire.KBSettings { return &assistantwire.KBSettings{History: ht.cfg} },
-		Location: func(context.Context) *time.Location { return time.UTC },
-		Deps:     func(string) Deps { return Deps{Data: ht.data} },
-		Running:  running,
-		Wake:     func() {},
-	})
+	tools := historyToolsForDeferredTest(ht)
 	out, err := tools.Call(context.Background(), "kb_history_resume", []byte(`{"source":"chat","requeue_deferred":true}`))
 	if err != nil {
 		t.Fatal(err)
@@ -202,4 +193,106 @@ func deferredHistory(t *testing.T) (*historyTest, *fakeHistory) {
 		t.Fatalf("setup state %+v", st)
 	}
 	return ht, src
+}
+
+func historyToolsForDeferredTest(ht *historyTest) *Tools {
+	return NewTools(Host{
+		Lang:     func(context.Context) i18n.Lang { return i18n.En },
+		Engine:   func(context.Context) (*kb.Engine, error) { return ht.e, nil },
+		Settings: func(context.Context) *assistantwire.KBSettings { return &assistantwire.KBSettings{History: ht.cfg} },
+		Location: func(context.Context) *time.Location { return time.UTC },
+		Deps:     func(string) Deps { return Deps{Data: ht.data} },
+		Running:  ht.d.running,
+		Instance: "tool",
+		Wake:     func() {},
+	})
+}
+
+// With the driver lock held, resume asks the driver to requeue later instead of writing state files itself.
+func TestHistoryResumeRequeueWaitsForLock(t *testing.T) {
+	ht, _ := deferredHistory(t)
+	lock, _, err := lockHistory(ht.data, "other", ht.clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := historyToolsForDeferredTest(ht).Call(context.Background(), "kb_history_resume",
+		[]byte(`{"source":"chat","requeue_deferred":true}`))
+	if err != nil {
+		lock.release()
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, i18n.T(i18n.En, "assistant-kb_history.resume_requeue_pending")) {
+		t.Fatalf("answer %q", out)
+	}
+	if st := ht.state("a"); st.State != kb.HistoryDeferred {
+		t.Fatalf("the tool wrote state while locked: %+v", st)
+	}
+	if st := ReadStatus(ht.data)[testSource]; !st.RequeueDeferred {
+		t.Fatalf("pending marker not set: %+v", st)
+	}
+	lock.release()
+
+	ht.run()
+	if st := ht.state("a"); st.State != kb.HistoryDone {
+		t.Fatalf("driver did not consume the pending requeue: %+v", st)
+	}
+	if st := ReadStatus(ht.data)[testSource]; st.RequeueDeferred {
+		t.Fatal("driver kept the consumed pending marker")
+	}
+}
+
+// An ordinary resume must not consume a requeue request another page change already set.
+func TestHistoryOrdinaryResumeKeepsPendingRequeue(t *testing.T) {
+	ht, _ := deferredHistory(t)
+	UpdateStatus(ht.data, testSource, func(st *SourceStatus) { st.RequeueDeferred = true })
+	if _, err := historyToolsForDeferredTest(ht).Call(context.Background(), "kb_history_resume",
+		[]byte(`{"source":"chat"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if st := ReadStatus(ht.data)[testSource]; !st.RequeueDeferred {
+		t.Fatal("ordinary resume cleared an unconsumed requeue marker")
+	}
+}
+
+// A chat still carrying the old DeferredFill releases the source even if source-level status was already replaced.
+func TestHistoryDeferredReleaseChecksChatFill(t *testing.T) {
+	ht, _ := deferredHistory(t)
+	UpdateStatus(ht.data, testSource, func(st *SourceStatus) {
+		st.HistoryFill, st.RequeueDeferred = "ephemeral", false
+	})
+	p, ok, err := LoadPlan(ht.data, testSource)
+	if err != nil || !ok {
+		t.Fatalf("plan %v %v", ok, err)
+	}
+	sel, ret := Selection(ht.e)
+	d := &historyDriver{data: ht.data}
+	if !d.deferredReleaseDue(testSource, p, sel, ret, &assistantwire.ArchiveSource{HistoryFill: "ephemeral"}) {
+		t.Fatal("the chat's own deferred fill was ignored")
+	}
+}
+
+// An implicitly fast local run stops after a page reports another mode instead of continuing at remote-API speed.
+func TestHistoryAutoLocalStopsWhenFillChanges(t *testing.T) {
+	msgs := historyConv("a", 60, recentStart(60, time.Hour), time.Hour)
+	src := &fakeHistory{
+		info:  assistantwire.ArchiveSource{ID: testSource, History: true, HistoryFill: "local"},
+		chats: []connectorwire.HistoryChat{{ID: "a", Kind: "dm"}},
+		convs: map[string][]kb.SourceMessage{"a": msgs},
+	}
+	src.hook = func(n int, _ connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+		if n == 1 {
+			return connectorwire.HistoryPage{Messages: []kb.SourceMessage{msgs[59]}, More: true, Older: "45", Fill: "ephemeral"}, nil, true
+		}
+		return connectorwire.HistoryPage{}, nil, false
+	}
+	ht := newHistoryTest(t, src)
+	ht.cfg.Sources[0].Profile = "" // allow the implicit local profile
+	ht.plan(true, nil)
+	ht.run()
+	if got := src.count("page"); got != 1 {
+		t.Fatalf("pages %d, want the run to stop after the mode change: %v", got, src.calls)
+	}
+	if st := ReadStatus(ht.data)[testSource]; st.State != "idle" || !st.RequeueDeferred || st.HistoryFill != "ephemeral" {
+		t.Fatalf("status %+v", st)
+	}
 }

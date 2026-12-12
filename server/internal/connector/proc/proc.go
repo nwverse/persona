@@ -204,6 +204,9 @@ func (c *Conn) Status(context.Context) connector.Status {
 
 func (c *Conn) setState(state, why string) {
 	c.mu.Lock()
+	if state != connector.StateOK {
+		c.man.HistoryFill = "" // a disconnected or restarting generation must not leak its old read mode
+	}
 	if c.peer == nil && c.status.State == state && c.status.Error == why &&
 		c.status.Account == "" && c.status.Via == "" && len(c.status.Guide) == 0 &&
 		c.status.GuideURL == "" && len(c.status.MissingScopes) == 0 &&

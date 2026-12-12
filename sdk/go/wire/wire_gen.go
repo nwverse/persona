@@ -5441,12 +5441,14 @@ type ConnectorManifest struct {
 	// assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
 	// among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
 	// action whose name sends, pays, deletes or touches credentials is refused.
-	WritePolicies   []ConnectorWritePolicy `json:"write_policies,omitempty"`
-	PollSeconds     int                    `json:"poll_seconds,omitempty"`
-	Kinds           []string               `json:"kinds,omitempty"`
-	ArchiveSources  []string               `json:"archive_sources,omitempty"`
-	MetaDescription string                 `json:"meta_description,omitempty"`
-	CLI             string                 `json:"cli,omitempty"`
+	WritePolicies  []ConnectorWritePolicy `json:"write_policies,omitempty"`
+	PollSeconds    int                    `json:"poll_seconds,omitempty"`
+	Kinds          []string               `json:"kinds,omitempty"`
+	ArchiveSources []string               `json:"archive_sources,omitempty"`
+	// Optional current history read mode, for example local or ephemeral; runtime information, not a capability.
+	HistoryFill     string `json:"history_fill,omitempty"`
+	MetaDescription string `json:"meta_description,omitempty"`
+	CLI             string `json:"cli,omitempty"`
 }
 
 // ConnectorParams: the params of a call without any of its own (status, tools.list, actions.list, inbox.collect,
@@ -6589,7 +6591,14 @@ type ConnectorHistoryPage struct {
 	Newer      string                    `json:"newer,omitempty"`
 	More       bool                      `json:"more,omitempty"`
 	Unreadable bool                      `json:"unreadable,omitempty"`
-	Pace       *ConnectorPace            `json:"pace,omitempty"`
+	// The range cannot be read in the current history mode; the caller keeps its cursor and does not mark the
+	// conversation done.
+	Deferred bool `json:"deferred,omitempty"`
+	// Stable machine code for a deferred page, for example local_gap.
+	DeferredReason string `json:"deferred_reason,omitempty"`
+	// The history read mode that produced this page, when reported.
+	Fill string         `json:"fill,omitempty"`
+	Pace *ConnectorPace `json:"pace,omitempty"`
 }
 
 // ConnectorPace: how fast the program may be read: retry_after_ms is ask again no sooner (a rate limit), stop is wait

@@ -811,7 +811,7 @@ configuration" is `kb.history.enabled: false`: it stops the run before its next 
   `history/log.key`; never a message's text, a name or a chat id. Errors are logged by code only, and the owner's words given to `kb_history_stop` are not logged at all.
 - `history/status.json`: per source, the state (`running`, `resting`, `quiet`, `paused`, `stopped`, `deferred`, `done`, `idle`, `unavailable`), when a rest ends, the last call (with
   its chat hash), the last slowdown, pause and stop with their reasons, the slow start (`slow_pending`, then `slow_until`), the last reported `history_fill`, source totals
-  (`read`, `written`, `deferred`, `deferred_chats`) and a `chats` map keyed by knowledge-base chat id with each conversation's state, `read`, `written`, `deferred` count and
+  (`read`, `written`, `deferred`, `deferred_chats`) and a `chats` map keyed by the same 12-hex HMAC chat reference as the call log (never the raw source chat id) with each conversation's state, `read`, `written`, `deferred` count and
   deferral reason, and the pacer's state (`pace`). `kb_history_status` reads it with the plans and chat states and prints the same totals; by default it names the deferred
   conversations with their counts, and `chats: true` lists every conversation.
 

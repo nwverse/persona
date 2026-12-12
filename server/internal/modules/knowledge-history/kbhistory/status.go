@@ -50,8 +50,8 @@ type SourceStatus struct {
 	Written       int `json:"written,omitempty"`
 	Deferred      int `json:"deferred,omitempty"`
 	DeferredChats int `json:"deferred_chats,omitempty"`
-	// Chats is each conversation's progress, keyed by the knowledge-base chat id. It is the reconciliation view;
-	// the authoritative resume state remains history/state/<chat>.json.
+	// Chats is each conversation's progress, keyed by the same 12-hex HMAC reference the call log uses (never the
+	// source chat id). It is the reconciliation view; the authoritative resume state remains history/state/<chat>.json.
 	Chats map[string]historyChatStatus `json:"chats,omitempty"`
 }
 
@@ -131,17 +131,15 @@ func (d *historyDriver) setStatus(source string, f func(*SourceStatus)) {
 	UpdateStatus(d.data, source, f)
 }
 
-// recordChatProgress mirrors a saved chat state into status.json. It is best effort, like every status update: the
-// state file, not this mirror, decides where the import resumes.
-func (d *historyDriver) recordChatProgress(id string, st kb.HistoryState) {
+// recordChatProgress mirrors a saved chat state into status.json under the log's hashed chat reference, never the
+// raw source id. It is best effort, like every status update: the state file, not this mirror, decides where the
+// import resumes.
+func (d *historyDriver) recordChatProgress(filing, rawID string, st kb.HistoryState) {
+	id := historyHash(d.key, filing, rawID)
 	if d.source == "" || id == "" {
 		return
 	}
-	fill := d.info.HistoryFill
 	d.setStatus(d.source, func(ss *SourceStatus) {
-		if fill != "" {
-			ss.HistoryFill = fill
-		}
 		if ss.Chats == nil {
 			ss.Chats = map[string]historyChatStatus{}
 		}

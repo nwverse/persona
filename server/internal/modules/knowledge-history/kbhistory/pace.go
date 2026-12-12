@@ -22,7 +22,7 @@ import (
 //     remote rate-limited API: 0.4–1.5 s between calls, short rests after larger batches, no long rest or quiet
 //     period. STOP, source pace hints and the disk gate still apply unchanged.
 //
-// Both standard and careful move to another chat every 20–200 pages. Only one request is ever in flight.
+// All three move to another chat every 20–200 pages. Only one request is ever in flight.
 
 const (
 	historyProfileStandard = "standard"

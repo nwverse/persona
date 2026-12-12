@@ -72,6 +72,10 @@ type historyDriver struct {
 	pausedSince time.Time
 	halted      error // a halt an image download met inside a page's write, acted on after it
 	beatAt      time.Time
+	// autoLocalProfile: this run selected the faster local profile implicitly (not by an explicit setting).
+	// profileFillChanged: a page then reported a different mode, so the run ends before it sends more fast calls.
+	autoLocalProfile   bool
+	profileFillChanged bool
 	// lastOK: the call before went through, with nothing but the interval since (no rest, pause or quiet period).
 	lastOK bool
 }
