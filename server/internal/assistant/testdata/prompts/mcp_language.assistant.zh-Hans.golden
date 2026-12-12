@@ -15,20 +15,23 @@
   },
   {
     "name": "ask_user",
-    "description": "Ask multiple-choice questions. Use decision_scope=internal for execution choices or advice. The designated supervisor answers for Assistant. Unanswered internal asks grant no authority. Owner decisions need why_owner or owner_action. With owner_action=personal_unlock, the owner acts in their app. Never ask for passwords or private keys. Owners may type answers. Default wait=true holds, new input withdraws, and queued input can release the turn after two minutes. With wait=false, end without guessing. One receipt reports answer, cancellation, or expiry even after restart. Wait up to two hours or until deadline. Never default outward, spending, personal, or irreversible actions.",
+    "description": "Ask multiple-choice questions. decision_scope=internal is for execution choices; its supervisor answers, and unanswered asks grant no authority. Owner decisions need why_owner or owner_action; personal_unlock means the owner acts in their app. Never ask for credentials. Owners may type answers. wait=true (default) holds; new input withdraws and queued input may release after two minutes; wait=false returns now. Receipts survive restart. Wait up to 2h or until deadline; never default outward, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence; linked output-inspection asks are refused.",
     "input_schema": {
       "type": "object",
       "required": [
         "questions"
       ],
       "properties": {
+        "todo_id": {
+          "type": "string"
+        },
         "decision_scope": {
           "type": "string",
           "enum": [
             "internal",
             "owner"
           ],
-          "description": "Supply decision rights for each call."
+          "description": "Decision rights for this call."
         },
         "why_owner": {
           "type": "string",
@@ -39,7 +42,7 @@
             "visible_to_others",
             "irreversible"
           ],
-          "description": "Owner-only reason. Omit for internal questions."
+          "description": "Owner-only reason; omit for internal."
         },
         "owner_action": {
           "type": "string",
@@ -50,7 +53,7 @@
             "experience_check",
             "spending"
           ],
-          "description": "Owner-only action. Omit for internal questions. No credentials."
+          "description": "Owner-only action; omit for internal. No credentials."
         },
         "wait": {
           "type": "boolean",
@@ -58,15 +61,15 @@
         },
         "deadline": {
           "type": "string",
-          "description": "Duration or RFC 3339, 1 minute to 30 days ahead. Requires reversible and recommend per question."
+          "description": "Duration or RFC 3339, 1 minute–30 days ahead; needs reversible and recommend per question."
         },
         "reversible": {
           "type": "boolean",
-          "description": "Must be true to take the default. False for deletion, external sends, spending, or production changes."
+          "description": "True permits the default; false for deletion, external sends, spending or production changes."
         },
         "context_view": {
           "type": "object",
-          "description": "Read-only UI v14 View (32 KiB max) for tables, metrics, charts, diagrams or formulas. Require plain-text fallback and a self-contained question. No html, pages, inputs, model or actions.",
+          "description": "Read-only UI v14 View (≤32 KiB) for tables, metrics, charts or formulas. Include a plain-text fallback and self-contained question. No html, pages, inputs, model or actions.",
           "required": [
             "fallback"
           ],
@@ -220,7 +223,7 @@
   },
   {
     "name": "schedule_followup",
-    "description": "Wake later; `new_conversation: true`: own chat. Wakes reset hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. `every`: 5m-7d (once; never chain) or 5-field `cron` in user's zone (\u003e=5m; aliases; 0/7=Sun, day OR; check next runs). `until`: no bare clock time.\n\nInherits Main launcher/model/effort; overrides need own chat; permission mode unchanged. `fresh_each_run: true`: new chat/run + state note.\n\nRecurring supervised work: `todo_id` (omit=keep, \"\"=clear; one-shots refuse). From run 2 progress = new answers/tool calls (not waits/repeats), criterion changes or reports; long stalls ask Change approach / Keep waiting even with `push: asked`; `stall_policy: keep_waiting` requires `waiting_kind=external` (\u003c=72h). Recurring (`every`/`cron`/one-off promotion/recurring edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`, server-verified) or audited in `autonomous`; one-offs: no card.",
+    "description": "Wake later; `new_conversation: true`: own chat. Wakes reset hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. `every`: 5m-7d (once; never chain) or 5-field `cron` in user's zone (\u003e=5m; aliases; 0/7=Sun, day OR; check next runs). `until`: no bare clock time.\n\nInherits Main launcher/model/effort; overrides need own chat; permission mode unchanged. `fresh_each_run: true`: new chat/run + state note.\n\nLink with `todo_id` (omit=keep, \"\"=clear). Recurring runs measure progress from run 2 and ask on stalls even with `push: asked`. `stall_policy: keep_waiting` requires `waiting_kind=external` (\u003c=72h). Recurring (`every`/`cron`/promotion/edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`, server-verified) or audited in `autonomous`. One-offs record the linked run without a card.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2164,7 +2167,7 @@
   },
   {
     "name": "kb_update",
-    "description": "Write settled facts to the KB. Projects: fields below (dirs: `\u003cmachine\u003e:\u003cpath\u003e` links Agents); merge_into folds a duplicate, unmerge reverses it, each alone. Other kinds take annotations (chats/people: communication_style); recordings (phone-owned) only tags, pinned, projects; topics only name, note, aliases, tags. Explicit tags beat automatic ones. remove_* (ids) permanently unlinks that link. At user's word only: parent (\"\" = top level); milestone adds (no id), edits or removes (id, remove); result has undo. project_mode/source_urls: reference-only keeps pointers/aliases, details stay at source; full alone restores detail writes.",
+    "description": "Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. remove_* unlinks IDs. User only: parent (\"\" = root), milestones, sources, mode. Omit milestone id to add. Reference-only keeps pointers; full restores details.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2187,15 +2190,55 @@
         },
         "id": {
           "type": "string",
-          "description": "id or project name (creates if new)"
+          "description": "ID or project name"
+        },
+        "create": {
+          "type": "boolean",
+          "description": "people/topics by canonical ID"
+        },
+        "stable_identity": {
+          "type": "array",
+          "description": "required to initialize people",
+          "items": {
+            "type": "object",
+            "required": [
+              "kind",
+              "value"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "email",
+                  "phone",
+                  "github",
+                  "telegram",
+                  "lark"
+                ]
+              },
+              "value": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "op_id": {
+          "type": "string",
+          "description": "same payload; omit for merges and timeline acknowledgement"
+        },
+        "ack_timeline_through": {
+          "type": "integer",
+          "description": "reviewed project timeline_end; send only with ack_timeline_hash and target"
+        },
+        "ack_timeline_hash": {
+          "type": "string",
+          "description": "matching freshness.timeline_hash"
         },
         "merge_into": {
-          "type": "string",
-          "description": "projects: fold into slug or name"
+          "type": "string"
         },
         "unmerge": {
-          "type": "boolean",
-          "description": "projects: undo merge"
+          "type": "boolean"
         },
         "parent": {
           "type": "string"
@@ -2241,15 +2284,14 @@
           "enum": [
             "full",
             "reference-only"
-          ],
-          "description": "user-directed"
+          ]
         },
         "source_urls": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "user-directed; replace; [] clears"
+          "description": "replace; [] clears"
         },
         "status": {
           "type": "string",
@@ -2270,7 +2312,7 @@
         },
         "communication_style": {
           "type": "string",
-          "description": "chats/people: owner tone; \"\" clears"
+          "description": "chats/people; \"\" clears"
         },
         "importance": {
           "type": "string",
@@ -2292,11 +2334,11 @@
         },
         "summary": {
           "type": "string",
-          "description": "replaces summary.md"
+          "description": "replace summary.md"
         },
         "log": {
           "type": "string",
-          "description": "one line appended to project timeline"
+          "description": "append a project timeline entry"
         },
         "aliases": {
           "type": "array",
@@ -2309,7 +2351,7 @@
           "items": {
             "type": "string"
           },
-          "description": "projects: drop wrong or generic aliases"
+          "description": "projects only"
         },
         "chats": {
           "type": "array",
@@ -4139,8 +4181,6 @@
           "type": "object",
           "required": [
             "kind",
-            "target",
-            "wake",
             "next_actor"
           ],
           "properties": {
@@ -4169,7 +4209,7 @@
                 "internal",
                 "owner"
               ],
-              "description": "internal date: consent; owner: needs_user"
+              "description": "owner: link card by ID or use needs_user"
             },
             "url": {
               "type": "string",
@@ -5783,6 +5823,33 @@
         "updated_at": {
           "type": "string",
           "description": "Runner state time (RFC 3339). Required for link and update."
+        }
+      },
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "todo_evidence_add",
+    "description": "Import one image as private task evidence. Requires review permission. Path must be in the task workspace, artifact root or manager scratch. Returns evidence_id for task_review(needs_user) visual_evidence.screenshots.",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "todo_id",
+        "path"
+      ],
+      "properties": {
+        "todo_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
         }
       },
       "additionalProperties": false

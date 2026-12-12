@@ -76,7 +76,7 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.collaborationRolesOn(), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
-		PromptRuntimeSlim: settings.promptRuntimeSlimOn()}
+		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn()}
 	phoneTools := s.phoneTools(ctx)
 	phoneNames := make([]string, len(phoneTools))
 	for i, tool := range phoneTools {
@@ -159,18 +159,21 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	// The digest of the hub's own part lets the extensions' data instructions ride along when it changes (the
 	// conversation restarts for it anyway) instead of restarting it on their own (extmgr extension_assistant_data.go).
 	pluginParams := map[string]any{"machine_id": machine}
-	var own, onDemand, viewsGuide string
+	var own, onDemand, viewsGuide, supervisionRef string
 	var nonClaude nodeproto.AssistantInstructionVariants
 	settings := s.settings(ctx)
 	if tmpl == trackTemplateAssistant {
 		d := s.assistantPrompt(ctx, machine, conns.LarkCLI, settings)
-		workGuide := settings.workGuideOn()
+		workGuide := settings.workGuideOn() || d.Direct // the direct instructions leave the rest to the persona-work skill
 		variants := instprep.RenderInstructionVariants(d, workGuide)
 		own, onDemand, viewsGuide = variants.Full, variants.WorkGuide, variants.Views
 		d.NonClaude = true
 		nonClaude = instprep.RenderInstructionVariants(d, workGuide)
 		sum := sha256.Sum256([]byte(own))
 		pluginParams["base_digest"] = hex.EncodeToString(sum[:16])
+		if d.Direct { // the node writes it beside the instructions (prompts.SupervisionReferenceFile)
+			supervisionRef = prompts.RenderSupervisionReference(settings.supervisionParts(supervisionrole.RoleMain()))
+		}
 	}
 	if err := s.appCall(ctx, AppPlugins, PluginsAssistant, pluginParams, &plugins); err != nil {
 		return "", false, err
@@ -183,7 +186,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	case trackTemplateAssistant:
 		prepExt = instprep.PrepareExtensionInstructions(settings.ExtensionInstructionsMode, plugins.Instructions, plugins.InstructionBlocks)
 	case trackTemplateHealth:
-		own = s.healthClaudeMD(ctx, machine)
+		own, viewsGuide = prompts.RenderAssistantHealthClaudeMDVariants(s.healthPrompt(ctx, machine))
 	case trackTemplateSpace:
 		own = s.spaceClaudeMD(ctx, machine, track, false)
 		if settings.workGuideOn() {
@@ -221,7 +224,8 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	}
 	given := preparedState{md: md, skills: digests, nodeVersion: node.Version, workGuide: assembled.WorkGuideMD() != "", workGuideFeatures: workGuideFeatures,
 		viewsGuide: assembled.ViewsGuideMD() != "", deny: string(denyKey), extGuidesDigest: prepExt.GuidesDigest(),
-		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown, mcpRevision: mounts.Revision, pinnedSkills: len(skillPins.Names) > 0}
+		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown, mcpRevision: mounts.Revision, pinnedSkills: len(skillPins.Names) > 0,
+		supervisionRef: supervisionRef}
 	// A track's instructions end with its SPACE.md, which the node reads (and the user edits there): the node is asked
 	// every time, and what it read is compared after (space_md_digest).
 	if onlyChanged && !files && len(skillPins.Names) == 0 && tmpl != trackTemplateSpace {
@@ -241,6 +245,9 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	}
 	if len(skillPins.Names) > 0 {
 		params["pinned_skills"] = skillPins
+	}
+	if supervisionRef != "" { // the direct prompt profile (docs/assistant/assistant.md "Prompt profiles")
+		params["prompt_profile"], params["supervision_reference"] = assistantsettings.PromptProfileDirect, supervisionRef
 	}
 	// Older nodes read only claude_md, so they retain every complete instruction. New nodes select each compact
 	// guide only after its managed skill is ready; views_guide_md is the final form when all requested guides are ready.
@@ -315,6 +322,8 @@ type preparedState struct {
 	categoriesKnown               bool
 	// spaceMD is the digest of the SPACE.md a track's instructions ended with, as the node read it.
 	spaceMD string
+	// supervisionRef: the direct prompt profile's supervision_reference, "" under the standard profile.
+	supervisionRef string
 }
 
 func skillDigests(raw json.RawMessage) (string, bool) { return instprep.SkillDigests(raw) }
@@ -1876,7 +1885,9 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	if handled, err := s.logicalSendModel(ctx, machine, sid, p); handled {
 		return err
 	}
-	followsSetting := p["is_main"] == true || s.isTaskConversation(ctx, machine, sid) || s.startedByTask(sid) || supervisor
+	// A conversation Switch all models made follow the defaults does too, until a model is picked for it again.
+	followsSetting := p["is_main"] == true || s.isTaskConversation(ctx, machine, sid) || s.startedByTask(sid) || supervisor ||
+		s.models().FollowsDefaults(ctx, machine, sid)
 	inheritedLarkModel, _ := p[larkAgentInheritedModelKey].(bool)
 	delete(p, larkAgentInheritedModelKey)
 	askedEffort, _ := p["effort"].(string)
@@ -1897,6 +1908,11 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	if asked {
 		if err := s.models().CheckAskedSendLauncher(ctx, machine, sid, l); err != nil {
 			return err
+		}
+	}
+	if !asked && !picked && supervisor {
+		if pin, ok := s.leadPinPick(ctx, machine, sid); ok { // a direction lead's pinned model (direction_pins_host.go)
+			return s.sendOnPick(ctx, machine, sid, p, pin, lang)
 		}
 	}
 	l, pick, hasPick, usePick, err := s.models().ResolveSendPick(ctx, machine, sid, p, l, askedEffort, asked, picked, followsSetting)

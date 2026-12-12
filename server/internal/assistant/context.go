@@ -23,7 +23,7 @@ import (
 // Context is the <persona-context> block a message to conversation p.SessionID starts with (the node asks on every
 // message, node/assistant_context.go): who the user is, whether this is the main conversation, and the snapshot; for a
 // conversation in a track other than the main space, its track's own short context instead (space_context.go).
-// With p.Ack it only confirms what a delivered message carried: its view errors (context_view_errors.go) and the
+// With p.Ack it only confirms what a delivered message carried: its view errors (views/view_errors.go) and the
 // background supervisor's announcement.
 func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	if len(p.Ack) > 0 {
@@ -41,6 +41,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		return s.compactRecoveryContext(ctx, p)
 	}
 	background := s.isBackgroundSession(ctx, p.SessionID)
+	// The direct prompt profile's main conversation (settings directPromptOn): the direct snapshot, with memory and
+	// topics left to the tools (docs/assistant/assistant.md "Prompt profiles").
+	direct := !background && s.settings(ctx).directPromptOn() && s.isMain(ctx, p.SessionID)
 	snapshot := ""
 	var revision int64
 	cleanRound := s.schedule().CleanRoundSession(p.SessionID)
@@ -66,17 +69,19 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		snapshot, revision = s.contextSnapshotRev(ctx, s.snapshotScope(ctx, p.SessionID), background, s.isMain(ctx, p.SessionID), mainKnown, func() string {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
-		snapshot = s.withStandingMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
-		snapshot = appendSnapshotSection(snapshot, s.entityMemorySectionWith(ctx, p.MachineID, p.SessionID, p.Query, dedup))
-		snapshot = s.withLeaderMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
-		if !background && mainKnown {
-			snapshot = appendSnapshotSection(snapshot, s.topics().Section(ctx, p.MachineID, p.SessionID, ""))
+		if !direct {
+			snapshot = s.withStandingMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
+			snapshot = appendSnapshotSection(snapshot, s.entityMemorySectionWith(ctx, p.MachineID, p.SessionID, p.Query, dedup))
+			snapshot = s.withLeaderMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
+			if !background && mainKnown {
+				snapshot = appendSnapshotSection(snapshot, s.topics().Section(ctx, p.MachineID, p.SessionID, ""))
+			}
 		}
 	}
 	s.live.turnRecall.BeginTurn(p.SessionID, dedup)
 	modelLed := s.modelLedOrchestration(ctx)
 	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), ModelLed: modelLed, Autonomous: s.autonomousOrchestration(ctx), Snapshot: snapshot, Owner: s.owner(ctx),
-		Main: s.isMain(ctx, p.SessionID), Leader: s.isLeader(ctx, p.SessionID), Background: background, Language: answerLanguage(s.hello(ctx).Locale)}
+		Main: s.isMain(ctx, p.SessionID), Leader: s.isLeader(ctx, p.SessionID), Background: background, Direct: direct, Language: answerLanguage(s.hello(ctx).Locale)}
 	_, c.ToneCard, _ = s.toneSessionBlock(ctx, p.MachineID, p.SessionID, nil, true) // its own section, sent again only when it changes (H4)
 	switch {
 	case c.Main:
@@ -92,6 +97,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		c.LeaderName = s.leaderNames(ctx, []string{p.SessionID})[p.SessionID]
 		c.LeaderStatus = s.directionStatus(ctx, p.SessionID)
 	}
+	s.notePromptProfile(p.SessionID, c)
 	text := prompts.RenderAssistantContext(c)
 	if modelLed && (cleanRound || s.runsScheduledTask(ctx, p.SessionID)) {
 		if q := s.scheduledWorkQueueBlock(ctx, p.SessionID); q != "" {
@@ -158,6 +164,30 @@ type contextState struct {
 	snapping            chan struct{} // closed when the snapshot being taken is in
 	rev                 contextRevisions
 	turnRecall          memrecall.TurnRecallLedger
+	profiles            sync.Map // session id → the prompt profile notePromptProfile last logged for it
+}
+
+// notePromptProfile logs which prompt profile the main conversation's or a direction leader's context has (direct or
+// standard, with the role) the first time after a manager start and whenever it changes: the read-only way to tell which
+// one such a conversation runs on (docs/assistant/assistant.md "Prompt profiles"). Other conversations are always
+// standard and are not logged.
+func (s *Service) notePromptProfile(session string, c prompts.AssistantContext) {
+	profile, role := "standard", "main"
+	if c.Direct {
+		profile = "direct"
+	}
+	switch {
+	case c.Background:
+		return
+	case c.Main:
+	case c.Leader:
+		role = "leader"
+	default:
+		return
+	}
+	if was, _ := s.live.profiles.Swap(session, profile+" "+role); was != profile+" "+role {
+		s.logf("assistant: %s prompt profile %s (%s)", session, profile, role)
+	}
 }
 
 // contextSnapshot is the live snapshot each message to the assistant starts with: the time, which machines are up,
@@ -223,6 +253,9 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	out.Language = answerLanguage(s.hello(ctx).Locale)
 	if main && !background {
 		s.addSourceSyncToSnapshot(ctx, &out)
+		if cfg.directPromptOn() { // the direct prompt profile's main conversation: the time and what needs the owner
+			return prompts.RenderSnapshotDirect(out, out.Language), cs.rev.readLive(func() {})
+		}
 	}
 	if cfg.collaborationRolesOn() {
 		s.addSnapshotRoles(ctx, &out)

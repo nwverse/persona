@@ -9191,7 +9191,9 @@ if MOCK_TASKS:
     # =pair: one task (the widget fix) and one agent opened by hand that waits for the user (the photo sync; the
     # /orders agent and the unit tests' go idle), the main conversation's dock with a task pill and an agent pill (#1113);
     # =many: four more tasks going on (working, needing you, two still opening), for a dock wider than the screen;
-    # =long: only two tasks whose titles are wider than a pill.
+    # =long: only two tasks whose titles are wider than a pill;
+    # =mentions: forty more tasks (forty-six in all, forty open) for the composer's @ list, which stays a compact list
+    # over the composer that scrolls and closes (PersonaUITests/TaskMentionMenuTests).
     # Without it the dock has the four tasks not done and, after them, the two agents opened by hand (photo sync, /orders).
     _dock = os.environ.get("MOCK_TASKS_DOCK", "")
     if _dock == "2":
@@ -9214,6 +9216,20 @@ if MOCK_TASKS:
             dict(_task_todo("todo_task_pay", "接入支付回调", "", "macbook", "", "/Users/me/code/shop-api", 1, "plan_mock_2"), agents=[]),
             dict(_task_todo("todo_task_skeleton", "首页加骨架屏", "", "macbook", "", "/Users/me/code/weather", 1, "plan_mock_2"), agents=[]),
         ]
+    elif _dock == "mentions":
+        # Their Agents are the mock's own sessions, so each row has a computer and a folder: the idle PR review's and the
+        # finished blog move's, and task 12 the photo sync's (needs you), task 24 the /orders one's (working). Every fifth
+        # title is long (its row truncates it), every seventh task is done (the @ list leaves it out until a typed word
+        # matches it).
+        _places = [("macbook", REVIEW, "/Users/me/code/weather"), ("studio", BLOG, "/Users/me/code/blog")]
+        for _i in range(1, 41):
+            _mid, _sid, _cwd = {12: ("studio", PHOTOS, "/Users/me/code/photo-sync"),
+                                24: ("server", ORDERS, "/home/me/code/shop-api")}.get(_i, _places[_i % len(_places)])
+            _title = f"Agent task {_i:02d}" + (": move settings sync to the new store and keep the old one readable" if _i % 5 == 0 else "")
+            _t = _task_todo(f"todo_task_mention_{_i:02d}", _title, "", _mid, _sid, _cwd, 60 + _i, "plan_mock_2")
+            if _i % 7 == 0:
+                _t["done_at"] = ago(minutes=30 + _i)
+            TODOS_INIT.append(_t)
     elif _dock == "long":  # only two tasks whose titles are wider than a pill, side by side (#3010: their capsules overlapped)
         TODOS_INIT[:] = [t for t in TODOS_INIT if t.get("origin") != ASK1] + [
             dict(_task_todo("todo_task_long1", "Apple 端支持后台工作流：任务卡、通知、实时活动和手表", "", "macbook", "",
@@ -18923,10 +18939,13 @@ def port_listening(port):
 
 # MOCK_LINKS=1: links in the Persona tab's main conversation and in an inbox item, to open in the link sheet
 # (docs/android/android.md "Terminal and links"): a plain web page, a persona:// link that only navigates, and a javascript: link that is dropped.
+# The main conversation also links to /mock/app-handoff, a test page with three ways to open a maps:// URL.
 if os.environ.get("MOCK_LINKS") == "1":
+    # Use IPv4-mapped loopback so the chat opens the fixture as a webpage instead of forwarding a machine's dev port.
     ITEMS[ASK1] = ITEMS[ASK1] + [it("assistant", "text", 1, text=(
         "资料在 [示例页面](https://example.com/) 里；要看那个 Agent 就点 [这里](persona://session/macbook/" + RICH +
-        ")。这个不会打开：[脚本](javascript:alert(1))。"))]
+        ")。这个不会打开：[脚本](javascript:alert(1))。\n\n"
+        f"[App handoff test page](http://[::ffff:127.0.0.1]:{PORT}/mock/app-handoff)"))]
     INBOX.insert(0, {"id": "mail:links:1", "source": "mail", "kind": "mail", "account": "work", "account_name": "工作邮箱",
                      "title": "评审材料", "sender": "Lucy Wang", "preview": "材料在 https://example.org/ ，评审前看一下",
                      "count": 1, "started_at": ago(minutes=8), "updated_at": ago(minutes=8), "tier": "action",
@@ -27975,6 +27994,24 @@ class H(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(data)
             return True
         if p == "/mock/share-page": return self.send_share_page()
+        if p == "/mock/app-handoff":
+            page = b"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>App handoff</title></head>
+<body>
+<p id="page-state">Ready to open Maps</p>
+<p><a href="maps://?q=Cupertino"
+      onclick="document.getElementById('page-state').textContent = 'Maps link selected'">Open Maps link</a></p>
+<p><button type="button" onclick="location.href = 'maps://?q=Cupertino'">Open Maps with script</button></p>
+<p><a href="maps://?q=Cupertino" target="_blank">Open Maps in new window</a></p>
+</body>
+</html>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
         if p == "/mock/sent_to": return self.send_json({"sent": SENT_TO})
         if p == "/mock/lark_reads": return self.send_json({"reads": LARK_READS})
         if p == "/mock/mail_sent": return self.send_json({"sent": MAIL_SENT})

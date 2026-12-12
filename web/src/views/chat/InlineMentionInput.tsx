@@ -22,7 +22,8 @@ export interface InlineMentionInputHandle {
 }
 
 export interface InlineMentionInputProps extends Pick<HTMLAttributes<HTMLElement>,
-  "className" | "style" | "onFocus" | "onBlur" | "onKeyDown" | "onPaste" | "onCompositionStart" | "onCompositionEnd"> {
+  "className" | "style" | "onFocus" | "onBlur" | "onKeyDown" | "onPaste" | "onCompositionStart" | "onCompositionEnd"
+  | "aria-controls" | "aria-haspopup" | "aria-autocomplete" | "aria-activedescendant"> {
   inputRef: Ref<InlineMentionInputHandle>;
   value: InlineDocument;
   label: string;
@@ -112,6 +113,8 @@ function preview(ref: ContextRef): string {
 /** The browser owns draft text and composition nodes. React only renders icons in the atomic spans we create. */
 export function InlineMentionInput({ inputRef, label, placeholder, value, onChange, onSelectionChange, onFocus, onBlur,
   onKeyDown, onPaste, onCompositionStart, onCompositionEnd, disabled, readOnly, composerInput, className, style,
+  "aria-controls": ariaControls, "aria-haspopup": ariaHasPopup,
+  "aria-autocomplete": ariaAutocomplete, "aria-activedescendant": ariaActiveDescendant,
 }: InlineMentionInputProps) {
   const root = useRef<HTMLDivElement>(null);
   const current = useRef<InlineDocument>([]);
@@ -274,6 +277,10 @@ export function InlineMentionInput({ inputRef, label, placeholder, value, onChan
       aria-disabled={disabled || undefined}
       aria-readonly={readOnly || undefined}
       aria-busy={readOnly || undefined}
+      aria-controls={ariaControls}
+      aria-haspopup={ariaHasPopup}
+      aria-autocomplete={ariaAutocomplete}
+      aria-activedescendant={ariaActiveDescendant}
       tabIndex={disabled ? -1 : 0}
       contentEditable={editable}
       data-composer-input={composerInput ? "" : undefined}

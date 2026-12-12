@@ -110,6 +110,7 @@ import { ChatHeaderActions } from "./ChatHeaderActions";
 import {
   CONVERSATION_ARCHIVE,
   CONVERSATION_ASK_ON_SIDE,
+  CONVERSATION_BACKGROUND_ACTIVITY,
   CONVERSATION_CLEAR,
   CONVERSATION_COMPACT,
   CONVERSATION_COPY_SESSION_ID,
@@ -120,6 +121,7 @@ import {
   CONVERSATION_GIT,
   CONVERSATION_KNOWLEDGE,
   CONVERSATION_LOCATE_IN_SIDEBAR,
+  CONVERSATION_MOVE_DIRECTION,
   CONVERSATION_MUTE,
   CONVERSATION_NEW_CHAT,
   CONVERSATION_NEW_MAIN,
@@ -135,6 +137,7 @@ import {
   type ChatHeaderOfferedAction,
   type ChatHeaderPlacement,
 } from "./conversation-header-placements";
+import { projectConversationChrome } from "./conversation-chrome-placements";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "./header";
 import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "./ModelPill";
 import { mainDefault, subscribeModelLists, switchRefused } from "../../lib/session-models";
@@ -185,6 +188,7 @@ import { ChatActionsContext, liveValue, registerChatActions, type ChatActions } 
 import { preloadQueuePanel, QueueStrip } from "./QueueStrip";
 import { agentQueuesFollowUp, followUpDeliveryMode, type FollowUpDeliveryMode } from "./follow-up-delivery";
 import type { QueueCandidate, QueueSnapshot } from "./queue-entries";
+import type { KeptWork } from "./UndeliveredBubbles";
 import { acceptQueuedIds, ownQueuedSlice, partitionPendingForRender, promoteDequeuedToHandoff, removeWithdrawnQueuedIds, setQueuedRemoving } from "./queue-handoff";
 import type { LoadOutcome } from "./ChatSearch";
 import { forgetReveals, undoReveals } from "./search-reveal";
@@ -694,6 +698,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // drawn: ⌘⇧↵ (the middle alone) keeps a wide screen's panel open but not drawn, so it shows nothing there
   const maximized = useLayout().maximized;
   const narrowPage = useMedia(NARROW);
+  const phoneViewport = useMedia(PHONE);
+  const publicPlacements = usePublicUIPlacements();
+  const chromePlacements = useMemo(
+    () => projectConversationChrome(publicPlacements, phoneViewport ? "compact" : "regular"),
+    [publicPlacements, phoneViewport],
+  );
   const panelDrawn = !maximized || narrowPage;
   const teamOpen = Boolean(leads && panelDrawn && teamPanelOf(panel, mid, sid));
   // its side sessions (#7944, lib/side-fold.ts): in its Side sessions panel, never rows or cards of their own; the panel
@@ -2641,6 +2651,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const canStopForeground = foreground && canInterrupt;
   const canStopBackgroundRound = working && backgroundRound && !backgroundEnded && !offlineLine && canInterrupt;
   const canStopWithEscape = canStopBackgroundRound || (foregroundWorking && canStopForeground);
+  // what a kept message waiting for this turn says it waits for, and its Send now: this turn's Interrupt (#29556)
+  const keptWork = useMemo<KeptWork>(() => ({
+    interrupt: foregroundWorking && canStopForeground && !offlineLine ? interrupt : undefined,
+    activity: session?.activity_summary,
+    activityAt: session?.activity_at,
+  }), [foregroundWorking, canStopForeground, offlineLine, interrupt, session?.activity_summary, session?.activity_at]);
 
   // The turn can also settle on its own while a stop is in flight.
   useEffect(() => {
@@ -3384,7 +3400,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const runningWorking = !withdrawnTail && (state === "working" || awaiting || streaming);
   // The dock handles foreground feedback until the timed work capsule appears. A turn with no expandable work
   // can use that feedback without adding an empty row to the transcript.
-  const dockTurnClock = Boolean(session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
+  const dockTurnClock = Boolean(chromePlacements.showRunningStatusBar && session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
   const ctx = useMemo<ChatContextValue>(
     () => ({ tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded, windowHistory: segs.length >= CHAT_WINDOW_MIN_SEGMENTS, windowDrawn, suppressWindowMount, registerJumpSettled }),
     [tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded, segs.length, windowDrawn, registerJumpSettled],
@@ -3912,7 +3928,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // a narrow row keeps them at its start, clear of the time's card
   const wideRow = useMedia("(min-width: 640px)");
   const centrePills = inBarRow && wideRow;
-  const running = session && (dockBarShown || canStopBackgroundRound) ? (
+  const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || canStopBackgroundRound) ? (
     <Suspense fallback={null}>
       <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail}
         startedAt={runStart} clock={barClock.current} plain={isAssistantMode} step={step}
@@ -3932,7 +3948,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // Above either shape of the composer, as iOS keeps its queue above the input. A phone on its side keeps it to one
   // line beside the run's status.
   const queue = useMemo(
-    () => (session && (hasQueue || showAmbientWait) ? (
+    () => (chromePlacements.showQueueStrip && session && (hasQueue || showAmbientWait) ? (
       <QueueStrip
         session={session}
         draftKey={draftKey}
@@ -3954,7 +3970,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onOpenBackgroundTask={embedded ? undefined : openBackgroundTask}
       />
     ) : null),
-    [session, hasQueue, showAmbientWait, draftKey, canCompose, short, assistant, persona.name, queueCandidates, optimisticQueue, queuedAccepted, queuedRemoving, queuedRemoved, cancelQueued, queueView, offlineLine, queuedWaitTasks, canStopForeground, interrupt, stopping, embedded, openBackgroundTask],
+    [chromePlacements.showQueueStrip, session, hasQueue, showAmbientWait, draftKey, canCompose, short, assistant, persona.name, queueCandidates, optimisticQueue, queuedAccepted, queuedRemoving, queuedRemoved, cancelQueued, queueView, offlineLine, queuedWaitTasks, canStopForeground, interrupt, stopping, embedded, openBackgroundTask],
   );
   // with the plan's pill showing and no status bar, "Jump to bottom" goes beside it (over the chat, they hid each other);
   // beside the bar it floats, so the bar keeps its place and width (#24239). The plan's pill keeps one wrapper either
@@ -4387,7 +4403,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onContinueTakeover={footerTakeover && (!claudeTakeover || session?.can_fork) ? triggerContinueTakeover : undefined}
         takeoverBusy={takeoverPending}
       />}
-      {derivedNav && !embedded && !isMain && !notFound && session && (
+      {chromePlacements.showRelationBar && derivedNav && !embedded && !isMain && !notFound && session && (
         <Suspense fallback={null}>
           <SessionRelationBar session={session} assistant={assistantInfo} />
         </Suspense>
@@ -4395,7 +4411,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
       {isMain && !embedded && <MainRotationSlot sid={sid} manager={session?.manager ?? assistantManager} />}
       {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
-      {isAssistant && !embedded && !notFound && (
+      {chromePlacements.showTopicsBar && isAssistant && !embedded && !notFound && (
         <ConversationTopicsSlot
           key={`${mid}/${sid}`}
           sid={sid}
@@ -4470,7 +4486,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           onRetry={retryItems}
         />
       )}
-      {!notFound && (
+      {chromePlacements.showPinnedAnchorBar && !notFound && (
         <PinnedAnchorSlot
           mid={mid}
           sid={sid}
@@ -4663,7 +4679,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               ...keptUndelivered.map((m) => ({ at: Date.parse(m.at) || 0, el: (
                 <PageBoundary key={`undelivered:${m.id}`} page="undelivered">
                   <Suspense fallback={<UserBubble msg={keptBubble(m)} mid={mid} sid={sid} sendState="failed" />}>
-                    <UndeliveredBubble mid={mid} sid={sid} m={m} compacting={compacting} />
+                    <UndeliveredBubble mid={mid} sid={sid} m={m} compacting={compacting} work={keptWork} />
                   </Suspense>
                 </PageBoundary>
               ) }))]
@@ -4694,7 +4710,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           <Suspense fallback={null}><CommentMarks scroller={scroller} jump={landRow} visitMessage={visitCommentMessage} onAddImages={commentImagePicker} /></Suspense>
         </div>
         {/* NavRail uses the natural right gutter beside the centered transcript, where the user's own messages sit. */}
-        {railOn && (
+        {railOn && chromePlacements.showNavRail && (
           <Suspense fallback={null}>
             <ChatNavRail mid={mid} sid={sid} lines={lines} items={earlier.liveItems} retained={detached ? live.items : undefined}
               history={live.history} replaceEpoch={live.replaceEpoch} includeBeforeClear={live.beforeClear} stretchStart={stretchStart} reload={recheckTranscript}
@@ -4840,7 +4856,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           </PageBoundary>
         )}
         {/* the goal it works toward, right over the composer as cindy's goal indicator (#5421) */}
-        {session?.goal && !assistant && <Suspense fallback={null}><GoalBar goal={session.goal} /></Suspense>}
+        {chromePlacements.showGoalBar && session?.goal && !assistant && <Suspense fallback={null}><GoalBar goal={session.goal} /></Suspense>}
         </div>
         {composerAction.slot}
         {chatBar.bar("composer")}
@@ -5645,6 +5661,20 @@ export const Header = memo(function Header({
       onSelect: () => setDialog("delete"),
     });
   }
+  if (session && canFileSessionToDirection(session, { features })) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_MOVE_DIRECTION,
+      menuKey: "move-to-direction",
+      onSelect: () => setMoveDirectionOpen(true),
+    });
+  }
+  if (session && onActivity) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_BACKGROUND_ACTIVITY,
+      menuKey: "background-activity",
+      onSelect: () => { void BackgroundActivity.preload().then(onActivity, onActivity); },
+    });
+  }
   const { toolbar, overflow, overflowIds } = resolveConversationHeaderPlacements(
     logicalWidth,
     offeredHeaderActions,
@@ -5733,14 +5763,6 @@ export const Header = memo(function Header({
                 },
               ]
             : []),
-        ...(canFileSessionToDirection(session, { features })
-          ? [{
-              key: "move-to-direction",
-              label: t("agentmenus.move_to_direction"),
-              icon: "folder" as const,
-              onSelect: () => setMoveDirectionOpen(true),
-            }]
-          : []),
         ...(allowed.includes("attach") ? [{ key: "attach", label: t("chat-chatview.attach"), icon: "link" as const, onSelect: () => void attach() }] : []),
         // Panel entries already visible as right-toolbar buttons on desktop stay in ⋯ only on phone viewports.
         ...(sides && phone ? [{ key: "sides", label: t("chat-chatview.side_sessions_count", { count: sides.count }), icon: "sideSessions" as const, checked: sides.open, onSelect: sides.onToggle }] : []),
@@ -5760,7 +5782,6 @@ export const Header = memo(function Header({
         ...(showFiles && previews ? [{ key: "preview", label: t("chat-chatview.preview"), icon: "web" as const, checked: here("preview"), onSelect: openPreview }] : []),
         ...(allowed.includes("stop") ? [{ key: "stop", label: t("chat-chatview.interrupt"), icon: "stop" as const, hint: "Esc", onSelect: onInterrupt }] : []),
         ...(feishu ? [{ key: "feishu", label: t("chat-chatview.open_in_lark"), icon: "external" as const, onSelect: () => openLink(feishu) }] : []),
-        ...(onActivity ? [{ key: "background-activity", label: t("chat-chatview.background_activity"), icon: "list" as const, onSelect: () => { void BackgroundActivity.preload().then(onActivity, onActivity); } }] : []),
         ...importantItems,
         { key: "info", label: t("chat-chatview.session_info"), icon: "info", onSelect: () => setDialog("info") },
         // an Orca native chat's space is its Orca worktree, renamed there like a terminal's (#17053)
@@ -5773,10 +5794,14 @@ export const Header = memo(function Header({
   const panelItems = chrome?.items ?? [];
   // The menu opens once its archive actions and layout arrive. Persona follows the phone's order and sections.
   const laidOut = isAgentMenu || Boolean(assistant && session);
+  // a task panel's Agent lists every item in the same sections, the panel's commands among them (the user, 2026-12-11)
+  const taskAgentMenu = Boolean(session && !session.assistant && !assistant && !main && chrome?.kind === "task");
   const sessionItems = !menuLayout ? own : isAgentMenu ? menuLayout.groupAgentMenu(own) : laidOut ? menuLayout.groupAssistantMenu(own) : own;
-  const items = panelItems.length && sessionItems.length
-    ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
-    : [...panelItems, ...sessionItems];
+  const items = menuLayout && taskAgentMenu
+    ? menuLayout.listAgentMenu(own, panelItems)
+    : panelItems.length && sessionItems.length
+      ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
+      : [...panelItems, ...sessionItems];
   // ⋯ sits at the right end of the header toolbar; on the main assistant page desktop uses the title pill on the left,
   // so ⋯ only appears on narrow screens when the shell switch hides the title.
   const assistantTitleMenu = Boolean(assistant && main);
@@ -5808,7 +5833,7 @@ export const Header = memo(function Header({
           <TimelineHighlightsMenuItem onItem={setImportantItems} onOpen={onImportantTurns} />
         </Suspense>
       )}
-      <header ref={headerRef} className="@container relative z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
+      <header ref={headerRef} data-chat-header className="@container relative z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
       <div className={headerSlot(Boolean(topCenter), "start")}>
         {onToggleSidebar && <ChatSidebarButton session={session} counted={!topCenter} onClick={onToggleSidebar} />}
         {chrome && panelHeader.backButton}

@@ -357,7 +357,7 @@ func TestAssistantClaudeMDFinalResponseCompleteness(t *testing.T) {
 		if got := s.claudeMD(ctx, "server", false); !strings.Contains(got, rule) {
 			t.Errorf("locale %q: no final-response completeness rule", locale)
 		}
-		if got := s.healthClaudeMD(ctx, "server"); !strings.Contains(got, rule) {
+		if got := s.healthPrompt(ctx, "server").Render(); !strings.Contains(got, rule) {
 			t.Errorf("health locale %q: no final-response completeness rule", locale)
 		}
 	}
@@ -377,7 +377,7 @@ func TestAssistantClaudeMDProcessTextLanguage(t *testing.T) {
 			t.Errorf("locale %q: no process-text language rule", locale)
 		}
 	}
-	if !strings.Contains(s.healthClaudeMD(ctx, "server"), rule) {
+	if !strings.Contains(s.healthPrompt(ctx, "server").Render(), rule) {
 		t.Error("health CLAUDE.md: no process-text language rule")
 	}
 }

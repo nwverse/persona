@@ -50,6 +50,7 @@ import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
 import {
   uIPlacementID,
   uIPlacementRegionID,
+  type UIPlacementID,
   type UIPlacementScope,
   type UIPlacementVisibility,
 } from "../../lib/ui-placements-wire";
@@ -84,6 +85,7 @@ import {
   type WorkbenchVariantDef,
 } from "./interface-layout-catalog";
 import {
+  buildAdoptAndReorderOps,
   buildAdoptEntryOps,
   buildCopyScopeBatch,
   buildOverviewMovePrefs,
@@ -946,7 +948,9 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         if (
           !el?.closest("[data-uil-slot]") &&
           !el?.closest('[data-testid="uil-preview-saved-prompts"]') &&
-          !el?.closest('[data-testid="uil-preview-conv-menu-trigger"]')
+          !el?.closest('[data-testid="uil-preview-conv-menu-trigger"]') &&
+          !el?.closest('[data-testid="uil-preview-hover-card-trigger"]') &&
+          !el?.closest('[data-testid="uil-preview-usage-popover-trigger"]')
         ) {
           setRegionPopover(null);
         }
@@ -990,7 +994,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       setScene("chat");
     } else if (region.id === "core/navigation.sidebar-conversation-menu") {
       setScene("chat");
-    } else if (region.id.startsWith("core/navigation.sidebar")) {
+    } else if (region.id.startsWith("core/navigation.sidebar") || region.id === "core/usage.popover") {
       setFormFactor("regular");
       setScene("chat");
     } else {
@@ -1106,7 +1110,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   // ── Real Edit Handlers ─────────────────────────────────
   const handleVisibilityChange = useCallback(
     (region: WorkbenchRegionDef, entry: ResolvedWorkbenchItem, visibility: UIPlacementVisibility) => {
-      if (entry.source === "protected" || entry.source === "bundled" || !snapshot) return;
+      if (entry.source === "protected" || entry.source === "bundled" || entry.item.visibilityLocked || !snapshot) return;
       const region_id = uIPlacementRegionID(region.id);
       const id = uIPlacementID(entry.item.id);
       if (entry.source === "adoptable") {
@@ -1118,36 +1122,59 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     [runPlacementPatch, snapshot],
   );
 
+  const reorderableOrderOf = (resolved: ResolvedWorkbenchRegion) => {
+    const order: UIPlacementID[] = [];
+    const adoptable: UIPlacementID[] = [];
+    for (const entry of resolved.items) {
+      if (entry.item.hostProtected) continue;
+      if (entry.source !== "live" && entry.source !== "adoptable") continue;
+      const pid = uIPlacementID(entry.item.id);
+      order.push(pid);
+      if (entry.source === "adoptable") adoptable.push(pid);
+    }
+    return { order, adoptable };
+  };
+
   const handleReorder = useCallback(
     (resolved: ResolvedWorkbenchRegion, itemId: string, direction: -1 | 1) => {
+      const regionId = uIPlacementRegionID(resolved.region.id);
+      const targetId = uIPlacementID(itemId);
+      const pos = direction > 0 ? "after" : "before";
       const liveIds = resolved.liveEntryIds;
-      const idx = liveIds.indexOf(uIPlacementID(itemId));
+      const liveIdx = liveIds.indexOf(targetId);
+      const liveNextIdx = liveIdx + direction;
+      // When moving a live entry within live entries, emit pure move_before without adopting unrelated entries.
+      if (liveIdx >= 0 && liveNextIdx >= 0 && liveNextIdx < liveIds.length) {
+        const ops = buildReorderOps(regionId, liveIds, liveIds[liveIdx]!, liveIds[liveNextIdx]!, pos);
+        if (ops.length) void runPlacementPatch(ops);
+        return;
+      }
+      const { order, adoptable } = reorderableOrderOf(resolved);
+      const idx = order.indexOf(targetId);
       const nextIdx = idx + direction;
-      if (idx < 0 || nextIdx < 0 || nextIdx >= liveIds.length) return;
-      const ops = buildReorderOps(
-        uIPlacementRegionID(resolved.region.id),
-        liveIds,
-        liveIds[idx]!,
-        liveIds[nextIdx]!,
-        direction > 0 ? "after" : "before",
-      );
+      if (idx < 0 || nextIdx < 0 || nextIdx >= order.length || !snapshot) return;
+      const ops = buildAdoptAndReorderOps(snapshot, regionId, order, adoptable, order[idx]!, order[nextIdx]!, pos);
       if (ops.length) void runPlacementPatch(ops);
     },
-    [runPlacementPatch],
+    [runPlacementPatch, snapshot],
   );
 
   const handleMoveItem = useCallback(
     (resolved: ResolvedWorkbenchRegion, fromId: string, toId: string, pos: "before" | "after") => {
-      const ops = buildReorderOps(
-        uIPlacementRegionID(resolved.region.id),
-        resolved.liveEntryIds,
-        uIPlacementID(fromId),
-        uIPlacementID(toId),
-        pos,
-      );
+      const regionId = uIPlacementRegionID(resolved.region.id);
+      const fromPid = uIPlacementID(fromId);
+      const toPid = uIPlacementID(toId);
+      if (resolved.liveEntryIds.includes(fromPid) && resolved.liveEntryIds.includes(toPid)) {
+        const ops = buildReorderOps(regionId, resolved.liveEntryIds, fromPid, toPid, pos);
+        if (ops.length) void runPlacementPatch(ops);
+        return;
+      }
+      const { order, adoptable } = reorderableOrderOf(resolved);
+      if (!snapshot) return;
+      const ops = buildAdoptAndReorderOps(snapshot, regionId, order, adoptable, fromPid, toPid, pos);
       if (ops.length) void runPlacementPatch(ops);
     },
-    [runPlacementPatch],
+    [runPlacementPatch, snapshot],
   );
 
   const handleLimitChange = useCallback(
@@ -1755,579 +1782,610 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       </div>
     ) : null;
 
-  // ── Topbar (Region Picker + Scene + Form Factor + Option A Scope + Copy Scope + Zoom + X-Ray + Theme + Fullscreen) ──
+  // ── Topbar: Two-row studio workbench header ──
+  // Row 1 (Primary): Active Region Picker + Scene tabs rail on the left; Theme toggle + Inspector toggle (fullscreen) + Fullscreen entry on the right.
+  // Row 2 (Secondary): Form factor + Active Scope + unified utility actions (Copy / History / Restore) on the left; Zoom + Hidden X-Ray on the right.
   const copyTargets = COPY_TARGET_OPTIONS.filter((opt) => opt.scope !== effectiveScope);
   const topbarEl = (
     <div className="uil-workbench-topbar" data-testid="uil-workbench-topbar">
-      <div className="uil-topbar-left">
-        {/* Active Region Picker */}
-        <div className="uil-locate-wrap" ref={locateRef}>
-          <button
-            type="button"
-            className="uil-region-trigger"
-            data-testid="uil-locate-trigger"
-            aria-expanded={locateOpen}
-            aria-haspopup="listbox"
-            onClick={() => setLocateOpen((v) => !v)}
-          >
-            <Icon name={activeRegion.icon} size={13} stroke={1.9} />
-            <span>{t(activeRegion.titleKey)}</span>
-            <span className="uil-region-trigger-count">{WORKBENCH_REGIONS.length}</span>
-            <Icon name="chevron" size={11} stroke={2} />
-          </button>
-          {locateOpen && (
-            <div className="uil-locate-menu" role="listbox" aria-label={t("settings-ui-layout.locate_area")}>
-              {WORKBENCH_DOMAINS.map((domain) => {
-                const domainRegions = WORKBENCH_REGIONS.filter((r) => r.domain === domain.id);
-                if (!domainRegions.length) return null;
-                return (
-                  <div key={domain.id} className="uil-locate-group">
-                    <div className="uil-locate-group-label">{t(domain.titleKey)}</div>
-                    {domainRegions.map((region) => {
-                      const isCurrent = region.id === activeRegion.id;
-                      return (
-                        <button
-                          key={region.id}
-                          type="button"
-                          role="option"
-                          aria-selected={isCurrent}
-                          data-active={isCurrent ? "true" : undefined}
-                          data-locate-slot={region.id}
-                          className="uil-locate-item"
-                          onClick={() => focusRegion(region.id, { scrollFeed: true })}
-                        >
-                          <Icon name={region.icon} size={13} stroke={1.8} />
-                          <span className="uil-locate-item-label">{t(region.titleKey)}</span>
-                          {isCurrent && <Icon name="check" size={12} stroke={2.2} />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <span className="uil-divider" aria-hidden="true" />
-
-        {/* Scene switcher */}
-        <div className="uil-scene-tabs" role="group" aria-label={t("settings-ui-layout.scene_group_aria")}>
-          {(["chat", "files", "terminal", "inbox", "overview", "tasks", "agents"] as const).map((sc) => (
+      {/* Row 1 — Primary Navigation & Canvas Entry */}
+      <div className="uil-topbar-row uil-topbar-row-primary" data-testid="uil-topbar-row-primary">
+        <div className="uil-topbar-primary-left">
+          {/* Active Region Picker */}
+          <div className="uil-locate-wrap" ref={locateRef}>
             <button
-              key={sc}
               type="button"
-              className="uil-scene-tab"
-              data-scene-btn={sc}
-              aria-pressed={scene === sc}
-              onClick={() => setScene(sc)}
+              className="uil-region-trigger"
+              data-testid="uil-locate-trigger"
+              aria-expanded={locateOpen}
+              aria-haspopup="listbox"
+              onClick={() => {
+                setScopeMenuOpen(false);
+                setCopyMenuOpen(false);
+                setHistoryOpen(false);
+                setConfirmClearHistory(false);
+                setRestoreOpen(false);
+                setLocateOpen((v) => !v);
+              }}
             >
-              {t(`settings-ui-layout.scene_${sc}`)}
+              <Icon name={activeRegion.icon} size={13} stroke={1.9} />
+              <span className="uil-region-trigger-label">{t(activeRegion.titleKey)}</span>
+              <span className="uil-region-trigger-count">{WORKBENCH_REGIONS.length}</span>
+              <Icon name="chevron" size={11} stroke={2} />
             </button>
-          ))}
-        </div>
-
-        <span className="uil-divider" aria-hidden="true" />
-
-        {/* Form-factor perspective switch */}
-        <div className="uil-seg" role="group" aria-label={t("settings-ui-layout.form_factor_aria")}>
-          <button
-            type="button"
-            className="uil-seg-btn"
-            data-form-btn="regular"
-            aria-pressed={formFactor === "regular"}
-            onClick={() => setFormFactor("regular")}
-          >
-            <Icon name="monitor" size={12} />
-            <span>{t("settings-ui-layout.form_desktop")}</span>
-          </button>
-          <button
-            type="button"
-            className="uil-seg-btn"
-            data-form-btn="compact"
-            aria-pressed={formFactor === "compact"}
-            onClick={() => setFormFactor("compact")}
-          >
-            <Icon name="phone" size={12} />
-            <span>{t("settings-ui-layout.form_phone")}</span>
-          </button>
-        </div>
-
-        <span className="uil-divider" aria-hidden="true" />
-
-        {/* Option A Active Scope Selector */}
-        <div className="uil-locate-wrap" ref={scopeRef}>
-          <button
-            type="button"
-            className="uil-scope-trigger"
-            data-testid="uil-scope-trigger"
-            data-active-scope={effectiveScope}
-            aria-expanded={scopeMenuOpen}
-            aria-haspopup="listbox"
-            title={t("settings-ui-layout.scope_hint")}
-            onClick={() => setScopeMenuOpen((v) => !v)}
-          >
-            <Icon name="layers" size={12} />
-            <span>{scopeLabelFor(effectiveScope)}</span>
-            <Icon name="chevron" size={10} stroke={2} />
-          </button>
-          {scopeMenuOpen && (
-            <div className="uil-locate-menu uil-scope-menu" role="listbox" aria-label={t("settings-ui-layout.scope_menu_aria")}>
-              <div className="uil-locate-group-label">{t("settings-ui-layout.scope_menu_title")}</div>
-              {(
-                [
-                  { mode: "client" as const, label: scopeLabelFor(resolveEffectiveScope(formFactor, "client")), sub: t("settings-ui-layout.scope_client_sub") },
-                  { mode: "regular" as const, label: t("settings-ui-layout.scope_all_regular"), sub: t("settings-ui-layout.scope_regular_sub") },
-                  { mode: "compact" as const, label: t("settings-ui-layout.scope_all_compact"), sub: t("settings-ui-layout.scope_compact_sub") },
-                  { mode: "global" as const, label: t("settings-ui-layout.scope_global"), sub: t("settings-ui-layout.scope_global_sub") },
-                ]
-              ).map((opt) => {
-                const selected = scopeMode === opt.mode;
-                return (
-                  <button
-                    key={opt.mode}
-                    type="button"
-                    role="option"
-                    aria-selected={selected}
-                    data-scope-option={opt.mode}
-                    data-active={selected ? "true" : undefined}
-                    className="uil-locate-item uil-scope-item"
-                    onClick={() => {
-                      setScopeMode(opt.mode);
-                      setScopeMenuOpen(false);
-                    }}
-                  >
-                    <span className="uil-scope-item-copy">
-                      <span className="uil-locate-item-label">{opt.label}</span>
-                      <span className="uil-scope-item-sub">{opt.sub}</span>
-                    </span>
-                    {selected && <Icon name="check" size={12} stroke={2.2} />}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Copy to other device scope action */}
-        <div className="uil-locate-wrap" ref={copyRef}>
-          <button
-            type="button"
-            className="uil-subtle-btn uil-copy-scope-btn"
-            data-testid="uil-copy-scope-trigger"
-            disabled={!canWritePlacements}
-            aria-expanded={copyMenuOpen}
-            aria-haspopup="menu"
-            title={t("settings-ui-layout.copy_scope_title")}
-            onClick={() => {
-              setHistoryOpen(false);
-              setRestoreOpen(false);
-              setCopyMenuOpen((v) => !v);
-            }}
-          >
-            <Icon name="copy" size={12} />
-            <span>{t("settings-ui-layout.copy_scope_short")}</span>
-          </button>
-          {copyMenuOpen && (
-            <div className="uil-locate-menu uil-scope-menu" role="menu" aria-label={t("settings-ui-layout.copy_scope_title")}>
-              <div className="uil-locate-group-label">
-                {t("settings-ui-layout.copy_scope_from", { source: scopeLabelFor(effectiveScope) })}
+            {locateOpen && (
+              <div className="uil-locate-menu" role="listbox" aria-label={t("settings-ui-layout.locate_area")}>
+                {WORKBENCH_DOMAINS.map((domain) => {
+                  const domainRegions = WORKBENCH_REGIONS.filter((r) => r.domain === domain.id);
+                  if (!domainRegions.length) return null;
+                  return (
+                    <div key={domain.id} className="uil-locate-group">
+                      <div className="uil-locate-group-label">{t(domain.titleKey)}</div>
+                      {domainRegions.map((region) => {
+                        const isCurrent = region.id === activeRegion.id;
+                        return (
+                          <button
+                            key={region.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isCurrent}
+                            data-active={isCurrent ? "true" : undefined}
+                            data-locate-slot={region.id}
+                            className="uil-locate-item"
+                            onClick={() => focusRegion(region.id, { scrollFeed: true })}
+                          >
+                            <Icon name={region.icon} size={13} stroke={1.8} />
+                            <span className="uil-locate-item-label">{t(region.titleKey)}</span>
+                            {isCurrent && <Icon name="check" size={12} stroke={2.2} />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
               </div>
-              {copyTargets.map((opt) => (
-                <button
-                  key={opt.scope}
-                  type="button"
-                  role="menuitem"
-                  data-copy-target={opt.scope}
-                  className="uil-locate-item"
-                  onClick={() => handleCopyToScope(opt.scope)}
-                >
-                  <span className="uil-locate-item-label">{t(opt.labelKey)}</span>
-                </button>
-              ))}
-            </div>
-          )}
+            )}
+          </div>
+
+          <span className="uil-divider" aria-hidden="true" />
+
+          {/* Scene switcher rail */}
+          <div className="uil-scene-tabs" role="group" aria-label={t("settings-ui-layout.scene_group_aria")}>
+            {(["chat", "files", "terminal", "inbox", "overview", "tasks", "agents"] as const).map((sc) => (
+              <button
+                key={sc}
+                type="button"
+                className="uil-scene-tab"
+                data-scene-btn={sc}
+                aria-pressed={scene === sc}
+                onClick={() => setScene(sc)}
+              >
+                {t(`settings-ui-layout.scene_${sc}`)}
+              </button>
+            ))}
+          </div>
         </div>
 
-        {/* Local Layout History popover */}
-        <div className="uil-locate-wrap" ref={historyRef}>
+        <div className="uil-topbar-primary-right">
+          {/* Live theme toggle */}
           <button
             type="button"
-            className="uil-subtle-btn uil-history-btn"
-            data-testid="uil-history-trigger"
-            data-active={historyOpen ? "true" : undefined}
-            aria-expanded={historyOpen}
-            aria-haspopup="dialog"
-            title={t("settings-ui-layout.history_title")}
-            onClick={toggleHistoryPopover}
+            className="uil-icon-btn"
+            data-testid="uil-theme-toggle"
+            aria-label={t(previewDark ? "settings-ui-layout.theme_preview_dark" : "settings-ui-layout.theme_preview_light")}
+            title={t(previewDark ? "settings-ui-layout.theme_preview_dark" : "settings-ui-layout.theme_preview_light")}
+            onClick={() => setTheme(previewDark ? "light" : "dark")}
           >
-            <Icon name="history" size={12} />
-            <span>{t("settings-ui-layout.history_trigger")}</span>
-            {historyEntries.length > 0 && (
-              <span className="uil-toolbar-count" data-testid="uil-history-count">
-                {historyEntries.length}
-              </span>
-            )}
+            <Icon name={previewDark ? "sun" : "moon"} size={14} />
           </button>
-          {historyOpen && (() => {
-            const nowMs = Date.now();
-            return (
-              <div
-                className="uil-locate-menu uil-history-popover"
-                data-testid="uil-history-popover"
-                data-align={historyAlignRight ? "right" : undefined}
-                role="dialog"
-                aria-label={t("settings-ui-layout.history_title")}
+
+          {/* Fullscreen right inspector collapse/expand toggle */}
+          {fullscreen && (
+            <button
+              type="button"
+              className="uil-icon-btn"
+              data-testid="uil-inspector-toggle"
+              data-active={inspectorOpen ? "true" : undefined}
+              aria-pressed={inspectorOpen}
+              aria-label={t("settings-ui-layout.inspector_toggle")}
+              title={t("settings-ui-layout.inspector_toggle")}
+              onClick={() => setInspectorOpen((v) => !v)}
+            >
+              <Icon name="sidebar" size={14} />
+            </button>
+          )}
+
+          {/* Fullscreen workbench toggle */}
+          <button
+            type="button"
+            className="uil-fullscreen-btn"
+            data-testid="uil-fullscreen-toggle"
+            data-active={fullscreen ? "true" : undefined}
+            onClick={() => setFullscreen((f) => !f)}
+          >
+            <Icon name={fullscreen ? "x" : "expand"} size={13} />
+            <span>{t(fullscreen ? "settings-ui-layout.fullscreen_exit" : "settings-ui-layout.fullscreen_enter")}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2 — Scope Context & Canvas Inspection */}
+      <div className="uil-topbar-row uil-topbar-row-secondary" data-testid="uil-topbar-row-secondary">
+        <div className="uil-topbar-secondary-left">
+          <div className="uil-topbar-scope-group">
+            {/* Form-factor perspective switch */}
+            <div className="uil-seg" role="group" aria-label={t("settings-ui-layout.form_factor_aria")}>
+              <button
+                type="button"
+                className="uil-seg-btn"
+                data-form-btn="regular"
+                aria-pressed={formFactor === "regular"}
+                onClick={() => setFormFactor("regular")}
               >
-                <div className="uil-pop-header">
-                  <div className="uil-pop-title-group">
-                    <Icon name="history" size={13} stroke={1.9} />
-                    <span className="uil-pop-title">{t("settings-ui-layout.history_title")}</span>
-                    <span className="uil-pop-scope-pill">{scopeLabelFor(effectiveScope)}</span>
+                <Icon name="monitor" size={12} />
+                <span>{t("settings-ui-layout.form_desktop")}</span>
+              </button>
+              <button
+                type="button"
+                className="uil-seg-btn"
+                data-form-btn="compact"
+                aria-pressed={formFactor === "compact"}
+                onClick={() => setFormFactor("compact")}
+              >
+                <Icon name="phone" size={12} />
+                <span>{t("settings-ui-layout.form_phone")}</span>
+              </button>
+            </div>
+
+            {/* Option A Active Scope Selector */}
+            <div className="uil-locate-wrap" ref={scopeRef}>
+              <button
+                type="button"
+                className="uil-scope-trigger"
+                data-testid="uil-scope-trigger"
+                data-active-scope={effectiveScope}
+                aria-expanded={scopeMenuOpen}
+                aria-haspopup="listbox"
+                title={t("settings-ui-layout.scope_hint")}
+                onClick={() => {
+                  setLocateOpen(false);
+                  setCopyMenuOpen(false);
+                  setHistoryOpen(false);
+                  setConfirmClearHistory(false);
+                  setRestoreOpen(false);
+                  setScopeMenuOpen((v) => !v);
+                }}
+              >
+                <Icon name="layers" size={12} />
+                <span>{scopeLabelFor(effectiveScope)}</span>
+                <Icon name="chevron" size={10} stroke={2} />
+              </button>
+              {scopeMenuOpen && (
+                <div className="uil-locate-menu uil-scope-menu" role="listbox" aria-label={t("settings-ui-layout.scope_menu_aria")}>
+                  <div className="uil-locate-group-label">{t("settings-ui-layout.scope_menu_title")}</div>
+                  {(
+                    [
+                      { mode: "client" as const, label: scopeLabelFor(resolveEffectiveScope(formFactor, "client")), sub: t("settings-ui-layout.scope_client_sub") },
+                      { mode: "regular" as const, label: t("settings-ui-layout.scope_all_regular"), sub: t("settings-ui-layout.scope_regular_sub") },
+                      { mode: "compact" as const, label: t("settings-ui-layout.scope_all_compact"), sub: t("settings-ui-layout.scope_compact_sub") },
+                      { mode: "global" as const, label: t("settings-ui-layout.scope_global"), sub: t("settings-ui-layout.scope_global_sub") },
+                    ]
+                  ).map((opt) => {
+                    const selected = scopeMode === opt.mode;
+                    return (
+                      <button
+                        key={opt.mode}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        data-scope-option={opt.mode}
+                        data-active={selected ? "true" : undefined}
+                        className="uil-locate-item uil-scope-item"
+                        onClick={() => {
+                          setScopeMode(opt.mode);
+                          setScopeMenuOpen(false);
+                        }}
+                      >
+                        <span className="uil-scope-item-copy">
+                          <span className="uil-locate-item-label">{opt.label}</span>
+                          <span className="uil-scope-item-sub">{opt.sub}</span>
+                        </span>
+                        {selected && <Icon name="check" size={12} stroke={2.2} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <span className="uil-divider uil-topbar-secondary-divider" aria-hidden="true" />
+
+          <div className="uil-topbar-actions-group">
+            {/* Copy to other device scope action */}
+            <div className="uil-locate-wrap" ref={copyRef}>
+              <button
+                type="button"
+                className="uil-subtle-btn uil-copy-scope-btn"
+                data-testid="uil-copy-scope-trigger"
+                disabled={!canWritePlacements}
+                aria-expanded={copyMenuOpen}
+                aria-haspopup="menu"
+                title={t("settings-ui-layout.copy_scope_title")}
+                onClick={() => {
+                  setLocateOpen(false);
+                  setScopeMenuOpen(false);
+                  setHistoryOpen(false);
+                  setConfirmClearHistory(false);
+                  setRestoreOpen(false);
+                  setCopyMenuOpen((v) => !v);
+                }}
+              >
+                <Icon name="copy" size={12} />
+                <span>{t("settings-ui-layout.copy_scope_short")}</span>
+              </button>
+              {copyMenuOpen && (
+                <div className="uil-locate-menu uil-scope-menu" role="menu" aria-label={t("settings-ui-layout.copy_scope_title")}>
+                  <div className="uil-locate-group-label">
+                    {t("settings-ui-layout.copy_scope_from", { source: scopeLabelFor(effectiveScope) })}
                   </div>
-                  <div className="uil-pop-header-actions">
-                    {historyEntries.length > 0 && (
-                      confirmClearHistory ? (
-                        <>
-                          <button
-                            type="button"
-                            className="uil-pop-danger-link"
-                            data-testid="uil-history-clear-confirm"
-                            onClick={() => {
-                              layoutHistoryStore.clearScope(effectiveScope);
-                              setConfirmClearHistory(false);
-                              toast(
-                                t("settings-ui-layout.history_cleared", { scope: scopeLabelFor(effectiveScope) }),
-                                "info",
-                              );
-                            }}
-                          >
-                            {t("settings-ui-layout.history_clear_confirm")}
-                          </button>
-                          <button
-                            type="button"
-                            className="uil-subtle-btn"
-                            onClick={() => setConfirmClearHistory(false)}
-                          >
-                            {t("settings-ui-layout.nav_group_cancel")}
-                          </button>
-                        </>
-                      ) : (
+                  {copyTargets.map((opt) => (
+                    <button
+                      key={opt.scope}
+                      type="button"
+                      role="menuitem"
+                      data-copy-target={opt.scope}
+                      className="uil-locate-item"
+                      onClick={() => handleCopyToScope(opt.scope)}
+                    >
+                      <span className="uil-locate-item-label">{t(opt.labelKey)}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Local Layout History popover */}
+            <div className="uil-locate-wrap" ref={historyRef}>
+              <button
+                type="button"
+                className="uil-subtle-btn uil-history-btn"
+                data-testid="uil-history-trigger"
+                data-active={historyOpen ? "true" : undefined}
+                aria-expanded={historyOpen}
+                aria-haspopup="dialog"
+                title={t("settings-ui-layout.history_title")}
+                onClick={toggleHistoryPopover}
+              >
+                <Icon name="history" size={12} />
+                <span>{t("settings-ui-layout.history_trigger")}</span>
+                {historyEntries.length > 0 && (
+                  <span className="uil-toolbar-count" data-testid="uil-history-count">
+                    {historyEntries.length}
+                  </span>
+                )}
+              </button>
+              {historyOpen && (() => {
+                const nowMs = Date.now();
+                return (
+                  <div
+                    className="uil-locate-menu uil-history-popover"
+                    data-testid="uil-history-popover"
+                    data-align={historyAlignRight ? "right" : undefined}
+                    role="dialog"
+                    aria-label={t("settings-ui-layout.history_title")}
+                  >
+                    <div className="uil-pop-header">
+                      <div className="uil-pop-title-group">
+                        <Icon name="history" size={13} stroke={1.9} />
+                        <span className="uil-pop-title">{t("settings-ui-layout.history_title")}</span>
+                        <span className="uil-pop-scope-pill">{scopeLabelFor(effectiveScope)}</span>
+                      </div>
+                      <div className="uil-pop-header-actions">
+                        {historyEntries.length > 0 && (
+                          confirmClearHistory ? (
+                            <>
+                              <button
+                                type="button"
+                                className="uil-pop-danger-link"
+                                data-testid="uil-history-clear-confirm"
+                                onClick={() => {
+                                  layoutHistoryStore.clearScope(effectiveScope);
+                                  setConfirmClearHistory(false);
+                                  toast(
+                                    t("settings-ui-layout.history_cleared", { scope: scopeLabelFor(effectiveScope) }),
+                                    "info",
+                                  );
+                                }}
+                              >
+                                {t("settings-ui-layout.history_clear_confirm")}
+                              </button>
+                              <button
+                                type="button"
+                                className="uil-subtle-btn"
+                                onClick={() => setConfirmClearHistory(false)}
+                              >
+                                {t("settings-ui-layout.nav_group_cancel")}
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="uil-subtle-btn"
+                              data-testid="uil-history-clear"
+                              onClick={() => setConfirmClearHistory(true)}
+                            >
+                              {t("settings-ui-layout.history_clear_btn")}
+                            </button>
+                          )
+                        )}
                         <button
                           type="button"
-                          className="uil-subtle-btn"
-                          data-testid="uil-history-clear"
-                          onClick={() => setConfirmClearHistory(true)}
+                          className="uil-float-close"
+                          aria-label={t("settings-ui-layout.popover_close")}
+                          onClick={() => {
+                            setHistoryOpen(false);
+                            setConfirmClearHistory(false);
+                          }}
                         >
-                          {t("settings-ui-layout.history_clear_btn")}
+                          <Icon name="x" size={12} stroke={2.1} />
                         </button>
-                      )
+                      </div>
+                    </div>
+
+                    <p className="uil-pop-hint">
+                      {t("settings-ui-layout.history_hint", { scope: scopeLabelFor(effectiveScope) })}
+                    </p>
+
+                    {historyEntries.length === 0 ? (
+                      <p className="uil-pop-empty" data-testid="uil-history-empty">
+                        {t("settings-ui-layout.history_empty", { scope: scopeLabelFor(effectiveScope) })}
+                      </p>
+                    ) : (
+                      <div className="uil-history-list" role="list" data-testid="uil-history-list">
+                        {historyEntries.map((entry) => {
+                          const isCurrent = entry.fingerprint === currentPayloadFingerprint;
+                          const exact = formatHistoryExactTime(entry.createdAt, nowMs);
+                          const rel = formatHistoryRelativeTime(entry.createdAt, nowMs);
+                          const summaryText = formatHistorySummary(entry);
+                          const busy = saving || privateSaving || restoringAll || restoringHistoryId !== null;
+                          return (
+                            <div
+                              key={entry.id}
+                              role="listitem"
+                              className="uil-history-item"
+                              data-history-entry={entry.id}
+                              data-history-reason={entry.reason}
+                              data-current={isCurrent ? "true" : undefined}
+                            >
+                              <div className="uil-history-item-main">
+                                <div className="uil-history-item-top">
+                                  <span className="uil-history-reason">{historyReasonLabel(entry.reason)}</span>
+                                  <span className="uil-history-time" title={exact.full}>
+                                    {rel} · {exact.short}
+                                  </span>
+                                </div>
+                                <div className="uil-history-summary" title={summaryText}>{summaryText}</div>
+                              </div>
+                              <div className="uil-history-item-actions">
+                                {isCurrent ? (
+                                  <span className="uil-history-current-pill">
+                                    {t("settings-ui-layout.history_current_badge")}
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="uil-history-restore-btn"
+                                    data-history-restore={entry.id}
+                                    disabled={busy}
+                                    onClick={() => void handleRollbackSnapshot(entry)}
+                                  >
+                                    {t("settings-ui-layout.history_restore_btn")}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="uil-history-del-btn"
+                                  data-history-delete={entry.id}
+                                  aria-label={t("settings-ui-layout.history_delete_entry")}
+                                  title={t("settings-ui-layout.history_delete_entry")}
+                                  disabled={busy}
+                                  onClick={() => layoutHistoryStore.removeEntry(effectiveScope, entry.id)}
+                                >
+                                  <Icon name="trash" size={11} />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* One-Click Restore All Defaults (Active Scope) */}
+            <div className="uil-locate-wrap" ref={restoreRef}>
+              <button
+                type="button"
+                className="uil-subtle-btn uil-restore-all-btn"
+                data-testid="uil-restore-all-trigger"
+                data-active={restoreOpen ? "true" : undefined}
+                disabled={!resetPlan.hasAnyCustomized || saving || privateSaving || restoringAll || restoringHistoryId !== null}
+                aria-expanded={restoreOpen}
+                aria-haspopup="dialog"
+                title={
+                  resetPlan.hasAnyCustomized
+                    ? t("settings-ui-layout.restore_all_title", { scope: scopeLabelFor(effectiveScope) })
+                    : t("settings-ui-layout.restore_all_already_default")
+                }
+                onClick={openRestoreDialog}
+              >
+                <Icon name="rotateLeft" size={12} />
+                <span>{t("settings-ui-layout.restore_all_trigger")}</span>
+              </button>
+              {restoreOpen && (
+                <div
+                  className="uil-locate-menu uil-restore-popover"
+                  data-testid="uil-restore-all-dialog"
+                  data-align={restoreAlignRight ? "right" : undefined}
+                  role="dialog"
+                  aria-label={t("settings-ui-layout.restore_all_dialog_title", {
+                    scope: scopeLabelFor(effectiveScope),
+                  })}
+                >
+                  <div className="uil-pop-header">
+                    <div className="uil-pop-title-group">
+                      <Icon name="rotateLeft" size={13} stroke={1.9} />
+                      <span className="uil-pop-title">
+                        {t("settings-ui-layout.restore_all_dialog_title", {
+                          scope: scopeLabelFor(effectiveScope),
+                        })}
+                      </span>
+                    </div>
                     <button
                       type="button"
                       className="uil-float-close"
                       aria-label={t("settings-ui-layout.popover_close")}
-                      onClick={() => {
-                        setHistoryOpen(false);
-                        setConfirmClearHistory(false);
-                      }}
+                      onClick={() => setRestoreOpen(false)}
                     >
                       <Icon name="x" size={12} stroke={2.1} />
                     </button>
                   </div>
-                </div>
 
-                <p className="uil-pop-hint">
-                  {t("settings-ui-layout.history_hint", { scope: scopeLabelFor(effectiveScope) })}
-                </p>
+                  <div className="uil-restore-body">
+                    <p className="uil-restore-summary" data-testid="uil-restore-public-summary">
+                      {resetPlan.publicOps.length > 0
+                        ? t("settings-ui-layout.restore_all_public_summary", {
+                            regions: t("settings-ui-layout.history_summary_regions", { count: resetPlan.publicRegionCount }),
+                            overrides: t("settings-ui-layout.history_summary_overrides", { count: resetPlan.publicOverrideCount }),
+                          })
+                        : t("settings-ui-layout.restore_all_public_none")}
+                    </p>
 
-                {historyEntries.length === 0 ? (
-                  <p className="uil-pop-empty" data-testid="uil-history-empty">
-                    {t("settings-ui-layout.history_empty", { scope: scopeLabelFor(effectiveScope) })}
-                  </p>
-                ) : (
-                  <div className="uil-history-list" role="list" data-testid="uil-history-list">
-                    {historyEntries.map((entry) => {
-                      const isCurrent = entry.fingerprint === currentPayloadFingerprint;
-                      const exact = formatHistoryExactTime(entry.createdAt, nowMs);
-                      const rel = formatHistoryRelativeTime(entry.createdAt, nowMs);
-                      const summaryText = formatHistorySummary(entry);
-                      const busy = saving || privateSaving || restoringAll || restoringHistoryId !== null;
-                      return (
-                        <div
-                          key={entry.id}
-                          role="listitem"
-                          className="uil-history-item"
-                          data-history-entry={entry.id}
-                          data-history-reason={entry.reason}
-                          data-current={isCurrent ? "true" : undefined}
-                        >
-                          <div className="uil-history-item-main">
-                            <div className="uil-history-item-top">
-                              <span className="uil-history-reason">{historyReasonLabel(entry.reason)}</span>
-                              <span className="uil-history-time" title={exact.full}>
-                                {rel} · {exact.short}
-                              </span>
-                            </div>
-                            <div className="uil-history-summary" title={summaryText}>{summaryText}</div>
-                          </div>
-                          <div className="uil-history-item-actions">
-                            {isCurrent ? (
-                              <span className="uil-history-current-pill">
-                                {t("settings-ui-layout.history_current_badge")}
-                              </span>
-                            ) : (
-                              <button
-                                type="button"
-                                className="uil-history-restore-btn"
-                                data-history-restore={entry.id}
-                                disabled={busy}
-                                onClick={() => void handleRollbackSnapshot(entry)}
-                              >
-                                {t("settings-ui-layout.history_restore_btn")}
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="uil-history-del-btn"
-                              data-history-delete={entry.id}
-                              aria-label={t("settings-ui-layout.history_delete_entry")}
-                              title={t("settings-ui-layout.history_delete_entry")}
-                              disabled={busy}
-                              onClick={() => layoutHistoryStore.removeEntry(effectiveScope, entry.id)}
-                            >
-                              <Icon name="trash" size={11} />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
+                    {(resetPlan.privateOps.length > 0 || resetPlan.sidebarCustomized || resetPlan.overviewCustomized) && (
+                      <div className="uil-restore-options">
+                        {resetPlan.privateOps.length > 0 && (
+                          <label className="uil-restore-check">
+                            <input
+                              type="checkbox"
+                              data-testid="uil-restore-opt-private"
+                              checked={restoreIncludePrivate}
+                              onChange={(e) => setRestoreIncludePrivate(e.target.checked)}
+                            />
+                            <span>
+                              {t("settings-ui-layout.restore_all_opt_private", {
+                                assistant: assistantName,
+                                count: resetPlan.privateOverrideCount,
+                              })}
+                            </span>
+                          </label>
+                        )}
+                        {resetPlan.sidebarCustomized && (
+                          <label className="uil-restore-check">
+                            <input
+                              type="checkbox"
+                              data-testid="uil-restore-opt-sidebar"
+                              checked={restoreIncludeSidebar}
+                              onChange={(e) => setRestoreIncludeSidebar(e.target.checked)}
+                            />
+                            <span>{t("settings-ui-layout.restore_all_opt_sidebar")}</span>
+                          </label>
+                        )}
+                        {resetPlan.overviewCustomized && (
+                          <label className="uil-restore-check">
+                            <input
+                              type="checkbox"
+                              data-testid="uil-restore-opt-overview"
+                              checked={restoreIncludeOverview}
+                              onChange={(e) => setRestoreIncludeOverview(e.target.checked)}
+                            />
+                            <span>{t("settings-ui-layout.restore_all_opt_overview")}</span>
+                          </label>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="uil-restore-reassurance">
+                      <Icon name="info" size={12} className="shrink-0" />
+                      <span>{t("settings-ui-layout.restore_all_history_note")}</span>
+                    </div>
                   </div>
-                )}
-              </div>
-            );
-          })()}
-        </div>
 
-        {/* One-Click Restore All Defaults (Active Scope) */}
-        <div className="uil-locate-wrap" ref={restoreRef}>
-          <button
-            type="button"
-            className="uil-subtle-btn uil-restore-all-btn"
-            data-testid="uil-restore-all-trigger"
-            data-active={restoreOpen ? "true" : undefined}
-            disabled={!resetPlan.hasAnyCustomized || saving || privateSaving || restoringAll || restoringHistoryId !== null}
-            aria-expanded={restoreOpen}
-            aria-haspopup="dialog"
-            title={
-              resetPlan.hasAnyCustomized
-                ? t("settings-ui-layout.restore_all_title", { scope: scopeLabelFor(effectiveScope) })
-                : t("settings-ui-layout.restore_all_already_default")
-            }
-            onClick={openRestoreDialog}
-          >
-            <Icon name="rotateLeft" size={12} />
-            <span>{t("settings-ui-layout.restore_all_trigger")}</span>
-          </button>
-          {restoreOpen && (
-            <div
-              className="uil-locate-menu uil-restore-popover"
-              data-testid="uil-restore-all-dialog"
-              data-align={restoreAlignRight ? "right" : undefined}
-              role="dialog"
-              aria-label={t("settings-ui-layout.restore_all_dialog_title", {
-                scope: scopeLabelFor(effectiveScope),
-              })}
-            >
-              <div className="uil-pop-header">
-                <div className="uil-pop-title-group">
-                  <Icon name="rotateLeft" size={13} stroke={1.9} />
-                  <span className="uil-pop-title">
-                    {t("settings-ui-layout.restore_all_dialog_title", {
-                      scope: scopeLabelFor(effectiveScope),
-                    })}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="uil-float-close"
-                  aria-label={t("settings-ui-layout.popover_close")}
-                  onClick={() => setRestoreOpen(false)}
-                >
-                  <Icon name="x" size={12} stroke={2.1} />
-                </button>
-              </div>
-
-              <div className="uil-restore-body">
-                <p className="uil-restore-summary" data-testid="uil-restore-public-summary">
-                  {resetPlan.publicOps.length > 0
-                    ? t("settings-ui-layout.restore_all_public_summary", {
-                        regions: t("settings-ui-layout.history_summary_regions", { count: resetPlan.publicRegionCount }),
-                        overrides: t("settings-ui-layout.history_summary_overrides", { count: resetPlan.publicOverrideCount }),
-                      })
-                    : t("settings-ui-layout.restore_all_public_none")}
-                </p>
-
-                {(resetPlan.privateOps.length > 0 || resetPlan.sidebarCustomized || resetPlan.overviewCustomized) && (
-                  <div className="uil-restore-options">
-                    {resetPlan.privateOps.length > 0 && (
-                      <label className="uil-restore-check">
-                        <input
-                          type="checkbox"
-                          data-testid="uil-restore-opt-private"
-                          checked={restoreIncludePrivate}
-                          onChange={(e) => setRestoreIncludePrivate(e.target.checked)}
-                        />
-                        <span>
-                          {t("settings-ui-layout.restore_all_opt_private", {
-                            assistant: assistantName,
-                            count: resetPlan.privateOverrideCount,
-                          })}
-                        </span>
-                      </label>
-                    )}
-                    {resetPlan.sidebarCustomized && (
-                      <label className="uil-restore-check">
-                        <input
-                          type="checkbox"
-                          data-testid="uil-restore-opt-sidebar"
-                          checked={restoreIncludeSidebar}
-                          onChange={(e) => setRestoreIncludeSidebar(e.target.checked)}
-                        />
-                        <span>{t("settings-ui-layout.restore_all_opt_sidebar")}</span>
-                      </label>
-                    )}
-                    {resetPlan.overviewCustomized && (
-                      <label className="uil-restore-check">
-                        <input
-                          type="checkbox"
-                          data-testid="uil-restore-opt-overview"
-                          checked={restoreIncludeOverview}
-                          onChange={(e) => setRestoreIncludeOverview(e.target.checked)}
-                        />
-                        <span>{t("settings-ui-layout.restore_all_opt_overview")}</span>
-                      </label>
-                    )}
+                  <div className="uil-restore-footer">
+                    <button
+                      type="button"
+                      className="uil-subtle-btn"
+                      data-testid="uil-restore-all-cancel"
+                      onClick={() => setRestoreOpen(false)}
+                    >
+                      {t("settings-ui-layout.nav_group_cancel")}
+                    </button>
+                    <button
+                      type="button"
+                      className="uil-restore-confirm-btn"
+                      data-testid="uil-restore-all-confirm"
+                      disabled={!canConfirmRestoreAll}
+                      onClick={() => void handleConfirmRestoreAll()}
+                    >
+                      {t("settings-ui-layout.restore_all_confirm")}
+                    </button>
                   </div>
-                )}
-
-                <div className="uil-restore-reassurance">
-                  <Icon name="info" size={12} className="shrink-0" />
-                  <span>{t("settings-ui-layout.restore_all_history_note")}</span>
                 </div>
-              </div>
-
-              <div className="uil-restore-footer">
-                <button
-                  type="button"
-                  className="uil-subtle-btn"
-                  data-testid="uil-restore-all-cancel"
-                  onClick={() => setRestoreOpen(false)}
-                >
-                  {t("settings-ui-layout.nav_group_cancel")}
-                </button>
-                <button
-                  type="button"
-                  className="uil-restore-confirm-btn"
-                  data-testid="uil-restore-all-confirm"
-                  disabled={!canConfirmRestoreAll}
-                  onClick={() => void handleConfirmRestoreAll()}
-                >
-                  {t("settings-ui-layout.restore_all_confirm")}
-                </button>
-              </div>
+              )}
             </div>
-          )}
-        </div>
-      </div>
-
-      <div className="uil-topbar-right">
-        {/* Proportional Zoom Micro-Control */}
-        <div className="uil-zoom-pill" data-testid="uil-zoom-control">
-          <button
-            type="button"
-            className="uil-zoom-btn"
-            data-testid="uil-zoom-out"
-            aria-label={t("settings-ui-layout.zoom_out")}
-            title={t("settings-ui-layout.zoom_out")}
-            disabled={effectiveScale <= MIN_SCALE + 0.005}
-            onClick={() => setCustomScale(Math.max(MIN_SCALE, Math.round((effectiveScale - ZOOM_STEP) * 100) / 100))}
-          >
-            <Icon name="minus" size={11} stroke={2.2} />
-          </button>
-          <button
-            type="button"
-            className="uil-zoom-readout"
-            data-testid="uil-zoom-reset"
-            title={t("settings-ui-layout.zoom_fit")}
-            onClick={() => setCustomScale(null)}
-          >
-            {zoomPercent}%
-          </button>
-          <button
-            type="button"
-            className="uil-zoom-btn"
-            data-testid="uil-zoom-in"
-            aria-label={t("settings-ui-layout.zoom_in")}
-            title={t("settings-ui-layout.zoom_in")}
-            disabled={effectiveScale >= MAX_SCALE - 0.005}
-            onClick={() => setCustomScale(Math.min(MAX_SCALE, Math.round((effectiveScale + ZOOM_STEP) * 100) / 100))}
-          >
-            <Icon name="plus" size={11} stroke={2.2} />
-          </button>
+          </div>
         </div>
 
-        {/* Show hidden X-Ray toggle */}
-        <button
-          type="button"
-          className="uil-xray-btn"
-          data-testid="uil-show-hidden-toggle"
-          aria-pressed={showHidden}
-          onClick={() => setShowHidden((v) => !v)}
-        >
-          <Icon name="eye" size={13} />
-          <span>{t("settings-ui-layout.show_hidden_toggle", { count: totalHiddenCount })}</span>
-        </button>
+        <div className="uil-topbar-secondary-right">
+          {/* Proportional Zoom Micro-Control */}
+          <div className="uil-zoom-pill" data-testid="uil-zoom-control">
+            <button
+              type="button"
+              className="uil-zoom-btn"
+              data-testid="uil-zoom-out"
+              aria-label={t("settings-ui-layout.zoom_out")}
+              title={t("settings-ui-layout.zoom_out")}
+              disabled={effectiveScale <= MIN_SCALE + 0.005}
+              onClick={() => setCustomScale(Math.max(MIN_SCALE, Math.round((effectiveScale - ZOOM_STEP) * 100) / 100))}
+            >
+              <Icon name="minus" size={11} stroke={2.2} />
+            </button>
+            <button
+              type="button"
+              className="uil-zoom-readout"
+              data-testid="uil-zoom-reset"
+              title={t("settings-ui-layout.zoom_fit")}
+              onClick={() => setCustomScale(null)}
+            >
+              {zoomPercent}%
+            </button>
+            <button
+              type="button"
+              className="uil-zoom-btn"
+              data-testid="uil-zoom-in"
+              aria-label={t("settings-ui-layout.zoom_in")}
+              title={t("settings-ui-layout.zoom_in")}
+              disabled={effectiveScale >= MAX_SCALE - 0.005}
+              onClick={() => setCustomScale(Math.min(MAX_SCALE, Math.round((effectiveScale + ZOOM_STEP) * 100) / 100))}
+            >
+              <Icon name="plus" size={11} stroke={2.2} />
+            </button>
+          </div>
 
-        {/* Live theme toggle */}
-        <button
-          type="button"
-          className="uil-icon-btn"
-          data-testid="uil-theme-toggle"
-          aria-label={t(previewDark ? "settings-ui-layout.theme_preview_dark" : "settings-ui-layout.theme_preview_light")}
-          title={t(previewDark ? "settings-ui-layout.theme_preview_dark" : "settings-ui-layout.theme_preview_light")}
-          onClick={() => setTheme(previewDark ? "light" : "dark")}
-        >
-          <Icon name={previewDark ? "sun" : "moon"} size={14} />
-        </button>
-
-        {/* Fullscreen right inspector collapse/expand toggle */}
-        {fullscreen && (
+          {/* Show hidden X-Ray toggle */}
           <button
             type="button"
-            className="uil-icon-btn"
-            data-testid="uil-inspector-toggle"
-            data-active={inspectorOpen ? "true" : undefined}
-            aria-pressed={inspectorOpen}
-            aria-label={t("settings-ui-layout.inspector_toggle")}
-            title={t("settings-ui-layout.inspector_toggle")}
-            onClick={() => setInspectorOpen((v) => !v)}
+            className="uil-xray-btn"
+            data-testid="uil-show-hidden-toggle"
+            aria-pressed={showHidden}
+            onClick={() => setShowHidden((v) => !v)}
           >
-            <Icon name="sidebar" size={14} />
+            <Icon name="eye" size={13} />
+            <span>{t("settings-ui-layout.show_hidden_toggle", { count: totalHiddenCount })}</span>
           </button>
-        )}
-
-        {/* Fullscreen workbench toggle */}
-        <button
-          type="button"
-          className="uil-fullscreen-btn"
-          data-testid="uil-fullscreen-toggle"
-          data-active={fullscreen ? "true" : undefined}
-          onClick={() => setFullscreen((f) => !f)}
-        >
-          <Icon name={fullscreen ? "x" : "expand"} size={13} />
-          <span>{t(fullscreen ? "settings-ui-layout.fullscreen_exit" : "settings-ui-layout.fullscreen_enter")}</span>
-        </button>
+        </div>
       </div>
     </div>
   );
@@ -2374,7 +2432,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
 
   // ── Shared Linear 40px Region Body (used in BOTH Full-Site Feed & Fullscreen 340px Inspector) ──
   const renderRegionBody = (resolved: ResolvedWorkbenchRegion, opts: { compact: boolean; onlyHidden?: boolean }) => {
-    const { region, items, limit, variant, offeredVariants, hubBacked, liveEntryIds } = resolved;
+    const { region, items, limit, variant, offeredVariants, hubBacked } = resolved;
     const { compact, onlyHidden = false } = opts;
 
     const limitOptions = region.limitConfig?.options ?? [];
@@ -2395,6 +2453,9 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     const modes = visibilityModesFor(region);
 
     const isOverviewCards = region.containerKind === "overview_cards";
+    const reorderableCount = isOverviewCards
+      ? items.length
+      : items.filter((e) => !e.item.hostProtected && (e.source === "live" || e.source === "adoptable")).length;
 
     const renderActionRow = (entry: ResolvedWorkbenchItem) => {
       const { item, visibility, source } = entry;
@@ -2403,7 +2464,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       const isAdoptable = source === "adoptable";
       const isDraggable = isOverviewCards
         ? items.length > 1
-        : isLive && canWritePlacements && liveEntryIds.length > 1;
+        : (isLive || isAdoptable) && canWritePlacements && reorderableCount > 1;
       const isDragging = dragId === item.id;
       const dropPos = dropTarget?.id === item.id ? dropTarget.pos : undefined;
       const canEditRow = isOverviewCards ? true : canWritePlacements && (isLive || isAdoptable);
@@ -2493,9 +2554,10 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
 
           {/* Column 2: Honest container-archetype placement switch (or host-protected lock) */}
           <div className="uil-linear-state">
-            {source === "protected" ? (
+            {source === "protected" || item.visibilityLocked ? (
               <span
                 className="uil-lock-pill"
+                data-visibility-locked={item.visibilityLocked ? "true" : undefined}
                 title={t(item.protectedReasonKey ?? "settings-ui-layout.protected_float_hint")}
               >
                 <Icon name="lock" size={11} />
@@ -3686,6 +3748,45 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
                 <Icon name="lock" size={12} />
                 <span>{t("settings-ui-layout.protected_float_hint")}</span>
               </span>
+            ) : floatResolvedItem?.item.visibilityLocked && floatResolvedRegion ? (
+              (() => {
+                const { order } = reorderableOrderOf(floatResolvedRegion);
+                const idx = order.indexOf(uIPlacementID(floatResolvedItem.item.id));
+                const canStep = canWritePlacements && order.length > 1 && idx >= 0;
+                return (
+                  <div className="uil-float-protected-reorder">
+                    <span
+                      className="uil-float-protected"
+                      title={t(floatResolvedItem.item.protectedReasonKey ?? "settings-ui-layout.protected_float_hint")}
+                    >
+                      <Icon name="lock" size={12} />
+                      <span>{t("settings-ui-layout.protected_reorder_only_hint")}</span>
+                    </span>
+                    <div className="uil-rpop-move-group">
+                      <button
+                        type="button"
+                        className="uil-rpop-move-btn"
+                        data-popover-move="up"
+                        aria-label={t("settings-ui-layout.move_up")}
+                        disabled={!canStep || idx <= 0}
+                        onClick={() => handleReorder(floatResolvedRegion, floatResolvedItem.item.id, -1)}
+                      >
+                        <Icon name="arrowUp" size={11} stroke={2.1} />
+                      </button>
+                      <button
+                        type="button"
+                        className="uil-rpop-move-btn"
+                        data-popover-move="down"
+                        aria-label={t("settings-ui-layout.move_down")}
+                        disabled={!canStep || idx >= order.length - 1}
+                        onClick={() => handleReorder(floatResolvedRegion, floatResolvedItem.item.id, 1)}
+                      >
+                        <Icon name="arrowDown" size={11} stroke={2.1} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()
             ) : floatResolvedItem && floatResolvedRegion ? (
               <div
                 className="uil-float-seg"
@@ -4024,69 +4125,159 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
             <p className="uil-rpop-empty">{t(popoverResolved!.region.descKey)}</p>
           ) : (
             <div className="uil-rpop-rows" role="list">
-              {popoverResolved!.items.map((entry) => {
-                const { item, visibility, source } = entry;
+              {(() => {
                 const isOverviewCards = popoverResolved!.region.containerKind === "overview_cards";
-                const canEditRow = isOverviewCards
-                  ? true
-                  : canWritePlacements && (source === "live" || source === "adoptable");
-                const modes = visibilityModesFor(popoverResolved!.region);
-                return (
-                  <div
-                    key={item.id}
-                    role="listitem"
-                    className="uil-rpop-row"
-                    data-rpop-row={item.id}
-                    data-entry-source={source}
-                  >
-                    <div className="uil-rpop-row-main" title={t(item.descKey)}>
-                      <Icon name={item.icon} size={13} stroke={1.85} className="shrink-0 text-ink-2" />
-                      <span className="uil-rpop-row-name">{t(item.titleKey)}</span>
-                      {source === "adoptable" && visibility === "hidden" && (
-                        <span
-                          className="uil-new-dot"
-                          title={t("settings-ui-layout.default_hidden_hint")}
-                        >
-                          {t("settings-ui-layout.new_badge")}
-                        </span>
-                      )}
-                    </div>
-                    {source === "protected" ? (
-                      <span
-                        className="uil-lock-pill"
-                        title={t(item.protectedReasonKey ?? "settings-ui-layout.protected_float_hint")}
-                      >
-                        <Icon name="lock" size={11} />
-                        <span>{t("settings-ui-layout.protected_short")}</span>
-                      </span>
-                    ) : (
-                      <div
-                        className="uil-seg uil-seg-compact"
-                        data-disabled={!canEditRow ? "true" : undefined}
-                        role="group"
-                        aria-label={t(item.titleKey)}
-                      >
-                        {modes.map((mode) => (
-                          <button
-                            key={mode}
-                            type="button"
-                            className="uil-seg-btn"
-                            disabled={!canEditRow}
-                            data-rpop-vis={`${item.id}:${mode}`}
-                            aria-pressed={visibility === mode}
-                            onClick={() => {
-                              if (isOverviewCards) handleOverviewVisibilityChange(item.id, mode);
-                              else handleVisibilityChange(popoverResolved!.region, entry, mode);
-                            }}
+                const popoverOrder: readonly string[] = isOverviewCards
+                  ? popoverResolved!.items.map((e) => e.item.id)
+                  : reorderableOrderOf(popoverResolved!).order;
+                const showReorderInPopover =
+                  popoverResolved!.region.id === "core/message.process-blocks" ||
+                  popoverResolved!.region.id === "core/conversation.task-tray" ||
+                  popoverResolved!.region.id === "core/composer.status-bar";
+                return popoverResolved!.items.map((entry) => {
+                  const { item, visibility, source } = entry;
+                  const canEditRow = isOverviewCards
+                    ? true
+                    : canWritePlacements && (source === "live" || source === "adoptable");
+                  const modes = visibilityModesFor(popoverResolved!.region);
+                  const orderIdx = popoverOrder.indexOf(item.id);
+                  const canReorderRow =
+                    showReorderInPopover &&
+                    !item.hostProtected &&
+                    (isOverviewCards || (canWritePlacements && (source === "live" || source === "adoptable"))) &&
+                    popoverOrder.length > 1 &&
+                    orderIdx >= 0;
+                  const isDraggingRow = dragId === item.id;
+                  const dropPosRow = dropTarget?.id === item.id ? dropTarget.pos : undefined;
+                  return (
+                    <div
+                      key={item.id}
+                      role="listitem"
+                      draggable={canReorderRow}
+                      className="uil-rpop-row"
+                      data-rpop-row={item.id}
+                      data-entry-source={source}
+                      data-dragging={isDraggingRow ? "true" : undefined}
+                      data-drop-pos={dropPosRow}
+                      onDragStart={(e) => {
+                        if (!canReorderRow) return;
+                        setDragId(item.id);
+                        e.dataTransfer.effectAllowed = "move";
+                        e.dataTransfer.setData("text/plain", item.id);
+                      }}
+                      onDragOver={(e) => {
+                        if (!canReorderRow || !dragId || dragId === item.id) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = "move";
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const pos: "before" | "after" = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+                        setDropTarget((prev) => (prev && prev.id === item.id && prev.pos === pos ? prev : { id: item.id, pos }));
+                      }}
+                      onDrop={(e) => {
+                        if (!canReorderRow) return;
+                        e.preventDefault();
+                        const sourceId = dragId || e.dataTransfer.getData("text/plain");
+                        if (sourceId && sourceId !== item.id) {
+                          if (isOverviewCards) handleOverviewMoveItem(sourceId, item.id, dropPosRow ?? "before");
+                          else handleMoveItem(popoverResolved!, sourceId, item.id, dropPosRow ?? "before");
+                        }
+                        setDragId(null);
+                        setDropTarget(null);
+                      }}
+                      onDragEnd={() => {
+                        setDragId(null);
+                        setDropTarget(null);
+                      }}
+                    >
+                      <div className="uil-rpop-row-main" title={t(item.descKey)}>
+                        {showReorderInPopover && (
+                          <span className="uil-rpop-grip" aria-hidden="true">
+                            <Icon name="grip" size={11} />
+                          </span>
+                        )}
+                        <Icon name={item.icon} size={13} stroke={1.85} className="shrink-0 text-ink-2" />
+                        <span className="uil-rpop-row-name">{t(item.titleKey)}</span>
+                        {source === "adoptable" && visibility === "hidden" && (
+                          <span
+                            className="uil-new-dot"
+                            title={t("settings-ui-layout.default_hidden_hint")}
                           >
-                            {visibilityLabelFor(popoverResolved!.region, mode)}
-                          </button>
-                        ))}
+                            {t("settings-ui-layout.new_badge")}
+                          </span>
+                        )}
                       </div>
-                    )}
-                  </div>
-                );
-              })}
+                      <div className="uil-rpop-row-controls">
+                        {showReorderInPopover && (
+                          <div className="uil-rpop-move-group">
+                            <button
+                              type="button"
+                              className="uil-rpop-move-btn"
+                              data-rpop-move={`${item.id}:up`}
+                              aria-label={t("settings-ui-layout.move_up")}
+                              disabled={!canReorderRow || orderIdx <= 0}
+                              onClick={() =>
+                                isOverviewCards
+                                  ? handleOverviewReorder(item.id, -1)
+                                  : handleReorder(popoverResolved!, item.id, -1)
+                              }
+                            >
+                              <Icon name="arrowUp" size={11} stroke={2.1} />
+                            </button>
+                            <button
+                              type="button"
+                              className="uil-rpop-move-btn"
+                              data-rpop-move={`${item.id}:down`}
+                              aria-label={t("settings-ui-layout.move_down")}
+                              disabled={!canReorderRow || orderIdx >= popoverOrder.length - 1}
+                              onClick={() =>
+                                isOverviewCards
+                                  ? handleOverviewReorder(item.id, 1)
+                                  : handleReorder(popoverResolved!, item.id, 1)
+                              }
+                            >
+                              <Icon name="arrowDown" size={11} stroke={2.1} />
+                            </button>
+                          </div>
+                        )}
+                        {source === "protected" || item.visibilityLocked ? (
+                          <span
+                            className="uil-lock-pill"
+                            data-visibility-locked={item.visibilityLocked ? "true" : undefined}
+                            title={t(item.protectedReasonKey ?? "settings-ui-layout.protected_float_hint")}
+                          >
+                            <Icon name="lock" size={11} />
+                            <span>{t("settings-ui-layout.protected_short")}</span>
+                          </span>
+                        ) : (
+                          <div
+                            className="uil-seg uil-seg-compact"
+                            data-disabled={!canEditRow ? "true" : undefined}
+                            role="group"
+                            aria-label={t(item.titleKey)}
+                          >
+                            {modes.map((mode) => (
+                              <button
+                                key={mode}
+                                type="button"
+                                className="uil-seg-btn"
+                                disabled={!canEditRow}
+                                data-rpop-vis={`${item.id}:${mode}`}
+                                aria-pressed={visibility === mode}
+                                onClick={() => {
+                                  if (isOverviewCards) handleOverviewVisibilityChange(item.id, mode);
+                                  else handleVisibilityChange(popoverResolved!.region, entry, mode);
+                                }}
+                              >
+                                {visibilityLabelFor(popoverResolved!.region, mode)}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                });
+              })()}
             </div>
           )}
         </div>

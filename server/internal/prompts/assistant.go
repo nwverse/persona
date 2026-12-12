@@ -56,6 +56,10 @@ type AssistantClaudeMD struct {
 	PromptRuntimeSlim  bool
 	NonClaude          bool
 	CollaborationRoles bool
+	// Direct renders the direct prompt profile's minimal instructions (assistant/direct_claude_md, assistant_direct.go)
+	// from Owner, Language, Machines, StateDir, KnowledgeDir, ExtraDirs and Notes; every other field is ignored, so it
+	// supersedes PromptRuntimeSlim and NonClaude (one file for every runtime).
+	Direct bool
 
 	WorkGuide       bool
 	SOTAToolSurface bool
@@ -134,7 +138,12 @@ func UrgentRuleBuiltinIn(id, language string) string {
 	return strings.TrimSpace(render(name, struct{ Language string }{language}))
 }
 
-func RenderAssistantClaudeMD(d AssistantClaudeMD) string { return render("assistant/claude_md", d) }
+func RenderAssistantClaudeMD(d AssistantClaudeMD) string {
+	if d.Direct {
+		return render("assistant/direct_claude_md", d)
+	}
+	return render("assistant/claude_md", d)
+}
 
 // AssistantHealthClaudeMD is the health space's CLAUDE.md (docs/assistant/health.md).
 type AssistantHealthClaudeMD struct {
@@ -150,10 +159,25 @@ type AssistantHealthClaudeMD struct {
 	Strength       bool
 	Protein        bool
 	ItemsAvailable bool // The module can add items, including when neither intake item is added yet.
+	// ViewsSkill renders the compact form for a node whose managed persona-views skill is ready: it points there
+	// instead of carrying the inline example (the main assistant's own pair is AssistantClaudeMD.FullViewGuide).
+	ViewsSkill bool
 }
 
 func RenderAssistantHealthClaudeMD(d AssistantHealthClaudeMD) string {
 	return render("assistant/health_claude_md", d)
+}
+
+// Render is RenderAssistantHealthClaudeMD(d): the full form, as nodes without the persona-views skill use it.
+func (d AssistantHealthClaudeMD) Render() string { return RenderAssistantHealthClaudeMD(d) }
+
+// RenderAssistantHealthClaudeMDVariants renders the Health space's full CLAUDE.md and its views-guide variant, which
+// the node uses in place of the full one only once the persona-views skill is ready in the Health directory.
+func RenderAssistantHealthClaudeMDVariants(d AssistantHealthClaudeMD) (full, views string) {
+	d.ViewsSkill = false
+	full = RenderAssistantHealthClaudeMD(d)
+	d.ViewsSkill = true
+	return full, RenderAssistantHealthClaudeMD(d)
 }
 
 // AssistantGuestClaudeMD is a guest conversation's CLAUDE.md (docs/assistant/assistant.md ("Guest conversations")).
@@ -551,6 +575,9 @@ type AssistantContext struct {
 	// BackgroundStarted: for the main conversation, once: that legacy supervisor's id, when it began following old tasks.
 	Background        bool
 	BackgroundStarted string
+	// Direct: the direct prompt profile's main conversation (assistant/context_direct): the marker and Snapshot
+	// (RenderSnapshotDirect) only, in Language ("" is Chinese).
+	Direct bool
 	// ToneCard: the conversation's tone card (RenderToneCard), "" for none. A section of its own under a fixed heading,
 	// so the node's section diff sends it again only when it changes: Claude keeps a resumed conversation's system
 	// prompt until it is compacted, and this makes a saved card apply from the next message. Language is the owner's
@@ -562,7 +589,12 @@ type AssistantContext struct {
 // ContextDirection is one current leader as the main conversation is told of it: its conversation id and name.
 type ContextDirection struct{ ID, Name string }
 
-func RenderAssistantContext(c AssistantContext) string { return render("assistant/context", c) }
+func RenderAssistantContext(c AssistantContext) string {
+	if c.Direct {
+		return render("assistant/context_direct", c)
+	}
+	return render("assistant/context", c)
+}
 
 // SupervisorStart is the message an explicitly started background supervisor's conversation starts with
 // (assistant/supervisor_start): what it is for, before its first supervision message. Automatic replacement of a
@@ -962,16 +994,20 @@ type SuperviseEntry struct {
 
 // SuperviseTodoReady describes an open, unstarted to-do ready to advance once all of its after prerequisites are met.
 type SuperviseTodoReady struct {
-	PartOf    string                  // parent request to-do id (when set)
-	Notes     string                  // saved notes / launch instructions on the ready to-do
-	Satisfied []SupervisePrerequisite // satisfied prerequisites, with any merged PR URLs
+	PartOf string // parent request to-do id (when set)
+	Notes  string // saved notes / launch instructions on the ready to-do
+	// Satisfied lists the resolved prerequisites, with any merged PR URLs. When Delivered is true, the entries are
+	// supervisor-accepted but still in owner user_check (Reason "user_check"): an advisory to prepare/advance, never
+	// proof the owner passed verification.
+	Satisfied []SupervisePrerequisite
+	Delivered bool // true for the non-strict "delivered, awaiting owner verification" round (#29998)
 }
 
 // SupervisePrerequisite is one satisfied after prerequisite carried on a todo_ready wake.
 type SupervisePrerequisite struct {
 	ID        string
 	Title     string
-	Reason    string // "done" or "pr_merged"
+	Reason    string // "done", "pr_merged" or "user_check"
 	MergedPRs []string
 }
 

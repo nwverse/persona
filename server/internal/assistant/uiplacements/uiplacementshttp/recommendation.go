@@ -149,8 +149,8 @@ func publicRecommendation() assistantwire.UIPlacementRecommendation {
 				web("core/conversation.review-changes", more),
 				web("core/conversation.copy-session-id", more),
 				web("core/conversation.delete", more),
-				web("core/conversation.move-direction", pinned),
-				web("core/conversation.background-activity", pinned),
+				web("core/conversation.move-direction", more),
+				web("core/conversation.background-activity", more),
 			},
 		},
 		{

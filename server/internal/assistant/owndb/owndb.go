@@ -7,6 +7,8 @@
 // finds the data left the hub's database for one it does not know does not start; once moved it never runs on the
 // hub's database again. Until the copy went through, the hub's database stays the one in use, and the next start tries
 // again. DropShared drops the stale copy the hub's database keeps, only when asked (drop-shared-tables).
+// BuiltinDatabaseNow says where the built-in manager runs without making anything, and ResetChatSearch empties a
+// manager's chat search index (search-reindex).
 //
 //persona:layer application
 package owndb

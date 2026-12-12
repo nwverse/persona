@@ -1306,7 +1306,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	if id == "" { // a new app-server conversation: the server picks the thread ID
 		if p, err = n.spawnAssistantAppServer(agent, "", cwd, launcher, false, false, mode, execution); err != nil {
-			return "", err
+			return "", assistantStartupRefusal(err)
 		}
 		id = p.id
 	}
@@ -1639,13 +1639,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				p.forgetTaskInventory()
 				p.stop()
 				n.rememberTasks(id, nil)
-				// The replacement spawn below reaches runnerSlots.acquireRunnerSlot, which waits bounded for this
-				// retiring runner's slot to be released (including restartForRecovery); no per-call-site wait needed.
 			} else {
 				n.stopAssistantProcessAndForgetTasks(id)
-				// The replacement spawn below reaches runnerSlots.acquireRunnerSlot, which waits bounded for this
-				// retiring runner's slot to be released (window, permission, tool-set, instruction or category
-				// restarts all go through this branch); no per-call-site wait is needed.
 			}
 			p = nil
 			for _, r := range stale {
@@ -1684,7 +1679,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				n.noteModelRouteUnavailable(id, launcher, execution.Model)
 				n.clearStalePersistedModel(id, launcher, execution.Model)
 			}
-			return "", err
+			return "", assistantStartupRefusal(err)
 		}
 	}
 	if title, preparing := ctx.Value(segmentTitleKey{}).(string); preparing && p.cx != nil {
@@ -1729,7 +1724,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		n.logf("assistant %s: starts its process (%s)", short(id), restartWhy{"cache_warm_after_compaction"})
 		p, err = n.spawnAssistantWith(id, cwd, launcher, p.agent == "codex" || n.transcriptPath(id) != "", false, round, execution)
 		if err != nil {
-			return "", err
+			return "", assistantStartupRefusal(err)
 		}
 		fresh = true
 	}

@@ -151,11 +151,13 @@ go server/internal/assistant/custody/custodyadapt core
 go server/internal/assistant/dbpools core
 go server/internal/assistant/dbpools/pooltest core
 go server/internal/assistant/decisionformat core
+go server/internal/assistant/delivered core
 go server/internal/assistant/devicelist core
 go server/internal/assistant/devupdate core
 go server/internal/assistant/dispatchcap core
 go server/internal/assistant/dispatchlimit core
 go server/internal/assistant/dispatchmatch core
+go server/internal/assistant/donealert core
 go server/internal/assistant/durablehistory core
 go server/internal/assistant/entitylinks core
 go server/internal/assistant/externalbinding core
@@ -209,6 +211,7 @@ go server/internal/assistant/keptwatch/integration core
 go server/internal/assistant/kernel core
 go server/internal/assistant/kernel/seam core
 go server/internal/assistant/knowledge core
+go server/internal/assistant/larkagentmodel core
 go server/internal/assistant/larkfamily core
 go server/internal/assistant/launch core
 go server/internal/assistant/launcherkey core
@@ -223,6 +226,7 @@ go server/internal/assistant/integrationcatalog core
 go server/internal/assistant/integrationcatalog/integration core
 go server/internal/assistant/lifecycle core
 go server/internal/assistant/linkroles core
+go server/internal/assistant/livecalls core
 go server/internal/assistant/livesnapshot core
 go server/internal/assistant/localimage core
 go server/internal/assistant/logicalhistory core
@@ -232,6 +236,7 @@ go server/internal/assistant/managedworkspace core
 go server/internal/assistant/mcpdedup core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorydream core
+go server/internal/assistant/memorymerge core
 go server/internal/assistant/memrecall core
 go server/internal/assistant/modeleval core
 go server/internal/assistant/models core
@@ -244,6 +249,7 @@ go server/internal/assistant/northstar core
 go server/internal/assistant/notifygate core
 go server/internal/assistant/notifylog core
 go server/internal/assistant/outboundonce core
+go server/internal/assistant/outboundreceipt core
 go server/internal/assistant/overviewdigest core
 go server/internal/assistant/ownconfig core
 go server/internal/assistant/owndb core
@@ -277,6 +283,7 @@ go server/internal/assistant/prfacts core
 go server/internal/assistant/privacy core
 go server/internal/assistant/promisecheck core
 go server/internal/assistant/promisecheck/promisecheckadapt core
+go server/internal/assistant/prwait core
 go server/internal/assistant/pushgrade core
 go server/internal/assistant/readiness core
 go server/internal/assistant/readonlycmd core
@@ -295,6 +302,7 @@ go server/internal/assistant/rulebooks core
 go server/internal/assistant/runtimebusy core
 go server/internal/assistant/safetyrefusal core
 go server/internal/assistant/saved core
+go server/internal/assistant/savedplaces core
 go server/internal/assistant/schedule core
 go server/internal/assistant/schedulebackoff core
 go server/internal/assistant/scheduledrun core
@@ -394,7 +402,9 @@ go server/internal/assistant/urgentcall core
 go server/internal/assistant/usagelimit core
 go server/internal/assistant/views core
 go server/internal/assistant/visualanswers core
+go server/internal/assistant/visualevidence core
 go server/internal/assistant/webbundlereview core
+go server/internal/assistant/webfonts core
 go server/internal/assistant/webpublishadapt core
 go server/internal/assistant/webpublishadapt/integration core
 go server/internal/assistant/workouts core
