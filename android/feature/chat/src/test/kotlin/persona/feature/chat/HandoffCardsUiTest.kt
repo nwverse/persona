@@ -132,6 +132,29 @@ class HandoffCardsUiTest {
         rule.onNodeWithText("ALREADY ACTIVE").assertDoesNotExist()
     }
 
+    @Test fun anUnknownRoleWithoutACatalogRendersOneHandleMention() {
+        val at = "2026-11-12T10:00:00Z"
+        val feed = FeedItem("direct", "main", at, "task", "direct-task", body = buildJsonObject {
+            put("preset", "write")
+            put("agent", "opencode")
+        })
+        val hint = hint(AssistantTaskCards.lines(emptyList(), listOf(feed), emptyMap(),
+            listOf(Todo("direct-task", "Draft a test outline", origin = "main"))))
+        val api = Api()
+        val store = TasksStore(api, Connection(), CoroutineScope(Dispatchers.Unconfined))
+        store.reloadTodos()
+        rule.setContent {
+            PersonaTheme {
+                // No LocalCollaborationRoles: the catalog is still unknown, so the handle is the only identity.
+                val host = AssistantTaskHost(store, "main", emptyList(), { it }, {}, { throw it }, {},
+                    collaborationRolesEnabled = true)
+                DispatchHandoffCards(hint, host)
+            }
+        }
+        rule.onNodeWithText("@write · OpenCode").assertIsDisplayed()
+        rule.onAllNodesWithText("@@write").assertCountEquals(0)
+    }
+
     @Test fun dispatchReceiptsShowTheBindingWhileStartingAndPreferTheAgentThatLinked() {
         val at = "2026-11-12T10:00:00Z"
         val plan = TaskPlan("p", "main", listOf(PlanTask("Review launch notes", todoId = "planned",
