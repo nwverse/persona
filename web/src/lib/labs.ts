@@ -185,6 +185,52 @@ export function subscribeVerifyDrawer(listener: () => void): () => void {
   };
 }
 
+// Settings › Labs: workflow runs drawn with one progress bar per phase and one for the whole run (#30401).
+// Local to this browser (localStorage), off by default: off, a run's chat card and its Background tasks detail are
+// drawn exactly as before. It reads only what the hub already sends for a run and writes nothing to the hub.
+export const WORKFLOW_PHASE_BARS_KEY = "persona.labs.workflow_phase_bars";
+
+const workflowPhaseBarsListeners = new Set<() => void>();
+
+/** Whether the workflow-progress lab is on in this browser; an unreadable store reads as off. */
+export function workflowPhaseBarsLab(): boolean {
+  try {
+    return localStorage.getItem(WORKFLOW_PHASE_BARS_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeWorkflowPhaseBarsLab(on: boolean): boolean {
+  const raw = on ? "1" : null;
+  try {
+    if (raw === null) localStorage.removeItem(WORKFLOW_PHASE_BARS_KEY);
+    else localStorage.setItem(WORKFLOW_PHASE_BARS_KEY, raw);
+    if (localStorage.getItem(WORKFLOW_PHASE_BARS_KEY) !== raw) return false;
+  } catch {
+    return false;
+  }
+  workflowPhaseBarsListeners.forEach((l) => l());
+  return true;
+}
+
+export function subscribeWorkflowPhaseBarsLab(l: () => void): () => void {
+  workflowPhaseBarsListeners.add(l);
+  const storage = (e: StorageEvent) => {
+    if (e.key === null || e.key === WORKFLOW_PHASE_BARS_KEY) l();
+  };
+  if (typeof window !== "undefined") window.addEventListener("storage", storage);
+  return () => {
+    workflowPhaseBarsListeners.delete(l);
+    if (typeof window !== "undefined") window.removeEventListener("storage", storage);
+  };
+}
+
+/** The lab's value for drawing, subscribing so a toggle redraws open runs. */
+export function useWorkflowPhaseBarsLab(): boolean {
+  return useSyncExternalStore(subscribeWorkflowPhaseBarsLab, workflowPhaseBarsLab, () => false);
+}
+
 export const REVIEW_REPORT_KEY = "persona.labs.review_report";
 
 const reviewReportListeners = new Set<() => void>();

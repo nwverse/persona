@@ -3,14 +3,18 @@
 // chat's first screen draws only the call's card, and the panel's chunk or the tap that opens a run brings this.
 import { useState, type ReactNode } from "react";
 import { t } from "../../i18n";
+import { useWorkflowPhaseBarsLab } from "../../lib/labs";
 import type { Workflow, WorkflowAgent } from "../../lib/types";
 import {
   agentDetail,
   agentElapsed,
   agentLabel,
+  agentNow,
   agentRunState,
+  failedAgents,
   phaseCount,
   phaseRows,
+  phaseTally,
   phaseTitle,
   tallyParts,
   workflowCounts,
@@ -31,7 +35,7 @@ import { fadeInStyle, useArrivals, useFlash } from "../../ui/motion";
 import { Fading, Rolling } from "../../ui/Rolling";
 import { StatusMark } from "../../ui/StatusMark";
 import { useExpanded } from "./expanded";
-import { MOVE, PART } from "./WorkflowCard";
+import { MOVE, PART, TallyBar } from "./WorkflowCard";
 
 const CHIP: Record<WorkflowStatus, string> = {
   running: "bg-ai-tint text-ai",
@@ -149,8 +153,19 @@ function About({ run, summary = true }: { run: Workflow; summary?: boolean }) {
   );
 }
 
-/** What opens below the head: the progress bar and the phases. */
+/** What opens below the head: the progress bar and the phases. With Settings › Labs "Workflow progress by phase" on:
+ *  the failed agents first, then the phases each with its own bar, then the whole run's bar last. */
 function Body({ run, scope, now }: { run: Workflow; scope: string; now: number }) {
+  const bars = useWorkflowPhaseBarsLab();
+  if (bars) {
+    return (
+      <div className="flex flex-col" data-workflow-body data-workflow-phase-bars>
+        <Failed run={run} now={now} />
+        <Phases run={run} scope={scope} now={now} bars />
+        <Progress run={run} last />
+      </div>
+    );
+  }
   return (
     <div className="flex flex-col" data-workflow-body>
       <Progress run={run} />
@@ -159,14 +174,39 @@ function Body({ run, scope, now }: { run: Workflow; scope: string; now: number }
   );
 }
 
+/** The lab's first block: the run's failed agents the hub lists, newest first, each with its phase and what it said
+ *  last — so a failure is read before the phases, not found in start order or under "n more". Its rows stay in their
+ *  phase below too: this block is where to look, the phases are the record. */
+function Failed({ run, now }: { run: Workflow; now: number }) {
+  const failed = failedAgents(run);
+  if (!failed.length) return null;
+  return (
+    <section data-workflow-failed className="border-t border-line">
+      <p className="flex h-8 min-w-0 items-center gap-2 px-3 text-[12.5px] font-medium text-red [@media(pointer:coarse)]:h-10">
+        <span className="flex size-4 shrink-0 items-center justify-center"><Icon name="x" size={13} stroke={2.4} /></span>
+        <span className="min-w-0 truncate">{t("lib-workflows.failed_group", { count: failed.length })}</span>
+      </p>
+      <ul className="flex flex-col pb-1">
+        {failed.map((a) => <AgentRowNow key={a.id} a={a} now={now} fresh={false} phase={a.phase} />)}
+      </ul>
+    </section>
+  );
+}
+
 /** The run's agents as a bar in parts, done first; each part moves by transform (scaleX from its start), so a change
  *  is one composited move and the first draw does not move at all. Under it, what each part counts. */
-function Progress({ run }: { run: Workflow }) {
+function Progress({ run, last }: { run: Workflow; last?: boolean }) {
   const tally = workflowTally(run);
   if (!tally.started) return null;
   const parts = tallyParts(tally);
   return (
-    <div className="flex flex-col gap-1.5 px-3 pb-2.5">
+    <div className={cx("flex flex-col gap-1.5 px-3 pb-2.5", last && "border-t border-line pt-2.5")} data-workflow-run-bar={last || undefined}>
+      {last && (
+        <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-medium text-ink tabular-nums">
+          <span className="min-w-0 flex-1 truncate">{t("lib-workflows.all_agents")}</span>
+          <span className="shrink-0 text-[12px] text-ink-2"><Rolling value={workflowCounts(run)} /></span>
+        </div>
+      )}
       <div
         role="progressbar"
         aria-label={t("lib-workflows.agents_progress", { done: tally.done, started: tally.started })}
@@ -205,13 +245,13 @@ function Progress({ run }: { run: Workflow }) {
 }
 
 /** One block per phase. */
-function Phases({ run, scope, now }: { run: Workflow; scope: string; now: number }) {
+function Phases({ run, scope, now, bars }: { run: Workflow; scope: string; now: number; bars?: boolean }) {
   const blocks = workflowPhaseBlocks(run);
   if (!blocks.length) return null;
   return (
     <div className="flex flex-col border-t border-line" data-workflow-phases>
       {blocks.map((b, i) => (
-        <PhaseView key={`${i}:${b.title}`} b={b} run={run} scope={scope} now={now} />
+        <PhaseView key={`${i}:${b.title}`} b={b} run={run} scope={scope} now={now} bars={bars} />
       ))}
     </div>
   );
@@ -220,7 +260,7 @@ function Phases({ run, scope, now }: { run: Workflow; scope: string; now: number
 /** A phase: its head (lit while the run is in it), and its agents. Open while the run is in it or any of them runs
  *  (not folding between one agent and the next of a phase that runs them one at a time), folded once it is behind the
  *  run with all back; a phase the reader opened or folded stays so. */
-function PhaseView({ b, run, scope, now }: { b: PhaseBlock; run: Workflow; scope: string; now: number }) {
+function PhaseView({ b, run, scope, now, bars }: { b: PhaseBlock; run: Workflow; scope: string; now: number; bars?: boolean }) {
   const [open, setOpen] = useExpanded(`${scope}workflow:${run.task_id}:phase:${b.title}`, b.running > 0 || b.current);
   const [all, setAll] = useState(false);
   const opens = b.agents.length > 0;
@@ -228,7 +268,7 @@ function PhaseView({ b, run, scope, now }: { b: PhaseBlock; run: Workflow; scope
   const fewer = all && phaseRows(b).folded > 0;
   // a new agent fades in where it started (in start order: nothing above it moves)
   const fresh = useArrivals(rows.map((a) => a.id));
-  const row = (a: WorkflowAgent) => <AgentRow key={a.id} a={a} now={now} fresh={fresh.has(a.id)} />;
+  const row = (a: WorkflowAgent) => bars ? <AgentRowNow key={a.id} a={a} now={now} fresh={fresh.has(a.id)} /> : <AgentRow key={a.id} a={a} now={now} fresh={fresh.has(a.id)} />;
   return (
     <section data-phase={b.title} data-phase-state={b.state} data-phase-current={b.current || undefined} className="border-t border-line first:border-t-0">
       <button
@@ -252,6 +292,11 @@ function PhaseView({ b, run, scope, now }: { b: PhaseBlock; run: Workflow; scope
         )}
         {opens && <Icon name="chevronRight" size={12} stroke={2.2} className="shrink-0 text-ink-3 transition-transform duration-150 motion-reduce:transition-none" style={{ transform: open ? "rotate(90deg)" : "none" }} />}
       </button>
+      {bars && (
+        <div className="flex px-3 pb-2 pl-9" data-phase-bar={b.title}>
+          <TallyBar tally={phaseTally(b, run.running)} label={t("lib-workflows.phase_bar", { phase: phaseTitle(b), done: b.done, started: b.started })} />
+        </div>
+      )}
       {opens && (
         <Collapse open={open} lazy>
           <ul className="flex flex-col pb-1" data-phase-agents>
@@ -329,6 +374,35 @@ function AgentRow({ a, now, fresh }: { a: WorkflowAgent; now: number; fresh: boo
       <span className={cx("min-w-0 flex-1 truncate text-[12.5px]", state === "running" ? "text-ink" : "text-ink-2")}>{label}</span>
       {detail && <span className="hidden max-w-[45%] min-w-0 truncate text-[11.5px] text-ink-3 @min-[520px]:inline" data-agent-detail>{detail}</span>}
       {took && <span className="shrink-0 text-[11.5px] whitespace-nowrap text-ink-3 tabular-nums">{took}</span>}
+    </li>
+  );
+}
+
+/** An agent in the workflow-progress lab: the row as AgentRow draws it (mark, label, how long), and under it at any width
+ *  what it is doing (a running agent's latest tool) or what it said last (a failed one) — on a phone the one-line row
+ *  drops that below 520 px. `phase`: the failed block names the phase too. */
+function AgentRowNow({ a, now, fresh, phase }: { a: WorkflowAgent; now: number; fresh: boolean; phase?: string }) {
+  const state = agentRunState(a);
+  const label = agentLabel(a);
+  const doing = agentNow(a);
+  const took = agentElapsed(a, now);
+  return (
+    <li
+      data-agent={a.id}
+      data-agent-state={state}
+      title={a.last_text?.trim() || label}
+      style={fresh ? fadeInStyle() : undefined}
+      className="flex w-full min-w-0 flex-col py-1 pr-3 pl-9"
+    >
+      <span className="flex min-h-5 min-w-0 items-center gap-2">
+        <span className="flex size-3 shrink-0 items-center justify-center">
+          {state === "failed" ? <span role="img" aria-label={t("lib-workflows.agent_failed")} className="size-1.5 rounded-full bg-red" /> : <StatusMark state={AGENT_MARK[state]} size="sm" />}
+        </span>
+        <span className={cx("min-w-0 flex-1 truncate text-[12.5px]", state === "running" || state === "failed" ? "text-ink" : "text-ink-2")}>{label}</span>
+        {phase !== undefined && <span className="shrink-0 text-[11.5px] whitespace-nowrap text-ink-3">{phase || t("lib-workflows.phase_untitled")}</span>}
+        {took && <span className="shrink-0 text-[11.5px] whitespace-nowrap text-ink-3 tabular-nums">{took}</span>}
+      </span>
+      {doing && <span className={cx("min-w-0 truncate pl-5 text-[11.5px] leading-4", state === "failed" ? "text-red" : "text-ink-3")} data-agent-now>{doing}</span>}
     </li>
   );
 }

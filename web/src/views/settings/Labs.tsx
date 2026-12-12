@@ -18,6 +18,7 @@ import { CODE_PROJECTS_LABS_ID, codeProjectsLabsSource } from "../../lib/labs-co
 import { SIDEBAR_DERIVED_NAV_ID, sidebarDerivedNavLabsSource } from "../../lib/labs-sidebar-derived-nav";
 import { VERIFY_DRAWER_LABS_ID, verifyDrawerLabsSource } from "../../lib/labs-verify-drawer";
 import { todoDetailLayoutLabsSource } from "../../lib/labs-todo-detail-layout";
+import { WORKFLOW_PHASE_BARS_ID, workflowPhaseBarsLabsSource } from "../../lib/labs-workflow-phase-bars";
 import { reviewReportLabsSource } from "../../lib/labs-review-report";
 import { sessionInsightsLabsSource } from "../../lib/labs-session-insights";
 import { readableWorkRowsLabsSource } from "../../lib/labs-readable-work-rows";
@@ -30,6 +31,7 @@ import { TERMINAL_LABS_FIELD, TERMINAL_LOCAL_OUTPUT_FIELD, terminalLabsSource, t
 import { Dialog, Loading } from "../../ui/atoms";
 import { ConfigurationForm, ConfigurationFormView } from "./configuration/ConfigurationForm";
 import { VisualCardStylePreview, VisualDensityPreview } from "./VisualAnswerPreviews";
+import { WorkflowBarsPreview } from "./WorkflowBarsPreview";
 import { Group, Pill, SettingsHint } from "./SettingsParts";
 
 export interface LabsModule {
@@ -43,6 +45,7 @@ const keepPlace = sidebarKeepPlaceLabsSource();
 const codeProjects = codeProjectsLabsSource();
 const verifyDrawer = verifyDrawerLabsSource();
 const todoDetail = todoDetailLayoutLabsSource();
+const workflowBars = workflowPhaseBarsLabsSource();
 const reviewReport = reviewReportLabsSource();
 const sessionInsights = sessionInsightsLabsSource();
 const assistantSources = {
@@ -84,6 +87,29 @@ function VisualAnswersLab({ manager }: { manager: string }) {
   );
 }
 
+/** The workflow-progress lab with its live Before / After miniature (docs/design/PRINCIPLES.md, "Visual and layout
+ *  switches"), following the pending choice before it is saved. */
+function WorkflowBarsLab() {
+  const [ctl, setCtl] = useState<ConfigurationController | null>(null);
+  useEffect(() => {
+    const controller = new ConfigurationController(workflowBars);
+    setCtl(controller);
+    controller.start();
+    return () => controller.dispose();
+  }, []);
+  if (!ctl) return <Group><div className="px-4 py-3"><Loading /></div></Group>;
+  return (
+    <ConfigurationFormView
+      ctl={ctl}
+      tocTitle={labTocTitle}
+      fieldExtra={(field, _ctl, state) => {
+        if (field.id !== "workflow_phase_bars") return undefined;
+        return <WorkflowBarsPreview on={(state.fields[field.id]?.pending ?? state.doc?.values[field.id]) === true} />;
+      }}
+    />
+  );
+}
+
 function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly LabId[] }) {
   const card = (id: LabId, source: ConfigurationSource, field: string = id) => (
     <div key={source.key} className="mb-6">
@@ -114,6 +140,7 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
         </>
       ) : <Loading />}
       <div data-settings-group="todo-detail-layout-lab" className="mb-6"><ConfigurationForm source={todoDetail} tocTitle={labTocTitle} /></div>
+      <div key={WORKFLOW_PHASE_BARS_ID} data-settings-group="workflow-phase-bars-lab" className="mb-6"><WorkflowBarsLab /></div>
       {card(TERMINAL_LABS_ID, terminal, TERMINAL_LABS_FIELD)}
       {card(TERMINAL_LOCAL_OUTPUT_LABS_ID, terminalLocalOutput, TERMINAL_LOCAL_OUTPUT_FIELD)}
       <div key={SIDEBAR_KEEP_PLACE_ID} className="mb-6"><ConfigurationForm source={keepPlace} tocTitle={labTocTitle} /></div>
