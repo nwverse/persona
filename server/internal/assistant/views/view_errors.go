@@ -1,4 +1,4 @@
-package assistant
+package views
 
 import (
 	"context"
@@ -12,11 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// The problems of the rich views a reply drew (views/views_inline.go) reach the assistant with its next message, in a
+// The problems of the rich views a reply drew (views_inline.go) reach the assistant with its next message, in a
 // <persona-view-errors> block after the <persona-context> one (docs/assistant/assistant-views.md "Next-turn feedback"). Reading them
 // for a message consumes nothing: the node acks the receipts once the message is delivered, so a read for a message
 // that fails to go out (or a debug read) tells nobody, and problems recorded after the read stay for the next one.
-// Everything is scoped to the conversation on the machine the hub says asked, never to what the node passed.
+// Everything is scoped to the conversation on the machine the hub says asked, never to what the node passed. The
+// root's Context (context.go) asks for the block and the ack.
 
 type viewErrorStore interface {
 	PeekAssistantViewErrors(context.Context, string, string, int) ([]db.AssistantViewErrorRow, error)
@@ -29,26 +30,26 @@ const (
 	viewErrorRunes   = 300 // per problem
 )
 
-// viewErrors is the block for conversation p.SessionID's next message and its receipts; "" when there is nothing to
+// ViewErrors is the block for conversation p.SessionID's next message and its receipts; "" when there is nothing to
 // tell or the asker is unknown. A reply is told whole or not at all: only replies whose every
 // problem is in the block get a receipt, so an ack never marks a problem the model was not shown. One that does not
 // fit waits for the next message (the first always fits: a reply keeps at most viewErrorLines).
-func (s *Service) viewErrors(ctx context.Context, p ContextParams) (string, []assistantwire.ViewErrorReceipt) {
+func (c *Component) ViewErrors(ctx context.Context, p assistantwire.ContextParams) (string, []assistantwire.ViewErrorReceipt) {
 	if p.SessionID == "" || p.MachineID == "" {
 		return "", nil
 	}
-	st, ok := s.store().(viewErrorStore)
+	st, ok := c.host.Store().(viewErrorStore)
 	if !ok {
 		return "", nil
 	}
 	rows, err := st.PeekAssistantViewErrors(ctx, p.SessionID, p.MachineID, viewErrorReplies+1)
 	if err != nil {
-		s.logf("assistant view errors could not be read: %v", err)
+		c.host.Logf("assistant view errors could not be read: %v", err)
 		return "", nil
 	}
 	var v prompts.ViewErrors
 	var receipts []assistantwire.ViewErrorReceipt
-	loc := s.location(ctx)
+	loc := c.host.Location(ctx)
 	lines := 0
 	for _, r := range rows {
 		reply := prompts.ViewErrorReply{At: r.CreatedAt.In(loc).Format("01-02 15:04")}
@@ -76,9 +77,9 @@ func (s *Service) viewErrors(ctx context.Context, p ContextParams) (string, []as
 	return prompts.RenderViewErrors(v), receipts
 }
 
-// ackViewErrors marks the problems a delivered message carried as told.
-func (s *Service) ackViewErrors(ctx context.Context, p ContextParams) {
-	st, ok := s.store().(viewErrorStore)
+// AckViewErrors marks the problems a delivered message carried as told.
+func (c *Component) AckViewErrors(ctx context.Context, p assistantwire.ContextParams) {
+	st, ok := c.host.Store().(viewErrorStore)
 	if p.SessionID == "" || p.MachineID == "" || !ok {
 		return
 	}
@@ -91,7 +92,7 @@ func (s *Service) ackViewErrors(ctx context.Context, p ContextParams) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if _, err := st.AckAssistantViewErrors(ctx, p.SessionID, p.MachineID, items, digests); err != nil {
-		s.logf("assistant view errors could not be acked: %v", err)
+		c.host.Logf("assistant view errors could not be acked: %v", err)
 	}
 }
 

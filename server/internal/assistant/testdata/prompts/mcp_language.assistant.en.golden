@@ -2228,7 +2228,15 @@
         },
         "op_id": {
           "type": "string",
-          "description": "same payload; omit for merges"
+          "description": "same payload; omit for merges and timeline acknowledgement"
+        },
+        "ack_timeline_through": {
+          "type": "integer",
+          "description": "reviewed project timeline_end; send only with ack_timeline_hash and target"
+        },
+        "ack_timeline_hash": {
+          "type": "string",
+          "description": "matching freshness.timeline_hash"
         },
         "merge_into": {
           "type": "string"

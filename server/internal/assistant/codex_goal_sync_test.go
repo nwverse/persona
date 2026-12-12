@@ -15,12 +15,14 @@ import (
 
 type goalSyncDevices struct {
 	fakeDevices
-	mu       sync.Mutex
-	calls    []assistantwire.GoalSyncParams
-	fail     bool
-	failNext int
-	attempts int
-	sessions map[string]proto.Session
+	mu            sync.Mutex
+	calls         []assistantwire.GoalSyncParams
+	fail          bool
+	failNext      int
+	attempts      int
+	terminalCode  assistantwire.GoalSyncErrorCode
+	terminalError string
+	sessions      map[string]proto.Session
 }
 
 func (d *goalSyncDevices) Has(id string) bool { return id == "box" }
@@ -64,7 +66,15 @@ func (d *goalSyncDevices) CallNode(_ context.Context, _, method string, raw json
 	d.calls = append(d.calls, p)
 	d.attempts++
 	fail := d.fail || d.failNext >= d.attempts
+	code := d.terminalCode
+	termErr := d.terminalError
 	d.mu.Unlock()
+	if code != "" {
+		return json.Marshal(assistantwire.GoalSyncReply{
+			Action: assistantwire.GoalSyncFailed, Code: code,
+			Error: assistantwire.GoalSyncError(termErr),
+		})
+	}
 	if fail {
 		return nil, context.DeadlineExceeded
 	}
@@ -214,5 +224,140 @@ func TestTaskGoalWaitCoversStructuredWait(t *testing.T) {
 	task.WaitState = nil
 	if waiting, _ := taskGoalWait(task); waiting {
 		t.Fatal("cleared structured wait still counts as waiting")
+	}
+}
+
+func newGoalSyncServiceWithStore(t *testing.T) (*Service, *goalSyncDevices, *memStore) {
+	t.Helper()
+	s, d := newGoalSyncService()
+	st := &memStore{}
+	s.setStore(func() Store { return st })
+	return s, d, st
+}
+
+func TestCodexGoalSyncTerminalFailureSuppressedAcrossRestart(t *testing.T) {
+	s, d, st := newGoalSyncServiceWithStore(t)
+	started := time.Now().Add(-time.Hour).UTC()
+	firstRow := proto.Session{
+		SessionID: "thread-1", Agent: "codex",
+		Goal: &proto.GoalInfo{Status: proto.GoalActive},
+	}
+	firstRow.SetStartedAt(started)
+	d.sessions["thread-1"] = firstRow
+	var reports int
+	s.goalSyncReportFailure = func(Todo, SessionRef, string) { reports++ }
+	d.terminalCode = assistantwire.GoalSyncErrorTerminalFinished
+	d.terminalError = "电脑上这个 Agent 的终端已经结束，这次什么都没输入"
+
+	task := goalSyncTodo(true)
+	ctx := context.Background()
+	s.syncCodexGoalsForTask(ctx, task)
+	if got := len(d.snapshot()); got != 1 {
+		t.Fatalf("first terminal failure sent %d calls, want 1", got)
+	}
+	if reports != 1 {
+		t.Fatalf("terminal failure reported %d times in first process, want 1", reports)
+	}
+	doc := s.loadCodexGoalTerminalDoc(ctx)
+	rec, ok := doc["box\x00thread-1"]
+	if !ok || rec.Code != assistantwire.GoalSyncErrorTerminalFinished || !rec.Alerted {
+		t.Fatalf("terminal suppression doc = %+v ok=%v", doc, ok)
+	}
+
+	// A manager restart loses the in-memory generation book but keeps the settings document.
+	s2, _ := newGoalSyncService()
+	s2.setStore(func() Store { return st })
+	s2.devs = d
+	s2.logf = func(string, ...any) {}
+	s2.syncCodexGoalsForTask(ctx, task, true) // node reconnect reconciliation
+	if got := len(d.snapshot()); got != 1 {
+		t.Fatalf("restart reconciliation sent %d calls for a suppressed terminal session, want still 1", got)
+	}
+
+	// Reopening the terminal gives the session a new incarnation: suppression lifts and one probe runs.
+	reopened := started.Add(time.Hour)
+	row := d.sessions["thread-1"]
+	row.SetStartedAt(reopened)
+	d.sessions["thread-1"] = row
+	d.terminalCode = ""
+	d.terminalError = ""
+	s2.syncCodexGoalsForTask(ctx, task, true)
+	if got := len(d.snapshot()); got != 2 {
+		t.Fatalf("reopened session sent %d calls total, want 2", got)
+	}
+	if _, ok := s2.loadCodexGoalTerminalDoc(ctx)["box\x00thread-1"]; ok {
+		t.Fatal("successful probe did not clear terminal suppression")
+	}
+}
+
+func TestCodexGoalSyncTransientFailureStillRetriedAfterRestart(t *testing.T) {
+	s, d, st := newGoalSyncServiceWithStore(t)
+	d.fail = true // manager-side timeout: no terminal code
+	task := goalSyncTodo(true)
+	ctx := context.Background()
+	s.syncCodexGoalsForTask(ctx, task)
+	if got := len(d.snapshot()); got != 1 {
+		t.Fatalf("first transient failure sent %d calls, want 1", got)
+	}
+	if doc := s.loadCodexGoalTerminalDoc(ctx); len(doc) != 0 {
+		t.Fatalf("transient failure persisted terminal suppression: %+v", doc)
+	}
+	s2, _ := newGoalSyncService()
+	s2.setStore(func() Store { return st })
+	s2.devs = d
+	s2.logf = func(string, ...any) {}
+	s2.syncCodexGoalsForTask(ctx, task, true)
+	if got := len(d.snapshot()); got != 2 {
+		t.Fatalf("restart reconciliation sent %d calls for transient failure, want 2", got)
+	}
+}
+
+func TestClassifyCodexGoalFailureCode(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply assistantwire.GoalSyncReply
+		err   error
+		want  assistantwire.GoalSyncErrorCode
+	}{
+		{"node code wins", assistantwire.GoalSyncReply{Code: assistantwire.GoalSyncErrorThreadMissing}, nil, assistantwire.GoalSyncErrorThreadMissing},
+		{"chinese finished", assistantwire.GoalSyncReply{Error: "电脑上这个 Agent 的终端已经结束，这次什么都没输入"}, nil, assistantwire.GoalSyncErrorTerminalFinished},
+		{"english finished", assistantwire.GoalSyncReply{Error: "terminal finished"}, nil, assistantwire.GoalSyncErrorTerminalFinished},
+		{"thread missing text", assistantwire.GoalSyncReply{Error: "thread 01a24183 not found"}, nil, assistantwire.GoalSyncErrorThreadMissing},
+		{"no goal text", assistantwire.GoalSyncReply{Error: "no goal exists"}, nil, assistantwire.GoalSyncErrorNoGoal},
+		{"manager timeout transient", assistantwire.GoalSyncReply{}, context.DeadlineExceeded, ""},
+		{"busy transient", assistantwire.GoalSyncReply{Error: "another message is being typed"}, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyCodexGoalFailureCode(tc.reply, tc.err); got != tc.want {
+				t.Fatalf("classify = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTaskGoalWaitGenerationStableAcrossRuntimeRefreshes(t *testing.T) {
+	task := goalSyncTodo(false)
+	task.Phase = assistantwire.TaskPhaseWaiting
+	task.WaitState = &assistantwire.TaskWaitState{
+		WaitingOn: assistantwire.WaitExternal,
+		Target:    assistantwire.TaskWaitTarget{Ref: "external:job-1"},
+		Until:     time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC),
+	}
+	_, first := taskGoalWait(task)
+	if first == "" || first[:5] != "wait:" {
+		t.Fatalf("generation = %q, want wait:<digest>", first)
+	}
+	// Every report/projection refreshes runtimeAt and UpdatedAt; the wait identity is unchanged.
+	task.runtimeAt = time.Now().UTC()
+	task.UpdatedAt = time.Now().UTC()
+	_, second := taskGoalWait(task)
+	if second != first {
+		t.Fatalf("generation changed after runtime refresh: %q -> %q", first, second)
+	}
+	// A new deadline is a new wait generation.
+	task.WaitState.Until = task.WaitState.Until.Add(time.Hour)
+	_, third := taskGoalWait(task)
+	if third == first {
+		t.Fatalf("deadline change did not change generation %q", first)
 	}
 }

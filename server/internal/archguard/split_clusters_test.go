@@ -219,6 +219,13 @@ var movedClusters = []struct {
 	// tool_loading.go and four other root files call) matches no prefix; the root's integration tests keep their files'
 	// names.
 	{"assistant", "assistant/pageroutine", []string{"pages_routine"}, nil},
+	// The view errors a conversation's next message tells (#7891): the block built from the view errors its replies drew,
+	// peeked for the next message and acked once it is delivered, and the scrub the inline views run on a problem
+	// before they record it. They joined the views component as views/view_errors.go; views_wire.go keeps the two
+	// forwarders context.go calls and matches no prefix. The names are the set's own, which the component keeps
+	// unexported under the same names, so the root may not declare them again.
+	{"assistant", "assistant/views", []string{"context_view_errors"}, []string{"viewErrorStore", "viewErrorReplies",
+		"viewErrorLines", "viewErrorRunes", "quotedValue", "plainName", "longToken", "scrubViewError", "viewErrorLine"}},
 	// The Core Task's record tools (#7891; step 1 of the move plan on #19908): task_gates, task_links, task_decisions
 	// and task_external_run. records_wire.go (the Host and the forwarders that task_tools.go, which #19908's lane owns,
 	// calls) is the root's side and matches no prefix; the Core Task's reads and stages (task_reads.go, task_stages.go,
@@ -366,6 +373,13 @@ var movedClusters = []struct {
 	// the root's agent_presets.go reads through MachinePresets) and a launcher's start options, in the models component
 	// beside the launchers and tiers they read. Nothing of them stays in the root but the two registrations in New.
 	{"assistant", "assistant/models", []string{"start_preset_routes", "session_start_options"}, nil},
+	// The shared web font choices (#7891, #14476): GET and PUT /api/v1/settings/web-fonts with the two settings they
+	// keep and the check of a choice, a leaf with no Host that New binds on s.handle and the store. The row lists the
+	// root's old names rather than none: the root declares Routes and Store (its aliases of assistantwire.Routes and
+	// platform.Store), which the package exports too. readWebFonts and webFontRoutes were Service methods, which the
+	// check does not read: listed, they keep out a function of either name.
+	{"assistant", "assistant/webfonts", []string{"web_fonts"}, []string{"webSansKey", "webMonoKey", "webFontChoice",
+		"webFonts", "webFontPreset", "readWebFonts", "webFontRoutes"}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

@@ -1952,19 +1952,44 @@ Agent header loop and background pill (iOS `ActivityChips` in `apple/Persona/Vie
 
 The pill while a chat's model operates a Mac (iOS `ComputerActivityPill` and its face `DockPillLabel` in `apple/Modules/ScreenShare/ScreenViewer.swift` and `apple/Persona/Views/Assistant/Tasks/TaskViews.swift`; Android Glass `JDockPill` and `ChatComputerPill`, #4339 C9 and C18; `docs/extensions/computer-use.md` "App"): "Controlling MacBook · Click AC → 6 → × → 7 → =" in one neutral capsule, a small spinner before the words while the call runs, the screen icon once it ended ("Just controlled …"), which stays six seconds and fades. Caption-sized semibold words on one line that give way at `box280`. It comes from the chat's own transcript, the newest computer tool call (the assistant's `computer_run` / `computer_state` naming a Mac the app knows, or an Agent's own Cua Driver tools on its computer), not from a hub field. An Agent's chat puts it over the cards and the composer; Persona's conversation after its entries (iOS, in their row) or, on Android, on a line of its own under them, since a phone leaves it too little room beside them. A tap opens that Mac's live screen on iOS; Android has none, so a tap opens the work line that holds the call, where its steps come in as words (with no such line it is words only, as iOS's is for a Mac whose screen can't be shown). Brief and Board draw none.
 
-Where a message goes in Persona's conversations (iOS `RouteChip` and `TaskMentionList`, web `RouteChip`, Android
+Where a message goes in Persona's conversations (iOS `RouteChip`, `ComposerMentionMenu` and `TaskMentionList`, web `RouteChip`, Android
 `TaskRouteChip`; #4339 C15): while the next message goes straight to a task, one accent-tinted chip sits right above the
 composer, under the action or tray bar: the send mark, "Message “task”", and a × of its own read "Hand to Persona" that
 gives the message back to Persona. The route never shows only inside a tray. It is behaviour, so every style shows it,
 each with its own chip (Android `JChip(accent, onRemove)`). The × keeps a finger-sized target: 44 pt or more on iOS and
 48 dp on Android. An attachment while the chip is active never falls through to Persona (#18013): the route endpoint is
 text-only, so an in-app dialog offers **Send to Persona** or **Open task chat** and sends nothing until one is picked.
-@ lists the conversation's open tasks (not done or failed,
-newest first) with their state's dot and where they run, and a pick takes the @word out and sets the same route a task's
-Message sets. iOS draws them as a panel of their own above the action bar ("Message a Task", or "No tasks in this chat
-yet"); Android puts them first in the composer's one @ list under "Message a task", the files and sessions after them
-under "Mention a file or session", the typed word narrowing all of them, so the list takes no more room above the
-keyboard than before.
+On iOS, @ lists the conversation's tasks
+with their state's dot, their title on one line and where they run (computer · folder), and a pick takes the @word out
+and sets the same route a task's Message sets. With nothing typed it lists the open ones (not done or failed), those
+that need the user first, then those running, waiting or still starting, then the rest, each most recently active
+first (the task's own update or its lead Agent's last move), at most eight, and a last row says how many open ones it
+leaves out ("12 more, type to filter"). A typed word narrows them by title, computer, folder and Agent name, ignoring
+case, width (full-width Latin, half-width kana) and accents, and finds finished ones too, after the open ones; at most
+twenty, the last row then "12 more, keep typing to narrow". While the list is open its rows keep their order (a state
+dot updates in place); the next typed character ranks them again, so a row never moves under a finger or the arrows.
+The web's @ list is not this list: it lists Agent sessions, the ones bound to this conversation first, and a pick adds
+a session reference to the message without setting a route. What the two share is the tiers (needs you, then running,
+waiting or starting, then the other open ones), the limits (eight with nothing typed, twenty for a word), finished ones
+hidden until a word matches them, and the count row's words. iOS and Android put the tasks first in the composer's one
+@ list ("Message a Task" over them), the files, workspaces and sessions after them, the typed word narrowing all of
+them, so the list takes no more room above the keyboard than before; visionOS, whose composer has no @ list of its
+own, draws the same compact list above the action bar. That list (iOS `MentionMenu`) is a compact card anchored to
+the composer that moves with the keyboard: at most five and a half rows, never more than 40% of the page above the
+keyboard, and never more than the page leaves besides its header and the rest of the footer (`MentionMenu.cap`, on a
+conversation's page and on the new conversation's), so the header stays clear in landscape and at the largest text
+sizes too; it scrolls inside. While it is open the cards over the composer (the question pager, an Agent's pending
+cards) and the row of entries over them step aside, as on the new conversation's page (`MentionMenuOpen`). It closes
+with its @word (deleting the @, sending, hiding the keyboard, a tap outside, another conversation), and a swipe down
+that starts at its top, or Escape, puts it away while the @word stays (also while an input method is still composing
+in it); a new @word opens it again. With a hardware keyboard ↑ and ↓ move along its rows, wrapping at either end, and
+repeat while held (the first is marked while a keyboard is attached; the arrows stay on their row by its identity),
+Return or Tab picks, and Escape puts it away; while the keyboard is still composing, or with Shift, Option or ⌘ held,
+the keys keep their own meaning (iOS `MentionKeyStep`, a pure step the view only applies). Where the field's text view
+takes a key before SwiftUI's key handler sees it, the list has the repo's fallbacks: Escape as a key command (as
+`DecisionReply`'s), and a hardware Return or Tab that reached the draft right after the @word picks instead, the draft
+keeping what it was (as `ReturnSends` reads a Return off the draft). The software keyboard's Return is unchanged: a new
+line, or Return Key Sends' send.
 
 New chat's @ (iOS `StarterComposer` with `MentionSource(machine:)`, Android `starterMentionSource`; #4339 C16, workspaces #2599): a
 conversation that doesn't exist yet has no tasks, files or folder, so on iPhone and iPad the list offers Persona's workspaces,

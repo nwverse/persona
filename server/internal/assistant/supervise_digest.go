@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/delivered"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/closeout"
@@ -1123,13 +1124,27 @@ func (s *Service) todoReadyDigestEntry(ctx context.Context, g superviseSignal, w
 	if err != nil {
 		return prompts.SuperviseEntry{}, false, true
 	}
-	if key == "" || key != g.Key {
-		return prompts.SuperviseEntry{}, false, false
+	deliveredRound := false
+	if key != g.Key {
+		// A delivered advisory key (#29998) must be revalidated against the non-strict round; strict keys never use
+		// this prefix. A strict wake whose key rotated is simply obsolete and drops as before.
+		if !strings.HasPrefix(g.Key, delivered.KeyPrefix) {
+			return prompts.SuperviseEntry{}, false, false
+		}
+		prereqs, key, err = s.checkTodoDeliveredRound(ctx, t)
+		if err != nil {
+			return prompts.SuperviseEntry{}, false, true
+		}
+		if key == "" || key != g.Key {
+			return prompts.SuperviseEntry{}, false, false
+		}
+		deliveredRound = true
 	}
 	var doneWhen []string
 	if t.Supervision != nil {
 		doneWhen = t.Supervision.DoneWhen
 	}
+	detail := s.todoReadyDetail(ctx, t, prereqs)
 	e := prompts.SuperviseEntry{
 		ID:       t.ID,
 		Title:    t.Title,
@@ -1137,11 +1152,12 @@ func (s *Service) todoReadyDigestEntry(ctx context.Context, g superviseSignal, w
 		DoneWhen: doneWhen,
 		Link:     todoLink(web, t.ID),
 		Quiet:    t.Quiet,
-		Detail:   s.todoReadyDetail(ctx, t, prereqs),
+		Detail:   detail,
 		TodoReady: &prompts.SuperviseTodoReady{
 			PartOf:    t.PartOf,
 			Notes:     clip(strings.TrimSpace(t.Notes), 2000),
 			Satisfied: prereqs,
+			Delivered: deliveredRound,
 		},
 	}
 	s.setEntryTaskContext(ctx, t, web, &e)
