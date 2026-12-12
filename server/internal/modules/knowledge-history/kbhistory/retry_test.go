@@ -246,28 +246,80 @@ func TestHistoryRetryStopAndReload(t *testing.T) {
 	}
 }
 
+func historyCheckpointBytes(t *testing.T, st kb.HistoryState) string {
+	t.Helper()
+	b, err := json.Marshal([]any{st.Cursor, st.Filter, st.Positions})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func TestHistoryRetryCheckpointBytes(t *testing.T) {
 	ht := retryFixture(t, "a")
 	ht.d.source = testSource
 	w := historyWork{id: kb.ChatID(testSource, "a"), chat: planChat{ID: "a", FiledAs: testSource}}
 	st := kb.HistoryState{Source: testSource, State: kb.HistoryRunning, Cursor: "81", Filter: &kb.AnchorFilterState{Older: 4, Ring: []kb.SourceMessage{{ID: "x", Text: "example"}}}, Positions: &kb.PositionState{Have: [][2]int64{{90, 91}}, Anchors: []kb.PositionAnchor{{Pos: 90}}}}
-	snapshot := func(st kb.HistoryState) string {
-		b, err := json.Marshal([]any{st.Cursor, st.Filter, st.Positions})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
-	}
-	before := snapshot(st)
+	before := historyCheckpointBytes(t, st)
 	for _, remaining := range []int64{7, 6, 5} {
 		page := retryPage(remaining)
 		page.More, page.Older = true, "42"
 		page.Messages = []kb.SourceMessage{{Text: "discard"}}
 		handled, done, err := ht.d.answered(context.Background(), ht.e, w, &st, page, Call{}, nil, nil)
 		st = ht.state("a")
-		if err != nil || !handled || done || st.State != kb.HistoryRunning || st.LastError != "" || snapshot(st) != before || st.Written != 0 || st.Read != 0 {
+		if err != nil || !handled || done || st.State != kb.HistoryRunning || st.LastError != "" || historyCheckpointBytes(t, st) != before || st.Written != 0 || st.Read != 0 {
 			t.Fatalf("checkpoint %+v: %v", st, err)
 		}
+	}
+}
+
+func TestHistoryMissingTopicMetadataWaitsForRequeue(t *testing.T) {
+	for _, reason := range []string{"unknown-newest-topic", "local_gap"} {
+		t.Run(reason, func(t *testing.T) {
+			ht, w, st := proofFixture(t)
+			st.Cursor = "81"
+			st.Filter = &kb.AnchorFilterState{Ring: []kb.SourceMessage{{ID: "pending", Text: "buffered"}}}
+			st.Positions.Have = [][2]int64{{50, 60}}
+			if err := ht.e.Store.PutHistoryState(w.id, *st); err != nil {
+				t.Fatal(err)
+			}
+			before := historyCheckpointBytes(t, ht.state("g"))
+			ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+				if n != 1 || q.Around != "100" {
+					t.Fatalf("unexpected fallback while topic metadata is missing: %+v", q)
+				}
+				return connectorwire.HistoryPage{Deferred: true, DeferredReason: reason}, nil, true
+			}
+			ht.run()
+			// A normal message page exists in the fixture. It cannot establish coverage
+			// of topic sequence numbers, even if another scheduler poll sees it.
+			ht.src.hook = nil
+			ht.run()
+			saved := ht.state("g")
+			status := ReadStatus(ht.data)[testSource]
+			if ht.src.pages != 1 || saved.State != kb.HistoryDeferred || saved.DeferredReason != reason ||
+				saved.Finished() || saved.Retries != 0 || !saved.RetryAt.IsZero() || historyCheckpointBytes(t, saved) != before ||
+				status.State != "deferred" || status.RetryChats != 0 || status.DeferredChats != 1 || ht.text("g") != "" {
+				t.Fatalf("unverified topic range was consumed: %+v, calls %v", saved, ht.src.calls)
+			}
+
+			// Once the source has refreshed, an explicit requeue repeats the original
+			// anchor query before a successful page can change the checkpoint.
+			ht.src.hook = func(n int, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error, bool) {
+				if n == 2 && (q != ht.src.queries[0] || historyCheckpointBytes(t, ht.state("g")) != before) {
+					t.Fatalf("changed resume query or checkpoint: %+v", q)
+				}
+				return connectorwire.HistoryPage{}, nil, false
+			}
+			if _, err := historyToolsForDeferredTest(ht).Call(context.Background(), "kb_history_resume",
+				[]byte(`{"source":"chat","requeue_deferred":true}`)); err != nil {
+				t.Fatal(err)
+			}
+			ht.run()
+			if ht.src.pages < 2 || ht.state("g").State != kb.HistoryDone || !slices.Contains(ht.kept("g"), 100) {
+				t.Fatalf("did not resume the original window: %+v", ht.state("g"))
+			}
+		})
 	}
 }
 

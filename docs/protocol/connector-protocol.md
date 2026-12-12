@@ -293,6 +293,10 @@ Messages have the `archive.changes` shape (see `mentioned` below) and are filed 
   - A deferred range normally waits for a `history_fill` change or manual requeue. Page `fill` reports the current
     mode. With `retry: true`, repeat the same query on a later turn. A positive `remaining` estimates unresolved
     positions. An explicit `visibility_excluded` always blocks reading and invalidates cached positions on release.
+  - Chat message positions cannot establish coverage of topic sequence numbers. When the newest topic is unknown,
+    return `deferred: true` with `deferred_reason: "unknown-newest-topic"` and omit `retry`. Keep the original
+    query and buffered context, as for `local_gap`. Requeue after the source refreshes its metadata. Never substitute
+    a page of chat messages for the requested topic range.
   - On an empty `around` response, `deferred: true` and `deferred_reason: "history_around_incomplete"` can carry
     `proven_lo` and `proven_hi`. Together they certify that every position in this inclusive interval is deleted
     or withdrawn, with no unresolved holes. Only the intersection with the pending gap containing the anchor counts.

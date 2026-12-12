@@ -48,6 +48,12 @@ func TestHistoryEmptyPageAdvance(t *testing.T) {
 	if page.AtStart() || !page.Advances(HistoryQuery{Before: "newer"}) || page.Advances(HistoryQuery{Before: "older"}) {
 		t.Fatal("advancing and stuck empty pages must differ")
 	}
+	for _, reason := range []string{"local_gap", "unknown-newest-topic", "visibility_excluded"} {
+		blocked := HistoryPage{Deferred: true, DeferredReason: reason, More: true, Older: "40", Newer: "60"}
+		if blocked.AtStart() || blocked.Advances(HistoryQuery{Before: "50"}) || blocked.Advances(HistoryQuery{After: "50"}) {
+			t.Fatalf("message cursors cannot override %q", reason)
+		}
+	}
 	page.Deferred, page.DeferredReason = true, "history_cursor_unknown"
 	if !page.Advances(HistoryQuery{}) || page.Advances(HistoryQuery{Around: "5"}) {
 		t.Fatal("unproved range")
