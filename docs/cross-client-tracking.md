@@ -918,6 +918,7 @@
    - Preview with `dry_run`, show each change and skipped row, then apply with the same catalog revision.
    - Keep "Make all current conversations follow the defaults" a separate, off-by-default choice.
    - Return the opaque receipt to the override restore route for Undo.
+   - List a pinned direction lead (`pinned_direction`) as skipped; pins are set through `/api/v1/model-config/direction-pins`.
 2. **Impact**: People can move every default to another model source in one reviewed step and undo it, without a conversation silently changing its model.
 3. **Rollout**: The selected Manager advertises the route only with a supporting Hub. An older Hub or Manager hides the entry (404).
 4. **Client status**:

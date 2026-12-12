@@ -186,7 +186,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	case trackTemplateAssistant:
 		prepExt = instprep.PrepareExtensionInstructions(settings.ExtensionInstructionsMode, plugins.Instructions, plugins.InstructionBlocks)
 	case trackTemplateHealth:
-		own = s.healthClaudeMD(ctx, machine)
+		own, viewsGuide = prompts.RenderAssistantHealthClaudeMDVariants(s.healthPrompt(ctx, machine))
 	case trackTemplateSpace:
 		own = s.spaceClaudeMD(ctx, machine, track, false)
 		if settings.workGuideOn() {
@@ -1883,7 +1883,9 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	if handled, err := s.logicalSendModel(ctx, machine, sid, p); handled {
 		return err
 	}
-	followsSetting := p["is_main"] == true || s.isTaskConversation(ctx, machine, sid) || s.startedByTask(sid) || supervisor
+	// A conversation Switch all models made follow the defaults does too, until a model is picked for it again.
+	followsSetting := p["is_main"] == true || s.isTaskConversation(ctx, machine, sid) || s.startedByTask(sid) || supervisor ||
+		s.models().FollowsDefaults(ctx, machine, sid)
 	inheritedLarkModel, _ := p[larkAgentInheritedModelKey].(bool)
 	delete(p, larkAgentInheritedModelKey)
 	askedEffort, _ := p["effort"].(string)
@@ -1904,6 +1906,11 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 	if asked {
 		if err := s.models().CheckAskedSendLauncher(ctx, machine, sid, l); err != nil {
 			return err
+		}
+	}
+	if !asked && !picked && supervisor {
+		if pin, ok := s.leadPinPick(ctx, machine, sid); ok { // a direction lead's pinned model (direction_pins_host.go)
+			return s.sendOnPick(ctx, machine, sid, p, pin, lang)
 		}
 	}
 	l, pick, hasPick, usePick, err := s.models().ResolveSendPick(ctx, machine, sid, p, l, askedEffort, asked, picked, followsSetting)

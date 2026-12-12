@@ -151,6 +151,7 @@ go server/internal/assistant/custody/custodyadapt core
 go server/internal/assistant/dbpools core
 go server/internal/assistant/dbpools/pooltest core
 go server/internal/assistant/decisionformat core
+go server/internal/assistant/delivered core
 go server/internal/assistant/deliveryverify core
 go server/internal/assistant/devicelist core
 go server/internal/assistant/devupdate core
@@ -236,6 +237,7 @@ go server/internal/assistant/managedworkspace core
 go server/internal/assistant/mcpdedup core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorydream core
+go server/internal/assistant/memorymerge core
 go server/internal/assistant/memrecall core
 go server/internal/assistant/modeleval core
 go server/internal/assistant/models core
@@ -282,6 +284,7 @@ go server/internal/assistant/prfacts core
 go server/internal/assistant/privacy core
 go server/internal/assistant/promisecheck core
 go server/internal/assistant/promisecheck/promisecheckadapt core
+go server/internal/assistant/prwait core
 go server/internal/assistant/pushgrade core
 go server/internal/assistant/readiness core
 go server/internal/assistant/readonlycmd core
@@ -402,6 +405,7 @@ go server/internal/assistant/views core
 go server/internal/assistant/visualanswers core
 go server/internal/assistant/visualevidence core
 go server/internal/assistant/webbundlereview core
+go server/internal/assistant/webfonts core
 go server/internal/assistant/webpublishadapt core
 go server/internal/assistant/webpublishadapt/integration core
 go server/internal/assistant/workouts core

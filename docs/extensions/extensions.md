@@ -3275,11 +3275,12 @@ manifest can ask for four things. A hub from before them refuses the manifest, s
   the phone's own settings, where the user manages what Persona may do on that phone. Matched exactly: a trailing slash,
   query, fragment, extra path or other case is refused like any non-https link. The web has no such page, so it shows a
   localized note to open it on the Android phone instead of opening anything.
-- **`open_url: "persona://compose?prompt=<quick prompt id>&text=<url-encoded prompt text>"`** from an action: Web,
-  iOS, Android and HarmonyOS put the prompt in the owning assistant's main composer as an editable draft. When the
-  assistant has no main conversation, the client opens its new-chat composer with the draft. The id and text must
-  exactly match one of the extension's enabled `quick` prompts. The link allows an empty path or a single trailing
-  slash, and exactly one `prompt` and one `text` query field.
+- **`open_url: "persona://compose?prompt=<quick prompt id>&text=<url-encoded prompt text>"`** from an action: Web
+  opens a new conversation (`/persona/new`) and prefills an editable draft without touching the main conversation.
+  iOS, Android and HarmonyOS still prefill the owning assistant's main conversation, or a new chat if there is no
+  main conversation. No client sends the prompt automatically. The id and text must exactly match one of the
+  extension's enabled `quick` prompts. The link allows an empty path or a single trailing slash, and exactly one
+  `prompt` and one `text` query field.
 
 Code: `extension/configured.go`, `extension/egress` (`Target`, `dialConfigured`, `Proxy.Check`), `extmgr/extension_settings_check.go`,
 `sdk/go/ext/settings_check.go`; the Web prefill is `web/src/lib/extension-ui.ts`, `web/src/lib/settings-prefill.ts`,

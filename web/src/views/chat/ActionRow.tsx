@@ -25,6 +25,7 @@ import { changePath, editLines } from "../../lib/turn-changes";
 import { useChatContext } from "./chat-context";
 import { useFullText } from "./FullText";
 import { hasStepDetail, showsResult } from "./step-detail-kind";
+import { parseEphemeralBorrow, readsBorrow } from "../../lib/ephemeral-borrow";
 import { lazyPage } from "../../lib/lazy-page";
 import { useReveal } from "./search-reveal";
 import { Thumb } from "./Steps";
@@ -535,9 +536,15 @@ function ActionRowView({
     ? trace || (rawSummary && !command) ? JSON.stringify(use.tool_input ?? {}, null, 2) : inlineInput(use)
     : "";
   const output = result && (trace || showsResult(readPersonaToolCall(use).name ?? "", result)) ? fullText : "";
+  // a one-time borrow of a private space (#29609): a quiet note on the row, and the transcript without its envelope
+  const borrowable = !error && readsBorrow(use, result);
+  const clipped = Boolean(result?.full_size);
+  const borrow = useMemo(() => (borrowable ? parseEphemeralBorrow(result?.text, { clipped }) : null), [borrowable, result?.text, clipped]);
+  const borrowShown = useMemo(() => (borrow && output ? parseEphemeralBorrow(output, { clipped }) : null), [borrow, output, clipped]);
+  const borrowNote = borrow ? t("chat-actionrow.borrow_note", { space: borrowSpaceName(borrow.space) }) : "";
   return (
     <div className="flex min-w-0 flex-col" data-action-row={name} data-tool-use={call} data-items={ids.join(" ")} data-readable-work-rows={readable ? "true" : undefined}>
-      <button type="button" onClick={inPlace ? onToggle : openFile} onPointerEnter={structured ? preloadStepDetail : undefined} onFocus={structured ? preloadStepDetail : undefined} aria-expanded={inPlace ? open : undefined} aria-label={label || name} title={rowTitle} className={ROW}>
+      <button type="button" onClick={inPlace ? onToggle : openFile} onPointerEnter={structured ? preloadStepDetail : undefined} onFocus={structured ? preloadStepDetail : undefined} aria-expanded={inPlace ? open : undefined} aria-label={[label || name, borrowNote].filter(Boolean).join(" · ")} title={rowTitle} className={ROW}>
         <span role="img" aria-label={awaitingApproval ? t("chat-actionrow.status_awaiting_approval") : running ? t("chat-actionrow.status_running") : denied ? t("chat-actionrow.verb_denied") : error ? t("chat-actionrow.status_error") : t("chat-actionrow.status_done")} className={cx(STATUS_SLOT, awaitingApproval ? "text-orange" : error ? "text-red" : readable && "text-ink-2")}>
           {awaitingApproval ? <Icon name="clock" size={13} /> : running ? <Spinner size={13} /> : <Icon name={error ? "x" : "check"} size={13} />}
         </span>
@@ -561,6 +568,12 @@ function ActionRowView({
         {duration && (
           <span data-tool-duration className={cx("max-lg:hidden shrink-0 font-mono text-label", readable ? "text-ink-2" : "text-tool-ink", "tabular-nums")}>
             {duration}
+          </span>
+        )}
+        {borrow && (
+          <span data-ephemeral-borrow={borrow.space} title={borrowNote} className="flex max-w-[11rem] min-w-0 shrink-0 items-center gap-0.5 rounded-chip bg-field px-1 text-submeta font-medium whitespace-nowrap text-ink-2">
+            <Icon name="lock" size={10} className="shrink-0" />
+            <span className="min-w-0 truncate">{t("chat-actionrow.borrow_chip", { space: borrowSpaceName(borrow.space) })}</span>
           </span>
         )}
         {bg && <span className={cx("shrink-0 rounded-[4px] px-1 text-submeta font-medium whitespace-nowrap", bg.failed ? "bg-red-tint text-red" : "bg-field text-ink-2")}>{bg.text}</span>}
@@ -603,7 +616,17 @@ function ActionRowView({
           {output && (
             <>
               {(input || detail || (readOnly && diffs)) && <div className="my-2 h-px bg-tool-ink/20" />}
-              <pre className={cx("m-0 whitespace-pre-wrap [overflow-wrap:anywhere]", error ? "text-red" : readable ? "text-ink-2" : "text-tool-ink")}><AnsiOutput text={output} /></pre>
+              {borrowShown ? (
+                <>
+                  <div data-ephemeral-borrow-note className="mb-1.5 flex items-start gap-1 font-sans text-ink-2">
+                    <Icon name="lock" size={12} className="mt-[2px] shrink-0" />
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{t("chat-actionrow.borrow_note", { space: borrowSpaceName(borrowShown.space) })}</span>
+                  </div>
+                  <pre className={cx("m-0 whitespace-pre-wrap [overflow-wrap:anywhere]", readable ? "text-ink-2" : "text-tool-ink")}><AnsiOutput text={borrowShown.body} /></pre>
+                </>
+              ) : (
+                <pre className={cx("m-0 whitespace-pre-wrap [overflow-wrap:anywhere]", error ? "text-red" : readable ? "text-ink-2" : "text-tool-ink")}><AnsiOutput text={output} /></pre>
+              )}
               {fullMore}
             </>
           )}
@@ -612,6 +635,11 @@ function ActionRowView({
       )}
     </div>
   );
+}
+
+/** A borrowed space as the reader knows it: the Health space by its page's name, any other by the name it was given. */
+function borrowSpaceName(space: string): string {
+  return space === "health" ? t("sidebar.nav_health") : space;
 }
 
 function AnsiOutput({ text }: { text: string }) {

@@ -100,7 +100,7 @@ func (c *Component) switchEffortLevels(ctx context.Context, provider ModelProvid
 
 // balancedPool reports whether t spreads Agents over several candidates by quota headroom.
 func balancedPool(t ModelTier) bool {
-	return len(t.Candidates) > 1 && t.CandidatePolicy != assistantwire.CandidatePolicyOrdered
+	return len(t.Candidates) > 1 && t.CandidatePolicy != assistantwire.CandidatePolicyOrdered || t.Balanced
 }
 
 func (s *switchAllPlan) planTiers() error {
@@ -167,7 +167,7 @@ func (s *switchAllPlan) planTiers() error {
 				continue
 			}
 			next = t
-			next.Candidates, next.CandidatePolicy = nil, ""
+			next.Candidates, next.CandidatePolicy, next.Balanced = nil, "", false
 			next.SetFirst(cand)
 			next.Normalize()
 			break

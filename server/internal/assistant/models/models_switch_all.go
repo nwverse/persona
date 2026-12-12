@@ -93,6 +93,10 @@ func (c *Component) switchAll(ctx context.Context, in assistantwire.ModelSwitchA
 			return out, nil, err
 		}
 	}
+	pinned, err := sw.planPins(ctx)
+	if err != nil {
+		return out, nil, err
+	}
 	out.Revision = catalog.OverridesRevision
 	if len(plan.changes) != 0 {
 		projected, err := c.projectInheritance(plan.next, plan.inputs, false)
@@ -103,7 +107,7 @@ func (c *Component) switchAll(ctx context.Context, in assistantwire.ModelSwitchA
 	}
 	var follow []assistantwire.ModelConversationPick
 	if in.FollowDefaults {
-		follow = sw.planFollow()
+		follow = sw.planFollow(pinned)
 	}
 	if in.DryRun || len(plan.changes) == 0 && sw.tiers == nil {
 		return out, follow, nil
@@ -239,8 +243,7 @@ func (s *switchAllPlan) switchRow(row ModelPurpose, kind assistantwire.ModelSwit
 			return nil
 		}
 	}
-	if row.Effective.Provider == target.Provider && (target.Model == "" || row.Effective.Model == target.Model) &&
-		row.Effective.Effort == target.Effort {
+	if switchMatches(row.Effective, target, s.provider.Model) {
 		s.skip(kind, id, row.Name, assistantwire.ModelSwitchSkipCodeAlreadyMatches, "")
 		return nil
 	}
@@ -381,4 +384,18 @@ func withBindingObject(raw json.RawMessage) json.RawMessage {
 		return raw
 	}
 	return out
+}
+
+// switchMatches says whether a row already runs target. A target with no model means the source's own default
+// (sourceDefault), not any model: a row pinned to another model of the source still changes. When the source's default
+// cannot be told, only a row that also names no model matches.
+func switchMatches(effective, target assistantwire.ModelBinding, sourceDefault string) bool {
+	if effective.Provider != target.Provider || effective.Effort != target.Effort {
+		return false
+	}
+	if effective.Model == target.Model {
+		return true
+	}
+	want := cmp.Or(target.Model, sourceDefault)
+	return want != "" && effective.Model == want
 }
