@@ -377,7 +377,7 @@ struct VoiceAvatarTests {
         avatar.setEnabled(false)
         avatar.setSeen(true)
         #expect(rig.sockets.count == 2)
-        #expect(views(socket) == [false, true, false], "off at ready (not yet seen), on, off: nothing for the switch")
+        #expect(views(socket) == [true, false], "on once seen after ready (no off before it), off: nothing for the switch")
         #expect(!VoiceAvatarPreference.isOn(rig.avatarDefaults))
         avatar.setEnabled(true)
         #expect(rig.sockets.count == 3)
@@ -448,20 +448,34 @@ struct VoiceAvatarTests {
         socket.frames.filter { $0["type"] as? String == "avatar_view" }.compactMap { $0["on"] as? Bool }
     }
 
-    /// Hidden from the start (the call page not seen, Reduce Motion folded into it by the screen, or Show Avatar off): the
-    /// hub hears `off` as soon as the call is ready, as from the web, so its replies need not go through the avatar
-    /// (docs/assistant/voice.md 5.13 "Shown or not"). No video socket opens.
-    @Test(arguments: [(seen: false, enabled: true), (seen: true, enabled: false), (seen: false, enabled: false)])
-    func aCallHiddenFromTheStartSaysOffOnceReady(seen: Bool, enabled: Bool) async throws {
+    /// Show Avatar off, the screen seen or not: the hub hears `off` as soon as the call is ready, as from the web, so its
+    /// replies need not go through the avatar (docs/assistant/voice.md 5.13 "Shown or not"). The switch is known at
+    /// `ready`: nothing waits for the screen. No video socket opens.
+    @Test(arguments: [true, false])
+    func showAvatarOffSaysOffAtReady(seen: Bool) async throws {
         let rig = VoiceRig()
-        let (call, avatar, socket) = try await avatarCall(rig, seen: seen, enabled: enabled)
+        let (call, avatar, socket) = try await avatarCall(rig, seen: seen, enabled: false)
         #expect(avatar.negotiated && !avatar.wanted)
         #expect(views(socket) == [false])
         #expect(rig.sockets.count == 1, "no video socket")
         call.end(.user)
     }
 
-    /// Shown from the start: the first word is `on`, never an `off` before it, and the video comes.
+    /// Not seen (the call page hidden or minimised, the app in the background; the screen folds Reduce Motion and Low
+    /// Power Mode into it): `off`, once the screen had `screenWait` to say it is seen.
+    @Test func aCallNotSeenSaysOffOnceTheScreenHadItsChance() async throws {
+        #expect(VoiceAvatar.screenWait == .seconds(1))
+        let rig = VoiceRig()
+        let (call, avatar, socket) = try await avatarCall(rig, seen: false, enabled: true)
+        #expect(avatar.negotiated && !avatar.wanted)
+        #expect(views(socket).isEmpty, "the screen may not have said yet")
+        await rig.advance(1, sleepers: 2)  // the call's idle check and the wait for the screen
+        #expect(views(socket) == [false])
+        #expect(rig.sockets.count == 1, "no video socket")
+        call.end(.user)
+    }
+
+    /// Shown from the start, the screen having said so before `ready`: `on` at once, and the video comes.
     @Test func aCallShownFromTheStartSaysOnOnceReady() async throws {
         let rig = VoiceRig()
         let (call, avatar, socket) = try await avatarCall(rig, seen: true, enabled: true)
@@ -471,19 +485,35 @@ struct VoiceAvatarTests {
         call.end(.user)
     }
 
+    /// A shown call whose screen says so only after `ready` (the screen's own callback; its first word is `false`
+    /// until the page appeared): `on`, never `off` then `on`.
+    @Test func aShownCallWhoseScreenSpeaksAfterReadySaysOnOnly() async throws {
+        let rig = VoiceRig()
+        let (call, avatar, socket) = try await avatarCall(rig, seen: false, enabled: true)
+        #expect(views(socket).isEmpty)
+        avatar.setSeen(false)  // the screen's first word, before its page appeared
+        avatar.setSeen(true)
+        #expect(views(socket) == [true])
+        #expect(rig.sockets.count == 2, "the video socket opens")
+        #expect(avatar.runs)
+        await rig.advance(2, sleepers: 1)  // well past the wait for the screen: only the call's idle check sleeps
+        #expect(views(socket) == [true], "never off then on")
+        call.end(.user)
+    }
+
     /// Said once per change: what changes nothing of the view (the avatar's own states, a screen or switch already as it
     /// is, the switch while the screen is not seen) sends nothing again.
     @Test func theSameViewIsNotSaidTwice() async throws {
         let rig = VoiceRig()
-        let (call, avatar, socket) = try await avatarCall(rig, seen: false, enabled: true)
+        let (call, avatar, socket) = try await avatarCall(rig, seen: true, enabled: false)
         #expect(views(socket) == [false])
         socket.deliver(#"{"type":"avatar","state":"live"}"#)
         socket.deliver(#"{"type":"avatar","state":"starting"}"#)
-        avatar.setSeen(false)
         avatar.setEnabled(false)
-        avatar.setSeen(true)
-        #expect(views(socket) == [false])
+        avatar.setSeen(false)
         avatar.setEnabled(true)
+        #expect(views(socket) == [false])
+        avatar.setSeen(true)
         #expect(views(socket) == [false, true])
         socket.deliver(#"{"type":"avatar","state":"live"}"#)
         avatar.setSeen(true)
@@ -512,7 +542,7 @@ struct VoiceAvatarTests {
         call.end(.user)
     }
 
-    /// A new connection is a new conversation at the extension: hidden still, it hears `off` again at its own `ready`.
+    /// A new connection is a new conversation at the extension: hidden still, it hears `off` again after its own `ready`.
     @Test func aNewConnectionHearsTheViewAgain() async throws {
         let rig = VoiceRig()
         let (call, avatar, socket) = try await avatarCall(rig, seen: true, enabled: true)
@@ -524,6 +554,7 @@ struct VoiceAvatarTests {
         let next = try #require(rig.socket)
         #expect(views(next).isEmpty, "nothing before ready")
         next.deliver(Self.avatarReady)
+        await rig.advance(1, sleepers: 2)  // the call's idle check and the wait for the screen
         #expect(views(next) == [false])
         #expect(rig.sockets.count == 3, "no video socket")
         call.end(.user)
