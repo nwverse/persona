@@ -2376,8 +2376,8 @@ Once recorded, the origin never changes; Agent sessions (`assistant: false`) don
 
 The web's question rail (`docs/web/web.md`, "User-input rail (#1739, #2060)") draws each question of a Persona chat as
 not started, in progress, unread (a red dot) or read. Which answers the owner opened is kept by the manager
-(`server/internal/assistant/question_reads.go`, tables `question_read_sessions` and `question_reads`), so every device
-agrees; the hub relays the routes (`assistantwire.Routes`). Extension tokens do not reach them.
+(`server/internal/assistant/questionreads/question_reads.go`, tables `question_read_sessions` and `question_reads`), so
+every device agrees; the hub relays the routes (`assistantwire.Routes`). Extension tokens do not reach them.
 
 - `GET /api/v1/sessions/{mid}/{sid}/question-reads` → `{"since": "<time>", "ids": ["<entry id>", …]}`: `since` is when
   marks began in that session (its first read, recorded then); answers that ended before it count as read, so a chat's

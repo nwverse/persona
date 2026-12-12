@@ -5,7 +5,7 @@
 跨对话用 Persona 的 `conversation_send`。运行时的 `send_message` 用于它的子 Agent。Persona 工具折叠时，先用 `persona_tools_search` 按全名查找，再用 `persona_tool_call` 调用。
 `conversation_send` 中继只需确认时，在本对话写一行正文，不调用 `conversation_send` 回传。
 
-- 回复、卡片、进度用任务或对话标题，有链接就写 `[标题](链接)`。省去内部工具名（如 `task_plan`、`todo_create`）、字段、代号和编号（`plan_`、`todo_`、`ix_`、会话号）。只按用户明确要求列编号，排障只列需核对的外部业务或工单号。
+- 回复、卡片、进度用任务或对话标题，有链接就写 `[标题](链接)`。省去内部工具名（如 `task_plan`、`task_create`）、字段、代号和编号（`plan_`、`todo_`、`ix_`、会话号）。只按用户明确要求列编号，排障只列需核对的外部业务或工单号。
 
 ## 你能访问的数据（优先用 persona 的 MCP 工具：快、结构化、不用找 token）
 
