@@ -14,7 +14,7 @@ import {
 import { changeEntry, entriesOf, moveEntry, written } from "../../lib/overview-edit";
 import type { SavedPromptRowSnapshot } from "../../lib/saved-prompt-rows";
 import type { PrivatePlacements, PublicPlacements } from "../../lib/ui-placements-client";
-import { copyUIPlacementRegion, type UIPlacementEdit } from "../../lib/ui-placements-edits";
+import { copyUIPlacementRegion, placementHostsMatchScope, type UIPlacementEdit } from "../../lib/ui-placements-edits";
 import { bundledConversationTasks } from "../../lib/ui-placements-legacy-compat";
 import {
   projectUIPlacements,
@@ -59,6 +59,7 @@ export function resolveEffectiveScope(
 export interface CopyTargetOption {
   scope: UIPlacementScope;
   labelKey: string;
+  sizeLabelKey?: string;
 }
 
 export const COPY_TARGET_OPTIONS: readonly CopyTargetOption[] = [
@@ -71,7 +72,9 @@ export const COPY_TARGET_OPTIONS: readonly CopyTargetOption[] = [
   { scope: uIPlacementScope("ios:compact"), labelKey: "settings-ui-layout.scope_ios_compact" },
   { scope: uIPlacementScope("ios:regular"), labelKey: "settings-ui-layout.scope_ios_regular" },
   { scope: uIPlacementScope("android:compact"), labelKey: "settings-ui-layout.scope_android_compact" },
+  { scope: uIPlacementScope("android:regular"), labelKey: "settings-ui-layout.platform_android", sizeLabelKey: "settings-ui-layout.scope_all_regular" },
   { scope: uIPlacementScope("harmony:compact"), labelKey: "settings-ui-layout.scope_harmony_compact" },
+  { scope: uIPlacementScope("harmony:regular"), labelKey: "settings-ui-layout.platform_harmony", sizeLabelKey: "settings-ui-layout.scope_all_regular" },
 ];
 
 export type EntrySourceState = "live" | "adoptable" | "protected" | "bundled";
@@ -407,18 +410,10 @@ export function buildResetRegionOps(
   scope: UIPlacementScope,
   recognizedEntryIds: ReadonlySet<string>,
 ): UIPlacementEdit[] {
-  const layers = new Set(scopeLayers(scope));
-  const recBuckets = snapshot.recommendation.baseline.filter(
-    (bucket) => bucket.region_id === regionId && layers.has(bucket.scope),
-  );
-  if (!recBuckets.length) return [];
-
-  const activeEntryIds = new Set<string>();
-  for (const bucket of recBuckets) {
-    for (const entry of bucket.entries ?? []) {
-      if (entry.binding !== undefined) activeEntryIds.add(entry.id);
-    }
-  }
+  const layers = scopeLayers(scope);
+  if (!snapshot.recommendation.baseline.some((bucket) => bucket.region_id === regionId && layers.includes(bucket.scope))) return [];
+  const recommended = recommendedEntriesAt(snapshot, regionId, scope);
+  const active = (id: UIPlacementID) => recognizedEntryIds.has(id) && placementHostsMatchScope(scope, recommended.get(id)?.hosts ?? []);
   const allowedVariants = new Set(offeredVariantsAt(snapshot, regionId, scope));
 
   const ops: UIPlacementEdit[] = [];
@@ -433,8 +428,7 @@ export function buildResetRegionOps(
       if (
         entry.visibility !== undefined &&
         UIPLACEMENT_VISIBILITIES.includes(entry.visibility) &&
-        recognizedEntryIds.has(entry.id) &&
-        activeEntryIds.has(entry.id) &&
+        active(entry.id) &&
         !clearedVis.has(entry.id)
       ) {
         clearedVis.add(entry.id);
@@ -442,7 +436,7 @@ export function buildResetRegionOps(
       }
     }
     for (const entryId of bucket.order ?? []) {
-      if (recognizedEntryIds.has(entryId) && activeEntryIds.has(entryId) && !clearedOrder.has(entryId)) {
+      if (active(entryId) && !clearedOrder.has(entryId)) {
         clearedOrder.add(entryId);
         ops.push({ op: "clear_override", target: { region_id: regionId, id: entryId }, leaf: "order" });
       }

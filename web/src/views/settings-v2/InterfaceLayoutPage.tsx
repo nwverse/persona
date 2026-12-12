@@ -249,20 +249,9 @@ function formatClients(clients: readonly WorkbenchPlatform[]): string {
 }
 
 function scopeLabelFor(scope: UIPlacementScope): string {
-  switch (scope) {
-    case "web:regular":
-      return t("settings-ui-layout.scope_web_regular");
-    case "web:compact":
-      return t("settings-ui-layout.scope_web_compact");
-    case "regular":
-      return t("settings-ui-layout.scope_all_regular");
-    case "compact":
-      return t("settings-ui-layout.scope_all_compact");
-    case "global":
-      return t("settings-ui-layout.scope_global");
-    default:
-      return scope;
-  }
+  const option = COPY_TARGET_OPTIONS.find((candidate) => candidate.scope === scope);
+  if (!option) return scope;
+  return option.sizeLabelKey ? `${t(option.labelKey)} · ${t(option.sizeLabelKey)}` : t(option.labelKey);
 }
 
 /** Pure, side-effect-free sidebar page catalog aligned 1:1 with `SidebarParts.tsx` `useNavPages()` (zero fetches). */
@@ -2038,7 +2027,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
                       className="uil-locate-item"
                       onClick={() => handleCopyToScope(opt.scope)}
                     >
-                      <span className="uil-locate-item-label">{t(opt.labelKey)}</span>
+                      <span className="uil-locate-item-label">{scopeLabelFor(opt.scope)}</span>
                     </button>
                   ))}
                 </div>

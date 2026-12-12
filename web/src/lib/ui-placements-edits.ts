@@ -24,6 +24,11 @@ export function scopePlacementEdit(edit: UIPlacementEdit, scope: UIPlacementScop
 
 type CanonicalState = { layout: UIPlacementLayout; recommendation: UIPlacementRecommendation };
 
+export function placementHostsMatchScope(scope: UIPlacementScope, hosts: readonly string[]): boolean {
+  const separator = scope.indexOf(":");
+  return separator < 0 ? hosts.length > 0 : hosts.includes(scope.slice(0, separator));
+}
+
 /** Copy selected entries present in both scopes and defined styles available in the destination. Moves preserve the
  * relative order of entries outside the selection. */
 export function copyUIPlacementRegion(
@@ -45,9 +50,13 @@ export function copyUIPlacementRegion(
     .filter((bucket) => bucket.region_id === region_id && bucket.scope === scope));
   if (!source || !destination || !recommended.length) return { scope: to, operations };
 
-  const destinationEntries = new Map(destination.entries?.map((entry) => [entry.id, entry]));
+  const destinationEntries = new Map(destination.entries
+    ?.filter(({ binding }) => binding && placementHostsMatchScope(to, binding.hosts))
+    .map((entry) => [entry.id, entry]));
+  if (destination.entries?.length && !destinationEntries.size) return { scope: to, operations };
   const selected = new Set(entryIDs);
-  const entries = (source.entries ?? []).filter(({ id }) => selected.has(id) && destinationEntries.has(id));
+  const entries = (source.entries ?? []).filter(({ id, binding }) =>
+    selected.has(id) && destinationEntries.has(id) && binding && placementHostsMatchScope(from, binding.hosts));
   for (const { id, visibility } of entries) {
     if (visibility !== undefined && visibility !== destinationEntries.get(id)?.visibility) {
       operations.push({ op: "set_visibility", target: { region_id, id }, visibility });
@@ -96,7 +105,7 @@ function observedLeaf(state: CanonicalState, edit: LeafEdit) {
   const binding = (buckets: typeof layers, entryID: UIPlacementID) => {
     const value = buckets.flatMap((bucket) => bucket?.entries ?? [])
       .findLast((entry) => entry.id === entryID && entry.binding)?.binding;
-    return value && [value.group, value.hosts];
+    return value && { group: value.group, hosts: value.hosts };
   };
   const entryBinding = id === undefined ? undefined : [binding(layers, id), binding(available, id)];
   const anchor = edit.op === "move_before"
@@ -114,7 +123,8 @@ function observedLeaf(state: CanonicalState, edit: LeafEdit) {
     values = layers.map((bucket) => bucket?.[leaf]);
   }
   // Distinguish an explicit override from inheritance. A move needs a still accepted and registered anchor.
-  return { values: JSON.stringify([values, entryBinding, anchor]), anchorAvailable: anchor?.every(Boolean) ?? true };
+  const anchorAvailable = anchor?.every((value) => value && placementHostsMatchScope(scope, value.hosts)) ?? true;
+  return { values: JSON.stringify([values, entryBinding, anchor]), anchorAvailable };
 }
 
 export function canReplayPlacementEdits(previous: CanonicalState, latest: CanonicalState, operations: readonly UIPlacementOp[]) {
