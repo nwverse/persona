@@ -27,6 +27,13 @@ func Run(t *testing.T, database *db.DB, routes http.Handler, request rpc.Handler
 	owner := assistantwire.AppointmentInstallation{Extension: "sample", StorageID: "slot", InstalledAt: installed}
 	live := func() bool { return true }
 	ctx := assistantwire.WithAppointmentCaller(t.Context(), owner, live)
+	retireAtWrite := func() context.Context {
+		checks := 0
+		return assistantwire.WithAppointmentCaller(t.Context(), owner, func() bool {
+			checks++
+			return checks <= 2
+		})
+	}
 	call := func(caller context.Context, method string, params any, code string) any {
 		t.Helper()
 		raw, err := json.Marshal(params)
@@ -107,6 +114,10 @@ func Run(t *testing.T, database *db.DB, routes http.Handler, request rpc.Handler
 	other.StorageID = "another-slot"
 	foreign := assistantwire.WithAppointmentCaller(t.Context(), other, live)
 	call(foreign, "appointments.book", create, "permission_denied")
+	call(retireAtWrite(), "appointments.book", create, "permission_denied")
+	if got := availability(ctx, create.ExternalRef).Booking.State; got != wire.AppointmentStateAbsent {
+		t.Fatalf("retired create left a binding: %s", got)
+	}
 	booked := book(create)
 	if booked.State != wire.AppointmentStateBooked || booked.Binding == "" || !booked.DueAt.Equal(due) || book(create) != booked {
 		t.Fatalf("create/retry: %+v", booked)
@@ -131,7 +142,14 @@ func Run(t *testing.T, database *db.DB, routes http.Handler, request rpc.Handler
 	if view := availability(ctx, create.ExternalRef); view.Booking != booked || len(view.Conflicts) != 0 {
 		t.Fatalf("own appointment conflicts with itself: %+v", view)
 	}
-	moved := book(approve(move))
+	approvedMove := approve(move)
+	call(retireAtWrite(), "appointments.book", approvedMove, "permission_denied")
+	call(retireAtWrite(), "appointments.finish", occurrence, "permission_denied")
+	call(retireAtWrite(), "appointments.cancel", occurrence, "permission_denied")
+	if got := availability(ctx, create.ExternalRef).Booking; got != booked {
+		t.Fatalf("retired write changed the original booking: %+v", got)
+	}
+	moved := book(approvedMove)
 	if moved.Binding != booked.Binding || !moved.DueAt.Equal(move.DueAt) {
 		t.Fatalf("move changed binding or ignored new time: %+v", moved)
 	}

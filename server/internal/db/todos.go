@@ -477,10 +477,13 @@ func CreateTodoTx(ctx context.Context, tx pgx.Tx, t TodoRow) error {
 	tag, err := tx.Exec(ctx, `INSERT INTO todo_appointments (installation, installed_at, external_ref, binding, approval_id, todo_id)
 		VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
 		appointment.Owner.StorageID, appointment.Owner.InstalledAt, appointment.Ref, appointment.Binding, appointment.Approval, t.ID)
-	if err == nil && tag.RowsAffected() == 0 {
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
 		return ErrAppointmentChanged
 	}
-	return err
+	return checkAppointmentCaller(ctx, appointment.Owner)
 }
 
 func createTodo(ctx context.Context, executor interface {

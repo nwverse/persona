@@ -220,6 +220,9 @@ func (service handler) book(ctx context.Context, request wire.AppointmentBookPar
 		todo.Appointment = &row
 		err = service.Insert(ctx, todo)
 	}
+	if errors.Is(err, db.ErrAppointmentDenied) {
+		return empty, denied
+	}
 	if err != nil && !errors.Is(err, db.ErrAppointmentChanged) && !errors.Is(err, db.ErrTodoNotFound) {
 		return empty, err
 	}
@@ -261,6 +264,9 @@ func (service handler) close(ctx context.Context, occurrence wire.AppointmentOcc
 		edit = &db.TodoEdit{Done: &finish}
 	}
 	err = service.Change(ctx, row, edit)
+	if errors.Is(err, db.ErrAppointmentDenied) {
+		return empty, denied
+	}
 	if err != nil && !errors.Is(err, db.ErrTodoNotFound) && !errors.Is(err, db.ErrAppointmentChanged) {
 		return empty, err
 	}

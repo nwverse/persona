@@ -11,6 +11,7 @@ import (
 )
 
 var ErrAppointmentChanged = errors.New("appointment changed")
+var ErrAppointmentDenied = errors.New("appointment caller no longer authorized")
 
 type TodoAppointment struct {
 	Owner     assistantwire.AppointmentInstallation
@@ -50,11 +51,21 @@ func WithAppointmentGuard(ctx context.Context, expected TodoAppointment) context
 	return context.WithValue(ctx, appointmentGuardKey{}, expected)
 }
 
-func checkAppointment(ctx context.Context, row *TodoRow) error {
-	expected, guarded := ctx.Value(appointmentGuardKey{}).(TodoAppointment)
-	if guarded && (expected.TodoID != row.ID || row.DoneAt != nil || row.ItemType != ItemTypePersonal || row.Origin != "" ||
-		row.DueAt == nil || !sameMoment(row.DueAt, expected.DueAt) || !row.UpdatedAt.Equal(expected.UpdatedAt)) {
-		return ErrAppointmentChanged
+func checkAppointmentCaller(ctx context.Context, owner assistantwire.AppointmentInstallation) error {
+	if caller, live := assistantwire.AppointmentCaller(ctx); !live || caller != owner {
+		return ErrAppointmentDenied
 	}
 	return nil
+}
+
+func checkAppointment(ctx context.Context, row *TodoRow) error {
+	expected, guarded := ctx.Value(appointmentGuardKey{}).(TodoAppointment)
+	if !guarded {
+		return nil
+	}
+	if expected.TodoID != row.ID || row.DoneAt != nil || row.ItemType != ItemTypePersonal || row.Origin != "" ||
+		row.DueAt == nil || !sameMoment(row.DueAt, expected.DueAt) || !row.UpdatedAt.Equal(expected.UpdatedAt) {
+		return ErrAppointmentChanged
+	}
+	return checkAppointmentCaller(ctx, expected.Owner)
 }
