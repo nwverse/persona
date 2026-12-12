@@ -413,6 +413,13 @@ export struct ReviewCenterPage {
     } finally { releaseWrite(); }
   }
 
+  private inviteButtonForVisit(snapshotId: string): () => void {
+    const visit = this.store.captureDetailVisit(snapshotId, this.model), lease = this.releaseStore;
+    return (): void => {
+      if (this.releaseStore === lease && visit()) void this.submitCreateInvite(snapshotId);
+    };
+  }
+
   private async submitCreateInvite(snapshotId: string): Promise<void> {
     const model = this.model, label = this.inviteLabelDraft.trim(), revision = this.inviteRevision;
     if (!label || this.store.mutating || !this.hasEditor(snapshotId)) return;
@@ -421,9 +428,11 @@ export struct ReviewCenterPage {
     const releaseWrite = this.store.attach(model);
     try {
       const created = await this.store.createInvite(snapshotId, label, this.inviteBypassPasscode, 168, model);
-      if (created && this.model === model && this.hasEditor(snapshotId) && visit() && this.inviteRevision === revision) {
+      // Hiding a page ends its visit but keeps the draft. A confirmed invite must not become sendable again.
+      if (created && this.alive && this.model === model && this.sameEditorOwner() &&
+          this.snapshotOnShow === snapshotId && this.inviteRevision === revision) {
         this.editInvite('', this.inviteBypassPasscode);
-        Haptics.success();
+        if (this.hasEditor(snapshotId) && visit()) Haptics.success();
       }
     } finally { releaseWrite(); }
   }
@@ -901,7 +910,7 @@ export struct ReviewCenterPage {
           .width('100%')
           .accessibilityText(tr('review_share_invite_create'))
           .enabled(!!this.inviteLabelDraft.trim() && !this.store.mutating && this.store.detail!.review.status !== 'revoked' && this.store.detail!.review.status !== 'expired')
-          .onClick(() => { void this.submitCreateInvite(snapshotId); })
+          .onClick(this.inviteButtonForVisit(snapshotId))
           .id('review_center.invite.create')
       }
       .width('100%')

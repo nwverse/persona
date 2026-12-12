@@ -36,11 +36,14 @@ const bypassHandler = src.match(/\.select\(this\.inviteBypassPasscode\)[\s\S]*?\
 const toggleHandler = src.match(/\.onClick\(\(\) => \{ ([^}]+) \}\)\s*\.id\('review_center\.invite\.bypass'\)/)?.[1];
 assert.ok(labelHandler && bypassHandler && toggleHandler, 'exercise both ways to change invitation options');
 let successes = 0;
+const submitHandler = src.match(/\.onClick\((.+)\)\s*\.id\('review_center\.invite\.create'\)/)?.[1];
+assert.ok(submitHandler, 'exercise the button bound for this visit');
 const Page = new Function('Haptics', 'validateReviewPasscode', 'tr', 'DialogAlignment', 'Colors', 'return ' + stripTypeScriptTypes('class Page {' +
   methods.replace(/@Local\s+|@Monitor\([^)]*\)\s*/g, '') + ` inputPasscode(val) { ${inputHandler} }
     inputInvite(val) { ${labelHandler} }
     checkBypass(checked) { ${bypassHandler} }
-    toggleBypass() { ${toggleHandler} }}`,
+    toggleBypass() { ${toggleHandler} }
+    inviteButton(snapshotId) { return ${submitHandler}; }}`,
   {mode: 'transform'}))({success() { successes++; }}, validateReviewPasscode, key => key, {Center: 1}, {danger: 1});
 
 const base = '/api/v1/review-shares';
@@ -241,6 +244,8 @@ test('a lock rejection cannot roll a newer revoked observation back to active', 
   assert.equal(store.reviews[0].status, 'revoked'); assert.equal(store.detail.review.status, 'revoked');
 });
 
+const inviteReceipt = {id: 'invitation', snapshot_id: 'a', reviewer_label: 'First', bypass_passcode: true, status: 'active'};
+
 test('an invitation receipt clears only the unchanged draft in its original editor', async t => {
   for (const change of ['unchanged', 'edit', 'retype', 'checkbox', 'toggle back', 'switch', 'return', 'hidden', 'failed after switch']) {
     await t.test(change, async () => {
@@ -267,13 +272,13 @@ test('an invitation receipt clears only the unchanged draft in its original edit
       if (change === 'hidden') page.setPageVisible(false);
       const draft = page.inviteLabelDraft;
       if (change === 'failed after switch') receipt.reject(new HttpFailure(403, 'denied'));
-      else receipt.resolve({invite: {id: 'invitation', reviewer_label: 'First'}});
+      else receipt.resolve({invite: inviteReceipt});
       await pending;
       assert.deepEqual(sent, [{path: base + '/a/invites', method: 'POST',
         body: {reviewer_label: 'First', bypass_passcode: true, expires_in_hours: 168}}]);
       assert.equal(page.store.mutating, false);
       assert.equal(page.store.mutationError, '');
-      assert.equal(page.inviteLabelDraft, change === 'unchanged' ? '' : draft);
+      assert.equal(page.inviteLabelDraft, change === 'unchanged' || change === 'hidden' ? '' : draft);
       assert.equal(page.inviteBypassPasscode, change !== 'checkbox');
       assert.equal(successes - before, change === 'unchanged' ? 1 : 0);
       if (['switch', 'return'].includes(change)) assert.deepEqual(page.store.detail.invites, []);
@@ -281,6 +286,77 @@ test('an invitation receipt clears only the unchanged draft in its original edit
       page.aboutToDisappear();
     });
   }
+});
+
+test('an acknowledged invite does not become sendable again when its editor reappears', async t => {
+  for (const change of ['hidden', 'visible again', 'retyped', 'new option', 'failed']) await t.test(change, async () => {
+    const receipt = Promise.withResolvers();
+    const {model, calls} = owner({post: () => receipt.promise});
+    const page = show(model);
+    await page.openSnapshot('a');
+    page.inputInvite('First');
+    const before = successes;
+    const pending = page.submitCreateInvite('a');
+    page.setPageVisible(false);
+    if (change !== 'hidden') {
+      page.setPageVisible(true);
+      await tick();
+      if (change === 'retyped') { page.inputInvite('Second'); page.inputInvite('First'); }
+      if (change === 'new option') page.checkBypass(false);
+      await page.submitCreateInvite('a');
+    }
+    if (change === 'failed') receipt.reject(new HttpFailure(403, 'denied'));
+    else receipt.resolve({invite: inviteReceipt});
+    await pending;
+    if (change === 'hidden') { page.setPageVisible(true); await tick(); }
+    const confirmed = change === 'hidden' || change === 'visible again';
+    if (confirmed) await page.submitCreateInvite('a');
+    assert.equal(calls.filter(([method]) => method === 'POST').length, 1);
+    assert.equal(page.inviteLabelDraft, confirmed ? '' : 'First');
+    assert.equal(page.inviteBypassPasscode, change !== 'new option');
+    assert.equal(successes, before);
+    page.aboutToDisappear();
+  });
+});
+
+test('an unrelated or malformed invitation receipt cannot clear a draft or add a row', async t => {
+  for (const patch of [{snapshot_id: 'b'}, {reviewer_label: 'Second'}, {bypass_passcode: false},
+    {bypass_passcode: undefined}, {id: ''}, {status: 'revoked'}]) {
+    await t.test(JSON.stringify(patch), async () => {
+      const {model} = owner({post: () => ({invite: {...inviteReceipt, ...patch}})});
+      const page = show(model);
+      await page.openSnapshot('a');
+      page.inputInvite('First');
+      await page.submitCreateInvite('a');
+      assert.equal(page.inviteLabelDraft, 'First');
+      assert.deepEqual(page.store.detail.invites, []);
+      assert.equal(page.store.mutationError, 'w44c_review_receipt_unknown');
+      page.aboutToDisappear();
+    });
+  }
+});
+
+test('an older read cannot remove a confirmed invitation', async t => {
+  for (const source of ['detail', 'invites']) await t.test(source, async () => {
+    const receipt = Promise.withResolvers(), read = Promise.withResolvers();
+    const {model} = owner({post: () => receipt.promise});
+    const page = show(model);
+    await page.openSnapshot('a');
+    const pending = page.store.createInvite('a', 'First', true, 168, model);
+    const repo = model.repo();
+    if (source === 'detail') repo.transport.requestBytes = () => read.promise;
+    else repo.call = () => read.promise;
+    model.repo = () => repo;
+    const loading = source === 'detail' ? page.store.openShare('a', model) : page.store.refreshInvites('a', model);
+    receipt.resolve({invite: inviteReceipt});
+    await pending;
+    assert.equal(page.store.detail.invites[0]?.id, 'invitation');
+    read.resolve(source === 'detail' ? bytes(document('a')) : {invites: []});
+    await loading;
+    assert.equal(page.store.detail.invites[0]?.id, 'invitation');
+    assert.equal(page.store.loadingDetail, false);
+    page.aboutToDisappear();
+  });
 });
 
 test('failed invitations preserve the label and closed shares never send an invite', async t => {
@@ -299,6 +375,25 @@ test('failed invitations preserve the label and closed shares never send an invi
     assert.equal(calls.filter(([method]) => method === 'POST').length, status === 'active' ? 1 : 0);
     page.aboutToDisappear();
   });
+});
+
+test('a callback from an older visit cannot submit a new draft on a return to the same ID', async () => {
+  const {model, calls} = owner({post: () => ({invite: inviteReceipt})});
+  const page = show(model);
+  await page.openSnapshot('a');
+  const oldButton = page.inviteButton('a');
+  page.backToList();
+  await page.openSnapshot('a');
+  page.inputInvite('First');
+  oldButton();
+  await tick();
+  assert.equal(calls.filter(([method]) => method === 'POST').length, 0);
+  assert.equal(page.inviteLabelDraft, 'First');
+  page.inviteButton('a')();
+  await tick();
+  assert.equal(calls.filter(([method]) => method === 'POST').length, 1);
+  assert.equal(page.inviteLabelDraft, '');
+  page.aboutToDisappear();
 });
 
 test('a retired invitation button cannot send the current draft', async () => {
