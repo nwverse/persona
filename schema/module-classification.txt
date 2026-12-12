@@ -330,6 +330,7 @@ go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
 go server/internal/assistant/settings/integration core
 go server/internal/assistant/sharedelegation core
+go server/internal/assistant/sharedresources core
 go server/internal/assistant/sidebar core
 go server/internal/assistant/spacereview core
 go server/internal/assistant/sidebar/integration core
@@ -384,6 +385,7 @@ go server/internal/assistant/todo/topology core
 go server/internal/assistant/todo/timeline core
 go server/internal/assistant/todo/visual core
 go server/internal/assistant/todo/visual/integration core
+go server/internal/assistant/todopush core
 go server/internal/assistant/todocategory core
 go server/internal/assistant/tododir core
 go server/internal/assistant/todohandoff core
@@ -604,6 +606,7 @@ go server/internal/sessionlist core
 go server/internal/sessionorigin core
 go server/internal/sessionsearch core
 go server/internal/settingscatalog core
+go server/internal/settingscli core
 go server/internal/settingshape core
 go server/internal/shareproof core
 go server/internal/shareproxy core

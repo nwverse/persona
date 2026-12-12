@@ -609,10 +609,10 @@ items:
         note: "Intentionally skipped on iOS Release builds (`TodosV1.released = false`): iOS skips graduating the transitional single-bucket `todos_v2` projection and moves directly to the split `tasks-kernel` architecture (Core Tasks `/tasks` + Personal To-dos `/todos`, tracked under `tasks-kernel` / #19908)."
       android:
         status: shipped
-        note: Consumes server-authoritative `todo_view` via `TodoViewProjection` when advertised, with legacy fallback for older hubs.
+        note: Consumes server-authoritative `todo_view` via `TodoViewProjection` when advertised, with legacy fallback for older hubs. Labs and Notifications expose all six task attention preferences without a workflow switch.
       harmony:
         status: shipped
-        note: "`TodoViewWire.ets`, `TodoHubView.ets`, `TodoWorkspacePage.ets`, `LabsSettings.ts`, and `LabsSettingsPage.ets` consume authoritative `todo_view` projections with `expected_todos_v2` optimistic locking and old-hub fallback."
+        note: "`TodoViewWire.ets`, `TodoHubView.ets` and `TodoWorkspacePage.ets` consume authoritative `todo_view` projections with old-hub fallback. Labs exposes all six task attention preferences independently of the legacy grouping preference."
     exit_bar: Server, Web, Android, and Harmony consume authoritative `todo_view` projections matching shared `spec/fixtures/todo-view/` fixtures; iOS intentionally bypasses `todos_v2` Release graduation and converges directly via `tasks-kernel` (#19908).
     evidence:
       issues: [14538, 18023, 19908, 27236]
@@ -646,8 +646,8 @@ items:
       Server and Web GA and retirement of the four legacy Web pages are tracked in [#22476](https://github.com/nwverse/persona/issues/22476).
       Web uses the selected assistant's projection where available and falls back to that assistant's domain APIs.
       The native migration proceeds independently in [#18024](https://github.com/nwverse/persona/issues/18024).
-      Released Android versions with the Labs switch receive `409 integrations_v2_graduated` when turning it off on a GA
-      manager and show their standard save-failure message. Harmony builds with the Labs switch receive the same refusal.
+      Current Android and Harmony clients have no Integrations Labs switch. Older builds that try to turn it off on a GA
+      manager receive `409 integrations_v2_graduated`.
     clients:
       server:
         status: shipped
@@ -665,10 +665,10 @@ items:
         note: "`PersonaIntegrations` (`IntegrationsClient`, `IntegrationsStore`) and `Features/Integrations/` ship the unified GA Settings › Integrations entry without a Labs switch, consuming per-assistant `integrations_projection_v1` with server counts, capability-composed details, `expected_revision` channel routing and full extension configuration editors with 409 `settings_moved` draft preservation and merge recovery, and seamless legacy domain fallback."
       android:
         status: gap
-        note: Implements unified list scaffolding and `integrations_v2` toggle state, but extension/channel config writes lack full `expected_revision` optimistic locking and projection parity.
+        note: Settings has a unified Integrations entry. Extension and channel configuration still lack full `expected_revision` locking and projection parity.
       harmony:
         status: shipped
-        note: "`IntegrationsV2.ts`, `IntegrationsV2Page.ets`, `ManagementModel.ets`, `SettingsPage.ets`, and `LabsSettingsPage.ets` consume per-assistant `integrations_projection_v1`, wire the `expected_integrations_v2` Labs toggle, and enforce `expected_revision` optimistic locking with draft-preserving conflict recovery and legacy fallback."
+        note: "`IntegrationsV2.ts` and `IntegrationsV2Page.ets` use the selected assistant’s capabilities catalog or the `integrations_projection_v1` fallback. `ManagementModel.ets` uses `expected_revision` with draft-preserving conflict recovery."
     exit_bar: Native clients scope integration reads and writes to the assistant, preserve drafts on `expected_revision` conflicts, and consume the Server projection contract.
     evidence:
       issues: [14802, 22476, 18024, 28451]

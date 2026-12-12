@@ -4862,7 +4862,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         )}
         {/* a logical conversation's input that has not gone in (#17431), or a kept message waiting on running background
             tasks: never an idle chat that swallowed a message */}
-        {!detached && keptUndelivered.some((m) => m.reason || (m.state === "waiting" && !m.computer && m.blocker === "background_tasks")) && (
+        {!detached && !viewingHistory && keptUndelivered.some((m) => m.reason || (m.state === "waiting" && !m.computer && m.blocker === "background_tasks")) && (
           <PageBoundary page="undelivered">
             <Suspense fallback={null}><DeliveryBanner mid={mid} sid={sid} list={keptUndelivered} compacting={compacting} /></Suspense>
           </PageBoundary>
@@ -4935,7 +4935,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               agent={session?.agent}
               uploadDest={session?.space === "health" ? "health" : undefined}
               working={foregroundWorking}
-              needsYou={state === "needs_you"}
+              needsYou={state === "needs_you" && deliveryMode === "queue"}
               deliveryMode={deliveryMode}
               onSend={send}
               onSendNow={session && (session.capabilities?.queue_send_now ?? (assistant || (((session.agent === "claude" || session.agent === "agy" || session.agent === "codex")) && session.source_kind !== "runtime"))) ? sendQueueNow : undefined}

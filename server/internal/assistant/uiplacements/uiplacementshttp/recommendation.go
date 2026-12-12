@@ -81,6 +81,10 @@ func recommendation(baseline []assistantwire.UIPlacementBucket, choices ...assis
 	slices.SortFunc(rec.EntryChoices, func(left, right assistantwire.UIPlacementEntryChoices) int {
 		return cmp.Or(cmp.Compare(left.Scope, right.Scope), cmp.Compare(left.RegionID, right.RegionID), cmp.Compare(left.ID, right.ID))
 	})
+	return withDigest(rec)
+}
+
+func withDigest(rec assistantwire.UIPlacementRecommendation) assistantwire.UIPlacementRecommendation {
 	encoded, _ := json.Marshal(rec)
 	digest := sha256.Sum256(encoded)
 	rec.Digest = hex.EncodeToString(digest[:])

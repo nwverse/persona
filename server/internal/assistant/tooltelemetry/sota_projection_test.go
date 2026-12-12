@@ -30,11 +30,11 @@ func TestCompactUsageProjectsPinsAliasesAndReferenceBudgets(t *testing.T) {
 		{Kind: assistantwire.CapabilityTool, Name: "wide_tool", Scene: "main", Mode: assistantwire.CapabilityPinned},
 		{Kind: assistantwire.CapabilityTool, Name: "secret_run", Scene: "main", Mode: assistantwire.CapabilityPinned},
 	})
-	reply, scene, err := usageWindow("7d", "all", now)
+	reply, scope, err := usageWindow("7d", "main", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	report := summarizeUsage(reply, scene, nil, catalog, preferences, nil, now)
+	report := summarizeUsage(reply, scope, nil, catalog, preferences, nil, now)
 	if report.BudgetProjection == nil || report.BudgetProjection.Source != assistantwire.CapabilityBudgetReference || report.RecommendedBudgetBytes != 20_000 || report.EagerContextBytes > 20_000 {
 		t.Fatalf("reference projection is incomplete: %+v", report.BudgetProjection)
 	}
@@ -74,7 +74,7 @@ func TestCompactUsageProjectsPinsAliasesAndReferenceBudgets(t *testing.T) {
 	if entries["task_dispatch"].DefaultState != assistantwire.CapabilityStateEager || entries["task_plan"].DefaultState != assistantwire.CapabilityStateFolded {
 		t.Errorf("default state was influenced by manual preferences: %v", entries)
 	}
-	legacy := summarizeUsage(reply, scene, nil, base, nil, nil, now)
+	legacy := summarizeUsage(reply, scope, nil, base, nil, nil, now)
 	encoded, err := json.Marshal(legacy)
 	if err != nil || legacy.RecommendedBudgetBytes != toolfold.MainCoreBudget || strings.Contains(string(encoded), `"budget_projection"`) || strings.Contains(string(encoded), `"loading_reason"`) {
 		t.Fatalf("legacy projection changed: %s (%v)", encoded, err)
@@ -211,15 +211,15 @@ func TestCompactAssistantProjectionUsesScenePolicies(t *testing.T) {
 		progress, dispatch      assistantwire.CapabilityLoadingState
 		advanced                assistantwire.CapabilityVisibility
 	}{
-		{"all", "main", assistantwire.CapabilityBudgetSession, 12_000, assistantwire.CapabilityStateFolded, assistantwire.CapabilityStateFolded, assistantwire.CapabilityVisibilityAllowed},
+		{"main", "main", assistantwire.CapabilityBudgetSession, 12_000, assistantwire.CapabilityStateFolded, assistantwire.CapabilityStateFolded, assistantwire.CapabilityVisibilityAllowed},
 		{"leader", "leader", assistantwire.CapabilityBudgetReference, toolfold.MainSOTABudget, assistantwire.CapabilityStateEager, assistantwire.CapabilityStateEager, assistantwire.CapabilityVisibilityDisabled},
 	} {
 		t.Run(tc.sceneName, func(t *testing.T) {
-			window, scene, err := usageWindow("7d", tc.sceneName, now)
+			window, scope, err := usageWindow("7d", tc.sceneName, now)
 			if err != nil {
 				t.Fatal(err)
 			}
-			report := summarizeUsage(window, scene, nil, catalog, p, nil, now)
+			report := summarizeUsage(window, scope, nil, catalog, p, nil, now)
 			if report.LoadingScene != tc.loadingScene || report.BudgetProjection == nil || report.BudgetProjection.Source != tc.source || report.RecommendedBudgetBytes != tc.budget {
 				t.Fatalf("wrong scene or budget: loading_scene=%s budget=%d projection=%+v", report.LoadingScene, report.RecommendedBudgetBytes, report.BudgetProjection)
 			}
@@ -230,12 +230,29 @@ func TestCompactAssistantProjectionUsesScenePolicies(t *testing.T) {
 			if entries["leader_progress"].EffectiveState != tc.progress || entries[toolfold.DispatchTool].EffectiveState != tc.dispatch || entries[toolfold.AdvancedSendTool].Visibility != tc.advanced {
 				t.Fatalf("scene rules were not applied: progress=%+v dispatch=%+v advanced=%+v", entries["leader_progress"], entries[toolfold.DispatchTool], entries[toolfold.AdvancedSendTool])
 			}
-			inspection, ok, err := catalog.inspectCompactTool(toolfold.DispatchTool, scene, p, nil, now)
+			inspection, ok, err := catalog.inspectCompactTool(toolfold.DispatchTool, scope.scene, p, nil, now)
 			if err != nil || !ok || inspection.LoadingScene != tc.loadingScene || inspection.EffectiveState != tc.dispatch || inspection.PinOverride != entries[toolfold.DispatchTool].PinOverride || inspection.Breakdown.TotalBytes != entries[toolfold.DispatchTool].SchemaBytes {
 				t.Fatalf("inspection does not match %s usage: %+v (%v)", tc.loadingScene, inspection, err)
 			}
 		})
 	}
+	t.Run("all", func(t *testing.T) {
+		window, scope, err := usageWindow("7d", "all", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := summarizeUsage(window, scope, nil, catalog, p, nil, now)
+		if report.LoadingScene != "all" || report.BudgetProjection != nil || report.EagerContextBytes != 0 || report.RecommendedBudgetBytes != 0 {
+			t.Fatalf("all-scenes report published a single-scene budget: %+v", report)
+		}
+		for _, item := range report.Items {
+			if item.Kind == assistantwire.CapabilityTool &&
+				(item.EffectiveState != assistantwire.CapabilityStateAggregate || item.DefaultState != assistantwire.CapabilityStateAggregate ||
+					item.Recommendation != assistantwire.CapabilityRecommendNone || item.PinOverride != assistantwire.CapabilityPinDefault) {
+				t.Fatalf("all-scenes item fabricated a single-scene policy: %+v", item)
+			}
+		}
+	})
 	for _, test := range []struct {
 		name    string
 		catalog Catalog
@@ -246,12 +263,50 @@ func TestCompactAssistantProjectionUsesScenePolicies(t *testing.T) {
 		{"single scene", catalog.WithMainSurface(component, true, "main-session", "en", nil), toolfold.SceneLeader},
 		{"ordinary", catalog, toolfold.SceneOrdinary},
 	} {
-		window, scene, err := usageWindow("7d", test.scene.Name(), now)
+		window, scope, err := usageWindow("7d", test.scene.Name(), now)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if report := summarizeUsage(window, scene, nil, test.catalog, nil, nil, now); report.BudgetProjection != nil || report.RecommendedBudgetBytes != toolfold.SceneBudget(scene) {
+		if report := summarizeUsage(window, scope, nil, test.catalog, nil, nil, now); report.BudgetProjection != nil || report.RecommendedBudgetBytes != toolfold.SceneBudget(scope.scene) {
 			t.Errorf("%s: legacy projection changed: %+v", test.name, report.BudgetProjection)
+		}
+	}
+}
+
+func TestCompactLeaderReportAttributesLegacyTaskAliases(t *testing.T) {
+	now := time.Now()
+	tools := prompts.WireTools([]string{"ask_user", "task_list", "task_get", "task_create", "task_update",
+		"todo_list", "todo_get", "todo_create", "todo_update"}, true)
+	component := New("owner", func() Database { return nil }, t.Logf)
+	visibility := &assistantwire.ToolVisibilityPolicies{Roles: map[assistantwire.ToolVisibilityRole]assistantwire.ToolVisibilityRule{}}
+	catalog := NewCatalog(tools, nil, visibility, true, false, "exclude").WithSOTASurface(component, true, "", "en", nil)
+	rows := map[capabilityKey]dailyRow{
+		{assistantwire.CapabilityTool, "todo_list"}:   {CallsTotal: 3, CallsDirect: 3},
+		{assistantwire.CapabilityTool, "task_list"}:   {CallsTotal: 2, CallsDirect: 2},
+		{assistantwire.CapabilityTool, "todo_get"}:    {CallsTotal: 1, CallsFolded: 1},
+		{assistantwire.CapabilityTool, "task_create"}: {CallsTotal: 1, CallsDirect: 1},
+	}
+	preferences := pins{{capabilityKey{assistantwire.CapabilityTool, "todo_list"}, "leader"}: assistantwire.CapabilityFolded}
+	window, scope, err := usageWindow("7d", "leader", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := summarizeUsage(window, scope, rows, catalog, preferences, nil, now)
+	var list assistantwire.CapabilityUsageEntry
+	for _, item := range report.Items {
+		if item.Kind == assistantwire.CapabilityTool && toolfold.LegacyTaskTool(item.Name) {
+			t.Fatalf("legacy alias %s leaked into the compact report", item.Name)
+		}
+		if item.Name == "task_list" {
+			list = item
+		}
+	}
+	if list.CallsTotal != 5 || list.CallsDirect != 5 || list.PinOverride != assistantwire.CapabilityFolded || list.SchemaBytes == 0 {
+		t.Fatalf("legacy calls or pins were not attributed to task_list: %+v", list)
+	}
+	for _, item := range report.Items {
+		if item.Kind == assistantwire.CapabilityTool && item.Name == "task_get" && item.CallsTotal != 1 {
+			t.Fatalf("todo_get calls were not attributed to task_get: %+v", item)
 		}
 	}
 }
@@ -289,11 +344,11 @@ func TestCompactUsageUsesDiscoveredDemandAfterRequiredCapacity(t *testing.T) {
 	rows := map[capabilityKey]dailyRow{
 		{assistantwire.CapabilityTool, toolfold.AdvancedSendTool}: {CallsTotal: 6, CallsDirect: 1, CallsDiscovered: 5},
 	}
-	reply, scene, err := usageWindow("7d", "main", now)
+	reply, scope, err := usageWindow("7d", "main", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, row := range summarizeUsage(reply, scene, rows, catalog, nil, nil, now).Items {
+	for _, row := range summarizeUsage(reply, scope, rows, catalog, nil, nil, now).Items {
 		switch row.Name {
 		case toolfold.AdvancedSendTool:
 			if row.Recommendation != assistantwire.CapabilityRecommendPin || row.CallsFolded != 0 || row.CallsDiscovered != 5 {

@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
+	"github.com/nwverse/persona/server/internal/assistant/sharedresources"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/chatsearch"
 	"github.com/nwverse/persona/server/internal/conversationlog"
@@ -5279,3 +5280,9 @@ func parkEvidenceArgs(kind string) map[string]any {
 	}
 	return a
 }
+
+// resourceDefinitionsKey and resourceMirrorKey are the shared resources' settings of the definitions and of a
+// resource's mirror, which orchestration_policy_test.go seeds (internal/assistant/sharedresources' test hooks).
+const resourceDefinitionsKey = sharedresources.DefinitionsSettingKey
+
+func resourceMirrorKey(id string) string { return sharedresources.MirrorSettingKey(id) }
