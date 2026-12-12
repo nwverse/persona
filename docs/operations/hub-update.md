@@ -1254,11 +1254,13 @@ the rollback files. Use the Hub update flow for a candidate that requires a cuto
 
 ### Opt-in Hub preflight
 
-These checks serve Hub operators and release contributors who are planning an incompatible change. An ordinary
-release keeps the declaration empty and uses the normal update and rollback paths.
+Every new release declares at least `{"format": 1}` so the candidate can prove database write compatibility.
+Release contributors set the Hub protocol and client floors in `server/internal/proto/proto.go` only. The release
+command writes both floors, including zero, and `release verify` checks the manifest against the compiled contract.
+`server/internal/upgrade/hub-preflight.json` accepts only non-client requirements. The candidate rejects a missing
+or mismatched declaration or Hub protocol before evaluating the snapshot.
 
-Release contributors declare checks in `server/internal/upgrade/hub-preflight.json`. The release manifest
-carries the declaration, and Web development takes it from the pinned checkout. After verifying the candidate
+Web development takes the declaration from the pinned checkout. After verifying the candidate
 files, the updater runs the candidate Hub program with a bounded, read-only snapshot on stdin. The command
 receives no database URLs, paths, configuration values or device identities. The update status and
 `hub_update` carry only the shared categories, reasons, affected objects and action keys. The authorized
@@ -1268,7 +1270,7 @@ status read includes guidance specific to the failed installation check.
 | --- | --- |
 | `extensions: true` | Compare installed extensions' `engines.persona` build ranges and runtime protocol requirements against the candidate. Enabled conflicts block. Disabled conflicts warn. |
 | `extension_capabilities` | Map installed extension IDs to the candidate Hub capabilities they need. Missing capabilities use the same enabled and disabled verdicts. |
-| `client` | An explicit `min_app_build`, `min_client_protocol`, or `check_client_hub_floor` checks both directions of compatibility for native apps. A release manifest can also explicitly raise a floor. The initiating or online incompatible app blocks. An offline device warns. Hello and update requests continue to work. Older apps that do not announce a protocol have unknown support, which cannot satisfy an explicit positive protocol floor. |
+| `client` (generated) | A positive `min_app_build` or `min_client_protocol` enables checks in both directions. Two zero floors request no client inventory. An app without a protocol cannot satisfy a positive protocol floor. An incompatible initiating or online app blocks; an offline device warns. |
 | `retired` | Name an `api` path or `mcp` tool and a dot-separated `config_path`. The check matches the exact string or a member of a string list. An optional `extension` selects the settings of that enabled extension. A match blocks unless `warning` is true. |
 | `config` | Name a dot-separated Hub configuration `path`. A present key blocks by default. Set `min_version` to permit that numeric version and later ones, or `warning` to report without blocking. |
 
@@ -1279,8 +1281,8 @@ and must pass preflight before the switch. Applying a retained program backup ch
 against the live installation.
 The updater checks each active track's read and write windows and required ordinary migration milestones at
 its expected startup generation. A selected track uses its predecessor plus one. Other active tracks use their
-current generations, including generation one. Generation-only callers retain the window check. An undeclared release
-uses the generation-one compatibility contract.
+current generations, including generation one. Generation-only callers retain the window check. Historical releases
+without a declaration use the generation-one compatibility contract.
 
 A transition can declare `hub_from_generation` or `manager_from_generation`. When the active database matches,
 the Hub refuses a legacy shared database, an Edge below the required controlled cutover protocol version, a local Node sharing the Hub's

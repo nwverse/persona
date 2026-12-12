@@ -24,6 +24,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
@@ -52,14 +53,19 @@ import persona.core.contracts.generated.UIPlacementBinding
 import persona.core.contracts.generated.UIPlacementClearOverride
 import persona.core.contracts.generated.UIPlacementBucket
 import persona.core.contracts.generated.UIPlacementEntry
+import persona.core.contracts.generated.UIPlacementEntryChoices
+import persona.core.contracts.generated.UIPlacementEntryVariantID
 import persona.core.contracts.generated.UIPlacementLayout
 import persona.core.contracts.generated.UIPlacementID
+import persona.core.contracts.generated.UIPlacementLeaf
 import persona.core.contracts.generated.UIPlacementMoveBefore
 import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementRegionID
 import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
+import persona.core.contracts.generated.UIPlacementSetEntryVariant
 import persona.core.contracts.generated.UIPlacementSetVisibility
+import persona.core.contracts.generated.UIPlacementTarget
 import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalWindowLayout
@@ -262,6 +268,77 @@ class ConversationPlacementSettingsTest {
             assertEquals(MessageFooterAction.Copy.id, set.target.id)
             editor.complete(chatSnapshot(accepted = true))
         }
+    }
+
+    private val compact = UIPlacementEntryVariantID("compact")
+    private val full = UIPlacementEntryVariantID("full")
+    private val model = UIPlacementTarget(phone, ComposerTool.region.id, ComposerTool.Model.id)
+    private val modelChoices = UIPlacementEntryChoices(phone, model.regionId, ComposerTool.Model.id, variants = listOf(full, compact))
+
+    private fun modelSnapshot(choices: List<UIPlacementEntryChoices>?, variant: UIPlacementEntryVariantID? = null): UIPlacementSnapshot {
+        val base = chatSnapshot(accepted = true)
+        val overrides = variant?.let {
+            listOf(UIPlacementBucket(phone, model.regionId, listOf(UIPlacementEntry(ComposerTool.Model.id, variant = it))))
+        }.orEmpty()
+        return base.copy(layout = base.layout.copy(overrides = overrides), entryPresentation = true,
+            recommendation = base.recommendation.copy(entryChoices = choices))
+    }
+
+    @Test fun modelDisplayRequiresNegotiationAndChoicesForThisEntryAndWindow() {
+        val offered = modelSnapshot(listOf(modelChoices))
+        showChatSections(UIPlacementEditorState(modelSnapshot(null), UIPlacementAccess.Ready))
+        open("Composer tools")
+        row("Model", "Show in toolbar").assertIsEnabled()
+        for (preview in listOf(modelSnapshot(null), offered.copy(entryPresentation = false), modelSnapshot(listOf(
+            modelChoices.copy(scope = UIPlacementScope("web:compact")), modelChoices.copy(scope = tablet),
+            modelChoices.copy(id = ComposerTool.Expand.id), modelChoices.copy(regionId = region),
+            modelChoices.copy(variants = listOf(UIPlacementEntryVariantID("future"))),
+        )))) {
+            rule.runOnIdle { editor.state.value = UIPlacementEditorState(preview, UIPlacementAccess.Ready) }
+            rule.onNodeWithText("Compact").assertDoesNotExist()
+            rule.onNodeWithText("Full name").assertDoesNotExist()
+            rule.onNodeWithText("Restore model display").assertDoesNotExist()
+        }
+        rule.runOnIdle { editor.state.value = UIPlacementEditorState(modelSnapshot(listOf(modelChoices.copy(variants = listOf(compact)))), UIPlacementAccess.Ready) }
+        rule.onNodeWithText("Compact").assertIsEnabled()
+        rule.onNodeWithText("Full name").assertDoesNotExist()
+        assertTrue(editor.edits.isEmpty())
+    }
+
+    @Test fun modelDisplaySendsOnlyTheSelectedLeafAndUsesTheConfirmedResult() {
+        val choices = listOf(modelChoices)
+        val original = modelSnapshot(choices)
+        showChatSections(UIPlacementEditorState(original, UIPlacementAccess.Ready))
+        open("Composer tools")
+        rule.onNodeWithText("Full name").assertIsSelected()
+        open("Compact")
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.single()
+            val patch = edit.patch(preview)
+            assertEquals(original.layout.revision, patch.revision)
+            assertEquals(UIPlacementSetEntryVariant(target = model, variant = compact), patch.operations.single())
+            editor.complete(modelSnapshot(choices, compact))
+        }
+        rule.onNodeWithText("Compact").assertIsSelected()
+        open("Restore model display")
+        rule.runOnIdle {
+            val (preview, edit) = editor.edits.last()
+            assertEquals(UIPlacementClearOverride(target = model, leaf = UIPlacementLeaf.EntryVariant), edit.patch(preview).operations.single())
+            editor.complete(original)
+        }
+        rule.onNodeWithText("Restore model display").assertDoesNotExist()
+        rule.onNodeWithText("Full name").assertIsSelected()
+    }
+
+    @Test fun modelPreviewsInAllStyles() = captureModelDisplay("standard")
+
+    @Config(fontScale = 2f)
+    @Test fun modelPreviewsAtLargeText() = captureModelDisplay("large")
+
+    private fun captureModelDisplay(size: String) {
+        showChatSections(UIPlacementEditorState(modelSnapshot(listOf(modelChoices), compact), UIPlacementAccess.Ready))
+        open("Composer tools")
+        capture("model-display-$size") { rule.onNodeWithText("Restore model display").performScrollTo().assertIsEnabled() }
     }
 
     @Test fun chatSectionsKeepNativeDefaultsWhenLegacyOrUnavailable() {
