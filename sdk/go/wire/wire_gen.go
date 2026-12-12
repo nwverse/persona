@@ -50,6 +50,9 @@ type Manifest struct {
 	Node             *NodeRuntime `json:"node,omitempty"`
 	ActivationEvents []string     `json:"activation_events,omitempty"`
 	Contributes      *Contributes `json:"contributes,omitempty"`
+	// Extension-local scopes for conversation intents. IDs must be unique; UI and quick prompt references must belong to
+	// this installation.
+	ConversationScopes []ConversationScope `json:"conversation_scopes,omitempty"`
 	// Contributions ("<point>/<id>") that start switched off: at install, and at an upgrade the ones the version before
 	// did not have (docs "Contribution switches"). Not a connector or a channel bound to one (their switch is the
 	// connector's). Hubs before it refuse the manifest.
@@ -1621,6 +1624,245 @@ const (
 // ShortcutParamKinds are the values of ShortcutParamKind, in order.
 var ShortcutParamKinds = []string{"text", "number", "toggle", "choice"}
 
+// ActivityReadParams: A nonempty [from, to) interval in RFC 3339 instants. At most one local calendar day (28 for
+// owner_activity) in the owner's time zone. Archive entries with only a wall-clock minute are included only when the
+// whole minute is in bounds. One struct for every variant: selector says which fields mean something.
+type ActivityReadParams struct {
+	Selector ActivityReadParamsSelector `json:"selector"`
+	From     time.Time                  `json:"from,omitzero"`
+	To       time.Time                  `json:"to,omitzero"`
+}
+
+// ActivityReadParamsSelector is which variant a ActivityReadParams is. A selector this side does not know keeps its
+// raw string and is not Valid.
+type ActivityReadParamsSelector string
+
+// ActivityReadParams selectors.
+const (
+	ActivityReadParamsOwnerActivity    ActivityReadParamsSelector = "owner_activity"
+	ActivityReadParamsOwnerWords       ActivityReadParamsSelector = "owner_words"
+	ActivityReadParamsAgentConclusions ActivityReadParamsSelector = "agent_conclusions"
+	ActivityReadParamsOwnerAgentWords  ActivityReadParamsSelector = "owner_agent_words"
+	ActivityReadParamsChatDays         ActivityReadParamsSelector = "chat_days"
+	ActivityReadParamsProjectActivity  ActivityReadParamsSelector = "project_activity"
+	ActivityReadParamsMeetingMinutes   ActivityReadParamsSelector = "meeting_minutes"
+)
+
+// ActivityReadParamsSelectors are the selectors of ActivityReadParams, in order.
+var ActivityReadParamsSelectors = []ActivityReadParamsSelector{ActivityReadParamsOwnerActivity, ActivityReadParamsOwnerWords, ActivityReadParamsAgentConclusions, ActivityReadParamsOwnerAgentWords, ActivityReadParamsChatDays, ActivityReadParamsProjectActivity, ActivityReadParamsMeetingMinutes}
+
+// Valid reports whether v is one of ActivityReadParamsSelectors.
+func (v ActivityReadParamsSelector) Valid() bool {
+	switch v {
+	case ActivityReadParamsOwnerActivity, ActivityReadParamsOwnerWords, ActivityReadParamsAgentConclusions, ActivityReadParamsOwnerAgentWords, ActivityReadParamsChatDays, ActivityReadParamsProjectActivity, ActivityReadParamsMeetingMinutes:
+		return true
+	}
+	return false
+}
+
+func (v ActivityReadParams) MarshalJSON() ([]byte, error) {
+	type plain ActivityReadParams
+	switch v.Selector {
+	case "owner_activity", "owner_words", "agent_conclusions", "owner_agent_words", "chat_days", "project_activity", "meeting_minutes":
+		return json.Marshal(struct {
+			plain
+			From time.Time `json:"from"`
+			To   time.Time `json:"to"`
+		}{
+			plain: plain(v),
+			From:  v.From,
+			To:    v.To,
+		})
+	default:
+		return json.Marshal(plain(v))
+	}
+}
+
+// ActivityReadResult: only the requested projection. Truncated means data was omitted to meet limits. At most 128 KiB
+// encoded (24 KiB for chat_days and agent_conclusions); at most four conclusions per Agent. Repeated local hours
+// share one count. One struct for every variant: selector says which fields mean something.
+type ActivityReadResult struct {
+	Selector    ActivityReadResultSelector `json:"selector"`
+	Truncated   bool                       `json:"truncated,omitempty"`
+	Hours       []ActivityHour             `json:"hours,omitempty"`
+	Words       []ActivityOwnerWord        `json:"words,omitempty"`
+	Conclusions []ActivityConclusion       `json:"conclusions,omitempty"`
+	AgentWords  []ActivityAgentWord        `json:"agent_words,omitempty"`
+	Days        []ActivityChatDay          `json:"days,omitempty"`
+	Projects    []ActivityProjectLine      `json:"projects,omitempty"`
+	Meetings    []ActivityMinutes          `json:"meetings,omitempty"`
+}
+
+// ActivityReadResultSelector is which variant a ActivityReadResult is. A selector this side does not know keeps its
+// raw string and is not Valid.
+type ActivityReadResultSelector string
+
+// ActivityReadResult selectors.
+const (
+	ActivityReadResultOwnerActivity    ActivityReadResultSelector = "owner_activity"
+	ActivityReadResultOwnerWords       ActivityReadResultSelector = "owner_words"
+	ActivityReadResultAgentConclusions ActivityReadResultSelector = "agent_conclusions"
+	ActivityReadResultOwnerAgentWords  ActivityReadResultSelector = "owner_agent_words"
+	ActivityReadResultChatDays         ActivityReadResultSelector = "chat_days"
+	ActivityReadResultProjectActivity  ActivityReadResultSelector = "project_activity"
+	ActivityReadResultMeetingMinutes   ActivityReadResultSelector = "meeting_minutes"
+)
+
+// ActivityReadResultSelectors are the selectors of ActivityReadResult, in order.
+var ActivityReadResultSelectors = []ActivityReadResultSelector{ActivityReadResultOwnerActivity, ActivityReadResultOwnerWords, ActivityReadResultAgentConclusions, ActivityReadResultOwnerAgentWords, ActivityReadResultChatDays, ActivityReadResultProjectActivity, ActivityReadResultMeetingMinutes}
+
+// Valid reports whether v is one of ActivityReadResultSelectors.
+func (v ActivityReadResultSelector) Valid() bool {
+	switch v {
+	case ActivityReadResultOwnerActivity, ActivityReadResultOwnerWords, ActivityReadResultAgentConclusions, ActivityReadResultOwnerAgentWords, ActivityReadResultChatDays, ActivityReadResultProjectActivity, ActivityReadResultMeetingMinutes:
+		return true
+	}
+	return false
+}
+
+func (v ActivityReadResult) MarshalJSON() ([]byte, error) {
+	type plain ActivityReadResult
+	switch v.Selector {
+	case "owner_activity":
+		return json.Marshal(struct {
+			plain
+			Truncated bool           `json:"truncated"`
+			Hours     []ActivityHour `json:"hours"`
+		}{
+			plain:     plain(v),
+			Truncated: v.Truncated,
+			Hours:     v.Hours,
+		})
+	case "owner_words":
+		return json.Marshal(struct {
+			plain
+			Truncated bool                `json:"truncated"`
+			Words     []ActivityOwnerWord `json:"words"`
+		}{
+			plain:     plain(v),
+			Truncated: v.Truncated,
+			Words:     v.Words,
+		})
+	case "agent_conclusions":
+		return json.Marshal(struct {
+			plain
+			Truncated   bool                 `json:"truncated"`
+			Conclusions []ActivityConclusion `json:"conclusions"`
+		}{
+			plain:       plain(v),
+			Truncated:   v.Truncated,
+			Conclusions: v.Conclusions,
+		})
+	case "owner_agent_words":
+		return json.Marshal(struct {
+			plain
+			Truncated  bool                `json:"truncated"`
+			AgentWords []ActivityAgentWord `json:"agent_words"`
+		}{
+			plain:      plain(v),
+			Truncated:  v.Truncated,
+			AgentWords: v.AgentWords,
+		})
+	case "chat_days":
+		return json.Marshal(struct {
+			plain
+			Truncated bool              `json:"truncated"`
+			Days      []ActivityChatDay `json:"days"`
+		}{
+			plain:     plain(v),
+			Truncated: v.Truncated,
+			Days:      v.Days,
+		})
+	case "project_activity":
+		return json.Marshal(struct {
+			plain
+			Truncated bool                  `json:"truncated"`
+			Projects  []ActivityProjectLine `json:"projects"`
+		}{
+			plain:     plain(v),
+			Truncated: v.Truncated,
+			Projects:  v.Projects,
+		})
+	case "meeting_minutes":
+		return json.Marshal(struct {
+			plain
+			Truncated bool              `json:"truncated"`
+			Meetings  []ActivityMinutes `json:"meetings"`
+		}{
+			plain:     plain(v),
+			Truncated: v.Truncated,
+			Meetings:  v.Meetings,
+		})
+	default:
+		return json.Marshal(plain(v))
+	}
+}
+
+type ActivityHour struct {
+	Date  string `json:"date"`
+	Hour  int    `json:"hour"`
+	Count int    `json:"count"`
+}
+
+type ActivityOwnerWord struct {
+	At           time.Time `json:"at"`
+	Conversation string    `json:"conversation"`
+	Text         string    `json:"text"`
+}
+
+type ActivityConclusion struct {
+	At    time.Time `json:"at"`
+	Agent string    `json:"agent"`
+	Line  string    `json:"line"`
+}
+
+type ActivityAgentWord struct {
+	At    time.Time `json:"at"`
+	Agent string    `json:"agent"`
+	Text  string    `json:"text"`
+}
+
+// ActivityChatKind is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type ActivityChatKind string
+
+const (
+	ActivityChatKindChat ActivityChatKind = "chat"
+	ActivityChatKindMail ActivityChatKind = "mail"
+)
+
+// ActivityChatKinds are the values of ActivityChatKind, in order.
+var ActivityChatKinds = []ActivityChatKind{ActivityChatKindChat, ActivityChatKindMail}
+
+// Valid reports whether v is one of ActivityChatKinds.
+func (v ActivityChatKind) Valid() bool {
+	switch v {
+	case ActivityChatKindChat, ActivityChatKindMail:
+		return true
+	}
+	return false
+}
+
+type ActivityChatDay struct {
+	Date  string           `json:"date"`
+	Chat  string           `json:"chat"`
+	Kind  ActivityChatKind `json:"kind"`
+	Lines []string         `json:"lines"`
+}
+
+type ActivityProjectLine struct {
+	Project string `json:"project"`
+	Line    string `json:"line"`
+}
+
+type ActivityMinutes struct {
+	At        time.Time `json:"at"`
+	Title     string    `json:"title"`
+	Points    []string  `json:"points,omitempty"`
+	Decisions []string  `json:"decisions,omitempty"`
+	Actions   []string  `json:"actions,omitempty"`
+}
+
 // Frame: one line: a request {id, method, params}, an answer {id, result} or {id, error}, or an event {event,
 // params}.
 type Frame struct {
@@ -1874,17 +2116,20 @@ type UIParams struct {
 	Values       map[string]string `json:"values,omitempty"`
 	// ui.action only, to an extension granted assistant.entries.write: a one-use token, good for 30 seconds, that lets
 	// the write this action makes (assistant.entries.write / withdraw) be stored as the owner's own.
-	OwnerUIToken   string         `json:"owner_ui_token,omitempty"`
-	Placement      string         `json:"placement"`
-	Size           string         `json:"size"`
-	UIVersion      int            `json:"ui_version"`
-	TZ             string         `json:"tz,omitempty"`
-	Locale         string         `json:"locale,omitempty"`
-	Platform       string         `json:"platform,omitempty"`
-	ViewerDeviceID ViewerDeviceID `json:"viewer_device_id,omitempty"`
-	Machine        *UIMachine     `json:"machine,omitempty"`
-	Launcher       *UILauncher    `json:"launcher,omitempty"`
-	Item           *UIInboxItem   `json:"item,omitempty"`
+	OwnerUIToken string `json:"owner_ui_token,omitempty"`
+	Placement    string `json:"placement"`
+	Size         string `json:"size"`
+	UIVersion    int    `json:"ui_version"`
+	// Recognized host presentations for scoped conversation intents, independent of ui_version. If absent, keep the
+	// existing workflow.
+	ConversationPresentations []WorkspacePresentation `json:"conversation_presentations,omitempty"`
+	TZ                        string                  `json:"tz,omitempty"`
+	Locale                    string                  `json:"locale,omitempty"`
+	Platform                  string                  `json:"platform,omitempty"`
+	ViewerDeviceID            ViewerDeviceID          `json:"viewer_device_id,omitempty"`
+	Machine                   *UIMachine              `json:"machine,omitempty"`
+	Launcher                  *UILauncher             `json:"launcher,omitempty"`
+	Item                      *UIInboxItem            `json:"item,omitempty"`
 }
 
 // UIImageParams: ui.image's parameters (UI version 6): the hub asks the extension for a picture it drew as a ref, for
@@ -1957,6 +2202,9 @@ type UIContext struct {
 	Locale    string `json:"locale,omitempty"`
 	Platform  string `json:"platform,omitempty"`
 	UIVersion int    `json:"ui_version,omitempty"`
+	// Explicit opt-in to scoped conversations. The host ignores unknown presentation names. No known value means
+	// unsupported.
+	ConversationPresentations []string `json:"conversation_presentations,omitempty"`
 	// Component types this client cannot draw even within ui_version (such as ["scene"] while rendering v12 "map"). The
 	// hub downgrades each listed type in place.
 	Unsupported []string `json:"unsupported,omitempty"`
@@ -4155,12 +4403,13 @@ func (v Stat) MarshalJSON() ([]byte, error) {
 	return json.Marshal(fields)
 }
 
-// ActionResult: what ui.action answers: a new view, a short message, an https link to open, a page to push or to pop
-// (UI version 3), or nothing (draw again).
+// ActionResult: what ui.action answers: a view, a short message, navigation, a scoped conversation intent or nothing
+// (draw again).
 type ActionResult struct {
-	View    *View  `json:"view,omitempty"`
-	Toast   string `json:"toast,omitempty"`
-	OpenURL string `json:"open_url,omitempty"`
+	View         *View               `json:"view,omitempty"`
+	Toast        string              `json:"toast,omitempty"`
+	Conversation *ConversationIntent `json:"conversation,omitempty"`
+	OpenURL      string              `json:"open_url,omitempty"`
 	// Then open this page on top (after a submit: list, detail, edit).
 	Push *Push `json:"push,omitempty"`
 	// Then go back a page; the page below is drawn again.
@@ -5218,18 +5467,6 @@ type WorkspaceContextRef string
 // String returns the ID as it is on the wire.
 func (v WorkspaceContextRef) String() string { return string(v) }
 
-// WorkspaceRequestID: host-issued idempotency key. Retry only the same approved change with the same key.
-type WorkspaceRequestID string
-
-// String returns the ID as it is on the wire.
-func (v WorkspaceRequestID) String() string { return string(v) }
-
-// WorkspaceEntryID: an entry within the target object only, never a path or an object selector.
-type WorkspaceEntryID string
-
-// String returns the ID as it is on the wire.
-func (v WorkspaceEntryID) String() string { return string(v) }
-
 // WorkspaceOperation is a closed set of values.
 // A value this side does not know keeps its raw string and is not Valid.
 type WorkspaceOperation string
@@ -5290,8 +5527,20 @@ type ConversationIntent struct {
 	ObjectRef    WorkspaceObjectRef    `json:"object_ref"`
 	ContextRef   WorkspaceContextRef   `json:"context_ref,omitempty"`
 	PromptID     WorkspacePromptID     `json:"prompt_id,omitempty"`
-	Presentation WorkspacePresentation `json:"presentation"`
+	Presentation WorkspacePresentation `json:"presentation,omitempty"`
 }
+
+// WorkspaceRequestID: host-issued idempotency key. Retry only the same approved change with the same key.
+type WorkspaceRequestID string
+
+// String returns the ID as it is on the wire.
+func (v WorkspaceRequestID) String() string { return string(v) }
+
+// WorkspaceEntryID: an entry within the target object only, never a path or an object selector.
+type WorkspaceEntryID string
+
+// String returns the ID as it is on the wire.
+func (v WorkspaceEntryID) String() string { return string(v) }
 
 // WorkspaceSourceLabel is a label.
 // It is free text, not a closed set of values.
@@ -10488,11 +10737,12 @@ type UIStreamClientEnvelope struct {
 // view/items updates through snapshots/deltas. Manager validates push ownership and credential-free HTTPS (or its own
 // permitted native URL).
 type UIStreamActionResult struct {
-	Toast   string             `json:"toast,omitempty"`
-	OpenURL string             `json:"open_url,omitempty"`
-	Push    *UIStreamPush      `json:"push,omitempty"`
-	Pop     bool               `json:"pop,omitempty"`
-	Lines   *UIStreamFileLines `json:"lines,omitempty"`
+	Toast        string              `json:"toast,omitempty"`
+	Conversation *ConversationIntent `json:"conversation,omitempty"`
+	OpenURL      string              `json:"open_url,omitempty"`
+	Push         *UIStreamPush       `json:"push,omitempty"`
+	Pop          bool                `json:"pop,omitempty"`
+	Lines        *UIStreamFileLines  `json:"lines,omitempty"`
 }
 
 // UIStreamPush: extension-owned native Push only: no assistant page or arbitrary target. State is additionally
@@ -13587,6 +13837,15 @@ var newDef = map[string]func() any{
 	"EventsItem":                      func() any { return new(EventsItem) },
 	"ShortcutItem":                    func() any { return new(ShortcutItem) },
 	"ShortcutParam":                   func() any { return new(ShortcutParam) },
+	"ActivityReadParams":              func() any { return new(ActivityReadParams) },
+	"ActivityReadResult":              func() any { return new(ActivityReadResult) },
+	"ActivityHour":                    func() any { return new(ActivityHour) },
+	"ActivityOwnerWord":               func() any { return new(ActivityOwnerWord) },
+	"ActivityConclusion":              func() any { return new(ActivityConclusion) },
+	"ActivityAgentWord":               func() any { return new(ActivityAgentWord) },
+	"ActivityChatDay":                 func() any { return new(ActivityChatDay) },
+	"ActivityProjectLine":             func() any { return new(ActivityProjectLine) },
+	"ActivityMinutes":                 func() any { return new(ActivityMinutes) },
 	"Frame":                           func() any { return new(Frame) },
 	"RPCError":                        func() any { return new(RPCError) },
 	"AuthStatus":                      func() any { return new(AuthStatus) },
@@ -14260,6 +14519,7 @@ type Call struct {
 
 // Calls are the calls and events the schemas describe, by name as on the wire.
 var Calls = map[string]Call{
+	"activity.read":                    {Name: "activity.read", From: "program", Params: "ActivityReadParams", Result: "ActivityReadResult"},
 	"connector.status":                 {Name: "connector.status", From: "hub", Params: "ConnectorParams", Result: "ConnectorStatus"},
 	"connector.manifest":               {Name: "connector.manifest", From: "hub", Params: "ConnectorParams", Result: "ConnectorManifest"},
 	"connector.catalog.list":           {Name: "connector.catalog.list", From: "hub", Params: "ConnectorParams", Result: "ConnectorCatalog"},

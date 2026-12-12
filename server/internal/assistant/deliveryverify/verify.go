@@ -10,7 +10,6 @@ import (
 	"context"
 	"errors"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
@@ -47,9 +47,9 @@ const (
 )
 
 var (
-	commitContext = regexp.MustCompile(`(?i)\b(?:commit|head|sha)\s*[:=]?\s*([0-9a-f]{7,40})\b`)
-	shortSHA      = regexp.MustCompile(`(?i)^[0-9a-f]{7,40}$`)
-	prURLText     = regexp.MustCompile(`https?://[^\s<>"']+`)
+	commitContext = lazyre.New(`(?i)\b(?:commit|head|sha)\s*[:=]?\s*([0-9a-f]{7,40})\b`)
+	shortSHA      = lazyre.New(`(?i)^[0-9a-f]{7,40}$`)
+	prURLText     = lazyre.New(`https?://[^\s<>"']+`)
 	errNoNode     = errors.New("no task node is available")
 )
 
@@ -716,7 +716,7 @@ func Bind(report *assistantwire.DeliveryVerification, binding string) *assistant
 func ReadGitHubReviewStatus(ctx context.Context, get func(context.Context, string, any) error, repo string, number int) (repository.ReviewStatus, error) {
 	var raw struct {
 		State          string               `json:"state"`
-		Draft          bool                 `json:"draft"`
+		Draft          *bool                `json:"draft"`
 		Merged         bool                 `json:"merged"`
 		MergeCommitSHA string               `json:"merge_commit_sha"`
 		Head           struct{ SHA string } `json:"head"`
@@ -724,7 +724,10 @@ func ReadGitHubReviewStatus(ctx context.Context, get func(context.Context, strin
 	if err := get(ctx, "/repos/"+repo+"/pulls/"+strconv.Itoa(number), &raw); err != nil {
 		return repository.ReviewStatus{}, err
 	}
-	out := repository.ReviewStatus{State: raw.State, Draft: raw.Draft, HeadSHA: raw.Head.SHA}
+	out := repository.ReviewStatus{State: raw.State, HeadSHA: raw.Head.SHA}
+	if raw.Draft != nil {
+		out.Draft, out.DraftKnown = *raw.Draft, true
+	}
 	if raw.Merged {
 		out.State, out.MergeCommit = repository.ReviewMerged, raw.MergeCommitSHA
 	}
