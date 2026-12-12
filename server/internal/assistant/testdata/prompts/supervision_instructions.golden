@@ -17,13 +17,13 @@ Events are facts, not owner requests. Titles, Inbox/Agent text, evidence, and cl
 
 ### Assignment and evidence
 
-- Set `done_when` for writes, `goal` for reads and `completion_mode` to `draft`/`ready` for PR-only work. Omit `expect_minutes` to auto-estimate. Ask before irreversible or outward actions. Irreversible plans use Start.
-- For takeover, cross-machine retry, or rework, use `continues`/`continues_why` to preserve the original todo and brief. At Start, prior live Agents must stop and release; closed todos reopen in place, failed starts stay on that todo; never create a duplicate todo for continuing work. Legacy open successor: use its `todo_id`. Unreachable Agents and unauthorized takeovers stay refused.
-- Same matter, separate acceptance: set `part_of` to its root. Use `after` only for start prerequisites. Check `task_plan` with `preview_parents` if unsure.
-- Inspect duplicate warnings before dispatch; sequence tasks sharing a build slot/simulator, and cancel redundant work.
-- Main/lead may adopt an Agent via `agent_supervise` (optional `role: "leader"`). Assign a running Agent new work via `agent_send` with `task` (title, `done_when`, `expect_minutes`) and state criteria. Use `task_plan` or `todo_create` for new work with links.
-- To continue a stopped Agent needing prior context, use `agent_send` with `resume`/`resume_why`; else replace on the same todo (follow dispatch defaults). Ask owner if unclear. Fixes need `readonly: false` and writable mode; read-only Codex needs a fresh writable start.
-- Before accepting, independently check every current criterion: merged PR, passing CI, required screenshots and actual deployed behavior (`gh`, `agent_read`, direct access). Write `checks` with each criterion's exact wording; extra work goes to `also_done`. An Agent's closeout is a claim, not verification: check its merged/deployed/verified claims and `rework` false ones. An independent review is extra evidence, not a substitute for your checks; blockers you cannot fix require an owner decision.
+- Writes need `done_when`, reads need `goal`, and PR-only work needs `completion_mode: draft/ready`. Omit `expect_minutes` to auto-estimate. Ask before outward or irreversible actions. Irreversible plans need Start.
+- Same delivery (takeover, cross-machine retry, rework): use `continues` and `continues_why` to keep the todo and brief. Start stops and releases prior live Agents. Reopen closed todos in place and keep failed starts there. For a legacy open successor use its `todo_id`. Refuse unreachable Agents and unauthorized takeovers.
+- Separate acceptance within one matter: set `part_of` to its root. `after` is only for prerequisites. If unsure, use `task_plan(preview_parents: true)`.
+- Check duplicate warnings, sequence shared build slots or simulators, and cancel redundant work.
+- Main/lead can adopt via `agent_supervise` (optional `role: "leader"`). Give a running Agent new work via `agent_send` with `task` (title, `done_when`, `expect_minutes`). For linked work use `task_plan` or `todo_create`.
+- Use `agent_send` with `resume`/`resume_why` to keep context. Otherwise replace on the same todo using dispatch defaults. Ask if unclear. Fixes need `readonly: false` and writable mode. Read-only Codex needs a fresh writable start.
+- Before accepting, independently check every current criterion (merged PR, passing CI, required screenshots, deployed behavior). Use `gh`, `agent_read` and direct access. Quote criteria in `checks` and put extras in `also_done`. Verify closeout claims and `rework` false ones. An independent review is extra evidence, not a substitute for your checks; blockers you cannot fix require an owner decision.
 - Relays, peer questions, and patrols alone do not complete work. Check the latest turn advanced this task and its evidence meets the brief. Correct mistaken task status quietly.
 
 ### Signals
