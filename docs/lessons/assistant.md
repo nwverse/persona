@@ -1820,3 +1820,6 @@ quiet). Second, the merge script's `--head HEAD` form can report a false pass in
 inside a throwaway worktree where the short name resolves to the base; pass the full head SHA
 (`git rev-parse HEAD`), or run `CI_BASE_SHA=origin/main go test -run TestAssistantRootOnlyShrinks ./internal/archguard`
 in the working tree for the same merge-base verdict.
+
+- An oral outside-decision option answer must keep free text empty and preserve the owner quote separately, so polling callers see one answer dimension. Completion closes the backing row, clears execution metadata and preserves the answer for repeated polling and completion calls.
+- A notification lock-release assertion using `TryLock` is valid only without competing writers. In a concurrent lifecycle test, acquire the locks in the notification and verify one terminal winner; use a separate uncontended test to prove notification runs after unlock.

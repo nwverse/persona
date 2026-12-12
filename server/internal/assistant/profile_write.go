@@ -84,6 +84,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
+	if err := settings.ValidateAskTTL(in.AskTodoTTLHours); err != nil {
+		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
 	if in.OwnerWordsTriagePatch != nil {
 		setting, ok := s.moduleKernel(r.Context()).Setting(modapi.OwnerWordsTriageEnabledKey)
 		if !ok {
@@ -112,7 +116,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-schedule.bad_permission_mode", i18n.Args{"mode": strconv.Quote(in.DefaultPermissionMode)}))
 		return
 	}
-	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.ConversationTopicsAuto != nil ||
+	if (in.AllowOralOutsideDecisionSettle != nil || in.AskTodoTTLHours != nil || in.AskTodoCloseOnProgress != nil || in.AskTodoSupersedeSameRoot != nil || in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.ConversationTopicsAuto != nil ||
 		in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.AgentBackgroundSearch != nil ||
 		in.TodosV2 != nil || in.RestartAutoResume != nil || in.TasksKernel != nil || jsonHasKey(raw, "tasks_kernel") || in.SettingsV2.isSet() ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
@@ -597,12 +601,18 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.OwnerAliases = knowledge.OwnerAliases(in.OwnerAliases)
 		}
 		settings.ApplyOptionalBools(
+			settings.CopyBool(&v.AllowOralOutsideDecisionSettle, in.AllowOralOutsideDecisionSettle),
+			settings.CopyBool(&v.AskTodoCloseOnProgress, in.AskTodoCloseOnProgress),
+			settings.CopyBool(&v.AskTodoSupersedeSameRoot, in.AskTodoSupersedeSameRoot),
 			settings.CopyBool(&v.MainTasksQuiet, in.MainTasksQuiet),
 			settings.CopyBool(&v.SupervisedTasksQuietUnread, in.SupervisedTasksQuietUnread),
 			settings.CopyBool(&v.ApprovalPlainExplain, in.ApprovalPlainExplain),
 			settings.CopyBool(&v.PromptWorkerSlim, in.PromptWorkerSlim),
 			settings.CopyBool(&v.ApprovalMirrorMain, in.ApprovalMirrorMain),
 		)
+		if in.AskTodoTTLHours != nil {
+			v.AskTodoTTLHours = new(*in.AskTodoTTLHours)
+		}
 		if in.ApprovalMirrorTools != nil {
 			tools := cleanApprovalMirrorTools(*in.ApprovalMirrorTools)
 			v.ApprovalMirrorTools = &tools

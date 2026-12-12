@@ -84,6 +84,11 @@ func (s *Service) savedEffectiveLauncher(ctx context.Context) (string, bool) {
 
 // Settings are the assistant's settings, as saved.
 type Settings struct {
+	AllowOralOutsideDecisionSettle *bool `json:"allow_oral_outside_decision_settle,omitempty"`
+	AskTodoTTLHours                *int  `json:"ask_todo_ttl_hours,omitempty"`
+	AskTodoCloseOnProgress         *bool `json:"ask_todo_close_on_progress,omitempty"`
+	AskTodoSupersedeSameRoot       *bool `json:"ask_todo_supersede_same_root,omitempty"`
+
 	PromiseCheck *bool `json:"promise_check,omitempty"`
 	// WorkspaceRules are used only by explicit backend preparation.
 	WorkspaceRules workspacenaming.Rules `json:"workspace_rules,omitempty"`
@@ -1281,6 +1286,11 @@ func stateDirOn(home, dataDir, name string) string {
 }
 
 type assistantView struct {
+	AllowOralOutsideDecisionSettle bool `json:"allow_oral_outside_decision_settle"`
+	AskTodoTTLHours                int  `json:"ask_todo_ttl_hours"`
+	AskTodoCloseOnProgress         bool `json:"ask_todo_close_on_progress"`
+	AskTodoSupersedeSameRoot       bool `json:"ask_todo_supersede_same_root"`
+
 	Sidebar *assistantwire.Sidebar `json:"sidebar,omitempty"`
 	assistantwire.TodoReadMetadata
 	MachineHandoffs           bool                    `json:"machine_handoffs,omitempty"`
@@ -1505,7 +1515,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	rotation := idleAutoRotateOf(v)
 	policy := supervisionDigestPolicyOf(v)
 	staleThresholds := staleTodoThresholdsOf(v)
-	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
+	out := assistantView{AllowOralOutsideDecisionSettle: settings.Enabled(v.AllowOralOutsideDecisionSettle), AskTodoTTLHours: settings.TTLHours(v.AskTodoTTLHours), AskTodoCloseOnProgress: settings.Enabled(v.AskTodoCloseOnProgress), AskTodoSupersedeSameRoot: settings.Enabled(v.AskTodoSupersedeSameRoot), MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
 		InternalFleetAutonomy: s.hello(ctx).Assistant.InternalFleetAutonomy,
 		TodoReadMetadata:      todoReadMetadataOf(v),
 		ApprovalPlainExplain:  v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,

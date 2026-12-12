@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"maps"
 	"slices"
 	"sort"
@@ -1831,10 +1832,10 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	for i, q := range a.Questions {
 		ix.Questions = append(ix.Questions, proto.Question{Question: q.Question, Header: q.Header, MultiSelect: q.MultiSelect, Options: q.Options,
 			Body: q.Body, BodyFormat: q.BodyFormat,
-			Recommend: askRecommend(da, i, q.Options)})
+			Recommend: askround.Recommend(da, i, q.Options)})
 	}
-	keepAskDecision(&ix, da, deadline)
-	markRecommended(s.lang(ctx), s.location(ctx), ix.Questions, deadline)
+	askround.KeepDecision(&ix, da, deadline)
+	askround.MarkRecommended(s.lang(ctx), s.location(ctx), ix.Questions, deadline)
 	if questionOwnerSource(ix) != "" {
 		if err := s.promoteSupervision(sessionID); err != nil {
 			return "", err
@@ -2850,7 +2851,7 @@ func parseAskUserArgs(args json.RawMessage, now time.Time) (a askUserCall, da as
 	if err := json.Unmarshal(args, &da); err != nil {
 		return a, da, deadline, fmt.Errorf("arguments: %v", err) // a deadline or reversible of the wrong type is no deadline to ignore
 	}
-	deadline, err = readAskDeadline(da, now)
+	deadline, err = askround.ReadDeadline(da, now)
 	if err != nil {
 		return a, da, deadline, err
 	}

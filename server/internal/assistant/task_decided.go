@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -39,6 +42,7 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 		Said      string `json:"said"`
 		Quote     string `json:"quote"`
 		ToldAgent bool   `json:"told_agent"`
+		askround.Merge
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
@@ -81,7 +85,15 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	// has no multi-option decision ask; when the owner explicitly passes it in chat, settle it through acceptTry.
 	asked, ok := s.askCopy(t.ID)
 	if ok && asked.OutsideID != "" {
-		return "", fmt.Errorf("task %s is an outside decision: only its owner's Needs-you answer may settle it, not task_decided", t.ID)
+		return askround.OralOutside(ctx, t.ID, self, a.Option, a.Said, asked.Options, settings.Enabled(s.settings(ctx).AllowOralOutsideDecisionSettle), s.isMain(ctx, self), func(ctx context.Context, answer outsideAnswer) (bool, error) {
+			s.reviewDismissals.actions.acquire(t.ID)
+			defer s.reviewDismissals.actions.release(t.ID)
+			r, err := s.answerOutside(ctx, t.ID, "", answer, false)
+			if r.taken {
+				s.sweepAskLifecycle(ctx, time.Now(), askround.Trigger{NewID: t.ID, Merge: a.Merge})
+			}
+			return r.taken, err
+		})
 	}
 	if t.DoneAt == nil && t.Supervision.state(t) == reviewUserCheck {
 		return s.toolTaskDecidedUserCheck(ctx, machine, self, t.ID, a.Option, a.Said)
@@ -110,6 +122,9 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	}
 	if err != nil {
 		return "", err
+	}
+	if result.taken && s.isMain(ctx, self) {
+		s.sweepAskLifecycle(ctx, time.Now(), askround.Trigger{NewID: t.ID, Merge: a.Merge})
 	}
 	if !result.taken {
 		return "", fmt.Errorf("task %s has no decision waiting for the owner (answered, re-asked or closed meanwhile): nothing recorded", t.ID)

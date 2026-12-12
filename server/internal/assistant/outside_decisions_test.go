@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -688,5 +689,44 @@ func TestOutsideDecisionValidation(t *testing.T) {
 	}
 	if w := e.doAs("answer", "POST", "/api/v1/decisions", `{}`); w.Code != http.StatusForbidden {
 		t.Fatalf("read-only role: %d, want 403", w.Code)
+	}
+}
+
+func TestOralOutsideNativeOptionAndIdempotentExecutionClose(t *testing.T) {
+	st := &memStore{}
+	e := newTodoEnv(t, st)
+	in := outsideFixture()
+	in.Options[1].ID = "hold"
+	d := raiseOutside(t, e, "nightly", in)
+	asked, _ := e.s.askCopy(string(d.AskTodoID))
+	_, err := askround.OralOutside(context.Background(), string(d.AskTodoID), "main", "hold", "Please hold", asked.Options, true, true, func(ctx context.Context, answer outsideAnswer) (bool, error) {
+		r, err := e.s.answerOutside(ctx, string(d.AskTodoID), "", answer, false)
+		return r.taken, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := pollOutside(t, e, "nightly", d.ID)
+	if got.State != assistantwire.OutsideDecisionAnswered || !got.OutsideExecuting || got.Answer == nil || got.Answer.OptionID != "hold" || got.Answer.Option != "Hold" || got.Answer.Text != "" || got.Answer.Response != "" || got.Answer.OralQuote != "Please hold" {
+		t.Fatalf("native option contract: %+v", got)
+	}
+	if row, ok := e.s.todoNow(string(d.AskTodoID)); !ok || row.DoneAt != nil {
+		t.Fatalf("execution backing row closed early: %+v", row)
+	}
+	for i := 0; i < 2; i++ {
+		code, out := outsideCall(t, e, "nightly", "POST", "/api/v1/decisions/"+string(d.ID)+"/withdraw", nil)
+		if code != http.StatusOK || out.Decision == nil || out.Decision.OutsideExecuting || out.Decision.State != assistantwire.OutsideDecisionAnswered || out.Decision.Answer == nil || out.Decision.Answer.OptionID != "hold" {
+			t.Fatalf("completion %d: %d %+v", i, code, out)
+		}
+	}
+	if row, ok := e.s.todoNow(string(d.AskTodoID)); !ok || row.DoneAt == nil {
+		t.Fatalf("backing row not closed: %+v", row)
+	}
+	if got := pollOutside(t, e, "nightly", d.ID); got.OutsideExecuting {
+		t.Fatalf("poll still executing: %+v", got)
+	}
+	restarted := newServiceOn(t, e.f, st)
+	if got := pollOutside(t, &todoEnv{t: t, s: restarted, f: e.f}, "nightly", d.ID); got.OutsideExecuting || got.Answer == nil || got.Answer.OralQuote != "Please hold" {
+		t.Fatalf("restart lost completion or quote: %+v", got)
 	}
 }
