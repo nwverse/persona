@@ -479,7 +479,6 @@ var (
 	runtimeStepDesync       = models.RuntimeStepDesync
 	upstreamInvalidArgument = models.UpstreamInvalidArgument
 	turnErrorTransient      = models.TurnErrorTransient
-	transientError          = models.TransientError
 	transientRateLimited    = models.TransientRateLimited
 )
 

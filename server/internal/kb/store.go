@@ -770,9 +770,9 @@ const logChunk = 64 << 10
 // newest first, until f returns false. Only as much of the file is read as those lines take; a line f is handed is
 // valid only until f returns. A missing or unreadable timeline has no lines.
 func (s *Store) scanLog(slug string, f func(line []byte) bool) {
-	s.mu.Lock()
+	s.lockArchive()
 	_, _ = s.settleLogLocked(slug)
-	s.mu.Unlock()
+	s.unlockArchive()
 	file, err := os.Open(s.path(KindProject, slug, "log.md"))
 	if err != nil {
 		return

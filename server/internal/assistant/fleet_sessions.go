@@ -769,7 +769,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 			}
 			// Not worth a "Continue": the user signs in, fixes the key or the model. Only where agents_work would not retry it
 			// anyway: a gateway's 5xx that mentions the model stays transient.
-			if list[i].TurnErrorKind == "" && userTurnError(list[i].TurnErrorCode) && !transientError(list[i].TurnError) {
+			if list[i].TurnErrorKind == "" && userTurnError(list[i].TurnErrorCode) && !models.TransientError(list[i].TurnError) {
 				list[i].TurnErrorKind = proto.TurnErrorUser
 			}
 		}

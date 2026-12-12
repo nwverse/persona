@@ -1482,3 +1482,61 @@ func TestRunVoiceAttemptIdleTimerDoesNotSpeakEndAfterCancel(t *testing.T) {
 		})
 	})
 }
+
+// Switching from listener to participant after wall-clock time has elapsed but before the first
+// downlink audio frame arrives must record the role transition at 0 on the audio timeline rather
+// than jumping forward onto wall-clock seconds (which would place early speech before the role flip).
+func TestRoleSwitchBeforeFirstAudioStaysAtZeroOnAudioTimeline(t *testing.T) {
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	svc := NewService(&fakeHost{t: t})
+	svc.now = func() time.Time { return now }
+
+	feed := newFakeCaptureFeed(recordingwire.CaptureCallbacks{})
+	sess := &session{
+		svc:         svc,
+		recordingID: "rec-role-before-audio",
+		attendance:  recordingwire.AttendanceListener,
+		startedAt:   now,
+		feed:        feed,
+	}
+
+	// Advance wall clock 15 seconds while no audio frame has arrived yet.
+	now = now.Add(15 * time.Second)
+	if got := sess.audioPositionSec(); got != 0 {
+		t.Fatalf("audioPositionSec before first audio = %v, want 0", got)
+	}
+
+	// Owner flips role to participant before the first audio frame arrives.
+	sess.setAttendance(recordingwire.AttendanceParticipant)
+	feed.mu.Lock()
+	roles := append([]fakeRoleEvent(nil), feed.roles...)
+	feed.mu.Unlock()
+	if len(roles) != 1 || roles[0].at != 0 || roles[0].attendance != recordingwire.AttendanceParticipant {
+		t.Fatalf("feed.roles = %+v, want [{at:0 attendance:participant}]", roles)
+	}
+
+	// First audio arrives (11.7 s of 16 kHz PCM16 mono): audio timeline advances monotonically from 0.
+	sess.advanceAudioSamples(int(11.7 * audioSampleRateHz * 2))
+	if got := sess.audioPositionSec(); got < 11.69 || got > 11.71 {
+		t.Fatalf("audioPositionSec after 11.7s audio = %v, want ~11.7", got)
+	}
+
+	// On resume before first audio, OnReady seeds audioPositionSec from ready.From.
+	resumed := &session{
+		svc:         svc,
+		recordingID: "rec-role-resume",
+		attendance:  recordingwire.AttendanceListener,
+		startedAt:   now.Add(-60 * time.Second),
+		feed:        newFakeCaptureFeed(recordingwire.CaptureCallbacks{}),
+	}
+	resumed.seedAudioPosition(42.5)
+	if got := resumed.audioPositionSec(); got != 42.5 {
+		t.Fatalf("resumed audioPositionSec = %v, want 42.5", got)
+	}
+	// Once real audio arrives, subsequent seed calls are ignored.
+	resumed.advanceAudioSamples(16000 * 2) // +1.0 s -> 43.5 s
+	resumed.seedAudioPosition(10.0)
+	if got := resumed.audioPositionSec(); got != 43.5 {
+		t.Fatalf("audioPositionSec after audio + stale seed = %v, want 43.5", got)
+	}
+}

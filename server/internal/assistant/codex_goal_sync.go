@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -22,6 +23,13 @@ type goalSyncBook struct {
 	mu       sync.Mutex
 	sessions map[SessionRef]goalSyncSent
 	armed    map[string]bool
+	// terminalMu serializes read-modify-write of the durable terminal-suppression settings doc.
+	terminalMu sync.Mutex
+	// terminalDoc is the process-local cache of that document. The settings key is written only by
+	// this manager process, so the cache stays coherent; a restart starts empty and reloads the
+	// durable document. This keeps the per-agent pre-send suppression check off the database.
+	terminalDoc       codexGoalTerminalDoc
+	terminalDocLoaded bool
 }
 
 // syncCodexGoalsSoon coalesces the several task writes of one review/report. It is not a retry
@@ -78,10 +86,10 @@ func taskGoalWait(t Todo) (bool, string) {
 		return true, "park:" + p.At.UTC().Format(time.RFC3339Nano)
 	}
 	if t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil {
-		at := t.runtimeAt
-		if at.IsZero() && t.WaitState.Until.IsZero() {
-			at = t.UpdatedAt
-		}
+		// The generation names the wait itself, not the last runtime write: RuntimeAt is refreshed by
+		// every report/projection, so tying the generation to it made one unchanged wait look like a
+		// new generation and defeated the per-generation dedupe. The stable identity is the wait kind,
+		// target and deadline; a genuinely new wait changes one of those fields and gets a new digest.
 		identity := struct {
 			On     assistantwire.WaitKind       `json:"on"`
 			Target assistantwire.TaskWaitTarget `json:"target"`
@@ -89,7 +97,7 @@ func taskGoalWait(t Todo) (bool, string) {
 		}{t.WaitState.WaitingOn, t.WaitState.Target, t.WaitState.Until}
 		raw, _ := json.Marshal(identity)
 		digest := sha256.Sum256(raw)
-		return true, "wait:" + at.UTC().Format(time.RFC3339Nano) + ":" + hex.EncodeToString(digest[:8])
+		return true, "wait:" + hex.EncodeToString(digest[:8])
 	}
 	return false, ""
 }
@@ -119,6 +127,25 @@ func (s *Service) syncCodexGoalsForTask(ctx context.Context, t Todo, reconnect .
 			generation = "clear"
 		}
 		ref := SessionRef{MachineID: machine, SessionID: a.SessionID}
+		// A terminal failure (dead terminal/thread/goal) is suppressed durably until the session
+		// incarnation changes or a sync succeeds; this beats the restart reconciliation retry.
+		if rec, suppressed := s.codexGoalTerminalSuppressed(ctx, ref, row); suppressed {
+			if rec.Incarnation == "" && codexGoalIncarnation(row) != "" {
+				// The record predates incarnation capture: adopt it instead of blocking a reopened
+				// session forever when the node now reports a start time.
+				s.mutateCodexGoalTerminalDoc(ctx, func(doc codexGoalTerminalDoc) bool {
+					key := codexGoalTerminalDocKey(ref)
+					cur, ok := doc[key]
+					if !ok || cur.Incarnation != "" {
+						return false
+					}
+					cur.Incarnation = codexGoalIncarnation(row)
+					doc[key] = cur
+					return true
+				})
+			}
+			continue
+		}
 		if !s.goalSyncShouldSend(ref, waiting, generation, reconcile) {
 			continue
 		}
@@ -130,7 +157,11 @@ func (s *Service) syncCodexGoalsForTask(ctx context.Context, t Todo, reconnect .
 		if err != nil {
 			reply = assistantwire.GoalSyncReply{Action: assistantwire.GoalSyncFailed, Error: assistantwire.GoalSyncError(err.Error())}
 		}
-		s.goalSyncResult(ctx, t, ref, params.Generation, waiting, reply, err)
+		if err == nil && reply.Action != assistantwire.GoalSyncFailed {
+			// A confirmed transition proves the session is usable again: lift terminal suppression.
+			s.clearCodexGoalTerminalSuppression(ctx, ref)
+		}
+		s.goalSyncResult(ctx, t, ref, params.Generation, waiting, reply, err, row)
 	}
 }
 
@@ -151,7 +182,7 @@ func (s *Service) goalSyncShouldSend(ref SessionRef, waiting bool, generation st
 	return true
 }
 
-func (s *Service) goalSyncResult(ctx context.Context, t Todo, ref SessionRef, generation string, waiting bool, reply assistantwire.GoalSyncReply, callErr error) {
+func (s *Service) goalSyncResult(ctx context.Context, t Todo, ref SessionRef, generation string, waiting bool, reply assistantwire.GoalSyncReply, callErr error, row proto.Session) {
 	failed := callErr != nil || reply.Action == assistantwire.GoalSyncFailed
 	s.goalSync.mu.Lock()
 	if s.goalSync.sessions == nil {
@@ -170,15 +201,34 @@ func (s *Service) goalSyncResult(ctx context.Context, t Todo, ref SessionRef, ge
 		detail = "the node did not apply the goal transition"
 	}
 	s.logf("task %s: Codex goal sync for %s failed once: %s", t.ID, ref.SessionID, detail)
+	code := classifyCodexGoalFailureCode(reply, callErr)
+	terminal := assistantwire.TerminalGoalSyncCode(code)
+	alert := true
+	if terminal {
+		// Persist the terminal class so restarts and reconciliation do not re-run or re-report it.
+		alert = s.rememberCodexGoalTerminalFailure(ctx, ref, code, clip(detail, 500), generation, codexGoalIncarnation(row))
+	}
 	if s.goalSyncReportFailure != nil {
+		// Tests observe failures through this hook. The durable pre-send suppression is what keeps
+		// restart/reconcile re-entry from reaching here; alert marks a new terminal episode.
 		s.goalSyncReportFailure(t, ref, detail)
 		return
 	}
+	if terminal && !alert {
+		// This dead session was already reported for the same terminal episode; the durable record
+		// survives restarts, so do not wake the supervisor again.
+		return
+	}
 	// The existing check-error channel reaches the task's supervisor without inventing an Agent
-	// report or changing its phase. The key is stable for this wait generation, so it is told once.
+	// report or changing its phase. For terminal failures the key is session-stable so the digest
+	// dedupes across wait generations; transient failures keep the generation-scoped key.
+	key := "codex_goal_sync:" + generation
+	if terminal {
+		key = "codex_goal_sync:terminal:" + ref.MachineID + ":" + ref.SessionID + ":" + string(code)
+	}
 	s.signal(superviseSignal{
 		Todo: t.ID, Kind: sigCheck, Report: checkErrorReport,
-		Key:     "codex_goal_sync:" + generation,
+		Key:     key,
 		Machine: ref.MachineID, Session: ref.SessionID,
 		Detail: i18n.T(s.lang(ctx), "assistant-tasks.codex_goal_sync_failed", i18n.Args{"reason": clip(detail, 500)}),
 	})

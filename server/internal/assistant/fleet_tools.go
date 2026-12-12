@@ -709,12 +709,13 @@ func (s *Service) assistantLark(ctx context.Context, machine string) (proto.Assi
 			return cfg, err
 		}
 	}
-	cfg.OutboundVoiceGate = outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx))
+	st := s.settings(ctx)
+	cfg = cfg.WithApprovalSettings(s.commandGate.Policy(), outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx)), st.ApprovalInlinePreview, st.ApprovalInlinePreviewMaxChars)
 	var extraDirs func(context.Context) []string
 	if s.knowledge != nil {
 		extraDirs = s.knowledge.ExtraDirs
 	}
-	return s.commandGate.MachineProfile(ctx, cfg, s.sameMachine(machine, s.settings(ctx).MachineID), extraDirs), nil
+	return s.commandGate.MachineProfile(ctx, cfg, s.sameMachine(machine, st.MachineID), extraDirs), nil
 }
 
 // assistantSummary is the text a gated command's card shows, as its plugin names what the ids are; false: none.

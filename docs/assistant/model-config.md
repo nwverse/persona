@@ -393,6 +393,45 @@ and undo. Settings clients use a full device credential and name the Manager in 
   receipt returns `410`. A choice that cannot be restored returns `422`. Both commands write all accepted
   rows in one revision-checked transaction.
 
+### Switch all models
+
+Settings › Models offers one **Switch all models** action when the inheritance catalog includes `switch_all: true`
+(both the Hub and the selected Manager support it). It changes the **defaults only**: the three everyday defaults
+(`assistant`, `agent.new`, `kb`), and on request the explicit overrides under them, the scheduled tasks' own model
+fields and the active profile's Agent presets. Uses that inherit follow without a write. Voice plugins, the
+independent review models and per-conversation picks are never written by the switch itself. The shared types and
+samples live in `schema/wire/model-switch-all.schema.json` and `spec/fixtures/model-switch-all/commands.json`.
+
+- `GET /api/v1/model-config/switch-sources` lists the sources the switch can name, grouped as `launcher` (a launcher
+  on your computers), `managed` (a launcher or channel added in Persona) and `api` (a direct API or extension
+  connection), with each source's models and thinking levels. `health` comes from the provider's saved status only;
+  nothing is probed.
+- `POST /api/v1/model-config/switch-all` takes `provider`, an optional `model` and `effort`, `include_overrides`,
+  `include_tiers`, `tiers_mode`, `follow_defaults`, `clear_routine_overrides`, `dry_run` and `expected_revision`
+  from the inheritance catalog. It uses the same full device credential and `X-Persona-Manager` header as the
+  override commands. Each target is checked the way a single edit is (the model ID, the final screening binding,
+  the connection) and then with the override reset's compatibility evaluator. A target that fails is listed in
+  `skipped` with a localized reason (`already_matches`, `incompatible`, `read_only`, `triage_in_use`,
+  `launcher_required`, `invalid_model`, `no_active_profile`, `balanced_kept`, `keeps_its_agent`). A default whose
+  change would leave an inheriting use unable to run, or break a plugin that needs information screening, is
+  skipped rather than failing the switch. A dry run writes nothing and returns the projected revision.
+- **Thinking levels are kept.** With no `effort`, each target keeps its own level when the new model takes it, else
+  gets its rung of a ladder (core deepest, dev medium or high, economy light). core, dev and economy never collapse
+  into one level, and every preset level passes the tier check before it is written.
+- **Balanced presets** (several candidates paced by quota headroom) are kept as they are unless `tiers_mode` is
+  `all`, which replaces them with the single target.
+- **One write, one Undo.** The accepted purpose rows and the model profile catalog are written in one
+  revision-checked transaction under the model lock. A committed switch returns the same ten-minute
+  `undo_receipt` as an override reset; `POST /api/v1/model-config/overrides/restore` puts back every row and
+  preset it wrote (`restored_presets` names the presets) if nothing changed them since, else returns `409`.
+- **Following the defaults is a separate choice, off by default.** With `follow_defaults`, every conversation that
+  runs on a model of its own drops it and follows the defaults from its next turn. A conversation whose defaults
+  run another kind of agent (Claude Code and Codex, say) keeps its own agent and is listed as `keeps_its_agent`.
+  Undo does not give conversations their old model back. Without `follow_defaults`, no conversation is touched.
+- `GET /api/v1/model-config/conversation-picks` lists the conversations with a model of their own (`role`
+  `main`, `supervisor` or `other`, `picked_at`, `launcher_change`, `other_engine`) and the scheduled tasks with
+  their own model fields, so a client can show what following the defaults would mean before the switch.
+
 ## Editing and inheritance
 
 The web model, profile and scheduled task editors group launcher models when at least two catalog IDs share a base
