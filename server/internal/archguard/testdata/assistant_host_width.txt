@@ -64,6 +64,7 @@ ownerwords/source     4    # embeds platform.Base
 ownerwords/triage     4    # embeds platform.Base
 todo/categories       4    # embeds platform.Base, platform.Routes
 workouts              4    # embeds platform.Base, platform.Routes
+botmuxowner           3    # embeds platform.Base, platform.Routes
 convattention         3    # embeds platform.Base, platform.SessionLookup
 exttranscribe         3    # embeds platform.Base
 memorymerge           3    # embeds platform.Base

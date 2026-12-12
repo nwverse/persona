@@ -1,5 +1,19 @@
 # Lessons: Android
 
+## A responsive widget knows its page size at the point of the tap
+
+The launcher picks a RemoteViews variant from the size map. Passing the widget ID alone makes it easy to advance
+by the wrong capacity. Give each instance its own request code and each capacity a distinct intent identifier.
+Extras alone do not distinguish pending intents. Clamp the page independently for each variant without writing
+during layout construction. Test the actual host selection at fractional sizes and right above and below each step.
+
+## A widget update can be caused by its own worker
+
+WorkManager can enable and disable its reschedule receiver around a one-time job. On some launchers the resulting
+package change sends another widget update. Unique work alone cannot coalesce it once the previous job has finished.
+Record automatic attempts before enqueueing, including failures. A repeated broadcast can redraw cached data without
+another fetch. Keep manual refresh independent and check the job count after a real launcher add and resize.
+
 ## A delayed settings GET must not undo an acknowledged PUT (#12680)
 
 A pull-to-refresh can remain pending while a settings switch is saved. Protecting the credential form alone does not

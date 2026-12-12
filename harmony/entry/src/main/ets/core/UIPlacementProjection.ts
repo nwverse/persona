@@ -120,14 +120,18 @@ export interface UIPlacementOption {
   id: UIPlacementID;
   label: string;
   defaultVisibility: UIPlacementVisibility;
+  fixedOrder?: boolean;
 }
 
 export interface UIPlacementRow {
+  region: UIPlacementRegion;
   id: UIPlacementID;
   label: string;
   visibility: UIPlacementVisibility;
   canEdit: boolean;
   canRestore: boolean;
+  moveUp?: UIPlacementID;
+  moveDown?: UIPlacementID;
 }
 
 export interface NativePlacementActions {
@@ -196,14 +200,42 @@ export function harmonyPlacementRows(read: UIPlacementRead | undefined, region: 
   const recommended = read ? resolveUIPlacementBuckets(region, formFactor, read.recommendation.baseline) : undefined;
   const override = read ? scopedOverride(read, region, formFactor) : undefined;
   const writable = !!read?.recommendation.digest && placementEditorWritable(status);
-  return options.map((option: UIPlacementOption): UIPlacementRow => {
+  const ids = options.map((option: UIPlacementOption) => option.id);
+  const ordered = native ? nativeActionOrder(ids, native) : applyOrder(ids, (projected?.entries ?? []).map((entry: UIPlacementEntry) => entry.id));
+  const byID = new Map(options.map((option: UIPlacementOption): [UIPlacementID, UIPlacementOption] => [option.id, option]));
+  const last = new Map<UIPlacementVisibility, UIPlacementRow>();
+  return ordered.map((id: UIPlacementID): UIPlacementRow => {
+    const option = byID.get(id)!;
     const canEdit = writable && hasHarmonyBinding(entryIn(recommended, option.id));
-    return {
-      id: option.id, label: option.label,
-      visibility: native?.visibility.get(option.id) ?? entryIn(projected, option.id)?.visibility ?? option.defaultVisibility,
-      canEdit, canRestore: canEdit && hasVisibilityOverride(override, option.id),
+    const visibility = native?.visibility.get(id) ?? entryIn(projected, id)?.visibility ?? option.defaultVisibility;
+    const row: UIPlacementRow = {
+      region, id, label: option.label, visibility, canEdit, canRestore: canEdit && hasVisibilityOverride(override, id),
     };
+    if (!option.fixedOrder && (visibility === 'pinned' || (native && visibility === 'more')) &&
+      hasHarmonyBinding(entryIn(recommended, id))) {
+      const previous = last.get(visibility);
+      if (previous) {
+        row.moveUp = previous.id;
+        previous.moveDown = id;
+      }
+      last.set(visibility, row);
+    }
+    return row;
   });
+}
+
+export function placementMovePatch(read: UIPlacementRead, formFactor: UIPlacementFormFactor,
+  row: UIPlacementRow, delta: -1 | 1): UIPlacementPatch | undefined {
+  const neighbor = delta < 0 ? row.moveUp : row.moveDown;
+  if (!row.canEdit || !neighbor) return undefined;
+  const target: UIPlacementTarget = {
+    scope: harmonyPlacementScope(formFactor), region_id: row.region.id, id: delta < 0 ? row.id : neighbor,
+  };
+  const anchor: UIPlacementTarget = { ...target, id: delta < 0 ? neighbor : row.id };
+  const operations = placementBindingOperations(read, row.region, formFactor, target, row.visibility);
+  operations.push(...placementBindingOperations(read, row.region, formFactor, anchor, row.visibility));
+  operations.push({ op: 'move_before', target, before_id: anchor.id! });
+  return { owner: read.layout.owner, revision: read.layout.revision, operations };
 }
 
 export function placementResetPatch(read: UIPlacementRead, region: UIPlacementRegion,

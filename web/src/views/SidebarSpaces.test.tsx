@@ -247,4 +247,39 @@ describe("SidebarSpaces", () => {
     });
     expect(document.body.textContent).toContain(t("spaces.md_title"));
   });
+
+  it("renders icon and icon-badge compact triggers with menu navigation and zero placeholder when empty", async () => {
+    hub.tracks = [
+      { slug: "reading", title: "Reading", icon: "book" },
+      { slug: "travel", title: "Travel", icon: "map" },
+    ];
+    const route: Route = { name: "persona" };
+    gate.openFirstScreenGate();
+
+    act(() => root.render(<SidebarSpaces route={route} reg={noopReg} hover={noopHover} activeKey="persona" go={() => () => {}} variant="icon" />));
+    await flush();
+    const iconRoot = host.querySelector<HTMLElement>('[data-ui-placement="core/navigation.sidebar-spaces"][data-ui-variant="icon"]')!;
+    expect(iconRoot).not.toBeNull();
+    expect(iconRoot.querySelector("[data-spaces-badge]")).toBeNull();
+    const iconBtn = iconRoot.querySelector<HTMLButtonElement>("[data-sidebar-spaces-trigger]")!;
+    expect(iconBtn.getAttribute("aria-label")).toBeTruthy();
+    expect(iconBtn.getAttribute("title")).toBeTruthy();
+    await act(async () => {
+      iconBtn.click();
+      await vi.dynamicImportSettled();
+    });
+    await flush();
+    const menuItems = [...document.querySelectorAll('[role^="menuitem"]')].map((el) => el.textContent?.trim());
+    expect(menuItems).toContain("Reading");
+    expect(menuItems).toContain("Travel");
+    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+
+    act(() => root.render(<SidebarSpaces route={route} reg={noopReg} hover={noopHover} activeKey="persona" go={() => () => {}} variant="icon-badge" />));
+    await flush();
+    const badgeRoot = host.querySelector<HTMLElement>('[data-ui-placement="core/navigation.sidebar-spaces"][data-ui-variant="icon-badge"]')!;
+    expect(badgeRoot).not.toBeNull();
+    expect(badgeRoot.querySelector("[data-spaces-badge]")?.textContent).toBe("2");
+    const badgeBtn = badgeRoot.querySelector<HTMLButtonElement>("[data-sidebar-spaces-trigger]")!;
+    expect(badgeBtn.getAttribute("aria-label")).toContain("2");
+  });
 });

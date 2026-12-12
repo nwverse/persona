@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import type { SettingsV2Route } from "../../../lib/settings/compat-routes";
-import type { UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
-import type { UIPlacementScope } from "../../../lib/ui-placements-wire";
+import { webUIPlacementScope, type UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
+import { uIPlacementScope, type UIPlacementScope } from "../../../lib/ui-placements-wire";
 import { scrollBehavior } from "../../../ui/stream/motion";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
 import {
+  getWorkbenchItem,
   getWorkbenchRegion,
   type WorkbenchManagementLink,
   type WorkbenchScene,
 } from "../interface-layout-catalog";
-import { COPY_TARGET_OPTIONS, resolveEffectiveScope, type TargetScopeMode } from "../interface-layout-model";
+import { COPY_TARGET_OPTIONS, type TargetScopeMode } from "../interface-layout-model";
 import type { FeedFilter } from "./projection";
 
 export interface InterfaceLayoutPageProps {
@@ -31,7 +32,30 @@ export interface RegionPopoverState {
   anchor: HTMLElement;
 }
 
-type ToolbarMenu = "locate" | "scope" | "copy" | "history" | "restore";
+export type PreviewHost = "web" | "ios" | "android" | "harmony";
+
+export const PREVIEW_HOST_OPTIONS: readonly PreviewHost[] = ["web", "ios", "android", "harmony"];
+
+export interface ScopeMismatchInfo {
+  reason: "viewport" | "host" | "region";
+  suggestedScope: UIPlacementScope;
+}
+
+export interface LocateTargetOptions {
+  regionId: string;
+  itemId?: string;
+  isHidden?: boolean;
+}
+
+type ToolbarMenu = "locate" | "previewHost" | "scope" | "copy" | "history" | "restore";
+
+function escapeAttrValue(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+export function scopeForPreview(host: PreviewHost, viewport: UIPlacementFormFactor): UIPlacementScope {
+  return uIPlacementScope(`${host}:${viewport}`);
+}
 
 export function scopeLabelFor(scope: UIPlacementScope): string {
   const option = COPY_TARGET_OPTIONS.find((candidate) => candidate.scope === scope);
@@ -39,12 +63,70 @@ export function scopeLabelFor(scope: UIPlacementScope): string {
   return option.sizeLabelKey ? `${t(option.labelKey)} · ${t(option.sizeLabelKey)}` : t(option.labelKey);
 }
 
+export function previewLabelFor(host: PreviewHost, viewport: UIPlacementFormFactor): string {
+  return scopeLabelFor(scopeForPreview(host, viewport));
+}
+
+export function scopeModeOf(scope: UIPlacementScope): TargetScopeMode {
+  if (scope === "global") return "global";
+  if (scope === "regular") return "regular";
+  if (scope === "compact") return "compact";
+  return "client";
+}
+
+export function computeScopeMismatch(
+  editingScope: UIPlacementScope,
+  previewHost: PreviewHost,
+  previewViewport: UIPlacementFormFactor,
+  activeRegionId: string,
+  focusedItemId: string | null,
+): ScopeMismatchInfo | null {
+  const raw = editingScope as string;
+  const sep = raw.indexOf(":");
+  const editingHost = sep >= 0 ? raw.slice(0, sep) : null;
+  const editingViewport: UIPlacementFormFactor | null =
+    raw === "compact" || raw.endsWith(":compact")
+      ? "compact"
+      : raw === "regular" || raw.endsWith(":regular")
+        ? "regular"
+        : null;
+
+  if (activeRegionId === "core/navigation.mobile-tab-bar" && editingViewport === "regular") {
+    return { reason: "region", suggestedScope: scopeForPreview(previewHost, "compact") };
+  }
+  if (
+    (activeRegionId.startsWith("core/navigation.sidebar") || activeRegionId === "core/usage.popover") &&
+    editingViewport === "compact"
+  ) {
+    return { reason: "region", suggestedScope: scopeForPreview(previewHost, "regular") };
+  }
+  if (focusedItemId) {
+    const found = getWorkbenchItem(focusedItemId);
+    const restricted = found?.item.formFactors;
+    if (restricted?.length === 1 && editingViewport && restricted[0] !== editingViewport) {
+      return { reason: "region", suggestedScope: scopeForPreview(previewHost, restricted[0]!) };
+    }
+  }
+  if (editingViewport && editingViewport !== previewViewport) {
+    return { reason: "viewport", suggestedScope: scopeForPreview(previewHost, previewViewport) };
+  }
+  if (editingHost && editingHost !== previewHost) {
+    return { reason: "host", suggestedScope: scopeForPreview(previewHost, previewViewport) };
+  }
+  return null;
+}
+
+function initialViewport(): UIPlacementFormFactor {
+  return typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth < 768 ? "compact" : "regular";
+}
+
 export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps) {
   const [menu, setMenu] = useState<ToolbarMenu | null>(null);
-  const [formFactor, setFormFactor] = useState<UIPlacementFormFactor>(() =>
-    typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth < 768 ? "compact" : "regular",
-  );
-  const [scopeMode, setScopeMode] = useState<TargetScopeMode>("client");
+  // Explicit separation (#28869 Phase 12-4): previewViewport / previewHost never silently mutate editingScope.
+  const [previewViewport, setPreviewViewport] = useState<UIPlacementFormFactor>(initialViewport);
+  const [previewHost, setPreviewHost] = useState<PreviewHost>("web");
+  const [editingScope, setEditingScope] = useState<UIPlacementScope>(() => webUIPlacementScope(initialViewport()));
+  const [pendingCopyTarget, setPendingCopyTarget] = useState<UIPlacementScope | null>(null);
   const [scene, setScene] = useState<WorkbenchScene>("chat");
   const [fullscreen, setFullscreen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -64,6 +146,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
 
   const workbenchRef = useRef<HTMLDivElement>(null);
   const locateRef = useRef<HTMLDivElement>(null);
+  const previewHostRef = useRef<HTMLDivElement>(null);
   const scopeRef = useRef<HTMLDivElement>(null);
   const copyRef = useRef<HTMLDivElement>(null);
   const historyRef = useRef<HTMLDivElement>(null);
@@ -71,14 +154,20 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   const floatBarRef = useRef<HTMLDivElement>(null);
   const regionPopoverRef = useRef<HTMLDivElement>(null);
   const feedCardRefs = useRef<Map<string, HTMLElement | null>>(new Map());
+  const locateCancelRef = useRef<(() => void) | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
 
-  const effectiveScope = useMemo(
-    () => resolveEffectiveScope(formFactor, scopeMode),
-    [formFactor, scopeMode],
+  const formFactor = previewViewport;
+  const setFormFactor = setPreviewViewport;
+  const effectiveScope = editingScope;
+  const scopeMode = useMemo(() => scopeModeOf(editingScope), [editingScope]);
+  const scopeMismatch = useMemo(
+    () => computeScopeMismatch(editingScope, previewHost, previewViewport, activeRegionId, focusedItemId),
+    [activeRegionId, editingScope, focusedItemId, previewHost, previewViewport],
   );
 
   const closeMenu = useCallback((name: ToolbarMenu) => {
-    setMenu((current) => current === name ? null : current);
+    setMenu((current) => (current === name ? null : current));
     if (name === "history") setConfirmClearHistory(false);
   }, []);
 
@@ -96,17 +185,42 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
         setRestoreAlignRight(Boolean(rect && rect.left + 360 > viewportWidth - 12));
       }
     }
-    setMenu((current) => current === name ? null : name);
+    setMenu((current) => (current === name ? null : name));
   }, []);
 
-  const selectScope = (mode: TargetScopeMode) => {
-    setScopeMode(mode);
-    closeMenu("scope");
-  };
+  const selectEditingScope = useCallback(
+    (scope: UIPlacementScope) => {
+      setEditingScope(scope);
+      closeMenu("scope");
+    },
+    [closeMenu],
+  );
+
+  const selectScope = useCallback(
+    (mode: TargetScopeMode) => {
+      const nextScope = mode === "client" ? webUIPlacementScope(previewViewport) : uIPlacementScope(mode);
+      setEditingScope(nextScope);
+      closeMenu("scope");
+    },
+    [closeMenu, previewViewport],
+  );
+
+  const selectPreviewHost = useCallback(
+    (host: PreviewHost) => {
+      setPreviewHost(host);
+      closeMenu("previewHost");
+    },
+    [closeMenu],
+  );
+
+  const switchEditingToScope = useCallback((scope: UIPlacementScope) => {
+    setEditingScope(scope);
+  }, []);
 
   useEffect(() => {
     closeMenu("restore");
     setConfirmClearHistory(false);
+    setPendingCopyTarget(null);
   }, [closeMenu, effectiveScope]);
 
   const historyOpen = menu === "history";
@@ -125,12 +239,24 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   useEffect(() => {
     setRegionPopover(null);
     setFloatBar(null);
-  }, [scene, formFactor]);
+  }, [scene, previewViewport]);
 
-  // Close menus / float bar / region popover on outside click or Escape; Esc also exits fullscreen workbench.
+  useEffect(() => {
+    return () => {
+      locateCancelRef.current?.();
+      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+    };
+  }, []);
+
+  // Close dialogs / menus / float bar / region popover on outside click or Escape; Esc also exits fullscreen workbench.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (pendingCopyTarget) {
+        e.preventDefault();
+        setPendingCopyTarget(null);
+        return;
+      }
       if (floatBar) {
         e.preventDefault();
         setFloatBar(null);
@@ -158,7 +284,14 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
     };
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
-      const menuRefs = { locate: locateRef, scope: scopeRef, copy: copyRef, history: historyRef, restore: restoreRef };
+      const menuRefs = {
+        locate: locateRef,
+        previewHost: previewHostRef,
+        scope: scopeRef,
+        copy: copyRef,
+        history: historyRef,
+        restore: restoreRef,
+      };
       const menuRef = menu && menuRefs[menu];
       if (menu && menuRef?.current && target && !menuRef.current.contains(target)) closeMenu(menu);
       if (openInfoRegionId && target instanceof Element && !target.closest(".uil-info-wrap")) {
@@ -189,7 +322,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerdown", onPointerDown);
     };
-  }, [closeMenu, floatBar, fullscreen, menu, openInfoRegionId, regionPopover]);
+  }, [closeMenu, floatBar, fullscreen, menu, openInfoRegionId, pendingCopyTarget, regionPopover]);
 
   // Lock body scroll while fullscreen workbench is open.
   useEffect(() => {
@@ -201,33 +334,37 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
     };
   }, [fullscreen]);
 
-  const syncCanvasToRegion = useCallback((regionId: string) => {
-    if (regionId === COMPOSER_SAVED_PROMPTS_REGION) {
-      setActiveRegionId(regionId);
+  const syncCanvasToRegion = useCallback(
+    (regionId: string) => {
+      if (regionId === COMPOSER_SAVED_PROMPTS_REGION) {
+        setActiveRegionId(regionId);
+        setDeckTab("current");
+        closeMenu("locate");
+        setOpenInfoRegionId(null);
+        setScene("chat");
+        return;
+      }
+      const region = getWorkbenchRegion(regionId);
+      if (!region) return;
+      setActiveRegionId(region.id);
       setDeckTab("current");
       closeMenu("locate");
       setOpenInfoRegionId(null);
-      setScene("chat");
-      return;
-    }
-    const region = getWorkbenchRegion(regionId);
-    if (!region) return;
-    setActiveRegionId(region.id);
-    setDeckTab("current");
-    closeMenu("locate");
-    setOpenInfoRegionId(null);
-    if (region.id === "core/navigation.mobile-tab-bar") {
-      setFormFactor("compact");
-      setScene("chat");
-    } else if (region.id === "core/navigation.sidebar-conversation-menu") {
-      setScene("chat");
-    } else if (region.id.startsWith("core/navigation.sidebar") || region.id === "core/usage.popover") {
-      setFormFactor("regular");
-      setScene("chat");
-    } else {
-      setScene(region.scene);
-    }
-  }, [closeMenu]);
+      // Only adjust previewViewport so the user can see the target area; NEVER mutate editingScope.
+      if (region.id === "core/navigation.mobile-tab-bar") {
+        setPreviewViewport("compact");
+        setScene("chat");
+      } else if (region.id === "core/navigation.sidebar-conversation-menu") {
+        setScene("chat");
+      } else if (region.id.startsWith("core/navigation.sidebar") || region.id === "core/usage.popover") {
+        setPreviewViewport("regular");
+        setScene("chat");
+      } else {
+        setScene(region.scene);
+      }
+    },
+    [closeMenu],
+  );
 
   const focusRegion = useCallback(
     (regionId: string, opts?: { scrollFeed?: boolean; scrollCanvas?: boolean }) => {
@@ -298,10 +435,115 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
     [fullscreen],
   );
 
+  const flashLocatePulse = useCallback((elements: readonly (HTMLElement | null | undefined)[]) => {
+    const valid = elements.filter((el): el is HTMLElement => Boolean(el && el.isConnected));
+    if (!valid.length) return;
+    if (pulseTimerRef.current !== null) {
+      window.clearTimeout(pulseTimerRef.current);
+    }
+    const existing = workbenchRef.current?.querySelectorAll<HTMLElement>("[data-locate-pulse]");
+    existing?.forEach((node) => node.removeAttribute("data-locate-pulse"));
+    for (const el of valid) el.setAttribute("data-locate-pulse", "true");
+    pulseTimerRef.current = window.setTimeout(() => {
+      for (const el of valid) el.removeAttribute("data-locate-pulse");
+      pulseTimerRef.current = null;
+    }, 1800);
+  }, []);
+
+  /**
+   * Locate a searched control, sidebar page, extension page, or region on the live canvas and editor.
+   * Switches scene / previewViewport as needed, reveals hidden placeholders in X-Ray when locating a hidden item,
+   * briefly highlights the target, and opens the quick float bar or inspector — NEVER mutating editingScope.
+   */
+  const locateTarget = useCallback(
+    ({ regionId, itemId, isHidden }: LocateTargetOptions) => {
+      locateCancelRef.current?.();
+      syncCanvasToRegion(regionId);
+      if (isHidden) setShowHidden(true);
+      if (itemId) {
+        const catalogHit = getWorkbenchItem(itemId);
+        if (catalogHit?.item.formFactors?.length === 1) {
+          setPreviewViewport(catalogHit.item.formFactors[0]!);
+        }
+      }
+      setActiveRegionId(regionId);
+      setFocusedItemId(itemId ?? null);
+      setDeckTab("current");
+      setDeckFilter("all");
+      if (fullscreen) setInspectorOpen(true);
+      else setFeedFilter("all");
+      setFloatBar(null);
+      setRegionPopover(null);
+
+      let cancelled = false;
+      let rafId = 0;
+      let attempts = 0;
+      const maxAttempts = 10;
+
+      const tryFocus = () => {
+        if (cancelled) return;
+        const root = workbenchRef.current;
+        const escapedItem = itemId ? escapeAttrValue(itemId) : null;
+        const escapedRegion = escapeAttrValue(regionId);
+        const canvasItem = escapedItem
+          ? root?.querySelector<HTMLElement>(`[data-ui-placement="${escapedItem}"]`) ?? null
+          : null;
+        const deckRow = escapedItem
+          ? root?.querySelector<HTMLElement>(`[data-deck-row="${escapedItem}"]`) ?? null
+          : null;
+        const canvasZone = root?.querySelector<HTMLElement>(`[data-uil-slot="${escapedRegion}"]`) ?? null;
+        const feedCard = feedCardRefs.current.get(regionId) ?? null;
+
+        if (itemId && !canvasItem && attempts < maxAttempts) {
+          attempts += 1;
+          rafId = window.requestAnimationFrame(tryFocus);
+          return;
+        }
+
+        if (itemId && canvasItem) {
+          setFloatBar({ regionId, itemId, anchor: canvasItem });
+          flashLocatePulse([canvasItem, deckRow]);
+          if (fullscreen) {
+            deckRow?.scrollIntoView?.({ block: "nearest", behavior: scrollBehavior() });
+          } else {
+            workbenchRef.current?.scrollIntoView?.({ block: "start", behavior: scrollBehavior() });
+          }
+          return;
+        }
+
+        if (!itemId && canvasZone && (!fullscreen || !inspectorOpen)) {
+          setRegionPopover({ regionId, anchor: canvasZone });
+          flashLocatePulse([canvasZone, feedCard]);
+          if (!fullscreen) {
+            workbenchRef.current?.scrollIntoView?.({ block: "start", behavior: scrollBehavior() });
+          }
+          return;
+        }
+
+        const fallbackEl = deckRow ?? feedCard ?? canvasZone;
+        if (fallbackEl) {
+          fallbackEl.scrollIntoView?.({ block: "nearest", behavior: scrollBehavior() });
+          flashLocatePulse([fallbackEl, canvasZone]);
+        }
+        if (canvasZone && (!fullscreen || !inspectorOpen)) {
+          setRegionPopover({ regionId, anchor: canvasZone });
+        }
+      };
+
+      rafId = window.requestAnimationFrame(tryFocus);
+      locateCancelRef.current = () => {
+        cancelled = true;
+        window.cancelAnimationFrame(rafId);
+      };
+    },
+    [flashLocatePulse, fullscreen, inspectorOpen, syncCanvasToRegion],
+  );
+
   const jumpToManagement = useCallback(
     (link: WorkbenchManagementLink, sourceLabel: string) => {
       setFloatBar(null);
       setRegionPopover(null);
+      setPendingCopyTarget(null);
       setFullscreen(false);
       onNavigate?.(link.route, { returnToLayout: { sourceLabel } });
     },
@@ -309,17 +551,74 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   );
 
   return {
-    formFactor, setFormFactor, scopeMode, selectScope, effectiveScope, scene, setScene,
-    fullscreen, setFullscreen, inspectorOpen, setInspectorOpen, deckTab, setDeckTab, deckFilter, setDeckFilter,
-    feedFilter, setFeedFilter, showHidden, setShowHidden, openInfoRegionId, setOpenInfoRegionId,
-    activeRegionId, focusedItemId, floatBar, setFloatBar, regionPopover, setRegionPopover,
-    workbenchRef, feedCardRefs, floatBarRef, regionPopoverRef,
-    syncCanvasToRegion, focusRegion, handleSelectZone, handleSelectItem, jumpToManagement,
+    formFactor,
+    setFormFactor,
+    previewViewport,
+    setPreviewViewport,
+    previewHost,
+    setPreviewHost,
+    selectPreviewHost,
+    editingScope,
+    setEditingScope,
+    selectEditingScope,
+    switchEditingToScope,
+    scopeMismatch,
+    scopeMode,
+    selectScope,
+    effectiveScope,
+    pendingCopyTarget,
+    setPendingCopyTarget,
+    scene,
+    setScene,
+    fullscreen,
+    setFullscreen,
+    inspectorOpen,
+    setInspectorOpen,
+    deckTab,
+    setDeckTab,
+    deckFilter,
+    setDeckFilter,
+    feedFilter,
+    setFeedFilter,
+    showHidden,
+    setShowHidden,
+    openInfoRegionId,
+    setOpenInfoRegionId,
+    activeRegionId,
+    focusedItemId,
+    floatBar,
+    setFloatBar,
+    regionPopover,
+    setRegionPopover,
+    workbenchRef,
+    feedCardRefs,
+    floatBarRef,
+    regionPopoverRef,
+    syncCanvasToRegion,
+    focusRegion,
+    locateTarget,
+    handleSelectZone,
+    handleSelectItem,
+    jumpToManagement,
     toolbar: {
-      toggleMenu, closeMenu, locateRef, scopeRef, copyRef, historyRef, restoreRef,
-      locateOpen: menu === "locate", scopeMenuOpen: menu === "scope", copyMenuOpen: menu === "copy",
-      historyOpen, historyAlignRight, confirmClearHistory, setConfirmClearHistory,
-      restoreOpen: menu === "restore", restoreAlignRight,
+      toggleMenu,
+      closeMenu,
+      locateRef,
+      previewHostRef,
+      scopeRef,
+      copyRef,
+      historyRef,
+      restoreRef,
+      locateOpen: menu === "locate",
+      previewHostOpen: menu === "previewHost",
+      scopeMenuOpen: menu === "scope",
+      copyMenuOpen: menu === "copy",
+      historyOpen,
+      historyAlignRight,
+      confirmClearHistory,
+      setConfirmClearHistory,
+      restoreOpen: menu === "restore",
+      restoreAlignRight,
     },
   };
 }

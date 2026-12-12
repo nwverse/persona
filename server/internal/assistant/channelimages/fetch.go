@@ -1,10 +1,9 @@
-package assistant
+package channelimages
 
 import (
 	"context"
 	"net/url"
 
-	"github.com/nwverse/persona/server/internal/assistant/channelimages"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/remoteimage"
@@ -23,55 +22,43 @@ import (
 // as large as a remote image gets, then smaller (each drawn from the source remoteimage keeps).
 var channelImageSides = []int{2048, 1024, 512}
 
-// channelImages takes the pictures on lines of their own out of an answer to a channel that sends them, fetched (or
+// Collect takes the pictures on lines of their own out of an answer to a channel that sends them, fetched (or
 // read from local) and fitted to the channel's limits. text is the answer without them, a picture not sent named in
 // its place.
-func (s *Service) channelImages(ctx context.Context, id, text string, local channelimages.Root) (string, []channel.Blob) {
-	lang := s.lang(ctx)
-	return channelimages.Take(text, func(_, address string) (channel.Blob, bool) {
-		if channelimages.IsLocal(address) {
-			return s.channelLocalImage(ctx, id, local, address)
+func Collect(ctx context.Context, id, text string, lang i18n.Lang, local Root, fetcher *remoteimage.Fetcher, get func(context.Context, string, string, int) (*remoteimage.Image, error), logf func(string, ...any)) (string, []channel.Blob) {
+	if get == nil && fetcher != nil {
+		get = fetcher.Get
+	}
+	return Take(text, func(_, address string) (channel.Blob, bool) {
+		if IsLocal(address) {
+			return localImage(ctx, id, local, address, fetcher, logf)
 		}
-		return s.channelImage(ctx, id, address)
+		return fetch(ctx, id, address, get, logf)
 	}, func(alt, address string) string {
 		return i18n.T(lang, "assistant-channels_plugin.image_link", i18n.Args{"alt": i18n.Verbatim(alt), "url": i18n.Verbatim(address)})
 	})
 }
 
-// channelLocalRoot is where an answer's pictures may be read on this computer: this manager's assistant directory on
-// machine when machine is local (its node is this manager's own child, so the manager opens the files the
-// conversation wrote), the zero Root for any other.
-func (s *Service) channelLocalRoot(ctx context.Context, machine string) channelimages.Root {
-	if d, ok := s.device(ctx, machine); ok && d.Kind == "local" {
-		return channelimages.NewRoot(s.assistantCwd(d), d.Home)
-	}
-	return channelimages.Root{}
-}
-
-// channelLocalImage is the picture at path on this computer as a channel sends it (channelimages.Root.Read), decoded
+// localImage is the picture at path on this computer as a channel sends it (Root.Read), decoded
 // whole or made smaller by remoteimage in its decode slots; false when local reads none or it is not one to send.
-func (s *Service) channelLocalImage(ctx context.Context, id string, local channelimages.Root, path string) (channel.Blob, bool) {
+func localImage(ctx context.Context, id string, local Root, path string, fetcher *remoteimage.Fetcher, logf func(string, ...any)) (channel.Blob, bool) {
 	var check func([]byte) error
 	var fit func([]byte) (*remoteimage.Image, error)
-	if s.remoteImages != nil {
-		check = func(data []byte) error { return s.remoteImages.Check(ctx, data) }
-		fit = func(data []byte) (*remoteimage.Image, error) { return s.remoteImages.Fit(ctx, data, channel.ImageMost) }
+	if fetcher != nil {
+		check = func(data []byte) error { return fetcher.Check(ctx, data) }
+		fit = func(data []byte) (*remoteimage.Image, error) { return fetcher.Fit(ctx, data, channel.ImageMost) }
 	}
 	blob, err := local.Read(path, check, fit)
 	if err != nil {
-		s.logf("channels: %s: a picture of the answer on this computer was not sent: %v", id, err)
+		logf("channels: %s: a picture of the answer on this computer was not sent: %v", id, err)
 		return channel.Blob{}, false
 	}
 	return blob, true
 }
 
-// channelImage is the picture at address as a channel sends it: JPEG or PNG, at most ImageMost. ok is false for an
+// fetch is the picture at address as a channel sends it: JPEG or PNG, at most ImageMost. ok is false for an
 // address that isn't on the open internet, a type the chat app can't show (HEIC, AVIF) and a fetch that failed.
-func (s *Service) channelImage(ctx context.Context, id, address string) (channel.Blob, bool) {
-	get := s.channelPicture
-	if get == nil && s.remoteImages != nil {
-		get = s.remoteImages.Get
-	}
+func fetch(ctx context.Context, id, address string, get func(context.Context, string, string, int) (*remoteimage.Image, error), logf func(string, ...any)) (channel.Blob, bool) {
 	if get == nil {
 		return channel.Blob{}, false
 	}
@@ -82,7 +69,7 @@ func (s *Service) channelImage(ctx context.Context, id, address string) (channel
 	for _, side := range channelImageSides { // a smaller size when a picture's detail keeps it over the limit
 		img, err := get(ctx, "channel:"+id, address, side)
 		if err != nil {
-			s.logf("channels: %s: a picture of the answer was not fetched: %v", id, err)
+			logf("channels: %s: a picture of the answer was not fetched: %v", id, err)
 			return channel.Blob{}, false
 		}
 		if img.Type != "image/jpeg" && img.Type != "image/png" {

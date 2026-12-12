@@ -22,7 +22,6 @@ import persona.core.hub.HttpComputerPairing
 import persona.core.hub.HttpHubUpdates
 import persona.core.hub.HttpHubManagers
 import persona.core.hub.HttpHubSent
-import persona.core.hub.HttpMachineManagement
 import persona.core.hub.HttpAgentTriage
 import persona.core.hub.HttpKnowledgeSelection
 import persona.core.hub.HttpExecutionConfig
@@ -77,10 +76,10 @@ object MachineManagementModule {
     // Subscription quota belongs to a hub: every open group's, each on its own hub, as the overview lists every group's machines.
     @Provides @Singleton fun machines(stacks: GroupStacks): MachineManagement = mergedMachineManagement(object : MachineRoutes {
         override suspend fun <T> on(machineId: String, call: suspend (MachineManagement) -> T): T =
-            stacks.use(GroupKeys.namespaceOf(machineId)) { call(HttpMachineManagement(it.connection).inGroup(it.names)) }
+            stacks.use(GroupKeys.namespaceOf(machineId)) { call(stacks.machines(it).inGroup(it.names)) }
     }, usage = {
         stacks.stacks.value.map { stack ->
-            GroupUsageRead(stack.namespace.orEmpty()) { stacks.use(stack.namespace) { HttpMachineManagement(it.connection).usageWindows() } }
+            GroupUsageRead(stack.namespace.orEmpty()) { stacks.use(stack.namespace) { stacks.machines(it).usageWindows() } }
         }
     })
 

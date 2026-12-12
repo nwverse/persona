@@ -20,7 +20,7 @@ func proofFixture(t *testing.T) (*historyTest, historyWork, *kb.HistoryState) {
 	chat := *chatOf(plan, "g")
 	w := historyWork{chat: chat, id: kb.ChatID(testSource, "g"), need: Need(sel, ret, testSource, chat)}
 	ht.d.source, ht.d.info = testSource, src.info
-	ht.d.pacer = newHistoryPacer(PaceFor(ht.cfg.Sources[0]), ht.d.rng, time.UTC, ht.clock.Now(), time.Time{})
+	ht.d.remotePacer = newHistoryPacer(PaceFor(ht.cfg.Sources[0]), ht.d.rng, time.UTC, ht.clock.Now(), time.Time{})
 	st := &kb.HistoryState{Source: testSource, State: kb.HistoryRunning, Mode: kb.HistoryAnchor, Plan: &w.need,
 		Positions: &kb.PositionState{Anchors: []kb.PositionAnchor{{Pos: 100, Mine: true, At: msgs[100].At}}}}
 	return ht, w, st
