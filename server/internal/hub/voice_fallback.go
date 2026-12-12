@@ -817,6 +817,9 @@ func (h *Hub) serveMemberVoiceRoute(w http.ResponseWriter, r, r2 *http.Request, 
 		}
 	}
 
+	if !h.admitClient(w, r, auth.p, declaredClient(r)) {
+		return
+	}
 	// Only fall back locally when extID is an actually running local voice extension (never alias or expose non-voice extensions).
 	_, runningVoiceIDs := h.localRunningVoiceItems(r.Context(), auth.p, "extensions", r.Header.Get("Accept-Language"))
 	if !slices.Contains(runningVoiceIDs, extID) {
@@ -977,6 +980,9 @@ func (h *Hub) serveMemberExtensionList(w http.ResponseWriter, r, r2 *http.Reques
 			replayCenter()
 			return
 		}
+		if !h.admitClient(w, r, auth.p, declaredClient(r)) {
+			return
+		}
 		localVoice, localIDs := h.localRunningVoiceItems(r.Context(), auth.p, key, r.Header.Get("Accept-Language"))
 		if len(localVoice) == 0 {
 			replayCenter()
@@ -1032,6 +1038,9 @@ func (h *Hub) serveMemberExtensionList(w http.ResponseWriter, r, r2 *http.Reques
 		}
 	}
 
+	if !h.admitClient(w, r, auth.p, declaredClient(r)) {
+		return
+	}
 	localVoice, _ := h.localRunningVoiceItems(r.Context(), auth.p, key, r.Header.Get("Accept-Language"))
 	if len(localVoice) == 0 {
 		replayCenter()

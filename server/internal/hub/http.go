@@ -403,8 +403,16 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		if refuseMessagingWrite(w, r, p) {
 			return
 		}
+		client := declaredClient(r)
+		if !h.admitClient(w, r, p, client) {
+			return
+		}
+		if p.registeredDevice && !signedAuth {
+			h.touchDeviceToken(p.ID)
+		}
 		notePeerAuth(r.Context(), p)
 		ctx := context.WithValue(r.Context(), principalKey{}, p)
+		ctx = context.WithValue(ctx, requestClientKey{}, client)
 		if signedAuth {
 			ctx = context.WithValue(ctx, signedURLKey{}, true)
 		}
@@ -2500,7 +2508,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		device: who.ID, role: who.Role, kind: who.Kind, scopes: slices.Clone(who.Scopes), expiresAt: who.ExpiresAt,
 		delta:    who.Role != roleScoped && who.Role != roleReadOnly && wantsFeature(r, featureSessionsDelta),
 		listMode: who.Role != roleScoped && wantsFeature(r, featureSessionsList), have: map[string]map[string][]byte{},
-		urlFeatures: urlFeatures(r), acceptLang: i18n.FromRequest(r), meta: clientMeta{updates: make(chan heartbeatConfig, 1), done: ctx.Done()}}
+		urlFeatures: urlFeatures(r), acceptLang: i18n.FromRequest(r), meta: requestClientOf(r.Context()).socketMeta(ctx.Done())}
 	c.devicePrefs.target.Name = clip(who.Name, 80)
 	appCtx := ctx
 	if c.role == roleReadOnly {
