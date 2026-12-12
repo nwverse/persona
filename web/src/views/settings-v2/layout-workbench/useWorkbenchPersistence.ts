@@ -109,12 +109,10 @@ export function useWorkbenchPersistence({
         scope?: "global" | UIPlacementFormFactor | UIPlacementScope;
         successToast?: string;
         skipHistory?: boolean;
-        baseOverride?: typeof snapshot;
       },
     ): Promise<PublicPlacementPatchResult | null> => {
       if (!operations.length) return null;
-      const baseSnap = opts?.baseOverride ?? snapshot;
-      if (!baseSnap || readOnlyReason) {
+      if (!snapshot || readOnlyReason) {
         toast(
           t(
             readOnlyReason === "owner_unavailable"
@@ -131,7 +129,7 @@ export function useWorkbenchPersistence({
       setConflictNotice(null);
       try {
         const result = await patchPublicUIPlacements({
-          base: baseSnap,
+          base: snapshot,
           formFactor,
           scope: opts?.scope !== undefined ? opts.scope : explicitPatchScope,
           operations,
@@ -167,11 +165,10 @@ export function useWorkbenchPersistence({
   const runPrivatePlacementPatch = useCallback(
     async (
       operations: readonly UIPlacementEdit[],
-      opts?: { successToast?: string; skipHistory?: boolean; baseOverride?: typeof privateSnapshot },
+      opts?: { successToast?: string; skipHistory?: boolean },
     ): Promise<PrivatePlacementPatchResult | null> => {
       if (!operations.length) return null;
-      const baseSnap = opts?.baseOverride ?? privateSnapshot;
-      if (!baseSnap || privateReadOnlyReason || baseSnap.layout.owner.manager_id !== shownManagerId) {
+      if (!privateSnapshot || privateReadOnlyReason || privateSnapshot.layout.owner.manager_id !== shownManagerId) {
         toast(
           t(
             privateReadOnlyReason === "owner_unavailable"
@@ -188,7 +185,7 @@ export function useWorkbenchPersistence({
       setPrivateConflictNotice(null);
       try {
         const result = await patchPrivateUIPlacements({
-          base: baseSnap,
+          base: privateSnapshot,
           formFactor,
           scope: explicitPatchScope,
           operations,

@@ -717,7 +717,7 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
                       className="uil-locate-item"
                       onClick={() => handleCopyToScope(opt.scope)}
                     >
-                      <span className="uil-locate-item-label">{t(opt.labelKey)}</span>
+                      <span className="uil-locate-item-label">{scopeLabelFor(opt.scope)}</span>
                     </button>
                   ))}
                 </div>

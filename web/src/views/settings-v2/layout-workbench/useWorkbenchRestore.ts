@@ -192,40 +192,12 @@ export function useWorkbenchRestore(
         layoutHistoryStore.captureBeforeAction(effectiveScope, currentPayload, "before_rollback");
 
         if (publicOps.length > 0) {
-          let pubResult = await runPlacementPatch(publicOps, { skipHistory: true });
-          if (pubResult?.status === "conflict" && pubResult.latest) {
-            const retryOps = buildRollbackOps(
-              pubResult.latest,
-              effectiveScope,
-              entry.payload.publicOverrides,
-              PUBLIC_WORKBENCH_REGION_IDS,
-            );
-            if (retryOps.length > 0) {
-              pubResult = await runPlacementPatch(retryOps, { skipHistory: true, baseOverride: pubResult.latest });
-            } else {
-              pubResult = { status: "saved", revision: pubResult.latest.layout.revision };
-            }
-          }
+          const pubResult = await runPlacementPatch(publicOps, { skipHistory: true });
           if (!pubResult || pubResult.status !== "saved") return;
         }
 
         if (privateOps.length > 0) {
-          let privResult = await runPrivatePlacementPatch(privateOps, { skipHistory: true });
-          if (privResult?.status === "conflict" && privResult.latest) {
-            const retryPrivateOps = buildPrivateRollbackOps(
-              privResult.latest,
-              effectiveScope,
-              entry.payload.privateSavedPrompts!.override,
-            );
-            if (retryPrivateOps.length > 0) {
-              privResult = await runPrivatePlacementPatch(retryPrivateOps, {
-                skipHistory: true,
-                baseOverride: privResult.latest,
-              });
-            } else {
-              privResult = { status: "saved", revision: privResult.latest.layout.revision };
-            }
-          }
+          const privResult = await runPrivatePlacementPatch(privateOps, { skipHistory: true });
           if (!privResult || privResult.status !== "saved") return;
         }
 

@@ -132,23 +132,19 @@ describe("layout workbench controller", () => {
     expect(layoutHistoryStore.hasActiveSession(regular)).toBe(false);
   });
 
-  it("rebuilds a rollback once against the latest revision rather than resending stale operations", async () => {
+  it("keeps history open without replaying a rollback rejected by the client", async () => {
     act(() => { layoutHistoryStore.captureBeforeAction(regular, { publicOverrides: [] }, "before_restore"); });
     const target = controller.history.historyEntries[0];
     const latest = snapshot("second");
     latest.layout.overrides = [{ region_id: region, scope: regular, limit: 3 }];
     const patch = vi.spyOn(client, "patchPublicUIPlacements")
-      .mockResolvedValueOnce({ status: "conflict", reason: "revision_conflict", latest })
-      .mockResolvedValueOnce({ status: "saved", revision: uIPlacementRevision("third") });
+      .mockResolvedValueOnce({ status: "conflict", reason: "revision_conflict", latest });
     act(() => controller.navigation.toolbar.toggleMenu("history"));
     await act(() => controller.restore.handleRollbackSnapshot(target));
-    expect(patch).toHaveBeenCalledTimes(2);
+    expect(patch).toHaveBeenCalledTimes(1);
     expect(patch.mock.calls[0][0].operations).toHaveLength(2);
-    expect(patch.mock.calls[1][0].base).toBe(latest);
-    expect(patch.mock.calls[1][0].operations).toEqual([
-      { op: "clear_override", target: { region_id: region }, leaf: "limit" },
-    ]);
-    expect(controller.navigation.toolbar.historyOpen).toBe(false);
+    expect(controller.status.conflictNotice).toBeTruthy();
+    expect(controller.navigation.toolbar.historyOpen).toBe(true);
     expect(controller.history.historyEntries.map((entry) => entry.reason)).toEqual(["before_rollback", "before_restore"]);
   });
 

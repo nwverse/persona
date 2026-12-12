@@ -235,11 +235,12 @@ import {
 } from '../core/AssistantSearch';
 import type { RuntimeSessionSearchItem } from '../core/AssistantSearch';
 import {
+  arrangeHarmonyNavigationPages,
   buildNavigationPutPayload,
   emptySidebarPagesConfig,
   mergeNavigationRecord,
-  readSidebarPages,
-  serializeSidebarPagesForWire
+  readSidebarOmitted,
+  readSidebarPages
 } from '../core/SidebarNavigation';
 import type { NavigationPatchOptions, NavigationSyncStatus, SidebarPagesConfig } from '../core/SidebarNavigation';
 import { assistantWatchesEventMatchesManager } from '../core/AssistantWatches';
@@ -1220,14 +1221,16 @@ export class ClientModel {
   }
 
   acceptSidebarConfig(assistant: Record<string,Object>, confirmedEdit: boolean = false): void {
-    const existing = Wire.parse(this.sidebarConfig);
-    const payload = Wire.payload(['main','main_machine_id','leaders','background_supervisor','recent_task_chats'],
-      [Wire.text(assistant,'main'),Wire.text(assistant,'main_machine_id',Wire.text(assistant,'machine_id')),
-        Wire.strings(assistant,'leaders'),Wire.text(assistant,'background_supervisor'),Wire.bool(assistant,'recent_task_chats')]);
+    const payload = Wire.parse(this.sidebarConfig);
+    payload['main'] = Wire.text(assistant, 'main');
+    payload['main_machine_id'] = Wire.text(assistant, 'main_machine_id', Wire.text(assistant, 'machine_id'));
+    payload['leaders'] = Wire.strings(assistant, 'leaders');
+    payload['background_supervisor'] = Wire.text(assistant, 'background_supervisor');
+    payload['recent_task_chats'] = Wire.bool(assistant, 'recent_task_chats');
     for (const navKey of ['pages', 'hidden', 'hidden_pages', 'start', 'overview']) {
       if (Wire.has(assistant, navKey)) payload[navKey] = assistant[navKey];
-      else if (Wire.has(existing, navKey)) payload[navKey] = existing[navKey];
     }
+    if (Array.isArray(assistant['sidebar_omitted'])) payload['sidebar_omitted'] = readSidebarOmitted(assistant['sidebar_omitted']);
     const config = JSON.stringify(payload);
     if (this.sidebarConfig !== config) this.sidebarConfig = config;
     if (Wire.has(payload, 'start') && typeof payload['start'] === 'string') {
@@ -1242,14 +1245,14 @@ export class ClientModel {
     }
   }
   applyNavigationConfig(data: Record<string, Object>, fromServer: boolean = true): void {
-    if (fromServer && (this.navPendingUpload || this.navigationSaving)) return;
+    const pending = fromServer && (this.navPendingUpload || this.navigationSaving);
     const existing = Wire.parse(this.sidebarConfig);
-    const merged = mergeNavigationRecord(existing, data);
+    const merged = mergeNavigationRecord(existing, data, pending);
     const next = JSON.stringify(merged);
     if (this.sidebarConfig !== next) this.sidebarConfig = next;
     const nextStart = typeof merged['start'] === 'string' ? (merged['start'] as string) : '';
     if (nextStart !== this.startPageKey) this.startPageKey = nextStart;
-    if (fromServer) {
+    if (fromServer && !pending) {
       this.navAuthoritativeConfig = next;
       if (this.navigationSyncStatus !== 'readOnly') {
         this.navigationSyncStatus = 'synced';
@@ -1260,6 +1263,11 @@ export class ClientModel {
   sidebarPagesConfig(): SidebarPagesConfig {
     const parsed = Wire.parse(this.sidebarConfig);
     return readSidebarPages(parsed['pages']) || emptySidebarPagesConfig();
+  }
+  arrangedSidebarSpaces(available: string[]): string[] {
+    const config = Wire.parse(this.sidebarConfig);
+    return arrangeHarmonyNavigationPages(available, readSidebarPages(config['pages']),
+      parseHiddenHubPages(this.sidebarConfig), readSidebarOmitted(config['sidebar_omitted'])).shownSpaces;
   }
   isDirectoryChildOf(parent: ClientModel): boolean {
     return this.directoryParent === parent;
@@ -1272,17 +1280,14 @@ export class ClientModel {
       payload = buildNavigationPutPayload({
         pages: nextPages,
         start: options.start
-      });
+      }, Wire.parse(this.sidebarConfig));
     } catch (error) {
       this.navigationError = error instanceof Error ? error.message : 'failed';
       return false;
     }
     const previousConfig = this.sidebarConfig;
     const previousStart = this.startPageKey;
-    const localPatch: Record<string, Object> = {};
-    if (nextPages !== undefined) localPatch['pages'] = serializeSidebarPagesForWire(nextPages);
-    if (options.start !== undefined) localPatch['start'] = options.start;
-    this.applyNavigationConfig(localPatch, false);
+    this.applyNavigationConfig(payload, false);
     this.navigationError = '';
 
     if (this.demo) {
@@ -1309,6 +1314,7 @@ export class ClientModel {
       this.navPendingUpload = false;
       this.navPagesPendingUpload = false;
       this.navStartPendingUpload = false;
+      this.navigationSaving = false;
       this.applyNavigationConfig(response, true);
       this.publishNavigationToParent();
       return true;
@@ -3132,10 +3138,9 @@ export class ClientModel {
         }
       }
       else if (type === 'navigation') {
-        if (this.navPendingUpload || this.navigationSaving) return;
-        if (Wire.has(data, 'pages') || Wire.has(data, 'start') || Wire.has(data, 'overview') || Wire.has(data, 'hidden') || Wire.has(data, 'hidden_pages')) {
+        if (['sidebar_omitted', 'pages', 'start', 'overview', 'hidden', 'hidden_pages'].some((key: string) => Wire.has(data, key))) {
           this.applyNavigationConfig(data, true);
-        } else if (this.repository && !this.demo) {
+        } else if (this.repository && !this.demo && !this.navPendingUpload && !this.navigationSaving) {
           this.refreshNavigation(this.repository, this.generation, this.scope()).catch(() => {});
         }
       }
@@ -3552,7 +3557,7 @@ export class ClientModel {
         const patch: Record<string, Object> = buildNavigationPutPayload({
           pages: sendPages ? pages : undefined,
           start: this.navStartPendingUpload ? this.startPageKey : (this.startPageKey || undefined)
-        });
+        }, Wire.parse(this.sidebarConfig));
         const pushed = await repo.call('/api/v1/navigation', 'PUT', patch);
         if (!this.owns(generation, scope)) return;
         this.navPendingUpload = false;

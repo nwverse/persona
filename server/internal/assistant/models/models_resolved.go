@@ -592,9 +592,9 @@ func (c *Component) resolveBindingFacts(
 	}
 
 	effort := effective.Effort
-	if kind == "api" && !supportsEffort {
+	if noEffort || (kind == "api" && !supportsEffort) {
 		effort = ""
-	} else if effort == "" && !noEffort {
+	} else if effort == "" {
 		switch {
 		case effProvider != nil && effortAllowedForModel(effProvider.Effort, modelEfforts):
 			effort = effProvider.Effort

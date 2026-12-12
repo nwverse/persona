@@ -10,7 +10,7 @@ import {
   type WorkbenchManagementLink,
   type WorkbenchScene,
 } from "../interface-layout-catalog";
-import { resolveEffectiveScope, type TargetScopeMode } from "../interface-layout-model";
+import { COPY_TARGET_OPTIONS, resolveEffectiveScope, type TargetScopeMode } from "../interface-layout-model";
 import type { FeedFilter } from "./projection";
 
 export interface InterfaceLayoutPageProps {
@@ -34,20 +34,9 @@ export interface RegionPopoverState {
 type ToolbarMenu = "locate" | "scope" | "copy" | "history" | "restore";
 
 export function scopeLabelFor(scope: UIPlacementScope): string {
-  switch (scope) {
-    case "web:regular":
-      return t("settings-ui-layout.scope_web_regular");
-    case "web:compact":
-      return t("settings-ui-layout.scope_web_compact");
-    case "regular":
-      return t("settings-ui-layout.scope_all_regular");
-    case "compact":
-      return t("settings-ui-layout.scope_all_compact");
-    case "global":
-      return t("settings-ui-layout.scope_global");
-    default:
-      return scope;
-  }
+  const option = COPY_TARGET_OPTIONS.find((candidate) => candidate.scope === scope);
+  if (!option) return scope;
+  return option.sizeLabelKey ? `${t(option.labelKey)} · ${t(option.sizeLabelKey)}` : t(option.labelKey);
 }
 
 export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps) {

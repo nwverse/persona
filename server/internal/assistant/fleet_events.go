@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -572,6 +573,17 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return res
 			}
 			if rec, room, err := s.roomOf(ctx, machine, p.SessionID()); err == nil && room {
+				if meetingtools.IsAllowedWorkTool(p.Name()) {
+					return meetingtools.DispatchWorkTool(ctx, s.lang(ctx), p.Name(), p.Args(), withOutwardReader, s.toolKB, func(cctx context.Context, name string, args json.RawMessage) proto.ToolResult {
+						var res proto.ToolResult
+						params := map[string]any{"name": name, "args": args}
+						mcpWaitParams(cctx, params)
+						if err := s.appCall(cctx, assistantwire.AppPhone, assistantwire.PhoneCall, params, &res); err != nil {
+							return proto.TextResult(err.Error(), true)
+						}
+						return res
+					}, func(t string) string { return outwardText(true, t) })
+				}
 				return s.roomToolCall(ctx, rec, p.Name(), p.Args())
 			}
 			session := s.guestEffectiveSession(ctx, machine, p.SessionID())
