@@ -24,6 +24,17 @@ type SwitchAllConversationHost interface {
 	SwitchAllConversation(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
 }
 
+// FollowAcrossAgentsHost says whether assistant.follow_defaults_across_agents is on: a conversation whose defaults run
+// another kind of agent then follows them too, handed off on its next message. A host without it keeps it off.
+type FollowAcrossAgentsHost interface {
+	FollowAcrossAgents(ctx context.Context) bool
+}
+
+func (c *Component) followAcrossAgents(ctx context.Context) bool {
+	h, ok := c.host.(FollowAcrossAgentsHost)
+	return ok && h.FollowAcrossAgents(ctx)
+}
+
 func (c *Component) switchAllConversation(ctx context.Context, machine, sid string) (string, assistantwire.ModelConversationRole, string) {
 	if h, ok := c.host.(SwitchAllConversationHost); ok {
 		title, role, purpose := h.SwitchAllConversation(ctx, machine, sid)
@@ -68,11 +79,14 @@ func (c *Component) conversationPicks(e modelEvaluator, providers []ModelProvide
 }
 
 // planFollow lists the conversations follow_defaults makes follow the new defaults; one whose defaults run another
-// kind of agent keeps its own and is listed as skipped.
-func (s *switchAllPlan) planFollow() []assistantwire.ModelConversationPick {
+// kind of agent keeps its own and is listed as skipped, and a pinned direction lead is left alone (planPins).
+func (s *switchAllPlan) planFollow(pinned map[string]bool) []assistantwire.ModelConversationPick {
 	var follow []assistantwire.ModelConversationPick
 	for _, pick := range s.plan.next.c.conversationPicks(s.plan.next, s.plan.inputs.providers) {
-		if pick.OtherEngine {
+		if pinned[string(pick.SessionID)] {
+			continue // listed by planPins
+		}
+		if pick.OtherEngine && !s.plan.next.c.followAcrossAgents(s.plan.live.ctx) {
 			s.skip(assistantwire.ModelSwitchTargetKindConversation, string(pick.SessionID), pick.Title, assistantwire.ModelSwitchSkipCodeKeepsItsAgent, "")
 			continue
 		}

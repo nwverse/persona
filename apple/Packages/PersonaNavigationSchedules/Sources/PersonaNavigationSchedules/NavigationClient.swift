@@ -9,8 +9,8 @@ public enum NavigationFailure: Error, Equatable, Sendable {
 
 public enum NavigationSnapshot: Equatable, Sendable {
     /// Nil means the writable route exists and no arrangement has been stored.
-    case arrangement(NavigationArrangement?)
-    case visibilityOnly([NavigationPageID])
+    case arrangement(NavigationArrangement?, sidebarOmitted: [NavigationPageID]? = nil)
+    case visibilityOnly([NavigationPageID], sidebarOmitted: [NavigationPageID]? = nil)
     case unavailable
 }
 
@@ -57,21 +57,6 @@ public struct NavigationClient: Sendable {
         }
     }
 
-    private struct Envelope: Decodable {
-        struct Pages: Decodable {
-            let arrangement: NavigationArrangement
-            let isVisibilityOnly: Bool
-
-            init(from decoder: any Decoder) throws {
-                let fields = try decoder.container(keyedBy: NavigationArrangement.CodingKeys.self)
-                isVisibilityOnly = fields.contains(.hidden) && fields.allKeys.count == 1
-                arrangement = try NavigationArrangement(from: decoder)
-            }
-        }
-
-        let pages: Pages?
-    }
-
     private let transport: @Sendable (Request) async throws -> Response
 
     public init(transport: @escaping @Sendable (Request) async throws -> Response) {
@@ -83,8 +68,7 @@ public struct NavigationClient: Sendable {
     }
 
     public func write(_ arrangement: NavigationArrangement) async throws(NavigationFailure) -> NavigationSnapshot {
-        let result = try await send(.put, body: PagesUpdate(pages: arrangement))
-        return result == .arrangement(nil) ? .unavailable : result
+        try await send(.put, body: PagesUpdate(pages: arrangement))
     }
 
     private func send(_ method: Request.Method, body: PagesUpdate? = nil) async throws(NavigationFailure) -> NavigationSnapshot {
@@ -100,27 +84,34 @@ public struct NavigationClient: Sendable {
         guard (200..<300).contains(response.status) else { throw .httpStatus(response.status) }
         if method == .put, response.body.isEmpty { return .unavailable }
         do {
-            let pages = try JSONDecoder().decode(Envelope.self, from: response.body).pages
-            if let pages, pages.isVisibilityOnly { return .visibilityOnly(pages.arrangement.hidden) }
-            return .arrangement(pages?.arrangement)
+            let saved = try JSONDecoder().decode(NavigationPreferences.self, from: response.body)
+            if method == .put, saved.pages == nil { return .unavailable }
+            if let pages = saved.pages, saved.isVisibilityOnly {
+                return .visibilityOnly(pages.hidden, sidebarOmitted: saved.sidebarOmitted)
+            }
+            return .arrangement(saved.pages, sidebarOmitted: saved.sidebarOmitted)
         } catch {
             throw .invalidResponse
         }
     }
 }
 
-/// The pages portion of a live event is an invalidation. A delayed event can safely trigger a fresh GET.
+/// A change to either sidebar preference invalidates the snapshot. A delayed event can safely trigger a fresh GET.
 public struct NavigationEvent: Decodable, Sendable {
     public let invalidatesPages: Bool
     /// The frame carries `tabs` (#24479): the pinned pages changed on some device, so read them again.
     public let invalidatesTabs: Bool
 
-    private enum CodingKeys: String, CodingKey { case type, pages, tabs }
+    private enum CodingKeys: String, CodingKey {
+        case type, pages, tabs
+        case sidebarOmitted = "sidebar_omitted"
+    }
 
     public init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         let navigation = try fields.decodeIfPresent(String.self, forKey: .type) == "navigation"
-        invalidatesPages = try navigation && fields.contains(.pages) && !fields.decodeNil(forKey: .pages)
+        invalidatesPages = try navigation && (fields.contains(.sidebarOmitted)
+            || (fields.contains(.pages) && !fields.decodeNil(forKey: .pages)))
         invalidatesTabs = try navigation && fields.contains(.tabs) && !fields.decodeNil(forKey: .tabs)
     }
 }

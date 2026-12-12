@@ -1406,6 +1406,22 @@ private fun ChatPageBottomBar(
             draftSaveError = inputs.statusBindings.draftSaveError,
             activityInHeader = ctx.activityInHeader,
         )
+        ChatRunningSpeedRow(
+            key = ctx.key,
+            session = session,
+            renderStyle = renderStyle,
+            historyOnly = ctx.historyOnly,
+            readOnly = ctx.readOnly,
+            agentChat = ctx.agentChat,
+            machineOnline = ctx.pageRequests.machine?.online,
+            streaming = ctx.snapshot.streamingItemIds.isNotEmpty(),
+            connectionState = ctx.connection,
+            hubConnection = chrome.connection,
+            lastUserId = ctx.lastUserId,
+            items = ctx.viewSnapshot.items,
+            recordedTurnDurations = ctx.viewSnapshot.recordedTurnDurations,
+            turnDurationSeconds = ctx.viewSnapshot.turnDurationSeconds,
+        )
         val interactionFeedback = ctx.pageRequests.interactionFeedback.value
         AnimatedVisibility(interactionFeedback != null, exit = fadeOut()) {
             JNotice(interactionFeedback.orEmpty(), Modifier.padding(horizontal = Tokens.Space.m))

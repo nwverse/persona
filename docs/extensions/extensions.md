@@ -134,7 +134,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `mcp_servers` (version 1) | `mcp.` | `id` (`a-z0-9_-`, cannot be `persona` or the legacy server name), `title?` (≤ 40 characters, for the contribution switch), `command`, `env?`, `args?`, `requires?`, `allow?`, `deny?` | Declarative is enough; the command is installed on the computer that runs the assistant | One more MCP server for the Claude assistant (tool names `mcp__<id>__*`), see "MCP servers" below |
 | `mcp_tools` (version 1) | `mcp_tools.` | `id` (the tool's name, prefix rule), `description`, `input_schema`, `access` (`read`/`write`), `sensitivity?` (`normal`/`outward`/`high`), `agents?` | Process speaks the protocol | Assistant tools; see "Assistant tools (`mcp_tools`, #13401)" |
 | `prompt_sections` (version 1) | `prompt_sections.` | `id`, `files` (language → an `.md` file in the package; `zh-Hans` or `en` at least; each UTF-8 and at most 6 KB), `tools?` (names of this extension's `mcp_tools`); at most 3 sections | Declarative is enough; the files exist in the package and pass the install checks | Sections rendered into the main assistant directory's `CLAUDE.md` / `AGENTS.md` in the owner's language; see "Assistant prompt sections (`prompt_sections`, #13401)" |
-| `ui` (version 15) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
+| `ui` (version 16) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
 | `agent_sources` (version 1) | `agentsrc.` | `id` (`a-z0-9_-`, also the source segment of session ids `<id>:<sessionKey>`), `name`, `providers?` (`a-z0-9_`, e.g. `grok_bot`) | Process speaks the protocol, `on_startup` | Personal Agents on the Agents page (the hub has no sources of its own; all come from extensions), see "Personal Agent sources" below |
 | `channel` (version 1) | `channel.` | `id` (`^[a-z][a-z0-9_]{0,31}$`, cannot be 8 hex digits), `name`, `kind` (`im`), `connector?` (binding and status come from this connector of the same extension), `bind?` (`qr` / `code` / `fields`), `description?`, `capabilities` (receive images / files / voice, `format`, `max_text`, `asks`, `push`, `typing`, `progress`, `threads`) | Process speaks the protocol; `on_startup` when there is no `connector` | A channel for talking to Persona: the hub runs the shared pipeline (into the chat, tracking the turn, sending the answer back, questions), and the extension only talks to the IM; see [channels.md](channels.md) |
 | `events` (version 1) | `event.` | `id`, `subscribe` (a list of event names, see "Events") | Process speaks the protocol, `on_startup` | Only tells the extension what happened on the hub, see "Events" below |
@@ -3889,7 +3889,7 @@ Integrations and catalog cards.
 | `table` (UI version 3) | `columns: [{title, align?}]` (1–8 columns), `rows: [[text]]` (at most 100 rows), `caption?` | Table |
 | `empty` (UI version 3) | `title`, `detail?`, `icon?`, `button?: {title, action}` | Empty state |
 | `loading` (UI version 3) | `title?` | Loading |
-| `header` (UI version 4) | `title`, `subtitle?`, `badges?`, `facts?: [{label?, value, icon?}]`, `avatar?` | A detail page header, see "UI version 4" below |
+| `header` (UI version 4) | `title`, `subtitle?`, `badges?`, `facts?: [{label?, value, icon?}]`, `avatar?` or `thumbnail?` (UI version 16) | A detail page header with at most one picture. See [Header thumbnails](#ui-version-16-header-thumbnails) |
 | `breadcrumb` (UI version 4) | `crumbs: [{title, action?}]` | Breadcrumb bar |
 | `file_tree` (UI version 4) | `entries: [{path, kind?, status?, additions?, deletions?, comments?, badge?}]`, `selected?`, `action?`, `expand?` | File tree |
 | `code` (UI version 4) | `text`, `path?`, `language?`, `start_line?`, `highlight?`, `truncated?`, `load?` | The code of one file |
@@ -4189,7 +4189,7 @@ If you do not want to see an extension's entries and cards: disable the extensio
 
 ### Compatibility
 
-**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). The `ui` extension point reports version 15 in `hub.extension_points.ui` in `initialize`.
+**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). Version 16 adds [header thumbnails](#ui-version-16-header-thumbnails). The hub reports version 16 in `hub.extension_points.ui` in `initialize`.
 
 `progress.style` is an unversioned drawing hint: an app that does not recognize it keeps drawing a bar, so it needs no UI version bump or downgrade. Native stream does not accept this field.
 
@@ -4485,8 +4485,8 @@ A widget draws none of version 6 yet: the hub gives it what an app of version 5 
 ### Pictures through the hub (`ui.image`, #2301)
 
 A `ref` is the extension's own name for a picture (a camera, a map) that the app could not reach itself: the phone is often outside the home network,
-and loading it directly would mean giving the app the device's token. For an app of UI version 6 the hub writes, after `Fit`, next to every `ref`
-(`image.src`, `row.thumbnail`, avatars, `Tile.image`, in a view and in an action's `items`) a `path` of its own:
+and loading it directly would mean giving the app the device's token. From UI version 6 the hub writes, after `Fit`, next to every remaining `ref`
+(`image.src`, `row.thumbnail`, `header.thumbnail` from version 16, avatars, `Tile.image`, in a view and in an action's `items`) a `path` of its own:
 
 ```
 path  = /api/v1/extensions/{id}/-/image/{token}
@@ -4958,6 +4958,32 @@ A `code` component can follow the names in it the way an IDE does. The app sends
 **An older app or a native stream** (`downgrade13`, `server/internal/extension/ui_v13.go`): the hub leaves `navigate` out; the code is drawn as before. An extension that offers navigation draws the same choices another way too (an outline, a usages list, a search) for those apps.
 
 **The web** (`web/src/views/extensions/CodeViews.tsx`, keys and values in `web/src/lib/code-navigate.ts`) reads the click's position with `caretPositionFromPoint` (`caretRangeFromPoint` where that is missing) and the keys from the caret or selection in the code; the code's tooltip lists the keys. The Apple and Android apps still say `12`, so they get the code without it.
+
+## UI version 16: header thumbnails
+
+Use `header.thumbnail` for a cover, `header.avatar` for a person, or omit both. Supplying both is invalid even when the
+client cannot show the cover. The title and other details should make sense without a picture.
+
+```json
+{
+  "type": "header",
+  "title": "Field recordings",
+  "subtitle": "Sounds of the coast",
+  "thumbnail": {"ref": "coast-cover", "aspect": "wide"},
+  "badges": [{"text": "New"}],
+  "facts": [{"label": "Tracks", "value": "8"}]
+}
+```
+
+This is the same `Thumbnail` as `row.thumbnail` (`wire.Component.Thumbnail` in Go). `aspect` is optional: `wide` or
+`square`. Supply exactly one source: a credential-free HTTPS `url` or a `ref` served by `ui.image`. Only the hub writes
+`path`. The same [image checks, signed paths and cache](#pictures-through-the-hub-uiimage-2301) apply.
+
+Send the field only when the hub advertises `hub.extension_points.ui` ≥ 16. For `context.ui_version` 4–15, the hub
+removes the thumbnail from headers in views and in-place action results, leaving the title, subtitle, badges, facts
+and surrounding actions intact. Earlier rules still apply: versions 1–3 get text and a row per fact, and versions
+below 5 redraw instead of receiving replacement items. Native stream protocol 1 does not accept `header.thumbnail`.
+See [the complete view](../../schema/extension/examples/View.v16-header-thumbnail.json).
 
 ## System-level placements (#1858)
 

@@ -892,7 +892,7 @@ func TestHealthStartCannotSkipCanonicalPreparation(t *testing.T) {
 	if p := f.lastSend(t); p["cwd"] != want || sess.Space != SpaceHealth || sess.Cwd != want || len(*prepared) == 0 {
 		t.Fatalf("health start bypassed its directory/instructions: send=%v session=%+v prepared=%v", p, sess, *prepared)
 	}
-	if p := (*prepared)[len(*prepared)-1]; p["dir"] != s.healthRel() || p["md"] != s.healthClaudeMD(context.Background(), "server") {
+	if p := (*prepared)[len(*prepared)-1]; p["dir"] != s.healthRel() || p["md"] != s.healthPrompt(context.Background(), "server").Render() {
 		t.Fatalf("not the health preparation: %+v", p)
 	}
 }
@@ -1001,7 +1001,7 @@ func TestTaskExecutionHealthToolCreationKeepsSpaceDirectory(t *testing.T) {
 		t.Fatalf("health tasks created: %d", count)
 	}
 	for _, p := range *prepared {
-		if p["md"] != s.healthClaudeMD(context.Background(), p["machine"]) || strings.Contains(p["md"], "Main-space plugin marker") {
+		if p["md"] != s.healthPrompt(context.Background(), p["machine"]).Render() || strings.Contains(p["md"], "Main-space plugin marker") {
 			t.Fatalf("health inherited ordinary instructions: %+v", p)
 		}
 	}
