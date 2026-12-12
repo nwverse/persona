@@ -227,6 +227,19 @@ func (b *Book) Remember(ctx context.Context, st Store, logf func(string, ...any)
 	return alert
 }
 
+// Failed classifies a failed sync (FailureCode) and, when the class is terminal, records it (Remember) so restarts and
+// reconciliation do not re-run or re-report it. alert is false only for a terminal class already reported.
+func (b *Book) Failed(ctx context.Context, st Store, logf func(string, ...any), key string,
+	reply assistantwire.GoalSyncReply, callErr error, detail, generation, incarnation string) (code assistantwire.GoalSyncErrorCode, terminal, alert bool) {
+	code = FailureCode(reply, callErr)
+	terminal = assistantwire.TerminalGoalSyncCode(code)
+	alert = true
+	if terminal {
+		alert = b.Remember(ctx, st, logf, key, code, detail, generation, incarnation)
+	}
+	return code, terminal, alert
+}
+
 // Clear drops the record for a session after evidence it is usable again (a successful sync or a new task turn).
 func (b *Book) Clear(ctx context.Context, st Store, logf func(string, ...any), key string) {
 	b.mutate(ctx, st, logf, func(d doc) bool {

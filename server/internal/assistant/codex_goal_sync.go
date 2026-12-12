@@ -182,13 +182,7 @@ func (s *Service) goalSyncResult(ctx context.Context, t Todo, ref SessionRef, ge
 		detail = "the node did not apply the goal transition"
 	}
 	s.logf("task %s: Codex goal sync for %s failed once: %s", t.ID, ref.SessionID, detail)
-	code := codexgoal.FailureCode(reply, callErr)
-	terminal := assistantwire.TerminalGoalSyncCode(code)
-	alert := true
-	if terminal {
-		// Persist the terminal class so restarts and reconciliation do not re-run or re-report it.
-		alert = s.goalSync.terminal.Remember(ctx, s.store(), s.logf, codexgoal.Key(ref.MachineID, ref.SessionID), code, clip(detail, 500), generation, codexgoal.Incarnation(row))
-	}
+	code, terminal, alert := s.goalSync.terminal.Failed(ctx, s.store(), s.logf, codexgoal.Key(ref.MachineID, ref.SessionID), reply, callErr, clip(detail, 500), generation, codexgoal.Incarnation(row))
 	if s.goalSyncReportFailure != nil {
 		// Tests observe failures through this hook. The durable pre-send suppression is what keeps
 		// restart/reconcile re-entry from reaching here; alert marks a new terminal episode.

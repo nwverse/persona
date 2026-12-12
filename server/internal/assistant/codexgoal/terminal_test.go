@@ -152,3 +152,25 @@ func TestPruneKeepsTheNewestRecords(t *testing.T) {
 		}
 	}
 }
+
+func TestFailedRecordsOnlyTerminalClasses(t *testing.T) {
+	ctx, st, logf := context.Background(), &memStore{}, func(string, ...any) {}
+	var b Book
+	key := Key("box", "thread-1")
+	if code, terminal, alert := b.Failed(ctx, st, logf, key, assistantwire.GoalSyncReply{}, context.DeadlineExceeded, "timeout", "g1", ""); code != "" || terminal || !alert {
+		t.Fatalf("transient failure = %q %v %v, want unrecorded and alerted", code, terminal, alert)
+	}
+	if b.Suppressed(ctx, st, logf, key, "") {
+		t.Fatal("a transient failure was recorded")
+	}
+	finished := assistantwire.GoalSyncReply{Code: assistantwire.GoalSyncErrorTerminalFinished}
+	if code, terminal, alert := b.Failed(ctx, st, logf, key, finished, nil, "ended", "g1", ""); code != assistantwire.GoalSyncErrorTerminalFinished || !terminal || !alert {
+		t.Fatalf("first terminal failure = %q %v %v", code, terminal, alert)
+	}
+	if _, terminal, alert := b.Failed(ctx, st, logf, key, finished, nil, "ended", "g2", ""); !terminal || alert {
+		t.Fatal("the same terminal episode alerted twice")
+	}
+	if !b.Suppressed(ctx, st, logf, key, "") {
+		t.Fatal("a terminal failure was not recorded")
+	}
+}
