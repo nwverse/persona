@@ -361,9 +361,9 @@ Persona Core is a product on its own: a hub built without any module starts, ser
 
 For a legacy module moving to the public extension protocol, call `builtinext.RegisterStandard` once from its
 build-tagged file in `server/internal/modules/all`. Keep the program itself on the Go standard library and `sdk/go`
-only. Pass the subcommand, usage summary, `manifest.json` bytes (including its configuration schema and UI
-contributions) and program entry point to `builtinext.NewStandardExtension`. Use `WithLocales` for embedded translations
-keyed by language tag. The host replaces only the process
+only. Start with `builtinext.StandardExtension{}` and call `WithProgram` with the subcommand, usage summary and
+program entry point. Pass `WithPackage` the `manifest.json` bytes (including configuration schema and UI contributions)
+and embedded translations keyed by language tag, or `nil` for no translations. The host replaces only the process
 launch command with `personad <subcommand>`; the package command takes no extra arguments. No per-extension host
 code is needed. New features go directly to the marketplace.
 

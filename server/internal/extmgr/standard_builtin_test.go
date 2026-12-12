@@ -26,9 +26,10 @@ const standardID = "fixture-standard"
 const standardModule = "fixture-module"
 
 func standardFixture() builtinext.StandardExtension {
-	return builtinext.NewStandardExtension("run-fixture", "Run fixture", standard.Manifest, standard.Run,
-		builtinext.WithModule(standardModule), builtinext.EnabledByDefault(),
-		builtinext.WithLocales(map[string][]byte{"ja": []byte(`{"name":"Fixture JA","ui":{"home":"Home JA"}}`)}))
+	return builtinext.StandardExtension{}.
+		WithProgram("run-fixture", "Run fixture", standard.Run).
+		WithPackage(standard.Manifest, map[string][]byte{"ja": []byte(`{"name":"Fixture JA","ui":{"home":"Home JA"}}`)}).
+		WithModule(standardModule).EnabledByDefault()
 }
 
 func TestStandardBuiltinValidation(t *testing.T) {
@@ -39,17 +40,16 @@ func TestStandardBuiltinValidation(t *testing.T) {
 		{`"extension_protocol": 1`, `"extension_protocol": 99`}, {`"command": "fixture"`, `"command": "../fixture"`},
 	} {
 		manifest := bytes.Replace(standard.Manifest, []byte(invalid.old), []byte(invalid.replacement), 1)
-		desc := builtinext.NewStandardExtension("run-fixture", "", manifest, standard.Run)
+		desc := standardFixture().WithPackage(manifest, nil)
 		if err := manager.addStandardBuiltin(registry, desc); err == nil {
 			t.Errorf("accepted %s", invalid.replacement)
 		}
 	}
-	desc := builtinext.NewStandardExtension("run-fixture", "", standard.Manifest, standard.Run,
-		builtinext.WithLocales(map[string][]byte{"ja": []byte(`{"name":1}`)}))
+	desc := standardFixture().WithPackage(standard.Manifest, map[string][]byte{"ja": []byte(`{"name":1}`)})
 	if err := manager.addStandardBuiltin(registry, desc); err == nil || registry.Get(standardID) != nil {
 		t.Fatal("invalid translations left a partial registration")
 	}
-	desc = builtinext.NewStandardExtension("run-fixture", "", standard.Manifest, standard.Run, builtinext.AllowBuiltinHandoff(false))
+	desc = standardFixture().AllowBuiltinHandoff(false)
 	if err := manager.addStandardBuiltin(registry, desc); err != nil || registry.CanHandoffBuiltin(standardID) {
 		t.Fatalf("handoff opt-out: %v", err)
 	}
