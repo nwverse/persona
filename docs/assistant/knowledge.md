@@ -643,7 +643,9 @@ assistant's `kb_history_*` tools control it. It is **off by default**.
 - **Progress** (`Store.HistoryState` / `PutHistoryState`): one `history/state/<chat id>.json` per chat (mode, cursor, read and written counts, state `running` / `done` /
   `paused` / `error` / `unreadable`, last error, the anchor filter's state, the position windows read), written atomically after every page; a crash between writing a page and
   saving its state rereads the page, which adds nothing. A temporary failure (pacing) is `paused`, a chat the source refuses `error`, and a conversation the account left or
-  that was dissolved `unreadable`: skipped for good, not a failure. Search, lists and cleanup ignore `history/`; forgetting a source removes its chats' states.
+  that was dissolved `unreadable`: skipped for good, not a failure. A page that answers `deferred` (a range unavailable in the source's current read mode) makes the chat
+  `deferred`: its cursor, positions and filter are kept, it is not done, and it leaves the active queue until the source's reported `history_fill` changes or
+  `kb_history_resume` is called with `requeue_deferred: true`. Search, lists and cleanup ignore `history/`; forgetting a source removes its chats' states.
 - Page sizes are not exact (around a position a source may return more than asked for), so readers go on from the returned cursor or position, never from a count.
 
 #### When it runs
@@ -743,18 +745,21 @@ under way starts over when the selection widens it (what was written stays; a pa
 #### Pacing
 
 One request is in flight at any time, the driver's and the tools' alike (a shared mutex); a stop never cancels it (its context ends only on its own timeout). Every wait is
-drawn afresh, and the chat order is shuffled each run; after 20–200 pages (drawn) the driver moves to another chat. Two generic profiles, per source (`profile`):
+drawn afresh, and the chat order is shuffled each run; after 20–200 pages (drawn) the driver moves to another chat. Three generic profiles, per source (`profile`):
 
-| | `standard` | `careful` (the default) |
-| --- | --- | --- |
-| Between calls | 3–8 s, uniform | 2–6 s skewed to the short end, 5% of the time 10–20 s |
-| Batch, then a rest | 50–150 calls, 2–10 min | 40–120 calls, 3–15 min |
-| Long rest | none | 30–90 min every 2–4 h |
-| Quiet periods | none | 1–2 a day of 1–3 h, drawn afresh each day (user's zone) |
-| Between images | 3–8 s | 6–15 s |
+| | `standard` | `careful` (the default) | `local` |
+| --- | --- | --- | --- |
+| Between calls | 3–8 s, uniform | 2–6 s skewed to the short end, 5% of the time 10–20 s | 0.4–1.5 s |
+| Batch, then a rest | 50–150 calls, 2–10 min | 40–120 calls, 3–15 min | 100–300 calls, 15–60 s |
+| Long rest | none | 30–90 min every 2–4 h | none |
+| Quiet periods | none | 1–2 a day of 1–3 h, drawn afresh each day (user's zone) | none |
+| Between images | 3–8 s | 6–15 s | 1–3 s |
 
-Every value can be overridden per source (`kb.history` in `docs/operations/config.md`). Images are each a call of their own (`connectors.archive_media`); a source that
-hands an image over in chunks paces those itself (the hub returns the whole image).
+`local` is for an explicitly local-only read that does not call a remote rate-limited API. An empty `profile` automatically uses it when the source reports
+`history_fill: "local"`; an explicit `standard`, `careful` or `local` always wins. STOP, `pace.stop` and the source's disk gate keep their highest priority in every
+profile. Every value can be overridden per source (`kb.history` in `docs/operations/config.md`). Images are each a call of their own (`connectors.archive_media`); a source that
+hands an image over in chunks paces those itself (the hub returns the whole image). Set `media: false` on a source to skip history attachment fetches entirely; omitted or
+`true` keeps downloading them when the connector offers media.
 
 **Slowness**: each method's baseline is the median of a day's first 20 calls (images apart from pages), recomputed daily. A call is slow above max(3 × baseline, 2 s). A
 page, list or anchor search is very slow above 5 s whatever its baseline (well under the 8 s a source's main-queue timeout trips at, so a source that is slow from the start
@@ -777,6 +782,7 @@ first call and goes on at that pace, so a redeploy during a `retry_after` neithe
 | `not_ready` right after a call of ours went through (nothing but the interval between) | Stop (`not_ready_after_call`): the call may have caused it |
 | A pause that would pass 2 hours since the last call that went through | Stop |
 | `unreadable`, or `not_found` / `gone` | Chat `unreadable`, skipped; not a failure |
+| `deferred` / `deferred_reason` | Chat `deferred`, cursor and position state kept, not done and out of the active queue; retried after a read-mode change or `requeue_deferred` |
 | A refused query (`connectorwire.ErrQuery`), `forbidden`, `permission_denied`, `not_member` | Chat `error`, never retried |
 | `pace.stop`, a timeout of any kind, a closed connection, any other code, an error without one | Stop |
 | Two very slow calls within 30 minutes | Stop |
@@ -803,9 +809,11 @@ configuration" is `kb.history.enabled: false`: it stops the run before its next 
 - `history/log-YYYY-MM-DD.jsonl` (the user's zone): one line per call `{at, source, method, chat, ms, result, n, pace}` and per event (`start`, `backup`, `takeover`, `rest`,
   `slow`, `pause`, `stop`, `resume`, `done`, `end`) with its reason's `code` and `args`. `chat` is the first 12 hex digits of HMAC-SHA256 over source and chat id with
   `history/log.key`; never a message's text, a name or a chat id. Errors are logged by code only, and the owner's words given to `kb_history_stop` are not logged at all.
-- `history/status.json`: per source, the state (`running`, `resting`, `quiet`, `paused`, `stopped`, `done`, `idle`, `unavailable`), when a rest ends, the last call (with
-  its chat hash), the last slowdown, pause and stop with their reasons, the slow start (`slow_pending`, then `slow_until`) and the pacer's state (`pace`). `kb_history_status`
-  reads it with the plans and chat states.
+- `history/status.json`: per source, the state (`running`, `resting`, `quiet`, `paused`, `stopped`, `deferred`, `done`, `idle`, `unavailable`), when a rest ends, the last call (with
+  its chat hash), the last slowdown, pause and stop with their reasons, the slow start (`slow_pending`, then `slow_until`), the last reported `history_fill`, source totals
+  (`read`, `written`, `deferred`, `deferred_chats`) and a `chats` map keyed by knowledge-base chat id with each conversation's state, `read`, `written`, `deferred` count and
+  deferral reason, and the pacer's state (`pace`). `kb_history_status` reads it with the plans and chat states and prints the same totals; by default it names the deferred
+  conversations with their counts, and `chats: true` lists every conversation.
 
 #### Backups
 
@@ -820,9 +828,9 @@ start. Then only the newest three are kept: the oldest by the time in the name a
 | Tool | What it does |
 | --- | --- |
 | `kb_history_plan` | Without `set` or `back_days`: refreshes the plan from the source's list (not while the import runs, is stopped, or is in a rest or pause) and lists it by what the selection reads (whole / only the owner's messages and mentions / not read), largest first, compact for a phone, with ids and per-item settings. The list call is treated as the driver's: the chat turn ending does not cancel it, and a timeout, a closed connection or an unknown code stops the whole import (STOP, a push). With `{"source", "set": [{"chat": "<id or exact name>", "read", "store", "days"} \| {"chat", "reset": true}], "back_days": <days or null>}`: changes the selection's per-item settings and the source's `back_days`, all or nothing (a name two chats share is refused with their ids, one no chat has gets close names); a change that reads more takes the approval back |
-| `kb_history_status` | Per source: state, approval, chats done / to go / paused / in error / unreadable with messages read and written, calls and messages in the last hour, last slowdown, pause and stop, last call |
+| `kb_history_status` | Per source: state, approval, chats done / to go / paused / deferred / in error / unreadable with messages read and written and deferred page counts, calls and messages in the last hour, last slowdown, pause and stop, last call; deferred chat counts by default, every chat's counts with `chats: true` |
 | `kb_history_stop` | Writes `STOP` (with a reason) and logs it |
-| `kb_history_resume` | `{"source", "slow"}`: approves the plan as the selection reads it now (the fingerprint), removes `STOP`, and with `slow` holds the slowest pace for the first two hours |
+| `kb_history_resume` | `{"source", "slow", "requeue_deferred"}`: approves the plan as the selection reads it now (the fingerprint), removes `STOP`, with `slow` holds the slowest pace for the first two hours, and with `requeue_deferred` puts deferred chats back at their preserved cursors |
 
 The flow the tool descriptions ask for: list the plan, show it, apply the owner's exceptions, show the result, and call `kb_history_resume` only when the owner says to start.
 Replies go through `server/internal/i18n/locales/*/assistant-kb_history.json`; with `kb.history` off the tools say so and ask no connector anything. In the health space only

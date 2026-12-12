@@ -66,6 +66,7 @@ type historyDriver struct {
 	key         []byte
 	zone        *time.Location
 	source      string
+	sourceCfg   assistantwire.KBHistorySource
 	info        assistantwire.ArchiveSource
 	pacer       *historyPacer
 	pausedSince time.Time

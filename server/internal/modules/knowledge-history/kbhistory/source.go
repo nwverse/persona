@@ -40,9 +40,39 @@ func (d *historyDriver) historyBlock(src assistantwire.KBHistorySource, info *as
 		return "widened", p
 	}
 	if d.finished(src.Name, p, info, e, sel, ret) {
+		if d.hasDeferred(src.Name, p, sel, ret) {
+			if info != nil && d.deferredReleaseDue(src.Name, info) {
+				return "", p
+			}
+			return "deferred", p
+		}
 		return "done", p
 	}
 	return "", p
+}
+
+// deferredReleaseDue says whether waiting conversations should be tried again now: a person asked for it, or the
+// source reports a read mode different from the one recorded when they were deferred. With no mode reported there
+// is nothing to compare; an explicit requeue still works.
+func (d *historyDriver) deferredReleaseDue(source string, info *assistantwire.ArchiveSource) bool {
+	st := ReadStatus(d.data)[source]
+	if st.RequeueDeferred {
+		return true
+	}
+	if info == nil || info.HistoryFill == "" || st.HistoryFill == "" {
+		return false
+	}
+	return st.HistoryFill != info.HistoryFill
+}
+
+// hasDeferred: at least one chat of the plan is waiting in the deferred state for what it reads now.
+func (d *historyDriver) hasDeferred(source string, p *Plan, sel *kb.Selection, ret kb.Retention) bool {
+	for _, r := range planReading(*p, sel, ret) {
+		if historyChatDeferred(d.data, kb.ChatID(r.chat.FiledAs, r.chat.ID), r.need) {
+			return true
+		}
+	}
+	return false
 }
 
 // finished: every chat the selection reads is done, in error or unreadable, for what it reads now; and for a source
@@ -50,7 +80,8 @@ func (d *historyDriver) historyBlock(src assistantwire.KBHistorySource, info *as
 func (d *historyDriver) finished(source string, p *Plan, info *assistantwire.ArchiveSource, e *kb.Engine, sel *kb.Selection, ret kb.Retention) bool {
 	personal := false
 	for _, r := range planReading(*p, sel, ret) {
-		if !historyChatDone(d.data, kb.ChatID(r.chat.FiledAs, r.chat.ID), r.need) {
+		if !historyChatDone(d.data, kb.ChatID(r.chat.FiledAs, r.chat.ID), r.need) &&
+			!historyChatDeferred(d.data, kb.ChatID(r.chat.FiledAs, r.chat.ID), r.need) {
 			return false
 		}
 		personal = personal || !r.need.Whole
@@ -73,6 +104,14 @@ func historyChatDone(data, chatID string, need kb.ReadPlan) bool {
 	var hs kb.HistoryState
 	ok, err := ReadJSONFile(StatePathFor(data, chatID), &hs)
 	return err == nil && ok && hs.Finished() && Covers(hs.Plan, need)
+}
+
+// historyChatDeferred: the chat is waiting in the deferred state under a plan that covers need. A selection that
+// now reads more starts it again instead of leaving it deferred under the narrower read.
+func historyChatDeferred(data, chatID string, need kb.ReadPlan) bool {
+	var hs kb.HistoryState
+	ok, err := ReadJSONFile(StatePathFor(data, chatID), &hs)
+	return err == nil && ok && hs.State == kb.HistoryDeferred && Covers(hs.Plan, need)
 }
 
 // Covers: a read under plan covers need (nil plan: a state from before plans were kept, covering nothing).
@@ -135,7 +174,7 @@ func (d *historyDriver) runOnce(ctx context.Context) error {
 			d.source = ""
 			continue
 		}
-		if why == "" || why == "done" {
+		if why == "" || why == "done" || why == "deferred" {
 			approved = append(approved, src)
 		}
 	}
@@ -263,13 +302,31 @@ type historyWork struct {
 
 func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHistorySource, info assistantwire.ArchiveSource) error {
 	d.source, d.info, d.halted, d.pausedSince, d.lastOK = src.Name, info, nil, time.Time{}, false
+	d.sourceCfg = src
 	name := src.Name
 	d.running.Store(&name)
 	status := d.status(src.Name)
+	// A changed read mode releases every conversation deferred under the old one. A manual requeue is consumed
+	// once here; per-chat modes are also compared below when the source reports them on the state itself.
+	fillChanged := info.HistoryFill != "" && status.HistoryFill != "" && status.HistoryFill != info.HistoryFill
+	requeueAll := status.RequeueDeferred || fillChanged
+	if info.HistoryFill == "" && status.HistoryFill != "" {
+		// Keep the last page-reported mode for pace selection and for the state written by this run.
+		info.HistoryFill = status.HistoryFill
+		d.info.HistoryFill = status.HistoryFill
+	}
+	if info.HistoryFill != "" || status.RequeueDeferred {
+		d.setStatus(src.Name, func(st *SourceStatus) {
+			if info.HistoryFill != "" {
+				st.HistoryFill = info.HistoryFill
+			}
+			st.RequeueDeferred = false
+		})
+	}
 	// The pace goes on where it was: a rest or pause that is not over yet is waited out first, whatever stopped the
 	// process meanwhile, and how slowly it reads, what it watches for and today's quiet periods carry over.
 	now := d.now()
-	d.pacer = newHistoryPacer(PaceFor(src), d.rng, d.zone, now, status.SlowUntil)
+	d.pacer = newHistoryPacer(historyPaceForSource(src, info.HistoryFill), d.rng, d.zone, now, status.SlowUntil)
 	d.pacer.slowPending = status.SlowPending
 	if ps := status.Pace; ps != nil {
 		d.pacer.restore(*ps, now)
@@ -305,13 +362,35 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 	}
 	sel, ret := Selection(e)
 	var work []historyWork
+	mirror := map[string]historyChatStatus{}
 	for _, r := range planReading(*p, sel, ret) {
 		w := historyWork{chat: r.chat, id: kb.ChatID(r.chat.FiledAs, r.chat.ID), need: r.need}
-		if historyChatDone(d.data, w.id, w.need) {
+		st, err := d.loadState(e, w)
+		if err != nil {
+			return halt(true, "state_unreadable", "chat", historyHash(d.key, w.chat.FiledAs, w.chat.ID))
+		}
+		if st.Finished() {
+			mirror[w.id] = chatProgress(st)
 			continue
 		}
+		if st.State == kb.HistoryDeferred {
+			release := requeueAll || info.HistoryFill != "" && st.DeferredFill != "" && st.DeferredFill != info.HistoryFill
+			if !release {
+				mirror[w.id] = chatProgress(st)
+				continue
+			}
+			// Try again from the preserved cursor and position state. The deferred count and reason history stay
+			// visible in the counters; only the waiting marker is cleared.
+			st.State, st.LastError = kb.HistoryRunning, ""
+			st.DeferredReason, st.DeferredFill = "", ""
+			if err := d.saveState(ctx, e, w, &st); err != nil {
+				return err
+			}
+		}
 		work = append(work, w)
+		mirror[w.id] = chatProgress(st)
 	}
+	d.replaceChatProgress(mirror)
 	d.rng.Shuffle(len(work), func(i, j int) { work[i], work[j] = work[j], work[i] })
 	for i := 0; len(work) > 0; {
 		i %= len(work)
@@ -338,9 +417,20 @@ func (d *historyDriver) runSource(ctx context.Context, src assistantwire.KBHisto
 		}
 		i++
 	}
+	if n := d.status(src.Name).DeferredChats; n > 0 {
+		d.log(LogLine{Event: "deferred", historyReason: NewReason("deferred", "chats", strconv.Itoa(n))})
+		d.setStatus(src.Name, func(st *SourceStatus) { st.State = "deferred"; st.Until = time.Time{} })
+		return nil
+	}
 	d.log(LogLine{Event: "done"})
 	d.setStatus(src.Name, func(st *SourceStatus) { st.State = "done" })
 	return nil
+}
+
+// chatProgress is the status.json view of a chat state.
+func chatProgress(st kb.HistoryState) historyChatStatus {
+	return historyChatStatus{State: OrText(st.State, "pending"), Read: st.Read, Written: st.Written, Deferred: st.Deferred,
+		Reason: st.DeferredReason, UpdatedAt: st.UpdatedAt}
 }
 
 // chatNeed is the plan's chat and what the selection reads of it now; false when the plan no longer has it.

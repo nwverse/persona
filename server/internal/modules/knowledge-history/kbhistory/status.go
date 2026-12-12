@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/kb"
 )
 
 // ---- the log and the status ----
@@ -37,6 +39,44 @@ type SourceStatus struct {
 	SlowPending bool      `json:"slow_pending,omitempty"`
 	// Pace is the pacer's state, so a restart goes on at the same pace (kbhistory/pace.go).
 	Pace *historyPaceState `json:"pace,omitempty"`
+	// HistoryFill is the read mode last reported by the source. A different value releases conversations deferred
+	// under the previous mode.
+	HistoryFill string `json:"history_fill,omitempty"`
+	// RequeueDeferred is set by kb_history_resume with requeue_deferred until the next run consumes it.
+	RequeueDeferred bool `json:"requeue_deferred,omitempty"`
+	// Read, Written and Deferred are the totals over Chats. Deferred counts deferred pages; DeferredChats is the
+	// number currently waiting in the deferred state.
+	Read          int `json:"read,omitempty"`
+	Written       int `json:"written,omitempty"`
+	Deferred      int `json:"deferred,omitempty"`
+	DeferredChats int `json:"deferred_chats,omitempty"`
+	// Chats is each conversation's progress, keyed by the knowledge-base chat id. It is the reconciliation view;
+	// the authoritative resume state remains history/state/<chat>.json.
+	Chats map[string]historyChatStatus `json:"chats,omitempty"`
+}
+
+// historyChatStatus is one conversation's line in status.json. Cursor and filter state stay in the chat's state
+// file: this is the countable progress a person reconciles.
+type historyChatStatus struct {
+	State     string    `json:"state"`
+	Read      int       `json:"read"`
+	Written   int       `json:"written"`
+	Deferred  int       `json:"deferred,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
+}
+
+// recomputeTotals folds Chats into the source-level counters.
+func (st *SourceStatus) recomputeTotals() {
+	st.Read, st.Written, st.Deferred, st.DeferredChats = 0, 0, 0, 0
+	for _, c := range st.Chats {
+		st.Read += c.Read
+		st.Written += c.Written
+		st.Deferred += c.Deferred
+		if c.State == kb.HistoryDeferred {
+			st.DeferredChats++
+		}
+	}
 }
 
 type Event struct {
@@ -89,6 +129,37 @@ func (d *historyDriver) setStatus(source string, f func(*SourceStatus)) {
 		return
 	}
 	UpdateStatus(d.data, source, f)
+}
+
+// recordChatProgress mirrors a saved chat state into status.json. It is best effort, like every status update: the
+// state file, not this mirror, decides where the import resumes.
+func (d *historyDriver) recordChatProgress(id string, st kb.HistoryState) {
+	if d.source == "" || id == "" {
+		return
+	}
+	fill := d.info.HistoryFill
+	d.setStatus(d.source, func(ss *SourceStatus) {
+		if fill != "" {
+			ss.HistoryFill = fill
+		}
+		if ss.Chats == nil {
+			ss.Chats = map[string]historyChatStatus{}
+		}
+		ss.Chats[id] = historyChatStatus{State: st.State, Read: st.Read, Written: st.Written, Deferred: st.Deferred,
+			Reason: st.DeferredReason, UpdatedAt: st.UpdatedAt}
+		ss.recomputeTotals()
+	})
+}
+
+// replaceChatProgress rebuilds the per-chat mirror from the plan's state files and recomputes the totals.
+func (d *historyDriver) replaceChatProgress(chats map[string]historyChatStatus) {
+	if d.source == "" {
+		return
+	}
+	d.setStatus(d.source, func(ss *SourceStatus) {
+		ss.Chats = chats
+		ss.recomputeTotals()
+	})
 }
 
 func OrText(s, d string) string {

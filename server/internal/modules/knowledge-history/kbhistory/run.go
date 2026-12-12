@@ -42,6 +42,11 @@ func (d *historyDriver) step(ctx context.Context, w historyWork) (bool, error) {
 	if st.Finished() {
 		return true, nil
 	}
+	if st.State == kb.HistoryDeferred {
+		// Waiting for another read mode or an explicit requeue: never read this chat again in the active queue.
+		// The scheduler removes it until source.go queues it again with its cursor intact.
+		return true, nil
+	}
 	switch {
 	case w.need.Whole:
 		return d.stepBackwards(ctx, e, w, &st)
@@ -76,7 +81,8 @@ func (d *historyDriver) loadState(e *kb.Engine, w historyWork) (kb.HistoryState,
 	}
 	mode := historyMode(w.need)
 	if !ok || !Covers(st.Plan, w.need) {
-		st = kb.HistoryState{Source: w.chat.FiledAs, Mode: mode, State: kb.HistoryRunning, Read: st.Read, Written: st.Written}
+		st = kb.HistoryState{Source: w.chat.FiledAs, Mode: mode, State: kb.HistoryRunning, Read: st.Read, Written: st.Written,
+			Deferred: st.Deferred}
 	}
 	if !st.Finished() {
 		need := w.need
@@ -94,6 +100,7 @@ func (d *historyDriver) saveState(ctx context.Context, e *kb.Engine, w historyWo
 	if err := e.Store.PutHistoryState(w.id, *st); err != nil {
 		return failed(ctx, "state_save_failed", err)
 	}
+	d.recordChatProgress(w.id, *st)
 	return nil
 }
 
@@ -209,6 +216,14 @@ func (d *historyDriver) page(ctx context.Context, w historyWork, q connectorwire
 	c, err := d.call(ctx, "history", w.chat.FiledAs, w.chat.ID, false, func(cctx context.Context) (int, string, string, error) {
 		p, err := d.src.Page(cctx, d.source, q)
 		page = p
+		if p.Fill != "" {
+			if d.info.HistoryFill != "" && p.Fill != d.info.HistoryFill {
+				// A page-reported mode changed while other chats were still reading. Let the next scheduler round
+				// release the chats deferred under the old mode; do not mutate this run's work queue mid-flight.
+				d.setStatus(d.source, func(st *SourceStatus) { st.RequeueDeferred = true })
+			}
+			d.info.HistoryFill = p.Fill
+		}
 		return len(p.Messages), pageResult(p), paceText(p.Pace), err
 	})
 	return page, c, err
@@ -220,6 +235,8 @@ func pageResult(p connectorwire.HistoryPage) string {
 		return "paced"
 	case p.Unreadable:
 		return "unreadable"
+	case p.Deferred:
+		return "deferred"
 	}
 	return "ok"
 }
@@ -263,7 +280,20 @@ func (d *historyDriver) answered(ctx context.Context, e *kb.Engine, w historyWor
 	if page.Unreadable {
 		return d.outcome(ctx, e, w, st, c, historyUnreadable, "unreadable", unreadable)
 	}
+	if page.Deferred {
+		return d.outcome(ctx, e, w, st, c, historyDeferred, historyDeferredCode(page.DeferredReason), nil)
+	}
 	return false, false, nil
+}
+
+// historyDeferredCode is the stable reason kept in the chat state and shown in status. An empty or overlong source
+// value falls back to a generic code; it is never used as free-form log text.
+func historyDeferredCode(reason string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return "deferred"
+	}
+	return textfmt.Clip(reason, 80)
 }
 
 // historySourceStop is the stop a source asked for (Pace.Stop), with its own words.
@@ -303,6 +333,14 @@ func (d *historyDriver) outcome(ctx context.Context, e *kb.Engine, w historyWork
 			}
 		}
 		st.State, st.LastError = kb.HistoryUnreadable, ""
+	case historyDeferred:
+		// Keep Cursor, Positions, Filter and the counters exactly as they were: the next read starts at the same
+		// place once the source can serve it. Done is false; returning done true only removes it from this run's
+		// active work queue.
+		st.State, st.LastError = kb.HistoryDeferred, code
+		st.Deferred++
+		st.DeferredReason = code
+		st.DeferredFill = d.info.HistoryFill
 	default:
 		st.State, st.LastError = kb.HistoryError, code
 	}
@@ -320,6 +358,12 @@ func (d *historyDriver) pauseWait(code string) time.Duration {
 		return time.Duration(n)*time.Millisecond + time.Duration((5+25*d.rng.Float64())*float64(time.Second))
 	}
 	return historyTransientWait + time.Duration(d.rng.Float64()*float64(historyTransientWait))
+}
+
+// mediaEnabled says whether this source's history imports may fetch attachments. The connector must offer media,
+// and kb.history.sources.<source>.media may explicitly turn it off; omitted keeps the existing behavior.
+func (d *historyDriver) mediaEnabled() bool {
+	return d.info.Media && (d.sourceCfg.Media == nil || *d.sourceCfg.Media)
 }
 
 // write writes msgs of the chat (WriteHistory, with the source's images when it hands them over). When an image's
@@ -341,7 +385,7 @@ func (d *historyDriver) write(ctx context.Context, e *kb.Engine, w historyWork, 
 		view := sel.HistoryView(d.source)
 		opt.Selection = &view
 	}
-	if d.info.Media {
+	if d.mediaEnabled() {
 		// The staging key must use the chat's filing source, the same identity the download closure stores and
 		// loads under (w.chat.FiledAs can differ from the connector's d.source for a chat filed under one of the
 		// connector's ArchiveSources, #26643 ARK P3); fall back to the connector source for hand-built work.

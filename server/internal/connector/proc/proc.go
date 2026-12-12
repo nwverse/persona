@@ -168,6 +168,11 @@ func (c *Conn) Manifest() connector.Manifest {
 	if len(c.cfg.Manifest.Capabilities) > 0 {
 		m := c.cfg.Manifest
 		m.Proxy = true
+		if m.HistoryFill == "" { // a runtime mode the program reports at init is not a declared capability
+			c.mu.Lock()
+			m.HistoryFill = c.man.HistoryFill
+			c.mu.Unlock()
+		}
 		return m
 	}
 	c.mu.Lock()

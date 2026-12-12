@@ -12,18 +12,22 @@ import (
 
 // How fast the history import reads a source (docs/assistant/knowledge.md "History import", "Pacing"): every wait is
 // drawn afresh so nothing about it is regular, calls come in batches with rests between them, and a source that
-// slows down is read more slowly in turn. Two generic profiles, chosen per source in kb.history.sources:
+// slows down is read more slowly in turn. Three generic profiles, chosen per source in kb.history.sources:
 //
 //   - standard: 3–8 s between calls, a 2–10 minute rest every 50–150 calls (and whatever retry_after a source asks).
 //   - careful (the default): 2–6 s skewed to the short end with an occasional 10–20 s, batches of 40–120 calls,
 //     3–15 minute rests, a 30–90 minute rest every 2–4 hours, one or two quiet periods of 1–3 hours a day drawn
 //     afresh each day, and 6–15 s between images.
+//   - local: a faster read for a source that explicitly reports a local-only mode and therefore does not call a
+//     remote rate-limited API: 0.4–1.5 s between calls, short rests after larger batches, no long rest or quiet
+//     period. STOP, source pace hints and the disk gate still apply unchanged.
 //
-// Both move to another chat every 20–200 pages. Only one request is ever in flight.
+// Both standard and careful move to another chat every 20–200 pages. Only one request is ever in flight.
 
 const (
 	historyProfileStandard = "standard"
 	historyProfileCareful  = "careful"
+	historyProfileLocal    = "local"
 
 	historySlowFloor = 2 * time.Second // a call is slow above max(3 × its baseline, this)
 	// VerySlow: a call is very slow above this, whatever its baseline (kept well under the 8 s a
@@ -67,6 +71,10 @@ func historyProfile(name string) historyPace {
 		return historyPace{Profile: name, Interval: historyRange(3, 8), Skew: 1, Batch: historyRange(50, 150), Rest: historyRange(2, 10),
 			SwitchPages: historyRange(20, 200), ImageInterval: historyRange(3, 8), PageLimit: historyPageLimit}
 	}
+	if name == historyProfileLocal {
+		return historyPace{Profile: name, Interval: historyRange(0.4, 1.5), Skew: 1.5, Batch: historyRange(100, 300), Rest: historyRange(0.25, 1),
+			SwitchPages: historyRange(20, 200), ImageInterval: historyRange(1, 3), PageLimit: historyPageLimit}
+	}
 	return historyPace{Profile: historyProfileCareful, Interval: historyRange(2, 6), Skew: 2, LongInterval: historyRange(10, 20), LongChance: 0.05,
 		Batch: historyRange(40, 120), Rest: historyRange(3, 15), LongRestEvery: historyRange(2, 4), LongRest: historyRange(30, 90), QuietPerDay: historyRange(1, 2), QuietHours: historyRange(1, 3),
 		SwitchPages: historyRange(20, 200), ImageInterval: historyRange(6, 15), PageLimit: historyPageLimit}
@@ -74,10 +82,18 @@ func historyProfile(name string) historyPace {
 
 func historyRange(a, b float64) assistantwire.KBRange { return assistantwire.KBRange{a, b} }
 
+// historyPaceForSource chooses the effective profile: an explicit setting wins, while an unconfigured source that
+// reports a local-only read mode gets the faster local profile.
+func historyPaceForSource(src assistantwire.KBHistorySource, fill string) historyPace {
+	if src.Profile == "" && fill == "local" {
+		src.Profile = historyProfileLocal
+	}
+	return PaceFor(src)
+}
+
 // PaceFor is src's profile with its overrides.
 func PaceFor(src assistantwire.KBHistorySource) historyPace {
-	p := historyProfile(src.Profile)
-	set := func(dst *assistantwire.KBRange, v *assistantwire.KBRange) {
+	p := historyProfile(src.Profile)	set := func(dst *assistantwire.KBRange, v *assistantwire.KBRange) {
 		if v != nil {
 			*dst = *v
 		}
