@@ -19,6 +19,19 @@ final class MockTransport: HubTransporting {
 }
 
 final class HubClientTests: XCTestCase {
+    func testSidebarOmissionsOnlyReadEntryPreferences() async throws {
+        let transport = MockTransport([
+            (200, #"{"pages":{"hidden":["todos"]},"sidebar_omitted":["settings","inbox"]}"#),
+            (200, #"{"pages":{"hidden":["inbox"]}}"#),
+        ])
+        let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
+        let omitted = try await client.sidebarOmissions()
+        XCTAssertEqual(omitted, ["inbox"])
+        XCTAssertEqual(transport.requests.first?.url?.path, "/api/v1/navigation")
+        let legacy = try await client.sidebarOmissions()
+        XCTAssertEqual(legacy, [])
+    }
+
     func testPlacementReadUsesThePublicRouteAndOptsIntoInvalidations() async throws {
         let transport = MockTransport([(503, #"{"code":"assistant_offline"}"#)])
         let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)

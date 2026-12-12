@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -1500,7 +1501,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 			return nil, nil, errOwnerResultNeedsReview
 		}
 		d.notice.At = now
-		item := db.FeedRow(*d.notice)
+		item := feedwindow.FeedRowOfItem(*d.notice)
 		notice = &item
 	}
 	if persisted {
@@ -1557,12 +1558,12 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 	}
 	if notice != nil && !persisted {
 		s.tasks.mu.Lock()
-		s.tasks.feed[notice.Conversation] = append(s.tasks.feed[notice.Conversation], FeedItem(*notice))
+		s.tasks.feed[notice.Conversation] = append(s.tasks.feed[notice.Conversation], feedwindow.FeedItemOfRow(*notice))
 		s.tasks.mu.Unlock()
 	}
 	return &row, func() {
 		if notice != nil {
-			s.broadcastFeedItem(ctx, notice.Conversation, FeedItem(*notice))
+			s.broadcastFeedItem(ctx, notice.Conversation, feedwindow.FeedItemOfRow(*notice))
 		}
 		s.todoRowSet(ctx, doneKeys)
 		if before.failedStart() {

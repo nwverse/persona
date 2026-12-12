@@ -10,14 +10,11 @@ import (
 )
 
 // The strength-training uploads' side of the root package (#7891, internal/assistant/workouts): the component on each
-// use, the Host it reaches the rest of the assistant through, and the routes' name service.go calls.
+// use, whose route service.go's New binds, and the Host it reaches the rest of the assistant through.
 
 // workouts is the Service's workout uploads (internal/assistant/workouts). It holds no state, so each use makes it on
 // the Service, a Service a test builds as a literal too.
 func (s *Service) workouts() *workouts.Component { return workouts.New(workoutsHost{s, s, s}) }
-
-// workoutRoutes serves the workout upload's route (service.go).
-func (s *Service) workoutRoutes() { s.workouts().Routes() }
 
 // workoutsHost is the workout uploads' Host: the Service it forwards to, held in a field (platform_host.go says why).
 type workoutsHost struct {

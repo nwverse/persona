@@ -453,6 +453,9 @@ func (s *Service) allOwnSettings() []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.claude_interactive", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.claudeInteractive(ctx)), nil },
 			set: s.setClaudeInteractive},
+		{Setting: settings.ManagerEntry("assistant.follow_defaults_across_agents", getSet),
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.followAcrossAgents(ctx)), nil },
+			set: s.setFollowAcrossAgents},
 		{Setting: settings.ManagerEntry("assistant.load_all_tools", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.loadAllTools(ctx)), nil },
 			set: s.setLoadAllTools},
@@ -1895,6 +1898,13 @@ func (s *Service) setClaudeInteractive(ctx context.Context, v json.RawMessage) (
 		"assistant.claude_interactive is %v from each conversation's next start on.")
 }
 
+func (s *Service) setFollowAcrossAgents(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setBoolSetting(ctx, v, s.followAcrossAgents, "assistant.follow_defaults_across_agents is unchanged", func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool.change_follow_defaults_across_agents", i18n.Args{"before": before, "after": after})
+	}, func(v *Settings) **bool { return &v.FollowDefaultsAcrossAgents },
+		"assistant.follow_defaults_across_agents is %v from each conversation's next message on.")
+}
+
 func (s *Service) setAgentTasks(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return s.setBoolSetting(ctx, v, s.agentTasks, "assistant.agent_tasks is unchanged", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_agent_tasks", i18n.Args{"before": before, "after": after})
@@ -2210,11 +2220,11 @@ func (s *Service) setTodosV2AutoSeen(ctx context.Context, v json.RawMessage) (*o
 			}
 			s.settingsChanged(ctx)
 			s.todosChanged(ctx)
-			return fmt.Sprintf("%s is %s (applies when todos_v2 is enabled).", todosV2AutoSeenSettingKey, mode), nil
+			return fmt.Sprintf("%s is %s.", todosV2AutoSeenSettingKey, mode), nil
 		},
 		reversible: s.settingsReversible(ctx, before, mode, func(v Settings) any { return v.TodosV2AutoSeen },
 			func(v *Settings) error { v.TodosV2AutoSeen = mode; return nil },
-			fmt.Sprintf("%s is %s (applies when todos_v2 is enabled).", todosV2AutoSeenSettingKey, mode), s.todosChanged),
+			fmt.Sprintf("%s is %s.", todosV2AutoSeenSettingKey, mode), s.todosChanged),
 	}, nil
 }
 
@@ -2241,11 +2251,11 @@ func (s *Service) setTodosV2PendingReviewSLAHours(ctx context.Context, v json.Ra
 			}
 			s.settingsChanged(ctx)
 			s.todosChanged(ctx)
-			return fmt.Sprintf("%s is %d (applies when todos_v2 is enabled).", todosV2PendingReviewSLASettingKey, next), nil
+			return fmt.Sprintf("%s is %d.", todosV2PendingReviewSLASettingKey, next), nil
 		},
 		reversible: s.settingsReversible(ctx, before, next, func(v Settings) any { return v.TodosV2PendingReviewSLAHours },
 			func(v *Settings) error { v.TodosV2PendingReviewSLAHours = &next; return nil },
-			fmt.Sprintf("%s is %d (applies when todos_v2 is enabled).", todosV2PendingReviewSLASettingKey, next), s.todosChanged),
+			fmt.Sprintf("%s is %d.", todosV2PendingReviewSLASettingKey, next), s.todosChanged),
 	}, nil
 }
 
@@ -2272,11 +2282,11 @@ func (s *Service) setTodosV2CanWaitSLAHours(ctx context.Context, v json.RawMessa
 			}
 			s.settingsChanged(ctx)
 			s.todosChanged(ctx)
-			return fmt.Sprintf("%s is %d (applies when todos_v2 is enabled).", todosV2CanWaitSLASettingKey, next), nil
+			return fmt.Sprintf("%s is %d.", todosV2CanWaitSLASettingKey, next), nil
 		},
 		reversible: s.settingsReversible(ctx, before, next, func(v Settings) any { return v.TodosV2CanWaitSLAHours },
 			func(v *Settings) error { v.TodosV2CanWaitSLAHours = &next; return nil },
-			fmt.Sprintf("%s is %d (applies when todos_v2 is enabled).", todosV2CanWaitSLASettingKey, next), s.todosChanged),
+			fmt.Sprintf("%s is %d.", todosV2CanWaitSLASettingKey, next), s.todosChanged),
 	}, nil
 }
 
@@ -2335,11 +2345,11 @@ func (s *Service) setTodosV2FoldChildren(ctx context.Context, v json.RawMessage)
 			}
 			s.settingsChanged(ctx)
 			s.todosChanged(ctx)
-			return fmt.Sprintf("%s is %v (applies when todos_v2 is enabled).", todosV2FoldChildrenSettingKey, on), nil
+			return fmt.Sprintf("%s is %v.", todosV2FoldChildrenSettingKey, on), nil
 		},
 		reversible: s.settingsReversible(ctx, before, on, func(v Settings) any { return v.TodosV2FoldChildren },
 			func(v *Settings) error { v.TodosV2FoldChildren = &on; return nil },
-			fmt.Sprintf("%s is %v (applies when todos_v2 is enabled).", todosV2FoldChildrenSettingKey, on), s.todosChanged),
+			fmt.Sprintf("%s is %v.", todosV2FoldChildrenSettingKey, on), s.todosChanged),
 	}, nil
 }
 
@@ -2377,11 +2387,11 @@ func (s *Service) setTodosV2QuietHours(ctx context.Context, v json.RawMessage) (
 			}
 			s.settingsChanged(ctx)
 			s.todosChanged(ctx)
-			return fmt.Sprintf("%s is %s (applies when todos_v2 is enabled).", todosV2QuietHoursSettingKey, display(next)), nil
+			return fmt.Sprintf("%s is %s.", todosV2QuietHoursSettingKey, display(next)), nil
 		},
 		reversible: s.settingsReversible(ctx, before, next, func(v Settings) any { return v.TodosV2QuietHours },
 			func(v *Settings) error { v.TodosV2QuietHours = next; return nil },
-			fmt.Sprintf("%s is %s (applies when todos_v2 is enabled).", todosV2QuietHoursSettingKey, display(next)), s.todosChanged),
+			fmt.Sprintf("%s is %s.", todosV2QuietHoursSettingKey, display(next)), s.todosChanged),
 	}, nil
 }
 
@@ -2404,7 +2414,7 @@ func (s *Service) setTodosV2DigestWindowMinutes(ctx context.Context, v json.RawM
 		}
 		s.settingsChanged(ctx)
 		s.todosChanged(ctx)
-		return fmt.Sprintf("%s is %d (applies when todos_v2 is enabled).", todosV2DigestWindowMinutesSettingKey, next), nil
+		return fmt.Sprintf("%s is %d.", todosV2DigestWindowMinutesSettingKey, next), nil
 	}
 	return &ownChange{
 		cardText: func(l i18n.Lang) string {

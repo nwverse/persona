@@ -289,8 +289,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		ToolSurfaceKey: {
 			Title: i18n.T(i18n.Default, "assistant-capabilities.tool_surface_title"),
-			About: "use the compact tool catalog in the main conversation; owner approval is required and an explicit manager.json value takes precedence",
-			Value: `"legacy" (default) or "compact"; get reports the configured and effective modes`,
+			About: "load common Assistant tools first in the main chat and direction chats. Owner approval is required. An explicit manager.json value takes precedence",
+			Value: `"legacy" (default) or "compact". Get reports the configured and effective modes`,
 		},
 		"assistant.max_rework_rounds": {
 			Title: "Maximum rework rounds",
@@ -506,6 +506,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Either way, a message the user sends into a round they did not start (supervision, a scheduled task or follow-up, another " +
 				"conversation's message, a task's notice) preempts that round at once. " +
 				"Applies from the next message",
+			Value: "true or false",
+		},
+		"assistant.follow_defaults_across_agents": {
+			Title: "Hand conversations off when the defaults move to another kind of agent",
+			About: "off (the default): a conversation that follows the defaults keeps its own agent when they move to another kind of " +
+				"agent (Claude Code and Codex, say). on: it is handed off to the defaults' launcher on its next message, through the " +
+				"conversation switch, with that message as the new agent's first turn. It never interrupts a turn, a queue or another " +
+				"switch; a handoff that fails waits 30 minutes before the same launcher is tried again. Applies from each " +
+				"conversation's next message",
 			Value: "true or false",
 		},
 		"assistant.claude_interactive": {
@@ -868,33 +877,33 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: "true or false",
 		},
 		"assistant.todos_v2_auto_seen": {
-			Title: "Auto-clear unseen badge on completed tasks (todos_v2)",
-			About: "controls whether autonomously completed to-dos auto-clear unseen badges under todos_v2=true: all_autonomous (default), subtasks (part_of children only), or off; no effect when todos_v2 is off",
+			Title: "Auto-clear unseen badge on completed tasks",
+			About: "controls whether autonomously completed to-dos auto-clear unseen badges: all_autonomous (default), subtasks (part_of children only), or off",
 			Value: "off, subtasks or all_autonomous",
 		},
 		"assistant.todos_v2_pending_review_sla_hours": {
-			Title: "Pending review quiet SLA hours (todos_v2)",
-			About: "how many hours pending_review tasks stay quiet in Working under todos_v2=true before escalating to Needs you: 0 (off, immediate Needs you), 12, 24 (default), or 48; no effect when todos_v2 is off",
+			Title: "Pending review quiet SLA hours",
+			About: "how many hours pending_review tasks stay quiet in Working before escalating to Needs you: 0 (off, immediate Needs you), 12, 24 (default), or 48",
 			Value: "0, 12, 24 or 48",
 		},
 		"assistant.todos_v2_can_wait_sla_hours": {
-			Title: "Can-wait decision aging SLA hours (todos_v2)",
-			About: "how many hours non-critical can_wait decisions wait under todos_v2=true before aging into Needs you: 0 (off, never auto-escalate), 24, 48 (default), or 72; no effect when todos_v2 is off",
+			Title: "Can-wait decision aging SLA hours",
+			About: "how many hours non-critical can_wait decisions wait before aging into Needs you: 0 (off, never auto-escalate), 24, 48 (default), or 72",
 			Value: "0, 24, 48 or 72",
 		},
 		"assistant.todos_v2_fold_children": {
-			Title: "Fold child tasks under parent goals (todos_v2)",
-			About: "on (default): non-urgent child tasks fold under their top-level parent goal in todos_v2 board projection; off: show child tasks flat; no effect when todos_v2 is off",
+			Title: "Fold child tasks under parent goals",
+			About: "on (default): non-urgent child tasks fold under their top-level parent goal on the board; off: show child tasks flat",
 			Value: "true or false",
 		},
 		"assistant.todos_v2_quiet_hours": {
-			Title: "Quiet hours for routine notifications (todos_v2)",
-			About: "optional 24-hour local-time quiet window (HH:MM-HH:MM, e.g. 22:00-08:00 or 13:00-15:00) under todos_v2=true during which routine non-card, non-P0, non-notify_user pushes downgrade to LevelP2; empty string disables quiet hours (default); P0, cards, approvals, and notify_user are never muted; no effect when todos_v2 is off",
+			Title: "Quiet hours for routine notifications",
+			About: "optional 24-hour local-time quiet window (HH:MM-HH:MM, e.g. 22:00-08:00 or 13:00-15:00) during which routine non-card, non-P0, non-notify_user pushes downgrade to LevelP2; empty string disables quiet hours (default); P0, cards, approvals, and notify_user are never muted",
 			Value: `"" (off) or "HH:MM-HH:MM"`,
 		},
 		"assistant.todos_v2_digest_window_minutes": {
-			Title: "Routine notification digest window in minutes (todos_v2)",
-			About: "optional burst-coalescing window in minutes under todos_v2=true: 0 (off, default), 30, 60, or 120; follow-up routine non-card, non-P0, non-notify_user pushes for the same session/direction within the window downgrade to LevelP2; P0, cards, approvals, and notify_user are never muted; no effect when todos_v2 is off",
+			Title: "Routine notification digest window in minutes",
+			About: "optional burst-coalescing window in minutes: 0 (off, default), 30, 60, or 120; follow-up routine non-card, non-P0, non-notify_user pushes for the same session/direction within the window downgrade to LevelP2; P0, cards, approvals, and notify_user are never muted",
 			Value: "0, 30, 60 or 120",
 		},
 		"assistant.memory_extension_standing_bytes": {
@@ -1039,6 +1048,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.chat_reply_relay_muted_chats":        "title_chat_reply_relay_muted_chats",
 	"assistant.interject_background":                "title_interject_background",
 	"assistant.claude_interactive":                  "title_claude_interactive",
+	"assistant.follow_defaults_across_agents":       "title_follow_defaults_across_agents",
 	"assistant.agent_tasks":                         "title_agent_tasks",
 	"assistant.wait_until":                          "title_wait_until",
 	"assistant.space_local_review_enabled":          "title_space_local_review",

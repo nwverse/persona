@@ -67,7 +67,6 @@ func (s *Service) ensureDeliveryEvidence(ctx context.Context, t Todo, binding, e
 	return deliveryverify.Bind(report, binding)
 }
 
-// keepTaskCheck keeps c unless a new turn started meanwhile (taskWorking clears the check).
 func (s *Service) keepTaskCheck(ctx context.Context, t Todo, work time.Time, c taskDoneCheck) {
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()

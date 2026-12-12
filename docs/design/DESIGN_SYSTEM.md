@@ -3698,6 +3698,28 @@ quiet line in the detail with the local return time and **Show now**. The labels
 a task waiting on someone or something else, and a quiet task with no recent progress. The Web draws the same store
 receipt in To-dos and Tasks, with English, Simplified Chinese and Japanese copy.
 
+### Tasks page panes (web, #30043)
+
+For people following work they handed to Agents, a wide Tasks page shows the task tree, the task's detail and the
+task's conversation side by side, so reading and answering the Agent needs no trip to another page
+([behavior](../web/web.md#tasks-page-panes)).
+
+- **Pane toggle.** Each pane folds with a toggle at the edge of the pane beside it, the tree's own button
+  (`.tasks-rail-toggle-btn`, `aria-pressed` while folded): the chat icon at the right end of the detail's header for the
+  conversation, the file icon at the left end of the conversation's header for the detail. A folded conversation's
+  toggle carries a status dot (`--mark-dot-sm`, the Agents list's `--status-needs` / `--status-working` /
+  `--status-unread`), and its label says the state for screen readers. The last open pane offers no toggle for itself.
+- **Session pane.** The conversation is the session page's chat, header included; the page's toggles go at the start of
+  its header (`PanelChrome.lead`), and with the detail folded a one-line **Task name ›** above the title says what it
+  belongs to (`PanelChrome.eyebrow`, `--text-submeta`, `--ink-3`). With no Agent the pane keeps a header of the chat
+  header's height and shows the subtasks' rows (the task side panel's) or the empty state with the detail's hand-off.
+  The row the pane shows is marked in the detail's Agents list.
+- **Room.** The detail folds first when both do not fit; that is never written back as the owner's choice. Phones keep
+  one pane.
+- **Row hover card.** Task rows take the sidebar's session hover card treatment (fine pointer, half a second, the
+  `nav-preview` radius and shadow, no `title` attribute): the primary Agent's state chip, three lines of its latest
+  words and computer · Agent · time. A row of a task no Agent worked on shows none.
+
 ### Smart Categories on Web To-dos
 
 Smart Categories (#21001) serve people organizing to-dos that span several areas of their life. An empty category list
@@ -4017,6 +4039,7 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 | Icons | SF Symbols | custom strokes | Phosphor, by meaning (`spec/icons/meanings.json`) | web has no map |
 | Text size setting | Small/Standard/Large | same ratios | none | missing on Android |
 | Sidebar session preview | Long-press menu | Fine-pointer hover card (#15342) | Preview in the action sheet | platform-specific disclosure |
+| Task and its conversation side by side | Outside scope of #30043 | Three panes on wide windows, task row hover card (#30043) | Outside scope of #30043 | Web layout |
 | Composer references | Picker results use each client's existing composer | Inline references at the caret (#15409) | Picker results use each client's existing composer | platform-specific editing |
 | Chat question rail | Outside scope of #15813 | Dense scroll track and on-demand preview and jump | Outside scope of #15813 | Web interaction |
 | Extension page setup | Outside scope of #16553 | Missing settings and a link to that installation's settings on a direct page visit | Outside scope of #16553 | Web deep-link recovery |

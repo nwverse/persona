@@ -537,7 +537,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	var labsSeenChanged bool
 	var leadersReordered bool
 	var beforeTodoSettings Settings
-	var save func(context.Context, Store, Settings) error
+	var save settingsWriter
 	if in.TodosV2DigestWindowMinutes != nil && s.store() != nil {
 		save = saveSettingsWithAttentionDigest
 	}
@@ -829,6 +829,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.ClaudeInteractive != nil {
 			v.ClaudeInteractive = in.ClaudeInteractive
+		}
+		if in.FollowDefaultsAcrossAgents != nil {
+			v.FollowDefaultsAcrossAgents = in.FollowDefaultsAcrossAgents
 		}
 		if in.OwnerReplyApproval != nil {
 			v.OwnerReplyApproval = in.OwnerReplyApproval

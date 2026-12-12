@@ -202,14 +202,21 @@ func TestCapabilityUsageWindowsScenesAndRecommendations(t *testing.T) {
 		}
 	}
 	all := get("?window=30d")
-	if all.Totals.CallsTotal != 11 || all.Scene != "all" || all.LoadingScene != "main" || all.EagerContextBytes != seven.EagerContextBytes {
-		t.Fatalf("30-day all-scenes summary = %+v", all)
+	if all.Totals.CallsTotal != 11 || all.Scene != "all" || all.LoadingScene != "all" ||
+		all.EagerContextBytes != 0 || all.RecommendedBudgetBytes != 0 || all.BudgetProjection != nil {
+		t.Fatalf("30-day all-scenes aggregate = %+v", all)
 	}
-	if cli := item(all, assistantwire.CapabilityCLITool, "Bash"); cli.Source != "cli" || cli.CallsTotal != 1 || cli.CallsDirect != 1 || cli.AvgDurationMS != 4 || cli.Visibility != "" {
+	if move := item(all, assistantwire.CapabilityTool, "inbox_move"); move.CallsTotal != 7 || move.EffectiveState != assistantwire.CapabilityStateAggregate ||
+		move.DefaultState != assistantwire.CapabilityStateAggregate || move.Recommendation != assistantwire.CapabilityRecommendNone ||
+		move.PinOverride != assistantwire.CapabilityPinDefault {
+		t.Fatalf("aggregate tool summary = %+v", move)
+	}
+	if cli := item(all, assistantwire.CapabilityCLITool, "Bash"); cli.Source != "cli" || cli.CallsTotal != 1 || cli.CallsDirect != 1 || cli.AvgDurationMS != 4 ||
+		cli.Visibility != "" || cli.EffectiveState != assistantwire.CapabilityStateAggregate {
 		t.Fatalf("native CLI tool usage = %+v", cli)
 	}
 	for _, kind := range []assistantwire.CapabilityUsageKind{assistantwire.CapabilityMCPServer, assistantwire.CapabilitySkill} {
-		if got := item(all, kind, "example"); got.CallsTotal != 1 || got.EffectiveState != assistantwire.CapabilityStateExcluded {
+		if got := item(all, kind, "example"); got.CallsTotal != 1 || got.EffectiveState != assistantwire.CapabilityStateAggregate {
 			t.Fatalf("passively recorded %s = %+v", kind, got)
 		}
 	}
@@ -217,11 +224,23 @@ func TestCapabilityUsageWindowsScenesAndRecommendations(t *testing.T) {
 		t.Fatalf("PUT pinning returned %d %s", w.Code, w.Body)
 	}
 	overridden := get("?scene=all")
-	if row := item(overridden, assistantwire.CapabilityTool, "ask_user"); row.DefaultState != assistantwire.CapabilityStateEager || row.EffectiveState != assistantwire.CapabilityStateFolded {
-		t.Fatalf("manual fold of a default eager tool = %+v", row)
+	if row := item(overridden, assistantwire.CapabilityTool, "ask_user"); row.DefaultState != assistantwire.CapabilityStateAggregate ||
+		row.EffectiveState != assistantwire.CapabilityStateAggregate || row.PinOverride != assistantwire.CapabilityPinDefault ||
+		row.Recommendation != assistantwire.CapabilityRecommendNone {
+		t.Fatalf("aggregate view fabricated a single-scene pin state = %+v", row)
 	}
-	if row := item(overridden, assistantwire.CapabilityTool, "inbox_move"); row.DefaultState != assistantwire.CapabilityStateFolded || row.EffectiveState != assistantwire.CapabilityStateEager {
-		t.Fatalf("manual pin of a default folded tool = %+v", row)
+	if row := item(overridden, assistantwire.CapabilityTool, "inbox_move"); row.DefaultState != assistantwire.CapabilityStateAggregate ||
+		row.EffectiveState != assistantwire.CapabilityStateAggregate || row.PinOverride != assistantwire.CapabilityPinDefault {
+		t.Fatalf("aggregate view fabricated a single-scene pin state = %+v", row)
+	}
+	// A row for a tool that is no longer registered must not become a zero-call ghost entry.
+	ghost := New("owner", func() Database { return store }, t.Errorf)
+	ghost.Record(assistantwire.CapabilityTool, "retired_tool", toolfold.SceneMain, true, false, 0, now)
+	ghost.flush(true)
+	if rows := get("?scene=main").Items; slices.ContainsFunc(rows, func(row assistantwire.CapabilityUsageEntry) bool {
+		return row.Kind == assistantwire.CapabilityTool && row.Name == "retired_tool"
+	}) {
+		t.Fatal("a retired tool row polluted the catalog")
 	}
 	for _, query := range []string{"?window=14d", "?scene=guest"} {
 		if w := apiRequest(mux, http.MethodGet, assistantwire.CapabilityUsagePath+query, ""); w.Code != http.StatusBadRequest {

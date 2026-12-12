@@ -7,9 +7,13 @@ description: Use for complex delegation, reviews, repository bindings or issue/P
 
 ## Quick dispatch
 
-For a routine single task, call `task_dispatch` if available. Otherwise use `task_plan` with one item and include
-`role` and `why`. Supply `title`, `prompt`, `readonly`, and `user_requested` in either tool. Add `goal` for read-only
-work or `done_when` for writable work.
+In the main chat or a direction chat, call `task_dispatch` if available for a routine single task. Use `todo_id`
+when the schema offers it to reuse a to-do you opened or supervise that has no live Agent. If the tool or a
+needed field is missing, find `task_plan` and use one item with `role` and `why`. Supply `title`, `prompt`,
+`readonly`, and `user_requested`. Add `goal` for read-only work or `done_when` for writable work.
+
+Find the full `task_plan` for splits, continuations, approval gates or other advanced options. Use
+`schedule_routine` for recurring work if `schedule_followup` has no `every` field.
 
 Read-only work defaults to no workspace. Writable repo work defaults to an isolated branch when the checkout is busy.
 Use `workspace: "new"` to request isolation.

@@ -2,6 +2,8 @@
 
 Use `task_plan(tasks, supervisor?, wait_seconds?)` within Persona's approval and supervision flow. If planning is unavailable or refused, report the blocker and keep the request pending.
 
+When the matter is unclear, call `task_plan` with the proposed tasks and `preview_parents: true`. The receipt lists possible matter roots and their evidence. Check scope before dispatch. Use `continues` and `continues_why` for the original delivery, `part_of` for a new separately accepted delivery under the same matter, and `after` only for a prerequisite. For independent work, leave `part_of` unset. If the duplicate guard finds separate work with a shared reference, explain the scope difference using `distinct_from`. Dispatch with a second call that omits `preview_parents`.
+
 ## Before planning
 
 - Check machines, existing Agents and the owner's preferences. Use the owner's repository URL or path when given, and resolve `machine` and `cwd` separately from bindings.
@@ -53,7 +55,7 @@ Use `task_plan(tasks, supervisor?, wait_seconds?)` within Persona's approval and
 
 ## Overlap, continuations and pieces
 
-{{if .TasksKernel}}Find tasks with `task_list(query?)` and check the matching ID with `task_get`. {{end}}For legacy to-dos, use `todo_get(id)` or `todo_list(query?)`, omitting `with_agents` when looking for unassigned items.
+{{if .TasksKernel}}Find tasks with `task_list(query?)` and check the matching ID with `task_get`. {{else}}Find items with `todo_list(query?)` and inspect them with `todo_get(id)`. {{end}}
 
 - Use separate tasks for independent deliverables. For overlap or scope changes with a live Agent, use `task_scope`, then `agent_send` (this restarts `user_check`).
 - `distinct_from` (new tasks only) explains each conflicting open to-do (`todo_id` plus a nonblank `reason`, kept in the brief). It needs separate scope or independent validation; "not deployed yet" or new requirements do not count.

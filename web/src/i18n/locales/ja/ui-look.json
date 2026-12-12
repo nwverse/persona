@@ -144,5 +144,7 @@
   "sidebar_conversation_tree_preview_recent": "週末のハイキング計画",
   "sidebar_conversation_tree_preview_plain": "図書館に行く",
   "sidebar_conversation_tree_preview_task": "集合時間を決める",
-  "sidebar_conversation_tree_preview_agent": "天気予報を確認する"
+  "sidebar_conversation_tree_preview_agent": "天気予報を確認する",
+  "assistant_token_speed": "アシスタント会話で生成速度 (TPS) を表示",
+  "assistant_token_speed_hint": "Persona 会話の入力欄の上にリアルタイムおよび直近ターンの生成速度（tok/s）を表示し、クリックで速度の詳細を確認できます。Agent セッションでは常に表示されます。このブラウザにのみ保存されます。"
 }

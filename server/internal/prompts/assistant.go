@@ -168,18 +168,6 @@ func RenderAssistantHealthClaudeMD(d AssistantHealthClaudeMD) string {
 	return render("assistant/health_claude_md", d)
 }
 
-// Render is RenderAssistantHealthClaudeMD(d): the full form, as nodes without the persona-views skill use it.
-func (d AssistantHealthClaudeMD) Render() string { return RenderAssistantHealthClaudeMD(d) }
-
-// RenderAssistantHealthClaudeMDVariants renders the Health space's full CLAUDE.md and its views-guide variant, which
-// the node uses in place of the full one only once the persona-views skill is ready in the Health directory.
-func RenderAssistantHealthClaudeMDVariants(d AssistantHealthClaudeMD) (full, views string) {
-	d.ViewsSkill = false
-	full = RenderAssistantHealthClaudeMD(d)
-	d.ViewsSkill = true
-	return full, RenderAssistantHealthClaudeMD(d)
-}
-
 // AssistantGuestClaudeMD is a guest conversation's CLAUDE.md (docs/assistant/assistant.md ("Guest conversations")).
 type AssistantGuestClaudeMD struct {
 	Owner     string // An empty name uses the generic user label.
@@ -353,12 +341,6 @@ type SnapshotTask struct {
 	OriginID, OriginTitle, OriginLink string
 	// SupervisedElsewhere marks a task supervised by another conversation, shown read-only in the main overview.
 	SupervisedElsewhere bool
-}
-
-// SnapshotAfter describes a to-do's prerequisite wait when no Agent is attached.
-type SnapshotAfter struct {
-	Ready                  bool
-	Cancelled, StartFailed int
 }
 
 // SnapshotOwner is whose a task in the snapshot is, never rendered: the conversation that handed it out (its todo's
@@ -1022,11 +1004,6 @@ type SupervisePrerequisite struct {
 	Title     string
 	Reason    string // "done", "pr_merged", "user_check", "cancelled", "start_failed", or empty while unresolved
 	MergedPRs []string
-}
-
-// NeedsAttention reports a terminal outcome that leaves the dependency blocked.
-func (p SupervisePrerequisite) NeedsAttention() bool {
-	return p.Reason == ParentCloseoutOutcomeCancelled || p.Reason == ParentCloseoutOutcomeStartFailed
 }
 
 // SuperviseLastReview is a task's last task_review as a Fresh supervision message repeats it: the verdict, when (local
