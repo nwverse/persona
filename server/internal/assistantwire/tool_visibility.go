@@ -134,7 +134,7 @@ type MCPToolsQuery struct {
 	ToolSet         string            `json:"tool_set,omitempty"`
 	LeaderOnly      bool              `json:"leader_only,omitempty"`
 	WithSOTASurface bool              `json:"with_sota_surface,omitempty"`
-	// WithSOTASurfaceScene opts into scene-aware selection. Older peers get only the compact main surface.
+	// WithSOTASurfaceScene opts into scene-aware selection and the expanded compact dispatch schema.
 	WithSOTASurfaceScene bool              `json:"with_sota_surface_scene,omitempty"`
 	SOTAClient           *SOTAClientBudget `json:"sota_client,omitempty"`
 	WithVisibility       bool              `json:"with_visibility,omitempty"`

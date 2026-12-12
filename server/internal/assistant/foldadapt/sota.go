@@ -10,14 +10,18 @@ import (
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
-// MainSurface adapts the already-authorized catalog for the main conversation.
+// MainSurface adapts the catalog for MCP peers that support only the original compact Main schema.
 func MainSurface(tools []proto.Tool, lang string, denied ...string) []proto.Tool {
-	return Surface(toolfold.SceneMain, tools, lang, denied...)
+	return surface(toolfold.SceneMain, tools, lang, prompts.Tool(toolfold.DispatchTool, lang), denied)
 }
 
 // Surface adapts the already-authorized catalog, creating adapter tools only when their parent operation is
 // visible. The local MCP server makes the budget decision with the final definitions and client's limit.
 func Surface(scene toolfold.Scene, tools []proto.Tool, lang string, denied ...string) []proto.Tool {
+	return surface(scene, tools, lang, prompts.SOTATool(toolfold.DispatchTool, lang), denied)
+}
+
+func surface(scene toolfold.Scene, tools []proto.Tool, lang string, dispatch prompts.MCPTool, denied []string) []proto.Tool {
 	if !scene.SupportsSOTASurface() {
 		return tools
 	}
@@ -38,7 +42,7 @@ func Surface(scene toolfold.Scene, tools []proto.Tool, lang string, denied ...st
 	for _, tool := range tools {
 		switch tool.Name {
 		case "task_plan":
-			appendTool(redefine(tool, prompts.Tool(toolfold.DispatchTool, lang)))
+			appendTool(redefine(tool, dispatch))
 		case "agent_send":
 			appendTool(redefine(tool, prompts.Tool(toolfold.AdvancedSendTool, lang)))
 			tool = redefine(tool, prompts.SOTATool(tool.Name, lang))

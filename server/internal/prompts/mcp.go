@@ -39,6 +39,7 @@ type MCPData struct {
 func SOTATool(name, lang string) MCPTool {
 	path := map[string]string{
 		"agent_send": "mcp/agents/agent_send", "schedule_followup": "mcp/schedule/schedule_followup",
+		"task_dispatch":    "mcp/agents/task_dispatch",
 		"schedule_routine": "mcp/schedule/schedule_routine", "persona_tools_search": "mcp/fold/persona_tools_search",
 		"ask_user": "mcp/assistant/ask_user", "notify_user": "mcp/assistant/notify_user",
 		"supervision_finish": "mcp/assistant/supervision_finish", "conversations_list": "mcp/assistant/conversations_list",

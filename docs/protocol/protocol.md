@@ -3505,7 +3505,8 @@ and discoverable; `fold` makes high-sensitivity tools fold-only everywhere. The 
 Compact Assistant discovery uses `with_sota_surface` and the optional `sota_client` limits on `mcp.tools`. Updated
 MCP servers also send `with_sota_surface_scene: true` through the node to accept compact declarations in direction
 chats. Full compact replies carry `sota_surface: true` and `sota_scene: "main"` or `"leader"`. A compact reply with
-no scene uses the Main selector. A request without the scene capability keeps the previous Main-only rollout.
+no scene uses the Main selector. A request without the scene capability keeps the previous Main-only rollout and
+receives the original `task_dispatch` schema. Scene-aware peers also receive its optional `todo_id`.
 
 ### Capability usage and loading options
 

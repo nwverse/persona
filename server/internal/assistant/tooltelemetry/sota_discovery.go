@@ -74,12 +74,17 @@ func (c *mainBudgetCache) get(session string, now time.Time) mainBudgetObservati
 // ApplyMainSurface is the single-scene entry point for compact main discovery.
 func (c *Component) ApplyMainSurface(ctx context.Context, reply map[string]any, visibility assistantwire.ToolVisibilityDecision,
 	session, lang string, client *assistantwire.SOTAClientBudget, declared func(string) toolfold.Sensitivity) {
-	c.ApplySOTASurface(ctx, toolfold.SceneMain, reply, visibility, session, lang, client, declared)
+	c.applySOTASurface(ctx, toolfold.SceneMain, false, reply, visibility, session, lang, client, declared)
 }
 
 // ApplySOTASurface prepares the scene's manager-authorized candidates and loading preferences.
 // The MCP connection owns Portable normalization and the shared byte decision.
 func (c *Component) ApplySOTASurface(ctx context.Context, scene toolfold.Scene, reply map[string]any, visibility assistantwire.ToolVisibilityDecision,
+	session, lang string, client *assistantwire.SOTAClientBudget, declared func(string) toolfold.Sensitivity) {
+	c.applySOTASurface(ctx, scene, true, reply, visibility, session, lang, client, declared)
+}
+
+func (c *Component) applySOTASurface(ctx context.Context, scene toolfold.Scene, sceneAware bool, reply map[string]any, visibility assistantwire.ToolVisibilityDecision,
 	session, lang string, client *assistantwire.SOTAClientBudget, declared func(string) toolfold.Sensitivity) {
 	if !scene.SupportsSOTASurface() {
 		return
@@ -92,7 +97,12 @@ func (c *Component) ApplySOTASurface(ctx context.Context, scene toolfold.Scene, 
 		}
 		return
 	}
-	tools = foldadapt.Surface(scene, tools, lang, visibility.Denylist...)
+	if sceneAware {
+		tools = foldadapt.Surface(scene, tools, lang, visibility.Denylist...)
+		reply["sota_scene"] = scene.Name()
+	} else {
+		tools = foldadapt.MainSurface(tools, lang, visibility.Denylist...)
+	}
 	p, err := c.readPins(ctx)
 	if err != nil && !errors.Is(err, errDatabaseUnavailable) {
 		c.logf("capability pinning: read compact surface: %v", err)
@@ -110,7 +120,6 @@ func (c *Component) ApplySOTASurface(ctx context.Context, scene toolfold.Scene, 
 		hints = append(hints, assistantwire.SOTALoadingHint{Name: tool.Name, Requested: mode, Locked: locked})
 	}
 	reply["tools"], reply["sota_surface"], reply["folding"] = tools, true, true
-	reply["sota_scene"] = scene.Name()
 	if len(hints) > 0 {
 		reply["sota_loading"] = hints
 	}

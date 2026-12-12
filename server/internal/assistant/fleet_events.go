@@ -510,8 +510,10 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if compact || folding && full {
 			scene = s.toolFoldingScene(ctx, machine, session, p.Assistant, guest, tools)
 		}
-		if compact && scene.SupportsSOTASurface() && (scene == toolfold.SceneMain || p.WithSOTASurfaceScene) {
+		if compact && scene.SupportsSOTASurface() && p.WithSOTASurfaceScene {
 			s.fleet.telemetry.ApplySOTASurface(ctx, scene, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
+		} else if compact && scene == toolfold.SceneMain {
+			s.fleet.telemetry.ApplyMainSurface(ctx, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
 		} else if full {
 			// Legacy path defers only an assistant non-guest; with tool_folding on toolfold decides per Scene (Agents too).
 			deferring := p.Assistant && !guest

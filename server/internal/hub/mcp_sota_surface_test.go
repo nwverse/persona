@@ -24,11 +24,6 @@ type sotaDispatchStore struct {
 	plans chan db.TaskPlanRow
 	mu    sync.Mutex
 	rows  map[string]db.TaskPlanRow
-	todos []db.TodoRow
-}
-
-func (s *sotaDispatchStore) ListTodos(context.Context) ([]db.TodoRow, error) {
-	return slices.Clone(s.todos), nil
 }
 
 func (s *sotaDispatchStore) CreateTaskPlan(_ context.Context, plan db.TaskPlanRow) error {
@@ -64,15 +59,16 @@ func (s *sotaDispatchStore) UpdateTaskPlan(_ context.Context, id, from, to strin
 func (*sotaDispatchStore) PutModelRouting(context.Context, db.ModelRoutingRow) error { return nil }
 func (*sotaDispatchStore) PutPlacement(context.Context, db.PlacementRow) error       { return nil }
 
+func (*sotaDispatchStore) StartedTaskPlansForTodo(context.Context, string) ([]db.TaskPlanRow, error) {
+	return nil, nil // The fixture's to-dos have no execution history.
+}
+
 func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 	ctx := t.Context()
 	h := newTestHub(t)
 	connectTaskNode(t, h, "box")
 	const mainID, leaderID = "main-session", "direction-session"
-	store := &sotaDispatchStore{meshStore: newMeshStore(), plans: make(chan db.TaskPlanRow, 4), rows: make(map[string]db.TaskPlanRow), todos: []db.TodoRow{
-		{ID: "todo_direction", Title: "Reuse this to-do", Origin: leaderID},
-		{ID: "todo_main", Title: "Leave this to the main chat", Origin: mainID},
-	}}
+	store := &sotaDispatchStore{meshStore: newMeshStore(), plans: make(chan db.TaskPlanRow, 4), rows: make(map[string]db.TaskPlanRow)}
 	if err := store.PutSetting(ctx, "assistant", assistant.Settings{Main: mainID, MachineID: "box", Leaders: []string{leaderID}}); err != nil {
 		t.Fatal(err)
 	}
@@ -137,18 +133,25 @@ func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 	hasTool := func(reply assistantwire.MCPToolsReply, name string, deferred bool) bool {
 		return slices.ContainsFunc(reply.Tools, func(tool proto.Tool) bool { return tool.Name == name && tool.DeferLoading == deferred })
 	}
+	dispatchOffersTodo := func(reply assistantwire.MCPToolsReply) bool {
+		return slices.ContainsFunc(reply.Tools, func(tool proto.Tool) bool {
+			return tool.Name == toolfold.DispatchTool && strings.Contains(string(tool.InputSchema), `"todo_id"`)
+		})
+	}
 	main := list(mainID, true, true)
-	if !main.SOTASurface || !hasTool(main, toolfold.DispatchTool, false) || !hasTool(main, "task_plan", true) || hasTool(main, toolfold.AdvancedSendTool, true) {
+	if !main.SOTASurface || main.SOTAScene != toolfold.SceneMain.Name() || !hasTool(main, toolfold.DispatchTool, false) ||
+		!dispatchOffersTodo(main) || !hasTool(main, "task_plan", true) || hasTool(main, toolfold.AdvancedSendTool, true) {
 		t.Fatal("main discovery did not apply the compact surface and owner denylist")
 	}
 	leader := list(leaderID, true, true)
 	if !leader.SOTASurface || leader.SOTAScene != toolfold.SceneLeader.Name() || !hasTool(leader, toolfold.DispatchTool, false) ||
 		!hasTool(leader, "leader_progress", false) || !hasTool(leader, "todo_get", false) || !hasTool(leader, "task_plan", true) ||
-		!hasTool(leader, toolfold.AdvancedSendTool, true) {
+		!hasTool(leader, toolfold.AdvancedSendTool, true) || !dispatchOffersTodo(leader) {
 		t.Fatal("direction discovery did not advertise its compact core")
 	}
-	if reply := list(mainID, true, false); !reply.SOTASurface || !hasTool(reply, toolfold.DispatchTool, false) {
-		t.Fatal("a Main-only compact client lost its tools")
+	if reply := list(mainID, true, false); !reply.SOTASurface || reply.SOTAScene != "" ||
+		!hasTool(reply, toolfold.DispatchTool, false) || dispatchOffersTodo(reply) {
+		t.Fatal("a Main-only compact client did not receive its original dispatch schema")
 	}
 	for _, reply := range []assistantwire.MCPToolsReply{list(mainID, false, false), list(leaderID, true, false), list("ordinary", true, true)} {
 		if reply.SOTASurface || hasTool(reply, toolfold.DispatchTool, false) || !hasTool(reply, "task_plan", false) {
@@ -190,20 +193,41 @@ func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 	default:
 		t.Fatal("no task plan was persisted")
 	}
+	createTodo := func(session, title string) string {
+		t.Helper()
+		input, err := json.Marshal(map[string]string{"title": title})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := call(session, "todo_create", input)
+		if res.IsError || len(res.Content) == 0 {
+			t.Fatalf("create an existing to-do: %+v", res)
+		}
+		for _, field := range strings.Fields(res.Content[0].Text) {
+			if strings.HasPrefix(field, "todo_") && field != "todo_id" {
+				return strings.TrimSuffix(field, "):")
+			}
+		}
+		t.Fatalf("no to-do ID in creation receipt: %+v", res)
+		return ""
+	}
+	otherTodo := createTodo(mainID, "Keep this with the owner")
+	directionTodo := createTodo(leaderID, "Reuse this to-do")
 	reuse := func(id string) json.RawMessage {
 		return json.RawMessage(strings.TrimSuffix(string(args), "}") + `,"todo_id":"` + id + `"}`)
 	}
-	if res := call(leaderID, toolfold.DispatchTool, reuse("todo_main")); !res.IsError {
+	if res := call(leaderID, toolfold.DispatchTool, reuse(otherTodo)); !res.IsError ||
+		len(res.Content) == 0 || strings.Contains(res.Content[0].Text, "no such todo") {
 		t.Fatalf("a direction dispatched another conversation's to-do: %+v", res)
 	}
-	if res := call(leaderID, toolfold.DispatchTool, reuse("todo_direction")); res.IsError {
+	if res := call(leaderID, toolfold.DispatchTool, reuse(directionTodo)); res.IsError {
 		t.Fatalf("a direction could not dispatch its existing to-do: %+v", res)
 	}
 	select {
 	case row := <-store.plans:
 		var tasks []assistant.PlanTask
 		if err := json.Unmarshal(row.Tasks, &tasks); err != nil || row.Conversation != leaderID ||
-			len(tasks) != 1 || tasks[0].ReuseTodo != "todo_direction" {
+			len(tasks) != 1 || tasks[0].ReuseTodo != directionTodo {
 			t.Fatalf("persisted direction plan: %s (%v)", row.Tasks, err)
 		}
 	default:

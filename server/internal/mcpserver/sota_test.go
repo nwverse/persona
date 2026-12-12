@@ -46,10 +46,8 @@ func TestSOTAProxyHarness(t *testing.T) {
 			InputSchema: json.RawMessage(`{"type":"object","properties":{}}`), DeferLoading: true})
 		loading = []assistantwire.SOTALoadingHint{{Name: "fixture_oversized_pin", Requested: assistantwire.CapabilityPinned}}
 	}
-	reply := map[string]any{"folding": true, "sota_surface": true, "sota_loading": loading, "tools": tools, "tool_language": lang, "session": scene.Name()}
-	if scene == toolfold.SceneLeader {
-		reply["sota_scene"] = scene.Name()
-	}
+	reply := map[string]any{"folding": true, "sota_surface": true, "sota_scene": scene.Name(), "sota_loading": loading,
+		"tools": tools, "tool_language": lang, "session": scene.Name()}
 	encoded, err := json.Marshal(reply)
 	if err != nil {
 		t.Fatal(err)
