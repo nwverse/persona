@@ -45,7 +45,8 @@ func connectedSilentNode(t *testing.T) *rpc.Peer {
 }
 
 // agent_read, agent_send and agent_interrupt to a computer whose node stays connected but never answers come back
-// within their bound with an error that names the computer and its last report, instead of holding the turn.
+// within their bound with an error that names the computer and its last report, instead of holding the turn. The
+// bound is the test's own (toolNodeWait), which the error rounds to 0s.
 func TestToolNodeCallsToASilentNodeEnd(t *testing.T) {
 	f := newFakeHub()
 	f.sessions["box"] = nil
@@ -79,7 +80,7 @@ func TestToolNodeCallsToASilentNodeEnd(t *testing.T) {
 			select {
 			case res := <-done:
 				text := res.Content[0].Text
-				if !res.IsError || !strings.Contains(text, "did not answer within") || !strings.Contains(text, tc.want) {
+				if !res.IsError || !strings.Contains(text, "did not answer within 0s") || !strings.Contains(text, tc.want) {
 					t.Fatalf("result: %q (error=%v)", text, res.IsError)
 				}
 				if took := time.Since(start); took > 5*time.Second {
