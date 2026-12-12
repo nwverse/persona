@@ -93,6 +93,7 @@ go server/internal/assistant/a2acontinuation core
 go server/internal/assistant/a2adirectory core
 go server/internal/assistant/a2ahop core
 go server/internal/assistant/acceptgap core
+go server/internal/assistant/activityread core
 go server/internal/assistant/admissionapi core
 go server/internal/assistant/admissionline core
 go server/internal/assistant/admissionline/integration core
@@ -105,6 +106,8 @@ go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
 go server/internal/assistant/agentnaming core
 go server/internal/assistant/answerlang core
+go server/internal/assistant/appointments core
+go server/internal/assistant/appointments/appointmenttest core
 go server/internal/assistant/approvaldurable core
 go server/internal/assistant/approvalexplain core
 go server/internal/assistant/agentview core
@@ -113,6 +116,7 @@ go server/internal/assistant/agentcomm core
 go server/internal/assistant/aisearch core
 go server/internal/assistant/archiveread core
 go server/internal/assistant/archiverecovery core
+go server/internal/assistant/aside core
 go server/internal/assistant/asidepolicy core
 go server/internal/assistant/asktimeout core
 go server/internal/assistant/askround core
@@ -127,6 +131,8 @@ go server/internal/assistant/autopull core
 go server/internal/assistant/availability core
 go server/internal/assistant/behaviorevents core
 go server/internal/assistant/botmuxowner core
+go server/internal/assistant/boundthread core
+go server/internal/assistant/boundthread/boundthreadadapt core
 go server/internal/assistant/callerror core
 go server/internal/assistant/capability core
 go server/internal/assistant/capability/capabilityadapt core
@@ -164,6 +170,7 @@ go server/internal/assistant/delivered core
 go server/internal/assistant/deliveryverify core
 go server/internal/assistant/devicelist core
 go server/internal/assistant/devupdate core
+go server/internal/assistant/dictationsocket core
 go server/internal/assistant/dispatchcap core
 go server/internal/assistant/dispatchguard core
 go server/internal/assistant/dispatchlimit core
@@ -234,7 +241,9 @@ go server/internal/assistant/launch/launchadapt core
 go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/freshness core
 go server/internal/assistant/inboxautoagent core
+go server/internal/assistant/inboxautoagent/integration core
 go server/internal/assistant/inboxcontext core
+go server/internal/assistant/inboxcontext/integration core
 go server/internal/assistant/infotagcap core
 go server/internal/assistant/integrationcatalog core
 go server/internal/assistant/integrationcatalog/integration core
@@ -248,12 +257,16 @@ go server/internal/assistant/logicalrow core
 go server/internal/assistant/machineresources core
 go server/internal/assistant/maincompact core
 go server/internal/assistant/managedworkspace core
+go server/internal/assistant/managerhost core
+go server/internal/assistant/managerhost/integration core
 go server/internal/assistant/mcpdedup core
+go server/internal/assistant/mcpwaitreport core
 go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorydream core
 go server/internal/assistant/memorymerge core
 go server/internal/assistant/memrecall core
+go server/internal/assistant/missingreply core
 go server/internal/assistant/modeleval core
 go server/internal/assistant/models core
 go server/internal/assistant/modruntime core
