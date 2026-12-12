@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, connect } from 'node:net'
@@ -18,19 +19,20 @@ function fakeSocket() {
   return s
 }
 
-// Both ends of a real connection, over a unix socket in a temporary directory.
+// Both ends of a real connection, over a Windows named pipe or a Unix socket.
 async function socketPair(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'persona-wire-'))
+  const dir = process.platform === 'win32' ? null : mkdtempSync(join(tmpdir(), 'persona-wire-'))
+  const endpoint = dir ? join(dir, 'wire.sock') : String.raw`\\.\pipe\persona-wire-${randomUUID()}`
   const server = createServer()
-  await new Promise((resolve) => server.listen(join(dir, 'wire.sock'), resolve))
+  await new Promise((resolve) => server.listen(endpoint, resolve))
   const accepted = once(server, 'connection')
-  const client = connect(join(dir, 'wire.sock'))
+  const client = connect(endpoint)
   const [[served]] = await Promise.all([accepted, once(client, 'connect')])
   t.after(() => {
     client.destroy()
     served.destroy()
     server.close()
-    rmSync(dir, { recursive: true, force: true })
+    if (dir) rmSync(dir, { recursive: true, force: true })
   })
   return [served, client]
 }

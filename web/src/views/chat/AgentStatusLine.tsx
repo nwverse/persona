@@ -1,7 +1,8 @@
-import { Fragment } from "react";
+import { Fragment, lazy, Suspense } from "react";
 import { t } from "../../i18n";
 import { shortPath, sourceSubtitle } from "../../lib/format";
 import { currentContextTokens } from "../../lib/context-usage";
+import { useSessionInsightsLab } from "../../lib/session-insights-lab";
 import { togglePanel } from "../../lib/panel";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { countdown, liveAccounts, resetLabel, useUsageWindows, windowKey, type UsageAccount } from "../../lib/usage-windows";
@@ -17,6 +18,20 @@ import {
   projectComposerStatusBar,
 } from "./composer-status-bar-placements";
 import { ContextMeter, hasSessionTokenUsage } from "./ContextMeter";
+
+const RefinedAgentStatusLine = lazy(() =>
+  import("./RefinedAgentStatusLine").then((m) => ({ default: m.RefinedAgentStatusLine })),
+);
+
+export interface AgentStatusLineProps {
+  session: Session;
+  showSource?: boolean;
+  assistant?: boolean;
+  items?: readonly Item[];
+  onCompact?: () => boolean | void | Promise<boolean | void | unknown>;
+  compactBlocked?: boolean;
+  onJumpToItem?: (id: string) => void;
+}
 
 function pathParts(path: string | undefined): string[] {
   return path?.replaceAll("\\", "/").split("/").filter(Boolean) ?? [];
@@ -64,15 +79,19 @@ export function sessionQuota(accounts: UsageAccount[], session: Session, now: nu
   return windows.length ? { account, windows } : null;
 }
 
-export function AgentStatusLine({ session, showSource, assistant, items, onCompact, compactBlocked, onJumpToItem }: {
-  session: Session;
-  showSource?: boolean;
-  assistant?: boolean;
-  items?: readonly Item[];
-  onCompact?: () => boolean | void | Promise<boolean | void | unknown>;
-  compactBlocked?: boolean;
-  onJumpToItem?: (id: string) => void;
-}) {
+export function AgentStatusLine(props: AgentStatusLineProps) {
+  const refinedLab = useSessionInsightsLab();
+  if (refinedLab) {
+    return (
+      <Suspense fallback={null}>
+        <RefinedAgentStatusLine {...props} />
+      </Suspense>
+    );
+  }
+  return <LegacyAgentStatusLine {...props} />;
+}
+
+function LegacyAgentStatusLine({ session, showSource, assistant, items, onCompact, compactBlocked, onJumpToItem }: AgentStatusLineProps) {
   const isAssistant = Boolean(assistant || session.assistant);
   const publicPlacements = usePublicUIPlacements();
   const phoneViewport = useMedia(PHONE);

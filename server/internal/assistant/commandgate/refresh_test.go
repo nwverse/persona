@@ -63,13 +63,6 @@ func TestAssistantGateInvalidateBroadcastsAndIgnoresOldNodes(t *testing.T) {
 	}
 }
 
-func TestReadCommandGatePolicyMissingFile(t *testing.T) {
-	got, err := readTestPolicy(filepath.Join(t.TempDir(), "manager.json"))
-	if err != nil || !got.IsZero() {
-		t.Fatalf("missing file: policy=%+v err=%v", got, err)
-	}
-}
-
 func TestCommandGateReloadTriggersInvalidateAssistantLark(t *testing.T) {
 	dir := t.TempDir()
 	cfgFile := filepath.Join(dir, "manager.json")

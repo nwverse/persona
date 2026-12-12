@@ -118,6 +118,15 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			return nil, nil, readonlyStartUnsupported()
 		}
 	}
+	// A remote companion owns its filesystem. For a fresh local start, check the
+	// requested directory on this node before the companion can spawn a worker.
+	if p.Resume == "" && p.Cwd != "" && h.id() == agyRuntimeID && !h.remoteAgent() && !h.isDaemon() {
+		w, err := n.taskDirectory(p.Cwd)
+		if err != nil {
+			return nil, nil, err
+		}
+		p.Cwd = w.Cwd
+	}
 	if p.AgentType != "" && !sameKind(h) && h.id() != t3codeRuntimeID {
 		// only a runtime that runs a launcher it lacks by its kind is told the kind, and T3 Code's bridge, which picks
 		// its provider by it

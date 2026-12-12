@@ -516,13 +516,15 @@ private class AssistantPageContext(
 
     fun setLeader(session: Session) = mutations.setLeader(session, snapshot.leaders)
 
-    fun startNewConversation() {
+    fun startNewConversation(forCompose: Boolean = false) {
         if (composerState.sendState.sending.value) return
-        if (snapshot.mainSession == null) {
+        val page = view.newChat.value
+        if (forCompose && page != null && page.space == null && page.started == null) return
+        if (!forCompose && snapshot.mainSession == null) {
             newConversation()
             return
         }
-        HealthEntry.start(view.newChat.value?.from ?: active, health = false,
+        HealthEntry.start(page?.from ?: active, health = false,
             clear = ::newConversation, show = { view.newChat.value = it })
     }
 
@@ -1003,6 +1005,7 @@ private fun AssistantNavigationEffects(ctx: AssistantPageContext) {
         val action = sharedSidebar?.action ?: return@LaunchedEffect
         when (action) {
             AssistantSidebarAction.NewConversation -> ctx.startNewConversation()
+            AssistantSidebarAction.ComposeNewConversation -> ctx.startNewConversation(forCompose = true)
             AssistantSidebarAction.Health -> ctx.openHealth()
             AssistantSidebarAction.Space -> sharedSidebar.openSpace?.let { slug ->
                 sharedSidebar.openSpace = null
@@ -2122,7 +2125,7 @@ internal fun AssistantDrawer(
     /** The space in front ([AssistantSidebarHost.spaceInFront]), shading its row where there is no [shadedPlace]. */
     frontSpace: String? = null,
     /** Synced sidebar page order, visibility (More) and groups (`/api/v1/navigation`). */
-    sidebarPrefs: persona.core.contracts.api.SidebarPrefs = persona.core.contracts.api.SidebarPrefs.Empty,
+    navigation: persona.core.contracts.api.SidebarNavigationState = persona.core.contracts.api.SidebarNavigationState(),
     onOverview: (() -> Unit)? = null,
     overviewCount: Int = 0,
     overviewDot: Boolean = false,
@@ -2266,25 +2269,6 @@ internal fun AssistantDrawer(
             onOverview = onOverview, overviewCount = overviewCount, overviewDot = overviewDot,
             tasksSplit = tasksSplit,
         )
-        val pageRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
-            if (narrowDrawer) {
-                sidebarNavGridSections(
-                    entries = sidebarPageEntries,
-                    prefs = sidebarPrefs,
-                    moreExpanded = morePagesExpanded,
-                    onToggleMore = { morePagesExpanded = !morePagesExpanded },
-                )
-            } else {
-                sidebarPageSections(
-                    entries = sidebarPageEntries,
-                    prefs = sidebarPrefs,
-                    drawer = drawer,
-                    merged = merged != null,
-                    moreExpanded = morePagesExpanded,
-                    onToggleMore = { morePagesExpanded = !morePagesExpanded },
-                )
-            }
-        }
         val chatRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
             // Regular window: the field lives in full-window search; any stale query typed before unfolding remains clearable.
             if (!narrowDrawer && !arranging && merged == null && query.isNotBlank()) {
@@ -2507,7 +2491,16 @@ internal fun AssistantDrawer(
                     onToggle = { pagesFolded = !pagesFolded; foldStore.setPagesFolded(pagesFolded) })
             }
             if (merged == null || !pagesFolded) {
-                pageRows()
+                sidebarPageSections(
+                    entries = sidebarPageEntries,
+                    prefs = navigation.prefs,
+                    sidebarOmitted = navigation.sidebarOmitted,
+                    drawer = drawer,
+                    narrowDrawer = narrowDrawer,
+                    merged = merged != null,
+                    moreExpanded = morePagesExpanded,
+                    onToggleMore = { morePagesExpanded = !morePagesExpanded },
+                )
             }
             if (spaces != null && onSpace != null) {
                 if (merged != null) item(key = "sidebar-spaces") {

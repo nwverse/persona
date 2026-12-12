@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/writeboundary"
@@ -321,9 +322,9 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		}
 		// A guest's (its MCP server says so, or this node knows it is one): the hub gives it only its own tools.
 		callerCwd := n.mcpCallerCwd(c, session)
-		detectedGuest, _, _, guestTools, _ := n.guestSessionInfo(session, callerCwd)
+		detectedGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(session, callerCwd)
 		guest := req.Guest || detectedGuest
-		if detectedGuest && (!assistant || checkGuestTools(guestTools) != nil || (rt != nil && (!runtimeSessionID(session) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, session)))) {
+		if detectedGuest && (!assistant || checkGuestToolsForKind(guestKind, guestTools) != nil || (rt != nil && (!runtimeSessionID(session) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, session)))) {
 			resp = map[string]any{"tools": []proto.Tool{}}
 			break
 		}
@@ -337,6 +338,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		}
 		params := mcpToolsParams(req.Input, mcpSID, assistant, guest)
 		params.WithSOTASurface = req.WithSOTASurface
+		params.WithSOTASurfaceScene = req.WithSOTASurfaceScene
 		params.SOTAClient = req.SOTAClient
 		params.CallerCwd = callerCwd
 		// A supervision round's process asks for its narrower set (assistant_round.go); a manager that does not know
@@ -355,7 +357,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
 			}
 			if res.Tools != nil && detectedGuest {
-				if checkGuestTools(guestTools) != nil {
+				if checkGuestToolsForKind(guestKind, guestTools) != nil {
 					res.Tools = []proto.Tool{}
 				} else {
 					res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool {
@@ -477,11 +479,11 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		if viewSession == "" && !assistant && req.Pane != "" {
 			viewSession = n.paneCaller(req.Pane)
 		}
-		detectedGuest, _, _, guestTools, _ := n.guestSessionInfo(sid, n.mcpCallerCwd(c, sid))
+		detectedGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(sid, n.mcpCallerCwd(c, sid))
 		guest := req.Guest || detectedGuest
 		paneGuestAgent := !assistant && req.SessionID == "" && req.Pane != "" && sid != "" &&
 			sid == n.paneCaller(req.Pane) && slices.Contains(callerTools, req.Name)
-		if detectedGuest && ((!assistant && !paneGuestAgent) || checkGuestTools(guestTools) != nil || !slices.Contains(guestTools, req.Name) || (rt != nil && (!runtimeSessionID(sid) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, sid)))) {
+		if detectedGuest && ((!assistant && !paneGuestAgent) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name) || (rt != nil && (!runtimeSessionID(sid) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, sid)))) {
 			resp = toolVisibilityDenied()
 			break
 		}
@@ -729,7 +731,7 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 	if in.HookEventName == "PreToolUse" {
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
 			session := n.canonicalAssistantSession(in.SessionID)
-			if !n.localToolVisible(ctx, session, name) {
+			if !n.localToolVisibleThrough(ctx, session, name, toolfold.SOTAAuthority(name)) {
 				return preToolDecision("deny", i18n.Err("assistant-tool_visibility.refused").Error()), nil
 			}
 		}

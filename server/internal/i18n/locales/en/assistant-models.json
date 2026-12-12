@@ -227,5 +227,8 @@
   "switch_skip_no_active_profile": "No model profile is in use, so there are no Agent presets to switch.",
   "switch_skip_balanced_kept": "Kept as it is: this preset spreads work over several models.",
   "switch_skip_keeps_its_agent": "Keeps its own agent: the defaults run another kind of agent.",
-  "switch_skip_inheritor": "Skipped so that {use}, which follows this default, keeps working."
+  "switch_skip_inheritor": "Skipped so that {use}, which follows this default, keeps working.",
+  "err_direction_pin_lead": "Only a direction lead conversation can pin a model.",
+  "err_direction_pin_provider": "Pick an Agent launcher this server knows, with a model and thinking level it can run.",
+  "switch_skip_pinned_direction": "This direction lead has its own pinned model."
 }

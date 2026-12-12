@@ -146,7 +146,7 @@ func TestHealthFollowsItsModule(t *testing.T) {
 				t.Errorf("health_items capabilities %v with module off = %v", caps, off)
 			}
 			if absent {
-				if got := s.healthClaudeMD(context.Background(), "server"); strings.Contains(got, "`health_intake`") {
+				if got := s.healthPrompt(context.Background(), "server").Render(); strings.Contains(got, "`health_intake`") {
 					t.Error("intake instructions remained without the module")
 				}
 				if _, err := s.healthTool(context.Background(), healthhost.ToolCall{Name: healthhost.Tool, Args: json.RawMessage(`{"action":"list"}`)}); err == nil {

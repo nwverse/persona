@@ -406,9 +406,11 @@
         "subtitle": {"type": "string", "maxLength": 2000},
         "badges": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/Badge"}},
         "facts": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/Fact"}},
-        "avatar": {"$ref": "#/$defs/Avatar"}
+        "avatar": {"$ref": "#/$defs/Avatar"},
+        "thumbnail": {"$ref": "#/$defs/Thumbnail", "x-since": 16, "description": "A cover in place of an avatar. Older apps get the header without the cover."}
       },
-      "required": ["type", "title"]
+      "required": ["type", "title"],
+      "not": {"required": ["avatar", "thumbnail"]}
     },
     "BreadcrumbComponent": {
       "description": "A path (repo / src / main.go): every crumb but the last may be tapped. An older app gets one text.",
@@ -1314,7 +1316,7 @@
       }
     },
     "Thumbnail": {
-      "description": "A small picture at the row's start: an https image the app loads without any credentials, or (UI version 6) a ref the extension serves (ui.image) through the hub; exactly one of url and ref.",
+      "description": "A small picture at the start of a row or header: an https image the app loads without any credentials, or (UI version 6) a ref the extension serves (ui.image) through the hub; exactly one of url and ref.",
       "type": "object",
       "properties": {
         "url": {"type": "string", "pattern": "^https://[^/?#]+"},

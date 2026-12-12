@@ -186,7 +186,7 @@ func (s *Service) prepareSpaceIf(ctx context.Context, machine, space string, onl
 	case trackTemplateAssistant:
 		prepExt = instprep.PrepareExtensionInstructions(settings.ExtensionInstructionsMode, plugins.Instructions, plugins.InstructionBlocks)
 	case trackTemplateHealth:
-		own = s.healthClaudeMD(ctx, machine)
+		own, viewsGuide = prompts.RenderAssistantHealthClaudeMDVariants(s.healthPrompt(ctx, machine))
 	case trackTemplateSpace:
 		own = s.spaceClaudeMD(ctx, machine, track, false)
 		if settings.workGuideOn() {
@@ -1908,12 +1908,23 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 			return err
 		}
 	}
+	if !asked && !picked && supervisor {
+		if pin, ok := s.leadPinPick(ctx, machine, sid); ok { // a direction lead's pinned model (direction_pins_host.go)
+			return s.sendOnPick(ctx, machine, sid, p, pin, lang)
+		}
+	}
 	l, pick, hasPick, usePick, err := s.models().ResolveSendPick(ctx, machine, sid, p, l, askedEffort, asked, picked, followsSetting)
 	if err != nil {
 		return err
 	}
 	if usePick {
 		return s.sendOnPick(ctx, machine, sid, p, pick, lang)
+	}
+	if l == "" && !picked && followsSetting && s.followHandoff(ctx, machine, sid, p) {
+		// Handed off to the defaults' other kind of agent (follow_handoff.go): the message waits in the switch's queue.
+		// It keeps what the conversation runs, as one that does not follow the setting, should the switch end without
+		// taking over and the message go to its own agent after all.
+		followsSetting = false
 	}
 	if l == "" {
 		c, known := s.session(ctx, machine, sid)
