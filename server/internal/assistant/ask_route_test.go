@@ -110,7 +110,7 @@ func TestLeaderEscalatesAnApproval(t *testing.T) {
 		"interaction_id": "ix1", "allow": true}); err == nil || !strings.Contains(err.Error(), "only the user") || !strings.Contains(err.Error(), "ask_escalate") {
 		t.Fatalf("the leader allowed a comment in the user's name: %v", err)
 	}
-	if _, err := runJSON(t, e.s, "conv2", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "x"}); err == nil {
+	if _, err := runJSON(t, e.s, "conv2", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "x"}); err == nil {
 		t.Fatal("a conversation not supervising the task escalated its cards")
 	}
 	res, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": e.todo.ID,
