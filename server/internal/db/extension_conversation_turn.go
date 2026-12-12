@@ -11,16 +11,18 @@ import (
 )
 
 type ExtensionTurnScope struct {
-	Key       ExtensionConversationKey
-	StorageID string
-	UpdatedAt time.Time
+	Key             ExtensionConversationKey
+	StorageID       string
+	UpdatedAt       time.Time
+	ReplaceRevision int64
 }
 
 type ExtensionTurnInput struct {
-	Key      ExtensionConversationKey `json:"key"`
-	Root     assistantwire.SessionRef `json:"root"`
-	Launcher string                   `json:"launcher"`
-	Text     string                   `json:"text"`
+	Key             ExtensionConversationKey `json:"key"`
+	ReplaceRevision int64                    `json:"replace_revision,omitempty"`
+	Root            assistantwire.SessionRef `json:"root"`
+	Launcher        string                   `json:"launcher"`
+	Text            string                   `json:"text"`
 }
 
 func ExtensionInstallationScope(storage string, installed time.Time) string {
@@ -44,6 +46,23 @@ func (store *DB) EnqueueExtensionTurn(ctx context.Context, turn AssistantTurn, s
 		}
 		if err != nil {
 			return err
+		}
+		if scope.ReplaceRevision != 0 {
+			if err := endExtensionBinding(ctx, tx, scope.Key, scope.ReplaceRevision, "replaced", root); err != nil {
+				return err
+			}
+		} else {
+			key := scope.Key
+			var status string
+			err := tx.QueryRow(ctx, `SELECT status FROM extension_conversation_bindings WHERE `+extensionBindingObject+`
+				ORDER BY revision DESC LIMIT 1 FOR SHARE`, key.OwnerScope, key.ManagerScope, key.InstallationScope,
+				key.ExtensionID, key.ScopeKind, key.ObjectRef).Scan(&status)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if status == "invalidated" {
+				return ErrExtensionBindingConflict
+			}
 		}
 		if _, err = tx.Exec(ctx, `INSERT INTO logical_conversations(machine_id,session_id,history)
 			VALUES ($1,$2,'logical:' || $2)`, root.MachineID, root.SessionID); err != nil {

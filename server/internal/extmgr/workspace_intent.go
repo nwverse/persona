@@ -96,11 +96,22 @@ func (manager *Manager) WorkspaceStartAvailable(ctx context.Context, target Work
 }
 
 func (manager *Manager) SendWorkspaceFirstTurn(ctx context.Context, target WorkspaceIntent, operationID, text string) (*db.AssistantTurn, *assistantwire.SessionRef, error) {
+	return manager.admitWorkspaceTurn(ctx, target, 0, operationID, text)
+}
+
+func (manager *Manager) ReplaceWorkspaceConversation(ctx context.Context, target WorkspaceIntent, revision int64, operationID, text string) (*db.AssistantTurn, *assistantwire.SessionRef, error) {
+	if revision <= 0 {
+		return nil, nil, db.ErrExtensionBindingConflict
+	}
+	return manager.admitWorkspaceTurn(ctx, target, revision, operationID, text)
+}
+
+func (manager *Manager) admitWorkspaceTurn(ctx context.Context, target WorkspaceIntent, revision int64, operationID, text string) (*db.AssistantTurn, *assistantwire.SessionRef, error) {
 	key, err := manager.workspaceKey(ctx, target)
 	if err != nil || manager.opts.WorkspaceTurns == nil {
 		return nil, nil, errWorkspaceUnavailable
 	}
-	scope := db.ExtensionTurnScope{Key: key, StorageID: target.installed.Record.StorageKey(), UpdatedAt: target.installed.Record.UpdatedAt}
+	scope := db.ExtensionTurnScope{Key: key, StorageID: target.installed.Record.StorageKey(), UpdatedAt: target.installed.Record.UpdatedAt, ReplaceRevision: revision}
 	row, err := manager.opts.WorkspaceTurns().Admit(ctx, scope, principalOf(ctx).ID, operationID, text)
 	if errors.Is(err, db.ErrExtensionBindingConflict) {
 		_, current, _, resolveErr := manager.ResolveWorkspaceConversation(ctx, target)
@@ -110,6 +121,40 @@ func (manager *Manager) SendWorkspaceFirstTurn(ctx context.Context, target Works
 		return nil, current, err
 	}
 	return row, nil, err
+}
+
+func (manager *Manager) CheckWorkspaceBinding(ctx context.Context, target WorkspaceIntent, root assistantwire.SessionRef, revision int64) error {
+	status, bound, current, err := manager.ResolveWorkspaceConversation(ctx, target)
+	if err != nil {
+		return err
+	}
+	if status != boundthread.StatusActive() || bound == nil || *bound != root || current != revision {
+		return errWorkspaceUnavailable
+	}
+	return nil
+}
+
+type workspaceBindingWriter interface {
+	UnbindExtensionConversation(context.Context, db.ExtensionConversationKey, int64) error
+	InvalidateExtensionConversation(context.Context, db.ExtensionConversationKey, int64) error
+}
+
+func (manager *Manager) UnbindWorkspaceConversation(ctx context.Context, target WorkspaceIntent, revision int64) error {
+	key, err := manager.workspaceKey(ctx, target)
+	writer, ok := manager.store.(workspaceBindingWriter)
+	if err != nil || !ok {
+		return errWorkspaceUnavailable
+	}
+	return writer.UnbindExtensionConversation(ctx, key, revision)
+}
+
+func (manager *Manager) WorkspaceObjectDeleted(ctx context.Context, target WorkspaceIntent, revision int64) error {
+	key, err := manager.workspaceKey(ctx, target)
+	writer, ok := manager.store.(workspaceBindingWriter)
+	if err != nil || !ok {
+		return errWorkspaceUnavailable
+	}
+	return writer.InvalidateExtensionConversation(ctx, key, revision)
 }
 
 // ResolveWorkspaceConversation returns the state, optional logical root and revision for a host-side preflight.

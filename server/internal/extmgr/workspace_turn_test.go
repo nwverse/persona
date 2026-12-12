@@ -162,3 +162,104 @@ func TestWorkspaceFirstTurnRequiresAuthorityAndStableIdentity(t *testing.T) {
 		t.Fatalf("unauthorized receipt: %v, %v", row, err)
 	}
 }
+
+func TestWorkspaceConversationLifecycle(t *testing.T) {
+	manager, ctx, target, store := workspaceTurnFixture(t)
+	if _, _, err := manager.SendWorkspaceFirstTurn(ctx, target, firstWorkspaceOp, "Compare"); err != nil {
+		t.Fatal(err)
+	}
+	status, first, revision, err := manager.ResolveWorkspaceConversation(ctx, target)
+	if err != nil || status != boundthread.StatusActive() || first == nil || manager.CheckWorkspaceBinding(ctx, target, *first, revision) != nil {
+		t.Fatalf("active binding: %v, %v, %v", status, first, err)
+	}
+	if err := store.PutConversationPage(ctx, db.ConversationPage{MachineID: first.MachineID, SessionID: first.SessionID,
+		History: "original", Revision: 1, ThroughSeq: 1, Tail: true, Items: []proto.Item{{ID: "line", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Compare"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutSetting(ctx, "assistant.archived", map[string]time.Time{first.SessionID: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	status, archived, current, err := manager.ResolveWorkspaceConversation(ctx, target)
+	if err != nil || status != boundthread.StatusArchived() || archived == nil || *archived != *first || current != revision || manager.CheckWorkspaceBinding(ctx, target, *first, revision) == nil {
+		t.Fatalf("archived binding: %v, %v, %v", status, archived, err)
+	}
+	if row, ref, err := manager.SendWorkspaceFirstTurn(ctx, target, otherWorkspaceOp, "New"); !errors.Is(err, db.ErrExtensionBindingConflict) || row != nil || ref == nil || *ref != *first {
+		t.Fatalf("implicit replacement: %v, %v, %v", row, ref, err)
+	}
+	if err := store.PutSetting(ctx, "assistant.archived", map[string]time.Time{}); err != nil || manager.CheckWorkspaceBinding(ctx, target, *first, revision) != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if _, _, err := manager.ReplaceWorkspaceConversation(ctx, target, revision, otherWorkspaceOp, "New"); err != nil {
+		t.Fatal(err)
+	}
+	_, next, nextRevision, err := manager.ResolveWorkspaceConversation(ctx, target)
+	if err != nil || next == nil || *next == *first || nextRevision == revision || manager.CheckWorkspaceBinding(ctx, target, *first, revision) == nil {
+		t.Fatalf("replacement: %v, %v", next, err)
+	}
+	if _, _, err := manager.ReplaceWorkspaceConversation(ctx, target, revision, otherWorkspaceOp, "New"); err != nil {
+		t.Fatalf("replacement replay: %v", err)
+	}
+	if _, _, err := manager.SendWorkspaceFirstTurn(ctx, target, otherWorkspaceOp, "New"); !errors.Is(err, startops.ErrWorkspaceOperationReused) {
+		t.Fatalf("reused operation without replacement consent: %v", err)
+	}
+	if err := manager.UnbindWorkspaceConversation(ctx, target, revision); !errors.Is(err, db.ErrExtensionBindingConflict) {
+		t.Fatalf("stale unbind: %v", err)
+	}
+	if err := manager.UnbindWorkspaceConversation(ctx, target, nextRevision); err != nil {
+		t.Fatal(err)
+	}
+	status, ref, _, err := manager.ResolveWorkspaceConversation(ctx, target)
+	if err != nil || status != boundthread.StatusUnbound() || ref != nil || manager.CheckWorkspaceBinding(ctx, target, *next, nextRevision) == nil {
+		t.Fatalf("unbind: %v, %v, %v", status, ref, err)
+	}
+	items, err := store.ConversationItems(ctx, first.MachineID, first.SessionID, "original", 0, 1, 10, true)
+	if err != nil || len(items) != 1 || items[0].Item.Text != "Compare" {
+		t.Fatalf("old history: %v, %v", items, err)
+	}
+}
+
+func TestWorkspaceRevocationBeforeDispatch(t *testing.T) {
+	for _, action := range []string{"delete-object", "disable", "uninstall"} {
+		t.Run(action, func(t *testing.T) {
+			manager, ctx, target, store := workspaceTurnFixture(t)
+			row, _, err := manager.SendWorkspaceFirstTurn(ctx, target, firstWorkspaceOp, "Compare")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, root, revision, err := manager.ResolveWorkspaceConversation(ctx, target)
+			if err != nil || root == nil {
+				t.Fatalf("root: %v, %v", root, err)
+			}
+			var input struct{ Workspace db.ExtensionTurnInput }
+			if err := json.Unmarshal(row.Input, &input); err != nil {
+				t.Fatal(err)
+			}
+			record := target.installed.Record
+			switch action {
+			case "delete-object":
+				err = manager.WorkspaceObjectDeleted(ctx, target, revision)
+			case "disable":
+				record.Enabled = false
+				err = store.PutExtension(ctx, record)
+			case "uninstall":
+				err = store.DeleteExtensionRecordRetainingData(ctx, record, true)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, ref, _, err := manager.ResolveWorkspaceConversation(ctx, target)
+			if err != nil || status != boundthread.StatusInvalidated() || ref != nil || manager.CheckWorkspaceBinding(ctx, target, *root, revision) == nil {
+				t.Fatalf("still authorized: %v, %v, %v", status, ref, err)
+			}
+			if _, err := manager.opts.WorkspaceTurns().(startops.WorkspaceTurns).Prepare(ctx, input.Workspace, row.ID); !errors.Is(err, db.ErrExtensionBindingConflict) {
+				t.Fatalf("revoked dispatch: %v", err)
+			}
+			if _, _, err := manager.SendWorkspaceFirstTurn(ctx, target, otherWorkspaceOp, "Again"); !errors.Is(err, db.ErrExtensionBindingConflict) {
+				t.Fatalf("revived with stale intent: %v", err)
+			}
+			if conversation, err := store.LogicalConversation(ctx, root.MachineID, root.SessionID); err != nil || conversation == nil || conversation.Deleted {
+				t.Fatalf("lost conversation: %v, %v", conversation, err)
+			}
+		})
+	}
+}

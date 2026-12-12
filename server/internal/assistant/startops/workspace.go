@@ -66,7 +66,7 @@ func (turns WorkspaceTurns) Admit(ctx context.Context, scope db.ExtensionTurnSco
 	if turns.store == nil {
 		return nil, ErrWorkspaceStartUnavailable
 	}
-	input := db.ExtensionTurnInput{Key: scope.Key, Text: text}
+	input := db.ExtensionTurnInput{Key: scope.Key, ReplaceRevision: scope.ReplaceRevision, Text: text}
 	intent, err := json.Marshal(input)
 	if err != nil {
 		return nil, err

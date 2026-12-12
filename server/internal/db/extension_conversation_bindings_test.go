@@ -200,6 +200,85 @@ func TestExtensionBindingLogicalRoot(t *testing.T) {
 	readBinding(t, store, key, "active", assistantwire.SessionRef{})
 }
 
+func TestExtensionBindingRevocationRetainsWork(t *testing.T) {
+	store, _ := historyDB(t)
+	ctx := t.Context()
+	record, scope := storageFixture(t, store, "example")
+	if _, err := store.ExtensionStorage(ctx, scope, fixtureInitial(), fixtureStorageUpdate("saved work")); err != nil {
+		t.Fatal(err)
+	}
+	key := bindingKey("obj_aaaa")
+	key.InstallationScope = ExtensionInstallationScope(record.StorageKey(), record.InstalledAt)
+	root := bindingRoot(t, store, "discussion")
+	for _, action := range []string{"unbound", "invalidated", "disable", "uninstall"} {
+		revision, err := store.CreateExtensionConversationBinding(ctx, key, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch action {
+		case "unbound":
+			err = store.UnbindExtensionConversation(ctx, key, revision)
+		case "invalidated":
+			err = store.InvalidateExtensionConversation(ctx, key, revision)
+		case "disable":
+			record.NewInstallation, record.Enabled = false, false
+			err = store.PutExtension(ctx, record)
+		case "uninstall":
+			err = store.DeleteExtensionRecordRetainingData(ctx, record, true)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if action == "disable" {
+			record.Enabled = true
+			if err := store.PutExtension(ctx, record); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want := "invalidated"
+		if action == "unbound" {
+			want = action
+		}
+		readBinding(t, store, key, want, assistantwire.SessionRef{})
+		var work string
+		if err := store.pool.QueryRow(ctx, `SELECT state->>'value' FROM extension_storage_spaces WHERE extension_key=$1`, record.ID).Scan(&work); err != nil || work != "saved work" {
+			t.Fatalf("%s lost work: %s, %v", action, work, err)
+		}
+	}
+}
+
+func TestExtensionBindingRemovalFollowsInstallation(t *testing.T) {
+	for _, mode := range []string{"record", "slot"} {
+		t.Run(mode, func(t *testing.T) {
+			store, _ := historyDB(t)
+			ctx := t.Context()
+			record, _ := storageFixture(t, store, "example")
+			key := bindingKey("obj_aaaa")
+			key.InstallationScope = ExtensionInstallationScope(record.StorageKey(), record.InstalledAt)
+			root := bindingRoot(t, store, "discussion")
+			if _, err := store.CreateExtensionConversationBinding(ctx, key, root); err != nil {
+				t.Fatal(err)
+			}
+			stale := record
+			stale.Version = "older"
+			if err := store.DeleteExtensionRecord(ctx, stale); err == nil {
+				t.Fatal("stale removal succeeded")
+			}
+			readBinding(t, store, key, "active", root)
+			var err error
+			if mode == "record" {
+				err = store.DeleteExtensionRecord(ctx, record)
+			} else {
+				err = store.DeleteExtension(ctx, record.StorageKey())
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			readBinding(t, store, key, "invalidated", assistantwire.SessionRef{})
+		})
+	}
+}
+
 func TestExtensionBindingConcurrentClaims(t *testing.T) {
 	for _, conflict := range []string{"object", "conversation", "replace"} {
 		t.Run(conflict, func(t *testing.T) {
