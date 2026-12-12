@@ -341,8 +341,7 @@ type Settings struct {
 	// (#12295, task_lessons.go). nil is off (the default): no model call, no lesson written, no prompt changed.
 	TaskLessons *bool `json:"task_lessons,omitempty"`
 	// WaitUntil lets an execution Agent yield on a durable external condition instead of polling. nil is off.
-	WaitUntil *bool `json:"wait_until,omitempty"`
-	// Accept-landing guards (nil = off): G1 goal-vs-delivery, G2 follow-up for unlanded work, G3 structured handoff.
+	WaitUntil                      *bool `json:"wait_until,omitempty"`
 	AcceptGoalLandingCheck         *bool `json:"accept_goal_landing_check,omitempty"`
 	AcceptUnlandedFollowupRequired *bool `json:"accept_unlanded_followup_required,omitempty"`
 	HandoffRequiresStructure       *bool `json:"handoff_requires_structure,omitempty"`
@@ -1424,8 +1423,7 @@ type assistantView struct {
 	// TaskLessons is in effect, like DoneNeedsDelivery.
 	TaskLessons bool `json:"task_lessons"`
 	// WaitUntil is in effect for execution-agent MCP discovery and calls.
-	WaitUntil bool `json:"wait_until"`
-	// AcceptLandingGuards are the three accept-landing safeguards in effect (all default off).
+	WaitUntil                      bool `json:"wait_until"`
 	AcceptGoalLandingCheck         bool `json:"accept_goal_landing_check"`
 	AcceptUnlandedFollowupRequired bool `json:"accept_unlanded_followup_required"`
 	HandoffRequiresStructure       bool `json:"handoff_requires_structure"`
