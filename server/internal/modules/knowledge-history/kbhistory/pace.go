@@ -93,7 +93,8 @@ func historyPaceForSource(src assistantwire.KBHistorySource, fill string) histor
 
 // PaceFor is src's profile with its overrides.
 func PaceFor(src assistantwire.KBHistorySource) historyPace {
-	p := historyProfile(src.Profile)	set := func(dst *assistantwire.KBRange, v *assistantwire.KBRange) {
+	p := historyProfile(src.Profile)
+	set := func(dst *assistantwire.KBRange, v *assistantwire.KBRange) {
 		if v != nil {
 			*dst = *v
 		}
