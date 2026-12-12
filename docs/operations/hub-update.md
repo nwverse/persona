@@ -1262,15 +1262,14 @@ or mismatched declaration or Hub protocol before evaluating the snapshot.
 
 Web development takes the declaration from the pinned checkout. After verifying the candidate
 files, the updater runs the candidate Hub program with a bounded, read-only snapshot on stdin. The command
-receives no database URLs, paths, configuration values or device identities. The update status and
-`hub_update` carry only the shared categories, reasons, affected objects and action keys. The authorized
-status read includes guidance specific to the failed installation check.
+receives no database URLs, paths, configuration values or device identities. The running Hub uses the same
+compatibility check to identify affected apps locally. Only full-access HTTP responses include those details.
 
 | Declaration | Checks |
 | --- | --- |
 | `extensions: true` | Compare installed extensions' `engines.persona` build ranges and runtime protocol requirements against the candidate. Enabled conflicts block. Disabled conflicts warn. |
 | `extension_capabilities` | Map installed extension IDs to the candidate Hub capabilities they need. Missing capabilities use the same enabled and disabled verdicts. |
-| `client` (generated) | A positive `min_app_build` or `min_client_protocol` enables checks in both directions. Two zero floors request no client inventory. An app without a protocol cannot satisfy a positive protocol floor. An incompatible initiating or online app blocks; an offline device warns. |
+| `client` (generated) | A positive `min_app_build` or `min_client_protocol` enables checks in both directions. Two zero floors request no client inventory. An app without a protocol cannot satisfy a positive protocol floor. The candidate returns `blocking` even for offline apps so an older updater cannot install automatically. |
 | `retired` | Name an `api` path or `mcp` tool and a dot-separated `config_path`. The check matches the exact string or a member of a string list. An optional `extension` selects the settings of that enabled extension. A match blocks unless `warning` is true. |
 | `config` | Name a dot-separated Hub configuration `path`. A present key blocks by default. Set `min_version` to permit that numeric version and later ones, or `warning` to report without blocking. |
 
@@ -1390,9 +1389,20 @@ first controlled result, and on older hubs, `upgrade` is absent.
 | `may_commit`, `confirming` | `confirming` |
 | `recovery_blocked` | `failed` |
 
-`can_update` continues to report whether the install channel supports self-update. `latest.held` remains a reason
-an update is held from automatic installation. An update check can report blockers independently of both fields.
-The phase mapping lets existing clients keep their progress and failure behavior.
+`can_update` means the owner can start an update, not that the Hub may skip a check. An unsupported installation
+keeps it false. With no `upgrade.risk`, the normal update rules apply, including `latest.held`. Only a `client`
+finding with code `client_incompatible` becomes a warning on the running Hub. `client_compat_warning` keeps the
+action available but pauses automatic installation and requires explicit confirmation. An unconfirmed request,
+including `now: true`, cannot proceed. Any other blocking check or blocked recovery takes precedence as
+`hard_block` and disables both manual and automatic updates.
+
+For owners deciding which apps to update first, the full-access HTTP check and status responses list
+`upgrade.affected_clients`. Live reports take precedence over the last observed version in `hub.client_apps`
+(32 records, up to 180 days). Offline rows include `last_seen`; after 30 days `collapsed` suggests initially
+hiding the row, not ignoring the risk. Revoked or expired credentials and the Hub's bundled Web client are excluded.
+`newly_incompatible_count` counts devices that would lose access. `previously_incompatible_count` counts devices
+already incompatible with the running Hub; those devices alone do not pause a patch. Zero counts may be absent.
+Live and replayed events include the risk, counts and recommended actions, never the rows or credentials.
 
 The shared event carries known states, version identifiers, counts and approved action keys. On Docker it also
 carries validated image references so pinned installations can follow the tag change instructions. It gives generic

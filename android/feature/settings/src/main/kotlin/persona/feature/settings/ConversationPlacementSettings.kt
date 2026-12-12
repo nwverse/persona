@@ -16,6 +16,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -34,10 +36,14 @@ import persona.core.designsystem.JAction
 import persona.core.designsystem.JActionSheet
 import persona.core.designsystem.JGroupItem
 import persona.core.designsystem.JIcon
+import persona.core.designsystem.JModelPill
 import persona.core.designsystem.JNotice
+import persona.core.designsystem.JRadio
 import persona.core.designsystem.JRow
 import persona.core.designsystem.JSectionHeader
 import persona.core.designsystem.LocalWindowLayout
+import persona.core.designsystem.ModelPillContent
+import persona.core.designsystem.ModelPillWidth
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
@@ -45,13 +51,16 @@ import persona.core.designsystem.icons.PersonaIcons
 import persona.core.moduleapi.SecondaryPlacement
 import persona.core.moduleapi.SecondaryPlacementRegion
 import persona.core.moduleapi.secondaryPlacementSnapshot
+import persona.core.moduleapi.UIPlacementEntryVariantTarget
 import persona.core.moduleapi.UIPlacementFormFactor
 import persona.core.moduleapi.UIPlacementRegion
 import persona.core.moduleapi.UIPlacementVisibilityTarget
+import persona.core.moduleapi.entryVariantTarget
 import persona.core.moduleapi.moveBefore
 import persona.core.moduleapi.restoreRegion
 import persona.core.moduleapi.visibilityTarget
 import persona.feature.chat.ChatActionPlacement
+import persona.feature.chat.ComposerModelVariant
 import persona.feature.chat.ComposerTool
 import persona.feature.chat.ConversationHeaderAction
 import persona.feature.chat.ConversationHeaderPlacement
@@ -130,8 +139,10 @@ private fun ChatToolPlacementSettings(
     val form = placementForm()
     val preview = state.chatActionsSnapshot()
     val layout = remember(preview, form, region) { ChatActionPlacement(preview, form, region) }
-    val rows = layout.order(actions(layout)) { it.id }
-        .map { it.copy(target = preview?.visibilityTarget(region, form, it.id)) }
+    val rows = layout.order(actions(layout)) { it.id }.map { row ->
+        val display = if (row.id == ComposerTool.Model.id) preview?.entryVariantTarget(region, form, row.id) else null
+        row.copy(target = preview?.visibilityTarget(region, form, row.id), modelDisplay = display?.let { ModelDisplay(it, layout.modelVariant) })
+    }
     key(form) {
         PlacementSettingsSection(
             editor, state, title, windowScope(form), rows,
@@ -189,7 +200,10 @@ private data class PlacementRow(
     val title: String,
     val choice: UIPlacementVisibility,
     val target: UIPlacementVisibilityTarget? = null,
+    val modelDisplay: ModelDisplay? = null,
 )
+
+private data class ModelDisplay(val target: UIPlacementEntryVariantTarget, val current: ComposerModelVariant?)
 
 @Composable
 private fun PlacementSettingsSection(
@@ -274,6 +288,7 @@ private fun PlacementSettingsSection(
                 val value = labels.getValue(row.choice)
                 JRow(row.title, value = value.takeUnless { stacked }, subtitle = value.takeIf { stacked },
                     titleLines = 2, enabled = ready && row.target != null, onClick = { editing = row.id })
+                row.modelDisplay?.let { ModelDisplayOptions(it, ready, ::save) }
             }
         }
         if (restore != null || groupReset.isNotEmpty()) JGroupItem(GroupPosition.of(rows.size, groupSize)) {
@@ -308,6 +323,31 @@ private fun PlacementSettingsSection(
                     enabled = target.hasOverride, separatorBefore = true, onClick = { save(target.change(null)) }))
             },
         )
+    }
+}
+
+@Composable
+private fun ModelDisplayOptions(display: ModelDisplay, ready: Boolean, save: (UIPlacementEdit?) -> Unit) {
+    val (target, current) = display
+    val example = stringResource(R.string.settings_layout_model_example)
+    for (variant in ComposerModelVariant.entries) {
+        if (variant.id !in target.variants) continue
+        val label = stringResource(when (variant) {
+            ComposerModelVariant.Full -> R.string.settings_layout_model_full
+            ComposerModelVariant.Compact -> R.string.settings_layout_model_compact
+        })
+        val selected = variant == (current ?: ComposerModelVariant.Full)
+        JRow(label, titleLines = Int.MAX_VALUE, enabled = ready, role = Role.RadioButton,
+            leading = { JRadio(selected, onClick = null) },
+            trailing = {
+                JModelPill(ModelPillContent(example, example), label, onClick = null, modifier = Modifier.clearAndSetSemantics {},
+                    width = variant.width(ModelPillWidth.AgentComposer))
+            },
+            onClick = { if (!selected || !target.hasOverride) save(target.change(variant.id)) })
+    }
+    if (target.hasOverride) {
+        JRow(stringResource(R.string.settings_layout_model_restore), titleLines = Int.MAX_VALUE, enabled = ready,
+            chevron = false, onClick = { save(target.change(null)) })
     }
 }
 

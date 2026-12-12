@@ -1091,7 +1091,7 @@ func (u *updater) viewIn(l i18n.Lang) updateView {
 	}
 	v.Upgrade = u.upgradeStatus
 	v.State = controlledUpdateState(v.State, v.Upgrade)
-	if u.candidateBlockedLocked(u.release) {
+	if u.candidateRiskLocked(u.release) == proto.HubUpgradeRiskHardBlock {
 		v.CanUpdate = false
 		v.Error = su(l, "upgrade_checks_blocked")
 		if u.upgradeProblem != "" {

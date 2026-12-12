@@ -115,7 +115,7 @@
             },
             "cwd": {
               "type": "string",
-              "description": "abs or ~/ dir"
+              "description": "绝对路径或 ~/；空间可省略"
             },
             "workspace": {
               "type": [
@@ -268,8 +268,7 @@
               "description": "legacy alias"
             },
             "host": {
-              "type": "string",
-              "description": "agy or engine"
+              "type": "string"
             },
             "model": {
               "type": "string",

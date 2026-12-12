@@ -2,7 +2,6 @@
 import { t } from "../../../i18n";
 import { Icon } from "../../../ui/icons";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
-import { WORKBENCH_REGIONS } from "../interface-layout-catalog";
 import { PrivateSavedPromptsEditor } from "./PrivateSavedPromptsEditor";
 import { RegionEditorBody } from "./RegionEditorBody";
 import type { WorkbenchController } from "./useWorkbenchController";
@@ -15,7 +14,7 @@ export interface WorkbenchInspectorProps {
 export function WorkbenchInspector({ controller }: WorkbenchInspectorProps) {
   const { navigation, layout, status, edits } = controller;
   const { deckTab, setDeckTab, openInfoRegionId, setOpenInfoRegionId, activeRegionId, focusRegion } = navigation;
-  const { assistantName, activeResolved, activeRegion } = layout;
+  const { assistantName, visibleRegions, activeResolved, activeRegion } = layout;
   const { canResetRegion, canResetPrivate } = status;
   const { handleResetRegion, handleResetPrivateSavedPrompts } = edits;
 
@@ -93,7 +92,7 @@ export function WorkbenchInspector({ controller }: WorkbenchInspectorProps) {
           )
         ) : (
           <div className="uil-all-list" data-testid="uil-all-regions-grid">
-            {WORKBENCH_REGIONS.map((region) => (
+            {visibleRegions.map(({ region }) => (
               <button
                 key={region.id}
                 type="button"

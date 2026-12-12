@@ -400,7 +400,7 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 	// new one starts there).
 	ext, root := m.PluginRunExt(v), s.channelLocalRoot(ctx, rt.machine)
 	local := caps.ImagesOut && channel.PrivateReply(ext) && root.Reads() && (rt.isNew || root.IsDir(rt.session.Cwd))
-	toneBlock, toneCard := s.tonecards().MentionBlock(ctx, v.Kind == channel.KindMention, v.ID, string(m.ChatKind), m.ChatID)
+	toneBlock, toneCard := s.tonecards().MentionBlock(ctx, v.Kind == channel.KindMention, v.ID, string(m.ChatKind), m.ChatID, m.ChatMembers)
 	in := prompts.ChannelMessage{Persona: true, Name: v.Name, Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Plain: caps.Format == channel.FormatPlain,
 		Asks: caps.Asks != channel.AsksNone, ImagesOut: caps.ImagesOut, LocalImages: local, Public: v.Kind == channel.KindMention, Language: answerLanguage(hello.Locale),
 		Chat: m.Chat, Topic: m.Topic, Context: m.Context, Text: strings.TrimSpace(m.Text), Quote: m.Quote, Forward: m.Forward,

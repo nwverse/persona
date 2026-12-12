@@ -222,7 +222,43 @@ func TestReferenceClientFloorsInBothDirections(t *testing.T) {
 	assertHubChecks(t, policy, snapshot,
 		expectedCheck{proto.HubUpgradeCodeClientIncompatible, proto.HubUpgradeSeverityBlocking, proto.HubUpgradeAffectedInitiatingClient},
 		expectedCheck{proto.HubUpgradeCodeClientIncompatible, proto.HubUpgradeSeverityBlocking, proto.HubUpgradeAffectedActiveClients},
-		expectedCheck{proto.HubUpgradeCodeClientIncompatible, proto.HubUpgradeSeverityWarning, proto.HubUpgradeAffectedOfflineClients})
+		expectedCheck{proto.HubUpgradeCodeClientIncompatible, proto.HubUpgradeSeverityBlocking, proto.HubUpgradeAffectedOfflineClients})
+}
+
+func TestHubUpgradeDecision(t *testing.T) {
+	client := proto.HubUpgradeCheck{Category: proto.HubUpgradeCategoryClient, Code: proto.HubUpgradeCodeClientIncompatible, Severity: proto.HubUpgradeSeverityBlocking}
+	legacyOffline := client
+	legacyOffline.Severity = proto.HubUpgradeSeverityWarning
+	advisory := proto.HubUpgradeCheck{Category: proto.HubUpgradeCategoryExtension, Code: proto.HubUpgradeCodeExtensionIncompatible, Severity: proto.HubUpgradeSeverityWarning}
+	for _, checks := range [][]proto.HubUpgradeCheck{nil, {advisory}} {
+		if risk := upgrade.DecideHubUpgrade(checks, nil); risk != "" {
+			t.Fatalf("ordinary checks %v produced %q", checks, risk)
+		}
+	}
+	for _, check := range []proto.HubUpgradeCheck{client, legacyOffline} {
+		if risk := upgrade.DecideHubUpgrade([]proto.HubUpgradeCheck{advisory, check}, nil); risk != proto.HubUpgradeRiskClientCompatWarning {
+			t.Fatalf("client finding %v produced %q", check, risk)
+		}
+	}
+	for _, blocker := range []proto.HubUpgradeCheck{
+		{Category: proto.HubUpgradeCategoryDb, Code: proto.HubUpgradeCodeDatabaseIncompatible},
+		{Category: proto.HubUpgradeCategoryConfig, Code: proto.HubUpgradeCodeCheckRequired},
+		{Category: proto.HubUpgradeCategoryDb, Code: proto.HubUpgradeCodeTopologyUnsupported},
+		{Category: proto.HubUpgradeCategoryDb, Code: proto.HubUpgradeCodeBackupUnavailable},
+		{Category: proto.HubUpgradeCategoryClient, Code: proto.HubUpgradeCodeCheckRequired},
+		{Category: proto.HubUpgradeCategoryConfig, Code: proto.HubUpgradeCodeClientIncompatible},
+	} {
+		blocker.Severity = proto.HubUpgradeSeverityBlocking
+		for _, checks := range [][]proto.HubUpgradeCheck{{blocker}, {client, blocker}, {blocker, legacyOffline}} {
+			if risk := upgrade.DecideHubUpgrade(checks, nil); risk != proto.HubUpgradeRiskHardBlock {
+				t.Fatalf("downgraded %v to %q", checks, risk)
+			}
+		}
+	}
+	recovery := &proto.HubUpgradeAttempt{Phase: proto.HubUpgradePhaseRecoveryBlocked}
+	if risk := upgrade.DecideHubUpgrade([]proto.HubUpgradeCheck{client}, recovery); risk != proto.HubUpgradeRiskHardBlock {
+		t.Fatalf("recovery produced %q", risk)
+	}
 }
 
 func TestCheckClientCompatibility(t *testing.T) {

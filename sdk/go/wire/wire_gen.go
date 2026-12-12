@@ -7116,6 +7116,10 @@ type ChannelMessage struct {
 	ChatID string `json:"chat_id,omitempty"`
 	// Kind of chat the message came from (direct, group, or topic), when known.
 	ChatKind string `json:"chat_kind,omitempty"`
+	// How many members chat_id has, the owner included, when the channel knows; omitted or 0 is unknown. The hub derives
+	// a public mention's tone card setting from it (docs/assistant/tone-cards.md): a group of at most 10 can be
+	// familiar.
+	ChatMembers int `json:"chat_members,omitempty"`
 	// Opaque topic or thread identifier within chat_id for conversation routing.
 	TopicID string `json:"topic_id,omitempty"`
 	// Context the extension gathered for this request, such as nearby chat history. It is data, not owner-authored
