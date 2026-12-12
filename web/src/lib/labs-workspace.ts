@@ -1,23 +1,12 @@
 // Settings › Labs › "Right-hand workspace" (#30419, docs/web/web.md "Labs"): a browser-local trial, off by default. On, the
 // right-hand panel beside an Agent chat is the conversation's workspace, a row of tabs (views/WorkspaceTabs.tsx,
-// lib/workspace.ts); off, it is one panel at a time as before. The side panel reads the switch in lib/workspace.ts; this
-// module, the Labs page's, writes it. They spell the key and the event each (a test holds them equal) rather than share
-// a module: two lazy parts sharing one would make it a chunk of its own, whose name costs the first screen.
+// lib/workspace.ts); off, it is one panel at a time as before. The switch itself is lib/workspace-lab.ts.
 import { t } from "../i18n";
 import { checkUpdate, CONFIGURATION_VERSION, ConfigurationError, type ConfigurationDocument, type ConfigurationSource } from "./configuration/contract";
+import { WORKSPACE_LAB_EVENT, WORKSPACE_LAB_KEY, workspaceLab } from "./workspace-lab";
 
-export const WORKSPACE_LAB_KEY = "persona.labs.side_workspace";
-export const WORKSPACE_LAB_EVENT = "persona:labs-side-workspace";
 export const WORKSPACE_LABS_ID = "side-workspace";
 const FIELD = "enabled";
-
-function enabled(): boolean {
-  try {
-    return localStorage.getItem(WORKSPACE_LAB_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
 
 /** Turns the trial on or off; false when the browser refused to keep it. */
 export function writeWorkspaceLab(on: boolean): boolean {
@@ -46,7 +35,7 @@ function subscribe(l: () => void): () => void {
 }
 
 function document_(): ConfigurationDocument {
-  const on = enabled();
+  const on = workspaceLab();
   return {
     schema_version: CONFIGURATION_VERSION,
     id: WORKSPACE_LABS_ID,

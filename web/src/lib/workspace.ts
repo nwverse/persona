@@ -14,21 +14,7 @@ import { closePanel, getPanel, getPanelHistory, openPanel, subscribePanel, type 
 import { routeAt, type Route } from "./router";
 import { getSession } from "./store";
 import { splitSubagentLink } from "./subagent-link";
-
-// The trial's switch as the side panel reads it. Settings › Labs writes it (lib/labs-workspace.ts, which spells the same
-// key and event): the two lazy parts share no module, since a shared one would be a chunk of its own and its name would
-// cost the first screen (startup-preload's preload map).
-export const WORKSPACE_LAB_KEY = "persona.labs.side_workspace";
-/** Fired on the window when this tab turns the trial on or off (other tabs hear the storage event). */
-export const WORKSPACE_LAB_EVENT = "persona:labs-side-workspace";
-
-export function workspaceLab(): boolean {
-  try {
-    return localStorage.getItem(WORKSPACE_LAB_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
+import { WORKSPACE_LAB_EVENT, WORKSPACE_LAB_KEY, workspaceLab } from "./workspace-lab";
 
 function subscribeWorkspaceLab(l: () => void): () => void {
   const storage = (e: StorageEvent) => {
@@ -42,6 +28,7 @@ function subscribeWorkspaceLab(l: () => void): () => void {
   };
 }
 
+/** The switch, kept current (the Labs page in this tab, or another tab). */
 export function useWorkspaceLab(): boolean {
   return useSyncExternalStore(subscribeWorkspaceLab, workspaceLab, () => false);
 }
@@ -104,11 +91,13 @@ function memoryOf(page: WorkspacePage): Memory {
   return m;
 }
 
-/** What the workspace of `page` holds now: the chosen tab and the temporary tab's shown panel, if any. */
-export function workspaceOf(page: WorkspacePage): { active?: WorkspaceTab; temp?: Panel } {
+/** What the workspace of `page` holds now: the chosen tab, the temporary tab's shown panel and the Terminal tab's
+ *  terminal (kept connected while another tab is shown, until the panel closes), if any. */
+export function workspaceOf(page: WorkspacePage): { active?: WorkspaceTab; temp?: Panel; terminal?: Extract<Panel, { kind: "terminal" }> } {
   const m = memoryOf(page);
   const temp = m.stacks.temp;
-  return { active: m.active, temp: temp?.[temp.length - 1] };
+  const terminal = m.stacks.terminal?.find((p): p is Extract<Panel, { kind: "terminal" }> => p.kind === "terminal");
+  return { active: m.active, temp: temp?.[temp.length - 1], terminal };
 }
 
 const listeners = new Set<() => void>();

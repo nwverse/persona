@@ -180,7 +180,7 @@ it("renders icon-label variants for the 6 high-frequency header actions, falls b
     t("chat-chatview.session_overview"),
     t("chat-chatview.files"),
     t("chat-chatview.new_chat"),
-    t("lib-terminals.terminal"),
+    t("chat-chatview.terminal"),
   ]);
   expect(labels.every((el) => el.className.includes("@max-[680px]:hidden"))).toBe(true);
   expect(host.querySelectorAll('[data-ui-variant="icon-label"]')).toHaveLength(6);
