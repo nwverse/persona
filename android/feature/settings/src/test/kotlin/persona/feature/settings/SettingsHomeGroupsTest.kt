@@ -44,6 +44,7 @@ class SettingsHomeGroupsTest {
         override val state: StateFlow<SidebarNavigationState> = MutableStateFlow(SidebarNavigationState())
         override suspend fun refresh() = Unit
         override suspend fun update(prefs: SidebarPrefs): Boolean = true
+        override suspend fun setOmitted(page: String, omitted: Boolean) = error("Unexpected sidebar edit")
         override suspend fun reset(): Boolean = true
         override fun clearError() = Unit
     }

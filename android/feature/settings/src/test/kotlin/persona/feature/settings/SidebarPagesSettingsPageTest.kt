@@ -63,6 +63,13 @@ class SidebarPagesSettingsPageTest {
         private val mutable = MutableStateFlow(initial)
         override val state: StateFlow<SidebarNavigationState> = mutable.asStateFlow()
         val updates = mutableListOf<SidebarPrefs>()
+        val visibilityEdits = mutableListOf<Pair<String, Boolean>>()
+        override suspend fun setOmitted(page: String, omitted: Boolean): Boolean {
+            visibilityEdits += page to omitted
+            val keys = mutable.value.sidebarOmitted
+            mutable.value = mutable.value.copy(sidebarOmitted = if (omitted) keys + page else keys - page)
+            return true
+        }
         var refreshes = 0
         override suspend fun refresh() { refreshes++ }
         override suspend fun update(prefs: SidebarPrefs): Boolean {
