@@ -454,7 +454,15 @@ struct CollaborationRoleEditor: View {
                     .font(Theme.Font.caption)
             }
             .onChange(of: draft.readonly) { _, on in
-                if on { draft.primary.permissionMode = readonlyPermission.isEmpty ? nil : readonlyPermission }
+                if on {
+                    draft.primary.permissionMode = readonlyPermission.isEmpty ? nil : readonlyPermission
+                    // A write permission on a fallback cannot be edited here; save clears it, so clear it in the draft
+                    // too and let the user save without a validation stop.
+                    for index in draft.fallbacks.indices
+                    where !ModelRolePolicy.isReadonlyPermission(draft.fallbacks[index].candidate.permissionMode) {
+                        draft.fallbacks[index].candidate.permissionMode = nil
+                    }
+                }
             }
         }
     }
