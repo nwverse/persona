@@ -509,7 +509,15 @@ def prepare_source(root, commit):
     return checkout_candidate(cache, source, commit)
 
 
+def lower_priority():
+    nice = getattr(os, "nice", None)
+    if nice is not None:
+        with contextlib.suppress(OSError):
+            nice(10)
+
+
 def build(request, progress=None):
+    lower_priority()
     progress = progress or Progress("building")
     progress.step("fetch")
     commit = request["candidate"]["commit"]
@@ -1851,6 +1859,7 @@ def snapshot(request, progress=None):
                         sync_dir(store)
                     if cancelled and snapshot_error is None:
                         raise InterruptedError()
+            lower_priority()
             progress.step("archive_programs")
             archive_programs(sources, temporary, manifest)
             handles.close()

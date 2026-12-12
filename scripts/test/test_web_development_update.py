@@ -36,6 +36,7 @@ class DevelopmentFixtures(unittest.TestCase):
                                           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
         self.env.start()
         self.addCleanup(self.env.stop)
+        self.nice = self.enterContext(patch.object(os, "nice", create=True))
 
     def tool(self, name, source):
         path = self.bin / name
@@ -222,6 +223,14 @@ if args == ['tool', 'dist', 'list']:
         (cache / "shallow").write_text("corrupt\n")
         self.build_head("build-recovered")
         self.assertEqual(self.git("rev-parse", "--is-bare-repository", cwd=cache), "true")
+
+    def test_build_priority_is_best_effort(self):
+        self.build_fixture()
+        self.nice.side_effect = PermissionError("priority change denied")
+        self.build_head("denied")
+        self.nice.assert_called_once_with(10)
+        with patch.object(os, "nice", None):
+            self.build_head("unsupported")
 
     def history_fixture(self):
         runtime = self.root / "runtime"
@@ -830,8 +839,10 @@ pathlib.Path({str(resumed)!r}).touch()
             steps.append(step)
             if step in ("database_dump", "archive_files", "resume_writers"):
                 self.assertEqual(events.read_text().splitlines(), ["pause"])
+                self.nice.assert_not_called()
             if step in ("archive_programs", "verify_snapshot"):
                 self.assertEqual(events.read_text().splitlines(), ["pause", "resume"])
+                self.nice.assert_called_once_with(10)
         webdev.snapshot(request, webdev.Progress("backing_up", observe))
         self.assertEqual(steps, ["preflight", "quiesce", "database_dump", "archive_files", "resume_writers",
                                  "archive_programs", "verify_snapshot"])
