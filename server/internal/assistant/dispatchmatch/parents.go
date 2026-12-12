@@ -22,11 +22,11 @@ func ParentPreviewReceipt(result []assistantwire.ParentPreview) (string, error) 
 func ParentSignals(source string, links []string, refs map[string]bool, similar, sameDir bool) []assistantwire.ParentEvidence {
 	var evidence []assistantwire.ParentEvidence
 	if source != "" {
-		evidence = append(evidence, assistantwire.ParentEvidence{Kind: "source_task", Detail: source})
+		evidence = append(evidence, assistantwire.ParentEvidence{Kind: assistantwire.ParentEvidenceSourceTask, Detail: source})
 	}
 	for _, link := range links {
 		if refs[link] {
-			evidence = append(evidence, assistantwire.ParentEvidence{Kind: "repository_link", Detail: link})
+			evidence = append(evidence, assistantwire.ParentEvidence{Kind: assistantwire.ParentEvidenceRepositoryLink, Detail: link})
 			break
 		}
 	}
@@ -35,13 +35,17 @@ func ParentSignals(source string, links []string, refs map[string]bool, similar,
 		if sameDir {
 			detail = "Similar task title and shared working directory."
 		}
-		evidence = append(evidence, assistantwire.ParentEvidence{Kind: "possible_duplicate", Detail: detail})
+		evidence = append(evidence, assistantwire.ParentEvidence{Kind: assistantwire.ParentEvidencePossibleDuplicate, Detail: detail})
 	}
 	return evidence
 }
 
 func SelectParents(matches []assistantwire.ParentCandidate, visible func(wireids.TodoID) bool) []assistantwire.ParentCandidate {
-	priority := map[string]int{"source_task": 0, "repository_link": 1, "possible_duplicate": 2}
+	priority := map[assistantwire.ParentEvidenceKind]int{
+		assistantwire.ParentEvidenceSourceTask:        0,
+		assistantwire.ParentEvidenceRepositoryLink:    1,
+		assistantwire.ParentEvidencePossibleDuplicate: 2,
+	}
 	slices.SortStableFunc(matches, func(a, b assistantwire.ParentCandidate) int {
 		return priority[a.Evidence[0].Kind] - priority[b.Evidence[0].Kind]
 	})
