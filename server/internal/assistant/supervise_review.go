@@ -464,6 +464,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if a.UserCheck && verdict != reviewAccepted {
 		return "", fmt.Errorf("user_check applies to accepted only")
 	}
+	if a.UserCheck && a.Outcome == outcomeCannot {
+		return "", errors.New("outcome cannot is terminal and cannot request user_check; report what could not be delivered without asking for Pass")
+	}
 	closesTask := verdict == reviewCancelled || verdict == reviewAccepted && !a.UserCheck
 	var exempt taskCloseExempt
 	if closesTask {
@@ -778,9 +781,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 		}
 		reviewEvidence := (*assistantwire.DeliveryVerification)(nil)
-		if (verdict == reviewAccepted || verdict == reviewRework) && t.Supervision != nil {
-			// An acceptance checked against the delivery it verified keeps the evidence in the review only (task_check.go).
-			reviewEvidence = reviewDeliveryEvidence(ctx, s, t, delivery == nil)
+		if (delivery != nil || verdict == reviewRework) && t.Supervision != nil {
+			reviewEvidence = reviewDeliveryEvidence(ctx, s, t, verdict == reviewRework)
 		}
 		v, ledgerChanged, err = s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
 			if deliveryRecheckGuard != nil {
@@ -857,13 +859,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			r := TaskReview{Link: validWebURL(a.Link), Links: append([]visualLink(nil), a.Links...), At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, UserCheck: a.UserCheck,
 				DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, WithdrewNeedsUser: withdraw}
-			r.DeliveryVerification = reviewEvidence
+			r.Cannot, r.VerifiedDelivery, r.DeliveryVerification = a.Outcome == outcomeCannot, delivery, reviewEvidence
 			if verdict == reviewAccepted && t.DoneAt == nil {
 				r.UnconfirmedOwnerInstructions = v.unconfirmedOwnerInstructions(t.Agents)
 			}
 			if r.UserCheck {
 				r.Reason, r.Link = strings.TrimSpace(a.Reason), validWebURL(a.Link)
-				r.VerifiedDelivery = delivery
 			}
 			reviewedAt = r.At
 			v.applyChecks(checks, r.At, "supervisor:"+self)

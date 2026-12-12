@@ -207,6 +207,11 @@ func TestDeliveryRolePRStillBlocksAcceptance(t *testing.T) {
 	if _, err := s.importReportedLinksWithRoles(ctx, todo.ID, []string{ownDeliveryPR}, "pull_request", nil, map[string]string{ownDeliveryPR: repository.LinkRoleDelivery}, nil); err != nil {
 		t.Fatal(err)
 	}
+	for _, tool := range []string{"todo_complete", "task_complete"} {
+		if _, err := runJSON(t, s, "conv1", tool, map[string]any{"id": todo.ID}); err == nil || !strings.Contains(err.Error(), "task_review") {
+			t.Fatalf("%s bypassed review: %v", tool, err)
+		}
+	}
 	if _, err := acceptReview(s, todo.ID, nil); err == nil ||
 		!strings.Contains(err.Error(), "not merged yet") {
 		t.Fatalf("unmerged delivery PR was accepted: %v", err)

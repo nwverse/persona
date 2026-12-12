@@ -249,7 +249,8 @@ func (s *Service) prerequisiteSatisfied(ctx context.Context, dep Todo, requireAc
 }
 
 func todoPrerequisiteAccepted(t Todo) bool {
-	return t.DoneAt != nil && t.DoneBy == db.DoneByReview && t.Supervision != nil && t.Supervision.state(t) == reviewAccepted
+	review := triageLatestReview(t.Supervision)
+	return t.DoneAt != nil && t.DoneBy == db.DoneByReview && t.Supervision != nil && t.Supervision.state(t) == reviewAccepted && (review == nil || !review.Cannot)
 }
 
 func (s *Service) todoAfterOutcomes(result todoReadiness) []prompts.SupervisePrerequisite {
