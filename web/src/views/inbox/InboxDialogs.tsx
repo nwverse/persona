@@ -65,6 +65,11 @@ export function draftTitle(it: InboxItem): string {
 }
 
 /** The drafted reply, editable; "Rewrite" asks again with an instruction; "Send" replies and files the item as done. */
+/** The reply's text box, for a quick draft and for the Agent's instruction alike (each adds its own size). */
+const DRAFT_BOX = "block w-full resize-y rounded-control bg-field px-3 leading-relaxed text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-50";
+/** A tinted note inside the dialog (what the Agent was asked, that it has started). */
+const NOTE = "rounded-[10px] bg-accent-tint";
+
 export function DraftDialog(props: { item: InboxItem; onClose: () => void }) {
   return <DraftEditor key={itemKey(props.item)} {...props} />;
 }
@@ -381,7 +386,7 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
       {draftMode === "agent" ? (
         <div id="draft-panel-agent">
           {agentStarted ? (
-            <div role="status" className="rounded-[10px] bg-accent-tint px-3.5 py-3 text-xs leading-relaxed text-ink" data-testid="draft-agent-started">
+            <div role="status" className={cx(NOTE, "px-3.5 py-3 text-xs leading-relaxed text-ink")} data-testid="draft-agent-started">
               <p className="font-medium text-accent-ink"><Spark />{t("inbox-inboxdialogs.agent_started")}</p>
               <p className="mt-1 text-ink-2">{t("inbox-inboxdialogs.agent_started_hint")}</p>
             </div>
@@ -453,7 +458,7 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
                   disabled={agentSubmitting}
                   rows={4}
                   placeholder={t("inbox-inboxdialogs.agent_instruction_placeholder")}
-                  className="block w-full resize-y rounded-control bg-field px-3 py-2 text-sm leading-relaxed text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-50"
+                  className={cx(DRAFT_BOX, "py-2 text-sm")}
                 />
               </div>
               {agentError && <p role="alert" className={ERROR}>{agentError}</p>}
@@ -463,7 +468,7 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
       ) : (
         <div id="draft-panel-quick">
           {agentText && agent && (agent.note || agent.session_id) && (
-            <div className="mb-3 rounded-[10px] bg-accent-tint px-3 py-2.5">
+            <div className={cx(NOTE, "mb-3 px-3 py-2.5")}>
               {agent.note && <p className="text-[12px] leading-relaxed text-ink-2"><Spark />{agent.note}</p>}
               {mid && sid && (
                 <button
@@ -510,7 +515,7 @@ function DraftEditor({ item, onClose }: { item: InboxItem; onClose: () => void }
               rows={8}
               aria-label={t("inbox-inboxdialogs.reply_label")}
               placeholder={loading ? "" : t("inbox-inboxdialogs.reply_placeholder")}
-              className="block w-full resize-y rounded-control bg-field px-3 py-2.5 text-[13.5px] leading-relaxed text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-50"
+              className={cx(DRAFT_BOX, "py-2.5 text-[13.5px]")}
             />
             {loading && (
               <div className="pointer-events-none absolute top-3 left-3">
