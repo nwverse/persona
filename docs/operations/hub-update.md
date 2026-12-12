@@ -1260,8 +1260,7 @@ Every new release declares at least `{"format": 1}` so the candidate can prove d
 Release contributors set the Hub protocol and client floors in `server/internal/proto/proto.go` only. The release
 command writes both floors, including zero, and `release verify` checks the manifest against the compiled contract.
 `server/internal/upgrade/hub-preflight.json` accepts only non-client requirements. The candidate rejects a missing
-or mismatched declaration and any nonzero Hub protocol that differs from its own. Older web development
-helpers omitted the protocol from the manifest, so the candidate uses its compiled protocol when the snapshot reports zero.
+or mismatched declaration or Hub protocol before evaluating the snapshot.
 
 Web development runs `personad hub preflight --export` on the locally built host binary. This read-only
 mode prints the compiled protocol, client floors and Hub declaration without opening a database or reading

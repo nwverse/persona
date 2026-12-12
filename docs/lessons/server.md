@@ -1059,10 +1059,6 @@ Compare affected credential identities and reported versions, not counts or disp
 replace another without changing the count. Recheck after the backup too: a cancelled check is a cancellation,
 not evidence that the candidate failed.
 
-Test a new candidate with the manifest the **running** Hub's embedded build helper writes (#30498).
-Older helpers copied the preflight declaration from the checkout but did not export the candidate's protocol.
-Testing only a manifest produced by the new helper missed the failure at the final check after backup.
-
 ## Model connection tests must match the runtime (#1732)
 
 A successful connection probe can still hide a request the model server will reject: exercise the same output-token field and its narrowly scoped fallback as the runtime. Parse SSE events rather than individual `data:` lines, including multiline events and CRLF, and test empty, truncated, refused, and errored replies separately.
