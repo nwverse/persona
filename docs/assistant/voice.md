@@ -1530,9 +1530,10 @@ and nobody uploads a picture. A service without it gives no poster, and every ca
 - **Shown or not** (#30322). The avatar speaks only for an app that shows it, as the app's `avatar_view` says:
   - **None yet**: as if shown. The apps send their first after `ready`, so nothing at `start` says whether a call will
     be shown: the session is dialed then, beside the upstream's (above), and a call shown from the start keeps its
-    first reply on the avatar. The web says right after `ready`; the iPhone app says nothing until it shows the video,
-    so an iPhone call that starts with Show Avatar off or Reduce Motion is spoken by the avatar as before until the
-    app first shows it.
+    first reply on the avatar. Both apps say right after `ready`, on or off, so a call that starts hidden drops the
+    dial it began and no reply goes through the avatar. An iPhone app from before #30338 says nothing until it shows
+    the video: on its calls that start with Show Avatar off, Reduce Motion or the call page hidden, the avatar speaks
+    as before until the app first shows it.
   - **`off`** (hidden): every reply that begins from then on is voice (PCM, `0x01`) straight to the app, and the call
     keeps no session: a dial under way is cancelled, and a session ends once the avatar is quiet. A reply the avatar is
     speaking then finishes there, and one begun before it is over queues behind it as before (voice sent then would

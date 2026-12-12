@@ -42,7 +42,8 @@ nonisolated enum VoiceAvatarPreference {
 /// - **Video only while it is seen**: the call screen shows it (the avatar on screen, the page in front, the app active,
 ///   the details closed), the owner's switch is on, and neither Low Power Mode nor Reduce Motion is: then
 ///   `avatar_view{on:true}` goes on the call's socket and the avatar's own socket opens (the hub starts it at a
-///   keyframe); otherwise `avatar_view{on:false}` and the socket closes. A socket that drops while seen is opened again.
+///   keyframe); otherwise `avatar_view{on:false}` and the socket closes. Each `ready` hears which at once, `off` too,
+///   then each change once. A socket that drops while seen is opened again.
 /// - **Shown by the voice**: pictures decode in order and wait in `VoiceAvatarSchedule`, which picks the one whose time
 ///   the voice has reached; between replies the idle pictures show as they come.
 /// - **A clear** shows the avatar's last idle picture at once (`restPicture`): the cut reply's own pictures still come
@@ -315,7 +316,9 @@ nonisolated enum VoiceAvatarPreference {
 
     private func update() {
         let want = wanted
-        if connected, negotiated, viewSent != want, want || viewSent == true {
+        // Said as soon as the connection is ready, `off` too (#30338, as the web does): the extension routes the replies
+        // by it (5.13 "Shown or not"), and an `off` locks nothing out, since it tells a hidden avatar `starting`.
+        if connected, negotiated, viewSent != want {
             deps.send(VoiceMessage.avatarView(want))
             viewSent = want
         }

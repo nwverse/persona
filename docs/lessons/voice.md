@@ -798,9 +798,9 @@ box and building the stage taught:
   `avatar_view{on:true}`, only while the avatar's state is not `off` (`VoiceAvatar.wanted`, the web's
   `VoiceAvatarController.wanted`): a hub that told an app `off` for a session it ended because nobody watched would never
   hear `on` again. And nothing at `start` says whether a call will be shown: the apps send their first `avatar_view`
-  after `ready`, the iPhone app only once it shows the video. Waiting for it before dialing would cost a call shown from
-  the start its first reply on the avatar (the session and its data channel warm-up, #29750, need the time beside the
-  upstream's connect), so a call with no `avatar_view` yet is taken as shown.
+  after `ready` (an iPhone app from before #30338 only once it shows the video). Waiting for it before dialing would
+  cost a call shown from the start its first reply on the avatar (the session and its data channel warm-up, #29750,
+  need the time beside the upstream's connect), so a call with no `avatar_view` yet is taken as shown.
 - **Building for `generic/platform=iOS Simulator` links x86_64 too**, and the Rust core's simulator slice
   (`build-apple.sh --simulator`) is arm64 only: the app compiles, then fails to link with "Undefined symbols for
   architecture x86_64". Build for a simulator's id (`-destination id=<udid>`), as `scripts/app/sim.sh` does.
