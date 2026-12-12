@@ -24,7 +24,7 @@ import { forwardBlocks, keyOf, targetDetail, targetTitle, type TargetBlock, type
 import { agentRowOrder } from "../../lib/agent-row-order";
 import { byUpdated, priorityOrder } from "../../lib/agent-sort";
 import { currentAgentSort } from "../../lib/agents-display";
-import { pendingTags } from "../../lib/conversation-groups";
+import { groupPreview } from "../../lib/conversation-groups";
 import { directionLabel, directionNamesNow } from "../../lib/direction-names";
 import { machineSessionOrder } from "../../lib/herdr-tree";
 import { shownManager } from "../../lib/manager-choice";
@@ -78,7 +78,7 @@ export function sidebarOrderNow() {
   const st = getState();
   const a = st.assistant;
   const conversations = sidebarConversations(a?.conversations ?? [], a?.machine_id ? (st.sessions[a.machine_id] ?? []) : [], shownManager());
-  const persona = personaTargetGroups(personaChatOrder({ assistant: a, conversations, pendingTags: pendingTags(), recentCount: recentCount(), mutes: st.mutes, alwaysOpen: true }));
+  const persona = personaTargetGroups(personaChatOrder({ assistant: a, conversations, preview: groupPreview(a), recentCount: recentCount(), mutes: st.mutes, alwaysOpen: true }));
   const machines = selectSidebarMachines(st);
   const rowOrder = agentRowOrder(currentAgentSort(), "machine", { structural: machineSessionOrder(machines), updated: byUpdated, priority: priorityOrder(), smart: smartAgentOrder({ pins: st.pins, mutes: st.mutes }) });
   // a pinned chat by its direction's name, as the sidebar's row says it

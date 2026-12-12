@@ -32,13 +32,17 @@ type managedWorkspaceHost struct {
 func (h managedWorkspaceHost) ManagerIdentity() string       { return h.s.managerIdentity() }
 func (h managedWorkspaceHost) TaskStartOnWay(id string) bool { return h.s.taskStartOnWay(id) }
 
-func (s *Service) workspaceRetentionWriter(value taskworkspace.Retention, digestTouched bool) func(context.Context, Store, Settings) error {
-	return func(ctx context.Context, _ Store, profile Settings) error {
+func (s *Service) workspaceRetentionWriter(value taskworkspace.Retention, digestTouched bool) profileSave {
+	return func(ctx context.Context, w profileWrite, profile Settings) error {
+		saved, err := s.managedWorkspace().RetentionEdit(ctx, w.store, value, time.Now())
+		if err != nil {
+			return err
+		}
 		var digest *int
 		if digestTouched {
 			digest = profile.attentionDigest
 		}
-		return s.managedWorkspace().SaveRetention(ctx, value, time.Now(), settingsKey, profile, digest)
+		return w.putWithDigest(ctx, map[string]any{settingsKey: profile, taskworkspace.RetentionSettingKey: saved}, digest)
 	}
 }
 

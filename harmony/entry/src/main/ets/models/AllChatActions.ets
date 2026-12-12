@@ -3,6 +3,7 @@ import { ResourceRow, Wire } from './Wire';
 import type { HubRepository } from './HubRepository';
 import { GROUP_COLORS, GROUPS_MAX, groupNameError, makeConversationGroup, movedConversationTags, readConversationGroups } from '../core/ConversationGroups.ts';
 import type { ConversationGroup, GroupColor } from '../core/ConversationGroups.ts';
+import { generateClientUuidV4 } from '../core/PinnedProgressModel.ts';
 
 export class ChatActionTarget {
   client: ClientModel;
@@ -229,24 +230,44 @@ export class GroupOwner {
   }
 
   active(): boolean {
-    return this.client.connected && this.client.owns(this.generation, this.scope) &&
-      this.client.repo() === this.repo && (this.client.profile.manager || this.client.rosterDefaultId) === this.manager;
+    try {
+      return this.client.connected && this.client.owns(this.generation, this.scope) &&
+        this.client.repo() === this.repo && (this.client.profile.manager || this.client.rosterDefaultId) === this.manager;
+    } catch (_) { return false; }
   }
 
   request(path: string, method: string, body: Record<string, Object>, admit: () => boolean,
-    acknowledged?: (result: Record<string, Object>) => boolean): Promise<Record<string, Object>> {
+    acknowledged?: (result: Record<string, Object>) => boolean, operationId: string = ''): Promise<Record<string, Object>> {
     const headers: Record<string, string> = {};
     if (this.manager) headers['X-Persona-Manager'] = this.manager;
-    return this.repo.call(path, method, body, '', admit, false, acknowledged, false, undefined, headers);
+    return this.repo.call(path, method, body, operationId, admit, false, acknowledged, false, undefined, headers);
   }
 }
 
+/** The immutable group list and Hub identity captured when a group gesture starts. */
+export interface GroupActionSnapshot {
+  readonly owner: GroupOwner;
+  readonly groups: ConversationGroup[];
+}
+
+export function makeGroupActionSnapshot(owner: GroupOwner, groups: readonly ConversationGroup[]): GroupActionSnapshot {
+  return {
+    owner,
+    groups: groups.map((group: ConversationGroup): ConversationGroup => makeConversationGroup(group.tag, group.color))
+  };
+}
+
+export function recoloredGroupSnapshot(snapshot: GroupActionSnapshot, tag: string, color: GroupColor): GroupActionSnapshot {
+  return { owner: snapshot.owner, groups: snapshot.groups.map((group): ConversationGroup =>
+    group.tag === tag ? makeConversationGroup(tag, color) : group) };
+}
+
 export class GroupEditorTarget {
-  owner: GroupOwner;
-  tag: string;
-  chat?: ChatActionTarget;
-  constructor(owner: GroupOwner, tag: string, chat?: ChatActionTarget) {
-    this.owner = owner;
+  readonly snapshot: GroupActionSnapshot;
+  readonly tag: string;
+  readonly chat?: ChatActionTarget;
+  constructor(snapshot: GroupActionSnapshot, tag: string, chat?: ChatActionTarget) {
+    this.snapshot = snapshot;
     this.tag = tag;
     this.chat = chat;
   }
@@ -267,7 +288,6 @@ export class ConversationGroupActions {
   @Trace private pendingTags: Map<string, string[]> = new Map();
   private readSequence: number = 0;
   private seenRevision: number = -1;
-  private reloadPending: boolean = false;
   private indexedRows: readonly ResourceRow[] | undefined;
   private rowsBySession: Map<string, ResourceRow[]> = new Map();
 
@@ -281,7 +301,6 @@ export class ConversationGroupActions {
     this.loadFailed = false;
     this.pendingTags = new Map();
     this.seenRevision = -1;
-    this.reloadPending = false;
     this.indexedRows = undefined;
     this.rowsBySession = new Map();
   }
@@ -309,19 +328,21 @@ export class ConversationGroupActions {
       this.owner = new GroupOwner(client);
     }
     this.indexRows(client.conversations);
-    if (this.seenRevision === client.assistantSettingsRevision) return;
+    // Do not consume a settings event while an optimistic write is in flight. The sidebar binds again when busy clears.
+    if (this.busy || this.seenRevision === client.assistantSettingsRevision) return;
     this.seenRevision = client.assistantSettingsRevision;
     void this.refresh(this.owner);
   }
 
   async refresh(owner: GroupOwner): Promise<boolean> {
-    if (!this.current(owner)) return false;
-    if (this.busy) { this.reloadPending = true; return false; }
+    if (!this.current(owner) || this.busy) return false;
     const seq = ++this.readSequence;
     const valid = (): boolean => this.current(owner) && seq === this.readSequence;
     try {
       const result = await owner.request(groupSettingsPath, 'GET', {}, valid);
       if (!valid()) return false;
+      const manager = Wire.text(result, 'manager');
+      if (manager && manager !== owner.manager) throw new Error('request_updated');
       const snapshot = readConversationGroups(result);
       this.groups = snapshot.groups;
       this.supported = snapshot.supported;
@@ -337,7 +358,12 @@ export class ConversationGroupActions {
   current(owner: GroupOwner | undefined): boolean { return !!owner && owner === this.owner && owner.active(); }
 
   editable(owner: GroupOwner | undefined): boolean {
-    return this.current(owner) && this.supported && owner?.client.viewerRole === 'full';
+    return this.current(owner) && this.supported && !!owner?.manager && owner.client.viewerRole === 'full';
+  }
+
+  actionSnapshot(): GroupActionSnapshot | undefined {
+    const owner = this.owner;
+    return owner && this.editable(owner) && !this.busy ? makeGroupActionSnapshot(owner, this.groups) : undefined;
   }
 
   chatRow(owner: GroupOwner, target: ChatActionTarget): ResourceRow | undefined {
@@ -355,10 +381,14 @@ export class ConversationGroupActions {
 
   tags(row: ResourceRow): string[] { return this.pendingTags.get(row.key()) || Wire.strings(row.readData(), 'tags'); }
 
-  private async write(owner: GroupOwner, path: string, method: string, body: Record<string, Object>,
+  private async write(snapshot: GroupActionSnapshot, path: string, method: string, body: Record<string, Object>,
     groups: ConversationGroup[], tags: Map<string, string[]>, admit: () => boolean): Promise<string> {
-    if (!this.editable(owner) || this.busy || owner.client.operationBlocked(path) || !admit()) return 'request_updated';
+    const owner = snapshot.owner;
+    if (!this.editable(owner) || this.busy || !admit()) return 'request_updated';
+    if (owner.client.operationBlocked(path)) return 'pending_action';
+    // The pre-optimistic display is only a rollback target, never the write precondition.
     const previous = this.groups;
+    const operationId = generateClientUuidV4();
     const originalRows = new Map<string, string>();
     if (tags.size) for (const row of owner.client.conversations) {
       if (tags.has(row.key())) originalRows.set(row.key(), row.raw);
@@ -369,17 +399,14 @@ export class ConversationGroupActions {
     this.busy = true;
     const valid = (): boolean => this.editable(owner) && this.readSequence === requestSequence && admit();
     try {
-      const acknowledged = (result: Record<string, Object>): boolean => {
-        if (path !== groupSettingsWritePath) return result['ok'] === true && typeof result['changed'] === 'boolean';
-        return result['ok'] === true && typeof result['changed'] === 'boolean';
-      };
-      const requestBody = path === groupSettingsWritePath
-        ? { 'conversation_groups': groups, 'expected_conversation_groups': previous }
-        : body;
-      const answer = await owner.request(path, method, requestBody, valid, acknowledged);
+      const acknowledged = (result: Record<string, Object>): boolean =>
+        result['ok'] === true && typeof result['changed'] === 'boolean' &&
+        result['state'] !== 'pending' && result['state'] !== 'unknown' && result['delivered'] !== 'unknown';
+      // Every route compares the exact ordered snapshot that produced the rendered action. Keep an explicit [] when empty.
+      body['expected_conversation_groups'] = snapshot.groups;
+      const answer = await owner.request(path, method, body, valid, acknowledged, operationId);
       if (!this.current(owner) || this.readSequence !== requestSequence) return 'request_updated';
       if (!acknowledged(answer)) throw new Error('result_unknown');
-      if (path === groupSettingsWritePath) this.groups = groups;
       if (tags.size) {
         // Publish immutable rows so existing bindings also see the move. Preserve unrelated fields and newer tag edits.
         owner.client.conversations = owner.client.conversations.map(row => {
@@ -397,99 +424,107 @@ export class ConversationGroupActions {
       this.groups = previous;
       const data = problem as Object as Record<string, Object>;
       const status = Wire.number(data, 'status');
-      if (path === groupSettingsWritePath && status === 409) return 'request_updated';
-      if (path === groupRenamePath && status === 409) return 'conversation_groups_name_taken';
+      const code = Wire.text(data, 'code', (problem as Error).message);
+      // A journal refusal happens before this request reaches the transport, even when the earlier result is unknown.
+      if (code === 'pending_action') return 'pending_action';
+      const uncertain = code === 'result_unknown' || data['resultUnknown'] === true || data['resultPending'] === true;
+      const conflict = code === 'configuration_conflict' || code === 'groups_changed' || code === 'conversation_groups_changed';
+      // Refresh the display on the next sidebar bind, never as input to this operation or an automatic retry.
+      if (uncertain || conflict || status === 409 || status === 404) this.seenRevision = -1;
+      if (uncertain) return 'result_unknown';
+      if (status === 401 || status === 403) return 'permission_denied';
+      if (code === 'request_updated' || conflict) return 'request_updated';
+      if (status === 409) {
+        const wire = Wire.parse(Wire.text(data, 'rawBody'));
+        // Older services put both duplicate-name and snapshot refusals under the generic conflict code.
+        const detail = Wire.text(wire, 'error') || Wire.text(data, 'userMessage');
+        if (detail.toLowerCase().includes('conversation groups changed')) return 'request_updated';
+        if (path === groupRenamePath && (code === 'group_exists' || code === 'conversation_group_exists' ||
+            (code === 'conflict' && !!detail && detail.toLowerCase() !== 'conflict'))) return 'conversation_groups_name_taken';
+        return 'request_updated';
+      }
       if (path === groupRenamePath && status === 404) return 'conversation_groups_missing';
-      if (status === 403) return 'permission_denied';
-      if ((problem as Error).message === 'request_updated') return 'request_updated';
-      if ((problem as Error).message === 'result_unknown' || data['resultUnknown'] === true || data['resultPending'] === true) return 'result_unknown';
       return 'conversation_groups_save_failed';
     } finally {
       if (this.current(owner) && this.readSequence === requestSequence) {
         this.pendingTags = new Map();
         this.busy = false;
-        // The Hub may have committed even when a receipt was lost. Reconcile group metadata and the chat roster.
-        if (path !== groupSettingsPath || this.reloadPending || this.groups === previous) void this.refresh(owner);
-        this.reloadPending = false;
-        if (path !== groupSettingsPath) void owner.client.refresh().catch(() => {});
       }
     }
   }
 
-  private save(owner: GroupOwner, groups: ConversationGroup[]): Promise<string> {
-    return this.write(owner, groupSettingsWritePath, 'PUT', { 'conversation_groups': groups }, groups, new Map(), () => true);
+  private save(snapshot: GroupActionSnapshot, groups: ConversationGroup[]): Promise<string> {
+    return this.write(snapshot, groupSettingsWritePath, 'PUT', { 'conversation_groups': groups }, groups, new Map(), () => true);
   }
 
-  async step(owner: GroupOwner, tag: string, delta: -1 | 1): Promise<string> {
-    const index = this.groups.findIndex(group => group.tag === tag), to = index + delta;
-    if (index < 0 || to < 0 || to >= this.groups.length) return 'request_updated';
-    const next = this.groups.slice();
+  async step(snapshot: GroupActionSnapshot, tag: string, delta: -1 | 1): Promise<string> {
+    const index = snapshot.groups.findIndex(group => group.tag === tag), to = index + delta;
+    if (index < 0 || to < 0 || to >= snapshot.groups.length) return 'request_updated';
+    const next = snapshot.groups.slice();
     next.splice(to, 0, next.splice(index, 1)[0]);
-    return this.save(owner, next);
+    return this.save(snapshot, next);
   }
 
-  async ungroup(owner: GroupOwner, tag: string): Promise<string> {
-    if (!this.groups.some(group => group.tag === tag)) return 'conversation_groups_missing';
-    return this.save(owner, this.groups.filter(group => group.tag !== tag));
+  async ungroup(snapshot: GroupActionSnapshot, tag: string): Promise<string> {
+    if (!snapshot.groups.some(group => group.tag === tag)) return 'conversation_groups_missing';
+    return this.save(snapshot, snapshot.groups.filter(group => group.tag !== tag));
   }
 
-  async restore(owner: GroupOwner, removed: ConversationGroup, index: number): Promise<string> {
-    if (!this.editable(owner) || this.busy) return 'request_updated';
-    if (!await this.refresh(owner)) return 'request_updated';
-    if (!this.editable(owner) || this.busy || this.groups.length >= GROUPS_MAX || this.groups.some(group => group.tag === removed.tag)) return 'request_updated';
-    const next = this.groups.slice();
-    next.splice(index, 0, removed);
-    return this.save(owner, next);
+  /** Undo compares the exact post-Ungroup list and restores its original order/colors, not today's list. */
+  async restore(original: GroupActionSnapshot, removed: string): Promise<string> {
+    if (!original.groups.some(group => group.tag === removed)) return 'request_updated';
+    const after = makeGroupActionSnapshot(original.owner, original.groups.filter(group => group.tag !== removed));
+    return this.save(after, original.groups);
   }
 
-  async recolor(owner: GroupOwner, tag: string, color: GroupColor): Promise<string> {
-    if (!GROUP_COLORS.includes(color) || !this.groups.some(group => group.tag === tag)) return 'conversation_groups_missing';
-    const next = this.groups.map((group): ConversationGroup => group.tag === tag ? makeConversationGroup(tag, color) : group);
-    return this.save(owner, next);
+  async recolor(snapshot: GroupActionSnapshot, tag: string, color: GroupColor): Promise<string> {
+    if (!GROUP_COLORS.includes(color) || !snapshot.groups.some(group => group.tag === tag)) return 'conversation_groups_missing';
+    return this.save(snapshot, recoloredGroupSnapshot(snapshot, tag, color).groups);
   }
 
-  async move(owner: GroupOwner, target: ChatActionTarget, raw: string, newColor?: GroupColor): Promise<string> {
-    const row = this.chatRow(owner, target), tag = raw.trim();
+  async move(snapshot: GroupActionSnapshot, target: ChatActionTarget, raw: string, newColor?: GroupColor): Promise<string> {
+    const owner = snapshot.owner, row = this.chatRow(owner, target), tag = raw.trim();
     if (!row || !this.editable(owner)) return 'request_updated';
     const creating = newColor !== undefined;
-    const exists = this.groups.some(group => group.tag === tag);
+    const exists = snapshot.groups.some(group => group.tag === tag);
     if (creating && exists) return 'conversation_groups_name_taken';
-    if (creating && this.groups.length >= GROUPS_MAX) return 'conversation_groups_full';
+    if (creating && snapshot.groups.length >= GROUPS_MAX) return 'conversation_groups_full';
     if (creating && (!GROUP_COLORS.includes(newColor!) || groupNameError(tag))) return groupNameError(tag) || 'request_updated';
     if (!creating && tag && !exists) return 'conversation_groups_missing';
-    const tags = movedConversationTags(this.tags(row), this.groups, tag);
+    const tags = movedConversationTags(this.tags(row), snapshot.groups, tag);
     if (!tags) return 'conversation_groups_tags_full';
-    const next = creating ? this.groups.concat([makeConversationGroup(tag, newColor!)]) : this.groups;
+    const next = creating ? snapshot.groups.concat([makeConversationGroup(tag, newColor!)]) : snapshot.groups;
     const body = Wire.payload(['group'], [tag]);
     if (creating) body['color'] = newColor!;
     const pending = new Map<string, string[]>();
     pending.set(row.key(), tags);
-    return this.write(owner, groupSettingsPath + '/conversations/' + encodeURIComponent(target.session) + '/group',
+    return this.write(snapshot, groupSettingsPath + '/conversations/' + encodeURIComponent(target.session) + '/group',
       'PUT', body, next, pending, () => !!this.chatRow(owner, target));
   }
 
-  async rename(owner: GroupOwner, from: string, raw: string): Promise<string> {
-    const to = raw.trim(), invalid = groupNameError(to);
+  async rename(snapshot: GroupActionSnapshot, from: string, raw: string): Promise<string> {
+    const owner = snapshot.owner, to = raw.trim(), invalid = groupNameError(to);
     if (invalid) return invalid;
-    if (!this.editable(owner) || !this.groups.some(group => group.tag === from)) return 'conversation_groups_missing';
+    if (!this.editable(owner)) return 'request_updated';
+    if (!snapshot.groups.some(group => group.tag === from)) return 'conversation_groups_missing';
     if (from === to) return '';
-    if (this.groups.some(group => group.tag === to)) return 'conversation_groups_name_taken';
-    const groups = this.groups.map((group): ConversationGroup => group.tag === from ? makeConversationGroup(to, group.color) : group);
+    if (snapshot.groups.some(group => group.tag === to)) return 'conversation_groups_name_taken';
+    const groups = snapshot.groups.map((group): ConversationGroup => group.tag === from ? makeConversationGroup(to, group.color) : group);
     const pending = new Map<string, string[]>();
     for (const row of owner.client.conversations) {
       if (row.group && row.group !== owner.client.profile.id || row.manager && row.manager !== owner.manager) continue;
       const tags = this.tags(row);
       if (tags.includes(from)) pending.set(row.key(), Array.from(new Set(tags.map(tag => tag === from ? to : tag))));
     }
-    return this.write(owner, groupRenamePath, 'POST', Wire.payload(['from', 'to'], [from, to]), groups, pending, () => true);
+    return this.write(snapshot, groupRenamePath, 'POST', Wire.payload(['from', 'to'], [from, to]), groups, pending, () => true);
   }
 
-  async create(owner: GroupOwner, raw: string, color: GroupColor): Promise<string> {
+  async create(snapshot: GroupActionSnapshot, raw: string, color: GroupColor): Promise<string> {
     const tag = raw.trim(), invalid = groupNameError(tag);
     if (invalid) return invalid;
     if (!GROUP_COLORS.includes(color)) return 'request_updated';
-    if (this.groups.some(group => group.tag === tag)) return 'conversation_groups_name_taken';
-    if (this.groups.length >= GROUPS_MAX) return 'conversation_groups_full';
-    return this.save(owner, this.groups.concat([makeConversationGroup(tag, color)]));
+    if (snapshot.groups.some(group => group.tag === tag)) return 'conversation_groups_name_taken';
+    if (snapshot.groups.length >= GROUPS_MAX) return 'conversation_groups_full';
+    return this.save(snapshot, snapshot.groups.concat([makeConversationGroup(tag, color)]));
   }
 }

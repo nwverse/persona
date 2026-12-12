@@ -706,6 +706,8 @@ async function bodyText(res: Response): Promise<string> {
   try {
     return await res.text();
   } catch (e) {
+    // The status already arrived. Losing a rejection's explanation must not turn a 409 into a retryable lost write.
+    if (res.status >= 400 && res.status < 500 && !isAbort(e)) return "";
     throw isAbort(e) ? e : unreachable(e);
   }
 }

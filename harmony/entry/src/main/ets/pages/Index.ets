@@ -45,7 +45,8 @@ import { XiaoYiSettingsPage } from '../components/XiaoYiSettingsPage';
 import { PhoneSettingsDevicePages } from '../components/PhoneSettingsDevicePages';
 import { PhoneDefaultPermissionSection } from '../components/PhoneDefaultPermissionSection';
 import { InboxSourcesNavigation } from '../models/InboxSources';
-import { AllChatActions, ChatDirection, ConversationGroupActions, GroupEditorTarget } from '../models/AllChatActions';
+import { AllChatActions, ChatDirection, ConversationGroupActions } from '../models/AllChatActions';
+import type { GroupActionSnapshot } from '../models/AllChatActions';
 import { PhoneInboxSources } from '../components/PhoneInboxSources';
 import { WorktreeChange, WorktreeActions } from '../models/WorktreeActions';
 import { ProjectCatalog, ProjectWorktree, PersonaProject } from '../models/ProjectCatalog';
@@ -177,8 +178,7 @@ import { AssistantSearchSheet } from '../components/AssistantSearchSheet';
 import { AutoConversationsSheet } from '../components/AutoConversationsSheet';
 import { SpacesSheet } from '../components/SpacesSheet';
 import { DirectionsSheet } from '../components/DirectionsSheet';
-import { SidebarConversationGroups, SidebarGroupList } from '../components/SidebarConversationGroups';
-import { GROUPS_MAX } from '../core/ConversationGroups';
+import { NewConversationGroupItem, SidebarConversationGroups, SidebarGroupList } from '../components/SidebarConversationGroups';
 import { ConversationGroupEditorSheet } from '../components/ConversationGroupEditorSheet';
 import { PushInterceptsSheet } from '../components/PushInterceptsSheet';
 import { AssistantNotificationsStore, assistantNotificationsStore } from '../models/AssistantNotificationsStore';
@@ -341,7 +341,9 @@ struct Index {
   @Local filter: number = 0;
   @Local sidebarTaskHistory: SidebarTaskHistory = new SidebarTaskHistory();
   @Local directionRowBindings: BoundRow<ResourceRow>[] = [];
+  /** Full globally ordered reorder roster; Recent is kept separately because it is capped. */
   @Local conversationRowBindings: BoundRow<ResourceRow>[] = [];
+  @Local recentConversationRowBindings: BoundRow<ResourceRow>[] = [];
   @Local sidebarGroups: SidebarGroupList = new SidebarGroupList();
   @Local derivedSidebar: boolean = isSidebarDerivedNavEnabled();
   @Local derivedFilter: number = 0;
@@ -706,16 +708,15 @@ struct Index {
     PhoneConversationSearch({model:this.model,initialAgents:this.startSearchInAgents,
       onCancel:() => this.chatSearchShown = false, onOpen:(row:ResourceRow,hit:string) => this.openPickedChat(row,hit)})
   }
-  @Builder selectedPeerMenu(index:number) {
+  @Builder selectedPeerMenu(index:number, action: GroupActionSnapshot | undefined) {
     Menu() {
       if (index === 0) {
         MenuItem({content:tr('main_chat')}).onClick(() => { this.stack.clear(); this.openMain(); })
         MenuItem({content:tr('flow_all_chats')}).onClick(() => this.showAllChats(false)).id('shell.menu.chats')
         MenuItem({content:tr('inbox_history_link_label')}).onClick(() => { this.openInboxHistory(); }).id('shell.menu.notifications')
         MenuItem({content:tr('weekly_review_title')}).onClick(() => { this.openWeeklyReviewSheet(); }).id('shell.menu.weekly_review')
-        if (this.conversationGroupActions.editable(this.conversationGroupActions.owner)) MenuItem({ content: tr('conversation_groups_new_group') })
-          .enabled(!this.conversationGroupActions.busy && this.conversationGroupActions.groups.length < GROUPS_MAX)
-          .onClick(() => { const owner = this.conversationGroupActions.owner; if (owner && this.conversationGroupActions.editable(owner)) this.conversationGroupActions.editor = new GroupEditorTarget(owner, ''); })
+        if (action) NewConversationGroupItem({ actions: this.conversationGroupActions, action,
+          current: (): boolean => this.sidebarMounted && this.compactPeerIndex() === index })
         MenuItem({content:tr('new_chat')}).onClick(() => this.newConversation())
         if (this.model.eligibleLaunchComputers().length > 1) {
           MenuItemGroup({ header: tr('launch_computer_new_chat_on') }) {
@@ -762,7 +763,7 @@ struct Index {
         .labelStyle({maxLines:1,minFontSize:11.5,maxFontSize:this.peerSegmentFontSize(),overflow:TextOverflow.Ellipsis})
         .fontColor(Colors.ink).backgroundColor(Color.Transparent).responseRegion({x:0,y:-4,width:'100%',height:this.peerSegmentHeight()+8})
         .accessibilitySelected(true).accessibilityDescription(index===1 && this.waitingAgentCount ? tr('needs_you')+' '+this.waitingAgentCount : '')
-        .bindMenu(this.selectedPeerMenu(index)).id(identity)
+        .bindMenu(this.selectedPeerMenu(index, this.conversationGroupActions.actionSnapshot())).id(identity)
     } else {
       Button(tr(label),{type:ButtonType.Capsule}).width(this.peerSegmentWidth()).constraintSize({minHeight:this.peerSegmentHeight()}).padding({left:6,right:6})
         .fontSize(this.peerSegmentFontSize())
@@ -4605,8 +4606,8 @@ struct Index {
     this.chatTitleMenuVisible = !body; this.chatBodyMenuVisible = body;
   }
   @Builder sidebarChats(drawer: boolean) {
-    SidebarConversationGroups({ model: this.model, actions: this.conversationGroupActions, sections: this.sidebarGroups.sections,
-      recent: this.conversationRowBindings, directions: this.directionRowBindings, drawer, expanded: this.recentExpanded,
+    SidebarConversationGroups({ model: this.model, actions: this.conversationGroupActions, sections: this.sidebarGroups.sections, groupAction: this.sidebarGroups.action,
+      recent: this.recentConversationRowBindings, order: this.conversationRowBindings, directions: this.directionRowBindings, drawer, expanded: this.recentExpanded,
       search: drawer ? this.drawerSearch : '', derived: this.derivedSidebar, filter: this.derivedFilter,
       onSelectFilter: (index: number) => { this.derivedFilter = index; },
       selectedKey: this.chatSelectionShown('conversation') && this.detailModel === this.model ? this.model.target() : '',
@@ -4640,8 +4641,9 @@ struct Index {
       this.conversationGroupActions, this.derivedSidebar ? this.derivedFilter : -1);
     this.directionRowBindings = reconcileBoundRows(this.directionRowBindings, groups.directions,
       (row: ResourceRow) => row.key(), this.conversationBindingOwner, this.model, this.conversationBindingScope, scope);
-    this.conversationRowBindings = reconcileBoundRows(this.conversationRowBindings, groups.recent,
+    this.recentConversationRowBindings = reconcileBoundRows(this.recentConversationRowBindings, groups.recent,
       (row: ResourceRow) => row.key(), this.conversationBindingOwner, this.model, this.conversationBindingScope, scope);
+    this.conversationRowBindings = this.sidebarGroups.orderBindings;
     this.conversationBindingOwner = this.model;
     this.conversationBindingScope = scope;
   }

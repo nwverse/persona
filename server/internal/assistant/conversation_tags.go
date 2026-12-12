@@ -55,6 +55,13 @@ func (s *Service) tagsLocked(ctx context.Context) bool {
 	return true
 }
 
+func recordTags(rec *conversationTags) []string {
+	if rec == nil {
+		return nil
+	}
+	return rec.Tags
+}
+
 // conversationTagsSet returns the tags by conversation id (a copy of each list); false while the book could not be read.
 func (s *Service) conversationTagsSet() (map[string][]string, bool) {
 	records, ok := s.conversationTagsRecords()
@@ -62,9 +69,9 @@ func (s *Service) conversationTagsSet() (map[string][]string, bool) {
 		return nil, false
 	}
 	out := make(map[string][]string, len(records))
-	for id, t := range records {
-		if len(t.Tags) > 0 {
-			out[id] = slices.Clone(t.Tags)
+	for id, rec := range records {
+		if tags := recordTags(rec); len(tags) > 0 {
+			out[id] = slices.Clone(tags)
 		}
 	}
 	return out, true
@@ -82,14 +89,27 @@ func (s *Service) conversationTagsRecords() (map[string]*conversationTags, bool)
 	return maps.Clone(b.m), true
 }
 
-// setConversationTags replaces conversation id's tags after normalization; by is who asked (user | assistant). It
-// reports whether anything changed. A conversation that cannot be read (deleted, unknown) is refused.
-func (s *Service) setConversationTags(ctx context.Context, machine, id string, tags []string, by string) (bool, error) {
-	if !validSessionID(id) || machine == "" {
-		return false, errors.New("invalid conversation id")
+// putConversationTags edits a private book, never the last published copy.
+func putConversationTags(book map[string]*conversationTags, machine, id string, tags []string, by string) {
+	if len(tags) == 0 {
+		delete(book, id)
+		return
 	}
-	if err := s.conversationAvailable(ctx, machine, id); err != nil {
-		return false, err
+	book[id] = &conversationTags{MachineID: machine, Tags: slices.Clone(tags), At: time.Now().UTC(), By: by}
+}
+
+type tagConfirmation func(tags []string, groups []assistantwire.ConversationGroup) error
+
+func (s *Service) setConversationTags(ctx context.Context, machine, id string, tags []string, by string) (bool, error) {
+	return s.replaceConversationTags(ctx, machine, id, tags, by, nil)
+}
+
+// HTTP and MCP use the same proposal. A phone confirmation may wait arbitrarily long; hold no locks while waiting
+// and never rebase the approved tags onto a new group or tag book. An HTTP caller omits machine to resolve it from
+// the profile participating in the transaction.
+func (s *Service) replaceConversationTags(ctx context.Context, machine, id string, tags []string, by string, confirm tagConfirmation) (bool, error) {
+	if !validSessionID(id) {
+		return false, errors.New("invalid conversation id")
 	}
 	normalized, err := convtags.NormalizeTags(tags)
 	if err != nil {
@@ -99,127 +119,154 @@ func (s *Service) setConversationTags(ctx context.Context, machine, id string, t
 	if st == nil {
 		return false, errors.New("no database")
 	}
-	groups := s.settings(ctx).ConversationGroups // read before the book's lock
-	b := &s.tags
-	b.mu.Lock()
-	if !s.tagsLocked(ctx) {
-		b.mu.Unlock()
-		return false, errors.New("conversation tags could not be read")
+	rs, ok := st.(conversationGroupRevisionStore)
+	if !ok {
+		return s.replaceLegacyTags(ctx, st, machine, id, normalized, by, confirm)
 	}
-	cur := b.m[id]
-	var prev []string
-	if cur != nil {
-		prev = cur.Tags
-	}
-	// a chat is in one group (#25940): every write that tags it keeps one group tag
-	if normalized = convtags.OneGroup(prev, normalized, groups); cur != nil && slices.Equal(prev, normalized) {
-		b.mu.Unlock()
-		return false, nil
-	}
-	next := &conversationTags{MachineID: machine, Tags: normalized, At: time.Now().UTC(), By: by}
-	if len(normalized) == 0 {
-		delete(b.m, id) // an empty tag set leaves no record, as one never tagged has none
-	} else {
-		b.m[id] = next
-	}
-	if err := st.PutSetting(ctx, conversationTagsKey, b.m); err != nil {
-		// Keep memory as the database has it: reload on the next use.
-		b.loaded = false
-		b.mu.Unlock()
+	state, err := readConversationGroupState(ctx, rs)
+	if err != nil {
 		return false, err
 	}
-	b.mu.Unlock()
-	s.publish(ctx) // the apps get the decorated list with the new tags now; never under the book lock (snapshot re-reads it)
-	return true, nil
+	machine, err = state.target(ctx, s, machine, id)
+	if err != nil {
+		return false, err
+	}
+	groups, before := state.groups(), recordTags(state.tags[id])
+	next := convtags.OneGroup(before, normalized, groups)
+	if confirm != nil {
+		if err := confirm(next, groups); err != nil {
+			return false, err
+		}
+	}
+	changed := !slices.Equal(before, next)
+	var book map[string]*conversationTags
+	if changed {
+		book = state.tags
+		putConversationTags(book, machine, id, next, by)
+	} else if confirm == nil {
+		return false, nil
+	}
+	// A confirmed no-op still checks its captured revisions: during the wait the user may have changed the tags.
+	s.prefs.change.Lock()
+	s.tags.mu.Lock()
+	err = state.apply(ctx, s, nil, book)
+	s.tags.mu.Unlock()
+	s.prefs.change.Unlock()
+	if err != nil {
+		return false, err
+	}
+	if changed {
+		s.publish(ctx)
+	}
+	return changed, nil
 }
 
-// dropConversationTags deletes a conversation's tag record, used when the conversation itself is deleted
-// (conversation_delete.go). A missing record is not an error.
+// Legacy stores have no cross-process CAS. Keep ordinary tag editing available, but recheck a confirmation against
+// the current local groups and tags under the mutation locks. Group routes never fall back here.
+func (s *Service) replaceLegacyTags(ctx context.Context, st Store, machine, id string, normalized []string, by string, confirm tagConfirmation) (bool, error) {
+	if machine == "" {
+		machine = s.directionMachineNow(ctx, id)
+	}
+	if machine == "" {
+		return false, errors.New("invalid conversation id")
+	}
+	if err := s.conversationAvailable(ctx, machine, id); err != nil {
+		return false, err
+	}
+	var approved []string
+	if confirm != nil {
+		book, ok := s.conversationTagsRecords()
+		if !ok {
+			return false, errors.New("conversation tags could not be read")
+		}
+		groups := s.settings(ctx).ConversationGroups
+		approved = convtags.OneGroup(recordTags(book[id]), normalized, groups)
+		if err := confirm(approved, groups); err != nil {
+			return false, err
+		}
+	}
+	changed, err := func() (bool, error) {
+		s.prefs.change.Lock()
+		defer s.prefs.change.Unlock()
+		if err := s.conversationAvailable(ctx, machine, id); err != nil {
+			return false, err
+		}
+		groups := s.settings(ctx).ConversationGroups
+		b := &s.tags
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if !s.tagsLocked(ctx) {
+			return false, errors.New("conversation tags could not be read")
+		}
+		before := recordTags(b.m[id])
+		next := convtags.OneGroup(before, normalized, groups)
+		if confirm != nil && !slices.Equal(next, approved) {
+			return false, convtags.ErrGroupsChanged
+		}
+		if slices.Equal(before, next) {
+			return false, nil
+		}
+		book := maps.Clone(b.m)
+		putConversationTags(book, machine, id, next, by)
+		if err := st.PutSetting(ctx, conversationTagsKey, book); err != nil {
+			return false, err
+		}
+		b.m = book
+		return true, nil
+	}()
+	if changed {
+		s.publish(ctx)
+	}
+	return changed, err
+}
+
+// The tombstone is already durable. Cleanup only removes the specified record from the current book; a retry of
+// DELETE can finish a conflicted cleanup. The caller publishes once all cleanup steps have succeeded.
 func (s *Service) dropConversationTags(ctx context.Context, id string) error {
 	st := s.store()
 	if st == nil {
 		return errors.New("no database")
 	}
-	b := &s.tags
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.tagsLocked(ctx) {
-		return errors.New("conversation tags could not be read")
-	}
-	if _, ok := b.m[id]; !ok {
+	s.prefs.change.Lock()
+	defer s.prefs.change.Unlock()
+	s.tags.mu.Lock()
+	defer s.tags.mu.Unlock()
+	if rs, ok := st.(conversationGroupRevisionStore); ok {
+		state, err := readConversationGroupState(ctx, rs)
+		if err != nil {
+			return err
+		}
+		if _, found := state.tags[id]; found {
+			delete(state.tags, id)
+			return state.apply(ctx, s, nil, state.tags)
+		}
+		s.tags.m, s.tags.loaded = state.tags, true
 		return nil
 	}
-	delete(b.m, id)
-	if err := st.PutSetting(ctx, conversationTagsKey, b.m); err != nil {
-		b.loaded = false
+	var next map[string]*conversationTags
+	if _, err := st.Setting(ctx, conversationTagsKey, &next); err != nil {
 		return err
 	}
-	return nil
-}
-
-// renameConversationTag replaces tag from with to on every conversation carrying it, archived ones too, as one save
-// recorded as the user's change (a group's rename, convtags).
-func (s *Service) renameConversationTag(ctx context.Context, from, to string) error {
-	st := s.store()
-	if st == nil {
-		return errors.New("no database")
-	}
-	b := &s.tags
-	b.mu.Lock()
-	if !s.tagsLocked(ctx) {
-		b.mu.Unlock()
-		return errors.New("conversation tags could not be read")
-	}
-	next := maps.Clone(b.m)
-	for id, rec := range b.m {
-		if tags, ok := convtags.Renamed(rec.Tags, from, to); ok {
-			next[id] = &conversationTags{MachineID: rec.MachineID, Tags: tags, At: time.Now().UTC(), By: titleByUser}
+	if _, found := next[id]; found {
+		delete(next, id)
+		if err := st.PutSetting(ctx, conversationTagsKey, next); err != nil {
+			return err
 		}
 	}
-	if err := st.PutSetting(ctx, conversationTagsKey, next); err != nil {
-		b.loaded = false
-		b.mu.Unlock()
-		return err
+	if next == nil {
+		next = map[string]*conversationTags{}
 	}
-	b.m = next
-	b.mu.Unlock()
-	s.publish(ctx)
+	s.tags.m, s.tags.loaded = next, true
 	return nil
 }
 
-// tagsHost gives convtags' routes the tag book and the settings. It keeps the Service in a field (#24085).
+// tagsHost adapts the tag routes to the assistant. The three group mutations share the revisioned path exclusively.
 type tagsHost struct{ s *Service }
 
-func (h tagsHost) ConversationMachine(ctx context.Context, id string) (string, bool) {
-	return h.s.directionMachine(ctx, h.s.settings(ctx), id), validSessionID(id)
-}
+func (tagsHost) ValidConversationID(id string) bool { return validSessionID(id) }
 
-func (h tagsHost) ConversationTags(_ context.Context, id string) ([]string, bool) {
-	tags, ok := h.s.conversationTagsSet()
-	return tags[id], ok
-}
-
-func (h tagsHost) SetConversationTags(ctx context.Context, machine, id string, tags []string) (bool, error) {
-	return h.s.setConversationTags(ctx, machine, id, tags, titleByUser)
-}
-
-func (h tagsHost) RenameConversationTag(ctx context.Context, from, to string) error {
-	return h.s.renameConversationTag(ctx, from, to)
-}
-
-func (h tagsHost) Groups(ctx context.Context) []assistantwire.ConversationGroup {
-	return h.s.settings(ctx).ConversationGroups
-}
-
-func (h tagsHost) UpdateGroups(ctx context.Context, fn func([]assistantwire.ConversationGroup, []string) ([]assistantwire.ConversationGroup, []string, error)) error {
-	_, err := h.s.updateSettings(ctx, func(v *Settings) (err error) {
-		v.ConversationGroups, v.ConversationTagFilters, err = fn(convtags.Groups(v.ConversationGroups, v.ConversationTagFilters), v.ConversationTagFilters)
-		return err
-	})
-	if err == nil {
-		h.s.settingsChanged(ctx)
-	}
-	return err
+func (h tagsHost) SetConversationTags(ctx context.Context, id string, tags []string) (bool, error) {
+	return h.s.setConversationTags(ctx, "", id, tags, titleByUser)
 }
 
 // toolConversationTagsSet is the conversation_tags_set MCP tool. It reaches accessible conversations across spaces
@@ -237,29 +284,29 @@ func (s *Service) toolConversationTagsSet(ctx context.Context, self string, args
 	if err != nil {
 		return "", err
 	}
-	// Validate before writing so an over-long or too-many call changes nothing; setConversationTags normalizes again
-	// (the same rules the PUT route and the web app go through).
-	normalized, err := convtags.NormalizeTags(a.Tags)
-	if err != nil {
-		return "", err
-	}
 	name := conversationName(c, s.settings(ctx).Main)
-	// the tags it will carry (setConversationTags keeps one group tag), so what is confirmed and told is what is saved
-	book, _ := s.conversationTagsSet()
-	kept, oneGroup := convtags.OneGroup(book[c.SessionID], normalized, s.settings(ctx).ConversationGroups), ""
-	if len(kept) < len(normalized) {
-		oneGroup = " A conversation is in one group at a time, so it keeps only the group it moves to: " + convtags.GroupOf(kept, s.settings(ctx).ConversationGroups) + "."
-	}
-	normalized = kept
-	if err := s.confirmCrossSpaceMutation(ctx, self, c, "conversation_tags_set", strings.Join(normalized, ", "), "tag "+name, args, "nothing changed"); err != nil {
-		return "", err
-	}
-	changed, err := s.setConversationTags(ctx, c.MachineID, c.SessionID, normalized, titleByAssistant)
+	var kept []string
+	oneGroup := ""
+	changed, err := s.replaceConversationTags(ctx, c.MachineID, c.SessionID, a.Tags, titleByAssistant, func(next []string, groups []assistantwire.ConversationGroup) error {
+		kept = next
+		// The card names the resolved conversation and shows only the exact tags that this write will save.
+		proposal, err := json.Marshal(struct {
+			ID   string   `json:"id"`
+			Tags []string `json:"tags"`
+		}{c.SessionID, next})
+		if err != nil {
+			return err
+		}
+		if list, err := convtags.NormalizeTags(a.Tags); err == nil && len(list) > len(next) {
+			oneGroup = " A conversation is in one group at a time, so it keeps only the group it moves to: " + convtags.GroupOf(next, groups) + "."
+		}
+		return s.confirmCrossSpaceMutation(ctx, self, c, "conversation_tags_set", strings.Join(next, ", "), "tag "+name, proposal, "nothing changed")
+	})
 	if err != nil {
 		return "", err
 	}
 	switch {
-	case len(normalized) == 0:
+	case len(kept) == 0:
 		if changed {
 			// i18n-ignore: MCP tool output for the model; 「」 quotes conversation names like the neighboring conversation tools
 			return fmt.Sprintf("Cleared every tag of 「%s」.", name), nil
@@ -268,11 +315,11 @@ func (s *Service) toolConversationTagsSet(ctx context.Context, self string, args
 		return fmt.Sprintf("「%s」 has no tags already.", name), nil
 	case !changed:
 		// i18n-ignore: MCP tool output for the model; 「」 quotes conversation names like the neighboring conversation tools
-		return fmt.Sprintf("「%s」 already carries exactly these tags: %s.%s", name, strings.Join(normalized, ", "), oneGroup), nil
+		return fmt.Sprintf("「%s」 already carries exactly these tags: %s.%s", name, strings.Join(kept, ", "), oneGroup), nil
 	case c.SessionID == self:
-		return fmt.Sprintf("Tagged this conversation with: %s.%s", strings.Join(normalized, ", "), oneGroup), nil
+		return fmt.Sprintf("Tagged this conversation with: %s.%s", strings.Join(kept, ", "), oneGroup), nil
 	default:
 		// i18n-ignore: MCP tool output for the model; 「」 quotes conversation names like the neighboring conversation tools
-		return fmt.Sprintf("Set the tags of 「%s」 (%s) to: %s.%s", name, c.SessionID, strings.Join(normalized, ", "), oneGroup), nil
+		return fmt.Sprintf("Set the tags of 「%s」 (%s) to: %s.%s", name, c.SessionID, strings.Join(kept, ", "), oneGroup), nil
 	}
 }

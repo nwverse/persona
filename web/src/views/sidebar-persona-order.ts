@@ -5,7 +5,7 @@
 import { t } from "../i18n";
 import { awaitsReply, type AgentMutes } from "../lib/agent-groups";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
-import { conversationGroups, groupConversations, withPendingTags, type ConversationTagGroup } from "../lib/conversation-groups";
+import { conversationGroups, groupConversations, withPendingTags, type ConversationTagGroup, type GroupPreview } from "../lib/conversation-groups";
 import { recentConversations } from "../lib/conversation-origins";
 import { directionExternal } from "../lib/direction-names";
 import { activityOf } from "../lib/format";
@@ -54,13 +54,13 @@ export interface PersonaChatOrder {
   rest: Session[];
 }
 
-/** The Persona chats block. `conversations`: the sidebar's (SidebarDirections.tsx sidebarConversations); `pendingTags`:
- *  the tags this page just wrote (lib/conversation-groups.ts); `recentCount`: Recent's count with its Show more's;
+/** The Persona chats block. `conversations`: the sidebar's (SidebarDirections.tsx sidebarConversations); `preview`:
+ *  the list and tags this page just wrote (lib/conversation-groups.ts); `recentCount`: Recent's count with its Show more's;
  *  `alwaysOpen`: the cap's fold opened; `codeProjects`: the chats are under their projects in the Agents block. */
 export function personaChatOrder(o: {
   assistant: AssistantInfo | null | undefined;
   conversations: readonly Session[];
-  pendingTags: ReadonlyMap<string, string[]>;
+  preview: GroupPreview;
   recentCount: number;
   mutes: AgentMutes;
   alwaysOpen?: boolean;
@@ -76,8 +76,8 @@ export function personaChatOrder(o: {
     externalOf: directionExternal,
   });
   const own = recentConversations(o.conversations, a?.main, leaders, a?.background_supervisor, a?.recent_task_chats === true, a?.conversation_order);
-  const chats = withPendingTags(own, o.pendingTags);
-  const groupList = conversationGroups(a);
+  const chats = withPendingTags(own, o.preview.tags);
+  const groupList = o.preview.groups ?? conversationGroups(a);
   const { groups: tagGroups, ungrouped } = groupConversations(chats, groupList);
   const plan = o.codeProjects ? NO_PLAN : planRecent(ungrouped, o.recentCount, ALWAYS_SHOWN_CAP, (c) => alwaysKind(c, o.mutes), o.alwaysOpen ?? false);
   const shown = new Set([...plan.waiting, ...plan.recent]);

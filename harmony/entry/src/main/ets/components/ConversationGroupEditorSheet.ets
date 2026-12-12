@@ -4,8 +4,9 @@ import { Colors } from '../design/Colors';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
-import { ConversationGroupActions, GroupEditorTarget } from '../models/AllChatActions';
+import { ConversationGroupActions, GroupEditorTarget, recoloredGroupSnapshot } from '../models/AllChatActions';
 
+import type { GroupActionSnapshot } from '../models/AllChatActions';
 import { sidebarGroupColor } from './SidebarConversationGroups';
 
 @ComponentV2
@@ -18,18 +19,21 @@ export struct ConversationGroupEditorSheet {
   @Local private error: string = '';
   private mounted: boolean = false;
   private revision: number = 0;
+  private draft?: GroupActionSnapshot;
 
   aboutToAppear(): void { this.mounted = true; this.resetDraft(); }
   aboutToDisappear(): void { this.mounted = false; this.revision++; }
   @Monitor('target') resetDraft(): void {
     this.revision++;
+    this.draft = this.target.snapshot;
+    const groups = this.draft.groups;
     this.name = this.target.tag;
-    this.color = this.actions.groups.find(group => group.tag === this.target.tag)?.color || nextGroupColor(this.actions.groups);
+    this.color = groups.find(group => group.tag === this.target.tag)?.color || nextGroupColor(groups);
     this.error = '';
   }
 
   private active(target: GroupEditorTarget, revision: number): boolean {
-    return this.mounted && this.revision === revision && this.actions.editor === target && this.actions.current(target.owner);
+    return this.mounted && this.revision === revision && this.actions.editor === target && this.actions.editable(target.snapshot.owner);
   }
 
   private close(): void {
@@ -43,9 +47,11 @@ export struct ConversationGroupEditorSheet {
     if (!this.active(target, revision)) return;
     const invalid = groupNameError(this.name);
     if (invalid) { this.error = invalid; return; }
-    const error = target.tag ? await this.actions.rename(target.owner, target.tag, this.name)
-      : target.chat ? await this.actions.move(target.owner, target.chat, this.name, this.color)
-      : await this.actions.create(target.owner, this.name, this.color);
+    const snapshot = this.draft;
+    if (!snapshot) return;
+    const error = target.tag ? await this.actions.rename(snapshot, target.tag, this.name)
+      : target.chat ? await this.actions.move(snapshot, target.chat, this.name, this.color)
+      : await this.actions.create(snapshot, this.name, this.color);
     if (!this.active(target, revision)) return;
     this.error = error;
     if (!error) this.close();
@@ -59,10 +65,14 @@ export struct ConversationGroupEditorSheet {
     this.color = color;
     this.error = '';
     if (!target.tag) return;
-    const error = await this.actions.recolor(target.owner, target.tag, color);
+    const snapshot = this.draft;
+    if (!snapshot) return;
+    const error = await this.actions.recolor(snapshot, target.tag, color);
     if (!this.active(target, revision)) return;
     this.error = error;
-    this.color = this.actions.groups.find(group => group.tag === target.tag)?.color || color;
+    // Only our acknowledged color write advances this draft, never an intervening refresh.
+    if (!error) this.draft = recoloredGroupSnapshot(snapshot, target.tag, color);
+    else this.color = snapshot.groups.find(group => group.tag === target.tag)?.color || color;
   }
 
   private choiceLabel(choice: GroupTagChoice): string {
@@ -114,7 +124,7 @@ export struct ConversationGroupEditorSheet {
             .accessibilityText(tr('cancel')).onClick(() => this.close())
           Button(tr(this.target.tag ? 'save' : 'conversation_groups_create')).fontSize(Tokens.typeSize('buttonPrimary')).minFontScale(Tokens.typeMinScale('buttonPrimary')).maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
             .fontColor(Colors.onAction).backgroundColor(Colors.action).constraintSize({ minHeight: Tokens.touch }).layoutWeight(1)
-            .accessibilityText(tr(this.target.tag ? 'save' : 'conversation_groups_create')).enabled(!this.actions.busy && this.actions.editable(this.target.owner))
+            .accessibilityText(tr(this.target.tag ? 'save' : 'conversation_groups_create')).enabled(!this.actions.busy && this.actions.editable(this.target.snapshot.owner))
             .onClick(() => { void this.submit(); })
         }.width('100%')
       }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)

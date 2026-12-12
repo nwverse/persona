@@ -1,7 +1,6 @@
 // Package convtags holds the rules for the user's conversation tags (#9719), the All chats filter entries (#12018) and
 // the sidebar's conversation groups (#25940): what a tag may be, how many a chat carries, which group a chat is in, and
-// the routes that change a chat's tags and groups. The assistant's root package keeps the tag book and the settings and
-// hands them over through Host (routes.go).
+// the routes that change a chat's tags and groups. The assistant's root package applies the writes through Host.
 //
 //persona:layer application
 package convtags
@@ -37,8 +36,12 @@ var (
 	errGroupsTooMany  = i18n.Err("assistant-conversation_tags.groups_too_many", i18n.Args{"max": GroupsMax})
 	errGroupColor     = errors.New("unknown conversation group color")
 	errGroupName      = i18n.Err("assistant-conversation_tags.group_name_empty")
-	errGroupExists    = i18n.Err("assistant-conversation_tags.group_exists")
-	errNoGroup        = i18n.Err("assistant-conversation_tags.no_group")
+
+	// ErrGroupsChanged reports that the client's ordered group snapshot or an underlying revision no longer matches.
+	ErrGroupsChanged = errors.New("conversation groups changed")
+	// ErrGroupExists and ErrNoGroup report a rename's taken destination or missing source, respectively.
+	ErrGroupExists = i18n.Err("assistant-conversation_tags.group_exists")
+	ErrNoGroup     = i18n.Err("assistant-conversation_tags.no_group")
 )
 
 // NormalizeTags applies every write's rules to a conversation's tags: surrounding whitespace is trimmed, empty entries

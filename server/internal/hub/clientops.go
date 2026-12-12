@@ -78,9 +78,14 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 			return
 		}
 		query := r.URL.Query()
-		if taskWriteWithReceipt(r.Pattern) {
-			// The effective Manager is part of the Task identity. A retry
-			// can choose it with either selector and has the same receipt.
+		groupWrite := conversationGroupOpKindIs(kind)
+		if groupWrite {
+			// Query credentials do not reach the manager (relayQuery); do not persist them in its receipt target.
+			query.Del("token")
+			query.Del(urlSignParam)
+		}
+		if taskWriteWithReceipt(r.Pattern) || groupWrite {
+			// Header, query and default selection all bind to the same effective manager.
 			query.Set(ManagerQuery, managerOfContext(r))
 		}
 		target := devicewire.ClientOpTarget(r.URL.Path, query.Encode())
@@ -318,7 +323,10 @@ func writeClientOpResultForKind(w http.ResponseWriter, kind string, result clien
 	if result.ContentType != "" {
 		w.Header().Set("Content-Type", result.ContentType)
 	}
-	localized := i18n.InboxJSON(i18n.OfWriter(w), result.Body)
+	localized := result.Body
+	if !conversationGroupOpKindIs(kind) {
+		localized = i18n.InboxJSON(i18n.OfWriter(w), result.Body)
+	}
 	if (kind == "modes" || kind == "message") && result.Status >= 400 {
 		localized = apierr.LocalizeErrorJSON(i18n.OfWriter(w), localized)
 	}
@@ -353,7 +361,7 @@ func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.Client
 			// follow-up call, and an answer or a message to a to-do, replay what they answered, a definite failure
 			// too (meeting_receipts.go, todo_receipts.go).
 			if op.Kind == "start" || op.Kind == "assistant_start" || op.Kind == "worktree_create" || op.Kind == "lark_send" || op.Kind == "inbox_reply" || op.Kind == "inbox_handoff" || op.Kind == "lark_thread_reply" ||
-				op.Kind == meetingJustMeOp || op.Kind == meetingFollowupOp || op.Kind == todoAnswerOp || op.Kind == todoRouteOp || op.Kind == todoCreateOp {
+				op.Kind == meetingJustMeOp || op.Kind == meetingFollowupOp || op.Kind == todoAnswerOp || op.Kind == todoRouteOp || op.Kind == todoCreateOp || conversationGroupOpKindIs(op.Kind) {
 				var result clientOpResult
 				if json.Unmarshal(op.Result, &result) == nil && result.Status >= 200 && result.Status <= 599 {
 					writeClientOpResultForKind(w, op.Kind, result)

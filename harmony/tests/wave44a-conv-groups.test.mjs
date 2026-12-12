@@ -8,9 +8,13 @@ import { preserveReorderedNavigationKeys, SIDEBAR_PAGES_MAX } from '../entry/src
 const root = new URL('../entry/src/main/ets/', import.meta.url);
 const source = path => readFileSync(new URL(path, root), 'utf8');
 
-// Exercise the native renderer's projection and editor lifecycle with real ResourceRow objects on the host.
+// Run the component handlers and repository/journal on the host, replacing only their platform dependencies.
+const nativeImports = ['@kit.ArkUI', '@kit.ArkTS', '../platform/HubTransport', '../platform/LocalStore',
+  '../design/Colors', '../design/Symbols', '../design/Tokens', '../design/Strings',
+  '../models/ClientModel', '../models/ToastCenter', '../platform/Haptics'];
 registerHooks({
   resolve(spec, context, next) {
+    if (nativeImports.includes(spec)) return { url: 'wave44a:native', shortCircuit: true };
     if (spec.startsWith('.') && context.parentURL?.includes('/main/ets/')) {
       for (const ext of ['.ets', '.ts']) {
         const url = new URL(spec + ext, context.parentURL);
@@ -20,25 +24,39 @@ registerHooks({
     return next(spec, context);
   },
   load(url, context, next) {
+    if (url === 'wave44a:native') return { format: 'module', shortCircuit: true, source: `
+      export const toasts = [];
+      export const util = { generateRandomUUID() { throw Error('group write did not supply its own operation ID'); } };
+      export class HttpFailure extends Error { constructor(status, code, resultUnknown, resultPending) {
+        super(code); Object.assign(this, { status, code, resultUnknown, resultPending });
+      } }
+      export class HubTransport {} export class EndpointConfig {} export class LocalStore {}
+      export const toastCenter = Object.fromEntries(['success', 'info', 'error'].map(kind => [kind, (...args) => toasts.push([kind, ...args])]));
+      export const Haptics = { tap() {}, selection() {}, error() {} }, tr = key => key, trError = tr;
+      export const Colors = {}, Symbols = {}, Tokens = {}, ClientModel = {}, SymbolGlyphModifier = {},
+        CapsuleSegmentButtonV2 = {}, LengthMetrics = {}, SegmentButtonV2Items = {};
+    ` };
     if (!url.endsWith('.ets')) return next(url, context);
     let code = readFileSync(new URL(url), 'utf8');
-    if (url.endsWith('/SidebarConversationGroups.ets')) {
-      const projection = code.slice(code.indexOf('export class SidebarGroupList'), code.indexOf('@ComponentV2\nexport struct SidebarConversationGroups'));
-      code = "import { Wire } from '../models/Wire';\nimport { allAssistantChatGroups, assistantSidebarChats, assistantChatSource } from '../models/AssistantRecentChats';\n" +
-        "import { reconcileBoundRows } from '../models/RowBinding';\nimport { sidebarGroups, groupTagChoices } from '../core/ConversationGroups';\n" + projection;
-    } else if (url.endsWith('/ConversationGroupEditorSheet.ets')) {
-      const editor = code.slice(code.indexOf('export struct ConversationGroupEditorSheet'), code.indexOf('  private choiceLabel'));
-      code = "import { groupNameError, nextGroupColor } from '../core/ConversationGroups';\n" +
-        editor.replace('export struct', 'export class').replace(/@Monitor\([^)]*\)\s*/g, '') + '\n}';
+    if (/\/(SidebarConversationGroups|ConversationGroupEditorSheet|PhoneRecentChatMenu)\.ets$/.test(url)) {
+      // Each builder/build block closes at its declaration indentation; keep all non-UI methods intact.
+      code = code.replace(/^  (?:@Builder [^\n]*|build\(\) \{)\n[\s\S]*?^  \}/gm, '')
+        .replace(/@ComponentV2\s+/g, '').replace(/\bstruct /g, 'class ').replace(/@Monitor\([^)]*\)\s*/g, '');
     }
-    code = code.replace(/@(ObservedV2|Trace|Require|Param|Local)\s+/g, '');
+    if (url.endsWith('/SidebarConversationGroups.ets')) code += '\nexport { ConversationGroupHeadingMenu, ConversationGroupRowMenu };';
+    code = code.replace(/@(ObservedV2|Trace|Require|Param|Once|Local|Event|BuilderParam)\s+/g, '');
     return { format: 'module', source: stripTypeScriptTypes(code), shortCircuit: true };
   }
 });
 
 const { ConversationGroupActions, ChatActionTarget, GroupEditorTarget } = await import('../entry/src/main/ets/models/AllChatActions.ets');
 const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
-const { SidebarGroupList } = await import('../entry/src/main/ets/components/SidebarConversationGroups.ets');
+const { SidebarGroupList, SidebarConversationGroups, ConversationGroupHeadingMenu, ConversationGroupRowMenu, NewConversationGroupItem } =
+  await import('../entry/src/main/ets/components/SidebarConversationGroups.ets');
+const { PhoneRecentChatMenu, stepRecentConversation } = await import('../entry/src/main/ets/components/PhoneRecentChatMenu.ets');
+const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+const { BoundRow } = await import('../entry/src/main/ets/models/RowBinding.ets');
+const { toasts } = await import('wave44a:native');
 const { ConversationGroupEditorSheet } = await import('../entry/src/main/ets/components/ConversationGroupEditorSheet.ets');
 const { ScheduledChatOrigins } = await import('../entry/src/main/ets/models/AssistantRecentChats.ets');
 const nextTurn = () => new Promise(done => setImmediate(done));
@@ -49,24 +67,24 @@ function chat(id, tags = [], fields = {}) {
   return ResourceRow.from({ session_id: id, machine_id: 'computer', title: id, tags, ...fields }, 'conversation');
 }
 
-async function fixture(rows = [chat('chat/1', ['note', 'One'])], profile = { conversation_groups: [one, two] }) {
-  const state = { profile, calls: [], get: undefined, change: undefined, generation: 1, refreshes: 0 };
+async function fixture(rows = [chat('chat/1', ['note', 'One'])], profile = { conversation_groups: [one, two], conversation_groups_conditional: true }) {
+  const state = { profile: structuredClone(profile), calls: [], reads: 0, generation: 1, refreshes: 0 };
   const repo = {
-    async call(path, method, body, _op, admit, _completed, acknowledged, _empty, _max, headers) {
+    async call(path, method, body, op, admit, _completed, acknowledged, _empty, _max, headers) {
       assert.ok(admit());
-      assert.equal(headers['X-Persona-Manager'], client.profile.manager);
-      if (method === 'GET') return state.get ? state.get() : structuredClone(state.profile);
-      state.calls.push({ path, method, body });
-      const result = state.change ? await state.change(path, body, admit) : path === '/api/v1/assistant/conversation-groups'
-        ? (() => {
-            const expected = JSON.stringify(body.expected_conversation_groups);
-            const current = JSON.stringify(state.profile.conversation_groups || []);
-            if (expected !== current) throw Object.assign(new Error('groups_changed'), { status: 409 });
-            state.profile.conversation_groups = structuredClone(body.conversation_groups);
-            return { ok: true, changed: true };
-          })()
-        : path === '/api/v1/assistant'
-        ? (state.profile = structuredClone(body)) : { ok: true, changed: true };
+      assert.equal(headers['X-Persona-Manager'], client.profile.manager || client.rosterDefaultId);
+      if (method === 'GET') { state.reads++; return state.get ? state.get() : structuredClone(state.profile); }
+      state.calls.push({ method, path, body: structuredClone(body), op, headers: { ...headers } });
+      assert.ok(Array.isArray(body.expected_conversation_groups));
+      if (JSON.stringify(body.expected_conversation_groups) !== JSON.stringify(state.profile.conversation_groups)) {
+        throw refusal(409, 'conflict', 'conversation groups changed');
+      }
+      let result = { ok: true, changed: true };
+      if (state.change) result = await state.change(path, body, admit);
+      else if (path === listPath) state.profile.conversation_groups = structuredClone(body.conversation_groups);
+      else if (path === renamePath) state.profile.conversation_groups = state.profile.conversation_groups.map(g =>
+        g.tag === body.from ? group(body.to, g.color) : g);
+      else if (path.endsWith('/group') && body.color) state.profile.conversation_groups.push(group(body.group, body.color));
       assert.equal(typeof acknowledged, 'function');
       if (!acknowledged(result)) throw Object.assign(new Error('result_unknown'), { resultUnknown: true });
       return result;
@@ -83,12 +101,48 @@ async function fixture(rows = [chat('chat/1', ['note', 'One'])], profile = { con
   const actions = new ConversationGroupActions();
   actions.bind(client);
   await nextTurn();
-  return { state, client, actions, owner: actions.owner, target: row => new ChatActionTarget(client, row) };
+  return { state, client, actions, owner: actions.owner, snapshot: () => actions.actionSnapshot(), target: row => new ChatActionTarget(client, row) };
+}
+
+const listPath = '/api/v1/assistant/conversation-groups', renamePath = listPath + '/rename';
+const receiptId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+function refusal(status, code, detail = code) {
+  return Object.assign(new Error(code), { status, code, rawBody: JSON.stringify({ code, error: detail }) });
+}
+
+async function orderView(rows = [chat('a'), chat('b'), chat('beyond-recent', ['One'])], saved = []) {
+  const f = await fixture(rows), { client, state } = f;
+  const view = new SidebarConversationGroups(), list = new SidebarGroupList();
+  view.model = client;
+  view.actions = f.actions;
+  client.conversationOrder = saved.slice();
+  state.rosterVisits = 0;
+  client.conversations = new Proxy(rows, { get(array, prop, receiver) {
+    if (typeof prop === 'string' && /^\d+$/.test(prop)) state.rosterVisits++;
+    return Reflect.get(array, prop, receiver);
+  } });
+  const projected = list.project(client, client.conversations, new ScheduledChatOrigins([], []), f.actions, -1);
+  const bindings = rows => rows.map(row => new BoundRow(row.key(), row));
+  view.order = list.orderBindings; view.recent = bindings(projected.recent); view.directions = bindings(projected.directions);
+  view.sections = list.sections;
+  view.aboutToAppear();
+  state.orderWrites = [];
+  state.rosterVisits = 0;
+  client.saveConversationOrder = async order => {
+    state.orderWrites.push(order.slice()); client.conversationOrder = order.slice(); return true;
+  };
+  return { ...f, view };
 }
 
 test('the current profile, explicit null and empty lists, and legacy filters have distinct capabilities', () => {
-  assert.deepEqual(readConversationGroups({ conversation_groups: null, conversation_tag_filters: ['old'] }), { supported: true, groups: [] });
-  assert.deepEqual(readConversationGroups({ conversation_groups: [], conversation_tag_filters: ['old'] }), { supported: true, groups: [] });
+  assert.deepEqual(readConversationGroups({ conversation_groups: null, conversation_tag_filters: ['old'], conversation_groups_conditional: true }), {
+    supported: false, groups: [group('old')]
+  });
+  assert.deepEqual(readConversationGroups({ conversation_groups: undefined, conversation_tag_filters: ['old'], conversation_groups_conditional: true }), {
+    supported: false, groups: [group('old')]
+  });
+  assert.deepEqual(readConversationGroups({ conversation_groups: [], conversation_tag_filters: ['old'], conversation_groups_conditional: true }), { supported: true, groups: [] });
+  assert.deepEqual(readConversationGroups({ conversation_groups: [one], conversation_groups_conditional: false }), { supported: false, groups: [one] });
   const filters = [' tag0 ', 'tag0', '', ...Array.from({ length: 25 }, (_, i) => 'tag' + i)];
   const legacy = readConversationGroups({ conversation_tag_filters: filters });
   assert.equal(legacy.supported, false);
@@ -100,6 +154,60 @@ test('the current profile, explicit null and empty lists, and legacy filters hav
   assert.equal(groupNameError('🐈'.repeat(33)), 'conversation_groups_too_long');
   const wire = readFileSync(new URL('../../server/internal/assistantwire/conversation_groups.go', import.meta.url), 'utf8');
   assert.equal(GROUP_COLORS.map(color => '"' + color + '"').join(', '), wire.match(/ConversationGroupColors = \[\]string\{([^}]+)\}/)[1]);
+});
+
+test('null or invalid snapshots cannot enable a write; a reply for another manager cannot enable editing', async () => {
+  for (const raw of [null, undefined, [one, one], [group('bad', 'future')], {}, Array(21).fill(one)]) {
+    const { state, actions, owner, snapshot } = await fixture([], {
+      conversation_groups_conditional: true, conversation_groups: raw, conversation_tag_filters: ['legacy']
+    });
+    assert.equal(snapshot(), undefined);
+    assert.equal(actions.editable(owner), false);
+    assert.equal(actions.loadFailed, raw != null);
+    assert.deepEqual(state.calls, []);
+  }
+  const f = await fixture();
+  f.state.profile.manager = 'other';
+  assert.equal(await f.actions.refresh(f.owner), false);
+  assert.equal(await f.actions.create({ owner: f.owner, groups: [] }, 'New', 'blue'), 'request_updated');
+  assert.deepEqual(f.state.calls, []);
+});
+
+test('every group route passes its exact snapshot, manager and own stable v4 ID through the real repository and journal', async () => {
+  const { client, actions, target, snapshot } = await fixture();
+  const calls = [], values = new Map();
+  const local = { get: async key => values.get(key) || '', put: async (key, value) => values.set(key, value), remove: async key => values.delete(key) };
+  const transport = { async request(path, method, raw, id, _max, _timeout, headers) {
+    calls.push({ path, method, body: raw ? JSON.parse(raw) : null, id, headers });
+    if (method === 'GET') return JSON.stringify({ manager: 'default-desk', conversation_groups: [], conversation_groups_conditional: true });
+    assert.equal(repo.mutations.record(id)?.state, 'pending');
+    return JSON.stringify({ ok: true, changed: true });
+  } };
+  const repo = new HubRepository({ managerId: '', hubId: 'test-hub' }, local, () => {}, '', transport);
+  client.profile.manager = ''; client.rosterDefaultId = 'default-desk'; client.repo = () => repo;
+  actions.bind(client); await nextTurn();
+  assert.equal(await actions.move(snapshot(), target(client.conversations[0]), 'One', 'blue'), '');
+  assert.equal(await actions.rename(snapshot(), 'One', 'First'), '');
+  assert.equal(await actions.ungroup(snapshot(), 'First'), '');
+  assert.equal(await actions.create(snapshot(), 'Two', 'green'), '');
+  const [read, ...writes] = calls;
+  assert.deepEqual([read.method, read.id, read.path], ['GET', '', '/api/v1/assistant']);
+  assert.deepEqual(writes.map(c => [c.method, c.path, c.body]), [
+    ['PUT', '/api/v1/assistant/conversations/chat%2F1/group', { group: 'One', color: 'blue', expected_conversation_groups: [] }],
+    ['POST', renamePath, { from: 'One', to: 'First', expected_conversation_groups: [one] }],
+    ['PUT', listPath, { conversation_groups: [], expected_conversation_groups: [group('First')] }],
+    ['PUT', listPath, { conversation_groups: [two], expected_conversation_groups: [] }]
+  ]);
+  assert.equal(new Set(writes.map(c => c.id)).size, writes.length);
+  for (const call of writes) {
+    assert.match(call.id, receiptId);
+    assert.deepEqual(call.headers, { 'X-Persona-Manager': 'default-desk' });
+    assert.equal(repo.mutations.record(call.id)?.state, 'done');
+  }
+  // A previously admitted operation can block this one inside the journal, even after the UI's preflight.
+  await repo.mutations.begin(listPath, 'PUT', '{}', '00000000-0000-4000-8000-000000000001');
+  assert.equal(await actions.ungroup(snapshot(), 'Two'), 'pending_action');
+  assert.equal(calls.length, 5, 'a pre-dispatch refusal does not reach the transport');
 });
 
 test('membership follows group order, moves preserve ordinary tags and never truncate a full chat', () => {
@@ -130,6 +238,122 @@ test('native sidebar groups all eligible chats before capping Recent and keeps p
   assert.deepEqual(list.sections[0].rows.map(r => r.value.id), ['old']);
 });
 
+test('search filters directions, group and Recent rows without truncating the global order menu for Recent row five', async () => {
+  const plain = Array.from({ length: 7 }, (_, i) => `plain-${i}`);
+  const rows = [...plain, 'pinned', 'grouped'].map(id => chat(id, id === 'grouped' ? ['One'] : [], {
+    title: ['plain-4', 'pinned', 'grouped'].includes(id) ? 'Search match' : 'Other'
+  }));
+  const { client, view } = await orderView(rows);
+  assert.deepEqual(view.recent.map(b => b.value.session), plain.slice(0, 5));
+  const full = view.order.map(b => b.value.session);
+  assert.deepEqual(full, ['grouped', ...plain]);
+  view.search = ' MATCH ';
+  const shown = bs => view.visibleRows(bs).map(b => b.value.session);
+  assert.deepEqual([shown(view.directions), shown(view.sections[0].rows), shown(view.recent)], [['pinned'], ['grouped'], ['plain-4']]);
+  const row = view.recent[4].value, captured = view.orderMenuView(row);
+  const menu = Object.assign(new PhoneRecentChatMenu(), { row, model: client, bindings: view.order, orderOwner: captured.owner, current: captured.current });
+  assert.equal(menu.bindings[menu.orderIndex() + 1].value.session, 'plain-5');
+  const calls = [];
+  client.stepConversation = async (...args) => { calls.push(args); return true; };
+  await stepRecentConversation(client, menu.bindings, row, 1, menu.orderOwner, menu.current);
+  assert.deepEqual(calls, [['plain-4', 1, full]]);
+  assert.deepEqual(view.order.map(b => b.value.session), full);
+  const sidebar = source('components/SidebarConversationGroups.ets');
+  for (const name of ['this.directions', 'entry.item.rows', 'this.recent']) assert.ok(sidebar.includes(`this.visibleRows(${name})`));
+});
+
+test('menu eligibility indexes a replaced roster exactly once for 1,000 and 2,000 grouped conversations', async () => {
+  for (const n of [1000, 2000]) {
+    const rows = Array.from({ length: n }, (_, i) => chat('row-' + i, ['One']));
+    const { actions, owner, client, target } = await fixture(rows);
+    const list = new SidebarGroupList();
+    assert.equal(list.project(client, rows, new ScheduledChatOrigins([], []), actions, -1).recent.length, 0);
+    assert.equal(list.sections[0].rows.length, n);
+    let visits = 0;
+    client.conversations = new Proxy(rows, { get(array, prop, receiver) {
+      if (typeof prop === 'string' && /^\d+$/.test(prop)) visits++;
+      return Reflect.get(array, prop, receiver);
+    } });
+    for (const binding of list.sections[0].rows) assert.equal(actions.chatRow(owner, target(binding.value)), binding.value);
+    assert.equal(visits, n);
+    for (const binding of list.sections[0].rows) assert.equal(actions.chatRow(owner, target(binding.value)), binding.value);
+    assert.equal(visits, n, 'no additional roster scans on the same snapshot');
+  }
+});
+
+test('a drag commits its start order once, including hidden or remotely saved rows; a bare or replayed drop cannot write', async () => {
+  const rows = [chat('a'), chat('b'), chat('pinned', [], { created_at: '2026-06-01T00:00:00Z' }),
+    chat('supervisor', [], { updated_at: '2026-05-01T00:00:00.123456Z' }),
+    chat('grouped', ['One'], { updated_at: '2026-05-01T00:00:00.123123Z' }),
+    chat('z-tie', [], { updated_at: '2026-04-01T00:00:00Z' }), chat('a-tie', [], { updated_at: '2026-04-01T00:00:00Z' }),
+    chat('z-undated'), chat('a-undated'), chat('main'), chat('main', [], { machine_id: 'second' }),
+    chat('archived', [], { archived: true }), chat('aside', [], { origin: ' aside ' }), chat('foreign', [], { manager: 'other' })];
+  const otherGroup = chat('other-group'); otherGroup.group = 'elsewhere'; rows.push(otherGroup);
+  const { view, state } = await orderView(rows, ['a', 'b', 'remote-2', 'remote-1']);
+  assert.deepEqual(view.recent.slice(0, 2).map(binding => binding.value.session), ['a', 'b']);
+  assert.equal(view.recent.length, 5);
+  for (const id of ['pinned', 'supervisor']) assert.ok(!view.order.some(binding => binding.value.session === id));
+  await view.moveRecent(0, 1);
+  assert.deepEqual(state.orderWrites, []); assert.equal(state.rosterVisits, 0);
+  view.beginRecentDrag(0);
+  assert.equal(state.rosterVisits, rows.length, 'start visited the full live roster once');
+  await view.moveRecent(0, 1); await view.moveRecent(0, 1);
+  assert.deepEqual(state.orderWrites, [['b', 'a', 'pinned', 'supervisor', 'grouped', 'a-tie', 'z-tie',
+    'z-undated', 'a-undated', 'main', 'remote-2', 'remote-1']]);
+  assert.equal(state.rosterVisits, rows.length, 'neither drop reread the roster');
+});
+
+test('drop rejects changed owner, view, search, source, visible or hidden row identity, or saved order without a write', async () => {
+  for (const [why, change, from = 0] of [
+    ['generation', f => f.state.generation++], ['manager', f => { f.client.profile.manager = 'elsewhere'; }],
+    ['repository', f => { f.client.repo = () => ({}); }], ['disconnect', f => { f.client.connected = false; }],
+    ['unmount', f => { f.view.aboutToDisappear(); f.view.aboutToAppear(); }],
+    ['selection', f => { f.view.selectedKey = 'other'; }], ['search', f => { f.view.search = 'a'; }],
+    ['source', () => {}, 1], ['recent order', f => f.view.recent.reverse()],
+    ['roster before re-projection', f => { f.client.conversations = [chat('new-hidden'), ...f.client.conversations]; }],
+    ['hidden binding', f => { f.view.order[2] = new BoundRow('replacement', f.view.order[2].value); }],
+    ['hidden ID on retained binding', f => { f.view.order[2].value = chat('different-hidden-id'); }],
+    ['saved order outside the roster', f => { f.client.conversationOrder = ['elsewhere']; }]
+  ]) {
+    const f = await orderView(); f.view.beginRecentDrag(0);
+    assert.equal(f.state.rosterVisits, f.client.conversations.length, why);
+    change(f);
+    const visits = f.state.rosterVisits;
+    await f.view.moveRecent(from, 1);
+    assert.deepEqual(f.state.orderWrites, [], why);
+    assert.equal(f.state.rosterVisits, visits, why);
+  }
+  const f = await orderView(); f.view.search = 'filter'; f.view.beginRecentDrag(0); f.view.search = '';
+  await f.view.moveRecent(0, 1);
+  assert.deepEqual(f.state.orderWrites, []);
+});
+
+test('Recent Reset can finish after normal menu dismissal; Undo observes the sidebar, manager, target and post-Reset order', async () => {
+  for (const outcome of ['restore', 'new-order', 'unmount', 'new-manager', 'missing-row', 'selection', 'stale-reply']) {
+    toasts.length = 0;
+    const { view, client, state } = await orderView();
+    const row = view.recent[0].value, captured = view.orderMenuView(row);
+    let menu = Object.assign(new PhoneRecentChatMenu(), { model: client, row, bindings: view.order, orderOwner: captured.owner, current: captured.current });
+    const ack = Promise.withResolvers(), previous = ['b', 'a']; let resets = 0;
+    client.conversationOrder = previous.slice();
+    client.resetConversationOrder = async () => { resets++; client.conversationOrder = []; await ack.promise; return previous.slice(); };
+    menu.reset(); menu.aboutToDisappear?.(); menu = undefined;
+    assert.equal(resets, 1); assert.deepEqual(toasts, []);
+    if (outcome === 'stale-reply') view.aboutToDisappear();
+    ack.resolve(); await nextTurn();
+    if (outcome === 'stale-reply') { assert.deepEqual(toasts, []); assert.deepEqual(state.orderWrites, []); continue; }
+    assert.equal(toasts.length, 1); assert.deepEqual(toasts[0].slice(0, 3), ['success', 'conversation_order_reset_done', 'undo']);
+    if (outcome === 'new-order') client.conversationOrder = ['new'];
+    if (outcome === 'unmount') { view.aboutToDisappear(); view.aboutToAppear(); }
+    if (outcome === 'new-manager') client.profile.manager = 'other';
+    if (outcome === 'missing-row') view.order = view.order.slice(1);
+    if (outcome === 'selection') view.selectedKey = 'different';
+    toasts[0][3](); await nextTurn();
+    assert.deepEqual(state.orderWrites, outcome === 'restore' ? [previous] : [], outcome);
+    if (outcome === 'new-order') { assert.equal(toasts.at(-1)[1], 'conversation_order_undo_stale'); assert.deepEqual(client.conversationOrder, ['new']); }
+  }
+});
+
 test('derived segments distinguish origins, explicit continuations and earlier server titles', async () => {
   const rows = [chat('mine'), chat('channel', [], { origin: 'channel' }), chat('inbox', [], { origin: 'inbox' }),
     chat('spawn', [], { origin: 'spawned' }), chat('ext', [], { origin: 'extension' }),
@@ -146,90 +370,113 @@ test('derived segments distinguish origins, explicit continuations and earlier s
 
 test('a chat creates its group in one scoped PUT, can leave it, and protected or ambiguous targets cannot write', async () => {
   const rows = [chat('chat/1', ['note', 'One']), chat('main'), chat('pinned'), chat('supervisor')];
-  const { actions, client, owner, state, target } = await fixture(rows);
-  state.change = async (_path, body) => {
-    if (body.color) state.profile.conversation_groups.push(group(body.group, body.color));
-    return { ok: true, changed: true };
-  };
-  assert.equal(await actions.move(owner, target(rows[0]), ' New ', 'teal'), '');
-  assert.deepEqual(state.calls[0], { path: '/api/v1/assistant/conversations/chat%2F1/group', method: 'PUT', body: { group: 'New', color: 'teal' } });
+  const { actions, client, snapshot, state, target } = await fixture(rows);
+  assert.equal(await actions.move(snapshot(), target(rows[0]), ' New ', 'teal'), '');
+  assert.equal(state.calls[0].path, '/api/v1/assistant/conversations/chat%2F1/group');
+  assert.equal(state.calls[0].method, 'PUT');
+  assert.deepEqual(state.calls[0].body, { group: 'New', color: 'teal', expected_conversation_groups: [one, two] });
   assert.deepEqual(actions.tags(client.conversations[0]), ['note', 'New']);
-  assert.equal(await actions.move(owner, target(rows[0]), ''), '');
-  assert.deepEqual(state.calls.at(-1).body, { group: '' });
-  for (const row of rows.slice(1)) assert.equal(await actions.move(owner, target(row), 'One'), 'request_updated');
-  client.conversations.push(chat('chat/1', [], { machine_id: 'another' }));
-  assert.equal(await actions.move(owner, target(rows[0]), 'One'), 'request_updated');
+  assert.equal(await actions.move(snapshot(), target(rows[0]), ''), '');
+  assert.deepEqual(state.calls.at(-1).body, { group: '', expected_conversation_groups: [one, two, group('New', 'teal')] });
+  assert.deepEqual(actions.tags(client.conversations[0]), ['note']);
+  const held = snapshot();
+  for (const row of rows.slice(1)) assert.equal(await actions.move(held, target(row), 'One'), 'request_updated');
+  client.conversations = [...client.conversations, chat('chat/1', [], { machine_id: 'another' })];
+  assert.equal(await actions.move(held, target(rows[0]), 'One'), 'request_updated');
   client.viewerRole = 'answer_only';
-  assert.equal(await actions.ungroup(owner, 'One'), 'request_updated');
+  assert.equal(snapshot(), undefined);
+  assert.equal(await actions.ungroup(held, 'One'), 'request_updated');
   assert.equal(state.calls.length, 2);
 });
 
 test('the last free group slot and the ten-tag limit reject without creating a phantom group', async () => {
   const row = chat('full-chat', Array.from({ length: 10 }, (_, i) => 'n' + i));
-  const { actions, owner, state, target } = await fixture([row]);
-  assert.equal(await actions.move(owner, target(row), 'New', 'pink'), 'conversation_groups_tags_full');
-  state.profile = { conversation_groups: Array.from({ length: 20 }, (_, i) => group('g' + i)) };
+  const { actions, owner, state, snapshot, target } = await fixture([row]);
+  assert.equal(await actions.move(snapshot(), target(row), 'New', 'pink'), 'conversation_groups_tags_full');
+  state.profile.conversation_groups = Array.from({ length: 20 }, (_, i) => group('g' + i));
   await actions.refresh(owner);
-  assert.equal(await actions.create(owner, 'overflow', 'amber'), 'conversation_groups_full');
-  assert.equal(await actions.move(owner, target(row), 'overflow', 'amber'), 'conversation_groups_full');
+  assert.equal(await actions.create(snapshot(), 'overflow', 'amber'), 'conversation_groups_full');
+  assert.equal(await actions.move(snapshot(), target(row), 'overflow', 'amber'), 'conversation_groups_full');
   assert.equal(state.calls.length, 0);
 });
 
 test('rename is atomic, reports duplicate and missing groups, and a malformed receipt is unknown', async () => {
-  const { actions, owner, state, client } = await fixture();
-  for (const [status, expected] of [[409, 'conversation_groups_name_taken'], [404, 'conversation_groups_missing']]) {
-    state.change = () => { throw Object.assign(new Error('refused'), { status }); };
-    assert.equal(await actions.rename(owner, 'One', 'Nouvelle'), expected);
-    assert.deepEqual(state.calls.at(-1), { path: '/api/v1/assistant/conversation-groups/rename', method: 'POST', body: { from: 'One', to: 'Nouvelle' } });
+  const { actions, snapshot, state, client } = await fixture();
+  const held = snapshot();
+  for (const [error, expected] of [
+    [refusal(409, 'conflict', 'There is already a group with that name.'), 'conversation_groups_name_taken'],
+    [refusal(409, 'conflict', 'conversation groups changed'), 'request_updated'],
+    [refusal(409, 'conversation_groups_changed'), 'request_updated'], [refusal(409, 'conflict'), 'request_updated'],
+    [refusal(404, 'not_found'), 'conversation_groups_missing'], [refusal(403, 'forbidden'), 'permission_denied'],
+    [Object.assign(new Error('pending'), { resultPending: true }), 'result_unknown'],
+    [Object.assign(new Error('offline'), { resultUnknown: true }), 'result_unknown']
+  ]) {
+    state.change = () => { throw error; };
+    assert.equal(await actions.rename(held, 'One', 'Nouvelle'), expected);
+    assert.equal(state.calls.at(-1).path, renamePath);
+    assert.equal(state.calls.at(-1).method, 'POST');
+    assert.deepEqual(state.calls.at(-1).body, { from: 'One', to: 'Nouvelle', expected_conversation_groups: [one, two] });
     assert.deepEqual(actions.groups, [one, two]);
     assert.deepEqual(actions.tags(client.conversations[0]), ['note', 'One']);
   }
-  state.change = () => ({ ok: true, changed: 'yes' });
-  assert.equal(await actions.rename(owner, 'One', 'Nouvelle'), 'result_unknown');
-  state.change = () => ({ conversation_groups: [{ tag: 'One', color: 'future' }] });
-  assert.equal(await actions.recolor(owner, 'One', 'pink'), 'result_unknown');
+  for (const malformed of [{}, { ok: true, changed: 'yes' }, { state: 'pending', ok: true, changed: true }]) {
+    state.change = () => malformed;
+    assert.equal(await actions.recolor(held, 'One', 'pink'), 'result_unknown');
+  }
+  assert.equal(state.reads, 1);
 });
 
-test('undo reinserts one group in the latest order while keeping concurrent additions', async () => {
-  const { actions, owner, state, client } = await fixture();
-  assert.equal(await actions.step(owner, 'Two', -1), '');
-  assert.deepEqual(state.profile.conversation_groups, [two, one]);
-  assert.equal(await actions.ungroup(owner, 'One'), '');
+test('Undo compares the exact post-Ungroup list, including empty; concurrent additions are never overwritten', async () => {
+  const { actions, state, snapshot, client } = await fixture();
+  assert.equal(await actions.step(snapshot(), 'Two', -1), '');
+  const original = snapshot();
+  assert.equal(await actions.ungroup(original, 'One'), '');
   assert.deepEqual(actions.tags(client.conversations[0]), ['note', 'One']);
+  assert.equal(await actions.restore(original, 'One'), '');
+  assert.deepEqual(state.calls.at(-1).body, { expected_conversation_groups: [two], conversation_groups: [two, one] });
+  assert.equal(await actions.ungroup(original, 'One'), '');
   state.profile.conversation_groups.push(group('Elsewhere', 'orange'));
-  assert.equal(await actions.restore(owner, one, 1), '');
-  assert.deepEqual(state.profile.conversation_groups, [two, one, group('Elsewhere', 'orange')]);
+  assert.equal(await actions.restore(original, 'One'), 'request_updated');
+  assert.deepEqual(state.calls.at(-1).body, { expected_conversation_groups: [two], conversation_groups: [two, one] });
+  assert.deepEqual(state.profile.conversation_groups, [two, group('Elsewhere', 'orange')]);
+  assert.equal(state.reads, 1);
+  assert.equal(state.refreshes, 0);
+  const last = await fixture([], { conversation_groups: [one], conversation_groups_conditional: true });
+  const start = last.snapshot();
+  assert.equal(await last.actions.ungroup(start, 'One'), '');
+  assert.equal(await last.actions.restore(start, 'One'), '');
+  assert.deepEqual(last.state.calls.at(-1).body, { expected_conversation_groups: [], conversation_groups: [one] });
+  assert.equal(last.state.reads, 1);
 });
 
-test('a superseded Undo read cannot overwrite another device’s newer group list', async () => {
-  const { actions, owner, state } = await fixture([], { conversation_groups: [] });
+test('a superseded settings read cannot overwrite a newer authoritative snapshot', async () => {
+  const { actions, owner, state } = await fixture();
   const first = Promise.withResolvers(), second = Promise.withResolvers();
   let n = 0;
   state.get = () => (++n === 1 ? first : second).promise;
-  const undo = actions.restore(owner, one, 0);
-  const read = actions.refresh(owner);
-  first.resolve({ conversation_groups: [] });
-  assert.equal(await undo, 'request_updated');
-  second.resolve({ conversation_groups: [two] });
-  await read;
+  const earlier = actions.refresh(owner), later = actions.refresh(owner);
+  second.resolve({ conversation_groups: [two], conversation_groups_conditional: true });
+  assert.equal(await later, true);
+  first.resolve({ conversation_groups: [], conversation_groups_conditional: true });
+  assert.equal(await earlier, false);
   assert.deepEqual(actions.groups, [two]);
   assert.deepEqual(state.calls, []);
 });
 
 test('pending writes serialize, preserve a newer row snapshot, and retire with their owner', async () => {
-  const { actions, client, owner, state, target } = await fixture();
-  const t = target(client.conversations[0]), ack = Promise.withResolvers();
+  const { actions, client, snapshot, state, target } = await fixture();
+  const t = target(client.conversations[0]), ack = Promise.withResolvers(), held = snapshot();
   state.change = () => ack.promise;
-  const moving = actions.move(owner, t, 'Two');
+  const moving = actions.move(held, t, 'Two');
   assert.deepEqual(actions.tags(client.conversations[0]), ['note', 'Two']);
-  assert.equal(await actions.step(owner, 'Two', -1), 'request_updated');
+  assert.equal(await actions.step(held, 'Two', -1), 'request_updated');
   client.conversations = [chat('chat/1', ['added-elsewhere', 'Two'])];
   ack.resolve({ ok: true, changed: true });
   assert.equal(await moving, '');
   assert.deepEqual(actions.tags(client.conversations[0]), ['added-elsewhere', 'Two']);
   const delayed = Promise.withResolvers();
   state.change = () => delayed.promise;
-  const rename = actions.rename(owner, 'One', 'New');
+  const rename = actions.rename(snapshot(), 'One', 'New');
   state.generation++;
   actions.bind(client);
   delayed.resolve({ ok: true, changed: true });
@@ -239,17 +486,17 @@ test('pending writes serialize, preserve a newer row snapshot, and retire with t
 });
 
 test('editor keeps a refused draft across repeated submit and ignores a dismissed sheet’s late answer', async () => {
-  const { actions, owner, state } = await fixture();
+  const { actions, snapshot, state } = await fixture();
   const panel = new ConversationGroupEditorSheet();
   panel.actions = actions;
-  panel.target = actions.editor = new GroupEditorTarget(owner, 'One');
+  panel.target = actions.editor = new GroupEditorTarget(snapshot(), 'One');
   panel.aboutToAppear();
   panel.name = 'New';
   const ack = Promise.withResolvers();
   state.change = () => ack.promise;
   const saving = panel.submit();
   await panel.submit();
-  ack.reject(Object.assign(new Error('occupied'), { status: 409 }));
+  ack.reject(refusal(409, 'group_exists'));
   await saving;
   assert.equal(panel.error, 'conversation_groups_name_taken');
   assert.equal(panel.name, 'New');
@@ -257,10 +504,73 @@ test('editor keeps a refused draft across repeated submit and ignores a dismisse
   state.change = () => delayed.promise;
   const pending = panel.submit();
   panel.aboutToDisappear();
-  const replacement = actions.editor = new GroupEditorTarget(owner, 'Two');
+  const replacement = actions.editor = new GroupEditorTarget(panel.target.snapshot, 'Two');
   delayed.resolve({ ok: true, changed: true });
   await pending;
   assert.equal(actions.editor, replacement);
+});
+
+test('open row/header menus, a new-group item and an open editor retain their action-start lists through a real re-projection', async () => {
+  const { actions, client, view, owner, state, target } = await orderView();
+  const history = new ScheduledChatOrigins([], []), list = new SidebarGroupList();
+  const project = () => list.project(client, client.conversations, history, actions, -1);
+  project();
+  const opened = list.action, row = client.conversations[0];
+  assert.notEqual(opened.groups[0], actions.groups[0]);
+  const guard = view.menuGuard(owner);
+  const rowMenu = Object.assign(new ConversationGroupRowMenu(), { actions, action: opened, target: target(row), view: view.orderMenuView(row) });
+  const heading = Object.assign(new ConversationGroupHeadingMenu(), { actions, action: opened, tag: 'One', current: guard });
+  const item = Object.assign(new NewConversationGroupItem(), { actions, action: opened, current: guard });
+  heading.edit();
+  const panel = Object.assign(new ConversationGroupEditorSheet(), { actions, target: actions.editor });
+  panel.aboutToAppear(); panel.name = 'Edited';
+  state.profile.conversation_groups = [group('Two', 'pink'), one];
+  client.assistantSettingsRevision++; actions.bind(client); await nextTurn(); project();
+  assert.deepEqual(list.action.groups, state.profile.conversation_groups);
+  rowMenu.move('Two'); await nextTurn();
+  await heading.ungroup();
+  await panel.submit();
+  assert.equal(panel.name, 'Edited'); assert.equal(panel.error, 'request_updated');
+  item.openNew();
+  assert.equal(actions.editor.snapshot, opened);
+  const freshPanel = Object.assign(new ConversationGroupEditorSheet(), { actions, target: actions.editor });
+  freshPanel.aboutToAppear(); freshPanel.name = 'New'; await freshPanel.submit();
+  assert.equal(freshPanel.error, 'request_updated');
+  assert.deepEqual(state.calls.map(c => c.path), ['/api/v1/assistant/conversations/a/group', listPath, renamePath, listPath]);
+  for (const call of state.calls) assert.deepEqual(call.body.expected_conversation_groups, [one, two]);
+  assert.equal(state.reads, 2); assert.deepEqual(actions.groups, state.profile.conversation_groups);
+  view.aboutToDisappear();
+  rowMenu.move('Two'); heading.step(1); await heading.ungroup();
+  assert.equal(state.calls.length, 4, 'retired menus do not send a request');
+});
+
+test('only a confirmed recolor by this editor advances the draft used for rename', async () => {
+  const { actions, snapshot, state, owner } = await fixture();
+  const panel = new ConversationGroupEditorSheet();
+  panel.actions = actions; panel.target = actions.editor = new GroupEditorTarget(snapshot(), 'One'); panel.aboutToAppear();
+  await panel.chooseColor('teal');
+  assert.deepEqual(state.calls[0].body.expected_conversation_groups, [one, two]);
+  state.profile.conversation_groups.reverse(); await actions.refresh(owner);
+  await panel.chooseColor('pink');
+  assert.equal(panel.error, 'request_updated'); assert.equal(panel.color, 'teal');
+  panel.name = 'New'; await panel.submit();
+  assert.equal(panel.name, 'New'); assert.equal(panel.error, 'request_updated');
+  assert.equal(state.calls.length, 3);
+  for (const call of state.calls.slice(1)) assert.deepEqual(call.body.expected_conversation_groups, [group('One', 'teal'), two]);
+});
+
+test('settings events during a write are consumed once on the next bind, not by the write or by a stale read', async () => {
+  const { actions, snapshot, owner, client, state } = await fixture();
+  const ack = Promise.withResolvers(); state.change = () => ack.promise;
+  const write = actions.recolor(snapshot(), 'One', 'teal');
+  assert.equal(snapshot(), undefined);
+  state.profile.conversation_groups = [two, group('One', 'teal')];
+  client.assistantSettingsRevision++; actions.bind(client);
+  assert.equal(await actions.refresh(owner), false); assert.equal(state.reads, 1);
+  ack.resolve({ ok: true, changed: true }); assert.equal(await write, '');
+  assert.equal(state.calls.length, 1); assert.equal(state.reads, 1); assert.equal(state.refreshes, 0);
+  actions.bind(client); await nextTurn(); actions.bind(client); await nextTurn();
+  assert.deepEqual(actions.groups, state.profile.conversation_groups); assert.equal(state.reads, 2); assert.equal(state.calls.length, 1);
 });
 
 test('the organizer preserves disabled slots while reserving capacity for every available page', () => {
@@ -278,8 +588,10 @@ test('both shell layouts mount the same sections, and all four locales include l
   assert.match(shell, /this\.sidebarChats\(false\)/);
   assert.match(shell, /ConversationGroupEditorSheet\(\{ actions: this\.conversationGroupActions/);
   assert.match(sidebar, /Rect\(\)\.width\(2\)/);
-  const used = new Set([...((shell + sidebar + source('components/ConversationGroupEditorSheet.ets') + source('models/AllChatActions.ets') +
-    source('core/ConversationGroups.ts')).matchAll(/'(conversation_groups_[a-z_]+)'/g))].map(match => match[1]).filter(key => !key.endsWith('_')));
+  // UI strings include returned validation messages, not the wire capability field or server conflict code.
+  const ui = shell + sidebar + source('components/ConversationGroupEditorSheet.ets');
+  const used = new Set([...ui.matchAll(/'(conversation_groups_[a-z_]+)'/g)].map(match => match[1]).filter(key => !key.endsWith('_')));
+  for (const match of (source('models/AllChatActions.ets') + source('core/ConversationGroups.ts')).matchAll(/(?:return |\? )'(conversation_groups_[a-z_]+)'/g)) used.add(match[1]);
   for (const color of GROUP_COLORS) used.add('conversation_groups_color_' + color);
   for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
     const { string } = JSON.parse(readFileSync(new URL('../resources/' + locale + '/element/wave44a_conv_groups.json', root)));
@@ -288,11 +600,16 @@ test('both shell layouts mount the same sections, and all four locales include l
   }
 });
 
-test('a stale whole-list edit reloads the server order without overwriting a remote group', async () => {
-  const { actions, owner, state } = await fixture();
-  state.profile = { conversation_groups: [two, one, group('Added elsewhere', 'purple')] };
-  assert.equal(await actions.step(owner, 'One', 1), 'request_updated');
+test('a rejected edit never retries; the next scoped bind reads authoritative settings for display only', async () => {
+  const { actions, client, snapshot, state } = await fixture();
+  const held = snapshot();
+  state.profile.conversation_groups = [two, one, group('Added elsewhere', 'purple')];
+  assert.equal(await actions.step(held, 'One', 1), 'request_updated');
+  assert.equal(state.reads, 1);
+  assert.deepEqual(state.calls[0].body.expected_conversation_groups, [one, two]);
+  actions.bind(client);
   await nextTurn();
+  assert.equal(state.reads, 2);
   assert.equal(state.calls.length, 1);
   assert.deepEqual(actions.groups, state.profile.conversation_groups);
 });

@@ -25,30 +25,20 @@ func (v *Settings) setAttentionDigest(minutes int, workspaceSave bool) {
 	v.TodosV2DigestWindowMinutes = &minutes
 }
 
-func saveSettingsWithAttentionDigest(ctx context.Context, st Store, v Settings) error {
-	if v.attentionDigest == nil {
-		return st.PutSetting(ctx, settingsKey, v)
-	}
-	store, ok := st.(attentionPreferenceStore)
-	if !ok {
-		return errAttentionPrefsStore
-	}
-	return store.PutSettingsWithAttentionDigest(ctx, map[string]any{settingsKey: v}, *v.attentionDigest)
+func saveSettingsWithAttentionDigest(ctx context.Context, w profileWrite, v Settings) error {
+	return w.putWithDigest(ctx, map[string]any{settingsKey: v}, v.attentionDigest)
 }
 
 func (s *Service) updateAttentionDigest(ctx context.Context, minutes int, workspaceSave bool, expected *int) (Settings, error) {
 	return s.updateSettingsSaveChecked(ctx, func(v *Settings) error {
 		v.setAttentionDigest(minutes, workspaceSave)
 		return nil
-	}, func(ctx context.Context, st Store, v Settings) error {
-		if v.attentionDigest == nil {
-			return st.PutSetting(ctx, settingsKey, v)
+	}, func(ctx context.Context, w profileWrite, v Settings) error {
+		if v.attentionDigest != nil {
+			// Standalone preferences change only the digest row. The legacy profile value stays intact.
+			return w.putWithDigest(ctx, nil, v.attentionDigest)
 		}
-		store, ok := st.(attentionPreferenceStore)
-		if !ok {
-			return errAttentionPrefsStore
-		}
-		return store.PutAttentionDigest(ctx, *v.attentionDigest)
+		return w.put(ctx, map[string]any{settingsKey: v})
 	}, func(v Settings) error {
 		if expected != nil && v.todosV2DigestWindowMinutes() != *expected {
 			return approvalops.ErrStale

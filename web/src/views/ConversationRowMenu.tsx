@@ -418,14 +418,13 @@ interface ConversationRowMenuBodyProps {
   hasCustomItems: boolean;
   controlledItems?: readonly MenuItem[];
   orderItems: MenuItem[];
-  groupMenu?: { groups: readonly ConversationGroup[]; group: string };
+  groupMenu?: { groups: readonly ConversationGroup[]; group: string; choose: NonNullable<ConversationRowMenuProps["onGroup"]> };
   effectiveEpoch: number;
   deletingGen: number;
   newMainGen: number;
   deps?: ConversationRowMenuDeps;
   depsRef: { current?: ConversationRowMenuDeps };
   onCloseRef: { current: () => void };
-  onGroupRef: { current?: ConversationRowMenuProps["onGroup"] };
   onNavigateRef: { current?: () => void };
   canDeleteRef: { current: boolean };
   mainCapsRef: { current: MainCapabilities };
@@ -462,7 +461,6 @@ function ConversationRowMenuBody({
   deps,
   depsRef,
   onCloseRef,
-  onGroupRef,
   onNavigateRef,
   canDeleteRef,
   mainCapsRef,
@@ -581,7 +579,7 @@ function ConversationRowMenuBody({
   }
   if (groupMenu && !builtIn) {
     const pick = (action: { kind: "new" } | { kind: "move"; tag: string }) => () => {
-      if (isMenuCurrent()) onGroupRef.current?.(action);
+      if (isMenuCurrent()) groupMenu.choose(action);
     };
     const groupItems: MenuItem[] = [{ key: "group-new", label: t("conversation-groups.new_group"), icon: "tag", onSelect: pick({ kind: "new" }) }];
     if (groupMenu.groups.length > 0) {
@@ -737,7 +735,6 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   const activeNewMainGenRef = useRef(newMainGen);
   const depsRef = useRef(deps);
   const onCloseRef = useRef(onClose);
-  const onGroupRef = useRef(onGroup);
   const onNavigateRef = useRef(onNavigate);
   const canDeleteRef = useRef(controlledCanDelete ?? false);
   const mainCapsRef = useRef<MainCapabilities>(controlledMainCaps ?? NO_MAIN_CAPABILITIES);
@@ -751,7 +748,6 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   useLayoutEffect(() => {
     depsRef.current = deps;
     onCloseRef.current = onClose;
-    onGroupRef.current = onGroup;
     onNavigateRef.current = onNavigate;
     sRef.current = s;
     mainRef.current = main;
@@ -838,7 +834,7 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
   const recentOrderItems = useOrderItems(s, order);
   const pinnedOrderItems = useLeaderOrderItems(s, leader, main, builtIn, leaderOrder, () => depsRef.current?.saveLeaderOrder ?? saveLeaderOrder);
   const orderItems = recentOrderItems.length ? recentOrderItems : pinnedOrderItems;
-  const groupMenu = groups && onGroup ? { groups, group: group ?? "" } : undefined;
+  const groupMenu = groups && onGroup ? { groups, group: group ?? "", choose: onGroup } : undefined;
   const renderBody = (canDelete: boolean, mainCaps: MainCapabilities, canMoveToDirection: boolean) => (
     <ConversationRowMenuBody
       s={s}
@@ -862,7 +858,6 @@ export function ConversationRowMenu({ s, main, leader, builtIn, anchor, at, onCl
       deps={deps}
       depsRef={depsRef}
       onCloseRef={onCloseRef}
-      onGroupRef={onGroupRef}
       onNavigateRef={onNavigateRef}
       canDeleteRef={canDeleteRef}
       mainCapsRef={mainCapsRef}

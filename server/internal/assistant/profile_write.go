@@ -82,6 +82,12 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
+	// A full-profile echo from an older tab must not restore a group another device moved or renamed.
+	// Check presence, including JSON null, before applying any other setting or side effect.
+	if jsonHasKey(raw, "conversation_groups") && conversationGroupsConditional(s.store()) {
+		writeSettingsSaveError(w, errProfileConflict)
+		return
+	}
 	if in.OwnerWordsTriagePatch != nil {
 		setting, ok := s.moduleKernel(r.Context()).Setting(modapi.OwnerWordsTriageEnabledKey)
 		if !ok {
@@ -525,7 +531,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	var labsSeenChanged bool
 	var leadersReordered bool
 	var beforeTodoSettings Settings
-	var save func(context.Context, Store, Settings) error
+	var save profileSave
 	if in.TodosV2DigestWindowMinutes != nil && s.store() != nil {
 		save = saveSettingsWithAttentionDigest
 	}
@@ -1123,6 +1129,8 @@ func zoneWritten(saved Settings, zone string, picked *bool) string {
 
 func writeSettingsSaveError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errProfileConflict):
+		apierr.Write(w, http.StatusConflict, err)
 	case errors.Is(err, settings.ErrLabsSeenLimit), errors.Is(err, errAutoFreshSegmentPatch):
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.Is(err, errAssistantSettingsUnread):

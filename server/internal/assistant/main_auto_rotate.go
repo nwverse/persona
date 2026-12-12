@@ -194,13 +194,7 @@ func (s *Service) putAwayIdleMain(ctx context.Context, rotation *idleMainRotatio
 		markMainAway(v, ref.MachineID, ref.SessionID, rotation.handoff.Until)
 		v.MainRotatedFrom = &ref
 		return nil
-	}, func(ctx context.Context, st Store, v Settings) error {
-		batch, ok := st.(interface {
-			PutSettings(context.Context, map[string]any) error
-		})
-		if !ok {
-			return errors.New("main chat rotation needs atomic settings storage")
-		}
+	}, func(ctx context.Context, w profileWrite, v Settings) error {
 		b := &s.archived
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -209,7 +203,7 @@ func (s *Service) putAwayIdleMain(ctx context.Context, rotation *idleMainRotatio
 		}
 		archived := maps.Clone(b.m)
 		archived[ref.SessionID] = &convArchived{MachineID: ref.MachineID, At: rotation.handoff.Until, By: titleByUser}
-		if err := batch.PutSettings(ctx, map[string]any{settingsKey: v, archivedKey: archived, mainHandoffKey: rotation.handoff}); err != nil {
+		if err := w.put(ctx, map[string]any{settingsKey: v, archivedKey: archived, mainHandoffKey: rotation.handoff}); err != nil {
 			return err
 		}
 		b.m = archived

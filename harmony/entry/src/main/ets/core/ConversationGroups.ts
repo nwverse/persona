@@ -29,10 +29,15 @@ export function groupNameError(name: string): string {
   return Array.from(name.trim()).length > 32 ? 'conversation_groups_too_long' : '';
 }
 
-/** A present null is a supported, empty list. An absent field identifies the legacy read-only projection. */
+/**
+ * A writable group model requires both the atomic-write capability and a valid effective snapshot.
+ * Older Hubs can still supply groups (or only tag filters) for display, but those projections are read-only.
+ * A present `[]` is authoritative and must never be filled from `conversation_tag_filters`.
+ */
 export function readConversationGroups(profile: Record<string, Object>): GroupSnapshot {
   const raw = profile['conversation_groups'];
-  if (raw === undefined) {
+  const supported = profile['conversation_groups_conditional'] === true;
+  if (raw === undefined || raw === null) {
     const groups: ConversationGroup[] = [];
     const filters = profile['conversation_tag_filters'];
     if (Array.isArray(filters)) {
@@ -45,7 +50,6 @@ export function readConversationGroups(profile: Record<string, Object>): GroupSn
     }
     return { supported: false, groups };
   }
-  if (raw === null) return { supported: true, groups: [] };
   if (!Array.isArray(raw) || raw.length > GROUPS_MAX) throw new Error('response_invalid');
   const groups: ConversationGroup[] = [];
   for (const item of raw as Object[]) {
@@ -56,7 +60,7 @@ export function readConversationGroups(profile: Record<string, Object>): GroupSn
         !GROUP_COLORS.includes(color as GroupColor) || groups.some(group => group.tag === tag)) throw new Error('response_invalid');
     groups.push({ tag, color: color as GroupColor });
   }
-  return { supported: true, groups };
+  return { supported, groups };
 }
 
 export function conversationGroupOf(tags: readonly string[], groups: readonly ConversationGroup[]): string {

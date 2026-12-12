@@ -7,10 +7,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,7 +22,11 @@ import (
 // and conv-b-0002, both in the assistant's own space.
 func tagsFleet(t *testing.T) *fleetTest {
 	t.Helper()
-	ft := newFleetTest(t)
+	return seedTagsFleet(t, newFleetTest(t))
+}
+
+func seedTagsFleet(t *testing.T, ft *fleetTest) *fleetTest {
+	t.Helper()
 	ft.f.hello.Assistant.MachineID = "mac"
 	ft.f.hello.Assistant.Machines = []string{"mac"}
 	setSettings(t, ft.s, func(v *Settings) { v.MachineID, v.Main = "mac", "conv-a-0001" })
@@ -274,6 +282,96 @@ func TestConversationTagsToolSpaceIsolation(t *testing.T) {
 	}
 }
 
+// Exercise the actual MCP tool and its owner card. A group or tag edit can finish on this very Service while the
+// card waits. Approving an obsolete card must never rebase its proposal, including one that began as a no-op.
+func TestConversationTagsToolCommitsOnlyTheConfirmedProposal(t *testing.T) {
+	const self, id, tool = "sleep-000-0000", "work-0000-0000", "conversation_tags_set"
+	const groups = `[{"tag":"planning","color":"blue"},{"tag":"trip","color":"green"}]`
+	for _, name := range []string{"approved", "group changed", "tags changed", "unchanged proposal overtaken"} {
+		t.Run(name, func(t *testing.T) {
+			st := newCASTestStore()
+			f := healthHub()
+			for i := range f.sessions["server"] {
+				f.sessions["server"][i].MachineID = "server"
+			}
+			s := newServiceOnOpts(t, f, st, Options{Hub: groupObservingHub{f}})
+			setSettings(t, s, func(v *Settings) {
+				v.MachineID, v.Main = "server", "main-0000-0000"
+				v.ConversationGroups = []assistantwire.ConversationGroup{{Tag: "planning", Color: "blue"}, {Tag: "trip", Color: "green"}}
+			})
+			args := `{"id":"work-000","tags":[" planning ","trip","keep","trip"]}`
+			before := []string{"planning"}
+			want := []string{"trip", "keep"}
+			if name == "unchanged proposal overtaken" {
+				args = `{"id":"work-000","tags":["trip","keep"]}`
+				before = want
+			}
+			if _, err := s.setConversationTags(t.Context(), "server", id, before, titleByUser); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			done := make(chan proto.ToolResult, 1)
+			go func() {
+				done <- s.Tool(ctx, ToolCall{MachineID: "server", SessionID: self, Name: tool, Arguments: json.RawMessage(args)})
+			}()
+			var card proto.Interaction
+			waitFor(t, "outbound tag confirmation", func() bool {
+				select {
+				case res := <-done:
+					t.Fatalf("tool returned before confirmation: %+v", res)
+				default:
+				}
+				for _, ix := range s.pendingQuestions() {
+					if ix.ToolName == tool && ix.SessionID == self {
+						card = ix
+						return true
+					}
+				}
+				return false
+			})
+			var proposal struct {
+				ID   string   `json:"id"`
+				Tags []string `json:"tags"`
+			}
+			if err := json.Unmarshal(card.ToolInput, &proposal); err != nil || card.Kind != proto.IxPermission || proposal.ID != id || !slices.Equal(proposal.Tags, want) {
+				t.Fatalf("card did not show the resolved conversation and exact replacement: %s (%v)", card.ToolInput, err)
+			}
+			switch name {
+			case "group changed":
+				groupRequest(t, s, http.MethodPost, "conversation-groups/rename", `{"from":"trip","to":"travel","expected_conversation_groups":`+groups+`}`, http.StatusOK, true)
+			case "tags changed", "unchanged proposal overtaken":
+				groupTagRequest(t, s, id, `{"tags":["elsewhere"]}`, http.StatusOK, true)
+			}
+			profile, tags := groupRow(t, st, settingsKey), groupRow(t, st, conversationTagsKey)
+			if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: json.RawMessage(`{"allow":true}`)}); err != nil {
+				t.Fatal(err)
+			}
+			var res proto.ToolResult
+			select {
+			case res = <-done:
+			case <-ctx.Done():
+				t.Fatal("confirmed tool did not return")
+			}
+			if !reflect.DeepEqual(profile, groupRow(t, st, settingsKey)) {
+				t.Fatal("tag tool rewrote the profile")
+			}
+			after := groupRow(t, st, conversationTagsKey)
+			if name != "approved" {
+				if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, convtags.ErrGroupsChanged.Error()) || !reflect.DeepEqual(tags, after) {
+					t.Fatalf("overtaken proposal: result=%+v tag revisions %d -> %d", res, tags.revision, after.revision)
+				}
+				return
+			}
+			_, book := conversationGroupRows(t, st)
+			rec := book[id]
+			if res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, strings.Join(proposal.Tags, ", ")) || after.revision != tags.revision+1 || rec == nil || !slices.Equal(rec.Tags, proposal.Tags) || rec.By != titleByAssistant || rec.MachineID != "server" {
+				t.Fatalf("approved %v, result=%+v, saved=%+v", proposal.Tags, res, rec)
+			}
+		})
+	}
+}
+
 // conversation_new applies the initial tags to the conversation it opened, and an invalid tag set is refused before
 // any conversation starts.
 func TestConversationNewWithTags(t *testing.T) {
@@ -312,7 +410,7 @@ func TestConversationNewWithTags(t *testing.T) {
 // Groups through the root's book and settings (convtags' Host): the filter entries stand in until a move saves the
 // list, and a rename reaches every chat carrying the tag and the list.
 func TestConversationGroupsThroughTheBook(t *testing.T) {
-	ft := tagsFleet(t)
+	ft := seedTagsFleet(t, newFleetTestOn(t, newCASTestStore()))
 	setSettings(t, ft.s, func(v *Settings) { v.ConversationTagFilters = []string{"planning"} })
 	tagRequest(ft.s, roleFull, "conv-a-0001", `{"tags":["planning","misc"]}`)
 	do := func(method, path, body string) *httptest.ResponseRecorder {
@@ -320,7 +418,7 @@ func TestConversationGroupsThroughTheBook(t *testing.T) {
 		ft.s.ServeHTTP(w, httptest.NewRequest(method, "/api/v1/assistant/"+path, strings.NewReader(body)))
 		return w
 	}
-	w := do(http.MethodPut, "conversations/conv-b-0002/group", `{"group":"trip"}`)
+	w := do(http.MethodPut, "conversations/conv-b-0002/group", `{"group":"trip","expected_conversation_groups":[{"tag":"planning","color":"blue"}]}`)
 	groups := ft.s.settings(t.Context()).ConversationGroups
 	if w.Code != http.StatusOK || len(groups) != 2 || groups[0].Tag != "planning" || groups[1].Tag != "trip" || groups[1].Color != "green" {
 		t.Fatalf("move: %d %s %v", w.Code, w.Body, groups)
@@ -330,7 +428,7 @@ func TestConversationGroupsThroughTheBook(t *testing.T) {
 		t.Fatalf("one group: %d %+v", w.Code, rowByID(ft.s.decorated("mac"), "conv-b-0002").Tags)
 	}
 	tagRequest(ft.s, roleFull, "conv-b-0002", `{"tags":["trip"]}`)
-	w = do(http.MethodPost, "conversation-groups/rename", `{"from":"planning","to":"plans"}`)
+	w = do(http.MethodPost, "conversation-groups/rename", `{"from":"planning","to":"plans","expected_conversation_groups":[{"tag":"planning","color":"blue"},{"tag":"trip","color":"green"}]}`)
 	a, b := rowByID(ft.s.decorated("mac"), "conv-a-0001"), rowByID(ft.s.decorated("mac"), "conv-b-0002")
 	if w.Code != http.StatusOK || a.Tags == nil || strings.Join(*a.Tags, ",") != "plans,misc" || b.Tags == nil || strings.Join(*b.Tags, ",") != "trip" ||
 		ft.s.settings(t.Context()).ConversationGroups[0].Tag != "plans" || ft.s.settings(t.Context()).ConversationTagFilters[0] != "plans" {

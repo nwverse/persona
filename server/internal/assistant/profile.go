@@ -553,36 +553,42 @@ type settingsBook struct {
 // savedSettings are the settings as saved (zero when never written); false when they could not be read.
 func (s *Service) savedSettings(ctx context.Context) (Settings, bool) {
 	b := &s.prefs
-	st := s.store()
-	b.mu.Lock()
-	if b.cached != nil && (st == nil || time.Since(b.at) < settingsFresh) {
-		v := *b.cached
-		b.mu.Unlock()
-		return v, true
-	}
-	gen := b.gen
-	b.mu.Unlock()
-	var v Settings
-	if st != nil {
-		var err error
-		if attention, ok := st.(attentionPreferenceStore); ok {
-			v.attentionDigest, err = attention.SettingsWithAttentionDigest(ctx, settingsKey, &v)
-		} else {
-			_, err = st.Setting(ctx, settingsKey, &v)
+	for {
+		st := s.store()
+		b.mu.Lock()
+		if b.cached != nil && (st == nil || time.Since(b.at) < settingsFresh) {
+			v := *b.cached
+			b.mu.Unlock()
+			return v, true
 		}
-		if err != nil {
-			s.logf("assistant: settings: %v", err)
+		gen := b.gen
+		b.mu.Unlock()
+		var v Settings
+		if st != nil {
+			var err error
+			if attention, ok := st.(attentionPreferenceStore); ok {
+				v.attentionDigest, err = attention.SettingsWithAttentionDigest(ctx, settingsKey, &v)
+			} else {
+				_, err = st.Setting(ctx, settingsKey, &v)
+			}
+			if err != nil {
+				s.logf("assistant: settings: %v", err)
+				return Settings{}, false
+			}
+		}
+		b.mu.Lock()
+		if b.gen == gen {
+			b.cached, b.at = &v, time.Now()
+			b.mu.Unlock()
+			return v, true
+		}
+		b.mu.Unlock()
+		// A concurrent save superseded this read. Its copy can be last-good only (the separate digest read
+		// failed), so check freshness again instead of returning either copy unconditionally.
+		if ctx.Err() != nil {
 			return Settings{}, false
 		}
 	}
-	b.mu.Lock()
-	if b.gen == gen { // no change was saved meanwhile (else what this read is older than what is cached)
-		b.cached, b.at = &v, time.Now()
-	} else if b.cached != nil {
-		v = *b.cached
-	}
-	b.mu.Unlock()
-	return v, true
 }
 
 // updateSettings changes the saved settings with fn (which may refuse) and saves them.
@@ -598,21 +604,19 @@ func (s *Service) updateSettingsChecked(ctx context.Context, fn func(*Settings) 
 
 // updateSettingsSave is updateSettings with an optional atomic writer for state that must change with the settings.
 // The ordinary path still writes only the assistant setting; a custom writer receives the store and complete value.
-func (s *Service) updateSettingsSave(ctx context.Context, fn func(*Settings) error, save func(context.Context, Store, Settings) error) (Settings, error) {
+func (s *Service) updateSettingsSave(ctx context.Context, fn func(*Settings) error, save profileSave) (Settings, error) {
 	return s.updateSettingsSaveChecked(ctx, fn, save, nil)
 }
 
 // updateSettingsSaveChecked composes the optional freshly-read-state check and atomic writer under one settings lock.
-func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settings) error, save func(context.Context, Store, Settings) error, check func(Settings) error) (Settings, error) {
+func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settings) error, save profileSave, check func(Settings) error) (Settings, error) {
 	b := &s.prefs
 	b.change.Lock()
 	defer b.change.Unlock()
-	b.mu.Lock()
-	b.at = time.Time{} // read them again
-	b.mu.Unlock()
-	v, ok := s.savedSettings(ctx)
-	if !ok {
-		return Settings{}, errAssistantSettingsUnread
+	// profileForEdit reads the durable row directly; a rejected edit must leave the last good cache intact.
+	v, write, err := s.profileForEdit(ctx)
+	if err != nil {
+		return Settings{}, err
 	}
 	if check != nil {
 		if err := check(v); err != nil {
@@ -632,16 +636,14 @@ func (s *Service) updateSettingsSaveChecked(ctx context.Context, fn func(*Settin
 	if proto.IsExternalLauncher(v.Launcher) {
 		return Settings{}, i18n.Err("external-adapter.purpose_unsupported")
 	}
-	st := s.store()
-	if st == nil && save != nil {
+	if write.store == nil && save != nil {
 		return Settings{}, errors.New("no database on this hub")
 	}
-	if st != nil {
-		var err error
+	if write.store != nil {
 		if save != nil {
-			err = save(ctx, st, v)
+			err = save(ctx, write, v)
 		} else {
-			err = st.PutSetting(ctx, settingsKey, v)
+			err = write.put(ctx, map[string]any{settingsKey: v})
 		}
 		if err != nil {
 			return Settings{}, err
@@ -1269,13 +1271,14 @@ type assistantView struct {
 	WorkspaceCleanupRetention taskworkspace.Retention `json:"workspace_cleanup_retention,omitempty"`
 	SystemDefaults            *workspacenaming.Rules  `json:"system_defaults,omitempty"`
 	Settings
-	Manager                    string             `json:"manager"`
-	PermissionDefaults         permissionDefaults `json:"permission_defaults"`
-	Cwd                        string             `json:"cwd"`
-	Conversations              []proto.Session    `json:"conversations"`
-	NotesEffective             string             `json:"notes_effective"`  // what the assistant is told about the user
-	MainTasksQuiet             bool               `json:"main_tasks_quiet"` // in effect (the setting's own is left out while unset)
-	SupervisedTasksQuietUnread bool               `json:"supervised_tasks_quiet_unread"`
+	Manager                       string             `json:"manager"`
+	ConversationGroupsConditional bool               `json:"conversation_groups_conditional"`
+	PermissionDefaults            permissionDefaults `json:"permission_defaults"`
+	Cwd                           string             `json:"cwd"`
+	Conversations                 []proto.Session    `json:"conversations"`
+	NotesEffective                string             `json:"notes_effective"`  // what the assistant is told about the user
+	MainTasksQuiet                bool               `json:"main_tasks_quiet"` // in effect (the setting's own is left out while unset)
+	SupervisedTasksQuietUnread    bool               `json:"supervised_tasks_quiet_unread"`
 	// InternalFleetAutonomy is manager.json's assistant.internal_fleet_autonomy in effect (read only: the settings
 	// page shows the switch's state here, and only PUT /api/v1/settings/fleet-autonomy changes it).
 	InternalFleetAutonomy     bool                             `json:"internal_fleet_autonomy"`
@@ -1480,7 +1483,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	rotation := idleAutoRotateOf(v)
 	policy := supervisionDigestPolicyOf(v)
 	staleThresholds := staleTodoThresholdsOf(v)
-	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
+	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), ConversationGroupsConditional: conversationGroupsConditional(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(),
 		InternalFleetAutonomy: s.hello(ctx).Assistant.InternalFleetAutonomy,
 		TodoReadMetadata:      todoReadMetadataOf(v),
 		ApprovalPlainExplain:  v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,

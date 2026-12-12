@@ -24,24 +24,27 @@ func init() {
 }
 
 // ConversationGroupMove is RouteConversationGroup's body: the group the chat goes into ("" takes it out of its group)
-// and, for a group that does not exist yet, its color ("" takes the next free one).
+// and, for a group that does not exist yet, its color ("" takes the next free one). The expected list must be explicit:
+// [] is an empty snapshot; an absent, misspelled or null field is not a snapshot.
 type ConversationGroupMove struct {
-	Group string `json:"group"`
-	Color string `json:"color,omitempty"`
+	Group                      string              `json:"group"`
+	Color                      string              `json:"color,omitempty"`
+	ExpectedConversationGroups []ConversationGroup `json:"expected_conversation_groups,case:strict"`
 }
 
 // ConversationGroupsUpdate replaces the ordered group list only when
 // ExpectedConversationGroups matches the effective list in order, including colors.
 // Both lists are required. An empty array matches or saves an empty list.
 type ConversationGroupsUpdate struct {
-	ConversationGroups         []ConversationGroup `json:"conversation_groups"`
-	ExpectedConversationGroups []ConversationGroup `json:"expected_conversation_groups"`
+	ConversationGroups         []ConversationGroup `json:"conversation_groups,case:strict"`
+	ExpectedConversationGroups []ConversationGroup `json:"expected_conversation_groups,case:strict"`
 }
 
-// ConversationGroupRename is RouteConversationGroupRename's body.
+// ConversationGroupRename is RouteConversationGroupRename's body. It requires the same explicit snapshot as a move.
 type ConversationGroupRename struct {
-	From string `json:"from"`
-	To   string `json:"to"`
+	From                       string              `json:"from"`
+	To                         string              `json:"to"`
+	ExpectedConversationGroups []ConversationGroup `json:"expected_conversation_groups,case:strict"`
 }
 
 // ConversationGroupAnswer reports whether a group mutation changed the list or a chat.

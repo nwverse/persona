@@ -156,6 +156,10 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		case strings.Contains(pattern, "/todos/{id}"):
 			by = h.byTodo
 		}
+		if kind := conversationGroupOpKind(pattern); kind != "" {
+			api.HandleFunc(pattern, h.conversationGroupWrite(kind, by))
+			continue
+		}
 		var relay http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) { h.forwardOwned(w, r, by) }
 		todoKind, todoReceipt := todoReceiptRoutes[pattern]
 		if todoReceipt { // relayed as a send: one cut off on the way may have been taken (todo_receipts.go)

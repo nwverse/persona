@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -17,6 +18,23 @@ func (d *DB) SettingsWithAttentionDigest(ctx context.Context, key string, out an
 		err = json.Unmarshal(profile, out)
 	}
 	return minutes, err
+}
+
+// SettingsWithAttentionDigestRevision also returns the profile's row revision from the same snapshot.
+// Either row may be absent: revision zero and a nil digest are independent.
+func (d *DB) SettingsWithAttentionDigestRevision(ctx context.Context, key string, out any) (revision int64, digest *int, err error) {
+	if d.sets == HubSet {
+		return 0, nil, errors.New("setting revision requires a manager database")
+	}
+	var profile []byte
+	err = d.pool.QueryRow(ctx, `SELECT s.value, COALESCE(s.revision, 0), p.digest_window_minutes
+		FROM (VALUES ($1::text)) AS k(key)
+		LEFT JOIN `+d.settingsTable()+` AS s USING (key)
+		LEFT JOIN tw_attention_prefs AS p ON p.singleton`, key).Scan(&profile, &revision, &digest)
+	if err == nil && profile != nil {
+		err = json.Unmarshal(profile, out)
+	}
+	return revision, digest, err
 }
 
 // PutAttentionDigest is the single write of a standalone digest preference.
@@ -36,6 +54,14 @@ func (d *DB) PutSettingsWithAttentionDigest(ctx context.Context, profile map[str
 		}
 		return putAttentionDigest(ctx, tx, minutes)
 	})
+}
+
+// CompareSettingsWithAttentionDigest commits the digest override only with the checked settings edit.
+func (d *DB) CompareSettingsWithAttentionDigest(ctx context.Context, expected map[string]int64, values map[string]any, minutes int) (bool, error) {
+	_, saved, err := d.compareSettingsRevisions(ctx, expected, values, func(tx pgx.Tx) error {
+		return putAttentionDigest(ctx, tx, minutes)
+	})
+	return saved, err
 }
 
 func putAttentionDigest(ctx context.Context, q execer, minutes int) error {

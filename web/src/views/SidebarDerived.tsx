@@ -18,7 +18,8 @@ import { activityOf, baseName, sessionTitle } from "../lib/format";
 import { cardState } from "../lib/card-focus";
 import { firstAndCurrent } from "../lib/persona-nav";
 import { autoOrigin, isContinuation, recentConversations } from "../lib/conversation-origins";
-import { conversationGroups, groupConversations, groupOf, groupsSupported, moveGroupTo, usePendingTags, withPendingTags } from "../lib/conversation-groups";
+import { conversationGroups, groupConversations, useGroupPreview, withPendingTags } from "../lib/conversation-groups";
+import { groupProfileCurrent } from "../lib/conversation-groups-scope";
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
 import { useRecentCount } from "../lib/sidebar-recent";
 import { useTagGroupFolds } from "../lib/use-tag-group-folds";
@@ -31,6 +32,7 @@ import { useScrollMemory } from "../lib/scroll-memory";
 import { useAgentSessions, useFullAgentSessions } from "../lib/sessions";
 import { getSession, getState, useHubUnreachable, useStore } from "../lib/store";
 import { conversationTitle, newestFirst } from "./assistant/conversations";
+import { useSidebarGroups } from "./use-sidebar-groups";
 import { holdArrangeDown, preloadHoldArrange } from "./assistant/hold-arrange-trigger";
 import { sameManager, useShownManager } from "../lib/manager-choice";
 import type { Session } from "../lib/types";
@@ -40,7 +42,6 @@ import { Icon } from "../ui/icons";
 import { ListLoading } from "../ui/ListError";
 import { StateTally } from "../ui/StatusMark";
 import { HubNoticeLine as HubNoticeLineContent } from "./agents/HubNoticeRow";
-import type { MenuAt } from "../ui/menu-model";
 import { useShellEntry } from "../lib/shell-entry";
 import { lazyDialog } from "./LazyOverlay";
 import { lazyPage, type LazyPageComponent } from "../lib/lazy-page";
@@ -57,7 +58,7 @@ import { indexDerivedByConversation } from "../lib/conversation-derived";
 import { NoComputers, useAddComputer } from "./machines/AddComputerEntry";
 import { SectionAdd } from "./SectionAdd";
 import { SidebarFilterSegments } from "./SidebarFilterSegments";
-import { BADGE_CLASS, DOT_CLASS, type GoFn, GROUP_FILL, HISTORY_ICON, morePagesLabel, morePagesMenu, type NavPage, pageIconStyle, pageLabel, type RegFn, type RowMenuFn, Section, TITLE_ICON_TOUCH, useActiveKey, useGo, useNavPages, useSidebarGlide } from "./SidebarParts";
+import { BADGE_CLASS, DOT_CLASS, type GoFn, GROUP_FILL, HISTORY_ICON, morePagesLabel, morePagesMenu, type NavPage, pageIconStyle, pageLabel, type RegFn, Section, TITLE_ICON_TOUCH, useActiveKey, useGo, useNavPages, useSidebarGlide } from "./SidebarParts";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SubHeading, unreadShown } from "./SidebarRows";
 import type { WorkspaceTreeActions } from "./SidebarTree";
@@ -112,7 +113,7 @@ const ConversationRowMenu = lazyPage(() => import("./ConversationRowMenu").then(
 const preloadRowMenu = () => void ConversationRowMenu.preload().catch(() => {});
 const SidebarTagGroups = lazy(() => import("./SidebarTagGroups"));
 const ConversationGroupEditor = lazy(() => import("./ConversationGroupEditor"));
-const groupWrites = () => import("../lib/conversation-groups-save");
+
 
 const NO_CONVERSATIONS: Session[] = [];
 
@@ -222,16 +223,12 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   const recentCount = convPlacement.recentLimit;
   const ownChats = recentConversations(mainline, assistant?.main, leaders, background, false, assistant?.conversation_order);
   // the conversation groups (#25940), as in Sidebar.tsx
-  const canGroup = groupsSupported(assistant);
-  const groupList = useMemo(() => conversationGroups(assistant), [assistant]);
-  const pendingTags = usePendingTags();
-  const shownChats = withPendingTags(ownChats, pendingTags);
-  const [groupEditor, setGroupEditor] = useState<{ anchor: HTMLElement; chat?: Session; tag?: string } | null>(null);
-  const moveToGroup = (id: string, group: string) => {
-    const chat = shownChats.find((c) => c.session_id === id);
-    if (chat) void groupWrites().then((m) => m.moveToGroup(chat, group));
-  };
-  const arrangeDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats, canGroup ? moveToGroup : undefined);
+  const canGroup = groupProfileCurrent(assistant);
+  const preview = useGroupPreview(assistant);
+  const groupList = useMemo(() => preview.groups ?? conversationGroups(assistant), [assistant, preview]);
+  const shownChats = withPendingTags(ownChats, preview.tags);
+  const groups = useSidebarGroups(assistant, groupList, ownChats, () => setChatSubTab("mine"));
+  const arrangeDown = (e: React.PointerEvent<HTMLElement>) => holdArrangeDown(e, () => ownChats, canGroup ? groups.prepareDrop : undefined);
   const { groups: pinnedTagGroups, ungrouped: ungroupedChats } = useMemo(
     () => groupConversations(shownChats, groupList),
     [shownChats, groupList],
@@ -352,9 +349,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
       locate.contextValue.report(req.id, "hidden-by-filter");
     }
   }, [locate.request, locate.contextValue, botmuxHidden]);
-  const [convMenu, setConvMenu] = useState<{ s: Session; anchor: HTMLElement; at?: MenuAt; main?: boolean } | null>(null);
-  const onConvMenu = useCallback<RowMenuFn>((s, anchor, at) => setConvMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at })), []);
-  const onMainMenu = useCallback<RowMenuFn>((s, anchor, at) => setConvMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at, main: true })), []);
+  const { convMenu, setConvMenu, onConvMenu, onMainMenu } = groups;
   if (convMenu?.main && convMenu.s.session_id !== assistant?.main) setConvMenu(null);
   const hasDirections = directions.length > 0;
   const hasSubgroups = hasDirections || hasPinnedTags;
@@ -583,9 +578,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                                   counts={counts}
                                   renderRow={(c) => chatRow(c)}
                                   editable={canGroup}
-                                  onEdit={(tag, anchor) => setGroupEditor({ tag, anchor })}
-                                  onReorder={(next) => void groupWrites().then((m) => m.saveGroups(next))}
-                                  onUngroup={(tag) => void groupWrites().then((m) => m.ungroup(tag))}
+                                  {...groups.capsule}
                                 />
                               </Suspense>
                             )}
@@ -699,41 +692,16 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
               onClose={() => setConvMenu(null)}
               onNavigate={onNavigate}
               order={ownChats.includes(activeSession) ? ownChats : undefined}
-              {...(canGroup && ownChats.includes(activeSession) ? {
-                groups: groupList,
-                group: groupOf(shownChats.find((c) => c.session_id === activeSession.session_id)?.tags ?? activeSession.tags, groupList),
-                onGroup: (action: { kind: "new" } | { kind: "move"; tag: string }) => {
-                  setChatSubTab("mine");
-                  if (action.kind === "new") setGroupEditor({ anchor: convMenu.anchor, chat: activeSession });
-                  else moveToGroup(activeSession.session_id, action.tag);
-                },
-              } : {})}
+              {...groups.rowGroups}
             />
           </Suspense>
         );
       })()}
-      {groupEditor && (groupEditor.chat || groupList.some((g) => g.tag === groupEditor.tag)) && (() => {
-        const { chat, tag, anchor } = groupEditor;
-        const index = groupList.findIndex((g) => g.tag === tag);
-        return (
-          <Suspense fallback={null}>
-            <ConversationGroupEditor
-              mode={chat ? "new" : "edit"}
-              anchor={anchor}
-              group={groupList[index]}
-              groups={groupList}
-              conversations={shownChats}
-              chatId={chat?.session_id}
-              onCreate={(name, color) => chat && void groupWrites().then((m) => m.moveToGroup(shownChats.find((c) => c.session_id === chat.session_id) ?? chat, name, color))}
-              onRename={(to) => tag && void groupWrites().then((m) => m.renameGroup(tag, to))}
-              onColor={(color) => void groupWrites().then((m) => m.saveGroups(groupList.map((g) => (g.tag === tag ? { ...g, color } : g))))}
-              onMove={(by) => tag && void groupWrites().then((m) => m.saveGroups(moveGroupTo(groupList, tag, index + by)))}
-              onUngroup={() => tag && void groupWrites().then((m) => m.ungroup(tag))}
-              onClose={() => setGroupEditor(null)}
-            />
-          </Suspense>
-        );
-      })()}
+      {groups.editor && (
+        <Suspense fallback={null}>
+          <ConversationGroupEditor key={groups.editor.action.opId} source={groups.editor} conversations={shownChats} onClose={groups.closeEditor} />
+        </Suspense>
+      )}
       {/* what a module keeps live away from its page (a voice call, #20622): nothing is drawn while nothing is */}
       <ShellLive place="sidebar" />
       {/* subscription rate-limit windows (#2432): nothing is drawn without data */}
