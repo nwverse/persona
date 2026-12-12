@@ -846,7 +846,16 @@ func TestIMessageProviderModuleFlagFollowsRegistry(t *testing.T) {
 			return false
 		})
 	}
-	reg := installOfficialIMessageRow(t, h, `{"machines":["mac"]}`)
+	key := newMarketKey(t)
+	useOfficialMarket(t, "github:example/plugins", key.text)
+	dir := imessagePackageDir(t, imessageTestVersion)
+	placeIMessagePackage(t, h, dir, imessageTestVersion)
+	row := officialIMessageRow(imessageTestMarket, true, `{"machines":["mac"]}`)
+	if err := h.store.(extension.Store).PutExtension(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	reg := restartWithIMessageMarket(t, h)
+	h.applyIMessage()
 
 	flag := func() *extwire.ModuleProvider {
 		for _, m := range h.reportModules() {
