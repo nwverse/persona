@@ -225,7 +225,7 @@ func (s *Service) handleChannelCommand(ctx context.Context, binding *threadBindi
 		}
 		return false, rest, nil // "/new help me…": the rest starts it
 	case "/stop", "/停":
-		rt, err := s.channelRoute(ctx, *binding, plugin())
+		rt, err := s.channelRoute(ctx, *binding, plugin(), channel.Message{})
 		if !s.threadBindingCurrent(*binding) {
 			return true, "", errChannelAdmissionChanged
 		}
@@ -271,7 +271,7 @@ func (s *Service) handleChannelCommand(ctx context.Context, binding *threadBindi
 func (s *Service) channelStatusText(ctx context.Context, binding threadBindingRef, v channel.View) string {
 	l := s.botLang(ctx)
 	where := i18n.T(l, "assistant-channels_plugin.main_chat")
-	if rt, err := s.channelRoute(ctx, binding, v); err == nil {
+	if rt, err := s.channelRoute(ctx, binding, v, channel.Message{}); err == nil {
 		switch {
 		case rt.isNew && !rt.main:
 			where = i18n.T(l, "assistant-channels_plugin.next_new_chat")
@@ -293,10 +293,10 @@ func (s *Service) channelStatusText(ctx context.Context, binding threadBindingRe
 // channelTarget is where channel id's messages go now.
 func (s *Service) channelTarget(ctx context.Context, id string) (resolvedTarget, error) {
 	v, _ := s.pluginChannel(ctx, id)
-	return s.channelTargetFor(ctx, id, v)
+	return s.channelTargetFor(ctx, id, v, channel.Message{})
 }
 
-func (s *Service) channelTargetFor(ctx context.Context, id string, v channel.View) (resolvedTarget, error) {
+func (s *Service) channelTargetFor(ctx context.Context, id string, v channel.View, m channel.Message) (resolvedTarget, error) {
 	c := &s.chans
 	c.mu.Lock()
 	s.loadChannelsLocked(ctx)
@@ -310,7 +310,7 @@ func (s *Service) channelTargetFor(ctx context.Context, id string, v channel.Vie
 	c.mu.Unlock()
 	switch t.Kind {
 	case channel.TargetNew:
-		return s.resolveBotTarget(ctx, botTarget{Kind: targetPersona})
+		return s.newChannelTarget(ctx, id, m)
 	case channel.TargetConversation:
 		d, ok := s.device(ctx, t.MachineID)
 		if !ok {
@@ -329,30 +329,31 @@ func (s *Service) channelTargetFor(ctx context.Context, id string, v channel.Vie
 
 // channelRoute is where the accepted message goes: its thread's conversation when the channel keeps one per thread
 // (a new one for the thread's first message, or when the thread's is gone), else the channel's target.
-func (s *Service) channelRoute(ctx context.Context, binding threadBindingRef, v channel.View) (resolvedTarget, error) {
+func (s *Service) channelRoute(ctx context.Context, binding threadBindingRef, v channel.View, m channel.Message) (resolvedTarget, error) {
 	if !binding.isThread() {
-		return s.channelTargetFor(ctx, binding.channel, v)
+		return s.channelTargetFor(ctx, binding.channel, v, m)
 	}
 	if t := s.lookupThreadBinding(binding); t != nil {
-		if d, ok := s.device(ctx, t.MachineID); ok {
+		sessionID := string(t.SessionID)
+		if d, ok := s.device(ctx, string(t.MachineID)); ok {
 			// Only a conversation its computer says is gone starts the thread over: one that can't be asked now is an
 			// error the owner is told, not a reason to lose the thread's history.
 			var res struct {
 				Session proto.Session `json:"session"`
 				OK      bool          `json:"ok"`
 			}
-			if err := s.call(ctx, d.ID, DeviceSessionGet, map[string]any{"session_id": t.SessionID}, &res); err != nil {
+			if err := s.call(ctx, d.ID, DeviceSessionGet, map[string]any{"session_id": sessionID}, &res); err != nil {
 				return resolvedTarget{}, err
 			}
 			if res.OK {
 				sess := res.Session
-				sess.SessionID, sess.MachineID = t.SessionID, d.ID
+				sess.SessionID, sess.MachineID = sessionID, d.ID
 				main := s.settings(ctx).Main
-				return resolvedTarget{machine: d.ID, machineName: d.Name, session: sess, label: conversationName(sess, main), main: t.SessionID == main}, nil
+				return resolvedTarget{machine: d.ID, machineName: d.Name, session: sess, label: conversationName(sess, main), main: sessionID == main}, nil
 			}
 		}
 	}
-	return s.resolveBotTarget(ctx, botTarget{Kind: targetPersona})
+	return s.newChannelTarget(ctx, binding.channel, m)
 }
 
 // forwardChannelMessage pins the destination and rendered input before any node
@@ -389,7 +390,7 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 		return nil, errors.New(i18n.T(s.botLang(ctx), "assistant-channels_plugin.mention_owner_required"))
 	}
 	caps := v.Capabilities.Normalized()
-	rt, err := s.channelRoute(ctx, binding, v)
+	rt, err := s.channelRoute(ctx, binding, v, m)
 	if err != nil {
 		return nil, err
 	}
@@ -449,6 +450,10 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 		Started: time.Now().UTC(), Probe: channel.Probe(in.Text, append(slices.Clone(in.Files), in.Forward, in.Quote)...), ToneCard: toneCard}
 	if rt.isNew {
 		start := &channelFirstTurn{Text: text, Images: images, Main: rt.main, Public: v.Kind == channel.KindMention}
+		if !rt.main {
+			start.DefaultTags = m.DefaultTags
+			start.Pick = s.channelStartModel(ctx, id, rt.machine, strings.TrimSpace(m.Tier))
+		}
 		// larkx's /agent and self-mention share this one channel. Its separately opened, non-main conversations are
 		// the Lark /agent model purpose; an explicit target:main turn keeps the main chat's model (#25834).
 		if v.ID == "larkx" && !rt.main {

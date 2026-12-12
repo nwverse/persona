@@ -125,8 +125,8 @@ var movedClusters = []struct {
 	// are tests, which this check does not read.
 	{"assistant", "assistant/convswitch", []string{"conversations_switch"}, nil},
 	// The chat search index (#7891): the index, its sweep and reads, the dropped conversations' rows and the search
-	// route. The root keeps search_reindex.go (emptying the index from the command line) and
-	// searchindex_wire.go, which match none of these prefixes; the root's integration tests keep their files' names.
+	// route. searchindex_wire.go matches none of these prefixes; emptying the index from the command line went to
+	// assistant/owndb (its row below), and the root's integration tests keep their files' names.
 	{"assistant", "assistant/searchindex", []string{"search_deleted", "search_index", "search_routes"}, nil},
 	// The main conversation's readiness (#7891): its steps, the probe and its target, the evidence of a reply, the
 	// record and its routes. readiness_wire.go (the Host, the main conversation as its machine lists it, and the
@@ -232,8 +232,8 @@ var movedClusters = []struct {
 	{"assistant", "assistant/task/routes", []string{"task_writes", "task_links"}, nil},
 	// Tell Health (#7891, #14714): the receipt route, the training chat's pointer and the single worker that delivers
 	// the sentences in order. healthtell_wire.go (the Host, the failure push with its card source and the routes'
-	// forwarder service.go calls) matches no prefix, and health_layer.go and health_deep.go (the Health module's
-	// adapter) stay in the root; the root's integration tests keep their files' names.
+	// forwarder service.go calls) matches no prefix, and health_layer.go (the Health module's adapter) stays in the
+	// root; the root's integration tests keep their files' names.
 	{"assistant", "assistant/healthtell", []string{"health_tell"}, nil},
 	// The development update (#7891): the loop with which a manager that runs on its own follows its node's
 	// development build and stages its manager program, a leaf package with no Host; main.go calls devupdate.Follow.
@@ -329,10 +329,17 @@ var movedClusters = []struct {
 	// tests keep their files' names, and secret_fill.go and secret_handoff.go (the hand-off types) stay in the root.
 	{"assistant", "assistant/secrets", []string{"secret_store", "secret_run"}, nil},
 	// The built-in manager's own database (#7891): where it runs, the provisioning of its database, the one move of its
-	// data with the free-space check, the share a manager on the hub's database holds and drop-shared-tables' drop, a
-	// leaf package with no Host that main.go calls. owndb_wire.go (drop-shared-tables' command, which reads hub.json)
-	// matches no prefix; the root's owndb_test.go keeps the database kit its tests share.
-	{"assistant", "assistant/owndb", []string{"owndb.go", "drop_shared", "freespace_"}, nil},
+	// data with the free-space check, the share a manager on the hub's database holds, drop-shared-tables' drop, and
+	// search-reindex's work (where the built-in manager runs now, making nothing, and emptying a manager's chat search
+	// index), a leaf package with no Host that main.go and owndb_wire.go call. owndb_wire.go (the commands of
+	// drop-shared-tables and search-reindex and BuiltinDatabaseURL, which read hub.json, and the forwarder
+	// SearchReindex internal/manager calls) matches no prefix; the root's owndb_test.go keeps the database kit its tests
+	// share.
+	{"assistant", "assistant/owndb", []string{"owndb.go", "drop_shared", "freespace_", "search_reindex"}, nil},
+	// The manager's deep-health report (#7891, #18578, #18792): the pool telemetry, aged idle-in-tx, lock waits and the
+	// control pool's SELECT 1 that assistant.health_deep answers, beside the pools dbpools configures, a leaf with no
+	// Host that bus.go calls.
+	{"assistant", "assistant/dbpools", []string{"health_deep"}, nil},
 	// The calls going on now on the owner's devices (#7891, #21320): the registry, its routes, the review meeting's call
 	// the urgent calls register and the sweep. livecalls_wire.go (the Host with the apps' live_calls message, the alias
 	// of the registry the Service keeps, and the forwarders service.go and urgentcall_wire.go call) matches no prefix;
@@ -355,6 +362,10 @@ var movedClusters = []struct {
 	// Host's OrcaChatStarts and the forwarder agents_start.go calls) matches no prefix; the root's integration tests
 	// keep their file's name.
 	{"assistant", "assistant/models", []string{"orca_chat_default"}, nil},
+	// The start routes (#7891): GET /api/v1/assistant/worker-presets (the Agent presets a computer can start, which
+	// the root's agent_presets.go reads through MachinePresets) and a launcher's start options, in the models component
+	// beside the launchers and tiers they read. Nothing of them stays in the root but the two registrations in New.
+	{"assistant", "assistant/models", []string{"start_preset_routes", "session_start_options"}, nil},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"

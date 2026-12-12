@@ -85,6 +85,7 @@ test "saved prompt edits carry the assistant generation separately from Terminal
     set(savedPromptLayout: ["status": "ready", "assistant": "Planner", "generation": 4, "prompts": [
         ["id": "p1", "name": "Plan", "status": "ready", "visibility": "more", "hasOverride": false]
     ]])
+    scroll(300)
     select("prompt-placement-p1", 0)
     advance(20)
     expectCall("app.editSavedPromptPlacement", args: ["p1", "pinned", 4], count: 1)
@@ -114,10 +115,17 @@ test "secondary section writes exact IDs and restores its region" {
                           "actions": [["id": "core/agents.directory-filters", "visibility": "pinned", "status": "ready"]]]])
     expect(!element("placement-core/agents.directory-filters").exists)
     tap("layout-region-core/agents.directory-actions")
+    scroll(300)
     select("placement-core/agents.directory-filters", 1)
     advance(20)
     expectCall("app.editSecondaryPlacement", args: ["core/agents.directory-actions", "core/agents.directory-filters", "more"], count: 1)
     tap("restore-core/agents.directory-actions")
     advance(20)
     expectCall("app.editSecondaryPlacement", args: ["core/agents.directory-actions", "", "restore"], count: 1)
+}
+
+test "the Mac message layout shows the protected reply with no placement controls" {
+    expect(element("message-block-answer").exists)
+    expect(!element("placement-core/message.answer-body").exists)
+    expectCall("app.editSecondaryPlacement", count: 0)
 }

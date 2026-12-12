@@ -611,7 +611,6 @@
   "item_tray_bar_desc": "入力欄の上にあるアシスタントタスクトレイ全体の表示を切り替えます。",
   "item_tray_finished": "完了",
   "item_tray_finished_desc": "最近完了したタスクのカプセルをトレイに表示します。",
-  "item_tray_needs": "対応が必要",
   "item_tray_needs_desc": "確認や返信を待っている項目のカプセルをトレイに表示します。",
   "item_tray_parked": "保留",
   "item_tray_parked_desc": "保留中のタスクのカプセルをトレイに表示します。",

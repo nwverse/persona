@@ -71,6 +71,17 @@ func TestPeerHistory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if host != "127.0.0.1" {
+			// managerconf.CLIDial sends from loopback to this machine's own address; a system that refuses that (macOS:
+			// "can't assign requested address") gets the plain dial, which this local-source rule refuses by design.
+			probe := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}}
+			c, err := probe.DialContext(t.Context(), "tcp4", ln.Addr().String())
+			if err != nil {
+				_ = ln.Close()
+				t.Skipf("this system does not send from loopback to its own address %s: %v", host, err)
+			}
+			_ = c.Close()
+		}
 		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !remoteIP(r).IsLoopback() {
 				http.Error(w, "local source required", http.StatusForbidden)

@@ -353,8 +353,6 @@
         "type": "object",
         "required": [
           "kind",
-          "target",
-          "wake",
           "next_actor"
         ],
         "properties": {
@@ -383,7 +381,7 @@
               "internal",
               "owner"
             ],
-            "description": "internal date: consent; owner: needs_user"
+            "description": "owner: link card by ID or use needs_user"
           },
           "url": {
             "type": "string",
