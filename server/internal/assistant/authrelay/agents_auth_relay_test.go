@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
@@ -107,6 +108,12 @@ func (d fakeDevices) Canonical(id string) string {
 
 func (d fakeDevices) List() []devices.Summary { return d.list }
 
+// workEvent is one work event the relay recorded, with its whole detail.
+type workEvent struct {
+	at, kind string
+	detail   map[string]any
+}
+
 // fakeHost is the relay's Host on a platformtest.FakeBase: the extensions, the devices (nil: no fleet), what it sent
 // and the work events it recorded. Its turn rule takes a session as still on the turn when it changed at turnAt.
 type fakeHost struct {
@@ -116,7 +123,7 @@ type fakeHost struct {
 	sendErr error
 	mu      sync.Mutex
 	sent    []string
-	events  []map[string]any
+	events  []workEvent
 }
 
 var _ Host = (*fakeHost)(nil)
@@ -138,16 +145,25 @@ func (h *fakeHost) SendToSession(_ context.Context, machine, sid, text string) e
 func (h *fakeHost) WorkEvent(machine, session, kind string, detail map[string]any) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.events = append(h.events, map[string]any{"at": machine + "/" + session, "kind": kind, "status": detail["status"],
-		"reason": detail["reason"]})
+	h.events = append(h.events, workEvent{at: machine + "/" + session, kind: kind, detail: maps.Clone(detail)})
 }
 
 func (h *fakeHost) SameTurn(c proto.Session, turnAt time.Time) bool { return c.UpdatedAt.Equal(turnAt) }
 
-func (h *fakeHost) record() (sent []string, events []map[string]any) {
+func (h *fakeHost) record() (sent []string, events []workEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return append([]string(nil), h.sent...), append([]map[string]any(nil), h.events...)
+	return append([]string(nil), h.sent...), append([]workEvent(nil), h.events...)
+}
+
+// wantEvent fails t unless events is one auth_relay event for box/s1 whose detail is status and reason and nothing
+// else: the link is never in it (docs/operations/auth-relay.md).
+func wantEvent(t *testing.T, events []workEvent, status, reason string) {
+	t.Helper()
+	want := map[string]any{"status": status, "reason": reason}
+	if len(events) != 1 || events[0].at != "box/s1" || events[0].kind != "auth_relay" || !maps.Equal(events[0].detail, want) {
+		t.Fatalf("events %+v, want one auth_relay event at box/s1 with only %v", events, want)
+	}
 }
 
 // newRelay is the relay on a fake Host in English: computer box (a Mac the hub lists, no fleet) with session s1
@@ -176,7 +192,8 @@ func linkWork() *proto.WorkState {
 
 var stoppedS1 = proto.Session{SessionID: "s1", Status: proto.StatusDone, UpdatedAt: turnEnd}
 
-// Done: the agent is told in the user's language, the work state waits on the app, and the work event has no link.
+// Done: the agent is told in the user's language, the work state waits on the app, and the work event holds the
+// status and reason, never the link.
 func TestRelayDone(t *testing.T) {
 	c, h, r := newRelay(t, wire.AuthRelayResult{Status: wire.AuthRelayStatusDone, App: "Example CLI"},
 		printedBy("Bash", "Open "+relayLink))
@@ -197,14 +214,12 @@ func TestRelayDone(t *testing.T) {
 		w.Line != workT(i18n.En, "relayed_line", i18n.Args{"app": "Example CLI"}) {
 		t.Fatalf("work %+v", w)
 	}
-	if len(events) != 1 || events[0]["status"] != wire.AuthRelayStatusDone || events[0]["kind"] != "auth_relay" {
-		t.Fatalf("events %v", events)
-	}
+	wantEvent(t, events, wire.AuthRelayStatusDone, "")
 }
 
 // The link's source decides whether it is handed on at all: the devices' list when the manager runs a fleet (an id
-// another one absorbed reads as that one), the hub's computer otherwise; a known session; a command that printed it.
-// Only the last adds a line to the card (docs/operations/auth-relay.md).
+// another one absorbed reads as that one), the hub's computer otherwise; a known session; a command that printed it
+// (a last turn that cannot be read has none). Only the last adds a line to the card (docs/operations/auth-relay.md).
 func TestRelayChecksTheSource(t *testing.T) {
 	member := []devices.Summary{{ID: "box", Kind: memberKind}}
 	for _, tc := range []struct {
@@ -235,6 +250,10 @@ func TestRelayChecksTheSource(t *testing.T) {
 		}},
 		{name: "written, not printed", items: []proto.Item{{ID: "a1", Kind: proto.KindText, Role: "assistant", Text: relayLink}},
 			reason: relayNotInSession, why: workT(i18n.En, "relay_why_not_in_session")},
+		{name: "last turn not read", items: printedBy("Bash", relayLink), reason: relayNotInSession,
+			why: workT(i18n.En, "relay_why_not_in_session"), set: func(h *fakeHost) {
+				h.HandleCalls(func(context.Context, string, string, any) (any, error) { return nil, errors.New("offline") })
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, h, r := newRelay(t, wire.AuthRelayResult{Status: wire.AuthRelayStatusDone}, tc.items)
@@ -245,14 +264,15 @@ func TestRelayChecksTheSource(t *testing.T) {
 			_, events := h.record()
 			if tc.reason == "" {
 				if !done || len(r.tries()) != 1 {
-					t.Fatalf("done %v why %q tries %v events %v", done, why, r.tries(), events)
+					t.Fatalf("done %v why %q tries %v events %+v", done, why, r.tries(), events)
 				}
+				wantEvent(t, events, wire.AuthRelayStatusDone, "")
 				return
 			}
-			if done || len(r.tries()) != 0 || len(events) != 1 || events[0]["reason"] != tc.reason ||
-				events[0]["status"] != wire.AuthRelayStatusManual {
-				t.Fatalf("done %v tries %v events %v, want %s", done, r.tries(), events, tc.reason)
+			if done || len(r.tries()) != 0 {
+				t.Fatalf("done %v tries %v, want %s", done, r.tries(), tc.reason)
 			}
+			wantEvent(t, events, wire.AuthRelayStatusManual, tc.reason)
 			if why != tc.why {
 				t.Fatalf("why %q, want %q", why, tc.why)
 			}
@@ -284,10 +304,17 @@ func TestRelayLeavesItToTheCard(t *testing.T) {
 			}
 			w := linkWork()
 			done, why := c.Relay(t.Context(), "box", stoppedS1, w)
-			sent, _ := h.record()
+			sent, events := h.record()
 			if done || why != tc.why || len(r.tries()) != tc.tries || len(sent) != 0 || w.Link == nil {
 				t.Fatalf("done %v why %q tries %v sent %v work %+v", done, why, r.tries(), sent, w)
 			}
+			if tc.res.Status == "" {
+				if len(events) != 0 {
+					t.Fatalf("nothing tried or taken, yet events %+v", events)
+				}
+				return
+			}
+			wantEvent(t, events, tc.res.Status, tc.res.Reason)
 		})
 	}
 }

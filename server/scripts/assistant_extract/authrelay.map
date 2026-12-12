@@ -39,8 +39,9 @@
 #   member hub's kind through hooks.go.
 # - authrelay/agents_auth_relay_test.go (new) holds TestCommandPrinted and tests the relay on a fake Host over
 #   platformtest.FakeBase: a done relay and its notice, the link's source (the fleet's devices, an absorbed id, a
-#   member hub's computer with and without a fleet, an unknown session, a link only written), what the card says when
-#   the link stays the user's, and a turn that went on or an agent that was not told.
+#   member hub's computer with and without a fleet, an unknown session, a link only written, a last turn that cannot be
+#   read), what the card says when the link stays the user's, a turn that went on or an agent that was not told, and
+#   work events that hold their status and reason only.
 # - Text that named agents_auth_relay.go: agents_work_act.go's comment, extmgr/auth_relay.go's comment,
 #   docs/assistant/prompts.md and docs/operations/auth-relay.md.
 #
