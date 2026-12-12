@@ -60,6 +60,7 @@ const TEMP_ICON: Partial<Record<Panel["kind"], IconName>> = {
 export interface WorkspaceView {
   row: (end: ReactNode) => ReactNode;
   terminal?: Extract<Panel, { kind: "terminal" }>;
+  screen?: Extract<Panel, { kind: "screen" }>;
 }
 
 export function useWorkspaceRow(panel: Panel | null): WorkspaceView | undefined {
@@ -144,5 +145,5 @@ export function useWorkspaceRow(panel: Panel | null): WorkspaceView | undefined 
       className="shrink-0 flex-nowrap px-3 pt-2"
     />
   );
-  return { row, terminal: ws.terminal };
+  return { row, terminal: ws.terminal, screen: ws.screen };
 }

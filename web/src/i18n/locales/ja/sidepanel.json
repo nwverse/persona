@@ -26,5 +26,6 @@
   "screen_enlarge": "ブラウザの全画面表示を使う",
   "screen_restore": "全画面を終了",
   "screen_window": "新しいウインドウで開く",
-  "workspace": "ワークスペース"
+  "workspace": "ワークスペース",
+  "screen_reconnecting": "再接続しています。それまで前回の画面を表示します"
 }
