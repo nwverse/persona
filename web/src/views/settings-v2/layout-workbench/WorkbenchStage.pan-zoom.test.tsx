@@ -423,7 +423,8 @@ describe("WorkbenchStage unified pan & zoom (embedded + fullscreen)", () => {
     expect(canvas.dataset.spacePan).toBeUndefined();
     expect(scaleBox.style.transform).toContain("translate3d(");
 
-    // 3. Touch two-finger pinch zooms smoothly.
+    // 3. Touch two-finger pinch zooms smoothly and cleans up all touch pointers so subsequent
+    // single-finger touch tap and drag work normally without stale pinch state.
     const zoomReset = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-zoom-reset"]')!;
     await act(async () => zoomReset.click());
     const baseZoom = Number(canvas.dataset.zoom);
@@ -433,10 +434,34 @@ describe("WorkbenchStage unified pan & zoom (embedded + fullscreen)", () => {
       canvas.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 11, pointerType: "touch", clientX: 550, clientY: 350 }));
       window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 10, pointerType: "touch", clientX: 400, clientY: 350 }));
       window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 11, pointerType: "touch", clientX: 600, clientY: 350 }));
+      // First finger lifts, then second finger lifts later: second finger must also be removed.
       window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 10, pointerType: "touch", clientX: 400, clientY: 350 }));
       window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 11, pointerType: "touch", clientX: 600, clientY: 350 }));
     });
-    expect(Number(canvas.dataset.zoom)).toBeGreaterThan(baseZoom);
+    const zoomAfterPinch = Number(canvas.dataset.zoom);
+    expect(zoomAfterPinch).toBeGreaterThan(baseZoom);
+
+    // Subsequent single-finger touch drag pans cleanly without re-triggering pinch zoom.
+    const panXBeforeSingleTouch = Number(canvas.dataset.panX);
+    await act(async () => {
+      canvas.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 12, pointerType: "touch", clientX: 500, clientY: 360 }));
+      window.dispatchEvent(makePointerEvent("pointermove", { pointerId: 12, pointerType: "touch", clientX: 540, clientY: 380 }));
+      window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 12, pointerType: "touch", clientX: 540, clientY: 380 }));
+    });
+    expect(Number(canvas.dataset.zoom)).toBe(zoomAfterPinch);
+    expect(Number(canvas.dataset.panX)).toBe(panXBeforeSingleTouch + 40);
+
+    // Subsequent single-finger touch tap (<5px) on a preview control opens FloatBar normally.
+    await new Promise((r) => setTimeout(r, 140));
+    const fsTasksBtn = fsRoot.querySelector<HTMLElement>(`[data-ui-placement="${CONVERSATION_TASKS}"]`)!;
+    await act(async () => {
+      fsTasksBtn.dispatchEvent(makePointerEvent("pointerdown", { pointerId: 13, pointerType: "touch", clientX: 300, clientY: 160 }));
+      window.dispatchEvent(makePointerEvent("pointerup", { pointerId: 13, pointerType: "touch", clientX: 300, clientY: 160 }));
+      fsTasksBtn.click();
+    });
+    await flush();
+    expect(Number(canvas.dataset.zoom)).toBe(zoomAfterPinch);
+    expect(document.body.querySelector('[data-testid="uil-quick-popover"]')).not.toBeNull();
 
     // 4. Switching form factor to Phone resets zoom & pan cleanly.
     const phoneBtn = fsRoot.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!;

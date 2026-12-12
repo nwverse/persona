@@ -5,6 +5,11 @@ import { t } from "../../../i18n";
 import type { UIPlacementVisibility } from "../../../lib/ui-placements-wire";
 import { Icon } from "../../../ui/icons";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
+import {
+  EntryDestinationPicker,
+  EntryVariantPicker,
+  hasEntryPresentationChoices,
+} from "./EntryPresentationControls";
 import { reorderableOrderOf } from "./projection";
 import { RegionLimitStepper } from "./RegionEditorBody";
 import { useRegionPopoverPosition } from "./useAnchorPosition";
@@ -31,9 +36,12 @@ export function RegionQuickPopover({ controller, effectiveScale }: RegionQuickPo
   } = navigation;
   const { assistantName, regionsById, privateResolved } = layout;
   const { navArrangement, navGroupOptions, navPageGroupOf, handlePlaceNavPage } = sidebar;
-  const { canWritePlacements, canWritePrivate, canResetRegion, canResetPrivate } = status;
+  const { canWritePlacements, canWritePrivate, canResetRegion, canResetEntry, canResetPrivate } = status;
   const {
     handleVisibilityChange,
+    handleEntryDestinationChange,
+    handleEntryVariantChange,
+    handleResetEntry,
     handleReorder,
     handleMoveItem,
     handleVariantChange,
@@ -305,6 +313,63 @@ export function RegionQuickPopover({ controller, effectiveScale }: RegionQuickPo
                   orderIdx >= 0;
                 const isDraggingRow = dragId === item.id;
                 const dropPosRow = dropTarget?.id === item.id ? dropTarget.pos : undefined;
+                const isRichRow =
+                  !isOverviewCards &&
+                  source !== "protected" &&
+                  !item.visibilityLocked &&
+                  hasEntryPresentationChoices(entry);
+                const hasEntrySlots = (entry.entryChoices?.slots?.length ?? 0) > 0;
+                const hasEntryVariants = (entry.entryChoices?.variants?.length ?? 0) > 1;
+                const entryResettable = isRichRow && canResetEntry(popoverResolved!.region, entry);
+                if (isRichRow) {
+                  return (
+                    <div
+                      key={item.id}
+                      role="listitem"
+                      className="uil-rpop-row uil-rpop-row-rich"
+                      data-rpop-row={item.id}
+                      data-entry-source={source}
+                    >
+                      <div className="uil-rpop-row-head">
+                        <div className="uil-rpop-row-main" title={t(item.descKey)}>
+                          <Icon name={item.icon} size={13} stroke={1.85} className="shrink-0 text-ink-2" />
+                          <span className="uil-rpop-row-name">{t(item.titleKey)}</span>
+                          {entry.overridden && (
+                            <span className="uil-modified-dot" title={t("settings-ui-layout.feed_modified_badge")} />
+                          )}
+                        </div>
+                        {entryResettable && (
+                          <button
+                            type="button"
+                            className="uil-rpop-reset-btn"
+                            data-rpop-reset-entry={item.id}
+                            onClick={() => handleResetEntry(popoverResolved!.region, entry)}
+                          >
+                            {t("settings-ui-layout.reset_entry")}
+                          </button>
+                        )}
+                      </div>
+                      <div className="uil-rpop-rich-controls">
+                        {hasEntrySlots && (
+                          <EntryDestinationPicker
+                            entry={entry}
+                            disabled={!canEditRow}
+                            surface="popover"
+                            onSelect={(dest) => handleEntryDestinationChange(popoverResolved!.region, entry, dest)}
+                          />
+                        )}
+                        {hasEntryVariants && (
+                          <EntryVariantPicker
+                            entry={entry}
+                            disabled={!canEditRow}
+                            surface="popover"
+                            onSelect={(variantId) => handleEntryVariantChange(popoverResolved!.region, entry, variantId)}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
                 return (
                   <div
                     key={item.id}

@@ -180,6 +180,15 @@ func presentationRecommendation(public assistantwire.UIPlacementRecommendation) 
 		add("core/composer.permission-mode", "in-composer", "label", "compact")
 		rec.Baseline = append(rec.Baseline, defaults)
 	}
+	for _, scope := range []assistantwire.UIPlacementScope{
+		"android:compact", "android:regular", "harmony:compact", "harmony:regular", "ios:compact", "ios:regular",
+	} {
+		rec.EntryChoices = append(rec.EntryChoices, assistantwire.UIPlacementEntryChoices{
+			Scope: scope, RegionID: region, ID: "core/composer.model",
+			Variants:     []assistantwire.UIPlacementEntryVariantID{"full", "compact"},
+			Visibilities: []assistantwire.UIPlacementVisibility{pinned, more, hidden},
+		})
+	}
 	return withDigest(rec)
 }
 

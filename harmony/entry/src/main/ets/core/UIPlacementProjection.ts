@@ -95,8 +95,21 @@ export function projectUIPlacements(layout: UIPlacementLayout, recommendation: U
   }
   accepted.entries = entries;
   if (Array.isArray(recommendation.entry_choices)) {
-    accepted.entry_choices = recommendation.entry_choices.filter((choice: UIPlacementEntryChoices) =>
-      choice.scope === accepted.scope && choice.region_id === region.id && hasHarmonyBinding(entryIn(active, choice.id)));
+    const byId = new Map<UIPlacementID, UIPlacementEntryChoices>();
+    for (const scope of ['global', formFactor, accepted.scope]) {
+      for (const choice of recommendation.entry_choices) {
+        if (choice.scope !== scope || choice.region_id !== region.id || !hasHarmonyBinding(entryIn(active, choice.id))) continue;
+        let merged = byId.get(choice.id);
+        if (!merged) {
+          merged = { scope: accepted.scope, region_id: region.id, id: choice.id };
+          byId.set(choice.id, merged);
+        }
+        if (choice.slots !== undefined) merged.slots = choice.slots;
+        if (choice.variants !== undefined) merged.variants = choice.variants;
+        if (choice.visibilities !== undefined) merged.visibilities = choice.visibilities;
+      }
+    }
+    accepted.entry_choices = Array.from(byId.values());
   }
   return accepted;
 }

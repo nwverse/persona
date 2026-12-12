@@ -3,8 +3,10 @@ package sharedelegation_test
 // Tests that lived in the assistant root package although they test only this package's API (#7891).
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -34,5 +36,31 @@ func TestHandoffSummaryWithoutAnAgentName(t *testing.T) {
 			!strings.Contains(unnamed, "Agent") || strings.Contains(unnamed, "“”") || strings.Contains(unnamed, "「」") || unnamed == named {
 			t.Fatalf("%s: %q / %q", l, named, unnamed)
 		}
+	}
+}
+
+// Without the hub's answer to its push (none came before the card expired), the message still says how long it waited.
+func TestHandoffExpiredMessageWithoutPushOutcome(t *testing.T) {
+	for _, c := range []struct {
+		waited time.Duration
+		want   string
+	}{
+		{10 * time.Minute, "after 10m."},
+		{time.Hour + 2*time.Minute + 3*time.Second, "after 1h2m3s."},
+		{45 * time.Second, "after 45s."},
+		{300 * time.Millisecond, "after 300ms."},
+		{-time.Second, "after 0s."},
+	} {
+		got := sharedelegation.HandoffExpiredMessage(c.waited, nil, false, "", nil, false)
+		if !strings.Contains(got, c.want) || !strings.Contains(got, "did not respond on iPhone or the web") {
+			t.Errorf("HandoffExpiredMessage(%v) = %q, want %q", c.waited, got, c.want)
+		}
+	}
+}
+
+// The confirmation card's arguments of an agent_start never show secret_env's references.
+func TestWithoutSecretEnvOnTheConfirmationCard(t *testing.T) {
+	if got := string(sharedelegation.WithoutSecretEnv(json.RawMessage(`{"prompt":"x","secret_env":{"A":"op://a/b/c"}}`))); strings.Contains(got, "op://") {
+		t.Fatalf("the confirmation card's arguments: %s", got)
 	}
 }

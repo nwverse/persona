@@ -110103,6 +110103,29 @@
       },
       "extractionState": "manual"
     },
+    "Icon Only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Icon Only"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アイコンのみ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅图标"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Icons & Navigation": {
       "extractionState": "manual",
       "localizations": {
@@ -135106,6 +135129,29 @@
         }
       }
     },
+    "Model Button": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model Button"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルボタン"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型按钮"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Model Default": {
       "localizations": {
         "en": {
@@ -141245,6 +141291,29 @@
           }
         }
       }
+    },
+    "Name and Effort": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Name and Effort"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデル名と思考レベル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "名称与思考强度"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Name Changes per Session": {
       "extractionState": "manual",
