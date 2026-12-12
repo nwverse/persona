@@ -3,7 +3,6 @@
 package assistant
 
 import (
-	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"context"
 	"encoding/json"
 	"errors"
@@ -284,8 +283,8 @@ func TestAskUserNoWaitEndIsToldAgainAfterAFailedSend(t *testing.T) {
 	if qs := e.s.pendingQuestions(); len(qs) != 1 {
 		t.Fatalf("the question is gone though nobody was told: %+v", qs)
 	}
-	var kept []askround.AskLater
-	if ok, err := st.Setting(context.Background(), askround.AskLaterKey, &kept); err != nil || !ok || len(kept) != 1 || !strings.Contains(kept[0].Message, "→ Wait") {
+	var kept []askLater
+	if ok, err := st.Setting(context.Background(), askLaterKey, &kept); err != nil || !ok || len(kept) != 1 || !strings.Contains(kept[0].Message, "→ Wait") {
 		t.Fatalf("record %+v, %v", kept, err)
 	}
 	setSettings(t, e.s, func(v *Settings) { v.Main = "m1" })
@@ -294,22 +293,22 @@ func TestAskUserNoWaitEndIsToldAgainAfterAFailedSend(t *testing.T) {
 	if got := e.told("m1"); len(got) != 1 || !strings.Contains(got[0], "→ Wait") {
 		t.Fatalf("the main conversation was told %q", got)
 	}
-	if ok, _ := st.Setting(context.Background(), askround.AskLaterKey, &kept); !ok || len(kept) != 0 {
+	if ok, _ := st.Setting(context.Background(), askLaterKey, &kept); !ok || len(kept) != 0 {
 		t.Fatalf("record after it was told: %+v", kept)
 	}
 }
 
-// No more than askround.AskLaterMax questions asked without waiting are out at once.
+// No more than askLaterMax questions asked without waiting are out at once.
 func TestAskUserNoWaitIsBounded(t *testing.T) {
 	e := newAskTodoEnv(t, nil)
-	for i := 0; i < askround.AskLaterMax; i++ {
+	for i := 0; i < askLaterMax; i++ {
 		e.askLater(askLaterArgs)
 	}
 	if _, err := e.s.toolAskUser(context.Background(), "server", "c1x1x1", json.RawMessage(askLaterArgs)); err == nil ||
 		!strings.Contains(err.Error(), "not asked") {
 		t.Fatalf("one more: %v", err)
 	}
-	if qs := e.s.pendingQuestions(); len(qs) != askround.AskLaterMax {
+	if qs := e.s.pendingQuestions(); len(qs) != askLaterMax {
 		t.Fatalf("%d questions out", len(qs))
 	}
 }

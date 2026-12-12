@@ -28,6 +28,14 @@ import (
 // all the same, so that they wrote is kept (askLaterSpoke), and a card that then runs out unanswered makes no to-do
 // and takes no default: the conversation is told and asks again if it still needs the answer.
 
+// The book's names, kept in the root so its code and tests read as before (the component owns them now).
+const askLaterKey = askround.AskLaterKey
+const askLaterMax = askround.AskLaterMax
+
+var askLaterKeep = askround.AskLaterKeep
+
+type askLater = askround.AskLater
+
 // askLaterStart puts ix up without waiting for its answer: its record first (a card whose answer could reach nobody
 // after a restart is not raised), then the card. It returns what the tool says.
 func (s *Service) askLaterStart(ctx context.Context, ix proto.Interaction) (string, error) {
