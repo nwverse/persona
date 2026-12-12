@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 )
 
@@ -49,10 +50,15 @@ func TestSpaceOfflineBucketOutlastsOtherWorkspacesAndSevenDays(t *testing.T) {
 	const keptID = "dddddddd-0000-0000-0000-000000000013"
 	const healthID = "dddddddd-0000-0000-0000-000000000014"
 	healthProject := filepath.Join(n.home, ".claude", "projects", projectName(identity.HealthDir(n.home)))
-	write(dir, spaceID, spaceDir, 10*24*time.Hour) // past the ordinary seven days, inside the Space window
-	write(dir, staleID, spaceDir, 31*24*time.Hour) // past even the Space window
-	write(dir, keptID, spaceDir, 40*24*time.Hour)  // old, but explicitly kept
+	spaceProject := filepath.Join(n.home, ".claude", "projects", projectName(spaceDir))
+	write(spaceProject, spaceID, spaceDir, 10*24*time.Hour) // past the ordinary seven days, inside the Space window
+	write(spaceProject, staleID, spaceDir, 31*24*time.Hour) // past even the Space window
+	write(spaceProject, keptID, spaceDir, 40*24*time.Hour)  // old, but explicitly kept
 	write(healthProject, healthID, identity.HealthDir(n.home), 10*24*time.Hour)
+	legacyHealthID := "dddddddd-0000-0000-0000-000000000015"
+	legacyHealth := filepath.Join(n.home, compat.StateDir, "health")
+	legacyProject := filepath.Join(n.home, ".claude", "projects", projectName(legacyHealth))
+	write(legacyProject, legacyHealthID, legacyHealth, 10*24*time.Hour)
 	for i := 0; i < 85; i++ {
 		write(dir, fmt.Sprintf("eeeeeeee-0000-0000-0000-%012d", i), "/src/app", time.Duration(i+1)*time.Minute)
 	}
@@ -65,7 +71,7 @@ func TestSpaceOfflineBucketOutlastsOtherWorkspacesAndSevenDays(t *testing.T) {
 		return out
 	}
 	got := listed()
-	if !got[spaceID] || !got[healthID] {
+	if !got[spaceID] || !got[healthID] || !got[legacyHealthID] {
 		t.Fatalf("10-day-old Space/Health conversations are not listed: %v", got)
 	}
 	if got[staleID] {

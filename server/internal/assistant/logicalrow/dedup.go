@@ -80,14 +80,14 @@ func sessionLive(s proto.Session) bool {
 func PreferConversation(cand, prev proto.Session, primaryHost string, explicitOwner func(string) string, sameMachine func(string, string) bool, logical []db.LogicalConversation) bool {
 	// A real node row keeps its Cwd, LastText, Tags and writable identity even when a manager placeholder's DB
 	// activity timestamp is newer. Placeholders only stand in where no physical row is listed.
-	if cand.LogicalPlaceholder != prev.LogicalPlaceholder {
-		return !cand.LogicalPlaceholder
-	}
 	cm, pm := cmp.Or(cand.MachineID, primaryHost), cmp.Or(prev.MachineID, primaryHost)
 	cb := authorityBits(cm, cand.SessionID, sessionLive(cand), primaryHost, explicitOwner, sameMachine, logical)
 	pb := authorityBits(pm, prev.SessionID, sessionLive(prev), primaryHost, explicitOwner, sameMachine, logical)
 	if cb != pb {
 		return cb > pb
+	}
+	if cand.LogicalPlaceholder != prev.LogicalPlaceholder {
+		return !cand.LogicalPlaceholder
 	}
 	if !cand.UpdatedAt.Equal(prev.UpdatedAt) {
 		return cand.UpdatedAt.After(prev.UpdatedAt)

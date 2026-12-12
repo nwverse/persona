@@ -138,12 +138,9 @@ func TestQuietConversationsTasksStayShown(t *testing.T) {
 	})
 }
 
-// of the main conversation's while it lists nothing, are told; one whose verdict cannot be told yet (its conversation
-// never listed) waits, and is told once it can be; the health conversation's is never told.
 func TestQuietConversationsEventsAreTold(t *testing.T) {
 	todoEventStores(t, func(t *testing.T, e *todoEventEnv, database *db.DB) {
 		q := newQuietTasks(t, e.todoEnv)
-		// decide writes a decision on to-do td (in the database only: in memory there are none to tell).
 		decide := func(td Todo, question, choice string) {
 			t.Helper()
 			if database != nil {
@@ -185,15 +182,12 @@ func TestQuietConversationsEventsAreTold(t *testing.T) {
 		e.sessions("server")
 		e.must("PATCH", "/api/v1/todos/"+q.main.ID, `{"title":"Renew the lease this week"}`)
 		told("the main conversation's while nothing is listed", e.settle(), changed(q.main))
-		// One never listed: nothing is told of it while its verdict cannot be told, not even after a retry.
 		e.must("PATCH", "/api/v1/todos/"+q.ghost.ID, `{"title":"Find the deeds today"}`)
 		decide(q.ghost, "Which drawer?", "The top one")
 		decide(q.health, "Which night?", "Friday")
 		told("never listed", e.settle())
 		e.clock.advance(todoRetryAfter)
 		told("never listed, judged again", e.told())
-		// Its conversation is listed now, outside the space: what waited is told, its creation as it is now and its
-		// decision; the health conversation's still is not.
 		ghost := scopeSession("ghost", "Papers", "")
 		ghost.Assistant = true
 		e.sessions("server", ghost)
@@ -213,7 +207,6 @@ func TestQuietConversationsEventsAreTold(t *testing.T) {
 	})
 }
 
-// A closed task's outcome line waits while its verdict is untold, then is kept outside the space or dropped when the
 // conversation is told in Health; a verdict known at close is never held.
 func TestOutcomeLineWaitsForItsVerdict(t *testing.T) {
 	for _, store := range []string{"memory", "store"} {
@@ -1131,7 +1124,8 @@ func TestProfileKeepsRegisteredSpaceConversations(t *testing.T) {
 }
 func TestNoteSpaceAdoptsKnownHistoryOnce(t *testing.T) {
 	database := todoTestDB(t)
-	s := newTodoEnv(t, database).s
+	e := newTodoEnv(t, database)
+	s := e.s
 	ctx := t.Context()
 	row := db.ConversationSpace{MachineID: "server", SessionID: "space-adopt", Space: SpaceHealth}
 	s.noteConversationSpaces(ctx, []db.ConversationSpace{row}) // no durable generation yet
@@ -1145,6 +1139,13 @@ func TestNoteSpaceAdoptsKnownHistoryOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	// This is the Component.Sync path the production history Sweep calls (not the share-only root historySync wrapper).
+	// The sync may probe the node even when the durable page is current; answer with the same generation.
+	from, to := 0, 1
+	e.f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+		return historyPage{History: "generation-adopt", FromSeq: &from, ToSeq: &to, Items: []proto.Item{
+			{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "question"},
+		}}, nil
+	})
 	if err := s.durableHistory().Sync(ctx, database, "server", proto.Session{
 		SessionID: "space-adopt", Assistant: true, Status: proto.StatusOffline, Rev: 7,
 	}); err != nil {

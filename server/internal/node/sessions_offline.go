@@ -277,14 +277,14 @@ func (n *Node) scanOffline() []proto.Session {
 		assistantSpace := false
 		if assistant {
 			dir := n.assistantDirOfProject(base)
-			if dir == "" || !identity.InSpace(dir) {
+			if dir == "" && !healthSpaceProject(base) || dir != "" && !identity.InSpace(dir) {
 				if !inDesktop && age > offlineWindow {
 					continue // the assistant's own quiet transcripts keep their existing window
 				}
 				cands = append(cands, cand{p, st, assistants})
 				continue
 			}
-			assistantSpace = true // the built-in Health Space is not the main assistant bucket
+			assistantSpace = true // built-in/current/legacy Health and health-m-<id> directories
 		}
 		if inDesktop { // counted on their own: they neither take the others' 80 nor are pushed out by them
 			count := desktopOnes
@@ -484,7 +484,7 @@ func (n *Node) assistantDirOfProject(base string) string {
 // spaceProjectPossible says an encoded Claude projects directory could belong to a Space: a default tracks path, the
 // built-in Health directory, or a manager-named track directory (including a session started in one of its subtrees).
 func spaceProjectPossible(base string) bool {
-	if strings.HasSuffix(base, "-health") || strings.Contains(base, "-tracks-") {
+	if healthSpaceProject(base) || strings.Contains(base, "-tracks-") {
 		return true
 	}
 	for dir := range identity.TrackDirs() {
@@ -494,6 +494,12 @@ func spaceProjectPossible(base string) bool {
 		}
 	}
 	return false
+}
+
+// healthSpaceProject recognizes current and former Health directory names, including a manager's health-m-<hex>
+// directory and a session started below one. The Claude project name is lossy, so match its encoded path suffixes.
+func healthSpaceProject(base string) bool {
+	return strings.HasSuffix(base, "-health") || strings.Contains(base, "-health-m-")
 }
 
 // assistantHome is the directory session id is listed in at rest: the directory its node record says it started in,
