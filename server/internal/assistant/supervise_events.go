@@ -23,8 +23,7 @@ func (s *Service) taskNotice(ctx context.Context, t Todo, machine, state, ask, t
 	s.taskNoticeOf(ctx, t, machine, state, ask, text, 0, nil)
 }
 
-// A rate-limit stop with a launcher recovery path calls for a decision even
-// during an outage. Other interrupted notices keep their usual outage hold.
+// A stop with launcher recovery guidance goes straight to supervision.
 func (s *Service) taskInterruptedNotice(ctx context.Context, t Todo, machine string, body receiptBody, launcherRecovery bool) {
 	if !launcherRecovery {
 		s.taskNotice(ctx, t, machine, "interrupted", "", body.Error)
@@ -278,6 +277,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		if ai.IsNotConfigured(err) {
 			detail = "判定模型未配置" // i18n-ignore: the supervision message is the assistant's prompt
 		}
+		detail += "。请根据现有报告和证据复核。当前回合仍有效时，Persona 会自动补判。" // i18n-ignore: supervisor prompt
 		g := superviseSignal{Todo: t.ID, Kind: sigUnjudged, Key: key, Detail: detail, JudgeDown: true}
 		s.signalOutageAware(ctx, t, g, err, outageUnjudged)
 		return
@@ -288,7 +288,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		detail += "：" + c.Reason
 	}
 	if c.Verdict == verdictUnsure { // no word on it either way: not "stopped short" (#3111)
-		if len(c.unlinked) != 0 {
+		if c.reasonKey == checkReasonNoReply || len(c.unlinked) != 0 {
 			detail = c.Reason
 		}
 		g := superviseSignal{Todo: t.ID, Kind: sigUnjudged, Key: key, Detail: detail, Unlinked: c.unlinked}
