@@ -56,19 +56,30 @@ func (d *historyDriver) step(ctx context.Context, work *historyWork, anchors *hi
 	case w.need.Whole:
 		return d.stepBackwards(ctx, e, w, &st)
 	case d.info.HistoryAnchors:
-		if st.Positions == nil && st.Filter == nil {
-			anchors.initPositions(e, w, &st)
-			if err := d.saveState(ctx, e, w, &st); err != nil {
-				return false, err
-			}
-			if st.Finished() {
+		searching := anchors != nil && !anchors.Done
+		if anchors != nil && (st.Positions != nil || st.Filter == nil) {
+			changed, nonNumeric := anchors.syncPositions(e, w, &st, d.droppedMentionsFor(w.chat.ID))
+			if nonNumeric && searching {
+				// Non-numeric positions fall back to backward AnchorFilter once anchor search completes.
 				return true, nil
+			}
+			if changed {
+				if err := d.saveState(ctx, e, w, &st); err != nil {
+					return false, err
+				}
+				if st.Finished() {
+					return true, nil
+				}
 			}
 		}
 		if st.Positions != nil {
-			done, err := d.stepPositional(ctx, e, w, &st)
-			work.verified = err == nil && st.State == kb.HistoryRunning && st.Retries == 0
+			done, err := d.stepPositionalMode(ctx, e, w, &st, searching)
+			work.verified = d.verifiedChats[w.id]
 			return done, err
+		}
+		if searching {
+			// No numeric anchors yet (or filter-mode chat): yield until anchor search finds hits or completes.
+			return true, nil
 		}
 	}
 	return d.stepBackwards(ctx, e, w, &st)
@@ -220,26 +231,25 @@ func (d *historyDriver) pick(w historyWork, mineSpan, mentionSpan int, mentionPr
 
 // page reads one page of the chat (one call).
 func (d *historyDriver) page(ctx context.Context, w historyWork, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, Call, error) {
+	pc := d.pagePacer()
 	q.Chat = w.chat.ID
 	if q.Limit == 0 {
-		q.Limit = d.pacer.pace.PageLimit
+		q.Limit = pc.pace.PageLimit
 	}
 	var page connectorwire.HistoryPage
-	c, err := d.call(ctx, "history", w.chat.FiledAs, w.chat.ID, false, func(cctx context.Context) (int, string, string, error) {
+	c, err := d.call(ctx, pc, "history", w.chat.FiledAs, w.chat.ID, false, func(cctx context.Context) (int, string, string, error) {
 		p, err := d.src.Page(cctx, d.source, q)
 		page = p
 		if p.Fill != "" {
 			if d.info.HistoryFill != "" && p.Fill != d.info.HistoryFill {
 				// A page-reported mode changed while other chats were still reading. Persist the new mode together
 				// with the pending-release marker (never one without the other) so a restart cannot strand deferred
-				// chats. The next scheduler round releases them; this round may stop early below.
+				// chats. The next scheduler round releases them; subsequent calls immediately route to the new track.
 				d.setStatus(d.source, func(st *SourceStatus) {
 					st.RequeueDeferred = true
 					st.HistoryFill = p.Fill
 				})
-				if d.autoLocalProfile && p.Fill != "local" {
-					d.profileFillChanged = true
-				}
+				d.log(LogLine{Event: "fill_changed", historyReason: NewReason("fill_changed")})
 			}
 			d.info.HistoryFill = p.Fill
 		}
@@ -585,7 +595,7 @@ func (d *historyDriver) download(ctx context.Context, w historyWork, page *media
 		}
 		for {
 			var m connectorwire.Media
-			c, err := d.call(ctx, historyImageMethod, filing, w.chat.ID, true, func(cctx context.Context) (int, string, string, error) {
+			c, err := d.call(ctx, d.remotePacer, historyImageMethod, filing, w.chat.ID, true, func(cctx context.Context) (int, string, string, error) {
 				got, err := d.src.Media(cctx, d.source, ref)
 				m = got
 				return 1, "ok", "", err

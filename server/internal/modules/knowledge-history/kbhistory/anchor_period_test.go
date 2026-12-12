@@ -235,8 +235,8 @@ func newAnchorPeriodDriver(t *testing.T, answer func(q connectorwire.HistoryAnch
 	pace.Batch = assistantwire.KBRange{100000, 100000}
 	pace.Rest = assistantwire.KBRange{0, 0}
 	pace.LongRestEvery = assistantwire.KBRange{0, 0}
-	d.pacer = newHistoryPacer(pace, d.rng, time.UTC, ht.clock.Now(), time.Time{})
-	d.pacer.batchLeft = 1_000_000
+	d.remotePacer = newHistoryPacer(pace, d.rng, time.UTC, ht.clock.Now(), time.Time{})
+	d.remotePacer.batchLeft = 1_000_000
 	return d, rec
 }
 

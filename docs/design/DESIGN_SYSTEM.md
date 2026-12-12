@@ -2469,6 +2469,20 @@ The watch widget extension doesn't build `Theme`, so complications take their fo
 
 ### 3.14 Home Screen and Lock Screen widgets
 
+The Android **Subscription quota** home widget helps anyone check how much they can still use before a reset.
+A narrow tile fits one window below 145 dp high, two at 145 dp and three at 190 dp. A single window uses a
+large percentage. Dense rows put the name beside the percentage, then the bar and a short time to reset.
+A tile at least 240 dp wide fits two to four windows and the last update time. If the selection exceeds capacity,
+show the current page and total beside refresh. Tap to cycle through pages on this tile only. Both use the same plain, rounded surface, a thin
+remaining bar, and a top-right refresh action. Remaining is 100 minus the used percentage, clamped to 0–100.
+At 20% or less use caution text, at 5% or less use danger, and show a dash for an unknown amount.
+Native RemoteViews use paired day and night resources so the launcher can redraw without starting Compose.
+A failed refresh keeps the last reading and identifies it as outdated or failed. Tap the body to open Persona.
+When adding a widget or editing it from the launcher, start with its current selection. Automatic shows the
+lowest remaining balances first. Picking a window switches to manual selection for this widget alone. Save
+requires at least one manual choice. Unavailable choices stay selected and return when their data does.
+Never fill spare space with an unselected window. Cancel leaves the previous selection intact.
+
 Extension widgets use `ExtensionSurfaceTokens`. In small, medium and large families, `progress.style == "ring"`
 draws a fixed ring (`ringSize`, 50 pt; `ringStroke`, 7 pt) with a same-color track (`ringTrackOpacity`), a clockwise
 arc from twelve o'clock (`ringStartAngle`) and round ends. Zero shows only the track; one fills the ring. Finite

@@ -4,11 +4,11 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
-	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 

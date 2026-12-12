@@ -81,7 +81,8 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 	key := "key-id-sentinel"
 	output := "output-sentinel: subprocess stdout"
 	private := updateView{
-		Version: "v1.0.0", Channel: "release", State: "failed", Source: "web-dev", CanUpdate: true,
+		ConfirmClientCompat: "proof-sentinel",
+		Version:             "v1.0.0", Channel: "release", State: "failed", Source: "web-dev", CanUpdate: true,
 		Progress: output, Error: output, Why: dsn, UpdateURL: dsn, UpdateProxy: dsn, UpdateFrom: key,
 		Busy:        []busyItem{{MachineID: key, Machine: dsn, SessionID: privatePath, Title: output, Code: privatePath}, {Code: busyConversationTurn}},
 		Latest:      &latestView{Build: 2, Version: "v2.0.0", Newer: true, Held: output, Notes: privatePath, Commit: key, BackupID: privatePath, Branch: key},

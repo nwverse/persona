@@ -502,11 +502,6 @@ def build(request, progress=None):
     tags = (server / "build-tags.txt").read_text().strip()
     manifest = {"commit": selected["commit"], "version": request["version"], "build": request["build"],
                 "files": {}, "programs": {}, "nodes": {"persona-node": {}}}
-    declaration = server / "internal" / "upgrade" / "hub-preflight.json"
-    if declaration.is_file():
-        policy = json.loads(declaration.read_text())
-        if policy != {}:
-            manifest["hub_preflight"] = policy
     progress.step("go_build")
     # Only targets from the Go toolchain may become paths, env values or labels.
     if request["platform"] not in PLATFORMS:
@@ -559,6 +554,10 @@ def build(request, progress=None):
     if targets:
         progress.update(force=True, item_done=len(targets), item_label="")
     progress.step("manifest")
+    candidate = root / binary_name("personad", request["platform"])
+    declaration = json.loads(run([str(candidate), "hub", "preflight", "--export"], root, {}, output=True, timeout=10))
+    for field in ("protocol", "min_client_protocol", "min_app_build", "hub_preflight"):
+        manifest[field] = declaration[field]
     write_json(artifacts / "manifest.json", manifest)
     ancestors = run(["git", "rev-list", f"--max-count={HISTORY_LIMIT}", selected["commit"]], source, output=True).splitlines()
     return {"ancestors": ancestors, "artifacts": str(artifacts)}

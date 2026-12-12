@@ -23,6 +23,10 @@ import (
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
+func preflightBlocked(checks []proto.HubUpgradeCheck) bool {
+	return installupgrade.DecideHubUpgrade(checks, nil) != ""
+}
+
 func TestUndeclaredCandidatePreflightDoesNoWork(t *testing.T) {
 	// A bare updater has no network, configuration, client inventory, executable or database.
 	u := new(updater)
@@ -181,7 +185,7 @@ func TestClientHelloFeedsUpdatePreflightAndCanRenegotiate(t *testing.T) {
 	details := request(http.MethodGet, updatePath, "", http.StatusOK)
 	for _, view := range []updateView{check, conflict, details} {
 		status := view.Upgrade
-		if status == nil || status.NewlyIncompatibleCount != 1 || len(status.AffectedClients) != 1 ||
+		if view.ConfirmClientCompat == "" || view.ConfirmClientCompat != conflict.ConfirmClientCompat || status == nil || status.NewlyIncompatibleCount != 1 || len(status.AffectedClients) != 1 ||
 			status.AffectedClients[0].Name != "Test phone" || !status.AffectedClients[0].Online || status.AffectedClients[0].Build != "12" {
 			t.Fatalf("missing authorized device details: %+v", status)
 		}
@@ -216,9 +220,9 @@ func TestBlockingCandidateAtFinalSwitchCannotBeBypassedByNow(t *testing.T) {
 	if err := u.begin(ctx, true); err != nil {
 		t.Fatal(err)
 	}
-	waitForUpdate(t, u, "preflight refusal", func() bool { return u.view().State == "failed" })
+	waitForUpdate(t, u, "compatibility confirmation", func() bool { return u.view().State == "available" })
 	v := u.view()
-	if v.Upgrade == nil || !preflightBlocked(v.Upgrade.Checks) || len(execs()) != 0 {
+	if v.Upgrade == nil || !preflightBlocked(v.Upgrade.Checks) || len(execs()) != 0 || len(u.settings.History) != 0 || v.Error != "" {
 		t.Fatalf("switch ignored a blocking finding: %+v", v)
 	}
 	if data, err := os.ReadFile(target); err != nil || !strings.Contains(string(data), "echo old") {

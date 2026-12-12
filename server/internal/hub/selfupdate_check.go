@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -74,6 +76,19 @@ func (u *updater) noteHeld(ctx context.Context) {
 	if !u.autoLocked() || u.updateActiveLocked() || u.adoptionUnresolved() || !u.candidateNewer(r) || slices.Contains(u.settings.Bad, r.Manifest.Build) ||
 		(r.Development != nil && (r.Manifest.Ancestors == "" || slices.Contains(u.settings.DevelopmentBad, r.Development.Commit))) {
 		u.mu.Unlock()
+		return
+	}
+	if u.candidateRiskLocked(r) == proto.HubUpgradeRiskClientCompatWarning {
+		challenge := u.clientConfirmation
+		notify := challenge != nil && (u.lastClientNotice == nil || !maps.Equal(u.lastClientNotice, challenge.impact))
+		if notify {
+			u.lastClientNotice = challenge.impact
+		}
+		u.mu.Unlock()
+		if notify {
+			lang := u.h.userLang()
+			u.notify(su(lang, "push_clients_title"), su(lang, "push_clients_body"))
+		}
 		return
 	}
 	why := u.h.build.Hold(r.Manifest)

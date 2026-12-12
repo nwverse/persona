@@ -624,6 +624,26 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 	draftIn, spaceDefs, modelDefs, rolesEnabled := sel.draft, sel.spaceDefs, sel.modelDefs, sel.rolesEnabled
 	pick, presetInput, requestedPreset := sel.pick, sel.presetInput, sel.requestedPreset
 
+	// A read-only collaboration role is a hard constraint, not a preference: it holds even when the caller names
+	// another launcher for the role. An explicit write request is refused before anything starts; otherwise the
+	// start is locked to the read-only capability instead of trusting a prompt.
+	roleReadonly := (req.TaskDispatch || req.DescribePreset) && pick != nil && pick.Name != "" && pick.Tier.Readonly
+	if roleReadonly {
+		if request := WriteIntent(draftIn.Capability, draftIn.LegacyPermissionMode, draftIn.PlanThen); request != "" {
+			return assistantwire.ResolvedLaunchWire{}, pick, i18n.Err("assistant-model_profiles.err_role_readonly_write", i18n.Args{
+				"tier": i18n.Verbatim(pick.Name), "request": i18n.Verbatim(request),
+			})
+		}
+		if !readonlyPermissionMode(pick.Tier.PermissionMode) {
+			return assistantwire.ResolvedLaunchWire{}, pick, i18n.Err("assistant-model_profiles.err_role_readonly_permission", i18n.Args{
+				"tier": pick.Name, "mode": pick.Tier.PermissionMode,
+			})
+		}
+		draftIn.ReadonlyWork, draftIn.Capability, draftIn.LegacyPermissionMode, draftIn.PlanThen = true, "readonly", "plan", ""
+		if presetInput != nil {
+			presetInput.Capability = "readonly"
+		}
+	}
 	selLauncher, selModel, presetLauncher, presetPerm := strings.TrimSpace(draftIn.Launcher), strings.TrimSpace(draftIn.Model), "", ""
 	if presetInput != nil {
 		presetLauncher, presetPerm = strings.TrimSpace(presetInput.Launcher), presetInput.Capability
@@ -820,6 +840,9 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 	d.Channels = RunnableRuntimes(d.Channels, d.Runtimes)
 	caller := req.Caller
 	caller.Ceiling = cmp.Or(strings.TrimSpace(caller.Ceiling), "full")
+	if roleReadonly {
+		caller.Ceiling = "readonly"
+	}
 	caller.PromptReadonly = caller.PromptReadonly || hostRuntime
 	_, shellChannel := proto.ShellChannelLauncher(strings.TrimSpace(draftIn.Channel))
 	// FailClosedReadonly (G19) skips the Antigravity companion/managed prompt-only soft grant for the dispatch
