@@ -549,8 +549,12 @@ func TestTodosEventsOnePerTaskStep(t *testing.T) {
 		endFleetQueue(t, s)
 		for i, n := range events {
 			t.Logf("  %-48s %d", steps[i], n)
-			if n != 1 {
-				t.Errorf("%s: %d todos events, want 1", steps[i], n)
+			want := 1
+			if i == 0 {
+				want = 2 // creation is immediate; the agent-link writes still settle into one trailing read.
+			}
+			if n != want {
+				t.Errorf("%s: %d todos events, want %d", steps[i], n, want)
 			}
 		}
 	})

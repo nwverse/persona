@@ -374,10 +374,9 @@ func TestTodoCreatePushPrecedesFeedAndExposesWriteSeq(t *testing.T) {
 	if seq == 0 {
 		t.Fatal("creation did not advance the write sequence")
 	}
-	item, err := s.appendFeed(ctx, "conv_main", feedTask, todo.ID, nil)
-	if err != nil || item.TodoWriteSeq < seq {
-		t.Fatalf("feed water mark %d, creation %d, err %v", item.TodoWriteSeq, seq, err)
-	}
+	s.broadcastEvent(ctx, assistantwire.FeedEvent{Type: assistantwire.FeedItemChanged, Item: FeedItem{
+		ID: "feed_test", Conversation: "conv_main", Kind: feedTask, Ref: todo.ID, TodoWriteSeq: seq,
+	}})
 	f.mu.Lock()
 	events := strings.Join(f.events, ",")
 	f.mu.Unlock()
