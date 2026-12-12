@@ -259,7 +259,8 @@ func TestAgentStartLoadsTheAppliedSkills(t *testing.T) {
 		" --allowedTools "+shellQuote(pluginToolsRule(personaDir(home)))+
 		" --plugin-dir "+shellQuote(plugin)+
 		" --plugin-dir "+shellQuote(filepath.Join(personaDir(home), "claude-hooks"))+
-		" --plugin-dir "+shellQuote(filepath.Join(personaDir(home), liveRepliesDir)), shellQuote)
+		" --plugin-dir "+shellQuote(filepath.Join(personaDir(home), liveRepliesDir))+
+		" --strict-mcp-config", shellQuote) // a new Agent: Persona's MCP only (#29962)
 	if typed := f.trace("pane.send_input"); !slices.Contains(typed, call("pane.send_input", map[string]any{"pane_id": "w1:p2", "keys": []string{"Enter"}, "text": want})) {
 		t.Errorf("typed %v, want %s", typed, want)
 	}

@@ -58,13 +58,15 @@ func TestAgentPlugin(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitCalls(t, f, "pane.send_input", 1)
-		want := startCmd("claude", "--session-id "+startID, personaDir(home))
+		// A new Agent starts with only Persona's MCP (#29962: persona_only, no policy file here).
+		want := startCmd("claude", "--session-id "+startID, personaDir(home)) + " --strict-mcp-config"
 		if tc.flag { // the hooks go in a plugin too, and Persona passes no --settings (hooksplugin.go)
 			want = inAgentEnv(personaDir(home), "HERDR_AGENT=claude claude --session-id "+startID+" --mcp-config "+shellQuote(filepath.Join(personaDir(home), "mcp.json"))+
 				" --allowedTools "+shellQuote(pluginToolsRule(personaDir(home)))+
 				" --plugin-dir "+shellQuote(plugin)+
 				" --plugin-dir "+shellQuote(filepath.Join(personaDir(home), "claude-hooks"))+
-				" --plugin-dir "+shellQuote(filepath.Join(personaDir(home), liveRepliesDir)), shellQuote) // live replies: on by default
+				" --plugin-dir "+shellQuote(filepath.Join(personaDir(home), liveRepliesDir))+ // live replies: on by default
+				" --strict-mcp-config", shellQuote)
 		}
 		if typed := f.trace("pane.send_input"); !slices.Contains(typed, call("pane.send_input", map[string]any{"pane_id": "w1:p2", "keys": []string{"Enter"}, "text": want})) {
 			t.Errorf("claude %q: typed %v, want %s", tc.version, typed, want)
