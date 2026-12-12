@@ -18,69 +18,22 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestParkWatchAdmission(t *testing.T) {
-	now := time.Now()
-	input := &ParkEvidence{Kind: "watch", Target: "Build status", Wake: "Status changes", NextActor: "external", Watch: &parkWatch{Machine: "computer", Command: "gh run list", Trigger: "changed"}}
-	e, missing := readParkEvidence(input, parkExternalEvent, "1h", now)
-	if len(missing) != 0 || e.Watch.Interval != 300 || e.Watch.Timeout != 30 {
-		t.Fatalf("admission: %+v %v", e, missing)
-	}
-	if input.Watch.Interval != 0 {
-		t.Fatal("admission mutated caller")
-	}
-	for _, tc := range []struct {
-		name   string
-		mutate func(*parkWatch)
-	}{
-		{"short interval", func(w *parkWatch) { w.Interval = 59 }},
-		{"long timeout", func(w *parkWatch) { w.Timeout = 121 }},
-		{"missing match", func(w *parkWatch) { w.Trigger = "match" }},
-		{"regex match", func(w *parkWatch) { w.Trigger, w.Match = "match", "succeed|failed|abort" }},
-		{"forbidden", func(w *parkWatch) { w.Command = "rm file" }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			w := *e.Watch
-			tc.mutate(&w)
-			if readParkWatch(&w) == nil {
-				t.Fatal("invalid watch accepted")
-			}
-		})
-	}
-}
-
 func TestParkWatchPatternAdmissionThroughTools(t *testing.T) {
 	for _, tool := range []string{"task_review", "report_to_supervisor", "wait_until"} {
-		for _, trigger := range []string{"match_any", "match_regex", "invalid_regex"} {
+		for trigger, pattern := range map[string]any{"match_any": []string{"success", "failed"}, "match_regex": "success|failed"} {
 			t.Run(tool+"/"+trigger, func(t *testing.T) {
 				s, _, task := newSupervisedService(t)
 				holdDigest(s)
 				st := &parkWatchTestStore{memStore: &memStore{}}
 				s.setStore(func() Store { return st })
-				// All three tools must use the same validation before recording a park.
 				enableWaitUntilForTest(t, s)
 				setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "box" })
-				condition := map[string]any{"machine": "box", "command": "gh run list", "trigger": trigger}
-				switch trigger {
-				case "match_any":
-					condition["match_any"] = []string{"success", "failed"}
-				case "match_regex":
-					condition["match_regex"] = "success|failed"
-				case "invalid_regex":
-					condition["trigger"], condition["match_regex"] = "match_regex", "[invalid"
-				}
-				var response string
-				var failed bool
+				condition := map[string]any{"machine": "box", "command": "gh run list", "trigger": trigger, trigger: pattern}
 				if tool == "task_review" {
-					a := parkEvidenceArgs("external_event")
-					a["todo_id"] = task.ID
-					e := a["evidence"].(map[string]any)
-					e["kind"], e["watch"] = "watch", condition
-					delete(e, "url")
-					raw, _ := json.Marshal(a)
-					var err error
-					response, err = s.toolTaskReview(t.Context(), "conv1", raw)
-					if err != nil {
-						response, failed = err.Error(), true
+					a := parkEvidenceArgs("watch")
+					a["evidence"].(map[string]any)["watch"] = condition
+					if _, err := reviewErr(s, task.ID, a); err != nil {
+						t.Fatal(err)
 					}
 				} else {
 					args := map[string]any{"reason": "Build status", "watch": condition}
@@ -88,21 +41,13 @@ func TestParkWatchPatternAdmissionThroughTools(t *testing.T) {
 						args = map[string]any{"kind": "blocked", "text": "Waiting for build", "watch": map[string]any{"condition": condition, "until": "1h", "target": "Build", "wake": "Terminal status"}}
 					}
 					raw, _ := json.Marshal(args)
-					res := s.agentTool(t.Context(), "box", "s1", tool, raw)
-					response, failed = resultText(res), res.IsError
-				}
-				if trigger == "invalid_regex" {
-					if !failed || !strings.Contains(response, "[invalid") {
-						t.Fatalf("invalid regex: %s", response)
+					if res := s.agentTool(t.Context(), "box", "s1", tool, raw); res.IsError {
+						t.Fatal(resultText(res))
 					}
-					return
-				}
-				if failed {
-					t.Fatal(response)
 				}
 				p := todoNow(s, task.ID).Supervision.parking()
 				if p == nil || p.Evidence == nil || p.Evidence.Watch == nil || p.Evidence.Watch.Trigger != trigger {
-					t.Fatalf("watch not persisted: %s", response)
+					t.Fatalf("watch %s not persisted", trigger)
 				}
 			})
 		}

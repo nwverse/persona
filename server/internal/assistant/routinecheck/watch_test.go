@@ -112,6 +112,8 @@ func TestParkWatchAdmission(t *testing.T) {
 		{"short interval", func(w *db.ParkWatchCondition) { w.Interval = 59 }},
 		{"long timeout", func(w *db.ParkWatchCondition) { w.Timeout = 121 }},
 		{"missing match", func(w *db.ParkWatchCondition) { w.Trigger = "match" }},
+		{"regex match", func(w *db.ParkWatchCondition) { w.Trigger, w.Match = "match", "succeed|failed|abort" }},
+		{"forbidden", func(w *db.ParkWatchCondition) { w.Command = "rm file" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := input

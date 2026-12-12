@@ -46,6 +46,7 @@ type agentWaitState struct {
 }
 
 const (
+	defaultAgentWait              = unobservedExternalWait
 	agentWaitOutcomeHit           = "hit"
 	agentWaitOutcomeTimeout       = "timeout"
 	agentWaitOutcomeFailed        = "failed"
@@ -297,7 +298,7 @@ func (s *Service) waitUntilPark(a waitUntilArgs, now time.Time) (Parked, error) 
 		e.URL, e.PREvent, e.Deploy = "", "", nil
 	}
 	if strings.TrimSpace(a.Until) == "" {
-		a.Until = unobservedExternalWait.String()
+		a.Until = defaultAgentWait.String()
 	}
 	return readPark(a.Reason, a.Until, parkExternalEvent, e, now)
 }
