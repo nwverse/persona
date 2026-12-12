@@ -38,6 +38,7 @@ export function ControlFloatBar({ controller, effectiveScale }: ControlFloatBarP
     handleEntryVariantChange,
     handleResetEntry,
     handleReorder,
+    handleComposerStepOrder,
     handleOverviewVisibilityChange,
   } = edits;
 
@@ -91,12 +92,23 @@ export function ControlFloatBar({ controller, effectiveScale }: ControlFloatBarP
 
   if (isRichEntry && floatResolvedItem && floatResolvedRegion) {
     const hasVariants = (floatResolvedItem.entryChoices?.variants?.length ?? 0) > 1;
+    const slotPeers = floatResolvedRegion.items.filter(
+      (row) =>
+        !row.item.hostProtected &&
+        (row.source === "live" || row.source === "adoptable") &&
+        row.item.id !== "core/composer.open-attachments" &&
+        row.visibility === floatResolvedItem.visibility &&
+        (row.visibility !== "pinned" || row.slot === floatResolvedItem.slot),
+    );
+    const peerIdx = slotPeers.findIndex((row) => row.item.id === floatResolvedItem.item.id);
+    const showSlotStep = floatResolvedItem.visibility === "pinned" && slotPeers.length > 1 && peerIdx >= 0;
     return createPortal(
       <div
         ref={floatBarRef}
         className="uil-float-bar uil-float-bar-rich"
         data-uil-float-bar="true"
         data-uil-float-rich="true"
+        data-selected-item={floatResolvedItem.item.id}
         role="dialog"
         aria-label={floatLabel}
         data-testid="uil-quick-popover"
@@ -112,6 +124,32 @@ export function ControlFloatBar({ controller, effectiveScale }: ControlFloatBarP
             <span className="uil-float-rich-title">{floatLabel}</span>
           </div>
           <div className="uil-float-rich-actions">
+            {showSlotStep && (
+              <div className="uil-rpop-move-group" role="group" aria-label={t("settings-ui-layout.drag_reorder_hint")}>
+                <button
+                  type="button"
+                  className="uil-rpop-move-btn"
+                  data-popover-step="prev"
+                  aria-label={t("settings-ui-layout.move_earlier")}
+                  title={t("settings-ui-layout.move_earlier")}
+                  disabled={!entryWritable || peerIdx <= 0}
+                  onClick={() => handleComposerStepOrder(floatResolvedItem.item.id, -1)}
+                >
+                  <Icon name="chevronLeft" size={11} stroke={2.1} />
+                </button>
+                <button
+                  type="button"
+                  className="uil-rpop-move-btn"
+                  data-popover-step="next"
+                  aria-label={t("settings-ui-layout.move_later")}
+                  title={t("settings-ui-layout.move_later")}
+                  disabled={!entryWritable || peerIdx >= slotPeers.length - 1}
+                  onClick={() => handleComposerStepOrder(floatResolvedItem.item.id, 1)}
+                >
+                  <Icon name="chevronRight" size={11} stroke={2.1} />
+                </button>
+              </div>
+            )}
             {entryResettable && (
               <button
                 type="button"
@@ -130,7 +168,7 @@ export function ControlFloatBar({ controller, effectiveScale }: ControlFloatBarP
                 title={formatManagementLinkTitle(floatManagement, assistantName)}
                 onClick={() => jumpToManagement(floatManagement, floatLabel)}
               >
-                <span>{formatManagementLinkText(floatManagement, assistantName, false)}</span>
+                <span>{formatManagementLinkText(floatManagement, assistantName, true)}</span>
                 <Icon name="arrowUpRight" size={11} stroke={2} />
               </button>
             )}
