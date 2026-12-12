@@ -1409,7 +1409,7 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	var agent models.StartAgent
 	req := models.LaunchResolveReq{
 		Draft:   assistantwire.LaunchDraftInput{Machine: t.Machine, Pool: t.Pool, Workdir: t.Cwd, Host: t.Host, Preset: t.Tier, Runtime: t.Runtime, Channel: t.Channel, Launcher: launcher, Model: model, Effort: t.Effort, Speed: t.Speed, Capability: t.Capability, LegacyPermissionMode: perm, ReadonlyWork: t.Readonly, Todo: t.TodoID},
-		DraftFn: draftFn, Space: s.taskDispatchSpace(ctx, t.Supervisor), Keep: keep, TaskDispatch: true, DescribePreset: true, Target: tgt, SkipModelDefaults: t.LauncherDefaultModel,
+		DraftFn: draftFn, Space: s.taskDispatchSpace(ctx, t.Supervisor), DirectionID: s.taskPinDirection(ctx, t), Keep: keep, TaskDispatch: true, DescribePreset: true, Target: tgt, SkipModelDefaults: t.LauncherDefaultModel,
 		RequireLauncher: t.Pool != "", OutAgent: &agent,
 		FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 	}

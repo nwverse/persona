@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/codexgoal"
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
@@ -297,6 +298,13 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow
 // waited for before is moot. s.tasks.completionMu is held (taskWorking, or taskStartMissed for a start nobody heard).
 func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool) {
 	_ = s.reopenTodo(ctx, t.ID) // #28527 a new turn leaves user_check; no-op otherwise
+	// A new turn means the terminal/session may have been reopened: lift any terminal goal-sync
+	// suppression so the next wait sync can probe the restored session instead of staying muted.
+	for _, a := range t.Agents {
+		if a.SessionID != "" {
+			s.goalSync.terminal.Clear(ctx, s.store(), s.logf, codexgoal.Key(s.canonical(a.MachineID), a.SessionID))
+		}
+	}
 	if st, ok := s.store().(interface {
 		StartTodoWork(context.Context, string) error
 	}); ok {

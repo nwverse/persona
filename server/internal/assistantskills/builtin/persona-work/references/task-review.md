@@ -53,11 +53,12 @@
   - `kind`: `person_reply`, `merge_review`, `external_event`, `date` or `watch`. `target`: the person or external object (≤200). `wake`: the observable change that ends the wait (≤600).
   - `next_actor`: `external` (a third party, system or time, with no prior owner step) or `owner` (use `needs_user` instead).
   - `url`: required for `merge_review` (a ready PR/MR) and for `external_event` unless `deploy_contains` is used. `ready: true` is for `merge_review` only.
-  - `interaction_id` (`external_event` only): the worker's pending owner request id from `agents_list`.
-  - `pr_event` for a GitHub PR: `merged`, or for `external_event` `terminal` / `terminal_or_review`.
+  - Link an existing owner card with `waiting_on: external_event` and `evidence: {kind: external_event, next_actor: owner, interaction_id: "<card id>"}`. The worker or the supervising conversation can own the card. The card supplies the wait condition, so omit `url`, `target` and `wake`. Use `needs_user` when you need to ask a new question.
+  - `pr_event` for a GitHub PR: `merged`, or for `external_event` `terminal` / `terminal_or_review`. A bare MR path like `/team/project/merge_requests/42` accepts an explicit `until` recheck if the requested event is unavailable. The receipt identifies the fallback.
   - `watch` (`kind: watch` only): a bounded command watch on `machine` running `command` every `interval_s` (≥60, default 300) with `timeout_s` (1–120, default 30). `trigger` is `exit_code` (with `exit_code` 0 or 1), `changed` (starts from a baseline) or `match` (`match` is a literal string). A hit requests supervisor review.
   - `deploy_contains` (`external_event` only, replaces `url`): wakes when the serving build (`local_hub`, `nwverse/persona`) contains the 40-hex `commit`.
   - `contact` (required for `person_reply` and `merge_review`): the request actually sent: `channel`, `url` (the sent message or receipt, not a channel home page), `sender`, `sent_at` (actual time, not future), `request`, `status: sent`.
+  - For a native `larkx://` message receipt, use `contact.url` and `wake_on: {source: larkx, chat: "<chat id>"}` to wake on a direct reply, with `until` as the fallback.
   - `reply` (`person_reply`): the exact ids from the configured lark-cli reader, never names: `source: larkcli`, `brand` (`feishu`/`lark`), `app_id`, `account_open_id`, `person_open_id` (the expected human in this app, not yourself), `chat_id`, `thread_id` (the provider topic id, not the root message id), `request_message_id`. `contact.url` must match the topic AppLink. A verified reply requests supervisor review, not direct delivery to the Agent.
 - `note` is an extra record.
 

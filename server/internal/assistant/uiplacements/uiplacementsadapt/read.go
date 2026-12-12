@@ -51,5 +51,8 @@ func projectionScopes(layout assistantwire.UIPlacementLayout, recommendation ass
 	for _, choice := range recommendation.VariantChoices {
 		add(choice.Scope)
 	}
+	for _, choice := range recommendation.EntryChoices {
+		add(choice.Scope)
+	}
 	return scopes
 }

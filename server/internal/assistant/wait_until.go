@@ -179,6 +179,10 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 	if err != nil {
 		return "", err
 	}
+	prWarn, err := s.admitPRWait(ctx, p.Evidence)
+	if err != nil {
+		return "", err
+	}
 	ask := parkWatchAsk{Todo: t, Machine: machine, Session: session, Agent: true}
 	if err := s.approveParkWatchOrRecheck(ctx, ask, &p, a.RecheckURL, a.Target, a.Until); err != nil {
 		return "", err
@@ -197,8 +201,9 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 	if p.Evidence.isScheduledRecheck() {
 		return watchRecheckAnswer(t.ID, p.Until, assistantwire.WaitRecheckWaiting, "Scheduled recheck registered. End this turn. The hub will resume this session at the recheck time."), nil
 	}
-	return fmt.Sprintf(`{"ok":true,"todo_id":%q,"until":%q,"state":"waiting","instruction":"Wait registered. End this turn now; do not poll or repeat status commands. The hub will resume this exact session when the condition is met or at the timeout."}`,
-		t.ID, p.Until.Format(time.RFC3339)), nil
+	instruction := "Wait registered. End this turn now; do not poll or repeat status commands. The hub will resume this exact session when the condition is met or at the timeout." + prWarn
+	return fmt.Sprintf(`{"ok":true,"todo_id":%q,"until":%q,"state":"waiting","instruction":%q}`,
+		t.ID, p.Until.Format(time.RFC3339), instruction), nil
 }
 
 // resolveWaitMachine accepts the calling computer, a configured id, its display name or the node's stable UID.

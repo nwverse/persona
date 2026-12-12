@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -276,6 +277,16 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	t, ok := s.todoNow(a.TodoID)
 	if !ok {
 		return "", fmt.Errorf("no task %q", a.TodoID)
+	}
+	var prAdmissionWarn string
+	// Only a brand-new wait gets the draft/closed admission fact check. Reparking an existing round is the
+	// supervisor correcting a captured wait; the PR sweep fence owns terminal facts there and must not be refused.
+	if parkRequested && park.Evidence != nil && t.Supervision.parking() == nil {
+		warn, admitErr := s.admitPRWait(ctx, park.Evidence)
+		if admitErr != nil {
+			return "", admitErr
+		}
+		prAdmissionWarn = warn
 	}
 	s.reviewDismissals.actions.acquire(t.ID)
 	defer s.reviewDismissals.actions.release(t.ID)
@@ -542,9 +553,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", fmt.Errorf("task %s is supervised by a task leader agent: parking applies to tasks a conversation supervises", t.ID)
 	}
 	var target parkTarget
+	var mrTimedRecheck bool
 	if parkRequested {
 		if e := park.Evidence; e != nil && e.PREvent != "" && githubParkPRURL(e.URL) == "" {
-			if host, _ := s.codeHostFor(ctx, e.URL); host == nil {
+			host, _ := s.codeHostFor(ctx, e.URL)
+			if schedule.BareMergeRequestURL(e.URL) && (host == nil || e.PREvent == prEventTerminalOrReview) {
+				e.PREvent, mrTimedRecheck = "", true
+			} else if host == nil {
 				return "", errors.New("evidence.pr_event: no registered observer reads this external MR; use evidence.kind watch, or omit pr_event and give an explicit until recheck")
 			}
 		}
@@ -561,7 +576,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return "", err
 			}
 		}
-		if err := s.verifyParkInteraction(t, park.Evidence); err != nil {
+		if err := s.verifyParkInteraction(ctx, t, self, park.Evidence); err != nil {
 			return "", err
 		}
 		target, err = s.resolveParkTarget(ctx, t, park.Evidence)
@@ -999,6 +1014,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				ag := lastAgent(cur)
 				s.askAcceptanceRound(cur, ag.MachineID, ag.SessionID, reviewReply(note, checks), true)
 			}
+			// Delivered advisory (#29998): ordinary after dependents may learn the work is delivered and awaiting
+			// owner verification now; this never resolves blockers or auto-starts anything.
+			s.evaluateTodoDeliveredDependents(ctx, t.ID)
 			return fmt.Sprintf("Task %s is accepted by you and remains open awaiting the owner's verification (user_check). "+
 				"Its Agent stays available. The owner's \"Pass\" completes it; change feedback returns it to ongoing work. "+
 				"They can find it in the main conversation's Pending acceptance filter (also labeled To verify). Do not direct them to Needs you, the Inbox or Overview for this acceptance. Don't ask them again. Terminal cleanup: skipped.", t.ID) + result.words() + deliveryNote + deferredScopeAdvisory, nil
@@ -1228,6 +1246,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			s.schedule().WatchWakeOn(p.Evidence.WakeOn)
 		}
 		ans := parkedAnswerForPolicy(t.ID, park, s.location(ctx), modelLed) + parkconsent.AutonomousNote(autonomousDelay)
+		if prAdmissionWarn != "" {
+			ans += " " + prAdmissionWarn
+		}
+		if mrTimedRecheck {
+			ans += " The provider has no source for the requested MR event. A timed recheck is registered for the deadline above."
+		}
 		if waitReading == nil && modelLed && park.Count > maxReparks {
 			left := max(0, 1+reparkLimitForPolicy(true)-park.Count)
 			if left > 0 {
@@ -1574,9 +1598,6 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 			}
 		}
 		s.onTodoWorkspaceReleased(ctx, before, accepted)
-		if accepted && row.DoneAt != nil {
-			s.evaluateTodoAfterDependents(ctx, id)
-		}
 		if s.supervisedTaskRecoveryEnabled(ctx) {
 			if recErr := s.ResetSupervisedTaskRecovery(ctx, id); recErr != nil {
 				s.logf("task %s: reset restart recovery: %v", id, recErr)
@@ -1588,6 +1609,7 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 		}
 	}
 	if row.DoneAt != nil && (before.DoneAt == nil || before.failedStart()) {
+		s.evaluateTodoAfterDependents(ctx, id)
 		s.evaluateParentCloseoutForChild(ctx, id)
 	}
 }

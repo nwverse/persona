@@ -241,6 +241,7 @@ func TestBusHello(t *testing.T) {
 			QuestionBodyPush:         true,
 			TodoAnswerDelivery:       true, // a recorded answer is pending until its delivery settles (#25416)
 			ModelOverrideWrites:      true,
+			ModelSwitchAll:           true,
 		}}
 	// Push grading is on unless the owner switched it off (#22529): the hello carries the switch and effective rules.
 	want.Hello.QuietPush, want.Hello.PushGradingCards, want.Hello.PushGrading = h.pushGradingForHello(t.Context(), assistantwire.AssistantID)

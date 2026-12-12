@@ -3875,8 +3875,8 @@ type Avatar struct {
 	Path string `json:"path,omitempty"`
 }
 
-// Thumbnail: A small picture at the row's start: an https image the app loads without any credentials, or (UI version
-// 6) a ref the extension serves (ui.image) through the hub; exactly one of url and ref.
+// Thumbnail: A small picture at the start of a row or header: an https image the app loads without any credentials,
+// or (UI version 6) a ref the extension serves (ui.image) through the hub; exactly one of url and ref.
 type Thumbnail struct {
 	URL    string `json:"url,omitempty"`
 	Aspect string `json:"aspect,omitempty"`
@@ -5441,12 +5441,14 @@ type ConnectorManifest struct {
 	// assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
 	// among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
 	// action whose name sends, pays, deletes or touches credentials is refused.
-	WritePolicies   []ConnectorWritePolicy `json:"write_policies,omitempty"`
-	PollSeconds     int                    `json:"poll_seconds,omitempty"`
-	Kinds           []string               `json:"kinds,omitempty"`
-	ArchiveSources  []string               `json:"archive_sources,omitempty"`
-	MetaDescription string                 `json:"meta_description,omitempty"`
-	CLI             string                 `json:"cli,omitempty"`
+	WritePolicies  []ConnectorWritePolicy `json:"write_policies,omitempty"`
+	PollSeconds    int                    `json:"poll_seconds,omitempty"`
+	Kinds          []string               `json:"kinds,omitempty"`
+	ArchiveSources []string               `json:"archive_sources,omitempty"`
+	// Optional current history read mode, for example local or ephemeral; runtime information, not a capability.
+	HistoryFill     string `json:"history_fill,omitempty"`
+	MetaDescription string `json:"meta_description,omitempty"`
+	CLI             string `json:"cli,omitempty"`
 }
 
 // ConnectorParams: the params of a call without any of its own (status, tools.list, actions.list, inbox.collect,
@@ -6578,18 +6580,31 @@ type ConnectorHistoryParams struct {
 	Limit        int    `json:"limit,omitempty"`
 }
 
-// ConnectorHistoryPage: archive.history's answer, messages oldest first. older is the cursor to go further back and
-// more says there is older history. Read in this order, since a paced or unreadable page is empty with more false
-// too: pace asks the hub to wait or stop and never means the start; unreadable: the account can no longer read the
-// conversation (left, dissolved, not found), permanent, with no messages, not an error; otherwise more false (or no
-// messages) is the start of the conversation.
+// ConnectorHistoryPage: archive.history returns messages oldest first. Pace takes precedence. A deferral suppresses
+// unreadable search recovery. A deferred range waits for a mode change or manual requeue unless retry requests
+// bounded repeats at the same cursor. Positive remaining estimates unresolved positions. Fill reports the read mode.
+// For an empty history_around_incomplete response, proven_lo and proven_hi certify one continuous, fully deleted
+// inclusive interval containing the requested anchor. An empty page with more and an advancing older cursor crosses
+// deleted positions, including a history_cursor_unknown deferral without retry. An empty backward page without a
+// cursor retains the legacy start signal.
 type ConnectorHistoryPage struct {
 	Messages   []ConnectorArchiveMessage `json:"messages,omitempty"`
 	Older      string                    `json:"older,omitempty"`
 	Newer      string                    `json:"newer,omitempty"`
 	More       bool                      `json:"more,omitempty"`
 	Unreadable bool                      `json:"unreadable,omitempty"`
-	Pace       *ConnectorPace            `json:"pace,omitempty"`
+	// The range cannot be read in the current history mode; the caller keeps its cursor and does not mark the
+	// conversation done.
+	Deferred bool `json:"deferred,omitempty"`
+	// Stable machine code for a deferred page, for example local_gap.
+	DeferredReason string `json:"deferred_reason,omitempty"`
+	// The history read mode that produced this page, when reported.
+	Fill      string         `json:"fill,omitempty"`
+	Retry     bool           `json:"retry,omitempty"`
+	Remaining int64          `json:"remaining,omitempty"`
+	ProvenLo  *int64         `json:"proven_lo,omitempty"`
+	ProvenHi  *int64         `json:"proven_hi,omitempty"`
+	Pace      *ConnectorPace `json:"pace,omitempty"`
 }
 
 // ConnectorPace: how fast the program may be read: retry_after_ms is ask again no sooner (a rate limit), stop is wait
@@ -7122,6 +7137,17 @@ type ChannelMessage struct {
 	// has a conversation of its own: its first message starts a new one (the channel's target stays as it is), later
 	// ones continue it. Without it, or without threads, the message goes to the channel's target.
 	Thread string `json:"thread,omitempty"`
+	// Initial tags for a newly opened non-main conversation. The hub trims whitespace and drops blank and repeated tags.
+	DefaultTags []string `json:"default_tags,omitempty"`
+	// A collaboration tier in the active model profile for a newly opened non-main conversation. If it cannot be used,
+	// the hub keeps the channel's normal model defaults.
+	Tier string `json:"tier,omitempty"`
+	// Preferred online computer for a newly opened non-main conversation. If unavailable, the hub tries
+	// candidate_machines before the normal default computer.
+	MachineID string `json:"machine_id,omitempty"`
+	// Candidate computers for a newly opened non-main conversation. The hub prefers the eligible online computer with
+	// the most headroom, and uses the normal default computer if no candidate can be used.
+	CandidateMachines []string `json:"candidate_machines,omitempty"`
 	// What it had that the channel cannot bring, for people (a voice message, a sticker).
 	Unsupported []string `json:"unsupported,omitempty"`
 }
@@ -7558,10 +7584,12 @@ type KBProjectSource struct {
 }
 
 type KBProjectFreshness struct {
-	NeedsReview bool                               `json:"needs_review"`
-	TimelineEnd int64                              `json:"timeline_end"`
-	Evidence    []KBProjectEvidenceRef             `json:"evidence,omitempty"`
-	Fields      map[string]KBProjectFieldFreshness `json:"fields"`
+	NeedsReview bool  `json:"needs_review"`
+	TimelineEnd int64 `json:"timeline_end"`
+	// SHA-256 of the timeline prefix through timeline_end, when available.
+	TimelineHash string                             `json:"timeline_hash,omitempty"`
+	Evidence     []KBProjectEvidenceRef             `json:"evidence,omitempty"`
+	Fields       map[string]KBProjectFieldFreshness `json:"fields"`
 }
 
 type KBProjectFieldFreshness struct {

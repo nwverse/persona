@@ -89,18 +89,18 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 		return errors.New("watch requires durable storage")
 	}
 	if w.Risk == "low" {
-		return nil
+		return s.preflightParkWatch(ctx, w)
 	}
 	if s.parkWatchAllowedBySetting(ctx, w) {
 		s.logf("watch approval automatically allowed by %s: computer %s, command %q", parkWatchAutoApproveKey, w.Machine, clip(w.Command, 500))
-		return nil
+		return s.preflightParkWatch(ctx, w)
 	}
 	approved, err := st.ParkWatchApproved(ctx, w.Machine, w.Command)
-	if err != nil || approved {
+	if err != nil {
 		return err
 	}
-	if s.tryAutonomousParkWatch(ctx, ask, w) {
-		return nil
+	if approved || s.tryAutonomousParkWatch(ctx, ask, w) {
+		return s.preflightParkWatch(ctx, w)
 	}
 	if ask.Session == "" {
 		return errors.New("watch approval has no requester; not parked")
@@ -210,6 +210,23 @@ func parkWatchPendingError(id string, agent bool) error {
 	return fmt.Errorf("watch pending approval %s; not parked; retry after approval, or withdraw it with ask_user_withdraw (interaction_id %s) if it is no longer needed", id, id)
 }
 
+func (s *Service) runParkWatchCheck(ctx context.Context, w *parkWatch) (proto.RoutineCheckResult, error) {
+	call := s.call
+	if s.devs != nil {
+		call = s.nodeCall
+	}
+	nodes, ok := s.physicalDevices().(nodeAnnouncer)
+	return routinecheck.RunWatchCheck(ctx, w, call, ok && nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatch))
+}
+
+func (s *Service) preflightParkWatch(ctx context.Context, w *parkWatch) error {
+	r, err := s.runParkWatchCheck(ctx, w)
+	if err != nil {
+		return nil
+	}
+	return routinecheck.PreflightWatch(*w, r, nil)
+}
+
 // sweepParkWatches reconstructs jobs from the review ledger and claims due jobs from durable storage.
 func (s *Service) sweepParkWatches(ctx context.Context, now time.Time) {
 	st, ok := s.store().(parkWatchStore)
@@ -276,41 +293,22 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 			return
 		}
 	}
-	cctx, cancel := context.WithTimeout(ctx, time.Duration(w.Timeout+3)*time.Second)
-	defer cancel()
-	call := s.call
-	if s.devs != nil {
-		call = s.nodeCall
-	}
-	var result proto.RoutineCheckResult
-	nodes, announced := s.physicalDevices().(nodeAnnouncer)
-	var err error
-	if !announced || !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatch) {
-		err = routinecheck.ErrWatchUnavailable
-	} else {
-		err = call(cctx, w.Machine, proto.MethodWatchCheck, proto.RoutineCheckParams{Command: w.Command, Timeout: w.Timeout, Match: w.Match}, &result)
-	}
+	result, err := s.runParkWatchCheck(ctx, &w)
 	next := routinecheck.ObserveWatch(w, prev, result, err, time.Now().UTC())
-	s.logf("task %s: watch observation park=%s checked=%s baseline=%t hit=%t failures=%d error=%q", row.TodoID,
-		row.ParkAt.Format(time.RFC3339Nano), next.CheckedAt.Format(time.RFC3339Nano), next.Baseline != "", next.Hit, next.Failures, next.FailureMessage())
-	row.NextAt = now.Add(time.Duration(w.Interval) * time.Second)
+	s.logf("task %s: watch observation park=%s checked=%s baseline=%t hit=%t failures=%d terminal=%t error=%q", row.TodoID,
+		row.ParkAt.Format(time.RFC3339Nano), next.CheckedAt.Format(time.RFC3339Nano), next.Baseline != "", next.Hit, next.Failures, next.FailureTerminal, next.FailureMessage())
 	agentWaitFailure := next.Failures >= 3 && p.AgentWait != nil && p.AgentWait.Outcome == ""
-	wake := ""
-	if next.Hit {
-		wake = "hit@" + result.OutputHash
-	}
-	if next.Failures >= 3 && !prev.FailureTold {
-		wake = "failures"
+	decision := routinecheck.DecideEpisode(next, prev, agentWaitFailure)
+	if decision.Alert {
 		next.FailureTold = true
 	}
-	if agentWaitFailure {
+	if decision.FailedWait || decision.TerminalStop {
 		row.Stopped = true
-		wake = ""
 	}
 	row.NextAt = time.Now().UTC().Add(time.Duration(w.Interval) * time.Second)
 	row.Observation, _ = json.Marshal(next)
-	if wake != "" && row.WakeKey == "" {
-		row.WakeKey = wake
+	if decision.WakeKey != "" && row.WakeKey == "" {
+		row.WakeKey = decision.WakeKey
 	}
 	changed, err := st.FinishParkWatch(ctx, row)
 	if err != nil || !changed {
@@ -362,8 +360,10 @@ func (s *Service) wakeParkWatch(ctx context.Context, row db.ParkWatchRow, o park
 		s.logf("task %s: watch wake: %v", row.TodoID, err)
 	}
 	if changed {
-		s.logf("task %s: watch requested review park=%s hit=%t failures=%d", row.TodoID, row.ParkAt.Format(time.RFC3339Nano), o.Hit, o.Failures)
-		s.signal(superviseSignal{Todo: row.TodoID, Kind: sigReview, Key: reviewKey(&v), ParkWake: true})
+		s.logf("task %s: watch requested review park=%s hit=%t failures=%d terminal=%t", row.TodoID, row.ParkAt.Format(time.RFC3339Nano), o.Hit, o.Failures, o.FailureTerminal)
+		signal := superviseSignal{Todo: row.TodoID, Kind: sigReview, Key: reviewKey(&v), ParkWake: true}
+		signal.Detail = routinecheck.FailureAlertDetail(o, 3, 600)
+		s.signal(signal)
 	}
 }
 

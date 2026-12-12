@@ -4242,6 +4242,10 @@ data class ExtensionHeaderComponent(
     val badges: List<ExtensionBadge>? = null,
     val facts: List<ExtensionFact>? = null,
     val avatar: ExtensionAvatar? = null,
+    /**
+     * A cover in place of an avatar. Older apps get the header without the cover.
+     */
+    val thumbnail: ExtensionThumbnail? = null,
 ) : ExtensionComponent
 
 /**
@@ -5636,8 +5640,8 @@ data class ExtensionAvatar(
 )
 
 /**
- * A small picture at the row's start: an https image the app loads without any credentials, or (UI version 6) a ref
- * the extension serves (ui.image) through the hub; exactly one of url and ref.
+ * A small picture at the start of a row or header: an https image the app loads without any credentials, or (UI
+ * version 6) a ref the extension serves (ui.image) through the hub; exactly one of url and ref.
  */
 @Serializable
 data class ExtensionThumbnail(

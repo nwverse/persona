@@ -24,6 +24,10 @@ data class ModelInheritanceCatalog(
      * Present and true when the Hub and selected Manager support both commands.
      */
     @SerialName("override_writes") val overrideWrites: Boolean? = null,
+    /**
+     * Present and true when the Hub and selected Manager support Switch all models (model-switch-all.schema.json).
+     */
+    @SerialName("switch_all") val switchAll: Boolean? = null,
 )
 
 @Serializable
@@ -495,5 +499,9 @@ data class ModelOverrideRestoreRequest(
 data class ModelOverrideRestoreResult(
     val revision: String,
     val restored: List<ModelOverrideApplied>,
+    /**
+     * The Agent presets of the active profile a Switch all receipt put back.
+     */
+    @SerialName("restored_presets") val restoredPresets: List<String>? = null,
     val counts: ModelInheritanceCounts,
 )

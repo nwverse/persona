@@ -100,6 +100,87 @@ func TestParkWatchTypedFailureAndLegacyStorage(t *testing.T) {
 	}
 }
 
+func TestObserveWatchBrokenCommandAndEpisodeReset(t *testing.T) {
+	now := time.Now()
+	broken := proto.RoutineCheckResult{ExitCode: 1, OutputHash: strings.Repeat("c", 64),
+		Reason: `Unknown JSON field: "closedByPullRequestsReferences"`, Summary: `Unknown JSON field: "closedByPullRequestsReferences"`}
+	w := db.ParkWatchCondition{Trigger: "changed"}
+	var prev db.ParkWatchObservation
+	for i := 1; i <= 3; i++ {
+		next := ObserveWatch(w, prev, broken, nil, now.Add(time.Duration(i)*time.Minute))
+		if next.Hit || next.Failures != i || next.Failure == nil || !next.FailureTerminal {
+			t.Fatalf("poll %d: %+v", i, next)
+		}
+		if i == 3 {
+			next.FailureTold = true
+		}
+		prev = next
+	}
+	repaired := ObserveWatch(w, prev, proto.RoutineCheckResult{ExitCode: 0, OutputHash: strings.Repeat("d", 64)}, nil, now.Add(4*time.Minute))
+	if repaired.Failures != 0 || repaired.FailureTold || repaired.Failure != nil || repaired.FailureTerminal {
+		t.Fatalf("success must reset the episode: %+v", repaired)
+	}
+	// A plain exit 1 with no parser marker is still a failure for changed/match (nonzero exit).
+	plain := ObserveWatch(db.ParkWatchCondition{Trigger: "match"}, db.ParkWatchObservation{},
+		proto.RoutineCheckResult{ExitCode: 1, OutputHash: strings.Repeat("e", 64)}, nil, now)
+	if plain.Failure == nil || plain.FailureTerminal || plain.Hit {
+		t.Fatalf("plain match exit 1: %+v", plain)
+	}
+	// exit_code keeps 0/1 legal even without a parse diagnostic.
+	predicate := ObserveWatch(db.ParkWatchCondition{Trigger: "exit_code", ExitCode: 1}, db.ParkWatchObservation{},
+		proto.RoutineCheckResult{ExitCode: 1, OutputHash: strings.Repeat("f", 64)}, nil, now)
+	if predicate.Failure != nil || !predicate.Hit {
+		t.Fatalf("exit_code=1 predicate: %+v", predicate)
+	}
+	// Preflight rejects a parser-broken command but admits a plain exit_code=1 predicate.
+	if err := PreflightWatch(w, broken, nil); err == nil {
+		t.Fatal("broken command passed preflight")
+	}
+	if err := PreflightWatch(db.ParkWatchCondition{Trigger: "exit_code", ExitCode: 1},
+		proto.RoutineCheckResult{ExitCode: 1, OutputHash: strings.Repeat("f", 64)}, nil); err != nil {
+		t.Fatalf("plain exit_code preflight: %v", err)
+	}
+}
+
+func TestDecideEpisodeTerminalAndAlertOnce(t *testing.T) {
+	broken := db.ParkWatchObservation{Failures: 3, FailureTerminal: true, Result: proto.RoutineCheckResult{OutputHash: strings.Repeat("c", 64)}}
+	d := DecideEpisode(broken, db.ParkWatchObservation{Failures: 2}, false)
+	if !d.Alert || !d.TerminalStop || d.WakeKey != "failures" {
+		t.Fatalf("terminal episode decision: %+v", d)
+	}
+	// The alert is one-shot: once FailureTold is set, a later poll keeps the row stopped but does not re-alert.
+	told := broken
+	told.FailureTold = true
+	d2 := DecideEpisode(told, told, false)
+	if d2.Alert || !d2.TerminalStop {
+		t.Fatalf("second episode decision: %+v", d2)
+	}
+	// Transient failures keep polling and alert at three but do not stop the row.
+	transient := db.ParkWatchObservation{Failures: 3}
+	d3 := DecideEpisode(transient, db.ParkWatchObservation{Failures: 2}, false)
+	if !d3.Alert || d3.TerminalStop || d3.FailedWait {
+		t.Fatalf("transient decision: %+v", d3)
+	}
+	// AgentWait failure ends the wait and suppresses the generic wake key.
+	d4 := DecideEpisode(broken, db.ParkWatchObservation{Failures: 2}, true)
+	if !d4.FailedWait || d4.WakeKey != "" || d4.TerminalStop {
+		t.Fatalf("agent wait decision: %+v", d4)
+	}
+	// A hit takes the hit key and is not an alert.
+	hit := db.ParkWatchObservation{Hit: true, Result: proto.RoutineCheckResult{OutputHash: "abc"}}
+	d5 := DecideEpisode(hit, db.ParkWatchObservation{}, false)
+	if d5.Alert || d5.WakeKey != "hit@abc" {
+		t.Fatalf("hit decision: %+v", d5)
+	}
+	detail := FailureAlertDetail(broken, 3, 600)
+	if !strings.Contains(detail, "failed 3 consecutive") {
+		t.Fatalf("alert detail: %q", detail)
+	}
+	if FailureAlertDetail(db.ParkWatchObservation{Failures: 2}, 3, 600) != "" {
+		t.Fatal("premature detail rendered")
+	}
+}
+
 func TestParkWatchAdmission(t *testing.T) {
 	input := db.ParkWatchCondition{Machine: "computer", Command: "gh run list", Trigger: "changed"}
 	if err := ValidateWatch(&input); err != nil || input.Interval != 300 || input.Timeout != 30 {

@@ -366,7 +366,7 @@ func TestKBUpdateReplayGuardsProjectSummaryBetweenFileWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			receipt := opReplayEntry{Version: opReplayVersion, Payload: payload, ProjectTarget: target}
-			if err := saveOpReplay(store.replayPath(opID), receipt); err != nil {
+			if err := store.saveInitialReplay(store.replayPath(opID), KindProject, id, update.Summary, &receipt); err != nil {
 				t.Fatal(err)
 			}
 			var fields map[string]json.RawMessage

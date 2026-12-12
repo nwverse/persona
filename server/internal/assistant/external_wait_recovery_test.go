@@ -166,14 +166,23 @@ func TestExternalReviewParkPollsInstalledProvider(t *testing.T) {
 	}
 }
 
-func TestExternalReviewEventWithoutProviderNeedsWatchOrTimer(t *testing.T) {
+func TestExternalReviewEventWithoutProviderRegistersTimedRecheck(t *testing.T) {
 	s, _, task := newSupervisedService(t)
-	args := externalPRParkArgs("https://forge.example.test/team/app/merge_requests/7")
-	if _, err := reviewErr(s, task.ID, args); err == nil || !strings.Contains(err.Error(), "no registered observer") {
-		t.Fatalf("unobserved event accepted: %v", err)
+	holdDigest(s)
+	args := parkEvidenceArgs("merge_review")
+	evidence := args["evidence"].(map[string]any)
+	evidence["url"] = "https://forge.example.test/team/app/merge_requests/7"
+	evidence["pr_event"] = "terminal_or_review"
+	out, err := reviewErr(s, task.ID, args)
+	if err != nil || !strings.Contains(out, "A timed recheck is registered") {
+		t.Fatalf("timed recheck receipt: %q, %v", out, err)
 	}
-	delete(args["evidence"].(map[string]any), "pr_event")
-	if _, err := reviewErr(s, task.ID, args); err != nil {
-		t.Fatalf("explicit timer refused: %v", err)
+	got := todoNow(s, task.ID)
+	park := got.Supervision.parking()
+	if park == nil || park.Evidence.PREvent != "" || park.Evidence.URL != evidence["url"] {
+		t.Fatalf("unexpected park: %+v", park)
+	}
+	if _, due := parkedDueSignal(got, park.Until); !due {
+		t.Fatal("the fallback did not schedule a due signal")
 	}
 }
