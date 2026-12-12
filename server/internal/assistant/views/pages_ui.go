@@ -86,6 +86,7 @@ type PageStore interface {
 	MarkAssistantPageRefresh(context.Context, string, string, time.Time) (*db.AssistantPageRow, error)
 	ClearAssistantPageRefresh(context.Context, string, time.Time) (*db.AssistantPageRow, bool, error)
 	AddAssistantPageReading(context.Context, db.NewAssistantPageReading) (*db.AssistantPageRow, *db.AssistantPageReadingRow, error)
+	PatchAssistantPage(context.Context, db.AssistantPageUpdate, db.ApplyPagePatch, string, []byte, []byte) (*db.AssistantPageRow, bool, error)
 	AssistantPageReadings(context.Context, string, int) ([]db.AssistantPageReadingRow, error)
 	AssistantPagesReadings(context.Context, []string, int) (map[string][]db.AssistantPageReadingRow, error)
 	GrantAssistantPageData(context.Context, db.AssistantPageGrantRow) (*db.AssistantPageGrantRow, error)
