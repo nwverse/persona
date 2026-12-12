@@ -103,37 +103,6 @@ func (v *Supervision) parking() *TaskReview {
 	return nil
 }
 
-// activeTimeSince discounts the intersection of each park with the current period of inactivity.
-// For older ledgers, the next review (or the last ledger update) is the available end of a completed park.
-func (v *Supervision) activeTimeSince(since, now time.Time) time.Duration {
-	active := now.Sub(since)
-	cursor := since
-	for i, r := range v.Reviews {
-		if r.Verdict != reviewParked || r.At.IsZero() {
-			continue
-		}
-		end := r.ParkEndedAt
-		if end.IsZero() {
-			end = v.UpdatedAt
-			if i+1 < len(v.Reviews) {
-				end = v.Reviews[i+1].At
-			}
-		}
-		if end.After(now) {
-			end = now
-		}
-		start := r.At
-		if cursor.After(start) {
-			start = cursor
-		}
-		if end.After(start) {
-			active -= end.Sub(start)
-			cursor = end
-		}
-	}
-	return active
-}
-
 // parked is v's parking as the apps get it; nil when it is not parked.
 func (v *Supervision) parked() *Parked {
 	r := v.parking()
@@ -292,35 +261,6 @@ func parkDueKey(r *TaskReview) string {
 		return parkKey(r)
 	}
 	return parkKey(r) + "#resend=" + strconv.Itoa(r.DueResends+1)
-}
-
-// parkedDueReminder accepts the next reminder or the latest one admitted to the
-// durable relay. Recording queue admission advances the next key before delivery.
-func parkedDueReminder(r *TaskReview, key string) (int, bool) {
-	if r == nil {
-		return 0, false
-	}
-	if key == parkDueKey(r) {
-		return parkedDueResend(r), true
-	}
-	if !r.DueAt.IsZero() {
-		admitted := parkKey(r)
-		if r.DueResends > 0 {
-			admitted += "#resend=" + strconv.Itoa(r.DueResends)
-		}
-		if key == admitted {
-			return r.DueResends, true
-		}
-	}
-	return 0, false
-}
-
-// parkedDueResend is which resend of park r's parked_due its next reminder is: 0 for the first reminder.
-func parkedDueResend(r *TaskReview) int {
-	if r == nil || r.DueAt.IsZero() {
-		return 0
-	}
-	return r.DueResends + 1
 }
 
 // parkedDueTold keeps on each park in list that a supervision message carried its parked_due (sent, or queued where a

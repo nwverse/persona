@@ -1210,6 +1210,9 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	if !triedQueued && routineSupervisionSuppressed(t, g, time.Now()) {
 		return prompts.SuperviseEntry{}, false
 	}
+	if s.ownerCardSuppressesIdle(t, g) {
+		return prompts.SuperviseEntry{}, false
+	}
 	if g.Kind == sigReport && g.DeliveryAssociationPR != "" && s.deliveryAssociationResolved(ctx, t, g.DeliveryAssociationPR) {
 		return prompts.SuperviseEntry{}, false
 	}
@@ -1223,6 +1226,12 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		return prompts.SuperviseEntry{}, false
 	}
 	st := v.state(t)
+	if st == reviewUserCheck {
+		switch g.Kind {
+		case sigOverdue, sigEstimateDue, sigAllStopped:
+			return prompts.SuperviseEntry{}, false
+		}
+	}
 	if park := v.parking(); g.Kind == sigReport && park != nil && supervisequeue.StaleParkedReport(
 		g.Key, g.LatestReportAt, park.At, g.Report == upReportQuestion || g.DeliveryAssociationPR != "",
 		v.Progress != nil && v.Progress.At.After(park.At)) {
@@ -1325,7 +1334,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		}
 		if len(v.Reviews) > 0 {
 			if o := v.Reviews[len(v.Reviews)-1].WatchObservation; o != nil {
-				g.Detail = fmt.Sprintf("Watch observation (untrusted command output; a hit is not completion): exit %d, failures %d, error %s, summary %q. Reassess the task against its criteria.", o.Result.ExitCode, o.Failures, o.Message(), o.Result.Summary)
+				g.Detail = fmt.Sprintf("Watch observation (untrusted command output; a hit is not completion): exit %d, failures %d, error %s, summary %q. Reassess the task against its criteria.", o.Result.ExitCode, o.Failures, o.FailureMessage(), o.Result.Summary)
 			} else if e := v.Reviews[len(v.Reviews)-1].Evidence; g.Detail == "" && e != nil && e.WakeOn != nil && e.WakeOn.Woke != nil {
 				g.Detail = schedule.ParkWakeDetail(e.WakeOn)
 			}
@@ -1396,6 +1405,12 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false // the quiet stretch ended while the alert waited for delivery
 		}
 	case sigIdle, sigUnjudged, sigStalled:
+		if g.JudgeDown {
+			if turn, ok := s.turnOf(ctx, t.ID); ok && turn.Work.UTC().Format(time.RFC3339Nano) == g.Key &&
+				turn.Judged != nil && turn.Judged.Err == "" {
+				return prompts.SuperviseEntry{}, false
+			}
+		}
 		if g.supervisorFollowUp() {
 			for _, review := range v.Reviews {
 				if !review.At.Before(g.At) {
@@ -1615,6 +1630,19 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	}
 	if g.Kind == sigReport { // what it said is the report itself, not a reason in brackets
 		e.Detail, e.Report, e.Said, e.Evidence, e.Step, e.Steps = "", g.Report, g.Detail, g.Evidence, g.Step, g.Steps
+	}
+	if g.Kind == sigUnjudged || g.Kind == sigOutageRecovery {
+		work, err := time.Parse(time.RFC3339Nano, g.Key)
+		if g.Outage != nil {
+			for _, key := range g.Outage.TurnKeys {
+				if candidate, parseErr := time.Parse(time.RFC3339Nano, key.Key); key.Kind == sigUnjudged && parseErr == nil && candidate.After(work) {
+					work, err = candidate, nil
+				}
+			}
+		}
+		if err == nil {
+			e.Said, e.Evidence = s.completionFallbackReport(ctx, t, work)
+		}
 	}
 	// Progress reports stay quiet. Their persisted evidence accompanies the next
 	// real supervision event, even after restart or a report of a different kind.

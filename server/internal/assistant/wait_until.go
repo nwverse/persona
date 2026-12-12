@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -40,6 +41,8 @@ type agentWaitState struct {
 	LastError      string    `json:"last_error,omitempty"`
 	Fallback       bool      `json:"fallback,omitempty"`
 	DialogNotified bool      `json:"dialog_notified,omitempty"`
+	// NotifySupervisor copies this linked wait's terminal result to the supervisor whose park the Agent adopted.
+	NotifySupervisor bool `json:"notify_supervisor,omitempty"`
 }
 
 const (
@@ -142,15 +145,22 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 		}
 	}
 	if p := t.Supervision.parking(); p != nil {
-		if p.AgentWait == nil || s.canonical(p.AgentWait.Machine) != machine || p.AgentWait.Session != session || !p.AgentWait.WakeSentAt.IsZero() {
+		if p.AgentWait == nil {
+			// A supervisor park is not a second owner once the task's execution Agent is itself taking over the
+			// same external wait. admission re-checks the park under the ledger write lock.
+			if !s.waitUntilWorkerBound(t, machine, session) {
+				return "", errors.New("the task already has a supervisor-owned wait or review; end this turn and let the supervisor decide")
+			}
+		} else if s.canonical(p.AgentWait.Machine) != machine || p.AgentWait.Session != session || !p.AgentWait.WakeSentAt.IsZero() && p.AgentWait.Outcome == "" {
 			return "", errors.New("the task already has a supervisor-owned wait or review; end this turn and let the supervisor decide")
+		} else if p.AgentWait.Outcome == "" {
+			return waitUntilExistingAnswer(t.ID, p), nil
 		}
-		return waitUntilExistingAnswer(t.ID, p), nil
 	}
-	if t.Supervision.State == reviewPending || t.Supervision.State == reviewNeedsUser {
+	if taskapp.OwnerActionHeld(t.Supervision.state(t)) {
 		return "", errors.New("the task is already waiting for supervisor review or an owner decision; wait for that outcome instead of registering another external wait")
 	}
-	if r := latestAgentWaitReview(t); r != nil && s.canonical(r.AgentWait.Machine) == machine && r.AgentWait.Session == session && r.AgentWait.WakeSentAt.IsZero() && !r.AgentWait.Fallback {
+	if r := latestAgentWaitReview(t); r != nil && s.canonical(r.AgentWait.Machine) == machine && r.AgentWait.Session == session && r.AgentWait.Outcome == "" && r.AgentWait.WakeSentAt.IsZero() && !r.AgentWait.Fallback {
 		return waitUntilExistingAnswer(t.ID, r), nil
 	}
 	var a waitUntilArgs
@@ -180,7 +190,12 @@ func (s *Service) toolWaitUntil(ctx context.Context, machine, session string, ra
 	previousKind, previousOn := t.WaitingKind, t.WaitingOn
 	w := &agentWaitState{ID: fmt.Sprintf("%s@%d", session, now.UnixNano()), Machine: machine, Session: session,
 		PreviousKind: previousKind, PreviousOn: previousOn}
-	if err := s.admitAgentWait(ctx, t, p, w, now); err != nil {
+	var supersedeAt time.Time
+	if prior := t.Supervision.parking(); prior != nil {
+		supersedeAt = prior.At
+		w.NotifySupervisor = prior.AgentWait == nil || prior.AgentWait.NotifySupervisor
+	}
+	if err := s.admitAgentWait(ctx, t, p, w, now, supersedeAt); err != nil {
 		return "", err
 	}
 	if p.Evidence.isScheduledRecheck() {
@@ -289,9 +304,20 @@ func (s *Service) waitUntilPark(a waitUntilArgs, now time.Time) (Parked, error) 
 
 func waitUntilString(v string) *string { return &v }
 
+// waitUntilWorkerBound reports whether machine/session is an active execution Agent of t.
+func (s *Service) waitUntilWorkerBound(t Todo, machine, session string) bool {
+	for _, a := range t.Agents {
+		if s.canonical(a.MachineID) == machine && a.SessionID == session && a.active() && a.Source != sourceLeader {
+			return true
+		}
+	}
+	return false
+}
+
 // admitAgentWait appends one supervisor-free parked round. It deliberately skips the repeated-park reading limit:
-// each round is created by the worker's own new turn and names an observable condition.
-func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agentWaitState, now time.Time) error {
+// each round is created by the worker's own new turn and names an observable condition. supersedeAt names the
+// current park the caller explicitly takes over; zero means no existing park may be replaced.
+func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agentWaitState, now time.Time, supersedeAt time.Time) error {
 	var target parkTarget
 	var targetErr error
 	if p.Evidence.isScheduledRecheck() {
@@ -300,16 +326,53 @@ func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agent
 			return targetErr
 		}
 	}
-	if _, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
-		if cur.DoneAt != nil || cur.AgentAborted(w.Machine, w.Session) {
+	canSupersede := func(cur Todo) bool {
+		if cur.DoneAt != nil || cur.AgentAborted(w.Machine, w.Session) || cur.Supervision == nil {
 			return false
 		}
-		if cur.Supervision != nil && (cur.Supervision.parking() != nil || cur.Supervision.State == reviewPending || cur.Supervision.State == reviewNeedsUser) {
+		if cur.Supervision.State == reviewPending || cur.Supervision.State == reviewNeedsUser {
+			return false
+		}
+		prior := cur.Supervision.parking()
+		if prior == nil {
+			return supersedeAt.IsZero()
+		}
+		if supersedeAt.IsZero() || !prior.At.Equal(supersedeAt) {
+			return false
+		}
+		if prior.AgentWait == nil {
+			return s.waitUntilWorkerBound(cur, w.Machine, w.Session)
+		}
+		return s.canonical(prior.AgentWait.Machine) == w.Machine && prior.AgentWait.Session == w.Session &&
+			(prior.AgentWait.Outcome != "" || !prior.AgentWait.WakeSentAt.IsZero())
+	}
+	if _, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
+		if !canSupersede(cur) {
+			return false
+		}
+		// Owner verification is the current action too: a worker wait must not install a competing park while the
+		// owner is checking the result. It is a standalone fence so a concurrent takeover admission can rewrite the
+		// park guard above without dropping this check.
+		if cur.Supervision != nil && cur.Supervision.State == reviewUserCheck {
 			return false
 		}
 		targetErr = verifyParkTarget(cur, target)
 		return targetErr == nil
 	}, func(v *Supervision) bool {
+		if p := v.parking(); p != nil && !supersedeAt.IsZero() && p.At.Equal(supersedeAt) {
+			p.ParkEndedAt = now
+			p.WatchStopped = true
+			if p.AgentWait != nil {
+				// The worker is awake and registering its next round now. Fence the old round so the background
+				// sweep cannot later send a stale timeout/cancel notice beside the new wait.
+				if p.AgentWait.Outcome == "" {
+					p.AgentWait.Outcome = agentWaitOutcomeCancelled
+				}
+				if p.AgentWait.WakeSentAt.IsZero() {
+					p.AgentWait.WakeSentAt = now
+				}
+			}
+		}
 		v.Reviews = append(v.Reviews, TaskReview{
 			At: now, Verdict: reviewParked, Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn,
 			Parks: 1, Evidence: p.Evidence, AgentWait: w,
@@ -570,10 +633,16 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 				}
 				if changed {
 					s.restoreAgentWaitTodo(ctx, t, r)
+					if w.NotifySupervisor {
+						s.notifyLinkedAgentWait(t, r, outcome, now)
+					}
 				}
 				return
 			}
-			if _, _, err := s.updateAgentWait(ctx, t.ID, r.At, func(p *TaskReview) bool {
+			_, wakeCommitted, err := s.updateAgentWait(ctx, t.ID, r.At, func(p *TaskReview) bool {
+				if !p.AgentWait.WakeSentAt.IsZero() {
+					return false
+				}
 				p.AgentWait.WakeSentAt = now.UTC()
 				p.AgentWait.LastError = ""
 				if outcome == agentWaitOutcomeCancelled {
@@ -581,9 +650,13 @@ func (s *Service) sweepAgentWaits(ctx context.Context, now time.Time) {
 					p.ParkEndedAt = now.UTC()
 				}
 				return true
-			}); err != nil {
+			})
+			if err != nil {
 				s.logf("wait_until: task %s: record %s wake: %v", t.ID, outcome, err)
 				return
+			}
+			if wakeCommitted && w.NotifySupervisor && outcome != agentWaitOutcomeCancelled {
+				s.notifyLinkedAgentWait(t, r, outcome, now)
 			}
 			if outcome == agentWaitOutcomeFailed {
 				s.signal(superviseSignal{Todo: t.ID, Kind: sigReview, Key: "wait-until-failed@" + r.At.UTC().Format(time.RFC3339Nano),
@@ -714,6 +787,18 @@ func (s *Service) sendAgentWaitWake(ctx context.Context, t Todo, r *TaskReview) 
 	params := map[string]any{"session_id": sid, "text": text, "client_msg_id": msgID}
 	_, err := s.resumeAndSend(ctx, self, am, stopped, params, why, text, "", nil)
 	return err
+}
+
+// notifyLinkedAgentWait copies a terminal result of an adopted supervisor park to the supervisor. The review At and
+// outcome make the signal key stable across sweep retries; ordinary worker-owned waits stay silent as before.
+func (s *Service) notifyLinkedAgentWait(t Todo, r *TaskReview, outcome string, now time.Time) {
+	w := r.AgentWait
+	s.signal(superviseSignal{
+		Todo: t.ID, Kind: sigReport, Report: upReportBlocked,
+		Machine: w.Machine, Session: w.Session, At: now,
+		Key:    "agent-wait-linked@" + r.At.UTC().Format(time.RFC3339Nano) + "@" + outcome,
+		Detail: "The Agent wait linked to your park ended (" + outcome + "): " + oneLine(r.Reason),
+	})
 }
 
 func (s *Service) agentWaitSupervisorFallback(ctx context.Context, id string, at time.Time, wakeErr error) {

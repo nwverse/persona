@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -176,12 +177,23 @@ func (st *parkWatchTestStore) ControlParkWatch(context.Context, string, time.Tim
 	return st.controlErr == nil, st.controlErr
 }
 
-func TestParkWatchAgentCanParkOnlyItsOwnTask(t *testing.T) {
+func TestParkWatchAgentCanParkOnlyItsOwnTaskWithoutOwnerDecision(t *testing.T) {
 	st := &parkWatchTestStore{memStore: &memStore{}}
 	s, _, task := newSupervisedService(t)
-	s.setStore(func() Store { return st })
 	holdDigest(s)
 	request := agentParkWatchRequest{Condition: parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}, Until: "1h", Target: "Build", Wake: "New result"}
+	reviewTask(t, s, task.ID, rolloutDecision())
+	s.superviseJudged(t.Context(), task, time.Now(), taskDoneCheck{Verdict: verdictDone}, nil)
+	if cur := todoNow(s, task.ID); cur.Supervision.state(cur) != reviewNeedsUser {
+		t.Fatal("worker judgment displaced the owner decision")
+	}
+	s.setStore(func() Store { return st })
+	if _, err := s.parkAgentWatch(t.Context(), task, "box", "s1", request, "Waiting for build", time.Now()); err == nil {
+		t.Fatal("worker watch displaced the owner decision")
+	}
+	s.setStore(func() Store { return nil })
+	tool(t, s, "task_decided", map[string]any{"todo_id": task.ID, "option": "直接全量", "said": "直接全量", "told_agent": true})
+	s.setStore(func() Store { return st })
 	if _, err := s.parkAgentWatch(t.Context(), task, "box", "unrelated-session", request, "Waiting for build", time.Now()); err == nil {
 		t.Fatal("unrelated agent parked task")
 	}
@@ -253,7 +265,7 @@ func TestParkWatchUnsupportedNodeFailsThreeTimesWithoutExecution(t *testing.T) {
 		t.Fatal("third failure did not request review")
 	}
 	o := got.Supervision.Reviews[len(got.Supervision.Reviews)-1].WatchObservation
-	if o == nil || o.Failures != 3 || !o.FailureTold || o.Hit || !strings.Contains(o.Message(), errWatchUnavailable.Error()) {
+	if o == nil || o.Failures != 3 || !o.FailureTold || o.Hit || !strings.Contains(o.FailureMessage(), errWatchUnavailable.Error()) {
 		t.Fatal("failure misreported as a hit")
 	}
 }
@@ -292,7 +304,7 @@ func TestAgentWaitWatchFailureEndsAndWakesOriginalWorker(t *testing.T) {
 	var wakes int
 	for _, a := range f.agentSent {
 		text, _ := a["text"].(string)
-		if a["session_id"] == "s1" && strings.Contains(text, "ended (failed)") && strings.Contains(text, errWatchUnavailable.Error()) {
+		if a["session_id"] == "s1" && strings.Contains(text, "ended (failed)") && strings.Contains(text, routinecheck.ErrWatchUnavailable.Error()) {
 			wakes++
 		}
 	}

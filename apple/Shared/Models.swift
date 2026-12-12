@@ -3588,6 +3588,10 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
     /// The task lists the run's calls left (docs/protocol/protocol.md「Folded work」 `fold.tasks`), in order: the chat's plan
     /// while its TodoWrite is folded away (`ChatPlan.latest`, #5602).
     var tasks: [FoldTasks]? = nil
+    /// The full plan as of the last result in the fold that changed it.
+    var planSnapshot: PlanSnapshot? = nil
+    /// The earlier start to fetch when an overlapping, shorter fold was replaced by this plan-bearing fold.
+    var retainedFromSeq: Int? = nil
     /// The hub proved this supervision round is user-visible, even while its visibility tools are folded away.
     var supervisionUser: Bool? = nil
     /// The files the run's successful edits changed (docs/protocol/protocol.md「Folded work」 `fold.changes`):
@@ -3603,6 +3607,8 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case items, tools, thoughts, until, images, tasks, changes, usage, botmux, calls
         case toolViews = "tool_views"
+        case planSnapshot = "plan_snapshot"
+        case retainedFromSeq = "retained_from_seq"
         case supervisionUser = "supervision_user"
         case throughSeq = "through_seq", throughID = "through_id"
     }
@@ -3610,7 +3616,7 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
     init(items: Int, tools: Int, thoughts: Int, until: Date? = nil, throughSeq: Int, throughID: String,
          images: [FoldImage]? = nil, tasks: [FoldTasks]? = nil, supervisionUser: Bool? = nil,
          changes: [FoldChange]? = nil, usage: [TokenUsage]? = nil, toolViews: [FoldToolView]? = nil,
-         botmux: [BotmuxMessage]? = nil) {
+         botmux: [BotmuxMessage]? = nil, planSnapshot: PlanSnapshot? = nil) {
         self.items = items
         self.tools = tools
         self.thoughts = thoughts
@@ -3619,6 +3625,7 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
         self.throughID = throughID
         self.images = images
         self.tasks = tasks
+        self.planSnapshot = planSnapshot
         self.supervisionUser = supervisionUser
         self.changes = changes
         self.usage = usage
@@ -3637,6 +3644,8 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
         throughID = (try? c.decodeIfPresent(String.self, forKey: .throughID)) ?? ""
         images = try? c.decodeIfPresent([FoldImage].self, forKey: .images)
         tasks = try? c.decodeIfPresent([FoldTasks].self, forKey: .tasks)
+        planSnapshot = try c.decodeIfPresent(PlanSnapshot.self, forKey: .planSnapshot)
+        retainedFromSeq = try c.decodeIfPresent(Int.self, forKey: .retainedFromSeq)
         supervisionUser = try? c.decodeIfPresent(Bool.self, forKey: .supervisionUser)
         changes = try? c.decodeIfPresent([FoldChange].self, forKey: .changes)
         usage = try? c.decodeIfPresent([TokenUsage].self, forKey: .usage)
@@ -3654,6 +3663,8 @@ nonisolated struct Fold: Codable, Hashable, Sendable {
         try c.encode(throughID, forKey: .throughID)
         try c.encodeIfPresent(images, forKey: .images)
         try c.encodeIfPresent(tasks, forKey: .tasks)
+        try c.encodeIfPresent(planSnapshot, forKey: .planSnapshot)
+        try c.encodeIfPresent(retainedFromSeq, forKey: .retainedFromSeq)
         try c.encodeIfPresent(supervisionUser, forKey: .supervisionUser)
         try c.encodeIfPresent(changes, forKey: .changes)
         try c.encodeIfPresent(usage, forKey: .usage)
@@ -3903,6 +3914,8 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var source: JSONValue? = nil
     /// kind == .toolResult: what the call came to. Nil from older nodes.
     var outcome: ToolOutcome? = nil
+    /// The full plan as of this tool result, when the call changed it.
+    var planSnapshot: PlanSnapshot? = nil
     /// kind == .notice: an upstream refusal, drawn as a line of its own after the exchange (#4489, `RefusalNotice`).
     var modelRefusal: ModelRefusal? = nil
     /// Text belonging to the work summary, including when the node sends it unfolded.
@@ -3940,6 +3953,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
              clientMsgID = "client_msg_id", supervisionUser = "supervision_user"
         case toolViews = "tool_views"
+        case planSnapshot = "plan_snapshot"
         case beforeCompact = "before_compact", retiredSegment = "retired_segment", branchGroup = "branch_group", branchRef = "branch_ref"
     }
 

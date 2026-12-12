@@ -367,6 +367,9 @@
   --radius-control: 8px;
   --radius-card: 14px;
   --radius-nav-preview: 16px;
+  /* A media stage (the voice call's avatar frame): a share of its own width, so its corners keep their look as it
+     resizes (about 24 px on the 304 px stage, 9 px on the 112 px compact one) and match the page's larger surfaces. */
+  --radius-stage: 8%;
   /* The sidebar's own two corners, for the sidebar only (docs/design/DESIGN_SYSTEM.md 2.4): a row and its highlight,
      and the fill a group of rows sits on (the row's 7 px plus the fill's 4 px padding, concentric). */
   --radius-row: 7px;
@@ -958,6 +961,13 @@ a.path-link { text-decoration-color: transparent; }
 .question-body-preview { max-height: var(--question-body-limit); }
 .question-body-limit { position: absolute; bottom: 0; visibility: hidden; height: var(--question-body-limit); }
 .question-body-preview[data-folded] { mask-image: linear-gradient(to bottom, black 85%, transparent); }
+/* The voice call's avatar tile (docs/design/DESIGN_SYSTEM.md, "Live talking-head avatar in web voice calls"): its lower
+   part dissolves into whatever is behind it, on an eased curve with no visible start, so whatever the portrait ends in
+   (a backdrop, a collar) meets the page softly in either theme. The picture is not recoloured; the tile simply ends. */
+.avatar-tile-fade {
+  -webkit-mask-image: linear-gradient(to bottom, black 60%, rgb(0 0 0 / 0.86) 70%, rgb(0 0 0 / 0.58) 80%, rgb(0 0 0 / 0.26) 90%, rgb(0 0 0 / 0.07) 96%, transparent);
+  mask-image: linear-gradient(to bottom, black 60%, rgb(0 0 0 / 0.86) 70%, rgb(0 0 0 / 0.58) 80%, rgb(0 0 0 / 0.26) 90%, rgb(0 0 0 / 0.07) 96%, transparent);
+}
 .question-body-preview .prose-j > :first-child { margin-top: 0; }
 .question-body-preview .prose-j > :last-child { margin-bottom: 0; }
 .question-body-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: clip; }
