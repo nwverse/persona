@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/machineresources"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -305,10 +306,10 @@ func (s *Service) machinePlacementRecommendations(ctx context.Context, snaps []m
 	return placementrank.BuildScopedRecommendations(inputs, s.lang(ctx), excludeSpaces)
 }
 
-// machineResourcesRoutes binds GET /api/v1/assistant/machine-resources on the manager's mux; New calls it.
-func (s *Service) machineResourcesRoutes() { machineResourcesRoutesOn(s.handle, s) }
+// machineResourcesRoutes binds machineresources' route on the manager's mux; New calls it.
+func (s *Service) machineResourcesRoutes() { machineresources.RegisterRoutes(s.handle, s) }
 
-// MachineResources is the route's read: each snapshot's summary and the placement recommendations over the snapshots.
+// MachineResources is machineresources.Host: each snapshot's summary and the placement recommendations over them.
 func (s *Service) MachineResources(ctx context.Context, excludeSpaces bool) ([]assistantwire.MachineResourceSummary, []assistantwire.MachinePlacementRecommendation, bool, int, error) {
 	snaps, complete, excluded, err := s.collectMachineSnapshots(ctx, excludeSpaces)
 	if err != nil {
