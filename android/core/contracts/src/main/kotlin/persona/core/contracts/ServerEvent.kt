@@ -480,6 +480,9 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 require(it.testId.isNotBlank() && it.dueAt.isNotBlank() && it.sentAt.isNotBlank())
             }
             "delta" -> input.json.decodeFromJsonElement<DeltaEvent>(obj)
+            "live" -> input.json.decodeFromJsonElement<LiveEvent>(obj).also {
+                require(it.machineId.isNotBlank() && it.sessionId.isNotBlank()) { "A live event names its session" }
+            }
             "screen" -> input.json.decodeFromJsonElement<ScreenEvent>(obj)
             "tool_call" -> input.json.decodeFromJsonElement<ToolCallEvent>(obj)
             "hook_event" -> input.json.decodeFromJsonElement<HookEvent>(obj)
@@ -558,6 +561,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is ExtensionAuthEvent -> "extension_auth" to output.json.encodeToJsonElement(value)
             is LockTestEvent -> "lock_test" to output.json.encodeToJsonElement(value)
             is DeltaEvent -> "delta" to output.json.encodeToJsonElement(value)
+            is LiveEvent -> "live" to output.json.encodeToJsonElement(value)
             is ScreenEvent -> "screen" to output.json.encodeToJsonElement(value)
             is ToolCallEvent -> "tool_call" to output.json.encodeToJsonElement(value)
             is HookEvent -> "hook_event" to output.json.encodeToJsonElement(value)

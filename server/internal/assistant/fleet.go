@@ -204,6 +204,7 @@ type fleetReport struct {
 	workOn       bool
 	links        map[[2]string]TodoLink
 	completed    map[[2]string]TodoLink
+	originWork   map[string]proto.WorkState // origin conversation -> its todo-only work counts
 	quiet        map[[2]string]bool
 	marks        map[[2]string][]string  // conversation → the channels its messages came from, newest first
 	turns        map[[2]string]time.Time // conversation → when a channel's turn in it was answered (zero: followed now)

@@ -508,6 +508,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies from the next message",
 			Value: "true or false",
 		},
+		"assistant.follow_defaults_across_agents": {
+			Title: "Hand conversations off when the defaults move to another kind of agent",
+			About: "off (the default): a conversation that follows the defaults keeps its own agent when they move to another kind of " +
+				"agent (Claude Code and Codex, say). on: it is handed off to the defaults' launcher on its next message, through the " +
+				"conversation switch, with that message as the new agent's first turn. It never interrupts a turn, a queue or another " +
+				"switch; a handoff that fails waits 30 minutes before the same launcher is tried again. Applies from each " +
+				"conversation's next message",
+			Value: "true or false",
+		},
 		"assistant.claude_interactive": {
 			Title: "Run Claude chats in interactive Claude Code",
 			About: "off (the default): Claude assistant conversations run Claude Code in print mode (claude -p), as always. on: they run " +
@@ -1039,6 +1048,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.chat_reply_relay_muted_chats":        "title_chat_reply_relay_muted_chats",
 	"assistant.interject_background":                "title_interject_background",
 	"assistant.claude_interactive":                  "title_claude_interactive",
+	"assistant.follow_defaults_across_agents":       "title_follow_defaults_across_agents",
 	"assistant.agent_tasks":                         "title_agent_tasks",
 	"assistant.wait_until":                          "title_wait_until",
 	"assistant.space_local_review_enabled":          "title_space_local_review",

@@ -157,6 +157,7 @@ func (s *Service) putSupervisionInstructions(ctx context.Context, machine, id st
 	} else {
 		delete(p, "supervision_role")
 	}
+	putDirectLeader(p, wireRole == assistantwire.SupervisionRoleLeader && s.leaderDirectOn(ctx, id))
 	// A tone card rides style_instructions (docs/assistant/tone-cards.md), never the caller's: left out (the node keeps what
 	// it has) on a node that cannot take it and wherever toneSessionBlock cannot tell; "" clears one where none applies.
 	delete(p, "style_instructions")
@@ -202,4 +203,15 @@ func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p ma
 		}
 	}
 	return tc.SessionBlock(ctx, v)
+}
+
+// putDirectLeader tells the node that a leader takes the direct launch (leaderDirectOn), the same decision its
+// per-turn context follows; any caller's value is overwritten. Without it (an older manager included) a leader keeps the
+// standard launch.
+func putDirectLeader(p map[string]any, on bool) {
+	if on {
+		p["direct_leader"] = true
+	} else {
+		delete(p, "direct_leader")
+	}
 }
