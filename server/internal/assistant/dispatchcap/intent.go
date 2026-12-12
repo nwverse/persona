@@ -63,7 +63,7 @@ func Covers(ceiling, requested string) bool {
 // silently become an ordinary writable start.
 func PlanRuntimeSupported(runtime string) bool {
 	switch strings.ToLower(strings.TrimSpace(runtime)) {
-	case "claude", "codex", "opencode":
+	case "claude", "codex":
 		return true
 	default:
 		return false

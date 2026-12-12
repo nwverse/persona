@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -240,7 +241,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if codex && execution.SecretTicket != "" { // Codex would start without the values (secretenv.go)
 		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
 	}
-	if mode == "plan" || (codex && codexModeIsReadOnly(mode)) {
+	if mode == "plan" || execution.EnforceReadonly || (codex && codexModeIsReadOnly(mode)) {
 		if codex && kind != traexAgent {
 			if argv, err = n.codexReadonlyArgs(launcher, argv, mode); err != nil {
 				return nil, err
@@ -468,8 +469,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		effectiveMode = n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
 	}
 	planThen := planThenOf(effectiveMode, execution.PlanThen)
-	if effectiveMode == "plan" {
-		n.prepareProjectPlansDirectory(cwd)
+	if effectiveMode == "plan" && !execution.EnforceReadonly {
+		readonlyguard.PrepareProjectPlansDirectory(cwd, n.logf)
 	}
 	lineSpec.Mode = effectiveMode
 	line := n.claudeCommandLine(lineSpec, args+modeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)

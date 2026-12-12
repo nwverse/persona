@@ -73,9 +73,9 @@ func (f *Facts) addRuntimeFor(cap proto.RuntimeCapability, snap assistantwire.La
 	case "codex":
 		fast = launch.FastSpeedUltrafast()
 	}
-	// Claude Code and Codex have the hook/sandbox enforcement used by dispatch readonly starts; the documented
-	// prompt-only work agents do not. Other runtimes keep their existing declaration here and may still be refused
-	// by the node's own start-time readonly argument checks.
+	// Claude Code, Codex, and Cursor have hook/sandbox or native plan-mode enforcement for dispatch readonly starts;
+	// prompt-only work agents (agy, pi, etc.) do not. Other runtimes keep their existing declaration here and may still
+	// be refused by the node's own start-time readonly argument checks.
 	ro := launch.ReadonlyEnforced()
 	if rt.Wire() == "agy" || (proto.IsWorkAgentType(rt.Wire()) && rt.Wire() != "cursor") {
 		ro = launch.ReadonlyPromptOnly()

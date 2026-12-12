@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -80,7 +81,7 @@ type claudeLaunch = agentLaunch
 // quoting with q.
 func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) string) string {
 	if spec.Mode == "plan" {
-		spec.Settings = n.projectPlansSettings(spec.Settings)
+		spec.Settings = readonlyguard.MergeProjectPlansSettings(spec.Settings, n.logf)
 	}
 	if runtime.GOOS == "windows" {
 		q = powerShellQuote

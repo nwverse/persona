@@ -109,12 +109,12 @@ func TestPlanEchoAndRuntimeSupport(t *testing.T) {
 	if got := Echo("readonly", "plan"); got != " [capability=readonly, permission_mode=plan]" {
 		t.Fatalf("readonly plan echo = %q", got)
 	}
-	for _, rt := range []string{"claude", "codex", "opencode"} {
+	for _, rt := range []string{"claude", "codex"} {
 		if !PlanRuntimeSupported(rt) {
 			t.Errorf("%s should support a plan phase", rt)
 		}
 	}
-	for _, rt := range []string{"agy", "pi", "cursor", "traex", "omp"} {
+	for _, rt := range []string{"agy", "pi", "cursor", "opencode", "traex", "omp"} {
 		if PlanRuntimeSupported(rt) {
 			t.Errorf("%s must fail closed for capability=plan", rt)
 		}

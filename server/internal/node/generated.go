@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/readonlyguard"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -48,21 +49,9 @@ func hookSettingsForOS(goos, bin, dir string, assistant bool) map[string]any {
 	}
 	notify := map[string]any{"hooks": []any{hook(10)}}
 	postQuestion := map[string]any{"matcher": "AskUserQuestion", "hooks": notify["hooks"]}
-	// Every Bash call reaches the node, not only commands mentioning Cua/op: a readonly dispatch decides before the
-	// CLI can skip PermissionRequest (Y1). Non-readonly sessions take the existing fast path and return at once. The
-	// other mutating built-ins are registered for the same pre-execution guard when the session is readonly.
-	pre := []any{
-		blocking("AskUserQuestion"),
-		blocking("Bash"),
-		blocking(dispatchReadonlyToolMatcher),
-	}
-
+	// Route every Bash call and mutating built-ins through PreToolUse for readonly pre-execution enforcement (Y1).
+	pre := []any{blocking("AskUserQuestion"), blocking("Bash"), blocking(readonlyguard.ToolMatcher)}
 	if goos == "darwin" {
-		// An Agent's own Cua Driver never operates System Settings or a permission prompt (cua_gate.go, #4349), and its
-		// own `op` calls never ask 1Password for a per-process approval nobody may be able to answer (op_gate.go,
-		// #17679): its MCP tools, and Bash commands running cua-driver or op. Decided at once, so a short timeout. The
-		// assistant's Bash hook above takes its commands to the gates too; every Agent's Bash now reaches the node for
-		// the readonly pre-execution check as well.
 		quick := func(matcher, command string) map[string]any {
 			h := hook(60)
 			h["command"] = command

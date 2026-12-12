@@ -131,11 +131,8 @@ type sessionState struct {
 	// an explicit one outranks the manager's current default, while other agents always retain their legacy AppMode
 	// precedence.
 	// PlanThen: the mode this session, started in plan mode, goes on in once its plan is approved (planthen.go).
-	PlanThen string `json:"plan_then,omitempty"`
-	// DispatchReadonly is the hub-resolved capability of the party that started this Agent. Unlike AppMode it is not a
-	// UI mode and never relaxes when the CLI is in bypassPermissions; the PreToolUse hook enforces it until the session
-	// ends. Resume and launcher/engine switches carry it forward.
-	DispatchReadonly bool   `json:"dispatch_readonly,omitempty"`
+	PlanThen         string `json:"plan_then,omitempty"`
+	DispatchReadonly bool   `json:"dispatch_readonly,omitempty"` // hub-resolved readonly capability; survives resume/switch
 	AppMode          string `json:"app_mode,omitempty"`
 	AppModeExplicit  bool   `json:"app_mode_explicit,omitempty"`
 	AppModeAt        int64  `json:"app_mode_at,omitempty"`

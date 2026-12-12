@@ -85,7 +85,7 @@ func TestA2ALaunchStartsAgyOnTheCompanion(t *testing.T) {
 	}
 }
 
-// A launch in plan whose launcher has cannot enforce a read-only dispatch where it would start (agy in a pane while no companion runs
+// A launch in plan whose launcher cannot enforce a read-only dispatch where it would start (agy in a pane while no companion runs
 // it, pi) is refused when a2a_send is called, naming the launchers that can start it read-only: no task is recorded
 // and nothing starts. A launch its caller is attested to start writable goes on, in the pane.
 func TestA2ALaunchRefusesAReadOnlyStartNoPaneHolds(t *testing.T) {
@@ -214,7 +214,8 @@ func TestAgentStartedRetryIsAnsweredAsBefore(t *testing.T) {
 	a2aCtx := devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, "a2a_send", json.RawMessage(a2aRaw), "bypass"))
 	first := startedLaunch(t, a2aCtx, s, st, parent, a2aRaw)
 	dispatch := `{"machine":"box","cwd":"/code/app","prompt":"Review the change.","launcher":"agy","message_id":"d-retry"}`
-	if res := startedCall(ctx, s, parent, "dispatch_start", dispatch); res.IsError {
+	dCtx := devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, "dispatch_start", json.RawMessage(dispatch), "bypass"))
+	if res := startedCall(dCtx, s, parent, "dispatch_start", dispatch); res.IsError {
 		t.Fatalf("dispatch_start: %s", resultText(res))
 	}
 	if hosts := startedHosts(h.fakeHub); !slices.Equal(hosts, []string{proto.HostAgy, proto.HostAgy}) {
@@ -229,7 +230,7 @@ func TestAgentStartedRetryIsAnsweredAsBefore(t *testing.T) {
 	if res.IsError || json.Unmarshal([]byte(resultText(res)), &again) != nil || again.ID != first.ID {
 		t.Fatalf("launch retry: %s", resultText(res))
 	}
-	if res := startedCall(ctx, s, parent, "dispatch_start", dispatch); res.IsError || !strings.Contains(resultText(res), "Task ") {
+	if res := startedCall(dCtx, s, parent, "dispatch_start", dispatch); res.IsError || !strings.Contains(resultText(res), "Task ") {
 		t.Fatalf("dispatch retry: %s", resultText(res))
 	}
 	refused := `{"machine_id":"box","cwd":"/code/app","launcher":"agy","message_id":"m-refused","text":"Review the change."}`
@@ -270,8 +271,8 @@ func TestDispatchStartTakesTheAgentStartHost(t *testing.T) {
 				h.refuseHost = map[string]error{proto.HostAgy: companionAwayErr}
 				h.mu.Unlock()
 			}
-			res := startedCall(ctx, s, parent, "dispatch_start",
-				`{"machine":"box","cwd":"/code/app","prompt":"Fix the build.","launcher":"agy","message_id":"d-agy"}`)
+			raw := `{"machine":"box","cwd":"/code/app","prompt":"Fix the build.","launcher":"agy","message_id":"d-agy"}`
+			res := startedCall(devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, "dispatch_start", json.RawMessage(raw), "bypass")), s, parent, "dispatch_start", raw)
 			if res.IsError {
 				t.Fatalf("dispatch_start: %s", resultText(res))
 			}

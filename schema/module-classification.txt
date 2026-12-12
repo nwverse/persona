@@ -573,6 +573,7 @@ go server/internal/node/larkgateport core
 go server/internal/node/machdiag core
 go server/internal/node/managedworkspace core
 go server/internal/node/nodekit core
+go server/internal/node/readonlyguard core
 go server/internal/node/screenport core
 go server/internal/node/transcripttail core
 go server/internal/nodeclient core

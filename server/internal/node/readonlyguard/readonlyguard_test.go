@@ -1,28 +1,18 @@
-package node
+package readonlyguard
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
-func TestDispatchReadonlyPreToolExecutionGuard(t *testing.T) {
-	n := codexTestNode(t)
-	const sid = "readonly-dispatch-1"
-	n.state.put(sid, sessionState{Launcher: "claude", Cwd: "/work/repo", DispatchReadonly: true})
-	check := func(tool, command string, wantBlocked bool) {
+func TestShouldDenyMatrix(t *testing.T) {
+	check := func(tool, command string, want bool) {
 		t.Helper()
 		raw, _ := json.Marshal(map[string]any{"command": command})
-		in := hookInput{HookEventName: "PreToolUse", SessionID: sid, ToolName: tool, Cwd: "/work/repo", ToolInput: raw}
-		decision, blocked := n.dispatchReadonlyDecision(context.Background(), in)
-		if blocked != wantBlocked {
-			t.Fatalf("%s %q blocked = %v, want %v (decision=%v)", tool, command, blocked, wantBlocked, decision)
-		}
-		if blocked && decision == nil {
-			t.Fatalf("%s refusal returned no hook decision", tool)
+		if got := ShouldDeny(tool, raw, "/work/repo"); got != want {
+			t.Fatalf("ShouldDeny(%q, %q) = %v, want %v", tool, command, got, want)
 		}
 	}
 	check("Bash", "echo x > /work/repo/out.txt", true)
@@ -30,21 +20,11 @@ func TestDispatchReadonlyPreToolExecutionGuard(t *testing.T) {
 	check("Bash", "git status", false)
 	check("Write", "", true)
 	check("Edit", "", true)
+	check("MultiEdit", "", true)
+	check("NotebookEdit", "", true)
 	check("PowerShell", "Get-ChildItem", true)
 	check("ExitPlanMode", "", true)
 	check("Read", "", false)
-
-	n.state.update(sid, func(v *sessionState) bool { v.DispatchReadonly = false; return true })
-	check("Bash", "echo x > /work/repo/out.txt", false)
-
-	settings := hookSettingsForOS("linux", "/usr/bin/persona", "", false)
-	raw, err := json.Marshal(settings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(raw), `"matcher":"PowerShell|Write|Edit|MultiEdit|NotebookEdit|ExitPlanMode"`) {
-		t.Fatalf("mutating-tool matcher does not include ExitPlanMode: %s", raw)
-	}
 }
 
 func TestProjectPlansSettingsMergesWithoutTouchingUserFile(t *testing.T) {
@@ -54,8 +34,7 @@ func TestProjectPlansSettingsMergesWithoutTouchingUserFile(t *testing.T) {
 	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var n *Node
-	merged := n.projectPlansSettings(path)
+	merged := MergeProjectPlansSettings(path, nil)
 	var got map[string]any
 	if err := json.Unmarshal([]byte(merged), &got); err != nil {
 		t.Fatalf("merged settings are not JSON: %v", err)
@@ -66,16 +45,15 @@ func TestProjectPlansSettingsMergesWithoutTouchingUserFile(t *testing.T) {
 	if raw, err := os.ReadFile(path); err != nil || string(raw) != string(original) {
 		t.Fatalf("source settings file changed: %q %v", raw, err)
 	}
-	inline := n.projectPlansSettings(`{"model":"inline"}`)
+	inline := MergeProjectPlansSettings(`{"model":"inline"}`, nil)
 	if err := json.Unmarshal([]byte(inline), &got); err != nil || got["plansDirectory"] != ".persona/plans" || got["model"] != "inline" {
 		t.Fatalf("inline merge = %q, %v", inline, err)
 	}
 }
 
 func TestPrepareProjectPlansDirectoryIgnoresPlanFiles(t *testing.T) {
-	n := codexTestNode(t)
 	cwd := t.TempDir()
-	n.prepareProjectPlansDirectory(cwd)
+	PrepareProjectPlansDirectory(cwd, nil)
 	raw, err := os.ReadFile(filepath.Join(cwd, ".persona", "plans", ".gitignore"))
 	if err != nil || string(raw) != "*\n" {
 		t.Fatalf("plans .gitignore = %q, %v", raw, err)
@@ -83,12 +61,16 @@ func TestPrepareProjectPlansDirectoryIgnoresPlanFiles(t *testing.T) {
 }
 
 func TestCapabilityPlanThenIsANodePermissionMode(t *testing.T) {
+	allowed := []string{"default", "acceptEdits", "plan", "auto", "bypassPermissions"}
 	for _, mode := range []string{"default", "acceptEdits", "auto"} {
-		if got := planThenOf("plan", mode); got != mode {
-			t.Fatalf("planThenOf(plan,%q) = %q", mode, got)
+		if got := PlanThenOf("plan", mode, allowed); got != mode {
+			t.Fatalf("PlanThenOf(plan,%q) = %q", mode, got)
 		}
 	}
-	if got := planThenOf("plan", "workspace"); got != "" {
+	if got := PlanThenOf("plan", "workspace", allowed); got != "" {
 		t.Fatalf("workspace ladder word must not become a node mode: %q", got)
+	}
+	if got := PlanThenFlags("plan", "bypassPermissions", allowed); got != " --allow-dangerously-skip-permissions" {
+		t.Fatalf("PlanThenFlags(plan, bypassPermissions) = %q", got)
 	}
 }
