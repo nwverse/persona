@@ -160,6 +160,7 @@ go server/internal/assistant/delivered core
 go server/internal/assistant/devicelist core
 go server/internal/assistant/devupdate core
 go server/internal/assistant/dispatchcap core
+go server/internal/assistant/dispatchguard core
 go server/internal/assistant/dispatchlimit core
 go server/internal/assistant/dispatchmatch core
 go server/internal/assistant/donealert core
@@ -280,6 +281,7 @@ go server/internal/assistant/outboundvoice core
 go server/internal/assistant/ownerwords/pasted core
 go server/internal/assistant/pageroutine core
 go server/internal/assistant/parkconsent core
+go server/internal/assistant/parkwatch core
 go server/internal/assistant/phonetools core
 # Ranks the computers for every Agent start (automatic placement, the machines list); only the assistant core calls it.
 go server/internal/assistant/placement core
@@ -441,6 +443,7 @@ go server/internal/cliwire core
 go server/internal/claudeplugin core
 go server/internal/clitext core
 go server/internal/closeout core
+go server/internal/codexwake core
 go server/internal/collabwire core
 go server/internal/collab core
 go server/internal/compat core
