@@ -24,7 +24,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["appearance", { category: "appearance" }, [
     "appearance", "theme", "surface-style", "theme-color", "extension-theme", "typography", "text-size", "tray-height", "font",
     "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "phone-nav", "turn-loading",
-    "turn-loading-icon", "turn-loading-surface", "conversation-topics-bar", "nav-rail-side",
+    "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side",
   ]],
   ["persona", { category: "automation" }, [
     "inbox-twin", "routines", "watches", "park-watch-auto-approve", "quiet-tasks", "background-folded", "follow-up-behavior", "relay-replies",
