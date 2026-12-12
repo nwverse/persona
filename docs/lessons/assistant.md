@@ -1,5 +1,9 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- Keep pending worker reports across reconnects without changing the worker’s permissions (#30130). A missing reply
+  can follow a successful write. Reuse the same report identity for the entry and the retry, and describe a queued
+  report as pending until it has confirmation.
+
 - Owner presence is a recovery trigger for a missing card. Check both the task's decision ledger and the fleet's
   pending deliveries. A worker's wait or completion judgment must recheck the decision under the ledger write lock.
   Recheck queued stuck reminders against current owner verification before letting them wake a supervisor.
@@ -961,6 +965,14 @@ tied a transcript line to its id, so the owner sent it again; a send in doubt no
 after it (`inDoubt` in `web/src/lib/outbox.ts`; `isEcho` in `web/src/lib/echo.ts` allows 5 s for the clocks, not
 `CLOCK_SLACK_MS`); one whose copy arrived before the answer did was already settled while it went (`flight.echoed()`
 in ChatView). A refusal never settles by words.
+
+## A failed input can leave an idle recipient waiting (#30212)
+
+A prepared segment needs the public conversation's role and launch settings before its first input.
+Compare the effective launch environment when deciding whether to reuse it. A writer refusal can
+end delivery before a turn starts, so no turn-end event will wake queued relays. Release only the
+matching unstarted owner turn and recheck the normal delivery gates. The retained failure belongs
+to the owner's recovery history. Only waiting logical inputs count as current work.
 
 ## A node's error keeps only its words past the bus, and a call can fail after the node did it (2026-11-19, #10465)
 
