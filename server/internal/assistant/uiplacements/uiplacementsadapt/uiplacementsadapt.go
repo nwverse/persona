@@ -57,6 +57,12 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	if d.err != nil {
 		return Record{Rejection: &assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation}}, nil
 	}
+	if current.EntryPresentation {
+		layout, err = row.Value().prepareMoves(layout, rec, request.Operations)
+		if err != nil {
+			return Record{}, err
+		}
+	}
 	result, failure := outcome.Unpack(uiplacements.Decide(layout, rec, batch, fresh))
 	if failure != nil {
 		return Record{Rejection: rejection(failure)}, nil

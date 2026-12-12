@@ -299,9 +299,15 @@ func TestComposerScopedStatusFollowsInheritedBindings(t *testing.T) {
 	}
 	check()
 	variant := assistantwire.UIPlacementEntryVariantID("percent")
-	client.patch(t, presentationPath, "first", http.StatusOK, assistantwire.UIPlacementOp{Op: "set_entry_variant", EntryVariant: &variant,
+	edited := client.patch(t, presentationPath, "first", http.StatusOK, assistantwire.UIPlacementOp{Op: "set_entry_variant", EntryVariant: &variant,
 		Target: &assistantwire.UIPlacementTarget{Scope: "web:regular", RegionID: actionsRegion, ID: meterID}})
 	check()
+	client.patch(t, presentationPath, edited.Revision, http.StatusOK, assistantwire.UIPlacementOp{Op: "move_before", BeforeID: sourceID,
+		Target: &assistantwire.UIPlacementTarget{Scope: "web:regular", RegionID: actionsRegion, ID: modelID}})
+	want := []string{quotaID + "=pinned", modelID + "=pinned", sourceID + "=pinned", meterID + "=pinned"}
+	if got := placementsOn(client.get(t, presentationPath).Effective, "web:regular", actionsRegion, "web"); !slices.Equal(got, want) {
+		t.Fatalf("first drag changed the relative order of unmoved entries: %v, want %v", got, want)
+	}
 }
 
 // Reduced from a row edited by the pre-presentation Manager (59ba047e70). It changed visibility and

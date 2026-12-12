@@ -4,7 +4,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/settingshape"
 )
 
@@ -87,34 +89,83 @@ func (row storedLayout) effectiveComposer(buckets []assistantwire.UIPlacementBuc
 		legacyComposer(buckets)
 		return
 	}
-	interleaved := make(map[assistantwire.UIPlacementScope]bool)
+	for _, bucket := range buckets {
+		if bucket.RegionID == composerActions {
+			row.arrangeComposer(bucket)
+		}
+	}
+}
+
+func (row storedLayout) arrangeComposer(bucket assistantwire.UIPlacementBucket) bool {
+	_, formFactor, _ := strings.Cut(bucket.Scope.String(), ":")
 	for _, sheet := range [][]settingshape.Preserving[storedBucket]{row.Baseline, row.Overrides} {
 		for _, item := range sheet {
-			bucket := item.Value()
-			if bucket.RegionID == composerActions && len(bucket.StatusPositions) != 0 {
-				interleaved[bucket.Scope] = true
+			layer := item.Value()
+			if layer.RegionID == composerActions && len(layer.StatusPositions) != 0 &&
+				(layer.Scope == "global" || layer.Scope == bucket.Scope || layer.Scope.String() == formFactor) {
+				return false
 			}
 		}
 	}
 	status := row.statusIDs()
-	for _, bucket := range buckets {
-		if bucket.RegionID != composerActions {
-			continue
+	compare := func(left, right assistantwire.UIPlacementEntry) int {
+		if status[left.ID] == status[right.ID] {
+			return 0
 		}
-		_, formFactor, _ := strings.Cut(bucket.Scope.String(), ":")
-		if interleaved["global"] || interleaved[bucket.Scope] || interleaved[assistantwire.UIPlacementScope(formFactor)] {
-			continue
+		if status[left.ID] {
+			return -1
 		}
-		slices.SortStableFunc(bucket.Entries, func(left, right assistantwire.UIPlacementEntry) int {
-			if status[left.ID] == status[right.ID] {
-				return 0
-			}
-			if status[left.ID] {
-				return -1
-			}
-			return 1
-		})
+		return 1
 	}
+	if slices.IsSortedFunc(bucket.Entries, compare) {
+		return false
+	}
+	slices.SortStableFunc(bucket.Entries, compare)
+	return true
+}
+
+// A move writes the full order for its scope. Seed that decision with the same inherited order the
+// user saw, once per moved scope. A read, a leaf edit or a rejected batch never freezes this order.
+func (row storedLayout) prepareMoves(layout uiplacements.Layout, rec uiplacements.Recommendation, operations []assistantwire.UIPlacementOp) (uiplacements.Layout, error) {
+	seen := make(map[assistantwire.UIPlacementScope]bool)
+	var view assistantwire.UIPlacementLayout
+	for _, operation := range operations {
+		target := operation.Target
+		if operation.Op != assistantwire.UIPlacementOpMoveBefore || target == nil || target.RegionID != composerActions || seen[target.Scope] {
+			continue
+		}
+		seen[target.Scope] = true
+		projected, failure := outcome.Unpack(uiplacements.Project(layout, rec, uiplacements.ParseScope(target.Scope.String())))
+		if failure != nil {
+			continue
+		}
+		var order []assistantwire.UIPlacementID
+		for _, bucket := range sheetToWire(projected) {
+			if bucket.RegionID == composerActions && row.arrangeComposer(bucket) {
+				for _, entry := range bucket.Entries {
+					order = append(order, entry.ID)
+				}
+			}
+		}
+		if len(order) == 0 {
+			continue
+		}
+		if view.Revision == "" {
+			view = row.layout(true)
+		}
+		index := slices.IndexFunc(view.Overrides, func(bucket assistantwire.UIPlacementBucket) bool {
+			return bucket.Scope == target.Scope && bucket.RegionID == composerActions
+		})
+		if index < 0 {
+			index = len(view.Overrides)
+			view.Overrides = append(view.Overrides, assistantwire.UIPlacementBucket{Scope: target.Scope, RegionID: composerActions})
+		}
+		view.Overrides[index].Order = order
+	}
+	if view.Revision == "" {
+		return layout, nil
+	}
+	return restore(view)
 }
 
 func (row storedLayout) statusIDs() map[assistantwire.UIPlacementID]bool {
