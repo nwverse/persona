@@ -44,6 +44,8 @@ GO_TARGET = re.compile(
 # Automatic adoption must prove ancestry within this bounded history window.
 # Older/divergent installations can still explicitly choose a manual update.
 HISTORY_LIMIT = 1024
+BUILD_PATHS = ("web", "browser-extension", "server", "sdk/go", "integrations", "scripts",
+               "schema/extension", "schema/configuration", "spec/fixtures")
 PROGRESS_INTERVAL = 0.75
 
 
@@ -164,6 +166,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("assistant-bin/", "excluded", False, False, "assistant_bin", "Generated Node launcher shims for the Assistant."),
     RuntimePathSpec("assistant-bins/", "excluded", False, False, "assistant_bins", "Generated per-launcher variants of Assistant shims."),
     RuntimePathSpec("launcher-settings/", "excluded", False, False, "generated_launcher_settings", "Merged launcher settings are regenerated on launch by the Node."),
+    RuntimePathSpec("agy-profiles/", "excluded", False, False, "node_agy_profiles", "Private Node Antigravity profiles and OAuth credentials remain local across Hub upgrades."),
     RuntimePathSpec("model-settings.key", "excluded", False, False, "node_model_settings_key", "Node-local signing key for generated launcher settings."),
     RuntimePathSpec("agent-plugin/", "excluded", False, False, "agent_plugin", "Generated Agent skill and hook package belongs to the Node."),
     RuntimePathSpec("agent-rules.md", "excluded", False, False, "node_agent_rules", "Optional instructions for Agent dispatch are configured on the Node."),
@@ -386,6 +389,15 @@ def stream_digest(stream, on_read=None):
     return h.hexdigest()
 
 
+def compress_program(source, archive):
+    checksum = hashlib.sha256()
+    with gzip.open(archive, "wb", compresslevel=zlib.Z_BEST_SPEED) as dst:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            checksum.update(chunk)
+            dst.write(chunk)
+    return checksum.hexdigest()
+
+
 def write_json(path, value):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, indent=2)
@@ -469,27 +481,72 @@ def binary_name(program, platform):
     return program + "-" + platform + suffix
 
 
+def checkout_candidate(cache, source, commit):
+    git = ["git", "--git-dir", str(cache)]
+    run([*git, "config", "remote.origin.url", REPOSITORY])
+    run([*git, "fetch", f"--depth={HISTORY_LIMIT}", "--filter=blob:none", "--no-tags",
+         "origin", f"+{commit}:refs/heads/candidate"])
+    run([*git, "worktree", "prune", "--expire=now"])
+    run([*git, "worktree", "add", "--detach", "--no-checkout", str(source), commit])
+    # Older Git needs init for cone mode and leaves the cache's core.bare in the shared
+    # config when it enables per-worktree settings. Override it only for this checkout.
+    run(["git", "--work-tree=.", "sparse-checkout", "init", "--cone"], source)
+    run(["git", "config", "--worktree", "core.bare", "false"], source)
+    run(["git", "sparse-checkout", "set", *BUILD_PATHS], source)
+    run(["git", "checkout", "--detach", commit], source)
+    return run(["git", "rev-list", f"--max-count={HISTORY_LIMIT}", commit], source, output=True).splitlines()
+
+
+def prepare_source(root, commit):
+    cache, source = root.parent / "repo-cache.git", root / "source"
+    if cache.is_symlink() or cache.is_file():
+        cache.unlink()
+    if cache.exists():
+        try:
+            if run(["git", "--git-dir", str(cache), "rev-parse", "--is-bare-repository"], output=True).strip() == "true":
+                return checkout_candidate(cache, source, commit)
+        except subprocess.CalledProcessError:
+            if source.exists():
+                shutil.rmtree(source)
+        shutil.rmtree(cache)
+    run(["git", "init", "--quiet", "--bare", str(cache)])
+    return checkout_candidate(cache, source, commit)
+
+
+def lower_priority():
+    nice = getattr(os, "nice", None)
+    if nice is not None:
+        with contextlib.suppress(OSError):
+            nice(10)
+
+
 def build(request, progress=None):
+    lower_priority()
     progress = progress or Progress("building")
     progress.step("fetch")
-    selected = request["candidate"]
-    if not re.fullmatch(r"[a-f0-9]{40}", selected["commit"]):
+    commit = request["candidate"]["commit"]
+    if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("development build requires a full commit")
     root = Path(request["work"])
+    with (root.parent / "repo-cache.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ancestors = prepare_source(root, commit)
+        artifacts = build_artifacts(request, progress)
+    return {"ancestors": ancestors, "artifacts": str(artifacts)}
+
+
+def build_artifacts(request, progress):
+    root, selected = Path(request["work"]), request["candidate"]
     source, artifacts = root / "source", root / "artifacts"
-    source.mkdir()
     artifacts.mkdir()
-    run(["git", "init", "--quiet", str(source)])
-    run(["git", "-C", str(source), "remote", "add", "origin", REPOSITORY])
-    # Fetch the captured object, never a moving branch head; detached checkout only.
-    run(["git", "-C", str(source), "fetch", f"--depth={HISTORY_LIMIT}", "--filter=blob:none", "--no-tags", "origin", selected["commit"]])
-    run(["git", "-C", str(source), "checkout", "--detach", selected["commit"]])
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", CGO_ENABLED="0")
+    privacy_env = dict(env, GIT_INDEX_FILE=str(root / "build-inputs.index"))
+    run(["git", "add", "--force", "."], source, privacy_env)
     web, server = source / "web", source / "server"
     progress.step("npm_install")
     run(["npm", "ci", "--no-audit", "--no-fund"], web, env)
     progress.step("web_build")
-    run(["npm", "run", "build:development"], web, env)
+    run(["npm", "run", "build:development"], web, privacy_env)
     shutil.copytree(web / "dist", server / "internal/hub/webdist", dirs_exist_ok=True)
     progress.step("runtime_packages")
     run(["go", "run", "./internal/webasset/precompress", "internal/hub/webdist"], server, env)
@@ -508,9 +565,12 @@ def build(request, progress=None):
         raise ValueError("unsupported Hub platform")
     dist = run(["go", "tool", "dist", "list"], server, env, output=True)
     available = {p.replace("/", "-") for p in dist.splitlines() if re.fullmatch(r"[a-z0-9]+/[a-z0-9]+", p)}
+    managers = set(request.get("manager_platforms", ())) | {request["platform"]}
     targets = []
-    for platform in sorted((set(request["platforms"]) | {request["platform"]}) & available):
-        programs = ["personad", "persona-node", "persona-manager"]
+    for platform in sorted((set(request["platforms"]) | managers) & available):
+        programs = ["personad", "persona-node"]
+        if platform in managers:
+            programs.append("persona-manager")
         if platform == request["platform"]:
             programs.append("persona-hub")
         targets.extend((program, platform) for program in programs)
@@ -541,10 +601,10 @@ def build(request, progress=None):
             run([sys.executable, str(root / "macsign.py"), "binary", str(binary), str(installed),
                  str(runtime), program, "--fallback", str(hub)])
         archive = artifacts / (binary.name + ".gz")
-        with binary.open("rb") as src, gzip.open(archive, "wb") as dst:
-            shutil.copyfileobj(src, dst)
+        with binary.open("rb") as src:
+            native = compress_program(src, archive)
         entry = {"name": archive.name, "size": archive.stat().st_size,
-                 "sha256": digest(archive), "binary_sha256": digest(binary)}
+                 "sha256": digest(archive), "binary_sha256": native}
         if program == "personad":
             manifest["files"][platform] = entry
         elif program == "persona-node":
@@ -559,8 +619,7 @@ def build(request, progress=None):
     for field in ("protocol", "min_client_protocol", "min_app_build", "hub_preflight"):
         manifest[field] = declaration[field]
     write_json(artifacts / "manifest.json", manifest)
-    ancestors = run(["git", "rev-list", f"--max-count={HISTORY_LIMIT}", selected["commit"]], source, output=True).splitlines()
-    return {"ancestors": ancestors, "artifacts": str(artifacts)}
+    return artifacts
 
 
 def native_digest(path):
@@ -1533,7 +1592,7 @@ def archive_history(scope, excluded, target, progress):
     by_name = {}
     links = {}
     root_paths = {f"root-{i}": str(root).rstrip("/") + "/" for i, root in enumerate(scope.roots)}
-    with tarfile.open(target, "w:gz", dereference=False, copybufsize=1024 * 1024) as archive:
+    with tarfile.open(target, "w:gz", compresslevel=zlib.Z_BEST_SPEED, dereference=False, copybufsize=1024 * 1024) as archive:
         for path, name, _ in history_entries(scope, excluded, declared):
             info = archive.gettarinfo(str(path), name)
             if info is None:
@@ -1697,12 +1756,7 @@ def archive_programs(sources, temporary, manifest):
         else:
             if compare_host:
                 source.seek(0)
-            with gzip.open(artifact, "wb") as dst:
-                checksum = hashlib.sha256()
-                for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                    checksum.update(chunk)
-                    dst.write(chunk)
-                native = checksum.hexdigest()
+            native = compress_program(source, artifact)
             manifest["files"][artifact.name] = digest(artifact)
         if program_stamp(source) != stamp:
             raise ValueError("installed program changed during backup")
@@ -1809,6 +1863,7 @@ def snapshot(request, progress=None):
                         sync_dir(store)
                     if cancelled and snapshot_error is None:
                         raise InterruptedError()
+            lower_priority()
             progress.step("archive_programs")
             archive_programs(sources, temporary, manifest)
             handles.close()
