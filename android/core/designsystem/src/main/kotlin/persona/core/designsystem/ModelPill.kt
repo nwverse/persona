@@ -85,8 +85,9 @@ fun ComposerModelPillSlot(
             }
         }
         else -> BoxWithConstraints(modifier, contentAlignment = Alignment.CenterEnd) {
-            val useCompact = PersonaTheme.style == AppStyle.Glass && ModelPillWidth.of(composerDp) == ModelPillWidth.Compact
             ModelPillWidth.forToolbar(composerDp, maxWidth)?.let { width ->
+                val useCompact = PersonaTheme.style == AppStyle.Glass &&
+                    (ModelPillWidth.of(composerDp) == ModelPillWidth.Compact || width == ModelPillWidth.AgentComposer)
                 content(if (useCompact) ModelPillWidth.Compact else width)
             }
         }
