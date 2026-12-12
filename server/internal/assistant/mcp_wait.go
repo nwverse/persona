@@ -31,53 +31,56 @@ type mcpWaitReporter struct {
 
 type mcpWaitContextKey struct{}
 
-type mcpWaitNotifier interface {
-	Notify(devicewire.NodeEvent)
+// mcpWaitCalls is the registry of live opted-in mcp.call requests, by their validated call id. Its zero value is ready
+// to use.
+type mcpWaitCalls struct {
+	mu sync.Mutex
+	m  map[string]*mcpWaitReporter
 }
 
-// mcpWaitContext opts in only a request that carries a valid UUID from a node whose hub advertised the feature. The
-// manager records the origin itself: a later computer.elicit can only join this live call, never choose its machine.
-// A duplicate live id or a devices implementation without Notify keeps the unknown fallback.
-func (s *Service) mcpWaitContext(ctx context.Context, machine, callID string, enabled bool) context.Context {
-	notifier, ok := s.physicalDevices().(mcpWaitNotifier)
-	if !enabled || !proto.ValidMCPWaitCallID(callID) || !ok {
+// open opts in only a request that carries a valid UUID from a node whose hub advertised the feature, reporting through
+// notify (the devices' Notify). The manager records the origin itself: a later computer.elicit can only join this live
+// call, never choose its machine. A duplicate live id or no notify (a devices implementation without Notify) keeps the
+// unknown fallback.
+func (c *mcpWaitCalls) open(ctx context.Context, notify func(devicewire.NodeEvent), machine, callID string, enabled bool) context.Context {
+	if !enabled || !proto.ValidMCPWaitCallID(callID) || notify == nil {
 		return ctx
 	}
-	r := &mcpWaitReporter{machine: machine, callID: callID, notify: notifier.Notify, base: proto.MCPWaitComputer}
+	r := &mcpWaitReporter{machine: machine, callID: callID, notify: notify, base: proto.MCPWaitComputer}
 	r.mu.Lock()
-	s.mcpWaitMu.Lock()
-	if s.mcpWaits[callID] != nil {
-		s.mcpWaitMu.Unlock()
+	c.mu.Lock()
+	if c.m[callID] != nil {
+		c.mu.Unlock()
 		r.mu.Unlock()
 		return ctx
 	}
-	if s.mcpWaits == nil {
-		s.mcpWaits = map[string]*mcpWaitReporter{}
+	if c.m == nil {
+		c.m = map[string]*mcpWaitReporter{}
 	}
-	s.mcpWaits[callID] = r
-	s.mcpWaitMu.Unlock()
+	c.m[callID] = r
+	c.mu.Unlock()
 	r.publishLocked(r.base)
 	r.mu.Unlock()
 	return withMCPWaitReporter(ctx, r)
 }
 
-// mcpWaitElicitContext joins a nested elicitation to the reporter the manager issued for this call. It deliberately
-// does not publish a new base state or register another call; the outer mcp.call owns the reporter's lifetime.
-func (s *Service) mcpWaitElicitContext(ctx context.Context, callID string) context.Context {
+// join joins a nested elicitation to the reporter the manager issued for this call. It deliberately does not publish a
+// new base state or register another call; the outer mcp.call owns the reporter's lifetime.
+func (c *mcpWaitCalls) join(ctx context.Context, callID string) context.Context {
 	if !proto.ValidMCPWaitCallID(callID) {
 		return ctx
 	}
-	s.mcpWaitMu.Lock()
-	r := s.mcpWaits[callID]
-	s.mcpWaitMu.Unlock()
+	c.mu.Lock()
+	r := c.m[callID]
+	c.mu.Unlock()
 	if r == nil {
 		return ctx
 	}
 	return withMCPWaitReporter(ctx, r)
 }
 
-// endMCPWait removes only the registration owned by this request. A duplicate id could not replace the live entry.
-func (s *Service) endMCPWait(ctx context.Context) {
+// end removes only the registration owned by this request. A duplicate id could not replace the live entry.
+func (c *mcpWaitCalls) end(ctx context.Context) {
 	r := mcpWaitFrom(ctx)
 	if r == nil {
 		return
@@ -85,11 +88,11 @@ func (s *Service) endMCPWait(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.done = true
-	s.mcpWaitMu.Lock()
-	if s.mcpWaits[r.callID] == r {
-		delete(s.mcpWaits, r.callID)
+	c.mu.Lock()
+	if c.m[r.callID] == r {
+		delete(c.m, r.callID)
 	}
-	s.mcpWaitMu.Unlock()
+	c.mu.Unlock()
 }
 
 func mcpWaitFrom(ctx context.Context) *mcpWaitReporter {

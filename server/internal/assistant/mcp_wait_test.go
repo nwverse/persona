@@ -221,9 +221,9 @@ func TestMCPWaitNodeRequestRequiresOptIn(t *testing.T) {
 		t.Fatalf("NodeRequest handled = %v, err = %v", handled, err)
 	}
 	nextMCPWaitEvent(t, events, "10000000-0000-4000-8000-000000000004", proto.MCPWaitComputer)
-	ft.s.mcpWaitMu.Lock()
-	_, stillLive := ft.s.mcpWaits["10000000-0000-4000-8000-000000000004"]
-	ft.s.mcpWaitMu.Unlock()
+	ft.s.mcpWaits.mu.Lock()
+	_, stillLive := ft.s.mcpWaits.m["10000000-0000-4000-8000-000000000004"]
+	ft.s.mcpWaits.mu.Unlock()
 	if stillLive {
 		t.Fatal("the live call registration survived its tool result")
 	}
@@ -346,9 +346,9 @@ func TestMCPWaitEndBlocksHeldElicitReporter(t *testing.T) {
 	resume := pushMCPWait(held, proto.MCPWaitApproval)
 	resume()
 	assertNoMCPWaitEvent(t, events, "a held elicitation reporter published after its outer call returned")
-	ft.s.mcpWaitMu.Lock()
-	_, live := ft.s.mcpWaits[callID]
-	ft.s.mcpWaitMu.Unlock()
+	ft.s.mcpWaits.mu.Lock()
+	_, live := ft.s.mcpWaits.m[callID]
+	ft.s.mcpWaits.mu.Unlock()
 	if live {
 		t.Fatal("the completed call stayed registered")
 	}
