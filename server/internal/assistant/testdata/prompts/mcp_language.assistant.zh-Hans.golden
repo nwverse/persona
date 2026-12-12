@@ -15,20 +15,23 @@
   },
   {
     "name": "ask_user",
-    "description": "Ask multiple-choice questions. Use decision_scope=internal for execution choices or advice. The designated supervisor answers for Assistant. Unanswered internal asks grant no authority. Owner decisions need why_owner or owner_action. With owner_action=personal_unlock, the owner acts in their app. Never ask for passwords or private keys. Owners may type answers. Default wait=true holds, new input withdraws, and queued input can release the turn after two minutes. With wait=false, end without guessing. One receipt reports answer, cancellation, or expiry even after restart. Wait up to two hours or until deadline. Never default outward, spending, personal, or irreversible actions.",
+    "description": "Ask multiple-choice questions. decision_scope=internal is for execution choices; its supervisor answers, and unanswered asks grant no authority. Owner decisions need why_owner or owner_action; personal_unlock means the owner acts in their app. Never ask for credentials. Owners may type answers. wait=true (default) holds; new input withdraws and queued input may release after two minutes; wait=false returns now. Receipts survive restart. Wait up to 2h or until deadline; never default outward, spending, personal or irreversible actions. Task acceptance/visual checks use task_review(needs_user)+visual_evidence; linked output-inspection asks are refused.",
     "input_schema": {
       "type": "object",
       "required": [
         "questions"
       ],
       "properties": {
+        "todo_id": {
+          "type": "string"
+        },
         "decision_scope": {
           "type": "string",
           "enum": [
             "internal",
             "owner"
           ],
-          "description": "Supply decision rights for each call."
+          "description": "Decision rights for this call."
         },
         "why_owner": {
           "type": "string",
@@ -39,7 +42,7 @@
             "visible_to_others",
             "irreversible"
           ],
-          "description": "Owner-only reason. Omit for internal questions."
+          "description": "Owner-only reason; omit for internal."
         },
         "owner_action": {
           "type": "string",
@@ -50,7 +53,7 @@
             "experience_check",
             "spending"
           ],
-          "description": "Owner-only action. Omit for internal questions. No credentials."
+          "description": "Owner-only action; omit for internal. No credentials."
         },
         "wait": {
           "type": "boolean",
@@ -58,15 +61,15 @@
         },
         "deadline": {
           "type": "string",
-          "description": "Duration or RFC 3339, 1 minute to 30 days ahead. Requires reversible and recommend per question."
+          "description": "Duration or RFC 3339, 1 minute–30 days ahead; needs reversible and recommend per question."
         },
         "reversible": {
           "type": "boolean",
-          "description": "Must be true to take the default. False for deletion, external sends, spending, or production changes."
+          "description": "True permits the default; false for deletion, external sends, spending or production changes."
         },
         "context_view": {
           "type": "object",
-          "description": "Read-only UI v14 View (32 KiB max) for tables, metrics, charts, diagrams or formulas. Require plain-text fallback and a self-contained question. No html, pages, inputs, model or actions.",
+          "description": "Read-only UI v14 View (≤32 KiB) for tables, metrics, charts or formulas. Include a plain-text fallback and self-contained question. No html, pages, inputs, model or actions.",
           "required": [
             "fallback"
           ],
@@ -220,7 +223,7 @@
   },
   {
     "name": "schedule_followup",
-    "description": "Wake later; `new_conversation: true`: own chat. Wakes reset hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. `every`: 5m-7d (once; never chain) or 5-field `cron` in user's zone (\u003e=5m; aliases; 0/7=Sun, day OR; check next runs). `until`: no bare clock time.\n\nInherits Main launcher/model/effort; overrides need own chat; permission mode unchanged. `fresh_each_run: true`: new chat/run + state note.\n\nRecurring supervised work: `todo_id` (omit=keep, \"\"=clear; one-shots refuse). From run 2 progress = new answers/tool calls (not waits/repeats), criterion changes or reports; long stalls ask Change approach / Keep waiting even with `push: asked`; `stall_policy: keep_waiting` requires `waiting_kind=external` (\u003c=72h). Recurring (`every`/`cron`/one-off promotion/recurring edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`, server-verified) or audited in `autonomous`; one-offs: no card.",
+    "description": "Wake later; `new_conversation: true`: own chat. Wakes reset hops \u003c=1/10m. `at`: RFC3339 or 30m/2h/1d. `every`: 5m-7d (once; never chain) or 5-field `cron` in user's zone (\u003e=5m; aliases; 0/7=Sun, day OR; check next runs). `until`: no bare clock time.\n\nInherits Main launcher/model/effort; overrides need own chat; permission mode unchanged. `fresh_each_run: true`: new chat/run + state note.\n\nLink with `todo_id` (omit=keep, \"\"=clear). Recurring runs measure progress from run 2 and ask on stalls even with `push: asked`. `stall_policy: keep_waiting` requires `waiting_kind=external` (\u003c=72h). Recurring (`every`/`cron`/promotion/edit) needs a phone card (75s, pending) unless explicitly asked this turn (`user_requested: true`, server-verified) or audited in `autonomous`. One-offs record the linked run without a card.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -1102,7 +1105,7 @@
   },
   {
     "name": "agent_start",
-    "description": "Start a development Agent with a directory and first prompt. Check machines_list. Returns the session ID. A failed launcher check may move the Agent and its home-relative path. The receipt names the machine. Claude-family launchers and Paseo Auto Accept use bypassPermissions. TRAE CLI takes model and effort overrides. Omp takes no effort.\n\nSend to the existing Agent, or replace it using task_plan with continues. Separate work needs distinct_from (todo_id and reason).\n\nPick `runtime`/`channel` (or legacy `launcher`) with optional `model`, `effort`, `speed`, `capability`, or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nFor parallel work, worktree.branch uses the machine engine to create a visible checkout. Never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, and a branch checked out elsewhere is refused.\n\nClaude Code only: `secret_env` maps variable names to secret references (e.g. `op://vault/item/field`), never values. The owner approves before launch; values reach only this Agent on a connected computer. The receipt lists the grant status. Tell the Agent the names, never ask it to print values.\n\nGive `ultracode: true` for a large task: one that spans many files or needs checking from several angles (design, tests, review). Claude Code then runs every substantial step as a multi-agent workflow: slower and costlier: off for small work. Do not write the word \"ultracode\" into the prompt instead. Claude Code 2.1.284+ on a current node only; otherwise it starts without it and the answer says so. Once Claude Code confirms it, agents_list shows `ultracode=on`. In a conversation an organization policy keeps read-only, the call is refused with its reason: do not retry.\n\n`wait_seconds` observes up to 50 seconds after dispatch, appending `Inline observation` JSON: `completed`(this input's `reply`), `question`(pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, with known input/session ids. Observation never answers questions, accepts tasks, resends or cancels work; normal supervision/`task_review` applies. Older nodes may time out rather than return an unrelated reply.",
+    "description": "Start a development Agent with a directory and first prompt. Check machines_list. Returns the session ID. A failed launcher check may move the Agent and its home-relative path. The receipt names the machine. Claude-family launchers and Paseo Auto Accept use bypassPermissions. TRAE CLI takes model and effort overrides. Omp takes no effort.\n\nSend to the existing Agent, or replace it via task_plan `continues`. Separate work needs distinct_from.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nFor parallel work, worktree.branch has the machine engine create a visible checkout; never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, one checked out elsewhere is refused.\n\nClaude Code only: `secret_env` maps variable names to secret references (e.g. `op://vault/item/field`), never values. The owner approves before launch; values reach only this Agent on a connected computer. The receipt lists the grant status. Tell the Agent the names, never ask it to print values.\n\nGive `ultracode: true` for a large task (many files, or checks from several angles: design/tests/review): Claude Code then runs every substantial step as a multi-agent workflow, slower and costlier; off for small work. Never write \"ultracode\" into the prompt instead. Claude Code 2.1.284+ on a current node only; otherwise it starts without it and the answer says so. Once Claude Code confirms, agents_list shows `ultracode=on`. In a conversation an organization policy keeps read-only, the call is refused with its reason: do not retry.\n\n`wait_seconds` observes up to 50s after dispatch, appending `Inline observation` JSON: `completed`(this input's `reply`), `question`(pending `interaction_id`), `timeout/cancelled/unavailable/interrupted/failed`, with known input/session ids. Never answers questions, accepts tasks, resends or cancels work; `task_review` supervision applies. Older nodes may time out rather than return an unrelated reply.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -1136,18 +1139,25 @@
         },
         "pool": {
           "type": "string",
-          "description": "pool id or alias; it picks the computer, and a named machine must be in it"
+          "description": "id or alias; picks the computer; a named machine must be in it"
         },
         "machine": {
           "type": "string",
-          "description": "required unless pool is given"
+          "description": "required without pool"
         },
         "cwd": {
           "type": "string",
-          "description": "absolute path or ~/…; with worktree, a directory of the repository to branch from"
+          "description": "abs path or ~/…; with worktree, a directory of the repo to branch from"
         },
         "prompt": {
           "type": "string"
+        },
+        "agent_notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Rule slugs to include in full"
         },
         "skip_project_memory": {
           "type": "boolean",
@@ -1163,7 +1173,7 @@
         },
         "runtime": {
           "type": "string",
-          "description": "runtime (claude, codex, agy, etc.)"
+          "description": "claude, codex, agy, etc."
         },
         "channel": {
           "type": "string"
@@ -1202,7 +1212,7 @@
         },
         "worktree": {
           "type": "object",
-          "description": "engine-made worktree of cwd's repository",
+          "description": "engine-made worktree of cwd's repo",
           "required": [
             "branch"
           ],
@@ -1215,7 +1225,7 @@
         },
         "tier": {
           "type": "string",
-          "description": "optional preset shortcut; explicit launcher/model/effort/speed override"
+          "description": "preset shortcut; explicit launcher/model/effort/speed override"
         },
         "host": {
           "type": "string",
@@ -2157,7 +2167,7 @@
   },
   {
     "name": "kb_update",
-    "description": "Write settled facts to the KB. Projects: fields below (dirs: `\u003cmachine\u003e:\u003cpath\u003e` links Agents); merge_into folds a duplicate, unmerge reverses it, each alone. Other kinds take annotations (chats/people: communication_style); recordings (phone-owned) only tags, pinned, projects; topics only name, note, aliases, tags. Explicit tags beat automatic ones. remove_* (ids) permanently unlinks that link. At user's word only: parent (\"\" = top level); milestone adds (no id), edits or removes (id, remove); result has undo. project_mode/source_urls: reference-only keeps pointers/aliases, details stay at source; full alone restores detail writes.",
+    "description": "Write KB facts. dirs: `machine:path`. Merge/unmerge alone. Explicit tags win. remove_* unlinks IDs. User only: parent (\"\" = root), milestones, sources, mode. Omit milestone id to add. Reference-only keeps pointers; full restores details.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2180,15 +2190,47 @@
         },
         "id": {
           "type": "string",
-          "description": "id or project name (creates if new)"
+          "description": "ID or project name"
+        },
+        "create": {
+          "type": "boolean",
+          "description": "people/topics by canonical ID"
+        },
+        "stable_identity": {
+          "type": "array",
+          "description": "required to initialize people",
+          "items": {
+            "type": "object",
+            "required": [
+              "kind",
+              "value"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "email",
+                  "phone",
+                  "github",
+                  "telegram",
+                  "lark"
+                ]
+              },
+              "value": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "op_id": {
+          "type": "string",
+          "description": "same payload; omit for merges"
         },
         "merge_into": {
-          "type": "string",
-          "description": "projects: fold into slug or name"
+          "type": "string"
         },
         "unmerge": {
-          "type": "boolean",
-          "description": "projects: undo merge"
+          "type": "boolean"
         },
         "parent": {
           "type": "string"
@@ -2234,15 +2276,14 @@
           "enum": [
             "full",
             "reference-only"
-          ],
-          "description": "user-directed"
+          ]
         },
         "source_urls": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "user-directed; replace; [] clears"
+          "description": "replace; [] clears"
         },
         "status": {
           "type": "string",
@@ -2263,7 +2304,7 @@
         },
         "communication_style": {
           "type": "string",
-          "description": "chats/people: owner tone; \"\" clears"
+          "description": "chats/people; \"\" clears"
         },
         "importance": {
           "type": "string",
@@ -2285,11 +2326,11 @@
         },
         "summary": {
           "type": "string",
-          "description": "replaces summary.md"
+          "description": "replace summary.md"
         },
         "log": {
           "type": "string",
-          "description": "one line appended to project timeline"
+          "description": "append a project timeline entry"
         },
         "aliases": {
           "type": "array",
@@ -2302,7 +2343,7 @@
           "items": {
             "type": "string"
           },
-          "description": "projects: drop wrong or generic aliases"
+          "description": "projects only"
         },
         "chats": {
           "type": "array",
@@ -3269,7 +3310,7 @@
   },
   {
     "name": "task_plan",
-    "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need write mode, readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\n`wait_seconds` observes inline up to 50s after dispatch: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. `task_review` supervision applies. Older nodes time out to avoid a wrong reply. Only immediate one-task dispatches wait.",
+    "description": "Main/lead, readonly, user_requested or preapproved start now. Others and owner steps need 开始. Queued≠started. Edits need readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.\n\nwait_seconds (immediate one-task dispatches only) observes inline ≤50s after dispatch: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends or cancels. task_review supervision applies. Older nodes time out to avoid a wrong reply.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3312,6 +3353,13 @@
                 "type": "string",
                 "description": "goal, bounds, facts"
               },
+              "agent_notes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Rule slugs to include in full"
+              },
               "skip_project_memory": {
                 "type": "boolean",
                 "description": "default false; true: no project/direction memory in prompt"
@@ -3322,7 +3370,7 @@
               },
               "machine": {
                 "type": "string",
-                "description": "machine id"
+                "description": "id"
               },
               "machine_policy": {
                 "type": "string",
@@ -3577,8 +3625,7 @@
                 "description": "needs findings"
               },
               "readonly": {
-                "type": "boolean",
-                "description": "true: no writes"
+                "type": "boolean"
               },
               "work_mode": {
                 "type": "string",
@@ -3602,7 +3649,7 @@
               },
               "user_requested": {
                 "type": "boolean",
-                "description": "only if the user's last message asked"
+                "description": "only if user's last message asked"
               },
               "owner_step": {
                 "type": "string",
@@ -3696,7 +3743,7 @@
               },
               "audience": {
                 "type": "string",
-                "description": "autonomous for caller, human for owner review",
+                "description": "autonomous: caller; human: owner review",
                 "enum": [
                   "human",
                   "autonomous"
@@ -3965,7 +4012,6 @@
         },
         "visual_evidence": {
           "type": "object",
-          "description": "visual proof",
           "properties": {
             "screenshots": {
               "type": "array",
@@ -4002,6 +4048,10 @@
         "until": {
           "type": "string",
           "description": "duration/RFC3339"
+        },
+        "recheck_url_if_approval_required": {
+          "type": "string",
+          "description": "Job URL for timed recheck if watch needs approval. Give until."
         },
         "link": {
           "type": "string"
@@ -4079,8 +4129,7 @@
           "maxLength": 80
         },
         "question_quote": {
-          "type": "string",
-          "description": "Agent question"
+          "type": "string"
         },
         "can_wait": {
           "type": "boolean",
@@ -4124,8 +4173,6 @@
           "type": "object",
           "required": [
             "kind",
-            "target",
-            "wake",
             "next_actor"
           ],
           "properties": {
@@ -4154,7 +4201,7 @@
                 "internal",
                 "owner"
               ],
-              "description": "internal date: consent; owner: needs_user"
+              "description": "owner: link card by ID or use needs_user"
             },
             "url": {
               "type": "string",
@@ -4170,8 +4217,7 @@
                 "merged",
                 "terminal",
                 "terminal_or_review"
-              ],
-              "description": "PR wake"
+              ]
             },
             "watch": {
               "type": "object",
@@ -4223,7 +4269,6 @@
             },
             "deploy_contains": {
               "type": "object",
-              "description": "wake on deploy",
               "required": [
                 "environment",
                 "repository",
@@ -4373,7 +4418,7 @@
               "description": "exact lark-cli ids"
             }
           },
-          "description": "Parked: poll watch, wake_on replies"
+          "description": "watch, wake_on"
         }
       }
     },
@@ -5770,6 +5815,33 @@
         "updated_at": {
           "type": "string",
           "description": "Runner state time (RFC 3339). Required for link and update."
+        }
+      },
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "todo_evidence_add",
+    "description": "Import one image as private task evidence. Requires review permission. Path must be in the task workspace, artifact root or manager scratch. Returns evidence_id for task_review(needs_user) visual_evidence.screenshots.",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "todo_id",
+        "path"
+      ],
+      "properties": {
+        "todo_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "machine_id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
         }
       },
       "additionalProperties": false

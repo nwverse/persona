@@ -6,7 +6,9 @@
 
 import { t } from "../i18n";
 import { isChildSessionStep } from "./child-cards";
+import { collaborationReceipt, normalizeRoleHandle } from "./collaboration-roles";
 import { readPersonaToolCall } from "./persona-tool-call";
+import type { PlanSnapshot } from "./plan-snapshot-wire";
 import { toolLabel, type Step } from "./turns";
 import type { Item } from "./types";
 
@@ -54,28 +56,45 @@ const HISTORY_GAP_MS = 30 * 60 * 1000;
 
 const AGENT_TOOLS = new Set(["Task", "Agent"]);
 const PLAN_TOOLS = new Set(["TodoWrite"]);
-/** Claude Code's task tools: each call adds or edits one item, or reads them all back; lib/task-plan.ts folds them into
- *  the list a TodoWrite would hold. */
+/** Claude Code's task tools: each call adds or edits one item, or reads them all back. No call holds the list: the hub
+ *  sends it with each result that changed it (Item.plan_snapshot, #29553). */
 const TASK_TOOLS = new Set(["TaskCreate", "TaskUpdate", "TaskList"]);
 
-export function collaborationHandle(use: Item): string | undefined {
-  const { bareName: tool, input: args } = readPersonaToolCall(use);
-  if (tool === "task_spawn") return roleHandle(args?.tier) ?? "";
-  if (tool === "agent_start") return roleHandle(args?.tier);
-  if (tool === "task_plan" && Array.isArray(args?.tasks) && args.tasks.length === 1) {
-    return roleHandle(args.tasks[0]?.tier);
+export function collaborationCall(use: Pick<Item, "tool_name" | "tool_input">) {
+  const { bareName: tool, input } = readPersonaToolCall(use);
+  if (tool !== "task_spawn" && tool !== "agent_start" && tool !== "task_plan") return;
+  let args = input ?? {};
+  if (tool === "task_plan") {
+    if (!Array.isArray(args.tasks) || args.tasks.length !== 1) return;
+    const task: unknown = args.tasks[0];
+    if (!task || typeof task !== "object" || Array.isArray(task)) return;
+    args = task as Record<string, unknown>;
   }
+  return { tool, args, handle: normalizeRoleHandle(args.tier ?? args.role) ?? "" };
 }
 
-function roleHandle(value: unknown): string | undefined {
-  return typeof value === "string" && /^@?[a-z0-9_-]+$/.test(value) ? value.replace(/^@/, "") : undefined;
+/** The requested role, empty when the call did not specify one. */
+export function collaborationHandle(use: Pick<Item, "tool_name" | "tool_input">): string | undefined {
+  return collaborationCall(use)?.handle;
 }
 
 export const isCollaborationStep = (s: Step): s is ToolStep => s.kind === "tool" && collaborationHandle(s.use) !== undefined;
+
+/** A successful spawn stands for its launched child. Dispatch attempts stay with the execution trace. */
+const isStandaloneCollaboration = (s: Step): s is ToolStep =>
+  s.kind === "tool" && Boolean(s.result && !s.result.is_error) && readPersonaToolCall(s.use).bareName === "task_spawn";
+
+/** Match a child session to the exact launch already shown in its parent's transcript. */
+export function spawnedChild(step: Step, mid: string, sid: string): step is ToolStep {
+  if (!isStandaloneCollaboration(step)) return false;
+  const receipt = collaborationReceipt(step.result?.text);
+  return receipt?.machine_id === mid && receipt.session_id === sid;
+}
+
 export const isAgentStep = (s: Step): boolean => s.kind === "tool" && AGENT_TOOLS.has(s.use.tool_name ?? "");
 const isTodoWriteStep = (s: Step): s is ToolStep => s.kind === "tool" && PLAN_TOOLS.has(s.use.tool_name ?? "");
-export const isTaskStep = (s: Step): boolean => s.kind === "tool" && TASK_TOOLS.has(s.use.tool_name ?? "");
-/** A call that writes the agent's plan: a TodoWrite, or a task call (its list is folded across the chat, lib/task-plan.ts). */
+export const isTaskStep = (s: Step): s is ToolStep => s.kind === "tool" && TASK_TOOLS.has(s.use.tool_name ?? "");
+/** A call that writes the agent's plan: a TodoWrite, or a task call. */
 export const isPlanStep = (s: Step): boolean => isTodoWriteStep(s) || isTaskStep(s);
 /** Claude Code's Workflow call (#3434): its run's card where the hub lists the run, else the row it always was. */
 export const isWorkflowStep = (s: Step): s is ToolStep => s.kind === "tool" && s.use.tool_name === "Workflow";
@@ -190,18 +209,18 @@ function timeline(work: Step[], answer: Step | undefined, turnStart: number | nu
 /** One summary plus one text slot, irrespective of tool kind, text length or Markdown shape.
  *  A streamed text segment supersedes the persisted text, but the persisted words remain inspectable in the summary. */
 function groupTurn(items: Step[], turnStart: number | null, { live, streaming, identity, interrupted, isOpen, collaborationRoles }: WorkGroupOptions): WorkNode[] {
-  const roles = collaborationRoles ? new Set(items.filter(isCollaborationStep)) : undefined;
+  const children = collaborationRoles ? new Set(items.filter(isStandaloneCollaboration)) : undefined;
   let latest = -1;
   items.forEach((s, i) => isAnswer(s) && (latest = i));
-  // a visualization after the words is the response itself, not work that came after it
-  const interleaved = latest >= 0 && items.slice(latest + 1).some((s) => s.kind !== "text" && !isVisualizationStep(s) && !(s.kind === "tool" && roles?.has(s)));
+  // A visualization or child card after the words is separate from the execution trace.
+  const interleaved = latest >= 0 && items.slice(latest + 1).some((s) => s.kind !== "text" && !isVisualizationStep(s) && !(s.kind === "tool" && children?.has(s)));
   const work: Step[] = [];
   const kept: WorkNode[] = [];
   let groupAt: number | undefined;
   for (let i = 0; i < items.length; i++) {
     const s = items[i];
     if (i === latest && !interleaved) continue;
-    if (isCompactStep(s) || isVisualizationStep(s) || (s.kind === "tool" && roles?.has(s))) {
+    if (isCompactStep(s) || isVisualizationStep(s) || (s.kind === "tool" && children?.has(s))) {
       kept.push({ kind: "step", step: s });
     } else {
       groupAt ??= kept.length;
@@ -235,8 +254,8 @@ function groupTurn(items: Step[], turnStart: number | null, { live, streaming, i
     const end = items.reduce((latest, s) => Math.max(latest, stepEnd(s) ?? latest), group.startedAt);
     group.durationMs = Math.max(0, end - group.startedAt);
   }
-  // Roles keep their order around the first ordinary work step while that turn still has one work disclosure.
-  if (group) kept.splice(roles?.size ? groupAt ?? kept.length : 0, 0, group);
+  // Child cards keep their order around the first ordinary work step while the turn has one work disclosure.
+  if (group) kept.splice(children?.size ? groupAt ?? kept.length : 0, 0, group);
   if (tail) kept.push({ kind: "step", step: tail });
   return kept;
 }
@@ -278,27 +297,59 @@ export function workBlocks(steps: Step[], opts: WorkGroupOptions): WorkNode[] {
   return out;
 }
 
-/** A TodoWrite that can be its exchange's plan card: the tool took it (a refused one did not change the plan, #5602)
- *  and it lists two or more items (cindy draws no card for a list of one). The one rule for the card and the pill. */
-export const isPlanList = (s: Step): s is ToolStep => isTodoWriteStep(s) && !s.result?.is_error && planTodos(s).length >= 2;
+/** A plan as the chat's card and pill draw it: its items, and how far along it is (`done` of `total`). `step`: the
+ *  number of the step it is on, when only the counts say (an older node's Session.plan); else the pill counts it from
+ *  the items (planProgress). */
+export interface PlanList {
+  todos: Todo[];
+  done: number;
+  total: number;
+  step?: number;
+}
 
-/** A task call that can be its exchange's plan card: it changed the task list folded across the chat (`tasks`,
- *  lib/task-plan.ts taskPlans) and left two or more items, the same rule as a TodoWrite's. */
-export const isTaskList = (s: Step, tasks: ReadonlyMap<string, Todo[]>): boolean => isTaskStep(s) && (tasks.get(s.id)?.length ?? 0) >= 2;
+/** The plan as the hub counted it right after this step's call changed it (Item.plan_snapshot, #29553): a TodoWrite's and a
+ *  task call's alike, from the whole transcript, the same list and counts as Session.plan. Undefined for a call that
+ *  changed nothing (refused, failed, an unknown task, no result yet), and from an older hub. */
+export const hubPlan = (s: Step): PlanSnapshot | undefined => (s.kind === "tool" && isPlanStep(s) ? s.result?.plan_snapshot : undefined);
+
+/** The hub's plan as the chat draws it, with the hub's counts: an item shows its subject, else its active form. */
+export function hubPlanList(plan: PlanSnapshot): PlanList {
+  const todos = plan.items.flatMap((it): Todo[] => {
+    const content = it.subject || it.active_form || "";
+    const status = it.status === "completed" || it.status === "in_progress" ? it.status : "pending";
+    return content ? [{ content, status, ...(it.active_form ? { activeForm: it.active_form } : {}) }] : [];
+  });
+  return { todos, done: plan.done, total: plan.total };
+}
+
+/** The plan a step's call left: the hub's (hubPlan); from an older hub, a TodoWrite's own list, which the tool took (a
+ *  refused one did not change the plan, #5602). A task call holds one item, not the list, so from an older hub it has
+ *  none and stays a row: the client does not fold the calls into a list (docs/architecture/evolution-guide.md, "A
+ *  strongly typed core"). */
+export function stepPlan(s: Step): PlanList | undefined {
+  const hub = hubPlan(s);
+  if (hub) return hubPlanList(hub);
+  if (!isTodoWriteStep(s) || s.result?.is_error) return undefined;
+  const todos = planTodos(s);
+  return { todos, done: todos.filter((todo) => todo.status === "completed").length, total: todos.length };
+}
+
+/** A plan of two or more items, which draws a card and the pill (cindy draws none for a list of one). */
+export const isPlanOfTwo = (plan: PlanList | undefined): plan is PlanList => !!plan && plan.total >= 2 && plan.todos.length > 0;
+
+/** A plan call that can be its exchange's plan card: its plan (stepPlan) has two or more items. The one rule for the
+ *  card and the pill. */
+export const isPlanList = (s: Step): s is ToolStep => s.kind === "tool" && isPlanOfTwo(stepPlan(s));
 
 /** The step of an exchange that draws its plan card: its latest plan list, "" for none (cindy draws one card per plan,
  *  where its latest list was written). Its other plan updates stay in the summary as ordinary rows, each inspectable
- *  (super rule 2; cindy drops them). `tasks`: the chat's folded task lists (lib/task-plan.ts taskPlans). Only the
- *  exchange's latest task call that changed the list can draw a task card: an earlier one shows a list it has changed
- *  since. */
-export function planCardStep(steps: Step[], tasks: ReadonlyMap<string, Todo[]> = new Map()): string {
-  let taskSeen = false;
+ *  (super rule 2; cindy drops them). The hub's list is the whole plan as it stands, so the exchange's latest one decides:
+ *  of fewer than two items it is no plan, and an earlier list of the exchange is a state the plan has left. A
+ *  TodoWrite's own list from an older hub keeps the rule it had: a later list of one gives way to an earlier one. */
+export function planCardStep(steps: Step[]): string {
   for (let i = steps.length - 1; i >= 0; i--) {
     if (isPlanList(steps[i])) return steps[i].id;
-    const s = steps[i];
-    if (taskSeen || !isTaskStep(s) || !tasks.has(s.id)) continue;
-    if (isTaskList(s, tasks)) return s.id;
-    taskSeen = true;
+    if (hubPlan(steps[i])) return "";
   }
   return "";
 }

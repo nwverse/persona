@@ -113,7 +113,7 @@ type Host interface {
 	KeepNoticeLater(to string, src string, title string, text string) (int, bool)
 	// KeepTrainingChat is Tell Health's KeepTrainingChat (assistant/healthtell).
 	KeepTrainingChat(ctx context.Context, day string, ref assistantwire.SessionRef, replace bool)
-	// KeepWorkoutReceipt is Service.keepWorkoutReceipt (2 uses).
+	// KeepWorkoutReceipt is the workout uploads' KeepReceipt (assistant/workouts) (2 uses).
 	KeepWorkoutReceipt(ctx context.Context, t Task) error
 	// Knowledge is the knowledge component itself, Service.knowledge (2 uses): a task's knowledge-base hint names its
 	// Dir, and the evening briefing's preflight checks that Get answers.
@@ -246,7 +246,7 @@ type Host interface {
 	WaitPreparedCard(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error)
 	// WorkEntry is Service.workEntry (2 uses).
 	WorkEntry(k [2]string) (db.SessionWork, bool)
-	// WorkoutPromptNow is Service.workoutPromptNow (1 uses).
+	// WorkoutPromptNow is the workout uploads' PromptNow (assistant/workouts) (1 uses).
 	WorkoutPromptNow(ctx context.Context, t Task) (Task, string)
 	// WriteAgedDecisionBrief is Service.writeAgedDecisionBrief (1 uses).
 	WriteAgedDecisionBrief(run ScheduleRun, task Task)

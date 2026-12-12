@@ -86,6 +86,10 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	if t.DoneAt == nil && t.Supervision.state(t) == reviewUserCheck {
 		return s.toolTaskDecidedUserCheck(ctx, machine, self, t.ID, a.Option, a.Said)
 	}
+	if ok && asked.Check == "" && terminationWords(a.Option) && terminationWords(a.Said) &&
+		slices.ContainsFunc(asked.Options, func(option DecisionOption) bool { return option.Label == a.Option }) {
+		return s.cancelFromChatDecision(ctx, t, asked, machine, self, a.Option, a.Said)
+	}
 	var result acceptResult
 	var err error
 	if a.ToldAgent {

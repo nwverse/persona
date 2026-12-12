@@ -65,6 +65,29 @@ A safe verification failure is a deliberately failing check in a temporary candi
 run it through the runner's normal failure handler. Repeat the same fingerprint and then an unowned task to verify
 one wake, deduplication and the device-only fallback. Never fail a serving health check to test this feature.
 
+### Record a skipped deployment source in the Inbox
+
+A local deployment script can use the same node connection for a source that
+was skipped:
+
+```sh
+personad notify "Deployment skipped" --strict --deployment-only --deployment-failure \
+  '{"batch":"candidate-1","log":"/tmp/deploy.log","skip":{"canonical_url":"https://github.com/example/app/pull/42","head":"1111111111111111111111111111111111111111","reason":"batch_conflict","files":["main.go"],"blockers":["#41"],"observed_at":"2026-12-01T10:00:00Z"}}'
+```
+
+Reasons are `main_conflict`, `batch_conflict`, `combined_build` and
+`stack_dependency` for a skipped prerequisite. The sender
+sets the observation time when it checked the source and only retries while
+that head is still skipped. An `inbox_recorded` or `inbox_duplicate` receipt
+confirms admission, with one item per canonical URL, head and reason. During
+rolling upgrades an older node or manager may give no receipt or return
+`unowned`. Keep the report eligible for retry until it receives an Inbox receipt.
+
+The event uses existing Inbox forwarding settings. A uniquely matched delivery
+PR and exact Agent-owned `deploy_contains` wait can resume that Agent with a
+skipped-deployment result. Other parked tasks still follow normal supervisor
+routing. Unmatched events remain in the Inbox. This command sends no phone push.
+
 ## Commands and exit codes
 
 ```

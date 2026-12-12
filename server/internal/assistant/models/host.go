@@ -81,8 +81,9 @@ type Host interface {
 	NewLinkedTodo(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
 	// NodeSessionsWhere is Service.nodeSessionsWhere.
 	NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
-	// OrcaChatDefault is Service.orcaChatDefault.
-	OrcaChatDefault(ctx context.Context, m assistantwire.Device, def map[string]any, host string) map[string]any
+	// OrcaChatStarts is Service.orcaChats' (the devices'): machine starts a person's New Agents as Orca chats
+	// (orca_chat_default.go); false when the Service has none.
+	OrcaChatStarts(ctx context.Context, machine string) bool
 	// PhysicalDeviceLayer is Service.physicalDevices.
 	PhysicalDeviceLayer() DeviceLayer
 	// PlacementCandidate is Service.placementCandidate.
@@ -119,8 +120,8 @@ type Host interface {
 	StoreInstalled() bool
 	// SupervisionPickerLaunchers is Service.supervisionPickerLaunchers.
 	SupervisionPickerLaunchers(list []assistantwire.ConfiguredLauncher, unavailable []UnavailableLauncher, lang i18n.Lang) ([]assistantwire.ConfiguredLauncher, []UnavailableLauncher)
-	// TaskModelBaseline is Service.taskModelBaseline.
-	TaskModelBaseline(ctx context.Context, machine string) (assistantwire.ModelBinding, error)
+	// TaskModelOn projects an inherited conversation binding onto the task's execution machine.
+	TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error)
 	// TaskTierCandidates is Service.taskTierCandidates.
 	TaskTierCandidates(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error)
 	// TaskViews is Service.taskViews.

@@ -8123,6 +8123,42 @@
         }
       }
     },
+    "%lld more tasks aren't listed. [Supervision Activity]": {
+      "comment": "Under the tasks read from a long supervision message the server kept: how many of its tasks are not shown.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more task isn't listed."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld more tasks aren't listed."
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかに %lld 件のタスクがあります（ここには表示していません）。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "另有 %lld 个任务没有列出。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "%lld more to-dos [To-dos Calendar]": {
       "comment": "The to-dos calendar's pill: how many more to-dos an hour, a day's All Day row or a day of the month has than it shows; a tap shows them.",
       "extractionState": "manual",
@@ -9035,41 +9071,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 条阻塞"
-          }
-        }
-      }
-    },
-    "%lld bound folders are already trusted. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "variations": {
-            "plural": {
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld bound folder is already trusted."
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld bound folders are already trusted."
-                }
-              }
-            }
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已有 %lld 个绑定目录在信任列表中，已自动过滤。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld 件の紐付けフォルダはすでに信頼済みのため除外しました。"
           }
         }
       }
@@ -12109,29 +12110,6 @@
         }
       }
     },
-    "%lld min [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld min"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld 分钟"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld 分"
-          }
-        }
-      }
-    },
     "%lld min [Task Views 135d12]": {
       "localizations": {
         "en": {
@@ -13300,41 +13278,6 @@
         }
       }
     },
-    "%lld offline or unknown-computer folders were skipped. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "variations": {
-            "plural": {
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld offline or unknown-computer folder was skipped."
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld offline or unknown-computer folders were skipped."
-                }
-              }
-            }
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已跳过 %lld 个离线或无法解析路径的目录。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "オフラインまたはパスを解決できない %lld 件のフォルダをスキップしました。"
-          }
-        }
-      }
-    },
     "%lld on [Assistant Profile View cfee38]": {
       "localizations": {
         "en": {
@@ -13948,41 +13891,6 @@
       },
       "extractionState": "manual"
     },
-    "%lld recommended settings are not enabled yet. Review companion settings and project trust folders. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "variations": {
-            "plural": {
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld recommended setting is not enabled yet. Review companion settings and project trust folders."
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld recommended settings are not enabled yet. Review companion settings and project trust folders."
-                }
-              }
-            }
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "还有 %lld 项推荐配套设置未开启，可一键查看并勾选应用或补充信任目录。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未適用の推奨設定が %lld 件あります。設定と信頼フォルダをまとめて確認できます。"
-          }
-        }
-      }
-    },
     "%lld related": {
       "extractionState": "manual",
       "localizations": {
@@ -14477,76 +14385,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$lld台に設定"
-          }
-        }
-      }
-    },
-    "%lld settings already match the recommendation. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "variations": {
-            "plural": {
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld setting already matches the recommendation."
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld settings already match the recommendation."
-                }
-              }
-            }
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已有 %lld 项推荐设置达标，无需重复变更。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld 件の推奨設定はすでに適用済みのため省略しました。"
-          }
-        }
-      }
-    },
-    "%lld settings are pinned by hub configuration and skipped. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "variations": {
-            "plural": {
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld setting is pinned by the Persona server's configuration and skipped."
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "%lld settings are pinned by the Persona server's configuration and skipped."
-                }
-              }
-            }
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "有 %lld 项设置已被 Persona 服务器配置锁定，自动跳过。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld 件の設定は Persona サーバーの設定で固定されているためスキップしました。"
           }
         }
       }
@@ -22082,6 +21920,28 @@
         }
       }
     },
+    "Always Shown": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always Shown"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常に表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "始终显示"
+          }
+        }
+      }
+    },
     "Anyone with the link can add entries here and read them. Only you can delete them. [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -26813,6 +26673,28 @@
       },
       "extractionState": "manual"
     },
+    "Agent Directory": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent Directory"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント一覧"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 目录"
+          }
+        }
+      }
+    },
     "Agent Engine": {
       "extractionState": "manual",
       "localizations": {
@@ -26832,6 +26714,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Agent 引擎"
+          }
+        }
+      }
+    },
+    "Agent Filters": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent Filters"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントの絞り込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 筛选"
           }
         }
       }
@@ -26922,6 +26826,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "Agent プリセット"
+          }
+        }
+      }
+    },
+    "Agent Row Menu": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent Row Menu"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントの操作メニュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 操作菜单"
           }
         }
       }
@@ -29064,29 +28990,6 @@
         }
       }
     },
-    "All agents [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All agents"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全部 Agent"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべての Agent"
-          }
-        }
-      }
-    },
     "All agents in space %@": {
       "localizations": {
         "en": {
@@ -29421,29 +29324,6 @@
       },
       "extractionState": "manual"
     },
-    "All recommended companion settings are already enabled. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All recommended companion settings are already enabled."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "所有配套推荐设置均已开启。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべての推奨設定はすでに有効です。"
-          }
-        }
-      }
-    },
     "All subagents, %lld": {
       "localizations": {
         "en": {
@@ -29489,29 +29369,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "All updates [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All updates"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全部消息"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべて通知"
-          }
-        }
-      }
     },
     "All uses of this tool in this conversation": {
       "localizations": {
@@ -31085,52 +30942,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "本来就单独放着"
-          }
-        }
-      }
-    },
-    "Already set [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Already set"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已达标"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "適用済み"
-          }
-        }
-      }
-    },
-    "Already set or pinned [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Already set or pinned"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已达标或已锁定"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "適用済み・固定済み"
           }
         }
       }
@@ -34901,52 +34712,6 @@
         }
       }
     },
-    "Apply selected (%lld) [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apply selected (%lld)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "应用已选（%lld 项）"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "選択項目を適用（%lld 件）"
-          }
-        }
-      }
-    },
-    "Apply these recommended permissions and trusted project folders together, uncheck any item you do not want, or switch the mode by itself. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Apply these recommended permissions and trusted project folders together, uncheck any item you do not want, or switch the mode by itself."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "可一次性应用以下配套推荐放权项和项目信任目录，也可取消任意单项，或仅切换编排模式。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "推奨される権限設定とプロジェクトの信頼フォルダをまとめて適用できます。不要な項目のチェックを外すか、モードのみ切り替えることもできます。"
-          }
-        }
-      }
-    },
     "Apply to All Online Machines": {
       "localizations": {
         "en": {
@@ -37607,6 +37372,28 @@
         }
       }
     },
+    "Assistant Reply": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Assistant Reply"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アシスタントの返信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "助手回复"
+          }
+        }
+      }
+    },
     "Assistant [Agent Search Scope]": {
       "extractionState": "manual",
       "localizations": {
@@ -39457,29 +39244,6 @@
         }
       }
     },
-    "Automatic supervision messages [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Automatic supervision messages"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "自动督办消息"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "自動監督メッセージ"
-          }
-        }
-      }
-    },
     "Automatic upgrades are paused globally for this assistant.": {
       "extractionState": "manual",
       "localizations": {
@@ -40002,6 +39766,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "形象包的图"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Avatar Video [Call Screen]": {
+      "comment": "VoiceOver: the call screen's avatar while it shows the avatar's live video (#29298).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avatar video"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アバター映像"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数字人视频"
           }
         }
       },
@@ -41455,29 +41243,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Batch routine supervision updates every 15 minutes to reduce wake-ups. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Batch routine supervision updates every 15 minutes to reduce wake-ups."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "将例行督办动态按 15 分钟合并唤醒，降低打扰与消耗。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "定例の監督更新を 15 分ごとにまとめて通知し、割り込みを抑えます。"
-          }
-        }
-      }
     },
     "Batched for later during short breaks [Notifications]": {
       "extractionState": "manual",
@@ -42959,29 +42724,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Bound project folders for auto-start trust [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bound project folders for auto-start trust"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已绑定项目目录（加入免确认启动信任）"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "自動開始を許可する紐付けプロジェクトフォルダ"
-          }
-        }
-      }
     },
     "Box": {
       "localizations": {
@@ -44755,6 +44497,28 @@
       },
       "extractionState": "manual"
     },
+    "Changed Files": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changed Files"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "変更したファイル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改动摘要"
+          }
+        }
+      }
+    },
     "Changed by the assistant [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -45443,6 +45207,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Composer Tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Composer Tools"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "入力ツール"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入框工具"
+          }
+        }
+      }
     },
     "Content [Web Publishing]": {
       "extractionState": "manual",
@@ -52687,6 +52473,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "拡張アクションの必須値と JSON パラメータを確認してください。"
+          }
+        }
+      }
+    },
+    "Check the forecast [Sidebar Preview]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the forecast"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "天気予報を確認する"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查天气预报"
           }
         }
       }
@@ -65040,6 +64849,28 @@
         }
       }
     },
+    "Conversation [Interface Layout]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话"
+          }
+        }
+      }
+    },
     "Conversation [Meeting After]": {
       "localizations": {
         "en": {
@@ -65930,6 +65761,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "拷贝示例"
+          }
+        }
+      }
+    },
+    "Copy Folder Path": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Folder Path"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フォルダのパスをコピー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制文件夹路径"
+          }
+        }
+      }
+    },
+    "Copy File Path": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy File Path"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルのパスをコピー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制文件路径"
           }
         }
       }
@@ -76718,6 +76593,28 @@
       },
       "extractionState": "manual"
     },
+    "Customize the current assistant’s shortcuts.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Customize the current assistant’s shortcuts."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のアシスタントのショートカットを設定できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义当前助手的快捷入口。"
+          }
+        }
+      }
+    },
     "Custom… [Agent Follow-Up]": {
       "extractionState": "manual",
       "localizations": {
@@ -79228,6 +79125,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Delete Agent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントを削除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除 Agent"
+          }
+        }
+      }
     },
     "Delete Alarm": {
       "localizations": {
@@ -83195,6 +83114,28 @@
         }
       }
     },
+    "Diff Scope": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diff Scope"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "差分の範囲"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "差异范围"
+          }
+        }
+      }
+    },
     "Diff View": {
       "localizations": {
         "zh-Hans": {
@@ -84845,29 +84786,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Distill takeaways from completed tasks to guide future work. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Distill takeaways from completed tasks to guide future work."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "任务验收后自动总结经验教训，供后续同类任务复用。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "完了したタスクから学びを抽出し、次の作業に活かします。"
-          }
-        }
-      }
     },
     "Divider between old and new": {
       "localizations": {
@@ -86879,6 +86797,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "下载压缩包"
+          }
+        }
+      }
+    },
+    "Download Archive Entry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Download Archive Entry"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アーカイブの項目をダウンロード"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载归档条目"
           }
         }
       }
@@ -90667,52 +90607,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Enable & apply (%lld) [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Enable & apply (%lld)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "开启并应用（%lld 项）"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "有効にして適用（%lld 件）"
-          }
-        }
-      }
-    },
-    "Enable Model-led mode [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Enable Model-led mode"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "开启「原则优先」模式"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「原則ベース」モードを有効にする"
-          }
-        }
-      }
     },
     "Enabled": {
       "localizations": {
@@ -94904,6 +94798,29 @@
       },
       "extractionState": "manual"
     },
+    "Expand tasks & agents in sidebar": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expand tasks & agents in sidebar"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サイドバーでタスクとエージェントを展開"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "侧栏展开对话任务与 Agent"
+          }
+        }
+      }
+    },
     "Expand the message box": {
       "localizations": {
         "en": {
@@ -96576,6 +96493,28 @@
       },
       "extractionState": "manual"
     },
+    "File Preview": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File Preview"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルのプレビュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件预览"
+          }
+        }
+      }
+    },
     "File [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -97567,6 +97506,28 @@
       },
       "extractionState": "manual"
     },
+    "File Browser": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File Browser"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルブラウザ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件浏览器"
+          }
+        }
+      }
+    },
     "File Is Too Large to Open Here": {
       "localizations": {
         "en": {
@@ -98323,6 +98284,28 @@
       },
       "extractionState": "manual"
     },
+    "Filter Archive": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filter Archive"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アーカイブを絞り込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "筛选归档条目"
+          }
+        }
+      }
+    },
     "Filter [To-dos Filter]": {
       "extractionState": "manual",
       "localizations": {
@@ -98688,6 +98671,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Find Tasks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Find Tasks"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクを検索"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查找任务"
+          }
+        }
+      }
     },
     "Find and Replace": {
       "extractionState": "manual",
@@ -103469,6 +103474,50 @@
         }
       }
     },
+    "Git Changes": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git Changes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git の変更"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git 更改"
+          }
+        }
+      }
+    },
+    "Git History": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git History"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git の履歴"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Git 历史记录"
+          }
+        }
+      }
+    },
     "Git on that computer has no name and email to commit with": {
       "extractionState": "manual",
       "localizations": {
@@ -105003,6 +105052,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "グループアクセス"
+          }
+        }
+      }
+    },
+    "Group Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Group Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "グループの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分组操作"
           }
         }
       }
@@ -108192,6 +108263,28 @@
       },
       "extractionState": "manual"
     },
+    "History Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "History Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴の操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "历史记录操作"
+          }
+        }
+      }
+    },
     "History [Inbox]": {
       "extractionState": "manual",
       "localizations": {
@@ -109940,6 +110033,29 @@
       },
       "extractionState": "manual"
     },
+    "Icons & Navigation": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Icons & Navigation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アイコンとナビゲーション"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "图标与导航"
+          }
+        }
+      }
+    },
     "Icon [Spaces]": {
       "extractionState": "manual",
       "localizations": {
@@ -110120,29 +110236,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "空闲"
-          }
-        }
-      }
-    },
-    "Idle direction autopull [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Idle direction autopull"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "空闲方向自动拉取任务"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "待機中の方向からタスクを自動取得"
           }
         }
       }
@@ -110859,29 +110952,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Immediate (0 min) [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Immediate (0 min)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "即时（0 分钟）"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "即時（0 分）"
-          }
-        }
-      }
     },
     "Import": {
       "localizations": {
@@ -112399,6 +112469,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "收件箱与同步"
+          }
+        }
+      }
+    },
+    "Inbox Filters": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inbox Filters"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受信トレイの絞り込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收件箱筛选"
           }
         }
       }
@@ -114964,6 +115056,28 @@
       },
       "extractionState": "manual"
     },
+    "Interface Layout": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interface Layout"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "インターフェイスのレイアウト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "界面布局"
+          }
+        }
+      }
+    },
     "Interface Style": {
       "localizations": {
         "en": {
@@ -117431,6 +117545,50 @@
       },
       "extractionState": "manual"
     },
+    "Item Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Item Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "項目の操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "条目操作"
+          }
+        }
+      }
+    },
+    "Item Status": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Item Status"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "項目の状態"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "条目状态"
+          }
+        }
+      }
+    },
     "Item names use only letters, digits and . _ : / - [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -118938,29 +119096,6 @@
         }
       }
     },
-    "Keep supervisors updated on all task progress and milestones. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Keep supervisors updated on all task progress and milestones."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "持续接收任务进度与关键节点的自动督办通知。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべての進捗と節目について監督役へ自動通知します。"
-          }
-        }
-      }
-    },
     "Keep the Time": {
       "comment": "Weekly review presenter: the review meeting (#19126).",
       "localizations": {
@@ -119421,6 +119556,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Keyboard Shortcuts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keyboard Shortcuts"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キーボードショートカット"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "键盘快捷键"
+          }
+        }
+      }
     },
     "Keyboard button: type directly; taps go to the terminal": {
       "localizations": {
@@ -120862,6 +121019,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "飞书的图片和文件打开时会重新下载。"
+          }
+        }
+      }
+    },
+    "Lark is limiting requests from lark-cli on the computer running the Persona server.": {
+      "comment": "Feishu document read error when Lark rate limits the server's lark-cli.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lark is limiting requests from lark-cli on the computer running the Persona server."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lark は Persona サーバーが動作しているコンピューターの lark-cli からのリクエストを制限しています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "飞书正在限制运行 Persona 服务器的电脑上的 lark-cli 发出的请求。"
           }
         }
       }
@@ -122545,29 +122725,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "葉"
-          }
-        }
-      }
-    },
-    "Learn task lessons [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Learn task lessons"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "自动沉淀任务经验"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "タスクの教訓を自動記録"
           }
         }
       }
@@ -124712,6 +124869,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "List Controls": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "List Controls"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リストの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "列表控件"
+          }
+        }
+      }
     },
     "List MCP Resources": {
       "localizations": {
@@ -129175,29 +129354,6 @@
         }
       }
     },
-    "Main chat tasks only [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Main chat tasks only"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "仅主对话任务"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "メインチャット起点のみ"
-          }
-        }
-      }
-    },
     "Main chat, Agents and Settings. Running and external conversations are together in Agents.": {
       "extractionState": "manual",
       "localizations": {
@@ -130189,6 +130345,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "会議をマーク"
+          }
+        }
+      }
+    },
+    "Mark Read or Unread": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mark Read or Unread"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "既読または未読にする"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标记为已读或未读"
           }
         }
       }
@@ -132025,6 +132203,28 @@
       },
       "extractionState": "manual"
     },
+    "Mention a File": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mention a File"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルを参照"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用文件"
+          }
+        }
+      }
+    },
     "Mention a File or Session": {
       "extractionState": "manual",
       "localizations": {
@@ -132044,6 +132244,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "提及文件或会话"
+          }
+        }
+      }
+    },
+    "Mention a Session": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mention a Session"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話を参照"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用会话"
           }
         }
       }
@@ -132776,6 +132998,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "第 %1$lld 条"
+          }
+        }
+      }
+    },
+    "Message Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息操作"
+          }
+        }
+      }
+    },
+    "Message Blocks & Order": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message Blocks & Order"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージブロックの表示順"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息过程块与回复顺序"
           }
         }
       }
@@ -135319,119 +135585,6 @@
         }
       }
     },
-    "Model-led": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Model-led"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原则优先"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原則ベース"
-          }
-        }
-      }
-    },
-    "Model-led keeps safety and approval guardrails, replaces step-by-step workflow rules with concise principles, and shows unstarted backlog after task closeout. Best with flagship models.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Model-led keeps safety and approval guardrails, replaces step-by-step workflow rules with concise principles, and shows unstarted backlog after task closeout. Best with flagship models."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「原则优先」保留所有安全与审批护栏，将细碎流程规则收敛为简洁原则，并在任务结单后提示剩余待办，适合主力强模型。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "安全・承認ガードレールを維持したまま細かい手順を原則へ簡素化し、完了後に未着手タスクを提示します。高性能モデル向けです。"
-          }
-        }
-      }
-    },
-    "Model-led mode and all recommended companion settings and folders are already set. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Model-led mode and all recommended companion settings and folders are already set."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「原则优先」模式与所有推荐配套设置及绑定目录均已就绪。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「原則ベース」モードと推奨設定・信頼フォルダはすべて適用済みです。"
-          }
-        }
-      }
-    },
-    "Model-led recommended setup [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Model-led recommended setup"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「原则优先」推荐配套设置"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「原則ベース」のおすすめ設定"
-          }
-        }
-      }
-    },
-    "Model-led setup applied. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Model-led setup applied."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「原则优先」配套设置已生效。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「原則ベース」のおすすめ設定を適用しました。"
-          }
-        }
-      }
-    },
     "Model: %@": {
       "localizations": {
         "en": {
@@ -135923,6 +136076,28 @@
       },
       "extractionState": "manual"
     },
+    "More Composer Tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More Composer Tools"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その他の入力ツール"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多输入框工具"
+          }
+        }
+      }
+    },
     "Move to More": {
       "extractionState": "manual",
       "localizations": {
@@ -136123,6 +136298,54 @@
           }
         }
       }
+    },
+    "Only the start of this long supervision message is shown here. The full message is kept on the Persona server. [Supervision Activity]": {
+      "comment": "Under the start of a long supervision message the server kept, when no task in it can be opened.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the start of this long supervision message is shown here. The full message is kept on the Persona server."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この進捗チェックのメッセージは長いため、ここには冒頭だけを表示しています。全文は Persona サーバーに保存されています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这条督办消息较长，这里只显示开头。完整内容保存在 Persona 服务器上。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Only the start of this long supervision message is shown here. The full message is kept on the Persona server; tap a task's name to open it and see its latest progress. [Supervision Activity]": {
+      "comment": "Under the tasks read from a long supervision message the server kept; the task names are links.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the start of this long supervision message is shown here. The full message is kept on the Persona server; tap a task's name to open it and see its latest progress."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この進捗チェックのメッセージは長いため、ここには冒頭だけを表示しています。全文は Persona サーバーに保存されています。タスク名をタップするとタスクが開き、最新の進捗を確認できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这条督办消息较长，这里只显示开头。完整内容保存在 Persona 服务器上；点任务名可以打开任务，查看最新进展。"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Open Tasks [Task Blockers]": {
       "extractionState": "manual",
@@ -136869,6 +137092,28 @@
         }
       }
     },
+    "Restore Defaults": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore Defaults"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デフォルトに戻す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复默认"
+          }
+        }
+      }
+    },
     "Restore Version %lld [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -137523,6 +137768,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "这个任务完成后，它们才会开始。"
+          }
+        }
+      }
+    },
+    "Thinking Process": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thinking Process"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "思考プロセス"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "思考过程"
           }
         }
       }
@@ -138247,6 +138514,28 @@
         }
       }
     },
+    "iPhone Tab Bar": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone Tab Bar"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhoneのタブバー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone 底部栏"
+          }
+        }
+      }
+    },
     "monitoring [Still Running]": {
       "comment": "One thing a closed task's Agent still runs, after “is still” (the web's todos.still_running_*)",
       "localizations": {
@@ -138408,6 +138697,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "More Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "その他の操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多操作"
+          }
+        }
+      }
     },
     "More Actions [Web Publishing]": {
       "extractionState": "manual",
@@ -140362,6 +140673,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Mute or Unmute": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mute or Unmute"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ミュートまたは解除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "静音或取消静音"
+          }
+        }
+      }
     },
     "Mute repository: owner/name": {
       "localizations": {
@@ -142589,6 +142922,28 @@
       },
       "extractionState": "manual"
     },
+    "New Agent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新規エージェント"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 Agent"
+          }
+        }
+      }
+    },
     "New Agent Chat…": {
       "localizations": {
         "en": {
@@ -142699,6 +143054,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "在%@中新建 Agent"
+          }
+        }
+      }
+    },
+    "New Agent in Group": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Agent in Group"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "グループ内にエージェントを作成"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在组中新建 Agent"
+          }
+        }
+      }
+    },
+    "New Agent in Worktree": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Agent in Worktree"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作業ツリー内にエージェントを作成"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在工作树中新建 Agent"
           }
         }
       }
@@ -147375,29 +147774,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "No additional bound project folders need to be trusted. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No additional bound project folders need to be trusted."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "暂无需要新增信任的已绑定项目目录。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新しく信頼追加が必要なプロジェクトフォルダはありません。"
-          }
-        }
-      }
     },
     "No additional settings are exposed for this integration. [Integrations]": {
       "extractionState": "manual",
@@ -159518,29 +159894,6 @@
         }
       }
     },
-    "Off (send to you) [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Off (send to you)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "关闭（直接发给我）"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "オフ（自分に直接通知）"
-          }
-        }
-      }
-    },
     "Off / no extra wait [Agent Follow-Up minutes]": {
       "extractionState": "manual",
       "localizations": {
@@ -159771,29 +160124,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Off [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Off"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "关闭"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "オフ"
-          }
-        }
-      }
     },
     "Off [Notification Settings View b3253d]": {
       "localizations": {
@@ -160481,29 +160811,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Offline [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Offline"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "离线"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "オフライン"
-          }
-        }
-      }
     },
     "Offline [Provider Wizard View 431d7b]": {
       "localizations": {
@@ -161502,29 +161809,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "On [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "On"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "开启"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "オン"
-          }
-        }
-      }
     },
     "On [Session Panes 39eae6]": {
       "comment": "Long-line wrapping: on",
@@ -165766,6 +166050,28 @@
         }
       }
     },
+    "Open Parent Worktree": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Parent Worktree"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "親の作業ツリーを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开父工作树"
+          }
+        }
+      }
+    },
     "Open Parent [Agent Menu]": {
       "localizations": {
         "en": {
@@ -166724,6 +167030,28 @@
         }
       }
     },
+    "Open Shell": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Shell"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "シェルを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开 Shell"
+          }
+        }
+      }
+    },
     "Open Sign-In Page": {
       "localizations": {
         "en": {
@@ -166765,6 +167093,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "打开来源对话"
+          }
+        }
+      }
+    },
+    "Open Source Item": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Source Item"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元の項目を開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开原始条目"
           }
         }
       }
@@ -167020,6 +167370,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Open Worktree": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Worktree"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作業ツリーを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开工作树"
+          }
+        }
+      }
     },
     "Open [Candle]": {
       "localizations": {
@@ -168166,6 +168538,30 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Open this link in another app?": {
+      "comment": "Confirmation message in the in-app browser before opening another app.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open this link in another app?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリンクを別のアプリで開きますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要在其他 App 中打开此链接吗？"
+          }
+        }
+      }
     },
     "Open this link on the computer you're adding": {
       "localizations": {
@@ -170481,29 +170877,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "结果：%1$@"
-          }
-        }
-      }
-    },
-    "Outcomes & decisions only [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Outcomes & decisions only"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "仅结果与决策"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "結果と決定のみ"
           }
         }
       }
@@ -179138,6 +179511,29 @@
       },
       "extractionState": "manual"
     },
+    "Pick a meetup time [Sidebar Preview]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pick a meetup time"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "集合時間を決める"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选个集合时间"
+          }
+        }
+      }
+    },
     "Pick a system: Mac, Linux or Windows.": {
       "localizations": {
         "en": {
@@ -179846,6 +180242,28 @@
       },
       "extractionState": "manual"
     },
+    "Pin or Unpin": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pin or Unpin"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ピン留めまたは解除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "置顶或取消置顶"
+          }
+        }
+      }
+    },
     "Pinch to change text size": {
       "localizations": {
         "en": {
@@ -180002,29 +180420,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "個別固定"
-          }
-        }
-      }
-    },
-    "Pinned [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pinned"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已锁定"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "固定"
           }
         }
       }
@@ -181836,6 +182231,28 @@
         }
       }
     },
+    "Preview Controls": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview Controls"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレビューの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览控件"
+          }
+        }
+      }
+    },
     "Preview File": {
       "localizations": {
         "en": {
@@ -181878,6 +182295,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "预览仓库标识"
+          }
+        }
+      }
+    },
+    "Preview Port": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview Port"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレビューのポート"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览端口"
           }
         }
       }
@@ -185604,29 +186043,6 @@
         }
       }
     },
-    "Quietly wake idle direction leads when ready to-dos can run unattended. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Quietly wake idle direction leads when ready to-dos can run unattended."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "方向空闲且有可无人值守的就绪待办时，自动静默唤醒方向主管推进。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "空きのある方向で自動実行可能な ToDo があるとき、担当リードを静かに起動します。"
-          }
-        }
-      }
-    },
     "Quit %@ (or restart the computer) to free its ended processes. If it keeps happening, update %@ or raise the limit for that user or service.": {
       "extractionState": "manual",
       "localizations": {
@@ -185855,6 +186271,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Quote in Reply": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quote in Reply"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用して返信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用回复"
+          }
+        }
+      }
     },
     "Quoted message [BotMux]": {
       "extractionState": "manual",
@@ -187675,6 +188113,29 @@
         }
       }
     },
+    "Reading documents with lark-cli is unavailable on the computer running the Persona server.": {
+      "comment": "Feishu document read error when the server does not offer the lark-cli reader.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reading documents with lark-cli is unavailable on the computer running the Persona server."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーが動作しているコンピューターでは、lark-cli によるドキュメントの読み取りを利用できません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 Persona 服务器的电脑上无法通过 lark-cli 读取文档。"
+          }
+        }
+      }
+    },
     "Reading folder…": {
       "extractionState": "manual",
       "localizations": {
@@ -189045,52 +189506,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Recommended companion bundle [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Recommended companion bundle"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "推荐配套赋能包"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "おすすめ設定パック"
-          }
-        }
-      }
-    },
-    "Recommended settings [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Recommended settings"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "配套推荐设置"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "おすすめの連動設定"
-          }
-        }
-      }
     },
     "Recommended setup": {
       "extractionState": "manual",
@@ -191755,6 +192170,28 @@
         }
       }
     },
+    "Reload Preview": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reload Preview"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレビューを再読み込み"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新加载预览"
+          }
+        }
+      }
+    },
     "Reload [Lark Chat Pins View 7bdd5c]": {
       "localizations": {
         "en": {
@@ -193969,6 +194406,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Rename Tab": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename Tab"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タブ名を変更"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重命名标签页"
+          }
+        }
+      }
     },
     "Rename Terminal": {
       "extractionState": "manual",
@@ -197039,6 +197498,28 @@
         }
       }
     },
+    "Restore Agent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントを復元"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复 Agent"
+          }
+        }
+      }
+    },
     "Restore Default": {
       "localizations": {
         "en": {
@@ -198931,29 +199412,6 @@
         }
       }
     },
-    "Review companion settings and newly bound project folders for auto-start trust. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Review companion settings and newly bound project folders for auto-start trust."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "查看配套推荐设置，或将新绑定的项目目录批量加入免确认启动信任列表。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "推奨設定や新しく紐付けたプロジェクトフォルダの自動開始許可を確認できます。"
-          }
-        }
-      }
-    },
     "Review drafts · %lld": {
       "localizations": {
         "en": {
@@ -200670,29 +201128,6 @@
         }
       }
     },
-    "Route cards from agents on supervised tasks to their supervisor first. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Route cards from agents on supervised tasks to their supervisor first."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "受督办任务下 Agent 弹出的审批与提问优先由督办者处理。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "監督対象タスクの Agent カードを先に監督役へ回します。"
-          }
-        }
-      }
-    },
     "Route: SSH tunnel (%@)": {
       "localizations": {
         "en": {
@@ -200781,28 +201216,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "まとめる時間は何分ですか？"
-          }
-        }
-      }
-    },
-    "Routine plans, scheduling, outgoing messages and everyday phone changes run without a confirmation card, and each one is recorded. Physical passwords, sign-ins and two-factor codes, private-space boundaries, locks and security systems, system permissions, clipboard files and details only you know still ask you. Switching back to Guided or Model-led takes effect at once.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Routine plans, scheduling, outgoing messages and everyday phone changes run without a confirmation card, and each one is recorded. Physical passwords, sign-ins and two-factor codes, private-space boundaries, locks and security systems, system permissions, clipboard files and details only you know still ask you. Switching back to Guided or Model-led takes effect at once."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "定型的な計画、スケジュール、送信メッセージ、日常的なスマートフォンの変更は確認カードなしで実行され、1 件ずつ記録されます。物理パスワード、サインインと 2 要素認証コード、プライベートスペースの境界、ロックとセキュリティシステム、システムの権限、クリップボードのファイル、あなたしか知らない情報は引き続き確認します。「ガイド付き」または「原則ベース」に戻すとすぐに反映されます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "常规方案、排期、外发消息与日常手机改动将免确认卡自动执行，并逐条记录。物理密码、登录与两步验证、隐私空间边界、门锁与安防、系统权限、剪贴板文件以及只有你知道的信息仍会请你确认。切回「标准引导」或「原则优先」立即生效。"
           }
         }
       }
@@ -206573,6 +206986,28 @@
       },
       "extractionState": "manual"
     },
+    "Search Agents": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Agents"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントを検索"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索 Agent"
+          }
+        }
+      }
+    },
     "Search Agents [Full Search]": {
       "extractionState": "manual",
       "localizations": {
@@ -206730,6 +207165,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "搜索范围"
+          }
+        }
+      }
+    },
+    "Search Inbox": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Inbox"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受信トレイを検索"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索收件箱"
           }
         }
       }
@@ -208224,6 +208681,28 @@
         }
       }
     },
+    "Select Commit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select Commit"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コミットを選択"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择提交"
+          }
+        }
+      }
+    },
     "Select Items": {
       "localizations": {
         "en": {
@@ -208589,29 +209068,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Select any remaining recommended settings or bound project folders to apply in one step. [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Select any remaining recommended settings or bound project folders to apply in one step."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "勾选尚未启用的配套推荐设置或已绑定项目目录，一次应用生效。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "まだ有効になっていない推奨設定や紐付け済みプロジェクトフォルダを選んでまとめて適用できます。"
-          }
-        }
-      }
     },
     "Select multiple": {
       "localizations": {
@@ -215011,6 +215467,29 @@
         }
       }
     },
+    "Show Avatar [Call Control]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Avatar"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アバターを表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示数字人"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Show Calendar View [Home Widgets]": {
       "extractionState": "manual",
       "localizations": {
@@ -215963,6 +216442,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "显示"
+          }
+        }
+      }
+    },
+    "Show a progress ring while Main chat and unpinned chats are working, and expand their tasks and agents in the sidebar. Off by default. Saved on this device only.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show a progress ring while Main chat and unpinned chats are working, and expand their tasks and agents in the sidebar. Off by default. Saved on this device only."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メインチャットや固定していないチャットの処理中に進捗リングを表示し、サイドバーでタスクやエージェントを展開できます。既定はオフで、このデバイスにのみ保存されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主对话和未置顶对话工作时会显示进度环，也可直接在侧栏展开它们的任务和 Agent。默认关闭，仅保存在此设备上。"
           }
         }
       }
@@ -217000,6 +217502,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "显示需要你的 Agents"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Shows the assistant's talking avatar during calls": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows the assistant's talking avatar during calls"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通話中にアシスタントの話すアバターを表示します"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通话时显示助手会说话的数字人形象"
           }
         }
       },
@@ -227722,29 +228247,6 @@
         }
       }
     },
-    "Supervise agent approval cards [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Supervise agent approval cards"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "督办接管 Agent 审批卡"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Agent の承認カードを監督役に委任"
-          }
-        }
-      }
-    },
     "Supervised": {
       "localizations": {
         "en": {
@@ -227767,29 +228269,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Supervised tasks [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Supervised tasks"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "受督办任务"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "監督対象タスク"
-          }
-        }
-      }
     },
     "Supervision [Chat Layout]": {
       "localizations": {
@@ -227832,29 +228311,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "進捗確認"
-          }
-        }
-      }
-    },
-    "Supervision batch interval [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Supervision batch interval"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "督办消息合并间隔"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "監督通知のまとめ間隔"
           }
         }
       }
@@ -228401,29 +228857,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "接続を切り替える"
-          }
-        }
-      }
-    },
-    "Switch mode only [Model-Led Bundle]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switch mode only"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "仅切换模式"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "モードのみ切替"
           }
         }
       }
@@ -231583,6 +232016,28 @@
       },
       "extractionState": "manual"
     },
+    "Task Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Task Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "任务操作"
+          }
+        }
+      }
+    },
     "Task Actions [Tasks Kernel]": {
       "extractionState": "manual",
       "localizations": {
@@ -232983,6 +233438,50 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Terminal Controls": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Terminal Controls"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ターミナルの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "终端控件"
+          }
+        }
+      }
+    },
+    "Terminal History": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Terminal History"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ターミナルの履歴"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "终端历史记录"
+          }
+        }
+      }
     },
     "Terminal Needs You": {
       "localizations": {
@@ -268094,6 +268593,28 @@
       },
       "extractionState": "manual"
     },
+    "Unlink To-Do": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlink To-Do"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To-Do のリンクを解除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消关联待办"
+          }
+        }
+      }
+    },
     "Unlink [Agent Menu]": {
       "localizations": {
         "en": {
@@ -271702,6 +272223,28 @@
       },
       "extractionState": "manual"
     },
+    "Upload": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upload"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アップロード"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上传"
+          }
+        }
+      }
+    },
     "Upload & Publish [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -274897,6 +275440,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "View Mode": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Mode"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表示モード"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看模式"
+          }
+        }
+      }
     },
     "View Only": {
       "localizations": {
@@ -279225,6 +279790,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Web Preview": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web Preview"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Web プレビュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页预览"
+          }
+        }
+      }
     },
     "Web Publishing Is Not Configured [Web Publishing]": {
       "extractionState": "manual",
@@ -284203,6 +284790,28 @@
         }
       }
     },
+    "Work Steps": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Work Steps"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作業ステップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作步骤"
+          }
+        }
+      }
+    },
     "Work [To-dos Scope]": {
       "extractionState": "manual",
       "localizations": {
@@ -284617,6 +285226,41 @@
       },
       "extractionState": "manual"
     },
+    "Working · %lld steps": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Working · %1$lld step"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Working · %1$lld steps"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "処理中 · %1$lld ステップ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在处理 · %1$lld 步"
+          }
+        }
+      }
+    },
     "Working…": {
       "localizations": {
         "en": {
@@ -284915,6 +285559,28 @@
       },
       "extractionState": "manual"
     },
+    "Worktree Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Worktree Actions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作業ツリーの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作树操作"
+          }
+        }
+      }
+    },
     "Worktree [Agent Worktree]": {
       "localizations": {
         "en": {
@@ -285095,6 +285761,28 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Wrap Lines": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wrap Lines"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "行を折り返す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动换行"
+          }
+        }
+      }
     },
     "Wrap Long Lines": {
       "localizations": {
@@ -293554,6 +294242,121 @@
       },
       "extractionState": "manual"
     },
+    "lark-cli isn't available on the computer running the Persona server.": {
+      "comment": "Feishu document read error when lark-cli is missing or unsupported on the server.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "lark-cli isn't available on the computer running the Persona server."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーが動作しているコンピューターでは lark-cli を利用できません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 Persona 服务器的电脑上无法使用 lark-cli。"
+          }
+        }
+      }
+    },
+    "lark-cli on the computer running the Persona server couldn't read this document.": {
+      "comment": "Generic Feishu document read error from the server's lark-cli.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "lark-cli on the computer running the Persona server couldn't read this document."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーが動作しているコンピューターの lark-cli で、このドキュメントを読み取れませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 Persona 服务器的电脑上的 lark-cli 未能读取此文档。"
+          }
+        }
+      }
+    },
+    "lark-cli on the computer running the Persona server doesn't have permission to read this document.": {
+      "comment": "Feishu document read error when the server's lark-cli has insufficient permissions.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "lark-cli on the computer running the Persona server doesn't have permission to read this document."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーが動作しているコンピューターの lark-cli には、このドキュメントを読む権限がありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 Persona 服务器的电脑上的 lark-cli 没有权限读取此文档。"
+          }
+        }
+      }
+    },
+    "lark-cli on the computer running the Persona server isn't signed in to Lark.": {
+      "comment": "Feishu document read error when the server's lark-cli needs to sign in.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "lark-cli on the computer running the Persona server isn't signed in to Lark."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーが動作しているコンピューターの lark-cli は Lark にサインインしていません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 Persona 服务器的电脑上的 lark-cli 尚未登录飞书。"
+          }
+        }
+      }
+    },
+    "lark-cli on the computer running the Persona server took too long to read this document.": {
+      "comment": "Feishu document read error when the server's lark-cli times out.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "lark-cli on the computer running the Persona server took too long to read this document."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona サーバーが動作しているコンピューターの lark-cli は、このドキュメントの読み取りに時間がかかりすぎました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 Persona 服务器的电脑上的 lark-cli 读取此文档时超时了。"
+          }
+        }
+      }
+    },
     "lark.agent.pin": {
       "comment": "Messages: pin a personal AI assistant to the shelf",
       "localizations": {
@@ -297064,19 +297867,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "agent follow-up supervise supervisor idle stop archive closed sessions names rename workspace start tasks orchestration model-led bundle"
+            "value": "agent follow-up supervise supervisor idle stop archive closed sessions names rename workspace start tasks orchestration autonomy prompt shorter instructions"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "エージェント フォロー 監督 アイドル 停止 アーカイブ セッション 名前 ワークスペース タスク 開始 編成 原則ベース おすすめ設定パック"
+            "value": "エージェント フォロー 監督 アイドル 停止 アーカイブ セッション 名前 ワークスペース タスク 開始 編成 全自動 プロンプト 簡潔な指示"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Agent 跟进 督办 闲置 停止 归档 会话 名字 改名 工作区 派任务 开始 编排 原则优先 推荐配套赋能包"
+            "value": "Agent 跟进 督办 闲置 停止 归档 会话 名字 改名 工作区 派任务 开始 编排 全托管 提示词 精简指令"
           }
         }
       }
@@ -297132,19 +297935,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "appearance display color theme style text size layout dark light glow return enter keyboard send"
+            "value": "appearance display color theme style text size layout dark light glow return enter keyboard send sidebar task tree icons navigation expand tasks agents"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "外观 显示 颜色 主题 风格 字号 布局 深色 浅色 发光 回车 键盘 发送"
+            "value": "外观 显示 颜色 主题 风格 字号 布局 深色 浅色 发光 回车 键盘 发送 侧栏 展开 对话 任务 Agent 图标 导航"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "外観 表示 色 テーマ スタイル 文字サイズ レイアウト ダーク ライト Return キーボード 送信"
+            "value": "外観 表示 色 テーマ スタイル 文字サイズ レイアウト ダーク ライト Return キーボード 送信 サイドバー タスク エージェント 展開 アイコン ナビゲーション"
           }
         }
       }
@@ -298112,6 +298915,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "元のナビゲーションに戻しました"
+          }
+        }
+      }
+    },
+    "sidebar.taskTree.openAgent": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Agent for %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@のエージェントを開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开 %@ 的 Agent"
+          }
+        }
+      }
+    },
+    "sidebar.taskTree.review": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld in review"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件をレビュー中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项待审查"
+          }
+        }
+      }
+    },
+    "sidebar.taskTree.stuck": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld stuck"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件が停滞"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项卡住"
+          }
+        }
+      }
+    },
+    "sidebar.taskTree.userCheck": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld to verify"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要確認 %lld 件"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项待确认"
           }
         }
       }
@@ -305763,6 +306658,28 @@
         }
       }
     },
+    "Copy Worktree Name": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Worktree Name"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "作業ツリー名をコピー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制工作树名称"
+          }
+        }
+      }
+    },
     "Copy [Agent Sharing]": {
       "localizations": {
         "en": {
@@ -309495,6 +310412,28 @@
         }
       }
     },
+    "Board Controls": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Board Controls"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ボードの操作"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "看板控件"
+          }
+        }
+      }
+    },
     "Board [Tasks Kernel]": {
       "extractionState": "manual",
       "localizations": {
@@ -309794,6 +310733,28 @@
         }
       }
     },
+    "Move to Direction": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to Direction"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方向に移動"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移至方向"
+          }
+        }
+      }
+    },
     "Move to Direction [Tasks Kernel]": {
       "extractionState": "manual",
       "localizations": {
@@ -309974,6 +310935,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂无未完成任务"
+          }
+        }
+      }
+    },
+    "Open Task Details": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Task Details"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タスクの詳細を開く"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开任务详情"
           }
         }
       }
@@ -314322,6 +315305,249 @@
           "stringUnit": {
             "state": "translated",
             "value": "新建 Cursor 会话且未单独指定权限模式时生效；已存在的会话恢复时会保留原模式。"
+          }
+        }
+      }
+    },
+    "Routine plans, scheduling, outgoing messages and everyday phone changes run without a confirmation card, and each one is recorded. Physical passwords, sign-ins and two-factor codes, private-space boundaries, locks and security systems, system permissions, clipboard files and details only you know still ask you. The three prompt options turn on with it. Switching back to Guided takes effect at once.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Routine plans, scheduling, outgoing messages and everyday phone changes run without a confirmation card, and each one is recorded. Physical passwords, sign-ins and two-factor codes, private-space boundaries, locks and security systems, system permissions, clipboard files and details only you know still ask you. The three prompt options turn on with it. Switching back to Guided takes effect at once."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "定型的な計画、スケジュール、送信メッセージ、日常的なスマートフォンの変更は確認カードなしで実行され、1 件ずつ記録されます。物理パスワード、サインインと 2 要素認証コード、プライベートスペースの境界、ロックとセキュリティシステム、システムの権限、クリップボードのファイル、あなたしか知らない情報は引き続き確認します。3 つのプロンプト設定も同時にオンになります。「ガイド付き」に戻すとすぐに反映されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常规方案、排期、外发消息与日常手机改动将免确认卡自动执行，并逐条记录。物理密码、登录与两步验证、隐私空间边界、门锁与安防、系统权限、剪贴板文件以及只有你知道的信息仍会请你确认。下方三项提示词选项也会一并开启。切回「标准引导」立即生效。"
+          }
+        }
+      }
+    },
+    "Model-led was retired, and what it did is now part of Full Autonomy. This hub was on Model-led, so it now uses Guided. Turn on Full Autonomy if you want Persona to handle more on its own.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model-led was retired, and what it did is now part of Full Autonomy. This hub was on Model-led, so it now uses Guided. Turn on Full Autonomy if you want Persona to handle more on its own."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「原則ベース」は廃止され、その機能は「全自動」に統合されました。このハブは「原則ベース」だったため、「ガイド付き」に切り替わっています。もっと Persona に任せたい場合は「全自動」をオンにしてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「原则优先」已停用，它的能力已并入「全托管」。这台 hub 原先是「原则优先」，现已改为「标准引导」。如果想让 Persona 自行处理更多事情，请开启「全托管」。"
+          }
+        }
+      }
+    },
+    "Got It [Task Orchestration notice]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Got It"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OK"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "知道了"
+          }
+        }
+      }
+    },
+    "Full Autonomy also turns on the prompt options above while it is on, without changing what you saved; Guided uses what you saved.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full Autonomy also turns on the prompt options above while it is on, without changing what you saved; Guided uses what you saved."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全自動の間は上のプロンプト設定もオンになりますが、保存した設定は変わりません。ガイド付きでは保存した設定が使われます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启全托管时，上方的提示词选项也会随之开启，但不会改动你保存的设置；标准引导按你保存的设置执行。"
+          }
+        }
+      }
+    },
+    "Shorter Assistant Instructions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shorter Assistant Instructions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "簡潔なアシスタント指示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "精简助手指令"
+          }
+        }
+      }
+    },
+    "Fewer Repeated Context": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fewer Repeated Context"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンテキストの重複を減らす"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "减少助手上下文重复"
+          }
+        }
+      }
+    },
+    "Shorter Task Worker Instructions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shorter Task Worker Instructions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "簡潔なタスク実行指示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "精简任务执行指引"
+          }
+        }
+      }
+    },
+    "Shorter instructions tailored to the active runtime.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shorter instructions tailored to the active runtime."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行中のランタイムに合わせた短い指示を使います。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按当前运行时使用更短的助手指令。"
+          }
+        }
+      }
+    },
+    "Groups follow-ups for the same task and skips repeating About Me after compaction.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Groups follow-ups for the same task and skips repeating About Me after compaction."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同じタスクのフォローアップをまとめ、圧縮後の復元で「自分について」を繰り返しません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "合并同一任务的后续消息，压缩后恢复时不再重复「关于我」。"
+          }
+        }
+      }
+    },
+    "Newly started task workers get shorter instructions.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Newly started task workers get shorter instructions."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しく開始したタスクには短い指示が届きます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新启动的任务收到更短的执行指引。"
+          }
+        }
+      }
+    },
+    "On with Full Autonomy. %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On with Full Autonomy. %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全自動で有効。%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已随全托管开启。%@"
           }
         }
       }

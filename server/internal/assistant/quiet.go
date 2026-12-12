@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -283,8 +284,8 @@ func (s *Service) replaceQueuedNotice(to string, msg relayMsg) bool {
 	}
 	q := b.st.Queue[to]
 	for i := range q {
-		// The first one may be going in right now (drainRelays takes it off once delivered): leave it.
-		if q[i].Tool == noticeTool && q[i].State != "" && q[i].From == msg.From && (i > 0 || !b.draining[to]) {
+		// An attempted notice may already be in the receiving conversation or its queue.
+		if q[i].Tool == noticeTool && q[i].State != "" && q[i].From == msg.From && q[i].TriedAt.IsZero() && (i > 0 || !b.draining[to]) {
 			q[i] = msg.replacing(q[i], time.Now()) // it waited since then (relay_drain.go)
 			s.saveRelayBestEffortLocked()
 			return true
@@ -466,7 +467,7 @@ func noticeAsk(ix proto.Interaction) string {
 	case ix.Kind == proto.IxPlan:
 		b.WriteString("批准它的计划：\n" + clipMarkdown(ix.Plan, 1200))
 	default:
-		b.WriteString(interactionQuestion(i18n.Default, ix)) // for the model: Chinese as the rest of the notice
+		b.WriteString(cardanswer.Question(i18n.Default, ix)) // for the model: Chinese as the rest of the notice
 		if ix.Reason != "" {
 			b.WriteString("（" + clip(oneLine(ix.Reason), 200) + "）")
 		}

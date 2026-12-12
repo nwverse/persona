@@ -1,5 +1,12 @@
 # Lessons: web UI and interactions
 
+## A link box belongs in a link bar (#29513)
+
+`.share-link-box` (ui/share-tokens.css) sizes itself as a flex item of a row (`flex: 1 1 16rem`). Put straight into a
+column (a link row, a stack) that basis becomes a 16rem height, and an invite's one-line link drew as a tall grey
+block. Wrap it in `.share-link-bar`, which is the row it was written for. Likewise `.share-buttons > button` takes the
+44px touch height: a dialog footer's buttons go in `.share-footer`, which puts them back to the 32px of `Button`.
+
 ## Live totals can precede the first snapshot (#26180)
 
 A settings push can arrive while the initial assistant request is pending, before there is an assistant object to
@@ -2189,3 +2196,47 @@ assistant's capability catalog before making the detail request. A registered pr
 the module. An older assistant's integration projection omits standalone modules, so tests should exercise both the
 catalog entry and the older module switch receipt for the same assistant. Review notifications still open the saved
 review on `/reviews/<id>` when the weekly review module is off.
+
+## A smaller lazy chunk does not make a cold deep link faster (2026-12-12, #29794)
+
+Splitting Settings into a page per chunk cut its shell from ~560 KB to ~50 KB and made opening Settings from a loaded
+app about three times faster, yet a cold `/settings` under 4x CPU throttling drew 0.3-0.5 s later. During a cold start
+the main thread is busy from first paint until the sidebar settles, and the browser runs a loaded module only when it
+gets a turn: the smaller shell arrived earlier but ran later, after the sidebar's renders instead of before them.
+Two things helped the warm path and are worth keeping in mind: React holds a suspended `React.lazy` retry back until
+300 ms after its fallback showed, which a chunk that arrives quickly then waits out (`lazyPage` draws on arrival); and
+a chunk asked for by another lazy chunk's code starts only once that code has run, so start the page a route shows
+from the shell's own module. Measure a split under CPU throttling, cold and warm; the two can move in opposite
+directions.
+
+## Tailwind scans `web/public` unless told not to (2026-12-12, #29794)
+
+Tailwind v4 writes a rule for every class-like word in the files it scans, and `web/public/` is under the project. A
+vendored `tailwindcss.min.js` there names every utility, which added about 290 unused rules to every page's blocking
+CSS. `styles.css` excludes `../public` with `@source not`; anything vendored into the web tree belongs there or under
+an excluded path.
+
+## State a reply keeps in the browser survives the tests that draw it (#29428)
+
+Remembering a reply's translation by its item id (`lib/reply-translation-memory.ts`) made the paged-answer translation
+tests restore and request a translation the previous test left showing: they draw the same `m/s/paged-reply#0`, and
+jsdom's localStorage lasts for the whole file. Tests that start from an untouched reply clear the storage in
+`beforeEach`. To test a reload, load the page's modules afresh (`vi.resetModules()` and dynamic imports of i18n, api,
+the contexts and the component) and keep localStorage: React and the other packages are not reloaded, so the fresh
+components still render with the test's `createRoot` and `act`. Check that such a test fails with the old code before
+trusting it: the "behaves as before" cases (another language, Show original) pass either way.
+
+A reloaded page fetches its lazy chunks again, so on a busy machine a fixed number of `act` rounds is not enough: wait
+for the state you expect. Do not wait with `vi.waitFor` around an `act()` call: on timeout it gives up while that
+`act()` is still running, and the next test renders inside it and fails for no reason of its own. Loop instead,
+finishing each round before checking (`until` in `views/chat/Answer.translation-memory.test.tsx`).
+
+## A short linear fade over a picture shows where it starts; a tinted band behind media reads as a bar (2026-12-11, #29853)
+
+The voice call's avatar frame sat on a full-width band one step darker than the page (`bg-canvas/60`), with a rule
+under it and a page-coloured fade below that: three edges in a row, which read as a grey bar under the video. A first
+fix that laid a `from-transparent to-page` overlay over the picture's bottom fifth drew a new line where the gradient
+began: a linear ramp over a short distance has a visible start (a Mach band), worst over a flat backdrop. What looks
+finished is the media on the page itself, and a mask with eased stops over a longer run (`.avatar-tile-fade`: opaque
+to 60%, then 86/58/26/7% to clear), which also meets any background instead of assuming the page colour. Look at it
+over a flat colour in both themes before deciding a fade is invisible.

@@ -105,12 +105,85 @@ function bundledVisibilityOf(item: WorkbenchItemDef, formFactor: UIPlacementForm
   return item.defaultVisibility;
 }
 
+/**
+ * Entries that Web runtime keeps hidden until explicitly adopted into `layout.baseline`,
+ * even when the server recommendation offers a visible default (`file-preview-toolbar-placements.ts`).
+ */
+const RUNTIME_HIDDEN_UNTIL_ADOPTED = new Set<string>([
+  "core/files.preview-reload",
+  "core/files.preview-history",
+]);
+
+/**
+ * Regions whose Web runtime falls back to bundled defaults only when the region has no projected
+ * bucket at all, and hides omitted entries once the region bucket exists in `layout.baseline` /
+ * `layout.overrides`.
+ */
+const BUCKET_SCOPED_FALLBACK_REGIONS = new Set<string>([
+  "core/navigation.sidebar-header",
+  "core/navigation.mobile-tab-bar",
+  "core/schedules.automation-toolbar",
+  "core/devices.actions",
+  "core/projects.spaces-actions",
+  "core/messages.workspace-toolbar",
+  "core/web-and-document-preview.toolbar",
+]);
+
+/**
+ * Legacy sidebar-conversations action buttons that `sidebar-placements.ts` hides once the region
+ * bucket exists without them; Phase 7-0 & Phase 8-1 entries (status counts, hover card, view all,
+ * conversation sections, direction to-dos/details, and per-row metadata) fall back to `pinned` until adopted.
+ */
+const SIDEBAR_CONVERSATIONS_BUCKET_GATED_ENTRIES = new Set<string>([
+  "core/navigation.conversation-display",
+  "core/navigation.conversation-create",
+]);
+
+/**
+ * File preview header entries that `file-preview-toolbar-placements.ts` hides once the region
+ * bucket exists without them; tail entries (`preview-port`, `archive-entry-download`,
+ * `archive-filter`) still fall back to `pinned` for pre-Phase-5 baselines.
+ */
+const FILE_PREVIEW_BUCKET_GATED_ENTRIES = new Set<string>([
+  "core/files.view-mode",
+  "core/files.edit",
+  "core/files.review-comments",
+  "core/files.publish-review",
+  "core/files.preview-reload",
+  "core/files.preview-history",
+]);
+
+function adoptableVisibilityOf(
+  regionId: string,
+  item: WorkbenchItemDef,
+  recVisibility: UIPlacementVisibility | undefined,
+  hasProjectedBucket: boolean,
+  formFactor: UIPlacementFormFactor,
+): UIPlacementVisibility {
+  if (recVisibility === "hidden" || RUNTIME_HIDDEN_UNTIL_ADOPTED.has(item.id)) {
+    return "hidden";
+  }
+  if (hasProjectedBucket) {
+    if (BUCKET_SCOPED_FALLBACK_REGIONS.has(regionId)) return "hidden";
+    if (
+      regionId === "core/navigation.sidebar-conversations" &&
+      SIDEBAR_CONVERSATIONS_BUCKET_GATED_ENTRIES.has(item.id)
+    ) {
+      return "hidden";
+    }
+    if (regionId === "core/files.preview-toolbar" && FILE_PREVIEW_BUCKET_GATED_ENTRIES.has(item.id)) {
+      return "hidden";
+    }
+  }
+  return recVisibility ?? bundledVisibilityOf(item, formFactor);
+}
+
 function recommendedEntriesAt(
   snapshot: PublicPlacements | undefined,
   regionId: UIPlacementRegionID,
   scope: UIPlacementScope,
-): Map<string, { visibility: UIPlacementVisibility; hosts: string[] }> {
-  const out = new Map<string, { visibility: UIPlacementVisibility; hosts: string[] }>();
+): Map<string, { visibility: UIPlacementVisibility | undefined; hosts: string[] }> {
+  const out = new Map<string, { visibility: UIPlacementVisibility | undefined; hosts: string[] }>();
   if (!snapshot) return out;
   const layers = scopeLayers(scope);
   for (const layer of layers) {
@@ -119,7 +192,7 @@ function recommendedEntriesAt(
       for (const entry of bucket.entries ?? []) {
         const prev = out.get(entry.id);
         out.set(entry.id, {
-          visibility: entry.visibility ?? prev?.visibility ?? "hidden",
+          visibility: entry.visibility ?? prev?.visibility,
           hosts: entry.binding?.hosts ?? prev?.hosts ?? [],
         });
       }
@@ -234,7 +307,7 @@ export function resolveWorkbenchRegion(
     if (liveVis !== undefined) {
       return {
         item,
-        visibility: liveVis,
+        visibility: item.visibilityLocked ? "pinned" : liveVis,
         source: "live",
         overridden: overriddenEntryIds.has(uIPlacementID(item.id)),
       };
@@ -243,14 +316,22 @@ export function resolveWorkbenchRegion(
     if (rec && rec.hosts.includes("web")) {
       return {
         item,
-        visibility: "hidden",
+        visibility: item.visibilityLocked
+          ? "pinned"
+          : adoptableVisibilityOf(
+              region.id,
+              item,
+              rec.visibility,
+              projectedBucket !== undefined,
+              formFactor,
+            ),
         source: "adoptable",
         overridden: false,
       };
     }
     return {
       item,
-      visibility: bundledVisibilityOf(item, formFactor),
+      visibility: item.visibilityLocked ? "pinned" : bundledVisibilityOf(item, formFactor),
       source: "bundled",
       overridden: false,
     };
@@ -378,6 +459,81 @@ export function buildResetRegionOps(
   return ops;
 }
 
+export interface ScopeResetPlan {
+  /** Number of public regions with resettable overrides in the active scope. */
+  publicRegionCount: number;
+  /** Number of individual public override leaves to clear in one atomic PATCH. */
+  publicOverrideCount: number;
+  /** Single atomic PATCH operations for all customized public regions in the active scope. */
+  publicOps: UIPlacementEdit[];
+  /** Number of private saved prompt override leaves for the active assistant in this scope. */
+  privateOverrideCount: number;
+  /** Separate single-writer PATCH operations for the active assistant's private saved prompts. */
+  privateOps: UIPlacementEdit[];
+  /** Whether sidebar navigation groups/pages have customizations (`sidebar-pages.ts`). */
+  sidebarCustomized: boolean;
+  /** Whether built-in Overview cards have customizations (`overview-cards.ts`). */
+  overviewCustomized: boolean;
+  /** Whether any customizable surface can be reset right now. */
+  hasAnyCustomized: boolean;
+}
+
+/** Build a complete active-scope reset plan reusing `buildResetRegionOps` for single-writer atomic PATCHes. */
+export function buildScopeResetPlan(opts: {
+  regions: readonly WorkbenchRegionDef[];
+  publicSnapshot: PublicPlacements | undefined;
+  canWritePublic: boolean;
+  privateSnapshot: PrivatePlacements | undefined;
+  canWritePrivate: boolean;
+  privateItemIds: readonly UIPlacementID[];
+  scope: UIPlacementScope;
+  sidebarCustomized: boolean;
+  overviewCustomized: boolean;
+}): ScopeResetPlan {
+  const publicOps: UIPlacementEdit[] = [];
+  let publicRegionCount = 0;
+
+  if (opts.publicSnapshot && opts.canWritePublic) {
+    for (const region of opts.regions) {
+      if (region.owner !== "ui_placements") continue;
+      const recognized = new Set(region.items.filter((i) => !i.hostProtected).map((i) => i.id as string));
+      const ops = buildResetRegionOps(uIPlacementRegionID(region.id), opts.publicSnapshot, opts.scope, recognized);
+      if (ops.length > 0) {
+        publicRegionCount += 1;
+        publicOps.push(...ops);
+      }
+    }
+  }
+
+  let privateOps: UIPlacementEdit[] = [];
+  if (opts.privateSnapshot && opts.canWritePrivate && opts.privateItemIds.length > 0) {
+    const recognizedPrivate = new Set(opts.privateItemIds.map((id) => id as string));
+    privateOps = buildResetRegionOps(
+      COMPOSER_SAVED_PROMPTS_REGION,
+      opts.privateSnapshot,
+      opts.scope,
+      recognizedPrivate,
+    );
+  }
+
+  const hasAnyCustomized =
+    publicOps.length > 0 ||
+    privateOps.length > 0 ||
+    opts.sidebarCustomized ||
+    opts.overviewCustomized;
+
+  return {
+    publicRegionCount,
+    publicOverrideCount: publicOps.length,
+    publicOps,
+    privateOverrideCount: privateOps.length,
+    privateOps,
+    sidebarCustomized: opts.sidebarCustomized,
+    overviewCustomized: opts.overviewCustomized,
+    hasAnyCustomized,
+  };
+}
+
 /** Build an atomic adoption batch for a newly recommended entry (with optional explicit visibility). */
 export function buildAdoptEntryOps(
   snapshot: PublicPlacements,
@@ -397,6 +553,30 @@ export function buildAdoptEntryOps(
     ops.push({ op: "set_visibility", target: { region_id: regionId, id: entryId }, visibility: desiredVisibility });
   }
   return ops;
+}
+
+/** Build an atomic adoption + reorder batch when reordering a region that still contains adoptable entries. */
+export function buildAdoptAndReorderOps(
+  snapshot: PublicPlacements,
+  regionId: UIPlacementRegionID,
+  currentOrder: readonly UIPlacementID[],
+  adoptableIds: readonly UIPlacementID[],
+  fromId: UIPlacementID,
+  toId: UIPlacementID,
+  position: "before" | "after" = "before",
+): UIPlacementEdit[] {
+  const moveOps = buildReorderOps(regionId, currentOrder, fromId, toId, position);
+  if (!moveOps.length) return [];
+  if (!adoptableIds.length) return moveOps;
+  return [
+    {
+      op: "adopt_recommendation",
+      revision: snapshot.layout.revision,
+      recommendation_digest: snapshot.recommendation.digest,
+      confirmed: adoptableIds.map((id) => ({ target: { region_id: regionId, id }, leaf: "binding" })),
+    },
+    ...moveOps,
+  ];
 }
 
 /** Build a `set_variant` edit for a server-offered region variant. */
@@ -495,7 +675,7 @@ export function resolvePrivateSavedPromptsRegion(
     if (!rec.hosts.includes("web")) continue;
     const promptId = savedPromptIDFromPlacementID(rawId);
     if (!promptId) continue;
-    recommendedOrder.push({ id: uIPlacementID(rawId), promptId, visibility: rec.visibility });
+    recommendedOrder.push({ id: uIPlacementID(rawId), promptId, visibility: rec.visibility ?? "more" });
   }
 
   const liveById = new Map<string, UIPlacementVisibility>();

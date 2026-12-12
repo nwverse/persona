@@ -270,6 +270,16 @@ Requires a process that speaks the protocol (`NeedsRPC`). Version 1.
 | `channel.receive` | `{contribution, message: {id, text?, chat?, topic?, chat_id?, chat_kind?, topic_id?, context?, owner?, images?: [{mime, data}], files?: [{name, mime, data}], quote?, forward?, reply_to?, thread?, unsupported?: [string]}}` | `{}`: hub accepted the request for handling and can deduplicate it before delivery. A mention request must carry `owner: true`; false or omitted is refused on the main-chat path. Non-owner requests use a guest conversation instead. `chat` / `topic` and gathered `context` are inserted as escaped context. `thread` is the stable opaque routing key used in legacy routing and as a fallback in split modes for unclassified messages and incomplete topics. Direct messages use the default target in the explicit split modes. The structured fields `chat_id`, `chat_kind` (`direct` / `group` / `topic`), and `topic_id` are additive. A complete topic needs both IDs. Plugins can supply both forms to connect the aliases. The legacy key must describe the same topic. Unknown chat kinds are ignored (step 5). A message with none of these is a private chat with the owner, whose answer may carry pictures from this computer ("Writing a channel extension") |
 | `channel.status` | `{contribution, state, error?, account?}` | `{}`: channels without a connector report their own state; channels with `connector` don't need this call |
 
+`channel.receive` also accepts optional `message.default_tags` and `message.tier`. The hub applies them only when the
+message opens a new conversation separate from Main. Send up to 10 tags, each up to 32 characters. The hub trims tag
+whitespace and drops blank and repeated tags. `tier` names a collaboration tier or alias in the active model profile.
+If the tier is unknown or its model choice fails start validation, the conversation starts with the normal channel defaults.
+For the same new conversations, `message.machine_id` prefers one reachable computer. If it is unavailable, the hub
+tries `message.candidate_machines` (up to 32 computer IDs or names). The existing placement ranking favors candidates
+with the most headroom. If none can be ranked, the hub tries the first reachable candidate outside the resource
+inventory. If it finds no usable candidate, it uses the normal default computer. Main and existing conversations
+keep their assigned computers.
+
 `data` is base64. Up to 4 images, 3 MB each: a larger picture (a photo sent as the original) is scaled down to fit, not dropped (decoded once, turned upright by its EXIF orientation and drawn at the largest of the remote-image sizes, at most 2048 px, that fits; `Fetcher.Fit` in `server/internal/remoteimage`, within the same decode slots as the remote-image fetches, JPEG, or PNG when it has transparency), and only one that can't be decoded or still doesn't fit is dropped with a note in the message (#11985). Files up to 50 MB each; larger ones are dropped with an explanation in the message. When hub hands a message to the assistant over the bus, images and files total at most 40 MB (a bus message is 64 MB, with base64 data); ones that don't fit become "Image / file ‘…’ (too large)".
 
 **hub calls extension**:

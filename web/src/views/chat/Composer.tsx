@@ -30,6 +30,7 @@ import { useComposition } from "../../lib/ime";
 import { COMPACT_COMPOSER, COMPOSER_LINES, lineCount, offersExpand } from "./composer-grow";
 import type { FollowUpDeliveryMode } from "./follow-up-delivery";
 import { INPUT_MAX } from "./dock";
+import { ComposerStagedArea } from "./ComposerStagedArea";
 import { imageLimitsFor, MAX_PICTURE_SOURCE, pictureRoom } from "../../lib/image-limits";
 import { filesBusy, getComposerFiles, readyFiles, removeFile, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../lib/composer-files";
 import {
@@ -1330,6 +1331,12 @@ export const Composer = memo(function Composer({
                       <span className="tabular-nums">{overflowMeter.label}</span>
                     </button>,
                   );
+                } else if (id === "core/composer.permission-mode" && leading) {
+                  items.push(
+                    <span key={id} data-ui-placement={id} className="inline-flex shrink-0 items-center">
+                      {leading}
+                    </span>,
+                  );
                 }
               }
               return items.length ? items : undefined;
@@ -1353,50 +1360,52 @@ export const Composer = memo(function Composer({
         )}
       >
         {dragging && <Suspense fallback={null}><ComposerOverlay dropHint /></Suspense>}
-        {editor ? <ContextChipList refs={contexts} onRemove={(id) => editor.onChange(editor.text, contexts.filter((r) => r.id !== id))} /> : <ContextChips draftKey={draftKey} />}
-        <ForwardBars draftKey={draftKey} onRemove={() => input.current?.focus()} />
-        {(quote || hasAttachments) && (
-          <div data-composer-attachments={hasAttachments || undefined} className="flex flex-wrap items-center gap-1.5 empty:hidden">
+        {/* #29430: attachments, then references, then pasted text, the order the sent bubble draws them in */}
+        {(hasAttachments || contexts.length > 0 || quote || pastedBlocks.length > 0) && (
+          <ComposerStagedArea>
+            {hasAttachments && (
+              <div data-composer-attachments className="flex flex-wrap items-center gap-1.5 empty:hidden">
+                <AttachmentTiles
+                  attachments={trayAttachments}
+                  activeId={imageExpanded ? imagePreview?.id : undefined}
+                  keepFocus
+                  onOpen={openImagePreview}
+                  onRemove={removeAttachment}
+                />
+                <FileTiles
+                  draftKey={draftKey}
+                  files={files}
+                  onReselect={(id) => { reselectFile.current = id; fileInput.current?.click(); }}
+                />
+              </div>
+            )}
+            {editor ? <ContextChipList refs={contexts} onRemove={(id) => editor.onChange(editor.text, contexts.filter((r) => r.id !== id))} /> : <ContextChips draftKey={draftKey} />}
+            <ForwardBars draftKey={draftKey} onRemove={() => input.current?.focus()} />
             {quote && (
               <Suspense fallback={null}>
-                {/* Leave room beside the comment preview for a thumbnail. Message quotes span the row. */}
-                <div className={hasAttachments && quotes.every((q) => q.comment) ? "min-w-0 max-w-[78%]" : "w-full"}>
-                  <QuoteBars
-                    draftKey={draftKey}
-                    quotes={quotes}
-                    onAddCommentImages={disabled || editor || loadingDraft ? undefined : addCommentImages}
-                    onRemove={(id) => {
-                      removeQuote(draftKey, id);
-                      input.current?.focus();
-                    }}
-                  />
-                </div>
+                <QuoteBars
+                  draftKey={draftKey}
+                  quotes={quotes}
+                  onAddCommentImages={disabled || editor || loadingDraft ? undefined : addCommentImages}
+                  onRemove={(id) => {
+                    removeQuote(draftKey, id);
+                    input.current?.focus();
+                  }}
+                />
               </Suspense>
             )}
-            <AttachmentTiles
-              attachments={trayAttachments}
-              activeId={imageExpanded ? imagePreview?.id : undefined}
-              keepFocus
-              onOpen={openImagePreview}
-              onRemove={removeAttachment}
-            />
-            <FileTiles
-              draftKey={draftKey}
-              files={files}
-              onReselect={(id) => { reselectFile.current = id; fileInput.current?.click(); }}
-            />
-          </div>
-        )}
-        {pastedBlocks.length > 0 && (
-          <div data-composer-staged className="flex flex-col gap-1.5">
-            <Suspense fallback={null}><ComposerOverlay pastedBlocks={pastedBlocks}
-              onRemove={(id) => removeComposerPasted(draftKey, id)}
-              onExpand={(id, text) => {
-                changeDocument(joinInline(doc, [draft ? "\n\n" : "", text]));
-                removeComposerPasted(draftKey, id);
-                input.current?.focus();
-              }} /></Suspense>
-          </div>
+            {pastedBlocks.length > 0 && (
+              <div data-composer-staged className="flex flex-col gap-1.5">
+                <Suspense fallback={null}><ComposerOverlay pastedBlocks={pastedBlocks}
+                  onRemove={(id) => removeComposerPasted(draftKey, id)}
+                  onExpand={(id, text) => {
+                    changeDocument(joinInline(doc, [draft ? "\n\n" : "", text]));
+                    removeComposerPasted(draftKey, id);
+                    input.current?.focus();
+                  }} /></Suspense>
+              </div>
+            )}
+          </ComposerStagedArea>
         )}
         {/* a field that turns disabled loses focus with no blur event: the keyboard is down, say so */}
         <DisabledBlur disabled={Boolean(disabled)} focused={focused} onBlur={() => { setFocused(false); onFocusChange?.(false); }} />
@@ -1675,7 +1684,7 @@ export const Composer = memo(function Composer({
               {uploading ? <Spinner /> : <Icon name="plus" size={15} stroke={2} />}
             </button>
           )}
-          {leading}
+          {composerPlacements.showPermissionMode && leading}
           {/* not overflow-hidden: the chips' tap areas reach past this row (touch-hit); the footer truncates its own text */}
           <div className="min-w-0 flex-1 px-1 text-[11.5px] whitespace-nowrap text-ink-3">{footer}</div>
           {(() => {

@@ -98,11 +98,6 @@ func NewTurnWatcher(host TurnHost, poll time.Duration, rebuilt bool, baseline Ba
 	return TurnWatcher{host: host, poll: poll, rebuilt: rebuilt, baseline: baseline, turnDurationKind: turnDurationKind}
 }
 
-// unknownReadLimit bounds consecutive session/item read failures before the watcher returns an uncertain terminal
-// decision. The caller's state settlement adds its own shorter prompt-evidence grace, while the watch context remains
-// the absolute bound for active work.
-const unknownReadLimit = 6
-
 // untrackedTurnErrorGrace bounds the compatibility path for a watch whose pre-send error was not recorded (an older
 // durable dispatch or a failed pre-send session read). New watches have exact evidence and need no arbitrary deadline.
 const untrackedTurnErrorGrace = time.Minute
@@ -143,9 +138,8 @@ func (w TurnWatcher) Wait(ctx context.Context, machine, sid string, onReady func
 		// that compatibility case for the whole watch timeout; exact pre-send evidence has a zero deadline here.
 		return !untrackedErrorDeadline.IsZero() && !time.Now().Before(untrackedErrorDeadline)
 	}
-	idle, needsYou := 0, 0
-	sessionUnknown, itemUnknown := 0, 0
-	needsYouItem := ""
+	idle := 0
+	needsYou := schedulewatch.NeedsYouConfirmation{}
 	preIdleID := ""
 	for {
 		select {
@@ -155,12 +149,13 @@ func (w TurnWatcher) Wait(ctx context.Context, machine, sid string, onReady func
 		}
 		c, ok := w.host.Session(ctx, machine, sid)
 		if !ok {
-			if sessionUnknown++; sessionUnknown >= unknownReadLimit {
-				return true, ran
-			}
+			// An unreadable session row is unknown, not proof that the turn ended. Returning ended here lets the
+			// caller record a successful run and tear down its draft while the agent is still working. The watch
+			// context remains the absolute bound.
+			idle, preIdleID = 0, ""
+			needsYou.Reset()
 			continue
 		}
-		sessionUnknown = 0
 		// A stopped session can retain its previous turn's error after the new prompt is already
 		// in the transcript. Prefer the pre-send fingerprint; only older/recovered watches without
 		// one reuse the first normal poll, with a bounded compatibility grace and no extra I/O.
@@ -169,30 +164,19 @@ func (w TurnWatcher) Wait(ctx context.Context, machine, sid string, onReady func
 			untrackedErrorDeadline = time.Now().Add(untrackedTurnErrorGrace)
 		}
 		if w.host.TransientRetryPending(ctx, machine, sid, c) {
-			ran, idle, needsYou, preIdleID = true, 0, 0, ""
+			ran, idle, preIdleID = true, 0, ""
+			needsYou.Reset()
 			continue
 		}
 		if c.State == proto.StateNeedsYou {
 			ran, idle, preIdleID = true, 0, ""
-			if needsYou == 0 {
-				if it, found := w.host.LastItem(ctx, machine, sid); found {
-					needsYouItem = it.ID
-				}
-			}
-			// Require two consecutive polls in StateNeedsYou (matching idle >= 2) so a brief transient
-			// StatusBlocked blip mid-turn does not terminate the watch and drop the state draft or round.
-			// A new tool item after the first poll means the turn moved again; the same newest item is a real wait for
-			// the user and still ends promptly on the second poll.
-			if needsYou++; needsYou >= 2 {
-				if it, found := w.host.LastItem(ctx, machine, sid); found && it.ID != needsYouItem && schedulewatch.ItemShowsMidTurnWork(it) {
-					needsYou, needsYouItem = 0, it.ID
-					continue
-				}
+			it, hasLast := w.host.LastItem(ctx, machine, sid)
+			if needsYou.Settled(c, it, hasLast, time.Now()) {
 				return true, ran
 			}
 			continue
 		}
-		needsYou, needsYouItem = 0, ""
+		needsYou.Reset()
 		if c.Status == proto.StatusWorking || (c.State == proto.StateWorking && !c.BackgroundWorking) {
 			ran, idle, preIdleID = true, 0, ""
 			continue
@@ -223,12 +207,8 @@ func (w TurnWatcher) Wait(ctx context.Context, machine, sid string, onReady func
 			preIdleID = ""
 			if !hasLast {
 				idle = 0
-				if itemUnknown++; itemUnknown >= unknownReadLimit {
-					return true, false
-				}
-				continue
+				continue // unknown transcript evidence; the watch deadline remains the bound
 			}
-			itemUnknown = 0
 			if w.rebuilt {
 				if !schedulewatch.SessionHardStopped(c) && midTurn(it, hasLast) {
 					idle = 0
@@ -255,14 +235,11 @@ func (w TurnWatcher) Wait(ctx context.Context, machine, sid string, onReady func
 		if !schedulewatch.SessionHardStopped(c) {
 			it, hasLast := w.host.LastItem(ctx, machine, sid)
 			if !hasLast {
-				// An unreadable newest item is unknown, not proof of an unchanged idle turn.
+				// An unreadable newest item is unknown, not proof of an unchanged idle turn. Keep waiting for
+				// readable evidence or the watch deadline instead of settling a live run.
 				idle = 0
-				if itemUnknown++; itemUnknown >= unknownReadLimit {
-					return true, ran
-				}
 				continue
 			}
-			itemUnknown = 0
 			if midTurn(it, hasLast) {
 				idle = 0
 				continue

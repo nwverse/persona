@@ -1,3 +1,4 @@
+import PersonaWire
 import AppKit
 import Foundation
 import LoomCore
@@ -82,6 +83,16 @@ final class HostLibraries {
                 call.reply(.null)
             }
         }
+        libs.implementAsync("app.editSecondaryPlacement") { [weak self] args, call in
+            guard let controller = self?.controller, args.count == 3,
+                  let region = args[0].asString, let id = args[1].asString, let choice = args[2].asString else {
+                return call.fail(.string("http"))
+            }
+            Task { @MainActor in
+                await controller.editSecondaryPlacement(region: region, id: id, choice: choice)
+                call.reply(.null)
+            }
+        }
         libs.implementAction("app.selectPromptConversation") { [weak self] args, _ in
             guard let self, let controller = self.controller, args.count == 3,
                   let machine = args[0].asString, let session = args[1].asString else { return }
@@ -99,8 +110,11 @@ final class HostLibraries {
             }
             Task { @MainActor in
                 if generation == controller.savedPrompts.generation {
-                    if choice == "retry" { controller.savedPrompts.retry() }
-                    else { await controller.savedPrompts.edit(id, choice: choice, generation: generation) }
+                    switch choice {
+                    case "retry": controller.savedPrompts.retry()
+                    case "restoreAll": await controller.savedPrompts.placements.restoreDefaults(in: SavedPromptPlacement.region.id)
+                    default: await controller.savedPrompts.edit(id, choice: choice, generation: generation)
+                    }
                 }
                 call.reply(.null)
             }
