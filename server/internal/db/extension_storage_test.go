@@ -200,6 +200,46 @@ func TestStorageKeepDataRequiresAuthenticatedExplicitRestore(t *testing.T) {
 	}
 }
 
+func TestStorageLegacyRetentionRequiresExplicitOwnerRestore(t *testing.T) {
+	database := open(t)
+	ctx := t.Context()
+	const id = "fixture-legacy-retained"
+	const source = "fixture-legacy-retained-space"
+	cleanupStorageFixture(t, database, id)
+	if _, err := database.pool.Exec(ctx, `INSERT INTO extension_storage_spaces(id,extension_key,retained,retired_at,state)
+		VALUES($1,$2,true,now(),'{"value":"before upgrade"}')`, source, id); err != nil {
+		t.Fatal(err)
+	}
+	_, scope := storageFixture(t, database, id)
+	read := func(want string) {
+		t.Helper()
+		if value, err := database.ExtensionStorage(ctx, scope, fixtureInitial(), fixtureStorageUpdate("read")); err != nil || value != want {
+			t.Fatalf("expected %q, got %v: %v", want, value, err)
+		}
+	}
+	restore := func() error {
+		return database.RestoreExtensionStorage(ctx, scope, source, "legacy-request", "legacy-fingerprint", fixtureInitial(), fixtureStorageUpdate("read"))
+	}
+	read("")
+	if err := restore(); !errors.Is(err, extension.ErrStorageDenied) {
+		t.Fatal("non-owner restored legacy data", err)
+	}
+	scope.Owner = true
+	if err := restore(); err != nil {
+		t.Fatal("owner cannot recover pre-upgrade data", err)
+	}
+	scope.Owner = false
+	read("before upgrade")
+	if _, err := database.pool.Exec(ctx, `UPDATE extension_storage_spaces SET plugin=NULL,installed_at=NULL,retained=true,
+		retired_at=now(),retained_provider='',retained_version='1.0.0' WHERE id=$1`, source); err != nil {
+		t.Fatal(err)
+	}
+	scope.Owner = true
+	if err := restore(); !errors.Is(err, extension.ErrStorageScope) {
+		t.Fatal("unverifiable new provider treated as legacy", err)
+	}
+}
+
 func TestStorageReinstallClaimsOnlyTheReviewedRetention(t *testing.T) {
 	database := open(t)
 	ctx := t.Context()

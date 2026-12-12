@@ -10,5 +10,5 @@ CREATE TABLE extension_retained_settings (
 );
 
 ALTER TABLE extension_storage_spaces
-    ADD COLUMN retained_provider text NOT NULL DEFAULT '',
+    ADD COLUMN retained_provider text,
     ADD COLUMN retained_version text NOT NULL DEFAULT '';

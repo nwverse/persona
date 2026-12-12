@@ -210,12 +210,15 @@ func (d *DB) RestoreExtensionStorage(ctx context.Context, scope extension.Storag
 	}
 	var plugin, run, previousRequest, previousFingerprint string
 	var installed *time.Time
-	var retained bool
+	var retained, legacyRetention bool
 	var provider, version string
 	var data json.RawMessage
 	// Only a retained row or this installation's own (replayed) row is locked, never
 	// another installation's active space: see the lock order at storageBudget.
-	err = tx.QueryRow(ctx, `SELECT coalesce(plugin,''),installed_at,retained,runtime,state,restore_request,restore_fingerprint,retained_provider,retained_version FROM extension_storage_spaces WHERE id=$1 AND extension_key=$2 AND (retained OR plugin=$3) FOR UPDATE`, source, scope.PublicID, scope.Plugin).Scan(&plugin, &installed, &retained, &run, &data, &previousRequest, &previousFingerprint, &provider, &version)
+	err = tx.QueryRow(ctx, `SELECT coalesce(plugin,''),installed_at,retained,runtime,state,restore_request,restore_fingerprint,
+		coalesce(retained_provider,''),retained_version,retained_provider IS NULL AND retained_version=''
+		FROM extension_storage_spaces WHERE id=$1 AND extension_key=$2 AND (retained OR plugin=$3) FOR UPDATE`,
+		source, scope.PublicID, scope.Plugin).Scan(&plugin, &installed, &retained, &run, &data, &previousRequest, &previousFingerprint, &provider, &version, &legacyRetention)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return extension.ErrStorageScope
 	}
@@ -233,7 +236,7 @@ func (d *DB) RestoreExtensionStorage(ctx context.Context, scope extension.Storag
 		Scan(&current.Origin, &current.MarketKey, &current.PackageDigest, &current.Version); err != nil {
 		return err
 	}
-	if !current.AcceptsData(provider, version) {
+	if !legacyRetention && !current.AcceptsData(provider, version) {
 		return extension.ErrStorageScope
 	}
 	var occupied, pristine bool
